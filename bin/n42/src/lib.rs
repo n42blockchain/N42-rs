@@ -49,6 +49,8 @@ pub mod import_once;
 pub mod payload_serve;
 pub mod queue_prune;
 pub mod queue_reorg;
+/// `eth_sendRawTransaction` recording refusals valid bytes cannot earn.
+pub mod rawtx_diag;
 pub mod road_runtime;
 pub mod stacks;
 

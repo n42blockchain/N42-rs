@@ -1,0 +1,38 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::*;
+
+/// A faucet funding transfer the loop351 leg VXa saw refused as "expected a
+/// valid hex string" (and accepted when sent again).
+const VXA: &str = "0x02f8888204778209478a152d02c7e14af68000008ad3c21bcecceda100000082520894e1ddd345926b128b24b8e8970f990ab136c5493c8e21247ba790740bf9b8de5000000080c001a0dd83cbf28d3cefbba328dbb0015c0a1ec40b0a7e02ee9a38b328f10aef6ce4dfa03de8e2867c1564eda8e60fc27acc5aac8555f4ce55da0e6e35277fa39794049e";
+
+#[test]
+fn the_refused_loop351_string_is_plain_hex_and_decodes() {
+    assert!(plain_hex(VXA));
+    let bytes = decode(VXA).expect("valid hex decodes");
+    assert_eq!(bytes.len(), (VXA.len() - 2) / 2);
+}
+
+#[test]
+fn the_refused_loop351_transfer_recovers_the_faucet() {
+    let bytes = decode(VXA).expect("valid hex decodes");
+    let faucet: Address = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266".parse().expect("address");
+    assert_eq!(recover(&bytes), Ok(faucet));
+}
+
+#[test]
+fn a_hex_failure_answers_as_reths_parser_does() {
+    let error = decode("0x0g").expect_err("not hex");
+    assert_eq!(error.code(), INVALID_PARAMS_CODE);
+    assert_eq!(error.message(), "Invalid params");
+    assert!(!plain_hex("0x0g") && !plain_hex("0x123"));
+}
+
+#[test]
+fn only_refusals_valid_bytes_cannot_earn_are_reported() {
+    assert!(suspicious("insufficient funds for gas * price + value: have 0 want 1"));
+    assert!(suspicious("invalid transaction signature"));
+    assert!(!suspicious("nonce too low: next nonce 5, tx nonce 1"));
+    assert!(!suspicious("txpool is full"));
+}

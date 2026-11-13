@@ -492,6 +492,15 @@ fn main() {
                     ctx.auth_module.merge_auth_methods(engine_ext.into_rpc())?;
                     ctx.modules.merge_configured(beacon_ext.into_rpc())?;
 
+                    // reth's eth_sendRawTransaction, recording the refusals
+                    // valid bytes cannot earn (see `rawtx_diag`).
+                    if n42::rawtx_diag::enabled() {
+                        let module =
+                            n42::rawtx_diag::module(ctx.registry.eth_api().clone(), ctx.provider().clone())?;
+                        ctx.modules.replace_configured(module)?;
+                        info!(target: "reth::cli", "eth_sendRawTransaction records suspicious refusals (N42_RAWTX_DIAG)");
+                    }
+
                     info!(target: "reth::cli", "consensus rpc extension enabled");
 
                     Ok(())

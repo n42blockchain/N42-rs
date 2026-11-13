@@ -1,0 +1,149 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! `eth_sendRawTransaction` with a record of the refusals that valid bytes
+//! should never get.
+//!
+//! The fleet's funding has seen, about once in a million transactions, a
+//! valid transfer refused with an error its bytes cannot earn -- `expected a
+//! valid hex string` on a string of even length made only of hex digits,
+//! `invalid transaction signature`, `insufficient funds ... have 0` from a
+//! faucet holding ~7.7e75 wei -- and the same bytes accepted when sent again
+//! (loop351 legs SMPABAb, LWa, LZ2, VXa, E110, GA30b, CD0, DAa, H5B0). The
+//! client only ever sees the node's words. This method is reth's own
+//! (`EthTransactions::send_raw_transaction`, same answer, same error object)
+//! with the hex decode taken out of the parameter parser so its failure can
+//! be looked at, and on a refusal of one of those three kinds one `warn`
+//! line from `n42::rawtx` with what the node had in hand:
+//!
+//! * a hex failure: the string's length and keccak, whether a scalar check
+//!   finds it valid, and whether decoding the same string again succeeds;
+//! * a signature or funds refusal: the bytes' keccak (the transaction hash),
+//!   the sender recovered from them twice, and that sender's balance read
+//!   again from the latest state.
+//!
+//! Two recoveries that disagree, or a second decode that succeeds, name a
+//! fault in this process's computation; a recovered sender other than the
+//! signer names the bytes the node held; a balance read again as nonzero
+//! names the state read inside the pool's validation.
+//!
+//! `N42_RAWTX_DIAG=0` leaves reth's method in place.
+
+use alloy_eips::eip2718::Decodable2718;
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy_consensus::transaction::SignerRecoverable;
+use jsonrpsee::{
+    types::{ErrorObjectOwned, error::INVALID_PARAMS_CODE},
+    RpcModule,
+};
+use n42_tx_types::N42PooledTxEnvelope;
+use reth_provider::StateProviderFactory;
+use reth_rpc_eth_api::helpers::EthTransactions;
+use tracing::warn;
+
+/// Whether the method replaces reth's (`N42_RAWTX_DIAG`, on by default).
+pub fn enabled() -> bool {
+    n42_env::flag("N42_RAWTX_DIAG", true)
+}
+
+/// The refusals worth a line: ones valid bytes from a funded sender cannot earn.
+fn suspicious(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("insufficient funds") || message.contains("signature") || message.contains("invalid sender")
+}
+
+/// A scalar check of `0x`-prefixed, even-length hex, independent of the decoder.
+pub fn plain_hex(raw: &str) -> bool {
+    let digits = raw.strip_prefix("0x").unwrap_or(raw);
+    digits.len().is_multiple_of(2) && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Decodes the parameter as reth's parser would, recording a failure.
+pub fn decode(raw: &str) -> Result<Bytes, ErrorObjectOwned> {
+    match alloy_primitives::hex::decode(raw) {
+        Ok(bytes) => Ok(bytes.into()),
+        Err(err) => {
+            let again = alloy_primitives::hex::decode(raw).is_ok();
+            if plain_hex(raw) || again {
+                warn!(
+                    target: "n42::rawtx",
+                    len = raw.len(),
+                    keccak = %keccak256(raw.as_bytes()),
+                    plain_hex = plain_hex(raw),
+                    decoded_again = again,
+                    %err,
+                    raw,
+                    "hex decode refused a raw transaction",
+                );
+            }
+            Err(ErrorObjectOwned::owned(
+                INVALID_PARAMS_CODE,
+                "Invalid params",
+                Some(format!("invalid value: string {raw:?}, expected a valid hex string")),
+            ))
+        }
+    }
+}
+
+/// The sender of `bytes`, recovered from scratch.
+pub fn recover(bytes: &[u8]) -> Result<Address, String> {
+    let mut buf = bytes;
+    let tx = N42PooledTxEnvelope::decode_2718(&mut buf).map_err(|e| format!("decode: {e}"))?;
+    tx.recover_signer().map_err(|e| format!("recover: {e}"))
+}
+
+/// One line for a suspicious refusal of `bytes`.
+fn report<P: StateProviderFactory>(provider: &P, raw: &str, bytes: &[u8], error: &ErrorObjectOwned) {
+    if !suspicious(error.message()) {
+        return;
+    }
+    let first = recover(bytes);
+    let second = recover(bytes);
+    let balance: Option<U256> = first
+        .as_ref()
+        .ok()
+        .and_then(|sender| provider.latest().ok()?.account_balance(sender).ok().flatten());
+    let hash: B256 = keccak256(bytes);
+    warn!(
+        target: "n42::rawtx",
+        %hash,
+        raw_keccak = %keccak256(raw.as_bytes()),
+        len = raw.len(),
+        sender = ?first,
+        sender_again = ?second,
+        senders_agree = first == second,
+        balance_now = ?balance,
+        error = error.message(),
+        raw,
+        "eth_sendRawTransaction refused a transaction",
+    );
+}
+
+/// The replacement `eth_sendRawTransaction`.
+pub fn module<E, P>(eth: E, provider: P) -> Result<RpcModule<()>, jsonrpsee::core::RegisterMethodError>
+where
+    E: EthTransactions + Clone + Send + Sync + 'static,
+    P: StateProviderFactory + Clone + Send + Sync + 'static,
+{
+    let mut module = RpcModule::new(());
+    module.register_async_method("eth_sendRawTransaction", move |params, _, _| {
+        let (eth, provider) = (eth.clone(), provider.clone());
+        async move {
+            let (raw,): (String,) = params.parse()?;
+            let bytes = decode(&raw)?;
+            match EthTransactions::send_raw_transaction(&eth, bytes.clone()).await {
+                Ok(hash) => Ok::<B256, ErrorObjectOwned>(hash),
+                Err(err) => {
+                    let error: ErrorObjectOwned = err.into();
+                    report(&provider, &raw, &bytes, &error);
+                    Err(error)
+                }
+            }
+        }
+    })?;
+    Ok(module)
+}
+
+#[cfg(test)]
+#[path = "rawtx_diag_tests.rs"]
+mod tests;

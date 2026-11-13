@@ -2567,6 +2567,13 @@ mod tests {
         assert_eq!(funding_refusal(&error("txpool is full")), FundingRefusal::Retry);
         let hex = json!({"code": -32602, "data": "invalid value: string \"0x02\", expected a valid hex string", "message": "Invalid params"});
         assert_eq!(funding_refusal(&hex), FundingRefusal::Retry);
+        // loop351 `CD0` (tag build, no resend) died on this one refusal of a
+        // faucet transfer; `DAa` (nonce 13351) and `H5B0` (nonce 1825) got the
+        // same words on main and the identical bytes went in on attempt 1.
+        // The faucet holds ~7.7e75 wei, so "have 0" is a transient node-side
+        // misread of these bytes, not a funding shortfall: it must be resent.
+        let have_zero = json!({"code": -32003, "message": "insufficient funds for gas * price + value: have 0 want 672231000000000000000000000000000"});
+        assert_eq!(funding_refusal(&have_zero), FundingRefusal::Retry);
         assert_eq!(funding_refusal(&json!({})), FundingRefusal::Retry);
     }
 }

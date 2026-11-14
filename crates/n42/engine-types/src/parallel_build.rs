@@ -1747,6 +1747,73 @@ mod tests {
         direct_equals_evm2("a zero tip to an existing beneficiary", &[fee_tx(4, 0, addr(5), 3, 7, 0)], 1);
     }
 
+    /// `N42_CEILING_SKIP_EXEC` (bench-only): the direct path applies every
+    /// transfer to stand-ins without reading senders or recipients -- nonces
+    /// the parent does not hold and a balance it lacks go through -- and the
+    /// post-state is the same however the senders are spread over the
+    /// batches (a leader's build and a follower's import partition apart).
+    #[test]
+    fn the_ceiling_stand_ins_apply_every_transfer_whatever_the_batches() {
+        use alloy_consensus::Typed2718 as _;
+        let c = prague(false);
+        let env = prague_env(&c);
+        let direct = DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("Prague has the path").with_ceiling(true);
+        let txs = vec![
+            // Nonces 5 and 6 where the parent holds 0.
+            transfer(1, 5, addr(FRESH), 100),
+            transfer(1, 6, addr(FRESH), 100),
+            // A third transfer the parent's balance does not cover.
+            transfer(POOR, 0, addr(FRESH), 1_000),
+            transfer(POOR, 1, addr(FRESH), 1_000),
+            transfer(POOR, 2, addr(FRESH), 1_000),
+            transfer(3, 0, addr(7), 9),
+        ];
+        let convert = |i: usize| txs[i].clone().map(evm2::ethereum::TxEnvelope::from);
+        let keys = keys(&txs);
+        // No withdrawals: they would credit the recipients checked below.
+        let w: Vec<Withdrawal> = Vec::new();
+        let run = |workers: usize| {
+            let run = execute_batches_into(
+                &c,
+                &env,
+                &keys,
+                None,
+                &convert,
+                &|| Some(direct_parent()),
+                None,
+                addr(BENEFICIARY),
+                Dispatch::LargestFirst(workers),
+                None,
+                &[],
+                Some(&direct),
+                None,
+            )
+            .expect("the batches run");
+            assert_eq!(run.inside.direct_hits, txs.len() as u64, "{workers} workers: every transfer applied directly");
+            assert!(run.skipped.is_empty(), "{workers} workers: nothing skipped");
+            let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(direct_parent(), env.clone()), timing_ctx(&w));
+            ex.apply_pre_execution_changes().expect("pre");
+            let results = run.executed.into_iter().map(|e| {
+                let tx_type = n42_tx_types::N42TxType::try_from(txs[e.index].ty()).expect("a type");
+                (e.result, tx_type)
+            });
+            commit_run(&mut ex, results, run.merged, CacheScope::All).expect("the commit");
+            ex.finish().expect("the finish")
+        };
+        let one = run(1);
+        let three = run(3);
+        assert_same(&three, &one);
+        assert!(one.result.receipts.iter().all(|r| r.success), "every transfer succeeded");
+        let info = |address: Address| one.state.state.get(&address).and_then(|a| a.info.clone()).expect("written");
+        // Settled at min(100, 7 + 3) = 10 a gas.
+        let fee = U256::from(21_000u64 * 10);
+        assert_eq!(info(addr(FRESH)).balance, U256::from(1 + 2 * 100 + 3 * 1_000), "the recipient's stand-in, credited");
+        assert_eq!(info(addr(1)).nonce, 7);
+        assert_eq!(info(addr(1)).balance, crate::direct_transfer::CEILING_BALANCE - U256::from(200) - fee * U256::from(2));
+        assert_eq!(info(addr(POOR)).nonce, 3);
+        assert_eq!(info(addr(7)).balance, U256::from(10), "a recipient the parent holds is a stand-in too");
+    }
+
     #[test]
     fn the_direct_path_hands_everything_else_to_evm2() {
         let access_list = alloy_eips::eip2930::AccessList(vec![alloy_eips::eip2930::AccessListItem { address: addr(6), storage_keys: vec![B256::ZERO] }]);

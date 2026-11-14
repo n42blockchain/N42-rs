@@ -82,6 +82,31 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_BATCH_DIRECT_TRANSFER", true))
 }
 
+/// `N42_CEILING_SKIP_EXEC=1` (bench-only, off by default; `docs/KNOBS.md`,
+/// `docs/PLAN_6M_2026_11.md` M1): the direct path reads nothing of the
+/// parent's state for a transfer's sender and recipient. An account a batch
+/// has not met yet is taken as a stand-in -- the sender with the
+/// transaction's nonce and [`CEILING_BALANCE`], the recipient alive with a
+/// balance of 1 -- and the transfer is applied to it as usual, so the block
+/// still writes every account it touches (the root job's input keeps its
+/// size) and its receipts are those of a successful transfer. The
+/// beneficiary is still read. The stand-ins depend only on the block's
+/// transactions (a sender's transactions run in one batch; a recipient's
+/// credits from several batches start from the same stand-in original and
+/// commute), so the leader's build and every follower's import with the knob
+/// on write the same post-state. The chain's balances are meaningless; the
+/// nonces stay right. A block executed by reth's own EVM (a fork at a
+/// handover) reads the stored state instead and disagrees: never a product
+/// path, and every node of the chain must set it.
+pub fn ceiling_skip_exec() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_CEILING_SKIP_EXEC", false))
+}
+
+/// The balance a sender stand-in has under `N42_CEILING_SKIP_EXEC`: about
+/// 1.3e30 wei, more than any transfer's gas at the fee cap plus its value.
+pub const CEILING_BALANCE: U256 = U256::from_limbs([0, 1 << 36, 0, 0]);
+
 /// What the direct path reads of a transaction: a call with no input and no
 /// access list, with its fee fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +259,8 @@ pub struct DirectTransfers<X> {
     new_account_state_gas: u64,
     /// Whether a transfer's result carries its EIP-7708 log.
     transfer_logs: bool,
+    /// `N42_CEILING_SKIP_EXEC`: senders and recipients as stand-ins.
+    ceiling: bool,
 }
 
 impl<X> std::fmt::Debug for DirectTransfers<X> {
@@ -304,7 +331,16 @@ impl<X> DirectTransfers<X> {
             zero_value_gas,
             new_account_state_gas,
             transfer_logs,
+            ceiling: ceiling_skip_exec(),
         })
+    }
+
+    /// The path with `N42_CEILING_SKIP_EXEC`'s stand-ins on or off, whatever
+    /// the environment says (tests).
+    #[doc(hidden)]
+    pub const fn with_ceiling(mut self, on: bool) -> Self {
+        self.ceiling = on;
+        self
     }
 
     /// [`Self::new`] over a reth environment, and only with
@@ -421,11 +457,19 @@ impl<X> DirectTransfers<X> {
             return Some(Step::Fallback);
         }
         let max_upfront = U256::from(tx.gas_limit).checked_mul(tx.max_fee)?.checked_add(tx.value)?;
-        let sender = state.read(&caller, parent).ok()??;
+        let sender = if self.ceiling {
+            state.read_or(&caller, || Some(AccountInfo { balance: CEILING_BALANCE, nonce: tx.nonce, ..Default::default() }))?
+        } else {
+            state.read(&caller, parent).ok()??
+        };
         if !sender.is_empty_code_hash() || sender.nonce != tx.nonce || tx.nonce == u64::MAX || sender.balance < max_upfront {
             return Some(Step::Fallback);
         }
-        let recipient = state.read(&to, parent).ok()?;
+        let recipient = if self.ceiling {
+            state.read_or(&to, || Some(AccountInfo { balance: U256::from(1u64), ..Default::default() }))
+        } else {
+            state.read(&to, parent).ok()?
+        };
         if recipient.as_ref().is_some_and(|r| !r.is_empty_code_hash()) {
             return Some(Step::Fallback);
         }

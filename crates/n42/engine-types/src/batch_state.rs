@@ -127,6 +127,25 @@ impl BatchState {
         }
     }
 
+    /// [`Self::read`] without the parent's state: an account the batch has
+    /// not met is taken as `stand_in` gives it and kept as read. The
+    /// `N42_CEILING_SKIP_EXEC` leg's read ([`crate::direct_transfer::ceiling_skip_exec`]).
+    pub fn read_or(&mut self, address: &Address, stand_in: impl FnOnce() -> Option<AccountInfo>) -> Option<AccountInfo> {
+        match self.accounts.entry(*address) {
+            alloy_primitives::map::Entry::Occupied(entry) => entry.get().info.clone(),
+            alloy_primitives::map::Entry::Vacant(entry) => {
+                let read = stand_in();
+                entry.insert(BundleAccount {
+                    info: read.clone(),
+                    original_info: read.clone(),
+                    storage: Default::default(),
+                    status: loaded_status(read.as_ref()),
+                });
+                read
+            }
+        }
+    }
+
     /// [`Self::commit_info`] of `address`, which the batch holds (read
     /// through [`Self::read`] or changed), from `before` (its info now) to
     /// `current` (`before` is `None` for an account that does not exist):

@@ -525,6 +525,25 @@ fn main() {
                 .clone()
                 .ok_or_else(|| eyre::eyre!("the consensus instance was not set by the RPC hook"))?;
 
+            // The M1 ceiling legs (`docs/PLAN_6M_2026_11.md`): bench-only, never
+            // set by a profile; loud, so a log of such a run cannot be mistaken
+            // for a product run.
+            if n42_twig_core::qmdb_compat::ceiling_skip_root() {
+                warn!(
+                    target: "reth::cli",
+                    "N42_CEILING_SKIP_ROOT=1: BENCH-ONLY CEILING LEG -- block applies skip the QMDB leaf and twig \
+                     hashing and the root is a stand-in; every node of the chain must set it and the state root \
+                     commits to nothing"
+                );
+            }
+            if n42_engine_types::direct_transfer::ceiling_skip_exec() {
+                warn!(
+                    target: "reth::cli",
+                    "N42_CEILING_SKIP_EXEC=1: BENCH-ONLY CEILING LEG -- transfers apply to stand-in senders and \
+                     recipients without reading the parent's state; every node of the chain must set it and the \
+                     chain's balances are meaningless"
+                );
+            }
             let node_config_dev = node.config.clone().dev();
             // The forest can only be restored once the database is open and the
             // head is known, which is now; and it has to be ready before anything

@@ -1191,6 +1191,53 @@ pub fn set_parallel_apply_on_this_thread(on: Option<bool>) {
     let _ = PARALLEL_APPLY_HERE.try_with(|here| here.set(on));
 }
 
+/// `N42_CEILING_SKIP_ROOT=1` (bench-only, off by default; `docs/KNOBS.md`,
+/// `docs/PLAN_6M_2026_11.md` M1), or what [`set_ceiling_skip_root_on_this_thread`]
+/// chose for the applying thread: a block apply (an undo-recorded apply; the
+/// genesis alloc's apply is not one) keeps everything a later read needs --
+/// the index lookups, the retired slots, the entries, the index inserts, the
+/// twigs' active bits -- and skips the Merkle work: the leaf hashes are
+/// placeholders, no twig is rehashed and the upper tree is not refreshed. The
+/// root is a stand-in derived from the append cursor and the real root the
+/// tree had before its first such apply ([`QmdbCompatTree::root`]); every
+/// node that applies the same blocks with the knob on computes the same one.
+/// Never a product path: the root commits to nothing.
+pub fn ceiling_skip_root() -> bool {
+    CEILING_SKIP_ROOT_HERE.try_with(std::cell::Cell::get).ok().flatten().unwrap_or_else(|| {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| n42_env::flag("N42_CEILING_SKIP_ROOT", false))
+    })
+}
+
+std::thread_local! {
+    static CEILING_SKIP_ROOT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: the root-less ceiling apply on or off for applies made on this
+/// thread, whatever the environment says (`None` follows it again).
+#[doc(hidden)]
+pub fn set_ceiling_skip_root_on_this_thread(on: Option<bool>) {
+    let _ = CEILING_SKIP_ROOT_HERE.try_with(|here| here.set(on));
+}
+
+/// The ceiling leg's stand-in root: the base root and the append cursor,
+/// hashed. Deterministic in the blocks applied since the base.
+fn ceiling_stand_in(base_root: &Hash, next_slot: u64) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"n42-ceiling-skip-root");
+    hasher.update(base_root);
+    hasher.update(&next_slot.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// The ceiling leg's placeholder leaf hashes: one per operation that writes
+/// a value, none for a deletion -- the shape [`leaf_hashes`] gives, without
+/// the hashing.
+fn placeholder_leaves<O: LeafOps + ?Sized>(operations: &O, out: &mut Vec<Option<Hash>>) {
+    out.clear();
+    out.extend((0..operations.op_count()).map(|i| operations.op_value(i).map(|_| NULL_HASH)));
+}
+
 fn mark_dirty(dirty: &mut Vec<u8>, twig_id: usize, level: u8) {
     if dirty.len() <= twig_id {
         dirty.resize(twig_id + 1, 0);
@@ -1247,7 +1294,11 @@ impl LeafHashes {
     pub fn of(operations: &QmdbOps) -> Self {
         let mut hashes = Vec::new();
         if operations.is_sorted() {
-            leaf_hashes(operations, &mut hashes);
+            if ceiling_skip_root() {
+                placeholder_leaves(operations, &mut hashes);
+            } else {
+                leaf_hashes(operations, &mut hashes);
+            }
         }
         Self { hashes, identity: Some(std::sync::Arc::clone(operations.identity())) }
     }
@@ -1822,6 +1873,10 @@ pub struct QmdbCompatTree {
     /// as fast as it opens new ones, so a 128 KiB tree is recycled instead of
     /// freed on the eviction and allocated again on the append.
     spare_twig_nodes: Vec<TwigNodes>,
+    /// `N42_CEILING_SKIP_ROOT`: the append cursor and the real root of the
+    /// tree as the first block apply under the knob found it; every root
+    /// after it is a stand-in derived from these ([`ceiling_skip_root`]).
+    ceiling_base: Option<(u64, Hash)>,
 }
 
 /// The most evicted leaf trees a tree keeps for reuse: 128 MiB. A head move
@@ -1888,6 +1943,7 @@ impl QmdbCompatTree {
             evicted_below: self.evicted_below,
             truncation_guard: None,
             spare_twig_nodes: Vec::new(),
+            ceiling_base: self.ceiling_base,
         })
     }
 }
@@ -1904,6 +1960,7 @@ impl QmdbCompatTree {
             evicted_below: 0,
             truncation_guard: None,
             spare_twig_nodes: Vec::new(),
+            ceiling_base: None,
         }
     }
 
@@ -2089,6 +2146,7 @@ impl QmdbCompatTree {
             evicted_below: full,
             truncation_guard: None,
             spare_twig_nodes: Vec::new(),
+            ceiling_base: None,
         };
         for slot in 0..n {
             if tree.entries.is_active(slot) && tree.entries.is_hash_only(slot) {
@@ -2574,6 +2632,14 @@ impl QmdbCompatTree {
         pre: Option<&[Option<Hash>]>,
     ) -> Result<(Hash, ApplyPhases), QmdbOperationError> {
         let mut phases = ApplyPhases::default();
+        // `N42_CEILING_SKIP_ROOT`: block applies only, the first one taking
+        // the base its stand-in roots derive from while the tree's hashes
+        // are still real.
+        let ceiling = self.recording.is_some() && ceiling_skip_root();
+        if ceiling && self.ceiling_base.is_none() {
+            let base = (self.next_slot, self.root());
+            self.ceiling_base = Some(base);
+        }
         // Whether the upper tree was in step with the twigs as the apply
         // began; it is not from here until the apply's root is read, so an
         // apply that fails half way leaves the next one the full scan.
@@ -2612,6 +2678,9 @@ impl QmdbCompatTree {
         let pre = pre.filter(|pre| pre.len() == operations.op_count());
         if pre.is_some() {
             // Hashed ahead, off the caller's lock: only the lookups here.
+            held_slots(&self.index, &self.entries, operations, &mut scratch.held);
+        } else if ceiling {
+            placeholder_leaves(operations, &mut scratch.leaves);
             held_slots(&self.index, &self.entries, operations, &mut scratch.held);
         } else if parallel {
             // The hashes and the lookups beside each other: both are on the
@@ -2821,7 +2890,9 @@ impl QmdbCompatTree {
                         (indexed, at.elapsed().as_micros() as u64)
                     },
                     || {
-                        rehash_dirty(twigs, dirty);
+                        if !ceiling {
+                            rehash_dirty(twigs, dirty);
+                        }
                         at.elapsed().as_micros() as u64
                     },
                 );
@@ -2836,13 +2907,18 @@ impl QmdbCompatTree {
             phases.index_us = at.elapsed().as_micros() as u64;
             phases.index_faults += crate::prefault::thread_faults().saturating_sub(faults_hash);
             let at = std::time::Instant::now();
-            rehash_dirty(&mut self.twigs, &dirty);
+            if !ceiling {
+                rehash_dirty(&mut self.twigs, &dirty);
+            }
             phases.rehash_us = at.elapsed().as_micros() as u64;
         }
         phases.twigs = self.twigs.len();
         phases.dirty_twigs = dirty.iter().filter(|mark| **mark != 0).count();
         let at = std::time::Instant::now();
-        let root = self.root_after_apply(upper_synced, old_twigs, &dirty);
+        let root = match self.ceiling_root() {
+            Some(root) if ceiling => root,
+            _ => self.root_after_apply(upper_synced, old_twigs, &dirty),
+        };
         phases.root_us = at.elapsed().as_micros() as u64;
         phases.hash_faults = crate::prefault::thread_faults().saturating_sub(faults_hash);
         crate::prefault::recycle_apply_scratch(scratch);
@@ -3050,6 +3126,9 @@ impl QmdbCompatTree {
     }
 
     pub fn root(&self) -> Hash {
+        if let Some(root) = self.ceiling_root() {
+            return root;
+        }
         if self.twigs.is_empty() {
             return NULL_HASH;
         }
@@ -3096,6 +3175,17 @@ impl QmdbCompatTree {
     /// `old_twigs` are compared and their ancestors rehashed, O(dirty) where
     /// [`Self::root`] scans every slot. A capacity change, or a cache not in
     /// step, takes [`Self::root`].
+    /// The stand-in root under `N42_CEILING_SKIP_ROOT` once a block was
+    /// applied with it ([`ceiling_skip_root`]): the base root at the base's
+    /// cursor, a hash of the base root and the cursor past it.
+    fn ceiling_root(&self) -> Option<Hash> {
+        let (slot, root) = self.ceiling_base?;
+        if !ceiling_skip_root() {
+            return None;
+        }
+        Some(if self.next_slot == slot { root } else { ceiling_stand_in(&root, self.next_slot) })
+    }
+
     fn root_after_apply(&self, synced: bool, old_twigs: usize, dirty: &[u8]) -> Hash {
         if self.twigs.is_empty() {
             return NULL_HASH;
@@ -3339,7 +3429,9 @@ impl QmdbCompatTree {
         }
         let filled = (self.entries.len() - twig_id * TWIG_SIZE).min(TWIG_SIZE);
         let nodes = twig_leaf_nodes(&self.entries, twig_id, filled);
-        if nodes[1] != self.twigs[twig_id].leaf_root {
+        // Under `N42_CEILING_SKIP_ROOT` no twig is rehashed, so a leaf root
+        // is stale by design: nothing to check against.
+        if nodes[1] != self.twigs[twig_id].leaf_root && self.ceiling_root().is_none() {
             return Err(format!("QMDB twig {twig_id}'s entries do not hash to its leaf root"));
         }
         self.twigs[twig_id].nodes = Some(nodes);
@@ -4649,6 +4741,64 @@ mod undo_tests {
             assert_eq!(scanned.nodes[1], full, "round {round}: full scan");
             assert!(dirty_only.nodes == scanned.nodes, "round {round}: every level agrees");
         }
+    }
+
+    /// `N42_CEILING_SKIP_ROOT` (bench-only): a non-recorded apply (the
+    /// genesis alloc) keeps its real root; block applies give the stand-in,
+    /// the same on two trees fed the same blocks, the same again on a replay
+    /// after an undo, the parent's after the undo; and every value a read
+    /// needs is where the real apply puts it.
+    #[test]
+    fn ceiling_skip_root_keeps_the_entries_and_agrees_between_trees() {
+        let mut real = QmdbCompatTree::new();
+        let mut a = QmdbCompatTree::new();
+        let mut b = QmdbCompatTree::new();
+        real.apply_sorted_ops(sets(0..5_000, 0xA0)).unwrap();
+        set_ceiling_skip_root_on_this_thread(Some(true));
+        a.apply_sorted_ops(sets(0..5_000, 0xA0)).unwrap();
+        b.apply_sorted_ops(sets(0..5_000, 0xA0)).unwrap();
+        let genesis = real.root();
+        assert_eq!(a.root(), genesis, "the alloc's apply is not a block apply");
+        let mut state = 11u64;
+        let mut next = 5_000u64;
+        let mut parent_root = genesis;
+        for block in 0..8u64 {
+            let mut keys: Vec<u64> = (0..40).map(|_| mix(&mut state) % next).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            let mut ops: Vec<QmdbOperation> = keys
+                .iter()
+                .map(|n| QmdbOperation {
+                    key: key(*n),
+                    value: if *n % 17 == 3 { None } else { Some(vec![0xC0 ^ block as u8, *n as u8]) },
+                })
+                .collect();
+            ops.extend(sets(next..next + 200, 0xE0 ^ block as u8));
+            next += 200;
+            ops.sort_by_key(|op| op.key);
+            set_parallel_apply_on_this_thread(Some(block % 2 == 1));
+            let (root_a, undo_a) = a.apply_sorted_ops_recorded(ops.clone()).unwrap();
+            let (root_b, _) = b.apply_sorted_ops_recorded(ops.clone()).unwrap();
+            set_ceiling_skip_root_on_this_thread(Some(false));
+            let (root_real, _) = real.apply_sorted_ops_recorded(ops.clone()).unwrap();
+            set_ceiling_skip_root_on_this_thread(Some(true));
+            set_parallel_apply_on_this_thread(None);
+            assert_eq!(root_a, root_b, "block {block}: two trees agree");
+            assert_ne!(root_a, root_real, "block {block}: a stand-in, not the real root");
+            assert_ne!(root_a, parent_root, "block {block}: moves with the block");
+            assert_eq!(a.root(), root_a, "block {block}: a root read answers the stand-in");
+            for op in &ops {
+                assert_eq!(a.get(&op.key), real.get(&op.key), "block {block}: the entries are the real apply's");
+            }
+            // Undone, the tree answers its parent's root; replayed, the same
+            // stand-in again.
+            a.apply_undo(&undo_a).unwrap();
+            assert_eq!(a.root(), parent_root, "block {block}: undone to the parent");
+            let (replayed, _) = a.apply_sorted_ops_recorded(ops).unwrap();
+            assert_eq!(replayed, root_a, "block {block}: a replay gives the same stand-in");
+            parent_root = root_a;
+        }
+        set_ceiling_skip_root_on_this_thread(None);
     }
 
     /// The block apply with `N42_ROOT_UPPER_DIRTY` on, through overwrites,

@@ -44,3 +44,10 @@ fn the_reported_balance_is_read_from_a_funds_refusal() {
     assert_eq!(reported_balance(message), Some(U256::from(12)));
     assert_eq!(reported_balance("txpool is full"), None);
 }
+
+#[test]
+fn differing_positions_names_each_changed_byte() {
+    assert_eq!(differing_positions(&[1, 2, 3], &[1, 9, 3]), vec![1]);
+    assert_eq!(differing_positions(&[1, 2], &[1, 2, 3, 4]), vec![2, 3]);
+    assert!(differing_positions(&[5], &[5]).is_empty());
+}

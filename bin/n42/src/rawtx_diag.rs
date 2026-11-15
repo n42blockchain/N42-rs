@@ -55,6 +55,14 @@ fn suspicious(message: &str) -> bool {
         || message.contains("failed to decode")
 }
 
+/// Byte positions where `a` and `b` differ (a length difference counts
+/// from the shorter one's end).
+pub fn differing_positions(a: &[u8], b: &[u8]) -> Vec<usize> {
+    let mut at: Vec<usize> = a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect();
+    at.extend(a.len().min(b.len())..a.len().max(b.len()));
+    at
+}
+
 /// The `have <wei>` of an insufficient-funds refusal.
 pub fn reported_balance(message: &str) -> Option<U256> {
     let rest = message.split("have ").nth(1)?;
@@ -119,6 +127,11 @@ fn report<P: StateProviderFactory>(provider: &P, raw: &str, bytes: &[u8], error:
         .ok()
         .and_then(|sender| provider.latest().ok()?.account_balance(sender).ok().flatten());
     let hash: B256 = keccak256(bytes);
+    // The bytes the node held against the same string decoded again: which
+    // positions differ says whether a vector lane (16/32 aligned bytes) or a
+    // stray word was wrong.
+    let again = alloy_primitives::hex::decode(raw).unwrap_or_default();
+    let differ = differing_positions(bytes, &again);
     warn!(
         target: "n42::rawtx",
         %hash,
@@ -129,6 +142,8 @@ fn report<P: StateProviderFactory>(provider: &P, raw: &str, bytes: &[u8], error:
         senders_agree = first == second,
         balance_now = ?balance,
         error = error.message(),
+        decoded_again_differs_at = ?differ,
+        held = %alloy_primitives::hex::encode(bytes),
         raw,
         "eth_sendRawTransaction refused a transaction",
     );

@@ -51,6 +51,8 @@ pub mod queue_prune;
 pub mod queue_reorg;
 /// `eth_sendRawTransaction` recording refusals valid bytes cannot earn.
 pub mod rawtx_diag;
+/// A self-check of the pure functions on the raw-transaction path.
+pub mod simd_stress;
 pub mod road_runtime;
 pub mod stacks;
 

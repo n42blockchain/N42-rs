@@ -50,6 +50,7 @@ reth-rpc-convert.workspace = true
 reth-rpc-api = { workspace = true, features = ["client"] }
 reth-rpc-eth-types.workspace = true
 reth-rpc-eth-api.workspace = true
+blake3.workspace = true
 reth-rpc-server-types.workspace = true
 reth-network = { workspace = true, features = ["serde"] }
 reth-network-api.workspace = true
@@ -181,6 +182,10 @@ min-trace-logs = [
 [[bin]]
 name = "n42"
 path = "src/main.rs"
+
+[[bin]]
+name = "n42-simd-stress"
+path = "src/simd_stress_main.rs"
 
 [[bin]]
 name = "n42-init-snapshot"

@@ -494,6 +494,7 @@ fn main() {
 
                     // reth's eth_sendRawTransaction, recording the refusals
                     // valid bytes cannot earn (see `rawtx_diag`).
+                    n42::simd_stress::spawn_in_node();
                     if n42::rawtx_diag::enabled() {
                         let module =
                             n42::rawtx_diag::module(ctx.registry.eth_api().clone(), ctx.provider().clone())?;

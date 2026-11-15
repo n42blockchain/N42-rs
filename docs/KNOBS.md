@@ -359,6 +359,7 @@ Status caveat: `adopted` follows the stage sets named above plus the X22 base se
 | `N42_SF_DROP_CACHE_KEEP_MB` | 256 | integer | N42_SF_DROP_CACHE_KEEP_MB (default 256), read once: the tail of a data file, in bytes, whose pages drop_cache_after_commit leaves cached. | `storage/provider:providers/static_file/n42_sf.rs:83` | default |
 | `N42_SF_EARLY_WRITEBACK` | off (1/on/true) | `1`/`on`/`true` | Start static-file writeback early. X22 base set: `1`. | `storage/provider:providers/static_file/n42_sf.rs:65` | adopted |
 | `N42_SF_PARALLEL_ENCODE` | off (1/on/true) | `1`/`on`/`true` | Encode static-file rows in parallel. X22 base set: `1`. | `storage/provider:providers/static_file/n42_sf.rs:59` | adopted |
+| `N42_SIMD_STRESS` | 0 | integer (threads) | That many threads loop the raw-transaction path's pure functions (hex decode, keccak, 2718 decode, secp256k1 recovery, blake3) against answers computed at start for the life of the node; a warn per mismatch, an info line every 60 s. Diagnostic for the hm1 transient refusals. | `bin/n42:simd_stress.rs:122` | bench-only |
 | `N42_STORAGE_OP_METRICS` | on (0 disables) | on unless `0` | Per-operation storage records; 0 skips them. | `storage/provider:providers/op_metrics.rs:18` | bench-only |
 
 ## Core layout (core-layout)

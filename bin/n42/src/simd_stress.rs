@@ -34,7 +34,8 @@ pub const FIXTURE: &str = "0x02f88f820477834452438405f5e100843b9aca0082520894000
 pub struct Answers {
     bytes: Vec<u8>,
     hash: B256,
-    sender: Address,
+    /// The recovered sender.
+    pub sender: Address,
     sender_keccak: B256,
     sender_blake3: [u8; 32],
 }

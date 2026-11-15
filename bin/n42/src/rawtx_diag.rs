@@ -49,7 +49,10 @@ pub fn enabled() -> bool {
 /// The refusals worth a line: ones valid bytes from a funded sender cannot earn.
 fn suspicious(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
-    message.contains("insufficient funds") || message.contains("signature") || message.contains("invalid sender")
+    message.contains("insufficient funds")
+        || message.contains("signature")
+        || message.contains("invalid sender")
+        || message.contains("failed to decode")
 }
 
 /// The `have <wei>` of an insufficient-funds refusal.

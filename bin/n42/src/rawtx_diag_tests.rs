@@ -33,6 +33,7 @@ fn a_hex_failure_answers_as_reths_parser_does() {
 fn only_refusals_valid_bytes_cannot_earn_are_reported() {
     assert!(suspicious("insufficient funds for gas * price + value: have 0 want 1"));
     assert!(suspicious("invalid transaction signature"));
+    assert!(suspicious("failed to decode signed transaction"));
     assert!(!suspicious("nonce too low: next nonce 5, tx nonce 1"));
     assert!(!suspicious("txpool is full"));
 }

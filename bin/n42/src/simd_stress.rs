@@ -15,7 +15,7 @@
 //! kernel context switching of vector state); zero standalone but nonzero
 //! inside the node says something in the node's process.
 //!
-//! Run standalone as `n42-simd-stress <threads> <seconds> [yield-every]`, or
+//! Run standalone as `n42-simd-stress <threads> <seconds> [yield-every] [churn-bytes]`, or
 //! inside the node with `N42_SIMD_STRESS=<threads>` (runs forever, a warn line
 //! per mismatch and an info line every 60 s).
 
@@ -90,18 +90,32 @@ pub struct Counts {
     pub mismatches: AtomicU64,
 }
 
-/// Loops [`compute`] until `stop`, yielding every `yield_every` iterations;
+/// Loops [`compute`] until `stop`, yielding every `yield_every` iterations
+/// (with `churn` > 0 the input is first copied into a fresh allocation of up
+/// to `churn` bytes);
 /// `report` is called on every mismatch.
 pub fn stress_loop(
     want: &Answers,
     yield_every: u64,
+    churn: usize,
     counts: &Counts,
     stop: &AtomicBool,
     report: &(dyn Fn(Step, &Result<Answers, Step>) + Sync),
 ) {
     let mut i = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        let got = compute(FIXTURE);
+        // Churn: the input in fresh memory of a varying size each time, as a
+        // request body is, so pages are allocated, purged and refaulted
+        // under the loop instead of one hot buffer staying in cache.
+        let got = if churn > 0 {
+            let pad = (i as usize).wrapping_mul(4099) % churn;
+            let mut fresh = String::with_capacity(pad + FIXTURE.len());
+            fresh.extend(std::iter::repeat_n(' ', pad));
+            fresh.push_str(FIXTURE);
+            compute(&fresh[pad..])
+        } else {
+            compute(FIXTURE)
+        };
         if let Some(step) = first_difference(want, &got) {
             counts.mismatches.fetch_add(1, Ordering::Relaxed);
             report(step, &got);
@@ -131,7 +145,7 @@ pub fn spawn_in_node() {
     let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
     for t in 0..threads {
         let _ = std::thread::Builder::new().name(format!("n42-simd-{t}")).spawn(move || {
-            stress_loop(want, 64, counts, stop, &|step, got| {
+            stress_loop(want, 64, 1 << 20, counts, stop, &|step, got| {
                 tracing::warn!(target: "n42::simd", ?step, got = ?got.as_ref().map(|a| a.sender), "self-check mismatch")
             })
         });
@@ -172,7 +186,7 @@ mod tests {
         let want = compute(FIXTURE).expect("fixture computes");
         let (counts, stop) = (Counts::default(), AtomicBool::new(false));
         std::thread::scope(|s| {
-            s.spawn(|| stress_loop(&want, 8, &counts, &stop, &|_, _| {}));
+            s.spawn(|| stress_loop(&want, 8, 4096, &counts, &stop, &|_, _| {}));
             std::thread::sleep(Duration::from_millis(200));
             stop.store(true, Ordering::Relaxed);
         });

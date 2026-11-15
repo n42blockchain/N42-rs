@@ -103,19 +103,18 @@ fn report<P: StateProviderFactory>(provider: &P, raw: &str, bytes: &[u8], error:
     if !suspicious(error.message()) {
         return;
     }
+    // A funds refusal reporting a nonzero balance is an ordinary one; only a
+    // `have 0` is worth the recoveries and the state read below (doing them
+    // on every refusal halved the hammer's rate, hm4).
+    if reported_balance(error.message()).is_some_and(|have| !have.is_zero()) {
+        return;
+    }
     let first = recover(bytes);
     let second = recover(bytes);
     let balance: Option<U256> = first
         .as_ref()
         .ok()
         .and_then(|sender| provider.latest().ok()?.account_balance(sender).ok().flatten());
-    // A funds refusal that a second read agrees with is an ordinary one.
-    if first == second
-        && let Some(have) = reported_balance(error.message())
-        && balance == Some(have)
-    {
-        return;
-    }
     let hash: B256 = keccak256(bytes);
     warn!(
         target: "n42::rawtx",

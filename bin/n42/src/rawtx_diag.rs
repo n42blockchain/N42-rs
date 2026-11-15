@@ -52,6 +52,12 @@ fn suspicious(message: &str) -> bool {
     message.contains("insufficient funds") || message.contains("signature") || message.contains("invalid sender")
 }
 
+/// The `have <wei>` of an insufficient-funds refusal.
+pub fn reported_balance(message: &str) -> Option<U256> {
+    let rest = message.split("have ").nth(1)?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
 /// A scalar check of `0x`-prefixed, even-length hex, independent of the decoder.
 pub fn plain_hex(raw: &str) -> bool {
     let digits = raw.strip_prefix("0x").unwrap_or(raw);
@@ -103,6 +109,13 @@ fn report<P: StateProviderFactory>(provider: &P, raw: &str, bytes: &[u8], error:
         .as_ref()
         .ok()
         .and_then(|sender| provider.latest().ok()?.account_balance(sender).ok().flatten());
+    // A funds refusal that a second read agrees with is an ordinary one.
+    if first == second
+        && let Some(have) = reported_balance(error.message())
+        && balance == Some(have)
+    {
+        return;
+    }
     let hash: B256 = keccak256(bytes);
     warn!(
         target: "n42::rawtx",

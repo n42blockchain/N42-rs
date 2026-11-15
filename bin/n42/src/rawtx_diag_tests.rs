@@ -36,3 +36,10 @@ fn only_refusals_valid_bytes_cannot_earn_are_reported() {
     assert!(!suspicious("nonce too low: next nonce 5, tx nonce 1"));
     assert!(!suspicious("txpool is full"));
 }
+
+#[test]
+fn the_reported_balance_is_read_from_a_funds_refusal() {
+    let message = "insufficient funds for gas * price + value: have 12 want 34";
+    assert_eq!(reported_balance(message), Some(U256::from(12)));
+    assert_eq!(reported_balance("txpool is full"), None);
+}

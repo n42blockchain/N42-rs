@@ -5,6 +5,9 @@
 //! `eth_sendRawTransaction` pure functions looped against known answers with
 //! no node in the process (see `n42::simd_stress`). Exits 1 on any mismatch.
 //!
+//! `n42-simd-stress canary <threads> <seconds> [yield 0|1]`: the ymm canary
+//! (`n42::ymm_canary`) on that many threads.
+//!
 //! `n42-simd-stress cores <seconds-per-cpu> [first] [last]`: one thread pinned
 //! to each CPU in turn with the rest of the box idle, so that CPU runs at its
 //! highest boost; prints the mismatches per CPU. Finds a core that computes
@@ -21,6 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("canary") {
+        canary_mode();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("cores") {
         cores_mode();
         return;
@@ -176,6 +183,40 @@ fn cores_mode() {
     }
     println!("cores done: cpus {first}..={last}, {seconds} s each, {total_bad} mismatches");
     if total_bad > 0 {
+        std::process::exit(1);
+    }
+}
+
+fn canary_mode() {
+    use n42::ymm_canary::{canary_loop, CanaryCounts};
+    let args: Vec<u64> = std::env::args().skip(2).filter_map(|a| a.parse().ok()).collect();
+    let threads = args.first().copied().unwrap_or(64);
+    let seconds = args.get(1).copied().unwrap_or(300);
+    let syscall_between = args.get(2).copied().unwrap_or(1) != 0;
+    let (counts, stop) = (CanaryCounts::default(), AtomicBool::new(false));
+    let started = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                canary_loop(1 << 16, syscall_between, &counts, &stop, &|lanes, changed| {
+                    println!("FLIP at {:.1}s lanes {lanes:#010x} {changed:?}", started.elapsed().as_secs_f64())
+                })
+            });
+        }
+        while started.elapsed() < Duration::from_secs(seconds) {
+            std::thread::sleep(Duration::from_secs(10));
+            println!(
+                "canary +{:4.0}s: holds {}, flips {}",
+                started.elapsed().as_secs_f64(),
+                counts.holds.load(Ordering::Relaxed),
+                counts.flips.load(Ordering::Relaxed)
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let flips = counts.flips.load(Ordering::Relaxed);
+    println!("canary done: {threads} threads, {} holds, {flips} flips", counts.holds.load(Ordering::Relaxed));
+    if flips > 0 {
         std::process::exit(1);
     }
 }

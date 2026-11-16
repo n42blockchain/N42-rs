@@ -53,6 +53,8 @@ pub mod queue_reorg;
 pub mod rawtx_diag;
 /// A self-check of the pure functions on the raw-transaction path.
 pub mod simd_stress;
+/// A canary for vector register state held across interrupts.
+pub mod ymm_canary;
 pub mod road_runtime;
 pub mod stacks;
 

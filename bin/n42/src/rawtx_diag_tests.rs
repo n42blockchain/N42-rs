@@ -51,3 +51,10 @@ fn differing_positions_names_each_changed_byte() {
     assert_eq!(differing_positions(&[1, 2], &[1, 2, 3, 4]), vec![2, 3]);
     assert!(differing_positions(&[5], &[5]).is_empty());
 }
+
+#[test]
+fn the_scalar_decode_agrees_with_const_hex() {
+    let scalar = scalar_hex(VXA).expect("scalar decodes");
+    assert_eq!(scalar, alloy_primitives::hex::decode(VXA).expect("const-hex decodes"));
+    assert!(scalar_hex("0x0g").is_err() && scalar_hex("0x123").is_err());
+}

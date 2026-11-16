@@ -75,9 +75,40 @@ pub fn plain_hex(raw: &str) -> bool {
     digits.len().is_multiple_of(2) && digits.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Whether the parameter is decoded by the scalar [`scalar_hex`] instead of
+/// const-hex's SIMD path (`N42_RAWTX_HEX=scalar`; read once). The A/B for
+/// the hm8/hm9 finding: every refusal there was one bit set in the AVX2
+/// decode's output.
+pub fn scalar_decode() -> bool {
+    static SCALAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCALAR.get_or_init(|| std::env::var("N42_RAWTX_HEX").is_ok_and(|v| v.eq_ignore_ascii_case("scalar")))
+}
+
+/// A byte-at-a-time hex decode (optional `0x`), no vector registers.
+pub fn scalar_hex(raw: &str) -> Result<Vec<u8>, &'static str> {
+    fn nibble(c: u8) -> Result<u8, &'static str> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err("invalid hex character"),
+        }
+    }
+    let digits = raw.strip_prefix("0x").unwrap_or(raw).as_bytes();
+    if !digits.len().is_multiple_of(2) {
+        return Err("odd length");
+    }
+    digits.chunks_exact(2).map(|pair| Ok(nibble(pair[0])? << 4 | nibble(pair[1])?)).collect()
+}
+
 /// Decodes the parameter as reth's parser would, recording a failure.
 pub fn decode(raw: &str) -> Result<Bytes, ErrorObjectOwned> {
-    match alloy_primitives::hex::decode(raw) {
+    let decoded = if scalar_decode() {
+        scalar_hex(raw).map_err(|e| e.to_string())
+    } else {
+        alloy_primitives::hex::decode(raw).map_err(|e| e.to_string())
+    };
+    match decoded {
         Ok(bytes) => Ok(bytes.into()),
         Err(err) => {
             let again = alloy_primitives::hex::decode(raw).is_ok();
@@ -143,6 +174,7 @@ fn report<P: StateProviderFactory>(provider: &P, raw: &str, bytes: &[u8], error:
         balance_now = ?balance,
         error = error.message(),
         decoded_again_differs_at = ?differ,
+        scalar_decode = scalar_decode(),
         // SAFETY: sched_getcpu takes no arguments.
         cpu = unsafe { libc::sched_getcpu() },
         held = %alloy_primitives::hex::encode(bytes),

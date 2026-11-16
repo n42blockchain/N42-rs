@@ -86,7 +86,7 @@ pub fn scalar_decode() -> bool {
 
 /// A byte-at-a-time hex decode (optional `0x`), no vector registers.
 pub fn scalar_hex(raw: &str) -> Result<Vec<u8>, &'static str> {
-    fn nibble(c: u8) -> Result<u8, &'static str> {
+    const fn nibble(c: u8) -> Result<u8, &'static str> {
         match c {
             b'0'..=b'9' => Ok(c - b'0'),
             b'a'..=b'f' => Ok(c - b'a' + 10),
@@ -98,7 +98,7 @@ pub fn scalar_hex(raw: &str) -> Result<Vec<u8>, &'static str> {
     if !digits.len().is_multiple_of(2) {
         return Err("odd length");
     }
-    digits.chunks_exact(2).map(|pair| Ok(nibble(pair[0])? << 4 | nibble(pair[1])?)).collect()
+    digits.as_chunks::<2>().0.iter().map(|[hi, lo]| Ok(nibble(*hi)? << 4 | nibble(*lo)?)).collect()
 }
 
 /// Decodes the parameter as reth's parser would, recording a failure.

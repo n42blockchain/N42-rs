@@ -112,6 +112,12 @@ pub unsafe fn hold(patterns: &[[u8; 32]; 8], spins: u64, out: &mut [[u8; 32]; 8]
     bad as u32
 }
 
+/// A changed byte: (register, byte, expected, found).
+pub type Changed = (usize, usize, u8, u8);
+
+/// Called on a flip with the differing lanes and the changed bytes.
+pub type Report<'a> = &'a (dyn Fn(u32, Vec<Changed>) + Sync);
+
 /// Counters of the canary threads.
 #[derive(Debug, Default)]
 pub struct CanaryCounts {
@@ -129,7 +135,7 @@ pub fn canary_loop(
     syscall_between: bool,
     counts: &CanaryCounts,
     stop: &AtomicBool,
-    report: &(dyn Fn(u32, Vec<(usize, usize, u8, u8)>) + Sync),
+    report: Report<'_>,
 ) {
     if !std::arch::is_x86_feature_detected!("avx2") {
         return;

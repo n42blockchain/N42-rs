@@ -143,6 +143,8 @@ fn report<P: StateProviderFactory>(provider: &P, raw: &str, bytes: &[u8], error:
         balance_now = ?balance,
         error = error.message(),
         decoded_again_differs_at = ?differ,
+        // SAFETY: sched_getcpu takes no arguments.
+        cpu = unsafe { libc::sched_getcpu() },
         held = %alloy_primitives::hex::encode(bytes),
         raw,
         "eth_sendRawTransaction refused a transaction",

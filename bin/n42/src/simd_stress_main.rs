@@ -5,6 +5,11 @@
 //! `eth_sendRawTransaction` pure functions looped against known answers with
 //! no node in the process (see `n42::simd_stress`). Exits 1 on any mismatch.
 //!
+//! `n42-simd-stress cores <seconds-per-cpu> [first] [last]`: one thread pinned
+//! to each CPU in turn with the rest of the box idle, so that CPU runs at its
+//! highest boost; prints the mismatches per CPU. Finds a core that computes
+//! wrong (single bit flips) only when it boosts alone.
+//!
 //! `n42-simd-stress net <connections> <seconds>`: the same check on the far
 //! side of loopback TCP, as the node meets a request: client threads write
 //! the fixture as lines, a tokio runtime's tasks read them and run every step
@@ -16,6 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("cores") {
+        cores_mode();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("net") {
         net_mode();
         return;
@@ -131,6 +140,42 @@ fn net_mode() {
     println!("net done: {connections} connections, {runs} runs, {bad} mismatches");
     runtime.shutdown_background();
     if bad > 0 {
+        std::process::exit(1);
+    }
+}
+
+fn cores_mode() {
+    let args: Vec<usize> = std::env::args().skip(2).filter_map(|a| a.parse().ok()).collect();
+    let seconds = args.first().copied().unwrap_or(5) as u64;
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let first = args.get(1).copied().unwrap_or(0);
+    let last = args.get(2).copied().unwrap_or(cpus - 1);
+    let Ok(want) = compute(FIXTURE) else {
+        eprintln!("fixture failed at start");
+        std::process::exit(2);
+    };
+    let mut total_bad = 0;
+    for cpu in first..=last {
+        let (counts, stop) = (Counts::default(), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                if n42_core_layout::pin_current_thread_to(&[cpu]).is_err() {
+                    println!("cpu {cpu}: cannot pin");
+                    return;
+                }
+                stress_loop(&want, 0, 4096, &counts, &stop, &|step, got| {
+                    println!("MISMATCH cpu {cpu} {step:?}: {:?}", got.as_ref().map(|a| a.sender))
+                });
+            });
+            std::thread::sleep(Duration::from_secs(seconds));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let (runs, bad) = (counts.runs.load(Ordering::Relaxed), counts.mismatches.load(Ordering::Relaxed));
+        total_bad += bad;
+        println!("cpu {cpu:3}: runs {runs}, mismatches {bad}");
+    }
+    println!("cores done: cpus {first}..={last}, {seconds} s each, {total_bad} mismatches");
+    if total_bad > 0 {
         std::process::exit(1);
     }
 }

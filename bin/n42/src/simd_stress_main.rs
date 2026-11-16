@@ -5,6 +5,11 @@
 //! `eth_sendRawTransaction` pure functions looped against known answers with
 //! no node in the process (see `n42::simd_stress`). Exits 1 on any mismatch.
 //!
+//! `n42-simd-stress random <cpu,cpu,...> <seconds>`: one thread pinned to
+//! each listed CPU decodes fresh pseudo-random 147-byte inputs with
+//! const-hex and compares with a byte-at-a-time decode -- the data varies as
+//! a request's does, which the fixed-fixture loops above do not.
+//!
 //! `n42-simd-stress canary <threads> <seconds> [yield 0|1]`: the ymm canary
 //! (`n42::ymm_canary`) on that many threads.
 //!
@@ -24,6 +29,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("random") {
+        random_mode();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("canary") {
         canary_mode();
         return;
@@ -217,6 +226,71 @@ fn canary_mode() {
     let flips = counts.flips.load(Ordering::Relaxed);
     println!("canary done: {threads} threads, {} holds, {flips} flips", counts.holds.load(Ordering::Relaxed));
     if flips > 0 {
+        std::process::exit(1);
+    }
+}
+
+fn random_mode() {
+    let mut args = std::env::args().skip(2);
+    let cpus: Vec<usize> = args.next().unwrap_or_default().split(',').filter_map(|c| c.parse().ok()).collect();
+    let seconds: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(300);
+    let stop = AtomicBool::new(false);
+    let started = Instant::now();
+    let results: Vec<(usize, u64, u64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = cpus
+            .iter()
+            .map(|&cpu| {
+                let stop = &stop;
+                s.spawn(move || {
+                    if n42_core_layout::pin_current_thread_to(&[cpu]).is_err() {
+                        return (cpu, 0, 0);
+                    }
+                    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ cpu as u64;
+                    let (mut runs, mut bad) = (0u64, 0u64);
+                    let mut bytes = [0u8; 147];
+                    while !stop.load(Ordering::Relaxed) {
+                        for b in &mut bytes {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            *b = state as u8;
+                        }
+                        let text = format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        match alloy_primitives::hex::decode(&text) {
+                            Ok(got) if got == bytes => {}
+                            Ok(got) => {
+                                bad += 1;
+                                let at: Vec<String> = got
+                                    .iter()
+                                    .zip(&bytes)
+                                    .enumerate()
+                                    .filter(|(_, (g, w))| g != w)
+                                    .map(|(i, (g, w))| format!("{i}:{w:02x}->{g:02x}"))
+                                    .collect();
+                                println!("MISMATCH cpu {cpu} at {:.1}s {at:?}", started.elapsed().as_secs_f64());
+                            }
+                            Err(err) => {
+                                bad += 1;
+                                println!("REFUSED cpu {cpu} at {:.1}s {err}", started.elapsed().as_secs_f64());
+                            }
+                        }
+                        runs += 1;
+                    }
+                    (cpu, runs, bad)
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(seconds));
+        stop.store(true, Ordering::Relaxed);
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut total = 0;
+    for (cpu, runs, bad) in results {
+        total += bad;
+        println!("cpu {cpu:3}: runs {runs}, mismatches {bad}");
+    }
+    println!("random done: {seconds} s, {total} mismatches");
+    if total > 0 {
         std::process::exit(1);
     }
 }

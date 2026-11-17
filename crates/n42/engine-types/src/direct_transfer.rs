@@ -103,9 +103,13 @@ pub fn ceiling_skip_exec() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_CEILING_SKIP_EXEC", false))
 }
 
-/// The balance a sender stand-in has under `N42_CEILING_SKIP_EXEC`: about
-/// 1.3e30 wei, more than any transfer's gas at the fee cap plus its value.
-pub const CEILING_BALANCE: U256 = U256::from_limbs([0, 1 << 36, 0, 0]);
+/// The balance a sender stand-in has under `N42_CEILING_SKIP_EXEC`: 2^200
+/// wei (about 1.6e60). The worst-case ledger sums a sender run's gas limit at
+/// the fee cap: the fleet's flood caps fees at 1e24 a gas, so a 60-transfer
+/// run is 1.26e30 worst case -- more than the 2^100 this was first, which
+/// refused most runs and sent the block to the skipped set (CL200I25Ea).
+/// Far enough below 2^256 that no credit or fee sum overflows.
+pub const CEILING_BALANCE: U256 = U256::from_limbs([0, 0, 0, 1 << 8]);
 
 /// What the direct path reads of a transaction: a call with no input and no
 /// access list, with its fee fields.

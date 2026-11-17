@@ -1814,6 +1814,53 @@ mod tests {
         assert_eq!(info(addr(7)).balance, U256::from(10), "a recipient the parent holds is a stand-in too");
     }
 
+    /// `N42_CEILING_SKIP_EXEC` at the fleet's shape: many senders in many
+    /// batches, each with a run of transfers at the flood's 1e24 fee cap, the
+    /// worst-case ledger on (as the leader's build has it), the fee recipient
+    /// none of the senders or recipients. Every transfer stays on the direct
+    /// path: the stand-in balance covers a run's worst case (2^100 did not:
+    /// leg CL200I25Ea skipped three quarters of every block).
+    #[test]
+    fn the_ceiling_stand_ins_cover_a_fleet_run_at_the_fee_cap() {
+        const FEE_CAP: u128 = 1_000_000_000_000_000_000_000_000;
+        const SENDERS: u64 = 24;
+        const RUN: u64 = 80;
+        let c = prague(false);
+        let env = prague_env(&c);
+        let direct = DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("Prague has the path").with_ceiling(true);
+        let txs: Vec<_> = (1..=SENDERS)
+            .flat_map(|from| (0..RUN).map(move |nonce| fee_tx(from, nonce, addr(0x2000 + (from * RUN + nonce) % 97), 5, FEE_CAP, 3)))
+            .collect();
+        assert!(txs.iter().all(|tx| tx.signer() != addr(BENEFICIARY)));
+        let convert = |i: usize| txs[i].clone().map(evm2::ethereum::TxEnvelope::from);
+        let keys = keys(&txs);
+        let worst = |i: usize| {
+            let tx = txs[i].inner();
+            U256::from(alloy_consensus::Transaction::gas_limit(tx)) * U256::from(alloy_consensus::Transaction::max_fee_per_gas(tx))
+                + alloy_consensus::Transaction::value(tx)
+        };
+        let run_cost = U256::from(RUN) * worst(0);
+        assert!(run_cost > U256::from(1u8) << 100, "a run's worst case is over the first stand-in balance");
+        let run = execute_batches_into(
+            &c,
+            &env,
+            &keys,
+            None,
+            &convert,
+            &|| Some(direct_parent()),
+            Some(&worst),
+            addr(BENEFICIARY),
+            Dispatch::LargestFirst(8),
+            None,
+            &[],
+            Some(&direct),
+            None,
+        )
+        .expect("the batches run");
+        assert!(run.skipped.is_empty(), "no run refused: {} skipped", run.skipped.len());
+        assert_eq!(run.inside.direct_hits, txs.len() as u64, "every transfer applied directly");
+    }
+
     #[test]
     fn the_direct_path_hands_everything_else_to_evm2() {
         let access_list = alloy_eips::eip2930::AccessList(vec![alloy_eips::eip2930::AccessListItem { address: addr(6), storage_keys: vec![B256::ZERO] }]);

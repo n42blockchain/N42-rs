@@ -11,6 +11,10 @@ BUILT_TREES=$(cat $MARK 2>/dev/null || echo "$(git rev-parse $BUILT:crates)-$(gi
 CUR_TREES="$(git rev-parse HEAD:crates)-$(git rev-parse HEAD:bin)"
 if [ -n "$(git status --porcelain crates bin | grep -v pycache)" ]; then echo "uncommitted changes in crates/ or bin/; nothing run"; echo ALLDONE; exit 1; fi
 n=0
+# foreign gov5 nodes (`n42-<x> --chain`): a leg does not start beside them, unless LOOP351_IDLE_GOV5_OK=1 (user, 2026-11-17: the qs
+# fleet idles on the box at ~2% CPU a node) and together they use under one CPU; a busy one still holds the gate.
+gov5_nodes() { local n; n=$(pgrep -fc 'n42-[a-z0-9]+ --chai[n]'); [ "$n" = 0 ] && { echo 0; return; }
+  if [ "${LOOP351_IDLE_GOV5_OK:-0}" = 1 ] && [ "$(ps -o pcpu= -p "$(pgrep -d, -f 'n42-[a-z0-9]+ --chai[n]')" | awk '{s+=$1} END{printf "%d", s}')" -lt 100 ]; then echo 0; else echo "$n"; fi; }
 # box-gate rule 1: a request older than 3 h is ignored (the stale gov5 request of 2026-10-25 held this gate for a day)
 # box-gate rule 2 (FIFO): a foreign request NEWER than our own live request (.box-request-rust under 3 h, filed for this
 # chain) waits for us, so it does not hold this gate; an older one, or any one when we have no request, does.
@@ -21,7 +25,7 @@ foreign_req() { local f v mine; mine=$(tr -dc '0-9' 2>/dev/null < /data/blockcha
     if [ -n "$mine" ]; then v=$(tr -dc '0-9' 2>/dev/null < "$f" | cut -c1-10); [ -n "$v" ] && [ "$v" -gt "$mine" ] && continue; fi
     echo "$f"; done; }
 # a foreign request (not only a claim) also holds the build here and the runner's test gate: no cargo while one exists (gaps included)
-while [ -n "$(foreign_req)" ] || [ -n "$(find /data/blockchain/.box-claim-* -mmin -90 2>/dev/null)" ] || [ "$(pgrep -fc 'n42-[a-z0-9]+ --chai[n]')" != 0 ]; do sleep 60; n=$((n+1)); [ $n -gt 240 ] && { echo "gave up waiting after 4 h"; exit 1; }; done
+while [ -n "$(foreign_req)" ] || [ -n "$(find /data/blockchain/.box-claim-* -mmin -90 2>/dev/null)" ] || [ "$(gov5_nodes)" != 0 ]; do sleep 60; n=$((n+1)); [ $n -gt 240 ] && { echo "gave up waiting after 4 h"; exit 1; }; done
 grep -rq N42_LEADER_LAYERS crates/n42/engine-types/src || { echo "N42_LEADER_LAYERS is not in the tree; nothing run"; echo ALLDONE; exit 1; }
 grep -rq N42_PARALLEL_BUILD_THREADS crates bin || { echo "N42_PARALLEL_BUILD_THREADS is not in the tree; nothing run"; echo ALLDONE; exit 1; }
 grep -rq N42_IMPORT_ONCE bin/n42/src crates/n42 || { echo "N42_IMPORT_ONCE is not in the tree; nothing run"; echo ALLDONE; exit 1; }

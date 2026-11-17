@@ -65,8 +65,12 @@ if ! nice -n 19 cargo build -j8 --release --target-dir target/deferred -p n42 --
 echo "built $(git rev-parse --short HEAD)+tree at $(date +%H:%M)"
 fi
 WAITED_FROM=$(date -u +%s)
+# foreign gov5 nodes (`n42-<x> --chain`): a leg does not start beside them, unless LOOP351_IDLE_GOV5_OK=1 (user, 2026-11-17: the qs
+# fleet idles on the box at ~2% CPU a node) and together they use under one CPU; a busy one still holds the gate.
+gov5_nodes() { local n; n=$(pgrep -fc 'n42-[a-z0-9]+ --chai[n]'); [ "$n" = 0 ] && { echo 0; return; }
+  if [ "${LOOP351_IDLE_GOV5_OK:-0}" = 1 ] && [ "$(ps -o pcpu= -p "$(pgrep -d, -f 'n42-[a-z0-9]+ --chai[n]')" | awk '{s+=$1} END{printf "%d", s}')" -lt 100 ]; then echo 0; else echo "$n"; fi; }
 good() { local cpus; cpus=$(nproc)
-  [ "$(pgrep -fc 'bin/n42-[a-z]+ --chai[n]')" = "0" ] && [ "$(pgrep -fc 'n42-[a-z0-9]+ --chai[n]')" = "0" ] \
+  [ "$(pgrep -fc 'bin/n42-[a-z]+ --chai[n]')" = "0" ] && [ "$(gov5_nodes)" = "0" ] \
     && [ "$(pgrep -fc '/n4[2] node --chain')" = "0" ] && [ "$(pgrep -fc 'h2_validato[r]')" = "0" ] && [ "$(pgrep -fc 'devnet-fleet.s[h]|audit-notes/scripts/devne[t]')" = "0" ] && [ "$(pgrep -fc 'n42-dat[c]')" = "0" ] && [ "$(pgrep -fc 'eth-el-frame[d]')" = "0" ] \
     && { [ "$(pgrep -fc 'txfloo[d]')" = "0" ] || [ $(( $(date -u +%s) - ${WAITED_FROM:-0} )) -gt 600 ]; } \
     && [ "$(free -g | awk '/Mem:/{print $7}')" -ge 80 ] \

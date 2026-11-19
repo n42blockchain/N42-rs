@@ -71,6 +71,8 @@ pub use rpc::{N42EthApiBuilder, N42RpcTypes};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod exec_read_tests;
 
 //
 // #[tokio::main]

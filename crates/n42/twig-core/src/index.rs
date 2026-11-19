@@ -1123,6 +1123,54 @@ impl SharedOffsetIndex {
         }
     }
 
+    /// [`Self::get`] for every key of `keys`, into `out` (equal lengths), as a
+    /// software pipeline over the keys: the bucket line of key `i +`
+    /// [`PIPE_BUCKET`] is prefetched, the first candidate slot of key `i +`
+    /// [`PIPE_LOCATE`] is read and handed to `ahead` (which may prefetch the
+    /// record there), and key `i` is confirmed against `key_at` -- so the
+    /// keys' misses overlap instead of following each other. Each step takes
+    /// its shard's read lock on its own, as [`Self::get`] does; a candidate
+    /// that does not confirm is looked up again with [`Self::get`]. The
+    /// answers are [`Self::get`]'s for a key whose value no writer changes
+    /// during the call (a key a writer moves meanwhile may be answered at
+    /// either of its values, as two calls of [`Self::get`] would be).
+    pub fn get_many(&self, keys: &[Hash], out: &mut [Option<u64>], key_at: impl Fn(u64) -> Hash, ahead: impl Fn(u64)) {
+        let n = keys.len().min(out.len());
+        let bucket = |i: usize| {
+            let key = &keys[i];
+            if let Ok(shard) = self.shards[self.shard(key)].try_read() {
+                shard.prefetch(key);
+            }
+        };
+        let candidate = |out: &mut [Option<u64>], i: usize| {
+            let key = &keys[i];
+            let found = self.read(key).first_candidate_at(fingerprint(key)).map(|(_, slot)| slot);
+            out[i] = found;
+            if let Some(slot) = found {
+                ahead(slot);
+            }
+        };
+        for i in 0..PIPE_BUCKET.min(n) {
+            bucket(i);
+        }
+        for i in 0..PIPE_LOCATE.min(n) {
+            candidate(out, i);
+        }
+        for i in 0..n {
+            if i + PIPE_BUCKET < n {
+                bucket(i + PIPE_BUCKET);
+            }
+            if i + PIPE_LOCATE < n {
+                candidate(out, i + PIPE_LOCATE);
+            }
+            if let Some(slot) = out[i]
+                && key_at(slot) != keys[i]
+            {
+                out[i] = self.get(&keys[i], &key_at);
+            }
+        }
+    }
+
     /// Maps `key` to `value`, returning the value it replaced.
     pub fn insert(&self, key: Hash, value: u64, key_at: impl Fn(u64) -> Hash) -> Result<Option<u64>, IndexError> {
         self.write(self.shard(&key)).insert(&key, value, &key_at, MAX_BITS)
@@ -1610,6 +1658,36 @@ mod tests {
         keys.sort_unstable_by_key(|(k, _)| *k);
         keys.dedup_by_key(|(k, _)| *k);
         (store, index, keys)
+    }
+
+    /// `get_many` (the pipelined lookup) against `get` a key: held keys, keys
+    /// never held, repeated keys, keys whose fingerprint collides with a held
+    /// one's (a candidate that does not confirm), and a ahead hint per
+    /// candidate.
+    #[test]
+    fn shared_get_many_matches_get() {
+        let (store, index, keys) = shared_fixture(60_000, 20_000);
+        let key_at = |offset: u64| store[offset as usize];
+        let mut probe: Vec<Hash> = keys.iter().map(|(key, _)| *key).collect();
+        probe.extend(store.iter().step_by(17).copied());
+        probe.extend_from_slice(&probe[..100].to_vec());
+        // Same fingerprint bytes as a held key, a different key.
+        probe.extend(store.iter().take(50).map(|key| {
+            let mut other = *key;
+            other[31] ^= 0xff;
+            other
+        }));
+        for len in [0, 1, 7, PIPE_LOCATE, PIPE_BUCKET + 3, probe.len()] {
+            let mut out = vec![Some(u64::MAX); len];
+            let hints = std::sync::atomic::AtomicUsize::new(0);
+            index.get_many(&probe[..len], &mut out, key_at, |_| {
+                hints.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            for (key, got) in probe[..len].iter().zip(&out) {
+                assert_eq!(*got, index.get(key, key_at), "len {len}");
+            }
+            assert!(hints.into_inner() >= out.iter().flatten().count());
+        }
     }
 
     /// `apply_sorted` (prefetched runs) against one `insert`/`remove` a key:

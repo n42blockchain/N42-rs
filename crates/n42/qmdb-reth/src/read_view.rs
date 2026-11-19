@@ -64,6 +64,10 @@ use tracing::{info, warn};
 /// the canonical head still answers its readers at depth 0.
 pub const JOURNAL_DEPTH: usize = 64;
 
+/// How many addresses [`QmdbReadView::accounts`] reads under one hold of the
+/// thread's reader slot (a truncation waits that long at most).
+const BULK_CHUNK: usize = 64;
+
 /// For one block, sorted by key: the offset of each key's live record before the block.
 type Journal = Arc<JournalData>;
 
@@ -543,6 +547,72 @@ impl QmdbReadView {
             Some(Some(account)) => Some(Some(account)),
             Some(None) => None,
         }
+    }
+
+    /// [`Self::account`] for many addresses at block `at`: each `out[i]` still
+    /// `None` on entry gets what `account(&addresses[i], at)` answers (`None`
+    /// again where it declines). At the head with no block being applied (no
+    /// journal to walk) the keys go through the index as one software pipeline
+    /// ([`SharedOffsetIndex::get_many`], each candidate's record prefetched),
+    /// [`BULK_CHUNK`] addresses under one hold of the thread's reader slot;
+    /// otherwise each is read as [`Self::account`] reads it.
+    pub fn accounts(&self, addresses: &[Address], at: u64, out: &mut [Option<Option<Account>>]) {
+        let Some(slot) = self.readers.get(reader_slot()) else { return };
+        let mut keys: Vec<Hash> = Vec::with_capacity(BULK_CHUNK);
+        let mut picked: Vec<usize> = Vec::with_capacity(BULK_CHUNK);
+        let mut found: Vec<Option<u64>> = Vec::with_capacity(BULK_CHUNK);
+        let len = addresses.len().min(out.len());
+        let mut start = 0;
+        while start < len {
+            let end = (start + BULK_CHUNK).min(len);
+            keys.clear();
+            picked.clear();
+            for i in start..end {
+                if out[i].is_none() {
+                    picked.push(i);
+                    keys.push(gov5_account_key(&addresses[i].0 .0));
+                }
+            }
+            start = end;
+            if keys.is_empty() {
+                continue;
+            }
+            let frozen = read_slot(slot);
+            if !frozen.valid || at > frozen.head || (frozen.head - at) as usize > frozen.journals.len() {
+                return;
+            }
+            if frozen.head != at || frozen.pending.is_some() {
+                drop(frozen);
+                for &i in &picked {
+                    out[i] = self.account(&addresses[i], at);
+                }
+                continue;
+            }
+            found.clear();
+            found.resize(keys.len(), None);
+            // SAFETY: as in `read_at`: the index holds offsets of records
+            // written at or below the view's head, and the reader slot held
+            // here keeps the tree from cutting any of them.
+            self.index.get_many(&keys, &mut found, |location| unsafe { self.files.key(location) }, |location| self.files.prefetch(location));
+            for (&i, location) in picked.iter().zip(&found) {
+                out[i] = match location {
+                    None => Some(None),
+                    // SAFETY: an offset from the index, as above.
+                    Some(location) => unsafe { self.files.try_record(*location) }.and_then(|(_, value)| decode_account(value)).map(Some),
+                };
+            }
+            drop(frozen);
+        }
+    }
+
+    /// Benches: the entry-file location the index holds for `address`'s key at
+    /// the head, without the journals, the record or its decode.
+    #[doc(hidden)]
+    pub fn locate_account(&self, address: &Address) -> Option<u64> {
+        let key = gov5_account_key(&address.0 .0);
+        let _frozen = read_slot(self.readers.get(reader_slot())?);
+        // SAFETY: as in `read_at`, under the reader slot.
+        self.index.get(&key, |location| unsafe { self.files.key(location) })
     }
 
     /// A hint that the account at `address` will be read soon: its key

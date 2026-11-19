@@ -42,6 +42,12 @@ impl N42StateReader for QmdbStateReader {
         self.state.read_view_ref()?.storage(address, slot, version)
     }
 
+    fn accounts(&self, addresses: &[Address], version: BlockNumber, out: &mut [Option<Option<Account>>]) {
+        if let Some(view) = self.state.read_view_ref() {
+            view.accounts(addresses, version, out);
+        }
+    }
+
     fn prefetch_account(&self, address: &Address) {
         if let Some(view) = self.state.read_view_ref() {
             view.prefetch_account(address);

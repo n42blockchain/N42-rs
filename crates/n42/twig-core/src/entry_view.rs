@@ -112,6 +112,20 @@ impl EntryFileView {
         (key, &self.map[value_at..value_at + len])
     }
 
+    /// A read hint for the record at `offset`: its first cache line is
+    /// prefetched (nothing past the mapping). Never reads, never faults.
+    #[inline]
+    pub fn prefetch(&self, offset: u64) {
+        if (offset as usize) < self.map.len() {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: a prefetch is a hint: it reads nothing and never faults;
+            // the address is inside the mapping.
+            unsafe {
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(self.map.as_ptr().wrapping_add(offset as usize).cast());
+            }
+        }
+    }
+
     /// [`Self::record`], declining (`None`) instead of panicking when the
     /// length field is over [`MAX_RECORD_VALUE`] or the record runs past the
     /// mapping. Same cost as `record` (no `fstat`): for a reader that trusts
@@ -239,6 +253,17 @@ impl EntryViewFiles {
         let (file, offset) = self.resolve(location);
         // SAFETY: the caller's contract, passed on.
         unsafe { file.key(offset) }
+    }
+
+    /// [`EntryFileView::prefetch`] at `location` (nothing for a relocated
+    /// location whose file is not mapped).
+    #[inline]
+    pub fn prefetch(&self, location: u64) {
+        if location & RELOCATED_LOCATION == 0 {
+            self.main.prefetch(location);
+        } else if let Some(relocated) = self.relocated.get() {
+            relocated.prefetch(location & !RELOCATED_LOCATION);
+        }
     }
 
     /// [`EntryFileView::try_record`] at `location`.

@@ -113,6 +113,11 @@ pub struct BatchInside {
     pub direct_hits: u64,
     /// Transactions run on evm2 in batches the direct path was offered to.
     pub direct_delegated: u64,
+    /// `N42_EXEC_READ_BATCH`: the batches' bulk reads at their start, summed.
+    pub resolve_us: u64,
+    /// `N42_EXEC_READ_BATCH`: accounts the bulk reads left to the ordinary
+    /// read (a failed read), summed.
+    pub resolve_left: u64,
 }
 
 /// One transaction in this many is timed by part inside a batch.
@@ -540,6 +545,99 @@ impl InclusionGas {
     }
 }
 
+/// `N42_EXEC_READ_BATCH=1` (candidate, off by default): each leader batch
+/// reads the parent state of every account it will touch -- its senders, its
+/// recipients and the beneficiary, known from the transactions -- in one bulk
+/// call at its start ([`ResolveAccounts`], `AccountReader::n42_basic_accounts`
+/// through the provider's layers, the QMDB view's index as a prefetched
+/// pipeline), so that the reads' cache misses overlap instead of following
+/// each other through the layer chain one transfer at a time; the batch then
+/// executes against those answers ([`Resolved`]). The answers are the parent
+/// state's own, so the execution is unchanged.
+pub fn exec_read_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_EXEC_READ_BATCH", false))
+}
+
+/// A bulk read of the parent state `D` (`N42_EXEC_READ_BATCH`): each `out[i]`
+/// still `None` gets `Some` of what `D::get_account(&addresses[i])` answers;
+/// an entry it cannot answer (a read that would fail) is left `None` and read
+/// the ordinary way, which reports the failure.
+pub type ResolveAccounts<D> = dyn Fn(&D, &[Address], &mut [Option<Option<AccountInfo>>]) + Sync;
+
+/// A parent state with a batch's accounts read ahead ([`ResolveAccounts`]):
+/// an account read ahead is answered from `ahead`, anything else by `inner`.
+/// `ahead` holds `inner`'s own answers for those accounts, and `inner` is a
+/// fixed state (the parent's), so every answer is `inner`'s.
+#[derive(Debug)]
+pub struct Resolved<D> {
+    inner: D,
+    ahead: alloy_primitives::map::AddressMap<Option<AccountInfo>>,
+}
+
+impl<D> Resolved<D> {
+    /// `inner` with nothing read ahead.
+    pub fn plain(inner: D) -> Self {
+        Self { inner, ahead: Default::default() }
+    }
+
+    /// `inner` with the accounts `addresses` read ahead by `resolve`; returns
+    /// it and how many addresses `resolve` left unanswered.
+    pub fn read_ahead(inner: D, addresses: &[Address], resolve: &ResolveAccounts<D>) -> (Self, usize) {
+        let mut out = vec![None; addresses.len()];
+        resolve(&inner, addresses, &mut out);
+        let mut ahead = alloy_primitives::map::AddressMap::with_capacity_and_hasher(addresses.len(), Default::default());
+        let mut left = 0;
+        for (address, answer) in addresses.iter().zip(out) {
+            match answer {
+                Some(answer) => {
+                    ahead.insert(*address, answer);
+                }
+                None => left += 1,
+            }
+        }
+        (Self { inner, ahead }, left)
+    }
+}
+
+impl<D: evm2::evm::Database> evm2::evm::Database for Resolved<D> {
+    type Error = D::Error;
+
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        match self.ahead.get(address) {
+            Some(answer) => Ok(answer.clone()),
+            None => self.inner.get_account(address),
+        }
+    }
+
+    fn get_code_by_hash(&mut self, code_hash: &alloy_primitives::B256) -> Result<evm2::bytecode::Bytecode, Self::Error> {
+        self.inner.get_code_by_hash(code_hash)
+    }
+
+    fn get_storage(&mut self, address: &Address, index: &alloy_primitives::U256) -> Result<alloy_primitives::U256, Self::Error> {
+        self.inner.get_storage(address, index)
+    }
+
+    fn get_block_hash(&mut self, number: &alloy_primitives::U256) -> Result<alloy_primitives::B256, Self::Error> {
+        self.inner.get_block_hash(number)
+    }
+}
+
+/// The accounts a batch of `members` (groups of candidate indices into
+/// `keys`, sender and recipient) touches: each group's sender once, every
+/// recipient, and the beneficiary.
+fn batch_accounts(members: &[&Vec<usize>], keys: &[(Address, Address)], beneficiary: Address) -> Vec<Address> {
+    let mut addresses = Vec::with_capacity(members.iter().map(|g| g.len() + 1).sum::<usize>() + 1);
+    for group in members {
+        if let Some(&first) = group.first() {
+            addresses.push(keys[first].0);
+        }
+        addresses.extend(group.iter().map(|&i| keys[i].1));
+    }
+    addresses.push(beneficiary);
+    addresses
+}
+
 /// `N42_AMSTERDAM_PARALLEL` (default on; `0` sends every block under gov5's
 /// Amsterdam execution to the serial builder and import, as before stream H).
 pub fn amsterdam_parallel() -> bool {
@@ -706,6 +804,35 @@ where
     evm2::TxResult<TypesOf<C>>: Send + Default,
     EvmTxOf<C>: alloy_consensus::Transaction,
 {
+    execute_batches_resolved(config, env, keys, groups, convert, open, worst_case, beneficiary, dispatch, sink, kept, direct, tip_of, None)
+}
+
+/// [`execute_batches_into`] with each batch's accounts read ahead in bulk by
+/// `resolve` when given (`N42_EXEC_READ_BATCH`, [`Resolved`]).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_batches_resolved<C, D>(
+    config: &C,
+    env: &EvmEnvFor<C>,
+    keys: &[(Address, Address)],
+    groups: Option<Vec<Vec<usize>>>,
+    convert: &(dyn Fn(usize) -> Recovered<EvmTxOf<C>> + Sync),
+    open: &(dyn Fn() -> Option<D> + Sync),
+    worst_case: Option<&(dyn Fn(usize) -> alloy_primitives::U256 + Sync)>,
+    beneficiary: Address,
+    dispatch: Dispatch,
+    sink: Option<&(dyn Fn(reth_trie::bundle_state::BundleState) + Sync)>,
+    kept: &[Address],
+    direct: Option<&DirectTransfers<EvmTxOf<C>>>,
+    tip_of: Option<&(dyn Fn(usize) -> u128 + Sync)>,
+    resolve: Option<&ResolveAccounts<D>>,
+) -> Result<ParallelRun<C>, Refused>
+where
+    C: ConfigureEvm + Sync,
+    EvmEnvFor<C>: Sync,
+    D: evm2::evm::Database + Send + 'static,
+    evm2::TxResult<TypesOf<C>>: Send + Default,
+    EvmTxOf<C>: alloy_consensus::Transaction,
+{
     use alloy_primitives::U256;
     use reth_evm::EvmEnv as _;
     let before_at = std::time::Instant::now();
@@ -754,13 +881,25 @@ where
         let mark = crate::parallel_common::ThreadMark::now();
         let open_at = std::time::Instant::now();
         let txs = members.iter().map(|g| g.len()).sum::<usize>();
-        let db = TimedDb(open().ok_or(Refused::NotParallel(NotParallel::NoState))?);
+        let opened = open().ok_or(Refused::NotParallel(NotParallel::NoState))?;
+        let open_us = open_at.elapsed().as_micros() as u64;
+        let mut inside = BatchInside::default();
+        // `N42_EXEC_READ_BATCH`: the batch's accounts read in bulk first.
+        let opened = match resolve {
+            Some(resolve) => {
+                let resolve_at = std::time::Instant::now();
+                let (resolved, left) = Resolved::read_ahead(opened, &batch_accounts(members, keys, beneficiary), resolve);
+                inside.resolve_us = resolve_at.elapsed().as_micros() as u64;
+                inside.resolve_left = left as u64;
+                resolved
+            }
+            None => Resolved::plain(opened),
+        };
+        let db = TimedDb(opened);
         // The parent's state: the direct path reads through it into the
         // batch state, and the batch's EVM, when one is made, reads it under
         // the accounts the direct path changed (`Layered::over`).
         let mut parent = Some(db);
-        let open_us = open_at.elapsed().as_micros() as u64;
-        let mut inside = BatchInside::default();
         let mut sampled_txs = 0u64;
         let mut seen = 0usize;
         let (mut direct_hits, mut delegated) = (0u64, 0u64);
@@ -971,6 +1110,8 @@ where
         inside.reads_sampled += part.reads_sampled;
         inside.direct_hits += part.direct_hits;
         inside.direct_delegated += part.direct_delegated;
+        inside.resolve_us += part.resolve_us;
+        inside.resolve_left += part.resolve_left;
     }
     let spans = crate::parallel_common::BatchSpans::of(&mut spans, total_us);
     inside.before_us = before_us;

@@ -2609,6 +2609,24 @@ impl AccountReader for ShardLayer {
     fn n42_prefetch_account(&self, address: &Address) -> bool {
         self.shards.holds_hint(address) || self.historical.n42_prefetch_account(address)
     }
+
+    /// Every unanswered address the shards hold is answered here, as
+    /// [`Self::basic_account`] answers it; the rest go to `historical` in one call.
+    fn n42_basic_accounts(&self, addresses: &[Address], out: &mut [Option<Option<Account>>]) {
+        let mut left = false;
+        for (address, slot) in addresses.iter().zip(out.iter_mut()) {
+            if slot.is_some() {
+                continue;
+            }
+            match self.shards.read_account(address) {
+                Some(account) => *slot = Some(account.info.as_ref().map(Into::into)),
+                None => left = true,
+            }
+        }
+        if left {
+            self.historical.n42_basic_accounts(addresses, out);
+        }
+    }
 }
 
 impl StateProvider for ShardLayer {

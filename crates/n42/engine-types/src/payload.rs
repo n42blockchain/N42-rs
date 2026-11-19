@@ -2328,8 +2328,23 @@ where
             // as the revm-era step's `tip_of` did: no pass over the executed
             // set between the execution's end and the seal.
             let tip_of = |i: usize| pooled_consensus(&cands[i]).effective_tip_per_gas(base_fee).unwrap_or_default();
+            // `N42_EXEC_READ_BATCH=1`: each batch reads its accounts in bulk
+            // through the parent's layers first (`AccountReader::n42_basic_accounts`).
+            let resolve = |db: &StateProviderDatabase<reth_storage_api::EvmStateProviderAdapter<reth_storage_api::StateProviderBox>>,
+                           addresses: &[alloy_primitives::Address],
+                           out: &mut [Option<Option<evm2::evm::AccountInfo>>]| {
+                let mut read: Vec<Option<Option<reth_primitives_traits::Account>>> = vec![None; addresses.len()];
+                reth_storage_api::AccountReader::n42_basic_accounts(&*db.0 .0, addresses, &mut read);
+                for (slot, answer) in out.iter_mut().zip(read) {
+                    if let Some(answer) = answer {
+                        *slot = Some(answer.map(Into::into));
+                    }
+                }
+            };
+            let resolve = crate::parallel_build::exec_read_batch()
+                .then_some(&resolve as &crate::parallel_build::ResolveAccounts<_>);
             evm2_pre_exec_us = par_at.elapsed().as_micros() as u64;
-            let run = crate::parallel_build::execute_batches_into(
+            let run = crate::parallel_build::execute_batches_resolved(
                 &evm_config,
                 &group_env,
                 &keys,
@@ -2343,6 +2358,7 @@ where
                 &kept,
                 direct.as_ref(),
                 Some(&tip_of),
+                resolve,
             );
             par_exec_ms = exec_at.elapsed().as_millis() as u64;
             let exec_end = std::time::Instant::now();
@@ -3633,6 +3649,8 @@ where
                     evm2_exec_merge_us = evm2_inside.merge_us,
                     evm2_direct_hits = evm2_inside.direct_hits,
                     evm2_direct_delegated = evm2_inside.direct_delegated,
+                    evm2_batch_resolve_us = evm2_inside.resolve_us,
+                    evm2_batch_resolve_left = evm2_inside.resolve_left,
                     state_pre_changes_us,
                     sealed_ms,
                     sealed_at_ms,

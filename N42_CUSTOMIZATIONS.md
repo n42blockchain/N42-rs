@@ -695,3 +695,11 @@ reth 2.7 把 `num_state_masking_blocks` 默认值改为 30，持久化会让哈�
   `qmdb-reth` `QmdbReadView::prefetch_account`；`engine-types` `ShardLayer` / `CountingStateProvider` 实现、
   `AccountHint` 链（`ReadSetDb`、`WarmDb`、`CountedDb`、`StateProviderDatabase`）与 `BatchState::hint_account`；
   阶段行字段 `par_mlp_hints`。
+- 批量账户读穿过 provider 各层（`N42_EXEC_READ_BATCH=1`，默认关）：fork 的 `storage-api` 给 `AccountReader` 与
+  `EvmStateProvider` 加 `n42_basic_accounts(addresses, out)`（默认实现逐个调用 `basic_account`，纯增量；
+  `delegate_provider_impls` 与 EVM 适配器转发，宏需要返回类型路径故加 `N42Unit = ()` 别名），`N42StateReader` 加
+  `accounts`（默认逐个 `account`）；`provider` 的 memory overlay（逐块、过滤器行预取）与 latest provider、
+  `storage-overlay` 的 `OverlayStateProvider`（剩余交给 QMDB reader 一次调用）实现之；`twig-core`
+  `SharedOffsetIndex::get_many`（流水线查找）与 `EntryViewFiles::prefetch`；`qmdb-reth` `QmdbReadView::accounts`；
+  `engine-types` `ShardLayer` 实现、`parallel_build::execute_batches_resolved` / `Resolved`。答案与逐个读相同
+  （`exec_read_tests`）；阶段行字段 `evm2_batch_resolve_us`、`evm2_batch_resolve_left`。

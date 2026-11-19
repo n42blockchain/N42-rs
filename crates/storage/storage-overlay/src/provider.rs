@@ -532,6 +532,45 @@ where
     fn n42_prefetch_account(&self, address: &Address) -> bool {
         self.n42_prefetch_account_into(address, reth_storage_api::n42_state::reader().map(|(reader, _)| reader))
     }
+
+    /// N42: the execution overlay answers what it holds; without a historical fallback the
+    /// rest goes to the QMDB reader in one call when it answers (`on`), at the version
+    /// [`Self::basic_account`] reads at. Whatever is still unanswered (the fallback's
+    /// reads, a declined read, any other mode) is read one by one by
+    /// [`Self::basic_account`].
+    fn n42_basic_accounts(&self, addresses: &[Address], out: &mut [Option<Option<Account>>]) {
+        if let Ok((overlay, None)) = self.execution_overlay() {
+            for (address, slot) in addresses.iter().zip(out.iter_mut()) {
+                if slot.is_none() &&
+                    let Some(account) = overlay.account(address)
+                {
+                    *slot = Some(account.as_ref().map(Account::from));
+                }
+            }
+            if self.provider().cached_storage_settings().use_hashed_state() &&
+                let Some((reader, reth_storage_api::n42_state::ReadsMode::On)) =
+                    reth_storage_api::n42_state::reader() &&
+                let Some(version) = *self
+                    .n42_state_version
+                    .get_or_init(|| n42_hashed_state_version(self.provider().tx()))
+            {
+                let before: Vec<bool> = out.iter().map(Option::is_some).collect();
+                reader.accounts(addresses, version, out);
+                for (had, slot) in before.iter().zip(out.iter()) {
+                    if !had && slot.is_some() {
+                        reth_storage_api::n42_state::record_answer();
+                    }
+                }
+            }
+        }
+        for (address, slot) in addresses.iter().zip(out.iter_mut()) {
+            if slot.is_none() &&
+                let Ok(answer) = self.basic_account(address)
+            {
+                *slot = Some(answer);
+            }
+        }
+    }
 }
 
 impl<Provider, N: NodePrimitives> OverlayStateProvider<Provider, N>

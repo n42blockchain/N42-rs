@@ -145,6 +145,16 @@ impl SplitBloom {
         }
     }
 
+    /// Prefetches the cache line [`Self::may_contain`] reads for `key` (a hint: no answer
+    /// changes).
+    #[inline(always)]
+    pub fn prefetch(&self, key: FilterKey) {
+        let index = ((u128::from(key.0) * self.blocks.len() as u128) >> 64) as usize;
+        if let Some(block) = self.blocks.get(index) {
+            prefetch_line(block.as_ptr().cast());
+        }
+    }
+
     /// `false` only when `key` was never added.
     #[inline(always)]
     pub fn may_contain(&self, key: FilterKey) -> bool {
@@ -201,6 +211,12 @@ impl BlockFilter {
     #[inline(always)]
     pub fn may_hold_account(&self, key: FilterKey) -> bool {
         self.accounts.may_contain(key)
+    }
+
+    /// Prefetches the line [`Self::may_hold_account`] reads for `key`.
+    #[inline(always)]
+    pub fn prefetch_account(&self, key: FilterKey) {
+        self.accounts.prefetch(key);
     }
 
     /// `false` only when the bundle deploys no code under the hash keyed `key`.
@@ -321,6 +337,27 @@ where
 #[inline(always)]
 pub fn may_hold_account(cell: Option<&FilterCell>, key: FilterKey) -> bool {
     cell.and_then(|cell| cell.get()).is_none_or(|filter| filter.may_hold_account(key))
+}
+
+/// Prefetches the line [`may_hold_account`] reads for `key` in the block behind `cell` (nothing
+/// when it has no filter yet).
+#[inline(always)]
+pub fn prefetch_account(cell: Option<&FilterCell>, key: FilterKey) {
+    if let Some(filter) = cell.and_then(|cell| cell.get()) {
+        filter.prefetch_account(key);
+    }
+}
+
+/// A read hint for the cache line at `at` (no fault, no answer changes).
+#[inline(always)]
+pub fn prefetch_line(at: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is a hint: it never faults, whatever the address.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(at.cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
 }
 
 /// Whether the block behind `cell` may deploy code keyed `key` (`true` when it has no filter

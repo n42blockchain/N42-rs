@@ -144,6 +144,33 @@ impl<Provider: DBProvider + StorageSettingsCache> AccountReader
         }
         false
     }
+
+    /// N42: with the QMDB reader answering (`on`), the unanswered addresses go to it in one
+    /// call ([`reth_storage_api::n42_state::N42StateReader::accounts`]), at the version
+    /// [`Self::basic_account`] reads at; whatever it declines, and everything in any other
+    /// mode, is read one by one as [`Self::basic_account`] reads it.
+    fn n42_basic_accounts(&self, addresses: &[Address], out: &mut [Option<Option<Account>>]) {
+        if self.0.cached_storage_settings().use_hashed_state() &&
+            let Some((reader, reth_storage_api::n42_state::ReadsMode::On)) =
+                reth_storage_api::n42_state::reader() &&
+            let Some(version) = self.n42_state_version()
+        {
+            let before: Vec<bool> = out.iter().map(Option::is_some).collect();
+            reader.accounts(addresses, version, out);
+            for (had, slot) in before.iter().zip(out.iter()) {
+                if !had && slot.is_some() {
+                    reth_storage_api::n42_state::record_answer();
+                }
+            }
+        }
+        for (address, slot) in addresses.iter().zip(out.iter_mut()) {
+            if slot.is_none() &&
+                let Ok(answer) = self.basic_account(address)
+            {
+                *slot = Some(answer);
+            }
+        }
+    }
 }
 
 impl<Provider: BlockHashReader> BlockHashReader for LatestStateProviderRef<'_, Provider> {

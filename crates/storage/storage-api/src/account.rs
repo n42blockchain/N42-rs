@@ -9,6 +9,9 @@ use reth_db_models::AccountBeforeTx;
 use reth_primitives_traits::Account;
 use reth_storage_errors::provider::ProviderResult;
 
+/// N42: `()` under a name, for the provider delegation macros (`$ret:path`).
+pub type N42Unit = ();
+
 /// Account reader
 #[auto_impl(&, Arc, Box)]
 pub trait AccountReader {
@@ -24,6 +27,25 @@ pub trait AccountReader {
     /// never waits on a lock. The default does nothing.
     fn n42_prefetch_account(&self, _address: &Address) -> bool {
         false
+    }
+
+    /// N42: [`Self::basic_account`] for many addresses at once, for a caller that knows
+    /// its reads ahead (the leader's execution batches, `N42_EXEC_READ_BATCH`). Every
+    /// `out[i]` that is `None` on entry and that this provider answers is set to
+    /// `Some(answer)`, the answer `basic_account(&addresses[i])` gives; an entry already
+    /// `Some` is left as it is, and an entry left `None` (a read that failed) is the
+    /// caller's to read through `basic_account`, which reports the error. A layered
+    /// provider resolves what it holds and passes the rest beneath, so that the
+    /// addresses' independent cache misses overlap instead of following each other.
+    /// The default reads each address in turn. `addresses` and `out` have equal lengths.
+    fn n42_basic_accounts(&self, addresses: &[Address], out: &mut [Option<Option<Account>>]) {
+        for (address, slot) in addresses.iter().zip(out.iter_mut()) {
+            if slot.is_none() &&
+                let Ok(answer) = self.basic_account(address)
+            {
+                *slot = Some(answer);
+            }
+        }
     }
 }
 

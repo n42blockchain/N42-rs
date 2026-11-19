@@ -57,6 +57,18 @@ pub trait N42StateReader: Send + Sync + 'static {
     /// a read would wait on. The default does nothing.
     fn prefetch_account(&self, _address: &Address) {}
 
+    /// [`Self::account`] for many addresses at the same `version`: each `out[i]` still
+    /// `None` on entry is set to what `account(&addresses[i], version)` answers (`None`
+    /// again when the reader cannot answer exactly). A reader may overlap the reads'
+    /// cache misses; the default asks for each in turn.
+    fn accounts(&self, addresses: &[Address], version: BlockNumber, out: &mut [Option<Option<Account>>]) {
+        for (address, slot) in addresses.iter().zip(out.iter_mut()) {
+            if slot.is_none() {
+                *slot = self.account(address, version);
+            }
+        }
+    }
+
     /// The hashed state of `blocks` (ascending) was written, ahead of its commit.
     fn on_state_persisted(&self, blocks: &[BlockNumHash]);
 

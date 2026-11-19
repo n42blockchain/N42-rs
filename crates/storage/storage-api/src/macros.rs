@@ -74,6 +74,7 @@ macro_rules! delegate_provider_impls {
             AccountReader $(where [$($generics)*])? {
                 fn basic_account(&self, address: &alloy_primitives::Address) -> reth_storage_api::errors::provider::ProviderResult<Option<reth_primitives_traits::Account>>;
                 fn n42_prefetch_account(&self, address: &alloy_primitives::Address) -> bool;
+                fn n42_basic_accounts(&self, addresses: &[alloy_primitives::Address], out: &mut [Option<Option<reth_primitives_traits::Account>>]) -> reth_storage_api::N42Unit;
             }
         );
         $crate::macros::delegate_provider_impls!(@rest $target $(where [$($generics)*])?);

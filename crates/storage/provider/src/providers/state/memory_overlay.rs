@@ -208,6 +208,10 @@ impl<N: NodePrimitives> AccountReader for MemoryOverlayStateProviderRef<'_, N> {
     fn n42_prefetch_account(&self, address: &Address) -> bool {
         overlay_prefetch_account(&self.in_memory, &self.filters, &self.sharded, &*self.historical, address)
     }
+
+    fn n42_basic_accounts(&self, addresses: &[Address], out: &mut [Option<Option<Account>>]) {
+        overlay_basic_accounts(&self.in_memory, &self.filters, &self.sharded, &*self.historical, addresses, out)
+    }
 }
 
 /// N42: an account read through the overlay: the blocks newest first (a filter miss skips
@@ -236,6 +240,64 @@ fn overlay_basic_account<N: NodePrimitives, H: AccountReader + ?Sized>(
     overlay_filter::record(skips, in_memory.len() as u64 - skips);
 
     historical.basic_account(address)
+}
+
+/// N42: how far ahead of the address it probes the bulk read prefetches an address's filter line.
+const BULK_FILTER_AHEAD: usize = 16;
+
+/// N42: [`overlay_basic_account`] for many addresses ([`AccountReader::n42_basic_accounts`]):
+/// block by block, newest first, every address still unanswered is looked for (its filter line
+/// prefetched [`BULK_FILTER_AHEAD`] addresses ahead); an address a block holds is answered there
+/// and leaves the walk, so each address is answered by the newest block that holds it, as
+/// [`overlay_basic_account`] answers it. The rest goes to `historical` in one call. The answers
+/// are [`overlay_basic_account`]'s; the per-read counters are recorded in bulk.
+fn overlay_basic_accounts<N: NodePrimitives, H: AccountReader + ?Sized>(
+    in_memory: &[ExecutedBlock<N>],
+    filters: &[Option<FilterCell>],
+    sharded: &[Option<Shards>],
+    historical: &H,
+    addresses: &[Address],
+    out: &mut [Option<Option<Account>>],
+) {
+    let mut pending: Vec<(u32, FilterKey)> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.is_none())
+        .map(|(i, _)| (i as u32, FilterKey::address(&addresses[i])))
+        .collect();
+    let (mut skips, mut probes) = (0u64, 0u64);
+    for (index, block) in in_memory.iter().enumerate() {
+        if pending.is_empty() {
+            break
+        }
+        let filter = filters.get(index).and_then(Option::as_ref);
+        let mut kept = 0;
+        for at in 0..pending.len() {
+            if let Some(&(_, ahead)) = pending.get(at + BULK_FILTER_AHEAD) {
+                overlay_filter::prefetch_account(filter, ahead);
+            }
+            let (i, key) = pending[at];
+            if !overlay_filter::may_hold_account(filter, key) {
+                skips += 1;
+                pending[kept] = (i, key);
+                kept += 1;
+                continue
+            }
+            probes += 1;
+            match block_account(block, sharded, index, &addresses[i as usize]) {
+                Some(account) => out[i as usize] = Some(account.info.as_ref().map(Into::into)),
+                None => {
+                    pending[kept] = (i, key);
+                    kept += 1;
+                }
+            }
+        }
+        pending.truncate(kept);
+    }
+    overlay_filter::record(skips, probes);
+    if !pending.is_empty() {
+        historical.n42_basic_accounts(addresses, out);
+    }
 }
 
 /// N42: the read's walk as a hint -- the blocks' filters and bundle maps probed newest first
@@ -510,6 +572,10 @@ impl<N: NodePrimitives> AccountReader for MemoryOverlayStateProvider<N> {
 
     fn n42_prefetch_account(&self, address: &Address) -> bool {
         overlay_prefetch_account(&self.in_memory, &self.filters, &self.sharded, &*self.historical, address)
+    }
+
+    fn n42_basic_accounts(&self, addresses: &[Address], out: &mut [Option<Option<Account>>]) {
+        overlay_basic_accounts(&self.in_memory, &self.filters, &self.sharded, &*self.historical, addresses, out)
     }
 }
 

@@ -31,6 +31,18 @@ pub trait EvmStateProvider {
     fn n42_prefetch_account(&self, _address: &Address) -> bool {
         false
     }
+
+    /// N42: the account reader's bulk read (`AccountReader::n42_basic_accounts`). The
+    /// default reads each unanswered address in turn.
+    fn n42_basic_accounts(&self, addresses: &[Address], out: &mut [Option<Option<Account>>]) {
+        for (address, slot) in addresses.iter().zip(out.iter_mut()) {
+            if slot.is_none() &&
+                let Ok(answer) = self.basic_account(address)
+            {
+                *slot = Some(answer);
+            }
+        }
+    }
 }
 
 /// Type-erased provider for EVM execution.
@@ -55,6 +67,10 @@ impl<P: StateProvider> EvmStateProvider for EvmStateProviderAdapter<P> {
 
     fn n42_prefetch_account(&self, address: &Address) -> bool {
         self.0.n42_prefetch_account(address)
+    }
+
+    fn n42_basic_accounts(&self, addresses: &[Address], out: &mut [Option<Option<Account>>]) {
+        self.0.n42_basic_accounts(addresses, out)
     }
 
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {

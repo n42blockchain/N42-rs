@@ -54,18 +54,53 @@ use std::sync::{
     Mutex, OnceLock,
 };
 
-/// `N42_FLAT_TABLE`: `shadow` builds the table, writes every absorbed block
-/// into it and compares a sample of the direct path's parent reads; anything
-/// else (the default) leaves it out entirely. Read once.
-pub fn shadow() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = n42_env::var("N42_FLAT_TABLE").is_some_and(|v| v.trim().eq_ignore_ascii_case("shadow"));
-        if on {
-            tracing::info!(target: "n42::flat_table", slots = slots_from_env(), sample = sample_every(), "flat account table in shadow mode");
+/// How the direct-transfer path uses the table (`N42_FLAT_TABLE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Stage 0: the stack answers; one read in [`sample_every`] is also
+    /// answered by the table and compared.
+    Shadow,
+    /// Stage 1 checked: every read is answered by the table and by the
+    /// stack and compared; a difference is an ERROR line and a counter. The
+    /// stack's answer is the one used.
+    Verify,
+    /// Stage 1: the table answers; the stack only on a fallback.
+    On,
+}
+
+impl Mode {
+    /// The mode's name on the log lines.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Verify => "verify",
+            Self::On => "on",
         }
-        on
+    }
+}
+
+/// `N42_FLAT_TABLE`: `shadow`, `verify` or `on` build the table and write
+/// every absorbed block into it, and the direct path reads it as [`Mode`]
+/// says; anything else (the default) leaves it out entirely. Read once.
+pub fn mode() -> Option<Mode> {
+    static MODE: OnceLock<Option<Mode>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = n42_env::var("N42_FLAT_TABLE").and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "shadow" => Some(Mode::Shadow),
+            "verify" => Some(Mode::Verify),
+            "on" => Some(Mode::On),
+            _ => None,
+        });
+        if let Some(mode) = mode {
+            tracing::info!(target: "n42::flat_table", mode = mode.name(), slots = slots_from_env(), sample = sample_every(), "flat account table");
+        }
+        mode
     })
+}
+
+/// Whether the table is built at all (any [`Mode`]).
+pub fn enabled() -> bool {
+    mode().is_some()
 }
 
 /// `N42_FLAT_TABLE_SAMPLE`: one parent read in this many is also answered by
@@ -75,16 +110,21 @@ pub fn sample_every() -> u32 {
     *EVERY.get_or_init(|| n42_env::parse::<u32>("N42_FLAT_TABLE_SAMPLE", 16).max(1))
 }
 
-/// `N42_FLAT_TABLE_SLOTS`: the table's ways (default 2^22, rounded up to a
-/// power of two, at least 1024): 64 bytes each.
+/// `N42_FLAT_TABLE_SLOTS`: the table's ways (default 2^24, rounded up to a
+/// power of two, at least 1024): 64 bytes each, 1 GiB at the default. At
+/// two ways a bucket the share of live accounts that do not fit is the
+/// Poisson overflow at the bucket load (keys / buckets): ~2.03M live
+/// accounts (the fleet7 bench) in 2^22 ways is a load of 0.97 and ~10% do
+/// not fit (FT2: `bucket_full` 8.4% of reads); 2^23, 0.48 and ~3%; 2^24,
+/// 0.24 and ~0.9% (`examples/flat_write_bench.rs capacity`).
 pub fn slots_from_env() -> usize {
-    n42_env::parse::<usize>("N42_FLAT_TABLE_SLOTS", 1 << 22).clamp(1024, 1 << 32).next_power_of_two()
+    n42_env::parse::<usize>("N42_FLAT_TABLE_SLOTS", 1 << 24).clamp(1024, 1 << 32).next_power_of_two()
 }
 
 /// The process's table: `Some` only with [`shadow`] on.
 pub fn table() -> Option<&'static FlatTable> {
     static TABLE: OnceLock<Option<FlatTable>> = OnceLock::new();
-    TABLE.get_or_init(|| shadow().then(|| FlatTable::new(slots_from_env()))).as_ref()
+    TABLE.get_or_init(|| enabled().then(|| FlatTable::new(slots_from_env()))).as_ref()
 }
 
 const WAY_WORDS: usize = 8;
@@ -283,7 +323,7 @@ pub struct Anchor {
     pub role: Role,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Lineage {
     /// Absorbed blocks, oldest first, consecutive numbers on one chain.
     blocks: std::collections::VecDeque<(u64, B256)>,
@@ -293,6 +333,8 @@ struct Lineage {
     /// one consensus sealed it with, as the child's build names them
     /// ([`FlatTable::name`]); newest last, [`NAMES`] kept.
     names: std::collections::VecDeque<(B256, B256)>,
+    /// The running pass's block and whether it wrote an account.
+    touched: Option<(u64, Touched)>,
 }
 
 /// Build names kept: a build is named within a block of being filed.
@@ -526,12 +568,39 @@ pub struct Probe {
     fillable: bool,
 }
 
+/// Whether a block wrote an account: one probe of its frozen output.
+pub type Touched = std::sync::Arc<dyn Fn(&Address) -> bool + Send + Sync>;
+
 /// A reader's view of the lineage, opened on its anchor.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct Reader {
     anchor: u64,
     epoch: u64,
     floor: u64,
+    /// Opened on the block whose pass was running: whether that block wrote
+    /// an account (its output, which the pass is writing out).
+    touched: Option<Touched>,
+}
+
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reader")
+            .field("anchor", &self.anchor)
+            .field("epoch", &self.epoch)
+            .field("floor", &self.floor)
+            .field("touched", &self.touched.is_some())
+            .finish()
+    }
+}
+
+/// A table answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hit {
+    /// The account at the reader's anchor.
+    pub answer: Answer,
+    /// Answered while the anchor's own pass had not reached the account's
+    /// part, because the anchor's output says the block did not write it.
+    pub probed: bool,
 }
 
 /// The process's counters, cumulative (the per-build ones are a [`ShadowRun`]'s).
@@ -774,20 +843,36 @@ impl FlatTable {
             return None;
         }
         let floor = self.floor.load(Ordering::SeqCst);
-        (number >= floor).then(|| Reader { anchor: number, epoch: self.epoch.load(Ordering::SeqCst), floor })
+        let touched = lineage.touched.as_ref().filter(|(at, _)| *at == number).map(|(_, touched)| std::sync::Arc::clone(touched));
+        (number >= floor).then(|| Reader { anchor: number, epoch: self.epoch.load(Ordering::SeqCst), floor, touched })
     }
 
     /// `address` at the reader's anchor: the table's answer, or why there is
     /// none (with the probe a fill needs when the account is missing).
     pub fn lookup(&self, reader: &Reader, address: &Address) -> Result<Answer, (Reason, Option<Probe>)> {
+        self.lookup_hit(reader, address).map(|hit| hit.answer)
+    }
+
+    /// [`Self::lookup`], saying whether the answer needed the anchor's
+    /// output probed.
+    pub fn lookup_hit(&self, reader: &Reader, address: &Address) -> Result<Hit, (Reason, Option<Probe>)> {
         let (i, tag) = self.locate(address);
         // The anchor's own pass may still be running: only the parts it has
         // finished are read (both words read before the bucket, so what the
-        // part's finish published is seen).
+        // part's finish published is seen). An account in a part not
+        // finished yet is still answered if the anchor did not write it:
+        // then its way holds no version at the anchor's height, only older
+        // ones, and the newest of those at or below the anchor is the
+        // account at the anchor (the pass may evict the way, never give it
+        // a version of this account).
+        let mut probed = false;
         if self.pending.load(Ordering::Acquire) == reader.anchor
             && self.done.load(Ordering::Acquire) & (1u64 << self.chunk(i)) == 0
         {
-            return Err((Reason::Unwritten, None));
+            match &reader.touched {
+                Some(touched) if !touched(address) => probed = true,
+                _ => return Err((Reason::Unwritten, None)),
+            }
         }
         let Some((words, aux)) = self.snapshot(i) else { return Err((Reason::Busy, None)) };
         // A fill is made only at the tip with no writer pass running, both
@@ -799,7 +884,10 @@ impl FlatTable {
             return Err((Reason::OffLineage, None));
         }
         match (0..2).find(|&w| words[w * WAY_WORDS + TAG] == tag) {
-            Some(w) => Way::of(&words, w).at(reader.floor, reader.anchor).map_err(|reason| (reason, None)),
+            Some(w) => Way::of(&words, w)
+                .at(reader.floor, reader.anchor)
+                .map(|answer| Hit { answer, probed })
+                .map_err(|reason| (reason, None)),
             None => {
                 // Full only of live versions: a way written before the last
                 // cut is free to take (the victim's rule) and is not a
@@ -890,6 +978,14 @@ impl FlatTable {
     /// as the pass finishes it ([`Reason::Unwritten`] before). One pass runs
     /// at a time; a second waits here for the first to end.
     pub fn begin(&self, block: BlockId) -> Option<Pass<'_>> {
+        self.begin_with(block, None)
+    }
+
+    /// [`Self::begin`] with the block's own probe of what it wrote, so a
+    /// reader anchored on it is answered in a part the pass has not reached
+    /// for an account the block did not write ([`Reason::Unwritten`] only
+    /// for one it did).
+    pub fn begin_with(&self, block: BlockId, touched: Option<Touched>) -> Option<Pass<'_>> {
         let mut busy = self.absorbing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while *busy {
             busy = self.idle.wait(busy).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -921,6 +1017,7 @@ impl FlatTable {
         while lineage.blocks.len() > RING {
             lineage.blocks.pop_front();
         }
+        lineage.touched = touched.map(|touched| (block.number, touched));
         drop(lineage);
         *busy = true;
         drop(busy);
@@ -939,6 +1036,7 @@ impl FlatTable {
 
     /// Ends the running pass: no part is pending, and the next may begin.
     fn end_pass(&self) {
+        self.lineage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).touched = None;
         self.pending.store(u64::MAX, Ordering::SeqCst);
         self.done.store(u64::MAX, Ordering::SeqCst);
         self.writing.store(false, Ordering::SeqCst);
@@ -1219,7 +1317,11 @@ pub fn absorb_filed_shards(
 ) {
     let Some(table) = table() else { return };
     let began = std::time::Instant::now();
-    let Some(pass) = table.begin(block) else { return };
+    let touched: Touched = {
+        let (shards, residual) = (std::sync::Arc::clone(&shards), std::sync::Arc::clone(&residual));
+        std::sync::Arc::new(move |address: &Address| residual.state.state.contains_key(address) || shards.holds_hint(address))
+    };
+    let Some(pass) = table.begin_with(block, Some(touched)) else { return };
     let begin_wait_us = began.elapsed().as_micros() as u64;
     writer_pool().spawn(move || {
         let (count, parts) = sharded_parts(&shards, &residual.state);
@@ -1236,7 +1338,12 @@ pub fn absorb_filed_output<R: Send + Sync + 'static>(
 ) {
     let Some(table) = table() else { return };
     let began = std::time::Instant::now();
-    let Some(pass) = table.begin(block) else { return };
+    let touched: Touched = {
+        let output = std::sync::Arc::clone(&output);
+        let shards = n42_sharded_output::shards_of(&*output);
+        std::sync::Arc::new(move |address: &Address| n42_sharded_output::account(shards.as_deref(), &output.state, address).is_some())
+    };
+    let Some(pass) = table.begin_with(block, Some(touched)) else { return };
     let begin_wait_us = began.elapsed().as_micros() as u64;
     writer_pool().spawn(move || output_pass(pass, &output, source, began, begin_wait_us));
 }
@@ -1249,25 +1356,30 @@ pub fn name_build(built: B256, sealed: B256) {
     }
 }
 
-/// The table, the anchor and the sample rate a build or import reads with:
-/// what a [`crate::direct_transfer::DirectTransfers`] carries with the table
-/// on.
+/// The table, the anchor, the mode and the sample rate a build or import
+/// reads with: what a [`crate::direct_transfer::DirectTransfers`] carries
+/// with the table on.
 #[derive(Debug, Clone, Copy)]
 pub struct FlatRead {
     /// The table.
     pub table: &'static FlatTable,
     /// The parent read at.
     pub anchor: Anchor,
-    /// One read in this many is sampled.
+    /// How the reads use the table.
+    pub mode: Mode,
+    /// [`Mode::Shadow`]: one read in this many is sampled (the other modes
+    /// read every one).
     pub every: u32,
 }
 
-/// The shadow reads of a build on (or import of a child of) the block
+/// The table reads of a build on (or import of a child of) the block
 /// `number`/`hash`; `None` with the table off -- the knob's one branch a
 /// block.
 pub fn flat_read(number: u64, hash: B256, role: Role) -> Option<FlatRead> {
     let table = table()?;
-    Some(FlatRead { table, anchor: Anchor { number, hash, role }, every: sample_every() })
+    let mode = mode()?;
+    let every = if mode == Mode::Shadow { sample_every() } else { 1 };
+    Some(FlatRead { table, anchor: Anchor { number, hash, role }, mode, every })
 }
 
 /// One run's counters (a build's batches or an import's), summed from its
@@ -1276,6 +1388,7 @@ pub fn flat_read(number: u64, hash: B256, role: Role) -> Option<FlatRead> {
 struct RunStats {
     reads: AtomicU64,
     hits: AtomicU64,
+    probed_hits: AtomicU64,
     fallbacks: [AtomicU64; REASONS],
     mismatches: AtomicU64,
     fills: AtomicU64,
@@ -1283,7 +1396,7 @@ struct RunStats {
     off_lineage_batches: AtomicU64,
 }
 
-/// A run's shadow reads: one [`Shadow`] a batch, the counters logged once at
+/// A run's table reads: one [`Shadow`] a batch, the counters logged once at
 /// the run's end ([`Self::log`]).
 #[derive(Debug)]
 pub struct ShadowRun {
@@ -1291,16 +1404,19 @@ pub struct ShadowRun {
     stats: std::sync::Arc<RunStats>,
 }
 
-/// What a run's shadow reads came to (the log line's fields; the tests).
+/// What a run's table reads came to (the log line's fields; the tests).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunCounts {
-    /// Sampled reads.
+    /// Reads the table was asked (sampled ones in shadow mode).
     pub reads: u64,
-    /// Sampled reads the table answered.
+    /// Reads the table answered.
     pub hits: u64,
+    /// Of the hits, those answered in a part the anchor's own pass had not
+    /// reached, after the anchor's output said it did not write the account.
+    pub probed_hits: u64,
     /// Fallbacks by [`Reason`], in its order.
     pub fallbacks: [u64; REASONS],
-    /// Answers that differed from the stack's.
+    /// Answers that differed from the stack's (shadow and verify).
     pub mismatches: u64,
     /// Fallback answers installed.
     pub fills: u64,
@@ -1312,7 +1428,7 @@ impl ShadowRun {
         Self { read, stats: Default::default() }
     }
 
-    /// A batch's shadow, its reader opened now: after the batch's state is
+    /// A batch's reads, its reader opened now: after the batch's state is
     /// open, so a parent filed by then is on the lineage.
     pub fn shadow(&self) -> Shadow {
         let reader = self.read.table.open(self.read.anchor.number, self.read.anchor.hash);
@@ -1332,23 +1448,26 @@ impl ShadowRun {
         RunCounts {
             reads: s.reads.load(Ordering::Relaxed),
             hits: s.hits.load(Ordering::Relaxed),
+            probed_hits: s.probed_hits.load(Ordering::Relaxed),
             fallbacks,
             mismatches: s.mismatches.load(Ordering::Relaxed),
             fills: s.fills.load(Ordering::Relaxed),
         }
     }
 
-    /// The run's line: the block being built or imported, its sampled reads,
-    /// hits, fallbacks by reason, mismatches and fills.
+    /// The run's line: the block being built or imported, its reads, hits,
+    /// fallbacks by reason, mismatches and fills.
     pub fn log(&self) {
         let c = self.counts();
         let [older, off, stale, opaque, full, empty, busy, unwritten] = c.fallbacks;
         tracing::info!(
             target: "n42::flat_table",
             role = self.read.anchor.role.name(),
+            mode = self.read.mode.name(),
             number = self.read.anchor.number + 1,
             flat_reads = c.reads,
             flat_hits = c.hits,
+            flat_hits_parent_probe = c.probed_hits,
             flat_fb_older_than_prev = older,
             flat_fb_off_lineage = off,
             flat_fb_stale = stale,
@@ -1366,12 +1485,23 @@ impl ShadowRun {
     }
 }
 
-/// How many mismatches are logged in full.
+/// How many mismatches are logged in full: shadow mode, verify mode.
 const MISMATCH_LOGS: u64 = 8;
+const VERIFY_MISMATCH_LOGS: u64 = 64;
 static MISMATCHES_LOGGED: AtomicU64 = AtomicU64::new(0);
 
-/// One batch's shadow reads: every `every`-th parent read is also answered by
-/// the table and compared; the stack's answer is the one returned.
+/// The account a table answer stands for: `Some((nonce, balance))` is an
+/// account without code (the only kind a way holds), `None` no account.
+/// Nothing else is built: no bytecode (the empty code hash names it).
+#[inline]
+pub fn info_of(answer: Answer) -> Option<AccountInfo> {
+    answer.map(|(nonce, balance)| AccountInfo::new(U256::from(balance), nonce, alloy_primitives::KECCAK256_EMPTY, None))
+}
+
+/// One batch's table reads, by [`Mode`]: shadow samples every `every`-th
+/// parent read into a comparison, verify compares every read, both return
+/// the stack's answer; on returns the table's answer and reads the stack
+/// only on a fallback.
 #[derive(Debug)]
 pub struct Shadow {
     read: FlatRead,
@@ -1382,42 +1512,79 @@ pub struct Shadow {
 }
 
 impl Shadow {
-    /// The stack's `read` of `address`, sampled into the comparison.
+    /// `address` at the anchor: the stack's `read`, the table's answer, or
+    /// both, as the mode says.
     #[inline]
     pub fn read<E>(&mut self, address: &Address, read: impl FnOnce() -> Result<Option<AccountInfo>, E>) -> Result<Option<AccountInfo>, E> {
-        if self.left > 0 {
-            self.left -= 1;
-            return read();
+        match self.read.mode {
+            Mode::On => self.through(address, read),
+            Mode::Verify => self.compared(address, read),
+            Mode::Shadow => {
+                if self.left > 0 {
+                    self.left -= 1;
+                    return read();
+                }
+                self.left = self.read.every.saturating_sub(1);
+                self.compared(address, read)
+            }
         }
-        self.left = self.read.every.saturating_sub(1);
-        self.sampled(address, read)
     }
 
-    fn sampled<E>(&mut self, address: &Address, read: impl FnOnce() -> Result<Option<AccountInfo>, E>) -> Result<Option<AccountInfo>, E> {
+    /// The table's answer, the stack's on a fallback (installed as a fill
+    /// when the probe allows).
+    fn through<E>(&mut self, address: &Address, read: impl FnOnce() -> Result<Option<AccountInfo>, E>) -> Result<Option<AccountInfo>, E> {
         self.local.reads += 1;
-        let Some(reader) = self.reader else {
+        let Some(reader) = &self.reader else {
+            self.local.fallbacks[Reason::OffLineage.index()] += 1;
+            return read();
+        };
+        let table = self.read.table;
+        match table.lookup_hit(reader, address) {
+            Ok(hit) => {
+                self.local.hits += 1;
+                self.local.probed_hits += u64::from(hit.probed);
+                Ok(info_of(hit.answer))
+            }
+            Err((reason, probe)) => {
+                self.local.fallbacks[reason.index()] += 1;
+                let out = read();
+                if let (Ok(stack), Some(probe)) = (&out, probe)
+                    && table.fill(reader, address, probe, stack.as_ref())
+                {
+                    self.local.fills += 1;
+                }
+                out
+            }
+        }
+    }
+
+    /// The table and the stack both, compared; the stack's answer returned.
+    fn compared<E>(&mut self, address: &Address, read: impl FnOnce() -> Result<Option<AccountInfo>, E>) -> Result<Option<AccountInfo>, E> {
+        self.local.reads += 1;
+        let Some(reader) = &self.reader else {
             self.local.fallbacks[Reason::OffLineage.index()] += 1;
             return read();
         };
         let table = self.read.table;
         // The table first: a fill needs the bucket as it was before the
         // stack's read (design 2.3).
-        let looked = table.lookup(&reader, address);
+        let looked = table.lookup_hit(reader, address);
         let out = read();
         let Ok(stack) = &out else { return out };
         match looked {
-            Ok(answer) => {
-                if same(stack.as_ref(), answer) {
+            Ok(hit) => {
+                if same(stack.as_ref(), hit.answer) {
                     self.local.hits += 1;
+                    self.local.probed_hits += u64::from(hit.probed);
                 } else {
                     self.local.mismatches += 1;
-                    self.mismatch(address, &reader, stack.as_ref(), answer);
+                    self.mismatch(address, reader, stack.as_ref(), hit);
                 }
             }
             Err((reason, probe)) => {
                 self.local.fallbacks[reason.index()] += 1;
                 if let Some(probe) = probe
-                    && table.fill(&reader, address, probe, stack.as_ref())
+                    && table.fill(reader, address, probe, stack.as_ref())
                 {
                     self.local.fills += 1;
                 }
@@ -1427,24 +1594,44 @@ impl Shadow {
     }
 
     #[cold]
-    fn mismatch(&self, address: &Address, reader: &Reader, stack: Option<&AccountInfo>, table: Answer) {
-        if MISMATCHES_LOGGED.fetch_add(1, Ordering::Relaxed) >= MISMATCH_LOGS {
+    fn mismatch(&self, address: &Address, reader: &Reader, stack: Option<&AccountInfo>, hit: Hit) {
+        let verify = self.read.mode == Mode::Verify;
+        let limit = if verify { VERIFY_MISMATCH_LOGS } else { MISMATCH_LOGS };
+        if MISMATCHES_LOGGED.fetch_add(1, Ordering::Relaxed) >= limit {
             return;
         }
         let stack = stack.map(|info| (info.nonce, info.balance, info.code_hash));
         let slot = self.read.table.dump(address);
-        tracing::warn!(
-            target: "n42::flat_table",
-            %address,
-            role = self.read.anchor.role.name(),
-            anchor = reader.anchor,
-            anchor_hash = %self.read.anchor.hash,
-            floor = reader.floor,
-            ?stack,
-            ?table,
-            ?slot,
-            "flat table mismatch: the table's answer differs from the state stack's"
-        );
+        let (table, probed) = (hit.answer, hit.probed);
+        if verify {
+            tracing::error!(
+                target: "n42::flat_table",
+                %address,
+                role = self.read.anchor.role.name(),
+                anchor = reader.anchor,
+                anchor_hash = %self.read.anchor.hash,
+                floor = reader.floor,
+                probed,
+                ?stack,
+                ?table,
+                ?slot,
+                "flat table verify mismatch: the table's answer differs from the state stack's (the stack's is used)"
+            );
+        } else {
+            tracing::warn!(
+                target: "n42::flat_table",
+                %address,
+                role = self.read.anchor.role.name(),
+                anchor = reader.anchor,
+                anchor_hash = %self.read.anchor.hash,
+                floor = reader.floor,
+                probed,
+                ?stack,
+                ?table,
+                ?slot,
+                "flat table mismatch: the table's answer differs from the state stack's"
+            );
+        }
     }
 }
 
@@ -1453,6 +1640,7 @@ impl Drop for Shadow {
         let (s, c) = (&self.stats, &self.local);
         s.reads.fetch_add(c.reads, Ordering::Relaxed);
         s.hits.fetch_add(c.hits, Ordering::Relaxed);
+        s.probed_hits.fetch_add(c.probed_hits, Ordering::Relaxed);
         for (counter, n) in s.fallbacks.iter().zip(c.fallbacks) {
             if n > 0 {
                 counter.fetch_add(n, Ordering::Relaxed);
@@ -1858,6 +2046,115 @@ mod tests {
         assert!(checked > 3_000 && hits > checked / 4, "{hits} hits of {checked}");
     }
 
+    /// Reads `k` random accounts through a [`Shadow`] in `mode` at `anchor`
+    /// against the state there: the answer is always the state's.
+    fn check_reads(table: &'static FlatTable, mode: Mode, anchor: (u64, B256), states: &States, accounts: &[Address], rng: &mut Rng, k: usize, sum: &mut RunCounts) {
+        let run = ShadowRun::new(FlatRead { table, anchor: Anchor { number: anchor.0, hash: anchor.1, role: Role::Build }, mode, every: 1 });
+        {
+            let mut shadow = run.shadow();
+            for _ in 0..k {
+                let address = accounts[rng.below(accounts.len() as u64) as usize];
+                let truth = states[&anchor.1][&address].clone();
+                let got = shadow.read::<()>(&address, || Ok(truth.clone())).expect("the stack answers");
+                assert_eq!(got, truth, "{mode:?} {address} at {anchor:?}");
+            }
+        }
+        let c = run.counts();
+        sum.reads += c.reads;
+        sum.hits += c.hits;
+        sum.probed_hits += c.probed_hits;
+        sum.mismatches += c.mismatches;
+        sum.fills += c.fills;
+        for (out, n) in sum.fallbacks.iter_mut().zip(c.fallbacks) {
+            *out += n;
+        }
+    }
+
+    /// Stage 1's modes on a chain whose blocks are filed under builder
+    /// hashes and read by sealed ones (the child names each build), read
+    /// while each block's pass is running (before any part is finished,
+    /// after some puts, after every part) and after it: verify and on both
+    /// return the stack's answer every time, the table answers, and the
+    /// parent probe answers in parts the pass has not reached.
+    #[test]
+    fn verify_and_on_answer_as_the_stack_through_named_builds_and_running_passes() {
+        for mode in [Mode::Verify, Mode::On] {
+            let table: &'static FlatTable = Box::leak(Box::new(FlatTable::new(1 << 10).with_alias(no_alias)));
+            let mut rng = Rng(0xfeed_0000 + mode as u64);
+            let accounts: Vec<Address> = (0..96).map(addr).collect();
+            let mut states: States = HashMap::new();
+            states.insert(h(0), Arc::new(accounts.iter().map(|a| (*a, Some(info(0, 1_000)))).collect()));
+            let mut tip = (0u64, h(0));
+            let mut sum = RunCounts::default();
+            for n in 1..=200u64 {
+                let mut state = (*states[&tip.1]).clone();
+                let mut writes: HashMap<Address, Option<AccountInfo>> = HashMap::new();
+                for _ in 0..rng.below(24) {
+                    let address = accounts[rng.below(accounts.len() as u64) as usize];
+                    let value = random_value(&mut rng, state[&address].as_ref());
+                    state.insert(address, value.clone());
+                    writes.insert(address, value);
+                }
+                let writes: Arc<Vec<(Address, Option<AccountInfo>)>> = Arc::new(writes.into_iter().collect());
+                let (built, sealed) = (h(2_000_000 + n), h(3_000_000 + n));
+                states.insert(sealed, Arc::new(state));
+                let touched: Touched = {
+                    let writes = Arc::clone(&writes);
+                    Arc::new(move |a: &Address| writes.iter().any(|(w, _)| w == a))
+                };
+                let pass = table.begin_with(id(n, built, tip.1), Some(touched)).expect("a new block");
+                // The child's build names the parent before it reads.
+                table.name(built, sealed);
+                check_reads(table, mode, (n, sealed), &states, &accounts, &mut rng, 16, &mut sum);
+                for (address, value) in writes.iter().take(writes.len() / 2) {
+                    pass.put(address, value.as_ref());
+                }
+                check_reads(table, mode, (n, sealed), &states, &accounts, &mut rng, 16, &mut sum);
+                let parts = |_: usize, f: &mut dyn FnMut(&Address, Option<&AccountInfo>)| {
+                    for (address, value) in writes.iter() {
+                        f(address, value.as_ref());
+                    }
+                };
+                writer_pool().install(|| pass.write_parts(1, &parts));
+                check_reads(table, mode, (n, sealed), &states, &accounts, &mut rng, 16, &mut sum);
+                pass.finish();
+                check_reads(table, mode, (n, sealed), &states, &accounts, &mut rng, 16, &mut sum);
+                if n > 1 {
+                    check_reads(table, mode, tip, &states, &accounts, &mut rng, 8, &mut sum);
+                }
+                tip = (n, sealed);
+            }
+            assert_eq!(sum.mismatches, 0, "{mode:?}");
+            assert_eq!(table.totals().cuts.load(Ordering::Relaxed), 1, "{mode:?}: named builds never cut");
+            assert!(sum.hits > sum.reads / 2, "{mode:?}: {sum:?}");
+            assert!(sum.probed_hits > 0 && sum.fallbacks[Reason::Unwritten.index()] > 0, "{mode:?}: {sum:?}");
+        }
+    }
+
+    /// Two ways a bucket at the default table's load: the share of live
+    /// accounts that do not fit (a lookup that finds the bucket full of
+    /// others) is the Poisson overflow, under 1% at 2.03M accounts in 2^24
+    /// ways (a 0.24 bucket load), scaled down here to the same load.
+    #[test]
+    fn two_ways_at_a_quarter_bucket_load_lose_under_one_percent() {
+        let ways = 1usize << 18;
+        let live = ways * 2_030_000 / (1 << 24);
+        let table = FlatTable::new(ways);
+        let mut rng = Rng(0x0dd5);
+        let keys: Vec<Address> = (0..live)
+            .map(|_| {
+                let mut b = [0u8; 20];
+                b[..8].copy_from_slice(&rng.next().to_le_bytes());
+                b[8..16].copy_from_slice(&rng.next().to_le_bytes());
+                Address::from(b)
+            })
+            .collect();
+        absorb(&table, id(1, h(1), h(0)), &keys.iter().map(|k| (*k, Some(info(1, 1)))).collect::<Vec<_>>());
+        let lost = keys.iter().filter(|k| read(&table, 1, h(1), k) == Err(Reason::BucketFull)).count();
+        let share = lost as f64 / live as f64;
+        assert!(share < 0.012, "{lost} of {live} lost ({share:.4})");
+    }
+
     /// One writer absorbing a chain (with a sibling now and then) against
     /// readers that look up and fill at once, in a table small enough that
     /// they meet on buckets: no answer differs from the state's.
@@ -1988,7 +2285,7 @@ mod tests {
         let table: &'static FlatTable = Box::leak(Box::new(FlatTable::new(1 << 10)));
         let (x, y, z) = (addr(1), addr(2), addr(3));
         absorb(table, id(1, h(1), h(0)), &[(x, Some(info(1, 10))), (y, Some(info(1, 10)))]);
-        let run = ShadowRun::new(FlatRead { table, anchor: Anchor { number: 1, hash: h(1), role: Role::Build }, every: 1 });
+        let run = ShadowRun::new(FlatRead { table, anchor: Anchor { number: 1, hash: h(1), role: Role::Build }, mode: Mode::Shadow, every: 1 });
         {
             let mut shadow = run.shadow();
             let ok = |v: Option<AccountInfo>| move || Ok::<_, ()>(v);
@@ -2003,7 +2300,7 @@ mod tests {
         assert_eq!((c.reads, c.hits, c.mismatches, c.fills), (5, 2, 1, 1));
         assert_eq!(c.fallbacks[Reason::Empty.index()], 1);
         // Sampled one in four: the others never touch the table.
-        let quarter = ShadowRun::new(FlatRead { table, anchor: Anchor { number: 1, hash: h(1), role: Role::Import }, every: 4 });
+        let quarter = ShadowRun::new(FlatRead { table, anchor: Anchor { number: 1, hash: h(1), role: Role::Import }, mode: Mode::Shadow, every: 4 });
         {
             let mut shadow = quarter.shadow();
             for _ in 0..8 {
@@ -2012,7 +2309,7 @@ mod tests {
         }
         assert_eq!(quarter.counts().reads, 2);
         // Off the lineage: counted, never answered.
-        let off = ShadowRun::new(FlatRead { table, anchor: Anchor { number: 1, hash: h(77), role: Role::Build }, every: 1 });
+        let off = ShadowRun::new(FlatRead { table, anchor: Anchor { number: 1, hash: h(77), role: Role::Build }, mode: Mode::Shadow, every: 1 });
         {
             let mut shadow = off.shadow();
             let _ = shadow.read(&x, || Ok::<_, ()>(Some(info(1, 10))));

@@ -1791,7 +1791,7 @@ mod tests {
     /// a run without the shadow.
     #[test]
     fn the_flat_table_shadow_answers_as_the_parent_state() {
-        use crate::flat_table::{Anchor, BlockId, FlatRead, FlatTable, Role};
+        use crate::flat_table::{Anchor, BlockId, FlatRead, FlatTable, Mode, Role};
         let c = prague(true);
         let env = prague_env(&c);
         let table: &'static FlatTable = Box::leak(Box::new(FlatTable::new(1 << 12)));
@@ -1816,8 +1816,12 @@ mod tests {
         };
         let results = |run: &ParallelRun<Config>| run.executed.iter().map(|e| (e.index, format!("{:?}", e.result))).collect::<Vec<_>>();
         let plain = DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("Osaka has the path");
+        let read_with = |hash: B256, mode: Mode| {
+            let flat = FlatRead { table, anchor: Anchor { number: 4, hash, role: Role::Build }, mode, every: 1 };
+            DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("Osaka has the path").with_flat(Some(flat))
+        };
         let shadowed = |hash: B256| {
-            let flat = FlatRead { table, anchor: Anchor { number: 4, hash, role: Role::Build }, every: 1 };
+            let flat = FlatRead { table, anchor: Anchor { number: 4, hash, role: Role::Build }, mode: Mode::Shadow, every: 1 };
             DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("Osaka has the path").with_flat(Some(flat))
         };
         let reference = run(&plain);
@@ -1839,6 +1843,17 @@ mod tests {
         let off = run(&shadowed(B256::with_last_byte(0x45)));
         assert_eq!(results(&off), results(&reference));
         assert_eq!(count(&totals.hits), before);
+        // Stage 1: verify compares every read and returns the stack's; on
+        // returns the table's where it answers. Both run as the stack does.
+        for mode in [Mode::Verify, Mode::On, Mode::On] {
+            let hits = count(&totals.hits);
+            let read = run(&read_with(parent_hash, mode));
+            assert_eq!(results(&read), results(&reference), "{mode:?}");
+            assert_eq!(count(&totals.mismatches), 0, "{mode:?}");
+            assert!(count(&totals.hits) > hits, "{mode:?} answers from the table");
+            let off = run(&read_with(B256::with_last_byte(0x45), mode));
+            assert_eq!(results(&off), results(&reference), "{mode:?} off the lineage");
+        }
     }
 
     #[test]

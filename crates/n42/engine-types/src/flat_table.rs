@@ -1186,7 +1186,11 @@ impl Drop for Pass<'_> {
 /// The writer passes' pool (`n42-flat-{i}`, `N42_FLAT_TABLE_THREADS`,
 /// default 16): its own threads, so a pass never queues behind the build
 /// pool's batches (the child of the block being written is building on the
-/// build pool by then).
+/// build pool by then). Its threads go to the core layout's background set
+/// at the background priority, as the merge pool's do; before, nothing
+/// placed them: rayon starts a pool's threads from the thread that first
+/// asks for it, so they inherited the CPU mask of the build thread that
+/// filed the first block, and ran wherever that thread could.
 pub fn writer_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -1194,6 +1198,7 @@ pub fn writer_pool() -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("n42-flat-{i}"))
+            .start_handler(|_| n42_core_layout::background_thread())
             .build()
             .expect("the flat table's writer pool")
     })

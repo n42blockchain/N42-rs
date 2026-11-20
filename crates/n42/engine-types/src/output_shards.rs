@@ -2104,6 +2104,44 @@ impl FrozenShards {
     }
 
 
+    /// Every account of the output with its final value (the one
+    /// [`Self::read_account`] gives), each once, one task a shard on `pool`:
+    /// the flat table's writer pass (`crate::flat_table`).
+    pub fn par_for_each_final(&self, pool: &rayon::ThreadPool, f: &(dyn Fn(&Address, &BundleAccount) + Sync)) {
+        use rayon::prelude::*;
+        if let Some(early) = &self.early {
+            pool.install(|| {
+                early.parts.par_iter().for_each(|part| {
+                    for address in part.index.keys() {
+                        if let Some(account) = early.account(address) {
+                            f(address, &account);
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        if let Some(indexed) = &self.indexed {
+            pool.install(|| {
+                indexed.index.par_iter().for_each(|shard| {
+                    for address in shard.keys() {
+                        if let Some(account) = indexed.get(address) {
+                            f(address, account);
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        pool.install(|| {
+            self.shards.par_iter().for_each(|shard| {
+                for (address, account) in &shard.state {
+                    f(address, account);
+                }
+            });
+        });
+    }
+
     /// The block's one `BundleState`: the shards' accounts with `residual` --
     /// what the block's executor changed after the batches, merged and taken
     /// with its reverts -- laid over them, and the shards' reverts appended

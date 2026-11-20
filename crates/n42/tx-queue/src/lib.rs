@@ -1551,6 +1551,8 @@ struct BodySlot {
     body: Option<PreparedBody>,
     /// The hook's own time.
     made_us: u64,
+    /// The hook has run (with or without a body).
+    done: bool,
 }
 
 /// What a build found of its plan's prepared body
@@ -5382,6 +5384,7 @@ impl<T: PoolTransaction> TxQueue<T> {
             let mut slot = slot.lock();
             slot.body = body;
             slot.made_us = made_us;
+            slot.done = true;
         }
     }
 
@@ -7554,13 +7557,29 @@ impl<T: PoolTransaction> QueueBest<T> {
     /// the plan was used whole, once. [`PreparedBodyTake::Late`] when the
     /// hook had not finished.
     pub fn take_prepared_body(&mut self) -> PreparedBodyTake {
-        let Some(slot) = self.prepared_body.take() else { return PreparedBodyTake::None };
-        let mut slot = slot.lock();
-        match slot.body.take() {
-            Some(body) => PreparedBodyTake::Ready(body, slot.made_us),
-            None => PreparedBodyTake::Late,
+        self.take_prepared_body_within(std::time::Duration::ZERO).0
+    }
+
+    /// [`Self::take_prepared_body`], waiting up to `bound` for a body the
+    /// hook is still making (polled every 50 us; a hook that ends without a
+    /// body ends the wait). Returns the take and the time waited, us. A zero
+    /// `bound` is the plain take.
+    pub fn take_prepared_body_within(&mut self, bound: std::time::Duration) -> (PreparedBodyTake, u64) {
+        let Some(slot) = self.prepared_body.take() else { return (PreparedBodyTake::None, 0) };
+        let at = std::time::Instant::now();
+        loop {
+            let mut held = slot.lock();
+            if let Some(body) = held.body.take() {
+                return (PreparedBodyTake::Ready(body, held.made_us), at.elapsed().as_micros() as u64);
+            }
+            if held.done || at.elapsed() >= bound {
+                return (PreparedBodyTake::Late, at.elapsed().as_micros() as u64);
+            }
+            drop(held);
+            std::thread::sleep(std::time::Duration::from_micros(50));
         }
     }
+
 
     /// A frame build's planned frames not yet handed out, all at once, in
     /// plan order: each frame's shared transactions and the range of them

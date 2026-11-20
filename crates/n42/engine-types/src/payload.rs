@@ -912,6 +912,36 @@ fn plain_transfer_key<P: PoolTransaction<Consensus = TransactionSigned>>(
 }
 
 
+/// `N42_LATE_KEYS_PARALLEL=1` (default off): a build that makes its own
+/// transfer keys -- no plan body, or the body was late -- makes them on the
+/// build pool instead of one thread (FT4: ~26 ms for 200k candidates
+/// serially on 166 of 789 builds).
+fn late_keys_parallel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_LATE_KEYS_PARALLEL", false))
+}
+
+/// Below this many candidates the keys are made on the build's thread.
+const LATE_KEYS_PARALLEL_MIN: usize = 4096;
+
+/// The candidates' transfer keys, in candidate order, `None` when one is not
+/// a plain transfer the parallel step takes ([`plain_transfer_key`] under
+/// gov5's Amsterdam execution, [`transfer_key`] otherwise): on this thread,
+/// or with `parallel` on the build pool (the same keys either way).
+fn candidate_keys<P: PoolTransaction<Consensus = TransactionSigned>>(
+    cands: &[Arc<reth_transaction_pool::ValidPoolTransaction<P>>],
+    any_gas: bool,
+    parallel: bool,
+) -> Option<Vec<(alloy_primitives::Address, alloy_primitives::Address)>> {
+    let key = |tx: &Arc<reth_transaction_pool::ValidPoolTransaction<P>>| if any_gas { plain_transfer_key(tx) } else { transfer_key(tx) };
+    if parallel {
+        use rayon::prelude::*;
+        crate::parallel_transfer::build_pool().install(|| cands.par_iter().with_min_len(1024).map(key).collect())
+    } else {
+        cands.iter().map(key).collect()
+    }
+}
+
 /// The plan-ahead hook's work on evm2 (`N42_PLAN_AHEAD_BODY=1`, F5c): the
 /// candidates in plan order, their transfer keys and hashes and the
 /// partition at the beneficiary this node builds for, made on the plan
@@ -937,10 +967,16 @@ fn make_prepared_build<P: PoolTransaction<Consensus = TransactionSigned>>(
     if cands.is_empty() {
         return None;
     }
+    let mut phases = crate::frame_blocks::BodyPhases { cands_us: at.elapsed().as_micros() as u64, ..Default::default() };
+    let step = std::time::Instant::now();
     let keys = pool.install(|| cands.par_iter().map(|tx| transfer_key(tx)).collect::<Option<Vec<_>>>())?;
+    phases.keys_us = step.elapsed().as_micros() as u64;
+    let step = std::time::Instant::now();
     #[allow(clippy::type_complexity)]
     let (transactions, (senders, hashes)): (Vec<TransactionSigned>, (Vec<alloy_primitives::Address>, Vec<B256>)) = pool
         .install(|| cands.par_iter().with_min_len(1024).map(|tx| (pooled_consensus(tx).clone(), (tx.sender(), *tx.hash()))).unzip());
+    phases.txs_us = step.elapsed().as_micros() as u64;
+    let step = std::time::Instant::now();
     // The candidates' block bytes for the byte budget, on the plan body's
     // pool beside the rest: the build then checks one sum, not each one.
     let bytes = pool.install(|| {
@@ -950,14 +986,19 @@ fn make_prepared_build<P: PoolTransaction<Consensus = TransactionSigned>>(
             .map(|tx| crate::byte_budget::payload_size(PoolTransaction::encoded_length(&tx.transaction)))
             .sum::<usize>()
     });
+    phases.bytes_us = step.elapsed().as_micros() as u64;
+    let step = std::time::Instant::now();
     let groups = crate::frame_blocks::noted_beneficiary().and_then(|beneficiary| {
         crate::parallel_transfer::partition_by_sender(&keys, beneficiary).ok().map(|groups| (beneficiary, groups))
     });
+    phases.groups_us = step.elapsed().as_micros() as u64;
+    let step = std::time::Instant::now();
     // `N42_PLAN_AHEAD_PARTS=1`: the body's frame layout and transactions
     // root, found here with the plan rather than at the seal.
     let root_ahead = (crate::frame_blocks::plan_ahead_parts() && crate::frame_blocks::active())
         .then(|| pool.install(|| crate::frame_blocks::root_ahead(plan, &hashes)))
         .flatten();
+    phases.root_us = step.elapsed().as_micros() as u64;
     Some(crate::frame_blocks::PreparedBuild {
         segments: segments.to_vec(),
         cands,
@@ -969,6 +1010,7 @@ fn make_prepared_build<P: PoolTransaction<Consensus = TransactionSigned>>(
         bytes,
         made_us: at.elapsed().as_micros() as u64,
         root_ahead,
+        phases,
     })
 }
 
@@ -1940,6 +1982,8 @@ where
     let mut evm2_prepared_us = 0u64;
     let mut evm2_prepared_miss: String = String::from("none");
     let mut evm2_keys_us = 0u64;
+    let mut evm2_keys_parallel = false;
+    let mut plan_body_phases = crate::frame_blocks::BodyPhases::default();
     let mut evm2_shards_new_us = 0u64;
     let mut evm2_setup_us = 0u64;
     let mut evm2_fees_us = 0u64;
@@ -2284,6 +2328,7 @@ where
             None;
         let (keys, groups) = match prepared {
             Some(mut made) => {
+                plan_body_phases = made.phases;
                 let groups = made.groups.take().filter(|(at, _)| *at == beneficiary).map(|(_, groups)| groups);
                 if made.transactions.len() == cands.len() {
                     prepared_body = Some((
@@ -2300,11 +2345,10 @@ where
                 // Amsterdam: a creating transfer needs more than 21,000
                 // (EIP-8037), so the batches take plain transfers of any gas
                 // limit there and check what each used.
-                let keys = if amsterdam_rules.is_some() {
-                    cands.iter().map(|tx| plain_transfer_key(tx)).collect::<Option<Vec<_>>>()
-                } else {
-                    cands.iter().map(|tx| transfer_key(tx)).collect::<Option<Vec<_>>>()
-                };
+                // `N42_LATE_KEYS_PARALLEL=1`: on the build pool when there
+                // are enough of them (the late-body build's 26 ms pass).
+                evm2_keys_parallel = late_keys_parallel() && cands.len() >= LATE_KEYS_PARALLEL_MIN;
+                let keys = candidate_keys(&cands, amsterdam_rules.is_some(), evm2_keys_parallel);
                 evm2_keys_us = keys_at.elapsed().as_micros() as u64;
                 (keys, None)
             }
@@ -3984,6 +4028,14 @@ where
                     // the call, us; the hand-off noted as a whole take.
                     plan_body = select_times.body_ahead,
                     plan_body_us = select_times.body_ahead_us,
+                    plan_body_wait_us = select_times.body_wait_us,
+                    plan_body_cands_us = plan_body_phases.cands_us,
+                    plan_body_keys_us = plan_body_phases.keys_us,
+                    plan_body_txs_us = plan_body_phases.txs_us,
+                    plan_body_bytes_us = plan_body_phases.bytes_us,
+                    plan_body_groups_us = plan_body_phases.groups_us,
+                    plan_body_root_us = plan_body_phases.root_us,
+                    evm2_keys_parallel,
                     prep_from_plan,
                     exec_prepared_groups,
                     whole_take_noted,
@@ -6171,6 +6223,56 @@ mod plan_body_evm2_tests {
         out
     }
 
+    /// A late-body build's own keys (`N42_LATE_KEYS_PARALLEL=1`): on the
+    /// build pool they are the keys the serial pass makes and the keys the
+    /// plan's body carries, in the same order.
+    #[test]
+    fn late_keys_on_the_build_pool_are_the_prepared_and_the_serial_keys() {
+        let segments = frames(40, 200, 10_000);
+        let mut plan = n42_tx_queue::FramePlan::default();
+        for (txs, taken) in &segments {
+            let frame_hashes: Vec<B256> = txs.iter().map(|tx| *tx.hash()).collect();
+            plan.frames.push(n42_tx_queue::PlannedFrame { id: n42_tx_types::frame_root(&frame_hashes), len: txs.len(), taken: *taken });
+            plan.push_hashes(Arc::from(frame_hashes), *taken);
+        }
+        let cands: Vec<Cand> = segments.iter().flat_map(|(txs, taken)| txs[..*taken].to_vec()).collect();
+        assert!(cands.len() >= LATE_KEYS_PARALLEL_MIN);
+        let serial = candidate_keys(&cands, false, false).expect("transfers");
+        let parallel = candidate_keys(&cands, false, true).expect("transfers");
+        let prepared = make_prepared_build(&segments, &plan).expect("every candidate a transfer");
+        assert_eq!(parallel, serial);
+        assert_eq!(prepared.keys, serial);
+        assert_eq!(candidate_keys(&cands, true, true), candidate_keys(&cands, true, false));
+        // One candidate that is not a plain transfer refuses the whole set
+        // either way.
+        let mut odd = cands.clone();
+        let tx = TxAltSig {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 10_000_000_000,
+            gas_limit: 50_000,
+            to: address(7),
+            value: U256::from(1u64),
+            input: Bytes::new(),
+            access_list: Default::default(),
+            alg_type: ALG_ED25519,
+            pubkey: Bytes::copy_from_slice(&[9u8; 32]),
+        };
+        let envelope = N42TxEnvelope::AltSig(AltSigTx::new(tx, Bytes::copy_from_slice(&[0u8; 64])));
+        let encoded = alloy_eips::eip2718::Encodable2718::encode_2718_len(&envelope);
+        odd[17] = Arc::new(ValidPoolTransaction {
+            transaction: crate::N42PooledTransaction::new(Recovered::new_unchecked(envelope, address(9)), encoded),
+            transaction_id: TransactionId::new(SenderId::from(9_999u64), 0),
+            propagate: false,
+            timestamp: std::time::Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        });
+        assert_eq!(candidate_keys(&odd, false, true), None);
+        assert_eq!(candidate_keys(&odd, false, false), None);
+    }
+
     /// 200,000 transfers (400 senders of 500, recipients from 2,000,000):
     /// the hook's whole cost on the plan body's pool (off the build), against
     /// what the build does on its own thread without it -- the keys, the
@@ -6206,6 +6308,7 @@ mod plan_body_evm2_tests {
             let at = std::time::Instant::now();
             let made = make_prepared_build(&segments, &plan).expect("every candidate a transfer");
             hook.push(at.elapsed().as_micros());
+            eprintln!("plan_body_prep_bound body phases: {:?}", made.phases);
             assert_eq!(made.cands.len(), cands.len());
             assert!(made.groups.is_some());
             drop(made);

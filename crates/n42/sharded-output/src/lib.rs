@@ -38,6 +38,18 @@ pub trait ShardedState: Send + Sync + 'static {
     fn shard_accounts(&self) -> usize;
     /// Every account the shards hold, each address once.
     fn for_each_shard_account(&self, f: &mut dyn FnMut(&Address, &BundleAccount));
+    /// How many disjoint parts [`Self::for_each_part_account`] walks the
+    /// accounts in (one by default).
+    fn parts(&self) -> usize {
+        1
+    }
+    /// The accounts of part `part`: the parts are disjoint and together hold
+    /// every account once (by default part 0 is all of them).
+    fn for_each_part_account(&self, part: usize, f: &mut dyn FnMut(&Address, &BundleAccount)) {
+        if part == 0 {
+            self.for_each_shard_account(f);
+        }
+    }
 }
 
 /// A registered shard set.

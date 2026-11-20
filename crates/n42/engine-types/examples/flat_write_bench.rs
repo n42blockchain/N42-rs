@@ -12,7 +12,14 @@
 //!
 //! ```text
 //! cargo run --release -p n42-engine-types --example flat_write_bench -- [accounts] [threads] [blocks]
+//! cargo run --release -p n42-engine-types --example flat_write_bench -- capacity [live] [accounts]
 //! ```
+//!
+//! `capacity`: the overflow at 2^22, 2^23 and 2^24 ways. A pool of `live`
+//! accounts (default 2,030,000, the fleet7 bench's), blocks of `accounts`
+//! (default 190,000) drawn from it at random and written; after a warm-up,
+//! each block's accounts are looked up at the tip before it is written, and
+//! the share the table lost to a full bucket is reported.
 #![allow(missing_docs)]
 
 use alloy_primitives::{Address, U256};
@@ -49,7 +56,57 @@ fn stats(name: &str, mut us: Vec<u64>, accounts: usize) {
     );
 }
 
+fn capacity(live: usize, accounts: usize) {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let pool: Vec<Address> = (0..live)
+        .map(|_| {
+            let mut bytes = [0u8; 20];
+            bytes[..8].copy_from_slice(&rng.next().to_le_bytes());
+            bytes[8..16].copy_from_slice(&rng.next().to_le_bytes());
+            bytes[16..].copy_from_slice(&rng.next().to_le_bytes()[..4]);
+            Address::from(bytes)
+        })
+        .collect();
+    println!("capacity: {live} live accounts, {accounts} a block, 40 warm-up blocks, 20 measured");
+    for log2 in [22u32, 23, 24] {
+        let table = FlatTable::new(1 << log2);
+        let (mut looked, mut found, mut full) = (0u64, 0u64, 0u64);
+        for n in 1..=60u64 {
+            let block_keys: Vec<Address> = (0..accounts).map(|_| pool[(rng.next() % live as u64) as usize]).collect();
+            if n > 40 {
+                let reader = table.open(n - 1, hash(n - 1)).expect("the tip");
+                for key in &block_keys {
+                    looked += 1;
+                    match table.lookup(&reader, key) {
+                        Ok(_) => found += 1,
+                        Err((n42_engine_types::flat_table::Reason::BucketFull, _)) => full += 1,
+                        Err(_) => {}
+                    }
+                }
+            }
+            let pass = table.begin(block(n)).expect("contiguous");
+            let info = AccountInfo { nonce: 1, balance: U256::from(n), ..Default::default() };
+            for key in &block_keys {
+                pass.put(key, Some(&info));
+            }
+            pass.finish();
+        }
+        println!(
+            "  2^{log2} ways (load {:.2} a bucket): found {:.2}%, bucket_full {:.2}%, other {:.2}%",
+            live as f64 / (1u64 << (log2 - 1)) as f64,
+            100.0 * found as f64 / looked as f64,
+            100.0 * full as f64 / looked as f64,
+            100.0 * (looked - found - full) as f64 / looked as f64
+        );
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("capacity") {
+        let args: Vec<usize> = std::env::args().skip(2).filter_map(|a| a.parse().ok()).collect();
+        capacity(args.first().copied().unwrap_or(2_030_000), args.get(1).copied().unwrap_or(190_000));
+        return;
+    }
     let args: Vec<usize> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let accounts = args.first().copied().unwrap_or(190_000);
     let threads = args.get(1).copied().unwrap_or(16);

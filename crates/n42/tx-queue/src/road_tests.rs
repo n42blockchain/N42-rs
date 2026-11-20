@@ -701,3 +701,76 @@ fn the_debt_sweep_switch_off_takes_nothing() {
     assert!(txs.is_empty() && plan.frames.is_empty());
     assert_eq!(q.road_stats().debt_sweeps, 0);
 }
+
+/// One build with the continuous preparation (`N42_PLAN_AHEAD_WAIT_MS`)
+/// starting after it, every transaction taken, and the plan's body if one
+/// was handed over (waited for up to 2 s).
+fn build_continuous(
+    queue: &TxQueue<EthPooledTransaction>,
+    parent: B256,
+    txs: u64,
+) -> (Vec<Tx>, FrameSelectTimes, Option<Vec<(Address, u64)>>) {
+    let (mut best, _plan, times) = queue.frames_for_build_ahead(parent, txs * TX_GAS, SelectMode::Parallel, true);
+    let body = match best.take_prepared_body_within(std::time::Duration::from_secs(2)).0 {
+        PreparedBodyTake::Ready(body, _) => body.downcast::<Vec<(Address, u64)>>().ok().map(|boxed| *boxed),
+        _ => None,
+    };
+    let taken: Vec<Tx> = best.by_ref().collect();
+    drop(best);
+    (taken, times, body)
+}
+
+/// `N42_PLAN_AHEAD_ROAD_RETRY`: a continuously prepared plan left short at
+/// the take is filled by frames admitted to the road afterwards (the road
+/// bypasses the frame index, whose insert count was the only retry), its
+/// body made once, for the full plan, and the next build takes both with
+/// no timed-out wait and no top-up. Without the switch the same build
+/// waits out the whole wait and tops the plan up itself, without a body.
+#[test]
+fn a_short_continuous_plan_is_filled_from_road_arrivals() {
+    for retry in [false, true] {
+        let q = queue(RoadMode::On).with_plan_ahead_wait(if retry { 2_000 } else { 60 }).with_plan_ahead_road_retry(retry, 2_000);
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hook_calls);
+        q.set_plan_ahead_hook(Arc::new(move |segments: &[(FrameTxs<EthPooledTransaction>, usize)], _plan: &FramePlan| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let all: Vec<Tx> = segments.iter().flat_map(|(txs, taken)| txs[..*taken].to_vec()).collect();
+            Some(Box::new(pairs(&all)) as PreparedBody)
+        }));
+        // Rounds 0-1 of 100 senders in frames of 50: four frames on the road.
+        flood(&q, 100, 0, 2, 50);
+        let (first, _, _) = build_continuous(&q, block_hash(0), 150);
+        assert_eq!(first.len(), 150, "retry {retry}");
+        // The one frame left is planned for the next build: short.
+        let at = std::time::Instant::now();
+        while q.lock_inner_quiet().prepared.is_none() {
+            assert!(at.elapsed() < std::time::Duration::from_secs(2), "retry {retry}: no plan prepared");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let parent = commit(&q, block_hash(0), 1, &first);
+        // Two more rounds arrive, on the road only.
+        flood(&q, 100, 2, 2, 50);
+        assert_eq!(q.frames_indexed(), 0, "retry {retry}: the road bypasses the index");
+        if retry {
+            let at = std::time::Instant::now();
+            while !q.lock_inner_quiet().prepared.as_ref().is_some_and(|p| p.full(150 * TX_GAS)) {
+                assert!(at.elapsed() < std::time::Duration::from_secs(2), "the short plan was never filled");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let (second, times, body) = build_continuous(&q, parent, 150);
+        assert_eq!(second.len(), 150, "retry {retry}");
+        if retry {
+            assert!(!times.ahead_wait_timeout, "{times:?}");
+            assert_eq!(times.ahead, 1, "{times:?}");
+            assert_eq!(body.as_deref(), Some(pairs(&second).as_slice()), "the body is the full plan's");
+            // One body for the second build's plan: the short plan had none.
+            assert_eq!(hook_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        } else {
+            assert!(times.ahead_wait_timeout, "{times:?}");
+            assert_eq!(times.ahead, 2, "{times:?}");
+            assert!(body.is_none());
+        }
+        assert_chain_valid(&[first, second]);
+    }
+}

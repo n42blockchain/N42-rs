@@ -2364,7 +2364,9 @@ where
             evm2_setup_us = exec_at.elapsed().as_micros().saturating_sub(u128::from(evm2_shards_new_us)) as u64;
             // The batches apply plain transfers straight to their accounts
             // (F5g10) unless `N42_BATCH_DIRECT_TRANSFER=0`.
-            let direct = crate::direct_transfer::DirectTransfers::for_env(&group_env, crate::direct_transfer::shape_of);
+            let direct = crate::direct_transfer::DirectTransfers::for_env(&group_env, crate::direct_transfer::shape_of).map(|direct| {
+                direct.with_flat(crate::flat_table::flat_read(parent_header.number, parent_header.hash(), crate::flat_table::Role::Build))
+            });
             // The batches count the block's gas and fees as they execute (a
             // candidate's tip read beside its conversion, while it is hot),
             // as the revm-era step's `tip_of` did: no pass over the executed

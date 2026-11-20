@@ -127,7 +127,9 @@ pub fn select<T: reth_transaction_pool::PoolTransaction>(
             // made with it; its candidates are these segments' transactions,
             // already cloned, when the segments are the ones it was made from.
             if times.ahead == 1 && plan_ahead_body_wanted() {
-                match best.take_prepared_body() {
+                let (take, waited_us) = best.take_prepared_body_within(plan_body_wait());
+                times.body_wait_us = waited_us;
+                match take {
                     n42_tx_queue::PreparedBodyTake::Ready(body, made_us) => {
                         times.body_ahead_us = made_us;
                         match body.downcast::<PreparedBuild<T>>() {
@@ -260,6 +262,16 @@ pub fn plan_ahead_body() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_PLAN_AHEAD_BODY", false))
 }
 
+/// `N42_PLAN_BODY_WAIT_US` (default 0, the old behaviour): a build whose
+/// plan's body the hook is still making waits up to this long for it before
+/// making its own (`PreparedBodyTake::Late`). The body is due a few ms
+/// after the request (FT4: made in 21 ms p50 / 24.6 p90), and a late build
+/// pays its keys, partition, transactions root and body inline.
+pub fn plan_body_wait() -> std::time::Duration {
+    static WAIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| std::time::Duration::from_micros(n42_env::parse::<u64>("N42_PLAN_BODY_WAIT_US", 0)))
+}
+
 /// Whether the build asks for the plan's prepared body: the switch and every
 /// switch it stands on.
 pub fn plan_ahead_body_wanted() -> bool {
@@ -313,6 +325,28 @@ pub struct PreparedBuild<T: reth_transaction_pool::PoolTransaction> {
     /// ([`root_ahead`]); the seal takes it when it seals exactly these
     /// hashes on that plan ([`seal_root_carried`]).
     pub root_ahead: Option<RootAhead>,
+    /// Where the hook's time went.
+    pub phases: BodyPhases,
+}
+
+/// Where a plan-ahead body's making went, us: the candidates cloned out of
+/// the frames, their transfer keys, the body's transactions with their
+/// senders and hashes, their bytes, the partition at the beneficiary and
+/// the transactions root ahead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodyPhases {
+    /// The candidates out of the frames.
+    pub cands_us: u64,
+    /// Their transfer keys.
+    pub keys_us: u64,
+    /// The body's transactions, senders and hashes.
+    pub txs_us: u64,
+    /// The candidates' block bytes.
+    pub bytes_us: u64,
+    /// The partition by sender.
+    pub groups_us: u64,
+    /// The transactions root ahead (`N42_PLAN_AHEAD_PARTS=1`).
+    pub root_us: u64,
 }
 
 impl<T: reth_transaction_pool::PoolTransaction> std::fmt::Debug for PreparedBuild<T> {
@@ -491,6 +525,9 @@ pub struct SelectTimes {
     pub body_ahead: u8,
     /// The prepared body's making time (the hook's), us.
     pub body_ahead_us: u64,
+    /// `N42_PLAN_BODY_WAIT_US`: how long the build waited for a body the
+    /// hook was still making, us.
+    pub body_wait_us: u64,
 }
 
 std::thread_local! {
@@ -519,6 +556,7 @@ std::thread_local! {
             bulk_us: 0,
             body_ahead: 0,
             body_ahead_us: 0,
+            body_wait_us: 0,
         })
     };
 }

@@ -1140,8 +1140,11 @@ fn run_pass(pass: Pass<'_>, source: &'static str, began: std::time::Instant, beg
     log_write(&block, source, at.elapsed(), times, PassTimes { queue_us, begin_wait_us }, cut, table);
 }
 
+/// A writer pass's sink for one part's accounts.
+type Emit<'e> = &'e mut dyn FnMut(&Address, Option<&AccountInfo>);
+
 /// The parts of a frozen shard set under a residual that wins over it.
-fn sharded_parts<'a>(shards: &'a crate::output_shards::FrozenShards, residual: &'a BundleState) -> (usize, impl Fn(usize, &mut dyn FnMut(&Address, Option<&AccountInfo>)) + Sync + 'a) {
+fn sharded_parts<'a>(shards: &'a crate::output_shards::FrozenShards, residual: &'a BundleState) -> (usize, impl Fn(usize, Emit<'_>) + Sync + 'a) {
     let count = shards.final_parts();
     (count + 1, move |part: usize, f: &mut dyn FnMut(&Address, Option<&AccountInfo>)| {
         if part < count {

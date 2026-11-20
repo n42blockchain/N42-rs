@@ -7,8 +7,11 @@
 //! An address-keyed array of two-way buckets, one 64-byte way an account,
 //! holding the account's nonce and balance at two heights of one chain (the
 //! table's lineage). A block's post-state is written into it where the block's
-//! output is final ([`absorb_sharded`] at the leader's filing,
-//! [`absorb_bundle`] at the follower's published output). The direct-transfer
+//! output is final ([`absorb_filed_shards`] at the leader's filing,
+//! [`absorb_filed_output`] at the follower's published output): the filing
+//! site puts the block on the lineage, the table's own pool writes its ways
+//! in 64 parts, and a reader anchored on the block reads each part once it
+//! is finished ([`Reason::Unwritten`] before). The direct-transfer
 //! path's parent reads are still answered by the state stack; with
 //! `N42_FLAT_TABLE=shadow` one read in `N42_FLAT_TABLE_SAMPLE` is also answered
 //! here and compared ([`Shadow`]). The stack's answer is always the one used.
@@ -16,7 +19,9 @@
 //! Correctness rests on three rules, each a fallback to the stack, never a
 //! guess:
 //! - a reader whose anchor (the parent it reads at, by number and hash) is not
-//!   on the lineage does not use the table;
+//!   on the lineage does not use the table (a build filed under its builder's
+//!   hash is known by its sealed hash once the child's build names the pair,
+//!   [`FlatTable::name`], or its rename is noted, `crate::chain_alias`);
 //! - a block absorbed above the tip on a parent that is not the tip (the
 //!   child of an abandoned own block's replacement or of a sibling, a block
 //!   after one the engine imported by its own path, a restart) cuts the
@@ -97,6 +102,11 @@ const NONCE_BITS: u64 = (1 << 62) - 1;
 const DELTA_BITS: u64 = (1 << 30) - 1;
 const SEQ_ONE: u64 = 1 << 32;
 const RING: usize = 64;
+/// The parts a writer pass publishes its progress in: bucket ranges, one bit
+/// each of [`FlatTable`]'s `done` word.
+const CHUNKS: usize = 64;
+/// How many puts ahead the writer prefetches a bucket.
+const PREFETCH: usize = 16;
 
 /// A version's flags: the account does not exist.
 const ABSENT: u64 = 1;
@@ -116,15 +126,26 @@ pub enum Reason {
     OlderThanPrev,
     /// The anchor is not on the lineage (or the lineage was cut since).
     OffLineage,
+    /// The account's way was written before the last cut (below the floor).
+    Stale,
     /// The account's version says it is not representable in a way.
     NotRepresentable,
-    /// The bucket is full of other accounts.
-    Collision,
-    /// The bucket has room but does not hold the account.
+    /// The account is not in the table and both ways of its bucket hold
+    /// live versions of other accounts (never written, or evicted): a
+    /// capacity miss, not a tag collision -- a 64-bit tag does not collide.
+    BucketFull,
+    /// The bucket has room (an empty way, or one written before the last
+    /// cut) but does not hold the account.
     Empty,
     /// A writer held the bucket through every retry.
     Busy,
+    /// The anchor's own writer pass is still running and has not reached
+    /// the account's part of the table yet.
+    Unwritten,
 }
+
+/// How many [`Reason`]s there are.
+pub const REASONS: usize = 8;
 
 impl Reason {
     const fn index(self) -> usize {
@@ -136,10 +157,12 @@ impl Reason {
         match self {
             Self::OlderThanPrev => "older_than_prev",
             Self::OffLineage => "off_lineage",
+            Self::Stale => "stale",
             Self::NotRepresentable => "not_representable",
-            Self::Collision => "collision",
+            Self::BucketFull => "bucket_full",
             Self::Empty => "empty",
             Self::Busy => "busy",
+            Self::Unwritten => "unwritten",
         }
     }
 }
@@ -266,7 +289,14 @@ struct Lineage {
     blocks: std::collections::VecDeque<(u64, B256)>,
     /// The highest height any version was ever written at.
     high: Option<u64>,
+    /// `(built, sealed)`: the hash a build was given by its builder and the
+    /// one consensus sealed it with, as the child's build names them
+    /// ([`FlatTable::name`]); newest last, [`NAMES`] kept.
+    names: std::collections::VecDeque<(B256, B256)>,
 }
+
+/// Build names kept: a build is named within a block of being filed.
+const NAMES: usize = 16;
 
 impl Lineage {
     /// The hash the lineage holds at `number`.
@@ -280,7 +310,14 @@ impl Lineage {
     /// consensus sealed the build with (`alias`: the build's tree renamed,
     /// `crate::chain_alias`).
     fn holds(&self, number: u64, hash: B256, alias: fn(B256) -> Option<B256>) -> bool {
-        self.at(number).is_some_and(|held| held == hash || alias(held) == Some(hash))
+        self.at(number).is_some_and(|held| self.same_block(held, hash, alias))
+    }
+
+    /// Whether `held` (the hash a block was filed under) and `hash` name one
+    /// block: the same hash, the build's rename (`alias`), or the pair the
+    /// child's build named.
+    fn same_block(&self, held: B256, hash: B256, alias: fn(B256) -> Option<B256>) -> bool {
+        held == hash || self.names.iter().any(|&(built, sealed)| built == held && sealed == hash) || alias(held) == Some(hash)
     }
 
     fn tip(&self) -> Option<(u64, B256)> {
@@ -309,7 +346,15 @@ pub struct FlatTable {
     lineage: Mutex<Lineage>,
     /// Where a build filed under its builder's hash was renamed to.
     alias: fn(B256) -> Option<B256>,
-    absorbing: Mutex<()>,
+    /// A writer pass is between [`FlatTable::begin`] and its end; the next
+    /// waits on `idle`.
+    absorbing: Mutex<bool>,
+    idle: std::sync::Condvar,
+    /// The height whose pass is running (`u64::MAX`: none) and the parts of
+    /// the table it has finished (bit `c`: buckets `c << chunk_shift ..`).
+    pending: AtomicU64,
+    done: AtomicU64,
+    chunk_shift: u32,
     /// The published tip's height (`u64::MAX`: none).
     tip: AtomicU64,
     /// A writer pass is running.
@@ -433,7 +478,7 @@ impl Way {
         } else if Self::usable(self.prev_h, floor, anchor) {
             self.prev.answer()
         } else if self.cur_h != NONE_H && (self.cur_h as u64) < floor {
-            Err(Reason::OffLineage)
+            Err(Reason::Stale)
         } else {
             Err(Reason::OlderThanPrev)
         }
@@ -536,7 +581,11 @@ impl FlatTable {
             keys: random_keys(),
             lineage: Mutex::new(Lineage::default()),
             alias: crate::chain_alias::filed_under,
-            absorbing: Mutex::new(()),
+            absorbing: Mutex::new(false),
+            idle: std::sync::Condvar::new(),
+            pending: AtomicU64::new(u64::MAX),
+            done: AtomicU64::new(0),
+            chunk_shift: (buckets.trailing_zeros()).saturating_sub(CHUNKS.trailing_zeros()),
             tip: AtomicU64::new(u64::MAX),
             writing: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
@@ -658,6 +707,35 @@ impl FlatTable {
     /// The writer's put: `value` for `address` at height `h`.
     fn put(&self, address: &Address, h: u32, value: Value, floor: u64) {
         let (i, tag) = self.locate(address);
+        self.put_at(i, tag, h, value, floor);
+    }
+
+    /// The part of the table bucket `i` is in.
+    #[inline]
+    const fn chunk(&self, i: usize) -> usize {
+        i >> self.chunk_shift
+    }
+
+    /// Asks for bucket `i`'s two lines ahead of a put.
+    #[inline]
+    fn prefetch(&self, i: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let p = std::ptr::from_ref(self.bucket(i)).cast::<i8>();
+            // SAFETY: a prefetch is a hint; the address is inside the
+            // mapping (both lines of one aligned bucket).
+            unsafe {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                _mm_prefetch::<_MM_HINT_T0>(p);
+                _mm_prefetch::<_MM_HINT_T0>(p.add(64));
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = i;
+    }
+
+    /// [`Self::put`] into bucket `i` under `tag`.
+    fn put_at(&self, i: usize, tag: u64, h: u32, value: Value, floor: u64) {
         let locked = self.lock(i);
         let bucket = self.bucket(i);
         let mut words = [0u64; BUCKET_WORDS];
@@ -703,6 +781,14 @@ impl FlatTable {
     /// none (with the probe a fill needs when the account is missing).
     pub fn lookup(&self, reader: &Reader, address: &Address) -> Result<Answer, (Reason, Option<Probe>)> {
         let (i, tag) = self.locate(address);
+        // The anchor's own pass may still be running: only the parts it has
+        // finished are read (both words read before the bucket, so what the
+        // part's finish published is seen).
+        if self.pending.load(Ordering::Acquire) == reader.anchor
+            && self.done.load(Ordering::Acquire) & (1u64 << self.chunk(i)) == 0
+        {
+            return Err((Reason::Unwritten, None));
+        }
         let Some((words, aux)) = self.snapshot(i) else { return Err((Reason::Busy, None)) };
         // A fill is made only at the tip with no writer pass running, both
         // read after the bucket: any pass that changed the bucket since is
@@ -715,8 +801,14 @@ impl FlatTable {
         match (0..2).find(|&w| words[w * WAY_WORDS + TAG] == tag) {
             Some(w) => Way::of(&words, w).at(reader.floor, reader.anchor).map_err(|reason| (reason, None)),
             None => {
-                let full = words[TAG] != 0 && words[WAY_WORDS + TAG] != 0;
-                let reason = if full { Reason::Collision } else { Reason::Empty };
+                // Full only of live versions: a way written before the last
+                // cut is free to take (the victim's rule) and is not a
+                // capacity miss.
+                let live = |w: usize| {
+                    let way = Way::of(&words, w);
+                    way.tag != 0 && way.cur_h != NONE_H && u64::from(way.cur_h) >= reader.floor
+                };
+                let reason = if live(0) && live(1) { Reason::BucketFull } else { Reason::Empty };
                 let fillable = tip == reader.anchor && !writing;
                 Err((reason, Some(Probe { bucket: i, aux, fillable })))
             }
@@ -762,6 +854,28 @@ impl FlatTable {
         Some((ways, (0..2).find(|&w| words[w * WAY_WORDS + TAG] == tag)))
     }
 
+    /// Names a build: `built`, the hash its builder filed it under, is the
+    /// block consensus sealed as `sealed`. The child's build knows both
+    /// (`ParentExecution::built_hash` and the sealed parent it builds on)
+    /// before it reads; the build's rename (`crate::chain_alias`) may come
+    /// much later, deferred behind the hand-off. Without the name the child's
+    /// readers, anchored on the sealed hash, find the lineage holding the
+    /// builder's hash and read nothing, and the child's own pass, whose
+    /// parent is the sealed hash, cuts the lineage.
+    pub fn name(&self, built: B256, sealed: B256) {
+        if built == sealed {
+            return;
+        }
+        let mut lineage = self.lineage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lineage.names.contains(&(built, sealed)) {
+            return;
+        }
+        while lineage.names.len() >= NAMES {
+            lineage.names.pop_front();
+        }
+        lineage.names.push_back((built, sealed));
+    }
+
     /// Begins the writer pass of `block`: `None` for a block at or below
     /// the lineage's tip -- one already absorbed (a second filing, or a late
     /// `complete` under its builder's hash after the tip was renamed), or a
@@ -770,8 +884,16 @@ impl FlatTable {
     /// readers anchored on it fall back, and its child, if one comes, cuts
     /// the lineage. A block above the tip whose parent is not the tip cuts
     /// the lineage first (see the module's rules).
+    ///
+    /// The block is on the lineage from here on, before a way is written: a
+    /// reader anchored on it opens at once and reads each part of the table
+    /// as the pass finishes it ([`Reason::Unwritten`] before). One pass runs
+    /// at a time; a second waits here for the first to end.
     pub fn begin(&self, block: BlockId) -> Option<Pass<'_>> {
-        let guard = self.absorbing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut busy = self.absorbing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *busy {
+            busy = self.idle.wait(busy).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
         let mut lineage = self.lineage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if lineage.tip().is_some_and(|(number, _)| block.number <= number) {
             return None;
@@ -780,7 +902,7 @@ impl FlatTable {
         // sealed it with (then the lineage takes the sealed one).
         let contiguous = match lineage.tip() {
             Some((number, hash)) if number.checked_add(1) == Some(block.number) => {
-                hash == block.parent || ((self.alias)(hash) == Some(block.parent) && lineage.rename_tip(block.parent))
+                lineage.same_block(hash, block.parent, self.alias) && lineage.rename_tip(block.parent)
             }
             _ => false,
         };
@@ -789,9 +911,20 @@ impl FlatTable {
         }
         let floor = self.floor.load(Ordering::SeqCst);
         let write = block.number >= floor && block.number <= MAX_H;
+        if write {
+            lineage.high = Some(lineage.high.map_or(block.number, |high| high.max(block.number)));
+        }
+        self.done.store(0, Ordering::SeqCst);
+        self.pending.store(block.number, Ordering::SeqCst);
         self.writing.store(true, Ordering::SeqCst);
+        lineage.blocks.push_back((block.number, block.hash));
+        while lineage.blocks.len() > RING {
+            lineage.blocks.pop_front();
+        }
         drop(lineage);
-        Some(Pass { table: self, block, floor, write, cut: !contiguous, written: AtomicU64::new(0), finished: false, _guard: guard })
+        *busy = true;
+        drop(busy);
+        Some(Pass { table: self, block, floor, write, cut: !contiguous, written: AtomicU64::new(0), finished: false })
     }
 
     /// Cuts the lineage: every version written so far becomes invalid.
@@ -803,7 +936,31 @@ impl FlatTable {
         self.tip.store(u64::MAX, Ordering::SeqCst);
         self.totals.cuts.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Ends the running pass: no part is pending, and the next may begin.
+    fn end_pass(&self) {
+        self.pending.store(u64::MAX, Ordering::SeqCst);
+        self.done.store(u64::MAX, Ordering::SeqCst);
+        self.writing.store(false, Ordering::SeqCst);
+        let mut busy = self.absorbing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *busy = false;
+        drop(busy);
+        self.idle.notify_all();
+    }
 }
+
+/// One account of a writer pass, located: its bucket, its tag, its value.
+#[derive(Clone, Copy)]
+struct Item {
+    bucket: u32,
+    tag: u64,
+    value: Value,
+}
+
+/// A block's post-state as a writer pass reads it: `parts` disjoint parts
+/// walked in parallel, except that a part may repeat an account of an
+/// earlier one and then wins (the residual laid over the shards).
+pub type Parts<'a> = &'a (dyn Fn(usize, &mut dyn FnMut(&Address, Option<&AccountInfo>)) + Sync);
 
 /// A writer pass: puts every account of one block, then publishes the block
 /// as the lineage's tip ([`Self::finish`]). Dropped unfinished, it cuts the
@@ -817,7 +974,17 @@ pub struct Pass<'a> {
     cut: bool,
     written: AtomicU64,
     finished: bool,
-    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+/// What a [`Pass::write_parts`] spent, microseconds, and what it wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteTimes {
+    /// Walking the parts and binning their accounts by table part.
+    pub bin_us: u64,
+    /// The puts.
+    pub put_us: u64,
+    /// Accounts put.
+    pub written: u64,
 }
 
 impl Pass<'_> {
@@ -828,6 +995,61 @@ impl Pass<'_> {
             self.table.put(address, self.block.number as u32, Value::of(info), self.floor);
             self.written.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Every account of `parts` (`count` of them), on the current rayon
+    /// pool, in two steps: each part's accounts located and binned by the
+    /// table part their bucket is in (the hashing and the walk of the
+    /// source maps, one task a part); then each table part's puts, one task
+    /// a table part, in part order (a later part's account wins), with each
+    /// bucket prefetched [`PREFETCH`] puts ahead, and the table part
+    /// published as finished at its end. Two tasks never share a bucket, so
+    /// the bucket lock is only ever contended by a reader's fill; the
+    /// counts are summed at the join.
+    pub fn write_parts(&self, count: usize, parts: Parts<'_>) -> WriteTimes {
+        use rayon::prelude::*;
+        if !self.write {
+            return WriteTimes::default();
+        }
+        let table = self.table;
+        let at = std::time::Instant::now();
+        let binned: Vec<Vec<Vec<Item>>> = (0..count)
+            .into_par_iter()
+            .map(|part| {
+                let mut bins: Vec<Vec<Item>> = (0..CHUNKS).map(|_| Vec::new()).collect();
+                parts(part, &mut |address, info| {
+                    let (i, tag) = table.locate(address);
+                    bins[table.chunk(i)].push(Item { bucket: i as u32, tag, value: Value::of(info) });
+                });
+                bins
+            })
+            .collect();
+        let bin_us = at.elapsed().as_micros() as u64;
+        let at = std::time::Instant::now();
+        let (h, floor) = (self.block.number as u32, self.floor);
+        let written: u64 = (0..CHUNKS)
+            .into_par_iter()
+            .map(|chunk| {
+                let mut n = 0u64;
+                for bins in &binned {
+                    let items = &bins[chunk];
+                    for item in items.iter().take(PREFETCH) {
+                        table.prefetch(item.bucket as usize);
+                    }
+                    for (k, item) in items.iter().enumerate() {
+                        if let Some(ahead) = items.get(k + PREFETCH) {
+                            table.prefetch(ahead.bucket as usize);
+                        }
+                        table.put_at(item.bucket as usize, item.tag, h, item.value, floor);
+                    }
+                    n += items.len() as u64;
+                }
+                table.done.fetch_or(1u64 << chunk, Ordering::Release);
+                n
+            })
+            .sum();
+        self.written.fetch_add(written, Ordering::Relaxed);
+        WriteTimes { bin_us, put_us: at.elapsed().as_micros() as u64, written }
     }
 
     /// Whether the pass began by cutting the lineage.
@@ -843,18 +1065,10 @@ impl Pass<'_> {
     /// Publishes the block as the lineage's tip.
     pub fn finish(mut self) {
         let table = self.table;
-        let mut lineage = table.lineage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        lineage.blocks.push_back((self.block.number, self.block.hash));
-        while lineage.blocks.len() > RING {
-            lineage.blocks.pop_front();
-        }
-        if self.write {
-            lineage.high = Some(lineage.high.map_or(self.block.number, |high| high.max(self.block.number)));
-        }
         table.tip.store(self.block.number, Ordering::SeqCst);
-        table.writing.store(false, Ordering::SeqCst);
         table.totals.written.fetch_add(self.written(), Ordering::Relaxed);
         self.finished = true;
+        table.end_pass();
     }
 }
 
@@ -865,93 +1079,170 @@ impl Drop for Pass<'_> {
         }
         let table = self.table;
         let mut lineage = table.lineage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.write {
-            lineage.high = Some(lineage.high.map_or(self.block.number, |high| high.max(self.block.number)));
-        }
         table.cut(&mut lineage);
-        table.writing.store(false, Ordering::SeqCst);
+        drop(lineage);
+        table.end_pass();
     }
 }
 
-/// Below this many accounts a bundle is written on the calling thread.
-const PARALLEL_MIN: usize = 4096;
+/// The writer passes' pool (`n42-flat-{i}`, `N42_FLAT_TABLE_THREADS`,
+/// default 16): its own threads, so a pass never queues behind the build
+/// pool's batches (the child of the block being written is building on the
+/// build pool by then).
+pub fn writer_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = n42_env::parse::<usize>("N42_FLAT_TABLE_THREADS", 16).clamp(1, 256);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("n42-flat-{i}"))
+            .build()
+            .expect("the flat table's writer pool")
+    })
+}
 
-fn log_write(block: &BlockId, source: &'static str, took: std::time::Duration, written: u64, cut: bool, table: &FlatTable) {
+/// The whole-bundle source's part size.
+const BUNDLE_PART: usize = 4096;
+
+/// Times of one pass beyond [`WriteTimes`], microseconds.
+#[derive(Debug, Clone, Copy, Default)]
+struct PassTimes {
+    /// From the filing site's begin to the pass's first step on the pool.
+    queue_us: u64,
+    /// The begin's wait for the previous pass.
+    begin_wait_us: u64,
+}
+
+fn log_write(block: &BlockId, source: &'static str, took: std::time::Duration, times: WriteTimes, pass: PassTimes, cut: bool, table: &FlatTable) {
     tracing::info!(
         target: "n42::flat_table",
         number = block.number,
         source,
         flat_write_us = took.as_micros() as u64,
-        flat_written = written,
+        flat_bin_us = times.bin_us,
+        flat_put_us = times.put_us,
+        flat_queue_us = pass.queue_us,
+        flat_begin_wait_us = pass.begin_wait_us,
+        flat_written = times.written,
         flat_cut = cut,
         flat_floor = table.floor.load(Ordering::Relaxed),
         "flat table write"
     );
 }
 
-/// The leader's writer pass: a block filed as its output shards with the
-/// executor's residual laid over them (`built_executions::shards_ready`),
-/// one task a shard on the build pool, then the residual (which wins).
-pub fn absorb_sharded(table: &FlatTable, block: BlockId, shards: &crate::output_shards::FrozenShards, residual: &BundleState) {
+/// Runs a begun pass over `parts` on the writer pool and publishes it.
+fn run_pass(pass: Pass<'_>, source: &'static str, began: std::time::Instant, begin_wait_us: u64, count: usize, parts: Parts<'_>) {
+    let queue_us = began.elapsed().as_micros() as u64;
     let at = std::time::Instant::now();
-    let Some(pass) = table.begin(block) else { return };
-    shards.par_for_each_final(crate::parallel_common::build_pool(), &|address, account| pass.put(address, account.info.as_ref()));
-    for (address, account) in &residual.state {
-        pass.put(address, account.info.as_ref());
-    }
-    let (written, cut) = (pass.written(), pass.was_cut());
+    let times = writer_pool().install(|| pass.write_parts(count, parts));
+    let (block, cut, table) = (pass.block, pass.was_cut(), pass.table);
     pass.finish();
-    log_write(&block, "shards", at.elapsed(), written, cut, table);
+    log_write(&block, source, at.elapsed(), times, PassTimes { queue_us, begin_wait_us }, cut, table);
 }
 
-/// The writer pass of a block whose post-state is one execution output: the
-/// follower's published output, or a leader's build filed whole. An output
-/// handed out elided (`N42_MERGE_ELIDE`) is its shards under its thin
-/// bundle, walked on this thread; a whole bundle is written on the build
-/// pool.
-pub fn absorb_output<R>(table: &FlatTable, block: BlockId, output: &reth_execution_types::BlockExecutionOutput<R>, source: &'static str) {
-    let at = std::time::Instant::now();
-    let Some(pass) = table.begin(block) else { return };
-    match n42_sharded_output::shards_of(output) {
-        Some(shards) => n42_sharded_output::for_each_account(Some(&*shards), &output.state, &mut |address, account| {
-            pass.put(address, account.info.as_ref());
-        }),
-        None => put_bundle(&pass, &output.state),
-    }
-    let (written, cut) = (pass.written(), pass.was_cut());
-    pass.finish();
-    log_write(&block, source, at.elapsed(), written, cut, table);
-}
-
-fn put_bundle(pass: &Pass<'_>, bundle: &BundleState) {
-    if bundle.state.len() < PARALLEL_MIN {
-        for (address, account) in &bundle.state {
-            pass.put(address, account.info.as_ref());
-        }
-        return;
-    }
-    use rayon::prelude::*;
-    let entries: Vec<(&Address, &BundleAccount)> = bundle.state.iter().collect();
-    crate::parallel_common::build_pool().install(|| {
-        entries.par_chunks(2048).for_each(|chunk| {
-            for (address, account) in chunk {
-                pass.put(address, account.info.as_ref());
+/// The parts of a frozen shard set under a residual that wins over it.
+fn sharded_parts<'a>(shards: &'a crate::output_shards::FrozenShards, residual: &'a BundleState) -> (usize, impl Fn(usize, &mut dyn FnMut(&Address, Option<&AccountInfo>)) + Sync + 'a) {
+    let count = shards.final_parts();
+    (count + 1, move |part: usize, f: &mut dyn FnMut(&Address, Option<&AccountInfo>)| {
+        if part < count {
+            shards.for_each_final_in(part, &mut |address, account| f(address, account.info.as_ref()));
+        } else {
+            for (address, account) in &residual.state {
+                f(address, account.info.as_ref());
             }
-        });
+        }
+    })
+}
+
+/// The leader's writer pass, on the calling thread's wait: a block filed as
+/// its output shards with the executor's residual laid over them (the tests;
+/// the node runs [`absorb_filed_shards`], which does not wait).
+pub fn absorb_sharded(table: &FlatTable, block: BlockId, shards: &crate::output_shards::FrozenShards, residual: &BundleState) {
+    let began = std::time::Instant::now();
+    let Some(pass) = table.begin(block) else { return };
+    let (count, parts) = sharded_parts(shards, residual);
+    run_pass(pass, "shards", began, 0, count, &parts);
+}
+
+/// Walks an execution output as parts: an output handed out elided
+/// (`N42_MERGE_ELIDE`) is its shard set's parts under its thin bundle (which
+/// wins); a whole bundle is cut into parts of [`BUNDLE_PART`] accounts.
+fn output_pass<R>(pass: Pass<'_>, output: &reth_execution_types::BlockExecutionOutput<R>, source: &'static str, began: std::time::Instant, begin_wait_us: u64) {
+    match n42_sharded_output::shards_of(output) {
+        Some(shards) => {
+            let count = shards.parts();
+            let thin = &output.state;
+            let parts = |part: usize, f: &mut dyn FnMut(&Address, Option<&AccountInfo>)| {
+                if part < count {
+                    shards.for_each_part_account(part, &mut |address, account| f(address, account.info.as_ref()));
+                } else {
+                    for (address, account) in &thin.state {
+                        f(address, account.info.as_ref());
+                    }
+                }
+            };
+            run_pass(pass, source, began, begin_wait_us, count + 1, &parts);
+        }
+        None => {
+            let entries: Vec<(&Address, &BundleAccount)> = output.state.state.iter().collect();
+            let parts = |part: usize, f: &mut dyn FnMut(&Address, Option<&AccountInfo>)| {
+                for (address, account) in entries.iter().skip(part * BUNDLE_PART).take(BUNDLE_PART) {
+                    f(address, account.info.as_ref());
+                }
+            };
+            run_pass(pass, source, began, begin_wait_us, entries.len().div_ceil(BUNDLE_PART), &parts);
+        }
+    }
+}
+
+/// The writer pass of a block whose post-state is one execution output, on
+/// the calling thread's wait (the tests; the node runs
+/// [`absorb_filed_output`]).
+pub fn absorb_output<R>(table: &FlatTable, block: BlockId, output: &reth_execution_types::BlockExecutionOutput<R>, source: &'static str) {
+    let began = std::time::Instant::now();
+    let Some(pass) = table.begin(block) else { return };
+    output_pass(pass, output, source, began, 0);
+}
+
+/// [`absorb_sharded`] into the process's table, when there is one, without
+/// waiting: the block is put on the lineage here (so the child's readers,
+/// which open once the filing this precedes lets them, find it), and its
+/// ways are written on the writer pool, each table part readable as it is
+/// finished.
+pub fn absorb_filed_shards(
+    block: BlockId,
+    shards: std::sync::Arc<crate::output_shards::FrozenShards>,
+    residual: std::sync::Arc<reth_execution_types::BlockExecutionOutput<n42_tx_types::Receipt>>,
+) {
+    let Some(table) = table() else { return };
+    let began = std::time::Instant::now();
+    let Some(pass) = table.begin(block) else { return };
+    let begin_wait_us = began.elapsed().as_micros() as u64;
+    writer_pool().spawn(move || {
+        let (count, parts) = sharded_parts(&shards, &residual.state);
+        run_pass(pass, "shards", began, begin_wait_us, count, &parts);
     });
 }
 
-/// [`absorb_sharded`] into the process's table, when there is one.
-pub fn absorb_filed_shards(block: BlockId, shards: &crate::output_shards::FrozenShards, residual: &BundleState) {
-    if let Some(table) = table() {
-        absorb_sharded(table, block, shards, residual);
-    }
+/// [`absorb_output`] into the process's table, when there is one, without
+/// waiting (as [`absorb_filed_shards`]).
+pub fn absorb_filed_output<R: Send + Sync + 'static>(
+    block: BlockId,
+    output: std::sync::Arc<reth_execution_types::BlockExecutionOutput<R>>,
+    source: &'static str,
+) {
+    let Some(table) = table() else { return };
+    let began = std::time::Instant::now();
+    let Some(pass) = table.begin(block) else { return };
+    let begin_wait_us = began.elapsed().as_micros() as u64;
+    writer_pool().spawn(move || output_pass(pass, &output, source, began, begin_wait_us));
 }
 
-/// [`absorb_output`] into the process's table, when there is one.
-pub fn absorb_filed_output<R>(block: BlockId, output: &reth_execution_types::BlockExecutionOutput<R>, source: &'static str) {
+/// Names a build in the process's table, when there is one
+/// ([`FlatTable::name`]).
+pub fn name_build(built: B256, sealed: B256) {
     if let Some(table) = table() {
-        absorb_output(table, block, output, source);
+        table.name(built, sealed);
     }
 }
 
@@ -982,7 +1273,7 @@ pub fn flat_read(number: u64, hash: B256, role: Role) -> Option<FlatRead> {
 struct RunStats {
     reads: AtomicU64,
     hits: AtomicU64,
-    fallbacks: [AtomicU64; 6],
+    fallbacks: [AtomicU64; REASONS],
     mismatches: AtomicU64,
     fills: AtomicU64,
     /// Batches whose anchor was not on the lineage when they opened.
@@ -1005,7 +1296,7 @@ pub struct RunCounts {
     /// Sampled reads the table answered.
     pub hits: u64,
     /// Fallbacks by [`Reason`], in its order.
-    pub fallbacks: [u64; 6],
+    pub fallbacks: [u64; REASONS],
     /// Answers that differed from the stack's.
     pub mismatches: u64,
     /// Fallback answers installed.
@@ -1031,7 +1322,7 @@ impl ShadowRun {
     /// The counters so far.
     pub fn counts(&self) -> RunCounts {
         let s = &self.stats;
-        let mut fallbacks = [0u64; 6];
+        let mut fallbacks = [0u64; REASONS];
         for (out, counter) in fallbacks.iter_mut().zip(&s.fallbacks) {
             *out = counter.load(Ordering::Relaxed);
         }
@@ -1048,7 +1339,7 @@ impl ShadowRun {
     /// hits, fallbacks by reason, mismatches and fills.
     pub fn log(&self) {
         let c = self.counts();
-        let [older, off, opaque, collision, empty, busy] = c.fallbacks;
+        let [older, off, stale, opaque, full, empty, busy, unwritten] = c.fallbacks;
         tracing::info!(
             target: "n42::flat_table",
             role = self.read.anchor.role.name(),
@@ -1057,10 +1348,12 @@ impl ShadowRun {
             flat_hits = c.hits,
             flat_fb_older_than_prev = older,
             flat_fb_off_lineage = off,
+            flat_fb_stale = stale,
             flat_fb_not_representable = opaque,
-            flat_fb_collision = collision,
+            flat_fb_bucket_full = full,
             flat_fb_empty = empty,
             flat_fb_busy = busy,
+            flat_fb_unwritten = unwritten,
             flat_off_lineage_batches = self.stats.off_lineage_batches.load(Ordering::Relaxed),
             flat_mismatches = c.mismatches,
             flat_mismatches_total = self.read.table.totals.mismatches.load(Ordering::Relaxed),
@@ -1287,7 +1580,7 @@ mod tests {
         assert!(table.open(2, h(2)).is_none(), "the old chain is gone");
         assert_eq!(read(&table, 4, h(1004), &y), Ok(Some((10, 10))));
         // `x` was last written on the old chain: never answered again.
-        assert_eq!(read(&table, 4, h(1004), &x), Err(Reason::OffLineage));
+        assert_eq!(read(&table, 4, h(1004), &x), Err(Reason::Stale));
         // Absorbing a block twice is a no-op.
         assert!(table.begin(id(4, h(1004), sibling)).is_none());
     }
@@ -1311,6 +1604,115 @@ mod tests {
         assert_eq!(table.totals().cuts.load(Ordering::Relaxed), 1);
     }
 
+    fn no_alias(_: B256) -> Option<B256> {
+        None
+    }
+
+    /// The FTSa leg's off-lineage reads and cuts: the leader files a build
+    /// under its builder's hash, consensus seals it under another, and the
+    /// child (built on the sealed header before the build's rename is
+    /// noted) anchors its readers on the sealed hash and its own pass on it
+    /// as the parent. Without the child naming the pair, every read is off
+    /// the lineage and the child's pass cuts it.
+    #[test]
+    fn a_child_reading_its_parent_by_the_sealed_hash_needs_the_build_named() {
+        let x = addr(1);
+        let (built, sealed) = (h(2), h(2002));
+        let run = |named: bool| {
+            let table = FlatTable::new(1 << 10).with_alias(no_alias);
+            absorb(&table, id(1, h(1), h(0)), &[(x, Some(info(1, 1)))]);
+            absorb(&table, id(2, built, h(1)), &[(x, Some(info(2, 1)))]);
+            if named {
+                table.name(built, sealed);
+            }
+            let read_at_parent = read(&table, 2, sealed, &x);
+            absorb(&table, id(3, h(3), sealed), &[(x, Some(info(3, 1)))]);
+            (read_at_parent, table.totals().cuts.load(Ordering::Relaxed), read(&table, 2, sealed, &x))
+        };
+        assert_eq!(run(false), (Err(Reason::OffLineage), 2, Err(Reason::OffLineage)), "unnamed: off the lineage, then cut");
+        assert_eq!(run(true), (Ok(Some((2, 1))), 1, Ok(Some((2, 1)))), "named: read, and no cut");
+    }
+
+    /// A block is on the lineage from its pass's begin; a reader anchored on
+    /// it reads each table part once the pass has finished it, and a reader
+    /// anchored one behind reads the previous versions throughout.
+    #[test]
+    fn a_reader_on_a_block_being_written_reads_each_part_once_it_is_finished() {
+        let table = FlatTable::new(1 << 12);
+        let accounts: Vec<Address> = (0..500).map(addr).collect();
+        absorb(&table, id(1, h(1), h(0)), &accounts.iter().map(|a| (*a, Some(info(1, 1)))).collect::<Vec<_>>());
+        let pass = table.begin(id(2, h(2), h(1))).expect("new");
+        let on = table.open(2, h(2)).expect("on the lineage from the begin");
+        let behind = table.open(1, h(1)).expect("on the lineage");
+        assert!(accounts.iter().all(|a| table.lookup(&on, a).map_err(|(r, _)| r) == Err(Reason::Unwritten)));
+        // Put without finishing a part: still unwritten for the new anchor,
+        // the previous version for the old one.
+        pass.put(&accounts[0], Some(&info(2, 2)));
+        assert_eq!(table.lookup(&on, &accounts[0]).map_err(|(r, _)| r), Err(Reason::Unwritten));
+        assert_eq!(table.lookup(&behind, &accounts[0]).map_err(|(r, _)| r), Ok(Some((1, 1))));
+        let parts = |part: usize, f: &mut dyn FnMut(&Address, Option<&AccountInfo>)| {
+            for a in accounts.iter().skip(part * 100).take(100) {
+                f(a, Some(&info(2, 2)));
+            }
+        };
+        let times = writer_pool().install(|| pass.write_parts(5, &parts));
+        assert_eq!(times.written, 500);
+        // Every part finished, the pass not yet published: answered.
+        for a in &accounts {
+            assert_eq!(table.lookup(&on, a).map_err(|(r, _)| r), Ok(Some((2, 2))));
+            assert_eq!(table.lookup(&behind, a).map_err(|(r, _)| r), Ok(Some((1, 1))));
+        }
+        let Err((reason, probe)) = table.lookup(&on, &addr(9999)) else { panic!("missing") };
+        assert!(matches!(reason, Reason::Empty | Reason::BucketFull));
+        assert!(!table.fill(&on, &addr(9999), probe.expect("probe"), None), "no fill while a pass runs");
+        pass.finish();
+        assert_eq!(read(&table, 2, h(2), &accounts[7]), Ok(Some((2, 2))));
+        assert!(table.begin(id(3, h(3), h(2))).is_some_and(|pass| {
+            pass.finish();
+            true
+        }));
+        assert_eq!(table.totals().cuts.load(Ordering::Relaxed), 1, "only the first block cut");
+    }
+
+    /// The parallel writer leaves the table as one put after another would,
+    /// a later part winning over an earlier one.
+    #[test]
+    fn the_parallel_writer_writes_what_the_puts_write() {
+        let mut rng = Rng(0x5eed);
+        let accounts: Vec<(Address, Option<AccountInfo>)> = (0..20_000u64)
+            .map(|i| (Address::left_padding_from(&rng.next().to_be_bytes()), (i % 97 != 0).then(|| info(i, u128::from(i) * 3))))
+            .collect();
+        let residual: Vec<(Address, Option<AccountInfo>)> = accounts.iter().step_by(13).map(|(a, _)| (*a, Some(info(7, 7)))).collect();
+        let serial = FlatTable::new(1 << 16);
+        let mut parallel = FlatTable::new(1 << 16);
+        // One hash, so both tables evict alike.
+        parallel.keys = serial.keys;
+        for table in [&serial, &parallel] {
+            absorb(table, id(1, h(1), h(0)), &accounts[..1000]);
+        }
+        let pass = serial.begin(id(2, h(2), h(1))).expect("new");
+        for (a, i) in accounts.iter().chain(&residual) {
+            pass.put(a, i.as_ref());
+        }
+        pass.finish();
+        let pass = parallel.begin(id(2, h(2), h(1))).expect("new");
+        let parts = |part: usize, f: &mut dyn FnMut(&Address, Option<&AccountInfo>)| {
+            let list = if part < 20 { &accounts[part * 1000..(part + 1) * 1000] } else { &residual[..] };
+            for (a, i) in list {
+                f(a, i.as_ref());
+            }
+        };
+        let times = writer_pool().install(|| pass.write_parts(21, &parts));
+        assert_eq!(times.written as usize, accounts.len() + residual.len());
+        pass.finish();
+        for (a, _) in &accounts {
+            for (n, hash) in [(1, h(1)), (2, h(2))] {
+                assert_eq!(read(&serial, n, hash, a), read(&parallel, n, hash, a), "{a} at {n}");
+            }
+        }
+        assert_eq!(read(&parallel, 2, h(2), &residual[3].0), Ok(Some((7, 7))));
+    }
+
     #[test]
     fn fills_happen_at_the_tip_into_an_unchanged_bucket_only() {
         // One bucket: every address shares it.
@@ -1330,7 +1732,7 @@ mod tests {
         absorb(&table, id(2, h(2), h(1)), &[]);
         let behind = table.open(1, h(1)).expect("on the lineage");
         match table.lookup(&behind, &y) {
-            Err((Reason::Collision, Some(probe))) => assert!(!table.fill(&behind, &y, probe, Some(&info(0, 2)))),
+            Err((Reason::BucketFull, Some(probe))) => assert!(!table.fill(&behind, &y, probe, Some(&info(0, 2)))),
             other => panic!("{other:?}"),
         }
     }
@@ -1342,7 +1744,7 @@ mod tests {
         absorb(&table, id(1, h(1), h(0)), &[(x, Some(info(1, 1)))]);
         absorb(&table, id(2, h(2), h(1)), &[(y, Some(info(2, 2)))]);
         absorb(&table, id(3, h(3), h(2)), &[(z, Some(info(3, 3)))]);
-        assert_eq!(read(&table, 3, h(3), &x), Err(Reason::Collision), "x was the oldest");
+        assert_eq!(read(&table, 3, h(3), &x), Err(Reason::BucketFull), "x was the oldest");
         assert_eq!(read(&table, 3, h(3), &y), Ok(Some((2, 2))));
         assert_eq!(read(&table, 3, h(3), &z), Ok(Some((3, 3))));
         let dump = table.dump(&z).expect("readable");

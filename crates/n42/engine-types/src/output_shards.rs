@@ -2104,42 +2104,49 @@ impl FrozenShards {
     }
 
 
-    /// Every account of the output with its final value (the one
-    /// [`Self::read_account`] gives), each once, one task a shard on `pool`:
-    /// the flat table's writer pass (`crate::flat_table`).
-    pub fn par_for_each_final(&self, pool: &rayon::ThreadPool, f: &(dyn Fn(&Address, &BundleAccount) + Sync)) {
-        use rayon::prelude::*;
+    /// How many parts [`Self::for_each_final_in`] walks the output in: the
+    /// early output's index parts, else the v4 shards, the index mode's
+    /// batch maps and its conflict maps.
+    pub fn final_parts(&self) -> usize {
         if let Some(early) = &self.early {
-            pool.install(|| {
-                early.parts.par_iter().for_each(|part| {
-                    for address in part.index.keys() {
-                        if let Some(account) = early.account(address) {
-                            f(address, &account);
-                        }
-                    }
-                });
-            });
-            return;
+            return early.parts.len();
         }
-        if let Some(indexed) = &self.indexed {
-            pool.install(|| {
-                indexed.index.par_iter().for_each(|shard| {
-                    for address in shard.keys() {
-                        if let Some(account) = indexed.get(address) {
-                            f(address, account);
-                        }
+        self.shards.len() + self.indexed.as_ref().map_or(0, |indexed| indexed.batches.len() + indexed.conflicts.len())
+    }
+
+    /// Every account of part `part` with its final value (the one
+    /// [`Self::read_account`] gives). The parts are disjoint and together
+    /// hold every account once, so they can be walked in parallel: the flat
+    /// table's writer pass (`crate::flat_table`). One lookup an account in
+    /// index mode (the maps walked directly, not through the index).
+    pub fn for_each_final_in(&self, part: usize, f: &mut dyn FnMut(&Address, &BundleAccount)) {
+        if let Some(early) = &self.early {
+            if let Some(index_part) = early.parts.get(part) {
+                for address in index_part.index.keys() {
+                    if let Some(account) = early.account(address) {
+                        f(address, &account);
                     }
-                });
-            });
-            return;
-        }
-        pool.install(|| {
-            self.shards.par_iter().for_each(|shard| {
-                for (address, account) in &shard.state {
-                    f(address, account);
                 }
-            });
-        });
+            }
+            return;
+        }
+        if let Some(shard) = self.shards.get(part) {
+            for (address, account) in &shard.state {
+                f(address, account);
+            }
+            return;
+        }
+        let Some(indexed) = &self.indexed else { return };
+        let part = part - self.shards.len();
+        if let Some(batch) = indexed.batches.get(part) {
+            for (address, account) in batch.live() {
+                f(address, account);
+            }
+        } else if let Some(conflicts) = indexed.conflicts.get(part - indexed.batches.len()) {
+            for (address, account) in conflicts {
+                f(address, account);
+            }
+        }
     }
 
     /// The block's one `BundleState`: the shards' accounts with `residual` --
@@ -2563,6 +2570,14 @@ impl n42_sharded_output::ShardedState for FrozenShards {
                 f(address, account);
             }
         }
+    }
+
+    fn parts(&self) -> usize {
+        self.final_parts()
+    }
+
+    fn for_each_part_account(&self, part: usize, f: &mut dyn FnMut(&Address, &BundleAccount)) {
+        self.for_each_final_in(part, f);
     }
 }
 

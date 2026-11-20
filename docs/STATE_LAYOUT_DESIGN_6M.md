@@ -1,7 +1,8 @@
 # State layout for the transfer read path (6M plan)
 
 Status: design, 2026-11-19; stage 0 (shadow) built 2026-11-20 on `perf/flat-account-table`, see
-"Stage 0 findings" below. Plan: `docs/PLAN_6M_2026_11.md`.
+"Stage 0 findings" below; stage 1 (`verify`, `on`) built 2026-11-20, see "The second shadow pair
+(FT2) and stage 1". Plan: `docs/PLAN_6M_2026_11.md`.
 
 ## 1. What the measurements say
 
@@ -306,6 +307,91 @@ a way below the floor is `stale` when it is the account's own, `empty` room othe
 ways are enough (or 4 ways in two lines) is a question for a leg without cuts: at 190k accounts a
 block a 2^22-way table holds about 22 blocks, and only `bucket_full` on such a leg says how many
 live accounts the oldest-version eviction loses.
+
+
+### The second shadow pair (FT2) and stage 1
+
+FT2 (`bench-loop351D2S12P30T64X11T16FT2{a,b,0}MEMF`, on c58f85dea): TPS neutral (5.09M / 4.86M
+against 4.84M), the child's `state_wait` 1.5 / 3.1 ms against 5.1, mismatches 0, 9 cuts a leg, and
+78.8% of 28.7M sampled build reads answered. What was left, and what changed:
+
+**Capacity (`bucket_full` 8.4%).** The live set is ~2.03M accounts; at 2^22 ways (2^21 buckets of
+two) the bucket load is 0.97 and the Poisson overflow -- keys beyond the second in a bucket --
+is ~9.9%. The microbench's capacity mode (`flat_write_bench capacity`: a 2.03M-account pool,
+190k-account blocks drawn from it, 40 warm-up blocks, then each block looked up at the tip before
+it is written; `ci/flat/bench-capacity.log`) measures exactly that:
+
+| ways | bucket load | found | bucket_full | other (never written) |
+|---|---|---|---|---|
+| 2^22 | 0.97 | 89.29% | 9.87% | 0.84% |
+| 2^23 | 0.48 | 95.90% | 3.08% | 1.02% |
+| 2^24 | 0.24 | 98.03% | 0.87% | 1.10% |
+
+The default is now 2^24 ways (1 GiB a node), the cheapest change that gets under 1% and keeps a hit
+at one bucket, two adjacent lines. A second-choice bucket would get further at 2^22 (two-choice
+hashing at a 0.48 slot load overflows far less) but puts a key's versions in two buckets of two
+table parts, which breaks the writer's one-task-a-part rule and the fill's single-bucket check,
+so a fill could leave a stale duplicate behind; four ways in 256 bytes at 2^23 would read four
+lines a hit. The unit test `two_ways_at_a_quarter_bucket_load_lose_under_one_percent` holds the
+default's load factor to under 1.2% overflow.
+
+**`unwritten` (11.2%).** A reader anchored on the block whose pass is still running. The way's
+existing version is the account at that anchor exactly when the block did not write the account:
+then the pass gives the way no version at the anchor's height (it may evict the way for another
+account, never give it a version of this one), and the newest version at or below the anchor is
+the parent's. The pass now carries the block's probe of its own output (`begin_with(.., touched)`:
+the shard set's `holds_hint` or the residual's map on the leader, the elided output's thin bundle
+and shards or the whole bundle on the follower), the reader takes it at open, and a lookup in a
+part not yet finished answers an account the block did not write (counted in `flat_hits`, and
+again in `flat_hits_parent_probe`) and falls back with `unwritten` only for one it wrote. No
+cheaper exact rule was found: the child's stack read probes the same output anyway, and the
+probe costs one index lookup only in the ~1-2 ms window the pass runs. Test:
+`verify_and_on_answer_as_the_stack_through_named_builds_and_running_passes`.
+
+**The 9 cuts and 37.6k `off_lineage`.** Two are the start-up (blocks 1 and 4). The others fall
+on every multiple of 1024 (1024, 2048, ...): at the QMDB checkpoint compaction ("compacted the QMDB
+log into a new checkpoint block", logged during block 1022) the leader builds the last two
+heights again on an ordinary payload job (two `flat table shadow` lines for 1022 and 1023). The
+table keeps the first builds (a block at or below the tip is not written), so the replacement's
+child cuts; the off-lineage reads are those replacements' batches, a few builds a cut. Not fixed:
+replacing the tip would need the writes undone, for one cut in 1024 blocks.
+
+**The pass's cost in the leg (median 5.5 ms against the microbench's 1.06).** Of the 5.5 ms,
+binning is 3.4 (bench 0.47) and the puts 1.55 (bench 0.45); the queue wait is 27 us. Binning
+walks the batches' `BundleAccount` maps cold (the bench walks a dense vector), and both steps run
+on a node pinned to 16 physical cores where the child's 32 build threads are executing. It is off
+the child's path now.
+
+**Stage 1 (`N42_FLAT_TABLE=verify` and `=on`).** The direct path's parent read
+(`TimedDb::get_account`) goes through the batch's table reader in every mode:
+- `verify` reads every parent read from the table and from the stack, compares them, returns the
+  stack's answer, and logs a difference as an ERROR line (`flat table verify mismatch`, the first
+  64 in full) and counts it (`flat_mismatches`, `flat_mismatches_total`); fills as shadow does.
+- `on` returns the table's answer on a hit and reads the stack only on a fallback (installing the
+  answer as a fill when the probe allows).
+- `shadow` is unchanged (`N42_FLAT_TABLE_SAMPLE` applies to it only).
+
+What a hit costs on the `on` path: the address hash is arithmetic; the reader's checks read the
+table's control words (`pending`, `done`, `epoch`, `tip`, `writing`, shared and normally cached);
+then one dependent level of memory, the bucket's 128 bytes -- two adjacent 64-byte lines loaded
+together under the bucket's sequence word, read twice (before and after). A hit in a part the
+running pass has not reached adds the parent-output probe (an index lookup). The answer is built
+as an `AccountInfo` with the empty code hash and no bytecode (`info_of`): no allocation. What is
+still paid after it is the batch's own: the account goes into the batch's cache and is written
+into its output map as a `BundleAccount` at the batch's end, as before (stage 3's subject).
+
+Tests: `verify_and_on_answer_as_the_stack_through_named_builds_and_running_passes` (both modes
+against the state on a chain filed under builder hashes and read by sealed ones, read before any
+part is finished, after some puts, after every part and after the pass, and one block behind: the
+stack's answer every time, no cut, parent-probe hits and true `unwritten` fallbacks both seen), and
+`the_flat_table_shadow_answers_as_the_parent_state` (batch runs in verify and on mode give the
+reference results, off the lineage too).
+
+Log fields (`flat table shadow`, every mode): `role`, `mode` (`shadow` / `verify` / `on`), `number`,
+`flat_reads`, `flat_hits`, `flat_hits_parent_probe`, `flat_fb_older_than_prev`, `flat_fb_off_lineage`,
+`flat_fb_stale`, `flat_fb_not_representable`, `flat_fb_bucket_full`, `flat_fb_empty`, `flat_fb_busy`,
+`flat_fb_unwritten`, `flat_off_lineage_batches`, `flat_mismatches`, `flat_mismatches_total`,
+`flat_fills`. In `verify` and `on`, `flat_reads` counts every parent read.
 
 ## 6. Not proposed
 

@@ -234,6 +234,9 @@ pub struct DirectTransfers<X> {
     new_account_state_gas: u64,
     /// Whether a transfer's result carries its EIP-7708 log.
     transfer_logs: bool,
+    /// `N42_FLAT_TABLE=shadow`: the table and the parent the batches' reads
+    /// are compared at (`crate::flat_table`); `None` otherwise.
+    flat: Option<crate::flat_table::FlatRead>,
 }
 
 impl<X> std::fmt::Debug for DirectTransfers<X> {
@@ -304,7 +307,20 @@ impl<X> DirectTransfers<X> {
             zero_value_gas,
             new_account_state_gas,
             transfer_logs,
+            flat: None,
         })
+    }
+
+    /// The path with the flat table's shadow reads at `flat` (`None` leaves
+    /// them off).
+    pub const fn with_flat(mut self, flat: Option<crate::flat_table::FlatRead>) -> Self {
+        self.flat = flat;
+        self
+    }
+
+    /// The flat table's shadow reads this block's batches make, if any.
+    pub const fn flat(&self) -> Option<crate::flat_table::FlatRead> {
+        self.flat
     }
 
     /// [`Self::new`] over a reth environment, and only with

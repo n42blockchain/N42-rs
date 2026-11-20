@@ -393,6 +393,44 @@ Log fields (`flat table shadow`, every mode): `role`, `mode` (`shadow` / `verify
 `flat_fb_unwritten`, `flat_off_lineage_batches`, `flat_mismatches`, `flat_mismatches_total`,
 `flat_fills`. In `verify` and `on`, `flat_reads` counts every parent read.
 
+
+### The late plan body (after the stage 1 legs)
+
+Code notes for the knobs that answer FT4's late bodies (the result is recorded in `PLAN_6M`).
+
+- **Bounded wait, `N42_PLAN_BODY_WAIT_US`** (default 0, the old take). `QueueBest::take_prepared_body_within`
+  polls the body's slot every 50 us up to the bound. The hook marks the slot done, so a hook that made
+  no body ends the wait early. A body that arrives in time is used whole: keys, partition, transactions,
+  senders, hashes and the root ahead. A Late build pays all of these inline, not only the 25 ms keys pass:
+  FT4a's late builds show `evm2_pre_exec_us` 37 ms against 1.6 ms, plus `tx_root_ms` and `commit_body_ms`
+  6-8 ms each. The wait is logged as `plan_body_wait_us`.
+- **Parallel keys, `N42_LATE_KEYS_PARALLEL=1`** (default off). The fallback when the wait runs out: a
+  build's own keys on the build pool (`candidate_keys`, from 4,096 candidates). The keys are identical in
+  value and order to the serial pass and to the body's (test
+  `late_keys_on_the_build_pool_are_the_prepared_and_the_serial_keys`). The partition and the seal's body
+  are still made inline on that path.
+- **Where the body's 21 ms goes.** The body now logs its phases on the build line: `plan_body_cands_us`,
+  `plan_body_keys_us`, `plan_body_txs_us`, `plan_body_bytes_us`, `plan_body_groups_us`,
+  `plan_body_root_us`. On a quiet box with its 8 threads (`plan_body_prep_bound`, 200k candidates,
+  `ci/flat/late-body-timing.log`) the body takes 11.2 ms:
+
+  | phase | time |
+  |---|---|
+  | transactions cloned, with senders and hashes | 5.3-7.5 ms |
+  | keys | 2.7-3.3 ms |
+  | candidates out of the frames | 1.7-2.2 ms |
+  | partition | 0.7-1.5 ms |
+  | bytes | 0.3 ms |
+
+  The leg's 21 ms is the same work on a loaded node. The body reads no state, so the flat table does
+  not touch it, and its keys pass is already parallel. The cheap levers are its pool and its placement:
+  - `N42_PLAN_AHEAD_BODY_THREADS`, 8 by default;
+  - its threads are not placed by the core layout either.
+
+  Dropping the transactions' clone (the largest phase) would mean the block body holding the pooled
+  transactions by reference through the seal and the encode, which is a change to the payload's types,
+  not a knob.
+
 ## 6. Not proposed
 
 - Changing the QMDB entry, key or index layout: the view is 3% of the fills.

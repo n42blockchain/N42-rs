@@ -428,7 +428,7 @@ pub fn is_pinned(built_hash: B256) -> bool {
 
 /// Remembers a finished build under the hash the builder gave it.
 pub fn remember(built_hash: B256, execution: BuiltExecution) {
-    if crate::flat_table::shadow() {
+    if crate::flat_table::enabled() {
         let block = flat_block(built_hash, &execution.block);
         crate::flat_table::absorb_filed_output(block, Arc::clone(&execution.execution_output), "built");
     }
@@ -454,7 +454,7 @@ pub fn shards_ready(built_hash: B256, parent: ShardedParent) {
     // `N42_FLAT_TABLE=shadow`: the block onto the flat table's lineage before
     // the child's open can proceed; its ways are written on the table's own
     // pool behind this (each table part readable as it is finished).
-    if crate::flat_table::shadow()
+    if crate::flat_table::enabled()
         && let Some(entry) = store_get(built_hash)
     {
         crate::flat_table::absorb_filed_shards(flat_block(built_hash, &entry.block), Arc::clone(&parent.shards), Arc::clone(&parent.residual));
@@ -583,7 +583,7 @@ pub fn complete(built_hash: B256, execution: BuiltExecution) {
 fn advance(built_hash: B256, stage: Stage, execution: BuiltExecution) {
     // `N42_FLAT_TABLE=shadow`: a build filed whole (no shard set came first;
     // one that did is on the table's lineage already and skipped there).
-    if crate::flat_table::shadow() {
+    if crate::flat_table::enabled() {
         let block = flat_block(built_hash, &execution.block);
         crate::flat_table::absorb_filed_output(block, Arc::clone(&execution.execution_output), "built");
     }

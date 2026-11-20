@@ -431,6 +431,43 @@ Code notes for the knobs that answer FT4's late bodies (the result is recorded i
   transactions by reference through the seal and the encode, which is a change to the payload's types,
   not a knob.
 
+### The engine thread (after FT8)
+
+The coordinator's FT8 notes name reth's engine thread as the serial server
+behind the builder's anchor wait: ~30 ms of its CPU per full own block. What
+it does per block on the X22 profile, one shared execution layer
+(`F7_EL_MAP=0,0,0,0,0,0,0`, import-once), read from the code and the FT80 leg:
+
+| step on the `engine` thread | cost per full block |
+|---|---|
+| `InsertExecutedBlock`: outdated/held checks, `N42TreeValidator` hook (deferred trie sort spawned, not run), `insert_executed`, pending block, `CanonicalBlockAdded` event | ~5-10 us ("Block added ... elapsed=5us") |
+| the own block's `newPayload` (sent behind the answer under `N42_STATE_READY_WITHOUT_MERGE`, carrying the 200,000 transactions as the safety net for a dropped insert): invalid-ancestor check, then `insert_block_or_payload`'s already-held branch, which converts the payload only to drop the block | 29.0 ms user CPU p50 (`new_payload_thread_user_cpu_seconds`), `total_duration` p50 29.1 ms |
+| -- inside it: `find_or_take_sealed` finds the kept block *shared* with the tree's executed insert (`N42_HANDOFF_MOVE_BODY` / `N42_HANDOFF_NO_CLONE` keep the insert's `Arc`), so `N42_ENGINE_TAKE_SEALED`'s move cannot move it and copies the body; reth frees the copy on the same thread | the copy ~14 ms and its free ~3 ms at 163k (`bench_vote_road_copies`), more under the leg's memory traffic |
+| each validator key's forkchoice (about six a block on the shared layer), `make_canonical`, the canonical notification | ~20-70 us each ("Canonical chain committed elapsed=") |
+| persistence completion: persisted blocks out of the tree and the in-memory state (the frees of whatever the tree held last) | the remaining ~1 ms of the 30 |
+
+The followers on the shared layer import nothing (the import-once registry
+answers their keys), so their engine work is their forkchoices. So the 30 ms
+is candidate (i), and almost all of it is one wasted copy: `MOVE_BODY` took a
+10 ms clone off the hand-off and the take-sealed move it relied on became a
+copy on the engine thread.
+
+`N42_SKIP_OWN_NEW_PAYLOAD=1` (bench-gated: refused without
+`N42_BENCH_UNSAFE=1`) does not send that `newPayload` once the tree's insert
+hook has said it kept the block (`engine_steps::wait_accepted`, at most
+250 ms, else it is sent as before and executes a dropped insert). With the
+insert kept, reth's answer is `AlreadySeen(Valid)` and nothing in the tree
+changes, so the block and state the engine holds are the insert's either way;
+the skipped work is the copy and the invalid-ancestor lookup of a parent this
+node built on. Every own block now prints "own block's engine-thread steps":
+`insert_queue_us`, `insert_hook_us`/`_cpu_us`, `np_queue_us`,
+`np_convert_us`/`_cpu_us`, `np_convert_road` (`taken`, `copied_shared`,
+`copied_owned`, `decoded`), `np_convert_lock_us`, `np_convert_copy_us`,
+`np_after_convert_us` (the free and the reply's wake-up), `np_us`,
+`np_skipped`, `accept_wait_us`. A leg without the switch says how much of
+the engine thread's 30 ms is the copy (`np_convert_copy_us`), how much the
+free (`np_after_convert_us`) and how much the queue in front of each message.
+
 ## 6. Not proposed
 
 - Changing the QMDB entry, key or index layout: the view is 3% of the fills.

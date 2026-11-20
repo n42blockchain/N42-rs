@@ -457,6 +457,9 @@ where
         let parent_gas_limit = parent.gas_limit;
         let block_number = parent.number + 1;
         let parent_built = parent_execution.built_hash();
+        // `N42_FLAT_TABLE=shadow`: the parent was filed in the flat table
+        // under its builder's hash; this build reads it by the sealed one.
+        crate::flat_table::name_build(parent_built, parent_hash);
         // `deferredExecutionDepth` 2 (docs/DEFERRED_DEPTH_2_DESIGN.md item 5):
         // the parent becomes the grandparent of the next build, whose header
         // needs its result by the sealed hash, before the own-block hand-off

@@ -387,12 +387,12 @@ fn publish_parent_outputs() -> bool {
 
 /// Publishes a block's execution output for its child's check.
 fn publish_parent_output(block_hash: B256, header: SealedN42Header, output: ParentOutput) {
-    // `N42_FLAT_TABLE=shadow`: the block's post-state into the flat table
-    // before its child can read it (the follower's writer pass, timed on its
-    // line).
+    // `N42_FLAT_TABLE=shadow`: the block onto the flat table's lineage before
+    // its child can read it; its ways are written on the table's own pool
+    // (the follower's writer pass, timed on its line).
     if n42_engine_types::flat_table::shadow() {
         let block = n42_engine_types::flat_table::BlockId { number: header.number, hash: block_hash, parent: header.parent_hash };
-        n42_engine_types::flat_table::absorb_filed_output(block, output.as_ref(), "import");
+        n42_engine_types::flat_table::absorb_filed_output(block, Arc::clone(&output), "import");
     }
     {
         let mut outputs = PARENT_OUTPUTS.lock().unwrap_or_else(|p| n42_engine_types::built_executions::recover_poisoned("PARENT_OUTPUTS", p));

@@ -125,15 +125,21 @@ std::thread_local! {
 }
 
 /// A parent state whose reads, on a sampled transaction, are timed into
-/// [`READ_TIMING`] (F5g9).
+/// [`READ_TIMING`] (F5g9); with the flat table's shadow
+/// (`N42_FLAT_TABLE=shadow`) its account reads are also sampled into the
+/// table's comparison, the state's answer the one returned.
 #[derive(Debug)]
-pub struct TimedDb<D>(pub D);
+pub struct TimedDb<D>(pub D, pub Option<crate::flat_table::Shadow>);
 
 impl<D: evm2::evm::Database> evm2::evm::Database for TimedDb<D> {
     type Error = D::Error;
 
     fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
-        timed_read(|| self.0.get_account(address))
+        let Self(db, shadow) = self;
+        match shadow {
+            None => timed_read(|| db.get_account(address)),
+            Some(shadow) => shadow.read(address, || timed_read(|| db.get_account(address))),
+        }
     }
 
     fn get_code_by_hash(&mut self, code_hash: &alloy_primitives::B256) -> Result<evm2::bytecode::Bytecode, Self::Error> {
@@ -749,12 +755,17 @@ where
     let batches_at = std::time::Instant::now();
     let before_us = before_at.elapsed().as_micros() as u64;
     let split_off: Vec<Address> = std::iter::once(beneficiary).chain(kept.iter().copied().filter(|a| *a != beneficiary)).collect();
+    // `N42_FLAT_TABLE=shadow`: the batches' parent reads sampled into the
+    // flat table's comparison (`crate::flat_table`).
+    let flat_run = direct.and_then(DirectTransfers::flat).map(crate::flat_table::ShadowRun::new);
     let run_batch = |members: &Vec<&Vec<usize>>| -> BatchOut {
         let start_us = batches_at.elapsed().as_micros() as u64;
         let mark = crate::parallel_common::ThreadMark::now();
         let open_at = std::time::Instant::now();
         let txs = members.iter().map(|g| g.len()).sum::<usize>();
-        let db = TimedDb(open().ok_or(Refused::NotParallel(NotParallel::NoState))?);
+        let db = open().ok_or(Refused::NotParallel(NotParallel::NoState))?;
+        // Opened after the state: the parent is on the table's lineage by then.
+        let db = TimedDb(db, flat_run.as_ref().map(crate::flat_table::ShadowRun::shadow));
         // The parent's state: the direct path reads through it into the
         // batch state, and the batch's EVM, when one is made, reads it under
         // the accounts the direct path changed (`Layered::over`).
@@ -946,6 +957,9 @@ where
         }
     });
     let total_us = batches_at.elapsed().as_micros() as u64;
+    if let Some(run) = &flat_run {
+        run.log();
+    }
     let gather_at = std::time::Instant::now();
     let (mut skipped, mut bundles) = (Vec::new(), Vec::with_capacity(batches.len()));
     let mut spans = Vec::with_capacity(batches.len());
@@ -1197,7 +1211,10 @@ where
     let tail_len = tail.len();
     let convert = |i: usize| Recovered::new_unchecked(n42_tx_types::evm::evm_tx_of(&transactions[i]), senders[i]);
     let batches_at = std::time::Instant::now();
-    let direct = DirectTransfers::for_env(&env, crate::direct_transfer::shape_of);
+    let direct = DirectTransfers::for_env(&env, crate::direct_transfer::shape_of).map(|direct| {
+        let parent = block.header().number.saturating_sub(1);
+        direct.with_flat(crate::flat_table::flat_read(parent, block.header().parent_hash, crate::flat_table::Role::Import))
+    });
     let run = execute_batches(config, &env, &keys, Some(groups), &convert, open, None, beneficiary, dispatch, direct.as_ref()).map_err(refused)?;
     let batches_us = batches_at.elapsed().as_micros() as u64;
     if let Some(&i) = run.skipped.first() {
@@ -1764,6 +1781,64 @@ mod tests {
         direct_equals_evm2("a fee cap under the base fee", &[fee_tx(9, 0, addr(3), 7, 6, 0)], 0);
         direct_equals_evm2("a priority fee over the fee cap", &[fee_tx(9, 0, addr(3), 7, 10, 11)], 0);
         direct_equals_evm2("a sender with a delegation", &[transfer(DELEGATED, 0, addr(3), 7)], 0);
+    }
+
+    /// `N42_FLAT_TABLE=shadow` (stage 0) on a block of direct transfers: a
+    /// table holding part of the parent's accounts answers every sampled
+    /// parent read as the parent's state does, the stack's answers for the
+    /// rest are installed at the tip and hit on the next run, an anchor off
+    /// the lineage is never answered, and the batches' results are those of
+    /// a run without the shadow.
+    #[test]
+    fn the_flat_table_shadow_answers_as_the_parent_state() {
+        use crate::flat_table::{Anchor, BlockId, FlatRead, FlatTable, Role};
+        let c = prague(true);
+        let env = prague_env(&c);
+        let table: &'static FlatTable = Box::leak(Box::new(FlatTable::new(1 << 12)));
+        let parent_hash = B256::with_last_byte(0x44);
+        let pass = table.begin(BlockId { number: 4, hash: parent_hash, parent: B256::with_last_byte(0x33) }).expect("a new block");
+        let funded = AccountInfo { balance: U256::from(FUND), ..Default::default() };
+        for i in 1..=20 {
+            pass.put(&addr(i), Some(&funded));
+        }
+        pass.put(&addr(BENEFICIARY), Some(&AccountInfo { balance: U256::from(1u64), ..Default::default() }));
+        pass.put(&addr(FRESH), None);
+        pass.finish();
+        // Senders 1..=30 (21..=30 not in the table), to existing accounts,
+        // to absent ones and to the fresh one the table says is absent.
+        let mut txs: Vec<_> = (1..=30).map(|n| transfer(n, 0, addr(if n % 2 == 0 { n % 20 + 1 } else { 200 + n }), 100 + n)).collect();
+        txs.push(transfer(1, 1, addr(FRESH), 7));
+        let convert = |i: usize| txs[i].clone().map(evm2::ethereum::TxEnvelope::from);
+        let keys = keys(&txs);
+        let run = |direct: &DirectTransfers<evm2::ethereum::TxEnvelope>| {
+            execute_batches(&c, &env, &keys, None, &convert, &|| Some(direct_parent()), None, addr(BENEFICIARY), Dispatch::LargestFirst(4), Some(direct))
+                .expect("the batches run")
+        };
+        let results = |run: &ParallelRun<Config>| run.executed.iter().map(|e| (e.index, format!("{:?}", e.result))).collect::<Vec<_>>();
+        let plain = DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("Osaka has the path");
+        let shadowed = |hash: B256| {
+            let flat = FlatRead { table, anchor: Anchor { number: 4, hash, role: Role::Build }, every: 1 };
+            DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("Osaka has the path").with_flat(Some(flat))
+        };
+        let reference = run(&plain);
+        assert!(reference.skipped.is_empty());
+        let totals = table.totals();
+        let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        let first = run(&shadowed(parent_hash));
+        assert_eq!(results(&first), results(&reference), "the shadow changes nothing");
+        let (reads, hits, fills) = (count(&totals.reads), count(&totals.hits), count(&totals.fills));
+        assert_eq!(count(&totals.mismatches), 0);
+        assert!(hits >= 20 && fills >= 10 && reads > hits, "reads {reads}, hits {hits}, fills {fills}");
+        // The filled accounts answer the second build on the same parent.
+        let second = run(&shadowed(parent_hash));
+        assert_eq!(results(&second), results(&reference));
+        assert_eq!(count(&totals.mismatches), 0);
+        assert!(count(&totals.hits) - hits > hits, "the second run hits more: {} after {hits}", count(&totals.hits) - hits);
+        // A parent the table never absorbed: read, never answered.
+        let before = count(&totals.hits);
+        let off = run(&shadowed(B256::with_last_byte(0x45)));
+        assert_eq!(results(&off), results(&reference));
+        assert_eq!(count(&totals.hits), before);
     }
 
     #[test]

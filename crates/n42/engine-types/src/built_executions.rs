@@ -422,7 +422,7 @@ pub fn is_pinned(built_hash: B256) -> bool {
 pub fn remember(built_hash: B256, execution: BuiltExecution) {
     if crate::flat_table::shadow() {
         let block = flat_block(built_hash, &execution.block);
-        crate::flat_table::absorb_filed_output(block, &execution.execution_output, "built");
+        crate::flat_table::absorb_filed_output(block, Arc::clone(&execution.execution_output), "built");
     }
     put(built_hash, Entry { stage: Stage::Complete, block: execution.block.clone(), execution: Some(execution), shards: None, pinned: false, handed_off: false });
 }
@@ -443,12 +443,13 @@ pub fn state_ready(built_hash: B256, execution: BuiltExecution) {
 /// (`N42_OUTPUT_SHARDS`): the next build may read it through
 /// [`wait_for_state`] before the one bundle `StateReady` carries is built.
 pub fn shards_ready(built_hash: B256, parent: ShardedParent) {
-    // `N42_FLAT_TABLE=shadow`: the block's post-state into the flat table
-    // before the child's open can proceed (the writer pass, timed on its line).
+    // `N42_FLAT_TABLE=shadow`: the block onto the flat table's lineage before
+    // the child's open can proceed; its ways are written on the table's own
+    // pool behind this (each table part readable as it is finished).
     if crate::flat_table::shadow()
         && let Some(entry) = store_get(built_hash)
     {
-        crate::flat_table::absorb_filed_shards(flat_block(built_hash, &entry.block), &parent.shards, &parent.residual.state);
+        crate::flat_table::absorb_filed_shards(flat_block(built_hash, &entry.block), Arc::clone(&parent.shards), Arc::clone(&parent.residual));
     }
     let (store, advanced) = store();
     let mut store = store.lock().unwrap_or_else(|p| recover_poisoned("built_executions", p));
@@ -570,7 +571,7 @@ fn advance(built_hash: B256, stage: Stage, execution: BuiltExecution) {
     // one that did is on the table's lineage already and skipped there).
     if crate::flat_table::shadow() {
         let block = flat_block(built_hash, &execution.block);
-        crate::flat_table::absorb_filed_output(block, &execution.execution_output, "built");
+        crate::flat_table::absorb_filed_output(block, Arc::clone(&execution.execution_output), "built");
     }
     let (store, advanced) = store();
     let mut store = store.lock().unwrap_or_else(|p| recover_poisoned("built_executions", p));

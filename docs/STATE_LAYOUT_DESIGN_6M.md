@@ -181,12 +181,14 @@ by the block's reverts" would need both a signal and a revert set that may not e
 
 The design does not need the signal. Built instead (the brief's second option): **the lineage is
 checked by hash, not told.** A reader opens only on an anchor (number and hash) the lineage holds; a
-block absorbed on a parent that is not the tip (a sibling, the replacement of an abandoned block, a
-block after one the engine imported by its own path, a restart) **cuts** the lineage: an epoch word
-stops every reader opened before, the floor rises past the highest height ever written (every
-version below it is invalid), and the lineage restarts at that block. An abandoned block that is never
-followed by a child costs nothing: readers anchored at its parent read the parent's versions (two
-per way), and the next absorbed block cuts. The price is misses until the new chain passes the old
+block absorbed above the tip on a parent that is not the tip (the child of a sibling or of an
+abandoned block's replacement, a block after one the engine imported by its own path, a restart)
+**cuts** the lineage: an epoch word stops every reader opened before, the floor rises past the
+highest height ever written (every version below it is invalid), and the lineage restarts at that
+block. A block at or below the tip is not written at all (a second filing, a late `complete` under the
+builder's hash, a sibling): readers anchored on it fall back, and its child, if one comes, cuts. An
+abandoned block costs nothing until then: readers anchored at its parent read the parent's versions
+(two per way). The price is misses until the new chain passes the old
 tip, a view-change event; correctness never depends on a hook being called.
 
 **(3) Which fields does a direct-path read need? Nonce, balance, "code hash is the empty hash",

@@ -3674,6 +3674,10 @@ where
                 let (view_journal_reads, view_journal_searches, view_journal_skips) =
                     n42_qmdb_reth::read_view::take_journal_counters();
                 let prev_road = crate::post_seal::road_us(parent_header.number);
+                // A body that was late at this build's start (`plan_body=2`):
+                // when its hook ended after the selection began (-1 still
+                // running) and the hook's own time.
+                let (plan_body_late_done_us, plan_body_late_made_us) = crate::frame_blocks::take_late_body_done();
                 tracing::info!(
                     target: "payload_builder",
                     number = block_number,
@@ -4029,6 +4033,11 @@ where
                     plan_body = select_times.body_ahead,
                     plan_body_us = select_times.body_ahead_us,
                     plan_body_wait_us = select_times.body_wait_us,
+                    plan_body_late_done_us,
+                    plan_body_late_made_us,
+                    // A topped-up plan's discarded body freed on the build's
+                    // thread, us (0 when freed off it).
+                    plan_body_drop_us = select_times.body_drop_us,
                     plan_body_cands_us = plan_body_phases.cands_us,
                     plan_body_keys_us = plan_body_phases.keys_us,
                     plan_body_txs_us = plan_body_phases.txs_us,

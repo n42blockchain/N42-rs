@@ -17,11 +17,12 @@
 //! guess:
 //! - a reader whose anchor (the parent it reads at, by number and hash) is not
 //!   on the lineage does not use the table;
-//! - a block absorbed on a parent that is not the lineage's tip (an abandoned
-//!   own block, a sibling, a block the engine imported by its own path, a
-//!   restart) cuts the lineage: every version written so far becomes invalid
-//!   (the table's floor rises past the highest height ever written) and the
-//!   lineage starts again at that block;
+//! - a block absorbed above the tip on a parent that is not the tip (the
+//!   child of an abandoned own block's replacement or of a sibling, a block
+//!   after one the engine imported by its own path, a restart) cuts the
+//!   lineage: every version written so far becomes invalid (the table's floor
+//!   rises past the highest height ever written) and the lineage starts again
+//!   at that block; a block at or below the tip is not written at all;
 //! - a fill (a stack answer installed by a reader) is only made at the tip,
 //!   with no writer pass running, and only if the bucket did not change
 //!   since the reader probed it (the bucket's sequence word).
@@ -761,13 +762,18 @@ impl FlatTable {
         Some((ways, (0..2).find(|&w| words[w * WAY_WORDS + TAG] == tag)))
     }
 
-    /// Begins the writer pass of `block`: `None` when the block is already
-    /// on the lineage. A block whose parent is not the lineage's tip cuts
+    /// Begins the writer pass of `block`: `None` for a block at or below
+    /// the lineage's tip -- one already absorbed (a second filing, or a late
+    /// `complete` under its builder's hash after the tip was renamed), or a
+    /// sibling (a late filing of an abandoned build, the other leader's
+    /// block at a height this node also built). Such a block is not written:
+    /// readers anchored on it fall back, and its child, if one comes, cuts
+    /// the lineage. A block above the tip whose parent is not the tip cuts
     /// the lineage first (see the module's rules).
     pub fn begin(&self, block: BlockId) -> Option<Pass<'_>> {
         let guard = self.absorbing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut lineage = self.lineage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if lineage.at(block.number) == Some(block.hash) {
+        if lineage.tip().is_some_and(|(number, _)| block.number <= number) {
             return None;
         }
         // The parent is the tip, under its own hash or the one consensus
@@ -1268,13 +1274,17 @@ mod tests {
         assert!(table.open(2, h(2)).is_some());
         assert!(table.open(2, h(99)).is_none(), "a hash the lineage does not hold");
         assert!(table.open(5, h(5)).is_none(), "beyond the tip");
-        // A sibling of block 3 (an abandoned own block's replacement).
+        // A sibling of block 3 (an abandoned own block's replacement): not
+        // written, the lineage untouched.
         let sibling = h(1003);
-        absorb(&table, id(3, sibling, h(2)), &[(y, Some(info(9, 9)))]);
-        assert_eq!(table.totals().cuts.load(Ordering::Relaxed), 2, "the first block and the sibling");
-        assert!(table.open(2, h(2)).is_none(), "the old chain is gone");
-        assert!(table.open(3, sibling).is_none(), "below the floor: the sibling was not written");
+        assert!(table.begin(id(3, sibling, h(2))).is_none());
+        assert_eq!(table.totals().cuts.load(Ordering::Relaxed), 1, "only the first block cut");
+        assert!(table.open(2, h(2)).is_some() && table.open(3, h(3)).is_some());
+        assert!(table.open(3, sibling).is_none(), "the sibling is not on the lineage");
+        // Its child cuts.
         absorb(&table, id(4, h(1004), sibling), &[(y, Some(info(10, 10)))]);
+        assert_eq!(table.totals().cuts.load(Ordering::Relaxed), 2);
+        assert!(table.open(2, h(2)).is_none(), "the old chain is gone");
         assert_eq!(read(&table, 4, h(1004), &y), Ok(Some((10, 10))));
         // `x` was last written on the old chain: never answered again.
         assert_eq!(read(&table, 4, h(1004), &x), Err(Reason::OffLineage));
@@ -1296,6 +1306,9 @@ mod tests {
         assert_eq!(table.totals().cuts.load(Ordering::Relaxed), 1, "only the first block cut");
         assert_eq!(read(&table, 3, h(3), &x), Ok(Some((3, 1))));
         assert_eq!(read(&table, 2, h(2002), &x), Ok(Some((2, 1))));
+        // The build's late `complete`, under its builder's hash: no cut.
+        assert!(table.begin(id(2, h(2), h(1))).is_none());
+        assert_eq!(table.totals().cuts.load(Ordering::Relaxed), 1);
     }
 
     #[test]

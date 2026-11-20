@@ -92,6 +92,8 @@ pub fn select<T: reth_transaction_pool::PoolTransaction>(
     gas_limit: u64,
 ) -> n42_tx_queue::QueueBest<T> {
     let mut times = SelectTimes::default();
+    let select_at = std::time::Instant::now();
+    LATE_BODY.with(|slot| *slot.borrow_mut() = None);
     let best = if active() {
         let (mut best, plan, took) = queue.frames_for_build_timed(parent, gas_limit);
         times.select_us = took.lock_us + took.begin_us;
@@ -108,6 +110,7 @@ pub fn select<T: reth_transaction_pool::PoolTransaction>(
         times.ahead_discard = took.ahead_discard.map_or("", n42_tx_queue::AheadDiscard::name);
         times.ahead_wait_us = took.ahead_wait_us;
         times.ahead_wait_timeout = took.ahead_wait_timeout;
+        times.body_drop_us = took.ahead_body_drop_us;
         times.frames_index = took.frames_index;
         times.frames_swept_at_take = took.frames_swept_at_take;
         times.frames_refused_at_cap = took.frames_refused_at_cap;
@@ -127,8 +130,11 @@ pub fn select<T: reth_transaction_pool::PoolTransaction>(
             // made with it; its candidates are these segments' transactions,
             // already cloned, when the segments are the ones it was made from.
             if times.ahead == 1 && plan_ahead_body_wanted() {
-                let (take, waited_us) = best.take_prepared_body_within(plan_body_wait());
+                let (take, waited_us, late) = best.take_prepared_body_probed(plan_body_wait());
                 times.body_wait_us = waited_us;
+                if let Some(late) = late {
+                    LATE_BODY.with(|slot| *slot.borrow_mut() = Some((select_at, late)));
+                }
                 match take {
                     n42_tx_queue::PreparedBodyTake::Ready(body, made_us) => {
                         times.body_ahead_us = made_us;
@@ -528,6 +534,9 @@ pub struct SelectTimes {
     /// `N42_PLAN_BODY_WAIT_US`: how long the build waited for a body the
     /// hook was still making, us.
     pub body_wait_us: u64,
+    /// A topped-up plan's discarded body freed on the build's thread, us
+    /// ([`n42_tx_queue::FrameSelectTimes::ahead_body_drop_us`]).
+    pub body_drop_us: u64,
 }
 
 std::thread_local! {
@@ -557,8 +566,30 @@ std::thread_local! {
             body_ahead: 0,
             body_ahead_us: 0,
             body_wait_us: 0,
+            body_drop_us: 0,
         })
     };
+    /// The body the last [`select`] on this thread found not ready, and when
+    /// that select began: read at the build's phase line
+    /// ([`take_late_body_done`]).
+    static LATE_BODY: std::cell::RefCell<Option<(std::time::Instant, n42_tx_queue::LateBody)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The last [`select`] on this thread found its plan's body not ready
+/// (`plan_body=2`): when the body's hook ended, us after that select began
+/// (-1 while it still runs), and the hook's own time, us. `(0, 0)` when the
+/// body was not late. Taken: a second call returns `(0, 0)`.
+pub fn take_late_body_done() -> (i64, u64) {
+    LATE_BODY.with(|slot| match slot.borrow_mut().take() {
+        Some((select_at, late)) => match late.finished() {
+            Some((done_at, made_us)) => {
+                (done_at.saturating_duration_since(select_at).as_micros() as i64, made_us)
+            }
+            None => (-1, 0),
+        },
+        None => (0, 0),
+    })
 }
 
 /// The last own-block hand-off's hold (`TxQueue::hold_own_block_timed`):

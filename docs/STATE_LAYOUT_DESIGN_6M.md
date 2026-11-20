@@ -224,11 +224,88 @@ both).
 `docs/KNOBS.md`): per absorbed block a `flat table write` line (`flat_write_us`, `flat_written`,
 `flat_cut`, `flat_floor`, `source` = shards / built / import); per build or import a `flat table
 shadow` line (`flat_reads`, `flat_hits`, `flat_fb_older_than_prev`, `flat_fb_off_lineage`,
-`flat_fb_not_representable`, `flat_fb_collision`, `flat_fb_empty`, `flat_fb_busy`,
-`flat_off_lineage_batches`, `flat_mismatches`, `flat_mismatches_total`, `flat_fills`); the first eight
-mismatches as `flat table mismatch` WARN lines with the address, the anchor, both answers and the
-bucket's two ways. Fills are made on sampled reads only, so with the default sample the hit rate
-measures what the writer passes cover; `N42_FLAT_TABLE_SAMPLE=1` gives stage 1's fill pattern.
+`flat_fb_stale`, `flat_fb_not_representable`, `flat_fb_bucket_full`, `flat_fb_empty`, `flat_fb_busy`,
+`flat_fb_unwritten`, `flat_off_lineage_batches`, `flat_mismatches`, `flat_mismatches_total`,
+`flat_fills`); the first eight mismatches as `flat table mismatch` WARN lines with the address, the
+anchor, both answers and the bucket's two ways. Fills are made on sampled reads only, so with the
+default sample the hit rate measures what the writer passes cover; `N42_FLAT_TABLE_SAMPLE=1` gives
+stage 1's fill pattern. The write line also carries `flat_bin_us` / `flat_put_us` (the pass's two
+steps), `flat_queue_us` (filing to the pass's start on its pool) and `flat_begin_wait_us` (the wait
+for the previous pass).
+
+### The first shadow leg (FTSa) and what it changed
+
+FTSa (`bench-loop351D2S12P30T64X11T16FTSaMEMF`, leader EL) failed both stop rules: 98% of the
+build's sampled reads were off the lineage (hits 1.21%), 379 write lines cut the lineage, and the
+leader's pass took 18.4 ms median for 190.6k accounts (budget 1.5 ms). Mismatches were 0.
+
+**Off the lineage, and the cuts: one cause, the build's two hashes.** From block 882 on, every
+build's reads were off the lineage, block after block, and every second or third write cut it
+(882, 884, 887, 889, 891, ...). The leader's pass files a block under the hash its builder gave it
+(`built_executions::shards_ready(built_hash, ..)`), and the child's build -- started on the sealed
+own block (`BuildOnOwnRequest`, `ParentExecution::Sealed { built_hash }`) -- reads at
+`parent.hash()`, the hash consensus sealed it with after stamping the view into the header. The two
+differ on every own block. The lineage accepted the sealed hash only through `chain_alias`, which
+learns the pair at the build's rename, made at the own block's hand-off to the engine -- and on
+this leg the hand-offs trail the builds by one to three blocks (the hand-off of 882 is logged after
+882's own pass, 884's and 885's together after 885's reads). So the rename lands after the child's
+batches have opened their readers (all off the lineage) and races the child's own pass, whose
+parent is the sealed hash: when the parent's hand-off had not happened yet, the pass found a tip it
+did not recognise and cut. That is the alternation in the log,
+and the floor rising every few blocks also turned most of the remaining misses into `collision` /
+`off_lineage` (a way written before a cut was reported as off the lineage). Not the cause: readers
+opening before the parent's pass -- the child's state open waits for the shard filing, and the pass
+ran before the filing -- and not a grandparent anchor (depth 1 here). The fix: the child's build
+names the pair the moment it starts (`flat_table::name_build(parent_built, parent_hash)` in
+`build_on_own`; the lineage keeps the last 16 names) and the lineage treats a named pair as one
+block in its anchor check and its contiguity check. Test:
+`a_child_reading_its_parent_by_the_sealed_hash_needs_the_build_named` (unnamed: off the lineage,
+then a cut; named: answered, no cut).
+
+**The pass was on the child's critical path, so the ordering changed.** Because the pass ran before
+the filing it gated, the child's state open waited for it: over FTSa's 1,976 full builds the child's
+`state_wait_us` (on `output`) has a median of 19.1 ms against its parent's pass's 18.4 ms, the
+difference 0.6 ms median -- the shadow cost the leg the whole pass on every block. A child legitimately starts reading the moment the parent is filed, so
+the pass no longer runs first. The ordering now is per-part progress publishing: the filing site
+only begins the pass (the block goes onto the lineage at once, under the lineage lock, with a
+`pending` height and a 64-bit `done` mask), hands it to the table's own pool and files; the pass
+writes the table in 64 parts by bucket range and sets a part's bit (Release) when its puts are
+done. A reader anchored on the block being written reads a bucket only if its part's bit is set
+(both words read with Acquire before the bucket's seqlock snapshot), and otherwise falls back with
+`unwritten`; a reader anchored one block behind reads the previous versions throughout, as before.
+No fill is made while a pass runs, and a pass dropped unfinished still cuts. Chosen over per-batch
+writes at batch end: the per-part scheme needs no height tagging below the anchor, no second
+filing pass for conflicts and the residual, and no change to the batch path; the residual is simply
+the last part, written after the shards in each table part, so it wins as it did. Test:
+`a_reader_on_a_block_being_written_reads_each_part_once_it_is_finished`.
+
+**The writer's cost.** The pass ran `par_for_each_final` on the build pool. By the time the parent
+is filed its child is already building there (built ahead at the seal), so the pass's tasks queued
+behind the child's batches and ran close to serially: ~97 ns an account, a DRAM miss per account
+with no overlap. The pass now runs on its own pool (`n42-flat-{i}`, `N42_FLAT_TABLE_THREADS`,
+default 16) in two steps: each source part (the index mode's batch maps and conflict maps walked
+directly, one lookup an account instead of the index's two; the v4 shards; the early output's
+parts; the residual last) located and binned by table part, then one task a table part with each
+bucket prefetched 16 puts ahead. Two tasks never share a bucket, so the only lock traffic is the
+bucket seqlock (a fill's CAS); the count is summed at the join instead of one shared atomic per
+account. `crates/n42/engine-types/examples/flat_write_bench.rs` measures both passes alone (2^22 ways on
+2 MB pages warmed full, 190,000 random accounts a block, half of them the previous block's, 16
+tasks, 40 blocks each, native release build, `ci/flat/bench1.log`): the first-shipped pass (`put`
+per account from 2048-account chunks, one shared counter, no prefetch) takes 11.47 ms median (p90
+11.55, 60 ns an account) even with the pool to itself; the new pass takes 1.06 ms median (p90
+1.14, 5.6 ns an account: binning 0.47 ms, puts 0.45 ms). So most of FTSa's 18.4 ms was the pass
+itself -- sixteen tasks contending on one counter's line and on each other's buckets with one miss
+in flight each -- and the rest the queueing behind the child's batches.
+
+**`collision` was a capacity miss, and partly a cut artefact.** It counted "the account is not in
+the bucket and both ways hold a tag" -- never a tag collision (a keyed 64-bit tag does not collide
+in practice). After a cut every way is below the floor, free to take, yet still counted as full,
+so FTSa's 88.8k (0.36% of reads, but 19% of the reads that were on the lineage) mostly measured
+the cuts. It is now `bucket_full`, counted only when both ways hold versions at or above the floor;
+a way below the floor is `stale` when it is the account's own, `empty` room otherwise. Whether two
+ways are enough (or 4 ways in two lines) is a question for a leg without cuts: at 190k accounts a
+block a 2^22-way table holds about 22 blocks, and only `bucket_full` on such a leg says how many
+live accounts the oldest-version eviction loses.
 
 ## 6. Not proposed
 

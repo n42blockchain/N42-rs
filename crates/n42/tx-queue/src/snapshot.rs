@@ -751,7 +751,7 @@ impl<T: PoolTransaction> TxQueue<T> {
     /// must prepare.
     pub(crate) fn prepare_next_snapshot(&self, gas_limit: u64) -> Option<bool> {
         let at = std::time::Instant::now();
-        let hook = self.ahead_hook.lock().clone();
+        let hook = self.prep_hook();
         let mut snapshot = {
             let mut inner = self.lock_inner_quiet();
             self.drain_inbox_block(&mut inner);

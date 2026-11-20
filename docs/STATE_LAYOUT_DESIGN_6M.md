@@ -1,6 +1,7 @@
 # State layout for the transfer read path (6M plan)
 
-Status: design, 2026-11-19. Nothing here is built. Plan: `docs/PLAN_6M_2026_11.md`.
+Status: design, 2026-11-19; stage 0 (shadow) built 2026-11-20 on `perf/flat-account-table`, see
+"Stage 0 findings" below. Plan: `docs/PLAN_6M_2026_11.md`.
 
 ## 1. What the measurements say
 
@@ -134,6 +135,98 @@ Each stage is behind a knob, default off, and is kept only if a fleet pair shows
 - **Assumptions to confirm in stage 0, from reading rather than from running:** that leader and
   follower outputs freeze at one common point; that an abandoned block is always signalled to the
   code that would roll the table back; that no read on the direct path needs fields a slot lacks.
+
+## Stage 0 findings (2026-11-20, from reading main 63740ba2b)
+
+The three assumptions of section 5, checked against the code before anything was built. None breaks
+the design; each changes how stage 0 is wired. Line numbers are main's at 63740ba2b.
+
+**(1) One common point where outputs are final? No: two, and neither is `freeze_live`.**
+
+- `freeze_live` (`engine-types/src/output_shards.rs:1396`) makes the batches' accounts final (the
+  conflict sums are made there), but it is not the block's post-state: the beneficiary is left out of
+  the shards with its credit summed, and the executor's own changes (fee credit, withdrawals, the
+  system calls) are a residual bundle laid *over* the shards
+  (`built_executions.rs:144` `ShardedParent { residual, shards }`; the child reads the residual
+  overlay above `ShardLayer`, `output_shards.rs:2599`, through `leader_layers::open_on`,
+  `direct_build.rs:1014`). A writer pass at the freeze alone would leave the beneficiary and the
+  withdrawal recipients stale.
+- **Leader:** the first point where the whole post-state exists is its filing,
+  `built_executions::shards_ready` (`built_executions.rs:441`, called at `payload.rs:2934` for the
+  early output and again for the frozen set); a build filed whole goes through `state_ready` /
+  `complete` (`advance`, `built_executions.rs:557`) or `remember` (`:422`). The child's open waits for
+  exactly this filing (`wait_for_state`), so the writer pass placed there is on the child's path, which
+  is what stage 0 has to time.
+- **Follower:** the import's one merged bundle, published for the child at `publish_parent_output`
+  (`bin/n42/src/follower_import.rs:389`, called at `:2632`, before the QMDB root and the engine
+  insert). Blocks the engine imports by its own path (non-deferred, or a refused direct import) pass
+  neither point.
+- Leader and follower name a block differently in one case: the build is filed under the builder's
+  hash, and consensus may seal it under another (a view that timed out; always without
+  `N42_BUILD_CHAIN`). `chain_alias` (`chain_alias.rs:40`, `:65`) records the rename.
+
+Built: one writer pass at each of the two points (`flat_table::absorb_sharded`, parallel over the
+shards on the build pool, then the residual, which wins; `flat_table::absorb_output` for the
+follower's bundle and for whole filings, elided outputs walked through `n42_sharded_output`). The
+lineage accepts a parent named by its sealed hash when `chain_alias` says the tip was renamed to it.
+
+**(2) Is an abandoned own block or a reorg signalled where a table hook could sit? No reliable
+signal exists.** `built_executions::fail` (`:600`) covers only a finish that failed behind the seal;
+a view change that discards an uncommitted own block is not reported to the execution layer at all
+(its transactions are recovered by the queue when the height settles, or by
+`release_replaced_own_blocks`, `payload.rs:413`, only under the two-ahead gate); a reorg reaches the
+engine as a forkchoice. The block's reverts exist, but under `N42_MERGE_ELIDE` and
+`N42_ANSWER_BEFORE_REVERTS` the shards' revert set is assembled late on another thread, so "roll back
+by the block's reverts" would need both a signal and a revert set that may not exist yet.
+
+The design does not need the signal. Built instead (the brief's second option): **the lineage is
+checked by hash, not told.** A reader opens only on an anchor (number and hash) the lineage holds; a
+block absorbed on a parent that is not the tip (a sibling, the replacement of an abandoned block, a
+block after one the engine imported by its own path, a restart) **cuts** the lineage: an epoch word
+stops every reader opened before, the floor rises past the highest height ever written (every
+version below it is invalid), and the lineage restarts at that block. An abandoned block that is never
+followed by a child costs nothing: readers anchored at its parent read the parent's versions (two
+per way), and the next absorbed block cuts. The price is misses until the new chain passes the old
+tip, a view-change event; correctness never depends on a hook being called.
+
+**(3) Which fields does a direct-path read need? Nonce, balance, "code hash is the empty hash",
+existence, and emptiness.** `DirectTransfers::try_apply` (`direct_transfer.rs:424-453`) reads sender,
+recipient and beneficiary through `BatchState::read` (`batch_state.rs:115`) and tests nonce, balance
+and `is_empty_code_hash` (an EIP-7702 delegation is a non-empty code hash, so a delegated account is
+simply not representable and falls back; no delegation target is read). It also needs **existence**
+separately from emptiness: `loaded_status` (`batch_state.rs:60`) gives `LoadedNotExisting` for an
+absent account and `LoadedEmptyEIP161` for an existing empty one, which ends up in the bundle's status
+and reverts, so a slot must say "absent" (a flag) and not just zero. `AccountInfo::is_empty` also
+reads the account extension under evm2's `account-ext` feature (off in this tree); a value whose
+emptiness the three fields do not give is stored as not representable. Storage is never read on the
+direct path, so an account with storage but no code is representable (section 2.1 said otherwise).
+
+Representable share in the bench: the flood's senders and recipients are code-less accounts, so all
+of them, provided the balance fits. **It does not fit in 2^96**: the 1e24 fee cap legs fund each
+sender with about 1e31 wei (`tx_flood` funds gas x price x (pertx + 10)), so the full u128 of section
+2.1 is needed; the genesis faucets (~2^252) and the system contracts are the unrepresentable ones, a
+handful of accounts. The exact share is the `flat_fb_not_representable` counter of a shadow leg.
+
+**A fourth finding: a 32-bit fingerprint cannot detect a collision.** Section 2.1 lists "a
+fingerprint collision in the bucket" as a fallback, but with only a tag in the slot two addresses
+with the same tag are indistinguishable, and a wrong answer is a wrong block (about 2 x 2^-32 a
+read of an absent account; an address can also be ground for one). The way built here carries a
+64-bit tag from a keyed hash (random keys per process), still 64 bytes: the previous nonce is kept
+as a 30-bit delta from the current one, the two flag pairs ride in the nonce words, and the bucket's
+sequence word shares way 0's aux word. Layout, the seqlock and the fill rule are in the module
+documentation of `crates/n42/engine-types/src/flat_table.rs`. Buckets are two ways, 128-byte
+aligned (the slot and its neighbour of section 2.1, as an aligned pair so one sequence word covers
+both).
+
+**What stage 0 measures** (`N42_FLAT_TABLE=shadow`, `N42_FLAT_TABLE_SAMPLE`, `N42_FLAT_TABLE_SLOTS`;
+`docs/KNOBS.md`): per absorbed block a `flat table write` line (`flat_write_us`, `flat_written`,
+`flat_cut`, `flat_floor`, `source` = shards / built / import); per build or import a `flat table
+shadow` line (`flat_reads`, `flat_hits`, `flat_fb_older_than_prev`, `flat_fb_off_lineage`,
+`flat_fb_not_representable`, `flat_fb_collision`, `flat_fb_empty`, `flat_fb_busy`,
+`flat_off_lineage_batches`, `flat_mismatches`, `flat_mismatches_total`, `flat_fills`); the first eight
+mismatches as `flat table mismatch` WARN lines with the address, the anchor, both answers and the
+bucket's two ways. Fills are made on sampled reads only, so with the default sample the hit rate
+measures what the writer passes cover; `N42_FLAT_TABLE_SAMPLE=1` gives stage 1's fill pattern.
 
 ## 6. Not proposed
 

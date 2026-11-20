@@ -59,6 +59,7 @@ pub mod parallel_transfer {
     pub use crate::parallel_common::*;
 }
 pub mod output_shards;
+pub mod flat_table;
 pub mod hotstuff_consensus;
 mod network;
 

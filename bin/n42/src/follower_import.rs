@@ -390,7 +390,7 @@ fn publish_parent_output(block_hash: B256, header: SealedN42Header, output: Pare
     // `N42_FLAT_TABLE=shadow`: the block onto the flat table's lineage before
     // its child can read it; its ways are written on the table's own pool
     // (the follower's writer pass, timed on its line).
-    if n42_engine_types::flat_table::shadow() {
+    if n42_engine_types::flat_table::enabled() {
         let block = n42_engine_types::flat_table::BlockId { number: header.number, hash: block_hash, parent: header.parent_hash };
         n42_engine_types::flat_table::absorb_filed_output(block, Arc::clone(&output), "import");
     }

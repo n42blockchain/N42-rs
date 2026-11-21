@@ -786,6 +786,55 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         Ok(())
     }
 
+    /// N42: the two changeset segments of [`Self::write_blocks_data`] on their own (the account
+    /// and storage changesets, as `ctx` selects them), each on the storage pool with its
+    /// `sync_all`, exactly as there. `N42_PERSIST_REVERTS_IN_SCOPE=1` writes the other segments
+    /// through [`Self::write_blocks_data`] with both changeset switches off, so they start before
+    /// the batch's plain reverts are converted, and these two once they are.
+    pub(crate) fn n42_write_blocks_changesets(
+        &self,
+        blocks: &[ExecutedBlock<N>],
+        plain_reverts: &[reth_trie::bundle_state::PlainStateReverts],
+        ctx: StaticFileWriteCtx,
+        runtime: &reth_tasks::Runtime,
+    ) -> ProviderResult<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let first_block_number = blocks[0].recovered_block().number();
+        let mut r_account_changesets = None;
+        let mut r_storage_changesets = None;
+        runtime.storage_pool().in_place_scope(|s| {
+            if ctx.write_account_changesets {
+                s.spawn(|_| {
+                    r_account_changesets = Some(self.write_segment(
+                        StaticFileSegment::AccountChangeSets,
+                        first_block_number,
+                        |w| Self::write_account_changesets(w, blocks, plain_reverts),
+                    ));
+                });
+            }
+            if ctx.write_storage_changesets {
+                s.spawn(|_| {
+                    r_storage_changesets = Some(self.write_segment(
+                        StaticFileSegment::StorageChangeSets,
+                        first_block_number,
+                        |w| Self::write_storage_changesets(w, blocks, plain_reverts),
+                    ));
+                });
+            }
+        });
+        if ctx.write_account_changesets {
+            r_account_changesets
+                .ok_or(StaticFileWriterError::ThreadPanic("account_changesets"))??;
+        }
+        if ctx.write_storage_changesets {
+            r_storage_changesets
+                .ok_or(StaticFileWriterError::ThreadPanic("storage_changesets"))??;
+        }
+        Ok(())
+    }
+
     /// Gets the [`StaticFileJarProvider`] of the requested segment and start index that can be
     /// either block or transaction.
     pub fn get_segment_provider(

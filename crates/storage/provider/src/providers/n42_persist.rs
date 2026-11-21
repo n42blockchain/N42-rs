@@ -89,6 +89,89 @@ thread_local! {
     static ACCOUNT_HISTORY_OFF_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     /// Test-only override of `N42_ACCOUNT_HISTORY_SCAN_MAX`, per thread.
     static ACCOUNT_HISTORY_SCAN_MAX_OVERRIDE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Test-only override of `N42_PERSIST_REVERTS_IN_SCOPE`, per thread.
+    static REVERTS_IN_SCOPE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test-only override of `N42_PERSIST_FREE_OFF_THREAD`, per thread.
+    static FREE_OFF_THREAD_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+fn flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+/// `N42_PERSIST_REVERTS_IN_SCOPE=1` (or `on`/`true`; default off), read once: a batch's plain
+/// reverts are converted inside the backend scope, beside the segments that do not read them
+/// (headers, transactions, senders, receipts, MDBX, QMDB), instead of before the scope; the
+/// changeset segments and `RocksDB` start once the conversion is done. Same calls on the same
+/// files, same commit; only the start order inside the batch changes.
+pub(crate) fn reverts_in_scope() -> bool {
+    if let Some(value) = REVERTS_IN_SCOPE_OVERRIDE.with(Cell::get) {
+        return value;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag("N42_PERSIST_REVERTS_IN_SCOPE");
+        tracing::info!(target: "providers::db", reverts_in_scope = on, "N42_PERSIST_REVERTS_IN_SCOPE");
+        on
+    })
+}
+
+/// Test helper: overrides `N42_PERSIST_REVERTS_IN_SCOPE` on this thread (`None` restores the env).
+#[cfg(test)]
+pub(crate) fn set_reverts_in_scope_override(value: Option<bool>) {
+    REVERTS_IN_SCOPE_OVERRIDE.with(|cell| cell.set(value));
+}
+
+/// `N42_PERSIST_FREE_OFF_THREAD=1` (or `on`/`true`; default off), read once: the batch's plain
+/// reverts (one `(address, account)` entry per changed account per block, ~150 bytes each,
+/// ~25 MB a 200k-transfer block) are freed on a helper thread instead of on the persistence
+/// thread before it commits.
+pub(crate) fn free_off_thread() -> bool {
+    if let Some(value) = FREE_OFF_THREAD_OVERRIDE.with(Cell::get) {
+        return value;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag("N42_PERSIST_FREE_OFF_THREAD");
+        tracing::info!(target: "providers::db", free_off_thread = on, "N42_PERSIST_FREE_OFF_THREAD");
+        on
+    })
+}
+
+/// Test helper: overrides `N42_PERSIST_FREE_OFF_THREAD` on this thread (`None` restores the env).
+#[cfg(test)]
+pub(crate) fn set_free_off_thread_override(value: Option<bool>) {
+    FREE_OFF_THREAD_OVERRIDE.with(|cell| cell.set(value));
+}
+
+/// Drops `value` here, or under [`free_off_thread`] on the `n42-persist-free` thread (spawned on
+/// first use; if it cannot be spawned or has gone, the value is dropped here). Memory only:
+/// nothing a commit or a reader depends on.
+pub(crate) fn release<T: Send + 'static>(value: T) {
+    if !free_off_thread() {
+        drop(value);
+        return;
+    }
+    type Garbage = Box<dyn Send>;
+    static FREER: OnceLock<Option<std::sync::mpsc::Sender<Garbage>>> = OnceLock::new();
+    let freer = FREER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<Garbage>();
+        std::thread::Builder::new()
+            .name("n42-persist-free".to_string())
+            .spawn(move || {
+                while let Ok(garbage) = receiver.recv() {
+                    drop(garbage);
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    let garbage: Garbage = Box::new(value);
+    let refused = match freer {
+        Some(sender) => sender.send(garbage).err().map(|err| err.0),
+        None => Some(garbage),
+    };
+    drop(refused);
 }
 
 /// Whether `on_state_persisted` runs beside the backend writes (`N42_PERSIST_QMDB_IN_SCOPE=1`).
@@ -435,5 +518,74 @@ mod late_reverts_tests {
         let completed = n42_completed_output(&*handed).expect("late").expect("registered");
         assert_eq!(completed.state, complete);
         assert_eq!(handed.state.reverts_size, 1, "the handed output itself is not changed");
+    }
+
+    /// What a persistence batch spends on its plain reverts on this box: converting them (in
+    /// parallel over the blocks, as `save_blocks` does before its scope) and freeing them (on the
+    /// persistence thread, before the commit, unless `N42_PERSIST_FREE_OFF_THREAD=1`).
+    /// `N42_REVERTS_BENCH_BLOCKS` (default 25) blocks of `N42_REVERTS_BENCH_ACCOUNTS` (default
+    /// 147,000, a 200k-transfer block) account reverts each.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_plain_reverts_convert_and_free() {
+        use alloy_primitives::U256;
+        use evm2::{block::bundle_state::AccountInfoRevert, evm::AccountInfo};
+        use rayon::prelude::*;
+        use std::time::Instant;
+        let env = |name: &str, default: usize| {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let blocks = env("N42_REVERTS_BENCH_BLOCKS", 25);
+        let accounts = env("N42_REVERTS_BENCH_ACCOUNTS", 147_000);
+        let outputs: Vec<BlockExecutionOutput<u8>> = (0..blocks)
+            .map(|b| {
+                let mut reverts = Reverts::default();
+                reverts.push(
+                    (0..accounts)
+                        .map(|i| {
+                            let mut address = [0u8; 20];
+                            address[..8].copy_from_slice(&((b * accounts + i) as u64).to_be_bytes());
+                            let info = AccountInfo {
+                                nonce: i as u64,
+                                balance: U256::from(i),
+                                ..Default::default()
+                            };
+                            let revert = AccountRevert {
+                                account: AccountInfoRevert::RevertTo(info),
+                                ..Default::default()
+                            };
+                            (Address::from(address), revert)
+                        })
+                        .collect(),
+                );
+                BlockExecutionOutput {
+                    state: BundleState { reverts, ..Default::default() },
+                    result: Default::default(),
+                }
+            })
+            .collect();
+        for rep in 0..3 {
+            let start = Instant::now();
+            let one = outputs[0].n42_plain_reverts().expect("one");
+            let serial_ms = start.elapsed().as_secs_f64() * 1e3;
+            drop(one);
+            let start = Instant::now();
+            let plain: Vec<_> = outputs
+                .par_iter()
+                .map(|output| output.n42_plain_reverts())
+                .collect::<Result<_, _>>()
+                .expect("convert");
+            let convert_ms = start.elapsed().as_secs_f64() * 1e3;
+            let start = Instant::now();
+            drop(plain);
+            let free_ms = start.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "rep {rep}: {blocks} x {accounts} reverts | one block serial {serial_ms:.1} ms | \
+                 convert (parallel) {convert_ms:.1} ms = {:.2} ms a block | free {free_ms:.1} ms \
+                 = {:.2} ms a block",
+                convert_ms / blocks as f64,
+                free_ms / blocks as f64
+            );
+        }
     }
 }

@@ -622,8 +622,14 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         // the RocksDB history indices, which converted the same reverts four times a block
         // (~147,000 accounts each at the fleet's tier).
         let n42_timers = crate::providers::n42_persist::metrics();
+        // N42: with `N42_PERSIST_REVERTS_IN_SCOPE=1` the conversion runs inside the backend scope
+        // below (`n42_late_reverts`), beside the segments that do not read it.
+        let n42_reverts_in_scope =
+            first_number.is_some() && crate::providers::n42_persist::reverts_in_scope();
         let reverts_start = Instant::now();
-        let plain_reverts: Vec<reth_trie::bundle_state::PlainStateReverts> = if first_number.is_some() {
+        let plain_reverts: Vec<reth_trie::bundle_state::PlainStateReverts> = if first_number.is_some() &&
+            !n42_reverts_in_scope
+        {
             use rayon::prelude::*;
             use crate::providers::n42_persist::N42PlainReverts as _;
             // An own block handed out before its revert set was merged
@@ -635,12 +641,21 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         } else {
             Vec::new()
         };
-        n42_timers.save_blocks_plain_reverts.record(reverts_start.elapsed());
+        if !n42_reverts_in_scope {
+            n42_timers.save_blocks_plain_reverts.record(reverts_start.elapsed());
+        }
         n42_timers.save_blocks_pre_scope.record(total_start.elapsed());
         let scope_start = Instant::now();
 
         let mut sf_result = None;
         let mut rocksdb_result = None;
+        // N42: `N42_PERSIST_REVERTS_IN_SCOPE=1` -- the reverts converted in the scope, the
+        // conversion's outcome, and the results of the tasks that start after it.
+        let n42_late_reverts: OnceLock<Vec<reth_trie::bundle_state::PlainStateReverts>> =
+            OnceLock::new();
+        let mut n42_late_reverts_result: Option<ProviderResult<()>> = None;
+        let mut n42_changesets_result: Option<ProviderResult<std::time::Duration>> = None;
+        let mut n42_late_rocksdb_result: Option<ProviderResult<std::time::Duration>> = None;
 
         // Write to all backends in parallel.
         let runtime = &self.runtime;
@@ -660,9 +675,88 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         } else {
             Vec::new()
         };
+        let n42_late_reverts_ref = &n42_late_reverts;
+        let n42_late_reverts_slot = &mut n42_late_reverts_result;
+        let n42_changesets_slot = &mut n42_changesets_result;
+        let n42_late_rocksdb_slot = &mut n42_late_rocksdb_result;
+        let n42_tx_nums: &[TxNumber] = &tx_nums;
+        let n42_rocksdb_ctx = rocksdb_ctx.as_ref();
+        let n42_span = &span;
         let n42_backend_writes = || runtime.storage_pool().in_place_scope(|s| {
+            // N42: `N42_PERSIST_REVERTS_IN_SCOPE=1` -- the segments that read no reverts start at
+            // once (below, with both changeset switches off); this task converts the reverts on
+            // the global pool (from a plain thread, as the persistence thread did before the
+            // scope) and then starts the changeset segments and `RocksDB` on them.
+            if n42_reverts_in_scope {
+                s.spawn(move |s| {
+                    let _guard = n42_span.enter();
+                    let start = Instant::now();
+                    let converted = std::thread::scope(|threads| {
+                        threads
+                            .spawn(|| {
+                                use rayon::prelude::*;
+                                use crate::providers::n42_persist::N42PlainReverts as _;
+                                blocks
+                                    .par_iter()
+                                    .map(|block| block.execution_outcome().n42_plain_reverts())
+                                    .collect::<ProviderResult<Vec<_>>>()
+                            })
+                            .join()
+                    })
+                    .unwrap_or_else(|_| {
+                        Err(ProviderError::other(std::io::Error::other(
+                            "plain reverts conversion panicked",
+                        )))
+                    });
+                    n42_timers.save_blocks_plain_reverts.record(start.elapsed());
+                    let reverts = match converted {
+                        Ok(reverts) => n42_late_reverts_ref.get_or_init(|| reverts).as_slice(),
+                        Err(err) => {
+                            *n42_late_reverts_slot = Some(Err(err));
+                            return;
+                        }
+                    };
+                    *n42_late_reverts_slot = Some(Ok(()));
+                    if let Some(ctx) = sf_ctx {
+                        s.spawn(move |_| {
+                            let _guard = n42_span.enter();
+                            *n42_changesets_slot = Some(
+                                sf_provider
+                                    .n42_write_blocks_changesets(blocks, reverts, ctx, runtime)
+                                    .map(|()| scope_start.elapsed()),
+                            );
+                        });
+                    }
+                    if rocksdb_enabled && let Some(ctx) = n42_rocksdb_ctx {
+                        s.spawn(move |_| {
+                            let _guard = n42_span.enter();
+                            let start = Instant::now();
+                            *n42_late_rocksdb_slot = Some(
+                                rocksdb_provider
+                                    .write_blocks_data(blocks, n42_tx_nums, reverts, ctx.clone(), runtime)
+                                    .map(|()| start.elapsed()),
+                            );
+                        });
+                    }
+                });
+            }
+
             // SF writes
-            if sf_ctx.is_some() {
+            if sf_ctx.is_some() && n42_reverts_in_scope {
+                s.spawn(|_| {
+                    let _guard = span.enter();
+                    let start = Instant::now();
+                    let mut sf_ctx =
+                        sf_ctx.expect("static file context exists when blocks are persisted");
+                    sf_ctx.write_account_changesets = false;
+                    sf_ctx.write_storage_changesets = false;
+                    sf_result = Some(
+                        sf_provider
+                            .write_blocks_data(blocks, &tx_nums, &[], sf_ctx, runtime)
+                            .map(|()| start.elapsed()),
+                    );
+                });
+            } else if sf_ctx.is_some() {
                 s.spawn(|_| {
                     let _guard = span.enter();
                     let start = Instant::now();
@@ -677,7 +771,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             }
 
             // RocksDB writes
-            if rocksdb_enabled {
+            if rocksdb_enabled && !n42_reverts_in_scope {
                 s.spawn(|_| {
                     let _guard = span.enter();
                     let start = Instant::now();
@@ -864,6 +958,22 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             }
         }
 
+        // N42: under `N42_PERSIST_REVERTS_IN_SCOPE=1` the conversion's outcome first, then the
+        // changeset segments (their time from the scope's start) folded into the static-file
+        // result, and `RocksDB`'s late result in place of the usual one.
+        if n42_reverts_in_scope {
+            n42_late_reverts_result
+                .ok_or(StaticFileWriterError::ThreadPanic("plain reverts"))??;
+            if sf_ctx.is_some() {
+                let changesets = n42_changesets_result
+                    .ok_or(StaticFileWriterError::ThreadPanic("changesets"))??;
+                if let Some(Ok(others)) = sf_result.as_mut() {
+                    *others = (*others).max(changesets);
+                }
+            }
+            rocksdb_result = n42_late_rocksdb_result;
+        }
+
         // Collect results from spawned tasks
         if !blocks.is_empty() {
             timings.sf = sf_result.ok_or(StaticFileWriterError::ThreadPanic("static file"))??;
@@ -884,6 +994,11 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         if let Some(first_number) = first_number {
             debug!(target: "providers::db", range = ?first_number..=last_block_number, "Appended block data");
         }
+
+        // N42: `N42_PERSIST_FREE_OFF_THREAD=1` frees the batch's reverts off this thread (they
+        // were freed here on return before the commit); without it, here as before.
+        crate::providers::n42_persist::release(plain_reverts);
+        crate::providers::n42_persist::release(n42_late_reverts);
 
         Ok(())
     }

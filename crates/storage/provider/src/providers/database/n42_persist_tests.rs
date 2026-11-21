@@ -262,6 +262,48 @@ fn qmdb_in_scope_switch_writes_the_same_database() {
     }
 }
 
+/// Every static file's bytes, by name.
+fn static_file_bytes(factory: &TestFactory) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let dir = factory.static_file_provider().directory().to_path_buf();
+    let mut out = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&dir).expect("static file dir") {
+        let path = entry.expect("entry").path();
+        if path.is_file() {
+            let name = path.file_name().expect("name").to_string_lossy().into_owned();
+            out.insert(name, std::fs::read(&path).expect("read"));
+        }
+    }
+    out
+}
+
+/// `N42_PERSIST_REVERTS_IN_SCOPE` and `N42_PERSIST_FREE_OFF_THREAD`, alone and together, with
+/// QMDB in scope or not and the account-history index on or off for the middle batch: the same
+/// static files byte for byte, the same index, changesets, checkpoints and latest state.
+#[test]
+fn reverts_in_scope_and_free_off_thread_write_the_same_database() {
+    for (qmdb_in_scope, history_mode) in [(false, ON), (true, MIDDLE_OFF)] {
+        let base = run_chain(qmdb_in_scope, history_mode);
+        let base_files = static_file_bytes(&base.factory);
+        assert!(base_files.keys().any(|name| name.contains("account-change-sets")), "{base_files:?}");
+        for (in_scope, off_thread) in [(true, false), (false, true), (true, true)] {
+            n42_persist::set_reverts_in_scope_override(Some(in_scope));
+            n42_persist::set_free_off_thread_override(Some(off_thread));
+            let run = run_chain(qmdb_in_scope, history_mode);
+            n42_persist::set_reverts_in_scope_override(None);
+            n42_persist::set_free_off_thread_override(None);
+            let label = format!("in_scope {in_scope} off_thread {off_thread} qmdb {qmdb_in_scope}");
+            assert_eq!(static_file_bytes(&run.factory), base_files, "{label}");
+            assert_eq!(run.history, base.history, "{label}");
+            assert_eq!(run.changesets, base.changesets, "{label}");
+            assert_eq!(run.checkpoints, base.checkpoints, "{label}");
+            for k in 0..ACCOUNTS {
+                assert_eq!(latest_account(&run.factory, k), expected_after(k, 10), "{label}");
+            }
+            assert_history_exact(&run.factory, 10);
+        }
+    }
+}
+
 #[test]
 fn account_history_off_skips_only_the_index() {
     let on = run_chain(false, ON);

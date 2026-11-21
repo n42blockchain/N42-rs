@@ -19,7 +19,7 @@ mod tests {
     use crate::providers::{
         static_file::{
             manager::{StaticFileProviderBuilder, StaticFileWriter},
-            n42_sf::{append_block_transactions, encode_parallel},
+            n42_sf::{append_block_transactions, append_blocks_transactions_pipelined, encode_parallel},
         },
         StaticFileProvider,
     };
@@ -217,6 +217,73 @@ mod tests {
             assert_reads_back(&pa, &blocks);
             assert_reads_back(&pb, &blocks);
         }
+    }
+
+    /// Writes `blocks` from block `first_block` and tx number `first_tx` as one pipelined batch
+    /// (`N42_SF_TX_PIPELINE=1`), then commits.
+    fn write_pipelined(
+        p: &StaticFileProvider<N42Primitives>,
+        blocks: &[Vec<N42TxEnvelope>],
+        first_block: u64,
+        first_tx: u64,
+        writeback: bool,
+    ) {
+        let mut w = p.get_writer(first_block, StaticFileSegment::Transactions).expect("writer");
+        let mut tx = first_tx;
+        let list: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, txs)| {
+                let entry = (first_block + i as u64, txs.as_slice(), tx);
+                tx += txs.len() as u64;
+                entry
+            })
+            .collect();
+        let times = append_blocks_transactions_pipelined(&mut w, &list, writeback).expect("append");
+        assert_eq!(times.blocks, blocks.len());
+        assert_eq!(times.rows, tx - first_tx);
+        if writeback && !blocks.is_empty() {
+            assert!(times.writeback_hints >= 1);
+        }
+        w.commit().expect("commit");
+    }
+
+    /// The pipelined batch leaves every file byte for byte as the block-by-block path does,
+    /// across file boundaries, empty blocks and multi-chunk blocks, with and without the
+    /// writeback helper, and the rows read back.
+    #[test]
+    fn pipelined_batch_is_byte_identical_and_readable() {
+        let blocks = blocks(SIZES);
+        for writeback in [false, true] {
+            let (a, b) = (tempfile::tempdir().expect("tmp"), tempfile::tempdir().expect("tmp"));
+            let (pa, pb) = (provider(a.path(), 4), provider(b.path(), 4));
+            write(&pa, &blocks, 0, 0, false, false);
+            write_pipelined(&pb, &blocks, 0, 0, writeback);
+            assert_same_files(a.path(), b.path());
+            assert_reads_back(&pb, &blocks);
+        }
+    }
+
+    /// Pipelined batches follow block-by-block ones in one file and across a reopen, and a
+    /// batch of one block or none works.
+    #[test]
+    fn pipelined_batches_mix_with_the_other_path() {
+        let blocks = blocks(SIZES);
+        let reference = tempfile::tempdir().expect("tmp");
+        write(&provider(reference.path(), 4), &blocks, 0, 0, false, false);
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let tx_at = |n: usize| blocks[..n].iter().map(Vec::len).sum::<usize>() as u64;
+        {
+            let p = provider(dir.path(), 4);
+            write(&p, &blocks[..2], 0, 0, true, false);
+            write_pipelined(&p, &blocks[2..3], 2, tx_at(2), true);
+            write_pipelined(&p, &blocks[3..3], 3, tx_at(3), true);
+        }
+        let p = provider(dir.path(), 4);
+        write_pipelined(&p, &blocks[3..], 3, tx_at(3), true);
+        assert_same_files(reference.path(), dir.path());
+        assert_reads_back(&p, &blocks);
     }
 
     #[test]
@@ -429,7 +496,11 @@ mod tests {
     #[ignore = "benchmark: writes ~190 MB a mode to N42_SF_BENCH_DIR"]
     fn bench_sf_transactions_batch() {
         const N: u64 = 200_000;
-        const BLOCKS: u64 = 5;
+        // `N42_SF_BENCH_BLOCKS` (default 5): the batch size (the fleet's is ~36 at 28 blocks/s).
+        let blocks: u64 = std::env::var("N42_SF_BENCH_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
         let txs: Vec<N42TxEnvelope> = (0..N).map(transfer).collect();
         let dir = bench_dir();
         for rep in 0..2 {
@@ -438,6 +509,7 @@ mod tests {
                 ("parallel", true, false),
                 ("serial+writeback", false, true),
                 ("parallel+writeback", true, true),
+                ("pipelined+writeback", true, true),
             ] {
                 let p: StaticFileProvider<N42Primitives> =
                     StaticFileProviderBuilder::read_write(dir.join(format!("{name}-{rep}")))
@@ -447,7 +519,16 @@ mod tests {
                 let start = Instant::now();
                 let mut w = p.get_writer(0, StaticFileSegment::Transactions).expect("writer");
                 let mut per_block = Vec::new();
-                for b in 0..BLOCKS {
+                if name.starts_with("pipelined") {
+                    let list: Vec<_> =
+                        (0..blocks).map(|b| (b, txs.as_slice(), b * N)).collect();
+                    let t = Instant::now();
+                    let times =
+                        append_blocks_transactions_pipelined(&mut w, &list, writeback).expect("append");
+                    per_block.push(ms(t) / blocks as f64);
+                    eprintln!("rep {rep} {name}: {times:?}");
+                }
+                for b in (0..blocks).filter(|_| !name.starts_with("pipelined")) {
                     let t = Instant::now();
                     w.increment_block(b).expect("block");
                     append_block_transactions(&mut w, &txs, b * N, parallel).expect("append");
@@ -464,10 +545,10 @@ mod tests {
                 p.finalize().expect("finalize");
                 let appends: Vec<String> = per_block.iter().map(|v| format!("{v:.1}")).collect();
                 eprintln!(
-                    "rep {rep} {name:>18}: {BLOCKS} x {N} txs | per block [{}] ms | sync_all \
+                    "rep {rep} {name:>19}: {blocks} x {N} txs | per block [{}] ms | sync_all \
                      {sync_ms:.1} ms | task {total_ms:.1} ms = {:.1} ms a block",
                     appends.join(", "),
-                    total_ms / BLOCKS as f64
+                    total_ms / blocks as f64
                 );
             }
         }

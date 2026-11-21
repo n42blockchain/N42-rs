@@ -65,6 +65,181 @@ pub(crate) fn early_writeback() -> bool {
     *ON.get_or_init(|| flag("N42_SF_EARLY_WRITEBACK"))
 }
 
+/// `N42_SF_TX_PIPELINE=1`, read once: the `Transactions` segment of a batch encodes the next
+/// block while it writes the current one, and hands the early-writeback hint to a helper thread
+/// ([`append_blocks_transactions_pipelined`]).
+pub(crate) fn tx_pipeline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag("N42_SF_TX_PIPELINE");
+        tracing::info!(target: "providers::static_file", tx_pipeline = on, "N42_SF_TX_PIPELINE");
+        on
+    })
+}
+
+/// Asks the kernel to start writing the dirty pages of the file at `path` to the device
+/// (`sync_file_range(SYNC_FILE_RANGE_WRITE)` over the whole file) without waiting for them. A
+/// hint only: durability comes from the batch's `sync_all`; every error is ignored; a no-op off
+/// Linux.
+pub(crate) fn start_writeback_at(path: &Path) {
+    #[cfg(target_os = "linux")]
+    if let Ok(file) = std::fs::File::open(path) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for the duration of the call, and the flag only
+        // starts writeback of pages already in the page cache.
+        let _ = unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+/// What one batch of [`append_blocks_transactions_pipelined`] spent, for its log line.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TxPipelineTimes {
+    /// Blocks and rows written.
+    pub(crate) blocks: usize,
+    pub(crate) rows: u64,
+    /// Bytes of encoded rows written.
+    pub(crate) bytes: u64,
+    /// Encoding the batch's first block (nothing to overlap it with).
+    pub(crate) first_encode_us: u64,
+    /// `increment_block` and the appends of every block, on the segment's thread.
+    pub(crate) append_us: u64,
+    /// Time the segment's thread waited for the next block's encoding after its appends.
+    pub(crate) encode_wait_us: u64,
+    /// Writeback hints the helper issued (queued hints for one file coalesce) and their time.
+    pub(crate) writeback_hints: u64,
+    pub(crate) writeback_us: u64,
+    /// Time the segment's thread waited for the helper at the end of the batch.
+    pub(crate) helper_join_us: u64,
+}
+
+/// One block for [`append_blocks_transactions_pipelined`]: its number, its transactions and
+/// the number of its first transaction.
+pub(crate) type TxBlock<'a, T> = (u64, &'a [T], TxNumber);
+
+/// Writes a batch's blocks to the `Transactions` segment under `N42_SF_TX_PIPELINE=1`: the same
+/// calls in the same order as `increment_block` + [`append_block_transactions`] with `parallel`
+/// a block, so the files are byte for byte the same, but
+///
+/// * block `i + 1` is encoded ([`encode_parallel`], on the current rayon pool) while the
+///   segment's thread appends block `i`, so the thread waits only for whatever encoding is left
+///   when its appends are done;
+/// * with `writeback` the early-writeback hint ([`start_writeback_at`], what
+///   `N42_SF_EARLY_WRITEBACK=1` issues after each block) is sent to a helper thread, so its
+///   page submission (and a congested queue) does not hold the appends. Hints that queue up
+///   behind a slow one coalesce into one for the latest file. The helper is joined before
+///   returning; the caller's `sync_all` is unchanged, so what is durable when is unchanged.
+pub(crate) fn append_blocks_transactions_pipelined<N>(
+    w: &mut StaticFileProviderRWRefMut<'_, N>,
+    blocks: &[TxBlock<'_, N::SignedTx>],
+    writeback: bool,
+) -> ProviderResult<TxPipelineTimes>
+where
+    N: NodePrimitives<SignedTx: Compact + Sync>,
+{
+    use std::time::Instant;
+    let micros = |start: Instant| start.elapsed().as_micros() as u64;
+    let mut times = TxPipelineTimes { blocks: blocks.len(), ..Default::default() };
+    let first = Instant::now();
+    let mut next = blocks.first().map(|block| encode_parallel(block.1));
+    times.first_encode_us = micros(first);
+
+    std::thread::scope(|threads| {
+        let (hint, hints) = std::sync::mpsc::channel::<std::path::PathBuf>();
+        let helper = writeback.then(|| {
+            threads.spawn(move || {
+                let (mut issued, mut spent) = (0u64, 0u64);
+                while let Ok(mut path) = hints.recv() {
+                    while let Ok(newer) = hints.try_recv() {
+                        if newer != path {
+                            // The writer moved to another file: hint the one it left too.
+                            let start = Instant::now();
+                            start_writeback_at(&path);
+                            spent += micros(start);
+                            issued += 1;
+                        }
+                        path = newer;
+                    }
+                    let start = Instant::now();
+                    start_writeback_at(&path);
+                    spent += micros(start);
+                    issued += 1;
+                }
+                (issued, spent)
+            })
+        });
+
+        let mut result = Ok(());
+        for (i, &(number, _, first_tx)) in blocks.iter().enumerate() {
+            let Some(current) = next.take() else { break };
+            let following = blocks.get(i + 1).map(|block| block.1);
+            let mut encoded = None;
+            let mut appended_at = None;
+            let appended = rayon::in_place_scope(|scope| {
+                if let Some(txs) = following {
+                    let slot = &mut encoded;
+                    scope.spawn(move |_| *slot = Some(encode_parallel(txs)));
+                }
+                let start = Instant::now();
+                let appended = append_encoded_block(w, number, first_tx, &current);
+                times.append_us += micros(start);
+                appended_at = Some(Instant::now());
+                appended
+            });
+            if let Some(at) = appended_at {
+                times.encode_wait_us += micros(at);
+            }
+            match appended {
+                Ok((rows, bytes)) => {
+                    times.rows += rows;
+                    times.bytes += bytes;
+                }
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+            next = encoded;
+            if writeback {
+                let _ = hint.send(w.n42_data_path().to_path_buf());
+            }
+        }
+        drop(hint);
+        let join = Instant::now();
+        if let Some(helper) = helper
+            && let Ok((issued, spent)) = helper.join()
+        {
+            times.writeback_hints = issued;
+            times.writeback_us = spent;
+        }
+        times.helper_join_us = micros(join);
+        result
+    })?;
+    Ok(times)
+}
+
+/// `increment_block(number)` and the block's encoded rows appended from `first_tx`; the rows
+/// and bytes written.
+fn append_encoded_block<N>(
+    w: &mut StaticFileProviderRWRefMut<'_, N>,
+    number: u64,
+    first_tx: TxNumber,
+    chunks: &[EncodedRows],
+) -> ProviderResult<(u64, u64)>
+where
+    N: NodePrimitives<SignedTx: Compact>,
+{
+    w.increment_block(number)?;
+    let (mut next, mut bytes) = (first_tx, 0u64);
+    for chunk in chunks {
+        w.append_transactions_encoded(next, &chunk.rows, &chunk.lens)?;
+        next += chunk.lens.len() as u64;
+        bytes += chunk.rows.len() as u64;
+    }
+    Ok((next - first_tx, bytes))
+}
+
 /// `N42_SF_DROP_CACHE=1`, read once.
 pub(crate) fn drop_cache() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -77,6 +77,44 @@ pub(crate) fn tx_pipeline() -> bool {
     })
 }
 
+/// `N42_SF_TX_ENCODE_THREADS=<n>` (default 0, off), read once: with `n > 0` and
+/// `N42_SF_TX_PIPELINE=1`, the `Transactions` segment encodes on a pool of its own of `n`
+/// threads (`n42-sf-enc-NN`) instead of on the pool the segment runs on (the storage pool, 16
+/// threads, which the receipts, senders, changesets and QMDB tasks of the same scope share).
+/// Under `N42_PERSIST_REVERTS_IN_SCOPE=1` the changeset segments start a few ms into the scope
+/// and their encoding queues the next block's transaction encoding behind it: loop351 FTY/FTZ
+/// wait 2.0-4.3 ms a block for it (`encode_wait_us`), FTW/FTX 0.0. `None` when off or the pool
+/// cannot be built (the caller then encodes on the current pool, as before).
+pub(crate) fn tx_encode_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = tx_encode_threads(std::env::var("N42_SF_TX_ENCODE_THREADS").ok().as_deref());
+        let pool = (threads > 0)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|i| format!("n42-sf-enc-{i:02}"))
+                    .build()
+                    .ok()
+            })
+            .flatten();
+        tracing::info!(
+            target: "providers::static_file",
+            threads,
+            built = pool.is_some(),
+            "N42_SF_TX_ENCODE_THREADS"
+        );
+        pool
+    })
+    .as_ref()
+}
+
+/// The thread count `N42_SF_TX_ENCODE_THREADS` asks for: 0 (off) when unset, unparsable or 0,
+/// capped at 64.
+pub(super) fn tx_encode_threads(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(64)
+}
+
 /// Asks the kernel to start writing the dirty pages of the file at `path` to the device
 /// (`sync_file_range(SYNC_FILE_RANGE_WRITE)` over the whole file) without waiting for them. A
 /// hint only: durability comes from the batch's `sync_all`; every error is ignored; a no-op off
@@ -130,10 +168,14 @@ pub(crate) type TxBlock<'a, T> = (u64, &'a [T], TxNumber);
 ///   page submission (and a congested queue) does not hold the appends. Hints that queue up
 ///   behind a slow one coalesce into one for the latest file. The helper is joined before
 ///   returning; the caller's `sync_all` is unchanged, so what is durable when is unchanged.
+///
+/// With `encode_pool` (`N42_SF_TX_ENCODE_THREADS`, [`tx_encode_pool`]) every encoding runs on
+/// that pool instead of the current one; the rows and their order are the same.
 pub(crate) fn append_blocks_transactions_pipelined<N>(
     w: &mut StaticFileProviderRWRefMut<'_, N>,
     blocks: &[TxBlock<'_, N::SignedTx>],
     writeback: bool,
+    encode_pool: Option<&rayon::ThreadPool>,
 ) -> ProviderResult<TxPipelineTimes>
 where
     N: NodePrimitives<SignedTx: Compact + Sync>,
@@ -142,7 +184,10 @@ where
     let micros = |start: Instant| start.elapsed().as_micros() as u64;
     let mut times = TxPipelineTimes { blocks: blocks.len(), ..Default::default() };
     let first = Instant::now();
-    let mut next = blocks.first().map(|block| encode_parallel(block.1));
+    let mut next = blocks.first().map(|block| match encode_pool {
+        Some(pool) => pool.install(|| encode_parallel(block.1)),
+        None => encode_parallel(block.1),
+    });
     times.first_encode_us = micros(first);
 
     std::thread::scope(|threads| {
@@ -176,17 +221,19 @@ where
             let following = blocks.get(i + 1).map(|block| block.1);
             let mut encoded = None;
             let mut appended_at = None;
-            let appended = rayon::in_place_scope(|scope| {
-                if let Some(txs) = following {
-                    let slot = &mut encoded;
-                    scope.spawn(move |_| *slot = Some(encode_parallel(txs)));
-                }
+            let append = || {
                 let start = Instant::now();
                 let appended = append_encoded_block(w, number, first_tx, &current);
                 times.append_us += micros(start);
                 appended_at = Some(Instant::now());
                 appended
-            });
+            };
+            // The spawned encoding runs on the scope's pool, and so do its `par_chunks`.
+            let slot = &mut encoded;
+            let appended = match encode_pool {
+                Some(pool) => pool.in_place_scope(|scope| encode_beside(scope, following, slot, append)),
+                None => rayon::in_place_scope(|scope| encode_beside(scope, following, slot, append)),
+            };
             if let Some(at) = appended_at {
                 times.encode_wait_us += micros(at);
             }
@@ -217,6 +264,20 @@ where
         result
     })?;
     Ok(times)
+}
+
+/// Spawns the encoding of `following` (when there is one) into `scope`, its rows into `slot`,
+/// and runs `work` on the calling thread beside it.
+fn encode_beside<'s, T: Compact + Sync, R>(
+    scope: &rayon::Scope<'s>,
+    following: Option<&'s [T]>,
+    slot: &'s mut Option<Vec<EncodedRows>>,
+    work: impl FnOnce() -> R,
+) -> R {
+    if let Some(txs) = following {
+        scope.spawn(move |_| *slot = Some(encode_parallel(txs)));
+    }
+    work()
 }
 
 /// `increment_block(number)` and the block's encoded rows appended from `first_tx`; the rows

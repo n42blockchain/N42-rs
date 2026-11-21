@@ -516,6 +516,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                 w,
                 &list,
                 super::n42_sf::early_writeback(),
+                super::n42_sf::tx_encode_pool(),
             )?;
             // One line a batch that wrote rows (the empty blocks of a decay period say nothing).
             if t.rows > 0 {

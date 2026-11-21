@@ -227,6 +227,7 @@ mod tests {
         first_block: u64,
         first_tx: u64,
         writeback: bool,
+        pool: Option<&rayon::ThreadPool>,
     ) {
         let mut w = p.get_writer(first_block, StaticFileSegment::Transactions).expect("writer");
         let mut tx = first_tx;
@@ -239,7 +240,7 @@ mod tests {
                 entry
             })
             .collect();
-        let times = append_blocks_transactions_pipelined(&mut w, &list, writeback).expect("append");
+        let times = append_blocks_transactions_pipelined(&mut w, &list, writeback, pool).expect("append");
         assert_eq!(times.blocks, blocks.len());
         assert_eq!(times.rows, tx - first_tx);
         if writeback && !blocks.is_empty() {
@@ -258,10 +259,41 @@ mod tests {
             let (a, b) = (tempfile::tempdir().expect("tmp"), tempfile::tempdir().expect("tmp"));
             let (pa, pb) = (provider(a.path(), 4), provider(b.path(), 4));
             write(&pa, &blocks, 0, 0, false, false);
-            write_pipelined(&pb, &blocks, 0, 0, writeback);
+            write_pipelined(&pb, &blocks, 0, 0, writeback, None);
             assert_same_files(a.path(), b.path());
             assert_reads_back(&pb, &blocks);
         }
+    }
+
+    /// With the encoding on a pool of its own (`N42_SF_TX_ENCODE_THREADS`) the files are byte
+    /// for byte those of the block-by-block path, with one thread and with several, and the rows
+    /// read back.
+    #[test]
+    fn pipelined_batch_on_its_own_encode_pool_is_byte_identical() {
+        let blocks = blocks(SIZES);
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
+            let (a, b) = (tempfile::tempdir().expect("tmp"), tempfile::tempdir().expect("tmp"));
+            let (pa, pb) = (provider(a.path(), 4), provider(b.path(), 4));
+            write(&pa, &blocks, 0, 0, false, false);
+            // Two batches, the second across the file boundary.
+            let tx_at = |n: usize| blocks[..n].iter().map(Vec::len).sum::<usize>() as u64;
+            write_pipelined(&pb, &blocks[..3], 0, 0, true, Some(&pool));
+            write_pipelined(&pb, &blocks[3..], 3, tx_at(3), false, Some(&pool));
+            assert_same_files(a.path(), b.path());
+            assert_reads_back(&pb, &blocks);
+        }
+    }
+
+    #[test]
+    fn encode_threads_knob_parses() {
+        use crate::providers::static_file::n42_sf::tx_encode_threads;
+        assert_eq!(tx_encode_threads(None), 0);
+        assert_eq!(tx_encode_threads(Some("")), 0);
+        assert_eq!(tx_encode_threads(Some("x")), 0);
+        assert_eq!(tx_encode_threads(Some("0")), 0);
+        assert_eq!(tx_encode_threads(Some(" 8 ")), 8);
+        assert_eq!(tx_encode_threads(Some("1000")), 64);
     }
 
     /// Pipelined batches follow block-by-block ones in one file and across a reopen, and a
@@ -277,11 +309,11 @@ mod tests {
         {
             let p = provider(dir.path(), 4);
             write(&p, &blocks[..2], 0, 0, true, false);
-            write_pipelined(&p, &blocks[2..3], 2, tx_at(2), true);
-            write_pipelined(&p, &blocks[3..3], 3, tx_at(3), true);
+            write_pipelined(&p, &blocks[2..3], 2, tx_at(2), true, None);
+            write_pipelined(&p, &blocks[3..3], 3, tx_at(3), true, None);
         }
         let p = provider(dir.path(), 4);
-        write_pipelined(&p, &blocks[3..], 3, tx_at(3), true);
+        write_pipelined(&p, &blocks[3..], 3, tx_at(3), true, None);
         assert_same_files(reference.path(), dir.path());
         assert_reads_back(&p, &blocks);
     }
@@ -524,7 +556,7 @@ mod tests {
                         (0..blocks).map(|b| (b, txs.as_slice(), b * N)).collect();
                     let t = Instant::now();
                     let times =
-                        append_blocks_transactions_pipelined(&mut w, &list, writeback).expect("append");
+                        append_blocks_transactions_pipelined(&mut w, &list, writeback, None).expect("append");
                     per_block.push(ms(t) / blocks as f64);
                     eprintln!("rep {rep} {name}: {times:?}");
                 }

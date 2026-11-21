@@ -249,6 +249,12 @@ impl Value {
         let Some(info) = info else { return Self { flags: ABSENT, nonce: 0, balance: 0 } };
         let nonce = if info.nonce <= NONCE_BITS { info.nonce } else { 0 };
         let balance = u128::try_from(info.balance).ok();
+        // revm's `AccountInfo::extension` (chain-specific account data) exists
+        // only under revm-state's `account-ext` feature, which nothing in this
+        // node's graph enables, so a way carries every field an account has.
+        // With the feature on, `is_empty() == fields_empty` already refuses an
+        // empty-fields account with an extension; a non-empty one would also
+        // need `info.extension.is_empty()` here.
         let fields_empty = info.nonce == 0 && info.balance.is_zero() && info.is_empty_code_hash();
         match balance {
             Some(balance) if info.is_empty_code_hash() && info.nonce <= NONCE_BITS && info.is_empty() == fields_empty => {
@@ -878,8 +884,26 @@ impl FlatTable {
         // A fill is made only at the tip with no writer pass running, both
         // read after the bucket: any pass that changed the bucket since is
         // caught by the sequence, any pass that ran before by the tip.
-        let tip = self.tip.load(Ordering::SeqCst);
+        //
+        // `writing` is read BEFORE `tip`. A pass publishes its tip
+        // (`Pass::finish`, SeqCst) before it clears `writing` (`end_pass`,
+        // SeqCst), and a cut stores `tip = MAX` before the same clear. So a
+        // reader that sees `writing == false` sees, on its later `tip` load,
+        // the tip of every pass that ended before that clear: a pass that ran
+        // (wholly or partly) before the snapshot and has finished moves the
+        // tip off the anchor, and a pass still running reads as `writing`.
+        // A pass that begins after the `writing` load writes the bucket only
+        // after its begin, so its writes bump the bucket's sequence and the
+        // fill's compare-exchange on `aux` fails. Read the other way round
+        // (tip first), a pass that wrote and evicted the account before the
+        // snapshot and finished between the two loads left `tip == anchor`
+        // and `writing == false` visible together, and the fill installed
+        // the anchor's (pre-pass) value at the anchor's height, which a
+        // reader at the pass's height then took as current.
         let writing = self.writing.load(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::between_fill_loads();
+        let tip = self.tip.load(Ordering::SeqCst);
         if self.epoch.load(Ordering::SeqCst) != reader.epoch {
             return Err((Reason::OffLineage, None));
         }
@@ -1666,6 +1690,19 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 
+    thread_local! {
+        /// A test's pause point between the fill gate's two loads in
+        /// [`FlatTable::lookup_hit`] (this thread only; taken once).
+        static BETWEEN_FILL_LOADS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs the pause point set on this thread, if any.
+    pub(super) fn between_fill_loads() {
+        if let Some(hook) = BETWEEN_FILL_LOADS.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
     fn addr(i: u64) -> Address {
         Address::left_padding_from(&(0x7_0000 + i).to_be_bytes())
     }
@@ -1945,6 +1982,36 @@ mod tests {
         assert_eq!(read(&table, 3, h(3), &z), Ok(Some((3, 3))));
         let dump = table.dump(&z).expect("readable");
         assert!(dump.1.is_some());
+    }
+
+    /// A pass that writes an account and evicts it again in one pass, then
+    /// finishes between the fill gate's two loads of a reader anchored one
+    /// behind: the fill is refused. Allowed, it installs the anchor's
+    /// (pre-pass) value at the anchor's height, and a reader at the pass's
+    /// height takes it as the account's current value.
+    #[test]
+    fn a_pass_finishing_inside_the_fill_gate_refuses_the_fill() {
+        // One bucket; leaked so the pass can move into the pause point.
+        let table: &'static FlatTable = Box::leak(Box::new(FlatTable::new(2)));
+        let (x, y, z) = (addr(1), addr(2), addr(3));
+        absorb(table, id(1, h(1), h(0)), &[]);
+        let reader = table.open(1, h(1)).expect("on the lineage");
+        // Block 2 writes x, then y and z: z evicts x (both ways at height 2).
+        let pass = table.begin(id(2, h(2), h(1))).expect("new");
+        pass.put(&x, Some(&info(2, 20)));
+        pass.put(&y, Some(&info(2, 2)));
+        pass.put(&z, Some(&info(2, 3)));
+        BETWEEN_FILL_LOADS.with(|hook| *hook.borrow_mut() = Some(Box::new(move || pass.finish())));
+        let looked = table.lookup(&reader, &x);
+        assert!(BETWEEN_FILL_LOADS.with(|hook| hook.borrow().is_none()), "the pass finished inside the gate");
+        let Err((Reason::BucketFull, Some(probe))) = looked else { panic!("{looked:?}") };
+        assert!(!table.fill(&reader, &x, probe, Some(&info(1, 10))), "a pass ended inside the gate: no fill");
+        assert_ne!(read(table, 2, h(2), &x), Ok(Some((1, 10))), "block 1's value is not x at block 2");
+        // The same read after the pass: at the tip, the fill is made.
+        let reader = table.open(2, h(2)).expect("on the lineage");
+        let Err((_, Some(probe))) = table.lookup(&reader, &x) else { panic!("missing") };
+        assert!(table.fill(&reader, &x, probe, Some(&info(2, 20))));
+        assert_eq!(read(table, 2, h(2), &x), Ok(Some((2, 20))));
     }
 
     #[test]

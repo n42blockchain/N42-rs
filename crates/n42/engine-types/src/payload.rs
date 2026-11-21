@@ -942,6 +942,69 @@ fn candidate_keys<P: PoolTransaction<Consensus = TransactionSigned>>(
     }
 }
 
+/// `N42_PLAN_BODY_FUSED=1` (default off): the plan-ahead body's keys, its
+/// transactions with their senders and hashes, and their block bytes made
+/// in one pass over the candidates instead of three. Each pass reads every
+/// candidate's pooled transaction from memory the selection left cold
+/// (FTU/FTV: keys 9.2 ms, transactions 9.1 ms, bytes 0.7 ms of a 25 ms body
+/// on 16 threads), and the next build's start waits for that body
+/// (`start_best_other_ms`, 4.5-6.3 ms a block).
+fn plan_body_fused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_PLAN_BODY_FUSED", false))
+}
+
+/// What [`make_prepared_build`] makes after the candidates: their transfer
+/// keys, transactions, senders, hashes and summed block bytes.
+type BodyParts = (
+    Vec<(alloy_primitives::Address, alloy_primitives::Address)>,
+    Vec<TransactionSigned>,
+    Vec<alloy_primitives::Address>,
+    Vec<B256>,
+    usize,
+);
+
+/// [`make_prepared_build`]'s keys, body and bytes in one pass on `pool`
+/// (`N42_PLAN_BODY_FUSED=1`): the same vectors, in candidate order, as the
+/// three passes make, and `None` when a candidate is not a plain transfer
+/// (found in the same pass; what was made is then dropped). The pass's time
+/// is `keys_us`, the sum of the bytes `bytes_us`; `txs_us` stays 0.
+fn body_parts_fused<P: PoolTransaction<Consensus = TransactionSigned>>(
+    pool: &rayon::ThreadPool,
+    cands: &[Arc<reth_transaction_pool::ValidPoolTransaction<P>>],
+    phases: &mut crate::frame_blocks::BodyPhases,
+) -> Option<BodyParts> {
+    use rayon::prelude::*;
+    let step = std::time::Instant::now();
+    let refused = std::sync::atomic::AtomicBool::new(false);
+    #[allow(clippy::type_complexity)]
+    let (keys, (transactions, (senders, (hashes, sizes)))): (
+        Vec<(alloy_primitives::Address, alloy_primitives::Address)>,
+        (Vec<TransactionSigned>, (Vec<alloy_primitives::Address>, (Vec<B256>, Vec<usize>))),
+    ) = pool.install(|| {
+        cands
+            .par_iter()
+            .with_min_len(1024)
+            .map(|tx| {
+                let key = transfer_key(tx).unwrap_or_else(|| {
+                    refused.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Default::default()
+                });
+                let size = crate::byte_budget::payload_size(PoolTransaction::encoded_length(&tx.transaction));
+                (key, (pooled_consensus(tx).clone(), (tx.sender(), (*tx.hash(), size))))
+            })
+            .unzip()
+    });
+    phases.keys_us = step.elapsed().as_micros() as u64;
+    if refused.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let step = std::time::Instant::now();
+    let bytes = sizes.iter().sum::<usize>();
+    phases.bytes_us = step.elapsed().as_micros() as u64;
+    Some((keys, transactions, senders, hashes, bytes))
+}
+
 /// The plan-ahead hook's work on evm2 (`N42_PLAN_AHEAD_BODY=1`, F5c): the
 /// candidates in plan order, their transfer keys and hashes and the
 /// partition at the beneficiary this node builds for, made on the plan
@@ -968,25 +1031,30 @@ fn make_prepared_build<P: PoolTransaction<Consensus = TransactionSigned>>(
         return None;
     }
     let mut phases = crate::frame_blocks::BodyPhases { cands_us: at.elapsed().as_micros() as u64, ..Default::default() };
-    let step = std::time::Instant::now();
-    let keys = pool.install(|| cands.par_iter().map(|tx| transfer_key(tx)).collect::<Option<Vec<_>>>())?;
-    phases.keys_us = step.elapsed().as_micros() as u64;
-    let step = std::time::Instant::now();
-    #[allow(clippy::type_complexity)]
-    let (transactions, (senders, hashes)): (Vec<TransactionSigned>, (Vec<alloy_primitives::Address>, Vec<B256>)) = pool
-        .install(|| cands.par_iter().with_min_len(1024).map(|tx| (pooled_consensus(tx).clone(), (tx.sender(), *tx.hash()))).unzip());
-    phases.txs_us = step.elapsed().as_micros() as u64;
-    let step = std::time::Instant::now();
-    // The candidates' block bytes for the byte budget, on the plan body's
-    // pool beside the rest: the build then checks one sum, not each one.
-    let bytes = pool.install(|| {
-        cands
-            .par_iter()
-            .with_min_len(1024)
-            .map(|tx| crate::byte_budget::payload_size(PoolTransaction::encoded_length(&tx.transaction)))
-            .sum::<usize>()
-    });
-    phases.bytes_us = step.elapsed().as_micros() as u64;
+    let (keys, transactions, senders, hashes, bytes) = if plan_body_fused() {
+        body_parts_fused(pool, &cands, &mut phases)?
+    } else {
+        let step = std::time::Instant::now();
+        let keys = pool.install(|| cands.par_iter().map(|tx| transfer_key(tx)).collect::<Option<Vec<_>>>())?;
+        phases.keys_us = step.elapsed().as_micros() as u64;
+        let step = std::time::Instant::now();
+        #[allow(clippy::type_complexity)]
+        let (transactions, (senders, hashes)): (Vec<TransactionSigned>, (Vec<alloy_primitives::Address>, Vec<B256>)) = pool
+            .install(|| cands.par_iter().with_min_len(1024).map(|tx| (pooled_consensus(tx).clone(), (tx.sender(), *tx.hash()))).unzip());
+        phases.txs_us = step.elapsed().as_micros() as u64;
+        let step = std::time::Instant::now();
+        // The candidates' block bytes for the byte budget, on the plan body's
+        // pool beside the rest: the build then checks one sum, not each one.
+        let bytes = pool.install(|| {
+            cands
+                .par_iter()
+                .with_min_len(1024)
+                .map(|tx| crate::byte_budget::payload_size(PoolTransaction::encoded_length(&tx.transaction)))
+                .sum::<usize>()
+        });
+        phases.bytes_us = step.elapsed().as_micros() as u64;
+        (keys, transactions, senders, hashes, bytes)
+    };
     let step = std::time::Instant::now();
     let groups = crate::frame_blocks::noted_beneficiary().and_then(|beneficiary| {
         crate::parallel_transfer::partition_by_sender(&keys, beneficiary).ok().map(|groups| (beneficiary, groups))
@@ -6280,6 +6348,34 @@ mod plan_body_evm2_tests {
         });
         assert_eq!(candidate_keys(&odd, false, true), None);
         assert_eq!(candidate_keys(&odd, false, false), None);
+        let mut phases = crate::frame_blocks::BodyPhases::default();
+        assert!(body_parts_fused(crate::parallel_transfer::plan_body_pool(), &odd, &mut phases).is_none());
+    }
+
+    /// `N42_PLAN_BODY_FUSED=1`: the one-pass body is the three-pass body --
+    /// keys, transactions, senders, hashes and bytes, in candidate order.
+    #[test]
+    fn the_fused_body_is_the_three_pass_body() {
+        let segments = frames(40, 200, 10_000);
+        let mut plan = n42_tx_queue::FramePlan::default();
+        for (txs, taken) in &segments {
+            let frame_hashes: Vec<B256> = txs.iter().map(|tx| *tx.hash()).collect();
+            plan.frames.push(n42_tx_queue::PlannedFrame { id: n42_tx_types::frame_root(&frame_hashes), len: txs.len(), taken: *taken });
+            plan.push_hashes(Arc::from(frame_hashes), *taken);
+        }
+        // The three passes (the switch is off in tests).
+        assert!(!plan_body_fused());
+        let made = make_prepared_build(&segments, &plan).expect("every candidate a transfer");
+        let mut phases = crate::frame_blocks::BodyPhases::default();
+        let (keys, transactions, senders, hashes, bytes) =
+            body_parts_fused(crate::parallel_transfer::plan_body_pool(), &made.cands, &mut phases).expect("transfers");
+        assert_eq!(keys, made.keys);
+        assert_eq!(transactions, made.transactions);
+        assert_eq!(senders, made.senders);
+        assert_eq!(hashes, made.hashes);
+        assert_eq!(bytes, made.bytes);
+        assert_eq!(phases.txs_us, 0);
+        assert_eq!(keys.len(), 40 * 200);
     }
 
     /// 200,000 transfers (400 senders of 500, recipients from 2,000,000):
@@ -6321,6 +6417,11 @@ mod plan_body_evm2_tests {
             assert_eq!(made.cands.len(), cands.len());
             assert!(made.groups.is_some());
             drop(made);
+            // `N42_PLAN_BODY_FUSED=1`'s one pass, against the three above.
+            let mut phases = crate::frame_blocks::BodyPhases::default();
+            let fused = body_parts_fused(crate::parallel_transfer::plan_body_pool(), &cands, &mut phases).expect("transfers");
+            eprintln!("plan_body_prep_bound fused pass: keys+txs+bytes_us={} sum_us={}", phases.keys_us, phases.bytes_us);
+            drop(fused);
             let at = std::time::Instant::now();
             let keys = cands.iter().map(|tx| transfer_key(tx)).collect::<Option<Vec<_>>>().expect("transfers");
             keys_ms.push(at.elapsed().as_micros());

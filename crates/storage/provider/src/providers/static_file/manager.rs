@@ -501,6 +501,40 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         blocks: &[ExecutedBlock<N>],
         tx_nums: &[TxNumber],
     ) -> ProviderResult<()> {
+        // N42: `N42_SF_TX_PIPELINE=1` encodes the next block while this one is written and
+        // issues the writeback hint off this thread (same bytes, same `sync_all`).
+        if super::n42_sf::tx_pipeline() {
+            let list: Vec<super::n42_sf::TxBlock<'_, N::SignedTx>> = blocks
+                .iter()
+                .zip(tx_nums)
+                .map(|(block, &first_tx)| {
+                    let b = block.recovered_block();
+                    (b.number(), b.body().transactions(), first_tx)
+                })
+                .collect();
+            let t = super::n42_sf::append_blocks_transactions_pipelined(
+                w,
+                &list,
+                super::n42_sf::early_writeback(),
+            )?;
+            // One line a batch that wrote rows (the empty blocks of a decay period say nothing).
+            if t.rows > 0 {
+                tracing::info!(
+                    target: "providers::static_file",
+                    blocks = t.blocks,
+                    rows = t.rows,
+                    bytes = t.bytes,
+                    first_encode_us = t.first_encode_us,
+                    append_us = t.append_us,
+                    encode_wait_us = t.encode_wait_us,
+                    writeback_hints = t.writeback_hints,
+                    writeback_us = t.writeback_us,
+                    helper_join_us = t.helper_join_us,
+                    "n42 static-file transactions batch (pipelined)"
+                );
+            }
+            return Ok(());
+        }
         // N42: `N42_SF_PARALLEL_ENCODE=1` encodes each block's rows in parallel (same bytes).
         let parallel = super::n42_sf::parallel_encode();
         for (block, &first_tx) in blocks.iter().zip(tx_nums) {

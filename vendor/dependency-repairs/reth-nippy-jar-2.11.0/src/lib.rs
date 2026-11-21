@@ -1350,6 +1350,62 @@ mod tests {
         assert_eq!(jar.rows, rows.len() - 3 + more.len());
     }
 
+    /// N42: a commit under `N42_NIPPY_OFFSETS_BULK` leaves the same data, offsets and config files
+    /// as today's per-offset writes: across several 1 MiB pieces, an empty commit, a reopen
+    /// (whose first pending offset repeats the one on disk), a deferred prune and two columns.
+    #[test]
+    fn bulk_offsets_commit_matches_per_offset_writes() {
+        for columns in [1usize, 2] {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            for (which, dir) in dirs.iter().enumerate() {
+                let bulk = which == 1;
+                let path = dir.path().join("jar");
+                let nippy = NippyJar::new_without_header(columns, &path);
+                nippy.freeze_config().unwrap();
+                let mut writer = NippyJarWriter::new(nippy).unwrap();
+                // 300,000 offsets (columns x rows) is over two 131,072-offset pieces.
+                let mut row = 0u32;
+                let mut append = |writer: &mut NippyJarWriter, rows: u32| {
+                    for _ in 0..rows {
+                        for c in 0..columns {
+                            let value = vec![(row as u8).wrapping_add(c as u8); 1 + (row % 5) as usize];
+                            writer.append_column(Some(Ok(&value))).unwrap();
+                        }
+                        row += 1;
+                    }
+                };
+                append(&mut writer, 300_000 / columns as u32);
+                writer.n42_commit_with(bulk).unwrap();
+                writer.n42_commit_with(bulk).unwrap(); // nothing pending
+                append(&mut writer, 7);
+                writer.n42_commit_with(bulk).unwrap();
+                drop(writer);
+
+                let mut writer = NippyJarWriter::new(NippyJar::load_without_header(&path).unwrap())
+                    .unwrap();
+                append(&mut writer, 140_000);
+                writer.n42_commit_with(bulk).unwrap();
+                writer.prune_rows_deferred(11).unwrap();
+                append(&mut writer, 3);
+                writer.n42_commit_with(bulk).unwrap();
+            }
+
+            let read = |dir: &Path| {
+                let mut out = std::collections::BTreeMap::new();
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let p = entry.unwrap().path();
+                    out.insert(p.file_name().unwrap().to_owned(), std::fs::read(&p).unwrap());
+                }
+                out
+            };
+            let (a, b) = (read(dirs[0].path()), read(dirs[1].path()));
+            assert_eq!(a.len(), 3, "data, offsets and config files");
+            assert_eq!(a, b, "{columns} column(s)");
+            let jar = NippyJar::load_without_header(&dirs[1].path().join("jar")).unwrap();
+            assert_eq!(jar.rows, 300_000 / columns + 7 + 140_000 - 11 + 3);
+        }
+    }
+
     #[test]
     fn append_encoded_rows_rejects_other_shapes() {
         let dir = tempfile::tempdir().unwrap();

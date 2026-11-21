@@ -788,6 +788,67 @@ fn free_off_path(garbage: Freeable) {
     }
 }
 
+/// `N42_HOLD_FREE_SPILL=<n>` (default 0, off), read and logged once: the
+/// most spill threads an own block's hold may have freeing at once.
+///
+/// The hold ([`TxQueue::hold_own_block_timed`]) runs inside the hand-off of
+/// the parent, and the execution layer's answer to a chained build -- with
+/// the header frame that starts the next build -- waits for that hand-off.
+/// When every freeing thread is full the hold frees an evicted 200,000-
+/// transaction block itself: 40-60 ms on 6-16% of the builds on loop351
+/// FUA/FUB (`evict_free_us`), 86-88% of the start wait of the builds that
+/// started only at the seal trigger. With a spill allowance that garbage is
+/// dropped on a short-lived thread of its own instead (`n42-hold-spill`);
+/// past `n` in flight it is freed here as before, so memory stays bounded.
+fn hold_free_spill() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = n42_env::parse::<usize>("N42_HOLD_FREE_SPILL", 0);
+        tracing::info!(target: "n42.tx_queue", hold_free_spill = max, "N42_HOLD_FREE_SPILL");
+        max
+    })
+}
+
+/// Spill threads of [`hold_free_spill`] still freeing.
+static HOLD_SPILLS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Drops `garbage` on a thread of its own when fewer than `max` such
+/// threads (counted in `in_flight`) are running; otherwise gives it back.
+/// A thread that cannot be started drops it on the way out of the spawn.
+fn spill_free(garbage: Freeable, max: usize, in_flight: &'static std::sync::atomic::AtomicUsize) -> Option<Freeable> {
+    use std::sync::atomic::Ordering;
+    /// Releases the slot when the spill thread ends, however it ends.
+    struct Slot(&'static std::sync::atomic::AtomicUsize);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if in_flight.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1)).is_err() {
+        return Some(garbage);
+    }
+    let slot = Slot(in_flight);
+    let _ = std::thread::Builder::new().name("n42-hold-spill".to_owned()).spawn(move || {
+        let _slot = slot;
+        drop(garbage);
+    });
+    None
+}
+
+/// [`free_off_path`] for the own-block hold: the freeing threads first,
+/// then a spill thread ([`hold_free_spill`]), and only then here.
+fn free_off_path_or_spill(garbage: Freeable) {
+    let Some(garbage) = offer_to_freeing(garbage) else { return };
+    let max = hold_free_spill();
+    if max == 0 {
+        drop(garbage);
+        return;
+    }
+    if let Some(garbage) = spill_free(garbage, max, &HOLD_SPILLS_IN_FLIGHT) {
+        drop(garbage);
+    }
+}
+
 /// `N42_BUILD_AHEAD_GATE=seal` (two-ahead) on the execution layer: a build
 /// starting at a height gives back the own blocks held at that height or
 /// above ([`TxQueue::release_own_blocks_from`]). Off by default.
@@ -3961,12 +4022,12 @@ impl<T: PoolTransaction> TxQueue<T> {
         let bounded = self.road.note_hold(held_blocks);
         let freed = std::time::Instant::now();
         if lean && !bounded.is_empty() {
-            free_off_path(Box::new(bounded));
+            free_off_path_or_spill(Box::new(bounded));
         } else {
             drop(bounded);
         }
         if lean && !evicted_all.is_empty() {
-            free_off_path(Box::new(evicted_all));
+            free_off_path_or_spill(Box::new(evicted_all));
         } else {
             drop(evicted_all);
         }
@@ -10138,6 +10199,62 @@ mod tests {
             drop(best);
             // The next build on another parent gives this one back.
         }
+    }
+
+    /// Records the thread it is dropped on.
+    struct DropProbe(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    fn wait_for_zero(in_flight: &std::sync::atomic::AtomicUsize) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while in_flight.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            assert!(std::time::Instant::now() < until, "a spill slot was never released");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn hold_spill_frees_on_a_thread_of_its_own_and_releases_its_slot() {
+        static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(spill_free(Box::new(DropProbe(tx)), 1, &IN_FLIGHT).is_none(), "a free slot takes the garbage");
+        let freed_on = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the spill thread frees it");
+        assert_ne!(freed_on, std::thread::current().id(), "freed off the caller's thread");
+        wait_for_zero(&IN_FLIGHT);
+    }
+
+    #[test]
+    fn hold_spill_gives_the_garbage_back_when_every_slot_is_taken() {
+        static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // Off: nothing is spilled.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let back = spill_free(Box::new(DropProbe(tx)), 0, &IN_FLIGHT);
+        assert!(back.is_some(), "a zero allowance spills nothing");
+        drop(back);
+        assert_eq!(rx.recv().ok(), Some(std::thread::current().id()));
+        // One slot, held by a spill that cannot finish yet.
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        struct Blocker(std::sync::mpsc::Receiver<()>);
+        impl Drop for Blocker {
+            fn drop(&mut self) {
+                let _ = self.0.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        }
+        assert!(spill_free(Box::new(Blocker(gate_rx)), 1, &IN_FLIGHT).is_none());
+        assert_eq!(IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire), 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let back = spill_free(Box::new(DropProbe(tx)), 1, &IN_FLIGHT);
+        assert!(back.is_some(), "past the allowance the caller frees it");
+        drop(back);
+        assert_eq!(rx.recv().ok(), Some(std::thread::current().id()));
+        assert_eq!(IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire), 1, "a refused spill takes no slot");
+        drop(gate_tx);
+        wait_for_zero(&IN_FLIGHT);
     }
 }
 

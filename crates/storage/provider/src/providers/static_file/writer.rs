@@ -1323,15 +1323,13 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
     /// here is ignored. Rows still in the writer's buffer are not in the file yet and are left
     /// to `sync_all`.
     pub fn n42_start_writeback(&self) {
-        #[cfg(target_os = "linux")]
-        if let Ok(file) = std::fs::File::open(&self.data_path) {
-            use std::os::fd::AsRawFd;
-            // SAFETY: the descriptor is open for the duration of the call, and the flag only
-            // starts writeback of pages already in the page cache.
-            let _ = unsafe {
-                libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE)
-            };
-        }
+        super::n42_sf::start_writeback_at(&self.data_path);
+    }
+
+    /// N42: the data file the writer appends to now (it changes when `increment_block` moves
+    /// on to the next file).
+    pub(crate) fn n42_data_path(&self) -> &std::path::Path {
+        &self.data_path
     }
 
     /// N42: appends `lens.len()` transactions whose rows are already encoded, numbered from

@@ -479,6 +479,46 @@ pub fn on_leader_root_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     }
 }
 
+/// The thread count `N42_ROOT_AHEAD_POOL` asks for: a positive integer, or
+/// `None` (unset, empty, zero or unparsable) for the pool off.
+pub fn root_ahead_pool_threads(value: Option<&str>) -> Option<usize> {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0)
+}
+
+/// `N42_ROOT_AHEAD_POOL=<threads>` (default off): the leader's root work that
+/// comes before the gate -- the operations encoded ahead
+/// (`N42_ROOT_OPS_AHEAD`), their finish, and the sort and leaf hashes
+/// (`N42_ROOT_OPS_BEFORE_GATE`) -- runs on a pool of its own on the
+/// background set (`n42-root-ahead-*`), so the root pool
+/// ([`leader_root_pool`]) holds only the tree's apply. Under a bound chain
+/// the next block's operations ahead ran on the root pool while this block's
+/// apply was running there, and an apply that shared the pool took ~30 ms
+/// instead of ~13 (loop351 FTK-FTR). Same computation, same roots; only where
+/// the tasks run moves. `None` when off or when the pool cannot be built.
+pub fn root_ahead_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = root_ahead_pool_threads(std::env::var("N42_ROOT_AHEAD_POOL").ok().as_deref())?;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("n42-root-ahead-{i}"))
+            .start_handler(|_| n42_core_layout::enter(n42_core_layout::Set::Background))
+            .build()
+            .inspect_err(|err| tracing::warn!(target: "payload_builder", %err, "no pool for the root's work ahead of the gate; the root pool takes it"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Runs `f` on [`root_ahead_pool`] when it is on, else as
+/// [`on_leader_root_pool`] does.
+pub fn on_root_ahead_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match root_ahead_pool() {
+        Some(pool) => pool.install(f),
+        None => on_leader_root_pool(f),
+    }
+}
+
 /// The pool the plan-ahead body is made on (`N42_PLAN_AHEAD_BODY=1`): its own
 /// `N42_PLAN_AHEAD_BODY_THREADS` threads (8 by default, `n42-plan-body-*`),
 /// so the next block's preparation does not take the build pool's workers
@@ -753,19 +793,24 @@ pub(crate) fn sort_reverts(reverts: &mut [(Address, AccountRevert)]) {
     }
 }
 
+#[cfg(test)]
+mod root_ahead_pool_tests {
+    use super::{on_root_ahead_pool, root_ahead_pool_threads};
 
+    #[test]
+    fn threads_parse_positive_only() {
+        assert_eq!(root_ahead_pool_threads(None), None);
+        assert_eq!(root_ahead_pool_threads(Some("")), None);
+        assert_eq!(root_ahead_pool_threads(Some("0")), None);
+        assert_eq!(root_ahead_pool_threads(Some("off")), None);
+        assert_eq!(root_ahead_pool_threads(Some(" 16 ")), Some(16));
+        assert_eq!(root_ahead_pool_threads(Some("8")), Some(8));
+    }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    #[test]
+    fn runs_the_work_with_the_pool_off() {
+        use rayon::prelude::*;
+        let sum: u64 = on_root_ahead_pool(|| (1..=1000u64).into_par_iter().sum());
+        assert_eq!(sum, 500_500);
+    }
+}

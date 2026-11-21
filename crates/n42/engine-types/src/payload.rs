@@ -3008,7 +3008,7 @@ where
                         n42_core_layout::enter(n42_core_layout::Set::Critical);
                         let empty = reth_trie::bundle_state::BundleState::default();
                         let accounts = shards.view(&empty, &[]);
-                        let ahead = crate::parallel_common::on_leader_root_pool(|| n42_qmdb_reth::operations_ahead(&accounts, prague));
+                        let ahead = crate::parallel_common::on_root_ahead_pool(|| n42_qmdb_reth::operations_ahead(&accounts, prague));
                         (ahead, std::time::Instant::now())
                     });
                     match spawned {
@@ -3360,7 +3360,7 @@ where
                             concat_us: 0,
                             sort_us: ahead.sort_us,
                         };
-                        let ops = crate::parallel_common::on_leader_root_pool(|| ahead.finish(&replaced, &newer, prague));
+                        let ops = crate::parallel_common::on_root_ahead_pool(|| ahead.finish(&replaced, &newer, prague));
                         Some((
                             ops,
                             split,
@@ -3370,7 +3370,7 @@ where
                     let (ops, split, mut ahead_use) = match finished {
                         Some(finished) => finished,
                         None => {
-                            let (ops, split) = crate::parallel_common::on_leader_root_pool(|| {
+                            let (ops, split) = crate::parallel_common::on_root_ahead_pool(|| {
                                 n42_qmdb_reth::sorted_operations_from_accounts_timed(view_ref, prague)
                             });
                             (ops, split, OpsAheadUse::default())
@@ -3384,7 +3384,7 @@ where
                     // of it reads the parent's tree or fields.
                     let (ops, leaves) = if before_gate {
                         let mut ops = ops;
-                        let leaves = crate::parallel_common::on_leader_root_pool(|| n42_qmdb_reth::sort_and_hash_leaves(&mut ops));
+                        let leaves = crate::parallel_common::on_root_ahead_pool(|| n42_qmdb_reth::sort_and_hash_leaves(&mut ops));
                         (ops, leaves)
                     } else {
                         (ops, None)

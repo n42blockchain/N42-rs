@@ -11,6 +11,18 @@ use std::{
 /// Size of one offset in bytes.
 pub(crate) const OFFSET_SIZE_BYTES: u8 = 8;
 
+/// N42: `N42_NIPPY_OFFSETS_BULK=1` (or `on`/`true`; default off), read once: a commit writes the
+/// pending offsets in 1 MiB writes instead of one 8-byte write each (same bytes, same sync).
+fn n42_offsets_bulk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("N42_NIPPY_OFFSETS_BULK")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        tracing::info!(target: "nippy-jar", offsets_bulk = on, "N42_NIPPY_OFFSETS_BULK");
+        on
+    })
+}
+
 /// Writer of [`NippyJar`]. Handles table data and offsets only.
 ///
 /// Table data is written directly to disk, while offsets and configuration need to be flushed by
@@ -453,6 +465,16 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         Ok(())
     }
 
+    /// N42: [`Self::commit`] with `N42_NIPPY_OFFSETS_BULK` given (tests compare both paths).
+    #[cfg(test)]
+    pub(crate) fn n42_commit_with(&mut self, bulk: bool) -> Result<(), NippyJarError> {
+        self.data_file.flush()?;
+        self.data_file.get_ref().sync_all()?;
+        self.n42_commit_offsets_inner(bulk)?;
+        self.offsets_file.get_ref().sync_all()?;
+        self.finalize()
+    }
+
     /// Syncs data and offsets to disk.
     ///
     /// This does NOT commit the configuration. Call [`Self::finalize`] after to write the
@@ -511,6 +533,16 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     /// CAUTION: Does not call `sync_all` on the offsets file and requires a manual call to
     /// `self.offsets_file.get_ref().sync_all()`.
     fn commit_offsets_inner(&mut self) -> Result<(), NippyJarError> {
+        self.n42_commit_offsets_inner(n42_offsets_bulk())
+    }
+
+    /// N42: [`Self::commit_offsets_inner`] with `N42_NIPPY_OFFSETS_BULK` given instead of read
+    /// from the environment. With `bulk` the pending offsets go to the file as their
+    /// little-endian bytes in 1 MiB writes instead of one 8-byte `write_all` each through the
+    /// 8 KiB buffer (a 200k-row block is 200,000 offsets; a persistence batch of ~25 such blocks
+    /// was ~4,600 `write(2)` calls inside the segment's `sync_all`). The bytes written, their
+    /// order, the skipped first offset and the caller's `sync_all` are unchanged.
+    pub(crate) fn n42_commit_offsets_inner(&mut self, bulk: bool) -> Result<(), NippyJarError> {
         // The last offset on disk can be the first offset of `self.offsets` given how
         // `append_column()` works alongside commit. So we need to skip it.
         let mut last_offset_ondisk = if self.offsets_file.get_ref().metadata()?.len() > 1 {
@@ -523,6 +555,29 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         };
 
         self.offsets_file.seek(SeekFrom::End(0))?;
+
+        if bulk {
+            // As below: only the first pending offset can repeat the one on disk.
+            let skip = match (last_offset_ondisk, self.offsets.first()) {
+                (Some(on_disk), Some(first)) if on_disk == *first => 1,
+                _ => 0,
+            };
+            // A piece larger than the buffer's capacity bypasses it: one `write(2)` each (the
+            // buffer is empty after the seek above).
+            const PIECE: usize = (1 << 20) / OFFSET_SIZE_BYTES as usize;
+            let pending = &self.offsets[skip.min(self.offsets.len())..];
+            let mut bytes = Vec::with_capacity(PIECE.min(pending.len()) * OFFSET_SIZE_BYTES as usize);
+            for piece in pending.chunks(PIECE) {
+                bytes.clear();
+                for offset in piece {
+                    bytes.extend_from_slice(&offset.to_le_bytes());
+                }
+                self.offsets_file.write_all(&bytes)?;
+            }
+            self.offsets.clear();
+            self.offsets_file.flush()?;
+            return Ok(());
+        }
 
         // Appends new offsets to disk
         for offset in self.offsets.drain(..) {

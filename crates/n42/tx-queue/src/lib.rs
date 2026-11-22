@@ -5278,7 +5278,11 @@ impl<T: PoolTransaction> TxQueue<T> {
                 self.ahead_wait.notify();
             }
             if body_job.is_some() {
-                Self::run_body_hook(self.ahead_hook.lock().clone(), body_job);
+                // The hook cloned out first: a guard temporary in the call's
+                // arguments would hold the hook's lock while the body is
+                // made, and a build start reading the hook would wait on it.
+                let hook = self.ahead_hook.lock().clone();
+                Self::run_body_hook(hook, body_job);
                 // Looked at again at once: the plan may have been taken, or
                 // still be short.
                 continue;
@@ -5304,7 +5308,8 @@ impl<T: PoolTransaction> TxQueue<T> {
                         self.ahead_wait.notify();
                     }
                     if body_job.is_some() {
-                        Self::run_body_hook(self.ahead_hook.lock().clone(), body_job);
+                        let hook = self.ahead_hook.lock().clone();
+                        Self::run_body_hook(hook, body_job);
                         continue;
                     }
                 }

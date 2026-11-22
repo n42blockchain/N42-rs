@@ -1735,13 +1735,32 @@ std::thread_local! {
     static DEFER_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Drops a discarded plan-ahead body on a thread of its own: a body holds a
+/// Drops a discarded plan-ahead body on the body-drop thread: a body holds a
 /// block's candidates (~200,000 `Arc`s on cold memory) and its envelopes,
-/// and freeing it inline cost the thread that discarded it ~10 ms.
+/// and freeing it inline cost the thread that discarded it ~10 ms. One
+/// long-lived thread (`n42-body-drop`) frees them in arrival order; before,
+/// every discarded body spawned a thread of its own. Dropped here when the
+/// thread cannot be started.
 fn drop_body_off_thread(slot: Option<Arc<Mutex<BodySlot>>>) {
+    static DROPPER: OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Arc<Mutex<BodySlot>>>>>> = OnceLock::new();
     let Some(slot) = slot else { return };
-    // A failed spawn drops the closure, and the slot with it, here.
-    let _ = std::thread::Builder::new().name("n42-body-drop".to_owned()).spawn(move || drop(slot));
+    let dropper = DROPPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Arc<Mutex<BodySlot>>>();
+        std::thread::Builder::new()
+            .name("n42-body-drop".to_owned())
+            .spawn(move || {
+                while let Ok(slot) = rx.recv() {
+                    drop(slot);
+                }
+            })
+            .ok()
+            .map(|_| std::sync::Mutex::new(tx))
+    });
+    let unsent = match dropper {
+        Some(tx) => tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(slot).err().map(|err| err.0),
+        None => Some(slot),
+    };
+    drop(unsent);
 }
 
 /// The continuous preparer's poll ([`TxQueue::prepare_continuously`]):
@@ -4946,12 +4965,15 @@ impl<T: PoolTransaction> TxQueue<T> {
                 let from = segments.len().checked_sub(mark.count)?;
                 Some((mark, segments[from..].to_vec()))
             });
+            // The take, for `N42_PLAN_AHEAD_BODY_DEFER_MS` (counted from
+            // here, not from the settling thread's start).
+            let taken_at = std::time::Instant::now();
             let spawned = std::thread::Builder::new().name("n42-frame-settle".to_owned()).spawn(move || {
                 if let Some((mark, noted)) = noted {
                     queue.settle_offlock(mark, noted);
                 }
                 if continuous {
-                    queue.prepare_continuously(gas_limit, mode);
+                    queue.prepare_continuously(gas_limit, mode, taken_at);
                     queue.ahead_wait.inflight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     queue.ahead_wait.notify();
                 } else if ahead {
@@ -5112,7 +5134,17 @@ impl<T: PoolTransaction> TxQueue<T> {
     /// (a plan made after that is stored as the one-shot preparation's
     /// would be), or [`AHEAD_LOOP_MAX`]. Every store or top-up wakes a build
     /// start waiting in [`Self::wait_for_plan`].
-    fn prepare_continuously(&self, gas_limit: u64, mode: SelectMode) {
+    fn prepare_continuously(&self, gas_limit: u64, mode: SelectMode, taken_at: std::time::Instant) {
+        /// Restores this thread's [`DEFER_BODY`] when dropped, on an unwind
+        /// too: the settling thread may outlive a panicking preparation (a
+        /// test's thread, a caught panic), and a flag left set would store
+        /// every later plan of that thread without a body.
+        struct RestoreDeferBody(bool);
+        impl Drop for RestoreDeferBody {
+            fn drop(&mut self) {
+                DEFER_BODY.with(|cell| cell.set(self.0));
+            }
+        }
         // `N42_PLAN_AHEAD_ROAD_RETRY`: the road's arrivals count as frames
         // arriving, and a short plan's body waits for the plan to fill.
         let road_retry = self.plan_road_retry();
@@ -5120,20 +5152,19 @@ impl<T: PoolTransaction> TxQueue<T> {
         let defer_for = std::time::Duration::from_millis(
             self.ahead_wait.body_defer_ms.load(std::sync::atomic::Ordering::Relaxed),
         );
-        let before = DEFER_BODY.with(|cell| cell.replace(defer));
-        self.prepare_continuously_in(gas_limit, mode, road_retry, defer.then_some(defer_for));
-        DEFER_BODY.with(|cell| cell.set(before));
+        let _restore = RestoreDeferBody(DEFER_BODY.with(|cell| cell.replace(defer)));
+        self.prepare_continuously_in(gas_limit, mode, road_retry, defer.then_some((taken_at, defer_for)));
     }
 
-    /// [`Self::prepare_continuously`]; `defer_body` is how long a short
-    /// plan's body waits for the plan to fill, `None` when the plans are
-    /// stored with their bodies made at once.
+    /// [`Self::prepare_continuously`]; `defer_body` is the take's instant and
+    /// how long after it a short plan's body waits for the plan to fill,
+    /// `None` when the plans are stored with their bodies made at once.
     fn prepare_continuously_in(
         &self,
         gas_limit: u64,
         mode: SelectMode,
         road_retry: bool,
-        defer_body: Option<std::time::Duration>,
+        defer_body: Option<(std::time::Instant, std::time::Duration)>,
     ) {
         enum Next {
             Prepare,
@@ -5145,6 +5176,11 @@ impl<T: PoolTransaction> TxQueue<T> {
             let inner = self.lock_inner_quiet();
             (inner.builds, None::<(u64, u64)>)
         };
+        // A plan stored with its body deferred: the waiting build start is
+        // woken only after the next look has given a full plan its body's
+        // slot, so a build that takes the plan gets the slot (and waits for
+        // the body, `N42_PLAN_BODY_WAIT_US`) instead of a plan with none.
+        let mut notify_due = false;
         loop {
             let (next, arrived, body_job) = {
                 // The arrivals first: a frame is indexed by the drain that
@@ -5163,10 +5199,10 @@ impl<T: PoolTransaction> TxQueue<T> {
                 // A deferred body is made once the plan is full, or for what
                 // it holds once the deferral ran out.
                 let body_job = match (defer_body, inner.builds == after, inner.prepared.as_mut()) {
-                    (Some(defer_for), true, Some(p))
+                    (Some((taken_at, defer_for)), true, Some(p))
                         if p.after == after
                             && p.body.is_none()
-                            && (p.full(gas_limit) || started.elapsed() >= defer_for) =>
+                            && (p.full(gas_limit) || taken_at.elapsed() >= defer_for) =>
                     {
                         let slot = Arc::new(Mutex::new(BodySlot::default()));
                         p.body = Some(Arc::clone(&slot));
@@ -5177,6 +5213,9 @@ impl<T: PoolTransaction> TxQueue<T> {
                 let arrived = (inner.frames.inserted, if road_retry { self.road_arrivals() } else { 0 });
                 (next, arrived, body_job)
             };
+            if std::mem::take(&mut notify_due) {
+                self.ahead_wait.notify();
+            }
             if body_job.is_some() {
                 Self::run_body_hook(self.ahead_hook.lock().clone(), body_job);
                 // Looked at again at once: the plan may have been taken, or
@@ -5190,13 +5229,22 @@ impl<T: PoolTransaction> TxQueue<T> {
                 Next::Prepare => {
                     seen = Some(arrived);
                     if self.prepare_next_in(gas_limit, mode) {
+                        if defer_body.is_some() {
+                            notify_due = true;
+                            continue;
+                        }
                         self.ahead_wait.notify();
                     }
                 }
                 Next::TopUp => {
                     seen = Some(arrived);
-                    if self.top_up_prepared(gas_limit, mode, after) > 0 {
+                    let (added, body_job) = self.top_up_prepared(gas_limit, mode, after, defer_body.is_some());
+                    if added > 0 {
                         self.ahead_wait.notify();
+                    }
+                    if body_job.is_some() {
+                        Self::run_body_hook(self.ahead_hook.lock().clone(), body_job);
+                        continue;
                     }
                 }
             }
@@ -5212,8 +5260,12 @@ impl<T: PoolTransaction> TxQueue<T> {
     /// them -- exactly the top-up a build makes of a short plan at its
     /// start ([`Self::frames_for_build_ahead`]), made ahead. The plan's
     /// body (`N42_PLAN_AHEAD_BODY`) is dropped: it was made from the plan
-    /// before. Returns how many transactions it added.
-    fn top_up_prepared(&self, gas_limit: u64, mode: SelectMode, after: u64) -> usize {
+    /// before. With `defer_body` (the continuous preparation deferring the
+    /// body of a short plan) a top-up that fills the plan gives it its
+    /// body's slot under the same hold, so no build can take the full plan
+    /// without it; the job comes back for the hook to run after the lock.
+    /// Returns how many transactions it added, and that job.
+    fn top_up_prepared(&self, gas_limit: u64, mode: SelectMode, after: u64, defer_body: bool) -> (usize, Option<BodyJob<T>>) {
         // A body made from the plan before (`N42_PLAN_AHEAD_ROAD_RETRY`:
         // freed after the lock, on a thread of its own).
         let mut stale_body: Option<Arc<Mutex<BodySlot>>> = None;
@@ -5223,7 +5275,7 @@ impl<T: PoolTransaction> TxQueue<T> {
             Some(p) if p.after == after && inner.builds == after && !p.full(gas_limit) => {
                 gas_limit.saturating_sub(p.gas_used)
             }
-            _ => return 0,
+            _ => return (0, None),
         };
         // The top-up's takes go to a list of their own, as the preparation's.
         let current = inner.last_build.take();
@@ -5238,7 +5290,7 @@ impl<T: PoolTransaction> TxQueue<T> {
             if !taken.is_empty() {
                 inner.give_back(taken);
             }
-            return 0;
+            return (0, None);
         }
         let mut lowest: AddressHashMap<u64> = AddressHashMap::default();
         for frame in &more_plan.frames {
@@ -5253,7 +5305,7 @@ impl<T: PoolTransaction> TxQueue<T> {
         let Some(prepared) = inner.prepared.as_mut() else {
             // Unreachable: the plan was checked under this hold.
             inner.give_back(taken);
-            return 0;
+            return (0, None);
         };
         prepared.gas_used = prepared.gas_used.saturating_add(room.saturating_sub(gas_left));
         prepared.cut = cut;
@@ -5275,9 +5327,14 @@ impl<T: PoolTransaction> TxQueue<T> {
         } else {
             prepared.body = None;
         }
+        let body_job = (defer_body && prepared.full(gas_limit)).then(|| {
+            let slot = Arc::new(Mutex::new(BodySlot::default()));
+            prepared.body = Some(Arc::clone(&slot));
+            (prepared.segments.clone(), prepared.plan.clone(), slot)
+        });
         drop(inner);
         drop_body_off_thread(stale_body);
-        added
+        (added, body_job)
     }
 
     /// A frame build's start under `N42_PLAN_AHEAD_WAIT_MS`: when a
@@ -5292,13 +5349,20 @@ impl<T: PoolTransaction> TxQueue<T> {
         }
         let at = std::time::Instant::now();
         let deadline = at + std::time::Duration::from_millis(ms);
+        // A preparation deferring its bodies (`N42_PLAN_AHEAD_ROAD_RETRY`
+        // with a hook) gives a full plan its body's slot after storing or
+        // filling it: such a plan is ready once it has the slot, or the
+        // build would take it without the body being made for it.
+        let deferring = self.plan_road_retry() && self.ahead_hook.lock().is_some();
         loop {
             if self.ahead_wait.inflight.load(Ordering::Acquire) == 0 {
                 return (at.elapsed().as_micros() as u64, false);
             }
             let ready = {
                 let inner = self.lock_inner_quiet();
-                inner.prepared.as_ref().is_some_and(|p| p.after == inner.builds && p.full(gas_limit))
+                inner.prepared.as_ref().is_some_and(|p| {
+                    p.after == inner.builds && p.full(gas_limit) && (!deferring || p.body.is_some())
+                })
             };
             if ready {
                 return (at.elapsed().as_micros() as u64, false);

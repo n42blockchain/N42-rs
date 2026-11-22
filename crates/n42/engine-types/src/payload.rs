@@ -783,6 +783,55 @@ pub fn root_ops_before_gate() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_ROOT_OPS_BEFORE_GATE", false))
 }
 
+/// `N42_ROOT_FILE_IN_RETURN=1` (docs/KNOBS.md): the leader's QMDB root job
+/// files the computed tree under the block's hash in the hold that returns
+/// the leased tree (`QmdbNodeState::compute_operations_with`), instead of in
+/// a separate `insert` after it. The canonical advance woken by the return
+/// used to take the lock first and its entry sync held it 4-5 ms (40 ms at
+/// times) while the insert waited, on ~45% of the blocks. The same tree and
+/// root, filed before the fields are published as before. Off by default.
+pub fn root_file_in_return() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_ROOT_FILE_IN_RETURN", false))
+}
+
+/// `N42_ROOT_LEAVES_IF_GATED=1` (docs/KNOBS.md), with
+/// [`root_ops_before_gate`]: the leaf hashes are taken before the gate only
+/// while the gate is still shut when the operations are done. With it open
+/// already (the parent's tree filed and renamed), the hashing is left to the
+/// apply, which takes it beside its slot lookups on the leased tree, instead
+/// of sitting serially between the operations and the apply. The same tree
+/// and root either way. Off by default.
+pub fn root_leaves_if_gated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_ROOT_LEAVES_IF_GATED", false))
+}
+
+/// Where the gate stood when the root job's operations were done
+/// ([`root_leaves_if_gated`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateAtOps {
+    /// Opened already: the apply hashes the leaves.
+    Open,
+    /// Still shut (or not looked at): the leaves are hashed while it is.
+    Shut,
+    /// The rename failed (its sender dropped): no apply.
+    Closed,
+}
+
+/// Looks at the gate without waiting, when `look` (the knob) says to. An
+/// open gate's message is taken here, so the caller must not wait on it again.
+fn gate_at_ops(gate: &std::sync::mpsc::Receiver<()>, look: bool) -> GateAtOps {
+    if !look {
+        return GateAtOps::Shut;
+    }
+    match gate.try_recv() {
+        Ok(()) => GateAtOps::Open,
+        Err(std::sync::mpsc::TryRecvError::Empty) => GateAtOps::Shut,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => GateAtOps::Closed,
+    }
+}
+
 /// The shards' operations encoded ahead ([`root_ops_ahead`]), and when they
 /// were done.
 type OpsAheadJob = std::thread::JoinHandle<(n42_qmdb_reth::OpsAhead, std::time::Instant)>;
@@ -800,6 +849,11 @@ struct OpsAheadUse {
     /// then waited for the gate. Zero with the flag off.
     pre_gate: std::time::Duration,
     gate_wait: std::time::Duration,
+    /// [`root_leaves_if_gated`]: the gate was open when the operations were
+    /// done, and the apply hashed the leaves.
+    hash_in_apply: bool,
+    /// [`root_file_in_return`]: the tree was filed in the lease's return.
+    filed_in_return: bool,
 }
 
 /// The output shards frozen on a thread of their own ([`freeze_after_seal`]).
@@ -3236,13 +3290,20 @@ where
             // execution), so the child's seal waits for exactly this. The tree
             // is filed first so the child's roots and every QMDB reader find
             // it by the time the fields say the block is executed.
-            let publish = |prepared: Result<n42_qmdb_reth::PreparedBlock, n42_qmdb_reth::NodeStateError>,
+            // A tree already filed by the root job (`N42_ROOT_FILE_IN_RETURN`)
+            // is not inserted again.
+            let publish = |computed: Result<n42_qmdb_reth::ComputedRoot, n42_qmdb_reth::NodeStateError>,
                            (receipts_root, logs_bloom): reth_consensus::ReceiptRootBloom,
                            gas_used: u64|
              -> Result<crate::executed_fields::ExecutedFields, PayloadBuilderError> {
-                let prepared = prepared.map_err(PayloadBuilderError::other)?;
-                let state_root = prepared.root;
-                qmdb_state.insert(block_hash, block_number, prepared).map_err(PayloadBuilderError::other)?;
+                let state_root = match computed.map_err(PayloadBuilderError::other)? {
+                    n42_qmdb_reth::ComputedRoot::Prepared(prepared) => {
+                        let state_root = prepared.root;
+                        qmdb_state.insert(block_hash, block_number, prepared).map_err(PayloadBuilderError::other)?;
+                        state_root
+                    }
+                    n42_qmdb_reth::ComputedRoot::Filed(state_root) => state_root,
+                };
                 let fields = crate::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used };
                 crate::executed_fields::remember(block_hash, fields);
                 crate::built_executions::answerable(block_hash);
@@ -3282,7 +3343,7 @@ where
                     n42_core_layout::enter(n42_core_layout::Set::Critical);
                     let ops = n42_qmdb_reth::sorted_operations_from_execution(bundle_ref, prague);
                     let kept = verify_fields.then(|| ops.clone());
-                    let prepared = qmdb_job.compute_operations(parent_sealed, ops);
+                    let prepared = qmdb_job.compute_operations(parent_sealed, ops).map(n42_qmdb_reth::ComputedRoot::Prepared);
                     (prepared, started, std::time::Instant::now(), kept)
                 });
                 let receipts = scope.spawn(move || crate::hotstuff_consensus::gov5_receipt_root_bloom(receipts));
@@ -3453,6 +3514,8 @@ where
                 // `N42_ROOT_OPS_BEFORE_GATE=1`: the job starts before the
                 // rename below and waits on `gate` only for the apply.
                 let before_gate = root_ops_before_gate();
+                let leaves_if_gated = before_gate && root_leaves_if_gated();
+                let file_as = root_file_in_return().then_some((block_hash, block_number));
                 let (gate_open, gate) = std::sync::mpsc::sync_channel::<()>(1);
                 let root_body = move || {
                     // The leader's QMDB root job: on the critical set.
@@ -3505,7 +3568,19 @@ where
                     // leaf hashes taken here (what the leased compute does
                     // before its lease under `N42_QMDB_PARALLEL_APPLY`): none
                     // of it reads the parent's tree or fields.
-                    let (ops, leaves) = if before_gate {
+                    // `N42_ROOT_LEAVES_IF_GATED`: a gate already open leaves
+                    // the hashing to the apply (beside its lookups).
+                    let at_ops = if before_gate { gate_at_ops(&gate, leaves_if_gated) } else { GateAtOps::Shut };
+                    if at_ops == GateAtOps::Closed {
+                        return None;
+                    }
+                    let hash_in_apply = at_ops == GateAtOps::Open;
+                    ahead_use.hash_in_apply = hash_in_apply;
+                    let (ops, leaves) = if hash_in_apply {
+                        let mut ops = ops;
+                        crate::parallel_common::on_root_ahead_pool(|| n42_qmdb_reth::sort_operations(&mut ops));
+                        (ops, None)
+                    } else if before_gate {
                         let mut ops = ops;
                         let leaves = crate::parallel_common::on_root_ahead_pool(|| n42_qmdb_reth::sort_and_hash_leaves(&mut ops));
                         (ops, leaves)
@@ -3515,7 +3590,10 @@ where
                     let started = if before_gate {
                         let head_done = std::time::Instant::now();
                         // The rename failed (its sender dropped): no apply.
-                        gate.recv().ok()?;
+                        // An open gate's message was taken above.
+                        if !hash_in_apply {
+                            gate.recv().ok()?;
+                        }
                         let opened = std::time::Instant::now();
                         ahead_use.pre_gate = head_done.duration_since(spawned);
                         ahead_use.gate_wait = opened.duration_since(head_done);
@@ -3523,9 +3601,11 @@ where
                     } else {
                         spawned
                     };
+                    let options = n42_qmdb_reth::ComputeOptions { pre_leaves: leaves, hash_in_apply, file_as };
                     let prepared = crate::parallel_common::on_leader_root_pool(|| {
-                        qmdb_job.compute_operations_with_leaves(parent_sealed, ops, leaves)
+                        qmdb_job.compute_operations_with(parent_sealed, ops, options)
                     });
+                    ahead_use.filed_in_return = matches!(prepared, Ok(n42_qmdb_reth::ComputedRoot::Filed(_)));
                     let ended = std::time::Instant::now();
                     // The operations' phase is its own length whichever side
                     // of the gate it ran; the compute is the apply after it.
@@ -4049,6 +4129,8 @@ where
                     // the parent-fields gate and its wait there (0 when off).
                     root_pre_gate_us = root_ops.3.pre_gate.as_micros() as u64,
                     root_gate_wait_us = root_ops.3.gate_wait.as_micros() as u64,
+                    root_hash_in_apply = root_ops.3.hash_in_apply,
+                    root_filed_in_return = root_ops.3.filed_in_return,
                     // `N42_SEAL_AT_EXEC=1` (plan v6 G2): sealed at the parallel
                     // step's end with the fold behind the proposal; the
                     // transactions root computed over the pulled set beside
@@ -4240,6 +4322,8 @@ where
                     // between the phases (`root_apply_total_us` less them: the
                     // sortedness check, the undo record's start, the scratch).
                     root_undo_us = root_split.undo_us,
+                    root_leaf_hashes_us = root_split.leaf_hashes_us,
+                    root_leaves_ahead = root_split.leaves_ahead,
                     root_apply_gap_us = root_split.apply_total_us.saturating_sub(
                         root_split.sort_us
                             + root_split.leaves_us
@@ -5964,6 +6048,27 @@ mod includability_tests {
     }
 
     const RICH: U256 = U256::from_limbs([0, 1, 0, 0]);
+
+    /// `N42_ROOT_LEAVES_IF_GATED`: an open gate is taken (the apply hashes),
+    /// a shut one is left for the wait (the leaves are hashed while it is),
+    /// a dropped sender stops the job, and with the knob off the gate is not
+    /// looked at.
+    #[test]
+    fn the_gate_at_the_operations_decides_where_the_leaves_are_hashed() {
+        let (open, gate) = std::sync::mpsc::sync_channel::<()>(1);
+        assert_eq!(gate_at_ops(&gate, true), GateAtOps::Shut, "nothing sent yet");
+        open.send(()).expect("send");
+        assert_eq!(gate_at_ops(&gate, false), GateAtOps::Shut, "knob off: not looked at");
+        assert_eq!(gate_at_ops(&gate, true), GateAtOps::Open, "taken");
+        assert!(gate.try_recv().is_err(), "the message was consumed: nothing left to wait for");
+        drop(open);
+        assert_eq!(gate_at_ops(&gate, true), GateAtOps::Closed);
+        let (open, gate) = std::sync::mpsc::sync_channel::<()>(1);
+        open.send(()).expect("send");
+        assert_eq!(gate_at_ops(&gate, false), GateAtOps::Shut);
+        assert!(gate.recv().is_ok(), "knob off: the wait still finds the message");
+    }
+
 
     /// gov5's MobileAnchor gate on a HotStuff chain (`glamsterdamTime` and
     /// `mobileAnchorTime`, no reth Amsterdam): the leader's build carries the

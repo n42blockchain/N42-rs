@@ -1803,7 +1803,9 @@ std::thread_local! {
 /// every discarded body spawned a thread of its own. Dropped here when the
 /// thread cannot be started.
 fn drop_body_off_thread(slot: Option<Arc<Mutex<BodySlot>>>) {
-    static DROPPER: OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Arc<Mutex<BodySlot>>>>>> = OnceLock::new();
+    /// The body-drop thread's inbox (`None`: the thread could not start).
+    type Dropper = Option<std::sync::Mutex<std::sync::mpsc::Sender<Arc<Mutex<BodySlot>>>>>;
+    static DROPPER: OnceLock<Dropper> = OnceLock::new();
     let Some(slot) = slot else { return };
     let dropper = DROPPER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Arc<Mutex<BodySlot>>>();

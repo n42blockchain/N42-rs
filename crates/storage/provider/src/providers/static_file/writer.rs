@@ -1332,6 +1332,75 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         &self.data_path
     }
 
+    /// N42: the data file's length, which is where the next row goes (rows still in the
+    /// writer's buffer are written out first).
+    pub(crate) fn n42_data_position(&mut self) -> ProviderResult<u64> {
+        use std::io::Seek as _;
+        self.writer.data_file().stream_position().map_err(ProviderError::other)
+    }
+
+    /// N42: [`Self::append_transactions_encoded`] for rows laid out for a direct write
+    /// (`N42_SF_TX_DIRECT=1`): `buf` starts on a page boundary and holds the rows at
+    /// `buf[lead..]`, `lead` being the data file's length modulo the page size. The whole pages
+    /// go to the device through an `O_DIRECT` descriptor
+    /// (`NippyJarWriter::append_encoded_rows_direct`); when that does not apply (the length
+    /// moved, the file system refuses `O_DIRECT`) the rows are appended as by
+    /// [`Self::append_transactions_encoded`]. The same bytes, offsets and header either way.
+    /// Returns whether the direct write was taken.
+    pub(crate) fn n42_append_transactions_direct(
+        &mut self,
+        first_tx_num: TxNumber,
+        buf: &mut [u8],
+        lead: usize,
+        lens: &[u32],
+    ) -> ProviderResult<bool> {
+        let start = Instant::now();
+        self.ensure_no_queued_prune()?;
+        let segment = self.writer.user_header().segment();
+        debug_assert!(segment == StaticFileSegment::Transactions);
+        if lens.is_empty() {
+            return Ok(false);
+        }
+        let total: usize = lens.iter().map(|len| *len as usize).sum();
+        if buf.len() < lead + total {
+            return Err(ProviderError::other(StaticFileWriterError::new(
+                "laid-out rows do not match their lengths",
+            )));
+        }
+        let tx_start = match self.writer.user_header().tx_range() {
+            Some(range) => {
+                let next_tx = range.end() + 1;
+                if next_tx != first_tx_num {
+                    return Err(ProviderError::UnexpectedStaticFileTxNumber(
+                        segment,
+                        first_tx_num,
+                        next_tx,
+                    ));
+                }
+                range.start()
+            }
+            None => first_tx_num,
+        };
+        let direct =
+            self.writer.append_encoded_rows_direct(buf, lead, lens).map_err(ProviderError::other)?;
+        if !direct {
+            self.writer
+                .append_encoded_rows(&buf[lead..lead + total], lens)
+                .map_err(ProviderError::other)?;
+        }
+        let tx_end = first_tx_num + lens.len() as u64 - 1;
+        self.writer.user_header_mut().set_tx_range(tx_start, tx_end);
+        if let Some(metrics) = &self.metrics {
+            metrics.record_segment_operations(
+                segment,
+                StaticFileProviderOperation::Append,
+                lens.len() as u64,
+                Some(start.elapsed()),
+            );
+        }
+        Ok(direct)
+    }
+
     /// N42: appends `lens.len()` transactions whose rows are already encoded, numbered from
     /// `first_tx_num`.
     ///

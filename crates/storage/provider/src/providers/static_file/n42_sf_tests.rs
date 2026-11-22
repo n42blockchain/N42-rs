@@ -229,6 +229,20 @@ mod tests {
         writeback: bool,
         pool: Option<&rayon::ThreadPool>,
     ) {
+        write_pipelined_with(p, blocks, first_block, first_tx, writeback, pool, false);
+    }
+
+    /// [`write_pipelined`] with the direct write (`N42_SF_TX_DIRECT=1`) on or off; the blocks
+    /// written by it and the ones that fell back.
+    fn write_pipelined_with(
+        p: &StaticFileProvider<N42Primitives>,
+        blocks: &[Vec<N42TxEnvelope>],
+        first_block: u64,
+        first_tx: u64,
+        writeback: bool,
+        pool: Option<&rayon::ThreadPool>,
+        direct: bool,
+    ) -> (u64, u64) {
         let mut w = p.get_writer(first_block, StaticFileSegment::Transactions).expect("writer");
         let mut tx = first_tx;
         let list: Vec<_> = blocks
@@ -240,13 +254,132 @@ mod tests {
                 entry
             })
             .collect();
-        let times = append_blocks_transactions_pipelined(&mut w, &list, writeback, pool).expect("append");
+        let times =
+            append_blocks_transactions_pipelined(&mut w, &list, writeback, pool, direct).expect("append");
         assert_eq!(times.blocks, blocks.len());
         assert_eq!(times.rows, tx - first_tx);
         if writeback && !blocks.is_empty() {
             assert!(times.writeback_hints >= 1);
         }
+        let with_rows = blocks.iter().filter(|txs| !txs.is_empty()).count() as u64;
+        if direct {
+            assert_eq!(times.direct_blocks + times.fallback_blocks, with_rows);
+        } else {
+            assert_eq!((times.direct_blocks, times.fallback_blocks), (0, 0));
+        }
         w.commit().expect("commit");
+        (times.direct_blocks, times.fallback_blocks)
+    }
+
+    /// A directory for the direct-write tests: `N42_SF_DIRECT_TEST_DIR`, else the temporary
+    /// directory (a tmpfs there takes no `O_DIRECT`, and the tests then check the fallback).
+    fn direct_dir() -> tempfile::TempDir {
+        match std::env::var("N42_SF_DIRECT_TEST_DIR") {
+            Ok(base) => {
+                std::fs::create_dir_all(&base).expect("direct test dir");
+                tempfile::tempdir_in(base).expect("tmp")
+            }
+            Err(_) => tempfile::tempdir().expect("tmp"),
+        }
+    }
+
+    /// Whether the run promised a file system with `O_DIRECT` (`N42_SF_EXPECT_DIRECT=1`).
+    fn expect_direct() -> bool {
+        std::env::var("N42_SF_EXPECT_DIRECT").is_ok_and(|v| v == "1")
+    }
+
+    /// The direct write (`N42_SF_TX_DIRECT=1`) leaves every file byte for byte as the
+    /// block-by-block path does -- blocks of every size, so the rows start at every kind of
+    /// offset within a page, several files (whose first block falls back), two batches, with and
+    /// without the writeback helper and its own encode pool -- and the rows read back, also after
+    /// a reopen.
+    #[test]
+    fn pipelined_direct_batch_is_byte_identical_and_readable() {
+        let blocks = blocks(&[0, 3, 10_000, 1, 0, 20_000, 8_191, 8_192, 12_345, 5, 4_096, 1, 2, 9_000]);
+        let tx_at = |n: usize| blocks[..n].iter().map(Vec::len).sum::<usize>() as u64;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool");
+        for (writeback, pool) in [(false, None), (true, Some(&pool))] {
+            let reference = tempfile::tempdir().expect("tmp");
+            write(&provider(reference.path(), 4), &blocks, 0, 0, false, false);
+            let dir = direct_dir();
+            let (mut direct, mut fallback) = (0, 0);
+            {
+                let p = provider(dir.path(), 4);
+                for (from, to) in [(0, 6), (6, blocks.len())] {
+                    let (d, f) =
+                        write_pipelined_with(&p, &blocks[from..to], from as u64, tx_at(from), writeback, pool, true);
+                    direct += d;
+                    fallback += f;
+                }
+                assert_reads_back(&p, &blocks);
+            }
+            if expect_direct() {
+                assert!(direct >= 6, "most blocks go out direct: {direct} direct, {fallback} fell back");
+            }
+            assert_same_files(reference.path(), dir.path());
+            assert_reads_back(&provider(dir.path(), 4), &blocks);
+        }
+    }
+
+    /// Direct and ordinary batches mix in one file in either order and across a reopen.
+    #[test]
+    fn direct_batches_mix_with_the_other_paths() {
+        let blocks = blocks(SIZES);
+        let tx_at = |n: usize| blocks[..n].iter().map(Vec::len).sum::<usize>() as u64;
+        let reference = tempfile::tempdir().expect("tmp");
+        write(&provider(reference.path(), 100), &blocks, 0, 0, false, false);
+        let dir = direct_dir();
+        {
+            let p = provider(dir.path(), 100);
+            write(&p, &blocks[..2], 0, 0, true, false);
+            write_pipelined_with(&p, &blocks[2..4], 2, tx_at(2), true, None, true);
+            write_pipelined_with(&p, &blocks[4..6], 4, tx_at(4), false, None, false);
+        }
+        let p = provider(dir.path(), 100);
+        write_pipelined_with(&p, &blocks[6..], 6, tx_at(6), true, None, true);
+        assert_same_files(reference.path(), dir.path());
+        assert_reads_back(&p, &blocks);
+    }
+
+    /// A crash in a direct batch -- its rows written (whole pages by `O_DIRECT`, the tail through
+    /// the page cache) and synced, the configuration not -- heals at the next open to the same
+    /// files as the same crash on the block-by-block path, and the chain written on top reads
+    /// back the same.
+    #[test]
+    fn crash_heal_after_a_direct_batch() {
+        let blocks = blocks(SIZES);
+        let committed = 3;
+        let tx_at = |n: usize| blocks[..n].iter().map(Vec::len).sum::<usize>() as u64;
+        let mut dirs = Vec::new();
+        for direct in [false, true] {
+            let dir = direct_dir();
+            {
+                let p = provider(dir.path(), 100);
+                write(&p, &blocks[..committed], 0, 0, false, false);
+                let mut w = p.latest_writer(StaticFileSegment::Transactions).expect("writer");
+                let list: Vec<_> = (committed..blocks.len())
+                    .map(|i| (i as u64, blocks[i].as_slice(), tx_at(i)))
+                    .collect();
+                if direct {
+                    append_blocks_transactions_pipelined(&mut w, &list, true, None, true).expect("append");
+                } else {
+                    for &(number, txs, first_tx) in &list {
+                        w.increment_block(number).expect("increment");
+                        append_block_transactions(&mut w, txs, first_tx, false).expect("append");
+                    }
+                }
+                // Data and offsets reach the disk; the configuration does not.
+                w.sync_all().expect("sync");
+            }
+            let p = provider(dir.path(), 100);
+            // Opening the writer runs the jar's consistency check (the heal).
+            drop(p.latest_writer(StaticFileSegment::Transactions).expect("writer"));
+            assert_reads_back(&p, &blocks[..committed]);
+            write(&p, &blocks[committed..], committed as u64, tx_at(committed), false, false);
+            assert_reads_back(&p, &blocks);
+            dirs.push(dir);
+        }
+        assert_same_files(dirs[0].path(), dirs[1].path());
     }
 
     /// The pipelined batch leaves every file byte for byte as the block-by-block path does,
@@ -334,15 +467,15 @@ mod tests {
         let list: Vec<(u64, &[N42TxEnvelope], u64)> = (committed..blocks.len())
             .map(|i| (i as u64, blocks[i].as_slice(), tx_at(i) + u64::from(i == bad)))
             .collect();
-        let run = |pipelined: bool| {
-            let dir = tempfile::tempdir().expect("tmp");
+        let run = |pipelined: bool, direct: bool| {
+            let dir = if direct { direct_dir() } else { tempfile::tempdir().expect("tmp") };
             let error = {
                 let p = provider(dir.path(), 4);
                 write(&p, &blocks[..committed], 0, 0, true, false);
                 let mut w =
                     p.get_writer(committed as u64, StaticFileSegment::Transactions).expect("writer");
                 let failed = if pipelined {
-                    append_blocks_transactions_pipelined(&mut w, &list, true, None).map(|_| ())
+                    append_blocks_transactions_pipelined(&mut w, &list, true, None, direct).map(|_| ())
                 } else {
                     list.iter().try_for_each(|&(number, txs, first_tx)| {
                         w.increment_block(number)?;
@@ -358,19 +491,22 @@ mod tests {
             );
             (dir, error, state)
         };
-        let (old, old_error, old_state) = run(false);
-        let (new, new_error, new_state) = run(true);
-        assert_eq!(old_error, new_error);
-        assert_eq!(old_state, new_state);
-        assert_same_files(old.path(), new.path());
-        // The rest of the chain from wherever the reopen stands, on both.
-        let next = old_state.0.map_or(0, |block| block as usize + 1);
-        for dir in [old.path(), new.path()] {
-            let p = provider(dir, 4);
+        let (old, old_error, old_state) = run(false, false);
+        for direct in [false, true] {
+            let (new, new_error, new_state) = run(true, direct);
+            assert_eq!(old_error, new_error, "direct={direct}");
+            assert_eq!(old_state, new_state, "direct={direct}");
+            assert_same_files(old.path(), new.path());
+            // The rest of the chain from wherever the reopen stands.
+            let next = old_state.0.map_or(0, |block| block as usize + 1);
+            let p = provider(new.path(), 4);
             write(&p, &blocks[next..], next as u64, tx_at(next), true, false);
             assert_reads_back(&p, &blocks);
         }
-        assert_same_files(old.path(), new.path());
+        let next = old_state.0.map_or(0, |block| block as usize + 1);
+        let p = provider(old.path(), 4);
+        write(&p, &blocks[next..], next as u64, tx_at(next), true, false);
+        assert_reads_back(&p, &blocks);
     }
 
     #[test]
@@ -597,6 +733,7 @@ mod tests {
                 ("serial+writeback", false, true),
                 ("parallel+writeback", true, true),
                 ("pipelined+writeback", true, true),
+                ("pipelined+direct+writeback", true, true),
             ] {
                 let p: StaticFileProvider<N42Primitives> =
                     StaticFileProviderBuilder::read_write(dir.join(format!("{name}-{rep}")))
@@ -611,7 +748,14 @@ mod tests {
                         (0..blocks).map(|b| (b, txs.as_slice(), b * N)).collect();
                     let t = Instant::now();
                     let times =
-                        append_blocks_transactions_pipelined(&mut w, &list, writeback, None).expect("append");
+                        append_blocks_transactions_pipelined(
+                            &mut w,
+                            &list,
+                            writeback,
+                            None,
+                            name.contains("direct"),
+                        )
+                        .expect("append");
                     per_block.push(ms(t) / blocks as f64);
                     eprintln!("rep {rep} {name}: {times:?}");
                 }
@@ -632,7 +776,7 @@ mod tests {
                 p.finalize().expect("finalize");
                 let appends: Vec<String> = per_block.iter().map(|v| format!("{v:.1}")).collect();
                 eprintln!(
-                    "rep {rep} {name:>19}: {blocks} x {N} txs | per block [{}] ms | sync_all \
+                    "rep {rep} {name:>26}: {blocks} x {N} txs | per block [{}] ms | sync_all \
                      {sync_ms:.1} ms | task {total_ms:.1} ms = {:.1} ms a block",
                     appends.join(", "),
                     total_ms / blocks as f64

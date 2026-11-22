@@ -23,6 +23,23 @@ fn n42_offsets_bulk() -> bool {
     })
 }
 
+/// N42: the alignment of a direct write's file offset, length and memory
+/// ([`NippyJarWriter::append_encoded_rows_direct`]): the page size, which every
+/// Linux file system that supports `O_DIRECT` accepts.
+pub const DIRECT_ALIGN: usize = 4096;
+
+/// N42: the data file's `O_DIRECT` descriptor, opened on first use.
+#[derive(Debug, Default)]
+enum DirectFile {
+    /// Not asked for yet.
+    #[default]
+    Unopened,
+    /// Open for direct writes.
+    Open(File),
+    /// The file system refused it (no `O_DIRECT`): every later call falls back.
+    Unavailable,
+}
+
 /// Writer of [`NippyJar`]. Handles table data and offsets only.
 ///
 /// Table data is written directly to disk, while offsets and configuration need to be flushed by
@@ -56,6 +73,9 @@ pub struct NippyJarWriter<H: NippyJarHeader = ()> {
     /// Whether the writer has changed data that needs to be committed.
     dirty: bool,
     pending_truncation: Option<PendingTruncation>,
+    /// N42: the data file opened a second time with `O_DIRECT`
+    /// ([`Self::append_encoded_rows_direct`]).
+    direct: DirectFile,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,6 +119,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
             column: 0,
             dirty: false,
             pending_truncation: None,
+            direct: DirectFile::Unopened,
         };
 
         if !is_created {
@@ -291,6 +312,124 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         self.jar.max_row_size = self.jar.max_row_size.max(max);
         self.jar.rows += lens.len();
         Ok(())
+    }
+
+    /// N42: [`Self::append_encoded_rows`] with the page-aligned part of the
+    /// rows written to the data file through an `O_DIRECT` descriptor, which
+    /// takes them from `buf` to the device without the page cache (no page
+    /// allocated, filled or reclaimed for them). The data file, the offsets and
+    /// the configuration end up exactly as after [`Self::append_encoded_rows`]
+    /// with the same rows; durability is unchanged (`commit`/`sync_all` sync the
+    /// file as before).
+    ///
+    /// `buf` starts on a [`DIRECT_ALIGN`] boundary and holds the rows at
+    /// `buf[lead..lead + sum(lens)]`, where `lead` is the data file's current
+    /// length modulo [`DIRECT_ALIGN`]. The first `lead` bytes are overwritten
+    /// with the file's own bytes before the rows (read back), so the direct
+    /// write starts on the page boundary below the end of the file and rewrites
+    /// those bytes unchanged; the tail past the last whole page goes through
+    /// the ordinary descriptor.
+    ///
+    /// Returns `Ok(false)` having written nothing when the direct write does not
+    /// apply -- `lead` is not the file's length modulo [`DIRECT_ALIGN`], `buf`
+    /// is misaligned or short, or the file system refuses `O_DIRECT` (then for
+    /// every later call too) -- and the caller appends the rows the ordinary
+    /// way. Errors as [`Self::append_encoded_rows`]; an I/O error part way
+    /// leaves bytes past the configured rows, which the next open heals away.
+    pub fn append_encoded_rows_direct(
+        &mut self,
+        buf: &mut [u8],
+        lead: usize,
+        lens: &[u32],
+    ) -> Result<bool, NippyJarError> {
+        if self.jar.columns != 1 || self.jar.compressor.is_some() || self.column != 0 {
+            return Err(NippyJarError::Internal(
+                "append_encoded_rows_direct needs a one-column jar without a compressor".into(),
+            ))
+        }
+        let total: usize = lens.iter().map(|len| *len as usize).sum();
+        let end = lead + total;
+        if lens.is_empty() ||
+            lead >= DIRECT_ALIGN ||
+            buf.len() < end ||
+            !(buf.as_ptr() as usize).is_multiple_of(DIRECT_ALIGN)
+        {
+            return Ok(false)
+        }
+        self.apply_pending_truncation()?;
+        // Everything buffered reaches the file first, so its length is the position.
+        self.data_file.flush()?;
+        let position = self.data_file.stream_position()?;
+        if position % DIRECT_ALIGN as u64 != lead as u64 {
+            return Ok(false)
+        }
+        if !self.open_direct_file() {
+            return Ok(false)
+        }
+        let start = position - lead as u64;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let DirectFile::Open(direct) = &self.direct else { return Ok(false) };
+            if lead > 0 {
+                self.data_file.get_ref().read_exact_at(&mut buf[..lead], start)?;
+            }
+            let whole = end - end % DIRECT_ALIGN;
+            let mut written = 0usize;
+            let mut refused = false;
+            while written < whole {
+                match direct.write_at(&buf[written..whole], start + written as u64) {
+                    Ok(0) => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into())
+                    }
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    // The file system takes no direct writes: nothing was written.
+                    Err(err) if written == 0 && err.raw_os_error() == Some(EINVAL) => {
+                        refused = true;
+                        break
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if refused {
+                self.direct = DirectFile::Unavailable;
+                return Ok(false)
+            }
+            if whole < end {
+                self.data_file.get_ref().write_all_at(&buf[whole..end], start + whole as u64)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = start;
+            return Ok(false)
+        }
+        self.data_file.seek(SeekFrom::Start(position + total as u64))?;
+        self.dirty = true;
+        if self.offsets.is_empty() {
+            self.offsets.push(position);
+        }
+        self.offsets.reserve(lens.len());
+        let mut last = *self.offsets.last().expect("qed");
+        let mut max = 0usize;
+        for len in lens {
+            last += u64::from(*len);
+            self.offsets.push(last);
+            max = max.max(*len as usize);
+        }
+        self.jar.max_row_size = self.jar.max_row_size.max(max);
+        self.jar.rows += lens.len();
+        Ok(true)
+    }
+
+    /// N42: opens the data file's `O_DIRECT` descriptor on first use; whether
+    /// it is open (`false` when the file system refuses it, or off Linux).
+    fn open_direct_file(&mut self) -> bool {
+        if matches!(self.direct, DirectFile::Unopened) {
+            self.direct = open_direct(self.jar.data_path()).map_or(DirectFile::Unavailable, DirectFile::Open);
+        }
+        matches!(self.direct, DirectFile::Open(_))
     }
 
     /// Writes column to data file. If it's the last column of the row, call `finalize_row()`
@@ -640,4 +779,32 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     pub const fn jar(&self) -> &NippyJar<H> {
         &self.jar
     }
+}
+
+/// `EINVAL`, what a direct write on a file system without `O_DIRECT` support returns.
+#[cfg(unix)]
+const EINVAL: i32 = 22;
+
+/// N42: `path` opened for writing with `O_DIRECT`, or `None`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64")
+))]
+fn open_direct(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    /// `O_DIRECT`: the `asm-generic` value (x86, x86_64, riscv64); `arm` and `aarch64` use their own.
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    const O_DIRECT: i32 = 0o200000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_DIRECT: i32 = 0o40000;
+    OpenOptions::new().write(true).custom_flags(O_DIRECT).open(path).ok()
+}
+
+/// N42: no `O_DIRECT` here (not Linux, or an architecture whose flag value is not listed).
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64")
+)))]
+fn open_direct(_path: &Path) -> Option<File> {
+    None
 }

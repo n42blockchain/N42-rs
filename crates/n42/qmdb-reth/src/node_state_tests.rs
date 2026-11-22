@@ -999,6 +999,81 @@ fn the_occupancy_names_the_lease_and_the_lock_holders() {
     assert_eq!(of("on_canonical").expect("the canonical hold").holds, 4);
 }
 
+/// `N42_ROOT_FILE_IN_RETURN`: a producer's root filed in the hold that
+/// returns the leased tree equals the root computed and then inserted, the
+/// record is there when the call returns (nothing is left for the caller to
+/// insert), and no separate `insert` hold was taken. On the locked path the
+/// filing is inside the compute's own hold.
+#[test]
+fn a_root_filed_in_the_lease_return_equals_the_one_inserted_after() {
+    for offlock in [true, false] {
+        let (plain, _plain_view, genesis) = switched(&format!("file-in-return-plain-{offlock}"), offlock, false);
+        let (filed, _filed_view, _) = switched(&format!("file-in-return-filed-{offlock}"), offlock, false);
+        let mut parent = genesis;
+        for number in 1..=6u64 {
+            let ops = changes_for(number).ops();
+            let prepared = plain.compute_operations(parent, ops.clone()).expect("compute operations");
+            let want = prepared.root;
+            plain.insert(hash_of(number), number, prepared).expect("insert");
+            let options = ComputeOptions { file_as: Some((hash_of(number), number)), ..Default::default() };
+            let got = filed.compute_operations_with(parent, ops, options).expect("compute and file");
+            assert!(matches!(got, ComputedRoot::Filed(_)), "offlock={offlock}: filed in the call");
+            assert_eq!(got.root(), want, "offlock={offlock}: block {number}'s root");
+            assert_eq!(filed.root_of(&hash_of(number)), Some(want), "offlock={offlock}: the record is filed");
+            plain.on_canonical(hash_of(number)).expect("canonical");
+            filed.on_canonical(hash_of(number)).expect("canonical");
+            parent = hash_of(number);
+        }
+        assert_eq!(filed.state_root(), plain.state_root(), "offlock={offlock}");
+        let occupancy = filed.occupancy();
+        let holds = |label: &str| occupancy.iter().find(|(name, _)| *name == label).map_or(0, |(_, sums)| sums.holds);
+        assert_eq!(holds("insert"), 0, "offlock={offlock}: no insert hold of its own");
+        if offlock {
+            assert_eq!(holds("lease_return"), 6, "filed inside the six lease returns");
+        }
+    }
+}
+
+/// `N42_ROOT_LEAVES_IF_GATED`: the apply that hashes its own leaves beside
+/// its lookups (`hash_in_apply`) gives the root the pre-hashed apply gives,
+/// and the split says where the hashes came from.
+#[test]
+fn a_root_hashed_in_the_apply_equals_the_pre_hashed_one() {
+    n42_twig_core::qmdb_compat::set_parallel_apply_on_this_thread(Some(true));
+    let (ahead, _ahead_view, genesis) = switched("leaves-ahead", true, false);
+    let (in_apply, _in_apply_view, _) = switched("leaves-in-apply", true, false);
+    let (leased_default, _default_view, _) = switched("leaves-default", true, false);
+    let mut parent = genesis;
+    for number in 1..=6u64 {
+        let mut sorted = changes_for(number).ops();
+        let leaves = sort_and_hash_leaves(&mut sorted);
+        assert!(leaves.is_some(), "the parallel apply takes hashes ahead");
+        let want = ahead
+            .compute_operations_with(parent, sorted, ComputeOptions { pre_leaves: leaves, ..Default::default() })
+            .expect("pre-hashed");
+        assert!(ahead.take_root_split(&parent).expect("split").leaves_ahead, "handed its hashes");
+        let mut ops = changes_for(number).ops();
+        sort_operations(&mut ops);
+        let options = ComputeOptions { hash_in_apply: true, ..Default::default() };
+        let got = in_apply.compute_operations_with(parent, ops, options).expect("hashed in the apply");
+        assert!(!in_apply.take_root_split(&parent).expect("split").leaves_ahead, "hashed beside the lookups");
+        let default = leased_default.compute_operations(parent, changes_for(number).ops()).expect("default");
+        assert!(leased_default.take_root_split(&parent).expect("split").leaves_ahead, "hashed before the lease");
+        assert_eq!(got.root(), want.root(), "block {number}'s root");
+        assert_eq!(default.root, want.root(), "block {number}'s root");
+        for (state, computed) in [(&ahead, want), (&in_apply, got)] {
+            let ComputedRoot::Prepared(prepared) = computed else { panic!("not filed without file_as") };
+            state.insert(hash_of(number), number, prepared).expect("insert");
+            state.on_canonical(hash_of(number)).expect("canonical");
+        }
+        leased_default.insert(hash_of(number), number, default).expect("insert");
+        leased_default.on_canonical(hash_of(number)).expect("canonical");
+        parent = hash_of(number);
+    }
+    assert_eq!(in_apply.state_root(), ahead.state_root());
+    n42_twig_core::qmdb_compat::set_parallel_apply_on_this_thread(None);
+}
+
 #[test]
 fn a_root_on_a_leased_tree_equals_the_locked_one_and_the_views_agree() {
     let (locked, locked_view, genesis) = switched("offlock-equal-locked", false, false);

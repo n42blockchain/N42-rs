@@ -498,7 +498,7 @@ pub fn root_ahead_pool_threads(value: Option<&str>) -> Option<usize> {
 pub fn root_ahead_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = root_ahead_pool_threads(std::env::var("N42_ROOT_AHEAD_POOL").ok().as_deref())?;
+        let threads = root_ahead_pool_threads(n42_env::var("N42_ROOT_AHEAD_POOL").as_deref())?;
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("n42-root-ahead-{i}"))
@@ -513,7 +513,13 @@ pub fn root_ahead_pool() -> Option<&'static rayon::ThreadPool> {
 /// Runs `f` on [`root_ahead_pool`] when it is on, else as
 /// [`on_leader_root_pool`] does.
 pub fn on_root_ahead_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    match root_ahead_pool() {
+    on_root_ahead(root_ahead_pool(), f)
+}
+
+/// [`on_root_ahead_pool`] with the pool given: `f` on `pool`, else as
+/// [`on_leader_root_pool`] does.
+fn on_root_ahead<R: Send>(pool: Option<&rayon::ThreadPool>, f: impl FnOnce() -> R + Send) -> R {
+    match pool {
         Some(pool) => pool.install(f),
         None => on_leader_root_pool(f),
     }
@@ -812,5 +818,41 @@ mod root_ahead_pool_tests {
         use rayon::prelude::*;
         let sum: u64 = on_root_ahead_pool(|| (1..=1000u64).into_par_iter().sum());
         assert_eq!(sum, 500_500);
+    }
+
+    /// `N42_ROOT_AHEAD_POOL` on: the root's work ahead of the gate (the
+    /// operations encoded ahead and their finish, the sorted operations of a
+    /// view, the sort and leaf hashes) run on a pool of its own give what
+    /// they give with the pool off.
+    #[test]
+    fn the_pool_on_gives_what_the_pool_off_gives() {
+        use alloy_primitives::{Address, U256};
+        use evm2::evm::AccountInfo;
+        use reth_trie::bundle_state::{AccountStatus, BundleAccount};
+        let accounts: Vec<(Address, BundleAccount)> = (0..20_000u64)
+            .map(|i| {
+                let info = AccountInfo { balance: U256::from(1_000_000 + i), nonce: i % 13, ..Default::default() };
+                let original = (i % 3 != 0).then(|| AccountInfo { balance: U256::from(i), nonce: i % 13, ..Default::default() });
+                let (present, status) = if i % 101 == 0 { (None, AccountStatus::Destroyed) } else { (Some(info), AccountStatus::Changed) };
+                let mut a = [0u8; 20];
+                a[..8].copy_from_slice(&i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
+                a[12..].copy_from_slice(&i.to_be_bytes());
+                (Address::from(a), BundleAccount::new(original, present, Default::default(), status))
+            })
+            .collect();
+        let view: Vec<(&Address, &BundleAccount)> = accounts.iter().map(|(address, account)| (address, account)).collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|i| format!("test-root-ahead-{i}")).build().expect("pool");
+        let run = |pool: Option<&rayon::ThreadPool>| {
+            let ahead = super::on_root_ahead(pool, || n42_qmdb_reth::operations_ahead(&view, true));
+            let finished = super::on_root_ahead(pool, || ahead.finish(&[], &[], true));
+            let (mut ops, _) = super::on_root_ahead(pool, || n42_qmdb_reth::sorted_operations_from_accounts_timed(&view, true));
+            let leaves = super::on_root_ahead(pool, || n42_qmdb_reth::sort_and_hash_leaves(&mut ops));
+            (finished.to_operations(), ops.to_operations(), format!("{leaves:?}"))
+        };
+        let off = run(None);
+        let on = run(Some(&pool));
+        assert!(off.1.len() >= 19_000, "an operation an account: {}", off.1.len());
+        assert_eq!(off.0, off.1, "the operations encoded ahead are the view's");
+        assert!(off == on, "the pool changes nothing");
     }
 }

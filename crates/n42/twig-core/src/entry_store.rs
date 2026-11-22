@@ -350,8 +350,14 @@ struct LogFile {
     /// append is a memory copy and not a write syscall (147,000 of those a
     /// block were the file store's root phase, loop125).
     tail: Vec<u8>,
-    /// How many bytes of `tail` the file already holds.
+    /// How many bytes of `tail` the file already holds, or has handed to
+    /// an off-lock writer ([`Self::take_unwritten`]) that has not failed.
     written: usize,
+    /// Off-lock writes of `tail` bytes not yet landed
+    /// (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`): every operation that writes the
+    /// file in place, or moves, shortens, reuses or frees the tail buffer
+    /// they read from, waits for them first ([`Self::settle_in_flight`]).
+    in_flight: std::sync::Arc<InFlight>,
     /// The tail buffer's address when `populated` was last set, and how
     /// many of its bytes are populated or asked to be
     /// ([`Self::populate_ahead`]).
@@ -377,7 +383,7 @@ struct LogFile {
 impl LogFile {
     /// A file opened at `path` holding `len_bytes` of records, nothing
     /// sealed yet.
-    const fn new(path: PathBuf, file: File, len_bytes: u64, populate: bool) -> Self {
+    fn new(path: PathBuf, file: File, len_bytes: u64, populate: bool) -> Self {
         Self {
             path,
             file,
@@ -385,6 +391,7 @@ impl LogFile {
             sealed_len: 0,
             tail: Vec::new(),
             written: 0,
+            in_flight: std::sync::Arc::new(InFlight::default()),
             populated_base: 0,
             populated: 0,
             populate_epoch: 0,
@@ -463,6 +470,7 @@ impl LogFile {
         if !self.tail.is_empty() && self.tail.len() + bytes.len() > CHUNK_BYTES {
             self.seal_tail()?;
         }
+        self.before_grow(self.tail.len() + bytes.len());
         let start = self.len_bytes;
         self.tail.extend_from_slice(bytes);
         self.len_bytes += bytes.len() as u64;
@@ -509,8 +517,55 @@ impl LogFile {
         }
     }
 
+    /// Waits until every off-lock write handed out by
+    /// [`Self::take_unwritten`] has landed or failed; a failed one's bytes
+    /// count as unwritten again, so the next flush (or take) writes them.
+    /// The writers never take a lock, so waiting under whatever lock guards
+    /// this store cannot deadlock. Free when nothing was handed out.
+    fn settle_in_flight(&mut self) {
+        if let Some(offset) = self.in_flight.wait_idle() {
+            // Nothing seals, cuts or flushes before settling, so the failed
+            // bytes are still in the tail.
+            let within = offset.saturating_sub(self.sealed_len) as usize;
+            self.written = self.written.min(within);
+        }
+    }
+
+    /// Settles the off-lock writes before an append that may reallocate the
+    /// tail buffer (its capacity is under `needed`): they read from it.
+    fn before_grow(&mut self, needed: usize) {
+        if self.tail.capacity() < needed {
+            self.settle_in_flight();
+        }
+    }
+
+    /// Hands the tail's unwritten bytes to a writer that runs outside
+    /// whatever lock guards this store (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`):
+    /// no copy, the write reads them from the tail buffer, which nothing
+    /// moves, rewrites, reuses or frees before it lands -- appends only add
+    /// past them, and every seal, cut, flush, sync, reallocating append and
+    /// drop settles first. They count as written at once; a failed write
+    /// hands them back ([`Self::settle_in_flight`]). With nothing pending
+    /// the write is empty and only its `sync_data` remains: earlier
+    /// in-place flushes (a seal's) may not be durable yet.
+    fn take_unwritten(&mut self) -> io::Result<OffLockWrite> {
+        self.writable()?;
+        self.settle_in_flight();
+        let file = self.file.try_clone()?;
+        let offset = self.sealed_len + self.written as u64;
+        let len = self.tail.len() - self.written;
+        // `as_ptr` materialises no reference to the buffer, so the appends'
+        // own writes past `len` (through `as_mut_ptr`) leave it valid.
+        // SAFETY: `written <= tail.len()`, so the offset is in bounds.
+        let ptr = unsafe { self.tail.as_ptr().add(self.written) };
+        self.written = self.tail.len();
+        self.in_flight.begin();
+        Ok(OffLockWrite { file, offset, ptr, len, in_flight: std::sync::Arc::clone(&self.in_flight), landed: false })
+    }
+
     /// Writes the tail's unwritten bytes to the file, in one call.
     fn flush(&mut self) -> io::Result<()> {
+        self.settle_in_flight();
         if self.written < self.tail.len() {
             // The handle it was cloned from writes these bytes.
             self.writable()?;
@@ -568,6 +623,9 @@ impl LogFile {
     /// Shortens the file to `new_len_bytes`, unmapping the chunks the cut
     /// reaches into; the chunk it lands in becomes the tail again.
     fn cut(&mut self, new_len_bytes: u64) -> io::Result<()> {
+        // A write landing after the cut would grow the file again, or read
+        // tail bytes rewritten below.
+        self.settle_in_flight();
         self.len_bytes = new_len_bytes;
         if new_len_bytes >= self.sealed_len {
             self.tail.truncate((new_len_bytes - self.sealed_len) as usize);
@@ -623,6 +681,8 @@ impl LogFile {
             sealed_len: self.sealed_len,
             tail: self.tail.clone(),
             written: self.written,
+            // Read-only: it never writes, so it hands nothing out.
+            in_flight: std::sync::Arc::new(InFlight::default()),
             populated_base: 0,
             populated: 0,
             populate_epoch: 0,
@@ -631,6 +691,133 @@ impl LogFile {
             populate: self.populate,
             read_only: true,
         })
+    }
+}
+
+impl Drop for LogFile {
+    /// An off-lock write reads from the tail buffer: it lands first.
+    fn drop(&mut self) {
+        let _ = self.in_flight.wait_idle();
+    }
+}
+
+/// How many off-lock writes of one file's tail are out, the lowest file
+/// offset of one that failed, and the condition waiters sleep on.
+#[derive(Debug, Default)]
+pub(crate) struct InFlight {
+    state: std::sync::Mutex<(usize, Option<u64>)>,
+    idle: std::sync::Condvar,
+}
+
+impl InFlight {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, Option<u64>)> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn begin(&self) {
+        self.lock().0 += 1;
+    }
+
+    /// One write is done; `failed_at` is its offset when it did not land.
+    fn end(&self, failed_at: Option<u64>) {
+        let mut state = self.lock();
+        state.0 = state.0.saturating_sub(1);
+        if let Some(offset) = failed_at {
+            state.1 = Some(state.1.map_or(offset, |at| at.min(offset)));
+        }
+        if state.0 == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Waits until no write is out; takes the lowest failed offset.
+    fn wait_idle(&self) -> Option<u64> {
+        let mut state = self.lock();
+        while state.0 > 0 {
+            state = self.idle.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.1.take()
+    }
+
+    #[cfg(test)]
+    fn pending(&self) -> usize {
+        self.lock().0
+    }
+}
+
+/// The entry file's pending tail bytes, handed out by a take
+/// (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`) to be written and made durable by a
+/// caller that holds no lock on the store. They are read in place from the
+/// store's tail buffer, which the store keeps where it is, unchanged, until
+/// this is dropped: its next seal, cut, flush, sync, reallocating append or
+/// drop waits for that. Dropped without [`Self::write_and_sync`] landing
+/// (an error, a panic), its bytes count as unwritten again.
+pub struct OffLockWrite {
+    file: File,
+    offset: u64,
+    ptr: *const u8,
+    len: usize,
+    in_flight: std::sync::Arc<InFlight>,
+    landed: bool,
+}
+
+// SAFETY: `ptr` reads `len` bytes of a tail buffer that its store neither
+// writes nor frees until this is dropped (see the type's doc); reading them
+// from another thread races with nothing.
+unsafe impl Send for OffLockWrite {}
+
+impl std::fmt::Debug for OffLockWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OffLockWrite").field("offset", &self.offset).field("bytes", &self.len).finish()
+    }
+}
+
+/// What one off-lock write took, in microseconds, and how many bytes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OffLockWriteTimes {
+    /// The positional write.
+    pub write_us: u64,
+    /// The `sync_data`.
+    pub sync_us: u64,
+    /// Bytes written.
+    pub bytes: u64,
+}
+
+impl OffLockWrite {
+    /// How many bytes this write carries.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether it carries no bytes (only the `sync_data` is left to do).
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Writes the bytes at their offset -- a positional write, so the
+    /// store's own file cursor is untouched -- and `sync_data`s the file,
+    /// which also makes durable whatever the store flushed in place before
+    /// the take. On an error the bytes count as unwritten again.
+    pub fn write_and_sync(mut self) -> io::Result<OffLockWriteTimes> {
+        use std::os::unix::fs::FileExt;
+        let started = std::time::Instant::now();
+        // SAFETY: see the type's doc and `LogFile::take_unwritten`.
+        let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
+        self.file.write_all_at(bytes, self.offset)?;
+        let written = std::time::Instant::now();
+        self.file.sync_data()?;
+        self.landed = true;
+        Ok(OffLockWriteTimes {
+            write_us: written.saturating_duration_since(started).as_micros() as u64,
+            sync_us: written.elapsed().as_micros() as u64,
+            bytes: self.len as u64,
+        })
+    }
+}
+
+impl Drop for OffLockWrite {
+    fn drop(&mut self) {
+        self.in_flight.end((!self.landed).then_some(self.offset));
     }
 }
 
@@ -1150,6 +1337,7 @@ impl FileEntries {
         if !main.tail.is_empty() && main.tail.len() + record_len > CHUNK_BYTES {
             main.seal_tail()?;
         }
+        main.before_grow(CHUNK_BYTES.max(main.tail.len() + record_len));
         if main.tail.capacity() < CHUNK_BYTES {
             main.tail.reserve_exact(CHUNK_BYTES.max(record_len) - main.tail.len());
         }
@@ -1184,6 +1372,7 @@ impl FileEntries {
         if !main.tail.is_empty() && main.tail.len() + record_len > CHUNK_BYTES {
             main.seal_tail()?;
         }
+        main.before_grow(CHUNK_BYTES.max(main.tail.len() + record_len));
         if main.tail.capacity() < CHUNK_BYTES {
             main.tail.reserve_exact(CHUNK_BYTES.max(record_len) - main.tail.len());
         }
@@ -1234,6 +1423,7 @@ impl FileEntries {
                 sealed = Err(error);
                 break;
             }
+            main.before_grow(CHUNK_BYTES.max(main.tail.len() + record_len));
             if main.tail.capacity() < CHUNK_BYTES {
                 main.tail.reserve_exact(CHUNK_BYTES.max(record_len) - main.tail.len());
             }
@@ -1295,6 +1485,7 @@ impl FileEntries {
                 continue;
             }
             self.offsets.reserve(self.offsets.len() + (to - from))?;
+            main.before_grow(CHUNK_BYTES.max(main.tail.len() + bytes));
             if main.tail.capacity() < CHUNK_BYTES {
                 main.tail.reserve_exact(CHUNK_BYTES.max(main.tail.len() + bytes) - main.tail.len());
             }
@@ -1387,6 +1578,14 @@ impl FileEntries {
     pub(crate) fn flush_for_sync(&mut self) -> io::Result<File> {
         self.main.flush()?;
         self.main.file.try_clone()
+    }
+
+    /// The tail's unwritten bytes, for a writer outside whatever lock
+    /// guards this store ([`LogFile::take_unwritten`],
+    /// `N42_QMDB_ENTRY_FLUSH_OFFLOCK`): what `flush_for_sync` writes under
+    /// it, at the same offset.
+    pub(crate) fn take_unwritten(&mut self) -> io::Result<OffLockWrite> {
+        self.main.take_unwritten()
     }
 
     /// Drops every slot from `len` on, and shortens the file to match.
@@ -2176,6 +2375,14 @@ impl Entries {
         }
     }
 
+    /// [`FileEntries::take_unwritten`]; `None` for the heap.
+    pub(crate) fn take_unwritten(&mut self) -> io::Result<Option<OffLockWrite>> {
+        match self {
+            Self::Heap(_) => Ok(None),
+            Self::File(file) => file.take_unwritten().map(Some),
+        }
+    }
+
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
         match self {
             Self::Heap(entries) => Ok(Self::Heap(entries.clone())),
@@ -2258,6 +2465,136 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("n42-entry-store-{name}-{}", std::process::id())).join("entries.log")
+    }
+
+    fn offlock_key(i: usize) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        k
+    }
+
+    fn offlock_push(file: &mut FileEntries, range: std::ops::Range<usize>) {
+        for i in range {
+            file.push(&offlock_key(i), &vec![(i % 251) as u8; 1 + i % 200]).unwrap();
+        }
+    }
+
+    /// Writes `job` on a thread of its own after `delay`, as the
+    /// persistence does with no lock held.
+    fn offlock_write_later(job: OffLockWrite, delay: std::time::Duration) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            job.write_and_sync().unwrap();
+        })
+    }
+
+    /// `N42_QMDB_ENTRY_FLUSH_OFFLOCK`: the same appends, flushed under the
+    /// lock in one store and handed to off-lock writers in the other --
+    /// with appends, a seal and a cut landing while a write is out --
+    /// leave the same file, byte for byte, reading back the same records.
+    #[test]
+    fn an_off_lock_write_leaves_the_same_file_as_a_flush_under_the_lock() {
+        let (a_path, b_path) = (scratch("offlock-same-a"), scratch("offlock-same-b"));
+        let mut a = FileEntries::create(&a_path).unwrap();
+        let mut b = FileEntries::create(&b_path).unwrap();
+        let delay = std::time::Duration::from_millis(30);
+
+        offlock_push(&mut a, 0..300);
+        offlock_push(&mut b, 0..300);
+        a.flush_for_sync().unwrap().sync_data().unwrap();
+        let job = b.take_unwritten().unwrap();
+        assert_eq!(job.len() as u64, b.main.len_bytes, "the whole tail is handed out");
+        // Appends while the write is out land past its bytes.
+        let writer = offlock_write_later(job, delay);
+        offlock_push(&mut a, 300..600);
+        offlock_push(&mut b, 300..600);
+        writer.join().unwrap();
+
+        // A write out while the appends cross a seal (1 MiB in the tests):
+        // the seal waits for it.
+        a.flush_for_sync().unwrap().sync_data().unwrap();
+        let job = b.take_unwritten().unwrap();
+        let writer = offlock_write_later(job, delay);
+        offlock_push(&mut a, 600..9000);
+        offlock_push(&mut b, 600..9000);
+        assert!(!b.main.chunks.is_empty(), "the appends sealed a chunk");
+        writer.join().unwrap();
+
+        // A write out while a cut reaches below its bytes: the cut waits.
+        a.flush_for_sync().unwrap().sync_data().unwrap();
+        let job = b.take_unwritten().unwrap();
+        let writer = offlock_write_later(job, delay);
+        a.truncate(8_500).unwrap();
+        b.truncate(8_500).unwrap();
+        offlock_push(&mut a, 20_000..20_100);
+        offlock_push(&mut b, 20_000..20_100);
+        writer.join().unwrap();
+
+        a.sync().unwrap();
+        b.take_unwritten().unwrap().write_and_sync().unwrap();
+        assert_eq!(b.main.in_flight.pending(), 0);
+        assert_eq!(std::fs::read(&a_path).unwrap(), std::fs::read(&b_path).unwrap(), "byte-identical files");
+        let slots = b.len() as u64;
+        let bits = vec![u64::MAX; (slots as usize).div_ceil(64)];
+        let (reopened, kept) = FileEntries::open_existing_readonly(&b_path, slots, &bits).unwrap();
+        assert_eq!(kept, slots);
+        for slot in [0usize, 299, 8_499, 8_500, 8_599] {
+            assert_eq!(reopened.key(slot), a.key(slot));
+            assert_eq!(reopened.value(slot), a.value(slot));
+        }
+    }
+
+    /// A flush, a sync or a cut under the lock returns only once an
+    /// off-lock write handed out before it has landed.
+    #[test]
+    fn a_flush_or_a_cut_waits_for_an_off_lock_write() {
+        let path = scratch("offlock-wait");
+        let mut file = FileEntries::create(&path).unwrap();
+        offlock_push(&mut file, 0..50);
+        let writer = offlock_write_later(file.take_unwritten().unwrap(), std::time::Duration::from_millis(50));
+        file.flush_for_sync().unwrap();
+        assert_eq!(file.main.in_flight.pending(), 0, "the flush waited for the write");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), file.main.len_bytes);
+        writer.join().unwrap();
+
+        offlock_push(&mut file, 50..100);
+        let writer = offlock_write_later(file.take_unwritten().unwrap(), std::time::Duration::from_millis(50));
+        file.truncate(20).unwrap();
+        writer.join().unwrap();
+        let cut = file.main.len_bytes;
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), cut, "no write grew the file past the cut");
+    }
+
+    /// A process that stops between the take and the write leaves the file
+    /// an interrupted flush under the lock leaves: the records before the
+    /// take, nothing of the tail. A write that fails (or is dropped) hands
+    /// its bytes back to the next one.
+    #[test]
+    fn an_off_lock_write_interrupted_before_it_lands_is_an_interrupted_flush() {
+        let path = scratch("offlock-interrupted");
+        let mut file = FileEntries::create(&path).unwrap();
+        offlock_push(&mut file, 0..4);
+        file.sync().unwrap();
+        let flushed = std::fs::read(&path).unwrap();
+        offlock_push(&mut file, 4..8);
+        let job = file.take_unwritten().unwrap();
+        // What a restart would find now.
+        assert_eq!(std::fs::read(&path).unwrap(), flushed);
+        let (reopened, kept) = FileEntries::open_existing_readonly(&path, 8, &[0xff]).unwrap();
+        assert_eq!(kept, 4, "the unwritten tail is not on the file");
+        drop(reopened);
+
+        drop(job);
+        let again = file.take_unwritten().unwrap();
+        assert_eq!(again.len() as u64, file.main.len_bytes - flushed.len() as u64, "the dropped bytes come back");
+        again.write_and_sync().unwrap();
+        let (_, kept) = FileEntries::open_existing_readonly(&path, 8, &[0xff]).unwrap();
+        assert_eq!(kept, 8);
+
+        // Nothing pending: the write is empty, its fsync still runs.
+        let empty = file.take_unwritten().unwrap();
+        assert!(empty.is_empty());
+        empty.write_and_sync().unwrap();
     }
 
     #[test]

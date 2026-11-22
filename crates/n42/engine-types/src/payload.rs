@@ -4212,6 +4212,12 @@ where
                     plan_prep_us = select_times.ahead_prep_us,
                     plan_topup_txs = select_times.ahead_topup_txs,
                     plan_discard = select_times.ahead_discard,
+                    // `N42_PLAN_AHEAD_DEPTH=2`: the used plan's depth (0 none,
+                    // 1 made for this build, 2 made a build earlier as the
+                    // second plan), and the second plan behind it at this
+                    // start (0 none, 1 promoted, 2 given back).
+                    plan_depth = select_times.ahead_depth,
+                    plan2 = select_times.ahead2,
                     // `N42_PLAN_AHEAD_WAIT_MS`: how long this start waited
                     // for the continuously prepared plan, and whether the
                     // wait ran out before it was full.

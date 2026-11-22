@@ -286,6 +286,61 @@ mod tests {
         assert_reads_back(&p, &blocks);
     }
 
+    /// An append that fails in the middle of a batch (a block numbered off its writer's next
+    /// transaction, after earlier blocks of the batch were appended and this block's
+    /// `increment_block` ran) fails the pipelined batch with the block-by-block path's error at
+    /// the same point; with the writer dropped uncommitted, as a failed persistence leaves it, a
+    /// reopen finds the same files, the same highest block and transaction, and the rest of the
+    /// chain written on top reads back the same.
+    #[test]
+    fn pipelined_batch_failing_mid_batch_leaves_the_old_paths_state() {
+        let blocks = blocks(SIZES);
+        let tx_at = |n: usize| blocks[..n].iter().map(Vec::len).sum::<usize>() as u64;
+        // Committed before the failing batch: blocks 0-1. The batch is blocks 2..; block 5
+        // (after an empty block 4) is numbered one past its writer's next transaction.
+        let (committed, bad) = (2usize, 5usize);
+        let list: Vec<(u64, &[N42TxEnvelope], u64)> = (committed..blocks.len())
+            .map(|i| (i as u64, blocks[i].as_slice(), tx_at(i) + u64::from(i == bad)))
+            .collect();
+        let run = |pipelined: bool| {
+            let dir = tempfile::tempdir().expect("tmp");
+            let error = {
+                let p = provider(dir.path(), 4);
+                write(&p, &blocks[..committed], 0, 0, true, false);
+                let mut w =
+                    p.get_writer(committed as u64, StaticFileSegment::Transactions).expect("writer");
+                let failed = if pipelined {
+                    append_blocks_transactions_pipelined(&mut w, &list, true).map(|_| ())
+                } else {
+                    list.iter().try_for_each(|&(number, txs, first_tx)| {
+                        w.increment_block(number)?;
+                        append_block_transactions(&mut w, txs, first_tx, true)
+                    })
+                };
+                format!("{:?}", failed.expect_err("block 5 is misnumbered"))
+            };
+            let p = provider(dir.path(), 4);
+            let state = (
+                p.get_highest_static_file_block(StaticFileSegment::Transactions),
+                p.get_highest_static_file_tx(StaticFileSegment::Transactions),
+            );
+            (dir, error, state)
+        };
+        let (old, old_error, old_state) = run(false);
+        let (new, new_error, new_state) = run(true);
+        assert_eq!(old_error, new_error);
+        assert_eq!(old_state, new_state);
+        assert_same_files(old.path(), new.path());
+        // The rest of the chain from wherever the reopen stands, on both.
+        let next = old_state.0.map_or(0, |block| block as usize + 1);
+        for dir in [old.path(), new.path()] {
+            let p = provider(dir, 4);
+            write(&p, &blocks[next..], next as u64, tx_at(next), true, false);
+            assert_reads_back(&p, &blocks);
+        }
+        assert_same_files(old.path(), new.path());
+    }
+
     #[test]
     fn encode_parallel_chunks_are_the_serial_encoding() {
         let txs: Vec<_> = blocks(&[30_000]).remove(0);

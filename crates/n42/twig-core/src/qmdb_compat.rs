@@ -2266,6 +2266,15 @@ impl QmdbCompatTree {
         self.entries.flush_for_sync()
     }
 
+    /// The entry file's pending appends, handed to a writer that runs
+    /// outside the lock this tree lives under (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`):
+    /// what [`Self::flush_entries_for_sync`] would write, unwritten yet;
+    /// [`crate::entry_store::OffLockWrite::write_and_sync`] writes and
+    /// fsyncs it. `None` in the heap.
+    pub fn take_unwritten_entries(&mut self) -> std::io::Result<Option<crate::entry_store::OffLockWrite>> {
+        self.entries.take_unwritten()
+    }
+
     pub fn next_slot(&self) -> u64 {
         self.next_slot
     }

@@ -1335,8 +1335,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
     /// N42: the data file's length, which is where the next row goes (rows still in the
     /// writer's buffer are written out first).
     pub(crate) fn n42_data_position(&mut self) -> ProviderResult<u64> {
-        use std::io::Seek as _;
-        self.writer.data_file().stream_position().map_err(ProviderError::other)
+        self.writer.data_position().map_err(ProviderError::other)
     }
 
     /// N42: [`Self::append_transactions_encoded`] for rows laid out for a direct write

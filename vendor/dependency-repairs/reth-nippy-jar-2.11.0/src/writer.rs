@@ -768,6 +768,12 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         self.jar.data_path()
     }
 
+    /// N42: the data file's length, which is where the next row goes (anything buffered is
+    /// written out first).
+    pub fn data_position(&mut self) -> Result<u64, NippyJarError> {
+        Ok(self.data_file.stream_position()?)
+    }
+
     /// Returns a mutable reference to the buffered writer for the data file.
     #[cfg(any(test, feature = "test-utils"))]
     pub const fn data_file(&mut self) -> &mut BufWriter<File> {

@@ -728,6 +728,34 @@ pub fn freeze_after_seal() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_FREEZE_AFTER_SEAL", false))
 }
 
+/// `N42_FREEZE_AT_EXEC_END=1` (with `N42_FREEZE_AFTER_SEAL=1`; off by
+/// default): on the evm2 step the late freeze is started where the batches
+/// end, before the seal, instead of after the seal returns. Measured on the
+/// loop351 FUC/FUD legs: the freeze (the live index's deferred entries, the
+/// conflict sums and the conflicting accounts' removal, `fold_us` p50 3.8 ms)
+/// started only after the seal (`sealed_ms` mean 5 ms: the transactions root
+/// and the carried fields), so the shards were filed at seal + 4.5 ms and the
+/// child's open, at seal + 2 ms, waited on the parent's "output" in 64% of
+/// builds. The freeze reads only the batches' output, complete when the run
+/// returns, and nothing the seal reads or writes: the same call on the same
+/// input, on its own thread and the behind pool, so the frozen shards, the
+/// residual and the block are the same; only its start moves. Read and
+/// logged once.
+pub fn freeze_at_exec_end() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = early_freeze_applies(n42_env::flag("N42_FREEZE_AT_EXEC_END", false), freeze_after_seal());
+        tracing::info!(target: "payload_builder", freeze_at_exec_end = on, "N42_FREEZE_AT_EXEC_END");
+        on
+    })
+}
+
+/// Whether the freeze starts at the batches' end: asked for, and the late
+/// freeze (`N42_FREEZE_AFTER_SEAL`) it moves is on.
+fn early_freeze_applies(asked: bool, after_seal: bool) -> bool {
+    asked && after_seal
+}
+
 /// `N42_ROOT_OPS_AHEAD=1` (`docs/SHARED_EXECUTION_SCOPE.md` 15): with the
 /// output shards on a block that seals early, the shards' QMDB leaf
 /// operations are encoded and sorted on a thread of their own as soon as the
@@ -2061,6 +2089,11 @@ where
     // `N42_FREEZE_AFTER_SEAL=1`: whether the freeze ran beside the seal, when
     // it ended, and how long its join waited for it (us).
     let mut freeze_late_used = false;
+    // `N42_FREEZE_AT_EXEC_END=1`: whether that freeze started before the
+    // seal, and (never expected) whether its shards were lost to a failed
+    // spawn there, which refuses the step as a lost freeze after the seal does.
+    let mut freeze_exec_end_used = false;
+    let mut freeze_lost = false;
     let mut freeze_ended_at: Option<std::time::Instant> = None;
     let mut freeze_join_wait_us = 0u64;
     let mut early_out: Option<Arc<crate::output_shards::EarlyOutput>> = None;
@@ -2549,6 +2582,23 @@ where
                         let seal_at = std::time::Instant::now();
                         par_to_seal_us = seal_at.saturating_duration_since(par_at).as_micros() as u64;
                         exec_end_to_seal_us = seal_at.saturating_duration_since(exec_end).as_micros() as u64;
+                        // `N42_FREEZE_AT_EXEC_END=1`: the late freeze started
+                        // here, beside the seal, rather than after it; joined
+                        // where the residual is filed, as it is after the seal.
+                        if freeze_at_exec_end()
+                            && let Some(shards) = sharded.take()
+                        {
+                            match spawn_freeze(shards) {
+                                Ok(handle) => {
+                                    pending_freeze = Some(handle);
+                                    freeze_late_used = true;
+                                    freeze_exec_end_used = true;
+                                }
+                                // No thread: back to the freeze after the seal.
+                                Err(Some(shards)) => sharded = Some(*shards),
+                                Err(None) => freeze_lost = true,
+                            }
+                        }
                         // The body the seal lays its header over (F5g items
                         // 3-4): the one made with the plan when the block is
                         // every candidate in pull order and the plan's hashes
@@ -2672,6 +2722,11 @@ where
                                 }
                             }
                         }
+                    }
+                    if freeze_lost && refused.is_none() {
+                        refused = Some(crate::parallel_build::Refused::NotParallel(
+                            crate::parallel_common::NotParallel::NoState,
+                        ));
                     }
                     // A block sealed here runs nothing after the batches but
                     // its end (the withdrawals and the post-block system
@@ -4136,6 +4191,10 @@ where
                     // from the seal; 0 = before it), and how long its join
                     // behind the seal waited.
                     freeze_late = freeze_late_used,
+                    // `N42_FREEZE_AT_EXEC_END=1`: that freeze started at the
+                    // batches' end, before the seal (`seal_to_frozen_us` 0 =
+                    // it ended before the seal did).
+                    freeze_exec_end = freeze_exec_end_used,
                     // `N42_FREEZE_POOL=own`: the freeze, the receipts and the
                     // frees behind the seal ran on a pool of their own.
                     freeze_pool_own = crate::parallel_transfer::freeze_pool_own(),
@@ -5462,6 +5521,88 @@ mod seal_at_exec_tests {
         let mut body = pulled.clone();
         body.swap(7, 8);
         assert!(!body_matches_pull(&body, &pulled, |h| *h, |h| *h));
+    }
+}
+
+#[cfg(test)]
+mod freeze_at_exec_end_tests {
+    //! `N42_FREEZE_AT_EXEC_END`: only the freeze's start moves, so the frozen
+    //! output must be the one the freeze after the seal leaves.
+    use super::early_freeze_applies;
+    use crate::output_shards::OutputShards;
+    use alloy_primitives::{Address, B256, U256};
+    use evm2::evm::AccountInfo;
+    use reth_trie::bundle_state::BundleState;
+
+    fn info(nonce: u64, balance: u64) -> AccountInfo {
+        AccountInfo { nonce, balance: U256::from(balance), ..Default::default() }
+    }
+
+    /// A block's output as the batches leave it: eight batches of 1,200
+    /// accounts, one account every batch writes (a conflict), the beneficiary
+    /// credited by each, with the live index and (`forced`) every other shard
+    /// of every batch left to the freeze, as `N42_LIVE_INDEX_DEFER` does.
+    fn output(forced: bool) -> OutputShards {
+        let beneficiary = Address::with_last_byte(1);
+        let wide = |i: u32| Address::from_word(B256::from(U256::from(0x5000_0000u64 + u64::from(i))));
+        let mut shards = OutputShards::with_index_live(beneficiary, 12_000, 16, true, true);
+        shards.set_live_defer(true, forced);
+        for batch_no in 0..8u32 {
+            let mut builder = BundleState::builder(1..=1);
+            for i in 0..1_200u32 {
+                let account = wide(batch_no * 1_200 + i);
+                builder = builder
+                    .state_original_account_info(account, info(0, 1_000))
+                    .state_present_account_info(account, info(1, 900 + u64::from(i % 7)))
+                    .revert_account_info(1, account, Some(Some(info(0, 1_000))));
+            }
+            let shared = Address::with_last_byte(5);
+            builder = builder
+                .state_original_account_info(shared, info(0, 50))
+                .state_present_account_info(shared, info(0, 50 + u64::from(batch_no)))
+                .revert_account_info(1, shared, Some(Some(info(0, 50))))
+                .state_original_account_info(beneficiary, info(0, 0))
+                .state_present_account_info(beneficiary, info(0, 7));
+            shards.add(builder.build());
+        }
+        shards
+    }
+
+    #[test]
+    fn the_early_start_needs_the_late_freeze() {
+        assert!(early_freeze_applies(true, true));
+        assert!(!early_freeze_applies(true, false), "nothing to move without N42_FREEZE_AFTER_SEAL");
+        assert!(!early_freeze_applies(false, true));
+        assert!(!early_freeze_applies(false, false));
+    }
+
+    #[test]
+    fn a_freeze_started_before_the_seal_leaves_the_output_the_freeze_after_it_does() {
+        for forced in [false, true] {
+            // Knob off: frozen inline after the seal's work.
+            let after = output(forced).freeze();
+            // Knob on: started on its thread at the batches' end, the seal's
+            // work beside it, joined where the residual is filed.
+            let handle = output(forced).freeze_on_thread().expect("a thread for the freeze");
+            let seal_work: u64 = (0..10_000u64).map(|i| i.wrapping_mul(0x9e37_79b9)).fold(0, u64::wrapping_add);
+            std::hint::black_box(seal_work);
+            let (before, _, _) = handle.join().expect("the freeze ran");
+            let residual = BundleState::builder(1..=1)
+                .state_original_account_info(Address::with_last_byte(1), info(0, 0))
+                .state_present_account_info(Address::with_last_byte(1), info(0, 56))
+                .state_present_account_info(Address::with_last_byte(8), info(0, 3))
+                .revert_account_info(1, Address::with_last_byte(8), Some(None))
+                .build();
+            assert_eq!(before.accounts(), after.accounts(), "forced {forced}");
+            assert_eq!(before.accounts(), 9_601, "forced {forced}");
+            assert_eq!(before.index_conflicts(), after.index_conflicts(), "forced {forced}");
+            assert_eq!(before.beneficiary_delta(), after.beneficiary_delta(), "forced {forced}");
+            assert_eq!(before.merged(&residual), after.merged(&residual), "forced {forced}");
+            let shared = Address::with_last_byte(5);
+            let read = |frozen: &crate::output_shards::FrozenShards| frozen.get(&shared).and_then(|a| a.info.clone());
+            assert_eq!(read(&before), read(&after), "forced {forced}");
+            assert_eq!(read(&before).map(|i| i.balance), Some(U256::from(50u64 + 28)), "forced {forced}: 50 + 0+1+..+7");
+        }
     }
 }
 

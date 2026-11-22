@@ -1616,7 +1616,23 @@ struct BodySlot {
     done: bool,
     /// When the hook ended.
     done_at: Option<std::time::Instant>,
+    /// Attached by a continuous preparation deferring its bodies
+    /// (`N42_PLAN_AHEAD_ROAD_RETRY`) right before it runs the hook itself:
+    /// a build that takes the plan while the body is being made waits for
+    /// it ([`DEFERRED_BODY_WAIT_CAP`]).
+    deferred: bool,
 }
+
+/// How long a build waits, at most, for a deferred plan-ahead body whose
+/// hook is running ([`QueueBest::take_prepared_body_probed`]), whatever
+/// `N42_PLAN_BODY_WAIT_US` says. The body is made from the plan the build
+/// took, and making its parts inline instead costs the build more (the
+/// pull and preparation ~12 ms and, with `N42_PLAN_AHEAD_PARTS=1`, the frame
+/// layout and transactions root at the seal ~7 ms) than what is left of a
+/// running body (loop351 FUL: p50 0.2 ms past an 8 ms wait, p90 17 ms).
+/// Before the hook's lock was released during the hook (166eecf8e) a build
+/// start waited for such a body without a bound on that lock.
+const DEFERRED_BODY_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A plan-ahead body a build found not ready ([`PreparedBodyTake::Late`]),
 /// kept to see when its hook ended
@@ -5267,7 +5283,7 @@ impl<T: PoolTransaction> TxQueue<T> {
                             && p.body.is_none()
                             && (p.full(gas_limit) || taken_at.elapsed() >= defer_for) =>
                     {
-                        let slot = Arc::new(Mutex::new(BodySlot::default()));
+                        let slot = Arc::new(Mutex::new(BodySlot { deferred: true, ..BodySlot::default() }));
                         p.body = Some(Arc::clone(&slot));
                         Some((p.segments.clone(), p.plan.clone(), slot))
                     }
@@ -5396,7 +5412,7 @@ impl<T: PoolTransaction> TxQueue<T> {
             prepared.body = None;
         }
         let body_job = (defer_body && prepared.full(gas_limit)).then(|| {
-            let slot = Arc::new(Mutex::new(BodySlot::default()));
+            let slot = Arc::new(Mutex::new(BodySlot { deferred: true, ..BodySlot::default() }));
             prepared.body = Some(Arc::clone(&slot));
             (prepared.segments.clone(), prepared.plan.clone(), slot)
         });
@@ -7878,6 +7894,9 @@ impl<T: PoolTransaction> QueueBest<T> {
     ) -> (PreparedBodyTake, u64, Option<LateBody>) {
         let Some(slot) = self.prepared_body.take() else { return (PreparedBodyTake::None, 0, None) };
         let at = std::time::Instant::now();
+        // A deferred body is being made by the preparer right now: waited
+        // for (bounded), as cheaper than making its parts inline.
+        let bound = if slot.lock().deferred { bound.max(DEFERRED_BODY_WAIT_CAP) } else { bound };
         loop {
             let mut held = slot.lock();
             if let Some(body) = held.body.take() {

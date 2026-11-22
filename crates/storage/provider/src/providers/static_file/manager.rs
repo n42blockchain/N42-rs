@@ -672,7 +672,13 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         let mut w = self.get_writer(first_block_number, segment)?;
         f(&mut w)?;
         let result = w.sync_all();
-        crate::providers::n42_persist::metrics().record_segment(segment, start.elapsed());
+        let end = std::time::Instant::now();
+        crate::providers::n42_persist::metrics().record_segment(segment, end - start);
+        crate::providers::n42_persist::timeline_mark(
+            crate::providers::n42_persist::segment_label(segment),
+            start,
+            end,
+        );
         result
     }
 

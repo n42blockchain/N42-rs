@@ -75,6 +75,20 @@ impl N42PersistMetrics {
     }
 }
 
+/// The timeline label of a static-file segment task ([`timeline_mark`]).
+pub(crate) const fn segment_label(segment: StaticFileSegment) -> &'static str {
+    match segment {
+        StaticFileSegment::Headers => "sf_headers",
+        StaticFileSegment::Transactions => "sf_transactions",
+        StaticFileSegment::TransactionSenders => "sf_senders",
+        StaticFileSegment::Receipts => "sf_receipts",
+        StaticFileSegment::AccountChangeSets => "sf_account_changesets",
+        StaticFileSegment::StorageChangeSets => "sf_storage_changesets",
+        #[allow(unreachable_patterns)]
+        _ => "sf_other",
+    }
+}
+
 /// The process's persistence timers.
 pub(crate) fn metrics() -> &'static N42PersistMetrics {
     static METRICS: OnceLock<N42PersistMetrics> = OnceLock::new();
@@ -267,8 +281,106 @@ pub(crate) fn account_history_scan_too_long(
 fn timed_on_state_persisted(reader: &dyn N42StateReader, blocks: &[BlockNumHash]) -> ProviderResult<()> {
     let start = std::time::Instant::now();
     let checked = reader.on_state_persisted_checked(blocks);
-    metrics().save_blocks_qmdb_persisted.record(start.elapsed());
+    let end = std::time::Instant::now();
+    metrics().save_blocks_qmdb_persisted.record(end - start);
+    timeline_mark("qmdb", start, end);
     checked.map_err(ProviderError::other)
+}
+
+/// `N42_PERSIST_TIMELINE=1` (or `on`/`true`; default off), read once: every `save_blocks` batch
+/// logs one INFO line (`n42 persist batch timeline`) with each part's start and end in ms from the
+/// start of the batch's parallel scope -- the static-file segment tasks (each with its
+/// `sync_all`), the plain-reverts conversion, MDBX, `RocksDB` and the QMDB hook -- so a leg shows
+/// which part ends last in each batch and how long the scope runs past it. Logging only: nothing
+/// written or its order changes.
+pub(crate) fn timeline_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag("N42_PERSIST_TIMELINE");
+        tracing::info!(target: "providers::db", persist_timeline = on, "N42_PERSIST_TIMELINE");
+        on
+    })
+}
+
+/// The parts of one batch, relative to the start of its scope ([`timeline_begin`]).
+#[derive(Debug)]
+pub(crate) struct Timeline {
+    epoch: std::time::Instant,
+    marks: Vec<(&'static str, Duration, Duration)>,
+}
+
+impl Timeline {
+    fn new(epoch: std::time::Instant) -> Self {
+        Self { epoch, marks: Vec::with_capacity(16) }
+    }
+
+    fn mark(&mut self, label: &'static str, start: std::time::Instant, end: std::time::Instant) {
+        self.marks.push((
+            label,
+            start.saturating_duration_since(self.epoch),
+            end.saturating_duration_since(self.epoch),
+        ));
+    }
+
+    /// The part that ended last and its end, if any part was marked.
+    fn last(&self) -> Option<(&'static str, Duration)> {
+        self.marks.iter().max_by_key(|(_, _, end)| *end).map(|(label, _, end)| (*label, *end))
+    }
+
+    /// `label:start-end` in ms for every part, in the order they ended.
+    fn render(&self) -> String {
+        let mut marks = self.marks.clone();
+        marks.sort_by_key(|(_, _, end)| *end);
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        marks
+            .iter()
+            .map(|(label, start, end)| format!("{label}:{:.1}-{:.1}", ms(*start), ms(*end)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+static TIMELINE: std::sync::Mutex<Option<Timeline>> = std::sync::Mutex::new(None);
+
+/// Starts a batch's timeline at the start of its scope (no-op unless [`timeline_on`]).
+pub(crate) fn timeline_begin(epoch: std::time::Instant) {
+    if timeline_on() {
+        *TIMELINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Timeline::new(epoch));
+    }
+}
+
+/// Records one part of the current batch (no-op unless a timeline was begun).
+pub(crate) fn timeline_mark(label: &'static str, start: std::time::Instant, end: std::time::Instant) {
+    if !timeline_on() {
+        return;
+    }
+    if let Some(timeline) = TIMELINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        timeline.mark(label, start, end);
+    }
+}
+
+/// Ends the current batch's timeline at the scope's join and logs it.
+pub(crate) fn timeline_finish(blocks: u64, txs: u64, scope_end: std::time::Instant) {
+    if !timeline_on() {
+        return;
+    }
+    let Some(timeline) = TIMELINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
+        return;
+    };
+    let scope = scope_end.saturating_duration_since(timeline.epoch);
+    let (last, last_end) = timeline.last().unwrap_or(("none", Duration::ZERO));
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    tracing::info!(
+        target: "providers::db",
+        blocks,
+        txs,
+        scope_ms = format_args!("{:.2}", ms(scope)),
+        last,
+        last_end_ms = format_args!("{:.2}", ms(last_end)),
+        tail_ms = format_args!("{:.2}", ms(scope.saturating_sub(last_end))),
+        parts = %timeline.render(),
+        "n42 persist batch timeline"
+    );
 }
 
 /// Runs `scope` (the backend writes of a batch) and the QMDB read view's `on_state_persisted` for
@@ -330,6 +442,23 @@ mod tests {
     use alloy_primitives::{Address, BlockNumber, B256, U256};
     use reth_primitives_traits::Account;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_timeline_names_the_part_that_ended_last_and_lists_parts_by_end() {
+        let epoch = std::time::Instant::now();
+        let at = |ms: u64| epoch + Duration::from_millis(ms);
+        let mut timeline = Timeline::new(epoch);
+        assert_eq!(timeline.last(), None);
+        timeline.mark("transactions", at(1), at(30));
+        timeline.mark("qmdb", at(0), at(28));
+        timeline.mark("reverts", at(0), at(2));
+        assert_eq!(timeline.last(), Some(("transactions", Duration::from_millis(30))));
+        assert_eq!(timeline.render(), "reverts:0.0-2.0 qmdb:0.0-28.0 transactions:1.0-30.0");
+        // A part that started before the epoch counts from it.
+        let mut early = Timeline::new(at(5));
+        early.mark("mdbx", epoch, at(6));
+        assert_eq!(early.render(), "mdbx:0.0-1.0");
+    }
 
     /// Records each `on_state_persisted` call with the thread it ran on.
     #[derive(Default)]

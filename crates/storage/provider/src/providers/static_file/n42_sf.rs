@@ -109,6 +109,23 @@ pub(crate) fn tx_encode_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
+/// `N42_SF_TX_DIRECT=1` (or `on`/`true`; default off), read once: with `N42_SF_TX_PIPELINE=1`
+/// the `Transactions` segment writes each block's whole pages to the data file through an
+/// `O_DIRECT` descriptor ([`append_blocks_transactions_pipelined`], `direct`), so the ~39 MB of
+/// rows of a 200k-transfer block never pass through the page cache: no page is allocated,
+/// filled, written back or reclaimed for them. loop351 FUP/FUQ spend 24-27 ms a block in the
+/// buffered `write(2)` of those rows (5.4 ms on an idle box) while kswapd runs; one direct write
+/// of 39 MB takes ~14 ms of device time on this box when idle. The files are byte for byte the
+/// same, and the batch's `sync_all` is unchanged.
+pub(crate) fn tx_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag("N42_SF_TX_DIRECT");
+        tracing::info!(target: "providers::static_file", tx_direct = on, "N42_SF_TX_DIRECT");
+        on
+    })
+}
+
 /// The thread count `N42_SF_TX_ENCODE_THREADS` asks for: 0 (off) when unset, unparsable or 0,
 /// capped at 64.
 pub(super) fn tx_encode_threads(value: Option<&str>) -> usize {
@@ -150,6 +167,11 @@ pub(crate) struct TxPipelineTimes {
     pub(crate) writeback_us: u64,
     /// Time the segment's thread waited for the helper at the end of the batch.
     pub(crate) helper_join_us: u64,
+    /// Under `direct`: blocks whose rows went out by the direct write, and blocks with rows
+    /// that fell back to the ordinary append (a file change moved the length, or the file
+    /// system refuses `O_DIRECT`).
+    pub(crate) direct_blocks: u64,
+    pub(crate) fallback_blocks: u64,
 }
 
 /// One block for [`append_blocks_transactions_pipelined`]: its number, its transactions and
@@ -171,11 +193,20 @@ pub(crate) type TxBlock<'a, T> = (u64, &'a [T], TxNumber);
 ///
 /// With `encode_pool` (`N42_SF_TX_ENCODE_THREADS`, [`tx_encode_pool`]) every encoding runs on
 /// that pool instead of the current one; the rows and their order are the same.
+///
+/// With `direct` (`N42_SF_TX_DIRECT`, [`tx_direct`]) each block's encoded rows are also laid
+/// out in one page-aligned buffer ([`lay_out`], on the same pool, beside the previous block's
+/// write) at the offset the data file's length will have within its last page, and appended
+/// through [`StaticFileProviderRWRefMut::n42_append_transactions_direct`]: whole pages by
+/// `O_DIRECT`, the tail through the page cache, the same bytes, offsets and header. A block
+/// whose predicted offset is off (the writer moved to a new file at its `increment_block`) or
+/// whose file system refuses `O_DIRECT` is appended the ordinary way.
 pub(crate) fn append_blocks_transactions_pipelined<N>(
     w: &mut StaticFileProviderRWRefMut<'_, N>,
     blocks: &[TxBlock<'_, N::SignedTx>],
     writeback: bool,
     encode_pool: Option<&rayon::ThreadPool>,
+    direct: bool,
 ) -> ProviderResult<TxPipelineTimes>
 where
     N: NodePrimitives<SignedTx: Compact + Sync>,
@@ -184,9 +215,15 @@ where
     let micros = |start: Instant| start.elapsed().as_micros() as u64;
     let mut times = TxPipelineTimes { blocks: blocks.len(), ..Default::default() };
     let first = Instant::now();
+    // Under `direct`, where the first block's rows go within the data file's last page.
+    let first_lead = if direct && !blocks.is_empty() {
+        Some((w.n42_data_position()? % DIRECT_ALIGN as u64) as usize)
+    } else {
+        None
+    };
     let mut next = blocks.first().map(|block| match encode_pool {
-        Some(pool) => pool.install(|| encode_parallel(block.1)),
-        None => encode_parallel(block.1),
+        Some(pool) => pool.install(|| Ready::prepare(block.1, first_lead)),
+        None => Ready::prepare(block.1, first_lead),
     });
     times.first_encode_us = micros(first);
 
@@ -217,13 +254,28 @@ where
 
         let mut result = Ok(());
         for (i, &(number, _, first_tx)) in blocks.iter().enumerate() {
-            let Some(current) = next.take() else { break };
+            let Some(mut current) = next.take() else { break };
             let following = blocks.get(i + 1).map(|block| block.1);
+            // Under `direct`: the following block's rows start where this block's end, unless
+            // this block's `increment_block` moves to a new file (then it falls back).
+            let following_lead = if direct && following.is_some() {
+                match w.n42_data_position() {
+                    Ok(position) => {
+                        Some(((position + current.bytes()) % DIRECT_ALIGN as u64) as usize)
+                    }
+                    Err(err) => {
+                        result = Err(err);
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
             let mut encoded = None;
             let mut appended_at = None;
             let append = || {
                 let start = Instant::now();
-                let appended = append_encoded_block(w, number, first_tx, &current);
+                let appended = current.append(w, number, first_tx);
                 times.append_us += micros(start);
                 appended_at = Some(Instant::now());
                 appended
@@ -231,16 +283,27 @@ where
             // The spawned encoding runs on the scope's pool, and so do its `par_chunks`.
             let slot = &mut encoded;
             let appended = match encode_pool {
-                Some(pool) => pool.in_place_scope(|scope| encode_beside(scope, following, slot, append)),
-                None => rayon::in_place_scope(|scope| encode_beside(scope, following, slot, append)),
+                Some(pool) => pool.in_place_scope(|scope| {
+                    encode_beside(scope, following, following_lead, slot, append)
+                }),
+                None => rayon::in_place_scope(|scope| {
+                    encode_beside(scope, following, following_lead, slot, append)
+                }),
             };
             if let Some(at) = appended_at {
                 times.encode_wait_us += micros(at);
             }
             match appended {
-                Ok((rows, bytes)) => {
+                Ok((rows, bytes, took_direct)) => {
                     times.rows += rows;
                     times.bytes += bytes;
+                    if direct && rows > 0 {
+                        if took_direct {
+                            times.direct_blocks += 1;
+                        } else {
+                            times.fallback_blocks += 1;
+                        }
+                    }
                 }
                 Err(err) => {
                     result = Err(err);
@@ -266,39 +329,202 @@ where
     Ok(times)
 }
 
-/// Spawns the encoding of `following` (when there is one) into `scope`, its rows into `slot`,
-/// and runs `work` on the calling thread beside it.
+/// Spawns the encoding of `following` (when there is one; laid out at `lead` under `direct`)
+/// into `scope`, its rows into `slot`, and runs `work` on the calling thread beside it.
 fn encode_beside<'s, T: Compact + Sync, R>(
     scope: &rayon::Scope<'s>,
     following: Option<&'s [T]>,
-    slot: &'s mut Option<Vec<EncodedRows>>,
+    lead: Option<usize>,
+    slot: &'s mut Option<Ready>,
     work: impl FnOnce() -> R,
 ) -> R {
     if let Some(txs) = following {
-        scope.spawn(move |_| *slot = Some(encode_parallel(txs)));
+        scope.spawn(move |_| *slot = Some(Ready::prepare(txs, lead)));
     }
     work()
 }
 
-/// `increment_block(number)` and the block's encoded rows appended from `first_tx`; the rows
-/// and bytes written.
-fn append_encoded_block<N>(
-    w: &mut StaticFileProviderRWRefMut<'_, N>,
-    number: u64,
-    first_tx: TxNumber,
-    chunks: &[EncodedRows],
-) -> ProviderResult<(u64, u64)>
-where
-    N: NodePrimitives<SignedTx: Compact>,
-{
-    w.increment_block(number)?;
-    let (mut next, mut bytes) = (first_tx, 0u64);
-    for chunk in chunks {
-        w.append_transactions_encoded(next, &chunk.rows, &chunk.lens)?;
-        next += chunk.lens.len() as u64;
-        bytes += chunk.rows.len() as u64;
+/// A block's rows, encoded and ready to append.
+enum Ready {
+    /// Encoded chunks, appended chunk by chunk.
+    Chunks(Vec<EncodedRows>),
+    /// Laid out for a direct write ([`lay_out`]).
+    Laid(Laid),
+}
+
+impl Ready {
+    /// `txs` encoded ([`encode_parallel`], on the current pool) and, with a `lead`, laid out at
+    /// it for a direct write.
+    fn prepare<T: Compact + Sync>(txs: &[T], lead: Option<usize>) -> Self {
+        let chunks = encode_parallel(txs);
+        match lead {
+            Some(lead) => Self::Laid(lay_out(&chunks, lead)),
+            None => Self::Chunks(chunks),
+        }
     }
-    Ok((next - first_tx, bytes))
+
+    /// The encoded rows' bytes.
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Chunks(chunks) => chunks.iter().map(|chunk| chunk.rows.len() as u64).sum(),
+            Self::Laid(laid) => laid.total as u64,
+        }
+    }
+
+    /// `increment_block(number)` and the block's rows appended from `first_tx`; the rows and
+    /// bytes written, and whether they went out by a direct write.
+    fn append<N>(
+        &mut self,
+        w: &mut StaticFileProviderRWRefMut<'_, N>,
+        number: u64,
+        first_tx: TxNumber,
+    ) -> ProviderResult<(u64, u64, bool)>
+    where
+        N: NodePrimitives<SignedTx: Compact>,
+    {
+        w.increment_block(number)?;
+        match self {
+            Self::Chunks(chunks) => {
+                let (mut next, mut bytes) = (first_tx, 0u64);
+                for chunk in chunks.iter() {
+                    w.append_transactions_encoded(next, &chunk.rows, &chunk.lens)?;
+                    next += chunk.lens.len() as u64;
+                    bytes += chunk.rows.len() as u64;
+                }
+                Ok((next - first_tx, bytes, false))
+            }
+            Self::Laid(laid) => {
+                if laid.lens.is_empty() {
+                    return Ok((0, 0, false));
+                }
+                let end = laid.lead + laid.total;
+                let direct = w.n42_append_transactions_direct(
+                    first_tx,
+                    &mut laid.buf.as_mut_slice()[..end],
+                    laid.lead,
+                    &laid.lens,
+                )?;
+                Ok((laid.lens.len() as u64, laid.total as u64, direct))
+            }
+        }
+    }
+}
+
+/// The alignment of a direct write (`reth_nippy_jar::DIRECT_ALIGN`).
+pub(crate) const DIRECT_ALIGN: usize = reth_nippy_jar::DIRECT_ALIGN;
+
+/// A block's rows in one page-aligned buffer, at `lead` from its start ([`lay_out`]).
+pub(crate) struct Laid {
+    buf: AlignedBuf,
+    lead: usize,
+    total: usize,
+    lens: Vec<u32>,
+}
+
+/// `chunks` copied back to back into one page-aligned buffer from offset `lead` (in parallel,
+/// on the current pool), with their lengths in one list. The buffer comes from a small pool of
+/// reused ones (a 200k block's ~39 MB is not faulted in again every block).
+pub(crate) fn lay_out(chunks: &[EncodedRows], lead: usize) -> Laid {
+    use rayon::prelude::*;
+    let total: usize = chunks.iter().map(|chunk| chunk.rows.len()).sum();
+    let count: usize = chunks.iter().map(|chunk| chunk.lens.len()).sum();
+    let mut buf = AlignedBuf::take(lead + total);
+    {
+        let mut rest = &mut buf.as_mut_slice()[lead..lead + total];
+        let mut parts = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let (part, after) = rest.split_at_mut(chunk.rows.len());
+            parts.push((chunk, part));
+            rest = after;
+        }
+        parts.into_par_iter().for_each(|(chunk, part)| part.copy_from_slice(&chunk.rows));
+    }
+    let mut lens = Vec::with_capacity(count);
+    for chunk in chunks {
+        lens.extend_from_slice(&chunk.lens);
+    }
+    Laid { buf, lead, total, lens }
+}
+
+/// A zeroed, [`DIRECT_ALIGN`]-aligned byte buffer.
+pub(crate) struct AlignedBuf {
+    ptr: std::ptr::NonNull<u8>,
+    cap: usize,
+}
+
+// SAFETY: the buffer owns its allocation and hands it out only through `&mut self`.
+unsafe impl Send for AlignedBuf {}
+// SAFETY: as above; a shared reference gives no access to the bytes.
+unsafe impl Sync for AlignedBuf {}
+
+impl std::fmt::Debug for AlignedBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlignedBuf").field("cap", &self.cap).finish()
+    }
+}
+
+/// Buffers handed back by dropped [`Laid`]s, reused by [`AlignedBuf::take`].
+static ALIGNED_POOL: std::sync::Mutex<Vec<AlignedBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// How many buffers [`ALIGNED_POOL`] keeps (the pipeline holds two at a time).
+const ALIGNED_POOL_KEEP: usize = 3;
+
+impl AlignedBuf {
+    /// A buffer of at least `len` bytes (rounded up to whole pages, at least one), reused from
+    /// the pool when one is large enough.
+    fn take(len: usize) -> Self {
+        let cap = len.div_ceil(DIRECT_ALIGN).max(1) * DIRECT_ALIGN;
+        let reused = {
+            let mut pool = ALIGNED_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.iter().position(|buf| buf.cap >= cap).map(|at| pool.swap_remove(at))
+        };
+        reused.unwrap_or_else(|| Self::new(cap))
+    }
+
+    fn new(cap: usize) -> Self {
+        let layout = std::alloc::Layout::from_size_align(cap, DIRECT_ALIGN)
+            .expect("a page-aligned layout of a block's size");
+        // SAFETY: `cap` is at least one page, so the layout is not zero-sized.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(ptr).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Self { ptr, cap }
+    }
+
+    /// The whole buffer.
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` holds `cap` initialised (zeroed, then written) bytes owned by `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.cap) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.cap == 0 {
+            // The placeholder `Laid::drop` leaves behind: nothing allocated.
+            return;
+        }
+        // SAFETY: allocated in `new` with this layout.
+        unsafe {
+            std::alloc::dealloc(
+                self.ptr.as_ptr(),
+                std::alloc::Layout::from_size_align_unchecked(self.cap, DIRECT_ALIGN),
+            );
+        }
+    }
+}
+
+impl Drop for Laid {
+    fn drop(&mut self) {
+        // Back to the pool (or freed, when it holds enough).
+        let buf = std::mem::replace(&mut self.buf, AlignedBuf { ptr: std::ptr::NonNull::dangling(), cap: 0 });
+        let mut pool = ALIGNED_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < ALIGNED_POOL_KEEP {
+            pool.push(buf);
+        } else {
+            drop(pool);
+            drop(buf);
+        }
+    }
 }
 
 /// `N42_SF_DROP_CACHE=1`, read once.

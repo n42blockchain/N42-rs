@@ -517,6 +517,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                 &list,
                 super::n42_sf::early_writeback(),
                 super::n42_sf::tx_encode_pool(),
+                super::n42_sf::tx_direct(),
             )?;
             // One line a batch that wrote rows (the empty blocks of a decay period say nothing).
             if t.rows > 0 {
@@ -531,6 +532,8 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                     writeback_hints = t.writeback_hints,
                     writeback_us = t.writeback_us,
                     helper_join_us = t.helper_join_us,
+                    direct_blocks = t.direct_blocks,
+                    fallback_blocks = t.fallback_blocks,
                     "n42 static-file transactions batch (pipelined)"
                 );
             }

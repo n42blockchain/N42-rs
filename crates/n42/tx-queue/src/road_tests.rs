@@ -774,3 +774,94 @@ fn a_short_continuous_plan_is_filled_from_road_arrivals() {
         assert_chain_valid(&[first, second]);
     }
 }
+
+/// `N42_PLAN_AHEAD_ROAD_RETRY`: frames land on the road while the deferred
+/// body of a short plan (its deferral ran out) is being made. Either the
+/// preparer tops the plan up once the hook returns -- the stale body is
+/// dropped, the full plan gets a body of its own, and the build takes
+/// exactly that plan and that body -- or the build starts first and tops
+/// the plan up itself, without a body. Either way the two blocks hold
+/// every transaction once, in a valid chain, and no body names a
+/// transaction its block does not carry.
+#[test]
+fn a_top_up_landing_while_a_deferred_body_is_made_loses_and_repeats_nothing() {
+    for build_tops_up in [false, true] {
+        let q = queue(RoadMode::On)
+            .with_plan_ahead_wait(if build_tops_up { 50 } else { 2_000 })
+            .with_plan_ahead_road_retry(true, 5);
+        let (entered_tx, entered) = std::sync::mpsc::channel::<usize>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(parking_lot::Mutex::new(released));
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hook_calls);
+        let entered_tx = parking_lot::Mutex::new(entered_tx);
+        q.set_plan_ahead_hook(Arc::new(move |segments: &[(FrameTxs<EthPooledTransaction>, usize)], _plan: &FramePlan| {
+            let all: Vec<Tx> = segments.iter().flat_map(|(txs, taken)| txs[..*taken].to_vec()).collect();
+            if counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                // The first body (the short plan's, after its deferral):
+                // held until the test has landed more frames.
+                let _ = entered_tx.lock().send(all.len());
+                let _ = released.lock().recv();
+            }
+            Some(Box::new(pairs(&all)) as PreparedBody)
+        }));
+        flood(&q, 100, 0, 2, 50);
+        let (first, _, _) = build_continuous(&q, block_hash(0), 150);
+        assert_eq!(first.len(), 150);
+        // The one frame left is planned short; its deferral (5 ms) runs out
+        // and its body is being made.
+        let short = entered.recv_timeout(std::time::Duration::from_secs(2)).expect("the short plan's body began");
+        assert_eq!(short, 50, "build_tops_up {build_tops_up}");
+        let parent = commit(&q, block_hash(0), 1, &first);
+        flood(&q, 100, 2, 2, 50);
+        let (second, times, body) = if build_tops_up {
+            // The build starts with the hook still held: it waits out its
+            // 50 ms for a full plan, then tops the short plan up itself.
+            let built = build_continuous_holding(&q, parent, 150, &release);
+            assert_eq!(built.1.ahead, 2, "{:?}", built.1);
+            assert!(built.2.is_none(), "a topped-up plan's body is not the plan's");
+            built
+        } else {
+            release.send(()).expect("hook waiting");
+            let at = std::time::Instant::now();
+            while !q.lock_inner_quiet().prepared.as_ref().is_some_and(|p| p.full(150 * TX_GAS)) {
+                assert!(at.elapsed() < std::time::Duration::from_secs(2), "the short plan was never filled");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let built = build_continuous(&q, parent, 150);
+            assert_eq!(built.1.ahead, 1, "{:?}", built.1);
+            assert_eq!(built.2.as_deref(), Some(pairs(&built.0).as_slice()), "the body is the full plan's");
+            assert_eq!(hook_calls.load(std::sync::atomic::Ordering::Relaxed), 2, "the short plan's body and the full plan's");
+            built
+        };
+        let _ = times;
+        assert_eq!(second.len(), 150, "build_tops_up {build_tops_up}");
+        if let Some(body) = &body {
+            assert_eq!(body.as_slice(), pairs(&second).as_slice());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (sender, nonce) in pairs(&first).into_iter().chain(pairs(&second)) {
+            assert!(seen.insert((sender, nonce)), "{sender} nonce {nonce} twice");
+        }
+        assert_chain_valid(&[first, second]);
+    }
+}
+
+/// [`build_continuous`], releasing the plan-ahead hook once the build's
+/// selection has returned (the hook held through the build's start).
+fn build_continuous_holding(
+    queue: &TxQueue<EthPooledTransaction>,
+    parent: B256,
+    txs: u64,
+    release: &std::sync::mpsc::Sender<()>,
+) -> (Vec<Tx>, FrameSelectTimes, Option<Vec<(Address, u64)>>) {
+    let (mut best, _plan, times) = queue.frames_for_build_ahead(parent, txs * TX_GAS, SelectMode::Parallel, true);
+    release.send(()).expect("hook waiting");
+    let body = match best.take_prepared_body_within(std::time::Duration::from_secs(2)).0 {
+        PreparedBodyTake::Ready(body, _) => body.downcast::<Vec<(Address, u64)>>().ok().map(|boxed| *boxed),
+        _ => None,
+    };
+    let taken: Vec<Tx> = best.by_ref().collect();
+    drop(best);
+    (taken, times, body)
+}

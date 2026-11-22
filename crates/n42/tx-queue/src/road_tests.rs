@@ -865,3 +865,53 @@ fn build_continuous_holding(
     drop(best);
     (taken, times, body)
 }
+
+/// `N42_PLAN_AHEAD_ROAD_RETRY` with a slow body hook (what
+/// `N42_PLAN_AHEAD_PARTS=1` makes it: the frame layout and transactions root
+/// on top of the keys and transactions): a build that takes a plan whose
+/// deferred body the preparer is still making waits for that body past the
+/// build's own bound and gets it, instead of a late body and its parts made
+/// inline (loop351 FUL: 376 of 2,744 builds). A body made the one-shot way
+/// (no road retry) is still taken under the build's bound only.
+#[test]
+fn a_build_waits_for_a_deferred_body_being_made_past_its_own_bound() {
+    for retry in [true, false] {
+        let q = queue(RoadMode::On).with_plan_ahead_wait(2_000).with_plan_ahead_road_retry(retry, 2_000);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        q.set_plan_ahead_hook(Arc::new(move |segments: &[(FrameTxs<EthPooledTransaction>, usize)], _plan: &FramePlan| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The slow body: 30 ms, well past the build's 2 ms bound.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let all: Vec<Tx> = segments.iter().flat_map(|(txs, taken)| txs[..*taken].to_vec()).collect();
+            Some(Box::new(pairs(&all)) as PreparedBody)
+        }));
+        // Two rounds of 100 senders: the first build takes 100, the plan
+        // prepared after it holds the other 100 and is full at once.
+        flood(&q, 100, 0, 2, 50);
+        let (first, _, _) = build_continuous(&q, block_hash(0), 100);
+        assert_eq!(first.len(), 100, "retry {retry}");
+        let parent = commit(&q, block_hash(0), 1, &first);
+        let at = std::time::Instant::now();
+        while !q.lock_inner_quiet().prepared.as_ref().is_some_and(|p| p.full(100 * TX_GAS) && p.body.is_some()) {
+            assert!(at.elapsed() < std::time::Duration::from_secs(2), "retry {retry}: no full plan with a body slot");
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        let (mut best, _plan, times) = q.frames_for_build_ahead(parent, 100 * TX_GAS, SelectMode::Parallel, true);
+        assert_eq!(times.ahead, 1, "retry {retry}: {times:?}");
+        let (take, waited_us, _) = best.take_prepared_body_probed(std::time::Duration::from_millis(2));
+        let second: Vec<Tx> = best.by_ref().collect();
+        drop(best);
+        assert_eq!(second.len(), 100, "retry {retry}");
+        match (retry, take) {
+            (true, PreparedBodyTake::Ready(body, _)) => {
+                let body = body.downcast::<Vec<(Address, u64)>>().expect("the hook's body");
+                assert_eq!(body.as_slice(), pairs(&second).as_slice(), "the body is the plan's");
+                assert!(waited_us > 2_000, "waited past the build's bound: {waited_us} us");
+            }
+            (false, PreparedBodyTake::Late) => assert!(waited_us < 20_000, "{waited_us} us"),
+            (retry, _) => panic!("retry {retry}: unexpected take after {waited_us} us"),
+        }
+        assert_chain_valid(&[first, second]);
+    }
+}

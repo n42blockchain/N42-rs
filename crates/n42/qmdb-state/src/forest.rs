@@ -544,6 +544,16 @@ pub struct QmdbForest {
     /// cursor, lowered by any move that rewound below it): what
     /// [`Self::block_changes_parts`] checks instead of flushing.
     flushed_slots: u64,
+    /// An off-lock entry write handed out and not reported back
+    /// ([`Self::take_unwritten_entries`], `N42_QMDB_ENTRY_FLUSH_OFFLOCK`):
+    /// its ticket and the cursor its slots reach (lowered by a move that
+    /// rewinds below it). Its slots count as written only once it lands
+    /// ([`Self::note_entries_written`]); for the cut sync of
+    /// [`Self::move_to`] they count at once, as a flush under the lock
+    /// would have made them (the cut waits for the write to land).
+    entries_in_flight: Option<(u64, u64)>,
+    /// The ticket of the last off-lock entry write handed out.
+    entry_write_tickets: u64,
     /// How many moves [`Self::note_move`] has recorded, ever: a caller that
     /// lets go of the forest between taking deltas and forgetting the moves
     /// they carried compares it to tell whether others came in between.
@@ -958,6 +968,46 @@ impl QmdbForest {
         Ok(handle)
     }
 
+    /// [`Self::flush_entries_for_sync`] with the write itself outside the
+    /// forest's lock (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`): hands out the entry
+    /// file's pending appends (no copy, microseconds) with a ticket; the
+    /// caller writes and fsyncs them with no lock held and reports back
+    /// with [`Self::note_entries_written`], which needs no tree. `None`
+    /// without an entry file.
+    pub fn take_unwritten_entries(
+        &mut self,
+    ) -> Result<Option<(u64, n42_twig_core::entry_store::OffLockWrite)>, StateError> {
+        self.refuse_leased()?;
+        let Some(job) = self.tree.take_unwritten_entries().map_err(|e| StateError::EntryFile(e.to_string()))? else {
+            return Ok(None);
+        };
+        self.entry_write_tickets += 1;
+        self.entries_in_flight = Some((self.entry_write_tickets, self.tree.next_slot()));
+        Ok(Some((self.entry_write_tickets, job)))
+    }
+
+    /// The off-lock write `ticket` landed (`landed`), or failed: on landing
+    /// its slots (up to where any move since left them) count as written,
+    /// for [`Self::block_changes_parts`]. A stale ticket (a later take
+    /// replaced it) changes nothing. Needs no tree.
+    pub fn note_entries_written(&mut self, ticket: u64, landed: bool) {
+        if let Some((current, slots)) = self.entries_in_flight
+            && current == ticket
+        {
+            if landed {
+                self.flushed_slots = self.flushed_slots.max(slots);
+            }
+            self.entries_in_flight = None;
+        }
+    }
+
+    /// The written cursor with an off-lock write in flight counted as
+    /// written: what [`Self::move_to`]'s cut sync compares, so a cut below
+    /// it syncs as it did when the write was made under the lock.
+    fn flushed_or_in_flight(&self) -> u64 {
+        self.entries_in_flight.map_or(self.flushed_slots, |(_, slots)| self.flushed_slots.max(slots))
+    }
+
     /// Refuses a call that needs the tree while it is leased out, or at all
     /// once the forest is poisoned ([`Self::poison`]).
     fn refuse_leased(&self) -> Result<(), StateError> {
@@ -1161,6 +1211,8 @@ impl QmdbForest {
             last_tail: (0, 0, 0),
             leased_at: None,
             flushed_slots: 0,
+            entries_in_flight: None,
+            entry_write_tickets: 0,
             moves: 0,
             cut_syncs: 0,
             logged_slots: next_slot,
@@ -1196,6 +1248,9 @@ impl QmdbForest {
         }
         self.min_cursor = self.min_cursor.min(self.tree.next_slot());
         self.flushed_slots = self.flushed_slots.min(self.tree.next_slot());
+        if let Some((_, slots)) = self.entries_in_flight.as_mut() {
+            *slots = (*slots).min(self.tree.next_slot());
+        }
         self.moves += 1;
     }
 
@@ -2134,7 +2189,7 @@ impl QmdbForest {
         self.refuse_leased()?;
         // Below both what is synced and what the log holds: a cut above the
         // logged cursor reverts only blocks no restart replays.
-        let synced = self.flushed_slots.min(self.logged_slots);
+        let synced = self.flushed_or_in_flight().min(self.logged_slots);
         let from = self.tip;
         let pending_reverted = if let Some((parent, undo)) = self.pending.take() {
             if let Err(err) = self.tree.apply_undo(&undo) {
@@ -2292,7 +2347,7 @@ impl QmdbForest {
         // next delta is durable leaves a datadir the restart refuses (its
         // root check); syncing now settles which entries it finds. Rare: a
         // branch below the persisted head, never a HotStuff commit chain.
-        if self.flushed_slots < synced && self.has_entry_file() {
+        if self.flushed_or_in_flight() < synced && self.has_entry_file() {
             self.tree.sync_entries().map_err(|e| StateError::EntryFile(e.to_string()))?;
             self.flushed_slots = self.tree.next_slot();
             self.cut_syncs += 1;

@@ -107,6 +107,8 @@ pub fn select<T: reth_transaction_pool::PoolTransaction>(
         times.ahead_age_us = took.ahead_age_us;
         times.ahead_prep_us = took.ahead_prep_us;
         times.ahead_topup_txs = took.ahead_topup_txs;
+        times.ahead_depth = took.ahead_depth;
+        times.ahead2 = took.ahead2;
         times.ahead_discard = took.ahead_discard.map_or("", n42_tx_queue::AheadDiscard::name);
         times.ahead_wait_us = took.ahead_wait_us;
         times.ahead_wait_timeout = took.ahead_wait_timeout;
@@ -503,6 +505,12 @@ pub struct SelectTimes {
     pub ahead_prep_us: u64,
     /// Transactions the top-up added.
     pub ahead_topup_txs: usize,
+    /// `N42_PLAN_AHEAD_DEPTH=2`: the used plan's depth and what became of a
+    /// second plan behind it ([`n42_tx_queue::FrameSelectTimes::ahead_depth`],
+    /// [`n42_tx_queue::FrameSelectTimes::ahead2`]).
+    pub ahead_depth: u8,
+    /// See `ahead_depth`.
+    pub ahead2: u8,
     /// Why a prepared plan was discarded, or "".
     pub ahead_discard: &'static str,
     /// `N42_PLAN_AHEAD_WAIT_MS`: how long the start waited for the
@@ -554,6 +562,8 @@ std::thread_local! {
             ahead_age_us: 0,
             ahead_prep_us: 0,
             ahead_topup_txs: 0,
+            ahead_depth: 0,
+            ahead2: 0,
             ahead_discard: "",
             ahead_wait_us: 0,
             ahead_wait_timeout: false,

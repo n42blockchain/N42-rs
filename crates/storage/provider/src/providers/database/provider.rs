@@ -646,6 +646,10 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         }
         n42_timers.save_blocks_pre_scope.record(total_start.elapsed());
         let scope_start = Instant::now();
+        // N42: `N42_PERSIST_TIMELINE=1` logs each part's start and end within the scope.
+        // (`std` instants: the timeline is shared with the static-file tasks.)
+        let n42_scope_epoch = std::time::Instant::now();
+        crate::providers::n42_persist::timeline_begin(n42_scope_epoch);
 
         let mut sf_result = None;
         let mut rocksdb_result = None;
@@ -691,6 +695,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 s.spawn(move |s| {
                     let _guard = n42_span.enter();
                     let start = Instant::now();
+                    let n42_start = std::time::Instant::now();
                     let converted = std::thread::scope(|threads| {
                         threads
                             .spawn(|| {
@@ -709,6 +714,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                         )))
                     });
                     n42_timers.save_blocks_plain_reverts.record(start.elapsed());
+                    crate::providers::n42_persist::timeline_mark("reverts", n42_start, std::time::Instant::now());
                     let reverts = match converted {
                         Ok(reverts) => n42_late_reverts_ref.get_or_init(|| reverts).as_slice(),
                         Err(err) => {
@@ -731,11 +737,13 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                         s.spawn(move |_| {
                             let _guard = n42_span.enter();
                             let start = Instant::now();
+                            let n42_start = std::time::Instant::now();
                             *n42_late_rocksdb_slot = Some(
                                 rocksdb_provider
                                     .write_blocks_data(blocks, n42_tx_nums, reverts, ctx.clone(), runtime)
                                     .map(|()| start.elapsed()),
                             );
+                            crate::providers::n42_persist::timeline_mark("rocksdb", n42_start, std::time::Instant::now());
                         });
                     }
                 });
@@ -746,6 +754,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 s.spawn(|_| {
                     let _guard = span.enter();
                     let start = Instant::now();
+                    let n42_start = std::time::Instant::now();
                     let mut sf_ctx =
                         sf_ctx.expect("static file context exists when blocks are persisted");
                     sf_ctx.write_account_changesets = false;
@@ -755,6 +764,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                             .write_blocks_data(blocks, &tx_nums, &[], sf_ctx, runtime)
                             .map(|()| start.elapsed()),
                     );
+                    crate::providers::n42_persist::timeline_mark("sf_others", n42_start, std::time::Instant::now());
                 });
             } else if sf_ctx.is_some() {
                 s.spawn(|_| {
@@ -787,6 +797,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
 
             // MDBX writes
             let mdbx_start = Instant::now();
+            let n42_mdbx_start = std::time::Instant::now();
 
             // Collect all transaction hashes across all blocks, sort them, and write in batch
             if !blocks.is_empty() &&
@@ -931,6 +942,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             timings.update_pipeline_stages = start.elapsed();
 
             timings.mdbx = mdbx_start.elapsed();
+            crate::providers::n42_persist::timeline_mark("mdbx", n42_mdbx_start, std::time::Instant::now());
 
             Ok::<_, ProviderError>(())
         });
@@ -941,6 +953,14 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             n42_backend_writes,
         )?;
         n42_timers.save_blocks_scope.record(scope_start.elapsed());
+        crate::providers::n42_persist::timeline_finish(
+            block_count,
+            tx_nums.last().zip(blocks.last()).map_or(0, |(first, block)| {
+                first + block.recovered_block().body().transaction_count() as u64 -
+                    tx_nums.first().copied().unwrap_or_default()
+            }),
+            std::time::Instant::now(),
+        );
         let post_scope_start = Instant::now();
 
         // N42: the state/trie blocks' hashed state is written (committed with this transaction); a

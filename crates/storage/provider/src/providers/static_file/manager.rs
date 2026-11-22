@@ -534,6 +534,8 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                     helper_join_us = t.helper_join_us,
                     direct_blocks = t.direct_blocks,
                     fallback_blocks = t.fallback_blocks,
+                    layout_us = t.layout_us,
+                    layout_allocs = t.layout_allocs,
                     "n42 static-file transactions batch (pipelined)"
                 );
             }

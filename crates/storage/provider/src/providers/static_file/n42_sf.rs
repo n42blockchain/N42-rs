@@ -172,6 +172,11 @@ pub(crate) struct TxPipelineTimes {
     /// system refuses `O_DIRECT`).
     pub(crate) direct_blocks: u64,
     pub(crate) fallback_blocks: u64,
+    /// Under `direct`: time spent laying the encoded rows out in the aligned buffers (on the
+    /// encode pool, part of each block's preparation), and how many of those buffers had to
+    /// be allocated (and faulted in) instead of reused.
+    pub(crate) layout_us: u64,
+    pub(crate) layout_allocs: u64,
 }
 
 /// One block for [`append_blocks_transactions_pipelined`]: its number, its transactions and
@@ -255,6 +260,10 @@ where
         let mut result = Ok(());
         for (i, &(number, _, first_tx)) in blocks.iter().enumerate() {
             let Some(mut current) = next.take() else { break };
+            if let Ready::Laid(laid) = &current {
+                times.layout_us += laid.layout_us;
+                times.layout_allocs += u64::from(laid.fresh);
+            }
             let following = blocks.get(i + 1).map(|block| block.1);
             // Under `direct`: the following block's rows start where this block's end, unless
             // this block's `increment_block` moves to a new file (then it falls back).
@@ -419,6 +428,9 @@ pub(crate) struct Laid {
     lead: usize,
     total: usize,
     lens: Vec<u32>,
+    /// Time [`lay_out`] took, and whether its buffer was newly allocated.
+    layout_us: u64,
+    fresh: bool,
 }
 
 /// `chunks` copied back to back into one page-aligned buffer from offset `lead` (in parallel,
@@ -426,9 +438,10 @@ pub(crate) struct Laid {
 /// reused ones (a 200k block's ~39 MB is not faulted in again every block).
 pub(crate) fn lay_out(chunks: &[EncodedRows], lead: usize) -> Laid {
     use rayon::prelude::*;
+    let start = std::time::Instant::now();
     let total: usize = chunks.iter().map(|chunk| chunk.rows.len()).sum();
     let count: usize = chunks.iter().map(|chunk| chunk.lens.len()).sum();
-    let mut buf = AlignedBuf::take(lead + total);
+    let (mut buf, fresh) = AlignedBuf::take(lead + total);
     {
         let mut rest = &mut buf.as_mut_slice()[lead..lead + total];
         let mut parts = Vec::with_capacity(chunks.len());
@@ -443,7 +456,7 @@ pub(crate) fn lay_out(chunks: &[EncodedRows], lead: usize) -> Laid {
     for chunk in chunks {
         lens.extend_from_slice(&chunk.lens);
     }
-    Laid { buf, lead, total, lens }
+    Laid { buf, lead, total, lens, layout_us: start.elapsed().as_micros() as u64, fresh }
 }
 
 /// A zeroed, [`DIRECT_ALIGN`]-aligned byte buffer.
@@ -469,16 +482,45 @@ static ALIGNED_POOL: std::sync::Mutex<Vec<AlignedBuf>> = std::sync::Mutex::new(V
 /// How many buffers [`ALIGNED_POOL`] keeps (the pipeline holds two at a time).
 const ALIGNED_POOL_KEEP: usize = 3;
 
+/// A new buffer's size is rounded up to this (2 MiB, a huge page), with an eighth on top, so
+/// the next block, a little larger, still fits a pooled one.
+const ALIGNED_GRAIN: usize = 2 << 20;
+
+/// The smallest pooled buffer of at least `cap` bytes, taken out of `pool`.
+fn pool_take(pool: &mut Vec<AlignedBuf>, cap: usize) -> Option<AlignedBuf> {
+    let at = (0..pool.len()).filter(|&i| pool[i].cap >= cap).min_by_key(|&i| pool[i].cap)?;
+    Some(pool.swap_remove(at))
+}
+
+/// `buf` back into `pool`, which keeps the `keep` largest buffers: a pool filled by small
+/// blocks (the decay between floods) would otherwise turn every full block's buffer away
+/// and allocate, fault in and free ~39 MB a block.
+fn pool_give(pool: &mut Vec<AlignedBuf>, buf: AlignedBuf, keep: usize) -> Option<AlignedBuf> {
+    if pool.len() < keep {
+        pool.push(buf);
+        return None;
+    }
+    match (0..pool.len()).min_by_key(|&i| pool[i].cap) {
+        Some(smallest) if pool[smallest].cap < buf.cap => {
+            Some(std::mem::replace(&mut pool[smallest], buf))
+        }
+        _ => Some(buf),
+    }
+}
+
 impl AlignedBuf {
-    /// A buffer of at least `len` bytes (rounded up to whole pages, at least one), reused from
-    /// the pool when one is large enough.
-    fn take(len: usize) -> Self {
+    /// A buffer of at least `len` bytes (at least one page), reused from the pool when one is
+    /// large enough; whether it was newly allocated.
+    fn take(len: usize) -> (Self, bool) {
         let cap = len.div_ceil(DIRECT_ALIGN).max(1) * DIRECT_ALIGN;
         let reused = {
             let mut pool = ALIGNED_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            pool.iter().position(|buf| buf.cap >= cap).map(|at| pool.swap_remove(at))
+            pool_take(&mut pool, cap)
         };
-        reused.unwrap_or_else(|| Self::new(cap))
+        match reused {
+            Some(buf) => (buf, false),
+            None => (Self::new((cap + cap / 8).div_ceil(ALIGNED_GRAIN) * ALIGNED_GRAIN), true),
+        }
     }
 
     fn new(cap: usize) -> Self {
@@ -518,12 +560,35 @@ impl Drop for Laid {
         // Back to the pool (or freed, when it holds enough).
         let buf = std::mem::replace(&mut self.buf, AlignedBuf { ptr: std::ptr::NonNull::dangling(), cap: 0 });
         let mut pool = ALIGNED_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pool.len() < ALIGNED_POOL_KEEP {
-            pool.push(buf);
-        } else {
-            drop(pool);
-            drop(buf);
-        }
+        let freed = pool_give(&mut pool, buf, ALIGNED_POOL_KEEP);
+        drop(pool);
+        drop(freed);
+    }
+}
+
+#[cfg(test)]
+mod aligned_pool_tests {
+    use super::*;
+
+    /// A pool filled with small buffers takes in a large one in place of the smallest, so the
+    /// next large block reuses it instead of allocating.
+    #[test]
+    fn the_pool_keeps_the_largest_buffers_and_hands_out_the_smallest_fit() {
+        let page = DIRECT_ALIGN;
+        let mut pool = vec![AlignedBuf::new(page), AlignedBuf::new(2 * page), AlignedBuf::new(page)];
+        assert!(pool_take(&mut pool, 3 * page).is_none());
+        let freed = pool_give(&mut pool, AlignedBuf::new(8 * page), 3).expect("full");
+        assert_eq!(freed.cap, page);
+        let mut caps: Vec<_> = pool.iter().map(|buf| buf.cap).collect();
+        caps.sort_unstable();
+        assert_eq!(caps, [page, 2 * page, 8 * page]);
+        // The smallest that fits.
+        assert_eq!(pool_take(&mut pool, 2 * page).expect("fits").cap, 2 * page);
+        assert_eq!(pool_take(&mut pool, 3 * page).expect("fits").cap, 8 * page);
+        // A smaller buffer than all pooled ones is turned away when full.
+        let mut pool = vec![AlignedBuf::new(4 * page), AlignedBuf::new(4 * page)];
+        assert_eq!(pool_give(&mut pool, AlignedBuf::new(page), 2).expect("full").cap, page);
+        assert!(pool_give(&mut pool, AlignedBuf::new(page), 3).is_none());
     }
 }
 

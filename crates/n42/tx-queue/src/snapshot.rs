@@ -739,6 +739,7 @@ impl<T: PoolTransaction> TxQueue<T> {
                     prep_us: at.elapsed().as_micros() as u64,
                     body,
                     road_epoch: 0,
+                    depth: 1,
                 });
                 None
             }

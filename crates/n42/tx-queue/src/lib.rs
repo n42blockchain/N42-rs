@@ -1406,6 +1406,15 @@ struct Inner<T: PoolTransaction> {
     /// The child's frame plan, prepared while the build it follows is still
     /// executing (`N42_PLAN_AHEAD`, [`Prepared`]).
     prepared: Option<Prepared<T>>,
+    /// The plan of the build after next (`N42_PLAN_AHEAD_DEPTH=2`,
+    /// [`TxQueue::prepare_second_in`]): made, with `prepared` full, on the
+    /// lanes as `prepared` left them. Promoted to `prepared` by the next
+    /// build that uses `prepared` whole, given back first (before
+    /// `prepared`, before any top-up or fresh plan) by every other path.
+    prepared2: Option<Prepared<T>>,
+    /// [`Inner::builds`] when a second plan was last tried: at most one try
+    /// a build.
+    second_tried: u64,
     /// The last hand-off that forgot a build's whole take as mined by an own
     /// block, and that block's hash ([`TxQueue::hold_own_block`]): what a
     /// prepared plan is accepted against.
@@ -1535,6 +1544,9 @@ struct Prepared<T: PoolTransaction> {
     /// The road's epoch when it holds road frames (`N42_FRAME_ROAD=1`), 0
     /// when it holds none, `u64::MAX` when a top-up mixed two epochs.
     road_epoch: u64,
+    /// 1 made for the next build, 2 made as the second plan
+    /// (`N42_PLAN_AHEAD_DEPTH=2`) and since promoted.
+    depth: u8,
 }
 
 impl<T: PoolTransaction> Prepared<T> {
@@ -1745,16 +1757,67 @@ fn note_ahead_discard(reason: AheadDiscard) {
     }
 }
 
+/// What became of second plans (`N42_PLAN_AHEAD_DEPTH=2`, [`Inner::prepared2`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ahead2Discard {
+    /// One was made and stored.
+    Made,
+    /// The next build used its plan whole and promoted it.
+    Promoted,
+    /// It went back with the plan it stood on (that plan's discard: its
+    /// reason is the build's `ahead_discard`, or a prune, a walk, an
+    /// unused plan).
+    WithFirst,
+    /// The plan it stood on was topped up at the next build's start (a
+    /// gas limit above the one it was made for): it went back first.
+    FirstToppedUp,
+}
+
+impl Ahead2Discard {
+    /// The name it is logged under.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Made => "d2_made",
+            Self::Promoted => "d2_promoted",
+            Self::WithFirst => "d2_with_first",
+            Self::FirstToppedUp => "d2_first_topped_up",
+        }
+    }
+}
+
+const AHEAD2_KINDS: [Ahead2Discard; 4] =
+    [Ahead2Discard::Made, Ahead2Discard::Promoted, Ahead2Discard::WithFirst, Ahead2Discard::FirstToppedUp];
+
+static AHEAD2_COUNTS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+fn note_ahead2(kind: Ahead2Discard) {
+    if let Some(at) = AHEAD2_KINDS.iter().position(|k| *k == kind) {
+        AHEAD2_COUNTS[at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Prepared plans discarded since the last call, by reason (name, count),
-/// the zero ones left out; the call resets them.
+/// the zero ones left out, then the second plans' counts
+/// (`N42_PLAN_AHEAD_DEPTH=2`, [`Ahead2Discard`]: `d2_*`); the call resets
+/// them.
 pub fn take_ahead_discards() -> Vec<(&'static str, u64)> {
+    let take = |count: &std::sync::atomic::AtomicU64| count.swap(0, std::sync::atomic::Ordering::Relaxed);
     AHEAD_REASONS
         .iter()
         .zip(&AHEAD_DISCARDS)
         .filter_map(|(reason, count)| {
-            let n = count.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let n = take(count);
             (n > 0).then_some((reason.name(), n))
         })
+        .chain(AHEAD2_KINDS.iter().zip(&AHEAD2_COUNTS).filter_map(|(kind, count)| {
+            let n = take(count);
+            (n > 0).then_some((kind.name(), n))
+        }))
         .collect()
 }
 
@@ -1803,6 +1866,22 @@ pub fn plan_ahead_road_retry() -> bool {
 pub fn plan_ahead_body_defer_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
     *MS.get_or_init(|| n42_env::parse("N42_PLAN_AHEAD_BODY_DEFER_MS", 8))
+}
+
+/// `N42_PLAN_AHEAD_DEPTH=<1|2>`, read once (default 1, any other value is
+/// clamped into 1..=2). With `N42_PLAN_AHEAD=1` and 2, the preparation that
+/// follows a frame build's take also makes the plan (and body) of the build
+/// after next, once the next build's plan is full: the "second plan"
+/// ([`Inner::prepared2`]). It is planned on the lanes as the next build's
+/// plan leaves them, so it is the plan the depth-1 path would prepare right
+/// after the next build's take, provided that build uses its plan whole
+/// (no top-up); the next build's start promotes it to the prepared plan
+/// then, and gives it back before anything else otherwise. At its own use
+/// it passes the same verdict ([`Inner::prepared_verdict`]) as a depth-1
+/// plan. Not made with `N42_QUEUE_PLAN_SNAPSHOT=1`.
+pub fn plan_ahead_depth() -> u64 {
+    static DEPTH: OnceLock<u64> = OnceLock::new();
+    *DEPTH.get_or_init(|| n42_env::parse::<u64>("N42_PLAN_AHEAD_DEPTH", 1).clamp(1, 2))
 }
 
 std::thread_local! {
@@ -2283,6 +2362,8 @@ struct AheadWait {
     road_retry: std::sync::atomic::AtomicBool,
     /// `N42_PLAN_AHEAD_BODY_DEFER_MS` ([`plan_ahead_body_defer_ms`]).
     body_defer_ms: std::sync::atomic::AtomicU64,
+    /// `N42_PLAN_AHEAD_DEPTH` ([`plan_ahead_depth`]).
+    depth: std::sync::atomic::AtomicU64,
     inflight: std::sync::atomic::AtomicUsize,
     lock: Mutex<()>,
     cv: parking_lot::Condvar,
@@ -2562,6 +2643,8 @@ impl<T: PoolTransaction> TxQueue<T> {
                 pending_out: 0,
                 usable_cache: None,
                 prepared: None,
+                prepared2: None,
+                second_tried: u64::MAX,
                 handed: None,
                 lanes_gen: 0,
                 pruning: None,
@@ -2597,6 +2680,7 @@ impl<T: PoolTransaction> TxQueue<T> {
                 wait_ms: std::sync::atomic::AtomicU64::new(plan_ahead_wait_ms()),
                 road_retry: std::sync::atomic::AtomicBool::new(plan_ahead_road_retry()),
                 body_defer_ms: std::sync::atomic::AtomicU64::new(plan_ahead_body_defer_ms()),
+                depth: std::sync::atomic::AtomicU64::new(plan_ahead_depth()),
                 ..AheadWait::default()
             }),
             road,
@@ -2653,6 +2737,21 @@ impl<T: PoolTransaction> TxQueue<T> {
 
     fn plan_road_retry(&self) -> bool {
         self.ahead_wait.road_retry.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The same queue with `N42_PLAN_AHEAD_DEPTH` set to `depth` (clamped
+    /// into 1..=2) whatever the environment says. What a test uses to
+    /// choose the path.
+    #[must_use]
+    pub fn with_plan_ahead_depth(self, depth: u64) -> Self {
+        self.ahead_wait.depth.store(depth.clamp(1, 2), std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// Whether a second plan is made (`N42_PLAN_AHEAD_DEPTH=2`, never with
+    /// the snapshot planner).
+    fn plan_depth_two(&self) -> bool {
+        self.ahead_wait.depth.load(std::sync::atomic::Ordering::Relaxed) >= 2 && !self.plan_snapshot_on()
     }
 
     /// Frames that reached the road's FIFO since the queue was made: admitted
@@ -4916,16 +5015,37 @@ impl<T: PoolTransaction> TxQueue<T> {
             let verdict = inner.prepared.as_ref().map(|prepared| inner.prepared_verdict(prepared, parent, gas_limit));
             let out = match (verdict, inner.prepared.take()) {
                 (Some(Ok(())), Some(prepared)) => {
-                    let Prepared { gas_used, cut, segments, plan, taken, made_at, prep_us, body, .. } = prepared;
+                    let Prepared { gas_used, cut, segments, plan, taken, made_at, prep_us, body, depth, .. } = prepared;
                     prepared_body = body;
                     times.ahead = 1;
+                    times.ahead_depth = depth;
                     times.ahead_age_us = made_at.elapsed().as_micros() as u64;
                     times.ahead_prep_us = prep_us;
                     inner.open_build(parent, taken);
                     times.begin_us = begin_at.elapsed().as_micros() as u64;
                     let (mut segments, mut plan) = (segments, plan);
                     let room = gas_limit.saturating_sub(gas_used);
-                    if !cut && room >= MIN_FRAME_TX_GAS {
+                    let topped_up = !cut && room >= MIN_FRAME_TX_GAS;
+                    // `N42_PLAN_AHEAD_DEPTH=2`: the second plan was made on
+                    // the lanes as this plan left them. Used whole, this
+                    // build's take is that plan, so the second plan is the
+                    // one the depth-1 path would prepare after this take:
+                    // promoted. Topped up, this build takes frames from
+                    // after this plan -- the second plan's -- so it goes
+                    // back before the top-up plans.
+                    if inner.prepared2.is_some() {
+                        if topped_up {
+                            garbage.taken = inner.discard_second(Ahead2Discard::FirstToppedUp);
+                            times.ahead2 = 2;
+                        } else if let Some(mut second) = inner.prepared2.take() {
+                            second.after = inner.builds;
+                            second.depth = 2;
+                            inner.prepared = Some(second);
+                            note_ahead2(Ahead2Discard::Promoted);
+                            times.ahead2 = 1;
+                        }
+                    }
+                    if topped_up {
                         // The plan ran out of frames, not of gas: what has
                         // arrived since tops it up, planned on the lanes as
                         // the plan left them.
@@ -4963,7 +5083,11 @@ impl<T: PoolTransaction> TxQueue<T> {
                 (verdict, prepared) => {
                     if let Some(prepared) = prepared {
                         // Not usable: back to the lanes (minus what the
-                        // chain mined) before this build plans afresh.
+                        // chain mined) before this build plans afresh --
+                        // the second plan standing on it first.
+                        if inner.prepared2.is_some() {
+                            times.ahead2 = 2;
+                        }
                         inner.prepared = Some(prepared);
                         garbage.taken = inner.discard_prepared();
                         let reason = match verdict {
@@ -4972,6 +5096,11 @@ impl<T: PoolTransaction> TxQueue<T> {
                         };
                         times.ahead_discard = Some(reason);
                         note_ahead_discard(reason);
+                    }
+                    // Never without the plan it stands on; if so, back too.
+                    if inner.prepared2.is_some() {
+                        times.ahead2 = 2;
+                        garbage.taken.extend(inner.discard_second(Ahead2Discard::WithFirst));
                     }
                     self.begin_build(&mut inner, parent);
                     times.begin_us = begin_at.elapsed().as_micros() as u64;
@@ -5056,7 +5185,7 @@ impl<T: PoolTransaction> TxQueue<T> {
                     queue.ahead_wait.inflight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     queue.ahead_wait.notify();
                 } else if ahead {
-                    queue.prepare_next_in(gas_limit, mode);
+                    queue.prepare_ahead_in(gas_limit, mode);
                 } else {
                     drop(queue.lock_inner_quiet());
                 }
@@ -5248,8 +5377,12 @@ impl<T: PoolTransaction> TxQueue<T> {
         enum Next {
             Prepare,
             TopUp,
+            /// `N42_PLAN_AHEAD_DEPTH=2`: the plan is full, the second plan
+            /// behind it not yet tried for this build.
+            Second,
             Done,
         }
+        let depth_two = self.plan_depth_two();
         let started = std::time::Instant::now();
         let (after, mut seen) = {
             let inner = self.lock_inner_quiet();
@@ -5270,6 +5403,14 @@ impl<T: PoolTransaction> TxQueue<T> {
                     match &inner.prepared {
                         None => Next::Prepare,
                         Some(p) if p.after == after && !p.full(gas_limit) => Next::TopUp,
+                        Some(p)
+                            if depth_two
+                                && p.after == after
+                                && inner.prepared2.is_none()
+                                && inner.second_tried != after =>
+                        {
+                            Next::Second
+                        }
                         Some(_) => Next::Done,
                     }
                 } else {
@@ -5307,6 +5448,12 @@ impl<T: PoolTransaction> TxQueue<T> {
             }
             match next {
                 Next::Done => return,
+                Next::Second => {
+                    // Tried once for this build whatever it gives (a second
+                    // plan is never topped up before its promotion).
+                    self.prepare_second_in(gas_limit, mode);
+                    continue;
+                }
                 // Planned again only when a frame arrived since the last try.
                 _ if seen == Some(arrived) => {}
                 Next::Prepare => {
@@ -5356,7 +5503,10 @@ impl<T: PoolTransaction> TxQueue<T> {
         let mut inner = self.lock_inner();
         self.drain_inbox_block(&mut inner);
         let room = match inner.prepared.as_ref() {
-            Some(p) if p.after == after && inner.builds == after && !p.full(gas_limit) => {
+            // Never under a second plan (`N42_PLAN_AHEAD_DEPTH=2`): its
+            // frames are the ones a top-up would take. It is made only on
+            // a full plan, so this is a gas limit that moved.
+            Some(p) if p.after == after && inner.builds == after && !p.full(gas_limit) && inner.prepared2.is_none() => {
                 gas_limit.saturating_sub(p.gas_used)
             }
             _ => return (0, None),
@@ -5490,6 +5640,92 @@ impl<T: PoolTransaction> TxQueue<T> {
             }
         }
         self.prepare_next_locked(gas_limit, mode)
+    }
+
+    /// The one-shot preparation after a frame build's take (`N42_PLAN_AHEAD=1`
+    /// without `N42_PLAN_AHEAD_WAIT_MS`): the next build's plan
+    /// ([`Self::prepare_next_in`]) -- unless the take promoted a second plan
+    /// to it (`N42_PLAN_AHEAD_DEPTH=2`) -- then the second plan
+    /// ([`Self::prepare_second_in`]).
+    fn prepare_ahead_in(&self, gas_limit: u64, mode: SelectMode) {
+        if !self.plan_depth_two() {
+            self.prepare_next_in(gas_limit, mode);
+            return;
+        }
+        let promoted = {
+            let inner = self.lock_inner_quiet();
+            inner.prepared.as_ref().is_some_and(|p| p.after == inner.builds)
+        };
+        if !promoted {
+            self.prepare_next_in(gas_limit, mode);
+        }
+        self.prepare_second_in(gas_limit, mode);
+    }
+
+    /// Makes the plan of the build after next (`N42_PLAN_AHEAD_DEPTH=2`,
+    /// [`Inner::prepared2`]) in one hold of the lanes' lock: only when the
+    /// prepared plan is the next build's (made after the current build) and
+    /// full -- the next build then takes exactly it, no top-up -- and no
+    /// second plan stands yet; at most once a build. Planned with
+    /// [`Inner::plan_frames`] on the lanes as the prepared plan left them,
+    /// against the same gas, and stored exactly as [`Self::prepare_next_locked`]
+    /// stores a plan, then moved behind the prepared plan. Its body is made
+    /// at once when it is full (a short one gets its body after its
+    /// promotion, as a short depth-1 plan does). Returns whether one was
+    /// stored.
+    pub(crate) fn prepare_second_in(&self, gas_limit: u64, mode: SelectMode) -> bool {
+        if !self.plan_depth_two() {
+            return false;
+        }
+        let at = std::time::Instant::now();
+        let hook = self.ahead_hook.lock().clone();
+        let mut body_job: Option<BodyJob<T>> = None;
+        let mut garbage = PruneGarbage::default();
+        let made = {
+            let mut inner = self.lock_inner();
+            self.drain_inbox_block(&mut inner);
+            let builds = inner.builds;
+            let wanted = inner.second_tried != builds
+                && inner.prepared2.is_none()
+                && inner.prepared.as_ref().is_some_and(|p| p.after == builds && p.full(gas_limit));
+            if !wanted {
+                return false;
+            }
+            inner.second_tried = builds;
+            let first = inner.prepared.take();
+            let current = inner.last_build.take();
+            inner.last_build = Some((B256::ZERO, Vec::new()));
+            let mut times = FrameSelectTimes::default();
+            let (segments, plan, gas_left) = inner.plan_frames(gas_limit, &mut times, mode);
+            // [`Prepared::full`] of the plan about to be stored.
+            let full = plan.frames.last().is_some_and(|frame| frame.taken < frame.len) || gas_left < MIN_FRAME_TX_GAS;
+            let stored = inner.store_prepared(
+                current,
+                segments,
+                plan,
+                gas_left,
+                gas_limit,
+                at,
+                hook.is_some() && full,
+                &mut body_job,
+            );
+            let second = inner.prepared.take();
+            inner.prepared = first;
+            if stored && let Some(second) = second {
+                inner.prepared2 = Some(second);
+                note_ahead2(Ahead2Discard::Made);
+            } else if let Some(second) = second {
+                // Unreachable (stored is false only with nothing stored);
+                // never left aside: back to the lanes.
+                let first = inner.prepared.replace(second);
+                garbage.taken = inner.discard_prepared_only();
+                inner.prepared = first;
+            }
+            stored
+        };
+        let _ = garbage.free();
+        Self::run_body_hook(hook, body_job);
+        made
     }
 
     /// [`Self::prepare_next_in`] in one hold of the lanes' lock: planned,
@@ -5678,6 +5914,7 @@ impl<T: PoolTransaction> TxQueue<T> {
             // A plan holding road frames is stored by the first hold
             // (its taken list is not empty), never here.
             road_epoch: 0,
+            depth: 1,
         });
         drop(inner);
         let _ = garbage.free();
@@ -6644,6 +6881,7 @@ impl<T: PoolTransaction> Inner<T> {
             prep_us: at.elapsed().as_micros() as u64,
             body,
             road_epoch,
+            depth: 1,
         });
         true
     }
@@ -6651,7 +6889,31 @@ impl<T: PoolTransaction> Inner<T> {
     /// Gives a prepared plan's transactions back to the lanes, as a build's
     /// give-back does, and returns the ones the chain has mined (at or below
     /// their lane's watermark) for the caller to free after the lock.
+    ///
+    /// A second plan (`N42_PLAN_AHEAD_DEPTH=2`) stands on the prepared plan
+    /// and goes back with it, first: its frames came after the prepared
+    /// plan's, so the lanes (and the road's FIFO) are left as if neither had
+    /// been taken.
     fn discard_prepared(&mut self) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        let mut mined = self.discard_second(Ahead2Discard::WithFirst);
+        mined.extend(self.discard_prepared_only());
+        mined
+    }
+
+    /// Gives the second plan back (`N42_PLAN_AHEAD_DEPTH=2`), counted under
+    /// `reason`, and returns the mined ones as [`Self::discard_prepared`]
+    /// does.
+    fn discard_second(&mut self, reason: Ahead2Discard) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        let Some(second) = self.prepared2.take() else { return Vec::new() };
+        note_ahead2(reason);
+        let first = self.prepared.replace(second);
+        let mined = self.discard_prepared_only();
+        self.prepared = first;
+        mined
+    }
+
+    /// [`Self::discard_prepared`] of the prepared plan alone.
+    fn discard_prepared_only(&mut self) -> Vec<Arc<ValidPoolTransaction<T>>> {
         let Some(prepared) = self.prepared.take() else { return Vec::new() };
         let lanes = &self.lanes;
         let (mined, back): (Vec<_>, Vec<_>) = prepared
@@ -7278,9 +7540,7 @@ impl<T: PoolTransaction> Inner<T> {
         // A plan prepared ahead that holds a nonce the chain has now mined
         // can never be used: back to the lanes now (the mined ones freed with
         // the rest of the prune's garbage), not when the next build finds it.
-        if let Some(prepared) = self.prepared.as_ref()
-            && prepared.lowest.iter().any(|(sender, lowest)| highest.get(sender).is_some_and(|mined| mined >= lowest))
-        {
+        if self.prepared_holds_mined(highest) {
             let mined = self.discard_prepared();
             garbage.taken.extend(mined);
             note_ahead_discard(AheadDiscard::Mined);
@@ -7332,8 +7592,10 @@ impl<T: PoolTransaction> Inner<T> {
 
     /// Whether the prepared plan holds a nonce at or below `highest`'s for
     /// its sender (a canonical block mined it).
+    /// The second plan (`N42_PLAN_AHEAD_DEPTH=2`) counts too: it goes back
+    /// with the prepared plan it stands on.
     fn prepared_holds_mined(&self, highest: &AddressHashMap<u64>) -> bool {
-        self.prepared.as_ref().is_some_and(|prepared| {
+        [self.prepared.as_ref(), self.prepared2.as_ref()].into_iter().flatten().any(|prepared| {
             prepared.lowest.iter().any(|(sender, lowest)| highest.get(sender).is_some_and(|mined| mined >= lowest))
         })
     }
@@ -7746,6 +8008,14 @@ pub struct FrameSelectTimes {
     pub ahead_prep_us: u64,
     /// Transactions the top-up added.
     pub ahead_topup_txs: usize,
+    /// `N42_PLAN_AHEAD_DEPTH=2`: the depth of the used prepared plan (0 none
+    /// used, 1 made for this build, 2 made as the second plan a build
+    /// earlier and promoted by the previous build).
+    pub ahead_depth: u8,
+    /// `N42_PLAN_AHEAD_DEPTH=2`: a second plan stood behind the prepared
+    /// plan at this start: 0 none, 1 promoted (for the next build), 2 given
+    /// back (with a discarded plan, or before a top-up).
+    pub ahead2: u8,
     /// Why a prepared plan was not used, when there was one.
     pub ahead_discard: Option<AheadDiscard>,
     /// `N42_PLAN_AHEAD_WAIT_MS`: how long this build's start waited for the
@@ -10298,6 +10568,9 @@ mod drain_tests;
 
 #[cfg(test)]
 mod ahead_tests;
+
+#[cfg(test)]
+mod depth_tests;
 
 #[cfg(test)]
 mod offlock_tests;

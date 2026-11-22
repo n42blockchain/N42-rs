@@ -2251,3 +2251,187 @@ fn a_handover_with_a_late_given_up_payload_job_replays_to_the_sealed_root() {
     }
     assert_eq!(cases, 64);
 }
+
+// ---------------------------------------------------------------------------
+// The entry write outside the forest's lock (N42_QMDB_ENTRY_FLUSH_OFFLOCK)
+// ---------------------------------------------------------------------------
+
+/// A started file-mode node at genesis with the entry write off the lock
+/// (`offlock`) or under it.
+fn offlock_node(name: &str, offlock: bool) -> (QmdbNodeState, Arc<ChainSpec>, PathBuf) {
+    let chain = qmdb_chain();
+    let dir = scratch(name);
+    let state = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+    state.set_entry_flush_offlock(offlock);
+    state.initialize((0, chain.genesis_hash())).expect("initialize");
+    (state, chain, dir)
+}
+
+/// Copies a datadir as a process stopped now would leave it.
+fn copy_datadir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("the copy's dir");
+    for entry in std::fs::read_dir(from).expect("the datadir") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("its type").is_dir() {
+            copy_datadir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy a file");
+        }
+    }
+}
+
+/// The knob on and off: the same roots block after block, the same entry
+/// file and delta log byte for byte, and a restart on either reaches the
+/// same head root.
+#[test]
+fn the_off_lock_entry_write_leaves_the_same_files_and_roots() {
+    let run = |offlock: bool| {
+        let (state, chain, dir) = offlock_node(&format!("entry-offlock-same-{offlock}"), offlock);
+        let (mut head, mut roots) = (chain.genesis_hash(), Vec::new());
+        for number in 1..=12 {
+            let prepared = state.compute(head, &wide_changes(number)).expect("compute");
+            roots.push(prepared.root);
+            state.insert(hash_of(number), number, prepared).expect("insert");
+            state.on_canonical(hash_of(number)).expect("canonical");
+            head = hash_of(number);
+        }
+        let entries = std::fs::read(state.entry_file_path()).expect("the entry file");
+        let log = std::fs::read(state.delta_log_path()).expect("the delta log");
+        drop(state);
+        let restarted = QmdbNodeState::new_with_entry_file(chain, &dir, true);
+        restarted.initialize((12, head)).expect("restart");
+        assert_eq!(restarted.state_root(), *roots.last().expect("roots"), "offlock {offlock}");
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&dir);
+        (roots, entries, log)
+    };
+    let under = run(false);
+    let off = run(true);
+    assert_eq!(under.0, off.0, "the same roots");
+    assert!(under.1 == off.1, "the same entry file bytes");
+    assert!(under.2 == off.2, "the same delta log bytes");
+}
+
+/// While the persistence's entry write is out, `root_of`, a rename-free
+/// root of the next block (on the forest and on a leased tree) and its
+/// filing take the forest's lock and finish without waiting for the write;
+/// the appends they make land past its bytes, and the file ends as the
+/// path under the lock leaves it.
+#[test]
+fn root_work_during_an_off_lock_entry_write_does_not_wait_for_it() {
+    for leased in [false, true] {
+        let run = |offlock: bool| {
+            let (state, chain, dir) = offlock_node(&format!("entry-offlock-concurrent-{leased}-{offlock}"), offlock);
+            state.set_compute_offlock(leased);
+            let mut head = chain.genesis_hash();
+            for number in 1..=3 {
+                (head, _) = advance(&state, number, head);
+            }
+            let prepared = state.compute(head, &wide_changes(4)).expect("compute 4");
+            state.insert(hash_of(4), 4, prepared).expect("insert 4");
+            let next = |state: &QmdbNodeState| {
+                assert!(state.root_of(&hash_of(3)).is_some(), "root_of answers");
+                let prepared = state.compute(hash_of(4), &wide_changes(5)).expect("compute 5");
+                let root = prepared.root;
+                state.insert(hash_of(5), 5, prepared).expect("insert 5");
+                root
+            };
+            let root5 = if offlock {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let other = state.clone();
+                set_during_entry_write(Box::new(move || {
+                    // On another thread: the persisting one holds the write.
+                    std::thread::spawn(move || {
+                        let _ = tx.send(next(&other));
+                    });
+                }));
+                state.on_canonical(hash_of(4)).expect("canonical 4");
+                rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the next block's root did not wait")
+            } else {
+                state.on_canonical(hash_of(4)).expect("canonical 4");
+                next(&state)
+            };
+            state.on_canonical(hash_of(5)).expect("canonical 5");
+            let entries = std::fs::read(state.entry_file_path()).expect("the entry file");
+            drop(state);
+            let _ = std::fs::remove_dir_all(&dir);
+            (root5, entries)
+        };
+        let under = run(false);
+        let off = run(true);
+        assert_eq!(under.0, off.0, "leased {leased}: block 5's root");
+        assert!(under.1 == off.1, "leased {leased}: the same entry file bytes");
+    }
+}
+
+/// The root work in the test above runs during the write, not after it:
+/// the hook blocks the persisting thread until the other thread has filed
+/// the next block, which it could not if it waited for the write.
+#[test]
+fn the_next_block_files_while_the_off_lock_write_is_held_back() {
+    let (state, chain, dir) = offlock_node("entry-offlock-held", true);
+    let mut head = chain.genesis_hash();
+    for number in 1..=3 {
+        (head, _) = advance(&state, number, head);
+    }
+    let prepared = state.compute(head, &wide_changes(4)).expect("compute 4");
+    state.insert(hash_of(4), 4, prepared).expect("insert 4");
+    let other = state.clone();
+    set_during_entry_write(Box::new(move || {
+        let worker = std::thread::spawn(move || {
+            assert!(other.root_of(&hash_of(4)).is_some());
+            let prepared = other.compute(hash_of(4), &wide_changes(5)).expect("compute 5");
+            other.insert(hash_of(5), 5, prepared).expect("insert 5");
+        });
+        let started = std::time::Instant::now();
+        while !worker.is_finished() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the next block waited for the write");
+            std::thread::yield_now();
+        }
+        worker.join().expect("the next block");
+    }));
+    state.on_canonical(hash_of(4)).expect("canonical 4");
+    state.on_canonical(hash_of(5)).expect("canonical 5");
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A process stopped between the take and the write leaves the datadir a
+/// process stopped before today's flush under the lock leaves: the same
+/// entry file and log, and a restart at the last logged head.
+#[test]
+fn a_stop_between_the_take_and_the_write_restarts_as_an_interrupted_flush() {
+    let run = |offlock: bool| {
+        let (state, chain, dir) = offlock_node(&format!("entry-offlock-stop-{offlock}"), offlock);
+        let (mut head, mut root3) = (chain.genesis_hash(), B256::ZERO);
+        for number in 1..=3 {
+            (head, root3) = advance(&state, number, head);
+        }
+        let prepared = state.compute(head, &wide_changes(4)).expect("compute 4");
+        state.insert(hash_of(4), 4, prepared).expect("insert 4");
+        let crash = scratch(&format!("entry-offlock-stop-copy-{offlock}"));
+        let (from, to) = (dir.clone(), crash.clone());
+        let copy: Box<dyn FnOnce()> = Box::new(move || copy_datadir(&from, &to));
+        if offlock {
+            set_during_entry_write(copy);
+        } else {
+            // Today's path writes the entries in the hold after this one.
+            set_between_persist_holds(copy);
+        }
+        state.on_canonical(hash_of(4)).expect("canonical 4");
+        drop(state);
+        let entries = std::fs::read(crash.join("entries.log")).ok();
+        let restarted = QmdbNodeState::new_with_entry_file(chain, &crash, true);
+        restarted.initialize((3, hash_of(3))).expect("restart at the logged head");
+        assert_eq!(restarted.state_root(), root3, "offlock {offlock}");
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&crash);
+        entries
+    };
+    let under = run(false);
+    let off = run(true);
+    assert!(under.is_some(), "the entry file is named entries.log");
+    assert!(under == off, "the same entry file at the stop");
+}

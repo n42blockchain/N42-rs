@@ -241,6 +241,21 @@ fn canonical_defer_env() -> bool {
     *ON.get_or_init(|| std::env::var("N42_QMDB_CANONICAL_DEFER").is_ok_and(|v| v == "1"))
 }
 
+/// `N42_QMDB_ENTRY_FLUSH_OFFLOCK=1` (default off): the persistence's entry
+/// sync ([`QmdbNodeState::sync_entries_if_file`]) holds the forest's lock
+/// only to hand the entry file's pending appends out (no copy: the write
+/// reads them in place from the tail buffer, which the tree keeps unchanged
+/// until it lands); the write and the fsync run with no lock held, and a
+/// tree-free hold (`entries_written`) reports them landed. Same bytes at
+/// the same offsets, in the same order, and the delta that names them is
+/// still appended only after both. Measured cause: the write held the lock
+/// 3.0-7.2 ms a block, behind which the leader's rename hop
+/// (`N42_ROOT_FILE_IN_RETURN`) waited 5.4-8.3 ms. Read once.
+fn entry_flush_offlock_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_QMDB_ENTRY_FLUSH_OFFLOCK", false))
+}
+
 /// `N42_QMDB_SETTLE_WAIT_MS` (default 30000): how long the persistence hook
 /// ([`QmdbNodeState::settle_through`], called by the state reader before the
 /// database commits a batch) waits for the delta log to reach the batch's last
@@ -284,6 +299,7 @@ const TREE_FREE_LABELS: &[&str] = &[
     "on_persisted_parts",
     "lease_return",
     "on_canonical_defer",
+    "entries_written",
 ];
 
 /// How often (in persistence calls) the QMDB persist split's running sums
@@ -832,6 +848,11 @@ struct Inner {
     persist_batch: std::sync::atomic::AtomicBool,
     /// `N42_QMDB_CANONICAL_DEFER`, or `set_canonical_defer`.
     canonical_defer: std::sync::atomic::AtomicBool,
+    /// `N42_QMDB_ENTRY_FLUSH_OFFLOCK`, or `set_entry_flush_offlock`.
+    entry_flush_offlock: std::sync::atomic::AtomicBool,
+    /// One off-lock entry write out at a time: a second take would wait,
+    /// under the forest's lock, for the first to land.
+    entry_flush_serial: Mutex<()>,
     /// Heads recorded without waiting so far.
     deferred_canonicals: std::sync::atomic::AtomicU64,
     /// Something has been logged (a checkpoint exists), so a head can be
@@ -1295,6 +1316,20 @@ fn set_between_persist_holds(hook: Box<dyn FnOnce()>) {
     BETWEEN_PERSIST_HOLDS.with(|slot| *slot.borrow_mut() = Some(hook));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once between the off-lock entry flush's take and its write
+    /// (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`), on the persisting thread, with no
+    /// lock held.
+    static DURING_ENTRY_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets [`DURING_ENTRY_WRITE`] for this thread.
+#[cfg(test)]
+fn set_during_entry_write(hook: Box<dyn FnOnce()>) {
+    DURING_ENTRY_WRITE.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
 /// A handle to the node's QMDB state. Cheap to clone; all clones share it.
 #[derive(Clone)]
 pub struct QmdbNodeState {
@@ -1370,6 +1405,8 @@ impl QmdbNodeState {
                 committed_source: std::sync::RwLock::new(None),
                 persist_batch: std::sync::atomic::AtomicBool::new(persist_batch_env()),
                 canonical_defer: std::sync::atomic::AtomicBool::new(canonical_defer_env()),
+                entry_flush_offlock: std::sync::atomic::AtomicBool::new(entry_flush_offlock_env()),
+                entry_flush_serial: Mutex::new(()),
                 deferred_canonicals: Default::default(),
                 logged: Default::default(),
                 catch_up: std::sync::OnceLock::new(),
@@ -1778,6 +1815,17 @@ impl QmdbNodeState {
     /// Overrides `N42_QMDB_CANONICAL_DEFER` for this state.
     pub fn set_canonical_defer(&self, on: bool) {
         self.inner.canonical_defer.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the persistence's entry write runs outside the forest's lock
+    /// (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`).
+    pub fn entry_flush_offlock(&self) -> bool {
+        self.inner.entry_flush_offlock.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Overrides `N42_QMDB_ENTRY_FLUSH_OFFLOCK` for this state.
+    pub fn set_entry_flush_offlock(&self, on: bool) {
+        self.inner.entry_flush_offlock.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The forest's occupancy by label since its last periodic line
@@ -3892,10 +3940,53 @@ impl QmdbNodeState {
         if !self.inner.entry_file {
             return Ok(());
         }
+        if self.entry_flush_offlock() {
+            return self.sync_entries_off_lock();
+        }
         let handle = self.with_forest("sync_entries_if_file", |forest| forest.flush_entries_for_sync())?;
         if let Some(handle) = handle {
             handle.sync_data().map_err(|source| NodeStateError::Io { path: self.entry_file_path(), source })?;
         }
+        Ok(())
+    }
+
+    /// [`Self::sync_entries_if_file`] with the write outside the forest's
+    /// lock too (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`): one hold hands the pending
+    /// appends out, the positional write and the fsync follow with no lock
+    /// held, and a tree-free hold reports them landed (for
+    /// `block_changes_parts`). Returns only once they are written and
+    /// fsynced, as the path under the lock does, so the caller's delta never
+    /// names a record the file lacks. Any flush, seal, cut or sync of the
+    /// file meanwhile waits for the write. The occupancy line names the hold
+    /// `sync_entries_if_file` and the write `entry_write_offlock`.
+    fn sync_entries_off_lock(&self) -> Result<(), NodeStateError> {
+        let _serial = self.inner.entry_flush_serial.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let asked = std::time::Instant::now();
+        let Some((ticket, job)) = self.with_forest("sync_entries_if_file", |forest| forest.take_unwritten_entries())? else {
+            return Ok(());
+        };
+        let taken = asked.elapsed();
+        #[cfg(test)]
+        if let Some(hook) = DURING_ENTRY_WRITE.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+        let written = job.write_and_sync();
+        self.with_forest("entries_written", |forest| {
+            forest.note_entries_written(ticket, written.is_ok());
+            Ok(())
+        })?;
+        let times = written.map_err(|source| NodeStateError::Io { path: self.entry_file_path(), source })?;
+        self.inner
+            .occupancy
+            .hold("entry_write_offlock", std::time::Duration::from_micros(times.write_us + times.sync_us));
+        debug!(
+            target: "n42.qmdb",
+            take_ms = taken.as_secs_f64() * 1000.0,
+            write_ms = times.write_us as f64 / 1000.0,
+            sync_ms = times.sync_us as f64 / 1000.0,
+            bytes = times.bytes,
+            "QMDB entry flush off the lock",
+        );
         Ok(())
     }
 

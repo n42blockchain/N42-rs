@@ -958,6 +958,48 @@ impl Drop for ForestGuard<'_> {
     }
 }
 
+/// Sorts `ops` if they are not sorted yet (what [`sort_and_hash_leaves`]
+/// does before it hashes), for a caller that leaves the hashing to the apply
+/// (`ComputeOptions::hash_in_apply`).
+pub fn sort_operations(ops: &mut QmdbOps) {
+    if !ops.is_sorted() {
+        ops.sort();
+    }
+}
+
+/// The leader's options for [`QmdbNodeState::compute_operations_with`].
+#[derive(Debug, Default)]
+pub struct ComputeOptions {
+    /// Leaf hashes taken before the call ([`sort_and_hash_leaves`]).
+    pub pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
+    /// Without `pre_leaves`: leave the hashing to the apply, beside its slot
+    /// lookups on the leased tree, instead of hashing before the lease.
+    pub hash_in_apply: bool,
+    /// File the computed tree under this block (hash, number) in the hold
+    /// that returns the leased tree (under the lock on the locked path).
+    pub file_as: Option<(B256, u64)>,
+}
+
+/// What [`QmdbNodeState::compute_operations_with`] hands back.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one a block, moved once into the caller's insert
+pub enum ComputedRoot {
+    /// The computed tree, for the caller to file ([`QmdbNodeState::insert`]).
+    Prepared(PreparedBlock),
+    /// The tree was filed under `ComputeOptions::file_as`; its root.
+    Filed(B256),
+}
+
+impl ComputedRoot {
+    /// The computed root.
+    pub const fn root(&self) -> B256 {
+        match self {
+            Self::Prepared(prepared) => prepared.root,
+            Self::Filed(root) => *root,
+        }
+    }
+}
+
 /// Sorts `ops` and, under `N42_QMDB_PARALLEL_APPLY`, takes their leaf hashes:
 /// what the leased compute does before its lease, for a caller that does it
 /// earlier and hands the hashes to
@@ -992,6 +1034,7 @@ const fn fill_split(forest: &QmdbForest, split: &mut RootSplit, publish_us: u64)
     (split.twigs, split.dirty_twigs) = (phases.twigs as u64, phases.dirty_twigs as u64);
     (split.note_us, split.delta_us, split.apply_total_us) = forest.last_compute_tail();
     split.undo_us = phases.undo_us;
+    split.leaf_hashes_us = phases.leaf_hashes_us;
 }
 
 /// Where one QMDB root spent its time ([`QmdbNodeState::take_root_split`]).
@@ -1084,6 +1127,14 @@ pub struct RootSplit {
     pub apply_total_us: u64,
     /// Of `retire_us`: the undo record's lists, microseconds.
     pub undo_us: u64,
+    /// Of `leaves_us`: the leaf hashes when the apply took them itself,
+    /// microseconds (0 when they came from before the lease or the lock).
+    pub leaf_hashes_us: u64,
+    /// Whether the apply was handed its leaf hashes from before the lease
+    /// (the caller's, or the leased path's own pre-lease hashing); false when
+    /// it hashed beside its slot lookups (`ComputeOptions::hash_in_apply`)
+    /// or on the locked path.
+    pub leaves_ahead: bool,
 }
 
 /// The counters a [`RootSplit`] is the difference of.
@@ -2267,6 +2318,7 @@ impl QmdbNodeState {
         parent: B256,
         ops: QmdbOps,
         pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
+        hash_in_apply: bool,
         held: impl Fn(&QmdbForest) -> Option<T>,
         file: impl FnOnce(&mut QmdbForest, PreparedBlock) -> Result<T, StateError>,
     ) -> Result<T, NodeStateError> {
@@ -2288,8 +2340,10 @@ impl QmdbNodeState {
         // Leaf hashes the caller computed before it asked
         // (`compute_operations_with_leaves`) take the place of these; hashes
         // of other operations are ignored by the apply.
+        // `hash_in_apply` (`N42_ROOT_LEAVES_IF_GATED`): no hashing here; the
+        // apply hashes beside its slot lookups on the lease instead.
         let mut leaves = pre_leaves;
-        if leaves.is_none() && n42_twig_core::qmdb_compat::parallel_apply() {
+        if leaves.is_none() && !hash_in_apply && n42_twig_core::qmdb_compat::parallel_apply() {
             drop(guard);
             if !ops.is_sorted() {
                 ops.sort();
@@ -2306,6 +2360,7 @@ impl QmdbNodeState {
             }
         }
         let forest = guard.as_mut().ok_or(NodeStateError::Uninitialised)?;
+        split.leaves_ahead = leaves.is_some();
         let mut lease = forest.lease_tree(parent)?;
         let leased_at = std::time::Instant::now();
         drop(guard);
@@ -3264,6 +3319,7 @@ impl QmdbNodeState {
                 parent,
                 ops,
                 pre_leaves,
+                false,
                 |forest| self.check_build_parent(forest, &parent).err().map(Err),
                 |_, prepared| Ok(Ok(prepared)),
             )?
@@ -3272,6 +3328,53 @@ impl QmdbNodeState {
         self.with_forest_root("compute_operations", parent, |forest| {
             self.check_build_parent(forest, &parent)?;
             forest.compute_operations(parent, ops).map(|prepared| (prepared, Some(0)))
+        })
+    }
+
+    /// [`Self::compute_operations_with_leaves`] with the leader's options
+    /// ([`ComputeOptions`]): the apply may hash its own leaves beside its slot
+    /// lookups (`hash_in_apply`, `N42_ROOT_LEAVES_IF_GATED`), and the computed
+    /// tree may be filed under `file_as` in the same hold that returns the
+    /// leased tree (`N42_ROOT_FILE_IN_RETURN`), so no other taker of the
+    /// forest's lock -- the canonical advance woken by the return, and its
+    /// entry sync -- gets in between the root and its filing. The root is the
+    /// same either way; with `file_as` the caller must not insert again.
+    pub fn compute_operations_with(
+        &self,
+        parent: B256,
+        ops: impl Into<QmdbOps>,
+        options: ComputeOptions,
+    ) -> Result<ComputedRoot, NodeStateError> {
+        let ops = ops.into();
+        let ComputeOptions { pre_leaves, hash_in_apply, file_as } = options;
+        let file = move |forest: &mut QmdbForest, prepared: PreparedBlock| -> Result<ComputedRoot, StateError> {
+            match file_as {
+                Some((block_hash, number)) => {
+                    let root = prepared.root;
+                    forest.insert(block_hash, number, prepared)?;
+                    Ok(ComputedRoot::Filed(root))
+                }
+                None => Ok(ComputedRoot::Prepared(prepared)),
+            }
+        };
+        if self.compute_offlock() {
+            return self
+                .with_leased_root(
+                    "compute_operations",
+                    parent,
+                    parent,
+                    ops,
+                    pre_leaves,
+                    hash_in_apply,
+                    |forest| self.check_build_parent(forest, &parent).err().map(Err),
+                    |forest, prepared| Ok(file(forest, prepared)),
+                )?
+                .map_err(NodeStateError::from);
+        }
+        self.with_forest_root("compute_operations", parent, |forest| {
+            self.check_build_parent(forest, &parent)?;
+            let prepared = forest.compute_operations(parent, ops)?;
+            file(forest, prepared).map(|computed| (computed, Some(0)))
         })
     }
 
@@ -3292,6 +3395,7 @@ impl QmdbNodeState {
                 parent,
                 ops,
                 None,
+                false,
                 |forest| forest.root_of(&block_hash),
                 |forest, prepared| {
                     let root = prepared.root;
@@ -3352,6 +3456,7 @@ impl QmdbNodeState {
                 parent,
                 ops,
                 None,
+                false,
                 |forest| forest.root_of(&block_hash),
                 |forest, prepared| {
                     let root = prepared.root;

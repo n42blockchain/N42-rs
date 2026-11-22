@@ -342,7 +342,7 @@ mod tests {
                 let mut w =
                     p.get_writer(committed as u64, StaticFileSegment::Transactions).expect("writer");
                 let failed = if pipelined {
-                    append_blocks_transactions_pipelined(&mut w, &list, true).map(|_| ())
+                    append_blocks_transactions_pipelined(&mut w, &list, true, None).map(|_| ())
                 } else {
                     list.iter().try_for_each(|&(number, txs, first_tx)| {
                         w.increment_block(number)?;

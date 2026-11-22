@@ -871,6 +871,8 @@ struct Inner {
     persist_hold_us: std::sync::atomic::AtomicU64,
     persist_advance_us: std::sync::atomic::AtomicU64,
     persist_holds: std::sync::atomic::AtomicU64,
+    /// The persistence hook's `settle_through` time, summed (the running-sums line).
+    persist_settle_us: std::sync::atomic::AtomicU64,
     /// Who held the forest's lock and its tree, and who waited
     /// ([`crate::occupancy`]).
     occupancy: crate::occupancy::Occupancy,
@@ -1418,6 +1420,7 @@ impl QmdbNodeState {
                 persist_wait_us: Default::default(),
                 persist_hold_us: Default::default(),
                 persist_advance_us: Default::default(),
+                persist_settle_us: Default::default(),
                 persist_holds: Default::default(),
                 occupancy: Default::default(),
                 unchecked_restart: std::sync::OnceLock::new(),
@@ -1741,12 +1744,19 @@ impl QmdbNodeState {
                 qmdb_lock_wait_ms = ms(wait),
                 qmdb_lock_hold_ms = ms(hold),
                 qmdb_advance_ms = ms(advance),
+                qmdb_settle_ms = ms(inner.persist_settle_us.load(Relaxed)),
                 fallbacks = inner.persist_fallbacks.load(Relaxed),
                 batch = self.persist_batch(),
                 offlock = self.compute_offlock(),
                 "QMDB persist split (running sums)",
             );
         }
+    }
+
+    /// Adds one persistence batch's [`Self::settle_through`] time to the
+    /// running sums (`qmdb_settle_ms` on the running-sums line).
+    pub fn note_settle(&self, elapsed: std::time::Duration) {
+        self.inner.persist_settle_us.fetch_add(elapsed.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether roots are computed on a leased tree (`N42_QMDB_COMPUTE_OFFLOCK`).

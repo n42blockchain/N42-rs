@@ -2013,6 +2013,55 @@ fn the_persist_hook_refuses_the_batch_past_its_deadline() {
     }
 }
 
+/// `N42_QMDB_SETTLE_BESIDE`: the log settled on its own thread beside the
+/// view's advance leaves the log, the view and its answers where the serial
+/// hook leaves them, and a batch the log cannot reach is still refused.
+#[test]
+fn the_settle_beside_hook_matches_the_serial_one() {
+    use reth_storage_api::n42_state::N42StateReader;
+    let mut answers = Vec::new();
+    for beside in [false, true] {
+        let (state, view, hashes) = viewed(&format!("hook-beside-{beside}"), 6);
+        // The forest's head moves past the log without telling it (as a
+        // deferred canonical does): the hook has to settle it.
+        let prepared = state.compute(hashes[6], &changes_for(7)).expect("compute");
+        let h7 = hash_of(7);
+        state.insert(h7, 7, prepared).expect("insert");
+        state.with_forest("test", |forest| forest.set_canonical(h7)).expect("head moved, log not told");
+        let reader = hook(&state, std::time::Duration::from_secs(5)).with_settle_beside(beside);
+        let batch = |range: std::ops::RangeInclusive<u64>| -> Vec<alloy_eips::BlockNumHash> {
+            range.map(|n| alloy_eips::BlockNumHash::new(n, if n == 7 { h7 } else { hashes[n as usize] })).collect()
+        };
+        reader.on_state_persisted_checked(&batch(1..=3)).expect("first batch");
+        assert_eq!(view.head(), (3, hashes[3]));
+        reader.on_state_persisted_checked(&batch(4..=7)).expect("second batch");
+        assert_eq!(view.head(), (7, h7), "beside={beside}");
+        assert_eq!(state.cursor().head, h7, "the log reached the batch's last block before the hook returned");
+        reader.on_state_persisted_checked(&[]).expect("an empty batch");
+        let mut seen = Vec::new();
+        for version in 3..=7 {
+            for n in 1..=9u64 {
+                let address = Address::from_word(B256::from(U256::from(n)));
+                seen.push(view.account(&address, version).map(|account| account.map(|a| (a.nonce, a.balance))));
+            }
+        }
+        answers.push(seen);
+
+        // Block 8 is never computed: the log cannot reach it, the batch is refused.
+        let refused = hook(&state, std::time::Duration::from_millis(30))
+            .with_settle_beside(beside)
+            .on_state_persisted_checked(&persisted(8, hash_of(8)))
+            .expect_err("refused");
+        assert!(refused.to_string().contains("not settled through block 8"), "{refused}");
+        assert_eq!(state.cursor().head, h7);
+        // The serial hook refuses before the view moves; beside it, the view
+        // went on to the unknown block and gave up (the refusal is fatal to
+        // persistence either way).
+        assert_eq!(view.is_valid(), !beside, "beside={beside}");
+    }
+    assert_eq!(answers[0], answers[1], "the same answers at every version either way");
+}
+
 /// What `N42_QMDB_CANONICAL_FATAL` stops the node for, and what the next
 /// head retries.
 #[test]

@@ -188,6 +188,61 @@ pub fn operations_ahead(accounts: &[(&Address, &reth_trie::bundle_state::BundleA
     }
 }
 
+/// Room [`operations_ahead_by_parts`] keeps in its arena for the operations
+/// [`OpsAhead::finish_in_place`] adds: at most `ops` more operations whose
+/// values total at most `bytes`. Too little room only costs a reallocation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OpsRoom {
+    /// More operations.
+    pub ops: usize,
+    /// More value bytes.
+    pub bytes: usize,
+}
+
+impl OpsRoom {
+    /// The longest leaf value: a gov5 account leaf (a storage leaf is 32).
+    const LEAF_MAX: usize = 76;
+
+    /// Room for the operations of accounts holding `slots` storage slots in
+    /// all, and the system caller's leaf.
+    pub const fn for_accounts(accounts: usize, slots: usize) -> Self {
+        let ops = accounts + slots + 1;
+        Self { ops, bytes: ops * Self::LEAF_MAX }
+    }
+}
+
+/// [`operations_ahead`] over accounts given as `parts` disjoint parts that
+/// together hold every account once (`walk(part, f)` calls `f` on each of
+/// part `part`'s accounts): each part walked and encoded on the worker pool,
+/// without first listing every account in one vector, which was serial
+/// (`N42_ROOT_OPS_PER_SHARD`). The arena keeps `room` for the finish. The
+/// same operations as [`operations_ahead`] over the parts' accounts listed
+/// in any order: the leaves are the same, their keys are distinct, and the
+/// sort leaves distinct keys in their one order.
+pub fn operations_ahead_by_parts<W>(parts: usize, walk: W, prague_active: bool, room: OpsRoom) -> OpsAhead
+where
+    W: Fn(usize, &mut dyn FnMut(&Address, &reth_trie::bundle_state::BundleAccount)) + Sync,
+{
+    use rayon::prelude::*;
+    let at = std::time::Instant::now();
+    let pieces: Vec<QmdbOps> = (0..parts)
+        .into_par_iter()
+        .map(|part| {
+            let mut ops = QmdbOps::new();
+            walk(part, &mut |address, account| encode_account_into(&mut ops, address, account, prague_active));
+            ops
+        })
+        .collect();
+    let mut ops = QmdbOps::concat_reserving(pieces, room.ops, room.bytes);
+    let encoded = std::time::Instant::now();
+    ops.sort();
+    OpsAhead {
+        ops,
+        encode_us: encoded.duration_since(at).as_micros() as u64,
+        sort_us: encoded.elapsed().as_micros() as u64,
+    }
+}
+
 impl OpsAhead {
     /// The block's operations: the accounts encoded ahead less `replaced`
     /// (accounts of theirs the executor changed afterwards, as they were
@@ -203,24 +258,51 @@ impl OpsAhead {
         newer: &[(&Address, &reth_trie::bundle_state::BundleAccount)],
         prague_active: bool,
     ) -> QmdbOps {
-        use n42_twig_core::qmdb_compat::{gov5_account_key, gov5_storage_key};
-        let mut dropped: Vec<n42_twig_core::Hash> = Vec::with_capacity(replaced.len());
-        for (address, account) in replaced {
-            // The system caller's account leaf was never encoded on a Prague
-            // block; a key that is not there is passed over.
-            dropped.push(gov5_account_key(&address.0 .0));
-            for slot in account.storage.keys() {
-                dropped.push(gov5_storage_key(&address.0 .0, &B256::from(slot.to_be_bytes::<32>()).0));
-            }
-        }
-        dropped.sort_unstable();
-        let mut extra = QmdbOps::concat(encode_account_pieces(newer, prague_active));
-        if prague_active {
-            push_prague_system_caller(&mut extra);
-        }
-        extra.sort();
+        let (dropped, extra) = finish_parts(replaced, newer, prague_active);
         self.ops.merge_sorted(extra, &dropped)
     }
+
+    /// [`Self::finish`] merging in place (`QmdbOps::merge_sorted_in_place`):
+    /// no second span vector, and no reallocation of the values when the
+    /// operations were encoded with room for the residual's
+    /// ([`operations_ahead_by_parts`]). The same operations
+    /// (`N42_ROOT_OPS_PER_SHARD`).
+    pub fn finish_in_place(
+        mut self,
+        replaced: &[(&Address, &reth_trie::bundle_state::BundleAccount)],
+        newer: &[(&Address, &reth_trie::bundle_state::BundleAccount)],
+        prague_active: bool,
+    ) -> QmdbOps {
+        let (dropped, extra) = finish_parts(replaced, newer, prague_active);
+        self.ops.merge_sorted_in_place(extra, &dropped);
+        self.ops
+    }
+}
+
+/// What [`OpsAhead::finish`] merges: the keys of `replaced` (sorted) and the
+/// sorted operations of `newer` with, on a Prague block, the system caller's.
+fn finish_parts(
+    replaced: &[(&Address, &reth_trie::bundle_state::BundleAccount)],
+    newer: &[(&Address, &reth_trie::bundle_state::BundleAccount)],
+    prague_active: bool,
+) -> (Vec<n42_twig_core::Hash>, QmdbOps) {
+    use n42_twig_core::qmdb_compat::{gov5_account_key, gov5_storage_key};
+    let mut dropped: Vec<n42_twig_core::Hash> = Vec::with_capacity(replaced.len());
+    for (address, account) in replaced {
+        // The system caller's account leaf was never encoded on a Prague
+        // block; a key that is not there is passed over.
+        dropped.push(gov5_account_key(&address.0 .0));
+        for slot in account.storage.keys() {
+            dropped.push(gov5_storage_key(&address.0 .0, &B256::from(slot.to_be_bytes::<32>()).0));
+        }
+    }
+    dropped.sort_unstable();
+    let mut extra = QmdbOps::concat(encode_account_pieces(newer, prague_active));
+    if prague_active {
+        push_prague_system_caller(&mut extra);
+    }
+    extra.sort();
+    (dropped, extra)
 }
 
 /// The system caller's leaf as gov5 writes it on a Prague block (see
@@ -236,7 +318,6 @@ fn push_prague_system_caller(ops: &mut QmdbOps) {
 /// the worker pool, unsorted; on a Prague block the system caller's account
 /// leaf is left out (its storage is not), for the caller to write once.
 fn encode_account_pieces(accounts: &[(&Address, &reth_trie::bundle_state::BundleAccount)], prague_active: bool) -> Vec<QmdbOps> {
-    use n42_twig_core::qmdb_compat::{encode_gov5_account_value_into, gov5_account_key, gov5_storage_key};
     use rayon::prelude::*;
     // Each chunk of accounts writes its leaves into an arena of its own on
     // the worker pool, and the chunks are joined into one: a block's
@@ -249,33 +330,41 @@ fn encode_account_pieces(accounts: &[(&Address, &reth_trie::bundle_state::Bundle
             // An account leaf is at most 76 bytes, typically ~10; a storage leaf is 32.
             let mut ops = QmdbOps::with_capacity(chunk.len() + slots, chunk.len() * 16 + slots * 32);
             for (address, account) in chunk {
-                // The system caller's leaf is written below, as gov5 writes it,
-                // over whatever the execution left for that address.
-                let skip = prague_active && **address == PRAGUE_SYSTEM_CALLER;
-                if !skip {
-                    let key = gov5_account_key(&address.0 .0);
-                    // A bundle account is a state object gov5 would hold, live
-                    // even when empty (`set_account_initialised`); a missing info
-                    // deletes the leaf.
-                    match account.info.as_ref() {
-                        Some(info) => ops.push_with(key, |out| {
-                            encode_gov5_account_value_into(out, info.nonce, &info.balance.to_be_bytes::<32>(), &info.code_hash.0)
-                        }),
-                        None => ops.push(key, None),
-                    }
-                }
-                for (slot, value) in &account.storage {
-                    let key = gov5_storage_key(&address.0 .0, &B256::from(slot.to_be_bytes::<32>()).0);
-                    if value.present_value.is_zero() {
-                        ops.push(key, None);
-                    } else {
-                        ops.push(key, Some(&value.present_value.to_be_bytes::<32>()));
-                    }
-                }
+                encode_account_into(&mut ops, address, account, prague_active);
             }
             ops
         })
         .collect()
+}
+
+/// One account's leaves appended to `ops`: its account leaf (a deletion when
+/// it has no info; left out for the system caller on a Prague block, which
+/// the caller writes once) and a leaf a storage slot.
+fn encode_account_into(ops: &mut QmdbOps, address: &Address, account: &reth_trie::bundle_state::BundleAccount, prague_active: bool) {
+    use n42_twig_core::qmdb_compat::{encode_gov5_account_value_into, gov5_account_key, gov5_storage_key};
+    // The system caller's leaf is written by the caller, as gov5 writes it,
+    // over whatever the execution left for that address.
+    let skip = prague_active && *address == PRAGUE_SYSTEM_CALLER;
+    if !skip {
+        let key = gov5_account_key(&address.0 .0);
+        // A bundle account is a state object gov5 would hold, live
+        // even when empty (`set_account_initialised`); a missing info
+        // deletes the leaf.
+        match account.info.as_ref() {
+            Some(info) => ops.push_with(key, |out| {
+                encode_gov5_account_value_into(out, info.nonce, &info.balance.to_be_bytes::<32>(), &info.code_hash.0)
+            }),
+            None => ops.push(key, None),
+        }
+    }
+    for (slot, value) in &account.storage {
+        let key = gov5_storage_key(&address.0 .0, &B256::from(slot.to_be_bytes::<32>()).0);
+        if value.present_value.is_zero() {
+            ops.push(key, None);
+        } else {
+            ops.push(key, Some(&value.present_value.to_be_bytes::<32>()));
+        }
+    }
 }
 
 /// Accounts a worker writes into one arena in [`sorted_operations_from_accounts`].
@@ -689,6 +778,31 @@ mod state_commit_bench {
                 let got = operations_ahead(&ahead_accounts, prague).finish(&replaced, &newer, prague);
                 assert!(got.is_sorted(), "caller {caller_in:?}, prague {prague}");
                 assert_eq!(got, expected, "caller {caller_in:?}, prague {prague}");
+                // `N42_ROOT_OPS_PER_SHARD`: the same accounts in parts (cut
+                // unevenly, the last one always empty), encoded a part each
+                // and finished in place, with no room, too little and enough.
+                for (parts, room) in [(1usize, OpsRoom::default()), (7, OpsRoom { ops: 3, bytes: 10 }), (64, OpsRoom::for_accounts(40, 40))] {
+                    let part_of = |i: usize| match parts {
+                        1 => 0,
+                        _ if i % 5 == 0 => 0,
+                        _ => (i * 31 + i / 7) % (parts - 1),
+                    };
+                    let by_parts = operations_ahead_by_parts(
+                        parts,
+                        |part, f| {
+                            for (i, (address, account)) in ahead_accounts.iter().enumerate() {
+                                if part_of(i) == part {
+                                    f(address, account);
+                                }
+                            }
+                        },
+                        prague,
+                        room,
+                    );
+                    let in_place = by_parts.finish_in_place(&replaced, &newer, prague);
+                    assert!(in_place.is_sorted(), "parts {parts}, caller {caller_in:?}, prague {prague}");
+                    assert_eq!(in_place, expected, "parts {parts}, caller {caller_in:?}, prague {prague}");
+                }
             }
         }
     }

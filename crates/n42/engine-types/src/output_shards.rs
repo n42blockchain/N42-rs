@@ -2815,6 +2815,141 @@ mod frozen_tests {
         }
     }
 
+    /// `N42_ROOT_OPS_PER_SHARD`: the operations encoded a part of the frozen
+    /// output at a time (`for_each_final_in`) and finished in place equal,
+    /// operation for operation, the ones encoded from the flattened view and
+    /// finished by the merge, and both the whole view's sorted operations --
+    /// and so do the roots they give one tree. Randomized blocks in all three
+    /// fold modes and several shard counts (parts left empty among them):
+    /// accounts several batches wrote (conflicts), storage set and zeroed
+    /// (deletions), the executor's residual over the shards (with storage of
+    /// its own), accounts only it wrote, a destroyed one, the system caller on
+    /// either side, with and without Prague, at sizes under and over the
+    /// pool's thresholds.
+    #[test]
+    fn the_operations_by_part_finished_in_place_are_the_views() {
+        use n42_qmdb_reth::{operations_ahead, operations_ahead_by_parts, sorted_operations_from_accounts, OpsRoom};
+        use n42_twig_core::qmdb_compat::{QmdbCompatTree, QmdbOps};
+        // `SYSTEM_ADDRESS`, whose leaf a Prague block writes as gov5 does.
+        const PRAGUE_SYSTEM_CALLER: Address = alloy_primitives::address!("fffffffffffffffffffffffffffffffffffffffe");
+        let wide = |i: u64| Address::from_word(B256::from(U256::from(0x5000_0000u64 + i)));
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let root_of = |base: &QmdbCompatTree, ops: &QmdbOps| {
+            let mut tree = base.try_clone().expect("clone");
+            tree.apply_ops_phased(ops).expect("apply").0
+        };
+        for (index, live, shard_count, batches, per) in
+            [(false, false, 16usize, 6u64, 4_000u64), (true, false, 16, 6, 4_000), (true, true, 16, 6, 4_000), (false, false, 64, 3, 12), (true, false, 4, 2, 30)]
+        {
+            for caller_in in [None, Some(true), Some(false)] {
+                let shards = OutputShards::with_index_live(addr(1), (batches * per * 2) as usize, shard_count, index, live);
+                let shared = per / 2 + 1;
+                let mut with_storage = Vec::new();
+                for batch_no in 0..batches {
+                    let mut builder = BundleState::builder(1..=1);
+                    for _ in 0..per / 4 + 1 {
+                        // Shared by every batch: conflicts in index mode.
+                        let account = wide(rand() % shared);
+                        builder = builder
+                            .state_original_account_info(account, info(0, 1_000_000))
+                            .state_present_account_info(account, info(0, 1_000_000 + rand() % 100));
+                    }
+                    for i in 0..per {
+                        let account = wide(1_000_000 + batch_no * per + i);
+                        builder = builder
+                            .state_original_account_info(account, info(i % 3, 5_000))
+                            .state_present_account_info(account, info(i % 3 + 1, 4_000 + rand() % 999));
+                        if i % 9 == 0 {
+                            let slots = (0..1 + rand() % 4).map(|slot| {
+                                let to = if rand() % 3 == 0 { U256::ZERO } else { U256::from(rand()) };
+                                (U256::from(slot), (U256::from(slot + 1), to))
+                            });
+                            builder = builder.state_storage(account, slots.collect());
+                            with_storage.push(account);
+                        }
+                    }
+                    if caller_in == Some(true) && batch_no == 0 {
+                        builder = builder.state_present_account_info(PRAGUE_SYSTEM_CALLER, info(3, 0));
+                    }
+                    shards.add(builder.build());
+                }
+                let frozen = shards.freeze();
+                // The residual: shard accounts changed again (one with storage
+                // of its own over the shard's), accounts only it wrote, a
+                // destroyed one, the caller.
+                let mut residual = BundleState::builder(1..=1);
+                for k in 0..5u64 {
+                    let again = wide(rand() % shared);
+                    residual = residual.state_original_account_info(again, info(0, 1_000_000)).state_present_account_info(again, info(7, k));
+                    residual = residual.state_present_account_info(wide(50_000_000 + k), info(0, 3 + k));
+                }
+                if let Some(&account) = with_storage.first() {
+                    residual = residual
+                        .state_present_account_info(account, info(9, 9))
+                        .state_storage(account, [(U256::ZERO, (U256::from(1), U256::ZERO)), (U256::from(77), (U256::ZERO, U256::from(5)))].into_iter().collect());
+                }
+                if caller_in == Some(false) {
+                    residual = residual.state_present_account_info(PRAGUE_SYSTEM_CALLER, info(3, 0));
+                }
+                let mut residual = residual.build();
+                residual.state.insert(
+                    wide(60_000_000),
+                    BundleAccount::new(Some(info(1, 1)), None, Default::default(), reth_trie::bundle_state::AccountStatus::Destroyed),
+                );
+                let overlaps = frozen.overlaps(&residual);
+                assert!(!overlaps.is_empty(), "the residual changes shard accounts again");
+                let view = frozen.view(&residual, &overlaps);
+                // What the root job hands the finish (`payload.rs`).
+                let replaced: Vec<(&Address, &BundleAccount)> =
+                    residual.state.keys().filter_map(|address| frozen.get(address).map(|account| (address, account))).collect();
+                let newer: Vec<(&Address, &BundleAccount)> = residual
+                    .state
+                    .iter()
+                    .filter(|(address, _)| !frozen.holds(address))
+                    .chain(overlaps.iter().map(|(address, account)| (address, account)))
+                    .collect();
+                let empty = BundleState::default();
+                let label = format!("index {index} live {live} shards {shard_count} x {per}, caller {caller_in:?}");
+                for prague in [false, true] {
+                    let whole = sorted_operations_from_accounts(&view, prague);
+                    let current = operations_ahead(&frozen.view(&empty, &[]), prague).finish(&replaced, &newer, prague);
+                    let room = crate::payload::ops_room_for(&frozen, &residual);
+                    for room in [room, OpsRoom::default()] {
+                        let by_parts = operations_ahead_by_parts(
+                            frozen.final_parts(),
+                            |part, f| frozen.for_each_final_in(part, f),
+                            prague,
+                            room,
+                        )
+                        .finish_in_place(&replaced, &newer, prague);
+                        assert!(by_parts.is_sorted(), "{label}, prague {prague}");
+                        assert_eq!(by_parts, current, "{label}, prague {prague}: per shard against the view's");
+                    }
+                    assert_eq!(current, whole, "{label}, prague {prague}: the view's against the whole");
+                    // One tree holding every key, then each block on a copy.
+                    let mut base = QmdbCompatTree::new();
+                    let mut seeded = QmdbOps::new();
+                    for (key, _) in whole.iter() {
+                        seeded.push(*key, Some(&[1]));
+                    }
+                    seeded.sort();
+                    base.apply_ops_phased(&seeded).expect("seed");
+                    let by_parts = operations_ahead_by_parts(frozen.final_parts(), |part, f| frozen.for_each_final_in(part, f), prague, OpsRoom::default())
+                        .finish_in_place(&replaced, &newer, prague);
+                    let root = root_of(&base, &by_parts);
+                    assert_eq!(root, root_of(&base, &current), "{label}, prague {prague}: root");
+                    assert_eq!(root, root_of(&base, &whole), "{label}, prague {prague}: root");
+                }
+            }
+        }
+    }
+
     /// The merge with its two halves at once is
     /// the same bundle as the merge one half after the other -- accounts,
     /// sizes, contracts and the sorted revert set -- in both modes, at a size

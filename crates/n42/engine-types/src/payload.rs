@@ -821,12 +821,43 @@ pub fn root_leaves_never_ahead() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_ROOT_LEAVES_NEVER_AHEAD", false))
 }
 
+/// `N42_ROOT_OPS_PER_SHARD=1` (docs/KNOBS.md), with [`root_ops_ahead`]: the
+/// operations encoded ahead are encoded a part of the frozen output at a
+/// time on the pool (`n42_qmdb_reth::operations_ahead_by_parts` over
+/// `FrozenShards::for_each_final_in`), without first listing every account in
+/// one vector (`FrozenShards::view`, ~3.5 ms serial at 147,000 accounts), and
+/// with room in the arena for the residual's operations, which the root job's
+/// finish then merges in place (`OpsAhead::finish_in_place`: no second span
+/// vector, no reallocation of the values). The same operations and root.
+/// Off by default.
+pub fn root_ops_per_shard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_ROOT_OPS_PER_SHARD", false))
+}
+
 /// Whether the root job's apply hashes the leaves itself (no hashes taken
 /// before the gate): the gate was open at the operations
 /// ([`root_leaves_if_gated`]), or the hashing is never done ahead
 /// ([`root_leaves_never_ahead`]).
 fn hash_leaves_in_apply(at_ops: GateAtOps, never_ahead: bool) -> bool {
     at_ops == GateAtOps::Open || never_ahead
+}
+
+/// The room [`root_ops_per_shard`] keeps in the operations encoded ahead
+/// for the finish's: every account the residual wrote, with its storage and
+/// the storage the output holds for it (an overlapping account is encoded
+/// with both), and the system caller's leaf. An upper bound: the finish
+/// never reallocates.
+pub(crate) fn ops_room_for(
+    shards: &crate::output_shards::FrozenShards,
+    residual: &reth_trie::bundle_state::BundleState,
+) -> n42_qmdb_reth::OpsRoom {
+    let slots = residual
+        .state
+        .iter()
+        .map(|(address, account)| account.storage.len() + shards.get(address).map_or(0, |held| held.storage.len()))
+        .sum();
+    n42_qmdb_reth::OpsRoom::for_accounts(residual.state.len(), slots)
 }
 
 /// Where the gate stood when the root job's operations were done
@@ -3203,11 +3234,26 @@ where
                 if root_ops_ahead() {
                     let shards = Arc::clone(&frozen);
                     let prague = n42_qmdb_reth::system_caller_leaf_at(&*chain_spec, attributes.timestamp);
+                    let per_shard = root_ops_per_shard().then(|| Arc::clone(&residual));
                     let spawned = std::thread::Builder::new().name("n42-ops-ahead".into()).spawn(move || {
                         n42_core_layout::enter(n42_core_layout::Set::Critical);
-                        let empty = reth_trie::bundle_state::BundleState::default();
-                        let accounts = shards.view(&empty, &[]);
-                        let ahead = crate::parallel_common::on_root_ahead_pool(|| n42_qmdb_reth::operations_ahead(&accounts, prague));
+                        // `N42_ROOT_OPS_PER_SHARD`: a part of the output at a
+                        // time, with room for the residual's operations.
+                        let ahead = if let Some(residual) = per_shard {
+                            let room = ops_room_for(&shards, &residual.state);
+                            crate::parallel_common::on_root_ahead_pool(|| {
+                                n42_qmdb_reth::operations_ahead_by_parts(
+                                    shards.final_parts(),
+                                    |part, f| shards.for_each_final_in(part, f),
+                                    prague,
+                                    room,
+                                )
+                            })
+                        } else {
+                            let empty = reth_trie::bundle_state::BundleState::default();
+                            let accounts = shards.view(&empty, &[]);
+                            crate::parallel_common::on_root_ahead_pool(|| n42_qmdb_reth::operations_ahead(&accounts, prague))
+                        };
                         (ahead, std::time::Instant::now())
                     });
                     match spawned {
@@ -3538,6 +3584,7 @@ where
                 let before_gate = root_ops_before_gate();
                 let leaves_if_gated = before_gate && root_leaves_if_gated();
                 let never_ahead = before_gate && root_leaves_never_ahead();
+                let finish_in_place = root_ops_per_shard();
                 let file_as = root_file_in_return().then_some((block_hash, block_number));
                 let (gate_open, gate) = std::sync::mpsc::sync_channel::<()>(1);
                 let root_body = move || {
@@ -3569,7 +3616,13 @@ where
                             concat_us: 0,
                             sort_us: ahead.sort_us,
                         };
-                        let ops = crate::parallel_common::on_root_ahead_pool(|| ahead.finish(&replaced, &newer, prague));
+                        let ops = crate::parallel_common::on_root_ahead_pool(|| {
+                            if finish_in_place {
+                                ahead.finish_in_place(&replaced, &newer, prague)
+                            } else {
+                                ahead.finish(&replaced, &newer, prague)
+                            }
+                        });
                         Some((
                             ops,
                             split,

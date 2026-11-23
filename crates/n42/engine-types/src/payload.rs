@@ -807,6 +807,28 @@ pub fn root_leaves_if_gated() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_ROOT_LEAVES_IF_GATED", false))
 }
 
+/// `N42_ROOT_LEAVES_NEVER_AHEAD=1` (docs/KNOBS.md), with
+/// [`root_ops_before_gate`]: the leaf hashes are never taken before the gate.
+/// The operations are only sorted there, and the apply hashes the leaves
+/// beside its slot lookups, whether the gate was open at the operations or
+/// not. Measured (FVGa/FVGb), the hashing ahead ran on the starved
+/// background pool for ~8 ms, and in about half the blocks the gate opened
+/// during it and the apply waited for it (7.1 ms mean), while the hashing in
+/// the apply costs ~1.3 ms more there. The same tree and root either way.
+/// Off by default.
+pub fn root_leaves_never_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_ROOT_LEAVES_NEVER_AHEAD", false))
+}
+
+/// Whether the root job's apply hashes the leaves itself (no hashes taken
+/// before the gate): the gate was open at the operations
+/// ([`root_leaves_if_gated`]), or the hashing is never done ahead
+/// ([`root_leaves_never_ahead`]).
+fn hash_leaves_in_apply(at_ops: GateAtOps, never_ahead: bool) -> bool {
+    at_ops == GateAtOps::Open || never_ahead
+}
+
 /// Where the gate stood when the root job's operations were done
 /// ([`root_leaves_if_gated`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3515,6 +3537,7 @@ where
                 // rename below and waits on `gate` only for the apply.
                 let before_gate = root_ops_before_gate();
                 let leaves_if_gated = before_gate && root_leaves_if_gated();
+                let never_ahead = before_gate && root_leaves_never_ahead();
                 let file_as = root_file_in_return().then_some((block_hash, block_number));
                 let (gate_open, gate) = std::sync::mpsc::sync_channel::<()>(1);
                 let root_body = move || {
@@ -3570,11 +3593,13 @@ where
                     // of it reads the parent's tree or fields.
                     // `N42_ROOT_LEAVES_IF_GATED`: a gate already open leaves
                     // the hashing to the apply (beside its lookups).
+                    // `N42_ROOT_LEAVES_NEVER_AHEAD`: so does a shut one.
                     let at_ops = if before_gate { gate_at_ops(&gate, leaves_if_gated) } else { GateAtOps::Shut };
                     if at_ops == GateAtOps::Closed {
                         return None;
                     }
-                    let hash_in_apply = at_ops == GateAtOps::Open;
+                    let gate_taken = at_ops == GateAtOps::Open;
+                    let hash_in_apply = before_gate && hash_leaves_in_apply(at_ops, never_ahead);
                     ahead_use.hash_in_apply = hash_in_apply;
                     let (ops, leaves) = if hash_in_apply {
                         let mut ops = ops;
@@ -3591,7 +3616,7 @@ where
                         let head_done = std::time::Instant::now();
                         // The rename failed (its sender dropped): no apply.
                         // An open gate's message was taken above.
-                        if !hash_in_apply {
+                        if !gate_taken {
                             gate.recv().ok()?;
                         }
                         let opened = std::time::Instant::now();
@@ -6082,6 +6107,31 @@ mod includability_tests {
         open.send(()).expect("send");
         assert_eq!(gate_at_ops(&gate, false), GateAtOps::Shut);
         assert!(gate.recv().is_ok(), "knob off: the wait still finds the message");
+    }
+
+    /// `N42_ROOT_LEAVES_NEVER_AHEAD`: the apply hashes the leaves with the
+    /// gate shut (its message then left for the wait) and with it open (taken
+    /// at the operations), with and without `N42_ROOT_LEAVES_IF_GATED`'s look;
+    /// with the knob off only an open gate does.
+    #[test]
+    fn never_ahead_leaves_the_hashing_to_the_apply_whatever_the_gate() {
+        for look in [false, true] {
+            // Shut at the operations.
+            let (open, gate) = std::sync::mpsc::sync_channel::<()>(1);
+            let at_ops = gate_at_ops(&gate, look);
+            assert_eq!(at_ops, GateAtOps::Shut);
+            assert!(hash_leaves_in_apply(at_ops, true), "look {look}: shut, never ahead");
+            assert!(!hash_leaves_in_apply(at_ops, false), "look {look}: shut, knob off: hashed ahead");
+            open.send(()).expect("send");
+            assert!(gate.recv().is_ok(), "look {look}: not taken, the wait finds the message");
+            // Open at the operations.
+            let (open, gate) = std::sync::mpsc::sync_channel::<()>(1);
+            open.send(()).expect("send");
+            let at_ops = gate_at_ops(&gate, look);
+            assert!(hash_leaves_in_apply(at_ops, true), "look {look}: open, never ahead");
+            assert_eq!(hash_leaves_in_apply(at_ops, false), look, "look {look}: open, knob off: only if taken");
+            assert_eq!(gate.try_recv().is_ok(), !look, "look {look}: taken only when looked at");
+        }
     }
 
 

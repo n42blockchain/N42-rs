@@ -3601,10 +3601,19 @@ where
                     } else {
                         spawned
                     };
-                    let options = n42_qmdb_reth::ComputeOptions { pre_leaves: leaves, hash_in_apply, file_as };
-                    let prepared = crate::parallel_common::on_leader_root_pool(|| {
-                        qmdb_job.compute_operations_with(parent_sealed, ops, options)
-                    });
+                    // Only the apply goes to the root pool
+                    // (`N42_LEADER_ROOT_POOL`); the call, its wait for a
+                    // leased tree and its filing stay on this thread. The
+                    // whole call on the pool froze FVJb: a sibling root's
+                    // call ran under the leased apply's join and waited
+                    // there for the tree that apply held.
+                    let options = n42_qmdb_reth::ComputeOptions {
+                        pre_leaves: leaves,
+                        hash_in_apply,
+                        file_as,
+                        apply_pool: crate::parallel_common::leader_root_pool(),
+                    };
+                    let prepared = qmdb_job.compute_operations_with(parent_sealed, ops, options);
                     ahead_use.filed_in_return = matches!(prepared, Ok(n42_qmdb_reth::ComputedRoot::Filed(_)));
                     let ended = std::time::Instant::now();
                     // The operations' phase is its own length whichever side

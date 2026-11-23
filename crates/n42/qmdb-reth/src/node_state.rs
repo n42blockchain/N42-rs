@@ -836,6 +836,8 @@ struct Inner {
     compaction_phases: Mutex<[u64; 5]>,
     /// Signalled (with the forest's mutex) when a leased tree comes back.
     tree_back: std::sync::Condvar,
+    /// Who has the tree out, while it is leased (the tree wait's watchdog).
+    lease_holder: Mutex<Option<LeaseHolder>>,
     /// Run once inside the next lease, just before its computation, on the
     /// computing thread: a test's way to act while the tree is out.
     #[cfg(test)]
@@ -942,12 +944,54 @@ fn remove_file_logged(path: impl AsRef<Path>) {
 /// (`forest lock waited` / `forest lock held`, with the holder's label).
 pub const FOREST_LOCK_WARN_MS: u64 = 20;
 
+/// A taker waiting for a leased tree ([`QmdbNodeState::lock_as`]) longer
+/// than this is logged at WARN with the lease's holder, once, and then every
+/// [`TREE_WAIT_WARN_EVERY`] while it still waits. It still waits: the line
+/// only names who has the tree out, so a lease that never comes back is
+/// visible in the log instead of a silent freeze.
+const TREE_WAIT_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often a tree wait past [`TREE_WAIT_WARN_AFTER`] is logged again.
+const TREE_WAIT_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The entry file's watchdog line: a wait for its off-lock writes
+/// (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`) has lasted `waited`; `writes_out` are
+/// still out, and some write has been out without a break for `out_for`.
+/// Inside a leased root's apply this is a lease that cannot come back until
+/// the write lands.
+fn warn_in_flight_wait(waited: std::time::Duration, writes_out: usize, out_for: Option<std::time::Duration>) {
+    let thread = std::thread::current();
+    warn!(
+        target: "n42.qmdb",
+        waited_ms = waited.as_millis() as u64,
+        writes_out,
+        out_ms = out_for.map(|out| out.as_millis() as u64),
+        waiter_thread = thread.name().unwrap_or("?"),
+        waiter_rayon_worker = ?rayon::current_thread_index(),
+        "still waiting for the entry file's off-lock write to land",
+    );
+}
+
 /// Runs a root's apply on `pool` when one is given, else here.
 fn on_apply_pool<R: Send>(pool: Option<&rayon::ThreadPool>, apply: impl FnOnce() -> R + Send) -> R {
     match pool {
         Some(pool) => pool.install(apply),
         None => apply(),
     }
+}
+
+/// Who has the tree out on a lease ([`QmdbNodeState::with_leased_root`]):
+/// recorded at the lease, cleared at its return, read only by the tree
+/// wait's watchdog.
+#[derive(Debug, Clone, Copy)]
+struct LeaseHolder {
+    label: &'static str,
+    /// The block the root is for (the parent's hash for a producer's root).
+    key: B256,
+    parent: B256,
+    leased_at: std::time::Instant,
+    /// The leasing thread's rayon pool index, when it is a pool worker.
+    rayon_worker: Option<usize>,
 }
 
 /// How many roots' splits [`QmdbNodeState::take_root_split`] can still find.
@@ -1393,6 +1437,7 @@ impl QmdbNodeState {
     /// [`Self::new`] with the entry file on or off regardless of the
     /// environment (tests run both in one process).
     pub fn new_with_entry_file(chain: Arc<ChainSpec>, dir: impl Into<PathBuf>, entry_file: bool) -> Self {
+        n42_twig_core::entry_store::set_in_flight_wait_reporter(warn_in_flight_wait);
         Self {
             inner: Arc::new(Inner {
                 forest: Mutex::new(None),
@@ -1425,6 +1470,7 @@ impl QmdbNodeState {
                 compaction_ms_total: std::sync::atomic::AtomicU64::new(0),
                 compaction_phases: Mutex::new([0; 5]),
                 tree_back: std::sync::Condvar::new(),
+                lease_holder: Mutex::new(None),
                 #[cfg(test)]
                 during_lease: Mutex::new(None),
                 compute_offlock: std::sync::atomic::AtomicBool::new(compute_offlock_env()),
@@ -2214,8 +2260,59 @@ impl QmdbNodeState {
             return (guard, held_by);
         }
         self.inner.tree_waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let guard = self.inner.tree_back.wait_while(guard, leased).unwrap_or_else(|poisoned| poisoned_forest_guard(poisoned, label));
-        (guard, "tree_lease")
+        // Waits as long as it takes; past `TREE_WAIT_WARN_AFTER` each
+        // timeout only logs who has the tree out and waits again.
+        let started = std::time::Instant::now();
+        let mut warn_at = TREE_WAIT_WARN_AFTER;
+        loop {
+            let left = warn_at.saturating_sub(started.elapsed());
+            let (back, timed_out) = match self.inner.tree_back.wait_timeout_while(guard, left, leased) {
+                Ok((back, result)) => (back, result.timed_out()),
+                Err(poisoned) => {
+                    let (back, result) = poisoned.into_inner();
+                    (poisoned_forest_guard(std::sync::PoisonError::new(back), label), result.timed_out())
+                }
+            };
+            guard = back;
+            if !timed_out || !leased(&mut guard) {
+                return (guard, "tree_lease");
+            }
+            self.warn_tree_wait(label, started.elapsed());
+            warn_at += TREE_WAIT_WARN_EVERY;
+        }
+    }
+
+    /// The tree wait's watchdog line: `label` has waited `waited` for a
+    /// leased tree; the lease's holder, its block and parent and how long
+    /// the tree has been out are named.
+    fn warn_tree_wait(&self, label: &'static str, waited: std::time::Duration) {
+        let holder = *self.inner.lease_holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiter_thread = std::thread::current();
+        let waiter_thread = waiter_thread.name().unwrap_or("?");
+        let waiter_rayon_worker = rayon::current_thread_index();
+        match holder {
+            Some(holder) => warn!(
+                target: "n42.qmdb",
+                label,
+                waited_ms = waited.as_millis() as u64,
+                waiter_thread,
+                ?waiter_rayon_worker,
+                holder = holder.label,
+                holder_block = %holder.key,
+                holder_parent = %holder.parent,
+                leased_ms = holder.leased_at.elapsed().as_millis() as u64,
+                holder_rayon_worker = ?holder.rayon_worker,
+                "still waiting for the leased QMDB tree",
+            ),
+            None => warn!(
+                target: "n42.qmdb",
+                label,
+                waited_ms = waited.as_millis() as u64,
+                waiter_thread,
+                ?waiter_rayon_worker,
+                "still waiting for the leased QMDB tree; no lease holder recorded",
+            ),
+        }
     }
 
     /// The bookkeeping of a lock just taken: the wait is logged, the holder
@@ -2447,6 +2544,8 @@ impl QmdbNodeState {
         split.leaves_ahead = leaves.is_some();
         let mut lease = forest.lease_tree(parent)?;
         let leased_at = std::time::Instant::now();
+        *self.inner.lease_holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(LeaseHolder { label, key, parent, leased_at, rayon_worker: rayon::current_thread_index() });
         drop(guard);
         // Only the apply goes to `apply_pool`: nothing that waits for the
         // tree or the lock runs there (`ComputeOptions::apply_pool`).
@@ -2458,6 +2557,7 @@ impl QmdbNodeState {
             }))
         });
         let mut guard = self.lock_as("lease_return");
+        *self.inner.lease_holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.inner.occupancy.hold("tree_lease", leased_at.elapsed());
         split.lock_wait_ms += guard.waited_ms;
         let Some(forest) = guard.as_mut() else { return Err(NodeStateError::Uninitialised) };

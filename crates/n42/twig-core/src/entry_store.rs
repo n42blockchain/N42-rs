@@ -707,6 +707,32 @@ impl Drop for LogFile {
 pub(crate) struct InFlight {
     state: std::sync::Mutex<(usize, Option<u64>)>,
     idle: std::sync::Condvar,
+    /// Since when some write has been out without a break: set when the
+    /// count leaves zero (the watchdog's line).
+    out_since: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// What a wait for the off-lock writes past [`IN_FLIGHT_WARN_AFTER`]
+/// reports: how long it has waited, how many writes are out, and how long
+/// some write has been out without a break.
+pub type InFlightWaitReporter = fn(waited: std::time::Duration, writes_out: usize, out_for: Option<std::time::Duration>);
+
+/// Where a long [`InFlight::wait_idle`] is reported (this crate logs
+/// nothing itself); set once by the node ([`set_in_flight_wait_reporter`]).
+static IN_FLIGHT_WAIT_REPORTER: std::sync::OnceLock<InFlightWaitReporter> = std::sync::OnceLock::new();
+
+/// A wait for the off-lock writes longer than this is reported, once, and
+/// then every [`IN_FLIGHT_WARN_EVERY`] while it still waits. It still waits.
+const IN_FLIGHT_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often a wait past [`IN_FLIGHT_WARN_AFTER`] is reported again.
+const IN_FLIGHT_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Sets where a wait for the entry file's off-lock writes that has lasted
+/// over two seconds is reported (`N42_QMDB_ENTRY_FLUSH_OFFLOCK`). The first
+/// call wins; nothing is reported without one.
+pub fn set_in_flight_wait_reporter(reporter: InFlightWaitReporter) {
+    let _ = IN_FLIGHT_WAIT_REPORTER.set(reporter);
 }
 
 impl InFlight {
@@ -715,7 +741,11 @@ impl InFlight {
     }
 
     fn begin(&self) {
-        self.lock().0 += 1;
+        let mut state = self.lock();
+        if state.0 == 0 {
+            *self.out_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+        }
+        state.0 += 1;
     }
 
     /// One write is done; `failed_at` is its offset when it did not land.
@@ -731,10 +761,27 @@ impl InFlight {
     }
 
     /// Waits until no write is out; takes the lowest failed offset.
+    ///
+    /// A wait past [`IN_FLIGHT_WARN_AFTER`] is reported (then every
+    /// [`IN_FLIGHT_WARN_EVERY`]) to the reporter the node set, and goes on.
     fn wait_idle(&self) -> Option<u64> {
         let mut state = self.lock();
+        if state.0 == 0 {
+            return state.1.take();
+        }
+        let started = std::time::Instant::now();
+        let mut warn_at = IN_FLIGHT_WARN_AFTER;
         while state.0 > 0 {
-            state = self.idle.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+            let left = warn_at.saturating_sub(started.elapsed());
+            let (back, result) = self.idle.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = back;
+            if result.timed_out() && state.0 > 0 {
+                if let Some(report) = IN_FLIGHT_WAIT_REPORTER.get() {
+                    let since = *self.out_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    report(started.elapsed(), state.0, since.map(|since| since.elapsed()));
+                }
+                warn_at += IN_FLIGHT_WARN_EVERY;
+            }
         }
         state.1.take()
     }

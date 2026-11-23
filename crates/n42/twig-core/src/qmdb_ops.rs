@@ -194,12 +194,97 @@ impl QmdbOps {
         self
     }
 
+    /// [`Self::merge_sorted`] in place: the same arena -- spans and value
+    /// bytes -- without building a second span vector or reallocating the
+    /// values when the capacity is there ([`Self::concat_reserving`]). The
+    /// dropped keys are compacted out run by run (a `memmove` a run), then
+    /// `other`'s spans are moved in from the back, each placed after `self`'s
+    /// keys at or below its own (where the one-pass merge puts it). With an
+    /// input out of order it is [`Self::merge_sorted`] itself.
+    pub fn merge_sorted_in_place(&mut self, other: Self, dropped: &[Hash]) {
+        if !(self.is_sorted() && other.is_sorted() && dropped.is_sorted()) {
+            let mine = std::mem::take(self);
+            *self = mine.merge_sorted(other, dropped);
+            return;
+        }
+        self.identity.take();
+        let base = self.values.len();
+        self.values.extend_from_slice(&other.values);
+        // Out with the dropped keys: every run between two dropped ranges
+        // moved down once.
+        let n = self.ops.len();
+        let (mut read, mut write) = (0usize, 0usize);
+        for key in dropped {
+            let from = read + self.ops[read..].partition_point(|op| op.key < *key);
+            let to = from + self.ops[from..].partition_point(|op| op.key == *key);
+            if from == to {
+                continue;
+            }
+            if write != read {
+                self.ops.copy_within(read..from, write);
+            }
+            write += from - read;
+            read = to;
+        }
+        if write != read {
+            self.ops.copy_within(read..n, write);
+        }
+        self.ops.truncate(write + (n - read));
+        // In with theirs, from the back: each of `self`'s runs moves up by
+        // the number of their spans still to be placed below it.
+        // Their spans are kept apart (the room at the end is overwritten by
+        // the runs moving up); the room itself is filled with copies of them.
+        let theirs: Vec<OpSpan> = other.ops.iter().map(|op| OpSpan { start: op.start + base, ..*op }).collect();
+        let mine = self.ops.len();
+        self.ops.extend_from_slice(&theirs);
+        let (mut read, mut write) = (mine, self.ops.len());
+        for theirs in theirs.iter().rev() {
+            // `write - read` is the number of their spans still to place.
+            let theirs = *theirs;
+            let at = self.ops[..read].partition_point(|op| op.key <= theirs.key);
+            let run = read - at;
+            if run > 0 {
+                self.ops.copy_within(at..read, write - run);
+            }
+            write -= run + 1;
+            read = at;
+            self.ops[write] = theirs;
+        }
+        self.sorted = true;
+    }
+
+    /// [`Self::concat`] with room for `extra_ops` more operations whose
+    /// values total `extra_bytes`: a later [`Self::merge_sorted_in_place`]
+    /// of that size appends without reallocating. The same operations.
+    pub fn concat_reserving(pieces: Vec<Self>, extra_ops: usize, extra_bytes: usize) -> Self {
+        let ops = pieces.iter().map(Self::len).sum::<usize>();
+        let bytes = pieces.iter().map(Self::value_bytes).sum::<usize>();
+        #[cfg(feature = "rayon")]
+        if ops >= PARALLEL_MIN && pieces.len() > 1 {
+            return Self::concat_parallel_into(&pieces, ops, bytes, extra_ops, extra_bytes);
+        }
+        let mut out = Self::with_capacity(ops + extra_ops, bytes + extra_bytes);
+        for piece in pieces {
+            let base = out.values.len();
+            out.values.extend_from_slice(&piece.values);
+            out.ops.extend(piece.ops.iter().map(|op| OpSpan { start: op.start + base, ..*op }));
+        }
+        out
+    }
+
     /// [`Self::concat`] on the pool: every piece's values and spans copied
     /// to their places beside the others'. The same arena as the serial join.
     #[cfg(feature = "rayon")]
     fn concat_parallel(pieces: &[Self], ops: usize, bytes: usize) -> Self {
+        Self::concat_parallel_into(pieces, ops, bytes, 0, 0)
+    }
+
+    /// [`Self::concat_parallel`] into an arena with room for `extra_ops`
+    /// and `extra_bytes` more ([`Self::concat_reserving`]).
+    #[cfg(feature = "rayon")]
+    fn concat_parallel_into(pieces: &[Self], ops: usize, bytes: usize, extra_ops: usize, extra_bytes: usize) -> Self {
         use rayon::prelude::*;
-        let mut out = Self::with_capacity(ops, bytes);
+        let mut out = Self::with_capacity(ops + extra_ops, bytes + extra_bytes);
         {
             let mut spans = &mut out.ops.spare_capacity_mut()[..ops];
             let mut values = &mut out.values.spare_capacity_mut()[..bytes];
@@ -391,7 +476,8 @@ fn bucket_sort(ops: &mut Vec<OpSpan>) {
         }
     }
     bounds[BUCKETS] = n;
-    let mut out: Vec<OpSpan> = Vec::with_capacity(n);
+    // The input's room is kept (`QmdbOps::concat_reserving`).
+    let mut out: Vec<OpSpan> = Vec::with_capacity(ops.capacity().max(n));
     let dst = SpanPtr(out.as_mut_ptr());
     ops.par_chunks(SPAN_CHUNK).zip(starts.into_par_iter()).for_each(|(chunk, mut next)| {
         for op in chunk {
@@ -634,6 +720,77 @@ mod tests {
                     (serial_spans.iter().map(|op| (op.key, op.start, op.len)).collect(), serial_values),
                     "merge of {pieces} x {per} with {theirs_n}, dropping every {drop_every}"
                 );
+            }
+        }
+    }
+
+    /// `merge_sorted_in_place` leaves the arena `merge_sorted` leaves, span
+    /// for span and byte for byte: random sets (serial and pool sizes),
+    /// dropped keys that are there, are not, repeat, and are given again by
+    /// `theirs`; their keys equal to kept ones of `mine` (the tie order),
+    /// repeated among themselves, below and above every key; empty sides; and
+    /// an unsorted input (the fallback). With the room reserved by
+    /// `concat_reserving`, neither vector is reallocated.
+    #[test]
+    fn the_in_place_merge_equals_the_merge() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for (pieces, per) in [(1usize, 0usize), (1, 1), (3, 50), (5, 8_000), (24, 2_000)] {
+            for (theirs_n, drop_every, ties) in
+                [(0usize, 0usize, false), (0, 3, false), (4, 0, true), (7, 1000, true), (300, 17, true), (5_000, 2, false)]
+            {
+                let parts: Vec<QmdbOps> = (0..pieces).map(|_| random_ops(&mut rng, per)).collect();
+                let plain = QmdbOps::concat(parts.clone());
+                let mut theirs = random_ops(&mut rng, theirs_n);
+                let mut sorted = plain.clone();
+                sorted.sort();
+                let mut dropped: Vec<Hash> = Vec::new();
+                for (i, op) in sorted.ops.iter().enumerate() {
+                    if drop_every != 0 && i % drop_every == 0 {
+                        dropped.push(op.key);
+                        if i % 3 == 0 {
+                            dropped.push(op.key);
+                        }
+                        if i % 2 == 0 {
+                            theirs.push(op.key, Some(&[7, 7]));
+                        }
+                    } else if ties && i % 41 == 5 {
+                        // A key both sides hold and nobody drops.
+                        theirs.push(op.key, Some(&[9]));
+                    }
+                }
+                if ties {
+                    let twice = rng.key();
+                    theirs.push(twice, Some(&[1]));
+                    theirs.push(twice, None);
+                }
+                dropped.extend([[0u8; 32], [0xFF; 32], rng.key()]);
+                theirs.push([0u8; 32], Some(&[1]));
+                theirs.push([0xFF; 32], None);
+                dropped.sort_unstable();
+                theirs.sort();
+                let extra_bytes = theirs.value_bytes();
+                let label = format!("{pieces} x {per}, {theirs_n} theirs, drop every {drop_every}, ties {ties}");
+                let expected = sorted.clone().merge_sorted(theirs.clone(), &dropped);
+
+                let mut reserved = QmdbOps::concat_reserving(parts, theirs.len(), extra_bytes);
+                assert_eq!(arena(&reserved), arena(&plain), "{label}: the reserving join");
+                reserved.sort();
+                let (ops_at, values_at) = (reserved.ops.as_ptr(), reserved.values.as_ptr());
+                reserved.merge_sorted_in_place(theirs.clone(), &dropped);
+                assert!(reserved.is_sorted() && reserved.ops.is_sorted_by_key(|op| op.key), "{label}");
+                assert_eq!(arena(&reserved), arena(&expected), "{label}: in place");
+                assert_eq!(reserved, expected);
+                assert_eq!(reserved.ops.as_ptr(), ops_at, "{label}: spans not reallocated");
+                assert_eq!(reserved.values.as_ptr(), values_at, "{label}: values not reallocated");
+
+                let mut unreserved = sorted.clone();
+                unreserved.merge_sorted_in_place(theirs.clone(), &dropped);
+                assert_eq!(arena(&unreserved), arena(&expected), "{label}: without the room");
+
+                // Out of order: the merge itself.
+                let mut unsorted = plain.clone();
+                unsorted.merge_sorted_in_place(theirs.clone(), &dropped);
+                assert_eq!(arena(&unsorted), arena(&plain.clone().merge_sorted(theirs, &dropped)), "{label}: unsorted");
             }
         }
     }

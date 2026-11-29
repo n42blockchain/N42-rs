@@ -1349,9 +1349,12 @@ denote the same integer; `bool` is one byte 0/1; `str` is a one-byte length then
 their fixed length (a wrong length refuses the genesis). The digest is computed from the fields as written in
 the file, with no client default applied: every field the table names MUST be present explicitly, and a genesis
 that omits one (an unset fork time included) is refused before any digest is computed, so an explicit 0 and an
-omitted field can never meet. Only the notation is normalised: a JSON number, a decimal string and a hex string
-of the same integer encode the same (gov5's comment, 2026-11-29: otherwise a client whose default differs would
-pass the check on a file that omits the field).
+omitted field can never meet (gov5's comment, 2026-11-29: otherwise a client whose default differs would pass
+the check on a file that omits the field). Order of checks (n42-26's comment): P4 runs first (closed key list,
+each field's JSON type, A8's reward rules), and the digest is computed only on a P4-valid config, so two clients
+never agree on a digest while disagreeing on whether the genesis loads; the reference script's acceptance of
+either a number or a string is a convenience, not a looser P4. Then `extraData` MUST be exactly 32 bytes equal to
+the digest; empty, any other length, or another value refuses the start, before any datadir is initialised.
 
 | # | Field | Encoding |
 |---|---|---|
@@ -1382,7 +1385,11 @@ encoding is 779 bytes and the digests are distinct: mxa1 `0x062330ca…a358`, mx
 
 Vector and schedule. New vector V12: the encoding and digest of the standard genesis and of variants that each
 change one field, and refused geneses (empty `extraData`, a digest of another configuration, an unknown version,
-a `blobSchedule` with an extra key). Every Profile-1 genesis hash moves: V1/V8 and the matrix geneses are
+a `blobSchedule` with an extra key, `extraData` of 31 or 33 bytes). Cross-check value, computed independently
+by n42-rs and n42-26 from the script: genesis-mxa1.json encodes to 779 bytes, digest
+`0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358`. The top-level genesis fields (timestamp,
+gasLimit, baseFeePerGas, difficulty, mixHash, nonce, coinbase) are header fields and the alloc is in `stateRoot`,
+so the genesis hash binds them already; they are not repeated in the digest. Every Profile-1 genesis hash moves: V1/V8 and the matrix geneses are
 regenerated **after the current matrix** (no genesis change mid-matrix), then one mixed round. Until then the
 interim rule of v1.3 item 12 holds: every client checks the genesis file sha256 and logs the parsed epochLength.
 Rejected: a digest in the status handshake only (checks direct peers only, binds no signature, QC or fetched
@@ -1420,3 +1427,12 @@ Rule.
    and gap 1 disappears because switching needs a proof object, not a timing fact.
 3. The fixed-length view epochs of A18 (leader schedule, committee pool, the AM32 clamp) are unchanged. The
    Profile-2 amendment must either keep them separate from the set epochs or merge the two, and say which.
+4. The Profile-2 amendment must also cover (n42-26's review, 2026-11-29):
+   - catch-up sync: a node syncing from genesis verifies each epoch's certificates against that epoch's set, so
+     the fetch protocol serves the epoch-change proofs (B and the CommitQC on B) and a height-to-epoch lookup
+     (today every client verifies fetched QCs against the genesis set only);
+   - persistence: the restart state (AM38 item 9) carries the epoch number and set, and the view and proposal
+     floors become per epoch, since a new epoch restarts views with no lock carried;
+   - committee pool (A18): which set the pool's seed and ramp draw from (part of the item-3 decision);
+   - liveness cost: B commits only after at least one more certified block, so every change costs at least one
+     empty block; the vector names it.

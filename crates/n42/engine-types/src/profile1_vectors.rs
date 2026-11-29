@@ -139,7 +139,9 @@ fn header(fields: &Value) -> n42_header::N42Header {
         gas_limit: u64_of(&fields["gasLimit"]),
         base_fee_per_gas: Some(u64_of(&fields["baseFeePerGas"])),
         parent_beacon_block_root: Some(b256(&fields["parentBeaconBlockRoot"])),
-        mix_hash: b256(&fields["prevRandao"]),
+        // V11's headers name no prevRandao (zero) and carry slotNumber (AM1).
+        mix_hash: fields.get("prevRandao").map(b256).unwrap_or_default(),
+        slot_number: fields.get("slotNumber").and_then(Value::as_u64),
         withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
         blob_gas_used: Some(0),
         excess_blob_gas: Some(0),

@@ -40,7 +40,7 @@ fn v10() -> &'static Value {
 }
 
 /// Standard base64 (gov5 marshals `[]byte` code as base64 in `allocAdditions`).
-fn base64(text: &str) -> Vec<u8> {
+pub(crate) fn base64(text: &str) -> Vec<u8> {
     let value = |c: u8| -> u32 {
         match c {
             b'A'..=b'Z' => (c - b'A') as u32,

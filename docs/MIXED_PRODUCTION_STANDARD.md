@@ -1370,6 +1370,8 @@ the digest; empty, any other length, or another value refuses the start, before 
    of the chain configuration the node runs (the genesis file it was started with; no client keeps another copy)
    and its hash against that configuration's genesis, and refuses on a mismatch after the database opens and before
    the engine and RPC start. Commands that never open a datadir read-write (dump-genesis and the like) are exempt.
+   No consensus message is signed, voted or relayed, and no block is imported, before the header-0 check passes
+   (a listening p2p socket before it is harmless).
 
 | # | Field | Encoding |
 |---|---|---|

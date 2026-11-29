@@ -30,6 +30,15 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// the current `locked_qc`. MUST `fsync` before returning.
     fn record_commit_vote(&self, view: u64, locked_qc: &QuorumCertificate)
         -> ConsensusResult<()>;
+
+    /// AM43: record the vote floor of a node that started without its
+    /// journal (no vote of either phase at or below `floor`), before the
+    /// first vote it signs. MUST `fsync` before returning and MUST never
+    /// lower a floor already recorded. The default records nothing, which
+    /// is right only for a writer whose node keeps no journal at all.
+    fn record_vote_floor(&self, _floor: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
 }
 
 /// No-op writer used by tests, single-validator dev mode, and any path where

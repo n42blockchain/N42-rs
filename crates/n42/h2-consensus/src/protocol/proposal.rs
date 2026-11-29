@@ -209,6 +209,13 @@ impl ConsensusEngine {
         // so the leader must add its own vote directly to the collector. Record the
         // vote in last_voted_view *before* signing — same crash-safety invariant as
         // send_vote(): we err on the side of not voting rather than double-voting.
+        // AM43: no proposal while abstaining for want of a floor, nor (no self-vote being
+        // possible) in a view at or below the vote floor.
+        if !self.round_state.vote_floor().permits(view) {
+            tracing::info!(target: "n42::cl::proposal", view, floor = ?self.round_state.vote_floor().floor(),
+                "under the AM43 vote floor; not proposing");
+            return Ok(());
+        }
         if !self.round_state.may_vote_in(view) {
             tracing::warn!(
                 target: "n42::cl::proposal",
@@ -764,7 +771,9 @@ impl ConsensusEngine {
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
-                "suppressed duplicate vote (already voted in this view)"
+                vote_floor = ?self.round_state.vote_floor().floor(),
+                abstaining = self.round_state.vote_floor().is_abstaining(),
+                "suppressed vote (already voted in this view, or under the AM43 vote floor)"
             );
             return Ok(());
         }

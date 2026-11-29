@@ -39,6 +39,10 @@ pub struct RoundState {
     /// Persisted independently from R1 because a validator may crash between
     /// the two phases and must not sign a conflicting CommitVote after restart.
     last_commit_voted_view: ViewNumber,
+    /// AM43: the vote floor of a node that started without its consensus
+    /// journal (or with an operator floor). Separate from the two watermarks
+    /// above and checked beside them: a vote needs both.
+    vote_floor: super::vote_floor::VoteFloor,
 }
 
 impl RoundState {
@@ -52,6 +56,7 @@ impl RoundState {
             consecutive_timeouts: 0,
             last_voted_view: 0,
             last_commit_voted_view: 0,
+            vote_floor: super::vote_floor::VoteFloor::Off,
         }
     }
 
@@ -75,6 +80,7 @@ impl RoundState {
             consecutive_timeouts,
             last_voted_view,
             last_commit_voted_view,
+            vote_floor: super::vote_floor::VoteFloor::Off,
         }
     }
 
@@ -110,7 +116,16 @@ impl RoundState {
     /// After returning `true`, the caller MUST call `record_vote(view)` before
     /// actually broadcasting the vote, to prevent double-voting after a crash.
     pub fn may_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_voted_view
+        view > self.last_voted_view && self.vote_floor.permits(view)
+    }
+
+    /// The AM43 vote floor; see [`super::vote_floor::VoteFloor`].
+    pub fn vote_floor(&self) -> &super::vote_floor::VoteFloor {
+        &self.vote_floor
+    }
+
+    pub(super) fn vote_floor_mut(&mut self) -> &mut super::vote_floor::VoteFloor {
+        &mut self.vote_floor
     }
 
     /// Records that this node has voted in `view`. Must be called immediately
@@ -131,7 +146,7 @@ impl RoundState {
 
     /// Returns `true` if this node has not cast an R2 commit vote in `view`.
     pub fn may_commit_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_commit_voted_view
+        view > self.last_commit_voted_view && self.vote_floor.permits(view)
     }
 
     /// Records an R2 commit vote before its signature is produced.

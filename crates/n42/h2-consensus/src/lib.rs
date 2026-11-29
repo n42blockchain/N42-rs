@@ -78,7 +78,7 @@ pub use protocol::state_machine::{
 pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};
 pub use protocol::test_equivocation::twin_block_hash;
 pub use protocol::{ConsensusEngine, ConsensusEvent, EngineOutput, Pacemaker, Phase, RoundState,
-    TimeoutCollector, ViewTiming, VoteCollector};
+    TimeoutCollector, ViewTiming, VoteCollector, VoteFloor};
 pub use validator::{
     EpochManager, LeaderSelector, ValidatorSet, DEFAULT_MAX_HISTORICAL_EPOCHS,
     MAX_HISTORICAL_EPOCHS_LIMIT,

@@ -412,10 +412,11 @@ async fn a_failed_build_is_not_retried_inside_the_same_view() {
     within(svc.propose_if_leader(&mut events)).await.expect("a failed build is not fatal");
     assert_eq!(svc.proposed_view, Some(view), "marked before the build so a broken layer is not pinned");
     assert!(svc.outbox.is_empty(), "nothing to propose");
-    let attempts = rig.el.calls().len();
-    assert!(attempts >= 1);
-    within(svc.propose_if_leader(&mut events)).await.expect("ok");
-    assert_eq!(rig.el.calls().len(), attempts, "not tried again");
+    assert!(!rig.el.calls().is_empty());
+    // AM42 item 4: the leader gives the view up at once instead of waiting
+    // for its timer; alone in its set, its own Timeout is the TC.
+    assert!(svc.engine().current_view() > view, "the view was timed out at once");
+    assert_eq!(svc.engine().last_voted_view(), view, "and nothing is signed in it again");
 }
 
 /// F6: once the engine signed this view's proposal (its own vote in the view

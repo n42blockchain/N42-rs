@@ -1968,3 +1968,27 @@ async fn a_proposal_taken_during_catch_up_is_voted_for_once_the_pull_ends() {
     assert_eq!(a.svc.engine.consecutive_timeouts(), 0, "no view timeout");
     assert_eq!(a.svc.engine.current_view(), 1);
 }
+
+/// AM42 item 4: a leader that reaches its view but cannot build there -- the
+/// block its highest QC certifies is not here -- times the view out at once
+/// (still asking for the block) instead of skipping it until its timer.
+#[tokio::test]
+async fn a_leader_that_cannot_build_times_its_view_out_at_once() {
+    let (keys, set) = keys(4);
+    let probe = node_in(&keys, &set, 0, None).await;
+    let leader = probe.svc.engine.current_leader_index() as usize;
+    drop(probe);
+    let mut rig = node_in(&keys, &set, leader, None).await;
+    rig.svc = rig.svc.with_payload_attributes(|_| None);
+    let unknown = B256::repeat_byte(0x4e);
+    let wire = prepare_qc(&rig.svc, &keys, &[0, 1, 2], 1, unknown);
+    let qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+    assert!(rig.svc.engine.adopt_qc(&qc), "the lock names a block this node does not have");
+    let mut events = Vec::new();
+    within(rig.svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert_eq!(rig.svc.engine.current_phase(), n42_h2_consensus::Phase::TimedOut, "Timeout(1) at once");
+    assert_eq!(rig.svc.engine.last_voted_view(), 1, "and no vote in the view after it (E7a)");
+    assert_eq!(rig.svc.proposed_view, Some(1), "not tried again in the view");
+    assert!(!rig.svc.proposal_deferred);
+    assert!(rig.svc.awaiting_bodies.contains(&unknown), "the block is still asked for");
+}

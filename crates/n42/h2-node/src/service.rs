@@ -4787,6 +4787,24 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// AM42 item 4: a leader that reached its view but cannot build there
+    /// broadcasts Timeout(v) at once instead of skipping the view silently
+    /// until its timer. Not for a parent still importing here, which lands
+    /// in milliseconds and is retried. The view is not proposed in again: the
+    /// Timeout forbids the leader's own vote (E7a).
+    fn leader_cannot_build(&mut self, view: u64, reason: &'static str) -> Result<(), ServiceError> {
+        self.proposed_view = Some(view);
+        self.proposal_deferred = false;
+        if self.engine.current_view() != view
+            || self.engine.current_phase() == n42_h2_consensus::Phase::TimedOut
+        {
+            return Ok(());
+        }
+        warn!(target: "n42.h2.node", view, reason, "AM42: the leader cannot build in its view; timing it out at once");
+        self.engine.on_timeout()?;
+        Ok(())
+    }
+
     /// Builds and announces a block when this node is the leader of a view it
     /// has not yet proposed for.
     async fn propose_if_leader(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
@@ -4882,8 +4900,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.transport.request_block(peer, head);
                 }
             }
-            self.proposal_deferred = true;
             self.defer_reason = Some("the QC's block is not imported here");
+            self.leader_cannot_build(view, "the QC's block is not imported here")?;
             return Ok(());
         }
         // Marked before the build, not after: a build that fails should not be
@@ -5209,9 +5227,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.defer_reason = Some("the parent is still importing");
                     return Ok(());
                 }
-                // The view will time out and move on; that is the correct
-                // outcome for a leader that cannot produce.
+                // A leader that cannot produce gives the view up at once
+                // (AM42 item 4) rather than leaving it to the timer.
                 warn!(target: "n42.h2.node", %err, view, "could not build a block to propose");
+                self.leader_cannot_build(view, "the build failed")?;
             }
         }
         Ok(())

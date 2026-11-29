@@ -44,7 +44,7 @@ pub(crate) fn gov5_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/gov5")
 }
 
-fn vector(name: &str) -> Value {
+pub(crate) fn vector(name: &str) -> Value {
     let path = gov5_dir().join(name);
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     serde_json::from_slice(&raw).expect("vector json")
@@ -62,7 +62,7 @@ fn address(value: &Value) -> Address {
     value.as_str().expect("an address").parse().expect("address")
 }
 
-fn u64_of(value: &Value) -> u64 {
+pub(crate) fn u64_of(value: &Value) -> u64 {
     value.as_u64().expect("a number")
 }
 

@@ -120,3 +120,7 @@ mod profile1_v10;
 mod profile1_v11;
 #[cfg(test)]
 mod profile1_node_paths;
+#[cfg(test)]
+mod profile1_eip8282;
+#[cfg(test)]
+mod profile1_eips;

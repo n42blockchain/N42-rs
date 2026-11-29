@@ -396,7 +396,8 @@ reth-ress-provider = { git = "https://github.com/paradigmxyz/reth.git", tag = "v
 evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
 evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
 evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
-# N42: revm 43 / alloy-evm 0.39 stay until the N42 EVM layer is ported to evm2.
+# N42: the N42 EVM layer runs on evm2 since the reth v2.9.0 port (2026-11-06); Cargo.lock holds no revm or
+# alloy-evm package. These entries are unused leftovers, removed by docs/EVM2_PORT_PLAN.md S3.
 revm = { version = "43.0.3", default-features = false }
 revm-bytecode = { version = "43.0.0", default-features = false }
 revm-database = { version = "43.0.0", default-features = false }
@@ -722,12 +723,22 @@ reth-chain-state = { path = "crates/chain-state" }
 # Fee-disabled traceCall must retain the Geth beneficiary prestate
 # (vendor/dependency-repairs/evm2-inspectors-0.1.0/N42-PROVENANCE.md).
 evm2-inspectors = { path = "vendor/dependency-repairs/evm2-inspectors-0.1.0" }
-# reth v2.10.0's patch (kept in v2.11.0), needed here too: reth-core (rev 275ce4cf) still pins evm2 at f93318f1,
-# so without it the graph carries two evm2 copies and reth-trie-common's
-# `Account: From<&AccountInfo>` names the wrong one. evm2 is patched through its pre-transfer
-# URL, which redirects to alloy-rs/evm2, because Cargo rejects a patch from the same source.
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+# evm2 is the vendored copy of rev 66687c18 with one repair, the same as n42-26's: the embedder
+# can turn off the EIP-8282 builder-request calls, which N42 native chains never make
+# (vendor/dependency-repairs/evm2-66687c18/N42-PROVENANCE.md, docs/EVM2_PORT_PLAN.md S1).
+# As in reth v2.10.0 / v2.11.0, the patch also folds reth-core's older evm2 pin (rev f93318f1)
+# into the same copy, so reth-trie-common's `Account: From<&AccountInfo>` names the right one.
+evm2 = { path = "vendor/dependency-repairs/evm2-66687c18" }
+# The vendored evm2 names evm2-macros by the alloy-rs URL; evm2-jit and evm2-macros are patched
+# through the pre-transfer URL (which redirects to alloy-rs/evm2) because Cargo rejects a patch
+# from the same source, so the graph keeps one copy of each.
 evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-macros = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+
+[patch."https://github.com/DaniPopes/evm2"]
+# evm2-jit's workspace siblings name evm2 by their own (pre-transfer) source; point them at the
+# vendored copy too, so the lock carries a single evm2.
+evm2 = { path = "vendor/dependency-repairs/evm2-66687c18" }
 
 [patch.crates-io]
 # reth-core at the revision reth v2.9.0 through v2.11.0 patch in (its crates.io 0.8.2 predates evm2).

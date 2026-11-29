@@ -2962,6 +2962,81 @@ mod tests {
         }
     }
 
+    /// [`direct_parent`] with code, nonce 1 and one queued request at both
+    /// EIP-8282 predeploys.
+    fn eip8282_parent() -> CacheDB<EmptyDB> {
+        let mut db = direct_parent();
+        crate::profile1_eip8282::deploy_eip8282_predeploys(&mut db);
+        db
+    }
+
+    /// `txs` through every execution path on the native Amsterdam chain over
+    /// `parent`: the serial executor (engine-tree import, payload builder),
+    /// the leader's parallel build (batches on evm2 and with the direct
+    /// path, then the commit, the serial tail and the block's end) and the
+    /// follower's parallel import ([`import_block`]).
+    fn eip8282_paths(parent: fn() -> CacheDB<EmptyDB>, txs: &[Recovered<N42TxEnvelope>], batched: usize) -> Vec<(&'static str, Output)> {
+        use alloy_consensus::Typed2718 as _;
+        use reth_evm::execute::Executor as _;
+        let c = amsterdam();
+        let env = amsterdam_env(&c, 30_000_000);
+        let w = withdrawals();
+        let mut out = Vec::new();
+        let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(parent(), env.clone()), timing_ctx(&w));
+        ex.apply_pre_execution_changes().expect("pre");
+        for t in txs {
+            ex.execute_transaction(t.clone()).expect("the transaction executes");
+        }
+        out.push(("serial", ex.finish().expect("the block finishes")));
+        let block = amsterdam_block_of(txs, 30_000_000);
+        out.push(("stock import", c.executor(parent()).execute(&block).expect("the stock import")));
+        let (batch, serial) = txs.split_at(batched);
+        for (name, direct) in [("parallel build", false), ("parallel build, direct", true)] {
+            let convert = |i: usize| batch[i].clone().map(evm2::ethereum::TxEnvelope::from);
+            let path = if direct { DirectTransfers::of_env(&env, crate::direct_transfer::shape_of) } else { None };
+            let run = execute_batches(&c, &env, &keys(batch), None, &convert, &|| Some(parent()), None, addr(BENEFICIARY), Dispatch::LargestFirst(4), path.as_ref())
+                .expect("the batches run");
+            assert!(run.skipped.is_empty(), "{name}: skipped {:?}", run.skipped);
+            let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(parent(), env.clone()), timing_ctx(&w));
+            ex.apply_pre_execution_changes().expect("pre");
+            let results = run.executed.into_iter().map(|e| (e.result, n42_tx_types::N42TxType::try_from(batch[e.index].ty()).expect("a type")));
+            commit_run(&mut ex, results, run.merged, CacheScope::All).expect("the commit");
+            for t in serial {
+                ex.execute_transaction(t.clone()).expect("the transaction executes");
+            }
+            out.push((name, ex.finish().expect("the block finishes with the fold")));
+        }
+        let (import, stats) = import_block(&c, &block, parent(), &|| Some(parent()), Dispatch::LargestFirst(4), None).expect("the parallel import");
+        assert_eq!((stats.txs, stats.tail), (batched, txs.len() - batched), "{stats:?}");
+        out.push(("follower parallel import", import));
+        out
+    }
+
+    /// EIP-8282 on the native chain (standard D2), through every execution
+    /// path: with code and a queued request at both predeploys, no path
+    /// calls them (their accounts stay out of the bundle, no 0x03 / 0x04
+    /// request) and every path's output -- receipts, gas used, requests,
+    /// bundle, receipts root, QMDB root -- equals the same block over the
+    /// parent without the predeploys.
+    #[test]
+    fn the_native_amsterdam_paths_make_no_eip8282_calls() {
+        let txs: Vec<_> = amsterdam_batch_part().into_iter().chain(amsterdam_serial_part()).collect();
+        let batched = amsterdam_batch_part().len();
+        let empty = eip8282_paths(direct_parent, &txs, batched);
+        let deployed = eip8282_paths(eip8282_parent, &txs, batched);
+        let reference = &empty[0].1;
+        for ((name, empty), (_, deployed)) in empty.iter().zip(&deployed) {
+            for who in crate::profile1_eip8282::EIP8282_ADDRESSES {
+                assert!(!deployed.state.state.contains_key(&who), "{name}: {who} was called");
+            }
+            assert!(!crate::profile1_eip8282::has_builder_request(&deployed.result.requests), "{name}: a builder request");
+            assert_eq!(deployed.result.requests, empty.result.requests, "{name}: requests");
+            assert_eq!(deployed.result.gas_used, empty.result.gas_used, "{name}: gas used");
+            assert_same_import(deployed, empty);
+            assert_same_import(deployed, reference);
+        }
+    }
+
     /// [`direct_equals_evm2`] on Amsterdam: the batches with the direct
     /// path against the batches on evm2 (with the stock Amsterdam handler,
     /// or the fast one in batches), results (state gas and logs included),

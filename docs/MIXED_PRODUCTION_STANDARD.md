@@ -1612,17 +1612,26 @@ journal the node has no floor and can vote twice in a view it already voted in. 
 symptom but not the test: a key whose whole datadir was wiped and is re-syncing from genesis has the same gap.
 
 Rule (applies whenever the node starts with no journal: no AM35 vote/lock record and no E7a timeout view):
-1. **Collect W0.** W0 is the highest verified certificate view (QC or TC) carried in status replies or messages from
-   at least 2f+1 distinct members other than itself. That is n−f when n = 3f+1; with n = 5 and f = 1 it is 3 of the
-   other 4.
+1. **Collect W0.** A report from member m counts only if (i) it carries m's own signature over a view v_m (a
+   Timeout or a proposal) together with a valid QC or TC whose view is ≥ v_m − 1, and (ii) it reached this node
+   directly from m: m's reply to a request this node made after starting (status, or a request on the AM42
+   transport), on a connection whose peer identity is m's configured peer. A copy relayed by someone else does not
+   count. W0 is the highest certificate view over counted reports from at least 2f+1 distinct other members. That
+   is n−f when n = 3f+1; with n = 5 and f = 1 it is 3 of the other 4.
+   Why the signature (from gov5's finding): a Timeout's signature does not cover its HighQC, so a relay could swap
+   in an older valid QC and lower W0. Why direct and after start: a correct member's older signed message, replayed
+   after the gossip seen-TTL, carries an old v_m and would lower W0 the same way. Faulty members can only raise W0,
+   which costs views and never safety.
 2. **Vote floor.** From the start the node casts no Round-1 vote and no CommitVote in any view ≤ W0 + 2. It
-   proposes nothing until it holds W0.
+   proposes nothing at or below the floor either, and nothing at all until it holds W0.
    Why +2: a correct node can only have voted in a view it entered through a certificate, so its last voted view
    V ≤ C_max + 1, where C_max is the fleet's highest certificate. A certificate at C_max has n−f signers, at least
    n−f−1 of them other than this node. Among the n−1 others, any 2f+1 responders therefore share at least
    (2f+1) + (n−f−1) − (n−1) = f+1 members with those signers, so at least one correct signer replied. That signer is
    at view ≥ C_max and holds a certificate ≥ C_max − 1. So W0 ≥ C_max − 1, and W0 + 2 ≥ C_max + 1 ≥ V.
    (Checked by n42-58, including the case where the wiped node is itself one of the signers.)
+   With rule 1's reports, the correct responder in that intersection signed at v_m ≥ C_max and carries a certificate
+   ≥ v_m − 1 ≥ C_max − 1, so the bound holds.
 3. **Timeouts are allowed.** While under the floor the node MAY send Timeouts for any view ≥ W0. A Timeout does not
    affect safety (E7a (b): a stale highQC costs views, never safety), and without it a fleet that needs this node
    for quorum could never move past W0 + 2. E7a still applies: after its Timeout(v) the node casts no vote in v.
@@ -1646,7 +1655,9 @@ one more member returns or the operator gives a floor (rule 7). At n = 3f+1 (n =
 2f+1 other members. Harnesses that start a known key on a fresh datadir (CU1's joiner reuses member 3's key with only
 two other members up) must pass the operator floor, or copy in the key's journal.
 
-Cost: about two views for a joiner or a wiped member. Gate: a unit test per client (journal removed, then a restart,
+Cost: about two views for a joiner or a wiped member, and about two views at the birth of a fresh fleet, where
+every member starts without a journal, unless the operator passes `--consensus.vote-floor 0` for keys that have
+never signed. Gate: a unit test per client (journal removed, then a restart,
 then no vote at or below W0 + 2 but Timeouts sent; a truncated journal is refused), plus one AM37 leg in which one
 member's journal is deleted between kill and restart. That leg must show the fleet resuming within the stall bound,
 including when the deleted member is needed for quorum.

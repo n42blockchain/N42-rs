@@ -1206,7 +1206,8 @@ and with f members silent no QC forms. The view times out and the next leader ma
    block. Verification is E11; an unverifiable QC is ignored, never adopted.
 2. **Timeout carries the lock (MUST).** A Timeout message carries the sender's highest PrepareQC (its lock's
    QC), not only its highest QC of another kind, so a TC from 2f+1 timeouts contains the highest lock of at
-   least f+1 honest members.
+   least f+1 honest members. No wire change: in gov5 and n42-rs the Timeout's existing `high_qc` field is already
+   filled from the single lock/highQC variable (gov5 timeout.go:52/123/344, n42-rs timeout.rs:252/311); n42-26 to confirm.
 3. **Leader's justify after a TC (MUST).** The leader of a view entered by a TC proposes on
    `max(own highQC, highest QC in the TC)` by view. A proposal whose justify is lower than a QC the leader
    holds is a leader fault (not a safety fault).

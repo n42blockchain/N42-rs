@@ -618,3 +618,21 @@ Result: 10/10 RECOVERED without operator action, 48-65 s from restart to a new c
 byte-equal across all five members' dumps (rs v2, gov5 nodes 0/1/4, n42-26 v3; 105 heights, 0 differing);
 refusals 0 on every client; 11 gaps > 8 s, all inside kill windows; no off-grid timestamps. AM37 item D
 (mixed E9 rerun after the n42-rs and n42-26 recovery changes) is closed.
+
+## e8282 — EIP-8282 cross-client state-root round (2026-11-28 23:55 - 2026-11-29 00:21 EST, PASSED)
+
+Set as e9i: gov5 members 0, 1, 4 (5ddf409d), n42-26 member 3 (76dc0b10 final6465), n42-rs member 2
+(fix/eip8282-native-gate 65fdd0588). Genesis genesis-e8282.json (hash 0x171b139c...8249): the gate3b genesis
+plus code with nonce 1 at both EIP-8282 predeploys (no storage, so gov5's genesis-storage bug is not involved)
+and two funded EOAs. No kills; gov5's 150 tx/s background load. 60 pairs of fee-paying calls (one every 20 s)
+to the deposit (184-byte input) and exit (48-byte input) predeploys.
+
+Result: headers 0..173 byte-equal on all five members (stateRoot and requestsHash included; gov5's three
+continue to 188 after the others stopped); requestsHash = sha256("") on every block; the exit predeploy's
+queue counters (slots 1 and 3) read 1, 29 and 60 after pairs 1, 30 and 60 on every client and were never
+drained, so no client made the exit system call; refusals 0. Notes: the deposit calls left no storage on any
+client (equal across clients; the calls reverted on the contract's own input checks, not investigated further),
+and the keyless pre-155 factory transaction was mined in block 9 on every client (pre-155 acceptance holds) but
+failed with all 100,000 gas used: under EIP-8037 a contract creation needs far more than the fixed gas of
+Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
+into main after this round.

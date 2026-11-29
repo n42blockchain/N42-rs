@@ -6,5 +6,12 @@
   "epoch_length_changed.json": "is not the configDigest",
   "missing_blob_schedule.json": "refused: missing blobSchedule",
   "blob_schedule_extra_key.json": "key \"bpo1\" refused",
-  "missing_osaka_time.json": "mandatory field \"osakaTime\" missing"
+  "missing_osaka_time.json": "mandatory field \"osakaTime\" missing",
+  "int_double_zero.json": "devBlockReward: string integer \"00\" is not canonical",
+  "int_upper_hex_prefix.json": "devBlockReward: string integer \"0X1f\" is not canonical",
+  "number_literal_2_53.json": "JSON number 9007199254740992 exceeds 2^53-1",
+  "duplicate_key.json": "config.hotstuff: duplicate key \"epochLength\" refused",
+  "case_variant_key.json": "config.hotstuff: key \"EpochLength\" differs only in case from \"epochLength\"",
+  "case_variant_key_alongside.json": "config: key \"ChainId\" differs only in case from \"chainId\"",
+  "duplicate_alloc_key.json": "alloc: duplicate key"
 }

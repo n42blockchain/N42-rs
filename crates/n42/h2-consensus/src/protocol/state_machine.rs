@@ -629,6 +629,22 @@ pub struct ConsensusEngine {
     /// Why this node no longer votes, proposes or times out, if it does not
     /// (see [`Self::halt_voting`]). It keeps following.
     voting_halted: Option<&'static str>,
+    /// The highest timeout certificate this node formed or verified (its own
+    /// TC, a NewView's, a piggybacked one). The service attaches it to this
+    /// node's outgoing Timeouts (gov5's SyncInfo), so a peer behind it jumps
+    /// in one message (AM42 item 1).
+    pub(super) high_tc: Option<n42_h2_primitives::consensus::TimeoutCertificate>,
+    /// The view of the last Timeout this node signed, kept so a lagging
+    /// sender's stale Timeout can be answered with it (AM42 item 1).
+    pub(super) last_own_timeout_view: Option<ViewNumber>,
+    /// Per sender, the view of the last Timeout sent back to it as an answer
+    /// to a stale Timeout of its own: one answer per sender and view.
+    pub(super) stale_timeout_answered: HashMap<u32, ViewNumber>,
+    /// Set by [`Self::announce_view`] (AM42 item 1) at the view it announced:
+    /// while set, a peer's Timeout for a later view this node has not voted
+    /// in makes it time that view out at once instead of waiting for its own
+    /// timer. Cleared once used and by this node's next vote.
+    pub(super) rejoin_announced: Option<ViewNumber>,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -752,6 +768,10 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            high_tc: None,
+            last_own_timeout_view: None,
+            stale_timeout_answered: HashMap::new(),
+            rejoin_announced: None,
         }
     }
 
@@ -897,6 +917,10 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            high_tc: None,
+            last_own_timeout_view: None,
+            stale_timeout_answered: HashMap::new(),
+            rejoin_announced: None,
         }
     }
 
@@ -1496,6 +1520,28 @@ impl ConsensusEngine {
         self.imported_parents.contains_key(block_hash)
     }
 
+    /// The block of this view's proposal that this node took but has not
+    /// voted for, because its execution check is still outstanding (the
+    /// import-gated vote). `None` once it voted or timed out of the view.
+    /// The service re-drives the block's import when the proposal arrived
+    /// while its parent was still being pulled (AM42 item 3); the vote it
+    /// releases goes through every ordinary check.
+    pub fn standing_proposal_block(&self) -> Option<B256> {
+        self.pending_proposal
+            .as_ref()
+            .filter(|pending| {
+                pending.view == self.round_state.current_view()
+                    && self.round_state.phase() != Phase::TimedOut
+                    && self.round_state.may_vote_in(pending.view)
+            })
+            .map(|pending| pending.block_hash)
+    }
+
+    /// The highest timeout certificate this node formed or verified.
+    pub const fn high_tc(&self) -> Option<&n42_h2_primitives::consensus::TimeoutCertificate> {
+        self.high_tc.as_ref()
+    }
+
     pub fn locked_qc(&self) -> &QuorumCertificate {
         self.round_state.locked_qc()
     }
@@ -1772,6 +1818,7 @@ impl ConsensusEngine {
             // the hidden lock a TC formed without it did not.
             if let ConsensusMessage::Timeout(ref timeout) = msg {
                 self.adopt_timeout_qc(timeout);
+                self.answer_stale_timeout(timeout)?;
             }
             tracing::trace!(target: "n42::cl::engine", current_view, msg_view = view, "discarding stale consensus message");
             return Ok(());
@@ -2343,7 +2390,16 @@ impl ConsensusEngine {
     /// backoff group taken from the validator set held now (AM33).
     pub(super) fn arm_view_timer(&mut self, view: ViewNumber) {
         self.pacemaker.set_committee_size(self.validator_set().len() as usize);
-        self.pacemaker.reset_for_view(view, self.round_state.consecutive_timeouts());
+        // AM42 item 2: a view already timed out only re-broadcasts its
+        // Timeout when the timer fires, and that happens at least once per
+        // base timeout. Back-off delays giving up on a view, not telling
+        // laggards where the fleet is.
+        let consecutive = if self.round_state.phase() == Phase::TimedOut {
+            0
+        } else {
+            self.round_state.consecutive_timeouts()
+        };
+        self.pacemaker.reset_for_view(view, consecutive);
     }
 
     pub(super) fn validator_set_for_view(&self, view: ViewNumber) -> &ValidatorSet {
@@ -7841,3 +7897,7 @@ mod profile1_tests;
 #[cfg(test)]
 #[path = "state_machine_am38_tests.rs"]
 mod am38_tests;
+
+#[cfg(test)]
+#[path = "state_machine_am42_tests.rs"]
+mod am42_tests;

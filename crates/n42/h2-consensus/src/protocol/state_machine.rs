@@ -7841,3 +7841,7 @@ mod profile1_tests;
 #[cfg(test)]
 #[path = "state_machine_am38_tests.rs"]
 mod am38_tests;
+
+#[cfg(test)]
+#[path = "state_machine_am43_tests.rs"]
+mod am43_tests;

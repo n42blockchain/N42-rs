@@ -9,10 +9,12 @@ pub mod state_machine;
 pub mod test_equivocation;
 mod timeout;
 mod vote_batch;
+pub mod vote_floor;
 pub mod vote_hello;
 mod voting;
 
 pub use pacemaker::Pacemaker;
 pub use quorum::{TimeoutCollector, VoteCollector};
 pub use round::{Phase, RoundState};
+pub use vote_floor::VoteFloor;
 pub use state_machine::{ConsensusEngine, ConsensusEvent, EngineOutput, ViewTiming};

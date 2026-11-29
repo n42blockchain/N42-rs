@@ -153,7 +153,9 @@ def encode(c):
 # The keys the standard names at each level (AM39 key rule): a key that
 # differs from one of them only in case refuses the file.
 HEADER_KEYS = ["config", "nonce", "timestamp", "extraData", "gasLimit", "difficulty", "mixHash", "coinbase",
-               "alloc", "number", "gasUsed", "parentHash", "baseFeePerGas", "excessBlobGas", "blobGasUsed"]
+               "alloc", "number", "gasUsed", "parentHash", "baseFeePerGas", "excessBlobGas", "blobGasUsed",
+               # Genesis-header fields gov5's decoder would read case-insensitively.
+               "stateRoot", "transactionsTrie", "receiptTrie", "hash", "miners", "slotNumber"]
 ACCOUNT_KEYS = ["balance", "nonce", "code", "storage"]
 
 

@@ -16,7 +16,8 @@
 //! sized by the CPUs this process may run on (its affinity mask, not the
 //! host's count), never below the steady size; reth's converter then only
 //! takes each result in order (and waits for one still being recovered). The
-//! first payload near wall time drops the pool again. Nothing here changes
+//! pool is armed by a run of such payloads ([`ARM_AFTER_BEHIND`]) and the
+//! first payload near wall time drops it again. Nothing here changes
 //! a recovered sender, a block or a root: only which threads do the work.
 //!
 //! `N42_P1_CATCHUP_POOL=0` turns it off
@@ -25,7 +26,7 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -37,6 +38,20 @@ use tracing::{info, warn};
 /// block is at most a slot or two old; the first one within this drops the
 /// pool.
 pub const CATCHUP_LAG_SECS: u64 = 64;
+
+/// Consecutive payloads behind wall time that arm the pool. A live chain
+/// resuming after a long stall imports a few old-stamped blocks first, and a
+/// pull alternating with live payloads is not a pull: neither builds a pool.
+/// A real pull reaches this within its first second.
+pub const ARM_AFTER_BEHIND: u64 = 8;
+
+/// Pool acquires and releases in this process (one pull is two).
+static TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Pool acquires and releases in this process so far.
+pub fn transitions() -> u64 {
+    TRANSITIONS.load(Ordering::Relaxed)
+}
 
 /// Blocks with fewer transactions recover on reth's own path (reth converts
 /// blocks under 30 transactions sequentially).
@@ -85,12 +100,27 @@ pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The catch-up pool of one execution layer: built at a pull's first
-/// payload, dropped at the first payload near wall time.
+/// The catch-up pool of one execution layer: built after
+/// [`ARM_AFTER_BEHIND`] consecutive payloads behind wall time, dropped at
+/// the first payload near it (which also restarts the count).
+///
+/// A host whose clock runs [`CATCHUP_LAG_SECS`] or more ahead of the chain
+/// sees every payload behind: it builds the pool once and keeps it. That is
+/// harmless -- the same recovery on as many threads as its CPUs allow, never
+/// more than one pool, nothing consensus-visible.
 #[derive(Debug)]
 pub struct CatchupPool {
     floor: usize,
-    active: Mutex<Option<Active>>,
+    active: Mutex<State>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    pool: Option<Active>,
+    /// Consecutive payloads behind wall time.
+    behind: u64,
+    acquires: u64,
+    releases: u64,
 }
 
 #[derive(Debug)]
@@ -102,7 +132,7 @@ struct Active {
 impl CatchupPool {
     /// A pool that is built with at least `floor` threads when a pull starts.
     pub const fn new(floor: usize) -> Self {
-        Self { floor, active: Mutex::new(None) }
+        Self { floor, active: Mutex::new(State { pool: None, behind: 0, acquires: 0, releases: 0 }) }
     }
 
     /// The steady size the pool never goes below.
@@ -111,21 +141,31 @@ impl CatchupPool {
     }
 
     /// The pool to recover a payload stamped `timestamp` on, at `now`: the
-    /// pull's pool (built, and logged once, on its first payload) while the
-    /// payload is far behind wall time; `None` otherwise, and the pool is
+    /// pull's pool (built, and logged once, at the [`ARM_AFTER_BEHIND`]-th
+    /// consecutive payload far behind wall time) while payloads stay behind; `None` otherwise, and the pool is
     /// dropped then (its threads exit once the last block using it is done).
     pub fn for_payload(&self, timestamp: u64, now: u64) -> Option<Arc<rayon::ThreadPool>> {
-        let mut active = match self.active.lock() {
-            Ok(active) => active,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = self.lock();
         if !is_catch_up(timestamp, now) {
-            if let Some(done) = active.take() {
-                info!(target: "n42::catchup", blocks = done.blocks, "catch-up import pool released blocks={}", done.blocks);
+            state.behind = 0;
+            if let Some(done) = state.pool.take() {
+                state.releases += 1;
+                let transitions = TRANSITIONS.fetch_add(1, Ordering::Relaxed) + 1;
+                info!(
+                    target: "n42::catchup",
+                    blocks = done.blocks,
+                    transitions,
+                    "catch-up import pool released blocks={} transitions={transitions}",
+                    done.blocks
+                );
             }
             return None;
         }
-        if active.is_none() {
+        state.behind = state.behind.saturating_add(1);
+        if state.pool.is_none() && state.behind < ARM_AFTER_BEHIND {
+            return None;
+        }
+        if state.pool.is_none() {
             let affinity = affinity_cpus();
             let threads = pool_threads(affinity, self.floor);
             let built = rayon::ThreadPoolBuilder::new()
@@ -135,16 +175,19 @@ impl CatchupPool {
             match built {
                 Ok(pool) => {
                     let affinity = affinity.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+                    state.acquires += 1;
+                    let transitions = TRANSITIONS.fetch_add(1, Ordering::Relaxed) + 1;
                     info!(
                         target: "n42::catchup",
                         threads,
                         affinity = %affinity,
                         floor = self.floor,
                         lag_secs = now.saturating_sub(timestamp),
-                        "catch-up import pool threads={threads} affinity={affinity} floor={}",
+                        transitions,
+                        "catch-up import pool threads={threads} affinity={affinity} floor={} transitions={transitions}",
                         self.floor
                     );
-                    *active = Some(Active { pool: Arc::new(pool), blocks: 0 });
+                    state.pool = Some(Active { pool: Arc::new(pool), blocks: 0 });
                 }
                 Err(err) => {
                     warn!(target: "n42::catchup", %err, "catch-up import pool not built; recovering on reth's pool");
@@ -152,18 +195,28 @@ impl CatchupPool {
                 }
             }
         }
-        active.as_mut().map(|active| {
+        state.pool.as_mut().map(|active| {
             active.blocks += 1;
             Arc::clone(&active.pool)
         })
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        match self.active.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     /// Whether a pull's pool is up.
     pub fn is_active(&self) -> bool {
-        match self.active.lock() {
-            Ok(active) => active.is_some(),
-            Err(poisoned) => poisoned.into_inner().is_some(),
-        }
+        self.lock().pool.is_some()
+    }
+
+    /// This pool's `(acquires, releases)` so far.
+    pub fn transition_counts(&self) -> (u64, u64) {
+        let state = self.lock();
+        (state.acquires, state.releases)
     }
 }
 
@@ -280,20 +333,82 @@ mod tests {
         }
     }
 
+    const NOW: u64 = 1_000_000;
+    const BEHIND: u64 = NOW - 10_000;
+    const LIVE: u64 = NOW - 2;
+
+    /// Feeds payloads stamped `stamps`; returns which of them got the pool.
+    fn feed(pool: &CatchupPool, stamps: &[u64]) -> Vec<bool> {
+        stamps.iter().map(|stamp| pool.for_payload(*stamp, NOW).is_some()).collect()
+    }
+
     #[test]
-    fn a_pull_builds_the_pool_once_and_a_live_payload_drops_it() {
+    fn a_pull_then_live_is_one_acquire_and_one_release() {
         let pool = CatchupPool::new(2);
-        let now = 1_000_000;
-        assert!(pool.for_payload(now - 2, now).is_none(), "a live payload");
+        let before = transitions();
+        let mut stamps = vec![LIVE];
+        stamps.extend((0..100).map(|i| BEHIND + i));
+        stamps.extend([LIVE, LIVE + 1]);
+        let got = feed(&pool, &stamps);
+        // The first ARM_AFTER_BEHIND - 1 pulled blocks recover on reth's pool.
+        let arm = ARM_AFTER_BEHIND as usize;
+        assert!(got[1..arm].iter().all(|got| !got));
+        assert!(got[arm..=100].iter().all(|got| *got));
+        assert!(!got[101] && !got[102]);
+        assert_eq!(pool.transition_counts(), (1, 1));
         assert!(!pool.is_active());
-        let first = pool.for_payload(now - 10_000, now).expect("a pull's payload");
+        assert!(transitions() >= before + 2, "the process-wide counter counts both");
+        // One pool for the whole pull.
+        let pool = CatchupPool::new(2);
+        feed(&pool, &[BEHIND; ARM_AFTER_BEHIND as usize]);
+        let first = pool.for_payload(BEHIND, NOW).expect("armed");
+        let second = pool.for_payload(BEHIND + 1, NOW).expect("armed");
+        assert!(Arc::ptr_eq(&first, &second));
         assert!(first.current_num_threads() >= 2);
-        let second = pool.for_payload(now - 9_990, now).expect("the same pull");
-        assert!(Arc::ptr_eq(&first, &second), "one pool per pull");
-        assert!(pool.for_payload(now - CATCHUP_LAG_SECS + 1, now).is_none(), "the pull reached the head");
-        assert!(!pool.is_active());
-        let next = pool.for_payload(now - CATCHUP_LAG_SECS, now).expect("a new pull");
-        assert!(!Arc::ptr_eq(&first, &next));
+    }
+
+    #[test]
+    fn a_stall_resume_with_a_few_old_blocks_acquires_nothing() {
+        let pool = CatchupPool::new(2);
+        for old in 1..=3 {
+            let mut stamps = vec![LIVE; 5];
+            stamps.extend(vec![BEHIND; old]);
+            stamps.extend(vec![LIVE; 5]);
+            assert!(feed(&pool, &stamps).iter().all(|got| !got));
+        }
+        assert_eq!(pool.transition_counts(), (0, 0));
+    }
+
+    #[test]
+    fn alternating_behind_and_live_payloads_do_not_flap() {
+        let pool = CatchupPool::new(2);
+        let stamps: Vec<u64> = (0..200).map(|i| if i % 2 == 0 { BEHIND } else { LIVE }).collect();
+        assert!(feed(&pool, &stamps).iter().all(|got| !got));
+        // Runs just short of the arming count do not flap either.
+        let mut stamps = Vec::new();
+        for _ in 0..20 {
+            stamps.extend(vec![BEHIND; ARM_AFTER_BEHIND as usize - 1]);
+            stamps.push(LIVE);
+        }
+        assert!(feed(&pool, &stamps).iter().all(|got| !got));
+        assert_eq!(pool.transition_counts(), (0, 0));
+        // After a pull, one stray old block does not bring the pool back.
+        feed(&pool, &[BEHIND; 2 * ARM_AFTER_BEHIND as usize]);
+        assert!(pool.for_payload(LIVE, NOW).is_none());
+        assert!(pool.for_payload(BEHIND, NOW).is_none());
+        assert!(pool.for_payload(LIVE, NOW).is_none());
+        assert_eq!(pool.transition_counts(), (1, 1));
+    }
+
+    #[test]
+    fn a_skewed_clock_acquires_once_and_keeps_the_pool() {
+        // Every payload looks behind: the pool is built once and stays
+        // (harmless: the same recovery, on the process's CPUs).
+        let pool = CatchupPool::new(2);
+        let got = feed(&pool, &[BEHIND; 1_000]);
+        assert!(got[ARM_AFTER_BEHIND as usize - 1..].iter().all(|got| *got));
+        assert_eq!(pool.transition_counts(), (1, 0));
+        assert!(pool.is_active());
     }
 
     #[test]

@@ -1191,6 +1191,10 @@ mod catchup_tx_iterator_tests {
         let now = unix_now();
 
         let old = payload(now - 10 * CATCHUP_LAG_SECS, raw.clone());
+        // The pool arms after a run of old payloads; every one converts the same.
+        for _ in 0..crate::catchup_pool::ARM_AFTER_BEHIND {
+            assert_eq!(senders(&pooled, &old), want);
+        }
         assert_eq!(senders(&pooled, &old), want);
         assert!(pool.is_active(), "an old payload is a pull");
         assert_eq!(senders(&plain, &old), want);

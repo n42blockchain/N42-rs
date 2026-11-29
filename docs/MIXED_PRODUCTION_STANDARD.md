@@ -1579,10 +1579,14 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
 - Sender: used only for AM42 re-broadcasts. While backing off, it sends its last Timeout to each member at least
   once per base timeout. It MAY also send the item-1 entry announce this way. A failure or an unsupported protocol
   is ignored, and gossip stays the primary path.
-- Rate limit, enforced by the receiver: at most one message per peer per view per message type. Excess requests
-  get result 2 and are dropped without validation.
+- Rate limit, enforced by the receiver: at most one message per peer, per message type, per view within any
+  interval of `baseTimeout / 2` (12 s on the Profile-1 geneses). Excess requests get result 2 and are dropped
+  without validation. A within-view repeat later than that is taken, because that repeat is what reaches a peer
+  that missed the first. A peer that already holds the message dedups it through its gossip seen-cache and
+  returns 0, which is harmless.
 - Vector V13: a v4 Timeout envelope (bytes), its framed request bytes, and the expected result byte for three
-  cases: valid, a corrupted signature (1), and a second request in the same view (2). Each client must also show
+  cases: valid (0), a corrupted signature (1), a same-view repeat within 12 s (2), and a same-view repeat after
+  12 s (0). Each client must also show
   that the gossip path yields the same accept or reject for the same envelope bytes.
 - Roll-out: optional per peer. n42-rs implements first; gov5 and n42-26 follow after their E7a / AM42 / AM43 work.
 

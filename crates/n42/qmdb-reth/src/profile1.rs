@@ -956,7 +956,7 @@ mod tests {
             ("refused_three_validators", "lists 3 validators"),
             ("refused_reward_not_whole_gwei", "1000000000000000001 wei is not a whole number of gwei"),
             ("refused_reward_above_u64_gwei", "above u64::MAX gwei"),
-            ("refused_reward_json_number", "devBlockReward must be a decimal string of wei"),
+            ("refused_reward_json_number", "config.hotstuff.devBlockReward: JSON number 1000000000000000000 exceeds 2^53-1"),
             ("refused_zero_faucet", "devFaucetAddress must not be the zero address"),
             ("refused_storage_only_alloc", "nonce 0, zero balance and empty code"),
             ("refused_zero_value_storage", "zero-valued storage entry"),

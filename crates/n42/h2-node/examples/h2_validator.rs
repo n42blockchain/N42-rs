@@ -44,6 +44,16 @@
 //! import (move it away and restart to resume, after deciding which chain
 //! is right).
 //!
+//! AM43: a `--datadir` with no consensus journal (or a key reused on a fresh
+//! one) does not know which views the key signed. Such a node votes and
+//! proposes only above `--consensus.vote-floor <view>` ("this key signed
+//! nothing above this view"; 0 for a key that never signed, e.g. a fresh
+//! fleet). Without the flag it abstains: Timeouts only, no vote, no proposal
+//! (W0 collection from the fleet waits for the status extension). The floor
+//! is persisted before anything is signed and never lowers one a journal
+//! already holds. A journal that is only partly there is refused, not
+//! treated as missing.
+//!
 //! `--mobileverify.http <addr>` serves gov5's `/mobileverify` phone surface
 //! (`docs/MOBILEVERIFY_V3_PARITY.md`): registration, packets relayed from the
 //! fleet's `mobileverify_packet` topic, receipts, certificates. It joins the
@@ -163,6 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mobile_collect_window_sec: u64 = 45;
     let mut mobile_cert_blocks: usize = 512;
     let mut datadir: Option<String> = None;
+    let mut operator_vote_floor: Option<u64> = None;
     let mut node_key: Option<String> = None;
     let mut worker_threads: Option<usize> = None;
     let mut block_interval_ms: Option<u64> = None;
@@ -203,6 +214,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 base_timeout_ms = Some(args.next().ok_or("--timeout-ms needs a value")?.parse()?)
             }
             "--datadir" => datadir = Some(args.next().ok_or("--datadir needs a path")?),
+            "--consensus.vote-floor" => {
+                operator_vote_floor = Some(args.next().ok_or("--consensus.vote-floor needs a view")?.parse()?)
+            }
             "--node-key" => node_key = Some(args.next().ok_or("--node-key needs a hex secret")?),
             "--direct-block-push" => direct_push = true,
             "--block-interval-ms" => {
@@ -524,6 +538,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // then tries to build. The last committed QC names the block that was
         // head when the checkpoint was written.
         let mut recovered_head = None;
+        // AM43: decided (and the floor, or its absence, persisted) before the
+        // engine exists, so before it can sign anything.
+        let mut floor_start = n42_h2_node::FloorStart::None;
         let mut engine = match &store {
             None => {
                 println!("state        : in memory only (do not restart into a live fleet)");
@@ -543,7 +560,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter> =
                     Arc::new(store.vote_log()?);
                 let epochs = n42_h2_consensus::EpochManager::new(validator_set);
-                match store.load()? {
+                let loaded = store.load()?;
+                floor_start = store.floor_start(loaded.as_ref(), operator_vote_floor)?;
+                match loaded {
                     None => {
                         println!("state        : {}, fresh", datadir.as_deref().unwrap_or("."));
                         ConsensusEngine::with_epoch_manager_and_vote_log(
@@ -587,6 +606,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         };
+        match (floor_start, operator_vote_floor) {
+            (n42_h2_node::FloorStart::Floor(floor), _) | (n42_h2_node::FloorStart::None, Some(floor)) => {
+                engine.set_vote_floor(floor)?;
+                println!("vote floor   : {floor} (no vote at or below it)");
+            }
+            (n42_h2_node::FloorStart::Abstain, _) => {
+                engine.abstain_without_floor();
+                println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
+            }
+            (n42_h2_node::FloorStart::None, None) => {}
+        }
         // Without this the node signs under the native profile and every fleet
         // member rejects its votes.
         if hotstuff_config.as_ref().is_some_and(|config| !config.interop_v4) {
@@ -1175,6 +1205,12 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --mobileverify.collect-window-sec <n>  registry epoch-commit interval (default 45)
   --mobileverify.cert-blocks <n>         blocks of certificates kept (default 512)
   --datadir <path>          persist consensus state here (required to restart safely)
+  --consensus.vote-floor <view>
+                            AM43: this key signed nothing above <view> (0: never
+                            signed); vote and propose only above it. Required for
+                            a validator without its consensus journal, which
+                            otherwise abstains (Timeouts only). Never lowers a
+                            floor the journal already holds
   --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key
   --direct-block-push       hand each block body straight to every member as
                             well as publishing it; the topic stays the fallback

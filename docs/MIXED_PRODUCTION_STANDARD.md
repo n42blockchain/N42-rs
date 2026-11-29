@@ -1540,6 +1540,14 @@ Rule:
 2. **Re-broadcast at the base rate.** A node in back-off re-broadcasts its last Timeout at least once per base
    timeout (`baseTimeout`, 24 s on the Profile-1 geneses), even when its view timer is longer. Back-off delays giving
    up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
+   A re-broadcast must actually reach peers. Over gossipsub a repeat is byte-identical, so the sender's own
+   publish cache and every peer's seen-cache drop it (gov5's seen-TTL is 30 s; n42-rs logs "already published"
+   for about 120 s), which turns plain re-publishing into a no-op. The v4 envelope has no unsigned field and its
+   decoding is canonical, so no client can vary the bytes without a wire change, and no direct consensus channel
+   is shared by all three (`/n42/vote/1` is n42-rs only, and not standard, line 398). The transport for the
+   re-broadcast is therefore an open wire decision (see the AM42 transport note below); until it is made, item 1's
+   one-time announce on entry and the timer reset carry the bound.
+
 3. **Vote on a standing proposal.** A node that reaches a view whose proposal it missed, or could not validate at the
    time (its parent was still being imported), validates it as soon as the parent is available. It votes on that
    missed standing proposal only if it passes the normal vote rules at the node's current view (AM35 durability, AM36
@@ -1549,6 +1557,20 @@ Rule:
    holds at least f+1 correct locked members), but without it a QC(v) and a TC(v) can both form, and the TC's
    highQC can then sit below a lock: that is exactly AM38 item 1's hidden lock, created by the rule's own members. It gets the proposal from the leader's re-broadcast or by
    fetching it by hash.
+
+4. **A leader that is behind times out at once.** A node that reaches its own leader view but cannot build there (its
+   parent is not imported, or the view's slot has passed) broadcasts Timeout(v) at once (after item 1's step (b)),
+   instead of skipping the view silently and leaving the others to wait out their timers.
+5. **Own messages are not validated against a view they already advanced.** A node's own Timeout (or vote) that
+   has already moved its local view, by completing a TC or QC, is still published. The AM36 validate-then-forward
+   check applies to the view the message names, not to the node's local view after the message took effect.
+   gov5 found its own Timeout dropped this way: the local TC moved the view before the asynchronous publish ran.
+
+AM42 transport note (open): the candidates for re-broadcast delivery are
+(i) an additive request/response protocol carrying the unchanged v4 envelope bytes to each member, which a
+peer that does not speak it fails, as with any optional protocol; or
+(ii) a gossip envelope with an unsigned resend counter covered by the message id.
+Both are wire changes in all three clients. (i) changes no existing message.
 
 Bound, when a quorum is up: head -> joined fleet view (the joiner's first own Timeout or vote at the fleet's current
 view) ≤ 1 s + RTT; head -> first new block ≤ `baseTimeout` + slot.

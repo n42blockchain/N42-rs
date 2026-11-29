@@ -637,14 +637,10 @@ pub struct ConsensusEngine {
     /// The view of the last Timeout this node signed, kept so a lagging
     /// sender's stale Timeout can be answered with it (AM42 item 1).
     pub(super) last_own_timeout_view: Option<ViewNumber>,
-    /// Per sender, the view of the last Timeout sent back to it as an answer
-    /// to a stale Timeout of its own: one answer per sender and view.
-    pub(super) stale_timeout_answered: HashMap<u32, ViewNumber>,
-    /// Set by [`Self::announce_view`] (AM42 item 1) at the view it announced:
-    /// while set, a peer's Timeout for a later view this node has not voted
-    /// in makes it time that view out at once instead of waiting for its own
-    /// timer. Cleared once used and by this node's next vote.
-    pub(super) rejoin_announced: Option<ViewNumber>,
+    /// The (sender, view this node was in) pairs a stale Timeout was already
+    /// answered for: one answer per pair. Views below the current one are
+    /// pruned on every answer, so it holds at most one entry per validator.
+    pub(super) stale_timeout_answered: std::collections::HashSet<(u32, ViewNumber)>,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -770,8 +766,7 @@ impl ConsensusEngine {
             voting_halted: None,
             high_tc: None,
             last_own_timeout_view: None,
-            stale_timeout_answered: HashMap::new(),
-            rejoin_announced: None,
+            stale_timeout_answered: std::collections::HashSet::new(),
         }
     }
 
@@ -919,8 +914,7 @@ impl ConsensusEngine {
             voting_halted: None,
             high_tc: None,
             last_own_timeout_view: None,
-            stale_timeout_answered: HashMap::new(),
-            rejoin_announced: None,
+            stale_timeout_answered: std::collections::HashSet::new(),
         }
     }
 

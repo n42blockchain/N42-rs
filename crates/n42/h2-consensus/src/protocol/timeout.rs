@@ -404,8 +404,10 @@ impl ConsensusEngine {
     /// comes from a member behind it (restarted at a stored view, or just out
     /// of catch-up). It is answered, once per sender and view, with this
     /// node's last Timeout, which the service sends with the highest TC: the
-    /// laggard jumps on the TC (or on f+1 such answers) in one round trip
-    /// instead of waiting for a re-broadcast. The answer is a signature this
+    /// laggard jumps on the TC in one round trip instead of waiting for a
+    /// re-broadcast. At most one answer per (sender, view this node is in);
+    /// the record of views below the current one is pruned, so it holds at
+    /// most one entry per validator. The answer is a signature this
     /// node already gave, so it commits to nothing new.
     pub(super) fn answer_stale_timeout(&mut self, timeout: &TimeoutMessage) -> ConsensusResult<()> {
         let Some(own) = self.last_own_timeout_view else {
@@ -416,11 +418,13 @@ impl ConsensusEngine {
             || own <= timeout.view
             || u64::from(timeout.sender) >= self.validator_set_for_view(current).len() as u64
             || !self.is_local_validator_active_for_view(own)
-            || self.stale_timeout_answered.get(&timeout.sender).is_some_and(|answered| *answered >= own)
         {
             return Ok(());
         }
-        self.stale_timeout_answered.insert(timeout.sender, own);
+        self.stale_timeout_answered.retain(|(_, view)| *view >= current);
+        if !self.stale_timeout_answered.insert((timeout.sender, current)) {
+            return Ok(());
+        }
         tracing::info!(target: "n42::cl::timeout", sender = timeout.sender, sender_view = timeout.view, own_timeout_view = own,
             current_view = current, "AM42: a member behind this node; answering its stale timeout with ours");
         let answer = self.own_timeout_message(own);
@@ -438,16 +442,14 @@ impl ConsensusEngine {
     ///     (the service attaches the highest TC). A view this node already
     ///     timed out (during the pull) waits for its TC: its own Timeout is
     ///     sent again, nothing new is signed.
-    /// Until its next vote, a peer's Timeout for a later view that this node
-    /// has not voted in makes it time that view out at once: the fleet has
-    /// given up on it, and this node is the one it waits for. Returns whether
-    /// a Timeout was sent.
+    /// It enters a later view only on a certificate (a QC, or a TC -- the one
+    /// a stale-Timeout answer carries included) or the f+1 future-Timeout
+    /// rule, never on one peer's Timeout. Returns whether a Timeout was sent.
     pub fn announce_view(&mut self) -> ConsensusResult<bool> {
         let view = self.round_state.current_view();
         if !self.is_local_validator_active_for_view(view) {
             return Ok(false);
         }
-        self.rejoin_announced = Some(view);
         // (a)
         self.pacemaker.set_committee_size(self.validator_set().len() as usize);
         self.pacemaker.reset_for_view(view, 0);
@@ -596,21 +598,6 @@ impl ConsensusEngine {
             count = timeout_count,
             "received timeout"
         );
-
-        // AM42 item 1: a node that announced itself and has not voted since
-        // joins a later view the fleet is timing out, at once.
-        if !has_quorum
-            && timeout.sender != self.my_index
-            && self.rejoin_announced.is_some_and(|announced| view > announced)
-            && self.round_state.phase() != Phase::TimedOut
-            && self.round_state.may_vote_in(view)
-            && self.standing_proposal_block().is_none()
-        {
-            self.rejoin_announced = None;
-            tracing::info!(target: "n42::cl::timeout", view, sender = timeout.sender,
-                "AM42: rejoining; the fleet is timing out this view, timing it out at once");
-            return self.on_timeout();
-        }
 
         let should_form_tc = has_quorum;
 

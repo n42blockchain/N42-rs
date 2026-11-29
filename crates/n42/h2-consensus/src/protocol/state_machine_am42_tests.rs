@@ -4,8 +4,8 @@
 //! E7a and AM42 (`docs/MIXED_PRODUCTION_STANDARD.md`): no vote in a view
 //! after this node's Timeout for it; rejoin view sync -- the announcement on
 //! entry (timer to base, a standing proposal first, a Timeout only when no
-//! vote is cast), the answer to a stale Timeout, and a rejoiner joining a
-//! view the fleet is timing out. (Item 2, the re-broadcast at the base rate,
+//! vote is cast), the answer to a stale Timeout, and the rejoiner moving
+//! only on a certificate -- the TC that answer carries. (Item 2, the re-broadcast at the base rate,
 //! is deferred to v1.4.)
 
 use super::profile1_tests::{engine, follower_of, outputs, propose, timeout, votes_for};
@@ -125,22 +125,33 @@ fn a_stale_timeout_is_answered_once_with_ours() {
     );
 }
 
-/// AM42 item 1, the rejoiner: having announced itself at a stale view and
-/// been moved up to the fleet's, a peer's Timeout for that view makes it time
-/// the view out at once. A node that announced nothing waits for its timer.
+/// AM42 item 1, the rejoiner: one peer's Timeout, for its view or a later
+/// one, neither moves it nor makes it time out; the TC a stale-Timeout answer
+/// carries moves it to the view after.
 #[test]
-fn a_rejoiner_joins_a_view_the_fleet_is_timing_out() {
-    let me = follower_of(&[1, 3]);
-    let peer = (0..4).find(|i| *i != me).expect("a peer");
-    for announced in [true, false] {
-        let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
-        if announced {
-            assert!(e.announce_view().expect("the announcement"));
-        }
-        e.advance_to_view(3).expect("moved to the fleet's view");
-        let _ = outputs(&mut rx);
-        e.process_event(timeout(&e, &sks, 3, peer, QuorumCertificate::genesis())).expect("the fleet's timeout");
-        let out = outputs(&mut rx);
-        assert_eq!(own_timeouts(&out, 3), usize::from(announced), "announced {announced}");
+fn a_rejoiner_moves_on_the_answers_tc_not_on_one_timeout() {
+    // A member of the fleet that formed TC(1).
+    let (probe, ..) = engine(0, true, VoteRules::PROFILE1);
+    let next = probe.view_after_tc(1);
+    let fleet_member = (0..4).find(|i| *i != probe.leader_index_for_view(next)).expect("a member");
+    let others: Vec<u32> = (0..4).filter(|i| *i != fleet_member).collect();
+    let (mut fleet, sks, _, _rx) = engine(fleet_member, true, VoteRules::PROFILE1);
+    for sender in &others[..2] {
+        fleet.process_event(timeout(&fleet, &sks, 1, *sender, QuorumCertificate::genesis())).expect("a timeout");
     }
+    fleet.on_timeout().expect("its own");
+    let tc = fleet.high_tc().cloned().expect("TC(1)");
+
+    // The rejoiner, still at view 1, announced.
+    let me = others[2];
+    let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.announce_view().expect("the announcement");
+    let _ = outputs(&mut rx);
+    for view in [1, next] {
+        e.process_event(timeout(&e, &sks, view, fleet_member, QuorumCertificate::genesis())).expect("one peer's timeout");
+        assert_eq!(e.current_view(), 1, "one Timeout (view {view}) does not move it");
+        assert_eq!(own_timeouts(&outputs(&mut rx), next), 0, "nor make it time out (view {view})");
+    }
+    assert!(e.adopt_embedded_tc(&tc).expect("the answer's TC"), "the TC is verified");
+    assert_eq!(e.current_view(), next, "the TC moves it");
 }

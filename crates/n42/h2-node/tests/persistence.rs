@@ -159,6 +159,8 @@ fn a_corrupt_vote_log_stops_the_node_rather_than_guessing() {
 fn a_half_written_checkpoint_does_not_replace_a_good_one() {
     let dir = TempDir::new("atomic");
     let store = ConsensusStore::open(&dir.0).expect("open");
+    // The votes the checkpoint records are in the log first, as on a node.
+    store.vote_log().expect("log").record_vote(10, &QuorumCertificate::genesis()).expect("record");
     store.save(&checkpoint(10, 10)).expect("save");
 
     // What a crash mid-write leaves behind: a stray temp file. It must not be

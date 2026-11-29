@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::profile1_tests::{engine, follower_of, key, outputs, propose, timeout, votes_for, Keys};
-use super::vote_floor::VoteFloor;
+use crate::protocol::vote_floor::VoteFloor;
 use super::*;
 use crate::protocol::quorum::VoteCollector;
 use crate::{ValidatorInfo, VoteRules};

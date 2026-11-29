@@ -1614,8 +1614,11 @@ symptom but not the test: a key whose whole datadir was wiped and is re-syncing 
 Rule (applies whenever the node starts with no journal: no AM35 vote/lock record and no E7a timeout view):
 1. **Collect W0.** A report from member m counts only if (i) it carries m's own signature over a view v_m (a
    Timeout or a proposal) together with a valid QC or TC whose view is ≥ v_m − 1, and (ii) it reached this node
-   directly from m: m's reply to a request this node made after starting (status, or a request on the AM42
-   transport), on a connection whose peer identity is m's configured peer. A copy relayed by someone else does not
+   directly from m, after this node started. The carrier needs no wire change: it is either a gossip message on the
+   consensus topic whose propagation source (the transport-authenticated peer that delivered it to this node) is
+   m's configured peer, so m published it itself rather than relaying it; or an AM42 `consensus_msg` request
+   whose requesting peer is m's configured peer. In both cases the message must also pass the AM36 stale-view
+   check. The status reply carries no view or certificate in any of the three clients, so it is not a carrier. A copy relayed by someone else does not
    count. W0 is the highest certificate view over counted reports from at least 2f+1 distinct other members. That
    is n−f when n = 3f+1; with n = 5 and f = 1 it is 3 of the other 4.
    Why the signature (from gov5's finding): a Timeout's signature does not cover its HighQC, so a relay could swap

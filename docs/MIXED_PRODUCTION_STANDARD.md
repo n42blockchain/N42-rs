@@ -1367,7 +1367,9 @@ the digest; empty, any other length, or another value refuses the start, before 
    `extraData` that is not the digest, and accepts an empty one only so that the pre-AM39 vectors V1-V11 still
    replay; `init` (and every command that initialises a datadir from a genesis file) refuses an empty or wrong
    `extraData` before any datadir is opened; node start checks the stored header 0's `extraData` against the digest
-   of the stored chain configuration and refuses on a mismatch, before the engine and RPC start.
+   of the chain configuration the node runs (the genesis file it was started with; no client keeps another copy)
+   and its hash against that configuration's genesis, and refuses on a mismatch after the database opens and before
+   the engine and RPC start. Commands that never open a datadir read-write (dump-genesis and the like) are exempt.
 
 | # | Field | Encoding |
 |---|---|---|

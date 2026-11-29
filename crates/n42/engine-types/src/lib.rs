@@ -116,3 +116,5 @@ mod profile1_requests;
 mod profile1_v5;
 #[cfg(test)]
 mod profile1_node_paths;
+#[cfg(test)]
+mod profile1_eip8282;

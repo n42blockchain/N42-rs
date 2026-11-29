@@ -226,6 +226,23 @@ async fn a_heavy_block_pull_coalesces_its_forkchoices() {
     assert!(a.svc.pulled_head_pending.is_none(), "no executed head left unnamed");
 }
 
+/// gc1: a node that finished a pull sat at view 1 for ~11 s, until a
+/// timeout certificate carried a QC in. The pull leaves the lock at the
+/// highest QC it verified, and the view now follows it at once: right after
+/// the pull, before any consensus message, the view is past that QC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_pull_moves_the_view_past_its_highest_verified_qc() {
+    let (times, _, a) = catch_up_once(40, 1, 0, 0, true).await;
+    assert_eq!(times.executed, 39);
+    let lock = a.svc.engine.locked_qc().view;
+    assert!(lock >= 30, "the pull raised the lock from the QCs it verified ({lock})");
+    assert!(
+        a.svc.engine.current_view() > lock,
+        "the view is past the highest verified QC (view {}, lock {lock})",
+        a.svc.engine.current_view()
+    );
+}
+
 /// RS5 stage 1 and 2: where a catch-up of several hundred blocks spends its
 /// time, serial against pipelined, printed. One server for both (the same
 /// link), then the pipeline over three; an execution layer at 2 ms per

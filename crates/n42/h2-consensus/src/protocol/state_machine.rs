@@ -2168,6 +2168,44 @@ impl ConsensusEngine {
         Ok(true)
     }
 
+    /// The QC-based view jump of [`Self::try_qc_view_jump`] for a node that
+    /// has just caught up by range: the view moves to the successor of the
+    /// highest QC this engine already holds verified -- its lock (which the
+    /// pull raised from the verified QCs it pulled, AM38 item 1) or its last
+    /// commit -- instead of waiting for a far-future message or a timeout
+    /// certificate to carry one in. Takes no certificate from the caller,
+    /// so nothing unverified moves the view.
+    ///
+    /// Safety as for the network jump: a verified QC proves a quorum reached
+    /// its view. The lock is not touched (it is already this QC or higher),
+    /// and the vote guards ([`RoundState::may_vote_in`]) are independent of
+    /// the view, so a view voted in before a restart is not voted in again.
+    /// Returns whether the view moved.
+    pub fn jump_past_verified_qc(&mut self) -> ConsensusResult<bool> {
+        let lock = self.round_state.locked_qc().view;
+        let committed = self.round_state.last_committed_qc().view;
+        let qc_view = lock.max(committed);
+        if qc_view == 0 {
+            return Ok(false);
+        }
+        let current_view = self.round_state.current_view();
+        let target_view = qc_view.saturating_add(1);
+        if target_view <= current_view {
+            return Ok(false);
+        }
+        tracing::info!(target: "n42::cl::engine",
+            current_view,
+            target_view,
+            qc_view,
+            "QC-based view jump: caught up by range, joining the view after the highest verified QC"
+        );
+        self.round_state.reset_consecutive_timeouts();
+        self.advance_to_view(target_view)?;
+        let actual_view = self.round_state.current_view();
+        self.emit(EngineOutput::ViewChanged { new_view: actual_view })?;
+        Ok(true)
+    }
+
     // ── Internal helpers ──
 
     pub(super) fn advance_to_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {

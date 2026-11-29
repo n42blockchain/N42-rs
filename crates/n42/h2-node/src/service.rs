@@ -7399,6 +7399,23 @@ impl<E: ExecutionLayer> H2Service<E> {
         if complete && self.range_mode.is_some() && height > catch_up.started_at {
             self.catch_up_retry_after = Some(std::time::Instant::now() + CATCH_UP_RETRY_IN_RANGE);
         }
+        // A pull that reached its peers' head (or its anchored tail) left
+        // the lock at the highest QC it verified (AM38 item 1): the view
+        // follows it now, rather than after a far-future message or a
+        // timeout certificate brings one in (gc1: ~11 s at view 1 after the
+        // pull, and a view timed out for the set).
+        if complete && self.safety_halt.is_none() {
+            let view = self.engine.current_view();
+            match self.engine.jump_past_verified_qc() {
+                Ok(true) => {
+                    info!(target: "n42.h2.node", from_view = view, view = self.engine.current_view(), "catch-up done; view moved past the highest verified QC");
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(target: "n42.h2.node", %err, "catch-up done; the view jump past the highest verified QC failed");
+                }
+            }
+        }
         events.push(ServiceEvent::Synced { height, complete });
     }
 

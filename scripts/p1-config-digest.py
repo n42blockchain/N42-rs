@@ -4,11 +4,18 @@
 """Profile-1 configDigest (AM39, version 1): the reference encoding.
 
 usage: p1-config-digest.py <genesis.json> [--check]
+       p1-config-digest.py --self-test
 
 Prints configDigest = keccak256("N42P1CFG" || 0x01 || fields) for the genesis
 `config`, in the order of the AM39 field table. --check also compares it with the
 genesis `extraData` and exits 1 on a mismatch (the AM39 start-up refusal).
 Pure Python (no keccak module needed), so it can serve as V12's independent check.
+
+The AM39 integer and key rules apply: a string integer is "0", decimal digits
+with no leading zero, or a lowercase "0x" and hex digits with no leading zero
+("0x0" for zero); a JSON number literal is at most 2^53-1; a key twice in one
+object, or a key that differs only in case from a key the standard names, refuses
+the file. --self-test runs the rules' cases.
 """
 import json
 import sys
@@ -51,21 +58,47 @@ def keccak256(data: bytes) -> bytes:
     return b"".join(a[i % 5][i // 5].to_bytes(8, "little") for i in range(4))
 
 
-def num(v):
-    return int(v, 0) if isinstance(v, str) else int(v)
+MAX_JSON_NUMBER = (1 << 53) - 1
+
+
+class Refused(Exception):
+    """The genesis is refused (AM39)."""
+
+
+def num(v, bits):
+    # bool is an int in Python; JSON true/false is not an integer.
+    if isinstance(v, bool) or not isinstance(v, (int, str)):
+        raise Refused(f"{v!r} is not a canonical non-negative integer")
+    if isinstance(v, int):
+        if v < 0 or v > MAX_JSON_NUMBER:
+            raise Refused(f"number literal {v} outside 0..2^53-1; write it as a string")
+        n = v
+    elif v.startswith("0x"):
+        h = v[2:]
+        if not h or any(c not in "0123456789abcdefABCDEF" for c in h) or (len(h) > 1 and h[0] == "0"):
+            raise Refused(f"{v!r} is not canonical hex")
+        n = int(h, 16)
+    else:
+        if not (v == "0" or (v and all(c in "0123456789" for c in v) and v[0] != "0")):
+            raise Refused(f"{v!r} is not a canonical decimal")
+        n = int(v, 10)
+    if n.bit_length() > bits:
+        raise Refused(f"{v!r} does not fit {bits} bits")
+    return n
 
 
 def u64(v):
-    return num(v).to_bytes(8, "big")
+    return num(v, 64).to_bytes(8, "big")
 
 
 def u256(v):
-    return num(v).to_bytes(32, "big")
+    return num(v, 256).to_bytes(32, "big")
 
 
 def fixed(v, n):
     b = bytes.fromhex(v[2:] if v.startswith("0x") else v)
-    assert len(b) == n, f"expected {n} bytes, got {len(b)}"
+    if len(b) != n:
+        raise Refused(f"expected {n} bytes, got {len(b)}")
     return b
 
 
@@ -92,13 +125,16 @@ def encode(c):
     # Raw fields, no defaults: an omitted field refuses the genesis (AM39).
     missing = [k for k in REQUIRED if k not in c] + [f"hotstuff.{k}" for k in REQUIRED_H if k not in c.get("hotstuff", {})]
     if missing:
-        sys.exit(f"refused: missing {', '.join(missing)}")
+        raise Refused(f"refused: missing {', '.join(missing)}")
     h = c["hotstuff"]
-    out = [b"N42P1CFG", b"\x01", u64(c["chainId"]), bytes([num(c["n42Profile"])])]
+    out = [b"N42P1CFG", b"\x01", u64(c["chainId"]), bytes([num(c["n42Profile"], 8)])]
     out += [u64(c[k]) for k in FORK_BLOCKS]
+    if not isinstance(c["terminalTotalDifficultyPassed"], bool):
+        raise Refused("terminalTotalDifficultyPassed must be a JSON bool")
     out += [u256(c["terminalTotalDifficulty"]), bytes([1 if c["terminalTotalDifficultyPassed"] else 0])]
     out += [u64(c[k]) for k in FORK_TIMES]
-    assert sorted(c["blobSchedule"]) == sorted(BLOBS), "blobSchedule keys"
+    if sorted(c["blobSchedule"]) != sorted(BLOBS):
+        raise Refused(f"blobSchedule keys {sorted(c['blobSchedule'])}: exactly {', '.join(BLOBS)}")
     for f in BLOBS:
         e = c["blobSchedule"][f]
         out += [u64(e["target"]), u64(e["max"]), u64(e["baseFeeUpdateFraction"])]
@@ -114,10 +150,96 @@ def encode(c):
     return b"".join(out)
 
 
-def main():
-    g = json.load(open(sys.argv[1]))
+# Every key the standard names (AM39 key rule): the genesis header and alloc
+# account fields, the config tables, blobSchedule.
+SPEC_KEYS = (["config", "nonce", "timestamp", "extraData", "gasLimit", "difficulty", "mixHash", "coinbase",
+              "alloc", "number", "gasUsed", "parentHash", "baseFeePerGas", "excessBlobGas", "blobGasUsed",
+              "balance", "code", "storage"] + REQUIRED + REQUIRED_H
+             + ["seedHex", "poolSize", "committeeSize", "rampBlocks", "address", "blsKey"]
+             + BLOBS + ["target", "max", "baseFeeUpdateFraction"])
+
+
+def _pairs(pairs):
+    seen = set()
+    for k, _ in pairs:
+        if k in seen:
+            raise Refused(f"key {k!r} appears twice in one object")
+        seen.add(k)
+        for spec in SPEC_KEYS:
+            if spec != k and spec.lower() == k.lower():
+                raise Refused(f"key {k!r} differs only in case from {spec!r}")
+    return dict(pairs)
+
+
+def load(text):
+    return json.loads(text, object_pairs_hook=_pairs)
+
+
+def digest(text):
+    g = load(text)
     enc = encode(g["config"])
-    d = "0x" + keccak256(enc).hex()
+    return "0x" + keccak256(enc).hex(), enc, g
+
+
+def self_test():
+    base = json.dumps({"config": {
+        "chainId": 1144, "n42Profile": 1, **{k: 0 for k in FORK_BLOCKS}, "terminalTotalDifficulty": "0x0",
+        "terminalTotalDifficultyPassed": True, **{k: 0 for k in FORK_TIMES},
+        "blobSchedule": {f: {"target": 6, "max": 9, "baseFeeUpdateFraction": 5007716} for f in BLOBS},
+        "consensus": "hotstuff", "stateScheme": "qmdb",
+        "hotstuff": {"validators": [{"address": "0x" + "11" * 20, "blsKey": "0x" + "22" * 48}],
+                     **{k: 1 for k in ["leaderTenure", "baseTimeoutMs", "maxTimeoutMs", "blockIntervalMs",
+                                       "epochLength", "deferredExecutionDepth", "gasLimit", "maxBlockBytes"]},
+                     "committeePool": {"seedHex": "0x" + "33" * 32, "poolSize": 1, "committeeSize": 1,
+                                       "rampBlocks": 0},
+                     "devBlockReward": "1000000000000000000", "devFaucetAddress": "0x" + "44" * 20}},
+        "extraData": "0x"})
+
+    def with_epoch(literal):
+        return base.replace('"epochLength": 1', f'"epochLength": {literal}')
+
+    accepted = ['"0"', '"0x0"', '"0xABcd"', "9007199254740991", "0", '"18446744073709551615"']
+    refused = ['"00"', '"007"', '"0x00"', '"0x"', '"0X1f"', '"+1"', '"-1"', '" 1"', '"1.5"', '"1e3"', "1.5",
+               "1e3", "-1", "9007199254740992", '"18446744073709551616"', "true"]
+    for v in accepted:
+        digest(with_epoch(v))
+    assert digest(with_epoch('"0xABcd"'))[0] == digest(with_epoch(str(0xABCD)))[0]
+    for v in refused:
+        try:
+            digest(with_epoch(v))
+        except Refused:
+            continue
+        raise AssertionError(f"epochLength {v} accepted")
+    # u256: strings above u64 pass, a literal of 2^53 does not, 2^256 does not.
+    digest(base.replace('"1000000000000000000"', '"18446744073709551616"'))
+    for v in ["9007199254740992", '"0x1' + "0" * 64 + '"']:
+        try:
+            digest(base.replace('"1000000000000000000"', v))
+        except Refused:
+            continue
+        raise AssertionError(f"devBlockReward {v} accepted")
+    for text in [base.replace('"chainId": 1144', '"chainId": 1144, "chainId": 1144'),
+                 base.replace('"chainId": 1144', '"chainId": 1144, "ChainId": 1144'),
+                 base.replace('"chainId": 1144', '"ChainId": 1144'),
+                 base.replace('"extraData"', '"ExtraData"'),
+                 base.replace('"target": 6,', '"target": 6, "target": 6,', 1)]:
+        try:
+            digest(text)
+        except Refused:
+            continue
+        raise AssertionError(f"accepted: {text[:80]}")
+    print("self-test passed")
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return
+    try:
+        d, enc, g = digest(open(sys.argv[1]).read())
+    except (Refused, KeyError) as e:
+        msg = str(e)
+        sys.exit(msg if msg.startswith("refused") else f"refused: {msg}")
     print(f"encoding {len(enc)} bytes, configDigest {d}")
     if "--check" in sys.argv[2:]:
         ok = g.get("extraData", "0x").lower() == d

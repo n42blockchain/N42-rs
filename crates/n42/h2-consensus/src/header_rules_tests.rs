@@ -332,6 +332,26 @@ fn am27_b4_on_the_grid() {
     assert!(err.to_string().starts_with("B4"), "{err}");
 }
 
+/// B4 (clarified 2026-11-29): a historical header -- AM35 journal replay,
+/// a restart re-import, catch-up -- is judged against its parent and its own
+/// slot only. Nothing in import reads a clock or the current view, so a node
+/// down for a month replays a 2 s-slot block it journalled before it went
+/// down; the clock bound is an upper bound and an old header always passes it.
+#[test]
+fn a_historical_header_replays_however_long_the_node_was_down() {
+    let grid = SlotGrid { genesis_time: PARENT_TIME - 20, interval_ms: 2_000 };
+    let header = edited(|h| h.timestamp = PARENT_TIME + 2);
+    check_on(grid, &header).expect("the next 2 s slot");
+    for down in [60, 3_600, 30 * 24 * 3_600] {
+        check_profile1_vote_time(header.timestamp, header.timestamp + down).expect("no lower clock bound");
+    }
+    // The rules still bite on the header's own facts.
+    assert!(matches!(
+        check_on(grid, &edited(|h| h.timestamp = PARENT_TIME + 3)),
+        Err(Profile1Error::TimestampOffGrid { .. })
+    ));
+}
+
 /// AM27a grids: 30 ms (the performance line), 1500 ms, and profile 1's
 /// 8000 ms, each with the fixture's parent at the start of a slot.
 const GRID_30: SlotGrid = SlotGrid { genesis_time: PARENT_TIME - 3, interval_ms: 30 };

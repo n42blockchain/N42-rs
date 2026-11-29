@@ -156,12 +156,32 @@ impl Profile1Gossip {
         GossipVerdict::Accept
     }
 
-    /// The verdict on a block topic payload (raw snappy).
+    /// The verdict on a block topic payload (raw snappy), against this
+    /// node's clock.
     pub fn block_verdict(&self, data: &[u8]) -> GossipVerdict {
-        match check_block(data, self.header_profile) {
-            Ok(()) => GossipVerdict::Accept,
-            Err(reason) => GossipVerdict::Reject(reason),
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        self.block_verdict_at(data, now_secs)
+    }
+
+    /// [`Self::block_verdict`] with the clock given in whole unix seconds.
+    ///
+    /// B4 (clarified 2026-11-29): gossip is a live acceptance point, so a
+    /// header stamped past `floor(now) + 2` is not forwarded -- the same
+    /// bound as the vote gate and live import, never a stricter one (a
+    /// proposer up to 2 s ahead must still be delivered). Ignored, not
+    /// rejected: a clock skew is not a fault of the peer that relayed it.
+    /// The body is not handed on either; the proposal fetches it by hash.
+    pub fn block_verdict_at(&self, data: &[u8], now_secs: u64) -> GossipVerdict {
+        let timestamp = match check_block_header(data, self.header_profile) {
+            Ok(timestamp) => timestamp,
+            Err(reason) => return GossipVerdict::Reject(reason),
+        };
+        if n42_h2_consensus::check_profile1_vote_time(timestamp, now_secs).is_err() {
+            return GossipVerdict::Ignore("B4: header time past now + 2 s");
         }
+        GossipVerdict::Accept
     }
 
     /// The verdict on a mobileverify message.
@@ -319,9 +339,14 @@ pub fn check_consensus_fields(message: &H2Message, n: usize) -> Result<(), Strin
 /// rewards(, access list)]` under the chain's header profile). Transactions
 /// are left as bytes, as the consumer leaves them.
 pub fn check_block(data: &[u8], profile: HeaderProfile) -> Result<(), String> {
+    check_block_header(data, profile).map(|_| ())
+}
+
+/// [`check_block`], returning the header's timestamp.
+fn check_block_header(data: &[u8], profile: HeaderProfile) -> Result<u64, String> {
     let rlp = decompress_block_gossip(data).map_err(|e| format!("block: {e}"))?;
-    n42_h2_consensus::decode_raw_block_body_ref(&rlp, profile).map_err(|e| format!("block: {e}"))?;
-    Ok(())
+    let body = n42_h2_consensus::decode_raw_block_body_ref(&rlp, profile).map_err(|e| format!("block: {e}"))?;
+    Ok(body.header.timestamp)
 }
 
 /// How one transaction of a `transaction_v2` message stands against

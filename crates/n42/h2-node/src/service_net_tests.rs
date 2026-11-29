@@ -1992,3 +1992,18 @@ async fn a_leader_that_cannot_build_times_its_view_out_at_once() {
     assert!(!rig.svc.proposal_deferred);
     assert!(rig.svc.awaiting_bodies.contains(&unknown), "the block is still asked for");
 }
+
+/// AM42 transport, the sender: this node's own Timeout published again for
+/// the same view (the back-off re-broadcast) also goes over
+/// `consensus_msg/1`; the first publish of a view does not.
+#[tokio::test]
+async fn an_own_timeout_rebroadcast_also_goes_over_consensus_msg() {
+    let mut rig = node(4, 1, None).await;
+    let mut events = Vec::new();
+    rig.svc.engine.on_timeout().expect("the timeout");
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+    assert_eq!(rig.svc.consensus_msg_sends, 0, "the first copy goes by gossip only");
+    rig.svc.engine.on_timeout().expect("the re-broadcast");
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+    assert_eq!(rig.svc.consensus_msg_sends, 1, "the repeat also goes directly");
+}

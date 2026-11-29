@@ -183,6 +183,9 @@ pub struct TransportConfig {
     /// consensus message is forwarded once it decodes, a body, a transaction
     /// batch or a mobile message unread.
     pub profile1: Option<crate::validate::Profile1Gossip>,
+    /// The AM42 transport's rate-limit window, `baseTimeout / 2`
+    /// ([`crate::rpc::CONSENSUS_MSG_WINDOW`] by default).
+    pub consensus_msg_window: Duration,
 }
 
 impl TransportConfig {
@@ -198,7 +201,14 @@ impl TransportConfig {
             sync_v11_client: None,
             sync_v11_serve: true,
             profile1: None,
+            consensus_msg_window: crate::rpc::CONSENSUS_MSG_WINDOW,
         }
+    }
+
+    /// Sets the AM42 transport's rate-limit window (`baseTimeout / 2`).
+    pub const fn with_consensus_msg_window(mut self, window: Duration) -> Self {
+        self.consensus_msg_window = window;
+        self
     }
 
     /// Validates gossip before forwarding it, under profile 1's rules
@@ -565,6 +575,10 @@ pub(crate) struct H2Behaviour {
     /// [`crate::rpc::VOTE_PROTOCOL`]. Used only when a node sends on it
     /// (`N42_VOTE_TRANSPORT`); a peer without it fails the request.
     votes: crate::rpc::VoteBehaviour,
+    /// AM42's direct consensus messages, see
+    /// [`crate::rpc::CONSENSUS_MSG_PROTOCOL`]: a backing-off member's last
+    /// Timeout, which gossip refuses as a repeat. Optional per peer.
+    consensus_msgs: crate::rpc::ConsensusMsgBehaviour,
     /// A cap on inbound connections ([`max_inbound_connections`]): peers are
     /// free to make, and each one may hold serve slots and gossip bodies
     /// (audit 2026-10 B-3).
@@ -637,6 +651,9 @@ pub(crate) struct TransportCore {
     v11: crate::sync_v11::peers::V11State,
     /// Profile 1's validate-then-forward rules, when the chain is profile 1.
     profile1: Option<crate::validate::Profile1Gossip>,
+    /// AM42 transport: the rate limit and the seen cache shared with the
+    /// consensus topic.
+    consensus_inbox: crate::rpc::ConsensusMsgInbox,
 }
 
 impl TransportCore {
@@ -671,6 +688,7 @@ impl TransportCore {
                     .with_agent_version(format!("n42-rs/h2-net/{}", env!("CARGO_PKG_VERSION"))),
             ),
             votes: crate::rpc::vote_behaviour(),
+            consensus_msgs: crate::rpc::consensus_msg_behaviour(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(max_inbound_connections()))
@@ -805,6 +823,7 @@ impl TransportCore {
                 config.sync_v11_client.unwrap_or_else(crate::sync_v11::peers::client_enabled),
             ),
             profile1: config.profile1,
+            consensus_inbox: crate::rpc::ConsensusMsgInbox::new(config.consensus_msg_window),
         })
     }
 
@@ -1192,6 +1211,25 @@ impl TransportCore {
         let _ = self.swarm.behaviour_mut().votes.send_request(&peer, request);
     }
 
+    /// Sends v4 gossip bytes to every connected peer over
+    /// [`crate::rpc::CONSENSUS_MSG_PROTOCOL`] (AM42 transport); fire and
+    /// forget, a peer without the protocol fails the request. Returns how
+    /// many were asked.
+    pub fn send_consensus_msg_to_all(&mut self, bytes: Vec<u8>) -> usize {
+        let peers = self.connected_peer_ids();
+        for peer in &peers {
+            let _ = self.swarm.behaviour_mut().consensus_msgs.send_request(peer, bytes.clone());
+        }
+        peers.len()
+    }
+
+    /// Records a consensus-topic message id the gossip path took.
+    fn note_consensus_seen(&mut self, id: &gossipsub::MessageId) {
+        if let Ok(id) = <[u8; crate::message_id::MESSAGE_ID_LEN]>::try_from(id.0.as_slice()) {
+            self.consensus_inbox.note_seen(id);
+        }
+    }
+
     /// What a request on the vote protocol is, as a transport event.
     fn direct_vote_event(&self, peer: PeerId, request: crate::rpc::VoteRequest) -> TransportEvent {
         direct_vote_event(self.identity, peer, request)
@@ -1263,13 +1301,12 @@ impl TransportCore {
                 Err(err) => (GossipVerdict::Reject(format!("native message: {err}")), None),
             }
         } else if *topic == self.topic.hash() {
-            match decode_gossip(&message.data, self.identity) {
-                Ok(envelope) => (
-                    profile1.consensus_verdict(&envelope.message),
-                    Some(TransportEvent::Envelope { from: message.source, envelope: Box::new(envelope) }),
-                ),
-                Err(err) => (crate::validate::envelope_error_verdict(&err), None),
+            // The same judgement as `/rpc/consensus_msg/1` (AM42 transport).
+            let (verdict, envelope) = crate::rpc::v4_consensus_verdict(self.identity, Some(profile1), &message.data);
+            if envelope.is_some() && !matches!(verdict, GossipVerdict::Reject(_)) {
+                self.note_consensus_seen(&message_id);
             }
+            (verdict, envelope.map(|envelope| TransportEvent::Envelope { from: message.source, envelope: Box::new(envelope) }))
         } else {
             (GossipVerdict::Ignore("not a topic this node follows"), None)
         };
@@ -1364,7 +1401,10 @@ impl TransportCore {
                             TransportEvent::Rejected { reason, .. } => {
                                 TransportEvent::Rejected { from: Some(propagation_source), reason }
                             }
-                            decoded => decoded,
+                            decoded => {
+                                self.note_consensus_seen(&message_id);
+                                decoded
+                            }
                         })
                     } else {
                         None
@@ -1613,6 +1653,40 @@ impl TransportCore {
                     tracing::debug!(target: "n42.h2.net", %peer, %error, "direct vote not delivered");
                 }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Votes(_)) => {}
+                SwarmEvent::Behaviour(H2BehaviourEvent::ConsensusMsgs(
+                    request_response::Event::Message { peer, message, .. },
+                )) => match message {
+                    request_response::Message::Request { request, channel, .. } => {
+                        let (code, envelope) = self.consensus_inbox.take(
+                            peer,
+                            &request,
+                            std::time::Instant::now(),
+                            self.identity,
+                            self.profile1.as_ref(),
+                        );
+                        let _ = self.swarm.behaviour_mut().consensus_msgs.send_response(channel, code);
+                        if let Some(envelope) = envelope {
+                            return Some(TransportEvent::Envelope { from: Some(peer), envelope: Box::new(envelope) });
+                        }
+                        if code == crate::rpc::CONSENSUS_MSG_INVALID {
+                            return Some(TransportEvent::Rejected {
+                                from: Some(peer),
+                                reason: "consensus_msg: invalid".to_owned(),
+                            });
+                        }
+                    }
+                    request_response::Message::Response { response, .. } => {
+                        tracing::debug!(target: "n42.h2.net", %peer, result = response, "consensus_msg answered");
+                    }
+                },
+                SwarmEvent::Behaviour(H2BehaviourEvent::ConsensusMsgs(
+                    request_response::Event::OutboundFailure { peer, error, .. },
+                )) => {
+                    // A peer without the protocol (gov5 today) or one that went
+                    // away: gossip stays the primary path.
+                    tracing::debug!(target: "n42.h2.net", %peer, %error, "consensus_msg not delivered");
+                }
+                SwarmEvent::Behaviour(H2BehaviourEvent::ConsensusMsgs(_)) => {}
                 SwarmEvent::Behaviour(H2BehaviourEvent::Status(
                     request_response::Event::Message { peer, message, .. },
                 )) => {
@@ -2227,6 +2301,18 @@ impl H2V4Transport {
         match &mut self.inner {
             Inner::Inline(core) => core.send_vote(peer, request),
             Inner::OffLoop(off) => off.command(crate::pump::Command::SendVote(peer, request)),
+        }
+    }
+
+    /// Sends v4 gossip bytes to every connected peer over
+    /// [`crate::rpc::CONSENSUS_MSG_PROTOCOL`] (AM42 transport); fire and
+    /// forget.
+    pub fn send_consensus_msg_to_all(&mut self, bytes: Vec<u8>) {
+        match &mut self.inner {
+            Inner::Inline(core) => {
+                core.send_consensus_msg_to_all(bytes);
+            }
+            Inner::OffLoop(off) => off.command(crate::pump::Command::SendConsensusMsgToAll(bytes)),
         }
     }
 

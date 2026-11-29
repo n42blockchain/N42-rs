@@ -92,6 +92,8 @@ pub(crate) enum Command {
     PushBlock(PeerId, alloy_primitives::Bytes),
     /// A direct vote (or hello) for one peer; see [`crate::rpc::VOTE_PROTOCOL`].
     SendVote(PeerId, crate::rpc::VoteRequest),
+    /// AM42 transport: v4 gossip bytes to every connected peer.
+    SendConsensusMsgToAll(Vec<u8>),
     /// Close every connection to a peer.
     Disconnect(PeerId),
     /// A sync v1.1 request or reply.
@@ -308,6 +310,9 @@ fn apply(core: &mut TransportCore, command: Command) {
         Command::RespondTxnsHolding(channel, reply, guard) => core.respond_block_txns_holding(channel, reply, guard),
         Command::PushBlock(peer, rlp) => core.push_block(peer, rlp),
         Command::SendVote(peer, request) => core.send_vote(peer, request),
+        Command::SendConsensusMsgToAll(bytes) => {
+            core.send_consensus_msg_to_all(bytes);
+        }
         Command::Disconnect(peer) => core.disconnect(peer),
         Command::SyncV11(command) => core.apply_v11(command),
     }

@@ -540,6 +540,12 @@ pub struct H2Service<E> {
     /// out of catch-up -- set on start with a stored view and when a pull
     /// that reached its peers' heads ends.
     announce_due: bool,
+    /// The view of this node's own Timeout published last: a second publish
+    /// for the same view is a back-off re-broadcast, also sent over the AM42
+    /// transport.
+    own_timeout_published: Option<u64>,
+    /// Own Timeout re-broadcasts also sent over the AM42 transport.
+    consensus_msg_sends: u64,
     /// When the layer's height was last read for a held block; one forced
     /// read every [`HELD_TOO_LONG`] at most.
     last_forced_layer_read: Option<std::time::Instant>,
@@ -2099,6 +2105,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             unproven_from: None,
             unproven_checked: false,
             announce_due: restored_view,
+            own_timeout_published: None,
+            consensus_msg_sends: 0,
             last_forced_layer_read: None,
             silent_keys: SilentKeys::default(),
             silent_checked_view: None,
@@ -5570,6 +5578,22 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         };
         self.attach_high_tc(&mut envelope);
+        if retransmit_duplicate_timeout
+            && let n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) = &message
+        {
+            // AM42 transport: a re-broadcast of this node's own Timeout also
+            // goes to every member directly, once per base timeout at least
+            // (the engine's timer); gossip refuses an identical repeat. A peer
+            // without the protocol fails the request, which is ignored.
+            if self.own_timeout_published == Some(timeout.view)
+                && let Ok(bytes) = n42_h2_wire::h2_v4::encode_gossip(&envelope)
+            {
+                debug!(target: "n42.h2.node", view, "own timeout re-broadcast: also sent over consensus_msg/1");
+                self.transport.send_consensus_msg_to_all(bytes);
+                self.consensus_msg_sends += 1;
+            }
+            self.own_timeout_published = Some(timeout.view);
+        }
 
         let result = if self.native_wire {
             // What a Go member does: consensus on the native topic, and the

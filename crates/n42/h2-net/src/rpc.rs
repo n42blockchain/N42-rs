@@ -1592,3 +1592,379 @@ mod vote_protocol_tests {
         assert_ne!(a, c);
     }
 }
+
+// ---------------------------------------------------------------------------
+// AM42 transport: `/rpc/consensus_msg/1/ssz_snappy`
+// ---------------------------------------------------------------------------
+
+/// AM42's direct path for consensus messages (mixed production standard,
+/// "AM42 transport"): a member backing off re-sends its last Timeout to each
+/// member at least once per base timeout, which gossip refuses as a duplicate
+/// of a message it already published. Request: one v4 envelope, byte for byte
+/// as published on the consensus topic, framed as the status request is.
+/// Response: one result byte ([`CONSENSUS_MSG_TAKEN`],
+/// [`CONSENSUS_MSG_INVALID`], [`CONSENSUS_MSG_RATE_LIMITED`]). Optional per
+/// peer: gossip stays the primary path, and a peer that does not speak it
+/// (gov5 today) is simply not reached this way.
+pub const CONSENSUS_MSG_PROTOCOL: &str = "/rpc/consensus_msg/1/ssz_snappy";
+
+/// Taken, or ignored (a duplicate, a stale view, seen through gossip).
+pub const CONSENSUS_MSG_TAKEN: u8 = 0;
+/// The envelope did not decode or failed the AM36 validation.
+pub const CONSENSUS_MSG_INVALID: u8 = 1;
+/// Over the per-peer, per-type, per-view rate.
+pub const CONSENSUS_MSG_RATE_LIMITED: u8 = 2;
+
+/// The window of the rate limit: `baseTimeout / 2` on the Profile-1 geneses
+/// (24 s base).
+pub const CONSENSUS_MSG_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// The protocol as libp2p names it.
+pub fn consensus_msg_protocol() -> StreamProtocol {
+    StreamProtocol::new(CONSENSUS_MSG_PROTOCOL)
+}
+
+/// The request bytes of `envelope_bytes` (the v4 gossip encoding): an
+/// unsigned-varint length, then the snappy framed stream.
+pub fn frame_consensus_msg(envelope_bytes: &[u8]) -> Result<Vec<u8>, crate::status::StatusError> {
+    frame_payload(envelope_bytes)
+}
+
+/// Codec for [`CONSENSUS_MSG_PROTOCOL`]: envelope bytes out, a result byte back.
+#[derive(Debug, Clone, Default)]
+pub struct ConsensusMsgCodec;
+
+impl request_response::Codec for ConsensusMsgCodec {
+    type Protocol = StreamProtocol;
+    type Request = Vec<u8>;
+    type Response = u8;
+
+    async fn read_request<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Request>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let max = n42_h2_wire::h2_wire::MAX_CONSENSUS_MSG;
+        read_framed_limit(io, block_wire_bytes(max as u64), max as u64).await
+    }
+
+    async fn read_response<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Response>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let mut code = [0u8; 1];
+        io.read_exact(&mut code).await?;
+        Ok(code[0])
+    }
+
+    async fn write_request<T>(&mut self, _: &Self::Protocol, io: &mut T, bytes: Self::Request) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&frame_consensus_msg(&bytes).map_err(to_io)?).await?;
+        io.close().await
+    }
+
+    async fn write_response<T>(&mut self, _: &Self::Protocol, io: &mut T, code: Self::Response) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&[code]).await?;
+        io.close().await
+    }
+}
+
+/// The behaviour for [`CONSENSUS_MSG_PROTOCOL`].
+pub type ConsensusMsgBehaviour = request_response::Behaviour<ConsensusMsgCodec>;
+
+/// Sending and receiving.
+pub fn consensus_msg_behaviour() -> ConsensusMsgBehaviour {
+    request_response::Behaviour::with_codec(
+        ConsensusMsgCodec,
+        [(consensus_msg_protocol(), request_response::ProtocolSupport::Full)],
+        request_response::Config::default(),
+    )
+}
+
+/// The verdict on v4 consensus-topic bytes, shared by the gossip path and
+/// [`CONSENSUS_MSG_PROTOCOL`] so both judge the same bytes alike: the v4
+/// decoder (chain identity included), then AM36's consensus checks when
+/// profile 1 is on. Without profile 1 a message that decodes is accepted, as
+/// the gossip path hands every decoded envelope up.
+pub fn v4_consensus_verdict(
+    identity: n42_h2_primitives::consensus::H2V4ChainIdentity,
+    profile1: Option<&crate::validate::Profile1Gossip>,
+    data: &[u8],
+) -> (crate::validate::GossipVerdict, Option<n42_h2_wire::H2V4Envelope>) {
+    use crate::validate::GossipVerdict;
+    match n42_h2_wire::h2_v4::decode_gossip(data, identity) {
+        Ok(envelope) => {
+            let verdict = profile1.map_or(GossipVerdict::Accept, |p| p.consensus_verdict(&envelope.message));
+            (verdict, Some(envelope))
+        }
+        Err(err) => match profile1 {
+            Some(_) => (crate::validate::envelope_error_verdict(&err), None),
+            None => (GossipVerdict::Reject(format!("envelope: {err}")), None),
+        },
+    }
+}
+
+/// The receiving side of [`CONSENSUS_MSG_PROTOCOL`]: the rate limit (one
+/// message per peer, per type, per view within [`CONSENSUS_MSG_WINDOW`]) and
+/// the seen cache it shares with the gossip path (keyed by gov5's message id
+/// on the v4 topic). The clock is the caller's, so a test can move it.
+#[derive(Debug)]
+pub struct ConsensusMsgInbox {
+    window: std::time::Duration,
+    /// When each (peer, kind, view) last took a slot.
+    slots: std::collections::HashMap<(libp2p::PeerId, u8, u64), std::time::Instant>,
+    seen: std::collections::HashSet<[u8; crate::message_id::MESSAGE_ID_LEN]>,
+    seen_order: std::collections::VecDeque<[u8; crate::message_id::MESSAGE_ID_LEN]>,
+}
+
+/// Message ids remembered by [`ConsensusMsgInbox`]; far more than a few
+/// views' consensus traffic.
+const CONSENSUS_SEEN_IDS: usize = 8192;
+
+/// Rate-limit slots kept before old ones are swept.
+const CONSENSUS_MSG_SLOTS: usize = 4096;
+
+impl Default for ConsensusMsgInbox {
+    fn default() -> Self {
+        Self::new(CONSENSUS_MSG_WINDOW)
+    }
+}
+
+impl ConsensusMsgInbox {
+    /// An inbox whose rate-limit window is `window` (`baseTimeout / 2`).
+    pub fn new(window: std::time::Duration) -> Self {
+        Self {
+            window,
+            slots: std::collections::HashMap::new(),
+            seen: std::collections::HashSet::new(),
+            seen_order: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Records a consensus-topic message id (the gossip path does, for every
+    /// message it hands up); returns whether it was new.
+    pub fn note_seen(&mut self, id: [u8; crate::message_id::MESSAGE_ID_LEN]) -> bool {
+        if !self.seen.insert(id) {
+            return false;
+        }
+        self.seen_order.push_back(id);
+        while self.seen_order.len() > CONSENSUS_SEEN_IDS {
+            if let Some(oldest) = self.seen_order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    /// Judges one request: the result byte, and the envelope to hand up as a
+    /// gossip message would be (`None` for a duplicate, a rate-limited or an
+    /// invalid request). Order: decode, the rate limit (a decoded message's
+    /// type and view; excess is dropped unvalidated), the seen cache, AM36.
+    pub fn take(
+        &mut self,
+        peer: libp2p::PeerId,
+        data: &[u8],
+        now: std::time::Instant,
+        identity: n42_h2_primitives::consensus::H2V4ChainIdentity,
+        profile1: Option<&crate::validate::Profile1Gossip>,
+    ) -> (u8, Option<n42_h2_wire::H2V4Envelope>) {
+        use crate::validate::GossipVerdict;
+        let (verdict, envelope) = v4_consensus_verdict(identity, profile1, data);
+        let Some(envelope) = envelope else {
+            return match verdict {
+                GossipVerdict::Reject(_) => (CONSENSUS_MSG_INVALID, None),
+                _ => (CONSENSUS_MSG_TAKEN, None),
+            };
+        };
+        let key = (peer, envelope.message.kind() as u8, crate::validate::message_view(&envelope.message));
+        if self.slots.get(&key).is_some_and(|at| now.saturating_duration_since(*at) < self.window) {
+            return (CONSENSUS_MSG_RATE_LIMITED, None);
+        }
+        if self.slots.len() >= CONSENSUS_MSG_SLOTS {
+            let window = self.window;
+            self.slots.retain(|_, at| now.saturating_duration_since(*at) < window);
+        }
+        self.slots.insert(key, now);
+        let id = crate::message_id::gov5_message_id_parts(identity.genesis_hash, crate::topic::H2_V4_TOPIC, data);
+        if self.seen.contains(&id) {
+            return (CONSENSUS_MSG_TAKEN, None);
+        }
+        match verdict {
+            GossipVerdict::Reject(_) => (CONSENSUS_MSG_INVALID, None),
+            // Taken; an ignored (stale) one still reaches the engine's late
+            // checks, as on the gossip path.
+            GossipVerdict::Accept | GossipVerdict::Ignore(_) => {
+                self.note_seen(id);
+                (CONSENSUS_MSG_TAKEN, Some(envelope))
+            }
+        }
+    }
+}
+
+/// Vector V13 (AM42 transport): a v4 Timeout envelope, its framed request,
+/// and the result for a valid one, a corrupted signature, and a same-view
+/// repeat inside and past the window -- with the gossip path's verdict on the
+/// same bytes. `N42_WRITE_VECTORS=1` rewrites `testdata/consensus_msg_v1.json`.
+#[cfg(test)]
+mod consensus_msg_tests {
+    use super::*;
+    use crate::validate::{GossipVerdict, Profile1Gossip};
+    use futures::executor::block_on;
+    use libp2p::request_response::Codec as _;
+    use n42_h2_primitives::consensus::{h2_v4_timeout_signing_message, H2V4ChainIdentity, QuorumCertificate};
+    use n42_h2_wire::h2_wire::H2Timeout;
+    use n42_h2_wire::{H2Message, H2V4Envelope};
+    use std::time::{Duration, Instant};
+
+    const IDENTITY: H2V4ChainIdentity = H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) };
+    const VECTOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/consensus_msg_v1.json");
+
+    fn profile1() -> Profile1Gossip {
+        Profile1Gossip::new(4, crate::HeaderProfile::Ethereum)
+    }
+
+    /// Member 1's Timeout for view 100, high QC genesis, no TC.
+    fn timeout_envelope() -> (Vec<u8>, [u8; 96]) {
+        let key = n42_h2_primitives::BlsSecretKey::key_gen(&[0x13; 32]).expect("a key");
+        let signature = key.sign_h2_v4(&h2_v4_timeout_signing_message(IDENTITY, 100));
+        let sig_bytes = signature.to_bytes();
+        let envelope = H2V4Envelope {
+            identity: IDENTITY,
+            changes_hash: B256::ZERO,
+            message: H2Message::Timeout(H2Timeout {
+                view: 100,
+                high_qc: n42_h2_consensus::wire_bridge::qc_to_wire(&QuorumCertificate::genesis()).expect("genesis QC"),
+                sender: 1,
+                signature,
+                high_tc: None,
+            }),
+        };
+        (n42_h2_wire::h2_v4::encode_gossip(&envelope).expect("encodes"), sig_bytes)
+    }
+
+    /// The envelope with its signature's compression flag cleared: no longer
+    /// a G2 point encoding.
+    fn corrupted(bytes: &[u8], sig: &[u8; 96]) -> Vec<u8> {
+        let at = bytes.windows(96).position(|w| w == sig).expect("the signature is in the envelope");
+        let mut out = bytes.to_vec();
+        out[at] &= 0x7f;
+        out
+    }
+
+    fn peer() -> libp2p::PeerId {
+        libp2p::PeerId::from_public_key(&libp2p::identity::Keypair::ed25519_from_bytes([7u8; 32]).expect("key").public())
+    }
+
+    fn gossip_result(bytes: &[u8]) -> u8 {
+        match v4_consensus_verdict(IDENTITY, Some(&profile1()), bytes).0 {
+            GossipVerdict::Reject(_) => CONSENSUS_MSG_INVALID,
+            GossipVerdict::Accept | GossipVerdict::Ignore(_) => CONSENSUS_MSG_TAKEN,
+        }
+    }
+
+    /// (name, envelope, seconds after the first copy for a repeat, result)
+    fn cases() -> Vec<(&'static str, Vec<u8>, Option<u64>, u8)> {
+        let (valid, sig) = timeout_envelope();
+        let p1 = profile1();
+        let p = peer();
+        let t0 = Instant::now();
+        let mut results = Vec::new();
+
+        let (code, envelope) = ConsensusMsgInbox::default().take(p, &valid, t0, IDENTITY, Some(&p1));
+        assert!(envelope.is_some(), "a valid Timeout is handed up");
+        results.push(("valid", valid.clone(), None, code));
+
+        let bad = corrupted(&valid, &sig);
+        let (code, envelope) = ConsensusMsgInbox::default().take(p, &bad, t0, IDENTITY, Some(&p1));
+        assert!(envelope.is_none());
+        results.push(("corrupted_signature", bad, None, code));
+
+        for (name, after) in [("repeat_within_window", 11), ("repeat_after_window", 13)] {
+            let mut inbox = ConsensusMsgInbox::default();
+            assert_eq!(inbox.take(p, &valid, t0, IDENTITY, Some(&p1)).0, CONSENSUS_MSG_TAKEN);
+            let (code, envelope) = inbox.take(p, &valid, t0 + Duration::from_secs(after), IDENTITY, Some(&p1));
+            assert!(envelope.is_none(), "a repeat is not handed up twice");
+            results.push((name, valid.clone(), Some(after), code));
+        }
+        results
+    }
+
+    #[test]
+    fn v13_consensus_msg_vector() {
+        let cases = cases();
+        let results: Vec<u8> = cases.iter().map(|c| c.3).collect();
+        assert_eq!(
+            results,
+            vec![CONSENSUS_MSG_TAKEN, CONSENSUS_MSG_INVALID, CONSENSUS_MSG_RATE_LIMITED, CONSENSUS_MSG_TAKEN]
+        );
+        let json = serde_json::json!({
+            "protocol": CONSENSUS_MSG_PROTOCOL,
+            "identity": { "chain_id": IDENTITY.chain_id, "genesis_hash": format!("{:#x}", IDENTITY.genesis_hash) },
+            "validator_count": 4,
+            "window_secs": CONSENSUS_MSG_WINDOW.as_secs(),
+            "cases": cases.iter().map(|(name, envelope, after, result)| serde_json::json!({
+                "name": name,
+                "envelope": hex::encode(envelope),
+                "request": hex::encode(frame_consensus_msg(envelope).expect("frames")),
+                "repeat_after_secs": after,
+                "result": result,
+            })).collect::<Vec<_>>(),
+        });
+        let text = serde_json::to_string_pretty(&json).expect("json") + "\n";
+        if std::env::var("N42_WRITE_VECTORS").as_deref() == Ok("1") {
+            std::fs::write(VECTOR, &text).expect("write the vector");
+        }
+        let stored = std::fs::read_to_string(VECTOR).expect("testdata/consensus_msg_v1.json");
+        assert_eq!(stored, text, "V13 changed; rewrite it with N42_WRITE_VECTORS=1 only on purpose");
+    }
+
+    /// The gossip path judges the same bytes alike: accepted where the
+    /// request is taken, rejected where it is invalid.
+    #[test]
+    fn the_gossip_path_gives_the_same_verdict_for_the_same_bytes() {
+        for (name, envelope, after, result) in cases() {
+            if after.is_none() {
+                assert_eq!(gossip_result(&envelope), result, "{name}");
+            }
+        }
+        // Without profile 1 as well: decode is the whole judgement on both.
+        let (valid, sig) = timeout_envelope();
+        let mut inbox = ConsensusMsgInbox::default();
+        assert_eq!(inbox.take(peer(), &corrupted(&valid, &sig), Instant::now(), IDENTITY, None).0, CONSENSUS_MSG_INVALID);
+        assert!(matches!(v4_consensus_verdict(IDENTITY, None, &corrupted(&valid, &sig)).0, GossipVerdict::Reject(_)));
+    }
+
+    /// A message the gossip path already took is answered 0 and not handed
+    /// up again.
+    #[test]
+    fn a_message_seen_on_gossip_is_taken_without_a_second_delivery() {
+        let (valid, _) = timeout_envelope();
+        let mut inbox = ConsensusMsgInbox::default();
+        inbox.note_seen(crate::message_id::gov5_message_id_parts(IDENTITY.genesis_hash, crate::topic::H2_V4_TOPIC, &valid));
+        let (code, envelope) = inbox.take(peer(), &valid, Instant::now(), IDENTITY, Some(&profile1()));
+        assert_eq!(code, CONSENSUS_MSG_TAKEN);
+        assert!(envelope.is_none());
+    }
+
+    /// The codec writes exactly the framed request and reads the envelope
+    /// bytes back; the response is one byte.
+    #[test]
+    fn the_codec_frames_the_envelope_as_the_status_request_is() {
+        let (valid, _) = timeout_envelope();
+        let mut codec = ConsensusMsgCodec;
+        let protocol = consensus_msg_protocol();
+        let mut wire = futures::io::Cursor::new(Vec::new());
+        block_on(codec.write_request(&protocol, &mut wire, valid.clone())).expect("write");
+        let wire = wire.into_inner();
+        assert_eq!(wire, frame_consensus_msg(&valid).expect("frames"));
+        let read = block_on(codec.read_request(&protocol, &mut futures::io::Cursor::new(wire))).expect("read");
+        assert_eq!(read, valid);
+        let mut out = futures::io::Cursor::new(Vec::new());
+        block_on(codec.write_response(&protocol, &mut out, CONSENSUS_MSG_RATE_LIMITED)).expect("write");
+        assert_eq!(out.into_inner(), vec![CONSENSUS_MSG_RATE_LIMITED]);
+    }
+}

@@ -1346,9 +1346,12 @@ Rule.
 
 Encoding (version 1). Integers are big-endian at the stated width; JSON numbers and hex/decimal strings
 denote the same integer; `bool` is one byte 0/1; `str` is a one-byte length then ASCII; byte fields are raw at
-their fixed length (a wrong length refuses the genesis). Every key of the P4 closed list is encoded; an absent
-optional key would be encoded as the default the client uses, but Profile 1 has none (every key below is
-mandatory).
+their fixed length (a wrong length refuses the genesis). The digest is computed from the fields as written in
+the file, with no client default applied: every field the table names MUST be present explicitly, and a genesis
+that omits one (an unset fork time included) is refused before any digest is computed, so an explicit 0 and an
+omitted field can never meet. Only the notation is normalised: a JSON number, a decimal string and a hex string
+of the same integer encode the same (gov5's comment, 2026-11-29: otherwise a client whose default differs would
+pass the check on a file that omits the field).
 
 | # | Field | Encoding |
 |---|---|---|

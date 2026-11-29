@@ -81,7 +81,18 @@ FORK_TIMES = ["shanghaiTime", "cancunTime", "pragueTime", "osakaTime", "amsterda
 BLOBS = ["cancun", "prague", "osaka"]
 
 
+REQUIRED = (["chainId", "n42Profile"] + FORK_BLOCKS + ["terminalTotalDifficulty", "terminalTotalDifficultyPassed"]
+            + FORK_TIMES + ["blobSchedule", "consensus", "stateScheme", "hotstuff"])
+REQUIRED_H = ["validators", "leaderTenure", "baseTimeoutMs", "maxTimeoutMs", "blockIntervalMs", "epochLength",
+              "deferredExecutionDepth", "gasLimit", "maxBlockBytes", "committeePool", "devBlockReward",
+              "devFaucetAddress"]
+
+
 def encode(c):
+    # Raw fields, no defaults: an omitted field refuses the genesis (AM39).
+    missing = [k for k in REQUIRED if k not in c] + [f"hotstuff.{k}" for k in REQUIRED_H if k not in c.get("hotstuff", {})]
+    if missing:
+        sys.exit(f"refused: missing {', '.join(missing)}")
     h = c["hotstuff"]
     out = [b"N42P1CFG", b"\x01", u64(c["chainId"]), bytes([num(c["n42Profile"])])]
     out += [u64(c[k]) for k in FORK_BLOCKS]

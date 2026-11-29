@@ -1465,3 +1465,9 @@ Rule.
 3. Without the build-time switch, setting an injector's environment variable or flag is refused or logged, never
    silently honoured.
 4. Gate rounds that inject faults (AM37 legs, matrix group C) name the test binary they ran in their record.
+5. The shared test chain id for every injection round is 4242 (ruling n42-58, 2026-11-29): AM37 mislabel and
+   equivocation legs and any round that runs a test-hooks binary use a genesis with chainId 4242.
+6. On Profile 1 a default build refuses rewind RPCs (debug_setHead and the like) to below the committed head; they are
+   test-hooks only. A rewind on a validator can break its lock (AM38) and AM35 durability.
+7. Pre-AM41 rounds that used an injection or degradation knob on chain id 1144 (gov5's `N42_SYNC_RANGE_SERVE=off` in
+   gate4bS and q1cqc) are marked "injection on a production chain id, pre-AM41" in their records; their results stand.

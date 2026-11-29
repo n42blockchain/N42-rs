@@ -356,6 +356,9 @@ to first vote and gov5's repeated `/2 145..146` asks are noted, not failures.
 
 ### Gate 4b-S — non-gov5 clients as servers (2026-11-26, PASSED)
 
+AM41 note (2026-11-29, gov5 audit): this round ran gov5's `N42_SYNC_RANGE_SERVE=off` on a chain id 1144 genesis --
+injection on a production chain id, pre-AM41. The results stand.
+
 T0 05:46:00 EST, genesis `genesis-gate4bS.json` (sha256 cebbf1ed…2e3c, hash 0x86d68d21…c15c). gov5 0064ffd3
 (68cdfe04…, = fe5e02ed + `N42_SYNC_RANGE_SERVE=off`, which leaves `/1`, `/2` and `commit_qc/1` unregistered) on
 v0/v1/v4, so only n42-rs v2 (004ac1167) and n42-26 v3 (e3d22dd) could serve. The switch reached gov5's nodes only
@@ -448,6 +451,9 @@ hash 0x3a4c3076…). **Headers 0..296 equal on all 7 dumps, mismatch 0**; 322k t
   INVALID caused by v2 on gov5.
 
 ### Q1 — n42-rs as the only `/2` + `commit_qc/1` server (2026-11-26 20:45-21:17, PASSED)
+
+AM41 note (2026-11-29, gov5 audit): this round ran gov5's `N42_SYNC_RANGE_SERVE=off` on a chain id 1144 genesis --
+injection on a production chain id, pre-AM41. The results stand.
 
 Genesis gate6/genesis-q1cqc.json (sha256 a9b1c0ed…, hash 0x04669856…). Binaries: gov5 5464ee6e with
 `N42_SYNC_RANGE_SERVE=off` on every gov5 node (checked in /proc environ and the "range serving disabled" line;

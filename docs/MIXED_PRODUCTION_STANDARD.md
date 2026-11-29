@@ -1183,3 +1183,90 @@ whole set the instant the first member logs a commit did, 5 of 6 times. A leg re
 committed on at least one member, and the at-least-five count is of kills where it was.
 
 The mixed AM35 gate (E9) stays as it is; this adds to it.
+
+## Amendment AM38 (2026-11-28, PROPOSED; drafted by n42-rs from n42-58's independent HotStuff-2 paper review, eprint 2023/397): lock, highQC, restart and phase rules stated once
+
+The review found no safety bug. It found one liveness risk (D1) and six places where the standard is silent
+or self-contradictory, so three clients could legitimately diverge. This amendment states each rule once and
+supersedes the conflicting text. Each client states its current behaviour per item (table at the end); an item
+a client does not meet yet becomes a CHANGE with a vector or a targeted test.
+
+### Liveness risk D1: the hidden lock
+
+E-rules (AM19, lines 832-835; AM37 item 6) replace the paper's `P_pc + Delta` wait with Jolteon-style
+recovery: a leader entering view v by a TC proposes on the highest QC the TC carries, while replicas keep the
+HotStuff-2 vote rule. Safety holds (the paper's Lemma 4.1 needs only the vote rule). Liveness does not follow by
+itself: an honest member locked on a PrepareQC higher than every QC in the TC refuses the leader's proposal,
+and with f members silent no QC forms. The view times out and the next leader may be in the same position
+(a "hidden lock": the lock is real but was not in the 2f+1 timeouts the TC was built from).
+
+1. **highQC adoption (MUST).** A node adopts as its highQC (and, for a PrepareQC, as its lock when higher)
+   every QC it verifies, from any message: a proposal's justify, a Timeout message's QC, a TC's carried QCs,
+   NewView / SyncInfo, Decide (the PrepareQC a CommitQC is formed over), and a QC delivered with a fetched
+   block. Verification is E11; an unverifiable QC is ignored, never adopted.
+2. **Timeout carries the lock (MUST).** A Timeout message carries the sender's highest PrepareQC (its lock's
+   QC), not only its highest QC of another kind, so a TC from 2f+1 timeouts contains the highest lock of at
+   least f+1 honest members.
+3. **Leader's justify after a TC (MUST).** The leader of a view entered by a TC proposes on
+   `max(own highQC, highest QC in the TC)` by view. A proposal whose justify is lower than a QC the leader
+   holds is a leader fault (not a safety fault).
+4. **Unlock by evidence (already the vote rule).** A member votes for a proposal whose justify view is higher
+   than its lock view even if the block does not extend the locked block (item 6 below); with 1-3 a hidden
+   lock is released within one view after the locked member's timeout reaches the next leader.
+
+### Gaps
+
+5. **Which messages update lock and highQC.** Item 1. The lock is always the block of the highest PrepareQC
+   this node has verified; nothing else moves it, and it never moves down (restart included, item 9).
+6. **One vote rule.** Replaces E6's `justify.view >= locked.view` (line 330) and AM19's wording (line 833)
+   with the paper's rule: vote for a proposal P in view v iff `P.view == v == current view`, `P.justify` is
+   valid (E11), `P.block.parent == P.justify.block`, and (`P.block` extends the locked block **or**
+   `P.justify.view > locked.view`). A justify equal to the lock's view is accepted only when the block
+   extends the locked block (it then does by construction). The header's view field equals the proposal's
+   view; an identical block re-proposed in a later view of the tenure (F6, line 383) is a new proposal with
+   its own view, header view and seal, voted under the same rule, never a replay of the earlier one.
+7. **E5 superseded.** E5's "reset on ... TC adoption" (line 325) is superseded by AM33: `c` resets on a
+   CommitQC (Decide) and on a QC-based view jump only; a TC never resets it.
+8. **Serving locked blocks.** Line 449 "Servers serve committed blocks only" is narrowed: anchored range
+   replies (`bodies_by_range/2`, SYNC §3.3/3.4) serve committed blocks only; `block_by_hash` also serves any
+   block this node holds durably and has verified (AM35 item 1), committed or not. Without this a whole-set
+   restart where one member holds the lock stalls (AM37 item 6, the F8 extend-B case).
+9. **Restart state (MUST persist before acting).** Persisted durably and restored: current view; the highest
+   view this node voted in, per phase (Round-1 vote, CommitVote); the lock (AM35 item 6 as restated in 11);
+   highQC; the committed QC; and `c` (AM33(a)). After a restart a node does not vote in any view at or below
+   its persisted voted view for that phase, and does not propose in a view at or below its persisted current
+   view. (E7 journals votes, AM33(a) restores `c`; this states the whole set.)
+10. **Second phase.** A CommitVote in view v is cast only for the block of a PrepareQC formed in view v,
+    after the AM35 durable write; `CommitQC.view == PrepareQC.view == v` and both name the same block,
+    checked on verification. The leader of view v aggregates the CommitQC and broadcasts Decide carrying
+    it; every member that assembles 2f+1 CommitVotes may also form and gossip it (an aggregator other than
+    the leader is allowed, the QC is the same object). A Decide is accepted from any sender once verified.
+11. **AM35 item 6 restated.** "never below the committed QC" (line 1067) becomes: the persisted lock is
+    always at or above the lock of every CommitVote this node has sent; the lock is written durably before
+    the CommitVote leaves the node (AM35 item 1 already orders the block write first).
+
+### Accepted engineering choices (noted, no change)
+
+- D2: the AM33 pacemaker caps the timeout at `maxTimeoutMs` (96 s effective), which plays the role of the
+  paper's known Delta; with n = 100 and f consecutive absent leaders the worst case to the next commit is
+  about 53 minutes. Accepted for Profile 1's set sizes.
+- D3: slot pacing (`blockIntervalMs`) means Profile 1 is not optimistically responsive; accepted.
+- SYNC §1.2 / §10.2 were not in the review's scope.
+
+### Per-client current behaviour (each client fills its column; n42-rs filled from main 5d2fbc2c9 code)
+
+| Item | gov5 | n42-rs | n42-26 |
+|---|---|---|---|
+| 1 highQC from every verified QC | | PARTIAL: one variable `locked_qc` is both lock and highQC (round.rs:30), raised view-monotone (round.rs:194) from proposal justify, piggybacked/standalone PrepareQC, TC high_qc (formation, NewView, embedded TC in SyncInfo), Decide, QC view jump; NOT from a current-view Timeout's QC until a TC forms, NOT from a QC on a fetched/synced block (sync paths never touch the lock) | |
+| 2 Timeout carries the lock's QC | | OK (the only QC it holds is `locked_qc`; to confirm on the wire) | |
+| 3 leader justify = max(own, TC) | | OK: justify = locked_qc (proposal.rs:226), which already absorbed the TC's high_qc before the view advanced (timeout.rs:588/508/548) | |
+| 6 vote rule as stated | | OK, equivalent: `justify.view >= locked.view` (round.rs:202) plus parent == justify block (proposal.rs:917-948); with the parent rule this equals the paper's rule. Header view == proposal view NOT checked (proposal.view == current view is; header view only for seal/proposer): CHANGE. Re-proposal = new proposal, gated by view > last_voted_view | |
+| 7 c not reset by a TC | (AM33 OK) | OK: reset on commit/Decide (round.rs:169) and QC jump (state_machine.rs:2113) only | (AM33 OK) |
+| 8 block_by_hash serves durable locked blocks | | OK (wider): serves body_store bodies committed or not, falls back to the EL by hash, no commit filter (service.rs:3642-3685, 9392); ranges capped at committed (serve_ceiling, service.rs:7172) | |
+| 9 restart state persisted, no re-vote | | OK: checkpoint (view, lock, committed QC, c, last voted per phase; persistence.rs:66-79) at each commit + fsynced vote log before every signature; load takes the max; voting gated by may_vote_in / may_commit_vote_in. Current view persisted only at commits, restored as max(view, voted views) | |
+| 10 CommitQC view/block = PrepareQC; aggregator, Decide | | OK: commit vote needs a PrepareQC of the current view with matching block (proposal.rs:595-615); Decide view/block checked (decision.rs:38-50); commit votes to leader(v) only, leader aggregates and broadcasts Decide | |
+| 11 persisted lock >= every sent CommitVote's lock | | OK: commit vote held until the PrepareQC block is durable, lock written to the fsynced vote log before signing (proposal.rs:670-683, voting.rs:361-390); caveat: durable set is a 256-entry FIFO | |
+
+Gate: each CHANGE closes with a targeted test; items 1-3 together with a mixed round in which one member is
+made to hold a lock no other member saw (kill-on-PrepareQC-receipt of the other members' links via the matrix
+proxy) and the set must commit within two views of the heal.

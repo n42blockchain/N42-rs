@@ -1264,6 +1264,10 @@ and with f members silent no QC forms. The view times out and the next leader ma
    `P.justify.view > locked.view`). A justify equal to the lock's view is accepted only when the block
    extends the locked block (it then does by construction). The header's view field satisfies
    `justify.view < header.view <= P.view` (a header is built after its justify QC and never claims a later view).
+   Clarification (2026-11-29, gov5, adopted by n42-58 by delegation; liveness only, voting unchanged): the leader
+   checks justify.view < header.view <= view against the justify it actually sends, read when the proposal is built;
+   if the check fails it proposes a fresh block. A check made earlier, when choosing to re-propose, is not sufficient,
+   because item 1 lets the lock move without a view change.
    Equality is not required: an identical block re-proposed in a later view of the tenure (F6, line 383) keeps
    its header, and so its hash and header view (n42-26, 2026-11-28); it is a new proposal with its own view and
    proposal signature, voted under the same rule.
@@ -1355,6 +1359,11 @@ each field's JSON type, A8's reward rules), and the digest is computed only on a
 never agree on a digest while disagreeing on whether the genesis loads; the reference script's acceptance of
 either a number or a string is a convenience, not a looser P4. Then `extraData` MUST be exactly 32 bytes equal to
 the digest; empty, any other length, or another value refuses the start, before any datadir is initialised.
+   Where each check runs (2026-11-29, as implemented in all three clients): genesis parsing refuses a non-empty
+   `extraData` that is not the digest, and accepts an empty one only so that the pre-AM39 vectors V1-V11 still
+   replay; `init` (and every command that initialises a datadir from a genesis file) refuses an empty or wrong
+   `extraData` before any datadir is opened; node start checks the stored header 0's `extraData` against the digest
+   of the stored chain configuration and refuses on a mismatch, before the engine and RPC start.
 
 | # | Field | Encoding |
 |---|---|---|
@@ -1394,6 +1403,37 @@ regenerated **after the current matrix** (no genesis change mid-matrix), then on
 interim rule of v1.3 item 12 holds: every client checks the genesis file sha256 and logs the parsed epochLength.
 Rejected: a digest in the status handshake only (checks direct peers only, binds no signature, QC or fetched
 block, and needs a new wire field); a new signing-domain field (changes every message, same binding as above).
+
+### AM39 integer and key rules (2026-11-29, ruling by n42-58 after the gov5/n42-rs cross-check)
+
+These bind the digest pre-image to the file's bytes, independent of the parser.
+
+1. Canonical integers. A string integer is either decimal ("0", or digits with no leading zero) or hex: a lowercase
+   "0x" prefix followed by at least one hex digit with no leading zero ("0x0" for zero). Hex digits are
+   case-insensitive. Refused: "00", "007", "0x00", "0x" (empty), "0X1f", a sign ("+1", "-1"), whitespace anywhere,
+   fractions and exponents.
+2. Width. A JSON number literal is accepted only up to 2^53-1 in any field; larger values must be strings (Go's
+   encoding/json without UseNumber, JavaScript and jq round larger numbers through float64). Within that, the
+   declared field width applies: a u64 field refuses values >= 2^64, a u256 field refuses values >= 2^256.
+3. Keys. A key that appears twice in the same JSON object anywhere in the genesis file is refused, and so are keys
+   that differ only in case from a key the specification names (for example "ChainId" next to, or instead of,
+   "chainId"): refused, never normalised.
+3a. Alloc and storage keys (ruling n42-58, 2026-11-29). Alloc keys are compared as 20-byte addresses (with or
+   without the 0x prefix, any letter case); two keys naming the same address are a duplicate. Within an account's
+   storage, slot keys are compared as 32-byte values (so "0x1" and "0x00…01" are the same slot); two keys naming the
+   same slot are a duplicate. A duplicate refuses the genesis: the alloc feeds the genesis state root, which must not
+   depend on which parser wins.
+4. V12 carries at least one refusal case per rule above (1: "00" and "0X1f"; 2: a number literal 2^53; 3: a duplicate
+   key and a case-variant key; 3a: an address case variant, a with/without-0x address variant, a short/long slot
+   spelling), and the reference script scripts/p1-config-digest.py applies the same rules.
+
+### AM39 built-in specs (2026-11-29, ruling by n42-58 on the gov5/n42-rs proposal)
+
+A built-in Profile-1 spec MUST be shipped as its canonical genesis JSON text and pass the same raw-text checks at
+build or test time; a spec constructed in code without that text is not a Profile-1 source. Each client carries a
+unit test that runs the raw-text scan over every embedded spec. If a client ever embeds a Profile-1 spec, the sha256
+of its embedded JSON text and its configDigest are listed here, next to the vectors, so the three clients can compare.
+Embedded Profile-1 specs today: none (gov5, n42-rs, n42-26).
 
 ## Amendment AM40 (2026-11-29, standard owner by delegation; v1.3 item 8): Profile 1 keeps the genesis set; set changes move to Profile 2
 
@@ -1436,3 +1476,21 @@ Rule.
    - committee pool (A18): which set the pool's seed and ramp draw from (part of the item-3 decision);
    - liveness cost: B commits only after at least one more certified block, so every change costs at least one
      empty block; the vector names it.
+
+## Amendment AM41 (2026-11-29, standard owner by delegation; v1.3 item 17): no fault-injection code in production Profile-1 binaries
+
+1. A production Profile-1 binary contains no fault-injection code path: equivocation, mislabelled roots, dropped or
+   delayed messages, or any other hook that makes a member deviate from the protocol on purpose. Each client keeps
+   such hooks behind a build-time switch (n42-rs: the cargo feature `test-hooks`; gov5 and n42-26 their own build
+   tag or feature) that release builds do not enable.
+2. A runtime gate, if a client keeps one as well, never admits the Profile-1 chain id 1144 (section 5: no testnet
+   reuses it). Rounds that inject faults run on a genesis with a test chain id.
+3. Without the build-time switch, setting an injector's environment variable or flag is refused or logged, never
+   silently honoured.
+4. Gate rounds that inject faults (AM37 legs, matrix group C) name the test binary they ran in their record.
+5. The shared test chain id for every injection round is 4242 (ruling n42-58, 2026-11-29): AM37 mislabel and
+   equivocation legs and any round that runs a test-hooks binary use a genesis with chainId 4242.
+6. On Profile 1 a default build refuses rewind RPCs (debug_setHead and the like) to below the committed head; they are
+   test-hooks only. A rewind on a validator can break its lock (AM38) and AM35 durability.
+7. Pre-AM41 rounds that used an injection or degradation knob on chain id 1144 (gov5's `N42_SYNC_RANGE_SERVE=off` in
+   gate4bS and q1cqc) are marked "injection on a production chain id, pre-AM41" in their records; their results stand.

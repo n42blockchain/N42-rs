@@ -119,6 +119,8 @@ mod profile1_v10;
 #[cfg(test)]
 mod profile1_v11;
 #[cfg(test)]
+mod profile1_status0;
+#[cfg(test)]
 mod profile1_node_paths;
 #[cfg(test)]
 mod profile1_eip8282;

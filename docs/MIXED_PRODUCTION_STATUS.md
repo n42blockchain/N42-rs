@@ -356,6 +356,9 @@ to first vote and gov5's repeated `/2 145..146` asks are noted, not failures.
 
 ### Gate 4b-S — non-gov5 clients as servers (2026-11-26, PASSED)
 
+AM41 note (2026-11-29, gov5 audit): this round ran gov5's `N42_SYNC_RANGE_SERVE=off` on a chain id 1144 genesis --
+injection on a production chain id, pre-AM41. The results stand.
+
 T0 05:46:00 EST, genesis `genesis-gate4bS.json` (sha256 cebbf1ed…2e3c, hash 0x86d68d21…c15c). gov5 0064ffd3
 (68cdfe04…, = fe5e02ed + `N42_SYNC_RANGE_SERVE=off`, which leaves `/1`, `/2` and `commit_qc/1` unregistered) on
 v0/v1/v4, so only n42-rs v2 (004ac1167) and n42-26 v3 (e3d22dd) could serve. The switch reached gov5's nodes only
@@ -448,6 +451,9 @@ hash 0x3a4c3076…). **Headers 0..296 equal on all 7 dumps, mismatch 0**; 322k t
   INVALID caused by v2 on gov5.
 
 ### Q1 — n42-rs as the only `/2` + `commit_qc/1` server (2026-11-26 20:45-21:17, PASSED)
+
+AM41 note (2026-11-29, gov5 audit): this round ran gov5's `N42_SYNC_RANGE_SERVE=off` on a chain id 1144 genesis --
+injection on a production chain id, pre-AM41. The results stand.
 
 Genesis gate6/genesis-q1cqc.json (sha256 a9b1c0ed…, hash 0x04669856…). Binaries: gov5 5464ee6e with
 `N42_SYNC_RANGE_SERVE=off` on every gov5 node (checked in /proc environ and the "range serving disabled" line;
@@ -648,10 +654,10 @@ F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mix
 | # | Item | Who | State at the cut |
 |---|---|---|---|
 | 1 | EIP-8282 native gate: n42-rs ran the builder-request system calls on Profile 1 (latent split once code sits at the predeploys) | n42-rs | DONE 11-29: merged into main c1d5953e8 after e8282 (headers 0..173 equal on five members, no request drained). Follow-ups: the deposit queue was not exercised cross-client in e8282 (calls reverted on input checks): a correctly encoded deposit call goes into A1; the EIP-7997 keyless-factory note is in D2 (bfee7ede2) |
-| 2 | AM38 (adopted): hidden-lock liveness (item 1: adopt every verified individual Timeout HighQC, late ones included; fetched-block QCs a SHOULD), header-view range `justify.view < header.view <= proposal.view` (item 6), restart state (item 9) | all three | DONE 11-29 in all three: gov5 4d51b511, n42-26 865ac270d, n42-rs d0e4a3401 (AM37 kill leg am38rs1 24/24, 15 with the lock above committed). Matrix group C opens with the hidden-lock gate round. Open: gov5 re-proposal edge (parent re-certified at a view >= the block's header view) |
+| 2 | AM38 (adopted): hidden-lock liveness (item 1: adopt every verified individual Timeout HighQC, late ones included; fetched-block QCs a SHOULD), header-view range `justify.view < header.view <= proposal.view` (item 6), restart state (item 9) | all three | DONE 11-29 in all three: gov5 4d51b511, n42-26 865ac270d, n42-rs d0e4a3401 (AM37 kill leg am38rs1 24/24, 15 with the lock above committed). Matrix group C opens with the hidden-lock gate round. Open: gov5 re-proposal edge (parent re-certified at a view >= the block's header view): reproduced and fixed on gov5 fix/am38-reproposal-recert 9f137e68. Cause: a time-of-check race, an item-1 late Timeout HighQC moves the lock between the miner's re-proposal check and the proposal build. Fix: the leader re-checks justify.view < header.view <= view against the justify it actually sends, and if the check fails drops the block and rebuilds once per view, so no view is lost; voting unchanged. AM37 leg pending on int/am37-cuh-am38 8fa67307. Follow-up (same liveness class, not urgent): the older stale-parent drop (lock moved to a different block) still does not rebuild in that view. The item-6 wording was adopted into AM38 (standard c0c908f61); n42-rs is checking its leader for the same race (branch fix/am38-item6-justify-at-build); item 2's open edge closes when all three confirm |
 | 3 | gov5 genesis QMDB drops all genesis alloc storage (readPlainStateForQMDB keeps 54 / >= 60-byte keys, plain storage keys are 52 bytes): any genesis with alloc storage splits gov5 at block 0 | gov5, then all three | fix fix/genesis-qmdb-storage-key owner-approved 11-29; merges after its tests plus an AM37 whole-set kill leg. Then: V11 regenerated (genesis root equal on all three expected) and one mixed round on a genesis carrying alloc storage (A1 runs on a storage-bearing genesis) |
 | 4 | EIP-6110 deposit-log layout: gov5 accepted a wrong pubkey offset (0xc0) and 608-byte logs; EIP, n42-rs and n42-26 reject | gov5 | fix fix/eip6110-strict-layout owner-approved 11-29; merges after its tests plus an AM37 whole-set kill leg. The standard names the deposit address (0x00000000219ab540...05Fa, all three) |
-| 5 | Shared vectors V10 (EIP-7708) and V11 (Osaka/Amsterdam) | all three | V10 equal on all three; V11: n42-rs and n42-26 equal on every block, genesis root differed on gov5 (item 3); regenerated on gov5 candidate 0618058c (both fixes) and equal on n42-rs on the genesis and every block (n42-rs main 645a2b2b9). Not covered yet: transfers to a precompile, the system address, the coinbase (V10); 8037 per-tx cap cannot bind on Profile 1 |
+| 5 | Shared vectors V10 (EIP-7708) and V11 (Osaka/Amsterdam) | all three | DONE 11-29: V10b (EIP-7708 edge cases: precompile, system address, coinbase/fees, reverts, SELFDESTRUCT to self; gov5 d68fbd0d) equal on all three (n42-rs 4088b6b6b, n42-26 5/5); replay gas-rule cross-check DONE: gov5's status-0 samples R1-R3 (EIP-3860 initcode, EIP-8037 new-slot and code-deposit state gas; final 741f1560 + README 4fb9cb2d) equal on all three (n42-rs re-pinned on main). V11 genesis-root difference closes with item 3 |
 | 6 | EIP-7708 text gaps (creation tx with value = R4 log; logs drop with their frame) | standard | written into the standard (6e6d11640) |
 | 7 | Mixed matrix (owner-approved, 15 rounds): A ratios incl. gov5 deps candidate (A1-ctl/A1-dep, B1), B 7- and 10-sets, C network faults via a userspace proxy (after item 2), D epochs + set-change refusal, E heavy load incl. E4 8-64 MiB blocks | rs hosts, all three run | plan /data/n42-build/audit-notes/mixed-matrix-plan.md; order A1-A3 and D first |
 | 8 | Validator-set change (E2) design binding the new set into a block (non-zero changesHash) | all three | DECIDED 11-29 (AM40, standard owner by delegation): Profile 1 keeps the genesis set permanently, AM5 final, D3 dropped from v1.3; set changes move to Profile 2 (epoch change by commit: full next set in block B, changesHash bound by the QC, CommitQC on B is the epoch-change proof, epoch number in the signing domain), specified as an amendment with vector and mixed round before code |
@@ -663,6 +669,8 @@ F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mix
 | 14b | Capacity round (group E): sharded senders at rising rates, the carried rate per client mix | rs hosts, all three run | to schedule in group E |
 | 14c | Stuck gossipsub link (mxa1/mxa2, 11-29): n42-26 v4 logs gossipsub "Send Queue full" toward ONE peer, flat for the rest of that connection, starting ~5-6 min into load: mxa1 3,235 drops toward n42-26 v3 (04:56:41-05:14:00), mxa2 17,643 toward n42-rs m2 (05:50:43-06:23:00, ended at m2's SIGKILL, none after reconnect). No other node ever logged it. Receiver m2: no gossipsub substream-attempt WARN, connection alive (identify every 5 min), EL forwarder waiting=0. Common factor is the sender. Consensus unaffected (the mesh routes around), but a silently dead link lowers fault tolerance | n42-26 (repro), then n42-rs and n42-26 (upgrade) | REPRODUCED by n42-26 (local 5-node net): the receiver's gossipsub inbound stream hits a decode error (DEBUG only: 'invalid string value: data is not UTF-8', 'invalid wire type value: 7'), the handler half-closes it without a reset (libp2p-gossipsub 0.50.1 handler.rs:362-368, InboundSubstreamState::Closing), the sender's outbound sits in PendingSend once the yamux window fills, and every RPC drops until the connection resets. Not PR 6695 (gossipsub 0.51.0, whole-buffer max_transmit_size check closing the stream): both clients set max_transmit_size to max_gossip_wire_size (~78 MB), no 'exceeds maximum' was logged, and both failures are prost decode errors after the limit check passed; validate_rpc_limits works on a slice copy and prost-codec consumes exactly prefix + length, so the source of the misaligned bytes is still open (n42-26: hexdump and sender byte/frame counters in the repro). Both Rust clients are on the 0.50 line (n42-rs 0.50.1 crates.io, yamux 0.14.1; n42-26 git 6348a0be). Fix after the matrix: gossipsub 0.51.x in both; mitigation meanwhile: n42-26 SlowPeer disconnect |
 | 15 | `eth_estimateGas` of a new-account transfer (mxa2, 11-29): gov5 returns 204,600, n42-rs and n42-26 207,391 (+2,791, 1.35%). Checked live on the mxa2 chain (block 397, receipts read on n42-rs and n42-26, gov5 already stopped): gas 204,600 -> status 1, gasUsed 204,600; gas 204,599 -> status 0 (OOG, 204,599 burned, account not created). 204,600 = 21,000 + EIP-8037 state gas 120 x 1,530 (V11 block 6). So gov5's estimate is the exact minimum and safe; the Rust clients return the geth-style binary-search upper bound within the 1.5% error ratio. No consensus difference, no wallet failure | none required | closed as an RPC note; a shared estimate vector is optional |
+| 16 | Catch-up across an epoch boundary (CU1, 11-29): n42-26's joiner (77423f2 + the AM27a sub-second fix) pulled bodies at 82.4 blk/s, but (a) the anchored tail 10,657..10,799 took 712 s at one commit_qc request every 5 s (pacing), and (b) after crossing boundary 10,800 by range it logged "validator set for epoch not in history" / "invalid QC ... validator set unavailable" and never voted. Neither the matrix nor AM37 had exercised a rejoin across a boundary | n42-26 (both bugs); rs hosts the check | n42-26 fixing (b) first. Mixed check added to the matrix plan (after the current rounds): short-epoch genesis (epochLength 20-21), wipe one member of each client in turn, rejoin by range across >= 2 boundaries, pass = each votes within the stall bound |
+| 17 | Wrong QMDB root on an rs leader (mxa3, 11-29): m1's EL filed block 75's root as 0xd345be60…c2e0ed at the forest insert (12:10:08, 6 ops) while the true root is 0x15f0ae48…3006 (gov5 executed 75 to it; canonical block 76 0xdeb31bb9… carries it; n42-26 computed the same; the "…c2e0ec" first reported was n42-26's refusal sentinel, qmdb_state_root.rs:2861, not a computed root): a whole-hash difference. At view 76 m1 reverted to the common ancestor, its re-derived tree gave the correct 15f0ae48 and the check logged "mislabelled tree", but m1 still proposed block 76 carrying d345be60 (refused by all: E12 / validate-then-forward), and its EL refused to restart at 12:38 ("restored QMDB tree has the wrong root"). m2 separately failed to rehash its own built block 104 (12:17:12), went Syncing, and the set stalled at 104 for ~21 min. Cause UNDER INVESTIGATION: a transient fault on the faulty core (both rs members ran on 192-255, which includes logical CPU 227, /data/blockchain/BAD-CPUS) or a logic bug in the QMDB insert/revert path; deciding test = re-run block 75's forest insert from the pre-75 state on a clean core >= 10 times (always 15f0ae48 = transient fault; d345be60 reproduces = logic bug, top priority), same for m2's block 104 rehash | n42-rs | Replay 11-29 (branch fix/p1-qmdb-mislabel-halt, example replay_block_root): block 74 rebuilt from reflink copies of m1's and m2's stopped QMDB dirs (root 0x6371…c247 = every member), block 75's 62 ops (digest = m1's log) re-applied 16 times x 3 paths on CPUs 32/35/40/47/55/63 (m1 data) and 33/50 (m2 data): 48/48 gave 0x15f0ae48…3006, d345 never reproduced; m2's block 104 was accepted by m4 and by m2 itself after restart (Valid 12:39:11). Cause: transient hardware fault (CPU 227), high confidence. Fix f65282bb5: a mislabelled tree now poisons the forest (no build, no validation, no persistence, canonical move fatal -> restart rebuilds), 4 tests; it would not have stopped proposal 76 (sent 4 ms before the check). Merge after review + an AM37 leg |
 | 10 | Carried from v1.2, non-blocking: C1/C2 remote access, D1 feasibility doc, catch-up perf line, F3 cleanup in the other clients | per owner | unchanged |
 
 ## Mixed matrix (v1.3 item 7)
@@ -695,7 +703,33 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
   round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.
 
+### mxd1 — D1 boundary-leader kills (2026-11-29 08:15-09:21 EST, PASSED)
+
+genesis-mxd1.json (epochLength 20, 5 validators: gov5 {0}, rs {1,2}, n42-26 {3,4}), every member pinned off CPU 227.
+rs member 1 led every boundary view and was SIGKILLed at view b-2 of boundaries 41, 81, 121, 161, 201, restarted 30 s
+later. Headers 0..456 equal on all five members (gov5 node0, n42-26 v3/v4, rs 1/2); requestsHash empty on 0..456.
+Each kill cost one view: gaps of 32 s at blocks 41, 80, 119, 158, 197 (= slot 8 s + one base timeout 24 s, the no-stall
+bound; a TC moved past the dead leader's view each time), no other gap > 8 s after startup, 0 refusals on gov5 and rs.
+Per leader: gov5 92 blocks 199.9 tx/block, rs v1 88 (killed 5x) 198.0, rs v2 92 238.7, n42-26 v3 92 202.0, v4 92 203.6.
+Receipts 0 missing of 86,343 (19,737 excluded: txs sent to member 1 in its kill windows and later txs of those senders).
+
+### mxa3 — A3 (2026-11-29 07:00-07:56 EST, VOID: item 17)
+
+gov5 {0}, rs {1,2,4}, n42-26 {3}, genesis-mxa3.json (5 validators, epochLength 10800). rs members on CPUs 192-255
+(includes the faulty logical CPU 227). At block 75 rs m1 filed a wrong QMDB root (d345be60… against the true
+15f0ae48…), proposed block 76 with it at view 76 (refused by every member), and its execution layer later refused to
+restart; m2 failed to rehash its own block 104 at 12:17:12 UTC and went Syncing, so with m1 out the set lost quorum and
+stalled at 104 from ~07:17 to ~07:39 EST, then crawled to 147. No safety violation: gov5 node0, n42-26 v3 and rs m2/m4
+agree on every block (gov5 vs n42-26 dumps 0..147, 0 mismatches; rs m2 and m4 head 147 = 0x3ceb199d…a246 on all).
+The rs header dump and metrics did not run (the runner took the dead m1's "-" as the minimum height; fixed: dead
+members are skipped). Cause of the wrong root under investigation (item 17); rerun as mxa3r at 10:45 with 227 excluded
+on every client.
+
 ### mxa2 — A2 (2026-11-29 05:45-06:41 EST, PASSED)
+
+CPU note (found after mxa3, item 17): mxa1 and mxa2 ran their rs members on CPUs 192-255, a range that includes the host's
+faulty logical CPU 227. All headers were equal on all five members in both rounds, so no corruption reached consensus;
+from mxd1 on the runners pin 192-226,228-255.
 
 Layout gov5 {0} (candidate 3c27b811), n42-rs {2} (224cc4bd3), n42-26 {1, 3, 4} (865ac27); genesis-mxa2.json
 (sha256 baa603513d239041…, hash 0x5652484b…cd3e). First round on the sharded load: 30 tx/s, 8 disjoint senders

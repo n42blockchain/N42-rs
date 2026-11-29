@@ -786,3 +786,33 @@ is larger than the bench chains' (the root's cost grows with depth), and a real 
 Disk on this chain is ~3.9x the block bytes (5.8 GB EL for 1.5 GB of blocks: receipts,
 changesets, QMDB); chain 94's empty blocks carry less, so ~25-40 GB is the expected range.
 Measuring chain 94 itself needs its history in profile-1 form, which does not exist on this host.
+
+## CU1 per-block split and the catch-up pool (2026-11-29)
+
+CU1 (10,869 recorded blocks, ~1,150 transfers each; joiner pinned to 32 CPUs unless stated) gave this split of a
+joiner's newPayload during the pull (rsB2/rsB3, payload_validator debug): execute_block 6.83 ms (76%), QMDB root
+0.66 ms, the rest of validation ~1.5 ms, the validator side between blocks 1.24 ms. Persistence is off the path.
+Warm execution (the servers' own first run) is only ~20% faster, so cold reads are not the bound; larger caches
+(4 GB cross-block, 1 GB RocksDB) gave +4%, inside the noise. The bound was the profile-1 pool size: reth's sender
+recovery runs on its cpu_pool, sized by N42_P1_CORES (8).
+
+The fix (branch perf/p1-catchup-pool): while the execution layer sees payloads at least 64 s behind wall time (armed
+after 8 in a row, released on the first current one), sender recovery runs on a dedicated pool sized by the
+process's CPU affinity, floored at N42_P1_CORES, and only when that adds threads (affinity > floor).
+N42_P1_CATCHUP_POOL=0 turns it off. Logs: `catch-up import pool threads=N affinity=M floor=F transitions=T` and
+`... released blocks=K transitions=T`.
+
+| joiner CPUs | pool | blk/s | execute ms |
+|---|---|---|---|
+| 32 | off | 100.1 / 100.2 | 6.44 / 6.42 |
+| 32 | on | 117.0 / 121.0 | 3.95 / 3.83 |
+| 8 | off | 74.5 | 9.86 |
+| 8 | on (8 threads, before the affinity > floor rule) | 71.3 | 7.04 |
+
+### Sizing guidance for operators
+
+Catch-up speed scales with the cores given to the execution layer: a joiner pinned to 8 CPUs pulls CU1 at ~75
+blocks/s, one pinned to 32 at ~120. A profile-1 member runs its steady state on 8 cores (P1_MEMORY.md); an operator
+who wants a fast rejoin after downtime gives the execution layer more than 8 CPUs (its CPU affinity is what the pool
+reads; N42_P1_CORES stays the steady-state size). Nothing else needs changing, and the extra threads exist only
+during the pull.

@@ -144,10 +144,17 @@ fn run(name: &str) -> Vec<String> {
         meters.cumulative_gas_used = cumulative_before;
         meters.block_regular_gas_used = u64_of(&env["blockExecGasBefore"]);
         meters.block_state_gas_used = u64_of(&env["blockStateGasBefore"]);
+        // env.gasLimit is authoritative; execRemaining and stateRemaining are
+        // the two EIP-8037 dimensions' remainders before this transaction.
         assert_eq!(
             u64_of(&env["gasLimit"]) - meters.block_regular_gas_used,
-            u64_of(&env["gasPoolRemaining"]),
-            "{name}: gov5's gas pool is the regular dimension's remainder"
+            u64_of(&env["execRemaining"]),
+            "{name}: execRemaining is the regular dimension's remainder"
+        );
+        assert_eq!(
+            u64_of(&env["gasLimit"]) - meters.block_state_gas_used,
+            u64_of(&env["stateRemaining"]),
+            "{name}: stateRemaining is the state dimension's remainder"
         );
     }
     let recovered = alloy_consensus::transaction::Recovered::new_unchecked(tx, sender);

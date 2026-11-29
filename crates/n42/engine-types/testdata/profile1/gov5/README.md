@@ -24,10 +24,10 @@ Byte-exact contracts: compare by SHA-256 of the raw bytes, never edit. Checked b
 | `585878b7d697e0b4434c9b425cc3f14d2ecc8738911930b7544fcbc6193039ee` | `V11/osaka_amsterdam.json` |
 | `6f5fef71f4bcdf62878fbf05e58ba66088e5790c1e186f8a5ea335c41d517a37` | `V10b/README.md` |
 | `5dd0cfacfc7b1f3640b7534ec7d1a977c077dca4f6b5d751bd14ba1c1011f87f` | `V10b/eip7708_edge_cases.json` |
-| `846a7963226e7c5f7649b0e38d8ba9972ed03900aa99a880696adb57774e742e` | `status0/README.md` |
-| `c236ea5fa0c6b4770bb87046801ae1c64d4f073ca0bdd76a65fd19d1edd7c4eb` | `status0/R1.json` |
-| `f53f568c25938ef2263c7d8255c18415c1943e7c70240d1b78379b26efda029b` | `status0/R2.json` |
-| `e4eecae73d3b43fb35803949ec316d71ec483b243fdf0ffbdf424c02d294b42e` | `status0/R3.json` |
+| `4fb9cb2d804c39f021c355e93217d31b258c6672793178d375f85bca2ab8ca2a` | `status0/README.md` |
+| `1b83546ce9643ad786a8148e1f3f18c41a5172cd1285ccbf1e3541f7be71dec0` | `status0/R1.json` |
+| `87381fce121059b35960884de22db3e449d198a683c9431622419afcd9e2e4e8` | `status0/R2.json` |
+| `225786b6715568b685bd4e8492c3882287f637d1388e68f2097ab184a6b937dc` | `status0/R3.json` |
 
 V5 (header validity: B4, B9, B13, B14, A23; gov5's `TestProfile1VectorV5`) was copied unchanged
 from the same directory on 2026-11-24. It runs on V1's `genesis_8s.json` itself plus its
@@ -67,7 +67,7 @@ transaction's gasUsed and the post-state code and codeHash.
 
 `status0/` holds gov5's self-contained status-0 re-execution samples R1-R3 (format
 `n42-status0-sample/1`, see `status0/README.md`), copied unchanged from
-`/data/blockchain/gov5-work/p1mixed/replay-v2-status0/samples/` on 2026-11-29. Checked by
+`/data/blockchain/gov5-work/p1mixed/replay-v2-status0/samples/` on 2026-11-29 (final version, gov5 tool/status0-scan 741f1560: adds env.execRemaining/stateRemaining and config.hotstuff; README states env.gasLimit is authoritative). Checked by
 `n42_engine_types::profile1_status0` (`status0_*`): each transaction executed alone by the stock
 block executor on a state built from `pre`, with the block gas meters seeded from `env`; status,
 gasUsed, logs and the post-state diff compared.

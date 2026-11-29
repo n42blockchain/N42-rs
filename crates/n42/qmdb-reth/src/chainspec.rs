@@ -64,12 +64,35 @@ impl ChainSpecParser for N42ChainSpecParser {
         // braces for a spec assembled by any other route.
         let spec = chain_value_parser(s)?;
         check_genesis(&spec.genesis)?;
+        check_raw_config_digest(s, &spec.genesis)?;
         if state_scheme(&spec.genesis) != StateScheme::Qmdb {
             return Ok(spec);
         }
         let spec = Arc::try_unwrap(spec).unwrap_or_else(|shared| (*shared).clone());
         Ok(Arc::new(with_declared_state_scheme(spec)?))
     }
+}
+
+/// AM39 on the file as written: a profile-1 genesis with a non-empty
+/// `extraData` must carry the `configDigest` of its raw `config` object
+/// ([`crate::profile1_digest::raw_genesis_config_digest`]), so an integer
+/// written in a form the digest refuses (a leading zero, a fraction) is
+/// refused even where the typed parse normalised it. A named chain, or an
+/// argument that is neither a readable file nor JSON text, has no raw text
+/// and was checked on its parsed config in [`check_genesis`].
+fn check_raw_config_digest(s: &str, genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    if !crate::profile1::is_profile1(genesis) || genesis.extra_data.is_empty() || SUPPORTED_CHAINS.contains(&s) {
+        return Ok(());
+    }
+    // The same reading `reth_cli::chainspec::parse_genesis` does.
+    let raw = match std::fs::read_to_string(s) {
+        Ok(raw) => raw,
+        Err(_) if s.contains('{') => s.to_owned(),
+        Err(_) => return Ok(()),
+    };
+    let (digest, _) = crate::profile1_digest::raw_genesis_config_digest(&raw)?;
+    crate::profile1_digest::check_extra_data(&genesis.extra_data, digest)?;
+    Ok(())
 }
 
 /// The refusals [`N42ChainSpecParser`] applies to every genesis it loads.

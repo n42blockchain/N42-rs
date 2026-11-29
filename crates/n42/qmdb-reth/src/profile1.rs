@@ -220,6 +220,26 @@ pub enum Profile1Error {
         /// What is wrong.
         reason: String,
     },
+    /// A field of the AM39 `configDigest` table is absent or null (no
+    /// default applies); lists every one.
+    #[error("profile-1 genesis: refused: missing {0} (AM39: every config field is explicit)")]
+    DigestMissing(String),
+    /// `extraData` is not 32 bytes long (AM39; empty included).
+    #[error("profile-1 genesis: extraData must be the 32-byte configDigest {digest} (AM39), got {len} bytes")]
+    ExtraDataLength {
+        /// The digest of this config.
+        digest: B256,
+        /// The length found.
+        len: usize,
+    },
+    /// `extraData` is 32 bytes but not this config's digest (AM39).
+    #[error("profile-1 genesis: extraData {extra} is not the configDigest {digest} of this config (AM39)")]
+    ExtraDataMismatch {
+        /// What the genesis carries.
+        extra: alloy_primitives::Bytes,
+        /// The digest of this config.
+        digest: B256,
+    },
     /// An environment variable or flag that could change a consensus-visible
     /// value.
     #[error(
@@ -493,10 +513,16 @@ pub fn profile1(genesis: &Genesis) -> Result<Option<Profile1Config>, Profile1Err
         ));
     }
 
-    // The genesis header's constant fields (A6, B3).
+    // AM39 (replacing A6's empty extraData): a non-empty extraData must be
+    // exactly the configDigest of this config. An empty one still parses so
+    // the pre-AM39 vectors (V1-V11) replay; `n42 init` and every node start
+    // refuse it ([`crate::profile1_digest::check_genesis_config_digest`]).
+    // The chain spec parser also checks the digest of the file's raw config.
     if !genesis.extra_data.is_empty() {
-        return Err(invalid("extraData", "must be empty (A6)"));
+        let (digest, _) = crate::profile1_digest::genesis_config_digest(genesis)?;
+        crate::profile1_digest::check_extra_data(&genesis.extra_data, digest)?;
     }
+    // The genesis header's other constant fields (B3).
     if !genesis.difficulty.is_zero() {
         return Err(invalid("difficulty", "must be 0 (B3)"));
     }
@@ -926,7 +952,7 @@ mod tests {
             ("refused_depth_not_implemented", "deferredExecutionDepth must be 1 or 2, found 3"),
             ("refused_gas_limit_mismatch", "differs from the genesis header's gasLimit 480000000"),
             ("refused_nonzero_fork", "config.cancunTime must be 0, found 5"),
-            ("refused_extra_data", "extraData must be empty"),
+            ("refused_extra_data", "extraData must be the 32-byte configDigest"),
             ("refused_three_validators", "lists 3 validators"),
             ("refused_reward_not_whole_gwei", "1000000000000000001 wei is not a whole number of gwei"),
             ("refused_reward_above_u64_gwei", "above u64::MAX gwei"),

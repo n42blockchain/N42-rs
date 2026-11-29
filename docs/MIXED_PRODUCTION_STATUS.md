@@ -682,8 +682,13 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
 - Kills (quorum 4 of 5): gov5 at 05:02:01 (no-stall): one 32 s gap = slot + one 24 s view timeout on the dead
   leader's view. rs 1+2 at 05:08:00 (stall, 3 left): restart at +10 s, resumed at +16 s. n42-26 v3+v4 at
   05:14:00 (stall): RPCs back at ~+11 s, resumed at +40 s = one 24 s timeout after the rejoin plus the next
-  slot; 6 s over a literal restart(10) + timeout(24), bound wording put to the coordinator.
+  slot. Coordinator ruling: PASS under the stall bound below (11 + 24 + 8 = 43 s >= 40 s); rs's 16 s needed no
+  timeout because the stalled view's leader was alive. Stall bound (mixed-matrix-plan.md): resume <= measured
+  restart (kill to the last killed member's RPC up) + one base view timeout + one slot, plus AM32's extra base
+  timeout only when the clamp lands the view on the same dead leader (HotStuff-2 liveness after GST: one view
+  timeout plus delta).
 - Load (observation, item 14a): 150 tx/s with every sender's nonces round-robined over five RPCs; ~10-15 tx/s
   carried, pools full of queued txs (executable-only gossip, the intended policy). Included per leader over
-  1..388: gov5 v0 24.3 tx/block, rs v1 86.9, rs v2 62.4, n42-26 v3 77.6, n42-26 v4 24.2. From mxa2 on: 30 tx/s
+  1..388: gov5 v0 24.3 tx/block, rs v1 86.9, rs v2 62.4, n42-26 v3 77.6, n42-26 v4 24.2. These are under the
+  round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.

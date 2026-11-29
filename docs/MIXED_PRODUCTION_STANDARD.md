@@ -64,7 +64,11 @@ n42-26 CHANGE (read `config.hotstuff`; retire the `N42_CONSENSUS_CONFIG` file an
 
 **A3. Validator set.** (draft: DIFF)
 Rule: `config.hotstuff.validators[] = {address, blsKey}`; list order = QC bitmap order = leader index;
-`f = ⌊(n−1)/3⌋`, quorum `2f+1`; `n ≥ 4`.
+`f = ⌊(n−1)/3⌋`, quorum `q = n − f`; `n ≥ 4`. (Corrected 2026-11-29: the text said `2f+1`, which equals `n − f`
+only when `n = 3f+1`. Two quorums must share at least `f+1` members, `2q − n ≥ f+1`, so `q ≥ ⌈(n+f+1)/2⌉`; at
+`n = 5`, `2f+1 = 3` and two 3-sets share one member, who may be faulty. All three clients already use `n − f`.)
+Vector: `q` = 3, 4, 5, 7 for `n` = 4, 5, 7, 10 (each client asserts these; n42-rs
+`validator::set::tests::test_quorum_size_uses_active_validator_count`).
 Why: P3. — gov5 OK · n42-rs OK · n42-26 CHANGE (read from genesis; drop `initial_validators` and the
 `N42_VALIDATOR_COUNT` dev path for Profile 1).
 

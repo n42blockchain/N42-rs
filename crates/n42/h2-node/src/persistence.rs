@@ -33,6 +33,33 @@
 //! re-open exactly the window the log exists to close. A vote log with no
 //! checkpoint at all still binds the node.
 //!
+//! **AM43: a missing journal is not a damaged one.** A node that starts with no
+//! journal at all (an absent store, or one holding only the empty vote log
+//! this client creates on open) does not know which views its key signed, so
+//! it votes only above a vote floor. In this build the floor comes from the
+//! operator (`--consensus.vote-floor`, 0 for a key that never signed); without
+//! one the node abstains (Timeouts only), and the W0 collection of AM43 rule 1
+//! waits for the status extension (see `n42_h2_consensus::protocol::vote_floor`).
+//! The floor lives in its own small file, `vote-floor.bin`, written before the
+//! engine can sign anything: "no floor" when the node starts journal-less
+//! without one (so a restart, whose vote log may by then hold its Timeouts,
+//! still knows it has no floor), then the floor itself. A journal that is only
+//! partly there is refused instead of being treated as missing:
+//!
+//! * checkpoint present, vote log absent: refused. The log is created on the
+//!   first start, before the first checkpoint, so its absence means it was
+//!   removed; the checkpoint's watermarks may predate the last votes.
+//! * vote-floor file present, vote log absent: refused, for the same reason.
+//! * checkpoint recording votes, vote log empty: refused (a truncated log).
+//! * checkpoint present, vote log empty, no votes recorded: accepted. That is
+//!   the log this client created itself on a node that has not voted yet (one
+//!   under its floor commits and checkpoints without voting).
+//! * vote log holding a record, no checkpoint: accepted, as before. The log is
+//!   written ahead of the checkpoint (which comes only with a commit) and holds
+//!   both watermarks and the lock, everything safety reads from the journal.
+//! * a log that fails its checksum, an unreadable checkpoint or floor file:
+//!   refused (`Corrupt*`).
+//!
 //! A vote log that fails its checksum stops the node. The alternative is
 //! guessing at which views were already signed and which lock was held, and a
 //! wrong guess here is the one fault this file exists to prevent.
@@ -60,6 +87,11 @@ const SECTOR_BYTES: usize = 4096;
 
 const VOTE_LOG_FILE: &str = "vote-log.bin";
 const CHECKPOINT_FILE: &str = "consensus-checkpoint.json";
+/// AM43: the vote floor of a node that started without its journal.
+const VOTE_FLOOR_FILE: &str = "vote-floor.bin";
+/// `[magic 8][state u8][floor u64 LE][crc32 u32 LE over the 17 bytes before]`.
+const VOTE_FLOOR_MAGIC: &[u8; 8] = b"N42VFLR1";
+const VOTE_FLOOR_LEN: usize = 8 + 1 + 8 + 4;
 
 /// What a restarted node needs to rejoin near the head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +129,21 @@ pub enum StoreError {
         /// The file that failed.
         path: PathBuf,
     },
+    /// AM43 rule 5: the journal is only partly there. Not treated as missing:
+    /// the part that is gone may have held the votes that bind this key.
+    #[error("consensus journal at {dir} is incomplete ({reason}); refusing to start rather than treat it as missing")]
+    PartialJournal {
+        /// The store's directory.
+        dir: PathBuf,
+        /// What is missing.
+        reason: &'static str,
+    },
+    /// The vote-floor file failed its checksum or is not one.
+    #[error("vote floor at {path} is unreadable; refusing to guess the floor")]
+    CorruptVoteFloor {
+        /// The file that failed.
+        path: PathBuf,
+    },
     /// The checkpoint could not be parsed. Unlike the vote log this is
     /// recoverable — the node resyncs — so it is reported and skipped.
     #[error("checkpoint at {path} is unreadable: {source}")]
@@ -119,6 +166,42 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
 #[derive(Debug)]
 pub struct ConsensusStore {
     dir: PathBuf,
+    /// Which journal files existed when the store was opened, before this
+    /// process created any (AM43 rule 5 tells a partial journal by them).
+    found: JournalFiles,
+}
+
+/// Which journal files a store held when it was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JournalFiles {
+    vote_log: bool,
+    checkpoint: bool,
+    vote_floor: bool,
+}
+
+/// The AM43 vote-floor file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteFloorRecord {
+    /// No file: this store never started without its journal.
+    Absent,
+    /// Started without a journal and without a floor: it abstained, and
+    /// signed no vote under this record.
+    NoFloor,
+    /// No vote of either phase at or below this view.
+    Set(u64),
+}
+
+/// What the engine does about the AM43 vote floor at start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorStart {
+    /// The journal is present and no floor applies beyond its watermarks.
+    None,
+    /// No journal and no known floor: abstain, Timeouts only
+    /// (`ConsensusEngine::abstain_without_floor`).
+    Abstain,
+    /// A known floor: persisted earlier, or the operator's, never lowered
+    /// (`ConsensusEngine::set_vote_floor`).
+    Floor(u64),
 }
 
 impl ConsensusStore {
@@ -126,7 +209,53 @@ impl ConsensusStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(io(&dir))?;
-        Ok(Self { dir })
+        let found = JournalFiles {
+            vote_log: dir.join(VOTE_LOG_FILE).exists(),
+            checkpoint: dir.join(CHECKPOINT_FILE).exists(),
+            vote_floor: dir.join(VOTE_FLOOR_FILE).exists(),
+        };
+        Ok(Self { dir, found })
+    }
+
+    fn partial(&self, reason: &'static str) -> StoreError {
+        StoreError::PartialJournal { dir: self.dir.clone(), reason }
+    }
+
+    /// The AM43 vote-floor file.
+    pub fn vote_floor(&self) -> Result<VoteFloorRecord, StoreError> {
+        read_vote_floor(&self.dir.join(VOTE_FLOOR_FILE))
+    }
+
+    /// Decides the AM43 floor for a start, and persists what it decided
+    /// before the engine can sign: `recovered` is what [`Self::load`]
+    /// returned, `operator` the operator's floor (`--consensus.vote-floor`,
+    /// "this key signed nothing above this view").
+    ///
+    /// * a persisted floor applies, raised by the operator's, never lowered;
+    /// * no journal (nothing recovered and no floor file, or a "no floor"
+    ///   one): the operator's floor if given, else abstain (recorded, so a
+    ///   restart abstains again whatever its Timeouts left in the vote log);
+    /// * a journal with no floor file: its watermarks bind; an operator floor
+    ///   is added beside them.
+    pub fn floor_start(
+        &self,
+        recovered: Option<&ConsensusCheckpoint>,
+        operator: Option<u64>,
+    ) -> Result<FloorStart, StoreError> {
+        let path = self.dir.join(VOTE_FLOOR_FILE);
+        let decided = match (self.vote_floor()?, operator) {
+            (VoteFloorRecord::Set(floor), operator) => FloorStart::Floor(operator.map_or(floor, |op| op.max(floor))),
+            (_, Some(operator)) => FloorStart::Floor(operator),
+            (VoteFloorRecord::NoFloor, None) => FloorStart::Abstain,
+            (VoteFloorRecord::Absent, None) if recovered.is_none() => FloorStart::Abstain,
+            (VoteFloorRecord::Absent, None) => FloorStart::None,
+        };
+        match decided {
+            FloorStart::Abstain => write_vote_floor(&path, VoteFloorRecord::NoFloor)?,
+            FloorStart::Floor(floor) => raise_vote_floor(&path, floor)?,
+            FloorStart::None => {}
+        }
+        Ok(decided)
     }
 
     /// The vote log, to hand to the consensus engine.
@@ -145,6 +274,15 @@ impl ConsensusStore {
     /// taking the older value would re-open the double-vote window.
     pub fn load(&self) -> Result<Option<ConsensusCheckpoint>, StoreError> {
         let path = self.dir.join(CHECKPOINT_FILE);
+        // AM43 rule 5: the log is created on the first start, before any
+        // checkpoint or floor is written; one of those without it means the
+        // log was removed, not that the node never ran.
+        if self.found.checkpoint && !self.found.vote_log {
+            return Err(self.partial("a checkpoint without its vote log"));
+        }
+        if self.found.vote_floor && !self.found.vote_log {
+            return Err(self.partial("a vote floor without its vote log"));
+        }
         let logged = self.vote_log()?.read_record()?;
         let mut checkpoint: ConsensusCheckpoint = match std::fs::read(&path) {
             Ok(raw) => serde_json::from_slice(&raw).map_err(|source| {
@@ -176,6 +314,13 @@ impl ConsensusStore {
             }
             Err(error) => return Err(io(&path)(error)),
         };
+        if logged == VoteRecord::EMPTY
+            && (checkpoint.last_voted_view > 0 || checkpoint.last_commit_voted_view > 0)
+        {
+            // The checkpoint is written after the vote it records, the log
+            // before it: an empty log under it has been truncated.
+            return Err(self.partial("a checkpoint recording votes over an empty vote log"));
+        }
 
         let (logged_vote, logged_commit) = (logged.last_vote_view, logged.last_commit_vote_view);
         if logged_vote > checkpoint.last_voted_view
@@ -464,7 +609,76 @@ impl FileVoteLog {
     }
 }
 
+/// Reads the vote-floor file at `path`.
+fn read_vote_floor(path: &Path) -> Result<VoteFloorRecord, StoreError> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(VoteFloorRecord::Absent),
+        Err(error) => return Err(io(path)(error)),
+    };
+    let corrupt = || StoreError::CorruptVoteFloor { path: path.to_path_buf() };
+    if raw.len() != VOTE_FLOOR_LEN || &raw[..8] != VOTE_FLOOR_MAGIC {
+        return Err(corrupt());
+    }
+    let stored = u32::from_le_bytes(raw[17..21].try_into().expect("4 bytes"));
+    if stored != crc32(&raw[..17]) {
+        return Err(corrupt());
+    }
+    let floor = u64::from_le_bytes(raw[9..17].try_into().expect("8 bytes"));
+    match raw[8] {
+        0 if floor == 0 => Ok(VoteFloorRecord::NoFloor),
+        1 => Ok(VoteFloorRecord::Set(floor)),
+        _ => Err(corrupt()),
+    }
+}
+
+/// Writes the vote-floor file: a temporary file, synced, renamed, and the
+/// directory synced, so a crash leaves the old record or the new one.
+fn write_vote_floor(path: &Path, record: VoteFloorRecord) -> Result<(), StoreError> {
+    let (state, floor) = match record {
+        VoteFloorRecord::Absent => return Ok(()),
+        VoteFloorRecord::NoFloor => (0u8, 0u64),
+        VoteFloorRecord::Set(floor) => (1u8, floor),
+    };
+    let mut buf = Vec::with_capacity(VOTE_FLOOR_LEN);
+    buf.extend_from_slice(VOTE_FLOOR_MAGIC);
+    buf.push(state);
+    buf.extend_from_slice(&floor.to_le_bytes());
+    let crc = crc32(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    let temp = path.with_extension("bin.tmp");
+    {
+        let mut file = File::create(&temp).map_err(io(&temp))?;
+        file.write_all(&buf).map_err(io(&temp))?;
+        file.sync_all().map_err(io(&temp))?;
+    }
+    std::fs::rename(&temp, path).map_err(io(path))?;
+    if let Some(dir) = path.parent() {
+        File::open(dir).and_then(|dir| dir.sync_all()).map_err(io(dir))?;
+    }
+    Ok(())
+}
+
+/// Records `floor` unless a floor at least as high is already recorded.
+fn raise_vote_floor(path: &Path, floor: u64) -> Result<(), StoreError> {
+    if let VoteFloorRecord::Set(held) = read_vote_floor(path)? {
+        if held >= floor {
+            return Ok(());
+        }
+    }
+    write_vote_floor(path, VoteFloorRecord::Set(floor))
+}
+
 impl VoteLogWriter for FileVoteLog {
+    fn record_vote_floor(&self, floor: u64) -> ConsensusResult<()> {
+        // Beside the log, in the same directory. Rare (once per journal-less
+        // start), so always synced.
+        let path = self.path.with_file_name(VOTE_FLOOR_FILE);
+        raise_vote_floor(&path, floor).map_err(to_consensus_error).inspect_err(|error| {
+            warn!(target: "n42.h2.store", %error, floor, "could not record the vote floor; it does not take effect");
+        })
+    }
+
     fn record_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
         self.advance(view, 0, locked_qc).inspect_err(|error| {
             // The engine aborts the vote on this, which is correct and worth

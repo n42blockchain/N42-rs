@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 
 use n42_h2_consensus::VoteLogWriter;
-use n42_h2_node::{ConsensusCheckpoint, ConsensusStore, StoreError};
+use n42_h2_node::{ConsensusCheckpoint, ConsensusStore, FloorStart, StoreError, VoteFloorRecord};
 use n42_h2_primitives::consensus::QuorumCertificate;
 
 /// A scratch directory that cleans up after itself.
@@ -60,6 +60,9 @@ fn a_fresh_directory_has_nothing_to_recover() {
 fn a_checkpoint_survives_a_restart() {
     let dir = TempDir::new("roundtrip");
     let store = ConsensusStore::open(&dir.0).expect("open");
+    // As a node does: the log exists (and holds the votes) before a checkpoint.
+    store.vote_log().expect("log").record_vote(41, &QuorumCertificate::genesis()).expect("record");
+    store.vote_log().expect("log").record_commit_vote(41, &QuorumCertificate::genesis()).expect("record");
     let saved = checkpoint(42, 41);
     store.save(&saved).expect("save");
 
@@ -297,4 +300,157 @@ fn a_512_signer_lock_fits_one_sector() {
     let len = std::fs::metadata(dir.0.join("vote-log.bin")).expect("meta").len();
     eprintln!("record bytes: {len}");
     assert!(len <= 4096, "{len}");
+}
+
+// ---- AM43: a missing journal takes a vote floor; a partial one is refused ----
+
+/// Test (a), store side: no journal and no floor. The node abstains, and
+/// records that it has no floor before anything is signed, so a restart
+/// abstains again even when its Timeouts have since reached the vote log
+/// (the empty vote log this client creates is still "no journal").
+#[test]
+fn no_journal_and_no_floor_abstains_and_a_restart_still_does() {
+    let dir = TempDir::new("am43-fresh");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let log = store.vote_log().expect("log");
+    let loaded = store.load().expect("load");
+    assert!(loaded.is_none());
+    assert_eq!(store.floor_start(loaded.as_ref(), None).expect("start"), FloorStart::Abstain);
+    assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::NoFloor);
+    // A Timeout recorded as both watermarks (E7a), then a crash.
+    log.record_vote(4, &QuorumCertificate::genesis()).expect("timeout");
+    drop(log);
+
+    let store = ConsensusStore::open(&dir.0).expect("reopen");
+    let loaded = store.load().expect("load");
+    assert!(loaded.is_some(), "the log holds the Timeout");
+    assert_eq!(store.floor_start(loaded.as_ref(), None).expect("start"), FloorStart::Abstain, "still no floor source");
+    // The operator's floor ends it.
+    assert_eq!(store.floor_start(loaded.as_ref(), Some(0)).expect("start"), FloorStart::Floor(0));
+    assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(0));
+}
+
+/// Tests (b), (c), store side: no journal with an operator floor (0 for a
+/// key that never signed): taken at once and persisted; a crash after it is
+/// persisted keeps it, and votes above it bind beside it.
+#[test]
+fn an_operator_floor_is_persisted_and_survives_a_restart() {
+    let dir = TempDir::new("am43-crash");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let log = store.vote_log().expect("log");
+    let loaded = store.load().expect("load");
+    assert_eq!(store.floor_start(loaded.as_ref(), Some(7)).expect("start"), FloorStart::Floor(7));
+    assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(7), "persisted before anything is signed");
+    drop(log);
+
+    let store = ConsensusStore::open(&dir.0).expect("reopen");
+    let loaded = store.load().expect("load");
+    assert!(loaded.is_none(), "nothing voted yet");
+    assert_eq!(store.floor_start(loaded.as_ref(), None).expect("start"), FloorStart::Floor(7), "kept without the flag");
+
+    let log = store.vote_log().expect("log");
+    log.record_vote(9, &QuorumCertificate::genesis()).expect("vote");
+    log.record_vote_floor(3).expect("a lower floor is not written");
+    store.save(&checkpoint(9, 9)).expect("save");
+    drop(log);
+    let store = ConsensusStore::open(&dir.0).expect("reopen");
+    let loaded = store.load().expect("load").expect("a journal");
+    assert_eq!(loaded.last_voted_view, 9);
+    assert_eq!(store.floor_start(Some(&loaded), None).expect("start"), FloorStart::Floor(7));
+    assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(7), "never lowered");
+
+    let dir = TempDir::new("am43-zero");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let _log = store.vote_log().expect("log");
+    assert_eq!(store.floor_start(None, Some(0)).expect("start"), FloorStart::Floor(0), "0: a key that never signed");
+}
+
+/// Test (d), store side: a journal's higher floor wins over the operator's;
+/// a higher operator floor raises it; an intact journal with no floor file
+/// gets a floor only from the operator.
+#[test]
+fn the_operator_floor_is_taken_directly_and_never_lowers_a_journal_floor() {
+    let dir = TempDir::new("am43-operator");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let _log = store.vote_log().expect("log");
+    assert_eq!(store.floor_start(None, Some(40)).expect("start"), FloorStart::Floor(40));
+    assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(40), "persisted at once");
+
+    let store = ConsensusStore::open(&dir.0).expect("reopen");
+    assert_eq!(store.floor_start(None, Some(10)).expect("start"), FloorStart::Floor(40), "not lowered");
+    assert_eq!(store.floor_start(None, Some(50)).expect("start"), FloorStart::Floor(50), "raised");
+    assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(50));
+
+    // An intact journal and no floor file: no floor unless the operator gives one.
+    let dir = TempDir::new("am43-journal");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    store.vote_log().expect("log").record_vote(6, &QuorumCertificate::genesis()).expect("vote");
+    let store = ConsensusStore::open(&dir.0).expect("reopen");
+    let loaded = store.load().expect("load");
+    assert!(loaded.is_some());
+    assert_eq!(store.floor_start(loaded.as_ref(), None).expect("start"), FloorStart::None);
+    assert_eq!(store.floor_start(loaded.as_ref(), Some(2)).expect("start"), FloorStart::Floor(2));
+}
+
+/// Test (c): a journal that is only partly there is refused, not treated as
+/// missing; the cases proven safe are still accepted.
+#[test]
+fn a_partial_journal_is_refused() {
+    let refused = |name: &str, setup: &dyn Fn(&std::path::Path)| {
+        let dir = TempDir::new(name);
+        setup(&dir.0);
+        match ConsensusStore::open(&dir.0).expect("open").load() {
+            Err(StoreError::PartialJournal { .. }) | Err(StoreError::CorruptVoteLog { .. }) | Err(StoreError::CorruptVoteFloor { .. }) => {}
+            other => panic!("{name}: expected a refusal, got {other:?}"),
+        }
+    };
+    let voted = |dir: &std::path::Path| {
+        let store = ConsensusStore::open(dir).expect("open");
+        store.vote_log().expect("log").record_vote(8, &QuorumCertificate::genesis()).expect("vote");
+        store.save(&checkpoint(8, 8)).expect("save");
+    };
+
+    // A checkpoint whose vote log is gone.
+    refused("am43-no-log", &|dir| {
+        voted(dir);
+        std::fs::remove_file(dir.join("vote-log.bin")).expect("rm");
+    });
+    // A checkpoint recording votes over a truncated (empty) log.
+    refused("am43-empty-log", &|dir| {
+        voted(dir);
+        std::fs::write(dir.join("vote-log.bin"), b"").expect("truncate");
+    });
+    // A log cut mid-record.
+    refused("am43-cut-log", &|dir| {
+        voted(dir);
+        let path = dir.join("vote-log.bin");
+        let bytes = std::fs::read(&path).expect("read");
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("cut");
+    });
+    // A floor file whose vote log is gone.
+    refused("am43-floor-no-log", &|dir| {
+        let store = ConsensusStore::open(dir).expect("open");
+        store.vote_log().expect("log").record_vote_floor(5).expect("floor");
+        std::fs::remove_file(dir.join("vote-log.bin")).expect("rm");
+    });
+
+    // A torn floor file is refused where the floor is read.
+    let dir = TempDir::new("am43-torn-floor");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    store.vote_log().expect("log").record_vote_floor(5).expect("floor");
+    let path = dir.0.join("vote-floor.bin");
+    let bytes = std::fs::read(&path).expect("read");
+    std::fs::write(&path, &bytes[..10]).expect("cut");
+    assert!(matches!(store.vote_floor(), Err(StoreError::CorruptVoteFloor { .. })));
+    assert!(matches!(store.floor_start(None, None), Err(StoreError::CorruptVoteFloor { .. })));
+
+    // Accepted: the empty log this client created under a checkpoint that
+    // records no vote (a node that committed under its floor), and a log
+    // without a checkpoint.
+    let dir = TempDir::new("am43-ok-empty");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let _log = store.vote_log().expect("log");
+    store.save(&checkpoint(12, 0)).expect("save");
+    let reopened = ConsensusStore::open(&dir.0).expect("reopen").load().expect("accepted");
+    assert_eq!(reopened.map(|c| c.view), Some(12));
 }

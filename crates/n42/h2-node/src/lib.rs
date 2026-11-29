@@ -35,5 +35,5 @@ pub mod tx_source;
 
 pub mod block_journal;
 pub mod body_channel;
-pub use persistence::{ConsensusCheckpoint, ConsensusStore, FileVoteLog, StoreError, VoteRecord};
+pub use persistence::{ConsensusCheckpoint, ConsensusStore, FileVoteLog, FloorStart, StoreError, VoteFloorRecord, VoteRecord};
 pub use service::{H2Service, ServiceError, ServiceEvent, ProposalContext};

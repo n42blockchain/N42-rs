@@ -117,6 +117,10 @@ similar-asserts.workspace = true
 tempfile.workspace = true
 
 [features]
+# TEST ONLY: the fault injectors (`--test-qmdb-mislabel` with
+# N42_TEST_QMDB_MISLABEL_AT). Never in a release, maxperf or profiling build:
+# `cargo build --release -p n42 --features test-hooks` builds the test binary.
+test-hooks = ["n42-qmdb-reth/test-hooks"]
 # asm-keccak: the assembly Keccak backend (keccak-asm) for every keccak256 in
 # the graph -- the same function as the software backend, bit for bit; the
 # loop314 profile put the software Keccak at ~11.5% of all on-CPU samples

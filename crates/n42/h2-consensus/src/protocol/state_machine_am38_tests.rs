@@ -5,7 +5,7 @@
 //! highQC) is raised by every verified QC, a single Timeout's included, so a
 //! lock no TC carried -- the hidden lock -- still reaches the next leader.
 
-use super::profile1_tests::{engine, follower_of, outputs, prepare_qc, proposed_justify, timeout, votes_for};
+use super::profile1_tests::{engine, follower_of, outputs, prepare_qc, propose, proposed_justify, timeout, votes_for};
 use super::*;
 use crate::VoteRules;
 use n42_h2_primitives::consensus::PrepareQC;
@@ -107,4 +107,72 @@ fn a_timeout_qc_raises_the_lock_and_never_lowers_it() {
     assert!(e.process_event(timeout(&e, &sks, 3, peer, forged.clone())).is_err(), "current view: refused");
     let _ = e.process_event(timeout(&e, &sks, 2, peer, forged));
     assert_eq!(e.locked_qc().view, 0, "a forged QC is never adopted");
+}
+
+/// AM38 item 6 as amended: a proposal is voted for only when its block's
+/// header view `h` satisfies `justify.view < h <= proposal.view`. Equal
+/// views pass; an identical block re-proposed in a later view (its header,
+/// and so its hash, unchanged) passes; a header claiming a future view, or
+/// built no later than its justify QC, is refused -- on arrival when the
+/// header is known, at the vote when it is learned after the proposal.
+#[test]
+fn the_header_view_lies_between_the_justify_and_the_proposal() {
+    let me = follower_of(&[2, 4]);
+    let (x, y) = (B256::repeat_byte(0xF1), B256::repeat_byte(0xF2));
+    let run = |proposal_view: u64, header_view: u64, header_first: bool| {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        let qc1 = prepare_qc(&e, &sks, &vs, 1, x);
+        e.advance_to_view(proposal_view).expect("the view");
+        if header_first {
+            e.remember_header_view(y, header_view);
+        }
+        let taken = propose(&mut e, &sks, proposal_view, y, qc1);
+        if !header_first {
+            e.remember_header_view(y, header_view);
+        }
+        e.remember_parent(y, x);
+        let _ = e.process_event(ConsensusEvent::BlockChecked(y));
+        (taken, votes_for(&outputs(&mut rx), y))
+    };
+
+    let (taken, votes) = run(2, 2, true);
+    assert!(taken.is_ok() && votes == 1, "header view == proposal view: {taken:?}, {votes}");
+    // The block of view 2 re-proposed unchanged in view 4.
+    let (taken, votes) = run(4, 2, true);
+    assert!(taken.is_ok() && votes == 1, "an identical re-proposal in a later view: {taken:?}, {votes}");
+    // A future header view.
+    let (taken, votes) = run(2, 3, true);
+    assert!(
+        matches!(taken, Err(ConsensusError::HeaderViewOutOfRange { view: 2, header_view: 3, justify_view: 1 })) && votes == 0,
+        "a future header view: {taken:?}"
+    );
+    // A header no later than its justify QC's view.
+    let (taken, votes) = run(4, 1, true);
+    assert!(
+        matches!(taken, Err(ConsensusError::HeaderViewOutOfRange { header_view: 1, .. })) && votes == 0,
+        "header view == justify view: {taken:?}"
+    );
+    // Learned after the proposal: the vote is withheld.
+    let (taken, votes) = run(2, 3, false);
+    assert!(taken.is_ok() && votes == 0, "a future header view learned late: {taken:?}, {votes}");
+    let (taken, votes) = run(4, 2, false);
+    assert!(taken.is_ok() && votes == 1, "a re-proposal learned late: {taken:?}, {votes}");
+}
+
+/// The leader's own block: one whose header view is outside (lock view,
+/// view] is reported and not proposed; the view it was built for is.
+#[test]
+fn the_leader_does_not_propose_its_block_with_a_header_view_out_of_range() {
+    let (probe, ..) = engine(0, true, VoteRules::TODAY);
+    let leader = probe.leader_index_for_view(2);
+    let (y, z) = (B256::repeat_byte(0xF3), B256::repeat_byte(0xF4));
+    let (mut e, _, _, mut rx) = engine(leader, true, VoteRules::PROFILE1);
+    e.advance_to_view(2).expect("view 2");
+    e.remember_header_view(y, 3);
+    let refused = e.process_event(ConsensusEvent::BlockReady(y, None));
+    assert!(matches!(refused, Err(ConsensusError::HeaderViewOutOfRange { view: 2, header_view: 3, .. })), "{refused:?}");
+    assert_eq!(proposed_justify(&outputs(&mut rx)), None, "not proposed");
+    e.remember_header_view(z, 2);
+    e.process_event(ConsensusEvent::BlockReady(z, None)).expect("the block");
+    assert!(proposed_justify(&outputs(&mut rx)).is_some(), "proposed");
 }

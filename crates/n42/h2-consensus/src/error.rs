@@ -62,6 +62,16 @@ pub enum ConsensusError {
         locked_view: ViewNumber,
     },
 
+    /// AM38 item 6: the proposed block's header view is not in
+    /// `(justify view, proposal view]`: built no later than its justify QC,
+    /// or claiming a future view. An invalid proposal, nothing more.
+    #[error("proposal for view {view}: header view {header_view} is outside ({justify_view}, {view}]")]
+    HeaderViewOutOfRange {
+        view: ViewNumber,
+        header_view: ViewNumber,
+        justify_view: ViewNumber,
+    },
+
     /// Block hash in QC does not match expected block hash (e.g., in Decide message).
     #[error("block hash mismatch: expected {expected}, got {got}")]
     BlockHashMismatch {

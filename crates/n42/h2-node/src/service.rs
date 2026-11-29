@@ -8535,6 +8535,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.block_timestamps.insert(block_hash, header.timestamp).is_none() {
             self.block_numbers.insert(block_hash, header.number);
             self.block_headers.insert(block_hash, header.clone());
+            // AM38 item 6: the engine checks the header view against the
+            // proposal's (justify view, view]; only gov5's `N42H` layout
+            // carries one.
+            if let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&header.extra_data) {
+                self.engine.remember_header_view(block_hash, extra.view);
+            }
             // A commit decided before this header was held is checked now,
             // before anything votes for or imports the block.
             if let Some(qc) = self.unchecked_commits.remove(&block_hash)

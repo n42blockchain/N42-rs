@@ -357,6 +357,9 @@ pub struct H2Service<E> {
     /// The view this node last built a block for, so a leader does not rebuild
     /// on every event it handles while still in the same view.
     proposed_view: Option<u64>,
+    /// The view whose own block the engine refused under AM38 item 6 and
+    /// was rebuilt once (see `propose_if_leader`).
+    item6_rebuilt_view: Option<u64>,
     /// Whether the gossip mesh has ever had a peer. Until it does, the view
     /// clock is held off — see the module docs.
     meshed: bool,
@@ -775,7 +778,9 @@ pub struct H2Service<E> {
     /// one is given ([`Self::with_equivocation_log`]).
     equivocations: crate::equivocations::EquivocationLog,
     /// TEST ONLY: the deliberate equivocation this node commits
-    /// ([`crate::test_equivocate`]); `None` on every real node.
+    /// ([`crate::test_equivocate`]); `None` on every real node, absent from
+    /// a build without the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
     test_equivocation: Option<crate::test_equivocate::TestEquivocation>,
     /// Blocks already counted in `n42_blocks_refused_total`, so one block
     /// refused on several paths counts once (cleared when large).
@@ -2055,6 +2060,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             build_throttle: None,
             last_drain: (0, 0, 0, ""),
             proposed_view: None,
+            item6_rebuilt_view: None,
             meshed: false,
             checkpoint: None,
             proposal_deferred: false,
@@ -2178,6 +2184,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             vote_log_failures_exported: 0,
             tcs_formed_exported: 0,
             equivocations: crate::equivocations::EquivocationLog::in_memory(),
+            #[cfg(feature = "test-hooks")]
             test_equivocation: None,
             refused_blocks: std::collections::HashSet::new(),
             checkpoint_failures: 0,
@@ -2207,6 +2214,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// TEST ONLY: makes this node equivocate as `config` says
     /// ([`crate::test_equivocate`], `docs/P1_EQUIVOCATION_INJECTOR.md`).
     /// Refused on a chain outside [`crate::test_equivocate::TEST_CHAIN_IDS`].
+    #[cfg(feature = "test-hooks")]
     pub fn with_test_equivocation(
         mut self,
         config: crate::test_equivocate::TestEquivocation,
@@ -2227,6 +2235,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// the same way (`target` for a vote to the leader, else to everyone).
     /// gov5's standard transport has no per-peer consensus send, so a twin
     /// proposal reaches every peer, after the real one.
+    #[cfg(feature = "test-hooks")]
     fn inject_equivocation(
         &mut self,
         target: Option<u32>,
@@ -4318,15 +4327,19 @@ impl<E: ExecutionLayer> H2Service<E> {
             // out. Treating these differently would mean inventing a channel
             // gov5 does not have.
             EngineOutput::BroadcastMessage(message) => {
+                #[cfg(feature = "test-hooks")]
                 let injected = self.test_equivocation.is_some().then(|| message.clone());
                 self.publish(message, events);
+                #[cfg(feature = "test-hooks")]
                 if let Some(message) = injected {
                     self.inject_equivocation(None, &message, events);
                 }
             }
             EngineOutput::SendToValidator(target, message) => {
+                #[cfg(feature = "test-hooks")]
                 let injected = self.test_equivocation.is_some().then(|| message.clone());
                 self.send_to_validator(target, message, events);
+                #[cfg(feature = "test-hooks")]
                 if let Some(message) = injected {
                     self.inject_equivocation(Some(target), &message, events);
                 }
@@ -5100,6 +5113,25 @@ impl<E: ExecutionLayer> H2Service<E> {
                 {
                     warn!(target: "n42.h2.node", %err, view, "engine refused our own block");
                     report_engine_error(&err, "own block", &mut self.fatal);
+                    // AM38 item 6: the lock rose after the block was chosen
+                    // (a late Timeout's high QC, item 1, moves it without a
+                    // view change) and the block's header view is no longer
+                    // above the justify the proposal would send. Liveness
+                    // only: a fresh block for this view, once per view, while
+                    // a fresh header view can still lie above the lock.
+                    if matches!(err, n42_h2_consensus::ConsensusError::HeaderViewOutOfRange { .. })
+                        && self.engine.current_view() == view
+                        && self.engine.locked_qc().view < view
+                        && self.item6_rebuilt_view != Some(view)
+                    {
+                        info!(target: "n42.h2.node", view, block = ?built.hash, "own block's header view is outside the justify range; building a fresh block (AM38 item 6)");
+                        self.item6_rebuilt_view = Some(view);
+                        self.driver.discard_prepared();
+                        self.proposed_view = None;
+                        self.proposal_deferred = true;
+                        self.defer_reason = Some("the header view fell out of the justify range");
+                        return Ok(());
+                    }
                 }
                 // The proposal is in the engine's output channel now; it used
                 // to wait there for the step's drain, behind the next build's

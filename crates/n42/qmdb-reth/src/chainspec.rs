@@ -60,16 +60,59 @@ impl ChainSpecParser for N42ChainSpecParser {
     const SUPPORTED_CHAINS: &'static [&'static str] = SUPPORTED_CHAINS;
 
     fn parse(s: &str) -> eyre::Result<Arc<ChainSpec>> {
+        // AM39's key rules run on the file as written, before a parse could
+        // keep the last of two keys or ignore a case variant. A text that is
+        // not JSON is left to reth's parser to refuse.
+        let profile1_raw = raw_genesis_text(s).filter(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .is_ok_and(|value| crate::profile1_digest::raw_declares_profile(&value))
+        });
+        if let Some(raw) = &profile1_raw {
+            crate::profile1_digest::check_raw_keys(raw)?;
+        }
         // `From<Genesis>` already applies the scheme; this is a belt over those
         // braces for a spec assembled by any other route.
         let spec = chain_value_parser(s)?;
         check_genesis(&spec.genesis)?;
+        if let Some(raw) = &profile1_raw {
+            check_raw_config_digest(raw, &spec.genesis)?;
+        }
         if state_scheme(&spec.genesis) != StateScheme::Qmdb {
             return Ok(spec);
         }
         let spec = Arc::try_unwrap(spec).unwrap_or_else(|shared| (*shared).clone());
         Ok(Arc::new(with_declared_state_scheme(spec)?))
     }
+}
+
+/// The genesis text behind a `--chain` argument, read as
+/// `reth_cli::chainspec::parse_genesis` reads it: a file, else JSON text.
+/// `None` for a named chain or an argument that is neither.
+fn raw_genesis_text(s: &str) -> Option<String> {
+    if SUPPORTED_CHAINS.contains(&s) {
+        return None;
+    }
+    match std::fs::read_to_string(s) {
+        Ok(raw) => Some(raw),
+        Err(_) if s.contains('{') => Some(s.to_owned()),
+        Err(_) => None,
+    }
+}
+
+/// AM39 on the file as written: a profile-1 genesis with a non-empty
+/// `extraData` must carry the `configDigest` of its raw `config` object
+/// ([`crate::profile1_digest::raw_genesis_config_digest`]), so an integer
+/// in a form the digest refuses (a leading zero, a number literal above
+/// 2^53-1) is refused even where the typed parse normalised it. A named
+/// chain has no raw text and was checked on its parsed config in
+/// [`check_genesis`].
+fn check_raw_config_digest(raw: &str, genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    if !crate::profile1::is_profile1(genesis) || genesis.extra_data.is_empty() {
+        return Ok(());
+    }
+    let (digest, _) = crate::profile1_digest::raw_genesis_config_digest(raw)?;
+    crate::profile1_digest::check_extra_data(&genesis.extra_data, digest)?;
+    Ok(())
 }
 
 /// The refusals [`N42ChainSpecParser`] applies to every genesis it loads.

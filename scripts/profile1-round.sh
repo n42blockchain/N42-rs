@@ -47,6 +47,11 @@
 #   P1_MEMBER_ENV="K=V .." environment for the members `up` starts (EL and validator),
 #                         set after the N42_* clean-out below: only knobs profile 1 allows
 #                         (refused ones stop the member at start-up, which is loud)
+#   P1_TEST_QMDB_MISLABEL=<member>:<block>  TEST ONLY: that member's EL files that
+#                         block's QMDB root with one bit flipped, once (N42_TEST_QMDB_MISLABEL_AT
+#                         + --test-qmdb-mislabel, set after the N42_* clean-out). Needs an n42
+#                         built with --features test-hooks and a genesis with chainId 4242
+#                         (1144 is refused). The member must stop, restart and rejoin
 #   P1_LOAD=<tx/s>        `up` also starts `load` at that rate for P1_LOAD_SECONDS (3600)
 #                         (P1_LOAD_MEMBERS, default the running ones of P1_MEMBERS)
 #   P1_LOAD_TOOL=gov5     gov5's gate-3 load_core.py (P1_LOAD_PY; funds its senders from the
@@ -90,6 +95,10 @@ P1_LOAD_PY=${P1_LOAD_PY:-/data/blockchain/gov5-work/p1mixed/gate3/load_core.py}
 SEND_TX=$P1_BIN/examples/send_tx
 LOAD_TO=0x4242424242424242424242424242424242424242
 for v in $(compgen -e | /usr/bin/grep '^N42_'); do unset "$v"; done
+P1_TEST_QMDB_MISLABEL=${P1_TEST_QMDB_MISLABEL:-}
+# TEST ONLY: the mislabel injector's environment and flag for member $1, if it is the one.
+mislabel_env() { [ -n "$P1_TEST_QMDB_MISLABEL" ] && [ "${P1_TEST_QMDB_MISLABEL%%:*}" = "$1" ] && echo "N42_TEST_QMDB_MISLABEL_AT=${P1_TEST_QMDB_MISLABEL#*:}"; }
+mislabel_flag() { [ -n "$(mislabel_env "$1")" ] && echo "--test-qmdb-mislabel"; }
 
 # Members 2 and 3 take the ports the mixed-round plan reserves for n42-rs
 # (30702/30703, 20142/20143); members 0 and 1 stay off gov5's 30700/30701 and
@@ -204,12 +213,12 @@ cmd_up() {
   for i in $P1_MEMBERS; do
     local d; d=$(mdir "$i")
     # shellcheck disable=SC2086 # P1_MEMBER_ENV / P1_EL_ARGS split on purpose
-    env ${P1_MEMBER_ENV:-} setsid taskset -c "$P1_CPUS" "$EL" node --datadir "$d/el" --chain "$G" \
+    env ${P1_MEMBER_ENV:-} $(mislabel_env "$i") setsid taskset -c "$P1_CPUS" "$EL" node --datadir "$d/el" --chain "$G" \
       --authrpc.addr 127.0.0.1 --authrpc.port "$(auth_port "$i")" --authrpc.jwtsecret "$P1_DIR/jwt.hex" \
       --http --http.addr 127.0.0.1 --http.port "$(http_port "$i")" --http.api eth,net,web3,txpool,debug \
       --ipcdisable --port "$(devp2p_port "$i")" --discovery.port "$(devp2p_port "$i")" \
       --disable-discovery --no-persist-peers --max-inbound-peers 0 --max-outbound-peers 0 --disable-tx-gossip \
-      --log.file.max-files 0 --color never ${P1_EL_ARGS:-} \
+      --log.file.max-files 0 --color never ${P1_EL_ARGS:-} $(mislabel_flag "$i") \
       > "$d/el.log" 2>&1 < /dev/null &
   done
   for i in $P1_MEMBERS; do

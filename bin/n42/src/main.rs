@@ -37,6 +37,12 @@ struct N42Args {
     /// Needs a QMDB chain with the entry file (`docs/QMDB_HISTORY.md`).
     #[arg(long = "qmdb.history", value_name = "N|all|off", value_parser = parse_history_mode)]
     qmdb_history: Option<n42_qmdb_reth::history::HistoryMode>,
+    /// TEST ONLY: with `N42_TEST_QMDB_MISLABEL_AT=<block>`, file that
+    /// block's QMDB root with one bit flipped, once (a test chain only;
+    /// `n42_qmdb_reth::test_mislabel`). Exists only in a `test-hooks` build.
+    #[cfg(feature = "test-hooks")]
+    #[arg(long = "test-qmdb-mislabel", hide = true)]
+    test_qmdb_mislabel: bool,
 }
 
 /// The CLI's chain spec parser with the node's chain spec type
@@ -189,6 +195,20 @@ fn main() {
             );
             std::process::exit(2);
         }
+    }
+    // AM39: on a profile-1 chain the genesis extraData must be the
+    // configDigest of its config. `init`, `init-state` and every `node`
+    // start refuse anything else (an empty extraData included) here, before
+    // any datadir is opened; the parser above already refused a non-empty
+    // wrong one. A started node also checks the stored genesis header.
+    if matches!(
+        cli.command,
+        n42::cli::Commands::Init(_) | n42::cli::Commands::InitState(_) | n42::cli::Commands::Node(_)
+    ) && let Some(spec) = cli.command.chain_spec()
+        && let Err(err) = n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&spec.genesis)
+    {
+        eprintln!("error: profile-1 genesis refused: {err}");
+        std::process::exit(2);
     }
     // `init` on a profile-1 chain writes the genesis as the node stores it:
     // reth's `init` runs on Ethereum's node types, whose header has no
@@ -352,6 +372,26 @@ fn main() {
             // the payload builder and the engine validator, and persisted under
             // the datadir so a restart continues the same append history.
             let chain = builder.config().chain.clone();
+            // TEST ONLY: the mislabel injector needs a `test-hooks` build,
+            // the variable, the flag and a test chain; anything less refuses
+            // the start (the variable is never quietly ignored).
+            #[cfg(feature = "test-hooks")]
+            let test_mislabel = n42_qmdb_reth::test_mislabel::configure(
+                std::env::var(n42_qmdb_reth::test_mislabel::ENV).ok().as_deref(),
+                n42_args.test_qmdb_mislabel,
+                reth_chainspec::EthChainSpec::chain_id(&*chain),
+            )
+            .map_err(|err| eyre::eyre!(err))?;
+            #[cfg(not(feature = "test-hooks"))]
+            let test_mislabel: Option<u64> = match std::env::var_os(n42_qmdb_reth::test_mislabel::ENV) {
+                Some(_) => {
+                    return Err(eyre::eyre!(
+                        "{} is set, but this binary was built without the test-hooks feature and has no injector",
+                        n42_qmdb_reth::test_mislabel::ENV
+                    ))
+                }
+                None => None,
+            };
             let qmdb = match state_scheme(&chain.genesis) {
                 StateScheme::Qmdb => {
                     let dir = builder.config().datadir().data_dir().join("qmdb");
@@ -363,9 +403,20 @@ fn main() {
                         info!(target: "reth::cli", %mode, "QMDB history set on the command line");
                         state.set_history_mode(mode);
                     }
+                    #[cfg(feature = "test-hooks")]
+                    if let Some(block) = test_mislabel {
+                        warn!(
+                            target: "reth::cli", block, marker = n42_qmdb_reth::test_mislabel::MARKER_FILE,
+                            "TEST ONLY: the QMDB mislabel injector is armed: this block's root will be filed with one bit flipped",
+                        );
+                        state.arm_test_mislabel(block);
+                    }
                     Some(state)
                 }
                 StateScheme::Mpt => {
+                    if test_mislabel.is_some() {
+                        return Err(eyre::eyre!("the QMDB mislabel injector needs a QMDB chain"));
+                    }
                     if n42_args.qmdb_history.is_some_and(|mode| mode.is_on()) {
                         return Err(eyre::eyre!("--qmdb.history needs a QMDB chain; this chain's genesis declares the MPT state commitment"));
                     }
@@ -389,6 +440,30 @@ fn main() {
                 // must not be permanently marked invalid while it is loading.
                 .on_component_initialized(move |node| {
                     use reth_provider::ChainSpecProvider;
+                    // AM39: the stored header 0 is this config's profile-1
+                    // genesis (its hash) and its extraData is the config's
+                    // configDigest. This hook runs once the database is open
+                    // and before the engine and RPC launch, so an error here
+                    // aborts the launch.
+                    {
+                        use reth_chainspec::EthChainSpec as _;
+                        use reth_provider::HeaderProvider;
+                        let chain_spec = node.provider.chain_spec();
+                        let genesis = chain_spec.genesis().clone();
+                        if reth_chainspec::qmdb::is_profile1(&genesis) {
+                            let stored = node
+                                .provider
+                                .sealed_header(0)?
+                                .ok_or_else(|| eyre::eyre!("profile-1 genesis refused: no stored genesis header"))?;
+                            n42_qmdb_reth::profile1_digest::check_stored_genesis_header(
+                                &genesis,
+                                stored.hash(),
+                                &stored.extra_data,
+                                chain_spec.genesis_hash(),
+                            )
+                            .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
+                        }
+                    }
                     if let Some(qmdb) = &qmdb_before_launch {
                         let durable_provider = node.provider.clone();
                         qmdb.set_durable_head_reader(move || {
@@ -785,6 +860,21 @@ fn main() {
                         // refused too (`docs/RPC_SURFACE_NATIVE.md`).
                         if ctx.modules.module_config().contains_any(&reth_rpc_server_types::RethRpcModule::Debug) {
                             ctx.modules.replace_configured(n42::native_rpc::execution_witness_refusal())?;
+                        }
+                    }
+
+                    // AM41: on a profile-1 chain a default build refuses head
+                    // rewinds (`debug_setHead`) on every transport that serves
+                    // the debug namespace; only a `test-hooks` build keeps
+                    // reth's handler.
+                    #[cfg(not(feature = "test-hooks"))]
+                    {
+                        use reth_provider::ChainSpecProvider;
+                        if reth_chainspec::qmdb::is_profile1(ctx.provider().chain_spec().genesis())
+                            && ctx.modules.module_config().contains_any(&reth_rpc_server_types::RethRpcModule::Debug)
+                        {
+                            ctx.modules.replace_configured(n42::native_rpc::rewind_refusal())?;
+                            info!(target: "reth::cli", methods = ?n42::native_rpc::REWIND_METHODS, "profile 1: head rewinds refused");
                         }
                     }
 
@@ -1588,6 +1678,20 @@ mod tests {
     struct Line {
         #[command(flatten)]
         n42: N42Args,
+    }
+
+    /// A default build has no injector flag: clap refuses it.
+    #[cfg(not(feature = "test-hooks"))]
+    #[test]
+    fn a_default_build_does_not_know_the_injector_flag() {
+        assert!(Line::try_parse_from(["n42", "--test-qmdb-mislabel"]).is_err());
+    }
+
+    /// A `test-hooks` build takes it.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_test_hooks_build_knows_the_injector_flag() {
+        assert!(Line::try_parse_from(["n42", "--test-qmdb-mislabel"]).expect("parses").n42.test_qmdb_mislabel);
     }
 
     #[test]

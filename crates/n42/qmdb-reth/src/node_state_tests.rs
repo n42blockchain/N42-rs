@@ -2207,3 +2207,45 @@ fn a_handover_with_a_late_given_up_payload_job_replays_to_the_sealed_root() {
     }
     assert_eq!(cases, 64);
 }
+
+/// The mxa3 block-75 shape planted by the TEST ONLY injector
+/// (`n42_qmdb_state::test_mislabel`): block 3's root is filed one bit off
+/// the tree's. Its persistence finds the mislabel, poisons the forest and
+/// fails the canonical move (fatal: the process exits) before the wrong root
+/// is recorded; the restart rebuilds block 2 from the checkpoint and the log,
+/// the injector does not fire again (its marker), and block 3 is re-filed,
+/// persisted and restored with its true root.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_mislabel_injector_stops_the_node_before_persisting_and_a_restart_rebuilds_the_true_root() {
+    use n42_qmdb_state::test_mislabel::MARKER_FILE;
+    for entry_file in [true, false] {
+        let (state, chain, dir, head, _) = node_at(&format!("test-mislabel-{entry_file}"), entry_file, 2);
+        state.arm_test_mislabel(3);
+        let prepared = state.compute(head, &changes_for(3)).expect("compute");
+        let true_root = prepared.root;
+        state.insert(hash_of(3), 3, prepared).expect("the insert files the flipped root");
+        assert!(dir.join(MARKER_FILE).exists(), "the injector fired");
+        let err = state.on_canonical(hash_of(3)).expect_err("the persistence check finds the mislabel");
+        assert!(state.is_fatal_canonical_error(&err, hash_of(3)), "{err}");
+        assert!(state.poisoned().is_some_and(|why| why.contains("mislabelled tree")), "{:?}", state.poisoned());
+        assert!(state.compute(hash_of(3), &changes_for(4)).is_err(), "no build on the poisoned forest");
+        assert_eq!(HeadRoots::read(&state.head_roots_path(), 3, hash_of(3)).ok().flatten(), None, "nothing recorded for 3");
+        drop(state);
+
+        let restarted = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, entry_file);
+        restarted.arm_test_mislabel(3);
+        restarted.initialize((2, hash_of(2))).expect("the restart rebuilds the persisted head");
+        let again = restarted.compute(hash_of(2), &changes_for(3)).expect("compute");
+        assert_eq!(again.root, true_root);
+        restarted.insert(hash_of(3), 3, again).expect("insert");
+        restarted.on_canonical(hash_of(3)).expect("persisted with its true root");
+        assert!(restarted.poisoned().is_none());
+        drop(restarted);
+
+        let reopened = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, entry_file);
+        reopened.initialize((3, hash_of(3))).expect("the recorded root matches the rebuilt tree");
+        assert_eq!(reopened.state_root(), true_root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

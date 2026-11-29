@@ -9,6 +9,10 @@
 //! members must prove the fault (a persisted, self-verifying signed pair
 //! naming member 3), commit no two different blocks at one view, never
 //! commit an injected twin, and keep committing after the injections.
+//!
+//! Needs the `test-hooks` feature (`cargo test -p n42-h2-node --features
+//! test-hooks --test equivocation_injector`).
+#![cfg(feature = "test-hooks")]
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

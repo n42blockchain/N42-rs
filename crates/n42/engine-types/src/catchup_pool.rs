@@ -17,7 +17,8 @@
 //! host's count), never below the steady size; reth's converter then only
 //! takes each result in order (and waits for one still being recovered). The
 //! pool is armed by a run of such payloads ([`ARM_AFTER_BEHIND`]) and the
-//! first payload near wall time drops it again. Nothing here changes
+//! first payload near wall time drops it again. On a mask no larger than
+//! the floor there is nothing to add and reth's path stays ([`adds_threads`]). Nothing here changes
 //! a recovered sender, a block or a root: only which threads do the work.
 //!
 //! `N42_P1_CATCHUP_POOL=0` turns it off
@@ -89,6 +90,15 @@ pub fn pool_threads(affinity: Option<usize>, floor: usize) -> usize {
     affinity.unwrap_or(floor).max(floor).max(1)
 }
 
+/// Whether a pool of [`pool_threads`] would add threads to the `floor`
+/// reth's own recovery pool already has: only when the affinity mask is
+/// larger. On a mask of the floor's size (a production 8-CPU member) the
+/// pool's threads would only compete with prewarm and the state root -- CU1
+/// at 8 CPUs read 4% fewer blocks a second with it -- so reth's path stays.
+pub fn adds_threads(affinity: Option<usize>, floor: usize) -> bool {
+    affinity.is_some_and(|cpus| cpus > floor)
+}
+
 /// Whether a payload stamped `timestamp` (seconds) and imported at `now`
 /// (seconds since the epoch) is a catch-up import.
 pub const fn is_catch_up(timestamp: u64, now: u64) -> bool {
@@ -121,6 +131,10 @@ struct State {
     behind: u64,
     acquires: u64,
     releases: u64,
+    /// The affinity mask's CPUs, read at the first arming.
+    affinity: Option<Option<usize>>,
+    /// The skip was logged (once per process lifetime of this pool).
+    skip_logged: bool,
 }
 
 #[derive(Debug)]
@@ -132,7 +146,26 @@ struct Active {
 impl CatchupPool {
     /// A pool that is built with at least `floor` threads when a pull starts.
     pub const fn new(floor: usize) -> Self {
-        Self { floor, active: Mutex::new(State { pool: None, behind: 0, acquires: 0, releases: 0 }) }
+        Self::with_state(floor, None)
+    }
+
+    /// A pool that takes `affinity` as the mask's CPUs instead of reading it.
+    pub const fn with_affinity(floor: usize, affinity: Option<usize>) -> Self {
+        Self::with_state(floor, Some(affinity))
+    }
+
+    const fn with_state(floor: usize, affinity: Option<Option<usize>>) -> Self {
+        Self {
+            floor,
+            active: Mutex::new(State {
+                pool: None,
+                behind: 0,
+                acquires: 0,
+                releases: 0,
+                affinity,
+                skip_logged: false,
+            }),
+        }
     }
 
     /// The steady size the pool never goes below.
@@ -166,7 +199,22 @@ impl CatchupPool {
             return None;
         }
         if state.pool.is_none() {
-            let affinity = affinity_cpus();
+            let affinity = *state.affinity.get_or_insert_with(affinity_cpus);
+            if !adds_threads(affinity, self.floor) {
+                // Exactly as with N42_P1_CATCHUP_POOL=0: reth's own path.
+                if !state.skip_logged {
+                    state.skip_logged = true;
+                    let affinity = affinity.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+                    info!(
+                        target: "n42::catchup",
+                        affinity = %affinity,
+                        floor = self.floor,
+                        "catch-up import pool skipped affinity={affinity} floor={}",
+                        self.floor
+                    );
+                }
+                return None;
+            }
             let threads = pool_threads(affinity, self.floor);
             let built = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -281,6 +329,8 @@ mod tests {
         assert_eq!(pool_threads(Some(4), 8), 8);
         assert_eq!(pool_threads(None, 8), 8);
         assert_eq!(pool_threads(Some(0), 0), 1);
+        assert!(!adds_threads(Some(8), 8) && !adds_threads(Some(4), 8) && !adds_threads(None, 8));
+        assert!(adds_threads(Some(9), 8) && adds_threads(Some(32), 8));
     }
 
     /// The affinity of a thread pinned to `cpus` CPUs out of this process's
@@ -323,11 +373,16 @@ mod tests {
             return;
         };
         assert_eq!(eight, 8);
-        assert_eq!(pool_threads(Some(eight), 8), 8);
+        assert!(!adds_threads(Some(eight), 8), "an 8-CPU member gets no catch-up pool");
+        let pool = CatchupPool::with_affinity(8, Some(eight));
+        assert!(feed(&pool, &[BEHIND; 4 * ARM_AFTER_BEHIND as usize]).iter().all(|got| !got));
+        assert!(pool.for_payload(LIVE, NOW).is_none());
+        assert_eq!(pool.transition_counts(), (0, 0), "a skip is not a transition");
         match affinity_with(32) {
             Some(thirty_two) => {
                 assert_eq!(thirty_two, 32);
                 assert_eq!(pool_threads(Some(thirty_two), 8), 32);
+                assert!(adds_threads(Some(thirty_two), 8));
             }
             None => eprintln!("skipped the 32-CPU mask: this process may run on fewer"),
         }
@@ -344,7 +399,7 @@ mod tests {
 
     #[test]
     fn a_pull_then_live_is_one_acquire_and_one_release() {
-        let pool = CatchupPool::new(2);
+        let pool = CatchupPool::with_affinity(2, Some(4));
         let before = transitions();
         let mut stamps = vec![LIVE];
         stamps.extend((0..100).map(|i| BEHIND + i));
@@ -359,7 +414,7 @@ mod tests {
         assert!(!pool.is_active());
         assert!(transitions() >= before + 2, "the process-wide counter counts both");
         // One pool for the whole pull.
-        let pool = CatchupPool::new(2);
+        let pool = CatchupPool::with_affinity(2, Some(4));
         feed(&pool, &[BEHIND; ARM_AFTER_BEHIND as usize]);
         let first = pool.for_payload(BEHIND, NOW).expect("armed");
         let second = pool.for_payload(BEHIND + 1, NOW).expect("armed");
@@ -369,7 +424,7 @@ mod tests {
 
     #[test]
     fn a_stall_resume_with_a_few_old_blocks_acquires_nothing() {
-        let pool = CatchupPool::new(2);
+        let pool = CatchupPool::with_affinity(2, Some(4));
         for old in 1..=3 {
             let mut stamps = vec![LIVE; 5];
             stamps.extend(vec![BEHIND; old]);
@@ -381,7 +436,7 @@ mod tests {
 
     #[test]
     fn alternating_behind_and_live_payloads_do_not_flap() {
-        let pool = CatchupPool::new(2);
+        let pool = CatchupPool::with_affinity(2, Some(4));
         let stamps: Vec<u64> = (0..200).map(|i| if i % 2 == 0 { BEHIND } else { LIVE }).collect();
         assert!(feed(&pool, &stamps).iter().all(|got| !got));
         // Runs just short of the arming count do not flap either.
@@ -404,7 +459,7 @@ mod tests {
     fn a_skewed_clock_acquires_once_and_keeps_the_pool() {
         // Every payload looks behind: the pool is built once and stays
         // (harmless: the same recovery, on the process's CPUs).
-        let pool = CatchupPool::new(2);
+        let pool = CatchupPool::with_affinity(2, Some(4));
         let got = feed(&pool, &[BEHIND; 1_000]);
         assert!(got[ARM_AFTER_BEHIND as usize - 1..].iter().all(|got| *got));
         assert_eq!(pool.transition_counts(), (1, 0));

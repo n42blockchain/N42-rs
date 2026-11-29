@@ -1185,7 +1185,7 @@ mod catchup_tx_iterator_tests {
         let want: Vec<Option<Address>> = txs.iter().map(|(_, from)| *from).collect();
         let raw: Vec<Bytes> = txs.into_iter().map(|(raw, _)| raw).collect();
 
-        let pool = Arc::new(CatchupPool::new(2));
+        let pool = Arc::new(CatchupPool::with_affinity(2, Some(4)));
         let pooled = config().with_catchup_pool(Arc::clone(&pool));
         let plain = config();
         let now = unix_now();

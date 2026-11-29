@@ -1512,7 +1512,7 @@ state and the E7a timed-out view. A rolled-back node then re-fetches the committ
 never votes again in a view it already voted or timed out in. A tool that cannot roll back a client's state commitment
 together with its block database (QMDB beside MDBX) must refuse on a Profile-1 datadir rather than leave the two apart.
 
-## Amendment AM42 (2026-11-29, PROPOSED until all three clients report their current behaviour; drafted by n42-rs by delegation from n42-58, from the CU1 rejoin breakdown): rejoin view sync
+## Amendment AM42 (2026-11-29, ADOPTED by n42-58 by delegation after the ordering fix; drafted by n42-rs by delegation from n42-58, from the CU1 rejoin breakdown): rejoin view sync
 
 Finding (CU1, n = 4, q = 3; `cu1/joiner-metric.tsv`). Once a joiner reaches the head of the chain, the first new block
 took 0.9-47 s on n42-rs joiners and 34.6-78 s on gov5's. The time is spent waiting for a timeout to fire under
@@ -1524,9 +1524,19 @@ exponential back-off, not on anything the joiner still needs. Two cases, one on 
   and timed out at 10870 twice, and learned the fleet view only from a peer's back-off re-broadcast 67 s later.
 
 Rule:
-1. **Announce on entry.** When a node leaves catch-up for live operation, or starts with a stored view, it
-   immediately broadcasts a Timeout for its current view carrying its highQC and its highest TC, without waiting for
-   its local timer. Peers already jump on a higher certificate (AM38), so the fleet view propagates in one round trip.
+1. **Announce on entry.** When a node leaves catch-up for live operation, or starts with a stored view, it acts in
+   this order for its current view v:
+   (a) it resets the view timer to the base timeout for v;
+   (b) it evaluates any pending or standing proposal for v under the vote rules and E7a (item 3), and votes if
+   allowed;
+   (c) only if it cast no vote, it broadcasts Timeout(v) carrying its highQC and highest TC, without waiting for the
+   timer.
+   Peers already jump on a higher certificate (AM38), so the fleet view propagates in one round trip. (Corrected
+   2026-11-29: an immediate Timeout first would, under E7a, forbid the vote in v.) A node still in catch-up MAY
+   send Timeouts, which help TCs form when it is needed for quorum, but casts no votes. If it timed out v during
+   the pull, it waits for TC(v). gov5 confirmed the cause from a kept joiner log: its back-off reached 96 s during
+   the pull and was never reset at head, and the 10876 proposal sat as a future block that was never re-evaluated
+   once its parent was imported.
 2. **Re-broadcast at the base rate.** A node in back-off re-broadcasts its last Timeout at least once per base
    timeout (`baseTimeout`, 24 s on the Profile-1 geneses), even when its view timer is longer. Back-off delays giving
    up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
@@ -1586,9 +1596,15 @@ Rule (applies whenever the node starts with no journal: no AM35 vote/lock record
 6. **How it composes with AM38 item 9.** With a journal, the floor is the persisted voted view per phase, as before.
    Without one, the floor is W0 + 2. A node never takes the lower of the two.
 
-Liveness: if fewer than 2f+1 other members are reachable, the node waits for them. Its own Timeouts still go out from
-any view it knows to be ≥ W0. That needs more than f members to be down or amnesiac at once, which is outside the
-f-fault bound.
+7. **Operator floor.** An ordinary configuration knob (n42-rs: `--consensus.vote-floor <view>`) states "this key
+   signed nothing above this view". The operator sets it when that is known (from a backup, or from the key's first
+   use). It sets the vote floor directly, without collecting W0. It never lowers the floor of an existing journal.
+
+Liveness: if fewer than 2f+1 other members are reachable, the node casts no votes; Timeouts still go out. It logs
+that it is waiting. A wiped member that is needed for quorum while only 2f others are up therefore cannot vote until
+one more member returns or the operator gives a floor (rule 7). At n = 3f+1 (n = 4, 7, 10) collecting W0 needs all
+2f+1 other members. Harnesses that start a known key on a fresh datadir (CU1's joiner reuses member 3's key with only
+two other members up) must pass the operator floor, or copy in the key's journal.
 
 Cost: about two views for a joiner or a wiped member. Gate: a unit test per client (journal removed, then a restart,
 then no vote at or below W0 + 2 but Timeouts sent; a truncated journal is refused), plus one AM37 leg in which one

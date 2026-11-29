@@ -266,6 +266,18 @@ impl ConsensusEngine {
         true
     }
 
+    /// [`Self::adopt_qc`] for a QC the caller verified with this engine
+    /// ([`Self::verify_sync_anchor_qc`], [`Self::verify_header_qc`]): no
+    /// second BLS check on the catch-up path. Returns whether the lock moved.
+    pub fn adopt_verified_qc(&mut self, qc: &n42_h2_primitives::consensus::QuorumCertificate) -> bool {
+        if qc.view == 0 || qc.view <= self.round_state.locked_qc().view {
+            return false;
+        }
+        self.note_certificate_signers(qc.view, &qc.signers);
+        self.round_state.update_locked_qc(qc);
+        true
+    }
+
     /// Handles a view timeout triggered by the pacemaker.
     pub fn on_timeout(&mut self) -> ConsensusResult<()> {
         let view = self.round_state.current_view();

@@ -403,18 +403,28 @@ fn main() {
                 // must not be permanently marked invalid while it is loading.
                 .on_component_initialized(move |node| {
                     use reth_provider::ChainSpecProvider;
-                    // AM39: the stored genesis header's extraData is the
-                    // configDigest of this chain's config (profile 1 only).
+                    // AM39: the stored header 0 is this config's profile-1
+                    // genesis (its hash) and its extraData is the config's
+                    // configDigest. This hook runs once the database is open
+                    // and before the engine and RPC launch, so an error here
+                    // aborts the launch.
                     {
+                        use reth_chainspec::EthChainSpec as _;
                         use reth_provider::HeaderProvider;
-                        let genesis = node.provider.chain_spec().genesis().clone();
+                        let chain_spec = node.provider.chain_spec();
+                        let genesis = chain_spec.genesis().clone();
                         if reth_chainspec::qmdb::is_profile1(&genesis) {
                             let stored = node
                                 .provider
-                                .header_by_number(0)?
+                                .sealed_header(0)?
                                 .ok_or_else(|| eyre::eyre!("profile-1 genesis refused: no stored genesis header"))?;
-                            n42_qmdb_reth::profile1_digest::check_stored_genesis(&genesis, &stored.extra_data)
-                                .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
+                            n42_qmdb_reth::profile1_digest::check_stored_genesis_header(
+                                &genesis,
+                                stored.hash(),
+                                &stored.extra_data,
+                                chain_spec.genesis_hash(),
+                            )
+                            .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
                         }
                     }
                     if let Some(qmdb) = &qmdb_before_launch {

@@ -703,6 +703,16 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
   round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.
 
+### mxd1 — D1 boundary-leader kills (2026-11-29 08:15-09:21 EST, PASSED)
+
+genesis-mxd1.json (epochLength 20, 5 validators: gov5 {0}, rs {1,2}, n42-26 {3,4}), every member pinned off CPU 227.
+rs member 1 led every boundary view and was SIGKILLed at view b-2 of boundaries 41, 81, 121, 161, 201, restarted 30 s
+later. Headers 0..456 equal on all five members (gov5 node0, n42-26 v3/v4, rs 1/2); requestsHash empty on 0..456.
+Each kill cost one view: gaps of 32 s at blocks 41, 80, 119, 158, 197 (= slot 8 s + one base timeout 24 s, the no-stall
+bound; a TC moved past the dead leader's view each time), no other gap > 8 s after startup, 0 refusals on gov5 and rs.
+Per leader: gov5 92 blocks 199.9 tx/block, rs v1 88 (killed 5x) 198.0, rs v2 92 238.7, n42-26 v3 92 202.0, v4 92 203.6.
+Receipts 0 missing of 86,343 (19,737 excluded: txs sent to member 1 in its kill windows and later txs of those senders).
+
 ### mxa3 — A3 (2026-11-29 07:00-07:56 EST, VOID: item 17)
 
 gov5 {0}, rs {1,2,4}, n42-26 {3}, genesis-mxa3.json (5 validators, epochLength 10800). rs members on CPUs 192-255

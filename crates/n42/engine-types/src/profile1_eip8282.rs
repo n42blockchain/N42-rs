@@ -149,7 +149,7 @@ fn assert_no_eip8282_calls(empty: &[Run], deployed: &[Run]) {
 fn native() -> (Arc<reth_chainspec::ChainSpec>, Config) {
     let v3 = vector("V3/main.json");
     let spec = chain(&v3["allocAdditions"]);
-    assert!(reth_chainspec::qmdb::is_n42_native(&spec.genesis));
+    assert!(!crate::n42_evm::eip8282_builder_requests_active(&spec.genesis));
     let c = config(&spec);
     let ts = crate::profile1_vectors::u64_of(&v3["blocks"][0]["header"]["timestamp"]);
     assert_eq!(c.spec_at(ts, 1), evm2::SpecId::AMSTERDAM, "the blocks run evm2's Amsterdam spec");
@@ -192,7 +192,7 @@ fn non_native_amsterdam_chain_keeps_the_eip8282_calls() {
         plain.genesis.config.extra_fields.remove(key);
     }
     plain.hardforks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(0));
-    assert!(!reth_chainspec::qmdb::is_n42_native(&plain.genesis));
+    assert!(crate::n42_evm::eip8282_builder_requests_active(&plain.genesis));
     let c = config(&Arc::new(plain));
     let deployed = run(&c, 1, Some(0));
     let first = &deployed[0];

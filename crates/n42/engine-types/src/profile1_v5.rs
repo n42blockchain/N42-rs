@@ -364,12 +364,13 @@ fn v5_refusals_are_refused_at_gov5s_stage() {
     assert!(differences.is_empty(), "V5 refusals differ:\n{}", differences.join("\n"));
 }
 
-/// EIP-8282 on profile 1: Amsterdam is active from genesis, so alloy-evm runs
-/// the two builder-request system calls after every block, but the genesis
-/// deploys no code at the predeploys: the calls return empty output, push no
-/// request and leave no account in the bundle. A node with the calls switched
-/// off (n42-26 on a native chain) therefore computes the same stateRoot,
-/// requests and requestsHash for every V5 block. Prints the evidence.
+/// EIP-8282 on profile 1: evm2's Amsterdam spec runs from genesis, and the
+/// executor factory switches the two builder-request system calls off on a
+/// native chain (`n42_evm::eip8282_builder_requests_active`, standard D2;
+/// before that gate the calls ran, as no-ops while the predeploys held no
+/// code). Every V5 block leaves no 8282 account in the bundle and pushes no
+/// builder request; `profile1_eip8282` pins the case with code deployed.
+/// Prints the evidence.
 #[test]
 fn v5_eip8282_calls_change_nothing_on_profile1() {
     let spec = chain(&v5()["allocAdditions"]);

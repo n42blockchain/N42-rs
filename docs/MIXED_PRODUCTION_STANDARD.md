@@ -1253,13 +1253,22 @@ and with f members silent no QC forms. The view times out and the next leader ma
 - D3: slot pacing (`blockIntervalMs`) means Profile 1 is not optimistically responsive; accepted.
 - SYNC §1.2 / §10.2 were not in the review's scope.
 
+
+Reading of item 1 after gov5's and n42-rs's answers (2026-11-28): both adopt the TC's high QC, which is the
+maximum over the 2f+1 timeouts the TC was formed from. The hidden lock is a lock whose holder's timeout was NOT
+among those 2f+1 (it arrived late or the TC was formed elsewhere and gossiped). Item 1's operative part is
+therefore: every node, and the next leader in particular, adopts the verified HighQC of every individual Timeout
+it receives for any view, including timeouts that arrive after the TC formed, so the next proposal is justified
+by the highest lock any timed-out member reported. Both clients store such QCs in the timeout collector today and
+can take the maximum from it.
+
 ### Per-client current behaviour (each client fills its column; n42-rs filled from main 5d2fbc2c9 code)
 
 | Item | gov5 | n42-rs | n42-26 |
 |---|---|---|---|
-| 1 highQC from every verified QC | | PARTIAL: one variable `locked_qc` is both lock and highQC (round.rs:30), raised view-monotone (round.rs:194) from proposal justify, piggybacked/standalone PrepareQC, TC high_qc (formation, NewView, embedded TC in SyncInfo), Decide, QC view jump; NOT from a current-view Timeout's QC until a TC forms, NOT from a QC on a fetched/synced block (sync paths never touch the lock) | |
-| 2 Timeout carries the lock's QC | | OK (the only QC it holds is `locked_qc`; to confirm on the wire) | |
-| 3 leader justify = max(own, TC) | | OK: justify = locked_qc (proposal.rs:226), which already absorbed the TC's high_qc before the view advanced (timeout.rs:588/508/548) | |
+| 1 highQC from every verified QC | PARTIAL: one variable `lockedQC` is lock and highQC, raised only (round_state.go:190) from TC formation (timeout.go:515), embedded TC (engine.go:1669), NewView (timeout.go:406), Decide (timeout.go:466), proposal justify and piggybacked PrepareQC (proposal.go:270/275), PrepareQC message (:642), own formed QC (voting.go:246), and any carried QC with view >= current view (tryQCViewJump, engine.go:1679-1716); NOT from a single current-view Timeout's HighQC (stored in the collector only, timeout.go:161-225) PARTIAL: one variable `locked_qc` is both lock and highQC (round.rs:30), raised view-monotone (round.rs:194) from proposal justify, piggybacked/standalone PrepareQC, TC high_qc (formation, NewView, embedded TC in SyncInfo), Decide, QC view jump; NOT from a current-view Timeout's QC until a TC forms, NOT from a QC on a fetched/synced block (sync paths never touch the lock) | |
+| 2 Timeout carries the lock's QC | OK (timeout.go:52, 123, 344) OK (the only QC it holds is `locked_qc`; to confirm on the wire) | |
+| 3 leader justify = max(own, TC) | OK: TC HighQC applied before the proposal, justify = LockedQC() (proposal.go:132-138) OK: justify = locked_qc (proposal.rs:226), which already absorbed the TC's high_qc before the view advanced (timeout.rs:588/508/548) | |
 | 6 vote rule as stated | | OK, equivalent: `justify.view >= locked.view` (round.rs:202) plus parent == justify block (proposal.rs:917-948); with the parent rule this equals the paper's rule. Header view == proposal view NOT checked (proposal.view == current view is; header view only for seal/proposer): CHANGE. Re-proposal = new proposal, gated by view > last_voted_view | |
 | 7 c not reset by a TC | (AM33 OK) | OK: reset on commit/Decide (round.rs:169) and QC jump (state_machine.rs:2113) only | (AM33 OK) |
 | 8 block_by_hash serves durable locked blocks | | OK (wider): serves body_store bodies committed or not, falls back to the EL by hash, no commit filter (service.rs:3642-3685, 9392); ranges capped at committed (serve_ceiling, service.rs:7172) | |

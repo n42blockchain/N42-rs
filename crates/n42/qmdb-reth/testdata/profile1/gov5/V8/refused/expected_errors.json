@@ -22,7 +22,7 @@
   "legacy_rotate_on_timeout_view.json": "config.hotstuff: legacy/activation field(s) rotateOnTimeoutView",
   "max_timeout_below_base.json": "is below baseTimeoutMs",
   "nonzero_fork.json": "config.cancunTime must be the JSON number 0",
-  "extra_data.json": "extraData must be empty",
+  "extra_data.json": "extraData must be the 32-byte configDigest",
   "three_validators.json": "validators needs at least 4 entries, got 3",
   "zero_value_storage.json": "has value 0 (A7)",
   "profile_2.json": "config.n42Profile 2 is not implemented",

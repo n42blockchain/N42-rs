@@ -1,0 +1,10 @@
+{
+  "empty_extra_data.json": "must be the 32-byte configDigest",
+  "other_config_digest.json": "is not the configDigest",
+  "extra_data_31_bytes.json": "got 31 bytes",
+  "extra_data_33_bytes.json": "got 33 bytes",
+  "epoch_length_changed.json": "is not the configDigest",
+  "missing_blob_schedule.json": "refused: missing blobSchedule",
+  "blob_schedule_extra_key.json": "key \"bpo1\" refused",
+  "missing_osaka_time.json": "mandatory field \"osakaTime\" missing"
+}

@@ -1184,7 +1184,7 @@ committed on at least one member, and the at-least-five count is of kills where 
 
 The mixed AM35 gate (E9) stays as it is; this adds to it.
 
-## Amendment AM38 (2026-11-28, PROPOSED; drafted by n42-rs from n42-58's independent HotStuff-2 paper review, eprint 2023/397): lock, highQC, restart and phase rules stated once
+## Amendment AM38 (2026-11-28, ADOPTED by the owner ~23:00; drafted by n42-rs from n42-58's independent HotStuff-2 paper review, eprint 2023/397): lock, highQC, restart and phase rules stated once
 
 The review found no safety bug. It found one liveness risk (D1) and six places where the standard is silent
 or self-contradictory, so three clients could legitimately diverge. This amendment states each rule once and

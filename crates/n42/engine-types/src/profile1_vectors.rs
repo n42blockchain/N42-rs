@@ -157,7 +157,7 @@ pub(crate) fn decode(raw: &[u8]) -> Result<N42TxEnvelope, String> {
     Ok(tx)
 }
 
-fn block_of(
+pub(crate) fn block_of(
     spec: &reth_chainspec::ChainSpec,
     fields: &Value,
     txs: Vec<N42TxEnvelope>,

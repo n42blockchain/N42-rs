@@ -229,6 +229,12 @@ Rule (AM24, which replaces AM3 and the text below): EIP-7685's hash of no reques
 `0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, as on Ethereum. One spelling.
 Superseded text: `keccak(rlp([]))` (no EIP-7685 requests on a native chain; the EIP-8282 calls do not run).
 — gov5 CHANGE (check) · n42-rs REMOVE (second accepted spelling) · n42-26 CHANGE (verify).
+Correction 2026-11-28: "the EIP-8282 calls do not run" was wrong for n42-rs from 2026-11-06 (the evm2 port)
+until branch `fix/eip8282-native-gate`: evm2 makes both calls whenever its spec is Amsterdam, which Profile 1
+selects, so n42-rs made them on every block (as no-ops while both predeploys hold no code). The gate is
+`N42BlockExecutorFactory::create_executor` (`crates/n42/engine-types/src/n42_evm.rs`), which sets the vendored
+evm2 switch `set_eip8282_builder_requests(!is_n42_native(genesis))` on every executor; tests
+`profile1_eip8282::*` and `parallel_build::tests::the_native_amsterdam_paths_make_no_eip8282_calls`.
 
 **B9. Blob gas fields.** (draft: AU)
 Rule: `blobGasUsed = 0`, `excessBlobGas = 0`, checked. — gov5 CHANGE (check) · n42-rs OK · n42-26 CHANGE (check).
@@ -290,9 +296,14 @@ exemption is moot. — gov5 OK + REMOVE (exemption) · n42-rs OK + REMOVE (`nati
 ### (d) Execution
 
 **D1.** EVM set per A4. **D2. Amsterdam on native.** (draft: DIFF) Rule: `GLAMSTERDAM_EXECUTION_PARITY.md` as
-closed (no EIP-8282 calls, no EIP-7997). — gov5 OK · n42-rs OK · n42-26 CHANGE.
+closed (no EIP-8282 calls, no EIP-7997). — gov5 OK · n42-rs OK since `fix/eip8282-native-gate` (the
+"n42-rs OK" recorded before it was wrong: n42-rs made the EIP-8282 calls from 2026-11-06 until that gate, see the
+B8 correction) · n42-26 OK (gate on main).
 
-**D3. System calls.** (draft: AP) Rule: EIP-2935 and EIP-4788 calls; the caller `0xff…fe` is a live empty leaf only
+**D3. System calls.** (draft: AP) Rule: EIP-2935 and EIP-4788 calls (conformance is the resulting state: gov5
+writes the EIP-4788 ring-buffer slots directly on native chains, `UsesDirectBeaconRootWrites`, params/config.go:502,
+instead of making the call; the post-state is identical, V3 pins it, and a client may do either); the caller
+`0xff…fe` is a live empty leaf only
 if A9 says it changed — **verify with V3**: under the no-op rule a never-written caller must not appear.
 — gov5 verify · n42-rs verify (`changes_from_execution` adds it unconditionally on Prague blocks) · n42-26 verify.
 
@@ -307,6 +318,20 @@ n42-rs verify/CHANGE (V3) · n42-26 verify/CHANGE.
 
 **D6. QMDB root.** (draft: AP) Rule: gov5 `lib/qmdb` twig tree with `qmdb_compat` encodings, ops sorted by key hash.
 — all OK.
+
+**Execution conformance notes (2026-11-28, from the EIP matrices of gov5 5ddf409d, n42-26 and n42-rs).**
+- EIP-6110: no Profile-1 genesis names `depositContractAddress`, so every client scans Ethereum mainnet's
+  deposit address `0x00000000219ab540356cBB839Cbe05303d7705Fa` (gov5 falls back to it, params/config.go:454;
+  n42-rs and n42-26 get no deposit contract from the chain spec and evm2 falls back to the same constant). That
+  address holds no code on Profile 1 and cannot be given code there (a plain CREATE from mainnet's deployer key),
+  so the scan is inert; a deposit-shaped log from that address would still become a 0x00 request (n42-rs pins this:
+  `profile1_eips::eip6110_the_deposit_scan_reads_the_mainnet_address`). A deposit-shaped-log block vector is
+  pending from gov5 as V11.
+- EIP-7708: gov5 will publish vectors (CREATE endowment, SELFDESTRUCT sweep, no log for a zero-value or a
+  self transfer) for all three clients to run; pending. Covered today only by V2 and the plain-transfer log.
+- EIP-8037: the per-transaction cap 2^32−1 (C5) never binds under the 480M block gas limit; the block limit refuses
+  first. The V4 README's open point (is 480M < gas ≤ 2^32−1 valid under split regular/state accounting?) is still
+  open; V4 records gov5's current answer, invalid, and n42-rs agrees.
 
 ### (e) Consensus
 

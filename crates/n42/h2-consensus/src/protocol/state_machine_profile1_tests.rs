@@ -15,15 +15,15 @@ use crate::{ValidatorInfo, VoteRules};
 use alloy_primitives::Address;
 use n42_h2_primitives::consensus::{PrepareQC, Proposal, TimeoutMessage, Vote};
 
-type Keys = Vec<n42_h2_primitives::BlsSecretKey>;
+pub(super) type Keys = Vec<n42_h2_primitives::BlsSecretKey>;
 
-fn key(seed: u8) -> n42_h2_primitives::BlsSecretKey {
+pub(super) fn key(seed: u8) -> n42_h2_primitives::BlsSecretKey {
     n42_h2_primitives::BlsSecretKey::key_gen(&[seed; 32]).expect("a valid deterministic key")
 }
 
 /// Four validators; this engine is `me`, signs under H2-v4 when `h2`, and
 /// runs `rules`.
-fn engine(me: u32, h2: bool, rules: VoteRules) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>) {
+pub(super) fn engine(me: u32, h2: bool, rules: VoteRules) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>) {
     let sks: Keys = (0..4).map(|i| key(0x90 + i as u8)).collect();
     let infos: Vec<_> = sks
         .iter()
@@ -45,14 +45,14 @@ fn engine(me: u32, h2: bool, rules: VoteRules) -> (ConsensusEngine, Keys, Valida
 }
 
 /// A validator that does not lead `views` (leaders rotate with tenure 1).
-fn follower_of(views: &[u64]) -> u32 {
+pub(super) fn follower_of(views: &[u64]) -> u32 {
     let (probe, ..) = engine(0, true, VoteRules::TODAY);
     let leaders: Vec<u32> = views.iter().map(|v| probe.leader_index_for_view(*v)).collect();
     (0..4).find(|i| !leaders.contains(i)).expect("a follower")
 }
 
 /// A prepare-domain QC for `(view, block)` signed by three validators.
-fn prepare_qc(engine: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, view: u64, block: B256) -> QuorumCertificate {
+pub(super) fn prepare_qc(engine: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, view: u64, block: B256) -> QuorumCertificate {
     let message = engine.signing_profile.vote_message(view, block);
     let mut collector = VoteCollector::new(view, block, vs.len());
     for i in 0..3u32 {
@@ -61,7 +61,7 @@ fn prepare_qc(engine: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, view: u64
     collector.build_qc_with_profile_message(vs, &message, engine.signing_profile).expect("a QC")
 }
 
-fn proposal(engine: &ConsensusEngine, sks: &Keys, view: u64, block: B256, justify: QuorumCertificate) -> Proposal {
+pub(super) fn proposal(engine: &ConsensusEngine, sks: &Keys, view: u64, block: B256, justify: QuorumCertificate) -> Proposal {
     let proposer = engine.leader_index_for_view(view);
     let message = engine.signing_profile.proposal_message(view, block, &None);
     Proposal {
@@ -76,16 +76,16 @@ fn proposal(engine: &ConsensusEngine, sks: &Keys, view: u64, block: B256, justif
     }
 }
 
-fn propose(engine: &mut ConsensusEngine, sks: &Keys, view: u64, block: B256, justify: QuorumCertificate) -> ConsensusResult<()> {
+pub(super) fn propose(engine: &mut ConsensusEngine, sks: &Keys, view: u64, block: B256, justify: QuorumCertificate) -> ConsensusResult<()> {
     let p = proposal(engine, sks, view, block, justify);
     engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)))
 }
 
-fn outputs(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<EngineOutput> {
+pub(super) fn outputs(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<EngineOutput> {
     std::iter::from_fn(|| rx.try_recv().ok()).collect()
 }
 
-fn votes_for(out: &[EngineOutput], block: B256) -> usize {
+pub(super) fn votes_for(out: &[EngineOutput], block: B256) -> usize {
     out.iter()
         .filter(|o| matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) if v.block_hash == block))
         .count()
@@ -282,7 +282,7 @@ fn the_lock_refuses_a_lower_justification_and_follows_a_higher_one() {
     assert_eq!(votes_for(&outputs(&mut rx), c), 1);
 }
 
-fn timeout(engine: &ConsensusEngine, sks: &Keys, view: u64, sender: u32, high_qc: QuorumCertificate) -> ConsensusEvent {
+pub(super) fn timeout(engine: &ConsensusEngine, sks: &Keys, view: u64, sender: u32, high_qc: QuorumCertificate) -> ConsensusEvent {
     let message = engine.signing_profile.timeout_message(view);
     ConsensusEvent::Message(ConsensusMessage::Timeout(TimeoutMessage {
         view,
@@ -292,7 +292,7 @@ fn timeout(engine: &ConsensusEngine, sks: &Keys, view: u64, sender: u32, high_qc
     }))
 }
 
-fn proposed_justify(out: &[EngineOutput]) -> Option<(u64, B256)> {
+pub(super) fn proposed_justify(out: &[EngineOutput]) -> Option<(u64, B256)> {
     out.iter().find_map(|o| match o {
         EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(p)) => Some((p.justify_qc.view, p.justify_qc.block_hash)),
         _ => None,

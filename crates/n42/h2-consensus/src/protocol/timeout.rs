@@ -81,6 +81,8 @@ impl ConsensusEngine {
             });
         }
         self.verify_embedded_qc(&timeout.high_qc)?;
+        // AM38 item 1: a verified Timeout QC raises the lock (never lowers it).
+        self.round_state.update_locked_qc(&timeout.high_qc);
 
         // From the set this branch just established is known exactly, not
         // from the engine's fallback resolver; the tenure is the only thing
@@ -217,6 +219,53 @@ impl ConsensusEngine {
         self.verify_qc_any_domain_or_known(qc)
     }
 
+    /// AM38 item 1 for a timeout of a past view: its high QC raises the lock
+    /// when it is higher and verifies (E11); one that does not verify is
+    /// ignored. Verified only when it would move the lock, so repeats and
+    /// lower QCs cost no BLS check.
+    ///
+    /// The QC may be a PrepareQC or a CommitQC (the lock holds either:
+    /// `RoundState::commit`, Decide), exactly as a TC's high QC may. Both
+    /// are safe to lock on: a CommitQC of view v names the block of view v's
+    /// PrepareQC (honest members commit-vote only for it), so it locks the
+    /// same block at the same view. Raising the lock only narrows what this
+    /// node votes for, so it can cost liveness at worst, never safety.
+    pub(super) fn adopt_timeout_qc(&mut self, timeout: &TimeoutMessage) {
+        if timeout.high_qc.view <= self.round_state.locked_qc().view {
+            return;
+        }
+        match self.verify_embedded_qc(&timeout.high_qc) {
+            Ok(()) => {
+                tracing::info!(target: "n42::cl::timeout",
+                    timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view,
+                    "a late timeout carries a higher lock; adopted");
+                self.round_state.update_locked_qc(&timeout.high_qc);
+            }
+            Err(err) => tracing::debug!(target: "n42::cl::timeout",
+                timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view, %err,
+                "a late timeout's QC does not verify; ignored"),
+        }
+    }
+
+    /// AM38 item 1 for a QC that arrived outside a consensus message (the
+    /// committed QC in the header of a block fetched by hash or by range):
+    /// raises the lock when it is higher and verifies under either domain
+    /// against its view's set. Returns whether the lock moved. Never moves
+    /// the view, commits nothing, and (AM35) a lock on a block not durable
+    /// here is not what [`ConsensusEngine::persistable_lock`] writes.
+    pub fn adopt_qc(&mut self, qc: &n42_h2_primitives::consensus::QuorumCertificate) -> bool {
+        if qc.view == 0 || qc.view <= self.round_state.locked_qc().view {
+            return false;
+        }
+        if let Err(err) = self.verify_qc_any_domain_or_known(qc) {
+            tracing::debug!(target: "n42::cl::timeout", qc_view = qc.view, %err, "a carried QC does not verify; not adopted");
+            return false;
+        }
+        self.note_certificate_signers(qc.view, &qc.signers);
+        self.round_state.update_locked_qc(qc);
+        true
+    }
+
     /// Handles a view timeout triggered by the pacemaker.
     pub fn on_timeout(&mut self) -> ConsensusResult<()> {
         let view = self.round_state.current_view();
@@ -328,6 +377,10 @@ impl ConsensusEngine {
         let view = self.round_state.current_view();
 
         if timeout.view < view {
+            // AM38 item 1: a timeout for a view this node has left (the TC
+            // formed without it) still carries its sender's lock. Only its QC
+            // is evidence; the timeout's own signature adds nothing to it.
+            self.adopt_timeout_qc(&timeout);
             return Ok(());
         }
 
@@ -377,6 +430,9 @@ impl ConsensusEngine {
 
         let n_validators = view_set.len();
         let quorum_size = view_set.quorum_size();
+        // AM38 item 1: adopted at once, not only through a TC: a lock the
+        // TC's 2f+1 timeouts did not carry still reaches this node.
+        self.round_state.update_locked_qc(&timeout.high_qc);
         // The view a TC for this one leads to, and so the leader that will
         // sign its NewView (rotate-on-timeout aware).
         let next_view = self.view_after_tc(view);

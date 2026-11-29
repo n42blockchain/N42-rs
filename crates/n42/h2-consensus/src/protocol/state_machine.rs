@@ -1732,6 +1732,11 @@ impl ConsensusEngine {
             if let ConsensusMessage::CommitVote(ref cv) = msg {
                 self.note_late_commit_vote(cv)?;
             }
+            // AM38 item 1: a late timeout still carries its sender's lock --
+            // the hidden lock a TC formed without it did not.
+            if let ConsensusMessage::Timeout(ref timeout) = msg {
+                self.adopt_timeout_qc(timeout);
+            }
             tracing::trace!(target: "n42::cl::engine", current_view, msg_view = view, "discarding stale consensus message");
             return Ok(());
         }
@@ -7795,3 +7800,7 @@ mod scale_tests;
 #[cfg(test)]
 #[path = "state_machine_profile1_tests.rs"]
 mod profile1_tests;
+
+#[cfg(test)]
+#[path = "state_machine_am38_tests.rs"]
+mod am38_tests;

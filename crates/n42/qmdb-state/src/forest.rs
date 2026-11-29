@@ -484,6 +484,7 @@ impl std::fmt::Debug for Released {
 pub struct QmdbForest {
     /// TEST ONLY: the mislabel injector, when armed
     /// ([`Self::arm_test_mislabel`], `crate::test_mislabel`).
+    #[cfg(feature = "test-hooks")]
     test_mislabel: Option<crate::test_mislabel::TestMislabel>,
     tree: QmdbCompatTree,
     /// The block the tree currently reflects.
@@ -1194,6 +1195,7 @@ impl QmdbForest {
             trim_due: false,
             deferred_twigs: Vec::new(),
             poisoned: None,
+            #[cfg(feature = "test-hooks")]
             test_mislabel: None,
         }
     }
@@ -1202,6 +1204,7 @@ impl QmdbForest {
     /// this forest. Only `bin/n42` calls it, after
     /// [`crate::test_mislabel::configure`] accepted both switches and the
     /// chain.
+    #[cfg(feature = "test-hooks")]
     pub fn arm_test_mislabel(&mut self, injector: crate::test_mislabel::TestMislabel) {
         self.test_mislabel = Some(injector);
     }
@@ -1701,10 +1704,13 @@ impl QmdbForest {
             delta.head_hash = block_hash;
             delta
         });
+        #[cfg(feature = "test-hooks")]
         let root = match &self.test_mislabel {
             Some(injector) => injector.filed_root(number, block_hash, prepared.root),
             None => prepared.root,
         };
+        #[cfg(not(feature = "test-hooks"))]
+        let root = prepared.root;
         self.records.insert(
             block_hash,
             BlockRecord {
@@ -3875,6 +3881,21 @@ mod tests {
         assert!(matches!(forest.return_tree(lease, computed), Err(StateError::MislabelledTree { .. })));
         assert!(forest.poisoned().is_some());
         assert!(matches!(forest.compute_operations(h(2), accounts(5, 4).ops()), Err(StateError::Poisoned(_))));
+    }
+
+    /// A follower's adopted block whose filed root is one bit off the tree's:
+    /// no revert ever runs, and the check before its delta is taken is what
+    /// finds it -- the persistence is refused and nothing is recorded.
+    #[test]
+    fn a_wrong_filed_root_is_found_before_the_block_is_persisted() {
+        let (mut forest, true_root) = forest_with_a_wrong_filed_root();
+        forest.set_canonical(h(2)).unwrap();
+        match forest.delta_since(0) {
+            Err(StateError::MislabelledTree { block, got, .. }) => assert_eq!((block, got), (h(2), true_root)),
+            other => panic!("expected a mislabelled tree, got {other:?}"),
+        }
+        assert!(forest.poisoned().is_some());
+        assert!(forest.take_block_deltas(h(1), 0, h(2)).is_none());
     }
 
     /// The same moves on a healthy forest: no mismatch, no poison, and the

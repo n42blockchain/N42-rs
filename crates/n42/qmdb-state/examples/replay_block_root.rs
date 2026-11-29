@@ -54,6 +54,7 @@ fn deltas(dir: &Path) -> Vec<ForestDelta> {
 }
 
 /// The checkpoint moved forward through every delta up to `number`.
+#[allow(clippy::suspicious_operation_groupings)] // the comparison is intentional
 fn checkpoint_at(dir: &Path, all: &[ForestDelta], number: u64) -> ForestCheckpoint {
     let mut ckpt: ForestCheckpoint =
         bincode::deserialize(&std::fs::read(dir.join("forest.ckpt")).expect("ckpt")).expect("ckpt decodes");

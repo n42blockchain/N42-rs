@@ -2215,6 +2215,7 @@ fn a_handover_with_a_late_given_up_payload_job_replays_to_the_sealed_root() {
 /// is recorded; the restart rebuilds block 2 from the checkpoint and the log,
 /// the injector does not fire again (its marker), and block 3 is re-filed,
 /// persisted and restored with its true root.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn the_mislabel_injector_stops_the_node_before_persisting_and_a_restart_rebuilds_the_true_root() {
     use n42_qmdb_state::test_mislabel::MARKER_FILE;

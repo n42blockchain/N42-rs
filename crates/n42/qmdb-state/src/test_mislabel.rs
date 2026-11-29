@@ -5,10 +5,13 @@
 //! a round can check that a member whose filed root differs from its tree
 //! (mxa3 block 75, 2026-11-29) stops, restarts and rejoins.
 //!
-//! Off unless BOTH the environment variable [`ENV`] and the `n42 node` flag
-//! [`FLAG`] are given, and refused on any chain whose id is not in
-//! [`TEST_CHAIN_IDS`] ([`configure`]; `bin/n42` refuses to start on a
-//! half-configured or refused one). Nothing in this crate reads the
+//! Compiled only with the `test-hooks` feature (`cargo build --release -p n42
+//! --features test-hooks`); without it only the names below exist, and
+//! `bin/n42` refuses to start when [`ENV`] is set. With it, off unless BOTH
+//! the environment variable [`ENV`] and the `n42 node` flag [`FLAG`] are
+//! given, and refused on any chain whose id is not in [`TEST_CHAIN_IDS`]
+//! (`configure`; `bin/n42` refuses to start on a half-configured or refused
+//! one). Nothing in this crate reads the
 //! environment: a forest flips a root only when it was armed
 //! ([`crate::QmdbForest::arm_test_mislabel`]).
 //!
@@ -19,10 +22,14 @@
 //! ([`MARKER_FILE`], beside the forest's files) exists, so the block re-filed
 //! after the restart keeps its true root.
 
+#[cfg(feature = "test-hooks")]
 use std::path::PathBuf;
+#[cfg(feature = "test-hooks")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "test-hooks")]
 use std::sync::Arc;
 
+#[cfg(feature = "test-hooks")]
 use alloy_primitives::B256;
 
 /// The environment variable that names the block.
@@ -31,10 +38,12 @@ pub const ENV: &str = "N42_TEST_QMDB_MISLABEL_AT";
 /// The `n42 node` flag that has to accompany [`ENV`].
 pub const FLAG: &str = "--test-qmdb-mislabel";
 
-/// The chain ids the injector may run on: the dev chain (1143), the
-/// profile-1 chain the mixed rounds run (1144), and the usual local test ids
-/// -- the equivocation injector's list (`n42_h2_node::test_equivocate`).
-pub const TEST_CHAIN_IDS: &[u64] = &[1143, 1144, 1337, 31337];
+/// The chain ids the injector may run on: the dev chain (1143), the usual
+/// local test ids, and 4242, the id a profile-1 genesis built for an
+/// injection round carries -- the equivocation injector's list
+/// (`n42_h2_node::test_equivocate`). 1144, the standard profile-1 chain, is
+/// not a test chain.
+pub const TEST_CHAIN_IDS: &[u64] = &[1143, 1337, 4242, 31337];
 
 /// Written beside the forest's files when the injector fires.
 pub const MARKER_FILE: &str = "test-qmdb-mislabel.fired";
@@ -42,6 +51,7 @@ pub const MARKER_FILE: &str = "test-qmdb-mislabel.fired";
 /// The block number to mislabel, if this process runs the injector: `env` is
 /// [`ENV`]'s value, `flag` whether [`FLAG`] was given. Either alone is
 /// refused rather than ignored, as is a chain not in [`TEST_CHAIN_IDS`].
+#[cfg(feature = "test-hooks")]
 pub fn configure(env: Option<&str>, flag: bool, chain_id: u64) -> Result<Option<u64>, String> {
     let env = env.map(str::trim).filter(|value| !value.is_empty());
     match (env, flag) {
@@ -65,6 +75,7 @@ pub fn configure(env: Option<&str>, flag: bool, chain_id: u64) -> Result<Option<
 /// An armed injector: which block, where its marker goes, and whether it
 /// fired. Clones share the fired flag, so a forest rebuilt in the same
 /// process does not fire again.
+#[cfg(feature = "test-hooks")]
 #[derive(Debug, Clone)]
 pub struct TestMislabel {
     block: u64,
@@ -72,6 +83,7 @@ pub struct TestMislabel {
     fired: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "test-hooks")]
 impl TestMislabel {
     /// Arms the injector for `block`; `marker` is the file whose existence
     /// means it already fired (in this process or an earlier one).
@@ -120,20 +132,21 @@ impl TestMislabel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-hooks"))]
 mod tests {
     use super::*;
 
     #[test]
     fn configure_needs_both_switches_and_a_test_chain() {
         assert_eq!(configure(None, false, 1), Ok(None));
-        assert!(configure(None, true, 1144).is_err());
-        assert!(configure(Some("12"), false, 1144).is_err());
+        assert!(configure(None, true, 4242).is_err());
+        assert!(configure(Some("12"), false, 4242).is_err());
         assert!(configure(Some("12"), true, 94).is_err(), "gov5's chain is refused");
+        assert!(configure(Some("12"), true, 1144).is_err(), "the standard profile-1 chain is refused");
         assert!(configure(Some("12"), true, 1).is_err(), "Ethereum is refused");
-        assert!(configure(Some("x"), true, 1144).is_err());
-        assert!(configure(Some("0"), true, 1144).is_err());
-        assert_eq!(configure(Some(" 12 "), true, 1144), Ok(Some(12)));
+        assert!(configure(Some("x"), true, 4242).is_err());
+        assert!(configure(Some("0"), true, 4242).is_err());
+        assert_eq!(configure(Some(" 12 "), true, 4242), Ok(Some(12)));
         assert_eq!(configure(Some(""), false, 1144), Ok(None));
     }
 

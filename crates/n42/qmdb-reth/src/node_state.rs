@@ -865,6 +865,7 @@ struct Inner {
     history_mode: Mutex<Result<crate::history::HistoryMode, String>>,
     /// TEST ONLY: the mislabel injector ([`QmdbNodeState::arm_test_mislabel`]),
     /// handed to every forest this state installs.
+    #[cfg(feature = "test-hooks")]
     test_mislabel: Mutex<Option<n42_qmdb_state::test_mislabel::TestMislabel>>,
     /// The history, once opened by initialisation.
     history: std::sync::OnceLock<Arc<crate::history::QmdbHistory>>,
@@ -1347,6 +1348,7 @@ impl QmdbNodeState {
                 unchecked_restart: std::sync::OnceLock::new(),
                 head_header_root: std::sync::OnceLock::new(),
                 history_mode: Mutex::new(crate::history::HistoryMode::from_env()),
+                #[cfg(feature = "test-hooks")]
                 test_mislabel: Mutex::new(None),
                 history: std::sync::OnceLock::new(),
                 history_config: Mutex::new(None),
@@ -1848,6 +1850,7 @@ impl QmdbNodeState {
     /// [`n42_qmdb_state::test_mislabel::configure`] accepted the flag, the
     /// variable and the chain. Takes effect on the forest held now and on
     /// every one installed later.
+    #[cfg(feature = "test-hooks")]
     pub fn arm_test_mislabel(&self, block: u64) {
         let injector = n42_qmdb_state::test_mislabel::TestMislabel::new(
             block,
@@ -1861,10 +1864,18 @@ impl QmdbNodeState {
     }
 
     /// `forest` with the mislabel injector armed, if this state has one.
+    #[cfg(feature = "test-hooks")]
     fn with_test_mislabel(&self, mut forest: QmdbForest) -> QmdbForest {
         if let Some(injector) = self.inner.test_mislabel.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             forest.arm_test_mislabel(injector);
         }
+        forest
+    }
+
+    /// `forest` as it is: no injector in this build.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(clippy::unused_self, clippy::missing_const_for_fn)]
+    fn with_test_mislabel(&self, forest: QmdbForest) -> QmdbForest {
         forest
     }
 

@@ -18,6 +18,11 @@ serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tracing.workspace = true
 
+[features]
+# TEST ONLY: compiles the QMDB mislabel injector (`test_mislabel::TestMislabel`
+# and the forest's hook). Never on in a release, maxperf or profiling build.
+test-hooks = []
+
 [dev-dependencies]
 hex.workspace = true
 # The offline replay example reads the node's bincode delta log.

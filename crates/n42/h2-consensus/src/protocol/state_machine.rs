@@ -2390,16 +2390,7 @@ impl ConsensusEngine {
     /// backoff group taken from the validator set held now (AM33).
     pub(super) fn arm_view_timer(&mut self, view: ViewNumber) {
         self.pacemaker.set_committee_size(self.validator_set().len() as usize);
-        // AM42 item 2: a view already timed out only re-broadcasts its
-        // Timeout when the timer fires, and that happens at least once per
-        // base timeout. Back-off delays giving up on a view, not telling
-        // laggards where the fleet is.
-        let consecutive = if self.round_state.phase() == Phase::TimedOut {
-            0
-        } else {
-            self.round_state.consecutive_timeouts()
-        };
-        self.pacemaker.reset_for_view(view, consecutive);
+        self.pacemaker.reset_for_view(view, self.round_state.consecutive_timeouts());
     }
 
     pub(super) fn validator_set_for_view(&self, view: ViewNumber) -> &ValidatorSet {

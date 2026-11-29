@@ -4,8 +4,9 @@
 //! E7a and AM42 (`docs/MIXED_PRODUCTION_STANDARD.md`): no vote in a view
 //! after this node's Timeout for it; rejoin view sync -- the announcement on
 //! entry (timer to base, a standing proposal first, a Timeout only when no
-//! vote is cast), the re-broadcast at the base rate, the answer to a stale
-//! Timeout, and a rejoiner joining a view the fleet is timing out.
+//! vote is cast), the answer to a stale Timeout, and a rejoiner joining a
+//! view the fleet is timing out. (Item 2, the re-broadcast at the base rate,
+//! is deferred to v1.4.)
 
 use super::profile1_tests::{engine, follower_of, outputs, propose, timeout, votes_for};
 use super::*;
@@ -50,25 +51,6 @@ fn no_vote_in_a_view_after_its_timeout() {
             assert!(e.standing_proposal_block().is_none(), "a timed-out view has no standing proposal");
         }
     }
-}
-
-/// AM42 item 2: in back-off a timed-out view still re-broadcasts its Timeout
-/// once per base timeout, while a view not yet timed out keeps the back-off.
-#[test]
-fn a_timed_out_view_rebroadcasts_at_the_base_rate() {
-    let me = follower_of(&[1]);
-    let (mut e, _, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
-    for _ in 0..6 {
-        e.round_state.timeout();
-    }
-    e.round_state.enter_voting();
-    assert!(e.pacemaker().timeout_duration(7) > BASE, "seven timeouts back off past the base");
-    e.on_timeout().expect("the timeout");
-    assert_eq!(own_timeouts(&outputs(&mut rx), 1), 1);
-    assert!(e.pacemaker().remaining() <= BASE, "re-broadcast within one base timeout: {:?}", e.pacemaker().remaining());
-    e.on_timeout().expect("the repeat");
-    assert_eq!(own_timeouts(&outputs(&mut rx), 1), 1, "the repeat re-broadcasts");
-    assert!(e.pacemaker().remaining() <= BASE);
 }
 
 /// AM42 item 1 (b) and item 3: on entry a proposal this node may still vote

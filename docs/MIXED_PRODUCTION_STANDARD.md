@@ -1500,3 +1500,40 @@ Rule.
    test-hooks only. A rewind on a validator can break its lock (AM38) and AM35 durability.
 7. Pre-AM41 rounds that used an injection or degradation knob on chain id 1144 (gov5's `N42_SYNC_RANGE_SERVE=off` in
    gate4bS and q1cqc) are marked "injection on a production chain id, pre-AM41" in their records; their results stand.
+
+## Amendment AM42 (2026-11-29, PROPOSED until all three clients report their current behaviour; drafted by n42-rs by delegation from n42-58, from the CU1 rejoin breakdown): rejoin view sync
+
+Finding (CU1, n = 4, q = 3; `cu1/joiner-metric.tsv`). Once a joiner reaches the head of the chain, the first new block
+took 0.9-47 s on n42-rs joiners and 34.6-78 s on gov5's. The time is spent waiting for a timeout to fire under
+exponential back-off, not on anything the joiner still needs. Two cases, one on each side:
+- Joiner side (rsM1): a proposal for view 10876 arrived while the joiner was still importing its parent. Catch-up
+  finished 1 s later, but the gated vote was never re-driven, and the joiner stayed silent until its own 48 s view
+  timer fired.
+- Source side (gov5-cuh-2): rs member 2 restarted at its stored view 10870 while the fleet was at 10876. It proposed
+  and timed out at 10870 twice, and learned the fleet view only from a peer's back-off re-broadcast 67 s later.
+
+Rule:
+1. **Announce on entry.** When a node leaves catch-up for live operation, or starts with a stored view, it
+   immediately broadcasts a Timeout for its current view carrying its highQC and its highest TC, without waiting for
+   its local timer. Peers already jump on a higher certificate (AM38), so the fleet view propagates in one round trip.
+2. **Re-broadcast at the base rate.** A node in back-off re-broadcasts its last Timeout at least once per base
+   timeout (`baseTimeout`, 24 s on the Profile-1 geneses), even when its view timer is longer. Back-off delays giving
+   up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
+3. **Vote on a standing proposal.** A node that reaches a view whose proposal it missed, or could not validate at the
+   time (its parent was still being imported), validates it as soon as the parent is available, and votes if the
+   ordinary rules allow (AM35 durability, AM36 validate-then-forward, the AM38 header-view range and lock rules). It
+   gets the proposal from the leader's re-broadcast or by fetching it by hash.
+
+Bound, when a quorum is up: head -> joined fleet view (the joiner's first own Timeout or vote at the fleet's current
+view) ≤ 1 s + RTT; head -> first new block ≤ `baseTimeout` + slot.
+
+Metrics (adopted for CU1 in every client): `head -> joined fleet view` (joiner metric), `head -> first new block`
+(rejoin, includes the source's back-off), and `first new block seen -> own vote` (steady-state check, ≈ 0).
+
+Gate: one CU1 leg per client that meets the bound, plus an AM37 whole-set kill leg on the build that implements it.
+
+Why: nothing in AM38 bounds how long a correct, caught-up node may stay silent. Under exponential back-off that
+silence grows with every missed view, so rejoining after a long catch-up cost one to three full timeouts.
+
+Current behaviour (to be filled in by each client): gov5 —; n42-26 —; n42-rs — (fix in progress on
+fix/joiner-standing-proposal-vote).

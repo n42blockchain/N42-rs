@@ -1436,3 +1436,15 @@ Rule.
    - committee pool (A18): which set the pool's seed and ramp draw from (part of the item-3 decision);
    - liveness cost: B commits only after at least one more certified block, so every change costs at least one
      empty block; the vector names it.
+
+## Amendment AM41 (2026-11-29, standard owner by delegation; v1.3 item 17): no fault-injection code in production Profile-1 binaries
+
+1. A production Profile-1 binary contains no fault-injection code path: equivocation, mislabelled roots, dropped or
+   delayed messages, or any other hook that makes a member deviate from the protocol on purpose. Each client keeps
+   such hooks behind a build-time switch (n42-rs: the cargo feature `test-hooks`; gov5 and n42-26 their own build
+   tag or feature) that release builds do not enable.
+2. A runtime gate, if a client keeps one as well, never admits the Profile-1 chain id 1144 (section 5: no testnet
+   reuses it). Rounds that inject faults run on a genesis with a test chain id.
+3. Without the build-time switch, setting an injector's environment variable or flag is refused or logged, never
+   silently honoured.
+4. Gate rounds that inject faults (AM37 legs, matrix group C) name the test binary they ran in their record.

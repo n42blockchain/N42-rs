@@ -1570,6 +1570,11 @@ Rule:
    has already moved its local view, by completing a TC or QC, is still published. The AM36 validate-then-forward
    check applies to the view the message names, not to the node's local view after the message took effect.
    gov5 found its own Timeout dropped this way: the local TC moved the view before the asynchronous publish ran.
+6. **OPTIONAL: answer a stale Timeout** (added 2026-11-29 by n42-58 by delegation). A node MAY answer a Timeout for a
+   view lower than its own with its latest Timeout and its highest certificate (QC or TC), at most once per sender per
+   view. This only re-sends messages that are already signed, so it adds no rule. The receiver enters the later view
+   only on the certificate, as it always does; v1.3 adds no rule that enters a view on Timeouts alone. The rate limit
+   keeps it from becoming an amplifier. It gates no pass criterion, because only n42-rs implements it.
 
 AM42 transport (decided 2026-11-29 by n42-58 by delegation, option (i); DEFERRED to v1.4 by the scope freeze, no
 code in v1.3): **`/rpc/consensus_msg/1/ssz_snappy`**, an

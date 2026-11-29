@@ -209,3 +209,87 @@ fn non_native_amsterdam_chain_keeps_the_eip8282_calls() {
         );
     }
 }
+
+// ------------------------------------------------- user-paid request input --
+
+/// A builder-deposit input the deposit predeploy accepts (184 bytes: pubkey
+/// 48, withdrawal credentials 32, amount 8 big-endian gwei, signature 96;
+/// the code reverts unless the amount is at least 1e9 gwei and the value
+/// covers the fee plus the amount in wei). The input the mixed rounds send.
+fn builder_deposit_input(amount_gwei: u64) -> Vec<u8> {
+    let mut input = vec![0xa1; 48];
+    input.extend_from_slice(&[0xc2; 32]);
+    input.extend_from_slice(&amount_gwei.to_be_bytes());
+    input.extend_from_slice(&[0xb3; 96]);
+    input
+}
+
+/// Calls each predeploy (code only, nonce 1, empty storage, as the mixed
+/// rounds' genesis holds them) with `(to, value, input)` in one native block
+/// and returns each transaction's success and the predeploys' storage after.
+fn user_requests(calls: &[(Address, U256, Vec<u8>)]) -> (Vec<bool>, BundleState) {
+    use alloy_consensus::{SignableTransaction as _, TxEip1559, TxEnvelope};
+    use alloy_eips::eip2718::{Decodable2718 as _, Encodable2718 as _};
+    use alloy_signer::SignerSync as _;
+    use reth_chainspec::EthChainSpec as _;
+    let (spec, c) = native();
+    let mut db = genesis_state(&spec);
+    for (who, code) in [
+        (BUILDER_DEPOSIT_CONTRACT_ADDRESS, &BUILDER_DEPOSIT_CONTRACT_CODE),
+        (BUILDER_EXIT_CONTRACT_ADDRESS, &BUILDER_EXIT_CONTRACT_CODE),
+    ] {
+        db.insert_account_info(&who, AccountInfo::default().with_nonce(1).with_code(Bytecode::new_raw(code.clone())));
+    }
+    let key = alloy_primitives::keccak256("n42-mixed-matrix-8282-sender");
+    let sender = alloy_signer_local::PrivateKeySigner::from_bytes(&key).expect("a key");
+    db.insert_account_info(&sender.address(), AccountInfo::default().with_balance(U256::from(10u128.pow(21))));
+    let txs = calls
+        .iter()
+        .enumerate()
+        .map(|(nonce, (to, value, input))| {
+            let tx = TxEip1559 {
+                chain_id: spec.chain().id(),
+                nonce: nonce as u64,
+                gas_limit: 3_000_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: alloy_primitives::TxKind::Call(*to),
+                value: *value,
+                access_list: Default::default(),
+                input: input.clone().into(),
+            };
+            let signature = sender.sign_hash_sync(&tx.signature_hash()).expect("signed");
+            let raw = TxEnvelope::from(tx.into_signed(signature)).encoded_2718();
+            n42_tx_types::N42TxEnvelope::decode_2718(&mut raw.as_slice()).expect("decodes")
+        })
+        .collect();
+    let recovered = block_of(&spec, &vector("V3/main.json")["blocks"][0]["header"], txs).expect("a block");
+    let output = c.executor(db).execute(&recovered).expect("the block executes");
+    assert!(!has_builder_request(&output.result.requests), "a native block drains nothing");
+    (output.result.receipts.iter().map(|r| r.success).collect(), output.state)
+}
+
+fn slot(state: &BundleState, who: Address, slot: u64) -> U256 {
+    state.state.get(&who).and_then(|a| a.storage.get(&U256::from(slot))).map(|s| s.present_value).unwrap_or_default()
+}
+
+/// The mixed rounds' builder-deposit and exit calls queue on a native chain
+/// (count slot 1 and queue tail slot 3 rise), and e8282's deposit input
+/// (184 x 0xab: an amount of 0xabab.. gwei, beyond any value) reverts.
+#[test]
+fn native_chain_queues_user_paid_builder_requests() {
+    let one_eth_and_fee = U256::from(1_000_000_000_000_000_000u128 + 1_000_000_000);
+    let (ok, state) = user_requests(&[
+        (BUILDER_DEPOSIT_CONTRACT_ADDRESS, one_eth_and_fee, builder_deposit_input(1_000_000_000)),
+        (BUILDER_DEPOSIT_CONTRACT_ADDRESS, one_eth_and_fee, builder_deposit_input(1_000_000_000)),
+        (BUILDER_EXIT_CONTRACT_ADDRESS, U256::from(1_000_000_000u64), vec![0xcd; 48]),
+        (BUILDER_DEPOSIT_CONTRACT_ADDRESS, U256::from(1_000_000_000u64), vec![0xab; 184]),
+        (BUILDER_DEPOSIT_CONTRACT_ADDRESS, one_eth_and_fee, builder_deposit_input(999_999_999)),
+    ]);
+    assert_eq!(ok, [true, true, true, false, false]);
+    assert_eq!(slot(&state, BUILDER_DEPOSIT_CONTRACT_ADDRESS, 1), U256::from(2), "deposit count");
+    assert_eq!(slot(&state, BUILDER_DEPOSIT_CONTRACT_ADDRESS, 3), U256::from(2), "deposit queue tail");
+    assert_eq!(slot(&state, BUILDER_EXIT_CONTRACT_ADDRESS, 1), U256::from(1), "exit count");
+    let input = builder_deposit_input(1_000_000_000);
+    println!("deposit input 0x{} value {one_eth_and_fee}", alloy_primitives::hex::encode(&input));
+}

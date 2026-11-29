@@ -1505,6 +1505,13 @@ Rule.
 7. Pre-AM41 rounds that used an injection or degradation knob on chain id 1144 (gov5's `N42_SYNC_RANGE_SERVE=off` in
    gate4bS and q1cqc) are marked "injection on a production chain id, pre-AM41" in their records; their results stand.
 
+Note (2026-11-29, by delegation): offline database rollback tools (reth `stage unwind` / `stage drop` and their
+equivalents in other clients) are operator tools, not fault injection, and are allowed in production binaries. On
+Profile 1 they must leave the consensus journal untouched: the AM35 vote and lock journal, the AM38 item 9 restart
+state and the E7a timed-out view. A rolled-back node then re-fetches the committed blocks under its existing lock and
+never votes again in a view it already voted or timed out in. A tool that cannot roll back a client's state commitment
+together with its block database (QMDB beside MDBX) must refuse on a Profile-1 datadir rather than leave the two apart.
+
 ## Amendment AM42 (2026-11-29, PROPOSED until all three clients report their current behaviour; drafted by n42-rs by delegation from n42-58, from the CU1 rejoin breakdown): rejoin view sync
 
 Finding (CU1, n = 4, q = 3; `cu1/joiner-metric.tsv`). Once a joiner reaches the head of the chain, the first new block

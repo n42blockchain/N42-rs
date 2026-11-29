@@ -863,6 +863,9 @@ struct Inner {
     /// What `N42_QMDB_HISTORY` asked for (an unparsable value is refused at
     /// initialisation); overridable before it ([`QmdbNodeState::set_history_mode`]).
     history_mode: Mutex<Result<crate::history::HistoryMode, String>>,
+    /// TEST ONLY: the mislabel injector ([`QmdbNodeState::arm_test_mislabel`]),
+    /// handed to every forest this state installs.
+    test_mislabel: Mutex<Option<n42_qmdb_state::test_mislabel::TestMislabel>>,
     /// The history, once opened by initialisation.
     history: std::sync::OnceLock<Arc<crate::history::QmdbHistory>>,
     /// History tuning set in code (tests); `None`: from the environment.
@@ -1344,6 +1347,7 @@ impl QmdbNodeState {
                 unchecked_restart: std::sync::OnceLock::new(),
                 head_header_root: std::sync::OnceLock::new(),
                 history_mode: Mutex::new(crate::history::HistoryMode::from_env()),
+                test_mislabel: Mutex::new(None),
                 history: std::sync::OnceLock::new(),
                 history_config: Mutex::new(None),
             }),
@@ -1836,6 +1840,32 @@ impl QmdbNodeState {
             forest.set_keep_from(None);
             Ok(())
         });
+    }
+
+    /// TEST ONLY: arms the mislabel injector
+    /// ([`n42_qmdb_state::test_mislabel`]) for `block`, with its marker in
+    /// this state's directory. `bin/n42` calls it only after
+    /// [`n42_qmdb_state::test_mislabel::configure`] accepted the flag, the
+    /// variable and the chain. Takes effect on the forest held now and on
+    /// every one installed later.
+    pub fn arm_test_mislabel(&self, block: u64) {
+        let injector = n42_qmdb_state::test_mislabel::TestMislabel::new(
+            block,
+            Some(self.inner.dir.join(n42_qmdb_state::test_mislabel::MARKER_FILE)),
+        );
+        *self.inner.test_mislabel.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(injector.clone());
+        let mut guard = self.inner.forest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(forest) = guard.as_mut() {
+            forest.arm_test_mislabel(injector);
+        }
+    }
+
+    /// `forest` with the mislabel injector armed, if this state has one.
+    fn with_test_mislabel(&self, mut forest: QmdbForest) -> QmdbForest {
+        if let Some(injector) = self.inner.test_mislabel.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+            forest.arm_test_mislabel(injector);
+        }
+        forest
     }
 
     /// Overrides `N42_QMDB_HISTORY` for this node state; takes effect at
@@ -2803,7 +2833,7 @@ impl QmdbNodeState {
             if cursor.head == forest.head().1 {
                 self.inner.entry_compaction.note_logged(forest.head().0, cursor.next_slot);
             }
-            *guard = Some(forest);
+            *guard = Some(self.with_test_mislabel(forest));
             if self.inner.entry_compaction.config().enabled {
                 self.spawn_entry_compaction();
             }
@@ -3062,7 +3092,7 @@ impl QmdbNodeState {
     /// The forest as the node's configuration wants it: the record
     /// retention (the entry file is handled by the initialisers).
     fn configured(&self, forest: QmdbForest) -> Result<QmdbForest, NodeStateError> {
-        Ok(with_configured_retention(forest))
+        Ok(self.with_test_mislabel(with_configured_retention(forest)))
     }
 
     /// A portable snapshot's head and root against the header the caller

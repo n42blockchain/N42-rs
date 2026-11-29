@@ -54,6 +54,7 @@ pub use reth_chainspec::qmdb::{
 };
 /// The tree a producer computed for a block it has not yet sealed.
 pub use n42_qmdb_state::forest::PreparedBlock;
+pub use n42_qmdb_state::test_mislabel;
 pub use node_state::{
     canonical_fatal, committed_floor, committed_floor_for, settle_wait, sort_and_hash_leaves, NodeStateError, OfflockCounters, PersistSplit, QmdbNodeState, RenameOutcome, RootSplit,
 };

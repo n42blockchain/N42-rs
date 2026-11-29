@@ -150,29 +150,102 @@ def encode(c):
     return b"".join(out)
 
 
-# Every key the standard names (AM39 key rule): the genesis header and alloc
-# account fields, the config tables, blobSchedule.
-SPEC_KEYS = (["config", "nonce", "timestamp", "extraData", "gasLimit", "difficulty", "mixHash", "coinbase",
-              "alloc", "number", "gasUsed", "parentHash", "baseFeePerGas", "excessBlobGas", "blobGasUsed",
-              "balance", "code", "storage"] + REQUIRED + REQUIRED_H
-             + ["seedHex", "poolSize", "committeeSize", "rampBlocks", "address", "blsKey"]
-             + BLOBS + ["target", "max", "baseFeeUpdateFraction"])
+# The keys the standard names at each level (AM39 key rule): a key that
+# differs from one of them only in case refuses the file.
+HEADER_KEYS = ["config", "nonce", "timestamp", "extraData", "gasLimit", "difficulty", "mixHash", "coinbase",
+               "alloc", "number", "gasUsed", "parentHash", "baseFeePerGas", "excessBlobGas", "blobGasUsed"]
+ACCOUNT_KEYS = ["balance", "nonce", "code", "storage"]
+
+
+def level_keys(path):
+    if path == "":
+        return HEADER_KEYS
+    if path == "config":
+        return REQUIRED
+    if path == "config.hotstuff":
+        return REQUIRED_H
+    if path == "config.hotstuff.committeePool":
+        return ["seedHex", "poolSize", "committeeSize", "rampBlocks"]
+    if path == "config.hotstuff.validators[]":
+        return ["address", "blsKey"]
+    if path == "config.blobSchedule":
+        return BLOBS
+    if path.startswith("config.blobSchedule.") and path.count(".") == 2:
+        return ["target", "max", "baseFeeUpdateFraction"]
+    if path.startswith("alloc.") and path.count(".") == 1:
+        return ACCOUNT_KEYS
+    return []
 
 
 def _pairs(pairs):
     seen = set()
     for k, _ in pairs:
         if k in seen:
-            raise Refused(f"key {k!r} appears twice in one object")
+            raise Refused(f"duplicate key {k!r} in one object")
         seen.add(k)
-        for spec in SPEC_KEYS:
-            if spec != k and spec.lower() == k.lower():
-                raise Refused(f"key {k!r} differs only in case from {spec!r}")
     return dict(pairs)
 
 
+def _int(text):
+    n = int(text)
+    if abs(n) > MAX_JSON_NUMBER:
+        raise Refused(f"JSON number {text} exceeds 2^53-1; write it as a string")
+    return n
+
+
+def _float(text):
+    v = float(text)
+    if abs(v) > MAX_JSON_NUMBER:
+        raise Refused(f"JSON number {text} exceeds 2^53-1; write it as a string")
+    return v
+
+
+def _hex_key(k):
+    h = k[2:] if k[:2].lower() == "0x" else k
+    try:
+        return int(h, 16) if h and all(c in "0123456789abcdefABCDEF" for c in h) else None
+    except ValueError:
+        return None
+
+
+def _same_value_keys(value, path):
+    # AM39 rule 3a: alloc keys are 20-byte addresses (0x optional, any case),
+    # an account's storage keys 32-byte slots ("0x1" == "0x00..01"); two keys
+    # naming the same address or slot are a duplicate.
+    width = 20 if path == "alloc" else 32 if path.startswith("alloc.") and path.endswith(".storage") \
+        and path.count(".") == 2 else None
+    if width is None:
+        return
+    seen = {}
+    for k in value:
+        n = _hex_key(k)
+        if n is None or n.bit_length() > 8 * width:
+            continue
+        if n in seen:
+            raise Refused(f"{path}: keys {seen[n]!r} and {k!r} name the same {'address' if width == 20 else 'slot'}")
+        seen[n] = k
+
+
+def _case(value, path):
+    if isinstance(value, dict):
+        _same_value_keys(value, path)
+        names = level_keys(path)
+        for k, v in value.items():
+            for spec in names:
+                if spec != k and spec.lower() == k.lower():
+                    raise Refused(f"{path or 'genesis'}: key {k!r} differs only in case from {spec!r}")
+            _case(v, f"{path}.{k}" if path else k)
+    elif isinstance(value, list):
+        for v in value:
+            _case(v, f"{path}[]")
+
+
 def load(text):
-    return json.loads(text, object_pairs_hook=_pairs)
+    # The whole file: no key twice in one object, no number literal above
+    # 2^53-1 (alloc included), no case variant of a named key.
+    g = json.loads(text, object_pairs_hook=_pairs, parse_int=_int, parse_float=_float)
+    _case(g, "")
+    return g
 
 
 def digest(text):
@@ -222,12 +295,24 @@ def self_test():
                  base.replace('"chainId": 1144', '"chainId": 1144, "ChainId": 1144'),
                  base.replace('"chainId": 1144', '"ChainId": 1144'),
                  base.replace('"extraData"', '"ExtraData"'),
-                 base.replace('"target": 6,', '"target": 6, "target": 6,', 1)]:
+                 base.replace('"target": 6,', '"target": 6, "target": 6,', 1),
+                 base.replace('"n42Profile": 1', '"N42Profile": 1'),
+                 base.replace('"epochLength": 1', '"EpochLength": 1'),
+                 base.replace('"extraData": "0x"', '"extraData": "0x", "alloc": {"0x' + "55" * 20 + '": {"nonce": 9007199254740992}}'),
+                 base.replace('"extraData": "0x"', '"extraData": "0x", "alloc": {"0x' + "55" * 20 + '": {"Balance": "0x1"}}'),
+                 base.replace('"extraData": "0x"', '"extraData": "0x", "alloc": {"0x' + "55" * 20 + '": {}, "0x' + "55" * 20 + '": {}}'),
+                 # rule 3a: an address case variant, a with/without-0x pair,
+                 # a short/long slot spelling.
+                 base.replace('"extraData": "0x"', '"extraData": "0x", "alloc": {"0x' + "aa" * 20 + '": {}, "0x' + "AA" * 20 + '": {}}'),
+                 base.replace('"extraData": "0x"', '"extraData": "0x", "alloc": {"0x' + "aa" * 20 + '": {}, "' + "aa" * 20 + '": {}}'),
+                 base.replace('"extraData": "0x"', '"extraData": "0x", "alloc": {"0x' + "aa" * 20
+                              + '": {"storage": {"0x1": "0x2", "0x' + "0" * 63 + '1": "0x3"}}}')]:
         try:
             digest(text)
         except Refused:
             continue
         raise AssertionError(f"accepted: {text[:80]}")
+    digest(base.replace('"extraData": "0x"', '"extraData": "0x", "alloc": {"0x' + "aa" * 20 + '": {"storage": {"0x1": "0x2", "0x2": "0x3"}}, "0x' + "bb" * 20 + '": {}}'))
     print("self-test passed")
 
 

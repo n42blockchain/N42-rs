@@ -363,6 +363,8 @@ header valid (§b), seal valid (B2), timestamp per B4.
 
 **E7. Votes.** (draft: AU) Rule: one Round-1 vote and one CommitVote per view, journalled before sending, gating
 per A13. — all OK (n42-26 per A13).
+**E7a. No vote after a Timeout** (AM42, 2026-11-29): after sending Timeout(v) a node casts no Round-1 vote and no
+CommitVote in view v. The Timeout is journalled like a vote (AM35 durability, AM38 item 9), so a restart keeps the rule.
 
 **E8. Early votes.** (draft: UNDEF) Rule: no vote before its A13 gate. — n42-rs REMOVE (`N42_VOTE_BEFORE_SLOT`,
 `N42_VOTE_BEFORE_IMPORT` unreachable on Profile 1); others OK.
@@ -1525,7 +1527,10 @@ Rule:
    time (its parent was still being imported), validates it as soon as the parent is available. It votes on that
    missed standing proposal only if it passes the normal vote rules at the node's current view (AM35 durability, AM36
    validate-then-forward, the AM38 header-view range and lock rules) and the node has neither voted nor sent a
-   Timeout in that view (wording from gov5, accepted). It gets the proposal from the leader's re-broadcast or by
+   Timeout in that view (wording from gov5, accepted). This is E7a: after sending Timeout(v) a node does not vote in v. It is not
+   needed for safety (a locked member refuses any proposal whose justify is below its lock, and every commit quorum
+   holds at least f+1 correct locked members), but without it a QC(v) and a TC(v) can both form, and the TC's
+   highQC can then sit below a lock: that is exactly AM38 item 1's hidden lock, created by the rule's own members. It gets the proposal from the leader's re-broadcast or by
    fetching it by hash.
 
 Bound, when a quorum is up: head -> joined fleet view (the joiner's first own Timeout or vote at the fleet's current

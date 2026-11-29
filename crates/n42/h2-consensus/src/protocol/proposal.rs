@@ -182,17 +182,17 @@ impl ConsensusEngine {
         // AM38 item 6 on the leader's own block: a header view outside
         // (justify view, view] would be refused by every voter. Not expected
         // (the build stamps the view it proposes in); reported, not proposed.
-        if let Some(header_view) =
-            self.header_view_out_of_range(&block_hash, self.round_state.locked_qc().view, view)
-        {
+        // Checked against the justify this proposal sends, read here, in the
+        // same synchronous step that signs and emits it: the lock can rise
+        // between the build and this call (item 1 adopts a late Timeout's
+        // high QC without a view change), so a check made when the block was
+        // chosen would not be enough (item 6 as clarified 2026-11-29).
+        let justify_qc = self.round_state.locked_qc().clone();
+        if let Some(header_view) = self.header_view_out_of_range(&block_hash, justify_qc.view, view) {
             tracing::error!(target: "n42::cl::proposal", view, %block_hash, header_view,
-                justify_view = self.round_state.locked_qc().view,
+                justify_view = justify_qc.view,
                 "own block's header view is outside (justify view, view]; not proposing it (AM38 item 6)");
-            return Err(ConsensusError::HeaderViewOutOfRange {
-                view,
-                header_view,
-                justify_view: self.round_state.locked_qc().view,
-            });
+            return Err(ConsensusError::HeaderViewOutOfRange { view, header_view, justify_view: justify_qc.view });
         }
 
         // Include any pending validator changes so all nodes apply the same
@@ -239,7 +239,8 @@ impl ConsensusEngine {
         }
         self.note_vote_log(logged)?;
 
-        let justify_qc = self.round_state.locked_qc().clone();
+        // Nothing above moves the lock: `justify_qc` is still the lock.
+        debug_assert_eq!(justify_qc.view, self.round_state.locked_qc().view);
         let piggybacked_qc = self.previous_prepare_qc.take();
         let chained = piggybacked_qc.is_some();
 

@@ -636,3 +636,23 @@ and the keyless pre-155 factory transaction was mined in block 9 on every client
 failed with all 100,000 gas used: under EIP-8037 a contract creation needs far more than the fixed gas of
 Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
 into main after this round.
+
+## v1.3 work list (opened 2026-11-29, when the owner declared v1.2 closed)
+
+v1.2 closed with: AM35-AM37 gates passed per client (F6: n42-rs am37rs7, gov5 30/30 + item 5 + 5 exact
+F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mixed rerun e9i (10/10, headers
+0..104 equal on five members of the three final mains), gc1, mem7. The items below were found or opened on
+11-28 evening and carry into v1.3.
+
+| # | Item | Who | State at the cut |
+|---|---|---|---|
+| 1 | EIP-8282 native gate: n42-rs ran the builder-request system calls on Profile 1 (latent split once code sits at the predeploys) | n42-rs | DONE 11-29: merged into main c1d5953e8 after e8282 (headers 0..173 equal on five members, no request drained). Follow-ups: the deposit queue was not exercised cross-client in e8282 (calls reverted on input checks): a correctly encoded deposit call goes into A1; the EIP-7997 keyless-factory note is in D2 (bfee7ede2) |
+| 2 | AM38 (adopted): hidden-lock liveness (item 1: adopt every verified individual Timeout HighQC, late ones included; fetched-block QCs a SHOULD), header-view range `justify.view < header.view <= proposal.view` (item 6), restart state (item 9) | all three | DONE 11-29 in all three: gov5 4d51b511, n42-26 865ac270d, n42-rs d0e4a3401 (AM37 kill leg am38rs1 24/24, 15 with the lock above committed). Matrix group C opens with the hidden-lock gate round. Open: gov5 re-proposal edge (parent re-certified at a view >= the block's header view) |
+| 3 | gov5 genesis QMDB drops all genesis alloc storage (readPlainStateForQMDB keeps 54 / >= 60-byte keys, plain storage keys are 52 bytes): any genesis with alloc storage splits gov5 at block 0 | gov5, then all three | fix fix/genesis-qmdb-storage-key owner-approved 11-29; merges after its tests plus an AM37 whole-set kill leg. Then: V11 regenerated (genesis root equal on all three expected) and one mixed round on a genesis carrying alloc storage (A1 runs on a storage-bearing genesis) |
+| 4 | EIP-6110 deposit-log layout: gov5 accepted a wrong pubkey offset (0xc0) and 608-byte logs; EIP, n42-rs and n42-26 reject | gov5 | fix fix/eip6110-strict-layout owner-approved 11-29; merges after its tests plus an AM37 whole-set kill leg. The standard names the deposit address (0x00000000219ab540...05Fa, all three) |
+| 5 | Shared vectors V10 (EIP-7708) and V11 (Osaka/Amsterdam) | all three | V10 equal on all three; V11: n42-rs and n42-26 equal on every block, genesis root differs on gov5 (item 3; V11 regenerated after its fix). Not covered yet: transfers to a precompile, the system address, the coinbase (V10); 8037 per-tx cap cannot bind on Profile 1 |
+| 6 | EIP-7708 text gaps (creation tx with value = R4 log; logs drop with their frame) | standard | written into the standard (6e6d11640) |
+| 7 | Mixed matrix (owner-approved, 15 rounds): A ratios incl. gov5 deps candidate (A1-ctl/A1-dep, B1), B 7- and 10-sets, C network faults via a userspace proxy (after item 2), D epochs + set-change refusal, E heavy load incl. E4 8-64 MiB blocks | rs hosts, all three run | plan /data/n42-build/audit-notes/mixed-matrix-plan.md; order A1-A3 and D first |
+| 8 | Validator-set change (E2) design binding the new set into a block (non-zero changesHash) | all three | AM5 keeps the set fixed on Profile 1; design needed before a real add/remove round (D3) |
+| 9 | Dependencies: alloy 2.6 / jemalloc 0.7 / k256 0.14 wait for the next reth tag; RocksDB 0.25 parked (no gain) | n42-rs | rust-version 1.98 and in-range bumps merged (25bb2c414) |
+| 10 | Carried from v1.2, non-blocking: C1/C2 remote access, D1 feasibility doc, catch-up perf line, F3 cleanup in the other clients | per owner | unchanged |

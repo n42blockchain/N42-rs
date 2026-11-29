@@ -699,6 +699,10 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
 
 ### mxa2 — A2 (2026-11-29 05:45-06:41 EST, PASSED)
 
+CPU note (found after mxa3, item 17): mxa1 and mxa2 ran their rs members on CPUs 192-255, a range that includes the host's
+faulty logical CPU 227. All headers were equal on all five members in both rounds, so no corruption reached consensus;
+from mxd1 on the runners pin 192-226,228-255.
+
 Layout gov5 {0} (candidate 3c27b811), n42-rs {2} (224cc4bd3), n42-26 {1, 3, 4} (865ac27); genesis-mxa2.json
 (sha256 baa603513d239041…, hash 0x5652484b…cd3e). First round on the sharded load: 30 tx/s, 8 disjoint senders
 per RPC.

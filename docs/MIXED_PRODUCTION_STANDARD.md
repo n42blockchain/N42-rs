@@ -1418,6 +1418,14 @@ These bind the digest pre-image to the file's bytes, independent of the parser.
    key and a case-variant key; 3a: an address case variant, a with/without-0x address variant, a short/long slot
    spelling), and the reference script scripts/p1-config-digest.py applies the same rules.
 
+### AM39 built-in specs (2026-11-29, ruling by n42-58 on the gov5/n42-rs proposal)
+
+A built-in Profile-1 spec MUST be shipped as its canonical genesis JSON text and pass the same raw-text checks at
+build or test time; a spec constructed in code without that text is not a Profile-1 source. Each client carries a
+unit test that runs the raw-text scan over every embedded spec. If a client ever embeds a Profile-1 spec, the sha256
+of its embedded JSON text and its configDigest are listed here, next to the vectors, so the three clients can compare.
+Embedded Profile-1 specs today: none (gov5, n42-rs, n42-26).
+
 ## Amendment AM40 (2026-11-29, standard owner by delegation; v1.3 item 8): Profile 1 keeps the genesis set; set changes move to Profile 2
 
 Decision record: `/data/n42-build/audit-notes/AM39-AM40-decisions.md`.

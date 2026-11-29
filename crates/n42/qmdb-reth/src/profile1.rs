@@ -1151,6 +1151,10 @@ mod tests {
                 ("N42_BENCH_UNSAFE", ""),
                 ("N42_INGEST_VERIFY", "all"),
                 ("N42_PARALLEL_BUILD", "1"),
+                // The profile-1 memory knobs, the catch-up recovery pool's included.
+                ("N42_P1_MEMORY", "1"),
+                ("N42_P1_CORES", "8"),
+                ("N42_P1_CATCHUP_POOL", "0"),
                 ("MALLOC_CONF", "thp:always"),
             ]),
             args(&[

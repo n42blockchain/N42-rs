@@ -51,6 +51,25 @@ pub const RPC_CACHE_KNOB: &str = "N42_P1_RPC_CACHE_MB";
 /// The cores a profile-1 member sizes its pools by.
 pub const DEFAULT_CORES: usize = 8;
 
+/// `N42_P1_CATCHUP_POOL=0` turns off the catch-up recovery pool of a
+/// profile-1 member (on by default): while the member imports blocks far
+/// behind wall time (a range pull) it recovers their senders on a pool sized
+/// by its CPU affinity, floored at [`MemoryDefaults::cores`], and drops it
+/// when the pull reaches the head (`n42_engine_types::catchup_pool`).
+/// Consensus-invisible: only which threads recover a sender changes.
+pub const CATCHUP_POOL_KNOB: &str = "N42_P1_CATCHUP_POOL";
+
+/// The floor of the catch-up recovery pool: [`MemoryDefaults::cores`] when
+/// the profile-1 memory defaults are on with a core count and
+/// [`CATCHUP_POOL_KNOB`] is on; `None` (no catch-up pool) otherwise -- with
+/// `N42_P1_MEMORY=0` or `N42_P1_CORES=0` every pool already follows the host.
+pub fn catchup_pool_floor() -> Option<usize> {
+    if !n42_env::flag(CATCHUP_POOL_KNOB, true) {
+        return None;
+    }
+    MemoryDefaults::from_env()?.cores
+}
+
 /// reth's cross-block execution cache on a profile-1 member, in MiB (reth's
 /// default is 4096).
 pub const DEFAULT_CROSS_BLOCK_CACHE_MB: usize = 256;

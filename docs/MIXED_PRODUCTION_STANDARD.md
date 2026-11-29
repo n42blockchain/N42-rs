@@ -1395,6 +1395,23 @@ interim rule of v1.3 item 12 holds: every client checks the genesis file sha256 
 Rejected: a digest in the status handshake only (checks direct peers only, binds no signature, QC or fetched
 block, and needs a new wire field); a new signing-domain field (changes every message, same binding as above).
 
+### AM39 integer and key rules (2026-11-29, ruling by n42-58 after the gov5/n42-rs cross-check)
+
+These bind the digest pre-image to the file's bytes, independent of the parser.
+
+1. Canonical integers. A string integer is either decimal ("0", or digits with no leading zero) or hex: a lowercase
+   "0x" prefix followed by at least one hex digit with no leading zero ("0x0" for zero). Hex digits are
+   case-insensitive. Refused: "00", "007", "0x00", "0x" (empty), "0X1f", a sign ("+1", "-1"), whitespace anywhere,
+   fractions and exponents.
+2. Width. A JSON number literal is accepted only up to 2^53-1 in any field; larger values must be strings (Go's
+   encoding/json without UseNumber, JavaScript and jq round larger numbers through float64). Within that, the
+   declared field width applies: a u64 field refuses values >= 2^64, a u256 field refuses values >= 2^256.
+3. Keys. A key that appears twice in the same JSON object anywhere in the genesis file is refused, and so are keys
+   that differ only in case from a key the specification names (for example "ChainId" next to, or instead of,
+   "chainId"): refused, never normalised.
+4. V12 carries at least one refusal case per rule above (1: "00" and "0X1f"; 2: a number literal 2^53; 3: a duplicate
+   key and a case-variant key), and the reference script scripts/p1-config-digest.py applies the same rules.
+
 ## Amendment AM40 (2026-11-29, standard owner by delegation; v1.3 item 8): Profile 1 keeps the genesis set; set changes move to Profile 2
 
 Decision record: `/data/n42-build/audit-notes/AM39-AM40-decisions.md`.

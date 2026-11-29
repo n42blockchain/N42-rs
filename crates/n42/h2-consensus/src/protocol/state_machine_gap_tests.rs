@@ -1052,3 +1052,90 @@ fn two_byzantine_members_cannot_when_the_restarted_member_kept_its_vote_log() {
     assert_eq!(out.four_log_after_restart, 0, "the restarted member recorded no new vote");
     assert!(out.four_log.iter().all(|(_, v, _)| *v == out.view_a));
 }
+
+// ---------------------------------------------------------------------------
+// The view jump after a catch-up (`jump_past_verified_qc`) and the AM38 item-9
+// restart floor: the jump only moves the view forward, to exactly the
+// successor of the highest verified QC, and the restored vote records still
+// decide what is signed.
+// ---------------------------------------------------------------------------
+
+/// A prepare-domain QC for `view` signed by five of the seven (a quorum).
+fn quorum_qc(seven: &Seven, view: ViewNumber, hash: B256) -> QuorumCertificate {
+    prepare_qc(view, hash, &seven.sks, &seven.vs, &[0, 1, 2, 3, 5])
+}
+
+/// A view `q` whose successors `q + 1 ..= q + 3` member 4 does not lead.
+fn qc_view_not_led_by_four(seven: &Seven) -> ViewNumber {
+    let (probe, _) = seven.engine(4, 1, QuorumCertificate::genesis(), 0, 0, Arc::new(crate::vote_log::NoopVoteLog));
+    (5..200).find(|q| (1..=3).all(|d| probe.leader_index_for_view(q + d) != 4)).expect("a view member 4 does not lead")
+}
+
+#[test]
+fn a_catch_up_jump_below_the_restored_vote_floor_moves_nothing_and_signs_nothing() {
+    let seven = Seven::new();
+    let q = qc_view_not_led_by_four(&seven);
+    // Restored with durable vote records at Vv = q + 2 >= q + 1.
+    let voted = q + 2;
+    let (mut four, mut rx) = seven.engine(4, voted, QuorumCertificate::genesis(), voted, voted, Arc::new(crate::vote_log::NoopVoteLog));
+    // The pull verified a QC for view q and adopted it (AM38 item 1).
+    let qc = quorum_qc(&seven, q, B256::repeat_byte(0x51));
+    assert!(four.adopt_verified_qc(&qc));
+    assert!(!four.jump_past_verified_qc().expect("jump"), "q + 1 <= Vv: the view does not move");
+    assert!(four.current_view() >= voted, "the view stays at or above the vote floor ({})", four.current_view());
+    drain(&mut rx);
+
+    // A valid proposal for Vv, on the adopted QC: the round-1 guard refuses it.
+    let hash = B256::repeat_byte(0x52);
+    let proposal = proposal_for(&four, &seven.sks, voted, hash, qc.clone());
+    four.process_event(ConsensusEvent::BlockImported(hash)).expect("import");
+    let _ = four.process_event(ConsensusEvent::Message(proposal));
+    assert_eq!(sent_votes(&drain(&mut rx)), (0, 0), "no round-1 vote in a view already voted");
+    assert!(!four.round_state.may_vote_in(voted));
+    // Its prepare QC: the round-2 guard refuses a commit vote too.
+    let prepare = prepare_qc(voted, hash, &seven.sks, &seven.vs, &[0, 1, 2, 3, 5]);
+    let msg = PrepareQC { view: voted, block_hash: hash, qc: prepare };
+    let _ = four.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(msg)));
+    assert_eq!(sent_votes(&drain(&mut rx)), (0, 0), "no commit vote in a view already commit-voted");
+    assert!(!four.round_state.may_commit_vote_in(voted));
+    // Nor in any view below it.
+    for view in [q, q + 1] {
+        assert!(!four.round_state.may_vote_in(view) && !four.round_state.may_commit_vote_in(view));
+    }
+}
+
+#[test]
+fn a_catch_up_jump_above_the_restored_vote_floor_lands_on_exactly_the_qcs_successor() {
+    let seven = Seven::new();
+    let q = qc_view_not_led_by_four(&seven);
+    // Restored with durable vote records at Vv = 2 < q + 1.
+    let (mut four, mut rx) = seven.engine(4, 2, QuorumCertificate::genesis(), 2, 2, Arc::new(crate::vote_log::NoopVoteLog));
+    let qc = quorum_qc(&seven, q, B256::repeat_byte(0x61));
+    assert!(four.adopt_verified_qc(&qc));
+    assert!(four.jump_past_verified_qc().expect("jump"));
+    assert_eq!(four.current_view(), q + 1, "exactly the successor of the highest verified QC");
+    assert!(!four.jump_past_verified_qc().expect("again"), "a second call moves nothing");
+    assert_eq!(four.current_view(), q + 1);
+    drain(&mut rx);
+
+    // A proposal for a later view is not voted on before the engine is there.
+    let later = B256::repeat_byte(0x63);
+    four.process_event(ConsensusEvent::BlockImported(later)).expect("import");
+    let _ = four.process_event(ConsensusEvent::Message(proposal_for(&four, &seven.sks, q + 2, later, qc.clone())));
+    assert_eq!(sent_votes(&drain(&mut rx)).0, 0, "no vote for view q + 2 while in q + 1");
+    assert_eq!(four.current_view(), q + 1);
+
+    // The proposal for q + 1, justified by the QC: one round-1 vote, for q + 1.
+    let hash = B256::repeat_byte(0x62);
+    four.process_event(ConsensusEvent::BlockImported(hash)).expect("import");
+    four.process_event(ConsensusEvent::Message(proposal_for(&four, &seven.sks, q + 1, hash, qc))).expect("proposal");
+    let votes: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|o| match o {
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) => Some(v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(votes.len(), 1, "one vote");
+    assert_eq!((votes[0].view, votes[0].block_hash), (q + 1, hash));
+}

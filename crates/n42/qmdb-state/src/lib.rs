@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod alloc;
 pub mod forest;
+pub mod test_mislabel;
 
 use alloy_primitives::{Address, B256, U256};
 pub use alloc::{changes_from_alloc, validate_alloc, StorageOnlyAllocEntry};

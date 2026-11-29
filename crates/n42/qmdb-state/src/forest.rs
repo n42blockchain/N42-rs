@@ -482,6 +482,9 @@ impl std::fmt::Debug for Released {
 /// Trees for recent blocks, keyed by block hash, over one shared tree.
 #[derive(Debug)]
 pub struct QmdbForest {
+    /// TEST ONLY: the mislabel injector, when armed
+    /// ([`Self::arm_test_mislabel`], `crate::test_mislabel`).
+    test_mislabel: Option<crate::test_mislabel::TestMislabel>,
     tree: QmdbCompatTree,
     /// The block the tree currently reflects.
     tip: B256,
@@ -1191,7 +1194,16 @@ impl QmdbForest {
             trim_due: false,
             deferred_twigs: Vec::new(),
             poisoned: None,
+            test_mislabel: None,
         }
+    }
+
+    /// TEST ONLY: arms the mislabel injector ([`crate::test_mislabel`]) on
+    /// this forest. Only `bin/n42` calls it, after
+    /// [`crate::test_mislabel::configure`] accepted both switches and the
+    /// chain.
+    pub fn arm_test_mislabel(&mut self, injector: crate::test_mislabel::TestMislabel) {
+        self.test_mislabel = Some(injector);
     }
 
     /// Where the last [`Self::compute_operations`] spent its time: the move
@@ -1608,6 +1620,11 @@ impl QmdbForest {
             current = record.parent;
         }
         chain.reverse();
+        // A wrong filed root must not be recorded as the persisted head's:
+        // a poisoned forest's fallback refuses the persistence instead.
+        if self.check_before_persisting(block).is_err() {
+            return None;
+        }
         let mut deltas = Vec::with_capacity(chain.len());
         let mut cursor = persisted_next_slot;
         for hash in &chain {
@@ -1684,13 +1701,17 @@ impl QmdbForest {
             delta.head_hash = block_hash;
             delta
         });
+        let root = match &self.test_mislabel {
+            Some(injector) => injector.filed_root(number, block_hash, prepared.root),
+            None => prepared.root,
+        };
         self.records.insert(
             block_hash,
             BlockRecord {
                 parent: prepared.parent,
                 number,
                 ops: Arc::new(prepared.ops),
-                root: prepared.root,
+                root,
                 undo,
                 delta,
                 offsets: if applied { prepared.offsets } else { None },
@@ -1947,6 +1968,7 @@ impl QmdbForest {
     pub fn delta_since(&mut self, base_next_slot: u64) -> Result<ForestDelta, StateError> {
         let head = self.head.1;
         self.move_to(head)?;
+        self.check_before_persisting(head)?;
         let next_slot = self.tree.next_slot();
         // A tree shorter than the persisted state is a branch switch that
         // reverted persisted appends and re-appended fewer (a sibling with
@@ -2373,6 +2395,24 @@ impl QmdbForest {
         let err = StateError::MislabelledTree { block: at, expected, got, what: what.to_owned() };
         self.poison(err.to_string());
         Err(err)
+    }
+
+    /// Before `block`'s delta is persisted and its filed root recorded as
+    /// the persisted head's (`forest.roots`, which a restart checks its
+    /// rebuilt tree against): when the tree stands at `block` with nothing
+    /// pending and the block is small ([`forest_trace`], the gate of the
+    /// pre-compute check), its root against the filed one. A follower adopts
+    /// its blocks without a revert, so without this a wrong filed root was
+    /// persisted before any revert check could see it, and the restart then
+    /// refused the datadir.
+    fn check_before_persisting(&mut self, block: B256) -> Result<(), StateError> {
+        if self.tip != block || self.pending.is_some() || self.leased_at.is_some() {
+            return Ok(());
+        }
+        if !self.records.get(&block).is_some_and(|record| forest_trace(record.ops.len())) {
+            return Ok(());
+        }
+        self.check_tree_at(block, "standing at a block about to be persisted")
     }
 
     /// The filed root of `at` and the tree's root, when they differ.

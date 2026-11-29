@@ -752,6 +752,23 @@ bound; a TC moved past the dead leader's view each time), no other gap > 8 s aft
 Per leader: gov5 92 blocks 199.9 tx/block, rs v1 88 (killed 5x) 198.0, rs v2 92 238.7, n42-26 v3 92 202.0, v4 92 203.6.
 Receipts 0 missing of 86,343 (19,737 excluded: txs sent to member 1 in its kill windows and later txs of those senders).
 
+### mxa3r — A3 rerun (2026-11-29 10:45-11:41 EST, PASSED; closes the mxa3 VOID)
+
+gov5 {0}, rs {1,2,4}, n42-26 {3}; 5 validators, epochLength 10800; rs members pinned to CPUs 192-226,228-255 (227 and
+99 excluded). Load: 30 tx/s sharded over all five RPCs.
+- Headers 0..389 equal on all five members (n42-58 compared all five dumps). Block 389 =
+  0xb52051b5813a3d56026c9c7f6085d48f4d16b7653d07bfe1f6ba5f6d051df18d. The rs headers tsv sha256 is c7afb1ba3a53f4e9.
+- txhash: 84,622/84,622 on members 1-4. gov5's RPC had gone down after HEADERS_DONE before the check ran, which is
+  why the newer runners check before HEADERS_DONE. Receipts: 0 missing of 66,214 counted. requestsHash empty on
+  0..389. 0 refusals, no halt.
+- Kills:
+  | Kill | Down | Head after the first answer |
+  |---|---|---|
+  | gov5 (T0+32m) | 12 s | 0 s |
+  | rs whole client (T0+38m) | 10 s | 0 s |
+  | n42-26 (T0+44m) | 10 s | 21 s (2 blocks pulled) |
+- Fleet head gaps 31 / 15 / 31 s, all within 32 s.
+
 ### mxa3 — A3 (2026-11-29 07:00-07:56 EST, VOID: item 17)
 
 gov5 {0}, rs {1,2,4}, n42-26 {3}, genesis-mxa3.json (5 validators, epochLength 10800). rs members on CPUs 192-255

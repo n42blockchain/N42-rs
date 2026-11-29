@@ -629,6 +629,18 @@ pub struct ConsensusEngine {
     /// Why this node no longer votes, proposes or times out, if it does not
     /// (see [`Self::halt_voting`]). It keeps following.
     voting_halted: Option<&'static str>,
+    /// The highest timeout certificate this node formed or verified (its own
+    /// TC, a NewView's, a piggybacked one). The service attaches it to this
+    /// node's outgoing Timeouts (gov5's SyncInfo), so a peer behind it jumps
+    /// in one message (AM42 item 1).
+    pub(super) high_tc: Option<n42_h2_primitives::consensus::TimeoutCertificate>,
+    /// The view of the last Timeout this node signed, kept so a lagging
+    /// sender's stale Timeout can be answered with it (AM42 item 1).
+    pub(super) last_own_timeout_view: Option<ViewNumber>,
+    /// The (sender, view this node was in) pairs a stale Timeout was already
+    /// answered for: one answer per pair. Views below the current one are
+    /// pruned on every answer, so it holds at most one entry per validator.
+    pub(super) stale_timeout_answered: std::collections::HashSet<(u32, ViewNumber)>,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -752,6 +764,9 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            high_tc: None,
+            last_own_timeout_view: None,
+            stale_timeout_answered: std::collections::HashSet::new(),
         }
     }
 
@@ -897,6 +912,9 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            high_tc: None,
+            last_own_timeout_view: None,
+            stale_timeout_answered: std::collections::HashSet::new(),
         }
     }
 
@@ -1496,6 +1514,28 @@ impl ConsensusEngine {
         self.imported_parents.contains_key(block_hash)
     }
 
+    /// The block of this view's proposal that this node took but has not
+    /// voted for, because its execution check is still outstanding (the
+    /// import-gated vote). `None` once it voted or timed out of the view.
+    /// The service re-drives the block's import when the proposal arrived
+    /// while its parent was still being pulled (AM42 item 3); the vote it
+    /// releases goes through every ordinary check.
+    pub fn standing_proposal_block(&self) -> Option<B256> {
+        self.pending_proposal
+            .as_ref()
+            .filter(|pending| {
+                pending.view == self.round_state.current_view()
+                    && self.round_state.phase() != Phase::TimedOut
+                    && self.round_state.may_vote_in(pending.view)
+            })
+            .map(|pending| pending.block_hash)
+    }
+
+    /// The highest timeout certificate this node formed or verified.
+    pub const fn high_tc(&self) -> Option<&n42_h2_primitives::consensus::TimeoutCertificate> {
+        self.high_tc.as_ref()
+    }
+
     pub fn locked_qc(&self) -> &QuorumCertificate {
         self.round_state.locked_qc()
     }
@@ -1772,6 +1812,7 @@ impl ConsensusEngine {
             // the hidden lock a TC formed without it did not.
             if let ConsensusMessage::Timeout(ref timeout) = msg {
                 self.adopt_timeout_qc(timeout);
+                self.answer_stale_timeout(timeout)?;
             }
             tracing::trace!(target: "n42::cl::engine", current_view, msg_view = view, "discarding stale consensus message");
             return Ok(());
@@ -7845,3 +7886,7 @@ mod am38_tests;
 #[cfg(test)]
 #[path = "state_machine_am43_tests.rs"]
 mod am43_tests;
+
+#[cfg(test)]
+#[path = "state_machine_am42_tests.rs"]
+mod am42_tests;

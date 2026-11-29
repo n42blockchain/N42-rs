@@ -954,7 +954,7 @@ impl ConsensusEngine {
     /// client votes on a parent it cannot judge (audit 2026-10 A-2). The
     /// service records the parent of every block it imports or checks with a
     /// header, before the event that releases the vote.
-    fn extends_justify(&self, block_hash: B256) -> bool {
+    pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };

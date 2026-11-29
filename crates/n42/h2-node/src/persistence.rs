@@ -692,6 +692,13 @@ impl VoteLogWriter for FileVoteLog {
             warn!(target: "n42.h2.store", %error, view, "could not record an R2 vote; the vote is aborted");
         })
     }
+
+    fn record_timeout(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        // Both watermarks in one record and one sync (E7a).
+        self.advance(view, view, locked_qc).inspect_err(|error| {
+            warn!(target: "n42.h2.store", %error, view, "could not record a timeout; the timeout is not sent");
+        })
+    }
 }
 
 /// The validator's bench knobs that give up a voting safety property:
@@ -784,5 +791,30 @@ mod unsafe_knob_tests {
 
         assert!(!vote_log_nosync_from(env(&[("N42_VOTE_LOG_NOSYNC", "1")])), "no sync skipped unacknowledged");
         assert!(vote_log_nosync_from(env(&[("N42_VOTE_LOG_NOSYNC", "1"), ("N42_BENCH_UNSAFE", "1")])));
+    }
+}
+
+/// E7a: a Timeout raises both vote watermarks in the log, so a restarted node
+/// casts no Round-1 vote and no commit vote in a view it timed out.
+#[cfg(test)]
+mod timeout_record_tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_raises_both_watermarks_durably() {
+        let dir = std::env::temp_dir().join(format!("n42-vote-log-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("votes");
+        let genesis = QuorumCertificate::genesis();
+        {
+            let log = FileVoteLog::open(&path).expect("open");
+            log.record_vote(3, &genesis).expect("a vote");
+            log.record_timeout(5, &genesis).expect("a timeout");
+            log.record_timeout(4, &genesis).expect("a lower timeout lowers nothing");
+        }
+        let reopened = FileVoteLog::open(&path).expect("reopen");
+        assert_eq!(reopened.read().expect("read"), (5, 5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

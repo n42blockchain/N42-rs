@@ -306,14 +306,7 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
             self.arm_view_timer(view);
 
-            let message = self.signing_profile.timeout_message(view);
-            let signature = self.signing_profile.sign(&self.secret_key, &message);
-            let timeout_msg = TimeoutMessage {
-                view,
-                high_qc: self.round_state.locked_qc().clone(),
-                sender: self.my_index,
-                signature,
-            };
+            let timeout_msg = self.sign_own_timeout(view)?;
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(
                 timeout_msg,
             )))?;
@@ -364,21 +357,127 @@ impl ConsensusEngine {
         self.timeout_collector
             .get_or_insert_with(|| TimeoutCollector::new(view, n_validators));
 
-        let message = self.signing_profile.timeout_message(view);
-        let signature = self.signing_profile.sign(&self.secret_key, &message);
-
-        let timeout_msg = TimeoutMessage {
-            view,
-            high_qc: self.round_state.locked_qc().clone(),
-            sender: self.my_index,
-            signature,
-        };
+        let timeout_msg = self.sign_own_timeout(view)?;
 
         self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(
             timeout_msg.clone(),
         )))?;
 
         self.process_timeout(timeout_msg)
+    }
+
+    /// This node's Timeout for `view`, signed only after the vote log holds
+    /// it (E7a): from here on it casts no Round-1 vote and no commit vote in
+    /// `view`, across a restart too. A failed write raises nothing and sends
+    /// nothing; the next firing of the timer tries again.
+    fn sign_own_timeout(&mut self, view: u64) -> ConsensusResult<TimeoutMessage> {
+        let previous = self.round_state.record_timeout(view);
+        let lock = self.lock_for_log();
+        let logged = self
+            .vote_log
+            .record_timeout(view, &lock)
+            .inspect_err(|_| self.round_state.rollback_timeout(previous));
+        self.note_vote_log(logged)?;
+        self.last_own_timeout_view = Some(self.last_own_timeout_view.map_or(view, |at| at.max(view)));
+        Ok(self.own_timeout_message(view))
+    }
+
+    fn own_timeout_message(&self, view: u64) -> TimeoutMessage {
+        let message = self.signing_profile.timeout_message(view);
+        let signature = self.signing_profile.sign(&self.secret_key, &message);
+        TimeoutMessage {
+            view,
+            high_qc: self.round_state.locked_qc().clone(),
+            sender: self.my_index,
+            signature,
+        }
+    }
+
+    /// Keeps the highest TC this node formed or verified (AM42 item 1).
+    fn note_high_tc(&mut self, tc: &TimeoutCertificate) {
+        if self.high_tc.as_ref().is_none_or(|known| tc.view > known.view) {
+            self.high_tc = Some(tc.clone());
+        }
+    }
+
+    /// AM42 item 1, the answer half: a Timeout for a view this node has left
+    /// comes from a member behind it (restarted at a stored view, or just out
+    /// of catch-up). It is answered, once per sender and view, with this
+    /// node's last Timeout, which the service sends with the highest TC: the
+    /// laggard jumps on the TC in one round trip instead of waiting for a
+    /// re-broadcast. At most one answer per (sender, view this node is in);
+    /// the record of views below the current one is pruned, so it holds at
+    /// most one entry per validator. The answer is a signature this
+    /// node already gave, so it commits to nothing new.
+    pub(super) fn answer_stale_timeout(&mut self, timeout: &TimeoutMessage) -> ConsensusResult<()> {
+        let Some(own) = self.last_own_timeout_view else {
+            return Ok(());
+        };
+        let current = self.round_state.current_view();
+        if timeout.sender == self.my_index
+            || own <= timeout.view
+            || u64::from(timeout.sender) >= self.validator_set_for_view(current).len() as u64
+            || !self.is_local_validator_active_for_view(own)
+        {
+            return Ok(());
+        }
+        self.stale_timeout_answered.retain(|(_, view)| *view >= current);
+        if !self.stale_timeout_answered.insert((timeout.sender, current)) {
+            return Ok(());
+        }
+        tracing::info!(target: "n42::cl::timeout", sender = timeout.sender, sender_view = timeout.view, own_timeout_view = own,
+            current_view = current, "AM42: a member behind this node; answering its stale timeout with ours");
+        let answer = self.own_timeout_message(own);
+        self.emit(EngineOutput::SendToValidator(timeout.sender, ConsensusMessage::Timeout(answer)))
+    }
+
+    /// AM42 item 1 (as adopted): on leaving catch-up for live operation, or
+    /// on start with a stored view, for the current view `v`:
+    /// (a) the view timer restarts at the base timeout;
+    /// (b) a proposal for `v` this node holds and may still vote for is
+    ///     evaluated under the ordinary rules and E7a -- voted for now if its
+    ///     block is already validated, else left standing for the import the
+    ///     service re-drives (item 3), with no Timeout that would forbid it;
+    /// (c) only when no vote is cast or pending, Timeout(v) is broadcast
+    ///     (the service attaches the highest TC). A view this node already
+    ///     timed out (during the pull) waits for its TC: its own Timeout is
+    ///     sent again, nothing new is signed.
+    /// It enters a later view only on a certificate (a QC, or a TC -- the one
+    /// a stale-Timeout answer carries included) or the f+1 future-Timeout
+    /// rule, never on one peer's Timeout. Returns whether a Timeout was sent.
+    pub fn announce_view(&mut self) -> ConsensusResult<bool> {
+        let view = self.round_state.current_view();
+        if !self.is_local_validator_active_for_view(view) {
+            return Ok(false);
+        }
+        // (a)
+        self.pacemaker.set_committee_size(self.validator_set().len() as usize);
+        self.pacemaker.reset_for_view(view, 0);
+        let timed_out = self.round_state.phase() == Phase::TimedOut;
+        if timed_out {
+            tracing::info!(target: "n42::cl::timeout", view, "AM42: on entry, this view is already timed out; waiting for its TC");
+            let timeout = self.own_timeout_message(view);
+            self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(timeout)))?;
+            return Ok(true);
+        }
+        // (b)
+        if let Some(block_hash) = self.standing_proposal_block() {
+            if self.imported_blocks.contains(&block_hash) && self.extends_justify(block_hash) {
+                tracing::info!(target: "n42::cl::timeout", view, %block_hash, "AM42: on entry, voting for the standing proposal");
+                self.send_vote(view, block_hash)?;
+            } else {
+                tracing::info!(target: "n42::cl::timeout", view, %block_hash, "AM42: on entry, a standing proposal awaits its check; no Timeout");
+            }
+            return Ok(false);
+        }
+        if !self.round_state.may_vote_in(view) {
+            tracing::info!(target: "n42::cl::timeout", view, "AM42: on entry, already voted in this view; no Timeout");
+            return Ok(false);
+        }
+        // (c)
+        tracing::info!(target: "n42::cl::timeout", view, "AM42: announcing this node's view on entry");
+        self.on_timeout()?;
+        Ok(true)
     }
 
     /// Processes a timeout message for the current view.
@@ -574,6 +673,7 @@ impl ConsensusEngine {
         self.note_certificate_signers(nv.timeout_cert.high_qc.view, &nv.timeout_cert.high_qc.signers);
 
         self.round_state.update_locked_qc(&nv.timeout_cert.high_qc);
+        self.note_high_tc(&nv.timeout_cert);
 
         tracing::info!(target: "n42::cl::timeout", old_view = view, new_view = nv.view, "received NewView, advancing");
 
@@ -614,6 +714,7 @@ impl ConsensusEngine {
         tracing::info!(target: "n42::cl::timeout", current_view, target_view, "piggybacked TC: catching up to the fleet");
         self.note_certificate_signers(tc.view, &tc.signers);
         self.round_state.update_locked_qc(&tc.high_qc);
+        self.note_high_tc(tc);
         // AM33: a TC never resets the consecutive-timeout count, one adopted
         // from a piggyback included (gov5 dropped its SyncInfo reset).
         self.advance_to_view(target_view)?;
@@ -654,6 +755,7 @@ impl ConsensusEngine {
         self.note_certificate_signers(tc.view, &tc.signers);
 
         self.round_state.update_locked_qc(&tc.high_qc);
+        self.note_high_tc(&tc);
 
         // A verified timeout quorum advances locally even if the next leader
         // is offline. Only that leader may sign and announce NewView.

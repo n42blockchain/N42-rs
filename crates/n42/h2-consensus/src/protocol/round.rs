@@ -163,6 +163,23 @@ impl RoundState {
         self.last_commit_voted_view = previous;
     }
 
+    /// E7a: after sending a Timeout for `view` this node casts no Round-1
+    /// vote and no commit vote in it. Raises both watermarks to `view` (never
+    /// lowers them) and returns the previous pair for
+    /// [`Self::rollback_timeout`].
+    pub fn record_timeout(&mut self, view: ViewNumber) -> (ViewNumber, ViewNumber) {
+        let previous = (self.last_voted_view, self.last_commit_voted_view);
+        self.last_voted_view = self.last_voted_view.max(view);
+        self.last_commit_voted_view = self.last_commit_voted_view.max(view);
+        previous
+    }
+
+    /// Restores the watermarks [`Self::record_timeout`] returned, when the
+    /// vote log write failed and the timeout was not sent.
+    pub fn rollback_timeout(&mut self, previous: (ViewNumber, ViewNumber)) {
+        (self.last_voted_view, self.last_commit_voted_view) = previous;
+    }
+
     pub fn enter_voting(&mut self) {
         self.phase = Phase::Voting;
     }

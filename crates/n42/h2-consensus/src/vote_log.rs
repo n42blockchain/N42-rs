@@ -39,6 +39,16 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     fn record_vote_floor(&self, _floor: u64) -> ConsensusResult<()> {
         Ok(())
     }
+
+    /// Record that this node sent a Timeout for `view` (E7a): from then on
+    /// it casts no R1 vote and no R2 commit vote in that view, so both
+    /// watermarks rise to `view`. MUST `fsync` before returning. The default
+    /// writes the two records in turn; a writer that holds both in one record
+    /// overrides it with a single write.
+    fn record_timeout(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.record_vote(view, locked_qc)?;
+        self.record_commit_vote(view, locked_qc)
+    }
 }
 
 /// No-op writer used by tests, single-validator dev mode, and any path where

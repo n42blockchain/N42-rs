@@ -1320,3 +1320,5 @@ can take the maximum from it.
 Gate: each CHANGE closes with a targeted test; items 1-3 together with a mixed round in which one member is
 made to hold a lock no other member saw (kill-on-PrepareQC-receipt of the other members' links via the matrix
 proxy) and the set must commit within two views of the heal.
+
+EIP-7997 on Profile 1 (2026-11-29, round e8282): the factory is absent (D2) and cannot be added later by the keyless route either: its Nick's-method transaction has a fixed 100,000 gas, and under EIP-8037 a contract creation needs far more, so the transaction is mined but fails with all gas used (equal on all three clients).

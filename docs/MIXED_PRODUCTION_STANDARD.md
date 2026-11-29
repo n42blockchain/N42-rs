@@ -214,7 +214,12 @@ Rule: `parent.time ≤ header.time ≤ floor(local_now) + 2`, checked when votin
 the leader stamps `max(parent.time, floor(now))`.
 Why: sub-second blocks with whole-second timestamps cannot be strictly increasing and stay near the wall clock
 (≥ 1 s per block otherwise); a vote-time bound keeps them honest; import of committed blocks must not depend on the
-clock (sync). This deliberately allows equal timestamps (Ethereum requires `>`) — O7. — gov5 CHANGE · n42-rs CHANGE
+clock (sync).
+Clarified 2026-11-29 (n42-58 by delegation, from gov5's gossip finding): every live acceptance point, namely gossip
+validation, the proposal vote gate and live block import, uses the same bound `header.time ≤ floor(now) + 2`. No
+point applies a stricter future bound: gov5's gossip validator dropped `header.time > now`, so a proposer 1-2 s ahead
+lost gossip delivery and could cost a view. Historical import, catch-up range import and AM35 journal replay apply
+no wall-clock bound at all. This deliberately allows equal timestamps (Ethereum requires `>`) — O7. — gov5 CHANGE · n42-rs CHANGE
 (override reth's strict check inside `HotStuffConsensus`) · n42-26 CHANGE.
 
 **B5. parentBeaconRoot.** (draft: AP)

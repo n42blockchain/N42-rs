@@ -1211,6 +1211,12 @@ and with f members silent no QC forms. The view times out and the next leader ma
    every QC it verifies, from any message: a proposal's justify, a Timeout message's QC, a TC's carried QCs,
    NewView / SyncInfo, Decide (the PrepareQC a CommitQC is formed over), and a QC delivered with a fetched
    block. Verification is E11; an unverifiable QC is ignored, never adopted.
+   Required vs aid (2026-11-29): the hidden-lock argument needs only the QCs that travel in consensus messages,
+   above all the HighQC of every individual Timeout the next leader receives (late ones included), plus the
+   proposal justify, TC, NewView and Decide: with these the next leader learns the highest lock any timed-out
+   member reported. Adopting the QC carried by a fetched block (by hash or in a range reply) is a recovery aid
+   for a lagging member (SHOULD), not part of the liveness argument; a member that lacks it still learns the QC
+   from the next message that carries it (QC view jump).
 2. **Timeout carries the lock (MUST).** A Timeout message carries the sender's highest PrepareQC (its lock's
    QC), not only its highest QC of another kind, so a TC from 2f+1 timeouts contains the highest lock of at
    least f+1 honest members. No wire change: in gov5 and n42-rs the Timeout's existing `high_qc` field is already

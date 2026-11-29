@@ -1544,9 +1544,8 @@ Rule:
    publish cache and every peer's seen-cache drop it (gov5's seen-TTL is 30 s; n42-rs logs "already published"
    for about 120 s), which turns plain re-publishing into a no-op. The v4 envelope has no unsigned field and its
    decoding is canonical, so no client can vary the bytes without a wire change, and no direct consensus channel
-   is shared by all three (`/n42/vote/1` is n42-rs only, and not standard, line 398). The transport for the
-   re-broadcast is therefore an open wire decision (see the AM42 transport note below); until it is made, item 1's
-   one-time announce on entry and the timer reset carry the bound.
+   is shared by all three (`/n42/vote/1` is n42-rs only, and not standard, line 398). The re-broadcast goes over
+   the AM42 transport below (`/rpc/consensus_msg/1/ssz_snappy`).
 
 3. **Vote on a standing proposal.** A node that reaches a view whose proposal it missed, or could not validate at the
    time (its parent was still being imported), validates it as soon as the parent is available. It votes on that
@@ -1566,11 +1565,26 @@ Rule:
    check applies to the view the message names, not to the node's local view after the message took effect.
    gov5 found its own Timeout dropped this way: the local TC moved the view before the asynchronous publish ran.
 
-AM42 transport note (open): the candidates for re-broadcast delivery are
-(i) an additive request/response protocol carrying the unchanged v4 envelope bytes to each member, which a
-peer that does not speak it fails, as with any optional protocol; or
-(ii) a gossip envelope with an unsigned resend counter covered by the message id.
-Both are wire changes in all three clients. (i) changes no existing message.
+AM42 transport (decided 2026-11-29 by n42-58 by delegation, option (i)): **`/rpc/consensus_msg/1/ssz_snappy`**, an
+additive request/response protocol in the same style as `/rpc/status/1/ssz_snappy` and `/rpc/block_by_hash/1/ssz_snappy`.
+- Request: one v4 envelope, byte for byte as it would be published on the consensus gossip topic. It is framed as
+  the status request is: unsigned-varint uncompressed length, then the snappy framed stream. The length is bounded
+  by the v4 decoder's bound (G5).
+- Response: one result byte and no body. 0 means taken or ignored (a duplicate, a stale view, or already seen
+  through gossip), 1 means invalid (decode or AM36 validation failed), 2 means rate-limited. Then the stream
+  closes.
+- Receiver: runs the bytes through the same decoder, AM36 validator and dedup as a gossip message on the consensus
+  topic. The result for given envelope bytes is identical on both paths. It never forwards them on gossip as a
+  side effect beyond what AM36 already does for that message type.
+- Sender: used only for AM42 re-broadcasts. While backing off, it sends its last Timeout to each member at least
+  once per base timeout. It MAY also send the item-1 entry announce this way. A failure or an unsupported protocol
+  is ignored, and gossip stays the primary path.
+- Rate limit, enforced by the receiver: at most one message per peer per view per message type. Excess requests
+  get result 2 and are dropped without validation.
+- Vector V13: a v4 Timeout envelope (bytes), its framed request bytes, and the expected result byte for three
+  cases: valid, a corrupted signature (1), and a second request in the same view (2). Each client must also show
+  that the gossip path yields the same accept or reject for the same envelope bytes.
+- Roll-out: optional per peer. n42-rs implements first; gov5 and n42-26 follow after their E7a / AM42 / AM43 work.
 
 Bound, when a quorum is up: head -> joined fleet view (the joiner's first own Timeout or vote at the fleet's current
 view) ≤ 1 s + RTT; head -> first new block ≤ `baseTimeout` + slot.

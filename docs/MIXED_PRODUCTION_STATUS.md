@@ -605,7 +605,8 @@ byte-identical; the 10:45 guard picked v6 (v3 not wiped).
 
 ## e9i — closing mixed E9 rerun on the three final mains (2026-11-28 23:00-23:23 EST, PASSED)
 
-Set: 5 validators. gov5 members 0, 1, 4 (main 5ddf409d), n42-26 member 3 (final main 76dc0b10, binary
+Set: 4 validators (0-3, n = 4, quorum 3) on five nodes; gov5 node 4 is a non-validator follower (record
+corrected 11-29: the genesis lists validators 0-3 only). gov5 members 0, 1, 4 (main 5ddf409d), n42-26 member 3 (final main 76dc0b10, binary
 n42-node-final6465 sha256 470708ea...), n42-rs member 2 (main 5d2fbc2c9 code, bin-am37fix h2_validator
 486122baa300195f). Genesis genesis-e9i.json (the gate3b genesis, timestamp only), hash 0x486b0407...dddb.
 CPUs 192-255, 150 tx/s load. Ten timed whole-set kills (SIGKILL of every member of every client, restart
@@ -621,7 +622,7 @@ refusals 0 on every client; 11 gaps > 8 s, all inside kill windows; no off-grid 
 
 ## e8282 — EIP-8282 cross-client state-root round (2026-11-28 23:55 - 2026-11-29 00:21 EST, PASSED)
 
-Set as e9i: gov5 members 0, 1, 4 (5ddf409d), n42-26 member 3 (76dc0b10 final6465), n42-rs member 2
+Set as e9i (4 validators 0-3, quorum 3; gov5 node 4 a non-validator follower): gov5 members 0, 1, 4 (5ddf409d), n42-26 member 3 (76dc0b10 final6465), n42-rs member 2
 (fix/eip8282-native-gate 65fdd0588). Genesis genesis-e8282.json (hash 0x171b139c...8249): the gate3b genesis
 plus code with nonce 1 at both EIP-8282 predeploys (no storage, so gov5's genesis-storage bug is not involved)
 and two funded EOAs. No kills; gov5's 150 tx/s background load. 60 pairs of fee-paying calls (one every 20 s)
@@ -641,7 +642,7 @@ into main after this round.
 
 v1.2 closed with: AM35-AM37 gates passed per client (F6: n42-rs am37rs7, gov5 30/30 + item 5 + 5 exact
 F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mixed rerun e9i (10/10, headers
-0..104 equal on five members of the three final mains), gc1, mem7. The items below were found or opened on
+0..104 equal on five nodes of the three final mains; n = 4 validators, quorum 3, gov5 node 4 a non-validator follower), gc1, mem7. The items below were found or opened on
 11-28 evening and carry into v1.3.
 
 | # | Item | Who | State at the cut |
@@ -655,4 +656,5 @@ F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mix
 | 7 | Mixed matrix (owner-approved, 15 rounds): A ratios incl. gov5 deps candidate (A1-ctl/A1-dep, B1), B 7- and 10-sets, C network faults via a userspace proxy (after item 2), D epochs + set-change refusal, E heavy load incl. E4 8-64 MiB blocks | rs hosts, all three run | plan /data/n42-build/audit-notes/mixed-matrix-plan.md; order A1-A3 and D first |
 | 8 | Validator-set change (E2) design binding the new set into a block (non-zero changesHash) | all three | AM5 keeps the set fixed on Profile 1; design needed before a real add/remove round (D3) |
 | 9 | Dependencies: alloy 2.6 / jemalloc 0.7 / k256 0.14 wait for the next reth tag; RocksDB 0.25 parked (no gain) | n42-rs | rust-version 1.98 and in-range bumps merged (25bb2c414) |
+| 11 | Record finding: e9i and e8282 (and the earlier gate6-shape rounds on the gate3b genesis) ran n = 4 validators (0-3, quorum 3) with gov5 node 4 as a non-validator follower, not a 5-set | rs | the matrix genesis adds validator 4 (test-key scheme of profile1-many.sh); A1 is the first true n = 5 mixed round |
 | 10 | Carried from v1.2, non-blocking: C1/C2 remote access, D1 feasibility doc, catch-up perf line, F3 cleanup in the other clients | per owner | unchanged |

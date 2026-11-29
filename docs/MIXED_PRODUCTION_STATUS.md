@@ -703,6 +703,31 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
   round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.
 
+### v1.3 scope freeze (2026-11-29, n42-58 by delegation; the owner asked that closure follow the paper and do only what is necessary)
+
+KEEP for v1.3 (required by the paper, or bug fixes):
+- E7a: no vote in v after one's own Timeout(v). In the paper, a party that times out leaves the view.
+- A3 quorum text: q = n − f.
+- AM42 items 1, 3, 4 and 5, with the timer reset and the (a)/(b)/(c) entry order. They fix real bugs (a future block
+  never re-checked, an own Timeout dropped, a stale back-off) and restore the paper's view-entry behaviour.
+- AM43, interim only: an operator floor, or abstain; a partial journal store is refused. The paper assumes honest
+  parties keep their state; a wiped node is outside the model, so the operator restores its floor.
+- AM39, AM40, AM41, including the offline rollback/write guards already written.
+
+DEFERRED to v1.4 (no code now):
+- AM42 item 2's periodic re-broadcast, and the `/rpc/consensus_msg/1/ssz_snappy` transport (V13). The entry
+  announce already carries the bound.
+- AM43's nonce-signed status extension (V14).
+- The B7 late-timeout variant.
+- B10 and group E.
+
+Matrix to close v1.3:
+- mxa3r, A1-dep and D-catchup.
+- One B7 round on chain 1144 with an AM39 genesis.
+- One C leg: the AM38 hidden lock, all-rs leg R, plus one mixed leg if the identify-private knobs are merged.
+- The closing mixed AM37 round on the three final mains, with E7a, AM42 and AM43-interim.
+Performance work (catch-up 2b/2c, the catch-up pool, explorer RPC) continues but does not gate v1.3.
+
 ### mxd2 — D2 set-change refusal + D1b rotating boundary leaders (2026-11-29 09:30-10:23 EST, PASSED)
 
 Layout: rs {1,2}, gov5 {0}, n42-26 {3,4}; genesis-mxd2 (sha256 b0b98f4b…, epochLength 21, so the epoch-boundary

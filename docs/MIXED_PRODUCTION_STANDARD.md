@@ -1537,7 +1537,8 @@ Rule:
    the pull, it waits for TC(v). gov5 confirmed the cause from a kept joiner log: its back-off reached 96 s during
    the pull and was never reset at head, and the 10876 proposal sat as a future block that was never re-evaluated
    once its parent was imported.
-2. **Re-broadcast at the base rate.** A node in back-off re-broadcasts its last Timeout at least once per base
+2. **Re-broadcast at the base rate.** (DEFERRED to v1.4 with its transport, 2026-11-29 scope freeze; v1.3 relies
+   on item 1's entry announce.) A node in back-off re-broadcasts its last Timeout at least once per base
    timeout (`baseTimeout`, 24 s on the Profile-1 geneses), even when its view timer is longer. Back-off delays giving
    up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
    A re-broadcast must actually reach peers. Over gossipsub a repeat is byte-identical, so the sender's own
@@ -1565,7 +1566,8 @@ Rule:
    check applies to the view the message names, not to the node's local view after the message took effect.
    gov5 found its own Timeout dropped this way: the local TC moved the view before the asynchronous publish ran.
 
-AM42 transport (decided 2026-11-29 by n42-58 by delegation, option (i)): **`/rpc/consensus_msg/1/ssz_snappy`**, an
+AM42 transport (decided 2026-11-29 by n42-58 by delegation, option (i); DEFERRED to v1.4 by the scope freeze, no
+code in v1.3): **`/rpc/consensus_msg/1/ssz_snappy`**, an
 additive request/response protocol in the same style as `/rpc/status/1/ssz_snappy` and `/rpc/block_by_hash/1/ssz_snappy`.
 - Request: one v4 envelope, byte for byte as it would be published on the consensus gossip topic. It is framed as
   the status request is: unsigned-varint uncompressed length, then the snappy framed stream. The length is bounded
@@ -1612,7 +1614,8 @@ journal the node has no floor and can vote twice in a view it already voted in. 
 symptom but not the test: a key whose whole datadir was wiped and is re-syncing from genesis has the same gap.
 
 Rule (applies whenever the node starts with no journal: no AM35 vote/lock record and no E7a timeout view):
-1. **Collect W0 (fresh signed status replies only).** W0 counts only replies to an optional status extension
+1. **Collect W0 (fresh signed status replies only; the extension is DEFERRED to v1.4, so v1.3 runs the interim
+   below).** W0 counts only replies to an optional status extension
    (`/rpc/status/1/ssz_snappy`, an added optional field; a wire change in all three clients, rolled out per peer
    like `consensus_msg`).
    - The request carries a 32-byte random nonce chosen by this node after it started.

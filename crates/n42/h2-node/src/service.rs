@@ -536,6 +536,10 @@ pub struct H2Service<E> {
     /// Whether the restart check of [`Self::unproven_from`] ran: an execution
     /// layer ahead of the restored commit is unproven past it.
     unproven_checked: bool,
+    /// AM42 item 1: the view is to be announced once the node is meshed and
+    /// out of catch-up -- set on start with a stored view and when a pull
+    /// that reached its peers' heads ends.
+    announce_due: bool,
     /// When the layer's height was last read for a held block; one forced
     /// read every [`HELD_TOO_LONG`] at most.
     last_forced_layer_read: Option<std::time::Instant>,
@@ -2000,6 +2004,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         engine.set_genesis_block(identity.genesis_hash);
         engine.set_vote_aggregate(vote_aggregate_from_env());
         engine.set_vote_log_fatal_after(vote_log_fatal_after_from_env());
+        // A fresh engine starts at view 1; a later one is a stored view.
+        let restored_view = engine.current_view() > 1;
         // How a body this node kept as bytes becomes a payload, for the
         // fallback when the execution layer will not take the bytes. The
         // transactions are slices of the body rather than copies: the body
@@ -2092,6 +2098,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             imported_height: None,
             unproven_from: None,
             unproven_checked: false,
+            announce_due: restored_view,
             last_forced_layer_read: None,
             silent_keys: SilentKeys::default(),
             silent_checked_view: None,
@@ -5479,9 +5486,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.safety_halt.is_some() {
             return false;
         }
-        let Ok(envelope) = wire_bridge::to_wire(message, self.identity, B256::ZERO) else {
+        let Ok(mut envelope) = wire_bridge::to_wire(message, self.identity, B256::ZERO) else {
             return false;
         };
+        self.attach_high_tc(&mut envelope);
         let request = if self.native_wire {
             match n42_h2_wire::h2_wire::encode_gov5_gossip_message(&envelope.message) {
                 Ok(bytes) => n42_h2_net::VoteRequest::Native(bytes),
@@ -5531,7 +5539,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The v4 profile is static-validator, so the changes hash is zero
         // throughout. `wire_bridge` refuses a Decide that disagrees with this
         // rather than letting a mismatch onto the wire.
-        let envelope = match wire_bridge::to_wire(&message, self.identity, B256::ZERO) {
+        let mut envelope = match wire_bridge::to_wire(&message, self.identity, B256::ZERO) {
             Ok(envelope) => envelope,
             Err(err) => {
                 // Refusing to send is the right outcome — the alternative is a
@@ -5542,6 +5550,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return;
             }
         };
+        self.attach_high_tc(&mut envelope);
 
         let result = if self.native_wire {
             // What a Go member does: consensus on the native topic, and the
@@ -5604,6 +5613,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         self.request_missing_held_parent(events);
+        self.redrive_standing_proposal(events);
+        self.announce_view_if_due();
         // A pull's last imports are reported before another starts: the
         // next one reads the execution layer's height.
         if self.sync_safety.halt().is_some()
@@ -7333,6 +7344,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         if complete && self.range_mode.is_some() && height > catch_up.started_at {
             self.catch_up_retry_after = Some(std::time::Instant::now() + CATCH_UP_RETRY_IN_RANGE);
         }
+        if complete {
+            self.announce_due = true;
+        }
         events.push(ServiceEvent::Synced { height, complete });
     }
 
@@ -7863,6 +7877,73 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     fn note_imported(&mut self, number: u64) {
         self.imported_height = Some(self.imported_height.map_or(number, |tip| tip.max(number)));
+    }
+
+    /// gov5's SyncInfo on a Timeout: the highest TC this node holds rides
+    /// with it, so a member behind the TC jumps on one message (AM42 item 1).
+    /// A TC verifies on its own, whoever relays it.
+    fn attach_high_tc(&self, envelope: &mut H2V4Envelope) {
+        let H2Message::Timeout(timeout) = &mut envelope.message else { return };
+        if timeout.high_tc.is_some() {
+            return;
+        }
+        if let Some(tc) = self.engine.high_tc() {
+            timeout.high_tc = wire_bridge::tc_to_wire(tc).ok();
+        }
+    }
+
+    /// AM42 item 3: the current view's proposal this node took and has not
+    /// voted for, because its block could not be checked yet -- typically it
+    /// arrived while catch-up was still pulling the block's parent, was held
+    /// as far ahead of the execution layer, and its body was evicted from the
+    /// bounded store by the pull's own traffic before the pull reached it.
+    /// Nothing asked for it again, so the vote waited for the view timer
+    /// (rsM1: 47 s). Once no pull runs, the block is imported if its body is
+    /// here and asked of the peers by hash if not; the import releases the
+    /// vote through the ordinary checks (execution validation, AM35, the
+    /// AM38 header-view range, the lock).
+    fn redrive_standing_proposal(&mut self, events: &mut Vec<ServiceEvent>) {
+        if self.catch_up.is_some() {
+            return;
+        }
+        let Some(block_hash) = self.engine.standing_proposal_block() else { return };
+        if self.imported.contains(&block_hash)
+            || self.engine.has_imported_block(&block_hash)
+            || self.driver.importing().any(|hash| *hash == block_hash)
+            || self.held_bodies.contains(&block_hash)
+            || self.ready_bodies.contains(&block_hash)
+        {
+            return;
+        }
+        if self.body_store.contains_key(&block_hash) || self.driver.has_body(&block_hash) || self.driver.has_payload(&block_hash) {
+            info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
+                  "standing proposal: its block is here and not imported; importing it (AM42 item 3)");
+            self.ready_bodies.push(block_hash);
+            return;
+        }
+        let peers = self.transport.connected_peer_ids();
+        if peers.is_empty() || !self.body_request_due(block_hash) {
+            return;
+        }
+        self.await_body(block_hash);
+        for peer in peers {
+            self.transport.request_block(peer, block_hash);
+        }
+        info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
+              "standing proposal: its body is gone; asking peers by hash (AM42 item 3)");
+        events.push(ServiceEvent::PayloadMissing { block_hash });
+    }
+
+    /// AM42 item 1: once meshed and out of catch-up, a node that left a pull
+    /// or started with a stored view announces its view at once.
+    fn announce_view_if_due(&mut self) {
+        if !self.announce_due || self.catch_up.is_some() || !self.meshed {
+            return;
+        }
+        self.announce_due = false;
+        if let Err(err) = self.engine.announce_view() {
+            report_engine_error(&err, "view announcement", &mut self.fatal);
+        }
     }
 
     /// A direct body may carry no source identity or arrive before its peer's

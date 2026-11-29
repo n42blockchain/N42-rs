@@ -1915,3 +1915,56 @@ async fn layout_claims_per_block_are_one_per_peer_distinct_and_bounded() {
 
 #[path = "service_sync_tests.rs"]
 mod sync_tests;
+
+/// AM42 item 3 (rsM1): the current view's proposal arrives while catch-up is
+/// still pulling its block's parent; the block is held and its body falls out
+/// of the bounded store, so nothing asks for it again. Once the pull ends the
+/// standing proposal's block is fetched by hash (its parent with it), imported,
+/// and the vote goes out -- no view timeout in between. While the pull runs it
+/// is left alone.
+#[tokio::test]
+async fn a_proposal_taken_during_catch_up_is_voted_for_once_the_pull_ends() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
+    let (keys, set) = keys(4);
+    let mut b = node_in(&keys, &set, 0, None).await;
+    let leader = b.svc.engine.current_leader_index() as usize;
+    let me = (1..4).find(|i| *i != leader).expect("a follower");
+    let mut a = node_in(&keys, &set, me, Some(b.addr.clone())).await;
+    let mut events = Vec::new();
+    pump(&mut a, &mut b, (false, false), &mut events, |a, b, _| {
+        !a.svc.transport.connected_peer_ids().is_empty() && !b.svc.transport.connected_peer_ids().is_empty()
+    })
+    .await;
+    let (one, _, body_one) = block(1, ID.genesis_hash);
+    let (two, _, body_two) = block(2, one);
+    for body in [&body_one, &body_two] {
+        b.el.new_payload(n42_h2_net::decode_block_rlp_raw(body, HeaderProfile::Ethereum).unwrap().execution_data()).await.unwrap();
+    }
+    b.svc.committed_height = Some(2);
+
+    // The proposal for view 1, taken by the engine while a pull runs; the
+    // execution request it caused is lost with the evicted body.
+    let signature = keys[leader].sign_h2_v4(&h2_v4_proposal_signing_message(ID, 1, two, B256::ZERO));
+    let proposal = Proposal {
+        view: 1,
+        block_hash: two,
+        justify_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+        proposer: leader as u32,
+        signature,
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    };
+    a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+    while a.svc.next_output().is_some() {}
+    assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
+    catching_up(&mut a, peer_of(&b), 1, 2);
+    a.svc.redrive_standing_proposal(&mut events);
+    assert!(!a.svc.awaiting_bodies.contains(&two), "left alone while the pull runs");
+
+    a.svc.catch_up = None;
+    pump(&mut a, &mut b, (true, true), &mut events, |a, _, _| a.svc.engine.last_voted_view() == 1).await;
+    assert!(a.svc.imported.contains(&two), "voted on the import");
+    assert_eq!(a.svc.engine.consecutive_timeouts(), 0, "no view timeout");
+    assert_eq!(a.svc.engine.current_view(), 1);
+}

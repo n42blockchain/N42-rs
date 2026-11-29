@@ -9,10 +9,9 @@
 //! `testdata/profile1/gov5/README.md`).
 //!
 //! The chain is V1's `genesis_8s.json` (the standard genesis's execution
-//! fields) plus the vector's `allocAdditions`. gov5's genesis QMDB root
-//! leaves out the alloc's storage (`v11_genesis_root`, ignored as a
-//! divergence); the QMDB forest here is seeded the way gov5 seeds it, while
-//! execution reads the full alloc, so every block root after is compared. The ten blocks run in order,
+//! fields) plus the vector's `allocAdditions`, alloc storage included (gov5
+//! regenerated the vector after its genesis QMDB storage-key fix, v1.3 item 3).
+//! The ten blocks run in order,
 //! each on this node's own post-state of the block before, through the stock
 //! import (`N42EvmConfig`'s executor, A8 rewards as withdrawals) exactly as
 //! V3 and V10 do, with `slotNumber` taken from the vector header (AM1); the
@@ -147,9 +146,8 @@ struct Refusal {
 
 #[derive(Debug)]
 struct Run {
-    /// The genesis QMDB root: ours (alloc with storage), ours seeded as gov5
-    /// seeds it (storage left out), gov5's.
-    genesis: (B256, B256, B256),
+    /// The genesis QMDB root: ours, gov5's.
+    genesis: (B256, B256),
     blocks: Vec<Case>,
     refusals: Vec<Refusal>,
 }
@@ -170,22 +168,10 @@ fn run() -> &'static Run {
 
         let genesis_hash = b256(&blocks[0]["header"]["parentHash"]);
         let alloc = n42_qmdb_reth::changes_from_alloc(&spec.genesis.alloc);
-        let ours = n42_qmdb_state::QmdbForest::genesis(genesis_hash, &alloc).expect("the genesis forest").root();
+        let mut forest = n42_qmdb_state::QmdbForest::genesis(genesis_hash, &alloc).expect("the genesis forest");
+        let ours = forest.root();
         assert_eq!(spec.genesis_header().state_root, ours, "the genesis header carries the forest root");
-        // gov5's genesis root leaves out the alloc's storage (the probe's two
-        // slots), while its execution reads them; the forest is seeded the way
-        // gov5 seeds it so the blocks after are compared on equal footing
-        // (`v11_genesis_root` reports the genesis difference itself).
-        let gov5_alloc = spec
-            .genesis
-            .alloc
-            .iter()
-            .map(|(who, account)| (*who, alloy_genesis::GenesisAccount { storage: None, ..account.clone() }))
-            .collect();
-        let gov5_alloc = n42_qmdb_reth::changes_from_alloc(&gov5_alloc);
-        let mut forest =
-            n42_qmdb_state::QmdbForest::genesis(genesis_hash, &gov5_alloc).expect("the gov5-seeded genesis forest");
-        let genesis = (ours, forest.root(), b256(&vector["genesisQmdbStateRoot"]));
+        let genesis = (ours, b256(&vector["genesisQmdbStateRoot"]));
 
         let mut db = genesis_state(&spec);
         let mut parent = genesis_hash;
@@ -355,7 +341,7 @@ fn run() -> &'static Run {
         for refusal in &refusals {
             println!("refusal {:28} {}", refusal.name, refusal.ours.as_deref().unwrap_or("APPLIED"));
         }
-        println!("genesis QMDB root ours {} without the alloc storage {} gov5 {}", genesis.0, genesis.1, genesis.2);
+        println!("genesis QMDB root ours {} gov5 {}", genesis.0, genesis.1);
         Run { genesis, blocks: out, refusals }
     })
 }
@@ -365,25 +351,12 @@ fn assert_case(name: &str) {
     assert!(case.differences.is_empty(), "V11 {name}:\n{}", case.differences.join("\n"));
 }
 
-/// The genesis QMDB root over the standard genesis plus `allocAdditions`.
-///
-/// gov5's `readPlainStateForQMDB` (`internal/genesis_qmdb.go`) takes a
-/// storage row only when its key is 54 or at least 60 bytes long, but its
-/// `PlainStateWriter` writes 52-byte keys (address + slot), so every alloc
-/// slot (here the probe's 0x10 = 1 and 0x11 = 5) is left out of gov5's
-/// genesis root and header, while its execution reads them.
+/// The genesis QMDB root over the standard genesis plus `allocAdditions`,
+/// the probe's alloc slots (0x10 = 1, 0x11 = 5) included.
 #[test]
-#[ignore = "V11 divergence: gov5's genesis QMDB root leaves out the alloc's storage (52-byte plain keys skipped by readPlainStateForQMDB); ours 0xf7bb882a.., gov5 0x73a0240c.."]
 fn v11_genesis_root() {
-    let (ours, _, gov5) = run().genesis;
+    let (ours, gov5) = run().genesis;
     assert_eq!(ours, gov5, "genesis QMDB root");
-}
-
-/// gov5's genesis root is this node's root of the alloc without its storage.
-#[test]
-fn v11_genesis_root_is_ours_without_alloc_storage() {
-    let (_, without_storage, gov5) = run().genesis;
-    assert_eq!(without_storage, gov5);
 }
 
 /// The vector has the ten blocks its README lists, and every one ran.

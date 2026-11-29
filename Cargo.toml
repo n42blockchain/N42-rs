@@ -1,7 +1,7 @@
 [workspace.package]
 version = "2.1.5"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/n42blockchain/N42-rs"
 repository = "https://github.com/n42blockchain/N42-rs"

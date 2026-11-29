@@ -1359,6 +1359,11 @@ each field's JSON type, A8's reward rules), and the digest is computed only on a
 never agree on a digest while disagreeing on whether the genesis loads; the reference script's acceptance of
 either a number or a string is a convenience, not a looser P4. Then `extraData` MUST be exactly 32 bytes equal to
 the digest; empty, any other length, or another value refuses the start, before any datadir is initialised.
+   Where each check runs (2026-11-29, as implemented in all three clients): genesis parsing refuses a non-empty
+   `extraData` that is not the digest, and accepts an empty one only so that the pre-AM39 vectors V1-V11 still
+   replay; `init` (and every command that initialises a datadir from a genesis file) refuses an empty or wrong
+   `extraData` before any datadir is opened; node start checks the stored header 0's `extraData` against the digest
+   of the stored chain configuration and refuses on a mismatch, before the engine and RPC start.
 
 | # | Field | Encoding |
 |---|---|---|

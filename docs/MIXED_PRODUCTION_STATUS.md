@@ -697,6 +697,18 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
   round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.
 
+### mxa3 — A3 (2026-11-29 07:00-07:56 EST, VOID: item 17)
+
+gov5 {0}, rs {1,2,4}, n42-26 {3}, genesis-mxa3.json (5 validators, epochLength 10800). rs members on CPUs 192-255
+(includes the faulty logical CPU 227). At block 75 rs m1 filed a wrong QMDB root (d345be60… against the true
+15f0ae48…), proposed block 76 with it at view 76 (refused by every member), and its execution layer later refused to
+restart; m2 failed to rehash its own block 104 at 12:17:12 UTC and went Syncing, so with m1 out the set lost quorum and
+stalled at 104 from ~07:17 to ~07:39 EST, then crawled to 147. No safety violation: gov5 node0, n42-26 v3 and rs m2/m4
+agree on every block (gov5 vs n42-26 dumps 0..147, 0 mismatches; rs m2 and m4 head 147 = 0x3ceb199d…a246 on all).
+The rs header dump and metrics did not run (the runner took the dead m1's "-" as the minimum height; fixed: dead
+members are skipped). Cause of the wrong root under investigation (item 17); rerun as mxa3r at 10:45 with 227 excluded
+on every client.
+
 ### mxa2 — A2 (2026-11-29 05:45-06:41 EST, PASSED)
 
 CPU note (found after mxa3, item 17): mxa1 and mxa2 ran their rs members on CPUs 192-255, a range that includes the host's

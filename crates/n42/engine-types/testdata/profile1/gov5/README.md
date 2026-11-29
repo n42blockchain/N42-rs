@@ -22,6 +22,12 @@ Byte-exact contracts: compare by SHA-256 of the raw bytes, never edit. Checked b
 | `bb935460b48c74594962fbeaf5aed13cce6e069611db348b3ecfe05c6b8930b5` | `V10/eip7708_transfer_logs.json` |
 | `15e93e2b1ff4d5df15e7f3195876a5ee61afdad9d6e14f7c2a36c96572cfa4ef` | `V11/README.md` |
 | `585878b7d697e0b4434c9b425cc3f14d2ecc8738911930b7544fcbc6193039ee` | `V11/osaka_amsterdam.json` |
+| `6f5fef71f4bcdf62878fbf05e58ba66088e5790c1e186f8a5ea335c41d517a37` | `V10b/README.md` |
+| `5dd0cfacfc7b1f3640b7534ec7d1a977c077dca4f6b5d751bd14ba1c1011f87f` | `V10b/eip7708_edge_cases.json` |
+| `846a7963226e7c5f7649b0e38d8ba9972ed03900aa99a880696adb57774e742e` | `status0/README.md` |
+| `c236ea5fa0c6b4770bb87046801ae1c64d4f073ca0bdd76a65fd19d1edd7c4eb` | `status0/R1.json` |
+| `f53f568c25938ef2263c7d8255c18415c1943e7c70240d1b78379b26efda029b` | `status0/R2.json` |
+| `e4eecae73d3b43fb35803949ec316d71ec483b243fdf0ffbdf424c02d294b42e` | `status0/R3.json` |
 
 V5 (header validity: B4, B9, B13, B14, A23; gov5's `TestProfile1VectorV5`) was copied unchanged
 from the same directory on 2026-11-24. It runs on V1's `genesis_8s.json` itself plus its
@@ -52,3 +58,16 @@ EIP-6110's (it is for all four; gov5 accepts two of the invalid ones). One diver
 side: its genesis QMDB root leaves out the alloc's storage (`readPlainStateForQMDB` skips the
 52-byte plain storage keys its writer produces), so `v11_genesis_root` is ignored and the forest
 is seeded as gov5 seeds it; every block root after that matches.
+
+V10b (EIP-7708 edge cases: precompile, system address and coinbase recipients, reverted frames,
+SELFDESTRUCT to self; gov5's `TestProfile1VectorV10b`) was copied unchanged from gov5 main d68fbd0d (postState with nonce, code and codeHash)
+(`internal/testdata/profile1/vectors/V10b/`) on 2026-11-29. Same chain setup and file format as V10;
+checked by `n42_engine_types::profile1_v10` (`v10b_*`) with the V10 runner, which also compares each
+transaction's gasUsed and the post-state code and codeHash.
+
+`status0/` holds gov5's self-contained status-0 re-execution samples R1-R3 (format
+`n42-status0-sample/1`, see `status0/README.md`), copied unchanged from
+`/data/blockchain/gov5-work/p1mixed/replay-v2-status0/samples/` on 2026-11-29. Checked by
+`n42_engine_types::profile1_status0` (`status0_*`): each transaction executed alone by the stock
+block executor on a state built from `pre`, with the block gas meters seeded from `env`; status,
+gasUsed, logs and the post-state diff compared.

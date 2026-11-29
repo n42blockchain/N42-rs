@@ -30,13 +30,23 @@ use reth_evm::{execute::Executor as _, ConfigureEvm as _};
 use serde_json::Value;
 use std::sync::OnceLock;
 
+fn load(file: &str) -> Value {
+    let path = gov5_dir().join(file);
+    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_slice(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
 fn v10() -> &'static Value {
     static V10: OnceLock<Value> = OnceLock::new();
-    V10.get_or_init(|| {
-        let path = gov5_dir().join("V10/eip7708_transfer_logs.json");
-        let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        serde_json::from_slice(&raw).expect("V10 json")
-    })
+    V10.get_or_init(|| load("V10/eip7708_transfer_logs.json"))
+}
+
+/// V10b (EIP-7708 edge cases: precompile, system address and coinbase
+/// recipients, reverted frames, SELFDESTRUCT to self). Same chain setup and
+/// file format as V10.
+fn v10b() -> &'static Value {
+    static V10B: OnceLock<Value> = OnceLock::new();
+    V10B.get_or_init(|| load("V10b/eip7708_edge_cases.json"))
 }
 
 /// Standard base64 (gov5 marshals `[]byte` code as base64 in `allocAdditions`).
@@ -67,8 +77,8 @@ pub(crate) fn base64(text: &str) -> Vec<u8> {
 
 /// The vector's `allocAdditions` with each base64 `code` turned into the hex
 /// a genesis file carries.
-fn alloc_additions() -> Value {
-    let mut additions = v10()["allocAdditions"].clone();
+fn alloc_additions(vector: &Value) -> Value {
+    let mut additions = vector["allocAdditions"].clone();
     for account in additions.as_object_mut().expect("allocAdditions").values_mut() {
         if let Some(code) = account.get("code").and_then(Value::as_str) {
             let code = format!("0x{}", alloy_primitives::hex::encode(base64(code)));
@@ -112,13 +122,24 @@ fn transfer_log(entry: &Value) -> Log {
     )
 }
 
-/// Runs every case in order. Never panics on a difference: each is recorded
-/// against its case so a divergence is reported where it starts.
+/// Runs every case of V10 in order (see [`run_vector`]).
 fn run() -> &'static [Case] {
     static RUN: OnceLock<Vec<Case>> = OnceLock::new();
-    RUN.get_or_init(|| {
-        let vector = v10();
-        let spec = chain(&alloc_additions());
+    RUN.get_or_init(|| run_vector("V10", v10()))
+}
+
+/// Runs every case of V10b in order (see [`run_vector`]).
+fn run_b() -> &'static [Case] {
+    static RUN: OnceLock<Vec<Case>> = OnceLock::new();
+    RUN.get_or_init(|| run_vector("V10b", v10b()))
+}
+
+/// Runs every case of a V10-format vector in order. Never panics on a
+/// difference: each is recorded against its case so a divergence is reported
+/// where it starts.
+fn run_vector(label: &str, vector: &Value) -> Vec<Case> {
+    {
+        let spec = chain(&alloc_additions(vector));
         let c = config(&spec);
         let cases = vector["cases"].as_array().expect("cases");
 
@@ -151,11 +172,19 @@ fn run() -> &'static [Case] {
             if receipts.len() != expected_txs.len() {
                 differences.push(format!("{name}: {} receipts, gov5 {}", receipts.len(), expected_txs.len()));
             }
+            let mut previous_cumulative = 0u64;
             for (j, (tx, receipt)) in expected_txs.iter().zip(receipts).enumerate() {
                 let what = format!("{name} tx {j} ({})", tx["description"].as_str().unwrap_or("-"));
                 let status = tx["status"].as_u64().expect("status") == 1;
                 if receipt.success != status {
                     differences.push(format!("{what}: status ours {} gov5 {}", receipt.success as u8, status as u8));
+                }
+                let gas_used = receipt.cumulative_gas_used - previous_cumulative;
+                previous_cumulative = receipt.cumulative_gas_used;
+                if let Some(their_gas_used) = tx["gasUsed"].as_u64() {
+                    if gas_used != their_gas_used {
+                        differences.push(format!("{what}: gasUsed ours {gas_used} gov5 {their_gas_used}"));
+                    }
                 }
                 let gas = tx["cumulativeGasUsed"].as_u64().expect("cumulativeGasUsed");
                 if receipt.cumulative_gas_used != gas {
@@ -229,6 +258,31 @@ fn run() -> &'static [Case] {
                         differences.push(format!("{name}: post-state {who}: nonce ours {} gov5 {nonce}", info.nonce));
                     }
                 }
+                if let Some(code_hash) = account.get("codeHash").and_then(Value::as_str) {
+                    let code_hash: B256 = code_hash.parse().expect("codeHash");
+                    if info.code_hash != code_hash {
+                        differences.push(format!("{name}: post-state {who}: codeHash ours {} gov5 {code_hash}", info.code_hash));
+                    }
+                }
+                if let Some(code) = account.get("code") {
+                    let code = hex(code);
+                    // The vector's own code and codeHash agree (a stale file shows).
+                    if let Some(code_hash) = account.get("codeHash") {
+                        assert_eq!(alloy_primitives::keccak256(&code), b256(code_hash), "{name}: {who}: gov5's code is its codeHash");
+                    }
+                    let ours = match &info.code {
+                        Some(ours) => ours.original_bytes().to_vec(),
+                        None if info.code_hash == alloy_primitives::KECCAK256_EMPTY => Vec::new(),
+                        None => db.cache.contracts.get(&info.code_hash).map(|c| c.original_bytes().to_vec()).unwrap_or_default(),
+                    };
+                    if ours != code {
+                        differences.push(format!(
+                            "{name}: post-state {who}: code ours 0x{} gov5 0x{}",
+                            alloy_primitives::hex::encode(&ours),
+                            alloy_primitives::hex::encode(&code)
+                        ));
+                    }
+                }
                 if let Some(has_code) = account["hasCode"].as_bool() {
                     let ours = info.code_hash != alloy_primitives::KECCAK256_EMPTY;
                     if ours != has_code {
@@ -239,19 +293,26 @@ fn run() -> &'static [Case] {
             out.push(Case { name, differences });
         }
         for case in &out {
-            println!("{:28} {}", case.name, if case.differences.is_empty() { "ok" } else { "DIFFERS" });
+            println!("{label} {:32} {}", case.name, if case.differences.is_empty() { "ok" } else { "DIFFERS" });
             for difference in &case.differences {
                 println!("    {difference}");
             }
         }
         out
-    })
+    }
 }
 
 fn assert_case(name: &str) {
-    let cases = run();
+    assert_in(run(), "V10", name);
+}
+
+fn assert_case_b(name: &str) {
+    assert_in(run_b(), "V10b", name);
+}
+
+fn assert_in(cases: &[Case], label: &str, name: &str) {
     let case = cases.iter().find(|case| case.name == name).unwrap_or_else(|| panic!("{name}: not reached"));
-    assert!(case.differences.is_empty(), "V10 {name}:\n{}", case.differences.join("\n"));
+    assert!(case.differences.is_empty(), "{label} {name}:\n{}", case.differences.join("\n"));
 }
 
 /// The vector has the eight cases its README lists, and every one ran.
@@ -321,4 +382,50 @@ fn v10_7_selfdestruct() {
 #[test]
 fn v10_8_reverted_frame() {
     assert_case("8-reverted-frame");
+}
+
+/// V10b has the five cases its README lists, and every one ran.
+#[test]
+fn v10b_every_case_runs() {
+    let names: Vec<_> = run_b().iter().map(|case| case.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "1-precompile-recipients",
+            "2-system-address-recipient",
+            "3-coinbase-recipient-and-fees",
+            "4-reverted-frames",
+            "5-selfdestruct-to-self",
+        ]
+    );
+}
+
+/// No precompile exception: CALL and transaction value to 0x01 / 0x05 log.
+#[test]
+fn v10b_1_precompile_recipients() {
+    assert_case_b("1-precompile-recipients");
+}
+
+/// No system-address exception: value to 0xff..fe logs with topics[2] = 0xff..fe.
+#[test]
+fn v10b_2_system_address_recipient() {
+    assert_case_b("2-system-address-recipient");
+}
+
+/// Value to the coinbase logs; the priority fee and the base fee burn do not.
+#[test]
+fn v10b_3_coinbase_recipient_and_fees() {
+    assert_case_b("3-coinbase-recipient-and-fees");
+}
+
+/// An inner reverted frame drops its logs; a top-level revert leaves none.
+#[test]
+fn v10b_4_reverted_frames() {
+    assert_case_b("4-reverted-frames");
+}
+
+/// EIP-8246: SELFDESTRUCT to self never logs, pre-existing or same-transaction.
+#[test]
+fn v10b_5_selfdestruct_to_self() {
+    assert_case_b("5-selfdestruct-to-self");
 }

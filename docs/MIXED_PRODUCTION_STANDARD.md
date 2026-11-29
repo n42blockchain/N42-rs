@@ -1409,8 +1409,14 @@ These bind the digest pre-image to the file's bytes, independent of the parser.
 3. Keys. A key that appears twice in the same JSON object anywhere in the genesis file is refused, and so are keys
    that differ only in case from a key the specification names (for example "ChainId" next to, or instead of,
    "chainId"): refused, never normalised.
+3a. Alloc and storage keys (ruling n42-58, 2026-11-29). Alloc keys are compared as 20-byte addresses (with or
+   without the 0x prefix, any letter case); two keys naming the same address are a duplicate. Within an account's
+   storage, slot keys are compared as 32-byte values (so "0x1" and "0x00…01" are the same slot); two keys naming the
+   same slot are a duplicate. A duplicate refuses the genesis: the alloc feeds the genesis state root, which must not
+   depend on which parser wins.
 4. V12 carries at least one refusal case per rule above (1: "00" and "0X1f"; 2: a number literal 2^53; 3: a duplicate
-   key and a case-variant key), and the reference script scripts/p1-config-digest.py applies the same rules.
+   key and a case-variant key; 3a: an address case variant, a with/without-0x address variant, a short/long slot
+   spelling), and the reference script scripts/p1-config-digest.py applies the same rules.
 
 ## Amendment AM40 (2026-11-29, standard owner by delegation; v1.3 item 8): Profile 1 keeps the genesis set; set changes move to Profile 2
 

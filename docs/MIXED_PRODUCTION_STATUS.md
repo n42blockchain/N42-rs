@@ -602,3 +602,19 @@ Rejoin from genesis by range, under load:
 
 Each member caught up with 0 range faults and then followed the head. n42-26's three header files (0..856) are
 byte-identical; the 10:45 guard picked v6 (v3 not wiped).
+
+## e9i — closing mixed E9 rerun on the three final mains (2026-11-28 23:00-23:23 EST, PASSED)
+
+Set: 5 validators. gov5 members 0, 1, 4 (main 5ddf409d), n42-26 member 3 (final main 76dc0b10, binary
+n42-node-final6465 sha256 470708ea...), n42-rs member 2 (main 5d2fbc2c9 code, bin-am37fix h2_validator
+486122baa300195f). Genesis genesis-e9i.json (the gate3b genesis, timestamp only), hash 0x486b0407...dddb.
+CPUs 192-255, 150 tx/s load. Ten timed whole-set kills (SIGKILL of every member of every client, restart
+5-7 s later, same datadirs): T1 = kills 1-5 on a commit, T2 = kills 6-10 on a released or held commit vote,
+triggers spread over all three clients' logs (gov5 4, n42-rs 4, n42-26 2). Kill latency 3-6 ms (n42-rs),
+4-9 ms (gov5).
+
+Result: 10/10 RECOVERED without operator action, 48-65 s from restart to a new commit on every member
+(one or two view timeouts); heads equal after each kill; final height 104 on all five; headers 0..104
+byte-equal across all five members' dumps (rs v2, gov5 nodes 0/1/4, n42-26 v3; 105 heights, 0 differing);
+refusals 0 on every client; 11 gaps > 8 s, all inside kill windows; no off-grid timestamps. AM37 item D
+(mixed E9 rerun after the n42-rs and n42-26 recovery changes) is closed.

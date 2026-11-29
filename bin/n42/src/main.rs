@@ -37,6 +37,11 @@ struct N42Args {
     /// Needs a QMDB chain with the entry file (`docs/QMDB_HISTORY.md`).
     #[arg(long = "qmdb.history", value_name = "N|all|off", value_parser = parse_history_mode)]
     qmdb_history: Option<n42_qmdb_reth::history::HistoryMode>,
+    /// TEST ONLY: with `N42_TEST_QMDB_MISLABEL_AT=<block>`, file that
+    /// block's QMDB root with one bit flipped, once (a test chain only;
+    /// `n42_qmdb_reth::test_mislabel`).
+    #[arg(long = "test-qmdb-mislabel", hide = true)]
+    test_qmdb_mislabel: bool,
 }
 
 /// The CLI's chain spec parser with the node's chain spec type
@@ -352,6 +357,14 @@ fn main() {
             // the payload builder and the engine validator, and persisted under
             // the datadir so a restart continues the same append history.
             let chain = builder.config().chain.clone();
+            // TEST ONLY: the mislabel injector needs the variable, the flag
+            // and a test chain; anything less refuses the start.
+            let test_mislabel = n42_qmdb_reth::test_mislabel::configure(
+                std::env::var(n42_qmdb_reth::test_mislabel::ENV).ok().as_deref(),
+                n42_args.test_qmdb_mislabel,
+                reth_chainspec::EthChainSpec::chain_id(&*chain),
+            )
+            .map_err(|err| eyre::eyre!(err))?;
             let qmdb = match state_scheme(&chain.genesis) {
                 StateScheme::Qmdb => {
                     let dir = builder.config().datadir().data_dir().join("qmdb");
@@ -363,9 +376,19 @@ fn main() {
                         info!(target: "reth::cli", %mode, "QMDB history set on the command line");
                         state.set_history_mode(mode);
                     }
+                    if let Some(block) = test_mislabel {
+                        warn!(
+                            target: "reth::cli", block, marker = n42_qmdb_reth::test_mislabel::MARKER_FILE,
+                            "TEST ONLY: the QMDB mislabel injector is armed: this block's root will be filed with one bit flipped",
+                        );
+                        state.arm_test_mislabel(block);
+                    }
                     Some(state)
                 }
                 StateScheme::Mpt => {
+                    if test_mislabel.is_some() {
+                        return Err(eyre::eyre!("the QMDB mislabel injector needs a QMDB chain"));
+                    }
                     if n42_args.qmdb_history.is_some_and(|mode| mode.is_on()) {
                         return Err(eyre::eyre!("--qmdb.history needs a QMDB chain; this chain's genesis declares the MPT state commitment"));
                     }

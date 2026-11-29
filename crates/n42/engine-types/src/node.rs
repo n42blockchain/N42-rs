@@ -340,6 +340,14 @@ where
         if let Some(cache) = ctx.sender_recovery_cache() {
             evm_config = evm_config.with_sender_recovery_cache(cache.clone());
         }
+        // Profile 1 sizes reth's recovery pool for 8-second blocks; a range
+        // catch-up recovers on a pool sized by this process's CPU affinity
+        // instead, floored at that size (`N42_P1_CATCHUP_POOL=0` turns it off).
+        if reth_chainspec::qmdb::is_profile1(ctx.chain_spec().genesis())
+            && let Some(floor) = n42_qmdb_reth::profile1_memory::catchup_pool_floor()
+        {
+            evm_config = evm_config.with_catchup_pool(Arc::new(crate::catchup_pool::CatchupPool::new(floor)));
+        }
         Ok(evm_config)
     }
 }

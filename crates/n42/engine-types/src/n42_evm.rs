@@ -32,7 +32,7 @@ use reth_evm_ethereum::{
     RethEvmFactory,
 };
 use crate::assembler::N42HeaderAssembler;
-use reth_primitives_traits::{SealedBlock, SealedHeader, SignedTransaction, TxTy};
+use reth_primitives_traits::{Recovered, SealedBlock, SealedHeader, SignedTransaction};
 use reth_storage_errors::any::AnyError;
 use std::{borrow::Cow, convert::Infallible, fmt::Debug, sync::Arc};
 
@@ -360,6 +360,9 @@ pub struct N42EvmConfig<C = ChainSpec, EvmF = RethEvmFactory> {
     pub block_assembler: N42HeaderAssembler<C>,
     /// Cache of recovered senders, when the node keeps one.
     pub sender_recovery_cache: Option<SenderRecoveryCache>,
+    /// The sender-recovery pool of a profile-1 range catch-up, when the
+    /// node keeps one ([`crate::catchup_pool`]).
+    pub catchup_pool: Option<Arc<crate::catchup_pool::CatchupPool>>,
     /// Whether the chain is a HotStuff chain, read from its genesis once.
     hotstuff: std::sync::OnceLock<bool>,
     /// From when blocks execute under the Amsterdam rules on this native
@@ -382,6 +385,7 @@ impl<C, EvmF> N42EvmConfig<C, EvmF> {
         Self {
             block_assembler: N42HeaderAssembler::new(chain_spec.clone()),
             sender_recovery_cache: None,
+            catchup_pool: None,
             executor_factory: N42BlockExecutorFactory::new(chain_spec, evm_factory),
             hotstuff: std::sync::OnceLock::new(),
             glamsterdam_execution: std::sync::OnceLock::new(),
@@ -481,6 +485,13 @@ impl<C, EvmF> N42EvmConfig<C, EvmF> {
     /// Uses `cache` for sender recovery on import.
     pub fn with_sender_recovery_cache(mut self, cache: SenderRecoveryCache) -> Self {
         self.sender_recovery_cache = Some(cache);
+        self
+    }
+
+    /// Recovers the senders of blocks imported far behind wall time on
+    /// `pool` ([`crate::catchup_pool`]).
+    pub fn with_catchup_pool(mut self, pool: Arc<crate::catchup_pool::CatchupPool>) -> Self {
+        self.catchup_pool = Some(pool);
         self
     }
 
@@ -687,28 +698,59 @@ where
     }
 
     fn tx_iterator_for_payload(&self, payload: &ExecutionData) -> Result<impl ExecutableTxIterator<Self>, Self::Error> {
-        let txs = payload.payload.transactions().clone();
+        let raw = payload.payload.transactions();
+        // Every payload tells the catch-up pool where the import stands
+        // (the first one near wall time drops it); only a block big enough
+        // for reth to recover in parallel is recovered on it.
+        let pool = self
+            .catchup_pool
+            .as_ref()
+            .and_then(|pool| pool.for_payload(payload.payload.timestamp(), crate::catchup_pool::unix_now()))
+            .filter(|_| raw.len() >= crate::catchup_pool::MIN_TRANSACTIONS);
+        let recovered = pool.as_ref().map(|pool| {
+            let shared: Arc<[Bytes]> = raw.iter().cloned().collect();
+            let cache = self.sender_recovery_cache.clone();
+            crate::catchup_pool::RecoverySlots::start(pool, shared.len(), move |index| {
+                shared.get(index).and_then(|tx| recover_payload_tx(tx, cache.as_ref()).ok())
+            })
+        });
+        let txs: Vec<(usize, Bytes)> = raw.iter().cloned().enumerate().collect();
         let sender_recovery_cache = self.sender_recovery_cache.clone();
-        let convert = move |tx: Bytes| {
-            let tx = TxTy::<Self::Primitives>::decode_2718_exact(tx.as_ref()).map_err(AnyError::new)?;
-            let signer = match &tx {
-                // Verified in a batch by whoever admitted it; a miss verifies once here.
-                N42TxEnvelope::AltSig(alt) => {
-                    let cache = AltSigSenderCache::global();
-                    match cache.get(alt.hash()) {
-                        Some(sender) => Ok(sender),
-                        None => tx.try_recover().inspect(|sender| cache.insert(*alt.hash(), *sender)),
-                    }
-                }
-                N42TxEnvelope::Eth(_) => {
-                    if let Some(cache) = &sender_recovery_cache { cache.recover(&tx) } else { tx.try_recover() }
-                }
+        let convert = move |(index, tx): (usize, Bytes)| {
+            // Keeps the pull's pool up while this block's recovery runs on it.
+            let _pool = &pool;
+            if let Some(tx) = recovered.as_ref().and_then(|slots| slots.wait(index)) {
+                return Ok::<_, AnyError>(tx.clone());
             }
-            .map_err(AnyError::new)?;
-            Ok::<_, AnyError>(tx.with_signer(signer))
+            recover_payload_tx(&tx, sender_recovery_cache.as_ref())
         };
         Ok((txs, convert))
     }
+}
+
+/// Decodes a payload's transaction and recovers its sender: an `AltSig`
+/// sender from the batch verifier's cache (verified once here on a miss),
+/// an Ethereum one through the node's sender cache when it keeps one.
+pub(crate) fn recover_payload_tx(
+    raw: &Bytes,
+    sender_recovery_cache: Option<&SenderRecoveryCache>,
+) -> Result<Recovered<N42TxEnvelope>, AnyError> {
+    let tx = N42TxEnvelope::decode_2718_exact(raw.as_ref()).map_err(AnyError::new)?;
+    let signer = match &tx {
+        // Verified in a batch by whoever admitted it; a miss verifies once here.
+        N42TxEnvelope::AltSig(alt) => {
+            let cache = AltSigSenderCache::global();
+            match cache.get(alt.hash()) {
+                Some(sender) => Ok(sender),
+                None => tx.try_recover().inspect(|sender| cache.insert(*alt.hash(), *sender)),
+            }
+        }
+        N42TxEnvelope::Eth(_) => {
+            if let Some(cache) = sender_recovery_cache { cache.recover(&tx) } else { tx.try_recover() }
+        }
+    }
+    .map_err(AnyError::new)?;
+    Ok(tx.with_signer(signer))
 }
 
 /// From when a chain with `genesis` executes under gov5's Amsterdam rules:
@@ -1051,5 +1093,111 @@ mod glamsterdam_execution_tests {
         }
         // Every transaction's gas limit stayed inside the block's.
         assert!(txs.iter().map(|tx| tx.gas_limit()).sum::<u64>() <= block.header().gas_limit);
+    }
+}
+
+#[cfg(test)]
+mod catchup_tx_iterator_tests {
+    //! A payload imported far behind wall time recovers its senders on the
+    //! catch-up pool ([`crate::catchup_pool`]); the converter must hand reth
+    //! exactly what its own path does, failures included.
+    use super::*;
+    use crate::catchup_pool::{unix_now, CatchupPool, CATCHUP_LAG_SECS, MIN_TRANSACTIONS};
+    use alloy_consensus::{transaction::SignerRecoverable as _, SignableTransaction as _, TxEip1559};
+    use alloy_eips::eip2718::Encodable2718 as _;
+    use alloy_primitives::{keccak256, Bloom, Signature, TxKind, B256};
+    use alloy_rpc_types_engine::{ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV1};
+    use reth_evm::{ConvertTx as _, ExecutableTxTuple as _, RecoveredTx as _};
+
+    type Config = N42EvmConfig<n42_header::N42ChainSpec>;
+
+    fn config() -> Config {
+        let genesis: alloy_genesis::Genesis = serde_json::from_str(
+            r#"{"config":{"chainId":1143,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0},"alloc":{}}"#,
+        )
+        .expect("genesis");
+        N42EvmConfig::new(Arc::new(n42_header::N42ChainSpec::from(ChainSpec::from_genesis(genesis))))
+    }
+
+    /// A signed transfer from the key seeded by `seed`, and its sender.
+    fn signed(seed: u64) -> (Bytes, Address) {
+        let mut bytes = keccak256(seed.to_be_bytes());
+        let key = loop {
+            match secp256k1::SecretKey::from_secret_bytes(bytes.0) {
+                Ok(key) => break key,
+                Err(_) => bytes = keccak256(bytes),
+            }
+        };
+        let tx = TxEip1559 {
+            chain_id: 1143,
+            nonce: seed,
+            gas_limit: 21_000,
+            max_fee_per_gas: 10_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: TxKind::Call(Address::repeat_byte(0xbb)),
+            value: U256::from(1u64),
+            ..Default::default()
+        };
+        let message = secp256k1::Message::from_digest(tx.signature_hash().0);
+        let (recovery_id, compact) =
+            secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(message, &key).serialize_compact();
+        let signature =
+            Signature::new(U256::from_be_slice(&compact[..32]), U256::from_be_slice(&compact[32..]), recovery_id.to_u8() != 0);
+        let signed: reth_ethereum_primitives::TransactionSigned = tx.into_signed(signature).into();
+        let sender = signed.recover_signer().expect("the signature recovers");
+        (N42TxEnvelope::Eth(signed).encoded_2718().into(), sender)
+    }
+
+    fn payload(timestamp: u64, transactions: Vec<Bytes>) -> ExecutionData {
+        let v1 = ExecutionPayloadV1 {
+            parent_hash: B256::ZERO,
+            fee_recipient: Address::ZERO,
+            state_root: B256::ZERO,
+            receipts_root: B256::ZERO,
+            logs_bloom: Bloom::ZERO,
+            prev_randao: B256::ZERO,
+            block_number: 7,
+            gas_limit: 30_000_000,
+            gas_used: 0,
+            timestamp,
+            extra_data: Bytes::new(),
+            base_fee_per_gas: U256::from(7u64),
+            block_hash: B256::ZERO,
+            transactions,
+            difficulty: U256::ZERO,
+            nonce: Default::default(),
+        };
+        ExecutionData::new(ExecutionPayload::V1(v1), ExecutionPayloadSidecar::none())
+    }
+
+    /// The converter's answer for every transaction: the sender, or `None`.
+    fn senders(config: &Config, data: &ExecutionData) -> Vec<Option<Address>> {
+        let (txs, convert) = config.tx_iterator_for_payload(data).expect("iterator").into_parts();
+        txs.into_iter().map(|tx| convert.convert(tx).ok().map(|tx| *tx.signer())).collect()
+    }
+
+    #[test]
+    fn a_pull_recovers_on_the_catch_up_pool_exactly_as_reth_would() {
+        let mut txs: Vec<(Bytes, Option<Address>)> =
+            (0..MIN_TRANSACTIONS as u64 * 3).map(|seed| signed(seed)).map(|(raw, from)| (raw, Some(from))).collect();
+        // A transaction that does not decode fails on both paths, in place.
+        txs[17] = (Bytes::from_static(&[0x02, 0xc0]), None);
+        let want: Vec<Option<Address>> = txs.iter().map(|(_, from)| *from).collect();
+        let raw: Vec<Bytes> = txs.into_iter().map(|(raw, _)| raw).collect();
+
+        let pool = Arc::new(CatchupPool::new(2));
+        let pooled = config().with_catchup_pool(Arc::clone(&pool));
+        let plain = config();
+        let now = unix_now();
+
+        let old = payload(now - 10 * CATCHUP_LAG_SECS, raw.clone());
+        assert_eq!(senders(&pooled, &old), want);
+        assert!(pool.is_active(), "an old payload is a pull");
+        assert_eq!(senders(&plain, &old), want);
+
+        // The pull reached the head: the pool is dropped, reth's path is unchanged.
+        let live = payload(now, raw);
+        assert_eq!(senders(&pooled, &live), want);
+        assert!(!pool.is_active());
     }
 }

@@ -703,6 +703,20 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
   round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.
 
+### mxd2 — D2 set-change refusal + D1b rotating boundary leaders (2026-11-29 09:30-10:23 EST, PASSED)
+
+Layout: rs {1,2}, gov5 {0}, n42-26 {3,4}; genesis-mxd2 (sha256 b0b98f4b…, epochLength 21, so the epoch-boundary
+leader rotates through all five members); 150 tx/s sharded load over the five RPCs; no kills.
+- Headers 0..396 are identical on all five members (rs 1, 2; gov5 0; n42-26 3, 4). After block 1 every block is
+  exactly 8 s apart: no timeouts, no off-grid blocks.
+- D2 (AM40): at 09:50 (head 149) gov5's admin_proposeAddValidator and admin_proposeRemoveValidator were both
+  refused with -32000 "validator reconfiguration is not supported by the static-validator H2-v4 profile". Pending
+  state was empty before and after. n42-rs and n42-26 expose no set-change call on Profile 1.
+- requestsHash = sha256("") on blocks 1..396; deposit and exit queues are 0 on every member at the end.
+- Per leader: gov5 222.1, rs v1 220.2, rs v2 222.3, n42-26 v3 223.3, n42-26 v4 225.0 tx/block (79-80 blocks
+  each). Receipts: 0 missing of 88,080.
+- Refusals 0 and halts 0 on every member; gov5 tore down cleanly.
+
 ### mxd1 — D1 boundary-leader kills (2026-11-29 08:15-09:21 EST, PASSED)
 
 genesis-mxd1.json (epochLength 20, 5 validators: gov5 {0}, rs {1,2}, n42-26 {3,4}), every member pinned off CPU 227.

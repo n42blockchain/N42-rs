@@ -662,3 +662,28 @@ F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mix
 | 14a | Tx propagation policy (mxa1, 11-29): Profile 1 gossips only executable (pending) txs, in all three, as geth and reth do: nonce-gapped txs stay local until promotion, because queued txs cost nothing until they execute and are a cheap spam/DoS vector. n42-rs (h2_validator, `eth_newPendingTransactionFilter`) and n42-26 (tx_bridge, `pending_transactions_listener`) already do this; gov5 appears to publish queued arrivals: to check and, if confirmed, align. Observation that led here: with each sender's nonces round-robined over five RPCs (an unrealistic load shape) the chain carried ~10-15 of 150 tx/s offered (5,213 of 5,222 sampled receipts missing; pools full of queued txs). Also to look at under the sharded load: gov5's low leader share (0-26 tx per block in mxa1, re-measure from mxa2's metric before calling it a gov5 issue; it may have been the gap pattern) and n42-26 v4's gossipsub "Send Queue full" toward v3 (04:56-05:00) | gov5 (check/align); gov5 and n42-26 the two observations | after the matrix. From mxa2 on the matrix load is 30 tx/s with disjoint senders per RPC (devnet/mx-load.sh) and every round reports per-leader tx by client and the receipt-missing ratio (devnet/mx-metrics.py) |
 | 14b | Capacity round (group E): sharded senders at rising rates, the carried rate per client mix | rs hosts, all three run | to schedule in group E |
 | 10 | Carried from v1.2, non-blocking: C1/C2 remote access, D1 feasibility doc, catch-up perf line, F3 cleanup in the other clients | per owner | unchanged |
+
+## Mixed matrix (v1.3 item 7)
+
+### mxa1 — A1, first true n = 5 round (2026-11-29 04:30-05:26 EST, PASSED)
+
+Five validators (n = 5, quorum 4) on genesis-mxa1.json (sha256 63422588afecfbc5…, hash 0x2e52b4ef…270e,
+epochLength 10800, 24/96 s timeouts, 8 s slot, alloc storage for item 3, code-only EIP-8282 predeploys).
+gov5 member 0 on **candidate 3c27b811** (main 4d51b511 + fix/genesis-qmdb-storage-key + fix/eip6110-strict-layout,
+not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac27.
+
+- Headers 0..388 equal on all five members (rs node1/node2, gov5 node0, n42-26 v3/v4 TSVs), 0 mismatches;
+  0 refusals / BAD BLOCK on every client.
+- Genesis alloc storage (item 3): slots 0x2a, 0x11..11, 5 and block 0 (hash, stateRoot 0x020f9449…) equal on
+  every RPC at block 0 and at latest. gov5 returns `eth_getStorageAt` unpadded (item 13).
+- EIP-8282: `eth_call` to both predeploys without error on every RPC; after 60 deposit + exit pairs (the
+  encoding of the native test `native_chain_queues_user_paid_builder_requests`) both queues read count 60 /
+  tail 60 on all five RPCs, nothing drained, `requestsHash` = sha256("") on every block 1..388.
+- Kills (quorum 4 of 5): gov5 at 05:02:01 (no-stall): one 32 s gap = slot + one 24 s view timeout on the dead
+  leader's view. rs 1+2 at 05:08:00 (stall, 3 left): restart at +10 s, resumed at +16 s. n42-26 v3+v4 at
+  05:14:00 (stall): RPCs back at ~+11 s, resumed at +40 s = one 24 s timeout after the rejoin plus the next
+  slot; 6 s over a literal restart(10) + timeout(24), bound wording put to the coordinator.
+- Load (observation, item 14a): 150 tx/s with every sender's nonces round-robined over five RPCs; ~10-15 tx/s
+  carried, pools full of queued txs (executable-only gossip, the intended policy). Included per leader over
+  1..388: gov5 v0 24.3 tx/block, rs v1 86.9, rs v2 62.4, n42-26 v3 77.6, n42-26 v4 24.2. From mxa2 on: 30 tx/s
+  with disjoint senders per RPC.

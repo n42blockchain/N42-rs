@@ -1264,6 +1264,10 @@ and with f members silent no QC forms. The view times out and the next leader ma
    `P.justify.view > locked.view`). A justify equal to the lock's view is accepted only when the block
    extends the locked block (it then does by construction). The header's view field satisfies
    `justify.view < header.view <= P.view` (a header is built after its justify QC and never claims a later view).
+   Clarification (2026-11-29, gov5, adopted by n42-58 by delegation; liveness only, voting unchanged): the leader
+   checks justify.view < header.view <= view against the justify it actually sends, read when the proposal is built;
+   if the check fails it proposes a fresh block. A check made earlier, when choosing to re-propose, is not sufficient,
+   because item 1 lets the lock move without a view change.
    Equality is not required: an identical block re-proposed in a later view of the tenure (F6, line 383) keeps
    its header, and so its hash and header view (n42-26, 2026-11-28); it is a new proposal with its own view and
    proposal signature, voted under the same rule.

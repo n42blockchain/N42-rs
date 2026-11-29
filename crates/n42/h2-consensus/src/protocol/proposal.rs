@@ -179,6 +179,22 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // AM38 item 6 on the leader's own block: a header view outside
+        // (justify view, view] would be refused by every voter. Not expected
+        // (the build stamps the view it proposes in); reported, not proposed.
+        if let Some(header_view) =
+            self.header_view_out_of_range(&block_hash, self.round_state.locked_qc().view, view)
+        {
+            tracing::error!(target: "n42::cl::proposal", view, %block_hash, header_view,
+                justify_view = self.round_state.locked_qc().view,
+                "own block's header view is outside (justify view, view]; not proposing it (AM38 item 6)");
+            return Err(ConsensusError::HeaderViewOutOfRange {
+                view,
+                header_view,
+                justify_view: self.round_state.locked_qc().view,
+            });
+        }
+
         // Include any pending validator changes so all nodes apply the same
         // changes at CommitQC time (consensus-safe commit-then-activate).
         let validator_changes = self.epoch_manager.pending_changes_for_proposal();
@@ -430,6 +446,20 @@ impl ConsensusEngine {
             });
         }
 
+        // AM38 item 6: the header (when known here) was built after the
+        // justify QC's view and claims no future view.
+        if let Some(header_view) =
+            self.header_view_out_of_range(&proposal.block_hash, proposal.justify_qc.view, view)
+        {
+            tracing::warn!(target: "n42::cl::proposal", view, proposer = proposal.proposer, header_view,
+                justify_view = proposal.justify_qc.view, "proposal refused: header view out of range (AM38 item 6)");
+            return Err(ConsensusError::HeaderViewOutOfRange {
+                view,
+                header_view,
+                justify_view: proposal.justify_qc.view,
+            });
+        }
+
         if !self.round_state.is_safe_to_vote(&proposal.justify_qc) {
             return Err(ConsensusError::SafetyViolation {
                 qc_view: proposal.justify_qc.view,
@@ -520,6 +550,7 @@ impl ConsensusEngine {
                 view,
                 block_hash: proposal.block_hash,
                 justify_block: proposal.justify_qc.block_hash,
+                justify_view: proposal.justify_qc.view,
             });
             if self.imported_blocks.contains(&proposal.block_hash) {
                 if !self.extends_justify(proposal.block_hash) {
@@ -925,6 +956,14 @@ impl ConsensusEngine {
         } else {
             return true;
         };
+        // AM38 item 6, for a header learned after the proposal.
+        if let Some(header_view) = self.header_view_out_of_range(&block_hash, pending.justify_view, pending.view) {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, header_view, justify_view = pending.justify_view,
+                "import-gated vote REFUSED: header view out of (justify view, proposal view] (AM38 item 6)"
+            );
+            return false;
+        }
         let Some(parent) = self.imported_parents.get(&block_hash).copied() else {
             tracing::debug!(target: "n42::interop::h2v4",
                 view = pending.view, %block_hash,

@@ -381,6 +381,10 @@ pub enum EngineOutput {
     DurabilityWanted(B256),
 }
 
+/// How many block header views [`ConsensusEngine::remember_header_view`]
+/// keeps (FIFO): far more than the blocks in flight around one proposal.
+const HEADER_VIEWS_KEPT: usize = 4096;
+
 /// Pending proposal state. Gov5-compatible H2 participants retain this until
 /// the execution layer confirms the matching block is valid.
 #[derive(Debug, Clone)]
@@ -391,6 +395,9 @@ pub(super) struct PendingProposal {
     /// extend it (gov5's `extendsJustify`), which is checked once the
     /// block's parent is known.
     pub(super) justify_block: B256,
+    /// The view of the proposal's `justify_qc`: the lower bound (exclusive)
+    /// of the block header's view (AM38 item 6).
+    pub(super) justify_view: ViewNumber,
 }
 
 /// Leader work a failed vote-log write left undone (audit 2026-10 R2-C7).
@@ -600,6 +607,10 @@ pub struct ConsensusEngine {
     /// time so the same `changes_hash` enters the BLS message that
     /// `verify_commit_qc` will check on the receiving side.
     pub(super) pending_changes_hashes: BoundedFifoMap<B256, B256>,
+    /// AM38 item 6: the view each known block header carries (gov5's
+    /// `N42H` extra data), recorded by the service with
+    /// [`ConsensusEngine::remember_header_view`].
+    pub(super) header_views: BoundedFifoMap<B256, ViewNumber>,
     /// Durable last-voted-view sink, fsync'd before every R1 vote (HotStuff-2
     /// safety invariant — see `crate::vote_log`). Defaults to `NoopVoteLog`
     /// for tests / single-validator dev mode; production builds inject a
@@ -734,6 +745,7 @@ impl ConsensusEngine {
             last_committed_timing: None,
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
+            header_views: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
             vote_log,
             vote_log_fatal_after: DEFAULT_VOTE_LOG_FATAL_AFTER,
             vote_log_failures_in_a_row: 0,
@@ -878,6 +890,7 @@ impl ConsensusEngine {
             last_committed_timing: None,
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
+            header_views: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
             vote_log,
             vote_log_fatal_after: DEFAULT_VOTE_LOG_FATAL_AFTER,
             vote_log_failures_in_a_row: 0,
@@ -1436,6 +1449,29 @@ impl ConsensusEngine {
         self.imported_parents.insert(block_hash, parent_hash);
     }
 
+    /// AM38 item 6: the view `block_hash`'s header carries. A proposal of
+    /// that block is voted for only when `justify.view < header view <=
+    /// proposal view`: the header was built after its justify QC's view and
+    /// claims no future view. An identical block re-proposed in a later view
+    /// keeps its header (and hash), so equality is not required.
+    pub fn remember_header_view(&mut self, block_hash: B256, view: ViewNumber) {
+        self.header_views.insert(block_hash, view);
+    }
+
+    /// The header view of `block_hash` when it is known and outside
+    /// `(justify_view, proposal_view]` (AM38 item 6).
+    pub(super) fn header_view_out_of_range(
+        &self,
+        block_hash: &B256,
+        justify_view: ViewNumber,
+        proposal_view: ViewNumber,
+    ) -> Option<ViewNumber> {
+        self.header_views
+            .get(block_hash)
+            .copied()
+            .filter(|header_view| !(justify_view < *header_view && *header_view <= proposal_view))
+    }
+
     /// A block's header is known here (its parent recorded as by
     /// [`Self::remember_parent`]): under gov5's `twoPhaseVoteGate` this is
     /// what releases Round 1 for the pending proposal (gov5's
@@ -1731,6 +1767,11 @@ impl ConsensusEngine {
             // checked for a conflict with the voter's other one (E15).
             if let ConsensusMessage::CommitVote(ref cv) = msg {
                 self.note_late_commit_vote(cv)?;
+            }
+            // AM38 item 1: a late timeout still carries its sender's lock --
+            // the hidden lock a TC formed without it did not.
+            if let ConsensusMessage::Timeout(ref timeout) = msg {
+                self.adopt_timeout_qc(timeout);
             }
             tracing::trace!(target: "n42::cl::engine", current_view, msg_view = view, "discarding stale consensus message");
             return Ok(());
@@ -6120,6 +6161,7 @@ mod tests {
             view: engine.current_view(),
             block_hash: awaited,
             justify_block: B256::ZERO,
+            justify_view: 0,
         });
 
         for index in 0..128u64 {
@@ -7795,3 +7837,7 @@ mod scale_tests;
 #[cfg(test)]
 #[path = "state_machine_profile1_tests.rs"]
 mod profile1_tests;
+
+#[cfg(test)]
+#[path = "state_machine_am38_tests.rs"]
+mod am38_tests;

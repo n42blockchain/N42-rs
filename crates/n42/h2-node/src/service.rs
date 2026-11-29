@@ -6047,6 +6047,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return false;
             }
         };
+        // AM38 item 1: a verified QC delivered with a fetched block raises
+        // the lock (never lowers it; not persisted until durable, AM35).
+        if let Some(qc) = anchor.as_ref() {
+            self.adopt_fetched_qc(qc, "range reply");
+        }
         let breaks_link =
             self.catch_up.as_ref().and_then(|c| c.prev_hash).is_some_and(|prev| block.header.parent_hash != prev);
         if breaks_link && !verify && let Err(reason) = self.sync_anchor_of(&block.header) {
@@ -6988,6 +6993,29 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Err(format!("header QC view {} is past the header's view {}", wire.view, extra.view));
         }
         Ok(Some((alloy_primitives::keccak256(&extra.qc), wire)))
+    }
+
+    /// AM38 item 1 for a fetched block's header: its embedded QC, when it is
+    /// above the lock and verifies ([`Self::check_header_qc`], cached), raises
+    /// the lock. Anything else (no QC, lower, unknown set, invalid) changes
+    /// nothing here; the vote and import paths judge the block as before.
+    fn adopt_header_qc(&mut self, header: &Header) {
+        let Ok(Some((_, wire))) = self.header_qc_wire(header) else {
+            return;
+        };
+        if wire.view <= self.engine.locked_qc().view {
+            return;
+        }
+        if let Ok(Some(qc)) = self.check_header_qc(header) {
+            self.adopt_fetched_qc(&qc, "block by hash");
+        }
+    }
+
+    /// Raises the lock to a QC this node verified with its engine.
+    fn adopt_fetched_qc(&mut self, qc: &QuorumCertificate, road: &'static str) {
+        if self.engine.adopt_verified_qc(qc) {
+            debug!(target: "n42.h2.node", qc_view = qc.view, block = ?qc.block_hash, road, "a fetched block's QC raised the lock (AM38)");
+        }
     }
 
     /// What the mobile service needs of a committed block: its number and,
@@ -8239,6 +8267,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         match std::mem::replace(&mut c.commit_qc, CommitQcAsk::Answered) {
             CommitQcAsk::Verified { hash, number, qc } => {
+                // AM38 item 1, as for a range reply's header QC.
+                if self.engine.adopt_verified_qc(&qc) {
+                    debug!(target: "n42.h2.node", qc_view = qc.view, "commit_qc/1 QC raised the lock (AM38)");
+                }
+                let Some(c) = self.catch_up.as_mut() else {
+                    return false;
+                };
                 let mark = c.anchored.authenticated_to();
                 if let Some(named) = c.anchored.anchor(hash)
                     && mark.is_none_or(|mark| named >= mark)
@@ -8500,6 +8535,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.block_timestamps.insert(block_hash, header.timestamp).is_none() {
             self.block_numbers.insert(block_hash, header.number);
             self.block_headers.insert(block_hash, header.clone());
+            // AM38 item 6: the engine checks the header view against the
+            // proposal's (justify view, view]; only gov5's `N42H` layout
+            // carries one.
+            if let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&header.extra_data) {
+                self.engine.remember_header_view(block_hash, extra.view);
+            }
             // A commit decided before this header was held is checked now,
             // before anything votes for or imports the block.
             if let Some(qc) = self.unchecked_commits.remove(&block_hash)
@@ -8522,6 +8563,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 } else if let Err(err) = self.engine.header_known(block_hash, header.parent_hash) {
                     report_engine_error(&err, "header vote", &mut self.fatal);
                 }
+            }
+            // AM38 item 1: the header QC of a block this node asked for by
+            // hash raises the lock when it is higher and verifies.
+            if self.awaiting_bodies.contains(&block_hash) {
+                self.adopt_header_qc(header);
             }
             self.block_seen.insert(block_hash, std::time::Instant::now());
             self.timestamp_order.push(block_hash);

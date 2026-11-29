@@ -20,6 +20,8 @@ Byte-exact contracts: compare by SHA-256 of the raw bytes, never edit. Checked b
 | `aeeb8357911471bdc83755bbb231aa6bf86deeb284d9d9618b3105e1b53d2060` | `V5/header_validity.json` |
 | `f6bb6bdcd2b59cc10217c93e35995f7a850558b28516be0a6da47b78ecc0ef9c` | `V10/README.md` |
 | `bb935460b48c74594962fbeaf5aed13cce6e069611db348b3ecfe05c6b8930b5` | `V10/eip7708_transfer_logs.json` |
+| `15e93e2b1ff4d5df15e7f3195876a5ee61afdad9d6e14f7c2a36c96572cfa4ef` | `V11/README.md` |
+| `585878b7d697e0b4434c9b425cc3f14d2ecc8738911930b7544fcbc6193039ee` | `V11/osaka_amsterdam.json` |
 
 V5 (header validity: B4, B9, B13, B14, A23; gov5's `TestProfile1VectorV5`) was copied unchanged
 from the same directory on 2026-11-24. It runs on V1's `genesis_8s.json` itself plus its
@@ -34,3 +36,19 @@ V10 (EIP-7708 ETH transfer logs with EIP-8246 SELFDESTRUCT; gov5's `TestProfile1
 `n42_engine_types::profile1_v10` (`v10_*`): the eight cases executed in order by the stock
 import, each compared with gov5's receiptsRoot (B7), QMDB state root, per-transaction status,
 cumulative gas and receipt logs (address, topics, data, order), and the `postState` accounts.
+
+V11 (the Osaka/Amsterdam execution set: EIP-7823/7883 MODEXP, EIP-7951 P256VERIFY, EIP-7939 CLZ,
+EIP-8024 DUPN/SWAPN/EXCHANGE, EIP-7843 SLOTNUM, EIP-8038 access costs, EIP-8246 SELFDESTRUCT, an
+EIP-6110 deposit request, EIP-8037 transaction gas limits; gov5's `TestProfile1VectorV11`,
+`internal/profile1_v11_test.go`) was copied unchanged from gov5 main d9e57818
+(`internal/testdata/profile1/vectors/V11/`) on 2026-11-28. It runs on `genesis_8s.json` plus its
+`allocAdditions` (base64 code), with each header's `slotNumber` (AM1). Checked by
+`n42_engine_types::profile1_v11` (`v11_*`): the ten blocks executed in order by the stock import,
+each compared with gov5's receiptsRoot, QMDB state root, per-transaction status, gas used,
+cumulative gas and logs, the EIP-7685 requests and requestsHash, `postStorage` and `postState`;
+the prober's `expect` lines on this node's own logs; the two `refusals` as block 11; and every
+`depositLogLayouts` entry emitted at the deposit address through the import, whose verdict must be
+EIP-6110's (it is for all four; gov5 accepts two of the invalid ones). One divergence, on gov5's
+side: its genesis QMDB root leaves out the alloc's storage (`readPlainStateForQMDB` skips the
+52-byte plain storage keys its writer produces), so `v11_genesis_root` is ignored and the forest
+is seeded as gov5 seeds it; every block root after that matches.

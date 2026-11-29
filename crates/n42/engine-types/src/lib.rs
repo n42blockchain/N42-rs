@@ -117,4 +117,6 @@ mod profile1_v5;
 #[cfg(test)]
 mod profile1_v10;
 #[cfg(test)]
+mod profile1_v11;
+#[cfg(test)]
 mod profile1_node_paths;

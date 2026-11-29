@@ -66,6 +66,10 @@ url.workspace = true
 # bit-identical to the software backend, several times faster.
 default = ["asm-keccak"]
 asm-keccak = ["alloy-primitives/asm-keccak"]
+# TEST ONLY: the equivocation injector (`test_equivocate`, h2_validator's
+# --test-equivocate). Never in a release build: the AM37 test validator is
+# `cargo build --release -p n42-h2-node --example h2_validator --features test-hooks`.
+test-hooks = ["n42-h2-consensus/test-hooks"]
 
 [lints]
 workspace = true

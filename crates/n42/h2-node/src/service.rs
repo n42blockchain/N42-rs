@@ -771,7 +771,9 @@ pub struct H2Service<E> {
     /// one is given ([`Self::with_equivocation_log`]).
     equivocations: crate::equivocations::EquivocationLog,
     /// TEST ONLY: the deliberate equivocation this node commits
-    /// ([`crate::test_equivocate`]); `None` on every real node.
+    /// ([`crate::test_equivocate`]); `None` on every real node, absent from
+    /// a build without the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
     test_equivocation: Option<crate::test_equivocate::TestEquivocation>,
     /// Blocks already counted in `n42_blocks_refused_total`, so one block
     /// refused on several paths counts once (cleared when large).
@@ -2171,6 +2173,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             vote_log_failures_exported: 0,
             tcs_formed_exported: 0,
             equivocations: crate::equivocations::EquivocationLog::in_memory(),
+            #[cfg(feature = "test-hooks")]
             test_equivocation: None,
             refused_blocks: std::collections::HashSet::new(),
             checkpoint_failures: 0,
@@ -2200,6 +2203,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// TEST ONLY: makes this node equivocate as `config` says
     /// ([`crate::test_equivocate`], `docs/P1_EQUIVOCATION_INJECTOR.md`).
     /// Refused on a chain outside [`crate::test_equivocate::TEST_CHAIN_IDS`].
+    #[cfg(feature = "test-hooks")]
     pub fn with_test_equivocation(
         mut self,
         config: crate::test_equivocate::TestEquivocation,
@@ -2220,6 +2224,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// the same way (`target` for a vote to the leader, else to everyone).
     /// gov5's standard transport has no per-peer consensus send, so a twin
     /// proposal reaches every peer, after the real one.
+    #[cfg(feature = "test-hooks")]
     fn inject_equivocation(
         &mut self,
         target: Option<u32>,
@@ -4311,15 +4316,19 @@ impl<E: ExecutionLayer> H2Service<E> {
             // out. Treating these differently would mean inventing a channel
             // gov5 does not have.
             EngineOutput::BroadcastMessage(message) => {
+                #[cfg(feature = "test-hooks")]
                 let injected = self.test_equivocation.is_some().then(|| message.clone());
                 self.publish(message, events);
+                #[cfg(feature = "test-hooks")]
                 if let Some(message) = injected {
                     self.inject_equivocation(None, &message, events);
                 }
             }
             EngineOutput::SendToValidator(target, message) => {
+                #[cfg(feature = "test-hooks")]
                 let injected = self.test_equivocation.is_some().then(|| message.clone());
                 self.send_to_validator(target, message, events);
+                #[cfg(feature = "test-hooks")]
                 if let Some(message) = injected {
                     self.inject_equivocation(Some(target), &message, events);
                 }

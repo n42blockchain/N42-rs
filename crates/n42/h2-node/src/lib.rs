@@ -30,6 +30,7 @@ pub mod straggler;
 pub mod sync_anchor;
 pub mod sync_pipeline;
 pub mod sync_safety;
+#[cfg(feature = "test-hooks")]
 pub mod test_equivocate;
 pub mod tx_source;
 

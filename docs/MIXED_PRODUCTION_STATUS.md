@@ -703,6 +703,31 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
   round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.
 
+### v1.3 scope freeze (2026-11-29, n42-58 by delegation; the owner asked that closure follow the paper and do only what is necessary)
+
+KEEP for v1.3 (required by the paper, or bug fixes):
+- E7a: no vote in v after one's own Timeout(v). In the paper, a party that times out leaves the view.
+- A3 quorum text: q = n − f.
+- AM42 items 1, 3, 4 and 5, with the timer reset and the (a)/(b)/(c) entry order. They fix real bugs (a future block
+  never re-checked, an own Timeout dropped, a stale back-off) and restore the paper's view-entry behaviour.
+- AM43, interim only: an operator floor, or abstain; a partial journal store is refused. The paper assumes honest
+  parties keep their state; a wiped node is outside the model, so the operator restores its floor.
+- AM39, AM40, AM41, including the offline rollback/write guards already written.
+
+DEFERRED to v1.4 (no code now):
+- AM42 item 2's periodic re-broadcast, and the `/rpc/consensus_msg/1/ssz_snappy` transport (V13). The entry
+  announce already carries the bound.
+- AM43's nonce-signed status extension (V14).
+- The B7 late-timeout variant.
+- B10 and group E.
+
+Matrix to close v1.3:
+- mxa3r, A1-dep and D-catchup.
+- One B7 round on chain 1144 with an AM39 genesis.
+- One C leg: the AM38 hidden lock, all-rs leg R, plus one mixed leg if the identify-private knobs are merged.
+- The closing mixed AM37 round on the three final mains, with E7a, AM42 and AM43-interim.
+Performance work (catch-up 2b/2c, the catch-up pool, explorer RPC) continues but does not gate v1.3.
+
 ### mxd2 — D2 set-change refusal + D1b rotating boundary leaders (2026-11-29 09:30-10:23 EST, PASSED)
 
 Layout: rs {1,2}, gov5 {0}, n42-26 {3,4}; genesis-mxd2 (sha256 b0b98f4b…, epochLength 21, so the epoch-boundary
@@ -726,6 +751,23 @@ Each kill cost one view: gaps of 32 s at blocks 41, 80, 119, 158, 197 (= slot 8 
 bound; a TC moved past the dead leader's view each time), no other gap > 8 s after startup, 0 refusals on gov5 and rs.
 Per leader: gov5 92 blocks 199.9 tx/block, rs v1 88 (killed 5x) 198.0, rs v2 92 238.7, n42-26 v3 92 202.0, v4 92 203.6.
 Receipts 0 missing of 86,343 (19,737 excluded: txs sent to member 1 in its kill windows and later txs of those senders).
+
+### mxa3r — A3 rerun (2026-11-29 10:45-11:41 EST, PASSED; closes the mxa3 VOID)
+
+gov5 {0}, rs {1,2,4}, n42-26 {3}; 5 validators, epochLength 10800; rs members pinned to CPUs 192-226,228-255 (227 and
+99 excluded). Load: 30 tx/s sharded over all five RPCs.
+- Headers 0..389 equal on all five members (n42-58 compared all five dumps). Block 389 =
+  0xb52051b5813a3d56026c9c7f6085d48f4d16b7653d07bfe1f6ba5f6d051df18d. The rs headers tsv sha256 is c7afb1ba3a53f4e9.
+- txhash: 84,622/84,622 on members 1-4. gov5's RPC had gone down after HEADERS_DONE before the check ran, which is
+  why the newer runners check before HEADERS_DONE. Receipts: 0 missing of 66,214 counted. requestsHash empty on
+  0..389. 0 refusals, no halt.
+- Kills:
+  | Kill | Down | Head after the first answer |
+  |---|---|---|
+  | gov5 (T0+32m) | 12 s | 0 s |
+  | rs whole client (T0+38m) | 10 s | 0 s |
+  | n42-26 (T0+44m) | 10 s | 21 s (2 blocks pulled) |
+- Fleet head gaps 31 / 15 / 31 s, all within 32 s.
 
 ### mxa3 — A3 (2026-11-29 07:00-07:56 EST, VOID: item 17)
 

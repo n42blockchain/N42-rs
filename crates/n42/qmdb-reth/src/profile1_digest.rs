@@ -247,6 +247,12 @@ const HEADER_KEYS: &[&str] = &[
     "baseFeePerGas",
     "excessBlobGas",
     "blobGasUsed",
+    "stateRoot",
+    "transactionsTrie",
+    "receiptTrie",
+    "hash",
+    "miners",
+    "slotNumber",
 ];
 
 /// An alloc account's fields.
@@ -590,6 +596,29 @@ pub fn check_stored_genesis(genesis: &Genesis, stored_extra_data: &[u8]) -> Resu
     check_extra_data(stored_extra_data, digest)
 }
 
+/// The full start-up check of the stored genesis header (AM39), run once the
+/// database is open and before the engine and RPC start: on a profile-1
+/// chain the stored header 0 hashes to the genesis hash of the running
+/// config, and its `extraData` is that config's `configDigest`.
+pub fn check_stored_genesis_header(
+    genesis: &Genesis,
+    stored_hash: B256,
+    stored_extra_data: &[u8],
+    config_genesis_hash: B256,
+) -> Result<(), Profile1Error> {
+    if !crate::profile1::is_profile1(genesis) {
+        return Ok(());
+    }
+    check_stored_genesis(genesis, stored_extra_data)?;
+    if stored_hash != config_genesis_hash {
+        return Err(invalid(
+            "genesis",
+            format!("the stored header 0 hashes to {stored_hash}, not this config's genesis {config_genesis_hash} (AM39)"),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +701,20 @@ mod tests {
         let spec = parse(&am39_dir().join("genesis-mxa1-am39.json")).unwrap_or_else(|e| panic!("mxa1-am39: {e:#}"));
         check_genesis_config_digest(&spec.genesis).expect("the digest is the extraData");
         check_stored_genesis(&spec.genesis, &spec.genesis_header().extra_data).expect("stored header");
+        // The start-up check of header 0 (main.rs, on_component_initialized).
+        let header = spec.genesis_header();
+        check_stored_genesis_header(&spec.genesis, spec.genesis_hash(), &header.extra_data, spec.genesis_hash())
+            .expect("the stored header of this config");
+        let err = check_stored_genesis_header(&spec.genesis, empty.genesis_hash(), &header.extra_data, spec.genesis_hash())
+            .expect_err("another stored genesis");
+        assert!(err.to_string().contains("not this config's genesis"), "{err}");
+        let err = check_stored_genesis_header(&spec.genesis, spec.genesis_hash(), &[], spec.genesis_hash())
+            .expect_err("an empty stored extraData");
+        assert!(err.to_string().contains("got 0 bytes"), "{err}");
+        let mxd1 = parse(&am39_dir().join("genesis-mxd1.json")).expect("mxd1 loads");
+        let err = check_stored_genesis_header(&mxd1.genesis, spec.genesis_hash(), &header.extra_data, spec.genesis_hash())
+            .expect_err("a stored header of another config");
+        assert!(err.to_string().contains("is not the configDigest"), "{err}");
         assert_eq!(
             spec.genesis_header().extra_data.as_ref(),
             "0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358".parse::<B256>().expect("hash").as_slice()
@@ -852,6 +895,9 @@ mod tests {
         });
         case_variant(&|json| {
             json["ExtraData"] = Value::String("0x".into());
+        });
+        case_variant(&|json| {
+            json["StateRoot"] = Value::String(format!("0x{}", "0".repeat(64)));
         });
         // A case variant of n42Profile cannot step around the profile.
         case_variant(&|json| {

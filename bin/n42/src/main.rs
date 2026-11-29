@@ -190,6 +190,20 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // AM39: on a profile-1 chain the genesis extraData must be the
+    // configDigest of its config. `init`, `init-state` and every `node`
+    // start refuse anything else (an empty extraData included) here, before
+    // any datadir is opened; the parser above already refused a non-empty
+    // wrong one. A started node also checks the stored genesis header.
+    if matches!(
+        cli.command,
+        n42::cli::Commands::Init(_) | n42::cli::Commands::InitState(_) | n42::cli::Commands::Node(_)
+    ) && let Some(spec) = cli.command.chain_spec()
+        && let Err(err) = n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&spec.genesis)
+    {
+        eprintln!("error: profile-1 genesis refused: {err}");
+        std::process::exit(2);
+    }
     // `init` on a profile-1 chain writes the genesis as the node stores it:
     // reth's `init` runs on Ethereum's node types, whose header has no
     // element 24, so the stored genesis would lack the zero
@@ -389,6 +403,20 @@ fn main() {
                 // must not be permanently marked invalid while it is loading.
                 .on_component_initialized(move |node| {
                     use reth_provider::ChainSpecProvider;
+                    // AM39: the stored genesis header's extraData is the
+                    // configDigest of this chain's config (profile 1 only).
+                    {
+                        use reth_provider::HeaderProvider;
+                        let genesis = node.provider.chain_spec().genesis().clone();
+                        if reth_chainspec::qmdb::is_profile1(&genesis) {
+                            let stored = node
+                                .provider
+                                .header_by_number(0)?
+                                .ok_or_else(|| eyre::eyre!("profile-1 genesis refused: no stored genesis header"))?;
+                            n42_qmdb_reth::profile1_digest::check_stored_genesis(&genesis, &stored.extra_data)
+                                .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
+                        }
+                    }
                     if let Some(qmdb) = &qmdb_before_launch {
                         let durable_provider = node.provider.clone();
                         qmdb.set_durable_head_reader(move || {

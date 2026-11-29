@@ -692,3 +692,19 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
   1..388: gov5 v0 24.3 tx/block, rs v1 86.9, rs v2 62.4, n42-26 v3 77.6, n42-26 v4 24.2. These are under the
   round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.
+
+### mxa2 — A2 (2026-11-29 05:45-06:41 EST, PASSED)
+
+Layout gov5 {0} (candidate 3c27b811), n42-rs {2} (224cc4bd3), n42-26 {1, 3, 4} (865ac27); genesis-mxa2.json
+(sha256 baa603513d239041…, hash 0x5652484b…cd3e). First round on the sharded load: 30 tx/s, 8 disjoint senders
+per RPC.
+
+- Headers 0..389 equal on all five members (rs node2, gov5 node0, n42-26 v1/v3/v4), 0 mismatches; requestsHash =
+  sha256("") on 1..389; 0 refusals.
+- Kills: gov5 06:17:01 (no-stall) one 32 s gap = slot + one timeout; rs member 2 06:23 (no-stall, 4 left) no gap
+  over 8 s; n42-26 {1,3,4} 06:29:00 (stall) measured restart 11 s, resumed at +40 s <= 11 + 24 + 8 = 43 s.
+- Included per leader: gov5 v0 200.9 tx/block, n42-26 v1 198.7, v3 195.3, v4 199.5, rs v2 317.3 (offer ~240 per
+  slot; rs sweeps what the others leave). The A1 gov5 low share was the gap pattern.
+- Receipts: 88,080 sent, 1,627 missing (1.85%): ~280 sent to rs :20142 at T0+38-40 min (the killed member's
+  in-memory pool), ~204 sent to n42-26 v4 at T0+48-50 min (the last two minutes, not yet included at the check).
+- RPC note: `eth_estimateGas` of a new-account transfer is 204,600 on gov5, 207,391 on n42-rs and n42-26.

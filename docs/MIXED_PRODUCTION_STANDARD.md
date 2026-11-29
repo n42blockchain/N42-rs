@@ -1164,14 +1164,15 @@ Case shape (each client, all members of the set run that client, under load):
    (a transient rate-limit or retry is fine; a member retrying without backoff is a failure), and the header dump of
    every member, the lagging one included, is equal.
 
-6. B1 under recovery (2026-11-28, from n42-rs's AM37 leg; gov5's existing rule, main 5ddf409d header_profile.go
+6. B1 under recovery (2026-11-28, ADOPTED by the owner the same evening; from n42-rs's AM37 leg; gov5's existing rule, main 5ddf409d header_profile.go
    checkProfile1QC): B1's "the QC names an ancestor" refuses only on a positive contradiction: a block stored
    locally at the QC block's height with a different hash, or the parent walk passing below that height without
    meeting it. A gap in local history (an ancestor this node does not hold) is undecided: the block is kept and the
    missing ancestor fetched by hash, never refused and never counted against the peer. After a whole-set restart the
    set may legitimately extend a lock only one member held (its timeout carries the PrepareQC); members without that
    block must fetch it.
-7. Recovery of a replayed lock (proposed for AM35, 2026-11-28; n42-26's rule, n42-rs adopting): a journalled block
+7. Recovery of a replayed lock (2026-11-28, ADOPTED by the owner the same evening as an AM35 recovery rule; n42-26's
+   rule, n42-rs implements it since main 5d2fbc2c9; gov5's conformance answer pending): a journalled block
    above the restored committed block (an uncommitted lock) is re-imported but not made canonical (no forkchoice to
    it) until it is committed; the head stays at the committed block, so a committed sibling at the lock's height
    imports as a normal child.

@@ -135,6 +135,28 @@ yamux keepalive, so its connections survive any blackhole; gov5's die after abou
 silence. Unprivileged network namespaces (which would make the bypass impossible) are blocked
 on this host (`kernel.apparmor_restrict_unprivileged_userns = 1`).
 
+### Running members behind the proxy, per client
+
+**gov5** (feat/p2p-identify-private ae88fd28; on gov5 main after A1-dep):
+- Start every gov5 node with `--p2p.identify-private --p2p.no-discovery`.
+- Give exactly one `--p2p.peer /ip4/<proxy-ip>/tcp/<proxy port for that peer>/p2p/<peer-id>` per peer ID. gov5
+  takes the union of all `--p2p.peer` entries for one ID, so list only the proxy address.
+- Never put a peer's real listen port in any node's arguments. Real ports appear only as the proxy's upstreams.
+- Use no bootstrap ENRs: they carry real IPs and ports. A plain multiaddr in `--p2p.bootstrap-node` is ignored
+  anyway.
+- What the option does:
+  - The node announces no listen or observed addresses in identify, identify-push or the signed peer record.
+  - The peerstore keeps only configured addresses (permanent TTL) and drops learned ones (identify, dial hints,
+    gossipsub PX). discv5 is off.
+  - Redials after a yamux keepalive close go through the proxy; a gov5 test checks this with a TCP forwarder.
+  - Unconfigured inbound peers can still connect, but they are never dialled back.
+
+**n42-rs**: set `N42_H2_IDENTIFY_PRIVATE=1`, and point every static peer (`--peer`, `P1_EXTRA_PEERS`) at the proxy
+address.
+
+**n42-26**: pending its announce-no-listen-address knob (requested 2026-11-29). Until it lands, a leg with an n42-26
+member can be bypassed; `BYPASS` lines in `events.tsv` void it.
+
 ## Why Python
 
 Devnet traffic is a few messages per 8 s (or 250 ms) slot with blocks under a few MB. The

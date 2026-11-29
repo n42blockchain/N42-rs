@@ -32,7 +32,16 @@ voting honestly for the real block.
 
 ## Switches and guards
 
-All three are required, or the validator does not start:
+The injector is compiled only into a `test-hooks` build; a default (release, maxperf,
+profiling) build has no injector code, and it refuses to start when the flag or the variable is
+given. Build the test binaries with:
+
+```bash
+cargo build --release -p n42-h2-node --example h2_validator --features test-hooks
+cargo build --release -p n42 --features test-hooks   # the QMDB mislabel injector (AM37)
+```
+
+In a `test-hooks` build all three are required, or the validator does not start:
 
 1. `N42_TEST_EQUIVOCATE=<kind>:<when>`: `<kind>` is `vote`, `commit_vote` or `proposal`;
    `<when>` is a view number (`vote:40`) or `every-<n>`, meaning every view divisible by n
@@ -40,9 +49,9 @@ All three are required, or the validator does not start:
 2. The CLI flag `--test-equivocate`. Setting either one without the other is an error at
    startup, so a member that is only half configured cannot run as an honest member without
    anyone noticing.
-3. The chain id must be one of 1143 (dev), 1144 (the profile-1 chain the mixed rounds run;
-   no public network uses it), 1337 or 31337. Any other id is refused, including 94, 95,
-   1142 and Ethereum's.
+3. The chain id must be one of 1143 (dev), 1337, 31337, or 4242 (the id a profile-1 genesis
+   built for an injection round carries). Any other id is refused, including 1144 (the
+   standard profile-1 chain), 94, 95, 1142 and Ethereum's.
 
 At startup it writes a `!!!` banner to stderr (`TEST EQUIVOCATION INJECTOR ON: ... this
 validator WILL sign conflicting messages`) and logs an `ERROR` line from `n42.h2.node`.

@@ -44,8 +44,9 @@
 #                         (refused ones stop the member at start-up, which is loud)
 #   P1_TEST_QMDB_MISLABEL=<member>:<block>  TEST ONLY: that member's EL files that
 #                         block's QMDB root with one bit flipped, once (N42_TEST_QMDB_MISLABEL_AT
-#                         + --test-qmdb-mislabel, set after the N42_* clean-out; test chains
-#                         only). The member must stop, restart and rejoin
+#                         + --test-qmdb-mislabel, set after the N42_* clean-out). Needs an n42
+#                         built with --features test-hooks and a genesis with chainId 4242
+#                         (1144 is refused). The member must stop, restart and rejoin
 #   P1_LOAD=<tx/s>        `up` also starts `load` at that rate for P1_LOAD_SECONDS (3600)
 #                         (P1_LOAD_MEMBERS, default the running ones of P1_MEMBERS)
 #   P1_LOAD_TOOL=gov5     gov5's gate-3 load_core.py (P1_LOAD_PY; funds its senders from the

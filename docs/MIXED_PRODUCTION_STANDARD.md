@@ -1033,6 +1033,13 @@ timeouts sum to 456 s; the recorded 464 s gap includes the block interval.
      that is not part of the wire contract.
 5. **Receipts root (V2).** A plain value transfer's receipt carries the EIP-7708 transfer log from
    `0xff…fe` on the forks where EIP-7708 is active. Every client's receipts root includes it; V2 pins the bytes.
+   EIP-7708's two text gaps are read as gov5 reads them (V10, gov5 6339fe38; equal on all three clients 2026-11-28):
+   (a) a creation transaction with value has no `to`, so R1 does not name it; it executes as a CREATE of the
+   transaction's contract and R4 applies: one log, from the sender to the created address; (b) a log belongs to its
+   frame: a reverted transaction or a rolled-back inner call drops its transfer logs with its value transfers. Under
+   EIP-8246 SELFDESTRUCT never burns, so there is no burn log: to self it moves nothing and logs nothing; an account
+   created in the same transaction is reduced at transaction end to a balance-only account (nonce 0, no code, no
+   storage). V10 pins the bytes; transfers to a precompile, the system address and the coinbase are not covered yet.
 6. **Late messages (E15).** A conflicting pair split across the view boundary must still be proven. A leader keeps
    the R1 votes and commit votes of views it led, and every node keeps the proposals, for at least the last 3
    views. Each is verified only when it conflicts with a recorded one. Found by the n42-rs injector; gov5,

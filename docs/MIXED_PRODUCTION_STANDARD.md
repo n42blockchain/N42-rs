@@ -1321,3 +1321,99 @@ can take the maximum from it.
 Gate: each CHANGE closes with a targeted test; items 1-3 together with a mixed round in which one member is
 made to hold a lock no other member saw (kill-on-PrepareQC-receipt of the other members' links via the matrix
 proxy) and the set must commit within two views of the heal.
+
+## Amendment AM39 (2026-11-29, standard owner by delegation; v1.3 item 12): the consensus configuration is bound into the genesis hash
+
+Decision record: `/data/n42-build/audit-notes/AM39-AM40-decisions.md` (coordinator, owner-delegated; paper basis
+HotStuff-2, eprint 2023/397: safety and liveness assume one protocol instance, so a configuration mismatch is
+excluded by construction, not detected after the fact).
+
+Problem. No field of `config` (validators, leaderTenure, epochLength, timeouts, blockIntervalMs, committeePool,
+forks, reward) enters the genesis header (A6: `extraData` empty, `stateRoot` = alloc only). Two peers on
+different values share chainId, genesis hash, fork digest and signing domain (A1, E10), connect, and split only
+when the value first matters (the mxd1/mxd2 cuts, epochLength 20 and 21, had one genesis hash).
+
+Rule.
+1. Genesis `extraData` = `configDigest` (32 bytes), with
+   `configDigest = keccak256("N42P1CFG" ‖ version ‖ fields)`, version `0x01`, fields in the table below.
+   This replaces A6's "`extraData` empty" and §5's `"extraData": "0x"`.
+2. A client computes the digest from the `config` it parsed (values, not file text) and refuses to start when
+   `extraData` differs (new P4 refusal case). Since the genesis hash covers `extraData`, the fork digest
+   (`genesisHash[0:4]`), the status handshake and every signature domain (E10 `chainId ‖ genesisHash`) bind the
+   configuration: a peer on another configuration fails the handshake and none of its signatures verify.
+3. Local knobs (A21) are not in `config` and stay out. 32 bytes is below the 96-byte seal-strip threshold;
+   block 0 carries no seal. No other protocol change.
+
+Encoding (version 1). Integers are big-endian at the stated width; JSON numbers and hex/decimal strings
+denote the same integer; `bool` is one byte 0/1; `str` is a one-byte length then ASCII; byte fields are raw at
+their fixed length (a wrong length refuses the genesis). Every key of the P4 closed list is encoded; an absent
+optional key would be encoded as the default the client uses, but Profile 1 has none (every key below is
+mandatory).
+
+| # | Field | Encoding |
+|---|---|---|
+| 0 | magic `"N42P1CFG"` | 8 bytes ASCII |
+| 1 | version | u8 = 1 |
+| 2 | `chainId` | u64 |
+| 3 | `n42Profile` | u8 |
+| 4-14 | `homesteadBlock`, `eip150Block`, `eip155Block`, `eip158Block`, `byzantiumBlock`, `constantinopleBlock`, `petersburgBlock`, `istanbulBlock`, `berlinBlock`, `londonBlock`, `mergeNetsplitBlock` | u64 each, in this order |
+| 15 | `terminalTotalDifficulty` | u256 |
+| 16 | `terminalTotalDifficultyPassed` | bool |
+| 17-21 | `shanghaiTime`, `cancunTime`, `pragueTime`, `osakaTime`, `amsterdamTime` | u64 each, in this order |
+| 22 | `blobSchedule` | exactly the keys `cancun`, `prague`, `osaka` (any other key refuses), in this order, each `target` u64 ‖ `max` u64 ‖ `baseFeeUpdateFraction` u64 |
+| 23 | `consensus` | str (`"hotstuff"`) |
+| 24 | `stateScheme` | str (`"qmdb"`) |
+| 25 | `hotstuff.validators` | u16 count ‖ count × (`address` 20 bytes ‖ `blsKey` 48 bytes, compressed G1 as written), list order |
+| 26-33 | `hotstuff.leaderTenure`, `baseTimeoutMs`, `maxTimeoutMs`, `blockIntervalMs`, `epochLength`, `deferredExecutionDepth`, `gasLimit`, `maxBlockBytes` | u64 each, in this order |
+| 34 | `hotstuff.committeePool` | `seedHex` 32 bytes ‖ `poolSize` u64 ‖ `committeeSize` u64 ‖ `rampBlocks` u64 |
+| 35 | `hotstuff.devBlockReward` | u256 (wei) |
+| 36 | `hotstuff.devFaucetAddress` | 20 bytes |
+
+A key added to the closed list later (a new fork time, a new hotstuff parameter) is appended and bumps the version;
+the version is part of the digest, so a client that does not know a version refuses the genesis (P4).
+
+Reference: `scripts/p1-config-digest.py <genesis> [--check]` (pure Python, keccak included, checked against the
+empty-string and "abc" digests). On the current matrix geneses (5 validators, `extraData` still empty) the
+encoding is 779 bytes and the digests are distinct: mxa1 `0x062330ca…a358`, mxd1 (epochLength 20)
+`0x133acd14…fb8e`, mxd2 (epochLength 21) `0x9d4cddff…f8d3`.
+
+Vector and schedule. New vector V12: the encoding and digest of the standard genesis and of variants that each
+change one field, and refused geneses (empty `extraData`, a digest of another configuration, an unknown version,
+a `blobSchedule` with an extra key). Every Profile-1 genesis hash moves: V1/V8 and the matrix geneses are
+regenerated **after the current matrix** (no genesis change mid-matrix), then one mixed round. Until then the
+interim rule of v1.3 item 12 holds: every client checks the genesis file sha256 and logs the parsed epochLength.
+Rejected: a digest in the status handshake only (checks direct peers only, binds no signature, QC or fetched
+block, and needs a new wire field); a new signing-domain field (changes every message, same binding as above).
+
+## Amendment AM40 (2026-11-29, standard owner by delegation; v1.3 item 8): Profile 1 keeps the genesis set; set changes move to Profile 2
+
+Decision record: `/data/n42-build/audit-notes/AM39-AM40-decisions.md`.
+
+Problem. E2 stages a set change "when committed" and activates it at the next epoch boundary view, with
+`changesHash` zero (AM5: no signature covers the set). Two further gaps:
+1. "Committed before boundary b" is not decidable by every node: a CommitQC can exist, be withheld by a faulty
+   leader and be revealed after b, so honest nodes can verify view-b certificates against different sets.
+2. The paper's quorum intersection (any two 2t+1 subsets of one set of n parties share an honest party) holds
+   within one set. Certificates of an old and a new set need not intersect, so a lock formed under the old set
+   does not constrain the new one; switching at a point that is not already final is unsafe.
+
+Rule.
+1. **Profile 1 keeps the genesis validator set permanently.** AM5 is final for Profile 1. The reconfiguration
+   entry points stay refusals (the D2 refusal paths of each client). Matrix round D3 (a real add/remove) is
+   dropped from v1.3.
+2. **Set changes are a Profile-2 feature**, specified as a standard amendment with a vector and a mixed round
+   before any code, in the direction of epoch change by commit (the DiemBFT/Aptos pattern):
+   - a change is carried in a block B as the FULL next set (not a delta), with policy checks (n' ≥ 4, proof of
+     possession for every new BLS key, one pending change at a time);
+   - `changesHash` = keccak256 of the canonical set encoding; the proposal and commit signature payloads already
+     carry it (E10), so the QC on B binds the set;
+   - after B, the old set extends B only with blocks carrying no transactions and no change, until B commits;
+   - the CommitQC on B is the epoch-change proof. The new set starts epoch e+1 from B as its genesis, with no
+     lock or QC carried across. A node still in epoch e that sees an epoch-(e+1) message fetches the proof and
+     switches; nodes switch at different times without disagreeing on the set;
+   - activation is defined by the chain (B committed), never by a view number or a local clock; the epoch
+     number enters the signing domain, so no certificate verifies in the wrong epoch.
+   Why: the switch point is final under the old set's safety, so no lock has to intersect across sets (gap 2),
+   and gap 1 disappears because switching needs a proof object, not a timing fact.
+3. The fixed-length view epochs of A18 (leader schedule, committee pool, the AM32 clamp) are unchanged. The
+   Profile-2 amendment must either keep them separate from the set epochs or merge the two, and say which.

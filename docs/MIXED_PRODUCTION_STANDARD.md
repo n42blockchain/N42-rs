@@ -1554,7 +1554,7 @@ silence grows with every missed view, so rejoining after a long catch-up cost on
 Current behaviour (to be filled in by each client): gov5 —; n42-26 —; n42-rs — (fix in progress on
 fix/joiner-standing-proposal-vote).
 
-## Amendment AM43 (2026-11-29, PROPOSED to the three clients; drafted by n42-rs by delegation from n42-58, from gov5's AM41 rollback audit): a validator without its consensus journal abstains
+## Amendment AM43 (2026-11-29, ADOPTED by n42-58 by delegation; drafted by n42-rs from gov5's AM41 rollback audit): a validator without its consensus journal takes a vote floor
 
 Finding: a validator whose consensus journal is gone (removed, reset by a tool, or a fresh datadir for a key that
 has signed before) restarts with no record of its votes. AM38 item 9's floor is read from that journal, so with no
@@ -1562,29 +1562,38 @@ journal the node has no floor and can vote twice in a view it already voted in. 
 symptom but not the test: a key whose whole datadir was wiped and is re-syncing from genesis has the same gap.
 
 Rule (applies whenever the node starts with no journal: no AM35 vote/lock record and no E7a timeout view):
-1. **Abstain.** The node casts no Round-1 vote and no CommitVote, sends no Timeout, and proposes nothing until it
-   holds a floor W, and afterwards it acts only in views strictly greater than W. It logs
-   `journal missing, abstaining until a certificate above <W0>` at start and `abstention over at view <W>` at the end.
-2. **The floor.** Let W0 be the highest certificate view (QC or TC, verified) that the node collects at start from
-   status replies or messages of at least n−f distinct members. W is the view of the first verified certificate the
-   node then observes with `W ≥ W0 + 2`.
-   Why +2: a correct node can have voted only in a view it entered through a certificate, so its last voted view
-   V ≤ C_max + 1, where C_max is the fleet's highest certificate. Every certificate at C_max has n−f signers, and
-   at least one correct signer is among any n−f members that reply. That signer is at view ≥ C_max and holds a
-   certificate ≥ C_max − 1, so W0 ≥ C_max − 1. Then W ≥ W0 + 2 ≥ C_max + 1 ≥ V, and acting only above W can never
-   repeat a vote. "+1 above the observed fleet view" is not enough when the replies lag by one view.
-3. **Refuse a damaged journal.** A start whose journal store exists but is unreadable, truncated or only partly
+1. **Collect W0.** W0 is the highest verified certificate view (QC or TC) carried in status replies or messages from
+   at least 2f+1 distinct members other than itself. That is n−f when n = 3f+1; with n = 5 and f = 1 it is 3 of the
+   other 4.
+2. **Vote floor.** From the start the node casts no Round-1 vote and no CommitVote in any view ≤ W0 + 2. It
+   proposes nothing until it holds W0.
+   Why +2: a correct node can only have voted in a view it entered through a certificate, so its last voted view
+   V ≤ C_max + 1, where C_max is the fleet's highest certificate. A certificate at C_max has n−f signers, at least
+   n−f−1 of them other than this node. Among the n−1 others, any 2f+1 responders therefore share at least
+   (2f+1) + (n−f−1) − (n−1) = f+1 members with those signers, so at least one correct signer replied. That signer is
+   at view ≥ C_max and holds a certificate ≥ C_max − 1. So W0 ≥ C_max − 1, and W0 + 2 ≥ C_max + 1 ≥ V.
+   (Checked by n42-58, including the case where the wiped node is itself one of the signers.)
+3. **Timeouts are allowed.** While under the floor the node MAY send Timeouts for any view ≥ W0. A Timeout does not
+   affect safety (E7a (b): a stale highQC costs views, never safety), and without it a fleet that needs this node
+   for quorum could never move past W0 + 2. E7a still applies: after its Timeout(v) the node casts no vote in v.
+4. **Persist the floor.** The node persists the floor W0 + 2 with its first journal write, before any message it
+   signs, so a crash during or right after this start resumes from that floor rather than collecting again. It
+   logs `journal missing, vote floor <W0+2> (W0 from <k> members)`.
+5. **Refuse a damaged journal.** A start whose journal store exists but is unreadable, truncated or only partly
    present (e.g. a checkpoint without its vote log, or the reverse in a way the client cannot reconcile) is refused,
    not treated as missing. Only an absent store, or an empty one that the client created itself, counts as "no
    journal".
-4. **How it composes with AM38 item 9.** With a journal, the floor is the persisted voted view per phase, as before.
-   Without one, the floor is W from rule 2. A node never takes the lower of the two. A node that writes its first
-   journal entry after the abstention persists W as its floor, so a crash during or right after the abstention
-   resumes from W rather than starting a fresh abstention.
+6. **How it composes with AM38 item 9.** With a journal, the floor is the persisted voted view per phase, as before.
+   Without one, the floor is W0 + 2. A node never takes the lower of the two.
 
-Cost: two to three views for a joiner or a wiped member. Gate: a unit test per client (journal removed, then a
-restart, then no message until W; a truncated journal refuses), plus one AM37 leg in which one member's journal
-is deleted between kill and restart.
+Liveness: if fewer than 2f+1 other members are reachable, the node waits for them. Its own Timeouts still go out from
+any view it knows to be ≥ W0. That needs more than f members to be down or amnesiac at once, which is outside the
+f-fault bound.
+
+Cost: about two views for a joiner or a wiped member. Gate: a unit test per client (journal removed, then a restart,
+then no vote at or below W0 + 2 but Timeouts sent; a truncated journal is refused), plus one AM37 leg in which one
+member's journal is deleted between kill and restart. That leg must show the fleet resuming within the stall bound,
+including when the deleted member is needed for quorum.
 
 Current behaviour: n42-rs treats a missing journal as fresh. ConsensusStore::load returns None and h2_validator
 starts with no floor, whether or not its chain is above genesis. A corrupt vote log or checkpoint is refused

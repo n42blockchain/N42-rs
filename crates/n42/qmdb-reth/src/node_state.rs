@@ -1863,6 +1863,13 @@ impl QmdbNodeState {
         }
     }
 
+    /// `forest` checking every block before it is persisted on a profile-1
+    /// chain (AM41), only small ones elsewhere.
+    fn with_persist_check(&self, mut forest: QmdbForest) -> QmdbForest {
+        forest.check_every_persist(reth_chainspec::qmdb::is_profile1(&self.inner.chain.genesis));
+        forest
+    }
+
     /// `forest` with the mislabel injector armed, if this state has one.
     #[cfg(feature = "test-hooks")]
     fn with_test_mislabel(&self, mut forest: QmdbForest) -> QmdbForest {
@@ -2844,7 +2851,7 @@ impl QmdbNodeState {
             if cursor.head == forest.head().1 {
                 self.inner.entry_compaction.note_logged(forest.head().0, cursor.next_slot);
             }
-            *guard = Some(self.with_test_mislabel(forest));
+            *guard = Some(self.with_test_mislabel(self.with_persist_check(forest)));
             if self.inner.entry_compaction.config().enabled {
                 self.spawn_entry_compaction();
             }
@@ -3103,7 +3110,7 @@ impl QmdbNodeState {
     /// The forest as the node's configuration wants it: the record
     /// retention (the entry file is handled by the initialisers).
     fn configured(&self, forest: QmdbForest) -> Result<QmdbForest, NodeStateError> {
-        Ok(self.with_test_mislabel(with_configured_retention(forest)))
+        Ok(self.with_test_mislabel(self.with_persist_check(with_configured_retention(forest))))
     }
 
     /// A portable snapshot's head and root against the header the caller

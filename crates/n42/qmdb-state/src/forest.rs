@@ -482,6 +482,9 @@ impl std::fmt::Debug for Released {
 /// Trees for recent blocks, keyed by block hash, over one shared tree.
 #[derive(Debug)]
 pub struct QmdbForest {
+    /// Whether every block is checked before its delta is persisted
+    /// ([`Self::check_every_persist`]; profile 1), not only small ones.
+    check_every_persist: bool,
     /// TEST ONLY: the mislabel injector, when armed
     /// ([`Self::arm_test_mislabel`], `crate::test_mislabel`).
     #[cfg(feature = "test-hooks")]
@@ -1197,7 +1200,17 @@ impl QmdbForest {
             poisoned: None,
             #[cfg(feature = "test-hooks")]
             test_mislabel: None,
+            check_every_persist: false,
         }
+    }
+
+    /// Checks the tree's root against the filed one before EVERY block's
+    /// delta is persisted, whatever its size (profile 1, AM41); off, only
+    /// blocks of at most [`FOREST_TRACE_SMALL_OPS`] operations are (a
+    /// fleet7/bench chain, until it is measured there). One root read is
+    /// about 1.7 ns per twig (`examples/root_check_bench.rs`).
+    pub const fn check_every_persist(&mut self, on: bool) {
+        self.check_every_persist = on;
     }
 
     /// TEST ONLY: arms the mislabel injector ([`crate::test_mislabel`]) on
@@ -2415,7 +2428,7 @@ impl QmdbForest {
         if self.tip != block || self.pending.is_some() || self.leased_at.is_some() {
             return Ok(());
         }
-        if !self.records.get(&block).is_some_and(|record| forest_trace(record.ops.len())) {
+        if !self.check_every_persist && !self.records.get(&block).is_some_and(|record| forest_trace(record.ops.len())) {
             return Ok(());
         }
         self.check_tree_at(block, "standing at a block about to be persisted")
@@ -3896,6 +3909,33 @@ mod tests {
         }
         assert!(forest.poisoned().is_some());
         assert!(forest.take_block_deltas(h(1), 0, h(2)).is_none());
+    }
+
+    /// A large block (more than [`FOREST_TRACE_SMALL_OPS`] operations) with
+    /// a wrong filed root: a profile-1 forest checks it before persisting
+    /// it; one with the default size gate does not.
+    #[test]
+    fn a_large_block_is_checked_before_persisting_only_on_a_profile_1_forest() {
+        for every in [true, false] {
+            let mut forest = QmdbForest::genesis(GENESIS, &changes(1)).unwrap();
+            forest.check_every_persist(every);
+            forest.apply(GENESIS, h(1), 1, &changes(2)).unwrap();
+            forest.set_canonical(h(1)).unwrap();
+            let prepared = forest.compute_operations(h(1), accounts(3, LARGE).ops()).unwrap();
+            assert!(prepared.ops.len() > FOREST_TRACE_SMALL_OPS);
+            let true_root = prepared.root;
+            forest.insert(h(2), 2, prepared).unwrap();
+            forest.records.get_mut(&h(2)).unwrap().root = flip_low_bit(true_root);
+            forest.set_canonical(h(2)).unwrap();
+            let persisted = forest.delta_since(0);
+            if every {
+                assert!(matches!(persisted, Err(StateError::MislabelledTree { got, .. }) if got == true_root), "{persisted:?}");
+                assert!(forest.poisoned().is_some());
+            } else {
+                assert!(persisted.is_ok(), "the size gate skips a large block off profile 1");
+                assert!(forest.poisoned().is_none());
+            }
+        }
     }
 
     /// The same moves on a healthy forest: no mismatch, no poison, and the

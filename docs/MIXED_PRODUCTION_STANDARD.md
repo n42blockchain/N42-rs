@@ -1612,19 +1612,27 @@ journal the node has no floor and can vote twice in a view it already voted in. 
 symptom but not the test: a key whose whole datadir was wiped and is re-syncing from genesis has the same gap.
 
 Rule (applies whenever the node starts with no journal: no AM35 vote/lock record and no E7a timeout view):
-1. **Collect W0.** A report from member m counts only if (i) it carries m's own signature over a view v_m (a
-   Timeout or a proposal) together with a valid QC or TC whose view is ≥ v_m − 1, and (ii) it reached this node
-   directly from m, after this node started. The carrier needs no wire change: it is either a gossip message on the
-   consensus topic whose propagation source (the transport-authenticated peer that delivered it to this node) is
-   m's configured peer, so m published it itself rather than relaying it; or an AM42 `consensus_msg` request
-   whose requesting peer is m's configured peer. In both cases the message must also pass the AM36 stale-view
-   check. The status reply carries no view or certificate in any of the three clients, so it is not a carrier. A copy relayed by someone else does not
-   count. W0 is the highest certificate view over counted reports from at least 2f+1 distinct other members. That
-   is n−f when n = 3f+1; with n = 5 and f = 1 it is 3 of the other 4.
-   Why the signature (from gov5's finding): a Timeout's signature does not cover its HighQC, so a relay could swap
-   in an older valid QC and lower W0. Why direct and after start: a correct member's older signed message, replayed
-   after the gossip seen-TTL, carries an old v_m and would lower W0 the same way. Faulty members can only raise W0,
-   which costs views and never safety.
+1. **Collect W0 (fresh signed status replies only).** W0 counts only replies to an optional status extension
+   (`/rpc/status/1/ssz_snappy`, an added optional field; a wire change in all three clients, rolled out per peer
+   like `consensus_msg`).
+   - The request carries a 32-byte random nonce chosen by this node after it started.
+   - The reply from member m carries m's current view v_m, its highest certificate (QC or TC, view ≥ v_m − 1),
+     and m's BLS signature, with its consensus key, over `"N42H2V4" ‖ "N42P1VIEW" ‖ nonce ‖ v_m (8 bytes BE)`.
+   - A reply counts only if the signature verifies for m's key, the nonce is this node's, and the certificate
+     verifies with view ≥ v_m − 1.
+   W0 is the highest certificate view over counted replies from at least 2f+1 distinct other members. That is
+   n−f when n = 3f+1; with n = 5 and f = 1 it is 3 of the other 4. Vector V14: a request nonce, a reply (v_m, the
+   certificate, the signature), the accept result, and refusals for a wrong nonce, a certificate below v_m − 1,
+   and another member's signature.
+   Why a nonce (gov5's and n42-58's findings, 2026-11-29): a Timeout's signature does not cover its HighQC, so a
+   relay can swap in an older QC. Worse, a correct member's OLD signed Timeout can be replayed to that member after
+   its seen-cache entry expires, and m then forwards it itself. Its AM36 check only refuses views below m's
+   committed view, which lags during a long stall, exactly when nodes restart. Neither gossip nor a pushed
+   message can tell "m said this now" from "m forwarded its own old message"; a signature over a fresh nonce can.
+   Faulty members can only raise W0, which costs views and never safety.
+   **Until a client implements this extension**, a journal-less validator votes only with an operator floor
+   (rule 7). Without one it sends Timeouts only and logs `journal missing, no floor source, abstaining`. That is
+   always safe, and fresh fleets pass `--consensus.vote-floor 0`.
 2. **Vote floor.** From the start the node casts no Round-1 vote and no CommitVote in any view ≤ W0 + 2. It
    proposes nothing at or below the floor either, and nothing at all until it holds W0.
    Why +2: a correct node can only have voted in a view it entered through a certificate, so its last voted view

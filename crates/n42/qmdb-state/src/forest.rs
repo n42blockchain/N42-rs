@@ -651,8 +651,17 @@ impl TreeLease {
         if !ops.is_sorted() {
             ops.sort();
         }
-        if forest_trace(ops.len()) {
-            self.check_base();
+        if forest_trace(ops.len())
+            && let Some((expected, got)) = self.check_base()
+        {
+            // Nothing applied: the forest poisons itself when the lease comes
+            // back with this error (`QmdbForest::return_tree`).
+            return Err(StateError::MislabelledTree {
+                block: self.parent,
+                expected,
+                got,
+                what: "a leased computation's base check".to_owned(),
+            });
         }
         let applied_at = std::time::Instant::now();
         let (root, undo, phases) = self.tree.apply_ops_recorded_phased_with(&ops, leaves)?;
@@ -1077,6 +1086,9 @@ impl QmdbForest {
                 // after it began writing leaves the tree part way into the
                 // block while `tip` still names the parent.
                 let err = self.poison_if_mutated(&format!("leased apply on parent {}", lease.parent), err);
+                if matches!(err, StateError::MislabelledTree { .. }) {
+                    self.poison(err.to_string());
+                }
                 self.apply_deferred_trim();
                 return Err(err);
             }
@@ -1496,7 +1508,7 @@ impl QmdbForest {
         let mut ops = changes.ops();
         ops.sort();
         if forest_trace(ops.len()) {
-            self.check_tree_at(parent, "standing at the parent of a block about to be computed");
+            self.check_tree_at(parent, "standing at the parent of a block about to be computed")?;
         }
         // Applied from the arena the record keeps: no clone of the block.
         let (root, undo) = match self.tree.apply_ops_recorded(&ops) {
@@ -1533,7 +1545,7 @@ impl QmdbForest {
             ops.sort();
         }
         if forest_trace(ops.len()) {
-            self.check_tree_at(parent, "standing at the parent of a block about to be computed");
+            self.check_tree_at(parent, "standing at the parent of a block about to be computed")?;
         }
         // Applied from the arena the record keeps: no clone of the block.
         let applied_at = std::time::Instant::now();
@@ -2188,7 +2200,7 @@ impl QmdbForest {
         };
         if self.tip == target {
             if pending_reverted.is_some() {
-                self.check_tree_at(target, "reverting the pending block");
+                self.check_tree_at(target, "reverting the pending block")?;
                 if self.records.get(&target).is_some_and(|record| forest_trace(record.ops.len())) {
                     tracing::info!(
                         target: "n42.qmdb",
@@ -2248,7 +2260,7 @@ impl QmdbForest {
         self.tip = common;
         let reverted = up_from_tip.iter().take_while(|hash| **hash != common).count();
         if reverted > 0 || pending_reverted.is_some() {
-            self.check_tree_at(common, "reverting to the common ancestor");
+            self.check_tree_at(common, "reverting to the common ancestor")?;
         }
 
         // Re-apply, oldest first, down to the target. Each block must land on
@@ -2343,14 +2355,24 @@ impl QmdbForest {
     /// the move that exposes it rather than at a later replay; logged at
     /// ERROR with both roots (`docs/RETH_2_10_0_UPGRADE.md`, second
     /// occurrence). One root read per move that reverted something.
-    fn check_tree_at(&self, at: B256, what: &str) {
-        if let Some((expected, got)) = self.tree_mismatch(at) {
-            tracing::error!(
-                target: "n42.qmdb",
-                block = %at, expected = %expected, tree_root = %got,
-                "QMDB tree root after {what} is not the root filed for the block it stands at (mislabelled tree)",
-            );
-        }
+    ///
+    /// A mismatch poisons the forest and is returned as
+    /// [`StateError::MislabelledTree`]: one of the two roots is wrong and
+    /// nothing here says which (mxa3, 2026-11-29: a filed root wrong from
+    /// its insert, the tree right), so neither a root computed on this tree
+    /// nor the filed root a child's deferred fields would carry may leave
+    /// the node -- no build, no import a vote could wait on, no persisted
+    /// head recording the suspect root. A restart rebuilds the tree.
+    fn check_tree_at(&mut self, at: B256, what: &str) -> Result<(), StateError> {
+        let Some((expected, got)) = self.tree_mismatch(at) else { return Ok(()) };
+        tracing::error!(
+            target: "n42.qmdb",
+            block = %at, expected = %expected, tree_root = %got,
+            "QMDB tree root after {what} is not the root filed for the block it stands at (mislabelled tree)",
+        );
+        let err = StateError::MislabelledTree { block: at, expected, got, what: what.to_owned() };
+        self.poison(err.to_string());
+        Err(err)
     }
 
     /// The filed root of `at` and the tree's root, when they differ.
@@ -3710,6 +3732,134 @@ mod tests {
         let diagnosis = forest.diagnose_replay(h(2), got).expect("the tree stands at the parent");
         assert_ne!(diagnosis.parent_root, Some(diagnosis.base_root));
         assert!(diagnosis.verdict().starts_with("the tree under the replay's parent"), "{}", diagnosis.verdict());
+    }
+
+    /// One bit flipped in a root, as a faulty core would leave it.
+    fn flip_low_bit(root: B256) -> B256 {
+        let mut bytes = root.0;
+        bytes[31] ^= 1;
+        B256::from(bytes)
+    }
+
+    /// Block 2 filed with a root one bit off the root its operations give
+    /// (mxa3 block 75: the insert adopted a wrong root, the tree was right).
+    /// Returns the forest with block 2 at its tip and the true root.
+    fn forest_with_a_wrong_filed_root() -> (QmdbForest, B256) {
+        let mut forest = QmdbForest::genesis(GENESIS, &changes(1)).unwrap();
+        forest.apply(GENESIS, h(1), 1, &changes(2)).unwrap();
+        forest.set_canonical(h(1)).unwrap();
+        let mut prepared = forest.compute_operations(h(1), accounts(3, 6).ops()).unwrap();
+        let true_root = prepared.root;
+        // The computation reported the wrong root: the pending work carries
+        // it too, so the insert adopts it as applied.
+        prepared.root = flip_low_bit(true_root);
+        forest.pending_root = prepared.root;
+        forest.insert(h(2), 2, prepared).unwrap();
+        assert_eq!(forest.tip(), h(2));
+        assert_eq!(forest.root_of(&h(2)), Some(flip_low_bit(true_root)));
+        (forest, true_root)
+    }
+
+    /// More operations than [`FOREST_TRACE_SMALL_OPS`]: a block whose
+    /// compute skips the pre-compute base check, as a fleet block does, so
+    /// only the always-on revert check can see a wrong filed root.
+    const LARGE: u64 = FOREST_TRACE_SMALL_OPS as u64 + 16;
+
+    /// The pending block reverted off a block whose filed root is one bit
+    /// off the tree's: the move is refused as a mislabelled tree and the
+    /// forest poisons itself; no build on it and no validation of a child
+    /// (the import an execution-gated vote waits on) is computed after.
+    #[test]
+    fn a_wrong_filed_root_found_on_a_pending_revert_stops_the_forest() {
+        let (mut forest, true_root) = forest_with_a_wrong_filed_root();
+        // The leader's build of block 3 on block 2: no revert, no check.
+        let built = forest.compute_operations(h(2), accounts(4, LARGE).ops()).unwrap();
+        // Its own import (or any other move) reverts the pending build.
+        let moved = forest.compute_operations(h(2), accounts(5, LARGE).ops());
+        match moved {
+            Err(StateError::MislabelledTree { block, expected, got, .. }) => {
+                assert_eq!((block, expected, got), (h(2), flip_low_bit(true_root), true_root));
+            }
+            other => panic!("expected a mislabelled tree, got {other:?}"),
+        }
+        assert!(forest.poisoned().is_some_and(|why| why.contains("mislabelled tree")));
+        // (b) No proposal: the next build is refused, and so is filing the
+        // one built before the detection.
+        assert!(matches!(forest.compute_operations(h(2), accounts(6, LARGE).ops()), Err(StateError::Poisoned(_))));
+        assert!(matches!(forest.insert(h(3), 3, built), Err(StateError::Poisoned(_))));
+        // (c) No execution-validated import: a child's validation is refused.
+        assert!(matches!(forest.apply(h(2), h(0x33), 3, &accounts(7, LARGE)), Err(StateError::Poisoned(_))));
+        assert!(forest.lease_tree(h(2)).is_err());
+    }
+
+    /// The incident's shape: the tree moves off the block with the wrong
+    /// filed root and back to its common ancestor, which exposes it.
+    #[test]
+    fn a_wrong_filed_root_found_at_the_common_ancestor_stops_the_forest() {
+        let (mut forest, true_root) = forest_with_a_wrong_filed_root();
+        let child = forest.compute_operations(h(2), accounts(4, LARGE).ops()).unwrap();
+        forest.insert(h(3), 3, child).unwrap();
+        // A sibling of block 3 reverts block 3: the tree then stands at
+        // block 2, whose filed root is not the tree's.
+        let moved = forest.compute_operations(h(2), accounts(5, LARGE).ops());
+        assert!(
+            matches!(moved, Err(StateError::MislabelledTree { got, .. }) if got == true_root),
+            "{moved:?}"
+        );
+        assert!(forest.poisoned().is_some());
+        assert!(matches!(forest.compute_operations(h(3), accounts(6, LARGE).ops()), Err(StateError::Poisoned(_))));
+    }
+
+    /// A small block's build checks its base first: on a parent whose filed
+    /// root is off, the build itself is refused before anything is applied.
+    #[test]
+    fn a_wrong_filed_root_found_before_a_small_build_stops_the_forest() {
+        let (mut forest, true_root) = forest_with_a_wrong_filed_root();
+        let built = forest.compute_operations(h(2), accounts(4, 4).ops());
+        assert!(
+            matches!(built, Err(StateError::MislabelledTree { got, .. }) if got == true_root),
+            "{built:?}"
+        );
+        assert!(forest.poisoned().is_some());
+    }
+
+    /// A leased computation whose base check finds the parent's filed root
+    /// one bit off the leased tree's is refused, and the returned lease
+    /// poisons the forest.
+    #[test]
+    fn a_wrong_filed_root_found_by_a_leased_base_check_stops_the_forest() {
+        let (mut forest, _) = forest_with_a_wrong_filed_root();
+        let mut lease = forest.lease_tree(h(2)).unwrap();
+        let computed = lease.compute(accounts(4, 4).ops());
+        assert!(matches!(computed, Err(StateError::MislabelledTree { .. })), "{computed:?}");
+        assert!(matches!(forest.return_tree(lease, computed), Err(StateError::MislabelledTree { .. })));
+        assert!(forest.poisoned().is_some());
+        assert!(matches!(forest.compute_operations(h(2), accounts(5, 4).ops()), Err(StateError::Poisoned(_))));
+    }
+
+    /// The same moves on a healthy forest: no mismatch, no poison, and the
+    /// roots are a fresh tree's.
+    #[test]
+    fn the_same_moves_on_a_healthy_forest_are_unaffected() {
+        let mut forest = QmdbForest::genesis(GENESIS, &changes(1)).unwrap();
+        forest.apply(GENESIS, h(1), 1, &changes(2)).unwrap();
+        forest.set_canonical(h(1)).unwrap();
+        let prepared = forest.compute_operations(h(1), accounts(3, 6).ops()).unwrap();
+        forest.insert(h(2), 2, prepared).unwrap();
+        let child = forest.compute_operations(h(2), accounts(4, 4).ops()).unwrap();
+        forest.insert(h(3), 3, child).unwrap();
+        forest.compute_operations(h(2), accounts(5, 4).ops()).unwrap();
+        let again = forest.compute_operations(h(2), accounts(6, 4).ops()).unwrap().root;
+        let mut lease = forest.lease_tree(h(2)).unwrap();
+        let computed = lease.compute(accounts(6, 4).ops());
+        let (leased, _) = forest.return_tree(lease, computed).unwrap();
+        assert_eq!(leased.root, again);
+        forest.set_canonical(h(3)).unwrap();
+        assert!(forest.poisoned().is_none());
+        let mut fresh = QmdbForest::genesis(GENESIS, &changes(1)).unwrap();
+        fresh.apply(GENESIS, h(1), 1, &changes(2)).unwrap();
+        fresh.apply(h(1), h(2), 2, &accounts(3, 6)).unwrap();
+        assert_eq!(fresh.compute_operations(h(2), accounts(6, 4).ops()).unwrap().root, again);
     }
 }
 

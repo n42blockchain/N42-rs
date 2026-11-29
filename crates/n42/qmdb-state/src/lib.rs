@@ -307,6 +307,23 @@ pub enum StateError {
     /// rebuild its state from the checkpoint and the log on restart.
     #[error("QMDB forest is poisoned and computes no roots: {0}")]
     Poisoned(String),
+    /// The tree's root is not the root filed for the block the forest says
+    /// it stands at (a mislabelled tree): either the tree or that block's
+    /// filed root is wrong, and nothing tells which, so no root computed on
+    /// it -- nor the filed root a child's deferred fields would carry -- can
+    /// be trusted. The forest is poisoned with it (fail-stop until a restart
+    /// rebuilds the tree from the checkpoint and the log).
+    #[error("QMDB tree at block {block} has root {got}, but the root filed for that block is {expected} (mislabelled tree, {what})")]
+    MislabelledTree {
+        /// The block the tree is said to stand at.
+        block: B256,
+        /// The root filed for it.
+        expected: B256,
+        /// The tree's root.
+        got: B256,
+        /// Where it was caught.
+        what: String,
+    },
 }
 
 impl StateError {

@@ -19,6 +19,7 @@
 //! blocks says nothing about the costs that scale with transactions, which on
 //! gov5's fleet is where the dominant one was found.
 //!
+//! `--data <hex>` sets the call input (empty by default; single-key mode only).
 //! `--gas <n>` sets the gas limit (21,000 by default). `--fresh-to` sends each
 //! transfer to a new, empty address derived from `--to` and the nonce, so every
 //! one creates its recipient: on a chain under gov5's Amsterdam execution that
@@ -60,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut senders = 0usize;
     let mut offset = 0u64;
     let mut print_addresses = false;
+    let mut data = alloy_primitives::Bytes::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -80,6 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--senders" => senders = args.next().ok_or("--senders needs a number")?.parse()?,
             "--offset" => offset = args.next().ok_or("--offset needs a number")?.parse()?,
             "--print-addresses" => print_addresses = true,
+            "--data" => data = args.next().ok_or("--data needs hex")?.parse()?,
             "--alg" => alg = args.next().ok_or("--alg needs secp256k1 or ed25519")?,
             other => return Err(format!("unknown argument {other}").into()),
         }
@@ -167,6 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_priority_fee_per_gas: tip,
             to: TxKind::Call(to),
             value,
+            input: data.clone(),
             ..Default::default()
         };
         let raw = match (&ed25519, &pubkey) {
@@ -179,7 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     gas_limit: tx.gas_limit,
                     to,
                     value: tx.value,
-                    input: Default::default(),
+                    input: data.clone(),
                     access_list: Default::default(),
                     alg_type: n42_tx_types::ALG_ED25519,
                     pubkey: pk.clone(),

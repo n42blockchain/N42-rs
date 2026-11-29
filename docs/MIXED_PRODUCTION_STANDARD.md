@@ -1520,9 +1520,11 @@ Rule:
    timeout (`baseTimeout`, 24 s on the Profile-1 geneses), even when its view timer is longer. Back-off delays giving
    up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
 3. **Vote on a standing proposal.** A node that reaches a view whose proposal it missed, or could not validate at the
-   time (its parent was still being imported), validates it as soon as the parent is available, and votes if the
-   ordinary rules allow (AM35 durability, AM36 validate-then-forward, the AM38 header-view range and lock rules). It
-   gets the proposal from the leader's re-broadcast or by fetching it by hash.
+   time (its parent was still being imported), validates it as soon as the parent is available. It votes on that
+   missed standing proposal only if it passes the normal vote rules at the node's current view (AM35 durability, AM36
+   validate-then-forward, the AM38 header-view range and lock rules) and the node has neither voted nor sent a
+   Timeout in that view (wording from gov5, accepted). It gets the proposal from the leader's re-broadcast or by
+   fetching it by hash.
 
 Bound, when a quorum is up: head -> joined fleet view (the joiner's first own Timeout or vote at the fleet's current
 view) ≤ 1 s + RTT; head -> first new block ≤ `baseTimeout` + slot.

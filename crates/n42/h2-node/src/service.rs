@@ -357,6 +357,9 @@ pub struct H2Service<E> {
     /// The view this node last built a block for, so a leader does not rebuild
     /// on every event it handles while still in the same view.
     proposed_view: Option<u64>,
+    /// The view whose own block the engine refused under AM38 item 6 and
+    /// was rebuilt once (see `propose_if_leader`).
+    item6_rebuilt_view: Option<u64>,
     /// Whether the gossip mesh has ever had a peer. Until it does, the view
     /// clock is held off — see the module docs.
     meshed: bool,
@@ -2049,6 +2052,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             build_throttle: None,
             last_drain: (0, 0, 0, ""),
             proposed_view: None,
+            item6_rebuilt_view: None,
             meshed: false,
             checkpoint: None,
             proposal_deferred: false,
@@ -5075,6 +5079,25 @@ impl<E: ExecutionLayer> H2Service<E> {
                 {
                     warn!(target: "n42.h2.node", %err, view, "engine refused our own block");
                     report_engine_error(&err, "own block", &mut self.fatal);
+                    // AM38 item 6: the lock rose after the block was chosen
+                    // (a late Timeout's high QC, item 1, moves it without a
+                    // view change) and the block's header view is no longer
+                    // above the justify the proposal would send. Liveness
+                    // only: a fresh block for this view, once per view, while
+                    // a fresh header view can still lie above the lock.
+                    if matches!(err, n42_h2_consensus::ConsensusError::HeaderViewOutOfRange { .. })
+                        && self.engine.current_view() == view
+                        && self.engine.locked_qc().view < view
+                        && self.item6_rebuilt_view != Some(view)
+                    {
+                        info!(target: "n42.h2.node", view, block = ?built.hash, "own block's header view is outside the justify range; building a fresh block (AM38 item 6)");
+                        self.item6_rebuilt_view = Some(view);
+                        self.driver.discard_prepared();
+                        self.proposed_view = None;
+                        self.proposal_deferred = true;
+                        self.defer_reason = Some("the header view fell out of the justify range");
+                        return Ok(());
+                    }
                 }
                 // The proposal is in the engine's output channel now; it used
                 // to wait there for the step's drain, behind the next build's

@@ -143,6 +143,18 @@ async fn catch_up_once(
     fcu_ms: u64,
     pipeline: bool,
 ) -> (crate::sync_pipeline::CatchUpTimes, Pumped, Rig) {
+    catch_up_once_with(count, servers_n, np_ms, fcu_ms, pipeline, |_| {}).await
+}
+
+/// [`catch_up_once`], with the puller adjusted by `setup` before it pulls.
+async fn catch_up_once_with(
+    count: u64,
+    servers_n: usize,
+    np_ms: u64,
+    fcu_ms: u64,
+    pipeline: bool,
+    setup: impl FnOnce(&mut Rig),
+) -> (crate::sync_pipeline::CatchUpTimes, Pumped, Rig) {
     let (keys, set) = keys(1);
     let builder = node_in(&keys, &set, 0, None).await;
     let blocks = anchored_chain(&builder, count);
@@ -152,6 +164,7 @@ async fn catch_up_once(
         servers.push(server_with(&keys, &set, &blocks).await);
     }
     let mut a = puller(&keys, &set, &mut servers, np_ms, fcu_ms, pipeline).await;
+    setup(&mut a);
     let mut events = Vec::new();
     let pumped = pump_many(&mut a, &mut servers, &mut events, 120, |_, _| false, |_, events| synced(events).is_some()).await;
     assert_eq!(synced(&events), Some((count - 1, true)), "{events:?}");
@@ -177,6 +190,40 @@ fn say(label: &str, times: &crate::sync_pipeline::CatchUpTimes, pumped: &Pumped)
         times.forkchoices,
         ms(pumped.max_drain),
     );
+}
+
+/// Heavy blocks go to the execution layer one by one (past the batched
+/// importer's per-block cap), each reported alone, so a drain covers about
+/// one block: without coalescing that is
+/// a forkchoice per block (CU1: 10,389 for 10,869 blocks). Coalesced, the
+/// head moves once per `N42_SYNC_FORKCHOICE_EVERY_BLOCKS` blocks, and the
+/// pull still ends with the execution layer's head at its last block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_heavy_block_pull_coalesces_its_forkchoices() {
+    let per_block = |every: u64, min_ms: u64| {
+        move |a: &mut Rig| {
+            a.svc.sync_batch_import = true;
+            // Every block over the cap: CU1's heavy blocks.
+            a.svc.sync_batch_limits = (0, crate::sync_pipeline::BATCH_IMPORT_BYTES);
+            a.svc.sync_forkchoice_every = (every, Duration::from_millis(min_ms));
+        }
+    };
+    let (each, each_pump, _) = catch_up_once_with(400, 1, 2, 1, true, per_block(1, 0)).await;
+    say("per drain ", &each, &each_pump);
+    let (coalesced, coalesced_pump, a) = catch_up_once_with(400, 1, 2, 1, true, per_block(64, 0)).await;
+    say("coalesced ", &coalesced, &coalesced_pump);
+    assert_eq!(each.executed, 399);
+    assert_eq!(coalesced.executed, 399);
+    assert!(each.forkchoices > 200, "a forkchoice per drain, about one per heavy block ({})", each.forkchoices);
+    assert!(
+        coalesced.forkchoices * 4 < each.forkchoices && coalesced.forkchoices <= 399 / 64 + 20,
+        "coalesced: about one forkchoice per 64 blocks ({} against {})",
+        coalesced.forkchoices,
+        each.forkchoices
+    );
+    let last = *executed(&a).last().expect("executed");
+    assert_eq!(a.svc.driver.head(), last, "the pull ends with its last block the head");
+    assert!(a.svc.pulled_head_pending.is_none(), "no executed head left unnamed");
 }
 
 /// RS5 stage 1 and 2: where a catch-up of several hundred blocks spends its

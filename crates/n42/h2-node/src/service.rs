@@ -658,6 +658,20 @@ pub struct H2Service<E> {
     /// `N42_SYNC_STALL_SECS`: how long the executed head may stand still
     /// while pulled blocks wait for execution before the pipeline is given up.
     sync_stall: Duration,
+    /// `N42_SYNC_FORKCHOICE_EVERY_BLOCKS` / `N42_SYNC_FORKCHOICE_MIN_MS`: a
+    /// pipelined pull names its executed head in a forkchoice at most once
+    /// per this many blocks or this long (see [`Self::drain_pulled_imports`]).
+    sync_forkchoice_every: (u64, Duration),
+    /// The batched importer's (per-block cap, run bytes)
+    /// ([`crate::sync_pipeline::batch_limits`]).
+    sync_batch_limits: (usize, usize),
+    /// The highest executed pulled block no forkchoice has named yet, and
+    /// how many executed pulled blocks are behind that forkchoice.
+    pulled_head_pending: Option<(u64, B256)>,
+    pulled_head_unsent: u64,
+    /// When the last pulled-block forkchoice went out (or the first block it
+    /// waits for was executed).
+    pulled_head_sent_at: std::time::Instant,
     /// The importer of pulled blocks, spawned with the first pipelined pull.
     pulled_importer: Option<crate::sync_pipeline::PulledImporter>,
     /// Where the importer reports.
@@ -2132,6 +2146,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             sync_lazy_verify: crate::sync_pipeline::lazy_verify_from_env(),
             sync_batch_import: crate::sync_pipeline::batch_import_from_env(),
             sync_stall: crate::sync_pipeline::stall_from_env(),
+            sync_forkchoice_every: crate::sync_pipeline::forkchoice_coalescing_from_env(),
+            sync_batch_limits: crate::sync_pipeline::batch_limits(),
+            pulled_head_pending: None,
+            pulled_head_unsent: 0,
+            pulled_head_sent_at: std::time::Instant::now(),
             pulled_importer: None,
             pulled_reports: None,
             in_import: std::collections::VecDeque::new(),
@@ -6517,7 +6536,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             let batched = self.sync_batch_import && self.sync_anchor_mode == SyncAnchorMode::Enforce;
             let el = self.driver.execution_layer_arc();
             let (importer, reports) = if batched {
-                crate::sync_pipeline::PulledImporter::spawn_batched(el)
+                crate::sync_pipeline::PulledImporter::spawn_batched(el, self.sync_batch_limits)
             } else {
                 crate::sync_pipeline::PulledImporter::spawn_per_block(el)
             };
@@ -6557,7 +6576,6 @@ impl<E: ExecutionLayer> H2Service<E> {
                 batches.push(batch);
             }
         }
-        let mut head = None;
         for batch in batches {
             if batch.generation != self.import_generation {
                 continue;
@@ -6571,6 +6589,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 };
                 if sent.hash != hash {
                     warn!(target: "n42.h2.node", number, reported = %hash, sent = %sent.hash, sent_number = sent.number, "the importer reported another block than was sent; the pull's imports are abandoned");
+                    self.flush_pulled_head(events).await;
                     self.abandon_pulled_imports();
                     self.finish_catch_up(events, false);
                     return;
@@ -6591,29 +6610,37 @@ impl<E: ExecutionLayer> H2Service<E> {
                     c.times.executed += 1;
                 }
                 self.pull_progress_at = Some(std::time::Instant::now());
-                head = Some((number, hash));
+                if self.pulled_head_pending.is_none() {
+                    self.pulled_head_sent_at = std::time::Instant::now();
+                }
+                self.pulled_head_pending = Some((number, hash));
+                self.pulled_head_unsent += 1;
             }
             if let Some((number, hash, err)) = batch.failed {
                 warn!(target: "n42.h2.node", number, %hash, %err, "could not import a pulled block; catch-up stopped");
+                // What did execute is valid: it becomes the head first.
+                self.flush_pulled_head(events).await;
                 self.abandon_pulled_imports();
                 self.finish_catch_up(events, false);
                 break;
             }
         }
-        // The head moves forward only: a live import or commit that got
-        // past the batch meanwhile keeps its head.
-        let current = self.block_numbers.get(&self.driver.head()).copied();
-        if let Some((_, head)) = head.filter(|(number, _)| current.is_none_or(|current| *number > current)) {
-            let at = std::time::Instant::now();
-            let headed = self.driver.head_to_pulled(head).await;
-            if let Some(c) = self.catch_up.as_mut() {
-                c.times.forkchoice += at.elapsed();
-                c.times.forkchoices += 1;
-            }
-            if let Err(err) = headed {
-                warn!(target: "n42.h2.node", %head, %err, "forkchoice to a pulled block failed; catch-up stopped");
-                self.abandon_pulled_imports();
-                self.finish_catch_up(events, false);
+        // The head moves once per run of executed blocks, coalesced: at most
+        // every `N42_SYNC_FORKCHOICE_EVERY_BLOCKS` blocks or
+        // `N42_SYNC_FORKCHOICE_MIN_MS`, and at once whenever nothing more is
+        // in import (the last block of a pull that has ended, or a pull
+        // waiting on the network), no pull runs any more, or the stall
+        // watchdog is about to give it up. A pull whose fetch has ended
+        // (`end` set) still coalesces while its blocks execute.
+        if self.pulled_head_pending.is_some() {
+            let (every, min) = self.sync_forkchoice_every;
+            let due = self.pulled_head_unsent >= every
+                || (!min.is_zero() && self.pulled_head_sent_at.elapsed() >= min)
+                || self.in_import.is_empty()
+                || self.catch_up.is_none()
+                || self.pull_stalled();
+            if due {
+                self.flush_pulled_head(events).await;
             }
         }
         if self.in_import.is_empty()
@@ -6632,17 +6659,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// pull ended, and the next pull runs serially. The live path never
     /// waits on the pull either way.
     fn watch_pull_stall(&mut self, events: &mut Vec<ServiceEvent>) {
-        let pipelined = self.catch_up.as_ref().is_some_and(|c| c.sched.is_some());
-        let waiting = !self.in_import.is_empty()
-            || (pipelined
-                && (!self.pending_imports.is_empty()
-                    || self.catch_up.as_ref().and_then(|c| c.sched.as_ref()).is_some_and(|s| s.buffered() > 0)));
+        if !self.pull_stalled() {
+            return;
+        }
         let Some(since) = self.pull_progress_at else {
             return;
         };
-        if !waiting || since.elapsed() < self.sync_stall {
-            return;
-        }
         warn!(
             target: "n42.h2.node",
             stalled_ms = since.elapsed().as_millis() as u64,
@@ -6658,9 +6680,53 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.finish_catch_up(events, false);
     }
 
+    /// Whether the stall watchdog gives the pipeline up now (see
+    /// [`Self::watch_pull_stall`]).
+    fn pull_stalled(&self) -> bool {
+        let pipelined = self.catch_up.as_ref().is_some_and(|c| c.sched.is_some());
+        let waiting = !self.in_import.is_empty()
+            || (pipelined
+                && (!self.pending_imports.is_empty()
+                    || self.catch_up.as_ref().and_then(|c| c.sched.as_ref()).is_some_and(|s| s.buffered() > 0)));
+        waiting && self.pull_progress_at.is_some_and(|since| since.elapsed() >= self.sync_stall)
+    }
+
+    /// Names the highest executed pulled block no forkchoice has named yet
+    /// in one forkchoice. The head moves forward only: a live import or
+    /// commit that got past it meanwhile keeps its head.
+    async fn flush_pulled_head(&mut self, events: &mut Vec<ServiceEvent>) {
+        let Some((number, head)) = self.pulled_head_pending.take() else {
+            return;
+        };
+        self.pulled_head_unsent = 0;
+        self.pulled_head_sent_at = std::time::Instant::now();
+        if self.safety_halt.is_some() {
+            return;
+        }
+        let current = self.block_numbers.get(&self.driver.head()).copied();
+        if current.is_some_and(|current| number <= current) {
+            return;
+        }
+        let at = std::time::Instant::now();
+        let headed = self.driver.head_to_pulled(head).await;
+        if let Some(c) = self.catch_up.as_mut() {
+            c.times.forkchoice += at.elapsed();
+            c.times.forkchoices += 1;
+        }
+        if let Err(err) = headed {
+            warn!(target: "n42.h2.node", %head, %err, "forkchoice to a pulled block failed; catch-up stopped");
+            self.abandon_pulled_imports();
+            self.finish_catch_up(events, false);
+        }
+    }
+
     /// Forgets the pulled blocks sent to the importer and not reported:
-    /// their late reports are ignored (a new generation).
+    /// their late reports are ignored (a new generation). An executed head
+    /// no forkchoice named yet is dropped with them (the halt paths); the
+    /// drain names it before it abandons a pull.
     fn abandon_pulled_imports(&mut self) {
+        self.pulled_head_pending = None;
+        self.pulled_head_unsent = 0;
         self.in_import.clear();
         self.import_generation += 1;
     }

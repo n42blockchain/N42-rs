@@ -109,8 +109,8 @@ pub const BATCH_BLOCK_MAX_KIB_ENV: &str = "N42_SYNC_BATCH_BLOCK_MAX_KIB";
 pub const BATCH_IMPORT_MIB_ENV: &str = "N42_SYNC_BATCH_IMPORT_MIB";
 
 /// The batched importer's (per-block cap, run bytes): the defaults, or the
-/// knobs' values when set.
-fn batch_limits() -> (usize, usize) {
+/// knobs' values when set. A per-block cap of 0 sends every block on its own.
+pub(crate) fn batch_limits() -> (usize, usize) {
     static LIMITS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
         let read = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0);
@@ -205,6 +205,33 @@ pub fn pipeline_from_env() -> bool {
         tracing::warn!(target: "n42.h2.node", value = ?raw, "{SYNC_PIPELINE_ENV} is not 0 or 1; keeping the default");
         SYNC_PIPELINE_DEFAULT
     })
+}
+
+/// `N42_SYNC_FORKCHOICE_EVERY_BLOCKS`: a pipelined pull moves the execution
+/// layer's head at most once per this many executed blocks (or per
+/// [`SYNC_FORKCHOICE_MIN_MS_ENV`], whichever comes first). 1 is the old
+/// behaviour, a forkchoice per drain.
+pub const SYNC_FORKCHOICE_EVERY_BLOCKS_ENV: &str = "N42_SYNC_FORKCHOICE_EVERY_BLOCKS";
+
+/// Default of [`SYNC_FORKCHOICE_EVERY_BLOCKS_ENV`]. Bounds how many executed
+/// pulled blocks the engine tree holds above its canonical head (each is in
+/// the memory overlay a later block's reads pass through).
+pub const SYNC_FORKCHOICE_EVERY_BLOCKS_DEFAULT: u64 = 64;
+
+/// `N42_SYNC_FORKCHOICE_MIN_MS`: the longest a pipelined pull leaves an
+/// executed pulled block without a forkchoice naming it (0 = no time bound).
+pub const SYNC_FORKCHOICE_MIN_MS_ENV: &str = "N42_SYNC_FORKCHOICE_MIN_MS";
+
+/// Default of [`SYNC_FORKCHOICE_MIN_MS_ENV`].
+pub const SYNC_FORKCHOICE_MIN_MS_DEFAULT: u64 = 250;
+
+/// The pipelined pull's forkchoice coalescing: (every blocks, at most this
+/// long), from the knobs or their defaults.
+pub fn forkchoice_coalescing_from_env() -> (u64, Duration) {
+    let read = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let every = read(SYNC_FORKCHOICE_EVERY_BLOCKS_ENV).filter(|n| *n > 0).unwrap_or(SYNC_FORKCHOICE_EVERY_BLOCKS_DEFAULT);
+    let min = read(SYNC_FORKCHOICE_MIN_MS_ENV).unwrap_or(SYNC_FORKCHOICE_MIN_MS_DEFAULT);
+    (every, Duration::from_millis(min))
 }
 
 /// The stall watchdog's period from [`SYNC_STALL_ENV`] (whole seconds, at
@@ -834,7 +861,10 @@ impl PulledImporter {
     /// not offer the call, the run is unavailable, or it refused a block) is
     /// imported block by block, so a refusal is the per-block path's verdict.
     /// The service spawns it only under the enforced anchor rule.
-    pub(crate) fn spawn_batched<E: ExecutionLayer>(el: Arc<E>) -> (Self, tokio::sync::mpsc::UnboundedReceiver<ImportBatch>) {
+    pub(crate) fn spawn_batched<E: ExecutionLayer>(
+        el: Arc<E>,
+        (block_max, run_max): (usize, usize),
+    ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<ImportBatch>) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<ImportJob>(BATCH_IMPORT_QUEUE);
         let (report_tx, report_rx) = tokio::sync::mpsc::unbounded_channel();
         let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -856,8 +886,7 @@ impl PulledImporter {
                 // engine's newPayload, whose prewarm and parallel state root
                 // run such a block faster than the range import's serial
                 // execution); a run gathers the small ones only.
-                let (block_max, run_max) = batch_limits();
-                let small = bytes <= block_max;
+                let small = block_max > 0 && bytes <= block_max;
                 let mut jobs = vec![first];
                 while small && jobs.len() < BATCH_IMPORT_BLOCKS {
                     match rx.try_recv().map(|job| took(&taken, job)) {
@@ -1282,7 +1311,7 @@ mod tests {
         jobs: Vec<ImportJob>,
     ) -> (Vec<(u64, B256)>, Option<(u64, B256, String)>) {
         let want = jobs.len();
-        let (importer, mut reports) = PulledImporter::spawn_batched(el);
+        let (importer, mut reports) = PulledImporter::spawn_batched(el, batch_limits());
         for job in jobs {
             importer.try_send(job).expect("room");
         }
@@ -1309,7 +1338,7 @@ mod tests {
             job
         };
         let el = Arc::new(n42_h2_execution::MockExecutionLayer::new());
-        let (importer, mut reports) = PulledImporter::spawn_batched(el);
+        let (importer, mut reports) = PulledImporter::spawn_batched(el, batch_limits());
         assert!(importer.capacity() > 0);
         importer.try_send(big(1)).expect("room was reported");
         assert!(importer.capacity() > 0, "under the bound");

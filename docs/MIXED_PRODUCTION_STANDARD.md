@@ -1553,3 +1553,39 @@ silence grows with every missed view, so rejoining after a long catch-up cost on
 
 Current behaviour (to be filled in by each client): gov5 —; n42-26 —; n42-rs — (fix in progress on
 fix/joiner-standing-proposal-vote).
+
+## Amendment AM43 (2026-11-29, PROPOSED to the three clients; drafted by n42-rs by delegation from n42-58, from gov5's AM41 rollback audit): a validator without its consensus journal abstains
+
+Finding: a validator whose consensus journal is gone (removed, reset by a tool, or a fresh datadir for a key that
+has signed before) restarts with no record of its votes. AM38 item 9's floor is read from that journal, so with no
+journal the node has no floor and can vote twice in a view it already voted in. A local chain above genesis is a
+symptom but not the test: a key whose whole datadir was wiped and is re-syncing from genesis has the same gap.
+
+Rule (applies whenever the node starts with no journal: no AM35 vote/lock record and no E7a timeout view):
+1. **Abstain.** The node casts no Round-1 vote and no CommitVote, sends no Timeout, and proposes nothing until it
+   holds a floor W, and afterwards it acts only in views strictly greater than W. It logs
+   `journal missing, abstaining until a certificate above <W0>` at start and `abstention over at view <W>` at the end.
+2. **The floor.** Let W0 be the highest certificate view (QC or TC, verified) that the node collects at start from
+   status replies or messages of at least n−f distinct members. W is the view of the first verified certificate the
+   node then observes with `W ≥ W0 + 2`.
+   Why +2: a correct node can have voted only in a view it entered through a certificate, so its last voted view
+   V ≤ C_max + 1, where C_max is the fleet's highest certificate. Every certificate at C_max has n−f signers, and
+   at least one correct signer is among any n−f members that reply. That signer is at view ≥ C_max and holds a
+   certificate ≥ C_max − 1, so W0 ≥ C_max − 1. Then W ≥ W0 + 2 ≥ C_max + 1 ≥ V, and acting only above W can never
+   repeat a vote. "+1 above the observed fleet view" is not enough when the replies lag by one view.
+3. **Refuse a damaged journal.** A start whose journal store exists but is unreadable, truncated or only partly
+   present (e.g. a checkpoint without its vote log, or the reverse in a way the client cannot reconcile) is refused,
+   not treated as missing. Only an absent store, or an empty one that the client created itself, counts as "no
+   journal".
+4. **How it composes with AM38 item 9.** With a journal, the floor is the persisted voted view per phase, as before.
+   Without one, the floor is W from rule 2. A node never takes the lower of the two. A node that writes its first
+   journal entry after the abstention persists W as its floor, so a crash during or right after the abstention
+   resumes from W rather than starting a fresh abstention.
+
+Cost: two to three views for a joiner or a wiped member. Gate: a unit test per client (journal removed, then a
+restart, then no message until W; a truncated journal refuses), plus one AM37 leg in which one member's journal
+is deleted between kill and restart.
+
+Current behaviour: n42-rs treats a missing journal as fresh. ConsensusStore::load returns None and h2_validator
+starts with no floor, whether or not its chain is above genesis. A corrupt vote log or checkpoint is refused
+(persistence.rs, StoreError::Corrupt*). gov5 —; n42-26 —.

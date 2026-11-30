@@ -663,11 +663,11 @@ Gates of the scope freeze and where each was proven:
 | AM42 items 1, 3, 4, 5 (re-check, own Timeout kept, back-off reset, entry order) | mxclose2 (rejoin: head -> first vote within the AM42 bound) | PASS |
 | AM43 interim (operator floor or abstain; partial journal refused) | mxclose2 (re-floor step) | PASS |
 | AM39 (config digest in extraData), AM40 (genesis set permanent), AM41 (offline guards) | mxb7 (AM39 genesis accepted by all three), mxclose2, C leg (every round on an AM39 genesis) | PASS |
-| A3 quorum q = n - f, A ratios | mxa1, mxa2, mxa3r, mxa1dep | PASS (mxa3 VOID by item 17, closed by mxa3r) |
-| D: boundary leaders, set-change refusal, catch-up across an epoch | mxd1, mxd2, mxdcu | PASS / see each record |
-| B7 on chain 1144 with an AM39 genesis | mxb7 | ran to the end, txhash 99,179/99,179 equal; ruling per n42-58 |
+| A3 quorum q = n - f, A ratios | mxa1, mxa2, mxa3r, mxa1dep | PASS (mxa3 VOID by item 17, closed by mxa3r; mxa1dep PASS, n42-58, 11-29) |
+| D: boundary leaders, set-change refusal, catch-up across an epoch | mxd1, mxd2, mxdcu | PASS (mxd2: hashes 0..396 equal on five; mxdcu PASS, n42-58, 11-29) |
+| B7 on chain 1144 with an AM39 genesis | mxb7 | PASS (n42-58, 11-29), under the amended mixed-round bounds: k x base + slot for k consecutive dead leaders (AM33 g=3), restart + re-broadcast + base + slot for a quorum restored by a restarted member; txhash 99,179/99,179 |
 | AM38 hidden lock (item 1), header-view range (item 6), restart state (item 9); AM33(b) f+1 join | C leg: mxc2 (C, K-gov5), mxc3 (K-rs, K-n26), mxc4b (J-rs, J-n26, J-gov5) | PASS |
-| Closing mixed AM37 round on the three final mains | mxclose2 (headers 0..426 equal on five RPCs, gap verdict PASS) | PASS |
+| Closing mixed AM37 round on the three final mains | mxclose2 (headers 0..426 equal on five, txhash 86,156/86,156, rejoin head -> vote rs 7.97 s / gov5 15.96 s / n42-26 15.9 s) | PASS (n42-58, 11-29 22:50) |
 
 Deferred to v1.4: see "DEFERRED to v1.4" in the scope freeze below (AM42 item 2 re-broadcast and the consensus_msg
 transport, AM43's signed status extension, the B7 late-timeout variant, B10 and group E), plus the C-leg items

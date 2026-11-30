@@ -155,3 +155,53 @@ fn a_rejoiner_moves_on_the_answers_tc_not_on_one_timeout() {
     assert!(e.adopt_embedded_tc(&tc).expect("the answer's TC"), "the TC is verified");
     assert_eq!(e.current_view(), next, "the TC moves it");
 }
+
+/// TC(1) formed by a fleet member that is not `me`, and the members other
+/// than `me` and that one.
+fn tc_one_without(me: u32) -> (n42_h2_primitives::consensus::TimeoutCertificate, Vec<u32>) {
+    let others: Vec<u32> = (0..4).filter(|i| *i != me).collect();
+    let fleet_member = others[0];
+    let (mut fleet, sks, _, _rx) = engine(fleet_member, true, VoteRules::PROFILE1);
+    for sender in &others[1..] {
+        fleet.process_event(timeout(&fleet, &sks, 1, *sender, QuorumCertificate::genesis())).expect("a timeout");
+    }
+    if fleet.current_view() == 1 {
+        fleet.on_timeout().expect("its own");
+    }
+    (fleet.high_tc().cloned().expect("TC(1)"), others[1..].to_vec())
+}
+
+/// AM33 clarification (b): a member that entered view v by a TC and then
+/// holds f+1 valid Timeout(v) times v out at once -- its own Timeout(v) goes
+/// out on the (f+1)-th, not when its timer fires -- and counts it as a timer
+/// timeout (c += 1) under E7a (both watermarks at v). With only f Timeouts
+/// nothing is sent. An abstaining member (AM43) does the same.
+#[test]
+fn f_plus_one_timeouts_time_out_the_current_view_at_once() {
+    for abstaining in [false, true] {
+        let me = 0;
+        let (tc, senders) = tc_one_without(me);
+        let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        if abstaining {
+            e.abstain_without_floor();
+        }
+        assert!(e.adopt_embedded_tc(&tc).expect("the TC"), "entered by the TC");
+        let v = e.current_view();
+        assert!(v > 1);
+        let _ = outputs(&mut rx);
+        assert_eq!(e.consecutive_timeouts(), 0);
+
+        // f = 1: one Timeout(v) is not enough.
+        e.process_event(timeout(&e, &sks, v, senders[0], QuorumCertificate::genesis())).expect("the first");
+        assert_eq!(own_timeouts(&outputs(&mut rx), v), 0, "f Timeouts: nothing sent (abstaining {abstaining})");
+        assert_eq!(e.consecutive_timeouts(), 0);
+        assert!(e.pacemaker().remaining() > Duration::from_secs(1), "the timer has not fired");
+
+        // f + 1: our Timeout(v) at once.
+        e.process_event(timeout(&e, &sks, v, senders[1], QuorumCertificate::genesis())).expect("the second");
+        let out = outputs(&mut rx);
+        assert_eq!(own_timeouts(&out, v), 1, "f+1 Timeouts: ours at once (abstaining {abstaining})");
+        assert_eq!(e.consecutive_timeouts(), 1, "counted as one timeout");
+        assert!(e.last_voted_view() >= v && e.last_commit_voted_view() >= v, "E7a watermarks");
+    }
+}

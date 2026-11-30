@@ -220,7 +220,9 @@ fn the_leader_checks_the_header_range_against_the_justify_it_sends() {
     );
     let out = outputs(&mut lrx);
     assert!(proposal_out(&out).is_none(), "no proposal sent for the violating block");
-    assert_eq!(l.last_voted_view(), 0, "the refused block used no vote in the view");
+    // Below `next`: the leader's own Timeout(1) (AM33(b), sent on the f+1
+    // timeouts) raised the watermark to 1, never to the view proposed in.
+    assert!(l.last_voted_view() < next, "the refused block used no vote in the view");
 
     // The fresh block on the justify's block, header view = the view.
     assert_eq!(l.proposal_parent(), x, "the fresh block is built on the justify's block");

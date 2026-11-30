@@ -141,6 +141,17 @@ impl n42_h2_consensus::VoteLogWriter for TapLog {
     fn record_commit_vote(&self, view: u64, locked_qc: &n42_h2_primitives::consensus::QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
         self.inner.record_commit_vote(view, locked_qc)
     }
+
+    // A Timeout is not an R1 signature: a member that voted in a view may
+    // still time it out (AM33(b) does so at once on f+1 Timeouts). Forwarded
+    // untapped, so the file log sees it as h2_validator's does.
+    fn record_timeout(&self, view: u64, locked_qc: &n42_h2_primitives::consensus::QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_timeout(view, locked_qc)
+    }
+
+    fn record_vote_floor(&self, floor: u64) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_vote_floor(floor)
+    }
 }
 
 /// `build_node`, optionally backed by a `ConsensusStore` wired the way

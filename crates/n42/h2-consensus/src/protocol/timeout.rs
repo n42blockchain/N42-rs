@@ -541,6 +541,7 @@ impl ConsensusEngine {
 
         let n_validators = view_set.len();
         let quorum_size = view_set.quorum_size();
+        let weak_sync_threshold = view_set.fault_tolerance() as usize + 1;
         // AM38 item 1: adopted at once, not only through a TC: a lock the
         // TC's 2f+1 timeouts did not carry still reaches this node.
         self.round_state.update_locked_qc(&timeout.high_qc);
@@ -603,6 +604,19 @@ impl ConsensusEngine {
 
         if should_form_tc {
             self.try_form_tc_and_advance(view, next_view)?;
+        } else if timeout_count >= weak_sync_threshold
+            && self.round_state.phase() != Phase::TimedOut
+            && self.is_local_validator_active_for_view(view)
+        {
+            // AM33 clarification (b): a member holding f+1 valid Timeouts for
+            // its current view (at least one honest) times the view out at
+            // once, however it entered it, instead of waiting for its own
+            // timer. `on_timeout` counts it as a timer timeout would (c += 1),
+            // journals the Timeout first (E7a: no vote follows in this view)
+            // and is open to an abstaining member (AM43: Timeouts only).
+            tracing::info!(target: "n42::cl::timeout", view, count = timeout_count,
+                "weak-sync: f+1 timeouts for current view, timing out view={view}");
+            self.on_timeout()?;
         }
 
         Ok(())

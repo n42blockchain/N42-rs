@@ -644,6 +644,42 @@ failed with all 100,000 gas used: under EIP-8037 a contract creation needs far m
 Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
 into main after this round.
 
+## mxv131 -- v1.3.1 closing mixed round (2026-11-30 11:50-13:24 EST, PASSED)
+
+The combined v1.3.1 round: the paper-check fixes and AM44 on all three clients, plus the live QMDB restart cases
+(W: whole-fleet SIGTERM, B: whole-fleet SIGKILL after a twig sealed by blocks). PASS, final (n42-58, 2026-11-30,
+after n42-26's own report). Plan: `audit-notes/devnet/v131-mixed-plan.md`; output `devnet/mxv131.out`,
+`devnet/mxv131/legs.log`. Layout gov5 {0}, rs {1, 2}, n42-26 {3, 4}; A-type genesis (the mxc genesis + 2,800
+funded accounts, twig 0 full at genesis), chainId 4242, sha256 `90dbeb3a…46d4f2`, genesis hash `0x9e79b2f0…eed52811`
+on all three.
+
+Tested builds (the v1.3.1 builds):
+
+| Client | Commit | Binary sha256 |
+| --- | --- | --- |
+| gov5 | main `9d2c521a` (v1.3.1c) | `n42-main-9d2c521a` `981a96aee8d9ec321ce2cc2caf92a715082965774f8ff1233de03395007d6379` |
+| n42-rs | fix/v131-paper `843fc3cae` (code `f14960773`), merged into main as `f5caf8b85` | `n42` `67948cb88dbf6fff4aa02425b8baeae9e931b06ae29f6d4647f21db7fb42fa16`, `h2_validator` `12240aaa8d5e2215a032c963ce9a42877033f72b4cc53f5c482a2c2c76eb0a2c` |
+| n42-26 | `1e35881` (fix/v131-consensus `20f82ca` + main `546e08e`, #89) | `n42-node-v131-1e35881` `7dfb6dc42aa6b381e36cbe89d56fad2bc99c918b93f54ea55dcb1b90a012c714` |
+
+| Leg | Result |
+| --- | --- |
+| Capture checks | gov5 0 PASS, n42-26 3 PASS, rs 1 INCONCLUSIVE (the fleet moved < 2 blocks); bypass checks clean |
+| C (AM38 hidden lock) | PASS, v = 68 |
+| J-rs / J-n26 / J-gov5 (AM33(b) f+1 join) | PASS, v = 199 / 256 / 317 |
+| K-rs / K-gov5 / K-n26 (AM38 item 9 restart) | PASS: restored >= entered 375/375, 428/428, 487/487; 0 entry-journal failures |
+| W (SIGTERM, all five, restart at +79m) | PASS: every process exited on SIGTERM (rs within the 45 s wait, gov5 2 s, n42-26 63-64 ms), no forced kill; QMDB opened clean on all; first block restart + 3 s |
+| B (SIGKILL, all five, restart at +87m; rs m1 next_slot 52,846 > genesis 2,842 + 2,300) | PASS: QMDB opened clean on all (gov5 nextSlot 53,242), 0 twig-metadata/inconsistent/panic lines; first block restart + 3 s |
+
+End checks: block hashes 0..634 equal on all five RPCs (n42-26 exported headers 0..641); txhash 155,848/155,848;
+miner == leader(header.view) on 1..634; 0 not_proposer_block / leader-match refusals; requestsHash ok; receipts
+0 missing of 119,857; 0 proxy BYPASS lines; W/B restart windows 52-58 s with 0 blocks pulled after the first answer.
+
+Accepted with its root cause (n42-58, no re-run): the gov5 leader check failed on one view. gov5 led view 430
+3 s after its K-gov5 restart and sent no proposal: its miner starts the worker only after the first
+downloader-finished event plus a fixed 5 s sleep and drops a build trigger that arrives earlier
+(internal/miner/miner.go:121-128). Pre-existing, one view lost to a timeout, no safety effect. The lost leader
+builds in views 200 and 375 were rebuilt in the same view (the passive-apply race already on the v1.4 list).
+
 ## v1.3 closure (2026-11-30) -- v1.3 CLOSED
 
 v1.3 is CLOSED (n42-58, 2026-11-30): all three final builds are merged into their mains and their binaries match
@@ -828,6 +864,11 @@ DEFERRED to v1.4 (no code now):
   (rs and gov5 abstain on a fresh datadir in every mode; n42-26 only under Profile 1, a fresh legacy datadir
   votes at floor 0), and unify the operator floor's name (rs/gov5 `--consensus.vote-floor`, n42-26
   `N42_CONSENSUS_VOTE_FLOOR`).
+- Added 2026-11-30 from mxv131 (n42-58): (a) gov5: start the miner worker under HotStuff without the fixed
+  5 s sleep and replay a build trigger that arrived before it started (if its view is still current); test a
+  leader view within 5 s of a restart (gov5 is on it). (b) n42-26: skip non-canonical journal records at or
+  below the committed height instead of logging ERROR "journalled block not replayed" (seen on v4: two orphan
+  blocks at each W/B restart).
 
 Matrix to close v1.3:
 - mxa3r, A1-dep and D-catchup.

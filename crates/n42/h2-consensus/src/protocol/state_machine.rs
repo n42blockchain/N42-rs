@@ -1813,6 +1813,21 @@ impl ConsensusEngine {
         });
         if let Some(view) = stale_msg_view {
             // edition-2021: N42-26 writes this as a let-chain.
+            // AM38 item 1 (v1.3.1 R4a): a late message's QCs still raise the
+            // lock. A QC authenticates itself, whoever relays it; verified only
+            // when it is above the lock, so stale relays cost no BLS work.
+            match msg {
+                ConsensusMessage::PrepareQC(ref pqc) => {
+                    self.adopt_qc(&pqc.qc);
+                }
+                ConsensusMessage::Proposal(ref proposal) => {
+                    self.adopt_qc(&proposal.justify_qc);
+                    if let Some(ref piggybacked) = proposal.prepare_qc {
+                        self.adopt_qc(piggybacked);
+                    }
+                }
+                _ => {}
+            }
             if let ConsensusMessage::Proposal(ref proposal) = msg {
                 // A second proposal of a closed view (E15), whatever else it is.
                 self.note_late_proposal(proposal)?;

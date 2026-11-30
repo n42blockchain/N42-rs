@@ -454,6 +454,13 @@ impl ConsensusEngine {
             });
         }
 
+        // AM38 item 1 (v1.3.1 R4a): the justify verified above raises the lock
+        // even when item 6 refuses the proposal below. Raising first changes
+        // no outcome of the safe-to-vote check: the lock only moves up to the
+        // justify, and `justify >= max(lock, justify)` holds exactly when
+        // `justify >= lock` did.
+        self.round_state.update_locked_qc(&proposal.justify_qc);
+
         // AM38 item 6: the header (when known here) was built after the
         // justify QC's view and claims no future view.
         if let Some(header_view) =

@@ -628,3 +628,60 @@ fn a_deferred_vote_rechecks_the_lock_when_it_is_cast() {
         assert_eq!(votes_for(&outputs(&mut rx), block), want, "lock raised {raise}");
     }
 }
+
+/// v1.3.1 R4(a), AM38 item 1: a verified QC from any message raises the lock,
+/// late or refused. A node in view 10 with the genesis lock is handed a QC of
+/// view 5 on each path that used to drop it; each raises the lock to 5. A QC
+/// that does not verify (its view rewritten) raises nothing.
+#[test]
+fn late_and_refused_messages_still_raise_the_lock_with_their_verified_qcs() {
+    use n42_h2_primitives::consensus::{Decide, NewView, TimeoutCertificate, TimeoutMessage};
+    let block = B256::repeat_byte(0xB5);
+    let me = follower_of(&[1, 6, 7, 10]);
+    let cases = ["late Decide", "late NewView", "late PrepareQC", "late Proposal justify",
+        "late Proposal prepare_qc", "Timeout with a bad sender signature", "AM38-i6-refused Proposal", "forged QC"];
+    let mut wrong = Vec::new();
+    for case in cases {
+        let (mut e, sks, vs, _rx) = engine(me, true, VoteRules::PROFILE1);
+        e.advance_to_view(10).expect("view 10");
+        let qc = prepare_qc(&e, &sks, &vs, 5, block);
+        let msg = match case {
+            "late Decide" => ConsensusMessage::Decide(Decide { view: 5, block_hash: block, commit_qc: qc.clone(), validator_changes_hash: B256::ZERO }),
+            "late NewView" => ConsensusMessage::NewView(NewView {
+                view: 6,
+                timeout_cert: TimeoutCertificate { view: 5, aggregate_signature: qc.aggregate_signature.clone(), signers: qc.signers.clone(), high_qc: qc.clone() },
+                leader: 0,
+                signature: qc.aggregate_signature.clone(),
+            }),
+            "late PrepareQC" => ConsensusMessage::PrepareQC(PrepareQC { view: 5, block_hash: block, qc: qc.clone() }),
+            "late Proposal justify" => ConsensusMessage::Proposal(proposal(&e, &sks, 6, B256::repeat_byte(0xB6), qc.clone())),
+            "late Proposal prepare_qc" => {
+                let mut p = proposal(&e, &sks, 7, B256::repeat_byte(0xB7), QuorumCertificate::genesis());
+                p.prepare_qc = Some(qc.clone());
+                ConsensusMessage::Proposal(p)
+            }
+            "Timeout with a bad sender signature" => ConsensusMessage::Timeout(TimeoutMessage {
+                view: 10,
+                high_qc: qc.clone(),
+                sender: (me + 1) % 4,
+                signature: sks[me as usize].sign(&e.signing_profile.timeout_message(10)),
+            }),
+            "AM38-i6-refused Proposal" => {
+                let b = B256::repeat_byte(0xBA);
+                e.remember_header_view(b, 3); // header view 3 is outside (5, 10]
+                ConsensusMessage::Proposal(proposal(&e, &sks, 10, b, qc.clone()))
+            }
+            _ => {
+                let mut forged = qc.clone();
+                forged.view = 6;
+                ConsensusMessage::PrepareQC(PrepareQC { view: 6, block_hash: block, qc: forged })
+            }
+        };
+        let _ = e.process_event(ConsensusEvent::Message(msg));
+        let want = if case == "forged QC" { 0 } else { 5 };
+        if e.round_state.locked_qc().view != want {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "the lock is wrong after: {wrong:?}");
+}

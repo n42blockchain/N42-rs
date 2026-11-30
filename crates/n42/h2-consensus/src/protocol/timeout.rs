@@ -75,6 +75,9 @@ impl ConsensusEngine {
             .signing_profile
             .verify_single(pk, &msg, &timeout.signature)
         {
+            // AM38 item 1 (v1.3.1 R4a): the Timeout is not counted, but its
+            // high QC authenticates itself and still raises the lock.
+            self.adopt_qc(&timeout.high_qc);
             return Err(ConsensusError::InvalidSignature {
                 view: timeout.view,
                 validator_index: timeout.sender,
@@ -525,6 +528,9 @@ impl ConsensusEngine {
             .signing_profile
             .verify_single(pk, &msg, &timeout.signature)
         {
+            // AM38 item 1 (v1.3.1 R4a): the Timeout is not counted, but its
+            // high QC authenticates itself and still raises the lock.
+            self.adopt_qc(&timeout.high_qc);
             return Err(ConsensusError::InvalidSignature {
                 view,
                 validator_index: timeout.sender,
@@ -627,6 +633,8 @@ impl ConsensusEngine {
         let view = self.round_state.current_view();
 
         if nv.view <= view {
+            // AM38 item 1 (v1.3.1 R4a): the TC's high QC still raises the lock.
+            self.adopt_qc(&nv.timeout_cert.high_qc);
             return Ok(());
         }
 

@@ -83,6 +83,9 @@ K4. Each operator posts, for its member: index, `address`, `blsKey` (48-byte pub
 K5. The owner chooses the **faucet address**, whose key the owner holds. The standard's faucet
     `0x42e9…586e` is a test account: gov5's test load generator funds its senders from it, so its key is not
     secret. The genesis script refuses it unless told otherwise.
+    **Chosen (2026-11-30): `0x8383C37A00b81614090c595d9E7E45801178d4b8`** (EIP-55). The key was generated on the
+    owner's box, mode 0600, outside every repository; only the owner holds it. Nobody asks for it or copies it.
+    G2 passes `--faucet 0x8383C37A00b81614090c595d9E7E45801178d4b8`.
 
 ### Phase G: genesis (coordinator; at least one day before T0)
 
@@ -389,7 +392,7 @@ For the owner:
 | O-1 | Hosts: which host and operator runs each index of 1.2, and the follower. The old chain's inventory for C1: its genesis, its members, and which node stays as the archive | none; needed before phase K |
 | O-2 | T0 | none; needed before G3 |
 | O-3 | Chain id and layout | 1144, the layout of 1.2 |
-| O-4 | Faucet address (the owner holds its key) | none; the script refuses the test faucet |
+| O-4 | Faucet address (the owner holds its key) | **DONE 2026-11-30: `0x8383C37A00b81614090c595d9E7E45801178d4b8`** (K5) |
 | O-5 | How long the old chain's archive (node + explorer) stays up | kept until the owner says otherwise |
 
 For the clients:

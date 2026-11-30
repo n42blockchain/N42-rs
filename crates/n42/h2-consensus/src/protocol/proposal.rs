@@ -968,6 +968,19 @@ impl ConsensusEngine {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };
+        // v1.3.1 R3 / AM44: the safe-to-vote rule is checked again when the
+        // deferred vote is cast, not only when the proposal arrived: the
+        // lock may have risen in between (a late QC adopted under AM38 item 1).
+        // A justify below the lock is not safe to vote on (the paper's rule
+        // at vote time); every deferred Round-1 vote passes through here.
+        if pending.justify_view < self.round_state.locked_qc().view {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, justify_view = pending.justify_view,
+                locked_view = self.round_state.locked_qc().view,
+                "deferred vote REFUSED: the justify QC is now below the lock (safe-to-vote re-check)"
+            );
+            return false;
+        }
         let justify_block = if pending.justify_block != B256::ZERO {
             pending.justify_block
         } else if self.vote_rules.genesis_justify_extends_genesis() && self.genesis_block != B256::ZERO {

@@ -603,3 +603,28 @@ fn a_prepare_qc_for_a_block_whose_proposal_was_refused_asks_for_its_import() {
         .expect("the PrepareQC");
     assert_eq!(execute_asks(&outputs(&mut rx), s), 0, "no second ask");
 }
+
+/// v1.3.1 R3 (AM44): a deferred Round-1 vote re-checks the safe-to-vote rule
+/// when it is cast. The proposal's justify (genesis, view 0) was safe when it
+/// arrived; a QC of view 1 adopted into the lock while the block was still
+/// being checked makes it unsafe, and the check then casts nothing. Without
+/// the raised lock the same check votes.
+#[test]
+fn a_deferred_vote_rechecks_the_lock_when_it_is_cast() {
+    let block = B256::repeat_byte(0xA7);
+    let me = follower_of(&[1]);
+    for raise in [false, true] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+        assert_eq!(votes_for(&outputs(&mut rx), block), 0, "deferred until the check");
+        if raise {
+            let higher = prepare_qc(&e, &sks, &vs, 1, B256::repeat_byte(0xA8));
+            e.round_state.update_locked_qc(&higher);
+            assert_eq!(e.round_state.locked_qc().view, 1);
+        }
+        e.remember_parent(block, B256::repeat_byte(0x01));
+        e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+        let want = usize::from(!raise);
+        assert_eq!(votes_for(&outputs(&mut rx), block), want, "lock raised {raise}");
+    }
+}

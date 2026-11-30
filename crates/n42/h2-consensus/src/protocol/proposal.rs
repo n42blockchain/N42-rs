@@ -570,12 +570,25 @@ impl ConsensusEngine {
         if (self.signing_profile.is_gov5() && !self.vote_before_import)
             || self.vote_rules.round1_needs_check()
         {
-            self.pending_proposal = Some(super::state_machine::PendingProposal {
-                view,
-                block_hash: proposal.block_hash,
-                justify_block: proposal.justify_qc.block_hash,
-                justify_view: proposal.justify_qc.view,
-            });
+            // v1.3.1 R4d: the proposer's signature does not cover the justify,
+            // so a relayed repeat of the same proposal may carry another
+            // (genuine) QC. The first justify taken for this view's block
+            // stays; a repeat never overwrites it (it would withhold the vote).
+            let same_pending = self
+                .pending_proposal
+                .as_ref()
+                .is_some_and(|pending| pending.view == view && pending.block_hash == proposal.block_hash);
+            if same_pending {
+                tracing::debug!(target: "n42::cl::proposal", view, block_hash = %proposal.block_hash,
+                    justify_view = proposal.justify_qc.view, "a repeat of the pending proposal; its first justify is kept");
+            } else {
+                self.pending_proposal = Some(super::state_machine::PendingProposal {
+                    view,
+                    block_hash: proposal.block_hash,
+                    justify_block: proposal.justify_qc.block_hash,
+                    justify_view: proposal.justify_qc.view,
+                });
+            }
             if self.imported_blocks.contains(&proposal.block_hash) {
                 if !self.extends_justify(proposal.block_hash) {
                     return Ok(());

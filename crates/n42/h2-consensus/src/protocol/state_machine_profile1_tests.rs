@@ -685,3 +685,26 @@ fn late_and_refused_messages_still_raise_the_lock_with_their_verified_qcs() {
     }
     assert!(wrong.is_empty(), "the lock is wrong after: {wrong:?}");
 }
+
+/// v1.3.1 R4(d): a relayed repeat of the pending proposal, carrying another
+/// genuine QC as its justify (the proposer's signature does not cover it),
+/// does not replace the stored justify: the deferred vote still goes out when
+/// the block's check arrives.
+#[test]
+fn a_relayed_repeat_does_not_overwrite_the_pending_justify() {
+    let block = B256::repeat_byte(0xD1);
+    let parent = B256::repeat_byte(0xD0);
+    let me = follower_of(&[3]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(3).expect("view 3");
+    let honest = prepare_qc(&e, &sks, &vs, 2, parent);
+    propose(&mut e, &sks, 3, block, honest).expect("the proposal");
+    // The repeat: the same signed (view, block), a genuine QC of view 2 for another block.
+    let other = prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0xDE));
+    propose(&mut e, &sks, 3, block, other).expect("the repeat");
+    let pending = e.pending_proposal.as_ref().expect("still pending");
+    assert_eq!(pending.justify_block, parent, "the first justify is kept");
+    e.remember_parent(block, parent);
+    e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+    assert_eq!(votes_for(&outputs(&mut rx), block), 1, "the deferred vote goes out");
+}

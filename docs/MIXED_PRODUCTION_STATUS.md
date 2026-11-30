@@ -644,6 +644,37 @@ failed with all 100,000 gas used: under EIP-8037 a contract creation needs far m
 Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
 into main after this round.
 
+## v1.3 closure (2026-11-30)
+
+The C leg passed on 2026-11-30 04:47 EST (n42-58's final ruling, after gov5's header dump: 0..171, 0 diffs),
+the last gate of the v1.3 scope freeze. Final builds:
+
+| Client | Final v1.3 build | State |
+| --- | --- | --- |
+| n42-rs | main 36b3e67c8 (int/c-leg-rs = fix/v13-am33b-item9-proposer + feat/devnet-netfault-proxy) | main fast-forwarded to it 2026-11-30; the docs and the rule-scoped proxy merged on top (40073678b, no code change to the node) |
+| gov5 | main 8a6f44d9 (fix/p1-am38i9-am33b-r2: AM38 item 9 journal, AM33(b) join, lost-leader-build rebuild) | merged 2026-11-30 04:47 |
+| n42-26 | ef7b0fc as run (int/c-leg-fixes 83cab3c + fix/eager-import-fork-sibling) | TBD: its main after the owner-approved merge |
+
+Gates of the scope freeze and where each was proven:
+
+| Gate (scope freeze, 2026-11-29) | Round(s) | Result |
+| --- | --- | --- |
+| E7a: no vote in v after one's own Timeout(v) | mxclose2 | PASS |
+| AM42 items 1, 3, 4, 5 (re-check, own Timeout kept, back-off reset, entry order) | mxclose2 (rejoin: head -> first vote within the AM42 bound) | PASS |
+| AM43 interim (operator floor or abstain; partial journal refused) | mxclose2 (re-floor step) | PASS |
+| AM39 (config digest in extraData), AM40 (genesis set permanent), AM41 (offline guards) | mxb7 (AM39 genesis accepted by all three), mxclose2, C leg (every round on an AM39 genesis) | PASS |
+| A3 quorum q = n - f, A ratios | mxa1, mxa2, mxa3r, mxa1dep | PASS (mxa3 VOID by item 17, closed by mxa3r) |
+| D: boundary leaders, set-change refusal, catch-up across an epoch | mxd1, mxd2, mxdcu | PASS / see each record |
+| B7 on chain 1144 with an AM39 genesis | mxb7 | ran to the end, txhash 99,179/99,179 equal; ruling per n42-58 |
+| AM38 hidden lock (item 1), header-view range (item 6), restart state (item 9); AM33(b) f+1 join | C leg: mxc2 (C, K-gov5), mxc3 (K-rs, K-n26), mxc4b (J-rs, J-n26, J-gov5) | PASS |
+| Closing mixed AM37 round on the three final mains | mxclose2 (headers 0..426 equal on five RPCs, gap verdict PASS) | PASS |
+
+Deferred to v1.4: see "DEFERRED to v1.4" in the scope freeze below (AM42 item 2 re-broadcast and the consensus_msg
+transport, AM43's signed status extension, the B7 late-timeout variant, B10 and group E), plus the C-leg items
+(AM33 base_eff window, gov5 passive-apply queueing, gov5 deferred-executor cleanup and importedBlocks on unwind,
+the empty snappy frame). Open owner decisions on rs branches: feat/rpc-gzip-request, fix/p1-offline-unwind.
+Testnet upgrade: docs/TESTNET_V13_UPGRADE.md (branch docs/testnet-v13-upgrade, draft for the owner).
+
 ## v1.3 work list (opened 2026-11-29, when the owner declared v1.2 closed)
 
 v1.2 closed with: AM35-AM37 gates passed per client (F6: n42-rs am37rs7, gov5 30/30 + item 5 + 5 exact

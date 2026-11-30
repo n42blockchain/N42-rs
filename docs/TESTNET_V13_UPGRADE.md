@@ -280,9 +280,32 @@ legacy mode abstains too (today rs and gov5 do, n42-26 does not), and unify the 
 
 ## 5. Memory knobs
 
-Pending the mem-rs8 verdict (2026-11-30). Interim from n42-58: the profile-1 defaults and the all-limits-on
-configuration plateau at 8-11 MiB/h; all limits off still grows about 61 MiB/h. Until the verdict, run the
-profile-1 defaults (set nothing).
+**Run the profile-1 memory defaults: set no memory variable.** A P1 genesis turns them on by itself
+(`profile1_memory`); never set `N42_P1_MEMORY=0` on the testnet. This section is n42-rs's (round mem-rs8);
+gov5 and n42-26 add their own rows if they have knobs.
+
+mem-rs8 (2026-11-30 01:25-09:29 EST, four rs members on one P1 genesis, 7 h of load at 30 tx/s with a new
+account every 10th tx, then 30 min of explorer-style RPC reads, 30 min idle; headers 0..3593 equal on all
+four; report `devnet/mem-rs8/report.txt`). Slopes are least squares over the last 4 h of load:
+
+| Member | Configuration | EL RssAnon | EL jemalloc allocated | Validator RssAnon | Verdict |
+|---|---|---|---|---|---|
+| m0, m1 | release (the 1.1 binary), P1 defaults | 8.7, 9.3 MiB/h | 0.8, 0.9 MiB/h (r2 0.10-0.14: flat) | 0.7-0.8 MiB/h | no leak in the live heap |
+| m3 | profiling build, P1 defaults | 8.6 MiB/h | 0.7 MiB/h (r2 0.06) | 1.2 MiB/h | as m0/m1; heap diff +17 MiB in 4 h |
+| m2 | profiling build, `N42_P1_MEMORY=0` (the pre-P1 sizes) | 74 MiB/h | 70 MiB/h | 1.0 MiB/h | grows: RocksDB memtables +265 MiB (475 MiB at the end, budget 4 GiB) and heap-mode QMDB entries +58 MiB |
+
+- With the P1 defaults the live heap is flat. RSS still rises about 9 MiB/h: pages the allocator keeps, not
+  live objects. The report's automatic rule marked m3 "LEAK" on its largest heap-diff site (+7 MiB in 4 h:
+  receipt logs cloned in the engine tree's in-memory blocks); with the jemalloc total flat, that is churn
+  within a bounded structure, not a leak. The other sites are Prometheus summaries (+12 MiB, logarithmic in
+  range) and the 128 MiB memtable.
+- Without the P1 defaults the execution layer grows 70 MiB/h until RocksDB's 4 GiB memtable budget fills,
+  plus the QMDB entry index growing with state.
+- Explorer reads raise the EL by about 250 MiB (RPC caches, 64 MiB each for blocks and receipts under P1), and
+  it stays about 130 MiB above the pre-explorer level when idle. A cache fill, not a leak.
+- Levels after 7 h with the explorer: EL RSS 0.75-1.1 GB, validator 51-60 MB. Per rs member, plan at least
+  4 GB of memory for the EL and the validator together, and watch RssAnon: above 2 GB, take a heap profile.
+- mem-rs8 ran 7 h. A testnet runs for weeks, so the operator sheet keeps a weekly RSS check (F-4).
 
 ---
 
@@ -303,9 +326,10 @@ For the clients:
 | # | Item | Who |
 |---|---|---|
 | O-6 | Confirm the production start flags and name the key tool in the operator sheet | gov5, n42-26 |
-| F-1 | Section 5 from the mem-rs8 verdict | n42-rs |
+| F-1 | Section 5: done for n42-rs (mem-rs8); gov5 and n42-26 add their rows if they have memory knobs | gov5, n42-26 |
 | F-2 | `h2_validator --bls-key-file <path>` (today the secret is on the command line) | n42-rs, after v1.3 (a binary change, so a new test round) |
 | F-3 | Pin a tested Blockscout 9.x image tag (section 3) | explorer operator |
+| F-4 | Weekly RSS check of every member (section 5) | operators |
 
 ---
 

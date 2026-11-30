@@ -783,6 +783,10 @@ DEFERRED to v1.4 (no code now):
 - AM43's nonce-signed status extension (V14).
 - The B7 late-timeout variant.
 - B10 and group E.
+- Added 2026-11-30 from the C leg (see "C leg" above): the AM33 base_eff window (rs does not wire it;
+  n42-26 and gov5 use max-of-20; pin it across clients or drop it); gov5 (b) queue passive applies during
+  a leader build; gov5 deferred-executor cleanup and clearing importedBlocks on unwind; the source of the
+  empty snappy frame seen at a proxy release.
 
 Matrix to close v1.3:
 - mxa3r, A1-dep and D-catchup.

@@ -10,7 +10,7 @@
 //! cargo run -p n42-h2-node --example h2_validator -- \
 //!     --chain crates/chainspec/res/genesis/n42_devnet.json \
 //!     --index 0 \
-//!     --bls-key 0x<64 hex chars> \
+//!     --bls-key-file /path/to/bls.key \
 //!     --el http://127.0.0.1:8551 \
 //!     --jwt /path/to/jwt.hex \
 //!     --peer /ip4/127.0.0.1/tcp/32100/p2p/<peer id> \
@@ -156,6 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut validators_path: Option<String> = None;
     let mut index: Option<u32> = None;
     let mut bls_key: Option<String> = None;
+    let mut bls_key_file: Option<String> = None;
     let mut el_url: Option<String> = None;
     let mut el_rpc: Option<String> = None;
     let mut el_ingest: Option<String> = None;
@@ -199,6 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--index" => index = Some(args.next().ok_or("--index needs a value")?.parse()?),
             "--bls-key" => bls_key = Some(args.next().ok_or("--bls-key needs a value")?),
+            "--bls-key-file" => bls_key_file = Some(args.next().ok_or("--bls-key-file needs a path")?),
             "--el" => el_url = Some(args.next().ok_or("--el needs a URL")?),
             "--el-rpc" => el_rpc = Some(args.next().ok_or("--el-rpc needs a URL")?),
             "--el-ingest" => el_ingest = Some(args.next().ok_or("--el-ingest needs an address")?),
@@ -399,11 +401,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(index as usize)
         .ok_or_else(|| format!("--index {index} is past the end of a {}-validator set", validators.len()))?;
 
-    let key_hex = bls_key.ok_or("--bls-key is required")?;
-    let key_bytes: [u8; 32] = hex::decode(key_hex.trim_start_matches("0x"))?
-        .try_into()
-        .map_err(|_| "--bls-key must be 32 bytes")?;
-    let secret_key = BlsSecretKey::from_bytes(&key_bytes)?;
+    // The secret comes from a private file (`--bls-key-file`); a literal on the
+    // command line is readable by every user on the host through
+    // /proc/<pid>/cmdline and is kept for tests and the matrix runners only.
+    let secret_key: BlsSecretKey = match (bls_key, bls_key_file) {
+        (Some(_), Some(_)) => return Err("give --bls-key-file or --bls-key, not both".into()),
+        (None, Some(path)) => n42_h2_node::secret_file::read_bls_key_file(Path::new(&path))?,
+        (Some(mut key_hex), None) => {
+            eprintln!(
+                "h2_validator: WARN: --bls-key puts the secret on the command line, where other users on this host can read it; use --bls-key-file"
+            );
+            let key = n42_h2_node::secret_file::parse_bls_secret_hex(&key_hex).map_err(|reason| format!("--bls-key: {reason}"));
+            zeroize::Zeroize::zeroize(&mut key_hex);
+            key?
+        }
+        (None, None) => return Err("--bls-key-file is required".into()),
+    };
 
     // Checked here rather than left to fail silently: an engine that cannot find
     // its own key in the set runs as an observer, and nothing about a node in
@@ -417,13 +430,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // set, so the engine never votes, proposes or broadcasts a timeout.
     if observer {
         if secret_key.public_key() == entry.bls_public_key {
-            return Err("--observer needs a --bls-key that is NOT in the validator set".into());
+            return Err("--observer needs a BLS key (--bls-key-file) that is NOT in the validator set".into());
         }
         propose = false;
         println!("observer     : yes (key not in the set: no votes, no proposals, no timeouts)");
     } else if secret_key.public_key() != entry.bls_public_key {
         return Err(format!(
-            "--bls-key does not match validator {index} in the set; this node would run as a \
+            "the BLS key does not match validator {index} in the set; this node would run as a \
              silent observer: connected, counted against quorum, never voting"
         )
         .into());
@@ -1196,7 +1209,10 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --genesis <0x…>           fleet genesis hash (without --chain)
   --validators <path>       JSON array of {address, bls_public_key} (without --chain)
   --index <u32>             this node's position in that array
-  --bls-key <0x…>           this node's BLS secret key (32 bytes)
+  --bls-key-file <path>     this node's BLS secret key (32 bytes, hex), in a file of mode 0600
+                            (no group/other bits) owned by the user the validator runs as
+  --bls-key <0x…>           the same secret as a literal: tests only (other users can read
+                            the command line); not together with --bls-key-file
   --el <url>                Engine API auth endpoint (reth --authrpc.port, 8551)
   --jwt <path>              the execution layer's JWT secret file
   --peer <multiaddr>        fleet member to dial (repeatable)

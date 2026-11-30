@@ -40,10 +40,14 @@ reqwest = { workspace = true, features = ["json", "rustls"] }
 url.workspace = true
 # The catch-up's parallel screening of a range reply's certificates.
 rayon.workspace = true
+# secret_file: the key file's owner check (geteuid) and zeroing the secret's
+# copies. Both crates are already in the build graph (libc everywhere, zeroize
+# through n42-h2-primitives); no new crate.
+libc.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast"] }
-libc.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 # tx_flood signs with libsecp256k1 0.30, the version alloy-consensus and reth-primitives-traits

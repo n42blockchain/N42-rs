@@ -25,6 +25,7 @@ pub mod mobile;
 pub mod ops;
 pub mod persistence;
 pub mod safety_halt;
+pub mod secret_file;
 pub mod service;
 pub mod straggler;
 pub mod sync_anchor;

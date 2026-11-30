@@ -406,7 +406,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // /proc/<pid>/cmdline and is kept for tests and the matrix runners only.
     let secret_key: BlsSecretKey = match (bls_key, bls_key_file) {
         (Some(_), Some(_)) => return Err("give --bls-key-file or --bls-key, not both".into()),
-        (None, Some(path)) => n42_h2_node::secret_file::read_bls_key_file(Path::new(&path))?,
+        // Display, not Debug: the message names the fix (chmod 600 / chown).
+        (None, Some(path)) => n42_h2_node::secret_file::read_bls_key_file(Path::new(&path)).map_err(|e| e.to_string())?,
         (Some(mut key_hex), None) => {
             eprintln!(
                 "h2_validator: WARN: --bls-key puts the secret on the command line, where other users on this host can read it; use --bls-key-file"

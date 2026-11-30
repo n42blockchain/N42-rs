@@ -63,17 +63,25 @@ K1. Each validator operator generates its BLS key with its own client's tool, on
     `validator-0.key` (the 32-byte secret, hex) with mode 0600, owned by that user, and `validators.json` (the
     public key; its `address` is a placeholder). `h2_validator --bls-key-file` refuses a key file with any
     group or other bit or another owner, so keep it that way (`chmod 600`, `chown <validator user>`).
-  - n42-26: no key tool; a raw 32-byte hex file from a CSPRNG, made private at creation:
-    `(umask 077; openssl rand -hex 32 > bls.hex)`, owned by the validator's user. n42-26 has no permission
-    check of its own until PR #89 (F-5) is merged and deployed, so the operator checks
-    `stat -c '%a %U' bls.hex` shows `600 <user>`. Use `N42_KEYSTORE_PASSWORD=@<path>`, never the password inline.
-  - gov5 (main `91f054ad`): `cmd/n42-blspool` (it prints its seed: treat its whole output as secret). The
+  - n42-26: no key tool; a raw 32-byte hex file from a CSPRNG, made private at creation, with the top nibble
+    cleared: `(umask 077; openssl rand -hex 32 | sed 's/^./0/' > bls.hex)`, owned by the validator's user. The
+    plain `openssl rand -hex 32` is NOT enough: about 55% of 256-bit values are at or above the BLS12-381 group
+    order r (`0x73ed…0001`), and n42-26 then exits with an invalid-key error (found in the tr1 rehearsal). Since
+    v1.3.1 (`1e35881`, #89) n42-26 refuses a key file, keystore or password file that is not a regular file, has
+    any group/other bit, or has another owner; `stat -c '%a %U' bls.hex` showing `600 <user>` stays as the
+    pre-check. Use `N42_KEYSTORE_PASSWORD=@<path>` (that file 0600 too), never the password inline.
+    n42-26 has no tool that prints the public key K4 needs: use rs's `h2_keygen --bls-public-key` (below).
+  - gov5 (v1.3.1c `9d2c521a`): `cmd/n42-blspool` (it prints its seed: treat its whole output as secret). The
     secret goes to `<d>/keystore/bls_<address>.key` (hex), mode 0600, owned by the validator's user; gov5
     refuses any other mode or owner.
 K2. Each operator chooses the validator's **reward address** (the block coinbase): an account the operator holds
     the key of.
 K3. Each operator creates the libp2p node key and posts its peer id.
-  - rs: a 32-byte secp256k1 key in a file (`--node-key <path>`). `h2_keygen --libp2p-peer-id <hex>` prints the id.
+  - rs: a 32-byte secp256k1 key in a file (`--node-key <path>`), made as `(umask 077; openssl rand -hex 32 > node.key)`.
+    `h2_keygen --libp2p-peer-id "$(cat node.key)"` prints the id, and `h2_keygen --bls-public-key "$(cat bls.hex)"`
+    prints a BLS public key (for n42-26 too). Both take the secret as an argument, so it is visible in
+    `/proc/<pid>/cmdline` for the few milliseconds the process runs: run them once, on the member's own host, as
+    its user, with no other users logged in (or `/proc` mounted `hidepid=2`). A file-reading form is a v1.4 item.
   - gov5: `<d>/network-keys` (hex secp256k1), mode 0600 and owned by the validator's user (refused
     otherwise); `cmd/peerid` prints the id.
   - n42-26: a raw 32-byte hex file made like its BLS key, passed as `N42_P2P_KEY=@<file>`.
@@ -157,7 +165,8 @@ Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; b
       n42 node --datadir <el> --chain genesis-testnet-1144.json \
         --authrpc.addr 127.0.0.1 --authrpc.port <auth> --authrpc.jwtsecret <jwt.hex> \
         --http --http.addr 127.0.0.1 --http.port <rpc> --http.api eth,net,web3,txpool \
-        --port <p2p-el> --disable-discovery --max-inbound-peers 0 --max-outbound-peers 0 --disable-tx-gossip
+        --port <p2p-el> --disable-discovery --max-inbound-peers 0 --max-outbound-peers 0 --disable-tx-gossip \
+        --ipcdisable
       h2_validator --datadir <consensus> --chain genesis-testnet-1144.json --index <i> \
         --bls-key-file <validator-0.key> --node-key <node.key> \
         --el http://127.0.0.1:<auth> --el-rpc http://127.0.0.1:<rpc> --jwt <jwt.hex> \
@@ -173,22 +182,32 @@ Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; b
   --consensus.vote-floor 0`, BLS secret in `<d>/keystore/bls_<address>.key` (mode 0600), node key in
   `<d>/network-keys`. The follower for public RPC and the explorer: the same without `--engine.miner`, the
   keystore and the floor.
-- **n42-26** (confirmed by n42-26, main b549b3f):
+- **n42-26** (v1.3.1 `1e35881`; run verbatim in tr1):
 
       n42-node node --chain genesis-testnet-1144.json --datadir <dir>/reth --disable-discovery \
-        --addr <ip> --port <p2p> --max-inbound-peers 0 --max-outbound-peers 0 \
+        --addr <ip> --port <p2p-el> --max-inbound-peers 0 --max-outbound-peers 0 \
         --http --http.addr 127.0.0.1 --http.port <rpc> --authrpc.addr 127.0.0.1 --authrpc.port <auth> \
         --ipcdisable --color never
 
   with `N42_VALIDATOR_KEY=@<bls.hex>` (or `N42_KEYSTORE_PATH` + `N42_KEYSTORE_PASSWORD`), `N42_P2P_KEY=@<p2p.hex>`,
-  `N42_TRUSTED_PEERS=<multiaddrs>`, `N42_DATA_DIR=<consensus>`, `N42_CONSENSUS_PORT=<p2p>`, `N42_ENABLE_MDNS=0`,
+  `N42_TRUSTED_PEERS=<multiaddrs>`, `N42_DATA_DIR=<consensus>`, `N42_CONSENSUS_PORT=<p2p>` (the port the others dial,
+  K4; it must differ from reth's `--port <p2p-el>`: the consensus layer opens its own TCP listener there and
+  the two collide), `N42_ENABLE_MDNS=0`,
   `N42_ENABLE_DHT=0`, `N42_CONSENSUS_VOTE_FLOOR=0`; `N42_ADMIN_TOKEN` optional. Secrets only in the `@file`
   form, never inline hex. `--engine.persistence-threshold 0` ran in the matrix but is not required.
-  **Without a configured key n42-26 does not refuse to start:** it takes a random key and runs as a non-voting
-  joiner. C2 checks for this.
+  Since `1e35881` a Profile-1 validator with no key exits 1 ("no validator key configured on a Profile-1
+  genesis"); `N42_FOLLOWER_MODE=1` is the non-voting node. C2's index check stays as a second guard.
+  `N42_STARHUB_PORT` (mobile QUIC, default 9443) listens on `N42_LISTEN_IP` (default 0.0.0.0): set it per host
+  or firewall it. Without `--authrpc.jwtsecret` reth writes `<dir>/reth/jwt.hex` itself; S4's chmod applies.
 
-gov5 (main `91f054ad`, confirmed): `n42 --chain private --profile n42 --data.dir <d> --engine.miner
---engine.etherbase <address>` plus the p2p and http flags above; a fresh datadir needs `--consensus.vote-floor`.
+gov5 (v1.3.1c `9d2c521a`; run verbatim in tr1): `n42 --chain private --profile n42 --data.dir <d> --engine.miner
+--engine.etherbase <address>` plus the p2p and http flags above (`--p2p.local-ip/--p2p.host-ip <host ip>` and
+`--p2p.min-sync-peers 0` are harmless and keep the advertised address right; `--p2p.identify-private` is for
+the localhost proxy rounds only); a fresh datadir needs `--consensus.vote-floor` on the first start only. The
+etherbase is the validator address of the genesis set (gov5 finds its BLS key file by it, lower-case in the
+file name). Start gov5 with **no `N42_*` variables** in its environment: on a host shared with n42-26 the
+operator's shell may carry them, and gov5 Profile 1 refuses safety-relaxing `N42_*` switches (AM44). A WARN
+"Failed to auto-unlock etherbase in dev mode" at every start is harmless.
 The faucet service's key goes in by `--dev.txgen.key-file <path>`, not on the command line.
 
 ### Phase C: cutover (needs the owner's go)

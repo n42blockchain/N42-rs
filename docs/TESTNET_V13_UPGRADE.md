@@ -363,8 +363,11 @@ floor is 0 (S3). Two rules on top of the general one below:
 - **A key that may have signed outside its journal** gets the same floor (fleet view + 2), even when its own
   datadir is intact: the journal binds only what this process signed. The tr1 rehearsal (2026-11-30) hit it: a
   copy of gov5 member 0's datadir, started to check C7, stayed up because the kill reached its `setsid` wrapper
-  and not the node. It sent Timeouts in views 163-212 with the member's key, which the original's journal (last
-  voted 162) did not hold. The original was restarted with floor 214. Hence S6 and S7.
+  and not the node. With the member's key it sent Timeouts in views 163 and 212 (re-broadcast in each; it passed
+  the views between by catch-up and TCs without signing, and sent no vote or proposal), which the original's
+  journal (last voted 162) did not hold. The copy also held the member's RPC/p2p ports, so the original's
+  restart (tr1b, 14:55) recovered its journal and then died with `bind: address already in use`: S6's port
+  check catches exactly this. The original is restarted with floor 214 in tr1c. Hence S6 and S7.
 
 - **A restarted gov5 member may miss its first led view.** gov5's miner starts its block worker only after
   the first downloader-finished event plus a fixed 5 s sleep, and drops a build trigger that arrives before

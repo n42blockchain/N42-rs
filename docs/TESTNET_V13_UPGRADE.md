@@ -22,7 +22,7 @@ The tested binary is what deploys, as with every v1.3 merge. Record the sha256 o
 | n42-rs | main `40073678b` (= `36b3e67c8` + scripts/docs only: netfault proxy, docs) | `n42` | `0dd4ec6a2e23eb9135f595a344861c8e90ef75e33d7ff9af26acdfbc41ebc2f5` |
 | | `fix/bls-key-file` `856656152` (main `14ba879b3` + F-2; merge needs the owner's go) | `examples/h2_validator` (F-2: `--bls-key-file`; run in bkf1) | `d6c087746336926cfa1f0945b3bd8c841127c128ae89c0d9d62eb1b06a7931e7` |
 | | | `examples/h2_keygen` (writes key files 0600 at creation) | `8751d46c4038cb3e0695f8e3f84df969ce6ffe812c9775a0db5d7635946dd7e3` |
-| gov5 | main `91f054ad` (= the matrix `8a6f44d9` + its secret-file check) | `n42` | pending gov5's build record (the matrix ran `n42-main-8a6f44d9`, `223c3e9d…`) |
+| gov5 | main `82a4bba1` (= `91f054ad`, the matrix `8a6f44d9` + its secret-file check, + the QMDB twig-0 fix, 2.1) | `n42` | pending gov5's build record (the matrix ran `n42-main-8a6f44d9`, `223c3e9d…`) |
 | n42-26 | main `b549b3fa5` (= tested `ef7b0fc` + docs only) | `n42-node` (build `n42-node-c-ef7b0fc`) | `34a2f723f8784bb4edc9a5dde5b89f46d3eec5a8acfe3e46a4cb7e69eabffb4d` |
 
 The matrix ran `h2_validator` `5455a993…` (36b3e67c8). The F-2 build changes only how the validator reads its BLS
@@ -242,18 +242,34 @@ mixed round used an 8-account genesis and was never stopped after a twig filled,
 The testnet genesis has the standard alloc, but its twig 0 fills within minutes of load, and any restart after
 that hits the same path.
 
+**Cause and fix (gov5 main `82a4bba1`).** gov5's genesis seed sealed twig 0 without writing its leaf blob;
+a later per-block FlushTo then deleted dead rows the blob was assumed to hold. Only twigs sealed at genesis
+were affected, by SIGTERM and SIGKILL alike; block-sealed twigs (case B) were not (checked at unit level). No
+committed stateRoot ever differed (gov5's preserved nodes agree on heights 0..13). The gov5 binary in 1.1 moves
+to `82a4bba1` (sha pending its build record).
+
+**Migration.** A gov5 datadir that already lost twig-0 rows cannot be repaired in place: re-initialise it
+(`n42 init` on the genesis) or re-sync it from peers. On the fresh regenesis no such datadir exists; the rule
+applies to any node initialised with a pre-`82a4bba1` binary before the cutover (rehearsal nodes included).
+
+**n42-rs.** Same hashing spec as gov5 (leaf, node, leafRoot over 2,048 slots with dead leaves kept and empty
+slots zero, bitsRoot `0x03`, twigRoot, zero-padded fold), and no equivalent of the blob assumption: rs keeps
+every entry record on disk (genesis included, through the same entry-file path as blocks) and rebuilds each
+twig's leafRoot from them on restart; eviction frees memory only, and the off-by-default compaction writes and
+fsyncs the per-slot hashes before it punches a record. Read from the code; the qr round is the test.
+
 **No cutover until:**
 - each client passes (A) a genesis with >= 2,762 alloc accounts, five members, run to height >= 20, all stopped
   with SIGTERM, restarted, >= 20 more commits; and (B) the 8-account genesis plus load until QMDB holds more than
   2,048 entries, then the same stop and restart; both also with SIGKILL; block hash and stateRoot equal at every
   height;
-- then a mixed restart round passes: the K legs (kill right after a TC entry, restart) on all three clients on an
-  A-type genesis.
+- then a mixed restart round passes on an A-type genesis (>= 2,762 alloc): legs C/J/K, a clean-SIGTERM restart
+  of the whole fleet, and a live case-B leg (load until twig 0 fills during the round, then stop and restart).
 
 | Client | A (SIGTERM / SIGKILL) | B (SIGTERM / SIGKILL) |
 |---|---|---|
 | n42-rs | running (round qr) | running (round qr) |
-| gov5 | FAIL (found it) | |
+| gov5 | FAIL on `8a6f44d9`/`91f054ad`; fixed in main `82a4bba1`, retest pending | fix covers it (unit level only) |
 | n42-26 | | |
 | Mixed K legs, A-type genesis | | |
 

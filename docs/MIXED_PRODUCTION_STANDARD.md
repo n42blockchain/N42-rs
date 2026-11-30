@@ -1256,6 +1256,12 @@ and with f members silent no QC forms. The view times out and the next leader ma
    every QC it verifies, from any message: a proposal's justify, a Timeout message's QC, a TC's carried QCs,
    NewView / SyncInfo, Decide (the PrepareQC a CommitQC is formed over), and a QC delivered with a fetched
    block. Verification is E11; an unverifiable QC is ignored, never adopted.
+   Late and refused messages (AM44 item 2): the rule holds whatever else happens to the message. A QC verifies
+   itself, whoever relays it, so it is adopted from a late Decide (its CommitQC), a late NewView (its TC's highQC),
+   a late PrepareQC, a late Proposal (its justify and any piggybacked PrepareQC), a Timeout of an earlier view, a
+   Timeout whose own sender signature fails (the Timeout is not counted; its QC still is), a PrepareQC refused by
+   E7a or held for AM35 durability, and a Proposal refused under item 6 after its justify verified. A client
+   verifies such a QC only when its view is above the lock, so stale relays cost no BLS work.
    Required vs aid (2026-11-29): the hidden-lock argument needs only the QCs that travel in consensus messages,
    above all the HighQC of every individual Timeout the next leader receives (late ones included), plus the
    proposal justify, TC, NewView and Decide: with these the next leader learns the highest lock any timed-out
@@ -1316,6 +1322,9 @@ and with f members silent no QC forms. The view times out and the next leader ma
    highQC; the committed QC; and `c` (AM33(a)). After a restart a node does not vote in any view at or below
    its persisted voted view for that phase, and does not propose in a view at or below its persisted current
    view. (E7 journals votes, AM33(a) restores `c`; this states the whole set.)
+   "Before acting" (AM44 item 1) covers every message the node signs in the view it enters, NewView included: the
+   leader of a view entered by a TC sends its NewView only after that view is journalled, and a failed write sends
+   nothing and leaves the node in its view.
 10. **Second phase.** A CommitVote in view v is cast only for the block of a PrepareQC formed in view v,
     after the AM35 durable write; `CommitQC.view == PrepareQC.view == v` and both name the same block,
     checked on verification. The leader of view v aggregates the CommitQC and broadcasts Decide carrying
@@ -1598,6 +1607,8 @@ Rule:
    view. This only re-sends messages that are already signed, so it adds no rule. The receiver enters the later view
    only on the certificate, as it always does; v1.3 adds no rule that enters a view on Timeouts alone. The rate limit
    keeps it from becoming an amplifier. It gates no pass criterion, because only n42-rs implements it.
+   Amended by AM44 item 4: no rule enters a view on fewer than f+1 Timeouts; AM33(b)'s f+1 join is the only entry on
+   Timeouts alone, and every other entry is on a certificate.
 
 AM42 transport (decided 2026-11-29 by n42-58 by delegation, option (i); DEFERRED to v1.4 by the scope freeze, no
 code in v1.3): **`/rpc/consensus_msg/1/ssz_snappy`**, an
@@ -1712,3 +1723,41 @@ including when the deleted member is needed for quorum.
 Current behaviour: n42-rs treats a missing journal as fresh. ConsensusStore::load returns None and h2_validator
 starts with no floor, whether or not its chain is above genesis. A corrupt vote log or checkpoint is refused
 (persistence.rs, StoreError::Corrupt*). gov5 —; n42-26 —.
+
+## Amendment AM44 (2026-11-30, ADOPTED by n42-58 by delegation; drafted by n42-rs from the v1.3.1 paper review): late QCs, journalled NewView, re-checked deferred votes, no skip switches
+
+Finding (n42-58's v1.3.1 paper review, R1-R4; n42-rs code check): the standard states the lock, restart and vote
+rules (AM38) but leaves four edges open, so a client could meet the letter and still (a) drop a verified QC that
+arrives late, (b) sign a message of a view its journal does not hold, (c) cast a deferred vote that was safe when
+the proposal arrived but is not any more, or (d) let a process switch skip the check a vote attests. None is a wire
+change.
+
+1. **NewView after the journal (MUST; AM38 item 9).** A node sends nothing signed in a view, NewView included, before
+   that view is durably recorded. The leader of a view entered by a TC may sign the NewView first, but sends it only
+   once the view is journalled; if the write fails it sends nothing and stays in its view.
+2. **Late-message adoption (MUST; AM38 item 1).** The paths listed under AM38 item 1, "Late and refused messages",
+   adopt the QC they carry. The cost bound (verify only above the lock) is part of the rule.
+3. **Deferred votes re-check the safe-to-vote rule at cast time (MUST).** A Round-1 vote that waits for its block's
+   check, import or header is checked against the vote rule (AM38 item 6, including `justify.view >= lock.view`)
+   again when it is cast, against the lock held then. The lock can rise in between (item 2). A relayed repeat of the
+   same proposal (same view, block and signed commitment) never replaces the justify stored for the pending vote:
+   the proposer's signature does not cover the justify, so a relay could otherwise substitute another genuine QC and
+   withhold the vote (n42-rs R4d; gov5 G3).
+4. **View entry (AM42 item 6 amended).** No rule enters a view on fewer than f+1 Timeouts. AM33(b)'s f+1 join is the
+   only entry on Timeouts alone; every other entry is on a certificate (QC, TC, CommitQC).
+5. **No skip switches on Profile 1 (MUST; A13, AM19).** A Profile-1 binary refuses at start-up any environment
+   variable or flag that would let a vote go out without this node's own re-execution of the block, or would make a
+   block head without the anchor the sync standard requires. Known cases: n42-rs `N42_SYNC_ANCHOR=off|observe`
+   (refused since v1.3: `profile1::FORBIDDEN_ENV`), `N42_VOTE_BEFORE_IMPORT`, `N42_VOTE_BEFORE_SLOT`; n42-26
+   `N42_SHARED_EXECUTION`. A switch a client adds later is refused on Profile 1 from the day it is added.
+6. **A validator keeps a datadir (MUST; AM35).** A Profile-1 validator that casts votes refuses to start without the
+   durable store its AM35 journal and AM38 item 9 restart state live in. Reporting a block durable without a write
+   is not allowed on Profile 1. An observer that casts no vote is exempt.
+
+Gate: a unit test per item and client. n42-rs, branch `fix/v131-paper`: item 1 `9916ca64f`, item 2 `100841a65`,
+item 3 `908e1f7f8` (re-check) and `be07d80cf` (repeat), item 5 the existing `profile1` override test, item 6
+`05d4243b5`; plus `53563959f` (a late proposal or PrepareQC does not take a timed-out view out of TimedOut). Then
+one mixed round on an A-type genesis (>= 2,762 alloc accounts) with legs C, J, K, a clean-SIGTERM restart of the
+whole fleet and a live QMDB case-B leg.
+
+Current behaviour: n42-rs meets items 1-6 on `fix/v131-paper` (merge needs the owner's go); gov5 —; n42-26 —.

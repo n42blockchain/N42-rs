@@ -1046,6 +1046,14 @@ AM33 clarifications (2026-11-27; checked in all three clients' code; gov5 fixed 
 is restored from the snapshot, the first view timer is `base_eff` and every later arm uses `timeout(c)`;
 (b) a weak-sync jump (the f+1 future-timeout path) does not reset `c`, and the member times out the target
 view on arrival, which counts one timeout (`c += 1`).
+(b'), clarified 2026-11-29 by n42-58 by delegation, from mxb7: a weak-sync arrival is defined by the messages
+held, not by the code path. A member that holds ≥ f+1 valid Timeouts for its current view v and has not timed out v
+times out v at once (`c += 1`), however it entered v: by the f+1 future-Timeout path, by a TC (also one embedded in a
+Timeout), by a QC jump or by a NewView. This is safe: E7a stops only the member's own votes, and with f+1 Timeouts for
+v already sent at least one honest member will not vote in v, so at worst one QC chance is lost in a view that is
+already failing. n42-rs had the gap: it implemented (b) only on the future-Timeout path, so mxb7's rs 3 waited a full
+timer after entering view 300 by an embedded TC(299). gov5 and n42-26 state their behaviour, and change only if they
+have the same gap.
 Gate (v1.2): a mixed rerun of 5d shows six consecutive absent leaders cost ≤ 216 s at base 24 s. Today 5d's
 timeouts sum to 456 s; the recorded 464 s gap includes the block interval.
 

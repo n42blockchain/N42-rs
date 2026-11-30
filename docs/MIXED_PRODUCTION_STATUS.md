@@ -675,6 +675,69 @@ F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mix
 
 ## Mixed matrix (v1.3 item 7)
 
+### C leg — AM38 hidden lock, AM33(b) f+1 join, AM38 item 9 restart (mxc2, mxc3, mxc4b; 2026-11-30, PASSED)
+
+Layout as mxd1 (gov5 {0}, rs {1,2}, n42-26 {3,4}; chain 4242, AM39 genesis), every link through the netfault
+proxy (`scripts/netfault`, branch feat/devnet-netfault-proxy). Final builds: rs 36b3e67c8 (int/c-leg-rs; rs main fast-forwarded to it 2026-11-30),
+n42-26 ef7b0fc, gov5 8a6f44d9. Runner `devnet/mx-run-c.sh`, legs `devnet/mx-c-legs.py`; n42-58 coordinated
+and ruled.
+
+| Leg | What it checks | Round | Result |
+| --- | --- | --- | --- |
+| Capture (per client) | a one-way partition of a member holds; it catches up after the heal | mxc2, mxc3 | PASS |
+| C | AM38 hidden lock (X = rs 1 locks on B(v) that no one else saw; the commit lands in v+2) | mxc2 | PASS |
+| J-rs | AM33(b): a = rs 2 joins the timeout at f+1 Timeout(v) receipts | mxc4b (v=104) | PASS (join at t1+24.0, H's own timers at 24.0) |
+| J-n26 | the same, a = n42-26 3 | mxc4b (v=71) | PASS |
+| J-gov5 | the same, a = gov5 0 | mxc4b (v=137) | PASS |
+| K-rs | AM38 item 9: killed right after a TC entry, restores a view >= the entered one | mxc3 (v=114) | PASS (restored 115 >= 115) |
+| K-gov5 | the same, gov5 0 | mxc2 | PASS (client report) |
+| K-n26 | the same, n42-26 3 | mxc3 | PASS (client report) |
+
+Round checks (mxc4b): 0 proxy BYPASS lines, headers and block hashes 0..171 equal on all five RPCs,
+txhash equal, miner == leader(header.view), 0 leader-match refusals, gov5 0 leader check PASS (34
+leader views, all proposed), n42-26 3/4 "build parent unknown to the execution layer" 0.
+
+Client defects the legs found (both fixed in the builds above):
+- n42-26: the follower's eager import deduplicated by block NUMBER (a fetch_max watermark). A late
+  view-v block at height h arrived after the heal; the view-(v+1) re-proposal at the same h (another hash)
+  was skipped and never reached the execution layer. mxc3 J-n26 views 92-94 stalled ~150 s. Fixed in
+  ef7b0fc (fix/eager-import-fork-sibling: dedup by hash).
+- gov5: a leader build on B(v-1) lost its parent when the silent leader's late view-v block at the same
+  height was passively applied 21 ms later ("parent is not the applied head and its build is not on the
+  tree"), and was never retried: no proposal in mxc3 J-rs view 70 (and view 115). Fixed in 8a6f44d9
+  (rebuild on the same parent while the view allows); in mxc4b the race recurred in view 105 and the
+  rebuild proposed.
+- rs: none. The same interleaving was checked in rs: `import_unsolicited` keys only the eager import of
+  unsolicited bodies by height; a proposal names a block by hash and the import dedups by hash
+  (`crates/n42/h2-node/src/service.rs` 4281, 7630). In mxc3 J-n26 rs imported and voted the re-proposal.
+
+Harness faults found and fixed (each voided or misread a leg):
+- mxc1 VOID: the BYPASS counter printed "0" twice (`nbyp`).
+- Proxy state was per link, not per rule: healing `*->a` cleared the still-active `L->*` hold on `L->a`,
+  the silent leader's held proposal leaked and view v committed (mxc2 J-rs, J-n26, J-gov5). Faults are
+  rule-scoped now (heal removes only rules inside its spec); self-test 28/28 with overlap, non-dialler
+  direction, and no-empty-write cases.
+- The checker read a view entry from the tracing span (`process_event{view=N}` = the old view), so the
+  K-rs kill in mxc2 came after a QC entry (VOID) and the K-n26 trigger never fired. Entries now parse
+  "advanced to new view view=N" / "TC formed, advancing to view N" only. A J leg is VOID if view v
+  commits before the TC.
+- The "78 s" J-n26 gap in mxc2 was read from a consumed log tail; the next commit now comes from the log.
+- Stale client log paths in a build file posted for an earlier round (the K-n26 restore line was "not
+  found"); paths are now substituted with the current round.
+- mxc4 VOID: mxc3's load generator (to T0+50 m) inherited the round-lock fd and held it until 04:04;
+  the round now runs under `flock -o` and the runner stops the load when its legs end.
+- One J leg inflated the next: AM33's base_eff = max(base, 2 x p95) over the last 20 commit latencies
+  (n42-26, gov5; p95 of 20 is the max) carried a held view's 18-32 s into the next 20 commits. Legs are
+  now spaced by >= 21 commits.
+
+v1.4 additions from the C leg:
+- The AM33 base_eff window: rs has the code but does not wire it (fixed 24 s base, doubling only);
+  n42-26 and gov5 use max-of-20 with no decay. Pin it across clients or drop it.
+- gov5: queue passive applies during a leader build (instead of rebuilding after losing the parent).
+- gov5: deferred-executor cleanup, and clearing importedBlocks on unwind.
+- The source of the empty snappy frame n42-26 logged at a release ("snappy: corrupt input (empty)");
+  the proxy writes no empty chunk (self-test case 3).
+
 ### mxa1 — A1, first true n = 5 round (2026-11-29 04:30-05:26 EST, PASSED)
 
 Five validators (n = 5, quorum 4) on genesis-mxa1.json (sha256 63422588afecfbc5…, hash 0x2e52b4ef…270e,

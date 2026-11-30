@@ -1,18 +1,319 @@
-# Testnet upgrade to the v1.3 builds: options for the owner
+# Testnet regenesis on Profile 1 with the v1.3 builds: runbook
 
-Status: DRAFT for the owner's decision, 2026-11-30. Nothing here has been run on the testnet.
-Scope: moving the N42 testnet to the v1.3 builds of the three clients, now that v1.3 of the mixed
-production standard, profile 1 ("P1", `docs/MIXED_PRODUCTION_STANDARD.md`) has closed.
+Status: RUNBOOK, 2026-11-30. The owner chose the path (below). Nothing here has run on the testnet.
+**The live cutover (section 2, phase C) needs the owner's go, given in the n42-rs session.** Merging this
+document into main needs the same go.
 
-Builds cited (every file:line below is at these commits unless stated otherwise):
+## 1. Decision (owner, 2026-11-30 07:10, relayed by n42-58)
 
-| Client | v1.3 build | Notes |
+- Run the latest genesis: a **fresh Profile-1 regenesis** (option (a1), Appendix B) on the v1.3 finals.
+- **No state is carried**: no carry was requested. Users re-fund from the faucet and redeploy.
+- The **old chain stays as a frozen archive with its explorer** (option (c2)). The owner has not set how long; keep
+  it until the owner says otherwise.
+- Option (b) (v1.3 binaries in legacy mode on the old genesis) is not taken. Its analysis stays in Appendix A for
+  the record.
+
+### 1.1 The binaries (deploy these files, do not rebuild)
+
+The tested binary is what deploys, as with every v1.3 merge. Record the sha256 on every host before start.
+
+| Client | Commit | Binary that ran the matrix | sha256 |
+|---|---|---|---|
+| n42-rs | main `40073678b` (= `36b3e67c8` + scripts/docs only: netfault proxy, docs) | `n42` | `0dd4ec6a2e23eb9135f595a344861c8e90ef75e33d7ff9af26acdfbc41ebc2f5` |
+| | | `examples/h2_validator` | `5455a993fecca9bc4ff90f7a33c360b286596a1a838e39ecf2b1d9fcf2ffd0cb` |
+| | | `examples/h2_keygen` | `0b1441b85e4adae931506b0a9cb050fa561f326eb2653c1ed725fa0a94f0e53c` |
+| gov5 | main `8a6f44d9` | `n42` (gov5 build `n42-main-8a6f44d9`) | `223c3e9d960e6cc7faf336ca6012bb6f62c01663708f260661854b141bb387b6` |
+| n42-26 | main `b549b3fa5` (= tested `ef7b0fc` + docs only) | `n42-node` (build `n42-node-c-ef7b0fc`) | `34a2f723f8784bb4edc9a5dde5b89f46d3eec5a8acfe3e46a4cb7e69eabffb4d` |
+
+The rs binaries are a release build: the AM41 injectors (`--test-equivocate`, the netfault hooks) are compiled
+out and the binary refuses a genesis without the AM39 digest.
+
+### 1.2 Layout
+
+The tested shape is n = 5, f = 1, quorum 4, in this leader order (every v1.3 closing and C-leg round):
+
+| Index | Client | Note |
 |---|---|---|
-| n42-rs (this repo) | main `36b3e67c8` | `40073678b` (this branch's base) changes only scripts and docs after it |
-| gov5 | main `8a6f44d9` | paths relative to the gov5 checkout |
-| n42-26 | `ef7b0fc` (named by n42-26; branch `fix/eager-import-fork-sibling`, not yet merged) | descends from origin/main `ef75be4`; between them only consensus-service files differ, so the startup/chainspec lines below hold for both. The local `main` checkout (`9b75e13`) is 97 commits older and has no AM39-AM43 code; do not deploy it. The final n42-26 build is still TBD. |
+| 0 | gov5 | |
+| 1, 2 | n42-rs | |
+| 3, 4 | n42-26 | |
 
-## 0. Assumption: which genesis the testnet runs
+Any member can be down and the chain still commits (quorum 4 of 5); two down stalls it. A different n or order
+is allowed by the standard (n >= 4) but was not run cross-client; keep this one unless the owner decides
+otherwise (O-3).
+
+Per member: one host (or one isolated user on a shared host), its own execution-layer datadir, its own
+consensus datadir, its own keys. The validators' RPC stays private. Public RPC and the explorer go to a
+**non-validator follower** (a gov5 node without a BLS key: the shape gov5 node 4 had in rounds e9i and e8282),
+so a public RPC load cannot slow a validator.
+
+---
+
+## 2. Runbook
+
+Times are relative to T0, the genesis timestamp. Every step has a check; do not go on past a failed check.
+
+### Phase K: keys (each operator, on the member's own host; at least two days before T0)
+
+K1. Each validator operator generates its BLS key with its own client's tool, on the host that will run it.
+    The secret never leaves that host.
+  - rs: `h2_keygen --count 1 --out-dir <dir>`. It writes `validator-0.key` (the 32-byte secret, hex) and
+    `validators.json` (the public key; its `address` is a placeholder).
+  - gov5 and n42-26: each client's own key tool (each client names it in its column of the operator sheet).
+K2. Each operator chooses the validator's **reward address** (the block coinbase): an account the operator holds
+    the key of.
+K3. Each operator creates the libp2p node key and posts its peer id.
+  - rs: a 32-byte secp256k1 key in a file (`--node-key <path>`). `h2_keygen --libp2p-peer-id <hex>` prints the id.
+  - gov5: the `network-keys` file in its datadir.
+  - n42-26: `N42_P2P_KEY`.
+K4. Each operator posts, for its member: index, `address`, `blsKey` (48-byte public key), peer id, and the
+    host:port others dial. Nothing secret.
+K5. The owner chooses the **faucet address**, whose key the owner holds. The standard's faucet
+    `0x42e9…586e` is a test account: gov5's test load generator funds its senders from it, so its key is not
+    secret. The genesis script refuses it unless told otherwise.
+
+### Phase G: genesis (coordinator; at least one day before T0)
+
+G1. Assemble `vals.json` in the leader order of 1.2: `[{"address": "0x…", "blsKey": "0x…"}, …]`.
+G2. Choose T0 (epoch seconds, at least one day after G5, so every operator can stage) and the chain id. The
+    standard's id is **1144**. The matrix closing rounds also used 1144, but on a local box with test keys and
+    different geneses, so nothing collides. 94, 95, 1142, 1143 are retired; 4242 is for injection rounds.
+G3. Cut the genesis:
+
+    python3 -I scripts/p1-testnet-genesis.py --validators vals.json --t0 <T0> --chain-id 1144 \
+        --faucet <faucet address> --out genesis-testnet-1144.json
+
+  - It starts from gov5's V1 vector genesis (`crates/n42/qmdb-reth/testdata/profile1/gov5/V1/genesis_8s.json`).
+    That is the standard alloc (the four Prague system contracts and the faucet) and the timing every v1.3
+    mixed round ran on: `baseTimeoutMs` 24000, `blockIntervalMs` 8000, `maxTimeoutMs` 96000, `leaderTenure` 1,
+    `epochLength` 10800, `gasLimit` 480M, committee pool 200000 / 512.
+  - It replaces only: the chain id, the validators, a random committee-pool `seedHex` (printed; pass
+    `--seed-hex` to reproduce a cut), the faucet, the timestamp.
+  - It stamps `extraData` with the AM39 configDigest (`scripts/p1-config-digest.py`), checks with `--check`, and
+    checks that the timestamp is not in the digest.
+  - It refuses: fewer than 4 validators, duplicate addresses or keys, `h2_keygen`'s placeholder addresses, a
+    retired chain id, the test faucet, an existing output file.
+  - Same inputs give the same file (checked: two cuts with the same seed have the same sha256).
+G4. **Cross-client genesis check.** Each client inits the file on a scratch directory and posts the genesis hash.
+    All three must be equal; otherwise stop.
+
+    rs:     n42 init --datadir <scratch> --chain genesis-testnet-1144.json      # "hash=0x…"
+    gov5:   n42 init --data.dir <scratch> --chain private --profile n42 genesis-testnet-1144.json
+    n42-26: n42-node init --chain genesis-testnet-1144.json --datadir <scratch>
+
+  Dry run 2026-11-30 with throwaway keys on the three binaries of 1.1: two cuts (the test faucet, and a new
+  faucet with a fixed seed) each gave one hash on all three clients (`0x27097853…511b8d69`,
+  `0x15ebb462…65bbe625`).
+G5. Publish the file and its sha256 to every operator. From here the file is frozen. Any change (a key, T0, the
+    faucet) is a new cut and repeats G4.
+
+### Phase R: rehearsal (operators, on the real hosts; T0 - 1 day or earlier)
+
+R1. Make a rehearsal copy: the G5 file with only `timestamp` changed to the rehearsal start (the digest does not
+    cover it, so `extraData` stays valid; `p1-config-digest.py <copy> --check` must still pass). Its genesis
+    hash differs from the real one. Every H2-v4 signature binds `chainId ‖ genesisHash` (E10), so nothing signed
+    in the rehearsal is valid on the real chain, and the real chain still starts every key at floor 0.
+R2. Run phase S and phase C steps C2-C4 on it, with the real keys and hosts, for 30 minutes.
+R3. Then stop every member and **delete the rehearsal datadirs entirely**: the execution layer and the whole
+    consensus datadir. The real chain starts from fresh datadirs (S2), never from a rehearsal one.
+
+### Phase S: staging (each operator; T0 - 60 min to T0 - 10 min)
+
+S1. Install the binaries of 1.1 and check their sha256.
+S2. Init a fresh execution-layer datadir from the G5 file (G4's commands, on the real datadir path). Check the
+    hash equals G4's. Never reuse an old chain's datadir: it holds the old genesis and the AM39 header-0 check
+    refuses it.
+S3. Write each member's start command (below) with **the operator vote floor 0** (section 4). This is correct
+    for every member: the genesis is new, so no key has signed anything on this chain (E10 binds the genesis
+    hash; this holds also for a key that signed on the old chain or in the rehearsal).
+S4. The old chain keeps running throughout phase S.
+
+Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; bind validator RPCs to localhost):
+
+- **n42-rs** (two processes per member; start the execution layer first):
+
+      n42 node --datadir <el> --chain genesis-testnet-1144.json \
+        --authrpc.addr 127.0.0.1 --authrpc.port <auth> --authrpc.jwtsecret <jwt.hex> \
+        --http --http.addr 127.0.0.1 --http.port <rpc> --http.api eth,net,web3,txpool \
+        --port <p2p-el> --disable-discovery --max-inbound-peers 0 --max-outbound-peers 0 --disable-tx-gossip
+      h2_validator --datadir <consensus> --chain genesis-testnet-1144.json --index <i> \
+        --bls-key <secret hex> --node-key <node.key> \
+        --el http://127.0.0.1:<auth> --el-rpc http://127.0.0.1:<rpc> --jwt <jwt.hex> \
+        --listen /ip4/0.0.0.0/tcp/<p2p> --propose --peer <multiaddr of every other member> \
+        --consensus.vote-floor 0
+
+  `--bls-key` takes the secret on the command line, where `/proc/<pid>/cmdline` shows it to every local user.
+  Run each rs validator under its own user on a host no one else logs into, or mount `/proc` with `hidepid=2`.
+  (A key-file option is a follow-up, F-2.)
+- **gov5**: `n42 --chain private --profile n42 --data.dir <d> --engine.miner --engine.etherbase <address>
+  --p2p.no-discovery --p2p.tcp-port <p2p> --p2p.peer <multiaddr> … --http --http.addr 127.0.0.1 …
+  --consensus.vote-floor 0`, BLS secret in `<d>/keystore/bls_<address>.key` (mode 0600), node key in
+  `<d>/network-keys`. The follower for public RPC and the explorer: the same without `--engine.miner`, the
+  keystore and the floor.
+- **n42-26**: `n42-node node --chain genesis-testnet-1144.json --datadir <reth> --disable-discovery …
+  --http --http.addr 127.0.0.1 …` with `N42_VALIDATOR_KEY=<secret>`, `N42_P2P_KEY=<key>`,
+  `N42_TRUSTED_PEERS=<multiaddrs>`, `N42_DATA_DIR=<consensus>`, `N42_CONSENSUS_PORT=<p2p>`,
+  `N42_ENABLE_MDNS=0`, `N42_ENABLE_DHT=0`, `N42_CONSENSUS_VOTE_FLOOR=0`.
+
+gov5 and n42-26 confirm their production flags in their columns of the operator sheet (O-6). The flags above
+are the ones their matrix runners used, minus test-only ports.
+
+### Phase C: cutover (needs the owner's go)
+
+C1. **T0 - 30 min: freeze the old chain's inputs, without stopping it.** Record its genesis sha256, each
+    member's binary and commit, and the head (number, hash, state root). Take a reflink or copy backup of every
+    member's datadir, including the consensus journal directory.
+C2. **T0 to T0 + 20 s: start the five new members, in index order 0, 1, 2, 3, 4.** All five within one base
+    timeout (24 s). The matrix rounds started their members at T0 + 0-10 s; a start before T0 was not run, so
+    do not start early. Per member, before the next:
+  - the log shows the genesis hash of G4;
+  - the log shows the floor: rs `vote floor 0`, gov5 and n42-26 their AM43 floor line;
+  - no `journal missing, no floor source, abstaining` line (that means the floor was not passed: stop, add it,
+    start again);
+  - at least one peer connected.
+  The order does not matter for safety. It is fixed so a failing member is found at once.
+C3. **T0 + 1 min: first blocks.** Every member leads in turn (`leaderTenure` 1). If no block by T0 + 2 min, check C2's lines on every member before anything else.
+C4. **T0 to T0 + 30 min: gate.** The closing-matrix checks:
+  - headers and block hashes equal on all five RPCs;
+  - every member has led (miner == leader(header.view)), 0 leader-match refusals;
+  - under a light load from the faucet (a few tx/s), txhash and receipts equal on all five;
+  - no AM36/AM39/AM41 refusal lines.
+  On a failure: stop the five new members, keep their datadirs for analysis, and go back to phase G or S. The
+  old chain is untouched.
+C5. **After the gate: open the new chain.** Start the follower (S, gov5 non-validator), point the public RPC at it,
+    start the faucet service with the faucet key (K5), start the new explorer (section 3), and announce the chain id, the
+    RPC and the explorer.
+C6. **Freeze the old chain.** Stop the old chain's validators (all of them; the order does not matter, because the
+    chain stops committing when the second one stops). Keep one old node running as a read-only archive (no
+    validator attached, peers closed) with its explorer pointed at it. Record the final head. Do not delete
+    the old datadirs or the C1 backups.
+C7. Remove the vote-floor setting from every new member's start command (rs `--consensus.vote-floor`, gov5
+    `--consensus.vote-floor`, n42-26 `N42_CONSENSUS_VOTE_FLOOR`), so the next start reads the floor from the
+    journal only. Section 4 says why.
+
+**Downtime:** none for users. The old chain runs until C6, the new one is open from C5.
+
+**Rollback:**
+- Before C6: stop the new members. The old chain was never stopped.
+- After C6: restart the old validators on their old binaries from their datadirs (stopped, not wiped). Use the
+  C1 backup only if a datadir is damaged. Transactions sent to the new chain are not carried back.
+
+**What users lose:** history, balances, nonces and contracts are on the old chain only (frozen archive). On the
+new chain block numbers start at 0, and the chain id changes, so EIP-155 transactions signed for the old id are
+invalid and contracts that stored the old chain id or a domain separator (EIP-712) must be redeployed.
+
+---
+
+## 3. Explorer impact
+
+- **After a regenesis:**
+  - Blockscout needs a new database, a full re-index from block 1 and a new `CHAIN_ID` /
+    `NEXT_PUBLIC_NETWORK_ID`.
+  - Its old database belongs to the old chain. Keep it with the archive instance, never point it at
+    the new RPC: block numbers and hashes collide.
+  - Keep `FIRST_BLOCK=1`: reth refuses to trace block 0 (`GenesisNotTraceable`,
+    `docs/EXPLORER_RPC_PERF.md` section 6).
+  - A fresh chain re-indexes in minutes. With the trace cache (`N42_TRACE_BLOCK_CACHE_TXS`, on by
+    default) and `N42_RPC_BATCH_CONCURRENCY=16`, the node is not the bound (same doc, "In short").
+  - Run the section 7 checklist of that doc on the new node.
+- **Tracer pin:** Blockscout 9.x requires `INDEXER_INTERNAL_TRANSACTIONS_TRACER_TYPE=call_tracer`.
+  - The node-side name `callTracer` crashes every internal-transaction batch (`BadMapError`;
+    `docs/EXPLORER_RPC_PERF.md:31-35`).
+  - n42-26's `docker/blockscout.env` had `callTracer` at line 18 (still so in the stale local checkout
+    `9b75e13`).
+  - At origin/main and `ef7b0fc` it is fixed: line 18 is now a comment, and line 22 reads
+    `INDEXER_INTERNAL_TRANSACTIONS_TRACER_TYPE=call_tracer` (n42-26 commits `b12059f`, `d875ee8`,
+    PR #87).
+  - gov5's `deployments/explorer/config.env` does not set the variable.
+  - **Action:** deploy the explorer from n42-26 origin/main or later, or set the variable
+    explicitly in whatever env file the deployment uses. Check it after start (internal
+    transactions appear, no `BadMapError` in the indexer log).
+- **Image pin:** n42-26's `docker/docker-compose.blockscout.yml` uses `:latest` for blockscout,
+  frontend and verifier (`:40,46,65`). Pin a tested 9.x tag for the testnet so a re-index is
+  reproducible.
+- For option (b) no re-index is needed. Only the tracer fix applies (restart the indexer; a re-fetch
+  of internal transactions for blocks it failed on may be needed).
+
+---
+
+## 4. Operator rules: the vote floor (AM43)
+
+On this regenesis every member starts from a fresh datadir, so every member needs the operator floor, and the
+floor is 0 (S3). Two rules on top of the general one below:
+
+- **Pass the floor on the first start only (C7).** With a journal, the floor never lowers it, so leaving the
+  setting in place looks harmless. But if a member's consensus datadir is later lost, a start command that still
+  carries floor 0 lets that key vote again in views it already voted in. Without the setting, the member
+  abstains (Timeouts only) until an operator gives it a floor >= the view it may have voted in.
+- **A member that loses its consensus datadir after the start** gets a floor >= the highest view it may have
+  voted in: take the fleet's current view from a live member's log or RPC and add 2 (AM43 rule 2's margin). The
+  closing round's step 3 ran exactly this for all three clients (`docs/MIXED_PRODUCTION_STATUS.md`, mxclose2).
+
+### 4.1 The general rule (all chains)
+
+Coordinator's ruling (2026-11-30), as written: the operator rule is the same for ALL clients. A
+validator starting from a fresh or wiped consensus datadir on a legacy hotstuff chain MUST be given a
+vote floor ≥ the highest view it may have voted in before. Without the floor, a wiped validator can
+equivocate in views it voted in before the wipe.
+
+- **Every new or re-synced validator** (fresh consensus datadir), on any chain, P1 or legacy, starts
+  with an operator vote floor. Use 0 for a key that has never signed on this chain; otherwise use a
+  view ≥ its last possible vote. Without the floor:
+  - **rs and gov5 abstain**: Timeouts only, never a vote or a proposal (rs `persistence.rs:259`,
+    gov5 `service.go:2667-2669`).
+  - **n42-26 votes at once at floor 0 on a legacy chain** (`main.rs:4376-4379`). For a key that
+    signed before the wipe, this is the equivocation case the rule exists to prevent.
+- Per client:
+  - rs: `h2_validator --consensus.vote-floor <v>` (`h2_validator.rs:217-218`)
+  - gov5: `--consensus.vote-floor <v>` (`cmd/n42/cmd.go:150`)
+  - n42-26: `N42_CONSENSUS_VOTE_FLOOR=<v>` (`main.rs:2620`)
+- **Existing datadirs need nothing.** A journal present means it binds.
+- Never copy or delete part of a consensus journal. A partial journal refuses the start in rs and
+  n42-26 (AM43 rule 5).
+- After a regenesis (option a), every member starts fresh, so every member needs the floor (0).
+
+**v1.4 item (added here, from the coordinator's ruling):** AM43 outside Profile 1. Decide whether
+legacy mode abstains too (today rs and gov5 do, n42-26 does not), and unify the operator floor's name
+(flag versus env).
+
+---
+
+## 5. Memory knobs
+
+Pending the mem-rs8 verdict (2026-11-30). Interim from n42-58: the profile-1 defaults and the all-limits-on
+configuration plateau at 8-11 MiB/h; all limits off still grows about 61 MiB/h. Until the verdict, run the
+profile-1 defaults (set nothing).
+
+---
+
+## 6. Open items
+
+For the owner:
+
+| # | Item | Default if not decided |
+|---|---|---|
+| O-1 | Hosts: which host and operator runs each index of 1.2, and the follower. The old chain's inventory for C1: its genesis, its members, and which node stays as the archive | none; needed before phase K |
+| O-2 | T0 | none; needed before G3 |
+| O-3 | Chain id and layout | 1144, the layout of 1.2 |
+| O-4 | Faucet address (the owner holds its key) | none; the script refuses the test faucet |
+| O-5 | How long the old chain's archive (node + explorer) stays up | kept until the owner says otherwise |
+
+For the clients:
+
+| # | Item | Who |
+|---|---|---|
+| O-6 | Confirm the production start flags and name the key tool in the operator sheet | gov5, n42-26 |
+| F-1 | Section 5 from the mem-rs8 verdict | n42-rs |
+| F-2 | `h2_validator --bls-key-file <path>` (today the secret is on the command line) | n42-rs, after v1.3 (a binary change, so a new test round) |
+| F-3 | Pin a tested Blockscout 9.x image tag (section 3) | explorer operator |
+
+---
+
+## Appendix A. Legacy mode: the v1.3 builds on an old genesis (option (b), not taken)
+
+Kept for the record. This is the analysis the owner decided on; nothing in it applies to the runbook above.
+
+### A.0 Assumption: which genesis the testnet runs
 
 The path of the live testnet genesis is still with the owner. This plan does not know it and
 assumes it is one of the following pre-P1 geneses (none of them carries `n42Profile` or an AM39
@@ -28,7 +329,7 @@ digest):
 
 The explorer doc (`docs/EXPLORER_RPC_PERF.md` section 1) reads its setup from n42-26's
 `docker/blockscout.env`, which says `CHAIN_ID=4242` (`:10`). That hints at the 4242 shape, but it
-proves nothing about the live node. If the testnet is chain 94, section 1.4 adds blockers that the
+proves nothing about the live node. If the testnet is chain 94, A.1.4 adds blockers that the
 other candidates do not have.
 
 **Owner input needed (O-1):** the live genesis file (sha256), its chain id, and which client
@@ -36,16 +337,16 @@ binaries run each member today.
 
 ---
 
-## 1. What a v1.3 build does on an OLD genesis (no `n42Profile`, no AM39 digest)
+### A.1 What a v1.3 build does on an OLD genesis (no `n42Profile`, no AM39 digest)
 
 Short answer for all three clients: **no client refuses an old genesis. Each runs its pre-P1
 ("legacy") mode.** Every P1 check in all three clients is guarded by "the genesis declares
-`n42Profile`". There is no switch that turns P1 on at a later block or time (section 1.5). The
+`n42Profile`". There is no switch that turns P1 on at a later block or time (A.1.5). The
 exceptions are a few consensus-safety rules that are not tied to P1 (AM43 abstention in rs and
-gov5, E7a in all three, the AM35 journal). Section 1.6 has the table, and section 4 the operator
+gov5, E7a in all three, the AM35 journal). A.1.6 has the table, and section 4 the operator
 rule that comes from it.
 
-### 1.1 n42-rs (main 36b3e67c8)
+#### A.1.1 n42-rs (main 36b3e67c8)
 
 - **Parse / init / start: runs, no refusal.**
   - `profile1()` returns `Ok(None)` when the key is missing ("a pre-profile chain, read as before"):
@@ -108,7 +409,7 @@ rule that comes from it.
     reflink copy of a v1.2 testnet member's datadir, follow 100 blocks, then run
     `scripts/fleet7.sh roll <i>` with `--kill`.
 
-### 1.2 gov5 (main 8a6f44d9)
+#### A.1.2 gov5 (main 8a6f44d9)
 
 - **Parse / init / start: runs, no refusal.**
   - P1 comes only from the genesis: `IsProfile1` is `N42Profile == 1` (`params/profile1.go:26-30`).
@@ -159,7 +460,7 @@ rule that comes from it.
   - The QMDB/MDBX schema version check is unverified. Only the portable snapshot has one
     (`lib/qmdb/portable.go:164`).
 
-### 1.3 n42-26 (ef7b0fc)
+#### A.1.3 n42-26 (ef7b0fc)
 
 - **Parse / init / start: runs, no refusal.**
   - Only a raw config with `n42Profile` (matched case-insensitively) goes to the P1 reader. Anything
@@ -211,7 +512,7 @@ rule that comes from it.
   - Block journal: framed "N42J" plus a version (`block_journal.rs:22,47,258`).
   - The reth schema is reth's own. A QMDB format check was not found: unverified.
 
-### 1.4 Does a mixed v1.3 fleet stay consensus-compatible on an OLD genesis?
+#### A.1.4 Does a mixed v1.3 fleet stay consensus-compatible on an OLD genesis?
 
 **Not established, and not tested in v1.3.** Every v1.3 matrix round (mxa1-3r, mxd1-2, C leg,
 closing AM37) ran on P1 geneses. What the code shows:
@@ -219,7 +520,7 @@ closing AM37) ran on P1 geneses. What the code shows:
 - **Signing domain.**
   - gov5 uses H2-v4 only if `InteropV4 || P1` (`internal/node/node.go:2010-2020`); otherwise legacy
     `SigningMessage(view, hash)` (`internal/consensus/hotstuff/interop_v4.go:91-101`).
-  - rs follows the same split (section 1.1).
+  - rs follows the same split (A.1.1).
   - n42-26 picks H2-v4 or not from env (`N42_GOV5_H2_PARTICIPANT`), not from the genesis.
   - So all three agree only if the operator sets each one up the same way.
 - **Topics / handshake.**
@@ -242,7 +543,7 @@ closing AM37) ran on P1 geneses. What the code shows:
   deploy and one member of each client. Pass criteria are the matrix's: equal headers, 0 refusals,
   and every client leads.
 
-### 1.5 Activating P1 at a future height or time
+#### A.1.5 Activating P1 at a future height or time
 
 **No client supports it.**
 - gov5 has no `n42ProfileTime` or equivalent (P1 applies "from block 0", `params/config.go:198-202`),
@@ -266,7 +567,7 @@ Rough estimate: 2-4 weeks per client plus a standard amendment, against the stan
 ("All restart from one new genesis... no compatibility debt", standard section 0, P2, P5). Not
 recommended.
 
-### 1.6 Legacy-mode rule table (v1.3 binaries on an old hotstuff genesis)
+#### A.1.6 Legacy-mode rule table (v1.3 binaries on an old hotstuff genesis)
 
 Coordinator's ruling (2026-11-30), as written: *The standard's scope is Profile 1. Legacy-mode
 differences are not violations, and v1.3 has no code change for them.*
@@ -291,7 +592,7 @@ differences are not violations, and v1.3 has no code change for them.*
 
 ---
 
-## 2. Options
+## Appendix B. Options considered (decided 2026-11-30: (a1) + (c2))
 
 Every option has the same first step: **freeze the inputs.**
 - Record the live genesis (sha256), each member's binary and commit, and the head (number, hash,
@@ -299,7 +600,7 @@ Every option has the same first step: **freeze the inputs.**
 - Take a reflink or copy backup of every member's datadir, including the consensus journal
   directory.
 
-### (a) Regenesis on an AM39 Profile-1 genesis
+#### (a) Regenesis on an AM39 Profile-1 genesis
 
 A new chain: chain id 1144 (the standard's, section 5; 94, 95, 1142 and 1143 are retired),
 `n42Profile: 1`, the closed key list, every fork at 0, and `extraData` = configDigest.
@@ -390,11 +691,11 @@ keep running read-only while the new one is prepared, so the user-visible gap is
 **Rollback:** restart the old chain's members from the backup taken in the freeze step, on their old
 binaries. The new chain is abandoned. Transactions sent to the new chain are not carried back.
 
-### (b) Keep the old chain, run the v1.3 binaries in non-P1 (legacy) mode
+#### (b) Keep the old chain, run the v1.3 binaries in non-P1 (legacy) mode
 
 **Steps:**
 1. Settle O-1: which genesis is live, and which client each member runs.
-2. Run the settling test of section 1.4 on a local copy of the live genesis, with each client in the
+2. Run the settling test of A.1.4 on a local copy of the live genesis, with each client in the
    mode it would be deployed in. For n42-26, configure the validators and signing through env;
    for chain 94, regenerate with `--fork-time`.
 3. Roll one member at a time (stop, swap the binary, start on the existing datadir). Existing
@@ -411,16 +712,16 @@ down for one restart.
 - v1.3 itself was never tested in legacy mode: no matrix round ran on a legacy genesis.
 - For chain 94, EOF and the block-number forks mean a Rust member can diverge from gov5 on history.
 - n42-26 in its default legacy mode does not join gov5/rs topics.
-- AM43 differs between clients in legacy mode (section 1.6).
+- AM43 differs between clients in legacy mode (A.1.6).
 
 **Rollback:** swap the binaries back, member by member. Datadir caveat: unverified that a datadir
 written by v1.3 opens again in v1.2. A v1.3 rs journal may already carry a vote-floor file and the
 extended record, and a v1.3 n42-26 `vote_log.bin` has been zero-extended in place. Keep the
 pre-upgrade backup.
 
-### (c) Other options
+#### (c) Other options
 
-- **(c1) Fork-time activation of P1:** not supported by any client (section 1.5). It needs new code
+- **(c1) Fork-time activation of P1:** not supported by any client (A.1.5). It needs new code
   and a standard amendment, estimated at 2-4 weeks per client. Not viable for this upgrade.
 - **(c2) Dual run.**
   - Launch the new P1 chain (option a) next to the old one.
@@ -430,7 +731,7 @@ pre-upgrade backup.
   - Downtime: none. Cost: two fleets and two explorers for the overlap.
   - This is option (a) plus a soft landing, and it removes (a)'s rollback urgency.
 
-### Recommendation (the drafter's, for the owner to decide)
+#### Recommendation (the drafter's, for the owner to decide)
 
 **(a1) + (c2): a fresh Profile-1 regenesis with an AM39 genesis, and the old chain kept as a frozen
 archive with its explorer for a fixed window.** Reasons:
@@ -441,84 +742,5 @@ archive with its explorer for a fixed window.** Reasons:
   forks).
 - (a2) adds a new, untested tool on the state path; take it only if specific balances or contracts
   must survive. In that case, carry a reviewed list rather than the whole state.
-- Option (b) is the fallback only if a regenesis is unacceptable, and only after the section 1.4
+- Option (b) is the fallback only if a regenesis is unacceptable, and only after the A.1.4
   mixed round passes.
-
----
-
-## 3. Explorer impact
-
-- **After a regenesis:**
-  - Blockscout needs a new database, a full re-index from block 1 and a new `CHAIN_ID` /
-    `NEXT_PUBLIC_NETWORK_ID`.
-  - Its old database belongs to the old chain. Keep it with the archive instance, never point it at
-    the new RPC: block numbers and hashes collide.
-  - Keep `FIRST_BLOCK=1`: reth refuses to trace block 0 (`GenesisNotTraceable`,
-    `docs/EXPLORER_RPC_PERF.md` section 6).
-  - A fresh chain re-indexes in minutes. With the trace cache (`N42_TRACE_BLOCK_CACHE_TXS`, on by
-    default) and `N42_RPC_BATCH_CONCURRENCY=16`, the node is not the bound (same doc, "In short").
-  - Run the section 7 checklist of that doc on the new node.
-- **Tracer pin:** Blockscout 9.x requires `INDEXER_INTERNAL_TRANSACTIONS_TRACER_TYPE=call_tracer`.
-  - The node-side name `callTracer` crashes every internal-transaction batch (`BadMapError`;
-    `docs/EXPLORER_RPC_PERF.md:31-35`).
-  - n42-26's `docker/blockscout.env` had `callTracer` at line 18 (still so in the stale local checkout
-    `9b75e13`).
-  - At origin/main and `ef7b0fc` it is fixed: line 18 is now a comment, and line 22 reads
-    `INDEXER_INTERNAL_TRANSACTIONS_TRACER_TYPE=call_tracer` (n42-26 commits `b12059f`, `d875ee8`,
-    PR #87).
-  - gov5's `deployments/explorer/config.env` does not set the variable.
-  - **Action:** deploy the explorer from n42-26 origin/main or later, or set the variable
-    explicitly in whatever env file the deployment uses. Check it after start (internal
-    transactions appear, no `BadMapError` in the indexer log).
-- **Image pin:** n42-26's `docker/docker-compose.blockscout.yml` uses `:latest` for blockscout,
-  frontend and verifier (`:40,46,65`). Pin a tested 9.x tag for the testnet so a re-index is
-  reproducible.
-- For option (b) no re-index is needed. Only the tracer fix applies (restart the indexer; a re-fetch
-  of internal transactions for blocks it failed on may be needed).
-
----
-
-## 4. Operator instructions
-
-Coordinator's ruling (2026-11-30), as written: the operator rule is the same for ALL clients. A
-validator starting from a fresh or wiped consensus datadir on a legacy hotstuff chain MUST be given a
-vote floor ≥ the highest view it may have voted in before. Without the floor, a wiped validator can
-equivocate in views it voted in before the wipe.
-
-- **Every new or re-synced validator** (fresh consensus datadir), on any chain, P1 or legacy, starts
-  with an operator vote floor. Use 0 for a key that has never signed on this chain; otherwise use a
-  view ≥ its last possible vote. Without the floor:
-  - **rs and gov5 abstain**: Timeouts only, never a vote or a proposal (rs `persistence.rs:259`,
-    gov5 `service.go:2667-2669`).
-  - **n42-26 votes at once at floor 0 on a legacy chain** (`main.rs:4376-4379`). For a key that
-    signed before the wipe, this is the equivocation case the rule exists to prevent.
-- Per client:
-  - rs: `h2_validator --consensus.vote-floor <v>` (`h2_validator.rs:217-218`)
-  - gov5: `--consensus.vote-floor <v>` (`cmd/n42/cmd.go:150`)
-  - n42-26: `N42_CONSENSUS_VOTE_FLOOR=<v>` (`main.rs:2620`)
-- **Existing datadirs need nothing.** A journal present means it binds.
-- Never copy or delete part of a consensus journal. A partial journal refuses the start in rs and
-  n42-26 (AM43 rule 5).
-- After a regenesis (option a), every member starts fresh, so every member needs the floor (0).
-
-**v1.4 item (added here, from the coordinator's ruling):** AM43 outside Profile 1. Decide whether
-legacy mode abstains too (today rs and gov5 do, n42-26 does not), and unify the operator floor's name
-(flag versus env).
-
----
-
-## 5. Memory knobs
-
-Pending mem-rs8 verdict (~09:30 EST 2026-11-30).
-
----
-
-## 6. Open items for the owner
-
-| # | Item |
-|---|---|
-| O-1 | The live testnet genesis (file, sha256, chain id) and the client and commit of each member |
-| O-2 | Choice of option: (a1)+(c2) recommended; (a2) only with a list of what must be carried |
-| O-3 | Chain id of the new testnet (1144 per the standard, or another) and the validator keys |
-| O-4 | n42-26's final v1.3 build (ef7b0fc is unmerged) |
-| O-5 | How long the old chain's archive (node + explorer) stays up |

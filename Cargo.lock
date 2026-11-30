@@ -7538,6 +7538,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -7766,6 +7767,7 @@ dependencies = [
  "alloy-genesis",
  "alloy-primitives",
  "hex",
+ "n42-legacy-codec",
  "n42-twig-core",
  "rayon",
  "serde",

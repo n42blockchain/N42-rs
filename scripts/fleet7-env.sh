@@ -737,6 +737,7 @@ f7_validator_args() {
   # p90, and the p90 is the mesh queueing rather than the bytes.
   [[ ${F7_DIRECT_PUSH:-0} == 1 ]] && F7_V_ARGS+=(--direct-block-push)
   [[ $F7_MOBILE == 1 ]] && F7_V_ARGS+=(--mobile "127.0.0.1:$((F7_MOBILE_BASE + i))")
+  f7_vote_floor_args "$i"
   # A static full mesh, as gov5 wires its seven. Peering everyone through one
   # node instead would make that node the fleet's single point of failure for
   # a property -- connectivity -- that HotStuff-2 otherwise tolerates losing.
@@ -744,6 +745,28 @@ f7_validator_args() {
     ((j == i)) && continue
     F7_V_ARGS+=(--peer "/ip4/127.0.0.1/tcp/$((F7_P2P_BASE + j))/p2p/${F7_PEERIDS[$j]}")
   done
+}
+
+# AM43: a validator with no consensus journal abstains unless it is given a
+# vote floor. F7_VOTE_FLOOR=<view> passes that view to every start; otherwise
+# 0 only for a node `up --fresh` just wiped (marker <node>/.fresh-floor0, which
+# fleet7.sh removes once the validator is spawned) and that has no vote log.
+# A `roll` relies on its journal; a lost journal is not quietly given 0.
+# Nothing is passed to a binary that predates the flag.
+f7_vote_floor_args() {
+  local d
+  d=$(f7_node_dir "$1")
+  if [[ -z ${F7_VF_OK:-} ]]; then
+    F7_VF_OK=no
+    "$F7_BIN/examples/h2_validator" --help 2>&1 | grep -q -- --consensus.vote-floor && F7_VF_OK=yes
+  fi
+  [[ $F7_VF_OK == yes ]] || return 0
+  if [[ -n ${F7_VOTE_FLOOR:-} ]]; then
+    F7_V_ARGS+=(--consensus.vote-floor "$F7_VOTE_FLOOR")
+  elif [[ -e $d/.fresh-floor0 && ! -e $d/consensus/vote-log.bin ]]; then
+    F7_V_ARGS+=(--consensus.vote-floor 0)
+  fi
+  return 0
 }
 
 # The SMT sibling of logical CPU c, as an offset: on this box `cpu0`'s

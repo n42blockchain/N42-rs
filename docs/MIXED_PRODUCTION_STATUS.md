@@ -644,6 +644,40 @@ failed with all 100,000 gas used: under EIP-8037 a contract creation needs far m
 Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
 into main after this round.
 
+## v1.3 closure (2026-11-30) -- v1.3 CLOSED
+
+v1.3 is CLOSED (n42-58, 2026-11-30): all three final builds are merged into their mains and their binaries match
+the builds the matrix tested.
+
+The C leg passed on 2026-11-30 04:47 EST (n42-58's final ruling, after gov5's header dump: 0..171, 0 diffs),
+the last gate of the v1.3 scope freeze. Final builds:
+
+| Client | Final v1.3 build | State |
+| --- | --- | --- |
+| n42-rs | main 36b3e67c8 (int/c-leg-rs = fix/v13-am33b-item9-proposer + feat/devnet-netfault-proxy) | main fast-forwarded to it 2026-11-30; the docs and the rule-scoped proxy merged on top (40073678b, no code change to the node) |
+| gov5 | main 8a6f44d9 (fix/p1-am38i9-am33b-r2: AM38 item 9 journal, AM33(b) join, lost-leader-build rebuild) | merged 2026-11-30 04:47 |
+| n42-26 | main b549b3fa5 (PR #88 = #86 + ef7b0fc + a devlog commit; differs from the tested ef7b0fc only in docs, binary sha256 34a2f723…fb4d) | merged 2026-11-30 with its owner's go |
+
+Gates of the scope freeze and where each was proven:
+
+| Gate (scope freeze, 2026-11-29) | Round(s) | Result |
+| --- | --- | --- |
+| E7a: no vote in v after one's own Timeout(v) | mxclose2 | PASS |
+| AM42 items 1, 3, 4, 5 (re-check, own Timeout kept, back-off reset, entry order) | mxclose2 (rejoin: head -> first vote within the AM42 bound) | PASS |
+| AM43 interim (operator floor or abstain; partial journal refused) | mxclose2 (re-floor step) | PASS |
+| AM39 (config digest in extraData), AM40 (genesis set permanent), AM41 (offline guards) | mxb7 (AM39 genesis accepted by all three), mxclose2, C leg (every round on an AM39 genesis) | PASS |
+| A3 quorum q = n - f, A ratios | mxa1, mxa2, mxa3r, mxa1dep | PASS (mxa3 VOID by item 17, closed by mxa3r; mxa1dep PASS, n42-58, 11-29) |
+| D: boundary leaders, set-change refusal, catch-up across an epoch | mxd1, mxd2, mxdcu | PASS (mxd2: hashes 0..396 equal on five; mxdcu PASS, n42-58, 11-29) |
+| B7 on chain 1144 with an AM39 genesis | mxb7 | PASS (n42-58, 11-29), under the amended mixed-round bounds: k x base + slot for k consecutive dead leaders (AM33 g=3), restart + re-broadcast + base + slot for a quorum restored by a restarted member; txhash 99,179/99,179 |
+| AM38 hidden lock (item 1), header-view range (item 6), restart state (item 9); AM33(b) f+1 join | C leg: mxc2 (C, K-gov5), mxc3 (K-rs, K-n26), mxc4b (J-rs, J-n26, J-gov5) | PASS |
+| Closing mixed AM37 round on the three final mains | mxclose2 (headers 0..426 equal on five, txhash 86,156/86,156, rejoin head -> vote rs 7.97 s / gov5 15.96 s / n42-26 15.9 s) | PASS (n42-58, 11-29 22:50) |
+
+Deferred to v1.4: see "DEFERRED to v1.4" in the scope freeze below (AM42 item 2 re-broadcast and the consensus_msg
+transport, AM43's signed status extension, the B7 late-timeout variant, B10 and group E), plus the C-leg items
+(AM33 base_eff window, gov5 passive-apply queueing, gov5 deferred-executor cleanup and importedBlocks on unwind,
+the empty snappy frame). Open owner decisions on rs branches: feat/rpc-gzip-request, fix/p1-offline-unwind.
+Testnet upgrade: docs/TESTNET_V13_UPGRADE.md (branch docs/testnet-v13-upgrade, draft for the owner).
+
 ## v1.3 work list (opened 2026-11-29, when the owner declared v1.2 closed)
 
 v1.2 closed with: AM35-AM37 gates passed per client (F6: n42-rs am37rs7, gov5 30/30 + item 5 + 5 exact
@@ -654,7 +688,7 @@ F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mix
 | # | Item | Who | State at the cut |
 |---|---|---|---|
 | 1 | EIP-8282 native gate: n42-rs ran the builder-request system calls on Profile 1 (latent split once code sits at the predeploys) | n42-rs | DONE 11-29: merged into main c1d5953e8 after e8282 (headers 0..173 equal on five members, no request drained). Follow-ups: the deposit queue was not exercised cross-client in e8282 (calls reverted on input checks): a correctly encoded deposit call goes into A1; the EIP-7997 keyless-factory note is in D2 (bfee7ede2) |
-| 2 | AM38 (adopted): hidden-lock liveness (item 1: adopt every verified individual Timeout HighQC, late ones included; fetched-block QCs a SHOULD), header-view range `justify.view < header.view <= proposal.view` (item 6), restart state (item 9) | all three | DONE 11-29 in all three: gov5 4d51b511, n42-26 865ac270d, n42-rs d0e4a3401 (AM37 kill leg am38rs1 24/24, 15 with the lock above committed). Matrix group C opens with the hidden-lock gate round. Open: gov5 re-proposal edge (parent re-certified at a view >= the block's header view): reproduced and fixed on gov5 fix/am38-reproposal-recert 9f137e68. Cause: a time-of-check race, an item-1 late Timeout HighQC moves the lock between the miner's re-proposal check and the proposal build. Fix: the leader re-checks justify.view < header.view <= view against the justify it actually sends, and if the check fails drops the block and rebuilds once per view, so no view is lost; voting unchanged. AM37 leg pending on int/am37-cuh-am38 8fa67307. Follow-up (same liveness class, not urgent): the older stale-parent drop (lock moved to a different block) still does not rebuild in that view. The item-6 wording was adopted into AM38 (standard c0c908f61); n42-rs is checking its leader for the same race (branch fix/am38-item6-justify-at-build); item 2's open edge closes when all three confirm |
+| 2 | AM38 (adopted): hidden-lock liveness (item 1: adopt every verified individual Timeout HighQC, late ones included; fetched-block QCs a SHOULD), header-view range `justify.view < header.view <= proposal.view` (item 6), restart state (item 9) | all three | DONE 11-29 in all three: gov5 4d51b511, n42-26 865ac270d, n42-rs d0e4a3401 (AM37 kill leg am38rs1 24/24, 15 with the lock above committed). **Correction 2026-11-29: item 9's current-view half is a CHANGE for n42-rs and gov5.** n42-rs persisted the view only with a commit checkpoint (restore = max(checkpoint, voted views)), so a kill after a TC entry restored the previous view. gov5 persisted it only every persistInterval = 10 views. n42-26 fsyncs it on every view change and complies. The rs fix (fsync the entered view before acting) is on fix/v13-am33b-item9-proposer, gated by a single-client restart leg Matrix group C opens with the hidden-lock gate round. Open: gov5 re-proposal edge (parent re-certified at a view >= the block's header view): reproduced and fixed on gov5 fix/am38-reproposal-recert 9f137e68. Cause: a time-of-check race, an item-1 late Timeout HighQC moves the lock between the miner's re-proposal check and the proposal build. Fix: the leader re-checks justify.view < header.view <= view against the justify it actually sends, and if the check fails drops the block and rebuilds once per view, so no view is lost; voting unchanged. AM37 leg pending on int/am37-cuh-am38 8fa67307. Follow-up (same liveness class, not urgent): the older stale-parent drop (lock moved to a different block) still does not rebuild in that view. The item-6 wording was adopted into AM38 (standard c0c908f61); n42-rs is checking its leader for the same race (branch fix/am38-item6-justify-at-build); CLOSED 11-29 (n42-58): gov5 fixed the re-proposal edge, n42-26 has no gap (#77), n42-rs has no safety gap (range check and justify read in one synchronous step) and added the missing liveness rebuild (fix/am38-item6-justify-at-build 8b348d3be, one rebuild per view on HeaderViewOutOfRange). Two low-priority follow-ups of the same liveness class: gov5's stale-parent drop does not rebuild in that view; n42-rs VoteLogRetry::OwnBlock (after a vote-log write failure) re-checks the range but not that the block extends the justify's block |
 | 3 | gov5 genesis QMDB drops all genesis alloc storage (readPlainStateForQMDB keeps 54 / >= 60-byte keys, plain storage keys are 52 bytes): any genesis with alloc storage splits gov5 at block 0 | gov5, then all three | fix fix/genesis-qmdb-storage-key owner-approved 11-29; merges after its tests plus an AM37 whole-set kill leg. Then: V11 regenerated (genesis root equal on all three expected) and one mixed round on a genesis carrying alloc storage (A1 runs on a storage-bearing genesis) |
 | 4 | EIP-6110 deposit-log layout: gov5 accepted a wrong pubkey offset (0xc0) and 608-byte logs; EIP, n42-rs and n42-26 reject | gov5 | fix fix/eip6110-strict-layout owner-approved 11-29; merges after its tests plus an AM37 whole-set kill leg. The standard names the deposit address (0x00000000219ab540...05Fa, all three) |
 | 5 | Shared vectors V10 (EIP-7708) and V11 (Osaka/Amsterdam) | all three | DONE 11-29: V10b (EIP-7708 edge cases: precompile, system address, coinbase/fees, reverts, SELFDESTRUCT to self; gov5 d68fbd0d) equal on all three (n42-rs 4088b6b6b, n42-26 5/5); replay gas-rule cross-check DONE: gov5's status-0 samples R1-R3 (EIP-3860 initcode, EIP-8037 new-slot and code-deposit state gas; final 741f1560 + README 4fb9cb2d) equal on all three (n42-rs re-pinned on main). V11 genesis-root difference closes with item 3 |
@@ -674,6 +708,69 @@ F8 hits, n42-26 15/15 + item 5 + F8 5/5 on final main 76dc0b10), the closing mix
 | 10 | Carried from v1.2, non-blocking: C1/C2 remote access, D1 feasibility doc, catch-up perf line, F3 cleanup in the other clients | per owner | unchanged |
 
 ## Mixed matrix (v1.3 item 7)
+
+### C leg — AM38 hidden lock, AM33(b) f+1 join, AM38 item 9 restart (mxc2, mxc3, mxc4b; 2026-11-30, PASSED)
+
+Layout as mxd1 (gov5 {0}, rs {1,2}, n42-26 {3,4}; chain 4242, AM39 genesis), every link through the netfault
+proxy (`scripts/netfault`, branch feat/devnet-netfault-proxy). Final builds: rs 36b3e67c8 (int/c-leg-rs; rs main fast-forwarded to it 2026-11-30),
+n42-26 ef7b0fc, gov5 8a6f44d9. Runner `devnet/mx-run-c.sh`, legs `devnet/mx-c-legs.py`; n42-58 coordinated
+and ruled.
+
+| Leg | What it checks | Round | Result |
+| --- | --- | --- | --- |
+| Capture (per client) | a one-way partition of a member holds; it catches up after the heal | mxc2, mxc3 | PASS |
+| C | AM38 hidden lock (X = rs 1 locks on B(v) that no one else saw; the commit lands in v+2) | mxc2 | PASS |
+| J-rs | AM33(b): a = rs 2 joins the timeout at f+1 Timeout(v) receipts | mxc4b (v=104) | PASS (join at t1+24.0, H's own timers at 24.0) |
+| J-n26 | the same, a = n42-26 3 | mxc4b (v=71) | PASS |
+| J-gov5 | the same, a = gov5 0 | mxc4b (v=137) | PASS |
+| K-rs | AM38 item 9: killed right after a TC entry, restores a view >= the entered one | mxc3 (v=114) | PASS (restored 115 >= 115) |
+| K-gov5 | the same, gov5 0 | mxc2 | PASS (client report) |
+| K-n26 | the same, n42-26 3 | mxc3 | PASS (client report) |
+
+Round checks (mxc4b): 0 proxy BYPASS lines, headers and block hashes 0..171 equal on all five RPCs,
+txhash equal, miner == leader(header.view), 0 leader-match refusals, gov5 0 leader check PASS (34
+leader views, all proposed), n42-26 3/4 "build parent unknown to the execution layer" 0.
+
+Client defects the legs found (both fixed in the builds above):
+- n42-26: the follower's eager import deduplicated by block NUMBER (a fetch_max watermark). A late
+  view-v block at height h arrived after the heal; the view-(v+1) re-proposal at the same h (another hash)
+  was skipped and never reached the execution layer. mxc3 J-n26 views 92-94 stalled ~150 s. Fixed in
+  ef7b0fc (fix/eager-import-fork-sibling: dedup by hash).
+- gov5: a leader build on B(v-1) lost its parent when the silent leader's late view-v block at the same
+  height was passively applied 21 ms later ("parent is not the applied head and its build is not on the
+  tree"), and was never retried: no proposal in mxc3 J-rs view 70 (and view 115). Fixed in 8a6f44d9
+  (rebuild on the same parent while the view allows); in mxc4b the race recurred in view 105 and the
+  rebuild proposed.
+- rs: none. The same interleaving was checked in rs: `import_unsolicited` keys only the eager import of
+  unsolicited bodies by height; a proposal names a block by hash and the import dedups by hash
+  (`crates/n42/h2-node/src/service.rs` 4281, 7630). In mxc3 J-n26 rs imported and voted the re-proposal.
+
+Harness faults found and fixed (each voided or misread a leg):
+- mxc1 VOID: the BYPASS counter printed "0" twice (`nbyp`).
+- Proxy state was per link, not per rule: healing `*->a` cleared the still-active `L->*` hold on `L->a`,
+  the silent leader's held proposal leaked and view v committed (mxc2 J-rs, J-n26, J-gov5). Faults are
+  rule-scoped now (heal removes only rules inside its spec); self-test 28/28 with overlap, non-dialler
+  direction, and no-empty-write cases.
+- The checker read a view entry from the tracing span (`process_event{view=N}` = the old view), so the
+  K-rs kill in mxc2 came after a QC entry (VOID) and the K-n26 trigger never fired. Entries now parse
+  "advanced to new view view=N" / "TC formed, advancing to view N" only. A J leg is VOID if view v
+  commits before the TC.
+- The "78 s" J-n26 gap in mxc2 was read from a consumed log tail; the next commit now comes from the log.
+- Stale client log paths in a build file posted for an earlier round (the K-n26 restore line was "not
+  found"); paths are now substituted with the current round.
+- mxc4 VOID: mxc3's load generator (to T0+50 m) inherited the round-lock fd and held it until 04:04;
+  the round now runs under `flock -o` and the runner stops the load when its legs end.
+- One J leg inflated the next: AM33's base_eff = max(base, 2 x p95) over the last 20 commit latencies
+  (n42-26, gov5; p95 of 20 is the max) carried a held view's 18-32 s into the next 20 commits. Legs are
+  now spaced by >= 21 commits.
+
+v1.4 additions from the C leg:
+- The AM33 base_eff window: rs has the code but does not wire it (fixed 24 s base, doubling only);
+  n42-26 and gov5 use max-of-20 with no decay. Pin it across clients or drop it.
+- gov5: queue passive applies during a leader build (instead of rebuilding after losing the parent).
+- gov5: deferred-executor cleanup, and clearing importedBlocks on unwind.
+- The source of the empty snappy frame n42-26 logged at a release ("snappy: corrupt input (empty)");
+  the proxy writes no empty chunk (self-test case 3).
 
 ### mxa1 — A1, first true n = 5 round (2026-11-29 04:30-05:26 EST, PASSED)
 
@@ -703,6 +800,53 @@ not main); n42-rs members 1-2 on main 224cc4bd3 (bin-mx); n42-26 v3-v4 on 865ac2
   round-robin gap pattern (v4 as low as gov5), not a client's leader share. From mxa2 on: 30 tx/s
   with disjoint senders per RPC.
 
+### v1.3 scope freeze (2026-11-29, n42-58 by delegation; the owner asked that closure follow the paper and do only what is necessary)
+
+KEEP for v1.3 (required by the paper, or bug fixes):
+- E7a: no vote in v after one's own Timeout(v). In the paper, a party that times out leaves the view.
+- A3 quorum text: q = n − f.
+- AM42 items 1, 3, 4 and 5, with the timer reset and the (a)/(b)/(c) entry order. They fix real bugs (a future block
+  never re-checked, an own Timeout dropped, a stale back-off) and restore the paper's view-entry behaviour.
+- AM43, interim only: an operator floor, or abstain; a partial journal store is refused. The paper assumes honest
+  parties keep their state; a wiped node is outside the model, so the operator restores its floor.
+- AM39, AM40, AM41, including the offline rollback/write guards already written.
+
+DEFERRED to v1.4 (no code now):
+- AM42 item 2's periodic re-broadcast, and the `/rpc/consensus_msg/1/ssz_snappy` transport (V13). The entry
+  announce already carries the bound.
+- AM43's nonce-signed status extension (V14).
+- The B7 late-timeout variant.
+- B10 and group E.
+- Added 2026-11-30 from the C leg (see "C leg" above): the AM33 base_eff window (rs does not wire it;
+  n42-26 and gov5 use max-of-20; pin it across clients or drop it); gov5 (b) queue passive applies during
+  a leader build; gov5 deferred-executor cleanup and clearing importedBlocks on unwind; the source of the
+  empty snappy frame seen at a proxy release.
+- Added 2026-11-30 (testnet plan, n42-58): AM43 outside Profile 1 -- decide whether legacy mode abstains too
+  (rs and gov5 abstain on a fresh datadir in every mode; n42-26 only under Profile 1, a fresh legacy datadir
+  votes at floor 0), and unify the operator floor's name (rs/gov5 `--consensus.vote-floor`, n42-26
+  `N42_CONSENSUS_VOTE_FLOOR`).
+
+Matrix to close v1.3:
+- mxa3r, A1-dep and D-catchup.
+- One B7 round on chain 1144 with an AM39 genesis.
+- One C leg: the AM38 hidden lock, all-rs leg R, plus one mixed leg if the identify-private knobs are merged.
+- The closing mixed AM37 round on the three final mains, with E7a, AM42 and AM43-interim.
+Performance work (catch-up 2b/2c, the catch-up pool, explorer RPC) continues but does not gate v1.3.
+
+### mxd2 — D2 set-change refusal + D1b rotating boundary leaders (2026-11-29 09:30-10:23 EST, PASSED)
+
+Layout: rs {1,2}, gov5 {0}, n42-26 {3,4}; genesis-mxd2 (sha256 b0b98f4b…, epochLength 21, so the epoch-boundary
+leader rotates through all five members); 150 tx/s sharded load over the five RPCs; no kills.
+- Headers 0..396 are identical on all five members (rs 1, 2; gov5 0; n42-26 3, 4). After block 1 every block is
+  exactly 8 s apart: no timeouts, no off-grid blocks.
+- D2 (AM40): at 09:50 (head 149) gov5's admin_proposeAddValidator and admin_proposeRemoveValidator were both
+  refused with -32000 "validator reconfiguration is not supported by the static-validator H2-v4 profile". Pending
+  state was empty before and after. n42-rs and n42-26 expose no set-change call on Profile 1.
+- requestsHash = sha256("") on blocks 1..396; deposit and exit queues are 0 on every member at the end.
+- Per leader: gov5 222.1, rs v1 220.2, rs v2 222.3, n42-26 v3 223.3, n42-26 v4 225.0 tx/block (79-80 blocks
+  each). Receipts: 0 missing of 88,080.
+- Refusals 0 and halts 0 on every member; gov5 tore down cleanly.
+
 ### mxd1 — D1 boundary-leader kills (2026-11-29 08:15-09:21 EST, PASSED)
 
 genesis-mxd1.json (epochLength 20, 5 validators: gov5 {0}, rs {1,2}, n42-26 {3,4}), every member pinned off CPU 227.
@@ -712,6 +856,23 @@ Each kill cost one view: gaps of 32 s at blocks 41, 80, 119, 158, 197 (= slot 8 
 bound; a TC moved past the dead leader's view each time), no other gap > 8 s after startup, 0 refusals on gov5 and rs.
 Per leader: gov5 92 blocks 199.9 tx/block, rs v1 88 (killed 5x) 198.0, rs v2 92 238.7, n42-26 v3 92 202.0, v4 92 203.6.
 Receipts 0 missing of 86,343 (19,737 excluded: txs sent to member 1 in its kill windows and later txs of those senders).
+
+### mxa3r — A3 rerun (2026-11-29 10:45-11:41 EST, PASSED; closes the mxa3 VOID)
+
+gov5 {0}, rs {1,2,4}, n42-26 {3}; 5 validators, epochLength 10800; rs members pinned to CPUs 192-226,228-255 (227 and
+99 excluded). Load: 30 tx/s sharded over all five RPCs.
+- Headers 0..389 equal on all five members (n42-58 compared all five dumps). Block 389 =
+  0xb52051b5813a3d56026c9c7f6085d48f4d16b7653d07bfe1f6ba5f6d051df18d. The rs headers tsv sha256 is c7afb1ba3a53f4e9.
+- txhash: 84,622/84,622 on members 1-4. gov5's RPC had gone down after HEADERS_DONE before the check ran, which is
+  why the newer runners check before HEADERS_DONE. Receipts: 0 missing of 66,214 counted. requestsHash empty on
+  0..389. 0 refusals, no halt.
+- Kills:
+  | Kill | Down | Head after the first answer |
+  |---|---|---|
+  | gov5 (T0+32m) | 12 s | 0 s |
+  | rs whole client (T0+38m) | 10 s | 0 s |
+  | n42-26 (T0+44m) | 10 s | 21 s (2 blocks pulled) |
+- Fleet head gaps 31 / 15 / 31 s, all within 32 s.
 
 ### mxa3 — A3 (2026-11-29 07:00-07:56 EST, VOID: item 17)
 
@@ -744,3 +905,16 @@ per RPC.
 - Receipts: 88,080 sent, 1,627 missing (1.85%): ~280 sent to rs :20142 at T0+38-40 min (the killed member's
   in-memory pool), ~204 sent to n42-26 v4 at T0+48-50 min (the last two minutes, not yet included at the check).
 - RPC note: `eth_estimateGas` of a new-account transfer is 204,600 on gov5, 207,391 on n42-rs and n42-26.
+
+### gov5 client-table rows at 3b28a1ef (posted by gov5, 2026-11-29)
+
+| Item | gov5 behaviour | Where | Evidence |
+|---|---|---|---|
+| AM38 item 6 clarification (vote) | Votes only if justify.view < header.view ≤ P.view and leader(header.view) == leader(P.view); otherwise refuses with not_proposer_block. Sibling convergence (LowestSibling re-proposal) is off under P1 | engine_profile1.go profile1HeaderViewInRange / profile1SameProposer (6c9b5e95) | unit tests; stk2 G1/G2/G2b: 0 not_proposer_block in honest runs, 0 blocks with miner ≠ leader(header.view) |
+| AM38 item 6 (leader side) | Re-proposes only its own block (leader(hv) == self, hv in range). A block that is unknown, out of range or led by another member is dropped, with one rebuild request per view. Not limited to the current tenure (that is a SHOULD, deferred to v1.4) | onBlockReady / ReproposalSuperseded / ConsensusEngine.LeadsView (002c4b63) | tests: own-tenure re-proposal accepted, another member's block refused |
+| No production while not voting | A member that may not vote (AM43 abstain: no journal, no floor) does not build, seal or push; counter hotstuff_production_refused_total | 41dfa978 | G2: the abstainer's leader views 9/9 ended by TC, 0 blocks by v3, production_refused = 10 |
+| AM42 catch-up exit notify | Mirrors the entry condition: notifies only if a catch-up pass met the entry rule (target − head > enterGap = 8, or S5 Range mode) and the head moved | sync_mode.go:122-137, pipeline_run.go:119, rpc_catchup.go:98-105 | G1: a gap-2 rejoin gives no notify, and its views end by QC; mxdcu: restart → head 3 s |
+| Timeout accounting (informative) | hotstuff_timeout_sent_total{cause=timer\|announce\|catchup} | a442a898 | G1 counts match the log |
+
+gov5's lines for the mxclose2 gate: head reached = `sync: caught up, notifying consensus (AM42)` (the LAST one before the
+first vote); first vote = `hotstuff: caught up, voted on the standing proposal (AM42)` or the first vote line after it.

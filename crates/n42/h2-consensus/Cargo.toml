@@ -31,6 +31,11 @@ bincode.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
+[features]
+# TEST ONLY: the equivocating twin signer (`protocol::test_equivocation`) the
+# node's injector uses. Never on in a release build.
+test-hooks = []
+
 [dev-dependencies]
 serde_json.workspace = true
 hex.workspace = true

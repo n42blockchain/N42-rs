@@ -64,7 +64,11 @@ n42-26 CHANGE (read `config.hotstuff`; retire the `N42_CONSENSUS_CONFIG` file an
 
 **A3. Validator set.** (draft: DIFF)
 Rule: `config.hotstuff.validators[] = {address, blsKey}`; list order = QC bitmap order = leader index;
-`f = ⌊(n−1)/3⌋`, quorum `2f+1`; `n ≥ 4`.
+`f = ⌊(n−1)/3⌋`, quorum `q = n − f`; `n ≥ 4`. (Corrected 2026-11-29: the text said `2f+1`, which equals `n − f`
+only when `n = 3f+1`. Two quorums must share at least `f+1` members, `2q − n ≥ f+1`, so `q ≥ ⌈(n+f+1)/2⌉`; at
+`n = 5`, `2f+1 = 3` and two 3-sets share one member, who may be faulty. All three clients already use `n − f`.)
+Vector: `q` = 3, 4, 5, 7 for `n` = 4, 5, 7, 10 (each client asserts these; n42-rs
+`validator::set::tests::test_quorum_size_uses_active_validator_count`).
 Why: P3. — gov5 OK · n42-rs OK · n42-26 CHANGE (read from genesis; drop `initial_validators` and the
 `N42_VALIDATOR_COUNT` dev path for Profile 1).
 
@@ -210,7 +214,12 @@ Rule: `parent.time ≤ header.time ≤ floor(local_now) + 2`, checked when votin
 the leader stamps `max(parent.time, floor(now))`.
 Why: sub-second blocks with whole-second timestamps cannot be strictly increasing and stay near the wall clock
 (≥ 1 s per block otherwise); a vote-time bound keeps them honest; import of committed blocks must not depend on the
-clock (sync). This deliberately allows equal timestamps (Ethereum requires `>`) — O7. — gov5 CHANGE · n42-rs CHANGE
+clock (sync).
+Clarified 2026-11-29 (n42-58 by delegation, from gov5's gossip finding): every live acceptance point, namely gossip
+validation, the proposal vote gate and live block import, uses the same bound `header.time ≤ floor(now) + 2`. No
+point applies a stricter future bound: gov5's gossip validator dropped `header.time > now`, so a proposer 1-2 s ahead
+lost gossip delivery and could cost a view. Historical import, catch-up range import and AM35 journal replay apply
+no wall-clock bound at all. This deliberately allows equal timestamps (Ethereum requires `>`) — O7. — gov5 CHANGE · n42-rs CHANGE
 (override reth's strict check inside `HotStuffConsensus`) · n42-26 CHANGE.
 
 **B5. parentBeaconRoot.** (draft: AP)
@@ -359,6 +368,8 @@ header valid (§b), seal valid (B2), timestamp per B4.
 
 **E7. Votes.** (draft: AU) Rule: one Round-1 vote and one CommitVote per view, journalled before sending, gating
 per A13. — all OK (n42-26 per A13).
+**E7a. No vote after a Timeout** (AM42, 2026-11-29): after sending Timeout(v) a node casts no Round-1 vote and no
+CommitVote in view v. The Timeout is journalled like a vote (AM35 durability, AM38 item 9), so a restart keeps the rule.
 
 **E8. Early votes.** (draft: UNDEF) Rule: no vote before its A13 gate. — n42-rs REMOVE (`N42_VOTE_BEFORE_SLOT`,
 `N42_VOTE_BEFORE_IMPORT` unreachable on Profile 1); others OK.
@@ -1035,6 +1046,14 @@ AM33 clarifications (2026-11-27; checked in all three clients' code; gov5 fixed 
 is restored from the snapshot, the first view timer is `base_eff` and every later arm uses `timeout(c)`;
 (b) a weak-sync jump (the f+1 future-timeout path) does not reset `c`, and the member times out the target
 view on arrival, which counts one timeout (`c += 1`).
+(b'), clarified 2026-11-29 by n42-58 by delegation, from mxb7: a weak-sync arrival is defined by the messages
+held, not by the code path. A member that holds ≥ f+1 valid Timeouts for its current view v and has not timed out v
+times out v at once (`c += 1`), however it entered v: by the f+1 future-Timeout path, by a TC (also one embedded in a
+Timeout), by a QC jump or by a NewView. This is safe: E7a stops only the member's own votes, and with f+1 Timeouts for
+v already sent at least one honest member will not vote in v, so at worst one QC chance is lost in a view that is
+already failing. n42-rs had the gap: it implemented (b) only on the future-Timeout path, so mxb7's rs 3 waited a full
+timer after entering view 300 by an embedded TC(299). gov5 and n42-26 state their behaviour, and change only if they
+have the same gap.
 Gate (v1.2): a mixed rerun of 5d shows six consecutive absent leaders cost ≤ 216 s at base 24 s. Today 5d's
 timeouts sum to 456 s; the recorded 464 s gap includes the block interval.
 
@@ -1271,6 +1290,21 @@ and with f members silent no QC forms. The view times out and the next leader ma
    Equality is not required: an identical block re-proposed in a later view of the tenure (F6, line 383) keeps
    its header, and so its hash and header view (n42-26, 2026-11-28); it is a new proposal with its own view and
    proposal signature, voted under the same rule.
+   Clarification (2026-11-29, n42-58 by delegation, from gov5's stack-leg finding): proposer binding. A vote on P
+   also requires `leader(header.view) == leader(P.view)`. B2 (seal) and B3 (coinbase) bind the block to
+   leader(header.view), so with this check the proposer built and sealed the block itself. The vote gate refuses
+   any other proposal (`not_proposer_block`). The vote side requires nothing stricter. The range
+   `justify.view < header.view <= P.view` is unchanged.
+   Leader side: a leader SHOULD re-propose only a block of its own current tenure (line 420 / F6), and MUST NOT
+   propose a block built or sealed by another member. Re-proposing its own block from an earlier rotation passes the
+   vote rule and is safe, because it extends the justify block.
+   Why: gov5 leaders adopted lower-hash sibling blocks built by other members ("sibling convergence",
+   worker.go:673-690), which put foreign-sealed blocks into proposals at heights 19, 108, 111, 113, 116, 117 and 121.
+   That breaks E6's proposer = leader(view) in substance.
+   Client table:
+   - gov5: CHANGE (fix/p1-own-proposal-only; main 3b28a1ef).
+   - n42-rs and n42-26: the leaders never adopt another member's block. The vote-side check is a v1.3 CHANGE if it
+     is a one-liner, otherwise v1.4.
 7. **E5 superseded.** E5's "reset on ... TC adoption" (line 325) is superseded by AM33: `c` resets on a
    CommitQC (Decide) and on a QC-based view jump only; a TC never resets it.
 8. **Serving locked blocks.** Line 449 "Servers serve committed blocks only" is narrowed: anchored range
@@ -1363,7 +1397,11 @@ the digest; empty, any other length, or another value refuses the start, before 
    `extraData` that is not the digest, and accepts an empty one only so that the pre-AM39 vectors V1-V11 still
    replay; `init` (and every command that initialises a datadir from a genesis file) refuses an empty or wrong
    `extraData` before any datadir is opened; node start checks the stored header 0's `extraData` against the digest
-   of the stored chain configuration and refuses on a mismatch, before the engine and RPC start.
+   of the chain configuration the node runs (the genesis file it was started with; no client keeps another copy)
+   and its hash against that configuration's genesis, and refuses on a mismatch after the database opens and before
+   the engine and RPC start. Commands that never open a datadir read-write (dump-genesis and the like) are exempt.
+   No consensus message is signed, voted or relayed, and no block is imported, before the header-0 check passes
+   (a listening p2p socket before it is harmless).
 
 | # | Field | Encoding |
 |---|---|---|
@@ -1494,3 +1532,183 @@ Rule.
    test-hooks only. A rewind on a validator can break its lock (AM38) and AM35 durability.
 7. Pre-AM41 rounds that used an injection or degradation knob on chain id 1144 (gov5's `N42_SYNC_RANGE_SERVE=off` in
    gate4bS and q1cqc) are marked "injection on a production chain id, pre-AM41" in their records; their results stand.
+
+Note (2026-11-29, by delegation): offline database rollback tools (reth `stage unwind` / `stage drop` and their
+equivalents in other clients) are operator tools, not fault injection, and are allowed in production binaries. On
+Profile 1 they must leave the consensus journal untouched: the AM35 vote and lock journal, the AM38 item 9 restart
+state and the E7a timed-out view. A rolled-back node then re-fetches the committed blocks under its existing lock and
+never votes again in a view it already voted or timed out in. A tool that cannot roll back a client's state commitment
+together with its block database (QMDB beside MDBX) must refuse on a Profile-1 datadir rather than leave the two apart.
+
+## Amendment AM42 (2026-11-29, ADOPTED by n42-58 by delegation after the ordering fix; drafted by n42-rs by delegation from n42-58, from the CU1 rejoin breakdown): rejoin view sync
+
+Finding (CU1, n = 4, q = 3; `cu1/joiner-metric.tsv`). Once a joiner reaches the head of the chain, the first new block
+took 0.9-47 s on n42-rs joiners and 34.6-78 s on gov5's. The time is spent waiting for a timeout to fire under
+exponential back-off, not on anything the joiner still needs. Two cases, one on each side:
+- Joiner side (rsM1): a proposal for view 10876 arrived while the joiner was still importing its parent. Catch-up
+  finished 1 s later, but the gated vote was never re-driven, and the joiner stayed silent until its own 48 s view
+  timer fired.
+- Source side (gov5-cuh-2): rs member 2 restarted at its stored view 10870 while the fleet was at 10876. It proposed
+  and timed out at 10870 twice, and learned the fleet view only from a peer's back-off re-broadcast 67 s later.
+
+Rule:
+1. **Announce on entry.** When a node leaves catch-up for live operation, or starts with a stored view, it acts in
+   this order for its current view v:
+   (a) it resets the view timer to the base timeout for v;
+   (b) it evaluates any pending or standing proposal for v under the vote rules and E7a (item 3), and votes if
+   allowed;
+   (c) only if it cast no vote, it broadcasts Timeout(v) carrying its highQC and highest TC, without waiting for the
+   timer.
+   Peers already jump on a higher certificate (AM38), so the fleet view propagates in one round trip. (Corrected
+   2026-11-29: an immediate Timeout first would, under E7a, forbid the vote in v.) A node still in catch-up MAY
+   send Timeouts, which help TCs form when it is needed for quorum, but casts no votes. If it timed out v during
+   the pull, it waits for TC(v). gov5 confirmed the cause from a kept joiner log: its back-off reached 96 s during
+   the pull and was never reset at head, and the 10876 proposal sat as a future block that was never re-evaluated
+   once its parent was imported.
+2. **Re-broadcast at the base rate.** (DEFERRED to v1.4 with its transport, 2026-11-29 scope freeze; v1.3 relies
+   on item 1's entry announce.) A node in back-off re-broadcasts its last Timeout at least once per base
+   timeout (`baseTimeout`, 24 s on the Profile-1 geneses), even when its view timer is longer. Back-off delays giving
+   up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
+   A re-broadcast must actually reach peers. Over gossipsub a repeat is byte-identical, so the sender's own
+   publish cache and every peer's seen-cache drop it (gov5's seen-TTL is 30 s; n42-rs logs "already published"
+   for about 120 s), which turns plain re-publishing into a no-op. The v4 envelope has no unsigned field and its
+   decoding is canonical, so no client can vary the bytes without a wire change, and no direct consensus channel
+   is shared by all three (`/n42/vote/1` is n42-rs only, and not standard, line 398). The re-broadcast goes over
+   the AM42 transport below (`/rpc/consensus_msg/1/ssz_snappy`).
+
+3. **Vote on a standing proposal.** A node that reaches a view whose proposal it missed, or could not validate at the
+   time (its parent was still being imported), validates it as soon as the parent is available. It votes on that
+   missed standing proposal only if it passes the normal vote rules at the node's current view (AM35 durability, AM36
+   validate-then-forward, the AM38 header-view range and lock rules) and the node has neither voted nor sent a
+   Timeout in that view (wording from gov5, accepted). This is E7a: after sending Timeout(v) a node does not vote in v. It is not
+   needed for safety (a locked member refuses any proposal whose justify is below its lock, and every commit quorum
+   holds at least f+1 correct locked members), but without it a QC(v) and a TC(v) can both form, and the TC's
+   highQC can then sit below a lock: that is exactly AM38 item 1's hidden lock, created by the rule's own members. It gets the proposal from the leader's re-broadcast or by
+   fetching it by hash.
+
+4. **A leader that is behind times out at once.** A node that reaches its own leader view but cannot build there (its
+   parent is not imported, or the view's slot has passed) broadcasts Timeout(v) at once (after item 1's step (b)),
+   instead of skipping the view silently and leaving the others to wait out their timers.
+5. **Own messages are not validated against a view they already advanced.** A node's own Timeout (or vote) that
+   has already moved its local view, by completing a TC or QC, is still published. The AM36 validate-then-forward
+   check applies to the view the message names, not to the node's local view after the message took effect.
+   gov5 found its own Timeout dropped this way: the local TC moved the view before the asynchronous publish ran.
+6. **OPTIONAL: answer a stale Timeout** (added 2026-11-29 by n42-58 by delegation). A node MAY answer a Timeout for a
+   view lower than its own with its latest Timeout and its highest certificate (QC or TC), at most once per sender per
+   view. This only re-sends messages that are already signed, so it adds no rule. The receiver enters the later view
+   only on the certificate, as it always does; v1.3 adds no rule that enters a view on Timeouts alone. The rate limit
+   keeps it from becoming an amplifier. It gates no pass criterion, because only n42-rs implements it.
+
+AM42 transport (decided 2026-11-29 by n42-58 by delegation, option (i); DEFERRED to v1.4 by the scope freeze, no
+code in v1.3): **`/rpc/consensus_msg/1/ssz_snappy`**, an
+additive request/response protocol in the same style as `/rpc/status/1/ssz_snappy` and `/rpc/block_by_hash/1/ssz_snappy`.
+- Request: one v4 envelope, byte for byte as it would be published on the consensus gossip topic. It is framed as
+  the status request is: unsigned-varint uncompressed length, then the snappy framed stream. The length is bounded
+  by the v4 decoder's bound (G5).
+- Response: one result byte and no body. 0 means taken or ignored (a duplicate, a stale view, or already seen
+  through gossip), 1 means invalid (decode or AM36 validation failed), 2 means rate-limited. Then the stream
+  closes.
+- Receiver: runs the bytes through the same decoder, AM36 validator and dedup as a gossip message on the consensus
+  topic. The result for given envelope bytes is identical on both paths. It never forwards them on gossip as a
+  side effect beyond what AM36 already does for that message type.
+- Sender: used only for AM42 re-broadcasts. While backing off, it sends its last Timeout to each member at least
+  once per base timeout. It MAY also send the item-1 entry announce this way. A failure or an unsupported protocol
+  is ignored, and gossip stays the primary path.
+- Rate limit, enforced by the receiver: at most one message per peer, per message type, per view within any
+  interval of `baseTimeout / 2` (12 s on the Profile-1 geneses). Excess requests get result 2 and are dropped
+  without validation. A within-view repeat later than that is taken, because that repeat is what reaches a peer
+  that missed the first. A peer that already holds the message dedups it through its gossip seen-cache and
+  returns 0, which is harmless.
+- Vector V13: a v4 Timeout envelope (bytes), its framed request bytes, and the expected result byte for three
+  cases: valid (0), a corrupted signature (1), a same-view repeat within 12 s (2), and a same-view repeat after
+  12 s (0). Each client must also show
+  that the gossip path yields the same accept or reject for the same envelope bytes.
+- Roll-out: optional per peer. n42-rs implements first; gov5 and n42-26 follow after their E7a / AM42 / AM43 work.
+
+Bound, when a quorum is up: head -> joined fleet view (the joiner's first own Timeout or vote at the fleet's current
+view) ≤ 1 s + RTT; head -> first new block ≤ `baseTimeout` + slot.
+
+Metrics (adopted for CU1 in every client): `head -> joined fleet view` (joiner metric), `head -> first new block`
+(rejoin, includes the source's back-off), and `first new block seen -> own vote` (steady-state check, ≈ 0).
+
+Gate: one CU1 leg per client that meets the bound, plus an AM37 whole-set kill leg on the build that implements it.
+
+Why: nothing in AM38 bounds how long a correct, caught-up node may stay silent. Under exponential back-off that
+silence grows with every missed view, so rejoining after a long catch-up cost one to three full timeouts.
+
+Current behaviour (to be filled in by each client): gov5 —; n42-26 —; n42-rs — (fix in progress on
+fix/joiner-standing-proposal-vote).
+
+## Amendment AM43 (2026-11-29, ADOPTED by n42-58 by delegation; drafted by n42-rs from gov5's AM41 rollback audit): a validator without its consensus journal takes a vote floor
+
+Finding: a validator whose consensus journal is gone (removed, reset by a tool, or a fresh datadir for a key that
+has signed before) restarts with no record of its votes. AM38 item 9's floor is read from that journal, so with no
+journal the node has no floor and can vote twice in a view it already voted in. A local chain above genesis is a
+symptom but not the test: a key whose whole datadir was wiped and is re-syncing from genesis has the same gap.
+
+Rule (applies whenever the node starts with no journal: no AM35 vote/lock record and no E7a timeout view):
+1. **Collect W0 (fresh signed status replies only; the extension is DEFERRED to v1.4, so v1.3 runs the interim
+   below).** W0 counts only replies to an optional status extension
+   (`/rpc/status/1/ssz_snappy`, an added optional field; a wire change in all three clients, rolled out per peer
+   like `consensus_msg`).
+   - The request carries a 32-byte random nonce chosen by this node after it started.
+   - The reply from member m carries m's current view v_m, its highest certificate (QC or TC, view ≥ v_m − 1),
+     and m's BLS signature, with its consensus key, over `"N42H2V4" ‖ "N42P1VIEW" ‖ nonce ‖ v_m (8 bytes BE)`.
+   - A reply counts only if the signature verifies for m's key, the nonce is this node's, and the certificate
+     verifies with view ≥ v_m − 1.
+   W0 is the highest certificate view over counted replies from at least 2f+1 distinct other members. That is
+   n−f when n = 3f+1; with n = 5 and f = 1 it is 3 of the other 4. Vector V14: a request nonce, a reply (v_m, the
+   certificate, the signature), the accept result, and refusals for a wrong nonce, a certificate below v_m − 1,
+   and another member's signature.
+   Why a nonce (gov5's and n42-58's findings, 2026-11-29): a Timeout's signature does not cover its HighQC, so a
+   relay can swap in an older QC. Worse, a correct member's OLD signed Timeout can be replayed to that member after
+   its seen-cache entry expires, and m then forwards it itself. Its AM36 check only refuses views below m's
+   committed view, which lags during a long stall, exactly when nodes restart. Neither gossip nor a pushed
+   message can tell "m said this now" from "m forwarded its own old message"; a signature over a fresh nonce can.
+   Faulty members can only raise W0, which costs views and never safety.
+   **Until a client implements this extension**, a journal-less validator votes only with an operator floor
+   (rule 7). Without one it sends Timeouts only and logs `journal missing, no floor source, abstaining`. That is
+   always safe, and fresh fleets pass `--consensus.vote-floor 0`.
+2. **Vote floor.** From the start the node casts no Round-1 vote and no CommitVote in any view ≤ W0 + 2. It
+   proposes nothing at or below the floor either, and nothing at all until it holds W0.
+   Why +2: a correct node can only have voted in a view it entered through a certificate, so its last voted view
+   V ≤ C_max + 1, where C_max is the fleet's highest certificate. A certificate at C_max has n−f signers, at least
+   n−f−1 of them other than this node. Among the n−1 others, any 2f+1 responders therefore share at least
+   (2f+1) + (n−f−1) − (n−1) = f+1 members with those signers, so at least one correct signer replied. That signer is
+   at view ≥ C_max and holds a certificate ≥ C_max − 1. So W0 ≥ C_max − 1, and W0 + 2 ≥ C_max + 1 ≥ V.
+   (Checked by n42-58, including the case where the wiped node is itself one of the signers.)
+   With rule 1's reports, the correct responder in that intersection signed at v_m ≥ C_max and carries a certificate
+   ≥ v_m − 1 ≥ C_max − 1, so the bound holds.
+3. **Timeouts are allowed.** While under the floor the node MAY send Timeouts for any view ≥ W0. A Timeout does not
+   affect safety (E7a (b): a stale highQC costs views, never safety), and without it a fleet that needs this node
+   for quorum could never move past W0 + 2. E7a still applies: after its Timeout(v) the node casts no vote in v.
+4. **Persist the floor.** The node persists the floor W0 + 2 with its first journal write, before any message it
+   signs, so a crash during or right after this start resumes from that floor rather than collecting again. It
+   logs `journal missing, vote floor <W0+2> (W0 from <k> members)`.
+5. **Refuse a damaged journal.** A start whose journal store exists but is unreadable, truncated or only partly
+   present (e.g. a checkpoint without its vote log, or the reverse in a way the client cannot reconcile) is refused,
+   not treated as missing. Only an absent store, or an empty one that the client created itself, counts as "no
+   journal".
+6. **How it composes with AM38 item 9.** With a journal, the floor is the persisted voted view per phase, as before.
+   Without one, the floor is W0 + 2. A node never takes the lower of the two.
+
+7. **Operator floor.** An ordinary configuration knob (n42-rs: `--consensus.vote-floor <view>`) states "this key
+   signed nothing above this view". The operator sets it when that is known (from a backup, or from the key's first
+   use). It sets the vote floor directly, without collecting W0. It never lowers the floor of an existing journal.
+
+Liveness: if fewer than 2f+1 other members are reachable, the node casts no votes; Timeouts still go out. It logs
+that it is waiting. A wiped member that is needed for quorum while only 2f others are up therefore cannot vote until
+one more member returns or the operator gives a floor (rule 7). At n = 3f+1 (n = 4, 7, 10) collecting W0 needs all
+2f+1 other members. Harnesses that start a known key on a fresh datadir (CU1's joiner reuses member 3's key with only
+two other members up) must pass the operator floor, or copy in the key's journal.
+
+Cost: about two views for a joiner or a wiped member, and about two views at the birth of a fresh fleet, where
+every member starts without a journal, unless the operator passes `--consensus.vote-floor 0` for keys that have
+never signed. Gate: a unit test per client (journal removed, then a restart,
+then no vote at or below W0 + 2 but Timeouts sent; a truncated journal is refused), plus one AM37 leg in which one
+member's journal is deleted between kill and restart. That leg must show the fleet resuming within the stall bound,
+including when the deleted member is needed for quorum.
+
+Current behaviour: n42-rs treats a missing journal as fresh. ConsensusStore::load returns None and h2_validator
+starts with no floor, whether or not its chain is above genesis. A corrupt vote log or checkpoint is refused
+(persistence.rs, StoreError::Corrupt*). gov5 —; n42-26 —.

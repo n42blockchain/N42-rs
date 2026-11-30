@@ -72,6 +72,19 @@ pub enum ConsensusError {
         justify_view: ViewNumber,
     },
 
+    /// AM38 item 6, proposer binding: the leader of `view` proposed a block
+    /// whose header view belongs to another leader's tenure, i.e. a block
+    /// that leader did not build. A re-proposal by the same leader of its own
+    /// block from an earlier view of its tenure passes. An invalid proposal,
+    /// nothing more.
+    #[error("not_proposer_block: proposal for view {view} by leader {expected} carries a block whose header view {header_view} belongs to leader {block_leader}")]
+    NotProposerBlock {
+        view: ViewNumber,
+        header_view: ViewNumber,
+        expected: u32,
+        block_leader: u32,
+    },
+
     /// Block hash in QC does not match expected block hash (e.g., in Decide message).
     #[error("block hash mismatch: expected {expected}, got {got}")]
     BlockHashMismatch {

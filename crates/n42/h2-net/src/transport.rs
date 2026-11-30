@@ -591,6 +591,31 @@ fn max_inbound_from(value: Option<&str>) -> u32 {
     value.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(128)
 }
 
+/// `N42_H2_IDENTIFY_PRIVATE=1`: identify neither announces this node's listen
+/// addresses nor remembers the ones peers announce. Off by default.
+///
+/// For fault-injection rounds behind a TCP proxy (`scripts/netfault`): with the
+/// default, every peer learns this node's real listen port from identify, and
+/// libp2p offers the learned address to any dial by peer id (a request-response
+/// send to a disconnected peer extends its addresses through the behaviours), so a
+/// reconnect can bypass the proxy. With the knob set on every rs member, the
+/// static `--peer` addresses are the only ones any member knows for it.
+pub fn identify_addrs_private() -> bool {
+    identify_private_from(std::env::var("N42_H2_IDENTIFY_PRIVATE").ok().as_deref())
+}
+
+fn identify_private_from(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
+}
+
+fn identify_config(config: libp2p::identify::Config, private: bool) -> libp2p::identify::Config {
+    if private {
+        config.with_hide_listen_addrs(true).with_cache_size(0)
+    } else {
+        config
+    }
+}
+
 /// The swarm and its bookkeeping: what [`H2V4Transport`] polls on the
 /// caller's loop, or hands to its own task (`with_keypair_off_loop`).
 pub(crate) struct TransportCore {
@@ -666,10 +691,11 @@ impl TransportCore {
             ),
             commit_qcs: crate::sync_v11::commit_qc::commit_qc_behaviour(config.sync_v11_serve),
             block_txns: crate::rpc::block_txns_behaviour(),
-            identify: libp2p::identify::Behaviour::new(
+            identify: libp2p::identify::Behaviour::new(identify_config(
                 libp2p::identify::Config::new(IDENTIFY_PROTOCOL_VERSION.into(), keypair.public())
                     .with_agent_version(format!("n42-rs/h2-net/{}", env!("CARGO_PKG_VERSION"))),
-            ),
+                identify_addrs_private(),
+            )),
             votes: crate::rpc::vote_behaviour(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
@@ -2387,5 +2413,22 @@ mod tests {
         assert_eq!(super::max_inbound_from(Some("32")), 32);
         assert_eq!(super::max_inbound_from(Some("0")), 128);
         assert_eq!(super::max_inbound_from(Some("lots")), 128);
+    }
+
+    #[test]
+    fn identify_private_is_off_unless_asked_and_hides_and_forgets_addresses() {
+        assert!(!super::identify_private_from(None));
+        assert!(!super::identify_private_from(Some("0")));
+        assert!(!super::identify_private_from(Some("lots")));
+        assert!(super::identify_private_from(Some("1")));
+        assert!(super::identify_private_from(Some(" on ")));
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let base = || libp2p::identify::Config::new("/test/1".into(), key.public());
+        let open = super::identify_config(base(), false);
+        assert!(!open.hide_listen_addrs());
+        assert!(open.cache_size() > 0);
+        let private = super::identify_config(base(), true);
+        assert!(private.hide_listen_addrs());
+        assert_eq!(private.cache_size(), 0);
     }
 }

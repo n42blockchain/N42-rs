@@ -30,6 +30,35 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// the current `locked_qc`. MUST `fsync` before returning.
     fn record_commit_vote(&self, view: u64, locked_qc: &QuorumCertificate)
         -> ConsensusResult<()>;
+
+    /// AM43: record the vote floor of a node that started without its
+    /// journal (no vote of either phase at or below `floor`), before the
+    /// first vote it signs. MUST `fsync` before returning and MUST never
+    /// lower a floor already recorded. The default records nothing, which
+    /// is right only for a writer whose node keeps no journal at all.
+    fn record_vote_floor(&self, _floor: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    /// AM38 item 9: record `view` as the view this node is in, on entering
+    /// it and before acting in it (arming, voting, proposing or sending a
+    /// Timeout), so a restart resumes at it or above. MUST `fsync` before
+    /// returning and MUST never lower a view already recorded. One write per
+    /// view change. The default records nothing, which is right only for a
+    /// writer whose node keeps no journal at all.
+    fn record_view(&self, _view: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    /// Record that this node sent a Timeout for `view` (E7a): from then on
+    /// it casts no R1 vote and no R2 commit vote in that view, so both
+    /// watermarks rise to `view`. MUST `fsync` before returning. The default
+    /// writes the two records in turn; a writer that holds both in one record
+    /// overrides it with a single write.
+    fn record_timeout(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.record_vote(view, locked_qc)?;
+        self.record_commit_vote(view, locked_qc)
+    }
 }
 
 /// No-op writer used by tests, single-validator dev mode, and any path where

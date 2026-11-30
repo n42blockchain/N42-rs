@@ -511,6 +511,36 @@ mod tests {
         assert!(crate::validate::check_block(&cut, HeaderProfile::Gov5H2).is_err());
     }
 
+    /// B4 (clarified 2026-11-29): gossip forwards a header stamped up to
+    /// `floor(now) + 2` and no further, the bound of every live acceptance
+    /// point; an older header has no lower bound here.
+    #[test]
+    fn gossip_forwards_a_header_up_to_now_plus_two_seconds() {
+        use crate::validate::{GossipVerdict, Profile1Gossip};
+        let mut extra = Vec::new();
+        extra.extend_from_slice(GOV5_HEADER_EXTRA_MAGIC);
+        extra.extend_from_slice(&42u64.to_le_bytes());
+        extra.resize(12 + 65, 0);
+        let mut sealed = header(extra.into());
+        sealed.ommers_hash = B256::ZERO;
+        sealed.difficulty = U256::ZERO;
+        let time = sealed.timestamp;
+        let wire = encode_block_gossip(&execution_data(sealed), HeaderProfile::Gov5H2).unwrap();
+        let p1 = Profile1Gossip::new(4, HeaderProfile::Gov5H2);
+        // A proposer 1-2 s ahead is still delivered (gov5's old `> now`
+        // drop is the stricter bound the clarification removed).
+        for now in [time - 2, time - 1, time] {
+            assert_eq!(p1.block_verdict_at(&wire, now), GossipVerdict::Accept, "now {now}");
+        }
+        assert!(matches!(p1.block_verdict_at(&wire, time - 3), GossipVerdict::Ignore(_)), "past now + 2 s");
+        // Any age is accepted: gossip applies no "too old" bound.
+        assert_eq!(p1.block_verdict_at(&wire, time + 365 * 24 * 3600), GossipVerdict::Accept);
+        // A malformed body is still rejected before the clock is read.
+        let rlp = decompress_block_gossip(&wire).unwrap();
+        let cut = compress_block_rlp(&rlp[..rlp.len() - 1]).unwrap();
+        assert!(matches!(p1.block_verdict_at(&cut, time), GossipVerdict::Reject(_)));
+    }
+
     #[test]
     fn a_header_that_does_not_hash_to_the_payload_is_refused() {
         let execution = execution_data(header(Bytes::new()));

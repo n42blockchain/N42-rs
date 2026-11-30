@@ -629,6 +629,18 @@ pub struct ConsensusEngine {
     /// Why this node no longer votes, proposes or times out, if it does not
     /// (see [`Self::halt_voting`]). It keeps following.
     voting_halted: Option<&'static str>,
+    /// The highest timeout certificate this node formed or verified (its own
+    /// TC, a NewView's, a piggybacked one). The service attaches it to this
+    /// node's outgoing Timeouts (gov5's SyncInfo), so a peer behind it jumps
+    /// in one message (AM42 item 1).
+    pub(super) high_tc: Option<n42_h2_primitives::consensus::TimeoutCertificate>,
+    /// The view of the last Timeout this node signed, kept so a lagging
+    /// sender's stale Timeout can be answered with it (AM42 item 1).
+    pub(super) last_own_timeout_view: Option<ViewNumber>,
+    /// The (sender, view this node was in) pairs a stale Timeout was already
+    /// answered for: one answer per pair. Views below the current one are
+    /// pruned on every answer, so it holds at most one entry per validator.
+    pub(super) stale_timeout_answered: std::collections::HashSet<(u32, ViewNumber)>,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -752,6 +764,9 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            high_tc: None,
+            last_own_timeout_view: None,
+            stale_timeout_answered: std::collections::HashSet::new(),
         }
     }
 
@@ -897,6 +912,9 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            high_tc: None,
+            last_own_timeout_view: None,
+            stale_timeout_answered: std::collections::HashSet::new(),
         }
     }
 
@@ -1472,6 +1490,28 @@ impl ConsensusEngine {
             .filter(|header_view| !(justify_view < *header_view && *header_view <= proposal_view))
     }
 
+    /// AM38 item 6, proposer binding: when `block_hash`'s header view is
+    /// known and its leader is not the leader of `proposal_view`, returns
+    /// `(header view, leader of proposal_view, leader of the header view)`.
+    /// Leaders are compared by key, so a header view in another epoch is
+    /// judged against the set of its own view.
+    pub(super) fn header_view_foreign_leader(
+        &self,
+        block_hash: &B256,
+        proposal_view: ViewNumber,
+    ) -> Option<(ViewNumber, u32, u32)> {
+        let header_view = self.header_views.get(block_hash).copied()?;
+        let expected = self.leader_index_for_view(proposal_view);
+        let block_leader = self.leader_index_for_view(header_view);
+        let expected_key = self.validator_set_for_view(proposal_view).get_public_key(expected).ok();
+        let block_key = self.validator_set_for_view(header_view).get_public_key(block_leader).ok();
+        let same = match (expected_key, block_key) {
+            (Some(a), Some(b)) => a == b,
+            _ => expected == block_leader,
+        };
+        (!same).then_some((header_view, expected, block_leader))
+    }
+
     /// A block's header is known here (its parent recorded as by
     /// [`Self::remember_parent`]): under gov5's `twoPhaseVoteGate` this is
     /// what releases Round 1 for the pending proposal (gov5's
@@ -1494,6 +1534,28 @@ impl ConsensusEngine {
     /// Whether [`Self::remember_parent`] recorded `block_hash`'s parent.
     pub fn knows_parent(&self, block_hash: &B256) -> bool {
         self.imported_parents.contains_key(block_hash)
+    }
+
+    /// The block of this view's proposal that this node took but has not
+    /// voted for, because its execution check is still outstanding (the
+    /// import-gated vote). `None` once it voted or timed out of the view.
+    /// The service re-drives the block's import when the proposal arrived
+    /// while its parent was still being pulled (AM42 item 3); the vote it
+    /// releases goes through every ordinary check.
+    pub fn standing_proposal_block(&self) -> Option<B256> {
+        self.pending_proposal
+            .as_ref()
+            .filter(|pending| {
+                pending.view == self.round_state.current_view()
+                    && self.round_state.phase() != Phase::TimedOut
+                    && self.round_state.may_vote_in(pending.view)
+            })
+            .map(|pending| pending.block_hash)
+    }
+
+    /// The highest timeout certificate this node formed or verified.
+    pub const fn high_tc(&self) -> Option<&n42_h2_primitives::consensus::TimeoutCertificate> {
+        self.high_tc.as_ref()
     }
 
     pub fn locked_qc(&self) -> &QuorumCertificate {
@@ -1772,6 +1834,7 @@ impl ConsensusEngine {
             // the hidden lock a TC formed without it did not.
             if let ConsensusMessage::Timeout(ref timeout) = msg {
                 self.adopt_timeout_qc(timeout);
+                self.answer_stale_timeout(timeout)?;
             }
             tracing::trace!(target: "n42::cl::engine", current_view, msg_view = view, "discarding stale consensus message");
             return Ok(());
@@ -2177,6 +2240,13 @@ impl ConsensusEngine {
             return Ok(());
         }
         let closing_view = self.round_state.current_view();
+
+        // AM38 item 9: the view entered is durable before anything is done in
+        // it (TC, QC jump, NewView, the f+1 join all come through here). A
+        // failed write changes nothing: the node stays in the view it is in,
+        // and the next certificate tries again.
+        let logged = self.vote_log.record_view(new_view);
+        self.note_vote_log(logged)?;
 
         // Save current PrepareQC for piggybacking into the next Proposal (chained mode).
         self.previous_prepare_qc = self.prepare_qc.take();
@@ -7841,3 +7911,11 @@ mod profile1_tests;
 #[cfg(test)]
 #[path = "state_machine_am38_tests.rs"]
 mod am38_tests;
+
+#[cfg(test)]
+#[path = "state_machine_am43_tests.rs"]
+mod am43_tests;
+
+#[cfg(test)]
+#[path = "state_machine_am42_tests.rs"]
+mod am42_tests;

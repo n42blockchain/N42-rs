@@ -5,7 +5,10 @@
 //! check that every client proves the fault (E15, AM28;
 //! `docs/P1_EQUIVOCATION_INJECTOR.md`).
 //!
-//! Off unless BOTH the environment variable [`ENV`] and the CLI flag
+//! Compiled only with the `test-hooks` feature (`cargo build --release -p
+//! n42-h2-node --example h2_validator --features test-hooks`); a default
+//! build refuses to start when [`ENV`] or the flag is given. Off unless BOTH
+//! the environment variable [`ENV`] and the CLI flag
 //! `--test-equivocate` are given, and refused on any chain whose id is not in
 //! [`TEST_CHAIN_IDS`]. When on, every message of the chosen kind this node
 //! sends in a chosen view goes out as signed, followed by its twin: the same
@@ -30,11 +33,12 @@ pub const METRIC_INJECTED_TOTAL: &str = "n42_test_equivocations_injected_total";
 /// The CLI flag that has to accompany [`ENV`].
 pub const FLAG: &str = "--test-equivocate";
 
-/// The chain ids the injector may run on: the dev chain (1143), the profile-1
-/// chain the mixed rounds run (1144; no public network uses it), and the
-/// usual local test ids. Production and public test chains (gov5's 94 and 95,
-/// N42 1142, Ethereum's) are refused.
-pub const TEST_CHAIN_IDS: &[u64] = &[1143, 1144, 1337, 31337];
+/// The chain ids the injector may run on: the dev chain (1143), the usual
+/// local test ids, and 4242, the id a profile-1 genesis built for an
+/// injection round carries. Production and public chains are refused,
+/// 1144 (the standard profile-1 chain) among them, as are gov5's 94 and 95,
+/// N42 1142 and Ethereum's.
+pub const TEST_CHAIN_IDS: &[u64] = &[1143, 1337, 4242, 31337];
 
 /// Which views to equivocate in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +154,7 @@ mod tests {
         assert_eq!(TestEquivocation::configure(Some(""), false, 1143), Ok(None));
         assert!(TestEquivocation::configure(None, true, 1143).is_err());
         assert!(TestEquivocation::configure(Some("vote:3"), false, 1143).is_err());
-        for chain in [1, 94, 95, 1142] {
+        for chain in [1, 94, 95, 1142, 1144] {
             assert!(TestEquivocation::configure(Some("vote:3"), true, chain).is_err(), "chain {chain} must be refused");
         }
         for chain in TEST_CHAIN_IDS {

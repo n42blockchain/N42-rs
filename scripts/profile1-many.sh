@@ -26,6 +26,9 @@
 #   P1M_EL_BASE=22000   layer e: HTTP base+e, authrpc base+200+e, devp2p base+300+e
 #   P1M_CPUS            taskset list (default skips the faulty core 99/227)
 #   P1M_VAL_THREADS=2   tokio workers per validator (--worker-threads)
+#   P1M_VOTE_FLOOR=<view> AM43: --consensus.vote-floor for every validator `up` starts;
+#                   unset: 0 only on a validator's first start after `init` (marker
+#                   v<i>/.fresh-floor0, no vote-log.bin), nothing on a restart
 #   P1M_SKIP="0 1 ..."  validator indices another client runs (mixed gate 5): not
 #                       started here, not dialled by index (their peer ids are foreign)
 #   P1M_EXTRA_PEERS="<multiaddr> ..."  foreign members every validator here dials
@@ -130,8 +133,18 @@ cmd_init() {
       secret_of "$i" | tr -d '\n' > "$d/bls.key"
       python3 -I -c "import hashlib,sys;print(hashlib.sha256(f'n42-profile1-rs-node-key-{sys.argv[1]}'.encode()).hexdigest(),end='')" "$i" > "$d/node.key" )
     "$KEYGEN" --libp2p-peer-id "$(cat "$d/node.key")" > "$d/peer-id" || exit 1
+    : > "$d/.fresh-floor0"   # AM43: this key never signed here; the first up passes floor 0
   done
   echo "init: $P1M_N validator dirs, $P1M_E layers in $P1M_DIR"
+}
+
+# AM43 vote floor for validator dir $1 as arguments (none for a binary without
+# the flag): P1M_VOTE_FLOOR, else 0 on the first start after init, else nothing.
+vote_floor_args() {
+  [ -n "${VF_OK:-}" ] || { VF_OK=no; "$VAL" --help 2>&1 | /usr/bin/grep -q -- --consensus.vote-floor && VF_OK=yes; }
+  [ "$VF_OK" = yes ] || return 0
+  if [ -n "${P1M_VOTE_FLOOR:-}" ]; then echo "--consensus.vote-floor $P1M_VOTE_FLOOR"
+  elif [ -e "$1/.fresh-floor0" ] && [ ! -e "$1/consensus/vote-log.bin" ]; then echo "--consensus.vote-floor 0"; fi
 }
 
 # Refuses to start a round on a nearly full disk: on 2026-11-25 /data reached
@@ -176,6 +189,7 @@ cmd_up() {
     for _ in $(seq 1 60); do /usr/bin/grep -aq "RPC auth server started" "$d/el.log" && { ok=1; break; }; sleep 1; done
     [ -n "$ok" ] || { echo "layer $e did not start: $d/el.log" >&2; tail -5 "$d/el.log" >&2; exit 1; }
   done
+  VF_OK=no; "$VAL" --help 2>&1 | /usr/bin/grep -q -- --consensus.vote-floor && VF_OK=yes
   local addrs=(); for i in $(seq 0 $((P1M_N - 1))); do addrs+=("$(maddr "$i")"); done
   local extra=() x; for x in ${P1M_EXTRA_PEERS:-}; do extra+=(--peer "$x"); done
   for i in $(seq 0 $((P1M_N - 1))); do
@@ -183,11 +197,14 @@ cmd_up() {
     local peers=() j; d=$(vdir "$i"); e=$(layer_of "$i")
     for j in $(seq 0 $((P1M_N - 1))); do [ "$j" = "$i" ] || skipped "$j" || peers+=(--peer "${addrs[$j]}"); done
     peers+=("${extra[@]}")
+    local floor; floor=$(vote_floor_args "$d")
+    # shellcheck disable=SC2086
     RUST_LOG=$P1M_RUST_LOG setsid taskset -c "$P1M_CPUS" "$VAL" --datadir "$d/consensus" \
       --chain "$G" --index "$i" --bls-key "$(cat "$d/bls.key")" --node-key "$d/node.key" \
       --el "http://127.0.0.1:$(auth_port "$e")" --el-rpc "http://127.0.0.1:$(http_port "$e")" --jwt "$P1M_DIR/jwt.hex" \
-      --listen "/ip4/127.0.0.1/tcp/$(p2p_port "$i")" --worker-threads "$P1M_VAL_THREADS" --propose "${peers[@]}" \
+      --listen "/ip4/127.0.0.1/tcp/$(p2p_port "$i")" --worker-threads "$P1M_VAL_THREADS" --propose "${peers[@]}" $floor \
       > "$d/v.log" 2>&1 < /dev/null &
+    rm -f "$d/.fresh-floor0"
   done
   sleep 5
   echo "up: $(pgrep -fc "$(el_re)") layers, $(pgrep -fc "$(val_re)") validators"

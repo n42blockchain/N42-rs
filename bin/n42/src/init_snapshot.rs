@@ -230,6 +230,9 @@ fn require_qmdb(chain: &reth_chainspec::ChainSpec) -> eyre::Result<()> {
 fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let chain = args.env.chain.clone();
     require_qmdb(&chain)?;
+    // AM39: refused before the datadir is opened.
+    n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&chain.genesis)
+        .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
     let Environment { provider_factory, data_dir, .. } =
         args.env.init::<N42Node>(AccessRights::RW, runtime)?;
 

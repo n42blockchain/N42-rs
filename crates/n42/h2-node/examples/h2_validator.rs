@@ -10,7 +10,7 @@
 //! cargo run -p n42-h2-node --example h2_validator -- \
 //!     --chain crates/chainspec/res/genesis/n42_devnet.json \
 //!     --index 0 \
-//!     --bls-key 0x<64 hex chars> \
+//!     --bls-key-file /path/to/bls.key \
 //!     --el http://127.0.0.1:8551 \
 //!     --jwt /path/to/jwt.hex \
 //!     --peer /ip4/127.0.0.1/tcp/32100/p2p/<peer id> \
@@ -43,6 +43,16 @@
 //! conflicting commit: while it is there the node does not vote, propose or
 //! import (move it away and restart to resume, after deciding which chain
 //! is right).
+//!
+//! AM43: a `--datadir` with no consensus journal (or a key reused on a fresh
+//! one) does not know which views the key signed. Such a node votes and
+//! proposes only above `--consensus.vote-floor <view>` ("this key signed
+//! nothing above this view"; 0 for a key that never signed, e.g. a fresh
+//! fleet). Without the flag it abstains: Timeouts only, no vote, no proposal
+//! (W0 collection from the fleet waits for the status extension). The floor
+//! is persisted before anything is signed and never lowers one a journal
+//! already holds. A journal that is only partly there is refused, not
+//! treated as missing.
 //!
 //! `--mobileverify.http <addr>` serves gov5's `/mobileverify` phone surface
 //! (`docs/MOBILEVERIFY_V3_PARITY.md`): registration, packets relayed from the
@@ -146,6 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut validators_path: Option<String> = None;
     let mut index: Option<u32> = None;
     let mut bls_key: Option<String> = None;
+    let mut bls_key_file: Option<String> = None;
     let mut el_url: Option<String> = None;
     let mut el_rpc: Option<String> = None;
     let mut el_ingest: Option<String> = None;
@@ -163,6 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mobile_collect_window_sec: u64 = 45;
     let mut mobile_cert_blocks: usize = 512;
     let mut datadir: Option<String> = None;
+    let mut operator_vote_floor: Option<u64> = None;
     let mut node_key: Option<String> = None;
     let mut worker_threads: Option<usize> = None;
     let mut block_interval_ms: Option<u64> = None;
@@ -188,6 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--index" => index = Some(args.next().ok_or("--index needs a value")?.parse()?),
             "--bls-key" => bls_key = Some(args.next().ok_or("--bls-key needs a value")?),
+            "--bls-key-file" => bls_key_file = Some(args.next().ok_or("--bls-key-file needs a path")?),
             "--el" => el_url = Some(args.next().ok_or("--el needs a URL")?),
             "--el-rpc" => el_rpc = Some(args.next().ok_or("--el-rpc needs a URL")?),
             "--el-ingest" => el_ingest = Some(args.next().ok_or("--el-ingest needs an address")?),
@@ -203,6 +216,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 base_timeout_ms = Some(args.next().ok_or("--timeout-ms needs a value")?.parse()?)
             }
             "--datadir" => datadir = Some(args.next().ok_or("--datadir needs a path")?),
+            "--consensus.vote-floor" => {
+                operator_vote_floor = Some(args.next().ok_or("--consensus.vote-floor needs a view")?.parse()?)
+            }
             "--node-key" => node_key = Some(args.next().ok_or("--node-key needs a hex secret")?),
             "--direct-block-push" => direct_push = true,
             "--block-interval-ms" => {
@@ -235,7 +251,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mobile_cert_blocks = args.next().ok_or("--mobileverify.cert-blocks needs a number")?.parse()?
             }
             "--propose" => propose = true,
-            n42_h2_node::test_equivocate::FLAG => test_equivocate_flag = true,
+            "--test-equivocate" => test_equivocate_flag = true,
             "--observer" => observer = true,
             "--help" | "-h" => {
                 eprintln!("{USAGE}");
@@ -345,11 +361,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let max_timeout_ms = max_timeout_ms.unwrap_or(base_timeout_ms * 4);
     // TEST ONLY (docs/P1_EQUIVOCATION_INJECTOR.md): both switches, a test
     // chain, or the validator does not start.
+    #[cfg(feature = "test-hooks")]
     let test_equivocation = n42_h2_node::test_equivocate::TestEquivocation::configure(
         std::env::var(n42_h2_node::test_equivocate::ENV).ok().as_deref(),
         test_equivocate_flag,
         identity.chain_id,
     )?;
+    // A default build has no injector: the switches refuse the start
+    // rather than run an honest member a round counted on to equivocate.
+    #[cfg(not(feature = "test-hooks"))]
+    if test_equivocate_flag || std::env::var_os("N42_TEST_EQUIVOCATE").is_some() {
+        return Err("--test-equivocate / N42_TEST_EQUIVOCATE given, but this validator was built without the test-hooks feature".into());
+    }
+    #[cfg(feature = "test-hooks")]
     if let Some(config) = &test_equivocation {
         let line = format!(
             "TEST EQUIVOCATION INJECTOR ON: {} on chain {}; this validator WILL sign conflicting messages",
@@ -377,11 +401,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(index as usize)
         .ok_or_else(|| format!("--index {index} is past the end of a {}-validator set", validators.len()))?;
 
-    let key_hex = bls_key.ok_or("--bls-key is required")?;
-    let key_bytes: [u8; 32] = hex::decode(key_hex.trim_start_matches("0x"))?
-        .try_into()
-        .map_err(|_| "--bls-key must be 32 bytes")?;
-    let secret_key = BlsSecretKey::from_bytes(&key_bytes)?;
+    // The secret comes from a private file (`--bls-key-file`); a literal on the
+    // command line is readable by every user on the host through
+    // /proc/<pid>/cmdline and is kept for tests and the matrix runners only.
+    let secret_key: BlsSecretKey = match (bls_key, bls_key_file) {
+        (Some(_), Some(_)) => return Err("give --bls-key-file or --bls-key, not both".into()),
+        // Display, not Debug: the message names the fix (chmod 600 / chown).
+        (None, Some(path)) => n42_h2_node::secret_file::read_bls_key_file(Path::new(&path)).map_err(|e| e.to_string())?,
+        (Some(mut key_hex), None) => {
+            eprintln!(
+                "h2_validator: WARN: --bls-key puts the secret on the command line, where other users on this host can read it; use --bls-key-file"
+            );
+            let key = n42_h2_node::secret_file::parse_bls_secret_hex(&key_hex).map_err(|reason| format!("--bls-key: {reason}"));
+            zeroize::Zeroize::zeroize(&mut key_hex);
+            key?
+        }
+        (None, None) => return Err("--bls-key-file is required".into()),
+    };
 
     // Checked here rather than left to fail silently: an engine that cannot find
     // its own key in the set runs as an observer, and nothing about a node in
@@ -395,13 +431,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // set, so the engine never votes, proposes or broadcasts a timeout.
     if observer {
         if secret_key.public_key() == entry.bls_public_key {
-            return Err("--observer needs a --bls-key that is NOT in the validator set".into());
+            return Err("--observer needs a BLS key (--bls-key-file) that is NOT in the validator set".into());
         }
         propose = false;
         println!("observer     : yes (key not in the set: no votes, no proposals, no timeouts)");
     } else if secret_key.public_key() != entry.bls_public_key {
         return Err(format!(
-            "--bls-key does not match validator {index} in the set; this node would run as a \
+            "the BLS key does not match validator {index} in the set; this node would run as a \
              silent observer: connected, counted against quorum, never voting"
         )
         .into());
@@ -524,6 +560,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // then tries to build. The last committed QC names the block that was
         // head when the checkpoint was written.
         let mut recovered_head = None;
+        // AM43: decided (and the floor, or its absence, persisted) before the
+        // engine exists, so before it can sign anything.
+        let mut floor_start = n42_h2_node::FloorStart::None;
         let mut engine = match &store {
             None => {
                 println!("state        : in memory only (do not restart into a live fleet)");
@@ -543,7 +582,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter> =
                     Arc::new(store.vote_log()?);
                 let epochs = n42_h2_consensus::EpochManager::new(validator_set);
-                match store.load()? {
+                let loaded = store.load()?;
+                floor_start = store.floor_start(loaded.as_ref(), operator_vote_floor)?;
+                match loaded {
                     None => {
                         println!("state        : {}, fresh", datadir.as_deref().unwrap_or("."));
                         ConsensusEngine::with_epoch_manager_and_vote_log(
@@ -587,6 +628,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         };
+        match (floor_start, operator_vote_floor) {
+            (n42_h2_node::FloorStart::Floor(floor), _) | (n42_h2_node::FloorStart::None, Some(floor)) => {
+                engine.set_vote_floor(floor)?;
+                println!("vote floor   : {floor} (no vote at or below it)");
+            }
+            (n42_h2_node::FloorStart::Abstain, _) => {
+                engine.abstain_without_floor();
+                println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
+            }
+            (n42_h2_node::FloorStart::None, None) => {}
+        }
         // Without this the node signs under the native profile and every fleet
         // member rejects its votes.
         if hotstuff_config.as_ref().is_some_and(|config| !config.interop_v4) {
@@ -724,6 +776,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             service = service.with_equivocation_log(log);
         }
+        #[cfg(feature = "test-hooks")]
         if let Some(config) = test_equivocation {
             service = service.with_test_equivocation(config)?;
             println!("TEST INJECTOR: equivocating ({})", config.describe());
@@ -1157,7 +1210,10 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --genesis <0x…>           fleet genesis hash (without --chain)
   --validators <path>       JSON array of {address, bls_public_key} (without --chain)
   --index <u32>             this node's position in that array
-  --bls-key <0x…>           this node's BLS secret key (32 bytes)
+  --bls-key-file <path>     this node's BLS secret key (32 bytes, hex), in a file of mode 0600
+                            (no group/other bits) owned by the user the validator runs as
+  --bls-key <0x…>           the same secret as a literal: tests only (other users can read
+                            the command line); not together with --bls-key-file
   --el <url>                Engine API auth endpoint (reth --authrpc.port, 8551)
   --jwt <path>              the execution layer's JWT secret file
   --peer <multiaddr>        fleet member to dial (repeatable)
@@ -1175,6 +1231,12 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --mobileverify.collect-window-sec <n>  registry epoch-commit interval (default 45)
   --mobileverify.cert-blocks <n>         blocks of certificates kept (default 512)
   --datadir <path>          persist consensus state here (required to restart safely)
+  --consensus.vote-floor <view>
+                            AM43: this key signed nothing above <view> (0: never
+                            signed); vote and propose only above it. Required for
+                            a validator without its consensus journal, which
+                            otherwise abstains (Timeouts only). Never lowers a
+                            floor the journal already holds
   --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key
   --direct-block-push       hand each block body straight to every member as
                             well as publishing it; the topic stays the fallback
@@ -1188,6 +1250,6 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --fault-tolerance <u32>   override f; defaults to (n-1)/3
   --timeout-ms <u64>        base view timeout (default: genesis hotstuff.baseTimeout, else 4000)
   --test-equivocate         TEST ONLY: with N42_TEST_EQUIVOCATE=<vote|commit_vote|proposal>:<view|every-n>,
-                            sign a conflicting twin of that message (chains 1143, 1144, 1337, 31337 only;
-                            docs/P1_EQUIVOCATION_INJECTOR.md)
+                            sign a conflicting twin of that message (chains 1143, 1337, 4242, 31337 only;
+                            a --features test-hooks build only; docs/P1_EQUIVOCATION_INJECTOR.md)
 ";

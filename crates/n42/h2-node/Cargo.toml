@@ -40,10 +40,14 @@ reqwest = { workspace = true, features = ["json", "rustls"] }
 url.workspace = true
 # The catch-up's parallel screening of a range reply's certificates.
 rayon.workspace = true
+# secret_file: the key file's owner check (geteuid) and zeroing the secret's
+# copies. Both crates are already in the build graph (libc everywhere, zeroize
+# through n42-h2-primitives); no new crate.
+libc.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast"] }
-libc.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 # tx_flood signs with libsecp256k1 0.30, the version alloy-consensus and reth-primitives-traits
@@ -66,6 +70,10 @@ url.workspace = true
 # bit-identical to the software backend, several times faster.
 default = ["asm-keccak"]
 asm-keccak = ["alloy-primitives/asm-keccak"]
+# TEST ONLY: the equivocation injector (`test_equivocate`, h2_validator's
+# --test-equivocate). Never in a release build: the AM37 test validator is
+# `cargo build --release -p n42-h2-node --example h2_validator --features test-hooks`.
+test-hooks = ["n42-h2-consensus/test-hooks"]
 
 [lints]
 workspace = true

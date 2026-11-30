@@ -37,11 +37,21 @@
 #   P1_DIR=<run dir>      everything lives here (default /data/n42-build/p1-round)
 #   P1_BIN=<dir>          release dir holding n42 and examples/h2_validator, h2_keygen
 #   P1_CPUS=<list>        taskset CPU list (default skips the faulty core 99/227)
+#   P1_VOTE_FLOOR=<view>  AM43: pass `--consensus.vote-floor <view>` to every validator `up`
+#                         starts. Unset: 0 only for a member `init` just created (marker
+#                         <member>/.fresh-floor0, removed at its first start, and no
+#                         vote-log.bin yet); a restart relies on its journal, and a member
+#                         whose consensus store was deleted gets no floor and abstains
 #   P1_EL_ARGS="<args>"   extra `n42 node` arguments for `up` (pool sizing, --rpc.txfeecap,
 #                         --metrics; scripts/catchup-bench.sh uses it). Unset: none
 #   P1_MEMBER_ENV="K=V .." environment for the members `up` starts (EL and validator),
 #                         set after the N42_* clean-out below: only knobs profile 1 allows
 #                         (refused ones stop the member at start-up, which is loud)
+#   P1_TEST_QMDB_MISLABEL=<member>:<block>  TEST ONLY: that member's EL files that
+#                         block's QMDB root with one bit flipped, once (N42_TEST_QMDB_MISLABEL_AT
+#                         + --test-qmdb-mislabel, set after the N42_* clean-out). Needs an n42
+#                         built with --features test-hooks and a genesis with chainId 4242
+#                         (1144 is refused). The member must stop, restart and rejoin
 #   P1_LOAD=<tx/s>        `up` also starts `load` at that rate for P1_LOAD_SECONDS (3600)
 #                         (P1_LOAD_MEMBERS, default the running ones of P1_MEMBERS)
 #   P1_LOAD_TOOL=gov5     gov5's gate-3 load_core.py (P1_LOAD_PY; funds its senders from the
@@ -85,6 +95,10 @@ P1_LOAD_PY=${P1_LOAD_PY:-/data/blockchain/gov5-work/p1mixed/gate3/load_core.py}
 SEND_TX=$P1_BIN/examples/send_tx
 LOAD_TO=0x4242424242424242424242424242424242424242
 for v in $(compgen -e | /usr/bin/grep '^N42_'); do unset "$v"; done
+P1_TEST_QMDB_MISLABEL=${P1_TEST_QMDB_MISLABEL:-}
+# TEST ONLY: the mislabel injector's environment and flag for member $1, if it is the one.
+mislabel_env() { [ -n "$P1_TEST_QMDB_MISLABEL" ] && [ "${P1_TEST_QMDB_MISLABEL%%:*}" = "$1" ] && echo "N42_TEST_QMDB_MISLABEL_AT=${P1_TEST_QMDB_MISLABEL#*:}"; }
+mislabel_flag() { [ -n "$(mislabel_env "$1")" ] && echo "--test-qmdb-mislabel"; }
 
 # Members 2 and 3 take the ports the mixed-round plan reserves for n42-rs
 # (30702/30703, 20142/20143); members 0 and 1 stay off gov5's 30700/30701 and
@@ -131,6 +145,8 @@ cmd_init() {
   for i in $P1_MEMBERS; do
     local d; d=$(mdir "$i")
     rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
+    # AM43: this member's key never signed in this run dir; its first `up` may pass floor 0.
+    : > "$d/.fresh-floor0"
     python3 -I - "$i" "$G" "$d" <<'PY' || exit 1
 import hashlib, json, os, sys
 i, g, d = int(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -149,6 +165,16 @@ PY
   done
   local first; first=$(echo $P1_MEMBERS | awk '{print $1}')
   echo "genesis hash (n42 init): $(strip "$(mdir "$first")/init.log" | /usr/bin/grep -aoE 'hash=0x[0-9a-f]{64}' | tail -1)"
+}
+
+# AM43 vote floor for member dir $1, as validator arguments (none for a binary
+# without the flag). P1_VOTE_FLOOR wins; otherwise 0 only on the member's first
+# start after `init` (marker present, no vote log). Never 0 for a deleted journal.
+vote_floor_args() {
+  local d=$1
+  "$VAL" --help 2>&1 | /usr/bin/grep -q -- --consensus.vote-floor || return 0
+  if [ -n "${P1_VOTE_FLOOR:-}" ]; then echo "--consensus.vote-floor $P1_VOTE_FLOOR"; return 0; fi
+  if [ -e "$d/.fresh-floor0" ] && [ ! -e "$d/consensus/vote-log.bin" ]; then echo "--consensus.vote-floor 0"; fi
 }
 
 # Refuses to start a round on a nearly full disk: on 2026-11-25 /data reached
@@ -187,12 +213,12 @@ cmd_up() {
   for i in $P1_MEMBERS; do
     local d; d=$(mdir "$i")
     # shellcheck disable=SC2086 # P1_MEMBER_ENV / P1_EL_ARGS split on purpose
-    env ${P1_MEMBER_ENV:-} setsid taskset -c "$P1_CPUS" "$EL" node --datadir "$d/el" --chain "$G" \
+    env ${P1_MEMBER_ENV:-} $(mislabel_env "$i") setsid taskset -c "$P1_CPUS" "$EL" node --datadir "$d/el" --chain "$G" \
       --authrpc.addr 127.0.0.1 --authrpc.port "$(auth_port "$i")" --authrpc.jwtsecret "$P1_DIR/jwt.hex" \
       --http --http.addr 127.0.0.1 --http.port "$(http_port "$i")" --http.api eth,net,web3,txpool,debug \
       --ipcdisable --port "$(devp2p_port "$i")" --discovery.port "$(devp2p_port "$i")" \
       --disable-discovery --no-persist-peers --max-inbound-peers 0 --max-outbound-peers 0 --disable-tx-gossip \
-      --log.file.max-files 0 --color never ${P1_EL_ARGS:-} \
+      --log.file.max-files 0 --color never ${P1_EL_ARGS:-} $(mislabel_flag "$i") \
       > "$d/el.log" 2>&1 < /dev/null &
   done
   for i in $P1_MEMBERS; do
@@ -204,12 +230,15 @@ cmd_up() {
     local d peers=() j; d=$(mdir "$i")
     for j in $all; do [ "$j" = "$i" ] || peers+=(--peer "$(maddr "$j")"); done
     for j in $P1_EXTRA_PEERS; do peers+=(--peer "$j"); done
+    local floor; floor=$(vote_floor_args "$d")
     # shellcheck disable=SC2086
     env ${P1_MEMBER_ENV:-} RUST_LOG=${P1_RUST_LOG:-info,n42=debug} setsid taskset -c "$P1_CPUS" "$VAL" --datadir "$d/consensus" \
       --chain "$G" --index "$i" --bls-key "$(cat "$d/bls.key")" --node-key "$d/node.key" \
       --el "http://127.0.0.1:$(auth_port "$i")" --el-rpc "http://127.0.0.1:$(http_port "$i")" --jwt "$P1_DIR/jwt.hex" \
-      --listen "/ip4/127.0.0.1/tcp/$(p2p_port "$i")" --propose "${peers[@]}" \
+      --listen "/ip4/127.0.0.1/tcp/$(p2p_port "$i")" --propose "${peers[@]}" $floor \
       > "$d/v.log" 2>&1 < /dev/null &
+    rm -f "$d/.fresh-floor0"
+    [ -n "$floor" ] && echo "member $i vote floor: ${floor#--consensus.vote-floor }"
   done
   sleep 3
   for i in $P1_MEMBERS; do

@@ -182,17 +182,17 @@ impl ConsensusEngine {
         // AM38 item 6 on the leader's own block: a header view outside
         // (justify view, view] would be refused by every voter. Not expected
         // (the build stamps the view it proposes in); reported, not proposed.
-        if let Some(header_view) =
-            self.header_view_out_of_range(&block_hash, self.round_state.locked_qc().view, view)
-        {
+        // Checked against the justify this proposal sends, read here, in the
+        // same synchronous step that signs and emits it: the lock can rise
+        // between the build and this call (item 1 adopts a late Timeout's
+        // high QC without a view change), so a check made when the block was
+        // chosen would not be enough (item 6 as clarified 2026-11-29).
+        let justify_qc = self.round_state.locked_qc().clone();
+        if let Some(header_view) = self.header_view_out_of_range(&block_hash, justify_qc.view, view) {
             tracing::error!(target: "n42::cl::proposal", view, %block_hash, header_view,
-                justify_view = self.round_state.locked_qc().view,
+                justify_view = justify_qc.view,
                 "own block's header view is outside (justify view, view]; not proposing it (AM38 item 6)");
-            return Err(ConsensusError::HeaderViewOutOfRange {
-                view,
-                header_view,
-                justify_view: self.round_state.locked_qc().view,
-            });
+            return Err(ConsensusError::HeaderViewOutOfRange { view, header_view, justify_view: justify_qc.view });
         }
 
         // Include any pending validator changes so all nodes apply the same
@@ -209,6 +209,13 @@ impl ConsensusEngine {
         // so the leader must add its own vote directly to the collector. Record the
         // vote in last_voted_view *before* signing — same crash-safety invariant as
         // send_vote(): we err on the side of not voting rather than double-voting.
+        // AM43: no proposal while abstaining for want of a floor, nor (no self-vote being
+        // possible) in a view at or below the vote floor.
+        if !self.round_state.vote_floor().permits(view) {
+            tracing::info!(target: "n42::cl::proposal", view, floor = ?self.round_state.vote_floor().floor(),
+                "under the AM43 vote floor; not proposing");
+            return Ok(());
+        }
         if !self.round_state.may_vote_in(view) {
             tracing::warn!(
                 target: "n42::cl::proposal",
@@ -239,7 +246,8 @@ impl ConsensusEngine {
         }
         self.note_vote_log(logged)?;
 
-        let justify_qc = self.round_state.locked_qc().clone();
+        // Nothing above moves the lock: `justify_qc` is still the lock.
+        debug_assert_eq!(justify_qc.view, self.round_state.locked_qc().view);
         let piggybacked_qc = self.previous_prepare_qc.take();
         let chained = piggybacked_qc.is_some();
 
@@ -458,6 +466,15 @@ impl ConsensusEngine {
                 header_view,
                 justify_view: proposal.justify_qc.view,
             });
+        }
+        // AM38 item 6, proposer binding: the block is the proposer's own,
+        // built in a view of its tenure (an F6 re-proposal keeps its header).
+        if let Some((header_view, expected, block_leader)) =
+            self.header_view_foreign_leader(&proposal.block_hash, view)
+        {
+            tracing::warn!(target: "n42::cl::proposal", view, proposer = proposal.proposer, header_view, block_leader,
+                "proposal refused: not_proposer_block, the block's header view belongs to another leader (AM38 item 6)");
+            return Err(ConsensusError::NotProposerBlock { view, header_view, expected, block_leader });
         }
 
         if !self.round_state.is_safe_to_vote(&proposal.justify_qc) {
@@ -764,7 +781,9 @@ impl ConsensusEngine {
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
-                "suppressed duplicate vote (already voted in this view)"
+                vote_floor = ?self.round_state.vote_floor().floor(),
+                abstaining = self.round_state.vote_floor().is_abstaining(),
+                "suppressed vote (already voted in this view, or under the AM43 vote floor)"
             );
             return Ok(());
         }
@@ -945,7 +964,7 @@ impl ConsensusEngine {
     /// client votes on a parent it cannot judge (audit 2026-10 A-2). The
     /// service records the parent of every block it imports or checks with a
     /// header, before the event that releases the vote.
-    fn extends_justify(&self, block_hash: B256) -> bool {
+    pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };
@@ -961,6 +980,13 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::interop::h2v4",
                 view = pending.view, %block_hash, header_view, justify_view = pending.justify_view,
                 "import-gated vote REFUSED: header view out of (justify view, proposal view] (AM38 item 6)"
+            );
+            return false;
+        }
+        if let Some((header_view, _, block_leader)) = self.header_view_foreign_leader(&block_hash, pending.view) {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, header_view, block_leader,
+                "import-gated vote REFUSED: not_proposer_block, the header view belongs to another leader (AM38 item 6)"
             );
             return false;
         }

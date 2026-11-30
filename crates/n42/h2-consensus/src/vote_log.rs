@@ -40,6 +40,16 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// AM38 item 9: record `view` as the view this node is in, on entering
+    /// it and before acting in it (arming, voting, proposing or sending a
+    /// Timeout), so a restart resumes at it or above. MUST `fsync` before
+    /// returning and MUST never lower a view already recorded. One write per
+    /// view change. The default records nothing, which is right only for a
+    /// writer whose node keeps no journal at all.
+    fn record_view(&self, _view: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
     /// Record that this node sent a Timeout for `view` (E7a): from then on
     /// it casts no R1 vote and no R2 commit vote in that view, so both
     /// watermarks rise to `view`. MUST `fsync` before returning. The default

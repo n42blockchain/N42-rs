@@ -2219,6 +2219,13 @@ impl ConsensusEngine {
         }
         let closing_view = self.round_state.current_view();
 
+        // AM38 item 9: the view entered is durable before anything is done in
+        // it (TC, QC jump, NewView, the f+1 join all come through here). A
+        // failed write changes nothing: the node stays in the view it is in,
+        // and the next certificate tries again.
+        let logged = self.vote_log.record_view(new_view);
+        self.note_vote_log(logged)?;
+
         // Save current PrepareQC for piggybacking into the next Proposal (chained mode).
         self.previous_prepare_qc = self.prepare_qc.take();
 

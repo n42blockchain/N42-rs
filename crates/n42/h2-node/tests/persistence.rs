@@ -456,3 +456,110 @@ fn a_partial_journal_is_refused() {
     let reopened = ConsensusStore::open(&dir.0).expect("reopen").load().expect("accepted");
     assert_eq!(reopened.map(|c| c.view), Some(12));
 }
+
+// ---- AM38 item 9: the current view is persisted on entry ----
+
+/// A view entered (by a TC, before any vote or Timeout in it) survives a
+/// restart: the restored view is the one entered, not the checkpoint's older
+/// one, and the record keeps the watermarks and the lock it was written over.
+#[test]
+fn the_view_entered_survives_a_restart() {
+    let dir = TempDir::new("view-entry");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let log = store.vote_log().expect("log");
+    log.record_vote(9, &lock_at(8)).expect("a vote");
+    store.save(&checkpoint(9, 9)).expect("save");
+    log.record_view(10).expect("entered view 10");
+    log.record_view(12).expect("entered view 12 by a TC");
+    log.record_view(11).expect("a lower view lowers nothing");
+    drop(log);
+
+    let reopened = ConsensusStore::open(&dir.0).expect("reopen");
+    let recovered = reopened.load().expect("load").expect("recovered");
+    assert_eq!(recovered.view, 12, "the view entered, not the checkpoint's");
+    assert_eq!((recovered.last_voted_view, recovered.last_commit_voted_view), (9, 9), "no vote implied");
+    assert_eq!(recovered.locked_qc, lock_at(8), "the lock kept");
+    // A later vote rewrites the record and keeps the view.
+    reopened.vote_log().expect("log").record_vote(12, &lock_at(11)).expect("a vote");
+    let again = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("recovered");
+    assert_eq!((again.view, again.last_voted_view, again.locked_qc), (12, 12, lock_at(11)));
+}
+
+/// The view record round-trips on its own (no checkpoint, no vote), and an
+/// older build's record (no view extension) still reads, as view 0.
+#[test]
+fn a_view_record_round_trips_and_an_older_record_reads_without_it() {
+    let dir = TempDir::new("view-roundtrip");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    store.vote_log().expect("log").record_view(7).expect("entered view 7");
+    let record = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log").read_record().expect("read");
+    assert_eq!(record.current_view, 7);
+    assert_eq!((record.last_vote_view, record.last_commit_vote_view), (0, 0));
+    let recovered = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("bound by the log");
+    assert_eq!(recovered.view, 7);
+
+    // The same record without its extension: what a build before the view
+    // record wrote. It reads, with view 0; a torn extension reads the same.
+    let path = dir.0.join("vote-log.bin");
+    let bytes = std::fs::read(&path).expect("read");
+    let base = bytes.len() - 20;
+    std::fs::write(&path, &bytes[..base]).expect("write");
+    let old = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log").read_record().expect("read");
+    assert_eq!(old.current_view, 0);
+    let mut torn = bytes.clone();
+    *torn.last_mut().expect("a byte") ^= 0xFF;
+    std::fs::write(&path, &torn).expect("write");
+    let torn = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log").read_record().expect("not corruption");
+    assert_eq!(torn.current_view, 0);
+}
+
+/// AM38 item 9 end to end: an engine on the file-backed log enters view v by
+/// a TC and is killed before it votes or times out in v (the engine is
+/// dropped, nothing is checkpointed). The reopened store restores v, not the
+/// view before it.
+#[test]
+fn an_engine_that_entered_a_view_by_a_tc_restarts_in_it() {
+    use n42_h2_consensus::{ConsensusEngine, EpochManager, TimeoutCollector, ValidatorInfo, ValidatorSet};
+    use n42_h2_primitives::BlsSecretKey;
+
+    let dir = TempDir::new("view-entry-engine");
+    let keys: Vec<BlsSecretKey> =
+        (0..4u8).map(|i| BlsSecretKey::key_gen(&[0xA0 + i; 32]).expect("a key")).collect();
+    let infos: Vec<ValidatorInfo> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| ValidatorInfo {
+            address: alloy_primitives::Address::with_last_byte(i as u8),
+            bls_public_key: key.public_key(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    let set = ValidatorSet::new(&infos, 1);
+    let entered = {
+        let store = ConsensusStore::open(&dir.0).expect("open");
+        let (tx, _rx) = tokio::sync::mpsc::channel(1024);
+        let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
+            0,
+            keys[0].clone(),
+            EpochManager::new(set.clone()),
+            60_000,
+            120_000,
+            tx,
+            std::sync::Arc::new(store.vote_log().expect("log")),
+        );
+        let profile = engine.signing_profile();
+        let mut collector = TimeoutCollector::new(1, set.len());
+        for sender in 1..4u32 {
+            let signature = profile.sign(&keys[sender as usize], &profile.timeout_message(1));
+            collector.add_timeout(sender, signature, QuorumCertificate::genesis()).expect("distinct senders");
+        }
+        let tc = collector.build_tc_with_profile(&set, profile).expect("TC(1)");
+        assert!(engine.adopt_embedded_tc(&tc).expect("the TC"), "entered by the TC");
+        let entered = engine.current_view();
+        assert!(entered > 1);
+        assert_eq!((engine.last_voted_view(), engine.last_commit_voted_view()), (0, 0), "no vote, no Timeout");
+        entered
+    };
+    let recovered = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("bound by the log");
+    assert!(recovered.view >= entered, "restored view {} below the view entered {entered}", recovered.view);
+}

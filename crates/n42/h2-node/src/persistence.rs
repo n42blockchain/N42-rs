@@ -85,6 +85,15 @@ const LEGACY_RECORD_LEN: usize = 8 + 8 + 4;
 /// disagrees. Bytes past the record are ignored.
 const SECTOR_BYTES: usize = 4096;
 
+/// AM38 item 9: the current-view extension written right after the record's
+/// checksum: `[magic 8][current view u64 LE][crc32 u32 LE over the record and
+/// the 16 bytes before it]`. A build that predates it reads the record and
+/// ignores the extension (bytes past the record are ignored); this build reads
+/// a log without it as view 0. Stale bytes left by a longer earlier record
+/// cannot pass the checksum, which covers the record in front of them.
+const VIEW_EXT_MAGIC: &[u8; 8] = b"N42VIEW1";
+const VIEW_EXT_LEN: usize = 8 + 8 + 4;
+
 const VOTE_LOG_FILE: &str = "vote-log.bin";
 const CHECKPOINT_FILE: &str = "consensus-checkpoint.json";
 /// AM43: the vote floor of a node that started without its journal.
@@ -351,11 +360,17 @@ impl ConsensusStore {
             );
             checkpoint.locked_qc = lock;
         }
-        // A node must not resume in a view it has already voted in.
+        // A node must not resume in a view it has already voted in, nor
+        // below the view it last entered (AM38 item 9).
         checkpoint.view = checkpoint
             .view
             .max(checkpoint.last_voted_view)
-            .max(checkpoint.last_commit_voted_view);
+            .max(checkpoint.last_commit_voted_view)
+            .max(logged.current_view);
+        if logged.current_view > 0 {
+            tracing::info!(target: "n42.h2.store", persisted_entry = logged.current_view,
+                "restored view={} (persisted entry)", checkpoint.view);
+        }
         Ok(Some(checkpoint))
     }
 
@@ -399,6 +414,9 @@ pub struct VoteRecord {
     /// The highest locked QC the node voted under. `None` for a log written
     /// before the lock was recorded, or a fresh one.
     pub locked_qc: Option<QuorumCertificate>,
+    /// AM38 item 9: the highest view this node entered, recorded on entry.
+    /// 0 for a log written before the view was recorded.
+    pub current_view: u64,
 }
 
 impl VoteRecord {
@@ -406,6 +424,7 @@ impl VoteRecord {
         last_vote_view: 0,
         last_commit_vote_view: 0,
         locked_qc: None,
+        current_view: 0,
     };
 
     fn lock_view(&self) -> Option<u64> {
@@ -497,6 +516,7 @@ impl FileVoteLog {
                         last_vote_view: vote,
                         last_commit_vote_view: commit,
                         locked_qc: None,
+                        current_view: 0,
                     })
                 }
                 _ => Err(self.corrupt()),
@@ -520,6 +540,7 @@ impl FileVoteLog {
             last_vote_view: vote,
             last_commit_vote_view: commit,
             locked_qc: Some(locked_qc),
+            current_view: decode_view_ext(buf, qc_end + 4),
         })
     }
 
@@ -542,6 +563,12 @@ impl FileVoteLog {
         buf.extend_from_slice(&encoded);
         let crc = crc32(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
+        if record.current_view > 0 {
+            buf.extend_from_slice(VIEW_EXT_MAGIC);
+            buf.extend_from_slice(&record.current_view.to_le_bytes());
+            let crc = crc32(&buf);
+            buf.extend_from_slice(&crc.to_le_bytes());
+        }
         if buf.len() > SECTOR_BYTES
             && !self
                 .warned_size
@@ -579,24 +606,33 @@ impl FileVoteLog {
         written
     }
 
-    /// Raises a watermark or the lock, if the new value is higher.
-    fn advance(&self, vote: u64, commit: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+    /// Raises a watermark, the current view or the lock, if the new value is
+    /// higher. `locked_qc` `None` leaves the lock as it is.
+    fn advance(
+        &self,
+        vote: u64,
+        commit: u64,
+        view: u64,
+        locked_qc: Option<&QuorumCertificate>,
+    ) -> ConsensusResult<()> {
         let mut last = self
             .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lock_rises = last.lock_view().is_none_or(|view| locked_qc.view > view);
+        let lock_rises = locked_qc
+            .is_some_and(|qc| last.lock_view().is_none_or(|held| qc.view > held));
         let next = VoteRecord {
             last_vote_view: last.last_vote_view.max(vote),
             last_commit_vote_view: last.last_commit_vote_view.max(commit),
-            locked_qc: if lock_rises {
-                Some(locked_qc.clone())
-            } else {
-                last.locked_qc.clone()
+            locked_qc: match locked_qc {
+                Some(qc) if lock_rises => Some(qc.clone()),
+                _ => last.locked_qc.clone(),
             },
+            current_view: last.current_view.max(view),
         };
         if next.last_vote_view == last.last_vote_view
             && next.last_commit_vote_view == last.last_commit_vote_view
+            && next.current_view == last.current_view
             && !lock_rises
         {
             // Already durable at this view or beyond. Rewriting the same value
@@ -607,6 +643,22 @@ impl FileVoteLog {
         *last = next;
         Ok(())
     }
+}
+
+/// The current view in the extension at `at`, or 0 when there is none (a log
+/// from an older build, or stale bytes past a shorter record).
+fn decode_view_ext(buf: &[u8], at: usize) -> u64 {
+    let Some(ext) = buf.get(at..at + VIEW_EXT_LEN) else {
+        return 0;
+    };
+    if &ext[..8] != VIEW_EXT_MAGIC {
+        return 0;
+    }
+    let stored = u32::from_le_bytes(ext[16..20].try_into().expect("4 bytes"));
+    if stored != crc32(&buf[..at + 16]) {
+        return 0;
+    }
+    u64::from_le_bytes(ext[8..16].try_into().expect("8 bytes"))
 }
 
 /// Reads the vote-floor file at `path`.
@@ -680,7 +732,7 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        self.advance(view, 0, locked_qc).inspect_err(|error| {
+        self.advance(view, 0, 0, Some(locked_qc)).inspect_err(|error| {
             // The engine aborts the vote on this, which is correct and worth
             // seeing: a node that cannot log is a node that must not sign.
             warn!(target: "n42.h2.store", %error, view, "could not record an R1 vote; the vote is aborted");
@@ -688,16 +740,26 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_commit_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        self.advance(0, view, locked_qc).inspect_err(|error| {
+        self.advance(0, view, 0, Some(locked_qc)).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record an R2 vote; the vote is aborted");
         })
     }
 
     fn record_timeout(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
         // Both watermarks in one record and one sync (E7a).
-        self.advance(view, view, locked_qc).inspect_err(|error| {
+        self.advance(view, view, 0, Some(locked_qc)).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record a timeout; the timeout is not sent");
         })
+    }
+
+    fn record_view(&self, view: u64) -> ConsensusResult<()> {
+        // AM38 item 9: one record (and one sync) per view entered; the lock
+        // and the watermarks are kept as they are.
+        self.advance(0, 0, view, None)
+            .inspect(|()| debug!(target: "n42.h2.store", view, "view entry persisted view={view}"))
+            .inspect_err(|error| {
+                warn!(target: "n42.h2.store", %error, view, "could not record the view entered; the view is not entered");
+            })
     }
 }
 

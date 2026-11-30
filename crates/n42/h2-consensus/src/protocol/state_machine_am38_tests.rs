@@ -117,7 +117,7 @@ fn a_timeout_qc_raises_the_lock_and_never_lowers_it() {
 /// header is known, at the vote when it is learned after the proposal.
 #[test]
 fn the_header_view_lies_between_the_justify_and_the_proposal() {
-    let me = follower_of(&[2, 4]);
+    let me = follower_of(&[2, 4, 6]);
     let (x, y) = (B256::repeat_byte(0xF1), B256::repeat_byte(0xF2));
     let run = |proposal_view: u64, header_view: u64, header_first: bool| {
         let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
@@ -137,8 +137,9 @@ fn the_header_view_lies_between_the_justify_and_the_proposal() {
 
     let (taken, votes) = run(2, 2, true);
     assert!(taken.is_ok() && votes == 1, "header view == proposal view: {taken:?}, {votes}");
-    // The block of view 2 re-proposed unchanged in view 4.
-    let (taken, votes) = run(4, 2, true);
+    // The block of view 2 re-proposed unchanged in view 6, by the same
+    // leader (tenure 1, four validators: views 2 and 6 share a leader).
+    let (taken, votes) = run(6, 2, true);
     assert!(taken.is_ok() && votes == 1, "an identical re-proposal in a later view: {taken:?}, {votes}");
     // A future header view.
     let (taken, votes) = run(2, 3, true);
@@ -155,8 +156,52 @@ fn the_header_view_lies_between_the_justify_and_the_proposal() {
     // Learned after the proposal: the vote is withheld.
     let (taken, votes) = run(2, 3, false);
     assert!(taken.is_ok() && votes == 0, "a future header view learned late: {taken:?}, {votes}");
-    let (taken, votes) = run(4, 2, false);
+    let (taken, votes) = run(6, 2, false);
     assert!(taken.is_ok() && votes == 1, "a re-proposal learned late: {taken:?}, {votes}");
+}
+
+/// AM38 item 6, proposer binding (`not_proposer_block`): the leader of the
+/// proposal's view proposes only a block it built, i.e. one whose header view
+/// it led. Tenure 4: views 4-7 are one leader's, views 0-3 another's. Its own
+/// block of view 5 re-proposed in view 6 is voted for; a block whose header
+/// view (3) belongs to the previous leader is refused on arrival, and its vote
+/// withheld when the header is learned after the proposal.
+#[test]
+fn a_proposal_carrying_another_leaders_block_is_refused() {
+    let (x, y) = (B256::repeat_byte(0xF5), B256::repeat_byte(0xF6));
+    let run = |header_view: u64, header_first: bool| {
+        // Leaders at tenure 4 are `(view / 4) % 4`.
+        let leaders = [0u32, 1];
+        let me = (0..4u32).find(|i| !leaders.contains(i)).expect("a follower");
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        e.set_leader_tenure(4);
+        assert_eq!(e.leader_index_for_view(5), e.leader_index_for_view(6));
+        assert_ne!(e.leader_index_for_view(3), e.leader_index_for_view(6));
+        let qc1 = prepare_qc(&e, &sks, &vs, 1, x);
+        e.advance_to_view(6).expect("the view");
+        if header_first {
+            e.remember_header_view(y, header_view);
+        }
+        let taken = propose(&mut e, &sks, 6, y, qc1);
+        if !header_first {
+            e.remember_header_view(y, header_view);
+        }
+        e.remember_parent(y, x);
+        let _ = e.process_event(ConsensusEvent::BlockChecked(y));
+        (taken, votes_for(&outputs(&mut rx), y))
+    };
+
+    let (taken, votes) = run(5, true);
+    assert!(taken.is_ok() && votes == 1, "the leader's own block from an earlier view of its tenure: {taken:?}, {votes}");
+    let (taken, votes) = run(3, true);
+    assert!(
+        matches!(taken, Err(ConsensusError::NotProposerBlock { view: 6, header_view: 3, .. })) && votes == 0,
+        "another leader's block: {taken:?}, {votes}"
+    );
+    let refused = run(3, true).0.expect_err("refused");
+    assert!(refused.to_string().contains("not_proposer_block"), "{refused}");
+    let (taken, votes) = run(3, false);
+    assert!(taken.is_ok() && votes == 0, "another leader's block learned late: {taken:?}, {votes}");
 }
 
 /// The leader's own block: one whose header view is outside (lock view,

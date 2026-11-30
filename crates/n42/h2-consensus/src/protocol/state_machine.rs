@@ -1490,6 +1490,28 @@ impl ConsensusEngine {
             .filter(|header_view| !(justify_view < *header_view && *header_view <= proposal_view))
     }
 
+    /// AM38 item 6, proposer binding: when `block_hash`'s header view is
+    /// known and its leader is not the leader of `proposal_view`, returns
+    /// `(header view, leader of proposal_view, leader of the header view)`.
+    /// Leaders are compared by key, so a header view in another epoch is
+    /// judged against the set of its own view.
+    pub(super) fn header_view_foreign_leader(
+        &self,
+        block_hash: &B256,
+        proposal_view: ViewNumber,
+    ) -> Option<(ViewNumber, u32, u32)> {
+        let header_view = self.header_views.get(block_hash).copied()?;
+        let expected = self.leader_index_for_view(proposal_view);
+        let block_leader = self.leader_index_for_view(header_view);
+        let expected_key = self.validator_set_for_view(proposal_view).get_public_key(expected).ok();
+        let block_key = self.validator_set_for_view(header_view).get_public_key(block_leader).ok();
+        let same = match (expected_key, block_key) {
+            (Some(a), Some(b)) => a == b,
+            _ => expected == block_leader,
+        };
+        (!same).then_some((header_view, expected, block_leader))
+    }
+
     /// A block's header is known here (its parent recorded as by
     /// [`Self::remember_parent`]): under gov5's `twoPhaseVoteGate` this is
     /// what releases Round 1 for the pending proposal (gov5's

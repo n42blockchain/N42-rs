@@ -467,6 +467,15 @@ impl ConsensusEngine {
                 justify_view: proposal.justify_qc.view,
             });
         }
+        // AM38 item 6, proposer binding: the block is the proposer's own,
+        // built in a view of its tenure (an F6 re-proposal keeps its header).
+        if let Some((header_view, expected, block_leader)) =
+            self.header_view_foreign_leader(&proposal.block_hash, view)
+        {
+            tracing::warn!(target: "n42::cl::proposal", view, proposer = proposal.proposer, header_view, block_leader,
+                "proposal refused: not_proposer_block, the block's header view belongs to another leader (AM38 item 6)");
+            return Err(ConsensusError::NotProposerBlock { view, header_view, expected, block_leader });
+        }
 
         if !self.round_state.is_safe_to_vote(&proposal.justify_qc) {
             return Err(ConsensusError::SafetyViolation {
@@ -971,6 +980,13 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::interop::h2v4",
                 view = pending.view, %block_hash, header_view, justify_view = pending.justify_view,
                 "import-gated vote REFUSED: header view out of (justify view, proposal view] (AM38 item 6)"
+            );
+            return false;
+        }
+        if let Some((header_view, _, block_leader)) = self.header_view_foreign_leader(&block_hash, pending.view) {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, header_view, block_leader,
+                "import-gated vote REFUSED: not_proposer_block, the header view belongs to another leader (AM38 item 6)"
             );
             return false;
         }

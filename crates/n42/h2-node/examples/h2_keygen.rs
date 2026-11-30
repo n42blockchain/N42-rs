@@ -87,10 +87,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => BlsSecretKey::random()?,
         };
         let key_path = out_dir.join(format!("validator-{index}.key"));
-        std::fs::write(&key_path, format!("0x{}\n", hex::encode(secret.to_bytes())))?;
         // The secret is the whole identity of a validator; leaving it
         // world-readable in a shared directory is how a fleet gets equivocated.
-        restrict(&key_path)?;
+        // Created private (not written first and restricted afterwards, which
+        // leaves a window), and never over an existing key.
+        write_private(&key_path, format!("0x{}\n", hex::encode(secret.to_bytes())).as_bytes())?;
 
         validators.push(ValidatorInfo {
             // A placeholder: HotStuff-2 identifies validators by BLS key, and
@@ -110,15 +111,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn restrict(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-const fn restrict(_path: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
+/// Create `path` with mode 0600 and write `bytes`; refuse an existing file.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 const USAGE: &str = "\

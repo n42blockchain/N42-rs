@@ -818,6 +818,10 @@ DEFERRED to v1.4 (no code now):
   n42-26 and gov5 use max-of-20; pin it across clients or drop it); gov5 (b) queue passive applies during
   a leader build; gov5 deferred-executor cleanup and clearing importedBlocks on unwind; the source of the
   empty snappy frame seen at a proxy release.
+- Added 2026-11-30 (testnet plan, n42-58): AM43 outside Profile 1 -- decide whether legacy mode abstains too
+  (rs and gov5 abstain on a fresh datadir in every mode; n42-26 only under Profile 1, a fresh legacy datadir
+  votes at floor 0), and unify the operator floor's name (rs/gov5 `--consensus.vote-floor`, n42-26
+  `N42_CONSENSUS_VOTE_FLOOR`).
 
 Matrix to close v1.3:
 - mxa3r, A1-dep and D-catchup.

@@ -327,6 +327,14 @@ floor is 0 (S3). Two rules on top of the general one below:
   voted in: take the fleet's current view from a live member's log or RPC and add 2 (AM43 rule 2's margin). The
   closing round's step 3 ran exactly this for all three clients (`docs/MIXED_PRODUCTION_STATUS.md`, mxclose2).
 
+- **A restarted gov5 member may miss its first led view.** gov5's miner starts its block worker only after
+  the first downloader-finished event plus a fixed 5 s sleep, and drops a build trigger that arrives before
+  then. A gov5 member that leads a view within about 5 s of its start sends no proposal in it, and the fleet
+  loses that one view to a timeout (base timeout, 24 s); the next leader proceeds on the TC. No safety
+  effect. Seen once in mxv131 (view 430, 3 s after the K-gov5 restart); the fix (start the worker at once
+  under HotStuff and replay an early trigger) is on gov5's v1.4 queue. Restarting gov5 members one at a time
+  keeps the cost at one view each.
+
 ### 4.1 The general rule (all chains)
 
 Coordinator's ruling (2026-11-30), as written: the operator rule is the same for ALL clients. A

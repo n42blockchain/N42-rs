@@ -644,7 +644,10 @@ failed with all 100,000 gas used: under EIP-8037 a contract creation needs far m
 Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
 into main after this round.
 
-## v1.3 closure (2026-11-30)
+## v1.3 closure (2026-11-30) -- v1.3 CLOSED
+
+v1.3 is CLOSED (n42-58, 2026-11-30): all three final builds are merged into their mains and their binaries match
+the builds the matrix tested.
 
 The C leg passed on 2026-11-30 04:47 EST (n42-58's final ruling, after gov5's header dump: 0..171, 0 diffs),
 the last gate of the v1.3 scope freeze. Final builds:
@@ -653,7 +656,7 @@ the last gate of the v1.3 scope freeze. Final builds:
 | --- | --- | --- |
 | n42-rs | main 36b3e67c8 (int/c-leg-rs = fix/v13-am33b-item9-proposer + feat/devnet-netfault-proxy) | main fast-forwarded to it 2026-11-30; the docs and the rule-scoped proxy merged on top (40073678b, no code change to the node) |
 | gov5 | main 8a6f44d9 (fix/p1-am38i9-am33b-r2: AM38 item 9 journal, AM33(b) join, lost-leader-build rebuild) | merged 2026-11-30 04:47 |
-| n42-26 | ef7b0fc as run (int/c-leg-fixes 83cab3c + fix/eager-import-fork-sibling) | TBD: its main after the owner-approved merge |
+| n42-26 | main b549b3fa5 (PR #88 = #86 + ef7b0fc + a devlog commit; differs from the tested ef7b0fc only in docs, binary sha256 34a2f723…fb4d) | merged 2026-11-30 with its owner's go |
 
 Gates of the scope freeze and where each was proven:
 

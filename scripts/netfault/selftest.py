@@ -16,6 +16,7 @@ Exit 0 when every check passes. Results: <log-dir>/selftest-results.json.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import signal
@@ -24,12 +25,14 @@ import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = int(os.environ.get("NETFAULT_SELFTEST_BASE", "26800"))
 RA, RB = BASE + 90, BASE + 91  # toy members' "real p2p ports"
+RC = BASE + 92  # member 2: configured but never dialled, so "1->*" and "*->0" differ
 P01, P10 = BASE + 1, BASE + 10  # P(i, j) = base + 10 i + j
 HDR = struct.Struct("!IQQI")  # payload length, seq, send time ns, crc32
 MIB = 1024 * 1024
@@ -146,11 +149,17 @@ class Toy:
     def __init__(self):
         self.accepted = {RA: asyncio.Queue(), RB: asyncio.Queue()}
         self.echo = False
+        self.servers: dict = {}
 
-    async def start(self):
-        for port in (RA, RB):
-            await asyncio.start_server(lambda r, w, p=port: self._on(p, r, w), "127.0.0.1", port,
-                                       reuse_address=True, limit=4 * MIB)
+    async def start(self, ports=(RA, RB)):
+        for port in ports:
+            self.servers[port] = await asyncio.start_server(
+                lambda r, w, p=port: self._on(p, r, w), "127.0.0.1", port, reuse_address=True, limit=4 * MIB)
+
+    async def stop(self, port: int):
+        srv = self.servers.pop(port)
+        srv.close()
+        await srv.wait_closed()
 
     async def _on(self, port, r, w):
         await self.accepted[port].put(Peer(r, w, echo=self.echo))
@@ -581,6 +590,164 @@ async def t_heal_all(toy, ctl):
           active=active, rtt_p50_ms=round(statistics.median(xs), 3))
 
 
+async def status_link(ctl, name: str) -> dict:
+    return (await ctl(cmd="status"))["links"][name]
+
+
+async def t_overlap(toy, ctl):
+    """Two overlapping hold rules on 1->0; healing one must leave the other in force."""
+    c, s = await toy.connect(P01, RB)
+    ra = await ctl(link="1->*", action="blackhole", mode="hold")
+    rb = await ctl(link="*->0", action="blackhole", mode="hold")
+    await asyncio.gather(s.stream(0.01, 40), c.stream(0.01, 40))
+    h1 = await ctl(link="*->0", action="heal")
+    await asyncio.sleep(0.2)
+    await s.stream(0.01, 40)
+    await asyncio.sleep(0.6)
+    held_rx = len(c.rx)
+    still = (await status_link(ctl, "1->0"))["faults"]
+    h2 = await ctl(link="1->*", action="heal")
+    got = await c.wait_count(80, 2.0)
+    check("overlap: hold 1->*, hold *->0, heal *->0 keeps 1->0 held; heal 1->* releases it in order",
+          held_rx == 0 and still.get("blackhole") == "hold" and h1.get("removed") == [rb["rule"]]
+          and h2.get("removed") == [ra["rule"]] and got and len(c.rx) == 80 and c.out_of_order == 0
+          and c.corrupt == 0 and c.closed is None and len(s.rx) == 40,
+          rx_while_one_rule_left=held_rx, state_after_first_heal=still, first_heal=h1, second_heal=h2,
+          delivered=len(c.rx), reordered=c.out_of_order, corrupt=c.corrupt, fwd=len(s.rx))
+    c.close()
+    s.close()
+    await ctl(link="*", action="heal")
+
+
+async def t_direction(toy, ctl):
+    """The link is the byte direction, not the dialler: 1->0 stops what member 1 sends."""
+    res = {}
+    for label, port, srv_port in (("0 dials 1", P01, RB), ("1 dials 0", P10, RA)):
+        c, s = await toy.connect(port, srv_port)
+        sender, receiver = (s, c) if port == P01 else (c, s)  # member 1's end, member 0's end
+        await ctl(link="1->0", action="blackhole", mode="hold")
+        await asyncio.gather(sender.stream(0.01, 20), receiver.stream(0.01, 20))
+        await asyncio.sleep(0.3)
+        stopped, other = len(receiver.rx), len(sender.rx)
+        await ctl(link="1->0", action="heal")
+        after = await receiver.wait_count(20, 1.0)
+        res[label] = (stopped, other, after and receiver.out_of_order == 0 and receiver.corrupt == 0)
+        c.close()
+        s.close()
+    check("direction: 1->0 stops member 1's bytes whoever dialled, 0->1 flows, heal delivers",
+          all(v[0] == 0 and v[1] == 20 and v[2] for v in res.values()),
+          **{k.replace(" ", "_"): {"held_1to0": v[0], "flowed_0to1": v[1], "released_ok": v[2]}
+             for k, v in res.items()})
+
+
+def raw_receiver(lsock: socket.socket, expected: int, out: dict) -> None:
+    """Blocking receiver: counts every recv() call, zero-byte returns, and hashes the stream."""
+    conn, _ = lsock.accept()
+    conn.settimeout(10)
+    h = hashlib.sha256()
+    calls = zeros = zeros_early = total = 0
+    try:
+        while True:
+            b = conn.recv(65536)
+            calls += 1
+            if not b:
+                zeros += 1
+                zeros_early += total < expected
+                break
+            total += len(b)
+            h.update(b)
+    except OSError as e:
+        out["error"] = str(e)
+    conn.close()
+    out.update(calls=calls, zeros=zeros, zeros_before_end=zeros_early, total=total, sha=h.hexdigest())
+
+
+async def t_no_empty(toy, ctl):
+    """Hold and heal: the receiver gets exactly the sent bytes, no zero-length recv before EOF."""
+    await toy.stop(RB)
+    ok_all, detail = True, {}
+    try:
+        for label, pre in (("plain", []), ("bandwidth+delay", [
+                dict(link="0->1", action="bandwidth", bytes_per_s=2_000_000),
+                dict(link="0->1", action="delay", ms=5, jitter_ms=4)])):
+            lsock = socket.socket()
+            lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            lsock.bind(("127.0.0.1", RB))
+            lsock.listen(1)
+            chunks = [os.urandom(n) for n in [1, 2, 3, 100, 1500, 65536, 7, 300000, 1, 4096] * 4]
+            stream = b"".join(chunks)
+            out: dict = {}
+            th = threading.Thread(target=raw_receiver, args=(lsock, len(stream), out), daemon=True)
+            th.start()
+            for cmd in pre:
+                await ctl(**cmd)
+            r, w = await asyncio.open_connection("127.0.0.1", P01)
+            w.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for k, ch in enumerate(chunks):
+                if k == 8:
+                    await ctl(link="0->1", action="blackhole", mode="hold")
+                if k == 24:
+                    await asyncio.sleep(0.3)
+                    await ctl(link="0->1", action="heal")
+                w.write(ch)
+                await w.drain()
+                await asyncio.sleep(0.002)
+            w.write_eof()
+            await asyncio.to_thread(th.join, 15)
+            w.close()
+            lsock.close()
+            ew = (await status_link(ctl, "0->1"))["empty_writes"]
+            await ctl(link="*", action="heal")
+            ok = (out.get("total") == len(stream) and out.get("sha") == hashlib.sha256(stream).hexdigest()
+                  and out.get("zeros_before_end") == 0 and out.get("zeros") == 1 and ew == 0 and "error" not in out)
+            ok_all &= ok
+            detail[label.replace("+", "_")] = {"sent": len(stream), "recv_bytes": out.get("total"),
+                                               "recv_calls": out.get("calls"),
+                                               "zero_recv_before_eof": out.get("zeros_before_end"),
+                                               "proxy_empty_writes": ew, "intact": out.get("sha") ==
+                                               hashlib.sha256(stream).hexdigest()}
+    finally:
+        await toy.start((RB,))
+    check("no empty writes: hold+heal delivers exactly the sent stream, no zero-length recv before EOF",
+          ok_all, **detail)
+
+
+async def t_drop_overlap(toy, ctl):
+    """drop beats hold; the connection is reset when the link stops dropping, not before."""
+    c, s = await toy.connect(P01, RB)
+    await ctl(link="0->*", action="blackhole", mode="drop")
+    await ctl(link="*->1", action="blackhole", mode="hold")
+    await c.stream(0.01, 10)
+    await ctl(link="*->1", action="heal")
+    await asyncio.sleep(0.3)
+    alive = c.closed is None
+    await c.stream(0.01, 10)
+    await asyncio.sleep(0.2)
+    got = len(s.rx)
+    await ctl(link="0->*", action="heal")
+    reset = await c.wait_closed(1.0)
+    fresh = await try_conn(toy, P01, RB)
+    check("drop 0->* + hold *->1: heal *->1 keeps dropping (no reset), heal 0->* resets, new conn clean",
+          alive and got == 0 and reset and c.closed == "reset" and fresh,
+          alive_after_first_heal=alive, fwd=got, on_last_heal=c.closed, new_conn_ok=fresh)
+    c.close()
+    s.close()
+    c, s = await toy.connect(P01, RB)
+    await ctl(link="0->1", action="blackhole", mode="drop")
+    await ctl(link="0->*", action="blackhole", mode="hold")
+    await c.stream(0.01, 5)
+    await asyncio.sleep(0.1)
+    await ctl(link="0->1", action="heal")
+    reset = await c.wait_closed(1.0)
+    state = (await status_link(ctl, "0->1"))["faults"]
+    await ctl(link="*", action="heal")
+    check("drop healed under a remaining hold: link turns hold, the connection that lost bytes is reset",
+          reset and c.closed == "reset" and len(s.rx) == 0 and state.get("blackhole") == "hold",
+          on_heal=c.closed, fwd=len(s.rx), state_after=state)
+    c.close()
+    s.close()
+
+
 async def main() -> int:
     logdir = os.environ.get("NETFAULT_SELFTEST_DIR") or os.path.join(HERE, ".selftest")
     os.makedirs(logdir, exist_ok=True)
@@ -590,13 +757,14 @@ async def main() -> int:
         except FileNotFoundError:
             pass
     busy = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True).stdout
-    for p in (RA, RB, P01, P10):
+    for p in (RA, RB, RC, P01, P10, BASE + 2, BASE + 12, BASE + 20, BASE + 21):
         if f":{p} " in busy:
             print(f"port {p} is already listening; set NETFAULT_SELFTEST_BASE", file=sys.stderr)
             return 2
     cfg = {
         "port_base": BASE, "port_stride": 10, "listen_host": "127.0.0.1",
-        "members": [{"id": 0, "host": "127.0.0.1", "p2p_port": RA}, {"id": 1, "host": "127.0.0.1", "p2p_port": RB}],
+        "members": [{"id": 0, "host": "127.0.0.1", "p2p_port": RA}, {"id": 1, "host": "127.0.0.1", "p2p_port": RB},
+                    {"id": 2, "host": "127.0.0.1", "p2p_port": RC}],
     }
     cfg_path = os.path.join(logdir, "selftest-config.json")
     faults = os.path.join(logdir, "selftest-faults.json")
@@ -628,6 +796,10 @@ async def main() -> int:
         await t_oneway(toy, ctl)
         await t_full(toy, ctl)
         await t_bandwidth(toy, ctl)
+        await t_overlap(toy, ctl)
+        await t_direction(toy, ctl)
+        await t_no_empty(toy, ctl)
+        await t_drop_overlap(toy, ctl)
         await t_timeline(toy, ctl, logdir)
         await t_reload(toy, ctl, proxy.pid, faults)
         await t_bypass(toy, cfg_path, logdir)

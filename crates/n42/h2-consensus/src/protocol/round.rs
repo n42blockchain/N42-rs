@@ -180,12 +180,24 @@ impl RoundState {
         (self.last_voted_view, self.last_commit_voted_view) = previous;
     }
 
+    /// A proposal taken in the current view. A timed-out view stays timed
+    /// out (v1.3.1 R1): a late first proposal used to put it back into
+    /// voting, so the next timer fire took the first-timeout branch, counted
+    /// the AM33 timeout group again and could re-fire the f+1 join. E7a
+    /// already stops the vote itself.
     pub fn enter_voting(&mut self) {
-        self.phase = Phase::Voting;
+        if self.phase != Phase::TimedOut {
+            self.phase = Phase::Voting;
+        }
     }
 
+    /// A PrepareQC seen in the current view. As [`Self::enter_voting`], a
+    /// timed-out view stays timed out; the caller still adopts the QC into
+    /// the lock (AM38 item 1), which does not depend on the phase.
     pub fn enter_pre_commit(&mut self) {
-        self.phase = Phase::PreCommit;
+        if self.phase != Phase::TimedOut {
+            self.phase = Phase::PreCommit;
+        }
     }
 
     /// Marks the current view as committed and updates QC state.
@@ -406,6 +418,23 @@ mod tests {
         // Higher view — updates
         state.update_locked_qc(&make_qc(15));
         assert_eq!(state.locked_qc().view, 15);
+    }
+
+    #[test]
+    fn a_timed_out_view_stays_timed_out_on_a_late_proposal_or_prepare_qc() {
+        let mut state = RoundState::new();
+        state.timeout();
+        assert_eq!(state.consecutive_timeouts(), 1);
+        state.enter_voting();
+        assert_eq!(state.phase(), Phase::TimedOut, "a late proposal does not un-time-out the view");
+        state.enter_pre_commit();
+        assert_eq!(state.phase(), Phase::TimedOut, "nor does a late PrepareQC");
+        state.update_locked_qc(&make_qc(7));
+        assert_eq!(state.locked_qc().view, 7, "the QC is still adopted into the lock");
+        assert_eq!(state.consecutive_timeouts(), 1);
+        state.advance_view(2);
+        state.enter_voting();
+        assert_eq!(state.phase(), Phase::Voting, "the next view votes as before");
     }
 
     #[test]

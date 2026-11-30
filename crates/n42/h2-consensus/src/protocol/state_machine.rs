@@ -4158,6 +4158,52 @@ mod tests {
         assert_eq!(engine.consecutive_timeouts(), timeouts, "the repeat timeout is not a new one");
     }
 
+    /// v1.3.1 R1: a FIRST proposal (none taken before) that arrives after
+    /// this node timed out of the view, and a PrepareQC after it, leave the
+    /// view timed out. The next timer fire is a repeat: the AM33 timeout
+    /// group is not counted again. The PrepareQC's QC still goes into the
+    /// lock (AM38 item 1).
+    #[test]
+    fn a_late_first_proposal_or_prepare_qc_does_not_un_time_out_the_view() {
+        use crate::protocol::quorum::{VoteCollector, signing_message};
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let view = 1u64;
+        let block_hash = B256::repeat_byte(0xE9);
+        engine.on_timeout().expect("timed out before any proposal");
+        let timeouts = engine.consecutive_timeouts();
+        assert_eq!(engine.current_phase(), Phase::TimedOut);
+        let prop_msg = crate::protocol::quorum::proposal_signing_message(view, &block_hash, &None);
+        let proposal = n42_h2_primitives::consensus::Proposal {
+            view,
+            block_hash,
+            justify_qc: QuorumCertificate::genesis(),
+            proposer: 1,
+            signature: sks[1].sign(&prop_msg),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+        let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal)));
+        assert_eq!(engine.current_phase(), Phase::TimedOut, "a late first proposal keeps the view timed out");
+        let out: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !out.iter().any(|o| matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_)))),
+            "and no vote goes out (E7a): {out:?}"
+        );
+        let mut collector = VoteCollector::new(view, block_hash, vs.len());
+        for i in 1..4u32 {
+            collector.add_vote(i, sks[i as usize].sign(&signing_message(view, &block_hash))).unwrap();
+        }
+        let qc = collector.build_qc(&vs).unwrap();
+        let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+            n42_h2_primitives::consensus::PrepareQC { view, block_hash, qc },
+        )));
+        assert_eq!(engine.current_phase(), Phase::TimedOut, "a late PrepareQC keeps it timed out too");
+        assert_eq!(engine.locked_qc().view, view, "but its QC is adopted into the lock");
+        engine.on_timeout().expect("the timer fires again");
+        assert_eq!(engine.consecutive_timeouts(), timeouts, "a repeat, not a second first timeout");
+    }
+
     /// Audit 2026-10 R2-C4: A-3 for the leader's own proposal. A peer that
     /// relays the leader's proposal back to it after the leader timed out of
     /// the view must change nothing, as for any other repeat.

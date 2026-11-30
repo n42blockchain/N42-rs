@@ -24,14 +24,15 @@ over the round trip is.** Responses are byte-identical to `main`'s.
 ## 1. Workload model: what Blockscout sends
 
 Blockscout's source is not on this host; the method list comes from `../N42-26/scripts/verify-blockscout-rpc.sh`
-and `../N42-26/docker/blockscout.env`, `../N42-gov5/deployments/explorer/config.env` (geth variant,
-`INDEXER_INTERNAL_TRANSACTIONS_TRACER_TYPE=callTracer`, HTTP + WS endpoints), the request shapes and
+and `../N42-26/docker/blockscout.env` (geth variant, `INDEXER_INTERNAL_TRANSACTIONS_TRACER_TYPE=callTracer`,
+HTTP + WS endpoints), `../N42-gov5/deployments/explorer/config.env` (which leaves the tracer type at
+Blockscout's default), the request shapes and
 defaults from Blockscout's documented indexer environment variables. Assumptions are marked (A).
 **Correction (2026-11-29):** `callTracer` is the name of the node-side tracer, not a valid value of that
 Blockscout variable. Blockscout 9.x takes `INDEXER_INTERNAL_TRANSACTIONS_TRACER_TYPE=call_tracer` (and
 sends `{tracer: "callTracer"}` to the node, as below); with `callTracer` every internal-transaction batch
-crashes in the indexer (`BadMapError`, found by N42-26's Blockscout 9.x end-to-end run). Both env files
-above carry the wrong value.
+crashes in the indexer (`BadMapError`, found by N42-26's Blockscout 9.x end-to-end run). Only N42-26's
+`docker/blockscout.env` (line 18) sets the wrong value; gov5's file does not set the variable.
 
 | Fetcher | Request (geth variant) | Batch x concurrency (Blockscout default env) |
 |---|---|---|

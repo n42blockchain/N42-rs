@@ -65,7 +65,8 @@ K1. Each validator operator generates its BLS key with its own client's tool, on
     group or other bit or another owner, so keep it that way (`chmod 600`, `chown <validator user>`).
   - n42-26: no key tool; a raw 32-byte hex file from a CSPRNG, made private at creation:
     `(umask 077; openssl rand -hex 32 > bls.hex)`, owned by the validator's user. n42-26 has no permission
-    check of its own yet, so the operator checks `stat -c '%a %U' bls.hex` shows `600 <user>`.
+    check of its own until PR #89 (F-5) is merged and deployed, so the operator checks
+    `stat -c '%a %U' bls.hex` shows `600 <user>`. Use `N42_KEYSTORE_PASSWORD=@<path>`, never the password inline.
   - gov5 (main `91f054ad`): `cmd/n42-blspool` (it prints its seed: treat its whole output as secret). The
     secret goes to `<d>/keystore/bls_<address>.key` (hex), mode 0600, owned by the validator's user; gov5
     refuses any other mode or owner.
@@ -382,7 +383,7 @@ For the clients:
 | O-6 | Production start flags and key tools | done (gov5 and n42-26, phases K and S); gov5's binary sha pending its build record |
 | F-1 | Section 5: done for n42-rs (mem-rs8); gov5 and n42-26 add their rows if they have memory knobs | gov5, n42-26 |
 | F-2 | DONE on branch `fix/bls-key-file` (`h2_validator --bls-key-file`, mode/owner refusal, `--bls-key` warns; bkf1 PASS); merge needs the owner's go | n42-rs |
-| F-5 | n42-26: refuse a key file with group/other bits (proposed by n42-26, pending its owner) | n42-26 |
+| F-5 | n42-26 PR #89 (`fix/secret-file-perms`, `382a3b0`, pending its owner): refuses `N42_VALIDATOR_KEY=@`, `N42_P2P_KEY=@` and `N42_KEYSTORE_PATH` files unless regular, mode & 077 == 0 and owned by the node's uid (exit 1, "chmod 600"); `N42_KEYSTORE_PASSWORD` takes `@<path>`; inline env secrets log a WARN | n42-26 |
 | F-3 | Pin a tested Blockscout 9.x image tag (section 3) | explorer operator |
 | F-4 | Weekly RSS check of every member (section 5) | operators |
 

@@ -708,3 +708,32 @@ fn a_relayed_repeat_does_not_overwrite_the_pending_justify() {
     e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), block), 1, "the deferred vote goes out");
 }
+
+/// v1.3.1 R3, AM44 item 3's extends clause (gov5 vector v6_round2_gate): the
+/// block's own PrepareQC arrives before its check and moves the lock onto the
+/// very block being voted; a lock on the justify block certified again in a
+/// later view is the same case. Both still vote at cast time; a lock on an
+/// unrelated block still refuses (rank rule).
+#[test]
+fn a_deferred_vote_stands_when_the_block_extends_the_raised_lock() {
+    let parent = B256::repeat_byte(0xE0);
+    let block = B256::repeat_byte(0xE1);
+    let me = follower_of(&[3]);
+    for case in ["own PrepareQC", "justify block re-certified", "unrelated lock"] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        e.advance_to_view(3).expect("view 3");
+        let justify = prepare_qc(&e, &sks, &vs, 1, parent);
+        propose(&mut e, &sks, 3, block, justify).expect("the proposal");
+        assert_eq!(votes_for(&outputs(&mut rx), block), 0, "{case}: deferred");
+        let lock = match case {
+            "own PrepareQC" => prepare_qc(&e, &sks, &vs, 3, block),
+            "justify block re-certified" => prepare_qc(&e, &sks, &vs, 2, parent),
+            _ => prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0xEF)),
+        };
+        e.round_state.update_locked_qc(&lock);
+        e.remember_parent(block, parent);
+        e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+        let want = usize::from(case != "unrelated lock");
+        assert_eq!(votes_for(&outputs(&mut rx), block), want, "{case}");
+    }
+}

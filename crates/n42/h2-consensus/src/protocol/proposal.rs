@@ -984,16 +984,47 @@ impl ConsensusEngine {
     /// client votes on a parent it cannot judge (audit 2026-10 A-2). The
     /// service records the parent of every block it imports or checks with a
     /// header, before the event that releases the vote.
+    /// AM44 item 3's extends clause: `block_hash` extends the lock's block
+    /// by hash links -- it is that block, its justify block is, or the lock's
+    /// block is a known ancestor (parents recorded by `remember_parent`).
+    /// Unknown ancestry is not an extension (the rank rule then decides);
+    /// heights are never used.
+    pub(super) fn extends_lock_block(&self, block_hash: B256, justify_block: B256) -> bool {
+        /// Bounds the walk; the parents map holds far fewer entries.
+        const MAX_ANCESTORS: usize = 1024;
+        let lock_block = self.round_state.locked_qc().block_hash;
+        if lock_block == B256::ZERO {
+            return false;
+        }
+        let mut cursor = block_hash;
+        for _ in 0..MAX_ANCESTORS {
+            if cursor == lock_block || (cursor == block_hash && justify_block == lock_block) {
+                return true;
+            }
+            match self.imported_parents.get(&cursor) {
+                Some(parent) if *parent != B256::ZERO => cursor = *parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };
-        // v1.3.1 R3 / AM44: the safe-to-vote rule is checked again when the
-        // deferred vote is cast, not only when the proposal arrived: the
-        // lock may have risen in between (a late QC adopted under AM38 item 1).
-        // A justify below the lock is not safe to vote on (the paper's rule
-        // at vote time); every deferred Round-1 vote passes through here.
-        if pending.justify_view < self.round_state.locked_qc().view {
+        // v1.3.1 R3 / AM44 item 3: the safe-to-vote rule is checked again
+        // when the deferred vote is cast, not only when the proposal arrived:
+        // the lock may have risen in between (a late QC adopted under AM38
+        // item 1). At cast time the vote stands if the justify still ranks
+        // (justify.view >= lock.view) or the block extends the lock's block
+        // by hash links (HotStuff's safeNode clause): the block's own
+        // PrepareQC arriving before its import moves the lock onto the very
+        // block being voted (gov5 vector v6_round2_gate). Every deferred
+        // Round-1 vote passes through here.
+        if pending.justify_view < self.round_state.locked_qc().view
+            && !self.extends_lock_block(block_hash, pending.justify_block)
+        {
             tracing::warn!(target: "n42::interop::h2v4",
                 view = pending.view, %block_hash, justify_view = pending.justify_view,
                 locked_view = self.round_state.locked_qc().view,

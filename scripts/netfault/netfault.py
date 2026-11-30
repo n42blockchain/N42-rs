@@ -34,10 +34,28 @@ Actions (timeline events, control commands and the reload file share one shape,
              reset at once).
   bandwidth  bytes_per_s (0 clears). Token bucket per direction, shared by every
              connection on the link.
-  heal       clears the link(s) back to clean; held bytes are released,
-             connections that lost bytes are reset. reset: true also resets
-             every connection of the pair.
+  heal       removes fault RULES (see below); held bytes are released and
+             connections that lost bytes are reset once no rule keeps the link
+             in that state. reset: true also resets every connection of the pair.
   note       logs a marker only.
+
+Faults are RULE-scoped. Every action that faults links (delay, stall, reset
+with interval_s, blackhole, partition, bandwidth) creates a rule with an id
+over the links its spec expands to. A link's effective state is the fold of
+the active rules covering it, oldest first:
+  blackhole  drop if any covering rule drops, else hold if any holds; refuse
+             (new connections) if any partition rule covers either direction.
+             A blackhole beats every other fault on the link.
+  delay, bandwidth, periodic reset, stall
+             the newest covering rule of that kind wins (as one link state used
+             to be overwritten); a later rule with ms 0 / bytes_per_s 0 /
+             duration_s 0 therefore clears the kind until it is healed itself.
+heal <spec> removes every rule whose link set lies inside the spec's; a rule
+that extends beyond the spec is kept whole, so healing "*->2" leaves an older
+"4->*" rule covering 4->2 in force. Only on a link of the spec that no removed
+rule covered does the heal cut that link out of the rules covering it (so
+"heal 1->0" still clears 1->0 out of a "1->*" rule). "heal *" clears everything.
+A link is clean only when no rule covers it.
 
 Link specs: "i->j", "i<->j" (both directions), "*" (all), "i->*", "*->j",
 and comma-separated lists of these.
@@ -117,6 +135,48 @@ def parse_links(spec: str, ids: list[int]) -> list[tuple[int, int]]:
     return [x for x in out if not (x in seen or seen.add(x))]
 
 
+class Rule:
+    """One fault rule: an action with its parameters over a set of directed links."""
+
+    def __init__(self, rid: int, action: str, spec: str, params: dict, links: list[tuple[int, int]], now: float):
+        self.id = rid
+        self.action = action
+        self.spec = spec
+        self.params = params
+        self.links = set(links)
+        self.t = now
+
+    def fold(self, l: "LinkState") -> None:
+        """Applies this rule on top of the state folded so far (rules oldest first)."""
+        p = self.params
+        if self.action == "delay":
+            l.delay_ms = float(p.get("ms", 0))
+            l.jitter_ms = float(p.get("jitter_ms", 0))
+            l.dist = p.get("dist", "uniform")
+        elif self.action == "stall":
+            dur = float(p.get("duration_s", 0))
+            every = float(p.get("every_s", 0))
+            if every > 0:
+                l.stall_every, l.stall_dur, l.stall_t0 = every, dur, self.t
+            else:
+                l.stall_until = self.t + dur
+                if dur == 0:
+                    l.stall_every = l.stall_dur = 0.0
+        elif self.action == "reset":
+            l.reset_p, l.reset_interval, l.reset_rule = float(p.get("p", 1.0)), float(p["interval_s"]), self.id
+        elif self.action in ("blackhole", "partition"):
+            mode = p.get("mode", "hold" if self.action == "blackhole" else "drop")
+            l.blackhole = "drop" if "drop" in (mode, l.blackhole) else "hold"
+            if self.action == "partition":
+                l.refuse = True
+        elif self.action == "bandwidth":
+            l.rate = max(0.0, float(p.get("bytes_per_s", 0)))
+
+    def describe(self) -> dict:
+        return {"id": self.id, "action": self.action, "spec": self.spec, "params": self.params,
+                "links": sorted(f"{i}->{j}" for i, j in self.links)}
+
+
 class LinkState:
     """Fault state and counters of one directed link src->dst."""
 
@@ -127,8 +187,13 @@ class LinkState:
         self.queued = 0
         self.dropped = 0
         self.resets = 0
+        self.empty_writes = 0  # writes of zero bytes the data path refused (must stay 0)
         self._ev = asyncio.Event()
         self.clear()
+        self.burst = 0.0
+        self.tokens = 0.0
+        self.tlast = 0.0
+        self.reset_next = 0.0
 
     @property
     def name(self) -> str:
@@ -145,12 +210,21 @@ class LinkState:
         self.stall_dur = 0.0
         self.stall_t0 = 0.0
         self.rate = 0.0
-        self.burst = 0.0
-        self.tokens = 0.0
-        self.tlast = 0.0
         self.reset_p = 0.0
         self.reset_interval = 0.0
-        self.reset_next = 0.0
+        self.reset_rule: int | None = None
+
+    def recompute(self, rules: list[Rule], now: float) -> None:
+        """Sets the effective state from the active rules covering this link."""
+        old_rate, old_reset = self.rate, (self.reset_rule, self.reset_interval)
+        self.clear()
+        for r in rules:
+            if (self.src, self.dst) in r.links:
+                r.fold(self)
+        if self.rate != old_rate:
+            self.set_rate(self.rate)
+        if (self.reset_rule, self.reset_interval) != old_reset and self.reset_p > 0:
+            self.reset_next = now + self.reset_interval
 
     def notify(self) -> None:
         self._ev.set()
@@ -276,6 +350,8 @@ class Proxy:
         self.listen_host = cfg.get("listen_host", "127.0.0.1")
         self.links = {(i, j): LinkState(i, j) for i in self.ids for j in self.ids if i != j}
         self.conns: set[Conn] = set()
+        self.rules: dict[int, Rule] = {}
+        self.rule_seq = 0
         self.t0 = time.monotonic()
         self.timeline_t0: float | None = None
         self.timeline_task: asyncio.Task | None = None
@@ -343,80 +419,96 @@ class Proxy:
         now = time.monotonic()
         if action == "partition_oneway":
             action = "blackhole"
+        logged = dict(params)
+        touched: set = set(links)
+        rule_params = {k: v for k, v in params.items() if k != "note"}
         if action == "delay":
-            for k in links:
-                l = self.links[k]
-                l.delay_ms = float(params.get("ms", 0))
-                l.jitter_ms = float(params.get("jitter_ms", 0))
-                l.dist = params.get("dist", "uniform")
-                if l.dist not in ("uniform", "normal"):
-                    raise ValueError("dist must be uniform or normal")
+            if params.get("dist", "uniform") not in ("uniform", "normal"):
+                raise ValueError("dist must be uniform or normal")
+            float(params.get("ms", 0)), float(params.get("jitter_ms", 0))
+        elif action in ("blackhole", "partition"):
+            mode = params.get("mode", "hold" if action == "blackhole" else "drop")
+            if mode not in ("hold", "drop"):
+                raise ValueError("mode must be hold or drop")
+            if action == "partition":
+                pairs = {frozenset(k) for k in links}
+                links = [(i, j) for pr in pairs for (i, j) in [tuple(pr), tuple(pr)[::-1]]]
+                touched = set(links)
         elif action == "stall":
-            dur = float(params.get("duration_s", 0))
-            every = float(params.get("every_s", 0))
-            for k in links:
-                l = self.links[k]
-                if every > 0:
-                    l.stall_every, l.stall_dur, l.stall_t0 = every, dur, now
-                else:
-                    l.stall_until = now + dur
-                    if dur == 0:
-                        l.stall_every = l.stall_dur = 0.0
+            float(params.get("duration_s", 0)), float(params.get("every_s", 0))
+        elif action == "bandwidth":
+            float(params.get("bytes_per_s", 0))
+        if action in ("delay", "stall", "blackhole", "partition", "bandwidth") or (
+                action == "reset" and float(params.get("interval_s", 0)) > 0):
+            self.rule_seq += 1
+            rule = Rule(self.rule_seq, action, spec, rule_params, links, now)
+            self.rules[rule.id] = rule
+            logged["rule"] = rule.id
         elif action == "reset":
             p = float(params.get("p", 1.0))
-            interval = float(params.get("interval_s", 0))
-            if interval > 0:
-                for k in links:
-                    l = self.links[k]
-                    l.reset_p, l.reset_interval, l.reset_next = p, interval, now + interval
-            else:
-                done = set()
-                for (i, j) in links:
-                    pr = frozenset((i, j))
-                    if pr not in done:
-                        done.add(pr)
-                        self.reset_pair(i, j, p, source, "reset")
-        elif action == "blackhole":
-            mode = params.get("mode", "hold")
-            if mode not in ("hold", "drop"):
-                raise ValueError("mode must be hold or drop")
-            for k in links:
-                self.links[k].blackhole = mode
-        elif action == "partition":
-            mode = params.get("mode", "drop")
-            if mode not in ("hold", "drop"):
-                raise ValueError("mode must be hold or drop")
-            pairs = {frozenset(k) for k in links}
-            links = [(i, j) for pr in pairs for (i, j) in [tuple(pr), tuple(pr)[::-1]]]
-            for k in links:
-                self.links[k].blackhole = mode
-                self.links[k].refuse = True
-        elif action == "bandwidth":
-            for k in links:
-                self.links[k].set_rate(float(params.get("bytes_per_s", 0)))
+            done = set()
+            for (i, j) in links:
+                pr = frozenset((i, j))
+                if pr not in done:
+                    done.add(pr)
+                    self.reset_pair(i, j, p, source, "reset")
         elif action == "heal":
-            for k in links:
-                self.links[k].clear()
-            for c in list(self.conns):
-                if not c.dead and any(k in c.poisoned for k in links):
-                    c.reset()
-                    self.links[(c.dialer, c.target)].resets += 1
-                    self.log(source, f"{c.dialer}->{c.target}", "conn_reset", {"conn": c.id, "why": "heal_after_drop"})
-            if params.get("reset"):
-                done = set()
-                for (i, j) in links:
-                    pr = frozenset((i, j))
-                    if pr not in done:
-                        done.add(pr)
-                        self.reset_pair(i, j, 1.0, source, "heal_reset")
+            removed, narrowed = self.heal_rules(set(links))
+            for r in removed:
+                touched |= r.links
+            logged["removed"] = [r.id for r in removed]
+            if narrowed:
+                logged["narrowed"] = [r.id for r in narrowed]
         elif action == "note":
             pass
         else:
             raise ValueError(f"unknown action {action!r}")
-        for k in links:
+        self.recompute(touched, now, source)
+        if action == "heal" and params.get("reset"):
+            done = set()
+            for (i, j) in links:
+                pr = frozenset((i, j))
+                if pr not in done:
+                    done.add(pr)
+                    self.reset_pair(i, j, 1.0, source, "heal_reset")
+        self.log(source, spec, action, logged)
+        out = {"ok": True, "links": [f"{i}->{j}" for i, j in links]}
+        for k in ("rule", "removed", "narrowed"):
+            if k in logged:
+                out[k] = logged[k]
+        return out
+
+    def heal_rules(self, heal: set) -> tuple[list[Rule], list[Rule]]:
+        """Removes the rules lying inside `heal`; on the links of `heal` that no removed rule
+        covered, cuts those links out of the remaining rules. Returns (removed, narrowed)."""
+        removed = [r for r in self.rules.values() if r.links <= heal]
+        for r in removed:
+            del self.rules[r.id]
+        covered = set().union(*(r.links for r in removed)) if removed else set()
+        cut = heal - covered
+        narrowed = []
+        for r in list(self.rules.values()):
+            if r.links & cut:
+                r.links -= cut
+                narrowed.append(r)
+                if not r.links:
+                    del self.rules[r.id]
+                    removed.append(r)
+        narrowed = [r for r in narrowed if r.id in self.rules]
+        return removed, narrowed
+
+    def recompute(self, keys: set, now: float, source: str) -> None:
+        """Re-derives the effective state of `keys` from the active rules, wakes their data
+        paths, and resets connections whose dropped bytes are no longer being dropped."""
+        rules = [self.rules[k] for k in sorted(self.rules)]
+        for k in keys:
+            self.links[k].recompute(rules, now)
             self.links[k].notify()
-        self.log(source, spec, action, params)
-        return {"ok": True, "links": [f"{i}->{j}" for i, j in links]}
+        for c in list(self.conns):
+            if not c.dead and any(self.links[k].blackhole != "drop" for k in c.poisoned):
+                c.reset()
+                self.links[(c.dialer, c.target)].resets += 1
+                self.log(source, f"{c.dialer}->{c.target}", "conn_reset", {"conn": c.id, "why": "heal_after_drop"})
 
     def heal_all(self, source: str) -> None:
         self.apply({"link": "*", "action": "heal"}, source)
@@ -513,10 +605,13 @@ class Proxy:
                 st["q"] -= len(data)
                 link.queued -= len(data)
                 space_ev.set()
+                if not data:  # never forward an empty chunk (reader EOF is signalled by st["eof"])
+                    link.empty_writes += 1
+                    continue
                 if link.rate > 0:
                     mv = memoryview(data)
                     while mv:
-                        n = int(min(len(mv), link.burst)) or len(mv)
+                        n = max(1, int(min(len(mv), link.burst)))
                         await link.take(n)
                         writer.write(mv[:n])
                         link.bytes += n
@@ -635,7 +730,8 @@ class Proxy:
             "timeline_running": bool(self.timeline_task and not self.timeline_task.done()),
             "conns": [{"id": c.id, "dialer": c.dialer, "target": c.target} for c in self.conns if not c.dead],
             "links": {l.name: {"faults": l.describe(), "bytes": l.bytes, "queued": l.queued, "dropped": l.dropped,
-                               "resets": l.resets} for l in self.links.values()},
+                               "resets": l.resets, "empty_writes": l.empty_writes} for l in self.links.values()},
+            "rules": [self.rules[k].describe() for k in sorted(self.rules)],
         }
 
     async def on_control(self, reader, writer) -> None:

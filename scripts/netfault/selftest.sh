@@ -9,7 +9,7 @@
 #                          (default /data/n42-build/cu1/LOCK when that directory exists; empty = none)
 #   NETFAULT_LOCK_OWNER    text written into the lock (default netfault-selftest-<pid>)
 #   NETFAULT_LOCK_WAIT_S   how long to wait for the lock (default 1800)
-#   NETFAULT_SELFTEST_BASE port base for the toy (default 26800: proxy 26801/26810, toy 26890/26891)
+#   NETFAULT_SELFTEST_BASE port base for the toy (default 26800: proxy 26801-26821, toy 26890-26892)
 #   NETFAULT_SELFTEST_DIR  log directory (default scripts/netfault/.selftest)
 set -euo pipefail
 

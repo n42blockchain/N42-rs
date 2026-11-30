@@ -25,7 +25,7 @@ transparent (the multiaddr's `/p2p/<peer id>` stays j's).
 (member ids 0-9), so a five-member set uses 26601-26643. 26000-27999 was free on this host on
 2026-11-29 and is clear of the live rounds' 20140-20144, 20340-20344, 21140+ and 30700-30710.
 `ports` prints the map and fails if any proxy port is already listening. The self-test uses
-base 26800 (proxy 26801/26810, toy members 26890/26891).
+base 26800 (proxy 26801-26821, toy members 26890-26892; member 2 is configured but never dialled).
 
 Config (`cfg.json`):
 
@@ -54,7 +54,7 @@ connection between i and j whoever dialled it: the connection i made through `P(
 | `blackhole` (`partition_oneway`) | `mode` hold/drop | this direction stops, the reverse keeps flowing; hold buffers (released in order on heal), drop discards (the connection is reset on heal, its stream being corrupt) |
 | `partition` | `mode` (drop) | pair-level: both directions blackholed and new connections refused (accepted, then reset at once) |
 | `bandwidth` | `bytes_per_s` | token bucket per direction, shared by the pair's connections; 0 clears |
-| `heal` | `reset` | back to clean; held bytes released, connections that lost bytes reset; `reset: true` resets the pair's connections too |
+| `heal` | `reset` | removes rules (below); held bytes are released and connections that lost bytes reset once no rule keeps the link in that state; `reset: true` resets the pair's connections too |
 | `note` | `note` | a marker in `events.tsv` |
 
 **Loss.** TCP cannot lose bytes without corrupting the stream above it, and libp2p's Noise
@@ -64,7 +64,39 @@ connections (`reset`, or `blackhole` drop followed by a reset on heal). Neither 
 corrupts bytes.
 
 Links: `i->j`, `i<->j`, `*`, `i->*`, `*->j`, and comma-separated lists. Faults compose (a link
-can be delayed and rate-limited at once); `heal` clears all of them.
+can be delayed and rate-limited at once).
+
+### Rules: what a heal undoes
+
+Faults are rule-scoped. Every `delay`, `stall`, `bandwidth`, `blackhole`, `partition` and periodic
+`reset` (`interval_s` > 0) creates a rule over the links its spec expands to; the reply and the
+`events.tsv` params carry its id (`"rule": n`), and `status` lists the active rules. A one-shot
+`reset` and `note` create none.
+
+A link's effective state is the fold of the active rules covering it, oldest first:
+
+- `blackhole`/`partition`: drop if any covering rule drops, else hold if any holds. New
+  connections are refused while a `partition` rule covers either direction of the pair. A
+  blackhole beats every other fault on the link (delay, stall and bandwidth only apply to bytes
+  that are let through).
+- `delay`, `bandwidth`, `stall`, periodic `reset`: the newest covering rule of that kind wins,
+  exactly as the single per-link state used to be overwritten (a later `bytes_per_s: 0` or `ms: 0`
+  rule therefore switches the kind off until that rule is healed too).
+
+`heal <spec>` removes every rule whose link set lies entirely inside the spec's links. A rule that
+reaches beyond the spec is kept whole: after `4->*` hold and `*->2` hold, `heal *->2` removes only
+the `*->2` rule and 4->2 stays held by `4->*` (round mxc2 released member 4's proposal to 2
+because the old per-link state was simply cleared). Only on a link of the spec that no removed rule
+covered does the heal cut that link out of the rules covering it, so a targeted `heal 1->0` still
+clears 1->0 out of a `1->*` rule (the reply lists those under `narrowed`). `heal *` removes
+everything. A link is clean only when no rule covers it; held bytes are released only when its
+effective state stops being hold, and a connection that lost bytes to a drop is reset as soon as
+its link stops dropping (when a drop rule is healed under a remaining hold rule, the link turns
+hold and the connection is reset at once, since its stream is already corrupt).
+
+Timelines without overlapping rules behave exactly as before: every event of
+`audit-notes/devnet/mxc2/am38-c.json` and of `rounds/am38-hidden-lock.json` yields the same
+per-link state under both versions.
 
 Ways to change faults:
 - control socket (`<log-dir>/ctl.sock`, one JSON object per line, one JSON reply):
@@ -164,7 +196,8 @@ self-test measures the proxy's own cost on this host (pinned to CPUs 32-63): see
 below. They are well inside the 1 ms per hop and 64 MB/s needed, and Python needs no build, no
 crate and no shared target directory.
 
-Measured by `selftest.sh` on 2026-11-29 (23/23 checks, pinned to CPUs 32-63):
+Measured by `selftest.sh` on 2026-11-29 (23/23 checks, pinned to CPUs 32-63; 28/28 on 2026-11-30
+on CPUs 0-31 with the rule cases below):
 
 | what | configured | measured |
 |---|---|---|
@@ -181,6 +214,10 @@ Measured by `selftest.sh` on 2026-11-29 (23/23 checks, pinned to CPUs 32-63):
 | full partition | 0<->1 | 0 both ways, new connections refused both ways, RST on heal, new ones work |
 | bandwidth | 4,000,000 B/s | 3,995,610 B/s; reverse 0.07 ms |
 | timeline / SIGHUP reload | delay at 0.3 s, heal at 1.0 s / 20 ms | logged at 0.301 / 1.001 s, 30.7 ms in the window / 20.3 ms |
+| overlapping rules | hold `1->*`, hold `*->0`, heal `*->0` | 1->0 stays held (0 frames) until `heal 1->*`, then 80/80 in order, intact |
+| direction vs dialler | hold `1->0` | stops member 1's bytes on the connection 0 dialled and on the one 1 dialled; 0->1 flows |
+| no empty writes | hold + heal, plain and under bandwidth + delay | 1,484,984/1,484,984 bytes, sha256 equal, no zero-byte recv before EOF, 0 empty proxy writes |
+| drop under overlap | drop `0->*` + hold `*->1` | heal `*->1`: still dropped, no reset; heal `0->*`: RST, new connection clean |
 
 ## Rounds
 

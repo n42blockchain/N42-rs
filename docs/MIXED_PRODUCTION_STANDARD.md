@@ -1046,6 +1046,14 @@ AM33 clarifications (2026-11-27; checked in all three clients' code; gov5 fixed 
 is restored from the snapshot, the first view timer is `base_eff` and every later arm uses `timeout(c)`;
 (b) a weak-sync jump (the f+1 future-timeout path) does not reset `c`, and the member times out the target
 view on arrival, which counts one timeout (`c += 1`).
+(b'), clarified 2026-11-29 by n42-58 by delegation, from mxb7: a weak-sync arrival is defined by the messages
+held, not by the code path. A member that holds ≥ f+1 valid Timeouts for its current view v and has not timed out v
+times out v at once (`c += 1`), however it entered v: by the f+1 future-Timeout path, by a TC (also one embedded in a
+Timeout), by a QC jump or by a NewView. This is safe: E7a stops only the member's own votes, and with f+1 Timeouts for
+v already sent at least one honest member will not vote in v, so at worst one QC chance is lost in a view that is
+already failing. n42-rs had the gap: it implemented (b) only on the future-Timeout path, so mxb7's rs 3 waited a full
+timer after entering view 300 by an embedded TC(299). gov5 and n42-26 state their behaviour, and change only if they
+have the same gap.
 Gate (v1.2): a mixed rerun of 5d shows six consecutive absent leaders cost ≤ 216 s at base 24 s. Today 5d's
 timeouts sum to 456 s; the recorded 464 s gap includes the block interval.
 
@@ -1282,6 +1290,21 @@ and with f members silent no QC forms. The view times out and the next leader ma
    Equality is not required: an identical block re-proposed in a later view of the tenure (F6, line 383) keeps
    its header, and so its hash and header view (n42-26, 2026-11-28); it is a new proposal with its own view and
    proposal signature, voted under the same rule.
+   Clarification (2026-11-29, n42-58 by delegation, from gov5's stack-leg finding): proposer binding. A vote on P
+   also requires `leader(header.view) == leader(P.view)`. B2 (seal) and B3 (coinbase) bind the block to
+   leader(header.view), so with this check the proposer built and sealed the block itself. The vote gate refuses
+   any other proposal (`not_proposer_block`). The vote side requires nothing stricter. The range
+   `justify.view < header.view <= P.view` is unchanged.
+   Leader side: a leader SHOULD re-propose only a block of its own current tenure (line 420 / F6), and MUST NOT
+   propose a block built or sealed by another member. Re-proposing its own block from an earlier rotation passes the
+   vote rule and is safe, because it extends the justify block.
+   Why: gov5 leaders adopted lower-hash sibling blocks built by other members ("sibling convergence",
+   worker.go:673-690), which put foreign-sealed blocks into proposals at heights 19, 108, 111, 113, 116, 117 and 121.
+   That breaks E6's proposer = leader(view) in substance.
+   Client table:
+   - gov5: CHANGE (fix/p1-own-proposal-only; main 3b28a1ef).
+   - n42-rs and n42-26: the leaders never adopt another member's block. The vote-side check is a v1.3 CHANGE if it
+     is a one-liner, otherwise v1.4.
 7. **E5 superseded.** E5's "reset on ... TC adoption" (line 325) is superseded by AM33: `c` resets on a
    CommitQC (Decide) and on a QC-based view jump only; a TC never resets it.
 8. **Serving locked blocks.** Line 449 "Servers serve committed blocks only" is narrowed: anchored range

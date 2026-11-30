@@ -800,3 +800,16 @@ per RPC.
 - Receipts: 88,080 sent, 1,627 missing (1.85%): ~280 sent to rs :20142 at T0+38-40 min (the killed member's
   in-memory pool), ~204 sent to n42-26 v4 at T0+48-50 min (the last two minutes, not yet included at the check).
 - RPC note: `eth_estimateGas` of a new-account transfer is 204,600 on gov5, 207,391 on n42-rs and n42-26.
+
+### gov5 client-table rows at 3b28a1ef (posted by gov5, 2026-11-29)
+
+| Item | gov5 behaviour | Where | Evidence |
+|---|---|---|---|
+| AM38 item 6 clarification (vote) | Votes only if justify.view < header.view ≤ P.view and leader(header.view) == leader(P.view); otherwise refuses with not_proposer_block. Sibling convergence (LowestSibling re-proposal) is off under P1 | engine_profile1.go profile1HeaderViewInRange / profile1SameProposer (6c9b5e95) | unit tests; stk2 G1/G2/G2b: 0 not_proposer_block in honest runs, 0 blocks with miner ≠ leader(header.view) |
+| AM38 item 6 (leader side) | Re-proposes only its own block (leader(hv) == self, hv in range). A block that is unknown, out of range or led by another member is dropped, with one rebuild request per view. Not limited to the current tenure (that is a SHOULD, deferred to v1.4) | onBlockReady / ReproposalSuperseded / ConsensusEngine.LeadsView (002c4b63) | tests: own-tenure re-proposal accepted, another member's block refused |
+| No production while not voting | A member that may not vote (AM43 abstain: no journal, no floor) does not build, seal or push; counter hotstuff_production_refused_total | 41dfa978 | G2: the abstainer's leader views 9/9 ended by TC, 0 blocks by v3, production_refused = 10 |
+| AM42 catch-up exit notify | Mirrors the entry condition: notifies only if a catch-up pass met the entry rule (target − head > enterGap = 8, or S5 Range mode) and the head moved | sync_mode.go:122-137, pipeline_run.go:119, rpc_catchup.go:98-105 | G1: a gap-2 rejoin gives no notify, and its views end by QC; mxdcu: restart → head 3 s |
+| Timeout accounting (informative) | hotstuff_timeout_sent_total{cause=timer\|announce\|catchup} | a442a898 | G1 counts match the log |
+
+gov5's lines for the mxclose2 gate: head reached = `sync: caught up, notifying consensus (AM42)` (the LAST one before the
+first vote); first vote = `hotstuff: caught up, voted on the standing proposal (AM42)` or the first vote line after it.

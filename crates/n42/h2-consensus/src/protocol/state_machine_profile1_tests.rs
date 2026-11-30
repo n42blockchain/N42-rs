@@ -737,3 +737,59 @@ fn a_deferred_vote_stands_when_the_block_extends_the_raised_lock() {
         assert_eq!(votes_for(&outputs(&mut rx), block), want, "{case}");
     }
 }
+
+/// A vote log whose vote writes can be made to fail.
+#[derive(Debug, Default)]
+struct FlakyLog {
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl crate::vote_log::VoteLogWriter for FlakyLog {
+    fn record_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ConsensusError::VoteLogFsync("disk full".into()));
+        }
+        Ok(())
+    }
+    fn record_commit_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.record_vote(0, _locked_qc)
+    }
+}
+
+/// v1.3.1 (gov5 7fd0e31f's class): a held vote whose log write fails when
+/// its hold is released is retried before the next event, for a follower's
+/// Round-1 vote (released by the check) and its commit vote (released by the
+/// own import). The release event does not come again, so without the retry
+/// the vote was lost for the view.
+#[test]
+fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
+    let block = B256::repeat_byte(0xF1);
+    let me = follower_of(&[1]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    let log = std::sync::Arc::new(FlakyLog::default());
+    e.vote_log = log.clone();
+    let poke = |e: &mut ConsensusEngine| {
+        // Any event: an unrelated block's import.
+        let _ = e.process_event(ConsensusEvent::BlockImported(B256::repeat_byte(0x99)));
+    };
+    // Round 1.
+    propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+    e.remember_parent(block, B256::repeat_byte(0x01));
+    log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = e.process_event(ConsensusEvent::BlockChecked(block));
+    assert_eq!(votes_for(&outputs(&mut rx), block), 0, "the write failed: no vote yet");
+    log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    poke(&mut e);
+    assert_eq!(votes_for(&outputs(&mut rx), block), 1, "retried on the next event");
+    // Round 2.
+    let qc = prepare_qc(&e, &sks, &vs, 1, block);
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 1, block_hash: block, qc })))
+        .expect("the PrepareQC");
+    e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+    log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = e.process_event(ConsensusEvent::BlockImported(block));
+    assert_eq!(commit_votes(&outputs(&mut rx)), 0, "the write failed: no commit vote yet");
+    log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    poke(&mut e);
+    assert_eq!(commit_votes(&outputs(&mut rx)), 1, "retried on the next event");
+}

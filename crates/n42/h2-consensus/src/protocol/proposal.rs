@@ -751,6 +751,11 @@ impl ConsensusEngine {
             .record_commit_vote(view, &lock)
             .inspect_err(|_| self.round_state.rollback_commit_vote(previous));
         let wrote = logged.is_ok();
+        if !wrote {
+            // The hold that released this vote is gone; retried before the
+            // next event (v1.3.1).
+            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::CommitVote(pqc.clone()));
+        }
         self.note_vote_log(logged)?;
         if wrote && self.vote_rules.commit_vote_needs_durable_block() {
             // AM35 E9 trigger T2 (fixed text, matched by the cross-client
@@ -819,6 +824,11 @@ impl ConsensusEngine {
             .vote_log
             .record_vote(view, &lock)
             .inspect_err(|_| self.round_state.rollback_vote(previous));
+        if logged.is_err() {
+            // A deferred vote's release event does not come again; retried
+            // before the next event (v1.3.1).
+            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::Round1Vote { view, block_hash });
+        }
         self.note_vote_log(logged)?;
 
         let leader = self.leader_index_for_view(view);

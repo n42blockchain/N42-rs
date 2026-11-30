@@ -401,12 +401,18 @@ pub(super) struct PendingProposal {
 }
 
 /// Leader work a failed vote-log write left undone (audit 2026-10 R2-C7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum VoteLogRetry {
     /// The proposal of this node's own block, aborted before anything went out.
     OwnBlock { view: ViewNumber, block_hash: B256, tx_root_hash: Option<B256> },
     /// The leader's own commit vote for the PrepareQC it formed.
     LeaderCommitVote { view: ViewNumber, block_hash: B256 },
+    /// A follower's Round-1 vote whose hold (check, import, header) was
+    /// released but whose log write failed (v1.3.1, gov5 7fd0e31f's class):
+    /// the release event does not come again, so the vote is retried here.
+    Round1Vote { view: ViewNumber, block_hash: B256 },
+    /// A follower's commit vote for this PrepareQC, likewise.
+    CommitVote(n42_h2_primitives::consensus::PrepareQC),
 }
 
 /// The HotStuff-2 consensus engine.
@@ -1647,6 +1653,22 @@ impl ConsensusEngine {
             {
                 self.cast_leader_commit_vote(view, block_hash)
                     .and_then(|_| self.try_form_commit_qc())
+            }
+            // The vote rules are applied again: the view, E7a (no vote after
+            // this node's Timeout), and, for a held proposal, the cast-time
+            // re-check (AM44 item 3).
+            VoteLogRetry::Round1Vote { view, block_hash }
+                if view == current_view
+                    && self.round_state.phase() != Phase::TimedOut
+                    && self.round_state.may_vote_in(view)
+                    && self.extends_justify(block_hash) =>
+            {
+                self.send_vote(view, block_hash)
+            }
+            VoteLogRetry::CommitVote(pqc)
+                if pqc.view == current_view && self.round_state.may_commit_vote_in(pqc.view) =>
+            {
+                self.process_prepare_qc(pqc)
             }
             _ => Ok(()),
         };

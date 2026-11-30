@@ -22,7 +22,7 @@ The tested binary is what deploys, as with every v1.3 merge. Record the sha256 o
 | n42-rs | main `40073678b` (= `36b3e67c8` + scripts/docs only: netfault proxy, docs) | `n42` | `0dd4ec6a2e23eb9135f595a344861c8e90ef75e33d7ff9af26acdfbc41ebc2f5` |
 | | `fix/bls-key-file` `856656152` (main `14ba879b3` + F-2; merge needs the owner's go) | `examples/h2_validator` (F-2: `--bls-key-file`; run in bkf1) | `d6c087746336926cfa1f0945b3bd8c841127c128ae89c0d9d62eb1b06a7931e7` |
 | | | `examples/h2_keygen` (writes key files 0600 at creation) | `8751d46c4038cb3e0695f8e3f84df969ce6ffe812c9775a0db5d7635946dd7e3` |
-| gov5 | main `82a4bba1` (= `91f054ad`, the matrix `8a6f44d9` + its secret-file check, + the QMDB twig-0 fix, 2.1) | `n42` | pending gov5's build record (the matrix ran `n42-main-8a6f44d9`, `223c3e9d…`) |
+| gov5 | v1.3.1c main `9d2c521a` (v1.3 + the QMDB twig-0 fix `82a4bba1`, 2.1, + v1.3.1 / AM44 G1-G8); the round-tested commit, **not gov5 main** (main moved on to `c9c022c3`: v1.4 unwind marks and the replay branch, not through a mixed round) | `n42` (`catchup/bin/n42-main-9d2c521a`; mixed round mxv131) | `981a96aee8d9ec321ce2cc2caf92a715082965774f8ff1233de03395007d6379` |
 | n42-26 | main `b549b3fa5` (= tested `ef7b0fc` + docs only) | `n42-node` (build `n42-node-c-ef7b0fc`) | `34a2f723f8784bb4edc9a5dde5b89f46d3eec5a8acfe3e46a4cb7e69eabffb4d` |
 
 The matrix ran `h2_validator` `5455a993…` (36b3e67c8). The F-2 build changes only how the validator reads its BLS
@@ -141,6 +141,10 @@ S2. Init a fresh execution-layer datadir from the G5 file (G4's commands, on the
 S3. Write each member's start command (below) with **the operator vote floor 0** (section 4). This is correct
     for every member: the genesis is new, so no key has signed anything on this chain (E10 binds the genesis
     hash; this holds also for a key that signed on the old chain or in the rehearsal).
+S3b. Every key file (BLS keys, node / network keys, keystore files, the JWT) is written under `umask 077`, and the
+    operator checks each mode (`stat -c '%a %U'`: `600` or `400`, owned by the process user) before the first start.
+    v1.3.1 binaries refuse a wider key file (gov5 9d2c521a, n42-26 #89, rs `--bls-key-file`); gov5's own control
+    script wrote network-keys at 0644 until 2026-11-30, which the new rule caught.
 S4. Create the JWT secret private: `(umask 077; openssl rand -hex 32 > jwt.hex)`. reth writes a missing
     `jwt.hex` and its `discovery-secret` with the process umask, so create the first yourself and
     `chmod 600 <el>/discovery-secret` after the first start (the EL's devp2p is unused, but the file is a key).

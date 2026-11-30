@@ -161,6 +161,17 @@ S4. Create the JWT secret private: `(umask 077; openssl rand -hex 32 > jwt.hex)`
     `jwt.hex` and its `discovery-secret` with the process umask, so create the first yourself and
     `chmod 600 <el>/discovery-secret` after the first start (the EL's devp2p is unused, but the file is a key).
 S5. The old chain keeps running throughout phase S.
+S6. **One validator key, one process, at every moment.** Never run a second process with a member's validator
+    key: no copy of its datadir, no rehearsal datadir started with the real key, no "quick check" beside the live
+    member. Before every start (C2, a restart, a move):
+  - the member's RPC, auth and p2p ports are free (`ss -ltnp | grep -E ':<port> '` prints nothing);
+  - no other process holds the key file or the datadir (`fuser -v <key file> <datadir>/*` or
+    `lsof +D <datadir>` prints nothing; and no process anywhere on the host or fleet was started with that key);
+  - if a key may have signed from anywhere else (a copy, a rehearsal with the real key, a host that was not
+    confirmed down), start that member with floor = fleet view + 2 (section 4), not floorless.
+S7. **Stop a node by its own pid.** Take the pid of the node process itself (`readlink /proc/<pid>/exe` names
+    the client binary), not `$!` of a `setsid`, `nohup`, `taskset` or shell wrapper: a signal to the wrapper can
+    leave the node running. After the stop, confirm the pid is gone and the ports are free.
 
 Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; bind validator RPCs to localhost):
 
@@ -223,7 +234,7 @@ C1. **T0 - 30 min: freeze the old chain's inputs, without stopping it.** Record 
     member's datadir, including the consensus journal directory.
 C2. **T0 to T0 + 20 s: start the five new members, in index order 0, 1, 2, 3, 4.** All five within one base
     timeout (24 s). The matrix rounds started their members at T0 + 0-10 s; a start before T0 was not run, so
-    do not start early. Per member, before the next:
+    do not start early. Check S6 for each member first. Per member, before the next:
   - the log shows the genesis hash of G4;
   - the log shows the floor: rs `vote floor 0`, gov5 and n42-26 their AM43 floor line;
   - the member runs its own key: rs refuses to start on a key that is not validator <i> of the set; for n42-26
@@ -349,6 +360,11 @@ floor is 0 (S3). Two rules on top of the general one below:
 - **A member that loses its consensus datadir after the start** gets a floor >= the highest view it may have
   voted in: take the fleet's current view from a live member's log or RPC and add 2 (AM43 rule 2's margin). The
   closing round's step 3 ran exactly this for all three clients (`docs/MIXED_PRODUCTION_STATUS.md`, mxclose2).
+- **A key that may have signed outside its journal** gets the same floor (fleet view + 2), even when its own
+  datadir is intact: the journal binds only what this process signed. The tr1 rehearsal (2026-11-30) hit it: a
+  copy of gov5 member 0's datadir, started to check C7, stayed up because the kill reached its `setsid` wrapper
+  and not the node. It sent Timeouts in views 163-212 with the member's key, which the original's journal (last
+  voted 162) did not hold. The original was restarted with floor 214. Hence S6 and S7.
 
 - **A restarted gov5 member may miss its first led view.** gov5's miner starts its block worker only after
   the first downloader-finished event plus a fixed 5 s sleep, and drops a build trigger that arrives before

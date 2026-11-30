@@ -63,14 +63,19 @@ K1. Each validator operator generates its BLS key with its own client's tool, on
     `validator-0.key` (the 32-byte secret, hex) with mode 0600, owned by that user, and `validators.json` (the
     public key; its `address` is a placeholder). `h2_validator --bls-key-file` refuses a key file with any
     group or other bit or another owner, so keep it that way (`chmod 600`, `chown <validator user>`).
-  - n42-26: no key tool; a raw 32-byte hex file from a CSPRNG, made private at creation, with the top nibble
-    cleared: `(umask 077; openssl rand -hex 32 | sed 's/^./0/' > bls.hex)`, owned by the validator's user. The
-    plain `openssl rand -hex 32` is NOT enough: about 55% of 256-bit values are at or above the BLS12-381 group
+  - n42-26: `n42-keygen bls --out <dir>/bls.hex` (prints `blsKey 0x…` for K4) and `n42-keygen p2p --out
+    <dir>/p2p.hex` (prints `peerId 12D3KooW…`), as the validator's user. The BLS secret is redrawn until n42-26's
+    own parser accepts it; files are created 0600 with create_new, an existing file is refused, the secret is
+    never printed; `n42-keygen bls-pubkey <file>` / `p2p-id <file>` read an existing file. **Open item blocking
+    K:** `n42-keygen` is on n42-26 branch feat/n42-keygen (`c1213df`), waiting for its owner's merge; its
+    sha256 is posted from the merge build. Fallback until then (no tool): a raw 32-byte hex file with the top
+    nibble cleared, `(umask 077; openssl rand -hex 32 | sed 's/^./0/' > bls.hex)`, and the public key from
+    `n42-keygen bls-pubkey` or rs's `h2_keygen --bls-public-key-file bls.hex`. The plain `openssl rand -hex 32`
+    is NOT enough: about 55% of 256-bit values are at or above the BLS12-381 group
     order r (`0x73ed…0001`), and n42-26 then exits with an invalid-key error (found in the tr1 rehearsal). Since
     v1.3.1 (`1e35881`, #89) n42-26 refuses a key file, keystore or password file that is not a regular file, has
     any group/other bit, or has another owner; `stat -c '%a %U' bls.hex` showing `600 <user>` stays as the
     pre-check. Use `N42_KEYSTORE_PASSWORD=@<path>` (that file 0600 too), never the password inline.
-    n42-26 has no tool that prints the public key K4 needs: use rs's `h2_keygen --bls-public-key` (below).
   - gov5 (v1.3.1c `9d2c521a`): `cmd/n42-blspool` (it prints its seed: treat its whole output as secret). The
     secret goes to `<d>/keystore/bls_<address>.key` (hex), mode 0600, owned by the validator's user; gov5
     refuses any other mode or owner.
@@ -78,10 +83,9 @@ K2. Each operator chooses the validator's **reward address** (the block coinbase
     the key of.
 K3. Each operator creates the libp2p node key and posts its peer id.
   - rs: a 32-byte secp256k1 key in a file (`--node-key <path>`), made as `(umask 077; openssl rand -hex 32 > node.key)`.
-    `h2_keygen --libp2p-peer-id "$(cat node.key)"` prints the id, and `h2_keygen --bls-public-key "$(cat bls.hex)"`
-    prints a BLS public key (for n42-26 too). Both take the secret as an argument, so it is visible in
-    `/proc/<pid>/cmdline` for the few milliseconds the process runs: run them once, on the member's own host, as
-    its user, with no other users logged in (or `/proc` mounted `hidepid=2`). A file-reading form is a v1.4 item.
+    `h2_keygen --libp2p-peer-id-file node.key` prints the id (rs main `a328a0100`; `-` reads stdin). The file must
+    be 0600; the secret never reaches a command line. Do not use the older `--libp2p-peer-id <hex>` /
+    `--bls-public-key <hex>` forms: they put the secret in `/proc/<pid>/cmdline` (they print a WARN).
   - gov5: `<d>/network-keys` (hex secp256k1), mode 0600 and owned by the validator's user (refused
     otherwise); `cmd/peerid` prints the id.
   - n42-26: a raw 32-byte hex file made like its BLS key, passed as `N42_P2P_KEY=@<file>`.

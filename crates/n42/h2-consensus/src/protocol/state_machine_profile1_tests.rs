@@ -603,3 +603,193 @@ fn a_prepare_qc_for_a_block_whose_proposal_was_refused_asks_for_its_import() {
         .expect("the PrepareQC");
     assert_eq!(execute_asks(&outputs(&mut rx), s), 0, "no second ask");
 }
+
+/// v1.3.1 R3 (AM44): a deferred Round-1 vote re-checks the safe-to-vote rule
+/// when it is cast. The proposal's justify (genesis, view 0) was safe when it
+/// arrived; a QC of view 1 adopted into the lock while the block was still
+/// being checked makes it unsafe, and the check then casts nothing. Without
+/// the raised lock the same check votes.
+#[test]
+fn a_deferred_vote_rechecks_the_lock_when_it_is_cast() {
+    let block = B256::repeat_byte(0xA7);
+    let me = follower_of(&[1]);
+    for raise in [false, true] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+        assert_eq!(votes_for(&outputs(&mut rx), block), 0, "deferred until the check");
+        if raise {
+            let higher = prepare_qc(&e, &sks, &vs, 1, B256::repeat_byte(0xA8));
+            e.round_state.update_locked_qc(&higher);
+            assert_eq!(e.round_state.locked_qc().view, 1);
+        }
+        e.remember_parent(block, B256::repeat_byte(0x01));
+        e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+        let want = usize::from(!raise);
+        assert_eq!(votes_for(&outputs(&mut rx), block), want, "lock raised {raise}");
+    }
+}
+
+/// v1.3.1 R4(a), AM38 item 1: a verified QC from any message raises the lock,
+/// late or refused. A node in view 10 with the genesis lock is handed a QC of
+/// view 5 on each path that used to drop it; each raises the lock to 5. A QC
+/// that does not verify (its view rewritten) raises nothing.
+#[test]
+fn late_and_refused_messages_still_raise_the_lock_with_their_verified_qcs() {
+    use n42_h2_primitives::consensus::{Decide, NewView, TimeoutCertificate, TimeoutMessage};
+    let block = B256::repeat_byte(0xB5);
+    let me = follower_of(&[1, 6, 7, 10]);
+    let cases = ["late Decide", "late NewView", "late PrepareQC", "late Proposal justify",
+        "late Proposal prepare_qc", "Timeout with a bad sender signature", "AM38-i6-refused Proposal", "forged QC"];
+    let mut wrong = Vec::new();
+    for case in cases {
+        let (mut e, sks, vs, _rx) = engine(me, true, VoteRules::PROFILE1);
+        e.advance_to_view(10).expect("view 10");
+        let qc = prepare_qc(&e, &sks, &vs, 5, block);
+        let msg = match case {
+            "late Decide" => ConsensusMessage::Decide(Decide { view: 5, block_hash: block, commit_qc: qc.clone(), validator_changes_hash: B256::ZERO }),
+            "late NewView" => ConsensusMessage::NewView(NewView {
+                view: 6,
+                timeout_cert: TimeoutCertificate { view: 5, aggregate_signature: qc.aggregate_signature.clone(), signers: qc.signers.clone(), high_qc: qc.clone() },
+                leader: 0,
+                signature: qc.aggregate_signature.clone(),
+            }),
+            "late PrepareQC" => ConsensusMessage::PrepareQC(PrepareQC { view: 5, block_hash: block, qc: qc.clone() }),
+            "late Proposal justify" => ConsensusMessage::Proposal(proposal(&e, &sks, 6, B256::repeat_byte(0xB6), qc.clone())),
+            "late Proposal prepare_qc" => {
+                let mut p = proposal(&e, &sks, 7, B256::repeat_byte(0xB7), QuorumCertificate::genesis());
+                p.prepare_qc = Some(qc.clone());
+                ConsensusMessage::Proposal(p)
+            }
+            "Timeout with a bad sender signature" => ConsensusMessage::Timeout(TimeoutMessage {
+                view: 10,
+                high_qc: qc.clone(),
+                sender: (me + 1) % 4,
+                signature: sks[me as usize].sign(&e.signing_profile.timeout_message(10)),
+            }),
+            "AM38-i6-refused Proposal" => {
+                let b = B256::repeat_byte(0xBA);
+                e.remember_header_view(b, 3); // header view 3 is outside (5, 10]
+                ConsensusMessage::Proposal(proposal(&e, &sks, 10, b, qc.clone()))
+            }
+            _ => {
+                let mut forged = qc.clone();
+                forged.view = 6;
+                ConsensusMessage::PrepareQC(PrepareQC { view: 6, block_hash: block, qc: forged })
+            }
+        };
+        let _ = e.process_event(ConsensusEvent::Message(msg));
+        let want = if case == "forged QC" { 0 } else { 5 };
+        if e.round_state.locked_qc().view != want {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "the lock is wrong after: {wrong:?}");
+}
+
+/// v1.3.1 R4(d): a relayed repeat of the pending proposal, carrying another
+/// genuine QC as its justify (the proposer's signature does not cover it),
+/// does not replace the stored justify: the deferred vote still goes out when
+/// the block's check arrives.
+#[test]
+fn a_relayed_repeat_does_not_overwrite_the_pending_justify() {
+    let block = B256::repeat_byte(0xD1);
+    let parent = B256::repeat_byte(0xD0);
+    let me = follower_of(&[3]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(3).expect("view 3");
+    let honest = prepare_qc(&e, &sks, &vs, 2, parent);
+    propose(&mut e, &sks, 3, block, honest).expect("the proposal");
+    // The repeat: the same signed (view, block), a genuine QC of view 2 for another block.
+    let other = prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0xDE));
+    propose(&mut e, &sks, 3, block, other).expect("the repeat");
+    let pending = e.pending_proposal.as_ref().expect("still pending");
+    assert_eq!(pending.justify_block, parent, "the first justify is kept");
+    e.remember_parent(block, parent);
+    e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+    assert_eq!(votes_for(&outputs(&mut rx), block), 1, "the deferred vote goes out");
+}
+
+/// v1.3.1 R3, AM44 item 3's extends clause (gov5 vector v6_round2_gate): the
+/// block's own PrepareQC arrives before its check and moves the lock onto the
+/// very block being voted; a lock on the justify block certified again in a
+/// later view is the same case. Both still vote at cast time; a lock on an
+/// unrelated block still refuses (rank rule).
+#[test]
+fn a_deferred_vote_stands_when_the_block_extends_the_raised_lock() {
+    let parent = B256::repeat_byte(0xE0);
+    let block = B256::repeat_byte(0xE1);
+    let me = follower_of(&[3]);
+    for case in ["own PrepareQC", "justify block re-certified", "unrelated lock"] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        e.advance_to_view(3).expect("view 3");
+        let justify = prepare_qc(&e, &sks, &vs, 1, parent);
+        propose(&mut e, &sks, 3, block, justify).expect("the proposal");
+        assert_eq!(votes_for(&outputs(&mut rx), block), 0, "{case}: deferred");
+        let lock = match case {
+            "own PrepareQC" => prepare_qc(&e, &sks, &vs, 3, block),
+            "justify block re-certified" => prepare_qc(&e, &sks, &vs, 2, parent),
+            _ => prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0xEF)),
+        };
+        e.round_state.update_locked_qc(&lock);
+        e.remember_parent(block, parent);
+        e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+        let want = usize::from(case != "unrelated lock");
+        assert_eq!(votes_for(&outputs(&mut rx), block), want, "{case}");
+    }
+}
+
+/// A vote log whose vote writes can be made to fail.
+#[derive(Debug, Default)]
+struct FlakyLog {
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl crate::vote_log::VoteLogWriter for FlakyLog {
+    fn record_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ConsensusError::VoteLogFsync("disk full".into()));
+        }
+        Ok(())
+    }
+    fn record_commit_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.record_vote(0, _locked_qc)
+    }
+}
+
+/// v1.3.1 (gov5 7fd0e31f's class): a held vote whose log write fails when
+/// its hold is released is retried before the next event, for a follower's
+/// Round-1 vote (released by the check) and its commit vote (released by the
+/// own import). The release event does not come again, so without the retry
+/// the vote was lost for the view.
+#[test]
+fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
+    let block = B256::repeat_byte(0xF1);
+    let me = follower_of(&[1]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    let log = std::sync::Arc::new(FlakyLog::default());
+    e.vote_log = log.clone();
+    let poke = |e: &mut ConsensusEngine| {
+        // Any event: an unrelated block's import.
+        let _ = e.process_event(ConsensusEvent::BlockImported(B256::repeat_byte(0x99)));
+    };
+    // Round 1.
+    propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+    e.remember_parent(block, B256::repeat_byte(0x01));
+    log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = e.process_event(ConsensusEvent::BlockChecked(block));
+    assert_eq!(votes_for(&outputs(&mut rx), block), 0, "the write failed: no vote yet");
+    log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    poke(&mut e);
+    assert_eq!(votes_for(&outputs(&mut rx), block), 1, "retried on the next event");
+    // Round 2.
+    let qc = prepare_qc(&e, &sks, &vs, 1, block);
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 1, block_hash: block, qc })))
+        .expect("the PrepareQC");
+    e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+    log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = e.process_event(ConsensusEvent::BlockImported(block));
+    assert_eq!(commit_votes(&outputs(&mut rx)), 0, "the write failed: no commit vote yet");
+    log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    poke(&mut e);
+    assert_eq!(commit_votes(&outputs(&mut rx)), 1, "retried on the next event");
+}

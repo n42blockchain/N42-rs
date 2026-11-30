@@ -821,6 +821,9 @@ DEFERRED to v1.4 (no code now):
   n42-26 and gov5 use max-of-20; pin it across clients or drop it); gov5 (b) queue passive applies during
   a leader build; gov5 deferred-executor cleanup and clearing importedBlocks on unwind; the source of the
   empty snappy frame seen at a proxy release.
+- Added 2026-11-30 (v1.3.1 review, n42-58): sign the justify in the proposal (AM44 item 3's residual: a relayer
+  racing the leader's copy can still attach another valid QC and cost the view; a wire change, so v1.4 /
+  Profile 2); cache failed aggregate checks, to bound the BLS cost of junk QCs above the lock.
 - Added 2026-11-30 (testnet plan, n42-58): AM43 outside Profile 1 -- decide whether legacy mode abstains too
   (rs and gov5 abstain on a fresh datadir in every mode; n42-26 only under Profile 1, a fresh legacy datadir
   votes at floor 0), and unify the operator floor's name (rs/gov5 `--consensus.vote-floor`, n42-26

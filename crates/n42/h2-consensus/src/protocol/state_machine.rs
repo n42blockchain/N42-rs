@@ -401,12 +401,18 @@ pub(super) struct PendingProposal {
 }
 
 /// Leader work a failed vote-log write left undone (audit 2026-10 R2-C7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum VoteLogRetry {
     /// The proposal of this node's own block, aborted before anything went out.
     OwnBlock { view: ViewNumber, block_hash: B256, tx_root_hash: Option<B256> },
     /// The leader's own commit vote for the PrepareQC it formed.
     LeaderCommitVote { view: ViewNumber, block_hash: B256 },
+    /// A follower's Round-1 vote whose hold (check, import, header) was
+    /// released but whose log write failed (v1.3.1, gov5 7fd0e31f's class):
+    /// the release event does not come again, so the vote is retried here.
+    Round1Vote { view: ViewNumber, block_hash: B256 },
+    /// A follower's commit vote for this PrepareQC, likewise.
+    CommitVote(n42_h2_primitives::consensus::PrepareQC),
 }
 
 /// The HotStuff-2 consensus engine.
@@ -1648,6 +1654,22 @@ impl ConsensusEngine {
                 self.cast_leader_commit_vote(view, block_hash)
                     .and_then(|_| self.try_form_commit_qc())
             }
+            // The vote rules are applied again: the view, E7a (no vote after
+            // this node's Timeout), and, for a held proposal, the cast-time
+            // re-check (AM44 item 3).
+            VoteLogRetry::Round1Vote { view, block_hash }
+                if view == current_view
+                    && self.round_state.phase() != Phase::TimedOut
+                    && self.round_state.may_vote_in(view)
+                    && self.extends_justify(block_hash) =>
+            {
+                self.send_vote(view, block_hash)
+            }
+            VoteLogRetry::CommitVote(pqc)
+                if pqc.view == current_view && self.round_state.may_commit_vote_in(pqc.view) =>
+            {
+                self.process_prepare_qc(pqc)
+            }
             _ => Ok(()),
         };
         self.vote_log_retrying = false;
@@ -1813,6 +1835,21 @@ impl ConsensusEngine {
         });
         if let Some(view) = stale_msg_view {
             // edition-2021: N42-26 writes this as a let-chain.
+            // AM38 item 1 (v1.3.1 R4a): a late message's QCs still raise the
+            // lock. A QC authenticates itself, whoever relays it; verified only
+            // when it is above the lock, so stale relays cost no BLS work.
+            match msg {
+                ConsensusMessage::PrepareQC(ref pqc) => {
+                    self.adopt_qc(&pqc.qc);
+                }
+                ConsensusMessage::Proposal(ref proposal) => {
+                    self.adopt_qc(&proposal.justify_qc);
+                    if let Some(ref piggybacked) = proposal.prepare_qc {
+                        self.adopt_qc(piggybacked);
+                    }
+                }
+                _ => {}
+            }
             if let ConsensusMessage::Proposal(ref proposal) = msg {
                 // A second proposal of a closed view (E15), whatever else it is.
                 self.note_late_proposal(proposal)?;
@@ -3654,6 +3691,77 @@ mod tests {
         ));
     }
 
+    /// A vote log whose view record (AM38 item 9) can be made to fail.
+    #[derive(Debug, Default)]
+    struct ViewLog {
+        fail_view: std::sync::atomic::AtomicBool,
+        views: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl crate::vote_log::VoteLogWriter for ViewLog {
+        fn record_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_commit_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_view(&self, view: u64) -> ConsensusResult<()> {
+            if self.fail_view.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ConsensusError::VoteLogFsync("disk full".into()));
+            }
+            self.views.lock().expect("views").push(view);
+            Ok(())
+        }
+    }
+
+    /// v1.3.1 R2 (AM38 item 9, AM44): the leader of the view a TC leads to
+    /// sends its NewView only once that view is journalled. With the view
+    /// write failing it stays where it is and sends nothing; when the write
+    /// succeeds the NewView goes out and the journal holds the view.
+    #[test]
+    fn the_new_view_goes_out_only_after_the_view_is_journalled() {
+        use crate::protocol::quorum::timeout_signing_message;
+        let (probe, sks, vs, _) = make_engine(4, 0);
+        let next = probe.view_after_tc(1);
+        let me = probe.leader_index_for_view(next);
+        let (tx, mut rx) = mpsc::channel(1024);
+        let log = std::sync::Arc::new(ViewLog::default());
+        let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
+            me,
+            sks[me as usize].clone(),
+            EpochManager::new(vs.clone()),
+            60_000,
+            120_000,
+            tx,
+            log.clone(),
+        );
+        let fill = |engine: &mut ConsensusEngine| {
+            let mut collector = TimeoutCollector::new(1, 4);
+            for signer in [0u32, 1, 2, 3] {
+                collector
+                    .add_verified_timeout(signer, sks[signer as usize].sign(&timeout_signing_message(1)), QuorumCertificate::genesis())
+                    .expect("a timeout");
+            }
+            engine.timeout_collector = Some(collector);
+        };
+        let new_views = |rx: &mut mpsc::Receiver<EngineOutput>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|o| matches!(o, EngineOutput::BroadcastMessage(ConsensusMessage::NewView(_))))
+                .count()
+        };
+        log.fail_view.store(true, std::sync::atomic::Ordering::Relaxed);
+        fill(&mut engine);
+        assert!(engine.try_form_tc_and_advance(1, next).is_err(), "the view write failed");
+        assert_eq!(new_views(&mut rx), 0, "no NewView for a view that is not journalled");
+        assert_eq!(engine.current_view(), 1, "and the node stays in its view");
+        log.fail_view.store(false, std::sync::atomic::Ordering::Relaxed);
+        fill(&mut engine);
+        engine.try_form_tc_and_advance(1, next).expect("the TC advances");
+        assert_eq!(new_views(&mut rx), 1, "the NewView goes out once the view is journalled");
+        assert_eq!(log.views.lock().expect("views").last(), Some(&next));
+        assert_eq!(engine.current_view(), next);
+    }
+
     #[test]
     fn test_engine_block_ready_non_leader() {
         let (mut engine, _, _, _rx) = make_engine(4, 0);
@@ -4156,6 +4264,52 @@ mod tests {
         assert!(again.is_empty(), "a repeat produces nothing: {again:?}");
         engine.on_timeout().expect("still timed out");
         assert_eq!(engine.consecutive_timeouts(), timeouts, "the repeat timeout is not a new one");
+    }
+
+    /// v1.3.1 R1: a FIRST proposal (none taken before) that arrives after
+    /// this node timed out of the view, and a PrepareQC after it, leave the
+    /// view timed out. The next timer fire is a repeat: the AM33 timeout
+    /// group is not counted again. The PrepareQC's QC still goes into the
+    /// lock (AM38 item 1).
+    #[test]
+    fn a_late_first_proposal_or_prepare_qc_does_not_un_time_out_the_view() {
+        use crate::protocol::quorum::{VoteCollector, signing_message};
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let view = 1u64;
+        let block_hash = B256::repeat_byte(0xE9);
+        engine.on_timeout().expect("timed out before any proposal");
+        let timeouts = engine.consecutive_timeouts();
+        assert_eq!(engine.current_phase(), Phase::TimedOut);
+        let prop_msg = crate::protocol::quorum::proposal_signing_message(view, &block_hash, &None);
+        let proposal = n42_h2_primitives::consensus::Proposal {
+            view,
+            block_hash,
+            justify_qc: QuorumCertificate::genesis(),
+            proposer: 1,
+            signature: sks[1].sign(&prop_msg),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+        let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal)));
+        assert_eq!(engine.current_phase(), Phase::TimedOut, "a late first proposal keeps the view timed out");
+        let out: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !out.iter().any(|o| matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_)))),
+            "and no vote goes out (E7a): {out:?}"
+        );
+        let mut collector = VoteCollector::new(view, block_hash, vs.len());
+        for i in 1..4u32 {
+            collector.add_vote(i, sks[i as usize].sign(&signing_message(view, &block_hash))).unwrap();
+        }
+        let qc = collector.build_qc(&vs).unwrap();
+        let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+            n42_h2_primitives::consensus::PrepareQC { view, block_hash, qc },
+        )));
+        assert_eq!(engine.current_phase(), Phase::TimedOut, "a late PrepareQC keeps it timed out too");
+        assert_eq!(engine.locked_qc().view, view, "but its QC is adopted into the lock");
+        engine.on_timeout().expect("the timer fires again");
+        assert_eq!(engine.consecutive_timeouts(), timeouts, "a repeat, not a second first timeout");
     }
 
     /// Audit 2026-10 R2-C4: A-3 for the leader's own proposal. A peer that

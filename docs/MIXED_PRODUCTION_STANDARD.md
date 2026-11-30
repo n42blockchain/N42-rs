@@ -1608,7 +1608,7 @@ Rule:
    only on the certificate, as it always does; v1.3 adds no rule that enters a view on Timeouts alone. The rate limit
    keeps it from becoming an amplifier. It gates no pass criterion, because only n42-rs implements it.
    Amended by AM44 item 4: no rule enters a view on fewer than f+1 Timeouts; AM33(b)'s f+1 join is the only entry on
-   Timeouts alone, and every other entry is on a certificate.
+   Timeouts alone (it enters a later view v and times it out at once), and every other entry is on a certificate.
 
 AM42 transport (decided 2026-11-29 by n42-58 by delegation, option (i); DEFERRED to v1.4 by the scope freeze, no
 code in v1.3): **`/rpc/consensus_msg/1/ssz_snappy`**, an
@@ -1743,13 +1743,16 @@ change.
    same proposal (same view, block and signed commitment) never replaces the justify stored for the pending vote:
    the proposer's signature does not cover the justify, so a relay could otherwise substitute another genuine QC and
    withhold the vote (n42-rs R4d; gov5 G3).
-4. **View entry (AM42 item 6 amended).** No rule enters a view on fewer than f+1 Timeouts. AM33(b)'s f+1 join is the
-   only entry on Timeouts alone; every other entry is on a certificate (QC, TC, CommitQC).
+4. **View entry (AM42 item 6 amended).** No rule enters a view on fewer than f+1 Timeouts. AM33(b) is the only entry
+   on Timeouts alone: on f+1 valid Timeouts for a view v ≥ current, a node enters v if v > current, and times out v
+   at once. Whether it first processes proposals it has buffered for v is left to the client; either order is safe,
+   because a vote in v still needs the vote rule (item 3, AM38 item 6), and E7a forbids any vote after its own
+   Timeout for v. Every other entry is on a certificate (QC, TC, CommitQC).
 5. **No skip switches on Profile 1 (MUST; A13, AM19).** A Profile-1 binary refuses at start-up any environment
    variable or flag that would let a vote go out without this node's own re-execution of the block, or would make a
    block head without the anchor the sync standard requires. Known cases: n42-rs `N42_SYNC_ANCHOR=off|observe`
    (refused since v1.3: `profile1::FORBIDDEN_ENV`), `N42_VOTE_BEFORE_IMPORT`, `N42_VOTE_BEFORE_SLOT`; n42-26
-   `N42_SHARED_EXECUTION`. A switch a client adds later is refused on Profile 1 from the day it is added.
+   `N42_SHARED_EXECUTION`; the list stays open (gov5 G7 and n42-26 add theirs). A switch a client adds later is refused on Profile 1 from the day it is added.
 6. **A validator keeps a datadir (MUST; AM35).** A Profile-1 validator that casts votes refuses to start without the
    durable store its AM35 journal and AM38 item 9 restart state live in. Reporting a block durable without a write
    is not allowed on Profile 1. An observer that casts no vote is exempt.

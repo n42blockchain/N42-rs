@@ -20,12 +20,14 @@ The tested binary is what deploys, as with every v1.3 merge. Record the sha256 o
 | Client | Commit | Binary that ran the matrix | sha256 |
 |---|---|---|---|
 | n42-rs | main `40073678b` (= `36b3e67c8` + scripts/docs only: netfault proxy, docs) | `n42` | `0dd4ec6a2e23eb9135f595a344861c8e90ef75e33d7ff9af26acdfbc41ebc2f5` |
-| | | `examples/h2_validator` | `5455a993fecca9bc4ff90f7a33c360b286596a1a838e39ecf2b1d9fcf2ffd0cb` |
-| | | `examples/h2_keygen` | `0b1441b85e4adae931506b0a9cb050fa561f326eb2653c1ed725fa0a94f0e53c` |
-| gov5 | main `8a6f44d9` | `n42` (gov5 build `n42-main-8a6f44d9`) | `223c3e9d960e6cc7faf336ca6012bb6f62c01663708f260661854b141bb387b6` |
+| | `fix/bls-key-file` `856656152` (main `14ba879b3` + F-2; merge needs the owner's go) | `examples/h2_validator` (F-2: `--bls-key-file`; run in bkf1) | `d6c087746336926cfa1f0945b3bd8c841127c128ae89c0d9d62eb1b06a7931e7` |
+| | | `examples/h2_keygen` (writes key files 0600 at creation) | `8751d46c4038cb3e0695f8e3f84df969ce6ffe812c9775a0db5d7635946dd7e3` |
+| gov5 | main `91f054ad` (= the matrix `8a6f44d9` + its secret-file check) | `n42` | pending gov5's build record (the matrix ran `n42-main-8a6f44d9`, `223c3e9d…`) |
 | n42-26 | main `b549b3fa5` (= tested `ef7b0fc` + docs only) | `n42-node` (build `n42-node-c-ef7b0fc`) | `34a2f723f8784bb4edc9a5dde5b89f46d3eec5a8acfe3e46a4cb7e69eabffb4d` |
 
-The rs binaries are a release build: the AM41 injectors (`--test-equivocate`, the netfault hooks) are compiled
+The matrix ran `h2_validator` `5455a993…` (36b3e67c8). The F-2 build changes only how the validator reads its BLS
+secret (no wire byte, no consensus rule), so it was checked by a single-client round (bkf1: five rs members
+started from key files) instead of a mixed one; `n42` is the matrix binary unchanged. The rs binaries are a release build: the AM41 injectors (`--test-equivocate`, the netfault hooks) are compiled
 out and the binary refuses a genesis without the AM39 digest.
 
 ### 1.2 Layout
@@ -57,15 +59,24 @@ Times are relative to T0, the genesis timestamp. Every step has a check; do not 
 
 K1. Each validator operator generates its BLS key with its own client's tool, on the host that will run it.
     The secret never leaves that host.
-  - rs: `h2_keygen --count 1 --out-dir <dir>`. It writes `validator-0.key` (the 32-byte secret, hex) and
-    `validators.json` (the public key; its `address` is a placeholder).
-  - gov5 and n42-26: each client's own key tool (each client names it in its column of the operator sheet).
+  - rs: `h2_keygen --count 1 --out-dir <dir>`, run as the user the validator will run as. It creates
+    `validator-0.key` (the 32-byte secret, hex) with mode 0600, owned by that user, and `validators.json` (the
+    public key; its `address` is a placeholder). `h2_validator --bls-key-file` refuses a key file with any
+    group or other bit or another owner, so keep it that way (`chmod 600`, `chown <validator user>`).
+  - n42-26: no key tool; a raw 32-byte hex file from a CSPRNG, made private at creation:
+    `(umask 077; openssl rand -hex 32 > bls.hex)`, owned by the validator's user. n42-26 has no permission
+    check of its own yet, so the operator checks `stat -c '%a %U' bls.hex` shows `600 <user>`.
+  - gov5 (main `91f054ad`): `cmd/n42-blspool` (it prints its seed: treat its whole output as secret). The
+    secret goes to `<d>/keystore/bls_<address>.key` (hex), mode 0600, owned by the validator's user; gov5
+    refuses any other mode or owner.
 K2. Each operator chooses the validator's **reward address** (the block coinbase): an account the operator holds
     the key of.
 K3. Each operator creates the libp2p node key and posts its peer id.
   - rs: a 32-byte secp256k1 key in a file (`--node-key <path>`). `h2_keygen --libp2p-peer-id <hex>` prints the id.
-  - gov5: the `network-keys` file in its datadir.
-  - n42-26: `N42_P2P_KEY`.
+  - gov5: `<d>/network-keys` (hex secp256k1), mode 0600 and owned by the validator's user (refused
+    otherwise); `cmd/peerid` prints the id.
+  - n42-26: a raw 32-byte hex file made like its BLS key, passed as `N42_P2P_KEY=@<file>`.
+  Every key file is mode 0600 and owned by the member's user.
 K4. Each operator posts, for its member: index, `address`, `blsKey` (48-byte public key), peer id, and the
     host:port others dial. Nothing secret.
 K5. The owner chooses the **faucet address**, whose key the owner holds. The standard's faucet
@@ -126,7 +137,10 @@ S2. Init a fresh execution-layer datadir from the G5 file (G4's commands, on the
 S3. Write each member's start command (below) with **the operator vote floor 0** (section 4). This is correct
     for every member: the genesis is new, so no key has signed anything on this chain (E10 binds the genesis
     hash; this holds also for a key that signed on the old chain or in the rehearsal).
-S4. The old chain keeps running throughout phase S.
+S4. Create the JWT secret private: `(umask 077; openssl rand -hex 32 > jwt.hex)`. reth writes a missing
+    `jwt.hex` and its `discovery-secret` with the process umask, so create the first yourself and
+    `chmod 600 <el>/discovery-secret` after the first start (the EL's devp2p is unused, but the file is a key).
+S5. The old chain keeps running throughout phase S.
 
 Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; bind validator RPCs to localhost):
 
@@ -137,28 +151,41 @@ Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; b
         --http --http.addr 127.0.0.1 --http.port <rpc> --http.api eth,net,web3,txpool \
         --port <p2p-el> --disable-discovery --max-inbound-peers 0 --max-outbound-peers 0 --disable-tx-gossip
       h2_validator --datadir <consensus> --chain genesis-testnet-1144.json --index <i> \
-        --bls-key <secret hex> --node-key <node.key> \
+        --bls-key-file <validator-0.key> --node-key <node.key> \
         --el http://127.0.0.1:<auth> --el-rpc http://127.0.0.1:<rpc> --jwt <jwt.hex> \
         --listen /ip4/0.0.0.0/tcp/<p2p> --propose --peer <multiaddr of every other member> \
         --consensus.vote-floor 0
 
-  `--bls-key` takes the secret on the command line, where `/proc/<pid>/cmdline` shows it to every local user.
-  Run each rs validator under its own user on a host no one else logs into, or mount `/proc` with `hidepid=2`.
-  (A key-file option is a follow-up, F-2.)
+  Never use `--bls-key <hex>` on the testnet: it puts the secret on the command line, where
+  `/proc/<pid>/cmdline` shows it to every local user (the validator prints a WARN when it is used). Pass
+  `--node-key` as a path too, never as a literal. Defence in depth: one user per validator, and `/proc`
+  mounted with `hidepid=2` on shared hosts.
 - **gov5**: `n42 --chain private --profile n42 --data.dir <d> --engine.miner --engine.etherbase <address>
   --p2p.no-discovery --p2p.tcp-port <p2p> --p2p.peer <multiaddr> … --http --http.addr 127.0.0.1 …
   --consensus.vote-floor 0`, BLS secret in `<d>/keystore/bls_<address>.key` (mode 0600), node key in
   `<d>/network-keys`. The follower for public RPC and the explorer: the same without `--engine.miner`, the
   keystore and the floor.
-- **n42-26**: `n42-node node --chain genesis-testnet-1144.json --datadir <reth> --disable-discovery …
-  --http --http.addr 127.0.0.1 …` with `N42_VALIDATOR_KEY=<secret>`, `N42_P2P_KEY=<key>`,
-  `N42_TRUSTED_PEERS=<multiaddrs>`, `N42_DATA_DIR=<consensus>`, `N42_CONSENSUS_PORT=<p2p>`,
-  `N42_ENABLE_MDNS=0`, `N42_ENABLE_DHT=0`, `N42_CONSENSUS_VOTE_FLOOR=0`.
+- **n42-26** (confirmed by n42-26, main b549b3f):
 
-gov5 and n42-26 confirm their production flags in their columns of the operator sheet (O-6). The flags above
-are the ones their matrix runners used, minus test-only ports.
+      n42-node node --chain genesis-testnet-1144.json --datadir <dir>/reth --disable-discovery \
+        --addr <ip> --port <p2p> --max-inbound-peers 0 --max-outbound-peers 0 \
+        --http --http.addr 127.0.0.1 --http.port <rpc> --authrpc.addr 127.0.0.1 --authrpc.port <auth> \
+        --ipcdisable --color never
+
+  with `N42_VALIDATOR_KEY=@<bls.hex>` (or `N42_KEYSTORE_PATH` + `N42_KEYSTORE_PASSWORD`), `N42_P2P_KEY=@<p2p.hex>`,
+  `N42_TRUSTED_PEERS=<multiaddrs>`, `N42_DATA_DIR=<consensus>`, `N42_CONSENSUS_PORT=<p2p>`, `N42_ENABLE_MDNS=0`,
+  `N42_ENABLE_DHT=0`, `N42_CONSENSUS_VOTE_FLOOR=0`; `N42_ADMIN_TOKEN` optional. Secrets only in the `@file`
+  form, never inline hex. `--engine.persistence-threshold 0` ran in the matrix but is not required.
+  **Without a configured key n42-26 does not refuse to start:** it takes a random key and runs as a non-voting
+  joiner. C2 checks for this.
+
+gov5 (main `91f054ad`, confirmed): `n42 --chain private --profile n42 --data.dir <d> --engine.miner
+--engine.etherbase <address>` plus the p2p and http flags above; a fresh datadir needs `--consensus.vote-floor`.
+The faucet service's key goes in by `--dev.txgen.key-file <path>`, not on the command line.
 
 ### Phase C: cutover (needs the owner's go)
+
+Precondition: every row of 2.1 passes.
 
 C1. **T0 - 30 min: freeze the old chain's inputs, without stopping it.** Record its genesis sha256, each
     member's binary and commit, and the head (number, hash, state root). Take a reflink or copy backup of every
@@ -168,6 +195,9 @@ C2. **T0 to T0 + 20 s: start the five new members, in index order 0, 1, 2, 3, 4.
     do not start early. Per member, before the next:
   - the log shows the genesis hash of G4;
   - the log shows the floor: rs `vote floor 0`, gov5 and n42-26 their AM43 floor line;
+  - the member runs its own key: rs refuses to start on a key that is not validator <i> of the set; for n42-26
+    the start log names its genesis-set index or BLS public key (a random-key joiner names none: stop it);
+  - rs: no `WARN: --bls-key` line;
   - no `journal missing, no floor source, abstaining` line (that means the floor was not passed: stop, add it,
     start again);
   - at least one peer connected.
@@ -201,6 +231,30 @@ C7. Remove the vote-floor setting from every new member's start command (rs `--c
 **What users lose:** history, balances, nonces and contracts are on the old chain only (frozen archive). On the
 new chain block numbers start at 0, and the chain id changes, so EIP-155 transactions signed for the old id are
 invalid and contracts that stored the old chain id or a domain separator (EIP-712) must be redeployed.
+
+### 2.1 Risk: QMDB restart once twig 0 is full (blocks the cutover)
+
+Found by gov5 (2026-11-30): a gov5 P1 node cannot restart after a clean SIGTERM once QMDB twig 0 is full
+(`qmdb: twig metadata inconsistent (stored root does not match leafRoot+bits)`), on all four nodes and on
+`8a6f44d9` too. The trigger was a genesis with 2,762 alloc accounts, run to height 13 and stopped. Every v1.3
+mixed round used an 8-account genesis and was never stopped after a twig filled, so the matrix did not see it.
+The testnet genesis has the standard alloc, but its twig 0 fills within minutes of load, and any restart after
+that hits the same path.
+
+**No cutover until:**
+- each client passes (A) a genesis with >= 2,762 alloc accounts, five members, run to height >= 20, all stopped
+  with SIGTERM, restarted, >= 20 more commits; and (B) the 8-account genesis plus load until QMDB holds more than
+  2,048 entries, then the same stop and restart; both also with SIGKILL; block hash and stateRoot equal at every
+  height;
+- then a mixed restart round passes: the K legs (kill right after a TC entry, restart) on all three clients on an
+  A-type genesis.
+
+| Client | A (SIGTERM / SIGKILL) | B (SIGTERM / SIGKILL) |
+|---|---|---|
+| n42-rs | running (round qr) | running (round qr) |
+| gov5 | FAIL (found it) | |
+| n42-26 | | |
+| Mixed K legs, A-type genesis | | |
 
 ---
 
@@ -325,9 +379,10 @@ For the clients:
 
 | # | Item | Who |
 |---|---|---|
-| O-6 | Confirm the production start flags and name the key tool in the operator sheet | gov5, n42-26 |
+| O-6 | Production start flags and key tools | done (gov5 and n42-26, phases K and S); gov5's binary sha pending its build record |
 | F-1 | Section 5: done for n42-rs (mem-rs8); gov5 and n42-26 add their rows if they have memory knobs | gov5, n42-26 |
-| F-2 | `h2_validator --bls-key-file <path>` (today the secret is on the command line) | n42-rs, after v1.3 (a binary change, so a new test round) |
+| F-2 | DONE on branch `fix/bls-key-file` (`h2_validator --bls-key-file`, mode/owner refusal, `--bls-key` warns; bkf1 PASS); merge needs the owner's go | n42-rs |
+| F-5 | n42-26: refuse a key file with group/other bits (proposed by n42-26, pending its owner) | n42-26 |
 | F-3 | Pin a tested Blockscout 9.x image tag (section 3) | explorer operator |
 | F-4 | Weekly RSS check of every member (section 5) | operators |
 

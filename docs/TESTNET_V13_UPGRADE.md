@@ -23,7 +23,7 @@ The tested binary is what deploys, as with every v1.3 merge. Record the sha256 o
 | | `fix/bls-key-file` `856656152` (main `14ba879b3` + F-2; merge needs the owner's go) | `examples/h2_validator` (F-2: `--bls-key-file`; run in bkf1) | `d6c087746336926cfa1f0945b3bd8c841127c128ae89c0d9d62eb1b06a7931e7` |
 | | | `examples/h2_keygen` (writes key files 0600 at creation) | `8751d46c4038cb3e0695f8e3f84df969ce6ffe812c9775a0db5d7635946dd7e3` |
 | gov5 | v1.3.1c main `9d2c521a` (v1.3 + the QMDB twig-0 fix `82a4bba1`, 2.1, + v1.3.1 / AM44 G1-G8); the round-tested commit, **not gov5 main** (main moved on to `c9c022c3`: v1.4 unwind marks and the replay branch, not through a mixed round) | `n42` (`catchup/bin/n42-main-9d2c521a`; mixed round mxv131) | `981a96aee8d9ec321ce2cc2caf92a715082965774f8ff1233de03395007d6379` |
-| n42-26 | main `b549b3fa5` (= tested `ef7b0fc` + docs only) | `n42-node` (build `n42-node-c-ef7b0fc`) | `34a2f723f8784bb4edc9a5dde5b89f46d3eec5a8acfe3e46a4cb7e69eabffb4d` |
+| n42-26 | v1.3.1 `1e35881` (fix/v131-consensus `20f82ca` + main `546e08e`, #89) | `n42-node` (`n42-node-v131-1e35881`; mixed round mxv131) | `7dfb6dc42aa6b381e36cbe89d56fad2bc99c918b93f54ea55dcb1b90a012c714` |
 
 The matrix ran `h2_validator` `5455a993…` (36b3e67c8). The F-2 build changes only how the validator reads its BLS
 secret (no wire byte, no consensus rule), so it was checked by a single-client round (bkf1: five rs members

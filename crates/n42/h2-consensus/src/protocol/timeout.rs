@@ -773,7 +773,11 @@ impl ConsensusEngine {
 
         // A verified timeout quorum advances locally even if the next leader
         // is offline. Only that leader may sign and announce NewView.
-        if self.is_leader_for_view(next_view) {
+        // AM38 item 9 / AM44: the NewView is a message of the new view, so it
+        // goes out only after the view is journalled (advance_to_view writes
+        // it first and returns an error, changing nothing, if the write
+        // fails). It is signed before, since signing changes no state.
+        let new_view = if self.is_leader_for_view(next_view) {
             let nv_message = self.signing_profile.new_view_message(next_view);
             let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
 
@@ -783,20 +787,22 @@ impl ConsensusEngine {
                 },
             )?;
 
-            let new_view = NewView {
+            Some(NewView {
                 view: next_view,
                 timeout_cert: tc,
                 leader,
                 signature: nv_sig,
-            };
+            })
+        } else {
+            None
+        };
 
+        self.advance_to_view(next_view)?;
+        if let Some(new_view) = new_view {
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
                 new_view,
             )))?;
-
         }
-
-        self.advance_to_view(next_view)?;
         // Use actual view: advance_to_view may replay buffered messages pushing view further.
         let actual_view = self.round_state.current_view();
         self.emit(EngineOutput::ViewChanged {

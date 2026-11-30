@@ -3654,6 +3654,77 @@ mod tests {
         ));
     }
 
+    /// A vote log whose view record (AM38 item 9) can be made to fail.
+    #[derive(Debug, Default)]
+    struct ViewLog {
+        fail_view: std::sync::atomic::AtomicBool,
+        views: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl crate::vote_log::VoteLogWriter for ViewLog {
+        fn record_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_commit_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_view(&self, view: u64) -> ConsensusResult<()> {
+            if self.fail_view.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ConsensusError::VoteLogFsync("disk full".into()));
+            }
+            self.views.lock().expect("views").push(view);
+            Ok(())
+        }
+    }
+
+    /// v1.3.1 R2 (AM38 item 9, AM44): the leader of the view a TC leads to
+    /// sends its NewView only once that view is journalled. With the view
+    /// write failing it stays where it is and sends nothing; when the write
+    /// succeeds the NewView goes out and the journal holds the view.
+    #[test]
+    fn the_new_view_goes_out_only_after_the_view_is_journalled() {
+        use crate::protocol::quorum::timeout_signing_message;
+        let (probe, sks, vs, _) = make_engine(4, 0);
+        let next = probe.view_after_tc(1);
+        let me = probe.leader_index_for_view(next);
+        let (tx, mut rx) = mpsc::channel(1024);
+        let log = std::sync::Arc::new(ViewLog::default());
+        let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
+            me,
+            sks[me as usize].clone(),
+            EpochManager::new(vs.clone()),
+            60_000,
+            120_000,
+            tx,
+            log.clone(),
+        );
+        let fill = |engine: &mut ConsensusEngine| {
+            let mut collector = TimeoutCollector::new(1, 4);
+            for signer in [0u32, 1, 2, 3] {
+                collector
+                    .add_verified_timeout(signer, sks[signer as usize].sign(&timeout_signing_message(1)), QuorumCertificate::genesis())
+                    .expect("a timeout");
+            }
+            engine.timeout_collector = Some(collector);
+        };
+        let new_views = |rx: &mut mpsc::Receiver<EngineOutput>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|o| matches!(o, EngineOutput::BroadcastMessage(ConsensusMessage::NewView(_))))
+                .count()
+        };
+        log.fail_view.store(true, std::sync::atomic::Ordering::Relaxed);
+        fill(&mut engine);
+        assert!(engine.try_form_tc_and_advance(1, next).is_err(), "the view write failed");
+        assert_eq!(new_views(&mut rx), 0, "no NewView for a view that is not journalled");
+        assert_eq!(engine.current_view(), 1, "and the node stays in its view");
+        log.fail_view.store(false, std::sync::atomic::Ordering::Relaxed);
+        fill(&mut engine);
+        engine.try_form_tc_and_advance(1, next).expect("the TC advances");
+        assert_eq!(new_views(&mut rx), 1, "the NewView goes out once the view is journalled");
+        assert_eq!(log.views.lock().expect("views").last(), Some(&next));
+        assert_eq!(engine.current_view(), next);
+    }
+
     #[test]
     fn test_engine_block_ready_non_leader() {
         let (mut engine, _, _, _rx) = make_engine(4, 0);

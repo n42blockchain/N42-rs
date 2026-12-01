@@ -452,6 +452,10 @@ four; report `devnet/mem-rs8/report.txt`). Slopes are least squares over the las
   4 GB of memory for the EL and the validator together, and watch RssAnon: above 2 GB, take a heap profile.
 - mem-rs8 ran 7 h. A testnet runs for weeks, so the operator sheet keeps a weekly RSS check (F-4).
 
+**gov5:** no memory knobs. No CLI flag sets a cache or memory size, and Profile 1 forbids `N42_*` env (S3b).
+The only levers are Go's own `GOMEMLIMIT` / `GOGC`; leave them unset unless an operator needs a hard cap.
+Steady-state RSS of a P1 validator: TBD (gov5 measures it in the next round, `VmRSS` every minute).
+
 ---
 
 ## 6. Open items
@@ -471,7 +475,7 @@ For the clients:
 | # | Item | Who |
 |---|---|---|
 | O-6 | Production start flags and key tools | done (gov5 and n42-26, phases K and S); gov5's binary is `9d2c521a` = sha256 `981a96aee8d9ec321ce2cc2caf92a715082965774f8ff1233de03395007d6379`, built from a clean tree at that commit (gov5's build record `bprep/gov5-v131c-build.txt`; table 1.1) |
-| F-1 | Section 5: done for n42-rs (mem-rs8); gov5 and n42-26 add their rows if they have memory knobs | gov5, n42-26 |
+| F-1 | Section 5: done for n42-rs (mem-rs8) and gov5 (no knobs; RSS TBD, measured next round); n42-26 adds its row if it has memory knobs | gov5 (RSS), n42-26 |
 | F-2 | DONE, merged into main (`h2_validator --bls-key-file`, mode/owner refusal, `--bls-key` warns; bkf1 PASS; tr1/tr1c ran it) | n42-rs |
 | F-5 | DONE: n42-26 PR #89 (`fix/secret-file-perms`) merged as `546e08ea6`, inside the pinned `1e35881`: refuses `N42_VALIDATOR_KEY=@`, `N42_P2P_KEY=@` and `N42_KEYSTORE_PATH` files unless regular, mode & 077 == 0 and owned by the node's uid (exit 1, "chmod 600"); `N42_KEYSTORE_PASSWORD` takes `@<path>`; inline env secrets log a WARN | n42-26 |
 | F-3 | Pin a tested Blockscout 9.x image tag (section 3) | explorer operator |

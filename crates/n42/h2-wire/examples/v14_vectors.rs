@@ -6,8 +6,9 @@
 //! Every byte the draft quotes is produced here by the real codec
 //! (`encode_h2_qc`, `decode_h2_qc`, `encode_message`, the H2-v4 signing
 //! domains) and blst (gov5's POP ciphersuite, `sign_h2_v4`). The view-report
-//! and ProposalV2 encoders, the view-report decoder and the requester's
-//! acceptance check below are reference code for the draft, run here so every
+//! and ProposalV2 encoders, the join-certificate (kind 4) codec with its
+//! distinct-message aggregate check, the view-report decoder and the
+//! requester's acceptance check below are reference code for the draft, run here so every
 //! accept / refuse result in the JSON is computed, not asserted. Nothing in
 //! this file is normative: where it disagrees with the draft's text, the text
 //! wins and this file has a bug. Regenerate with
@@ -50,6 +51,13 @@ const KIND_PROPOSAL_V2: u8 = 8;
 const KIND_QC_VOTE: u8 = 1;
 const KIND_QC_COMMIT: u8 = 2;
 const KIND_TC: u8 = 3;
+/// Join certificate (amendment of 2026-12-01): f+1 Timeout signatures at
+/// views >= w, one aggregate; its view is min(view_i) - 1.
+const KIND_JC: u8 = 4;
+
+/// The two JC encodings; the canonical one is the shorter (list on a tie).
+const JC_FORM_LIST: u8 = 1;
+const JC_FORM_GROUPED: u8 = 2;
 
 /// Response body: version, member, v_m, kind, changes_hash, cert_len, then the
 /// certificate and the signature.
@@ -312,6 +320,234 @@ fn verify_single(keys: &[BlsSecretKey], signer: usize, msg: &[u8], sig: &BlsSign
         .is_ok()
 }
 
+/// f of a set of `n` members.
+const fn fault_tolerance(n: usize) -> usize {
+    (n - 1) / 3
+}
+
+/// The H2-v4 DST (gov5's POP ciphersuite), for the distinct-message check.
+const H2_V4_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+
+// ------------------------------------------------------------- V14-1 JC --
+
+/// Length of a JC body (form byte and aggregate excluded) in the list form:
+/// u16 count, then 10 bytes per (signer u16, view u64) entry.
+const fn jc_list_len(entries: usize) -> usize {
+    2 + 10 * entries
+}
+
+/// Length in the grouped form: u16 group count, then per group view u64 and
+/// u16 count, then 2 bytes per signer.
+const fn jc_grouped_len(groups: usize, entries: usize) -> usize {
+    2 + 10 * groups + 2 * entries
+}
+
+/// Distinct views of the entries.
+fn jc_groups(entries: &[(u16, u64)]) -> usize {
+    let mut views: Vec<u64> = entries.iter().map(|e| e.1).collect();
+    views.sort_unstable();
+    views.dedup();
+    views.len()
+}
+
+/// The canonical form: grouped only when strictly shorter.
+fn jc_canonical_form(entries: &[(u16, u64)]) -> u8 {
+    if jc_grouped_len(jc_groups(entries), entries.len()) < jc_list_len(entries.len()) {
+        JC_FORM_GROUPED
+    } else {
+        JC_FORM_LIST
+    }
+}
+
+/// The list form with the entries in the order given (refusal vectors pass
+/// them out of order on purpose).
+fn encode_jc_list(entries: &[(u16, u64)], aggregate: &[u8; 96]) -> Vec<u8> {
+    let mut out = vec![JC_FORM_LIST];
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (signer, view) in entries {
+        out.extend_from_slice(&signer.to_le_bytes());
+        out.extend_from_slice(&view.to_le_bytes());
+    }
+    out.extend_from_slice(aggregate);
+    out
+}
+
+/// The grouped form: groups by ascending view, signers ascending in each.
+fn encode_jc_grouped(entries: &[(u16, u64)], aggregate: &[u8; 96]) -> Vec<u8> {
+    let mut views: Vec<u64> = entries.iter().map(|e| e.1).collect();
+    views.sort_unstable();
+    views.dedup();
+    let mut out = vec![JC_FORM_GROUPED];
+    out.extend_from_slice(&(views.len() as u16).to_le_bytes());
+    for view in views {
+        let mut signers: Vec<u16> = entries
+            .iter()
+            .filter(|e| e.1 == view)
+            .map(|e| e.0)
+            .collect();
+        signers.sort_unstable();
+        out.extend_from_slice(&view.to_le_bytes());
+        out.extend_from_slice(&(signers.len() as u16).to_le_bytes());
+        for signer in signers {
+            out.extend_from_slice(&signer.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(aggregate);
+    out
+}
+
+/// The canonical encoding: entries sorted by signer, then the shorter form.
+fn encode_jc(entries: &[(u16, u64)], aggregate: &[u8; 96]) -> Vec<u8> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_unstable();
+    if jc_canonical_form(&sorted) == JC_FORM_GROUPED {
+        encode_jc_grouped(&sorted, aggregate)
+    } else {
+        encode_jc_list(&sorted, aggregate)
+    }
+}
+
+/// Each signer's Timeout signature at its view, aggregated.
+fn jc_aggregate(keys: &[BlsSecretKey], entries: &[(u16, u64)]) -> [u8; 96] {
+    let sigs: Vec<BlsSignature> = entries
+        .iter()
+        .map(|&(s, v)| keys[s as usize].sign_h2_v4(&timeout_signing_message(identity(), v)))
+        .collect();
+    let refs: Vec<&BlsSignature> = sigs.iter().collect();
+    AggregateSignature::aggregate(&refs)
+        .expect("aggregate")
+        .to_bytes()
+}
+
+fn read_u16(data: &[u8], at: &mut usize) -> Option<u16> {
+    let v = u16::from_le_bytes(data.get(*at..*at + 2)?.try_into().ok()?);
+    *at += 2;
+    Some(v)
+}
+
+fn read_u64(data: &[u8], at: &mut usize) -> Option<u64> {
+    let v = u64::from_le_bytes(data.get(*at..*at + 8)?.try_into().ok()?);
+    *at += 8;
+    Some(v)
+}
+
+/// Appends a signer, refusing a repeat or a descent.
+fn push_signer(seen: &mut Vec<u16>, last: &mut Option<u16>, signer: u16) -> Result<(), String> {
+    if seen.contains(&signer) {
+        return Err("JC: duplicate signer".into());
+    }
+    if last.is_some_and(|l| signer < l) {
+        return Err("JC: signers not ascending".into());
+    }
+    *last = Some(signer);
+    seen.push(signer);
+    Ok(())
+}
+
+/// A decoded JC: the (signer, view) entries by signer, and the aggregate.
+type DecodedJc = (Vec<(u16, u64)>, [u8; 96]);
+
+/// Decodes a JC against a set of `n` members: structure, f+1 entries,
+/// members, views >= 1, the canonical form. Returns the entries (by signer)
+/// and the aggregate.
+fn decode_jc(data: &[u8], n: usize) -> Result<DecodedJc, String> {
+    let truncated = || "JC: truncated".to_string();
+    let form = *data.first().ok_or_else(truncated)?;
+    let mut at = 1;
+    let mut entries = Vec::new();
+    let mut seen = Vec::new();
+    match form {
+        JC_FORM_LIST => {
+            let count = read_u16(data, &mut at).ok_or_else(truncated)?;
+            let mut last = None;
+            for _ in 0..count {
+                let signer = read_u16(data, &mut at).ok_or_else(truncated)?;
+                let view = read_u64(data, &mut at).ok_or_else(truncated)?;
+                push_signer(&mut seen, &mut last, signer)?;
+                entries.push((signer, view));
+            }
+        }
+        JC_FORM_GROUPED => {
+            let groups = read_u16(data, &mut at).ok_or_else(truncated)?;
+            let mut last_view: Option<u64> = None;
+            for _ in 0..groups {
+                let view = read_u64(data, &mut at).ok_or_else(truncated)?;
+                if last_view.is_some_and(|l| view <= l) {
+                    return Err("JC: group views not ascending".into());
+                }
+                last_view = Some(view);
+                let count = read_u16(data, &mut at).ok_or_else(truncated)?;
+                if count == 0 {
+                    return Err("JC: empty group".into());
+                }
+                let mut last = None;
+                for _ in 0..count {
+                    let signer = read_u16(data, &mut at).ok_or_else(truncated)?;
+                    push_signer(&mut seen, &mut last, signer)?;
+                    entries.push((signer, view));
+                }
+            }
+            entries.sort_unstable();
+        }
+        other => return Err(format!("JC: form {other}")),
+    }
+    let aggregate: [u8; 96] = data
+        .get(at..at + 96)
+        .ok_or_else(truncated)?
+        .try_into()
+        .expect("96");
+    if at + 96 != data.len() {
+        return Err("JC: trailing bytes".into());
+    }
+    let need = fault_tolerance(n) + 1;
+    if entries.len() != need {
+        return Err(format!("JC: {} entries, needs f+1 = {need}", entries.len()));
+    }
+    if entries.iter().any(|&(s, _)| s as usize >= n) {
+        return Err("JC: signer not a member".into());
+    }
+    if entries.iter().any(|&(_, v)| v == 0) {
+        return Err("JC: view 0".into());
+    }
+    if jc_canonical_form(&entries) != form {
+        return Err("JC: non-canonical form".into());
+    }
+    Ok((entries, aggregate))
+}
+
+/// BLS AggregateVerify over the distinct per-view messages `base(4, view)`:
+/// the keys of one view are summed, then one pairing per distinct view.
+fn jc_aggregate_ok(keys: &[BlsSecretKey], entries: &[(u16, u64)], aggregate: &[u8; 96]) -> bool {
+    let Ok(sig) = blst::min_pk::Signature::sig_validate(aggregate, true) else {
+        return false;
+    };
+    let mut views: Vec<u64> = entries.iter().map(|e| e.1).collect();
+    views.sort_unstable();
+    views.dedup();
+    let mut msgs = Vec::new();
+    let mut apks = Vec::new();
+    for &view in &views {
+        let pks: Vec<blst::min_pk::PublicKey> = entries
+            .iter()
+            .filter(|e| e.1 == view)
+            .map(|&(s, _)| {
+                blst::min_pk::PublicKey::from_bytes(&keys[s as usize].public_key().to_bytes())
+                    .expect("pk")
+            })
+            .collect();
+        let refs: Vec<&blst::min_pk::PublicKey> = pks.iter().collect();
+        let Ok(apk) = blst::min_pk::AggregatePublicKey::aggregate(&refs, true) else {
+            return false;
+        };
+        apks.push(apk.to_public_key());
+        msgs.push(timeout_signing_message(identity(), view).to_vec());
+    }
+    let msg_refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+    let pk_refs: Vec<&blst::min_pk::PublicKey> = apks.iter().collect();
+    sig.aggregate_verify(false, &msg_refs, H2_V4_DST, &pk_refs, false)
+        == blst::BLST_ERROR::BLST_SUCCESS
+}
+
 fn hx(bytes: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(bytes))
 }
@@ -481,6 +717,17 @@ fn check_report(
             }
             t.view
         }
+        KIND_JC => {
+            if r.changes_hash != B256::ZERO {
+                return Err("changes_hash must be zero for kind 4".into());
+            }
+            let (entries, aggregate) = decode_jc(&r.cert, N)?;
+            if !jc_aggregate_ok(keys, &entries, &aggregate) {
+                return Err("JC aggregate".into());
+            }
+            // view_i >= 1 is checked at decode.
+            entries.iter().map(|e| e.1).min().expect("f+1 >= 1 entries") - 1
+        }
         other => return Err(format!("cert_kind {other}")),
     };
     if cert_view + 1 < r.v_m {
@@ -595,7 +842,14 @@ fn main() {
     put(&mut max_tc, &[0xff; 96]);
     put(&mut max_tc, &max_bitmap);
     put(&mut max_tc, &max_qc);
-    let cert_cap = max_qc.len().max(max_tc.len());
+    // The largest JC: f+1 entries at 4,096 members, all views distinct, so
+    // the list form is the canonical (shorter) one.
+    let max_jc_entries: Vec<(u16, u64)> = (0..=fault_tolerance(MAX_VALIDATORS))
+        .map(|i| (i as u16, u64::MAX - i as u64))
+        .collect();
+    let max_jc = encode_jc(&max_jc_entries, &[0xff; 96]);
+    assert_eq!(max_jc[0], JC_FORM_LIST);
+    let cert_cap = max_qc.len().max(max_tc.len()).max(max_jc.len());
     let body_cap = REPORT_FIXED + cert_cap;
 
     // ---------------- V14-1: view reports ----------------
@@ -787,7 +1041,32 @@ fn main() {
         put(&mut cert, &q.signers_bitmap);
         Report::signed(&keys, 2, nonce, 2, v_m, KIND_QC_VOTE, B256::ZERO, cert).encode()
     };
+    // Since the JC amendment kind 4 is the JC: this entry (unchanged bytes)
+    // is now refused at the JC decode. Kind 5 is the unknown kind.
     let unknown_kind = Report::signed(&keys, 2, nonce, 2, v_m, 4, B256::ZERO, qc40.clone());
+    let unknown_kind_5 = Report::signed(&keys, 2, nonce, 2, v_m, 5, B256::ZERO, qc40.clone());
+
+    // Kind 4: join certificates (m = 2, v_m 41). f+1 = 2 at n = 4.
+    let jc_report =
+        |cert: Vec<u8>| Report::signed(&keys, 2, nonce, 2, v_m, KIND_JC, B256::ZERO, cert);
+    let mixed = [(1u16, 41u64), (3, 43)];
+    let jc_mixed = jc_report(encode_jc(&mixed, &jc_aggregate(&keys, &mixed)));
+    let one_view = [(0u16, 41u64), (3, 41)];
+    let one_view_agg = jc_aggregate(&keys, &one_view);
+    let jc_one_view = jc_report(encode_jc(&one_view, &one_view_agg));
+    let one = [(1u16, 41u64)];
+    let jc_f_signers = jc_report(encode_jc_list(&one, &jc_aggregate(&keys, &one)));
+    let dup = [(1u16, 41u64), (1, 43)];
+    let jc_duplicate = jc_report(encode_jc_list(&dup, &jc_aggregate(&keys, &dup)));
+    let descending = [(3u16, 43u64), (1, 41)];
+    let jc_descending = jc_report(encode_jc_list(
+        &descending,
+        &jc_aggregate(&keys, &descending),
+    ));
+    let low = [(1u16, 40u64), (3, 42)];
+    let jc_low = jc_report(encode_jc(&low, &jc_aggregate(&keys, &low)));
+    let jc_bad_agg = jc_report(encode_jc(&mixed, &jc_aggregate(&keys, &[(1, 41), (3, 42)])));
+    let jc_wrong_form = jc_report(encode_jc_list(&one_view, &one_view_agg));
 
     // ---------------- V14-2: ProposalV2 ----------------
     let view = 12u64;
@@ -866,7 +1145,7 @@ fn main() {
     };
 
     let out: Value = json!({
-        "schema": "n42-v14-draft-vectors-1",
+        "schema": "n42-v14-draft-vectors-2",
         "generator": "cargo run -p n42-h2-wire --example v14_vectors",
         "chain_id": id.chain_id,
         "genesis_hash": hx(id.genesis_hash),
@@ -876,6 +1155,7 @@ fn main() {
         "size_caps_4096_validators": {
             "qc_bytes": max_qc.len(),
             "tc_bytes": max_tc.len(),
+            "jc_bytes": max_jc.len(),
             "cert_cap": cert_cap,
             "response_body_cap": body_cap,
             "request_body": 32,
@@ -905,6 +1185,15 @@ fn main() {
             "refuse_commit_qc_wrong_changes_hash": report_json(&keys, &wrong_changes, nonce, body_cap),
             "refuse_kind1_nonzero_changes_hash": report_json(&keys, &kind1_nonzero, nonce, body_cap),
             "refuse_unknown_kind": report_json(&keys, &unknown_kind, nonce, body_cap),
+            "refuse_unknown_kind_5": report_json(&keys, &unknown_kind_5, nonce, body_cap),
+            "accept_jc_mixed_views": report_json(&keys, &jc_mixed, nonce, body_cap),
+            "accept_jc_one_view": report_json(&keys, &jc_one_view, nonce, body_cap),
+            "refuse_jc_f_signers": report_json(&keys, &jc_f_signers, nonce, body_cap),
+            "refuse_jc_duplicate_signer": report_json(&keys, &jc_duplicate, nonce, body_cap),
+            "refuse_jc_non_ascending_signers": report_json(&keys, &jc_descending, nonce, body_cap),
+            "refuse_jc_bound": report_json(&keys, &jc_low, nonce, body_cap),
+            "refuse_jc_bad_aggregate": report_json(&keys, &jc_bad_agg, nonce, body_cap),
+            "refuse_jc_non_canonical_form": report_json(&keys, &jc_wrong_form, nonce, body_cap),
             "refuse_version_2": raw_json(&keys, &version2, nonce, body_cap),
             "refuse_truncated": raw_json(&keys, &truncated, nonce, body_cap),
             "refuse_trailing_byte": raw_json(&keys, &trailing, nonce, body_cap),

@@ -14,6 +14,10 @@ pub struct ValidatorSet {
     validators: Vec<ValidatorEntry>,
     /// Number of Byzantine faults tolerated: f = (n - 1) / 3
     fault_tolerance: u32,
+    /// `keccak256` of the 48-byte public keys in index order (v1.4 V14-3's
+    /// `set_id`), computed on first use: the set never changes after
+    /// construction.
+    set_id: std::sync::OnceLock<alloy_primitives::B256>,
 }
 
 /// Internal entry for a validator.
@@ -84,6 +88,7 @@ impl ValidatorSet {
         Ok(Self {
             validators: entries,
             fault_tolerance,
+            set_id: std::sync::OnceLock::new(),
         })
     }
 
@@ -91,6 +96,18 @@ impl ValidatorSet {
     pub fn new(validators: &[ValidatorInfo], fault_tolerance: u32) -> Self {
         Self::try_new(validators, fault_tolerance)
             .unwrap_or_else(|error| panic!("invalid validator set parameters: {error}"))
+    }
+
+    /// `keccak256(pk_0 ‖ pk_1 ‖ …)`, the 48-byte public keys in index order:
+    /// the set a certificate's bitmap is resolved against (v1.4 V14-3).
+    pub fn set_id(&self) -> alloy_primitives::B256 {
+        *self.set_id.get_or_init(|| {
+            let mut keys = Vec::with_capacity(self.validators.len() * 48);
+            for entry in &self.validators {
+                keys.extend_from_slice(&entry.public_key.to_bytes());
+            }
+            alloy_primitives::keccak256(keys)
+        })
     }
 
     /// Returns the total number of validators.

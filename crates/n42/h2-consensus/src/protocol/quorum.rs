@@ -166,6 +166,37 @@ impl ConsensusSigningProfile {
         }
     }
 
+    /// A certificate's aggregate check through the v1.4 failed-aggregate
+    /// cache (V14-3, [`super::failed_aggregate`]): under H2-v4 a check that
+    /// failed before is refused with no BLS work, and a completed check that
+    /// fails is remembered. The other profiles check directly.
+    fn verify_certificate_aggregate(
+        self,
+        validator_set: &ValidatorSet,
+        view: ViewNumber,
+        message: &[u8],
+        signature: &BlsSignature,
+        signers: &BitVec<u8, Msb0>,
+        public_keys: &[&BlsPublicKey],
+    ) -> bool {
+        let (Self::H2V4(_), Some(bitmap)) = (self, super::failed_aggregate::wire_bitmap(signers)) else {
+            return self.verify_aggregate(message, signature, public_keys);
+        };
+        let key = super::failed_aggregate::failed_aggregate_key(
+            validator_set.set_id(),
+            message,
+            &signature.to_bytes(),
+            &bitmap,
+        );
+        super::failed_aggregate::check_global(key, view, || {
+            match AggregateSignature::verify_h2_v4_aggregate(message, signature, public_keys) {
+                Ok(()) => Some(true),
+                Err(err) if err.is_verify_fail() => Some(false),
+                Err(_) => None,
+            }
+        })
+    }
+
     fn verify_aggregate(
         self,
         message: &[u8],
@@ -634,7 +665,7 @@ pub fn verify_qc_with_profile(
     )?;
     let message = signing_profile.vote_message(qc.view, qc.block_hash);
     signing_profile
-        .verify_aggregate(&message, &qc.aggregate_signature, &signer_pks)
+        .verify_certificate_aggregate(validator_set, qc.view, &message, &qc.aggregate_signature, &qc.signers, &signer_pks)
         .then_some(())
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
@@ -677,7 +708,7 @@ pub fn verify_commit_qc_with_profile(
     )?;
     let message = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
     signing_profile
-        .verify_aggregate(&message, &qc.aggregate_signature, &signer_pks)
+        .verify_certificate_aggregate(validator_set, qc.view, &message, &qc.aggregate_signature, &qc.signers, &signer_pks)
         .then_some(())
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
@@ -722,14 +753,14 @@ pub fn verify_qc_any_domain_with_profile(
 
     // Try prepare (Round 1) message format first (most common path).
     let prepare_msg = signing_profile.vote_message(qc.view, qc.block_hash);
-    if signing_profile.verify_aggregate(&prepare_msg, &qc.aggregate_signature, &signer_pks) {
+    if signing_profile.verify_certificate_aggregate(validator_set, qc.view, &prepare_msg, &qc.aggregate_signature, &qc.signers, &signer_pks) {
         return Ok(());
     }
 
     // Fall back to commit (Round 2) message format.
     let commit_msg = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
     signing_profile
-        .verify_aggregate(&commit_msg, &qc.aggregate_signature, &signer_pks)
+        .verify_certificate_aggregate(validator_set, qc.view, &commit_msg, &qc.aggregate_signature, &qc.signers, &signer_pks)
         .then_some(())
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
@@ -759,7 +790,7 @@ pub fn verify_tc_with_profile(
     )?;
     let message = signing_profile.timeout_message(tc.view);
     signing_profile
-        .verify_aggregate(&message, &tc.aggregate_signature, &signer_pks)
+        .verify_certificate_aggregate(validator_set, tc.view, &message, &tc.aggregate_signature, &tc.signers, &signer_pks)
         .then_some(())
         .ok_or_else(|| ConsensusError::InvalidTC {
             view: tc.view,

@@ -238,6 +238,8 @@ impl RoundState {
     pub fn update_locked_qc(&mut self, qc: &QuorumCertificate) {
         if qc.view > self.locked_qc.view {
             self.locked_qc = qc.clone();
+            // V14-3: failed checks at or below the lock are not worth keeping.
+            super::failed_aggregate::prune_global(qc.view);
         }
     }
 

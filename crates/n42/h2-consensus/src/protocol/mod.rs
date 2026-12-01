@@ -1,5 +1,6 @@
 mod bounded_fifo;
 mod decision;
+pub mod failed_aggregate;
 pub mod equivocation;
 mod pacemaker;
 mod proposal;

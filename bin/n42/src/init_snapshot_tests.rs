@@ -12,6 +12,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+thread_local! {
+    /// The QMDB storage mode `init` takes off profile 1 on this test's
+    /// thread, instead of `N42_QMDB_ENTRY_FILE` (process-wide).
+    pub(super) static FILE_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// A unique scratch directory under the system temp dir, removed on drop.
 struct Scratch(PathBuf);
 
@@ -437,6 +443,15 @@ fn write_snapshot_files_on(
 /// and every live leaf but a retained empty account must be in the dump.
 #[test]
 fn init_refuses_a_dump_the_snapshot_does_not_authenticate() {
+    // Both storage modes: the heap's decoded tree and the streamed entry file.
+    for file_mode in [false, true] {
+        FILE_MODE.set(Some(file_mode));
+        refuses_a_dump_the_snapshot_does_not_authenticate(file_mode);
+    }
+    FILE_MODE.set(None);
+}
+
+fn refuses_a_dump_the_snapshot_does_not_authenticate(file_mode: bool) {
     let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
     let code = [0x60u8, 0x00, 0x60, 0x00];
     let run = |lines: &[String]| {
@@ -448,7 +463,14 @@ fn init_refuses_a_dump_the_snapshot_does_not_authenticate() {
             dump.push('\n');
         }
         fs::write(scratch.path("state.jsonl"), dump).unwrap();
-        run_init(&scratch)
+        let result = run_init(&scratch);
+        let qmdb = scratch.path("datadir").join("qmdb");
+        if file_mode {
+            // A refusal leaves no entry file or checkpoint, only its reason.
+            assert_eq!(qmdb.join("entries.log").exists(), result.is_ok(), "{result:?}");
+            assert_eq!(qmdb.join(REFUSED_MARKER).exists(), result.is_err(), "{result:?}");
+        }
+        result
     };
     let honest_bob = account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]);
     run(&[account_line(alice, 1_000, None, &[]), honest_bob.clone()]).expect("the honest dump");
@@ -732,4 +754,68 @@ fn the_dump_leaves_out_empty_accounts_only() {
     let slots = BTreeMap::from([(B256::with_last_byte(1), B256::with_last_byte(2))]);
     let row = dump_account(0, U256::ZERO, None, slots.clone()).unwrap();
     assert_eq!(row.storage, Some(slots));
+}
+
+/// CP1: the streamed import refuses a snapshot whose leaf or trailer is
+/// damaged, or whose root is not the header's, and leaves nothing a node
+/// could start from: no entry file, no checkpoint, a marker with the reason.
+/// The honest one leaves a QMDB that reopens at the head's root.
+#[test]
+fn the_streamed_init_refuses_a_damaged_snapshot_and_leaves_nothing_usable() {
+    FILE_MODE.set(Some(true));
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let run = |damage: &dyn Fn(&mut Vec<u8>)| {
+        let scratch = Scratch::new();
+        let header = write_snapshot_files(&scratch, alice, bob, &code);
+        let dump = format!(
+            "{}{}\n{}\n",
+            root_line(header.state_root),
+            account_line(alice, 1_000, None, &[]),
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        );
+        fs::write(scratch.path("state.jsonl"), dump).unwrap();
+        let mut snapshot = fs::read(scratch.path("snapshot.bin")).unwrap();
+        damage(&mut snapshot);
+        fs::write(scratch.path("snapshot.bin"), snapshot).unwrap();
+        let result = run_init(&scratch);
+        let qmdb = scratch.path("datadir").join("qmdb");
+        let usable = qmdb.join("entries.log").exists() || qmdb.join("forest.ckpt").exists();
+        let marker = qmdb.join(REFUSED_MARKER).exists();
+        (scratch, header, result, usable, marker)
+    };
+    let reseal = |bytes: &mut Vec<u8>| {
+        bytes.truncate(bytes.len() - 32);
+        let digest = blake3::hash(bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+    };
+    // The first record's value: v1 header (152 bytes), slot 8, flag 1, key 32, len 4.
+    let leaf = |bytes: &mut Vec<u8>| {
+        bytes[152 + 8 + 1 + 32 + 4] ^= 1;
+        reseal(bytes);
+    };
+    let trailer = |bytes: &mut Vec<u8>| {
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+    };
+    // The claimed root (after magic, chain id, genesis, number, hash).
+    let root = |bytes: &mut Vec<u8>| {
+        bytes[8 + 8 + 32 + 8 + 32] ^= 1;
+        reseal(bytes);
+    };
+    for (case, damage) in [("leaf", &leaf as &dyn Fn(&mut Vec<u8>)), ("trailer", &trailer), ("root", &root)] {
+        let (_scratch, _, result, usable, marker) = run(damage);
+        let err = result.expect_err(case);
+        assert!(format!("{err:#}").contains("portable snapshot"), "{case}: {err:#}");
+        assert!(!usable, "{case}: QMDB files left behind");
+        assert!(marker, "{case}: no refusal marker");
+    }
+    let (scratch, header, result, usable, marker) = run(&|_| {});
+    result.expect("the honest snapshot");
+    assert!(usable && !marker);
+    let chain = init_args(&scratch, Some("qmdb")).env.chain;
+    let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), scratch.path("datadir").join("qmdb"), true);
+    qmdb.initialize((header.number, header.hash_slow())).expect("the QMDB reopens at the head");
+    assert_eq!(qmdb.head(), Some((header.number, header.hash_slow())));
+    FILE_MODE.set(None);
 }

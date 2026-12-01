@@ -30,8 +30,8 @@ use n42::snapshot_bundle as bundle;
 use n42_engine_types::N42Node;
 use n42_qmdb_reth::{state_scheme, N42ChainSpecParser, QmdbNodeState, StateScheme};
 use n42_twig_core::qmdb_compat::{
-    encode_gov5_account_value, gov5_account_key, gov5_storage_key, PortableFormat, QmdbCompatTree, QmdbPortableTree,
-    verify_portable_stream,
+    encode_gov5_account_value, gov5_account_key, gov5_storage_key, import_portable_stream, remove_entry_files,
+    PortableFormat, QmdbCompatTree, QmdbPortableTree, verify_portable_stream,
 };
 use reth_chainspec::EthChainSpec;
 use reth_cli_commands::{
@@ -312,30 +312,48 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     // The dump's first line is its own word; the portable snapshot, checked
     // against the header, is what authenticates each row (audit 2026-10
     // round 3, R3-P1).
-    let portable = fs::read(&qmdb_path).wrap_err("portable snapshot")?;
+    let format = read_portable_format(&qmdb_path)?;
     // Profile 1 refuses a 0x01 snapshot; any unknown layout fails verification below.
-    profile1_format(&chain.genesis, PortableFormat::detect(&portable))?;
-    let tree = authenticated_tree(&portable, &chain, (number, hash), root)?;
-    let mut check = DumpCheck::new(&tree);
-    let (accounts, slots) = write_state_v2(&provider_factory, number, lines, |address, account| {
-        check.row(address, account)
-    })?;
-    check.finish()?;
-    drop(tree);
-    println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
-
-    // The forest, from the portable snapshot, checked against the header.
+    profile1_format(&chain.genesis, format)?;
     // A 0x03 snapshot carries dead slots as tombstones (leaf hash only),
     // which only the file mode holds; the node keeps that mode at start
     // (`QmdbNodeState::new` reads the checkpoint it leaves).
     // Profile 1 only: elsewhere the mode stays `N42_QMDB_ENTRY_FILE`'s, as before.
     let file_mode = if n42_qmdb_reth::profile1::is_profile1(&chain.genesis) {
-        PortableFormat::detect(&portable) == Some(PortableFormat::V2)
+        format == Some(PortableFormat::V2)
     } else {
+        #[cfg(test)]
+        if let Some(mode) = tests::FILE_MODE.get() {
+            mode
+        } else {
+            n42_env::flag("N42_QMDB_ENTRY_FILE", false)
+        }
+        #[cfg(not(test))]
         n42_env::flag("N42_QMDB_ENTRY_FILE", false)
     };
     let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), data_dir.data_dir().join("qmdb"), file_mode);
-    qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
+    if file_mode {
+        // CP1: the snapshot is streamed into the entry file and the dump
+        // checked against it, neither held whole. A refusal removes what
+        // the QMDB side wrote and leaves a marker; without a checkpoint the
+        // node refuses this datadir anyway.
+        if let Err(err) = init_streamed(&provider_factory, &qmdb, &qmdb_path, &chain, (number, hash), root, lines) {
+            refuse_datadir(&qmdb, &err);
+            return Err(err);
+        }
+    } else {
+        let portable = fs::read(&qmdb_path).wrap_err("portable snapshot")?;
+        let tree = authenticated_tree(&portable, &chain, (number, hash), root)?;
+        let mut check = DumpCheck::new(&tree, retained_empty_accounts(&tree));
+        let (accounts, slots) = write_state_v2(&provider_factory, number, lines, |address, account| {
+            check.row(address, account)
+        })?;
+        check.finish()?;
+        drop(tree);
+        println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
+        // The forest, from the portable snapshot, checked against the header.
+        qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
+    }
     if let Some(anchor) = anchor {
         let mut rlp = Vec::new();
         alloy_rlp::Encodable::encode(&anchor, &mut rlp);
@@ -356,6 +374,104 @@ fn profile1_format(genesis: &alloy_genesis::Genesis, format: Option<PortableForm
         (true, Some(PortableFormat::V1)) => bail!("profile 1 has no portable 0x01 snapshot (P5); use the 0x03 layout (v2)"),
         (true, _) => Ok(Some(PortableFormat::V2)),
         (false, format) => Ok(format),
+    }
+}
+
+/// The layout a portable snapshot file is in, by its first eight bytes;
+/// `None` for a file too short or of another layout.
+fn read_portable_format(path: &std::path::Path) -> eyre::Result<Option<PortableFormat>> {
+    let mut magic = [0_u8; 8];
+    let mut file = fs::File::open(path).wrap_err("portable snapshot")?;
+    match std::io::Read::read_exact(&mut file, &mut magic) {
+        Ok(()) => Ok(PortableFormat::of_magic(&magic)),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(err) => Err(err).wrap_err("portable snapshot"),
+    }
+}
+
+/// Read buffer of the streamed snapshot.
+const STREAM_BUFFER: usize = 8 << 20;
+
+/// Where a refused `init` leaves its reason, in the QMDB directory.
+const REFUSED_MARKER: &str = "INIT-REFUSED";
+
+/// The CP1 import: the portable snapshot streamed once, straight into the
+/// node's entry file, its root recomputed and compared with the header's;
+/// the dump then streamed against that tree and written; the forest filed.
+/// Peak memory is a twig's leaf tree, the upper roots, the key index and
+/// the entry store's per-slot offsets and bits (what the node holds for the
+/// same state) and reth's write buffers, never either file.
+fn init_streamed<PF>(
+    provider_factory: &PF,
+    qmdb: &QmdbNodeState,
+    qmdb_path: &std::path::Path,
+    chain: &n42_header::N42ChainSpec,
+    head: (u64, B256),
+    root: B256,
+    lines: impl Iterator<Item = std::io::Result<String>>,
+) -> eyre::Result<()>
+where
+    PF: DatabaseProviderFactory<
+        ProviderRW: StaticFileProviderFactory
+                        + DBProvider<Tx: DbTxMut>
+                        + StorageSettingsCache
+                        + RocksDBProviderFactory
+                        + reth_provider::NodePrimitivesProvider,
+    >,
+{
+    let entry_path = qmdb.entry_file_path();
+    if let Some(dir) = entry_path.parent() {
+        fs::create_dir_all(dir).wrap_err("QMDB directory")?;
+    }
+    let started = std::time::Instant::now();
+    let reader = BufReader::with_capacity(STREAM_BUFFER, fs::File::open(qmdb_path).wrap_err("portable snapshot")?);
+    let mut retained_empty = 0_u64;
+    let import = import_portable_stream(reader, chain.chain().id(), &chain.genesis_hash().0, Some(&entry_path), |_, value| {
+        retained_empty += u64::from(value == EMPTY_ACCOUNT_LEAF);
+    })
+    .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    let verified = &import.verification;
+    let at = (verified.block_number, B256::from(verified.block_hash));
+    if at != head {
+        bail!("the portable snapshot is at block {} {}, the header at {} {}", at.0, at.1, head.0, head.1);
+    }
+    if B256::from(verified.root) != root {
+        bail!("the portable snapshot's root {} is not the header's state root {root}", B256::from(verified.root));
+    }
+    println!(
+        "portable snapshot ({}): {} slots, {} live, {} tombstone records, {} twigs ({} whole dead), root {root} in {:.1}s; at most {} leaf tree(s) held",
+        verified.format,
+        verified.next_slot,
+        verified.live_count,
+        verified.tombstones,
+        import.stats.twigs,
+        import.stats.dead_twigs,
+        started.elapsed().as_secs_f64(),
+        import.stats.peak_twigs_with_nodes,
+    );
+    let tree = import.tree;
+    let mut check = DumpCheck::new(&tree, retained_empty);
+    let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, |address, account| check.row(address, account))?;
+    check.finish()?;
+    println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
+    qmdb.initialize_from_imported_tree(tree, head, root)?;
+    Ok(())
+}
+
+/// After a refused streamed import: the QMDB files it wrote are removed (so
+/// nothing usable is left) and the reason is left beside them.
+fn refuse_datadir(qmdb: &QmdbNodeState, err: &eyre::Report) {
+    let entry_path = qmdb.entry_file_path();
+    if let Err(remove) = remove_entry_files(&entry_path) {
+        eprintln!("could not remove {}: {remove}", entry_path.display());
+    }
+    let _ = fs::remove_file(qmdb.ckpt_path());
+    if let Some(dir) = entry_path.parent() {
+        let marker = dir.join(REFUSED_MARKER);
+        let text = format!("n42-init-snapshot init refused this datadir: {err:#}\nwipe it before another init\n");
+        if fs::write(&marker, text).is_ok() {
+            eprintln!("init refused; the reason is in {}", marker.display());
+        }
     }
 }
 
@@ -640,6 +756,8 @@ fn authenticated_tree(
 /// state, which the dump is read from, drops.
 struct DumpCheck<'a> {
     tree: &'a QmdbCompatTree,
+    /// Live leaves that are empty accounts ([`retained_empty_accounts`]).
+    retained_empty: u64,
     last: Option<Address>,
     /// Leaves the rows matched.
     matched: u64,
@@ -651,8 +769,8 @@ struct DumpCheck<'a> {
 const EMPTY_ACCOUNT_LEAF: [u8; 1] = [0];
 
 impl<'a> DumpCheck<'a> {
-    const fn new(tree: &'a QmdbCompatTree) -> Self {
-        Self { tree, last: None, matched: 0, empty_rows: 0 }
+    const fn new(tree: &'a QmdbCompatTree, retained_empty: u64) -> Self {
+        Self { tree, retained_empty, last: None, matched: 0, empty_rows: 0 }
     }
 
     fn row(&mut self, address: &Address, account: &GenesisAccount) -> eyre::Result<()> {
@@ -685,10 +803,7 @@ impl<'a> DumpCheck<'a> {
     }
 
     fn finish(self) -> eyre::Result<()> {
-        let retained_empty = (0..self.tree.next_slot())
-            .filter(|slot| self.tree.slot_active(*slot) == Some(true))
-            .filter(|slot| self.tree.entry_at(*slot).is_some_and(|entry| entry.value == EMPTY_ACCOUNT_LEAF))
-            .count() as u64;
+        let retained_empty = self.retained_empty;
         let live = self.tree.len() as u64;
         if self.empty_rows > retained_empty || self.matched != live - retained_empty + self.empty_rows {
             bail!(
@@ -698,6 +813,15 @@ impl<'a> DumpCheck<'a> {
         }
         Ok(())
     }
+}
+
+/// The live leaves of `tree` that are empty accounts (value `[0]`), which
+/// QMDB keeps and a dump read from the plain state drops.
+fn retained_empty_accounts(tree: &QmdbCompatTree) -> u64 {
+    (0..tree.next_slot())
+        .filter(|slot| tree.slot_active(*slot) == Some(true))
+        .filter(|slot| tree.entry_at(*slot).is_some_and(|entry| entry.value == EMPTY_ACCOUNT_LEAF))
+        .count() as u64
 }
 
 /// Writes the accounts of a state dump at `block`, as reth 2.5 stores them:

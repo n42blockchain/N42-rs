@@ -71,8 +71,11 @@ pub struct Manifest {
 
 /// sha256 of a file, hex.
 pub fn sha256_file(path: &Path) -> eyre::Result<String> {
-    let bytes = std::fs::read(path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
-    Ok(alloy_primitives::hex::encode(sha2::Sha256::digest(&bytes)))
+    // Streamed: a bundle's snapshot and dump run to gigabytes (CP1).
+    let mut file = std::fs::File::open(path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
+    Ok(alloy_primitives::hex::encode(hasher.finalize()))
 }
 
 /// Checks the manifest of the bundle in `dir`: format, chain, genesis and the

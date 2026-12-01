@@ -28,6 +28,15 @@ pub enum BlsError {
     BatchTooLarge { size: usize, max: usize },
 }
 
+impl BlsError {
+    /// Whether a verification ran to completion and the signature did not
+    /// verify (`BLST_VERIFY_FAIL`), as opposed to a refusal of its inputs (a
+    /// point off the subgroup, a bad encoding) or a local fault.
+    pub const fn is_verify_fail(&self) -> bool {
+        matches!(self, Self::VerificationFailed(BLST_ERROR::BLST_VERIFY_FAIL))
+    }
+}
+
 #[derive(Clone)]
 pub struct BlsSecretKey(SecretKey);
 

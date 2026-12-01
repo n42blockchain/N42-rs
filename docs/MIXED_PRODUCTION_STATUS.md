@@ -644,6 +644,39 @@ failed with all 100,000 gas used: under EIP-8037 a contract creation needs far m
 Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
 into main after this round.
 
+## tr1 / tr1c -- testnet runbook rehearsal on the deploy trio (2026-11-30, PASSED)
+
+The runbook (`docs/TESTNET_V13_UPGRADE.md`) run verbatim on the binaries that deploy: gov5 `9d2c521a`
+(`981a96ae…`), n42-26 `1e35881` (`7dfb6dc4…`), rs main `cc2b119c3` (`n42` `962c8a23…`, `h2_validator`
+`59b5bacf…`). Five members (gov5 {0}, rs {1,2}, n42-26 {3,4}), a phase-G genesis of chain 1144 cut by
+`scripts/p1-testnet-genesis.py` (G4 hash `0xdeb0945f…f597e3` on all three clients), every key file 0600, each
+client starting its own members with the phase-S command.
+
+- **tr1 (14:05-14:37 EST).** First start at floor 0, 159 commits on all five, a gzip JSON-RPC request equal to
+  the plain one, then a whole-fleet SIGTERM and a restart without the floor (C7). rs and n42-26 restored from
+  their journals (view 163). gov5 member 0 did not restart: its own round script died under `set -u` before
+  exec, so that leg was VOID for gov5. A copy of its datadir, started to check C7, stayed up because the kill
+  reached its `setsid` wrapper. With the member's key it sent Timeouts in views 163 and 212 and nothing else.
+  gov5 and n42-26 header dumps agree at 0..161.
+- **tr1b (14:55).** VOID: n42-26 was blocked at a prompt, so three of five could not reach quorum.
+- **tr1c (19:37-19:51).** All five restarted from their tr1 datadirs, no floor anywhere except gov5 member 0 at
+  214 (fleet view + 2, because the copy's Timeouts were outside its journal). Restores:
+  - rs 1/2 at view 212;
+  - n42-26 3/4 at view 212, `(journal vote clocks only)`;
+  - gov5 0 at view 163, effective floor 214; its only refusals were its own votes at 213 and 214.
+
+  No abstaining lines. Heights went from 205 to 288 (83+ commits after the restart). All five RPCs answered, and
+  headers 0..288 (hash, stateRoot, miner) were equal on all five, with 25,258 transactions. 0 panic, refusal,
+  twig-metadata or ERROR lines on any client. Every member stopped on SIGTERM within 2 s with its ports freed.
+- **Runbook changes from the rehearsal:**
+  - S6 (one key, one process; check ports, key and datadir holders before every start; floor = fleet view
+    + 2 for a key that may have signed elsewhere);
+  - S7 (stop the node's own pid, not a wrapper's);
+  - C7's per-client journal-restore lines;
+  - section 4's C7 proof;
+  - the rs binary rows;
+  - the phase K/S fixes from the gov5 and n42-26 reviews.
+
 ## mxv131 -- v1.3.1 closing mixed round (2026-11-30 11:50-13:24 EST, PASSED)
 
 The combined v1.3.1 round: the paper-check fixes and AM44 on all three clients, plus the live QMDB restart cases

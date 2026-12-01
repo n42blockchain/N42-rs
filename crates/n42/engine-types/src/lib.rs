@@ -126,3 +126,5 @@ mod profile1_node_paths;
 mod profile1_eip8282;
 #[cfg(test)]
 mod profile1_eips;
+#[cfg(test)]
+mod profile1_deploy_size;

@@ -175,6 +175,86 @@ S7. **Stop a node by its own pid.** Take the pid of the node process itself (`re
     the client binary), not `$!` of a `setsid`, `nohup`, `taskset` or shell wrapper: a signal to the wrapper can
     leave the node running. After the stop, confirm the pid is gone and the ports are free.
 
+S8. **Clock check on every host (bound 200 ms, decided 2026-12-01; T0 - 30 min).** Run `chronyc tracking` (or
+    `timedatectl timesync-status`) on every host that carries a member and record `System time` and the sync
+    state. Each host must be synchronised to NTP with an offset of at most 200 ms. The chain's timestamp rules
+    (8 s slots, 24 s base timeout) and the first block's header time are judged against the local clock, so a
+    skewed host refuses or is refused. A host over the bound is fixed (or its member moved) before C2; if it
+    cannot be fixed by T0 - 10 min, do not start (C3b).
+S9. **Pairwise dial check (T0 - 25 min).** Every host must reach every other host's member p2p port, in both
+    directions, so n x (n - 1) = 20 probes for five members. Per target, start a throwaway listener on the
+    member's p2p port (`nc -l <p2p>`), probe it from each other host (`nc -zv -w 3 <host> <p2p>`), then stop the
+    listener by its own pid (S7) and confirm the port is free again (S6) before C2. The multiaddrs in the start
+    commands must be exactly the ones probed (host, port). Record the 20 results. A failed pair is a firewall,
+    routing or address mistake: fix it before C2 (R2's rehearsal ran the same pairs with live members).
+
+S10. **Process environment check (after every start: C2, C5's follower, every restart, C3c's relaunch, C7's
+    next start).** Each client's Profile-1 env check at its pin is a **denylist**: experimental `N42_*` modes not
+    on the list are accepted silently on a P1 genesis (pin audits of 2026-12-01: gov5 `9d2c521a`, n42-26
+    `1e35881`, rs `cc2b119c3`; among them a state-read routing with a known reader/eviction race, bench build
+    and import paths, a `N42_PROFILE` that turns on rs's whole bench stack, and a keep-voting-after-Invalid
+    switch). So the operator checks the environment each process actually received. Start every process from a
+    clean environment (`env -i PATH=… HOME=… <the variables below> <command>`) and, within one minute of each
+    start, run the check for that process's pid (S7: the node's own pid). **It must print nothing.** If it prints
+    anything: stop that process (S7) at once. For a **member**, keep its datadirs exactly as they are and report
+    to the coordinator before any restart: it may already have voted or written state under the wrong mode, so a
+    silent clean restart is not enough (the coordinator decides, with the journal and logs, whether it restarts
+    from that datadir, with a floor, or from a fresh one). For the **follower**, a clean restart is enough:
+  - **gov5** (member and follower): allowed `N42_SYNC_ANCHOR=enforce`, `N42_MDBX_SYNC=durable` (both optional).
+
+        tr '\0' '\n' < /proc/<pid>/environ | grep '^N42_' | grep -vxE 'N42_SYNC_ANCHOR=enforce|N42_MDBX_SYNC=durable'
+
+  - **n42-rs** (both processes, `n42` and `h2_validator`): allowed `N42_SYNC_ANCHOR=enforce`,
+    `N42_SETTLEMENT_TAGS=split` (both optional; both the defaults). `MALLOC_CONF` is allowed only in the form the
+    binary sets itself when it re-execs (`narenas:<n>,background_thread:true`); `LD_PRELOAD` and
+    `CONSENSUS_SIGNER_PRIVATE_KEY` are refused. The memory defaults the binary applies in-process do not appear
+    in `environ` and are not set by the operator (section 5).
+
+        tr '\0' '\n' < /proc/<pid>/environ | grep '^N42_' | grep -vxE 'N42_SYNC_ANCHOR=enforce|N42_SETTLEMENT_TAGS=split'
+        tr '\0' '\n' < /proc/<pid>/environ | grep -E '^(RETH_|RAYON_|TOKIO_|TWIG_|OTEL_|LD_PRELOAD=|CONSENSUS_SIGNER_PRIVATE_KEY=|MALLOC_CONF=)' \
+          | grep -vxE 'MALLOC_CONF=narenas:[0-9]+,background_thread:true'
+
+  - **n42-26** (`n42-node`): allowed exactly the start set of its command below, from its pin audit:
+    `N42_VALIDATOR_KEY` (`@file` form) or `N42_FOLLOWER_MODE=1`, `N42_P2P_KEY` (`@file`), `N42_TRUSTED_PEERS`,
+    `N42_DATA_DIR`, `N42_CONSENSUS_PORT`, `N42_STARHUB_PORT`, `N42_LISTEN_IP`, `N42_ENABLE_MDNS=0`,
+    `N42_ENABLE_DHT=0`, `N42_MEM_LOG_SECS`, `N42_CONSENSUS_VOTE_FLOOR` (C2 and a wiped restart only),
+    `N42_NO_AUTO_CONNECT=1`. Not `N42_H2_IDENTIFY_PRIVATE` (proxy rounds only) and not `TWIG_NO_SIMD`
+    (cross-CPU test rounds only).
+
+        tr '\0' '\n' < /proc/<pid>/environ | grep -E '^(N42_|TWIG_)' | grep -vE '^N42_(VALIDATOR_KEY=@|P2P_KEY=@|TRUSTED_PEERS=|DATA_DIR=|CONSENSUS_PORT=|STARHUB_PORT=|LISTEN_IP=|MEM_LOG_SECS=|CONSENSUS_VOTE_FLOOR=)|^N42_(FOLLOWER_MODE=1|ENABLE_MDNS=0|ENABLE_DHT=0|NO_AUTO_CONNECT=1)$'
+
+  Record the (empty) output per process and start in the operator log. The client binaries will refuse unknown
+  `N42_*` names themselves from v1.4 (V14-4); until then this check is the guard.
+S11. **Command-line check (with S10, same moments).** From `tr '\0' ' ' < /proc/<pid>/cmdline`:
+  - every rs `h2_validator` **contains** `--chain <the testnet genesis>` and contains none of `--chain-id`,
+    `--genesis`, `--validators`, `--bls-key ` (the literal form; `--bls-key-file` is the required one), a
+    `--node-key` that is not a path to a 0600 file, `--el-ingest`, `--direct-block-push`, `--body-port-offset`.
+    At the pin an `h2_validator` started without `--chain` skips the Profile-1 env check, header rules, datadir
+    requirement and vote rules, so this is the item that matters most;
+  - every rs `n42 node` contains none of `--debug.`, `--dev`, `--ethstats`, `--engine.allow-unwind-canonical-header`,
+    `--engine.state-root-fallback`, `--engine.accept-execution-requests-hash`, and no `debug`, `admin` or `trace`
+    in `--http.api` / `--ws.api`; every `--http.addr`, `--ws.addr`, `--authrpc.addr` is `127.0.0.1`;
+  - gov5 member and follower: none of `--parallel-evm`, `--allow-insecure-unlock`, `--unlock`, `--password`,
+    `--lightkdf`, `--dev.txgen` (except the faucet service's own process), `--ingest`, `--dev`, `--ethdev`,
+    `--testnet`, `--state.qmdb-history.reseed`, `--sync.catchup-pipeline`, `--sync.defer-history`,
+    `--pprof` off loopback, `--http.corsdomain '*'`, `--ws.origins '*'`, and no `debug`, `admin`, `personal`,
+    `txpool` in `--http.api` / `--ws.api`; `--http.addr`, `--ws.addr`, `--mobileverify.http` and `--pprof` (if
+    present) bind 127.0.0.1; `--consensus.vote-floor` only on C2's start. Its config file (if any)
+    has no `prefetch` (or `false`), no `parallel_evm` (or `false`) and no `layered_db.enable`;
+  - n42-26 `n42-node`: no reth `--debug.*` flag (not gated at its pin); `--engine.persistence-threshold 0` is
+    allowed (the binary requires 0); `--http.addr` and `--authrpc.addr` are `127.0.0.1`, and `N42_LISTEN_IP` (its
+    StarHub listener) is 127.0.0.1 or the operator's firewalled interface.
+  - `--consensus.vote-floor` (rs, gov5) or `N42_CONSENSUS_VOTE_FLOOR` (n42-26) appears only on C2's start and on
+    a wiped restart under section 4, never on an ordinary restart (C7).
+S12. **CPU check (every member and follower host; at O-1 and again at T0 - 30 min).** Record `lscpu | grep -E
+    'Model name|Flags'` per host in O-1. `grep -c -w adx /proc/cpuinfo` and `grep -c -w bmi2 /proc/cpuinfo` must
+    both be non-zero on every host: the gov5 binary of 1.1 is built with blst's `-D__ADX__` (it executes
+    ADX/MULX instructions unconditionally; `GOAMD64=v1` otherwise) and the n42-26 binary baked in ADX from its
+    build host. The rs binaries are portable (plain release build, no `target-cpu`; blst built `portable`, which
+    selects ADX/MULX at run time), so their minimum is x86-64-v1 and AVX2, AVX-512, SHA-NI, BMI2 and ADX only
+    make them faster. Requiring ADX and BMI2 on every host keeps a member movable between clients. A host without
+    them does not run a gov5 or n42-26 member.
+
 Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; bind validator RPCs to localhost):
 
 - **n42-rs** (two processes per member; start the execution layer first):
@@ -232,8 +312,9 @@ Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; b
   `N42_TRUSTED_PEERS=<multiaddrs>`, `N42_DATA_DIR=<consensus>`, `N42_CONSENSUS_PORT=<p2p>` (the port the others dial,
   K4; it must differ from reth's `--port <p2p-el>`: the consensus layer opens its own TCP listener there and
   the two collide), `N42_ENABLE_MDNS=0`,
-  `N42_ENABLE_DHT=0`, `N42_CONSENSUS_VOTE_FLOOR=0`; `N42_ADMIN_TOKEN` optional. Secrets only in the `@file`
-  form, never inline hex. `--engine.persistence-threshold 0` ran in the matrix but is not required.
+  `N42_ENABLE_DHT=0`, `N42_CONSENSUS_VOTE_FLOOR=0`, `N42_NO_AUTO_CONNECT=1`, `N42_MEM_LOG_SECS=60` (section 5);
+  `N42_ADMIN_TOKEN` is not set (refused on P1). Secrets only in the `@file` form, never inline hex.
+  `--engine.persistence-threshold 0` is required (the binary refuses any other value). S10 lists the allowed set.
   Since `1e35881` a Profile-1 validator with no key exits 1 ("no validator key configured on a Profile-1
   genesis"); `N42_FOLLOWER_MODE=1` is the non-voting node. C2's index check stays as a second guard.
   `N42_STARHUB_PORT` (mobile QUIC, default 9443) listens on `N42_LISTEN_IP` (default 0.0.0.0): set it per host
@@ -244,8 +325,9 @@ gov5 (v1.3.1c `9d2c521a`; run verbatim in tr1): `n42 --chain private --profile n
 `--p2p.min-sync-peers 0` are harmless and keep the advertised address right; `--p2p.identify-private` is for
 the localhost proxy rounds only); a fresh datadir needs `--consensus.vote-floor` on the first start only. The
 etherbase is the validator address of the genesis set (gov5 finds its BLS key file by it, lower-case in the
-file name). Start gov5 with **no `N42_*` variables** in its environment: on a host shared with n42-26 the
-operator's shell may carry them, and gov5 Profile 1 refuses safety-relaxing `N42_*` switches (AM44). A WARN
+file name). Start gov5 with **no `N42_*` variables** in its environment except S10's two: on a host shared with
+n42-26 the operator's shell may carry them, and gov5 Profile 1 refuses only a fixed list of them (AM44 is a
+denylist at the pin), so S10 checks the rest. A WARN
 "Failed to auto-unlock etherbase in dev mode" at every start is harmless.
 The faucet service's key goes in by `--dev.txgen.key-file <path>`, not on the command line.
 
@@ -264,11 +346,31 @@ C2. **T0 to T0 + 20 s: start the five new members, in index order 0, 1, 2, 3, 4.
   - the member runs its own key: rs refuses to start on a key that is not validator <i> of the set; for n42-26
     the start log names its genesis-set index or BLS public key (a random-key joiner names none: stop it);
   - rs: no `WARN: --bls-key` line;
+  - S10 and S11 print nothing for each of the member's processes;
   - no `journal missing, no floor source, abstaining` line (that means the floor was not passed: stop, add it,
     start again);
   - at least one peer connected.
   The order does not matter for safety. It is fixed so a failing member is found at once.
 C3. **T0 + 1 min: first blocks.** Every member leads in turn (`leaderTenure` 1). If no block by T0 + 2 min, check C2's lines on every member before anything else.
+C3b. **Abort rule (N = 5 min, decided 2026-12-01).** If the five members have not committed a block by T0 + 5 min, or a
+    pre-T0 check (S8, S9) is still failing at T0 - 10 min, stop: stop all five new members by their own pids (S7),
+    keep their datadirs and logs for analysis, confirm the pids are gone and the ports free. The old chain is
+    untouched (it ran throughout), so nothing is rolled back. Do not repair a single member and keep waiting: a
+    start that missed its first views is exactly the case S6 and section 4 cover. Report to n42-58, then relaunch
+    by C3c.
+C3c. **Relaunch rule.** Choose one of two ways, and say which in the report:
+  - **New genesis timestamp (preferred).** Cut a new file with a new T0 (G2-G5, repeating G4). The timestamp
+    gives a new genesis hash, and every H2-v4 signature binds `chainId ‖ genesisHash` (E10), so nothing signed
+    in the aborted attempt is valid on the new chain. Keys therefore need **no floor beyond 0** (S3). Start
+    from fresh execution-layer and consensus datadirs (S2). Never reuse the aborted attempt's datadirs: first
+    make the analysis copy and verify it (file count and checksums against the source); only then may they be
+    removed, and removing them on the real hosts is the operator's step under the owner's data rule, never an
+    automated one. Repeat S1-S9 for the new file.
+  - **Same genesis file.** Only if the file is not changed. The aborted members may have signed on this very
+    genesis hash, so section 4 applies: a member that keeps its consensus datadir restarts from its journal with
+    no floor setting; a member whose datadir is lost or may have been copied gets floor = fleet view + 2, read
+    from a live member (floor 0 is wrong here). With nothing committed and no view known, take the highest
+    view in any member's log and add 2.
 C4. **T0 to T0 + 30 min: gate.** The closing-matrix checks:
   - headers and block hashes equal on all five RPCs;
   - every member has led (miner == leader(header.view)), 0 leader-match refusals;
@@ -286,7 +388,9 @@ C6. **Freeze the old chain.** Stop the old chain's validators (all of them; the 
 C7. Remove the vote-floor setting from every new member's start command (rs `--consensus.vote-floor`, gov5
     `--consensus.vote-floor`, n42-26 `N42_CONSENSUS_VOTE_FLOOR`), so the next start reads the floor from the
     journal only. Section 4 says why. At the next start, check that each member restored from its journal (the
-    lines below are from the tr1 rehearsal, a SIGTERM restart at view 163). No `abstaining` line should appear:
+    lines below are from the tr1 rehearsal, a SIGTERM restart at view 163). Every restart uses the same start
+    command as C2 (rs: `h2_validator … --chain <genesis> … --bls-key-file …`) minus the floor, and S10/S11 run
+    after it. No `abstaining` line should appear:
   - rs: `restored view=163 (persisted entry)`, `resuming at view 163 (last voted 162)`, then
     `vote floor set ... floor=0` (the persisted floor, not an operator one);
   - gov5: `recovering persisted state` (committedQC and lock 162), then `HotStuff service started` at view 163. There is
@@ -389,9 +493,12 @@ floor is 0 (S3). Two rules on top of the general one below:
   carries floor 0 lets that key vote again in views it already voted in. Without the setting, the member
   abstains (Timeouts only) until an operator gives it a floor >= the view it may have voted in.
 - **A member that loses its consensus datadir after the start** gets a floor >= the highest view it may have
-  voted in: take the fleet's current view from a live member's log or RPC and add 2 (AM43 rule 2's margin). The
-  closing round's step 3 ran exactly this for all three clients (`docs/MIXED_PRODUCTION_STATUS.md`, mxclose2).
-- **A key that may have signed outside its journal** gets the same floor (fleet view + 2), even when its own
+  voted in: take the highest current view F read from at least n − f = 4 live members (the quorum size; log or RPC. The proof needs
+  2f + 1 = 3 at n = 5, f = 1; 4 is the margin) and use
+  **VAT(F) + 1** (below). The closing round's step 3 ran the tenure-1 form of this, F + 2, for all three clients
+  (`docs/MIXED_PRODUCTION_STATUS.md`, mxclose2).
+- **A key that may have signed outside its journal** gets the same floor (VAT(F) + 1; and at least VAT(L) + 1 when
+  the last view L that key signed in is known from its stopped process's log), even when its own
   datadir is intact: the journal binds only what this process signed. The tr1 rehearsal (2026-11-30) hit it: a
   copy of gov5 member 0's datadir, started to check C7, stayed up because the kill reached its `setsid` wrapper
   and not the node. With the member's key it sent Timeouts in views 163 and 212 (re-broadcast in each; it passed
@@ -415,6 +522,20 @@ floor is 0 (S3). Two rules on top of the general one below:
   effect. Seen once in mxv131 (view 430, 3 s after the K-gov5 restart); the fix (start the worker at once
   under HotStuff and replay an early trigger) is on gov5's v1.4 queue. Restarting gov5 members one at a time
   keeps the cost at one view each.
+
+- **The floor arithmetic depends on the genesis's rotation (v1.4 amendment, n42-58 2026-12-01).** On Profile 1 a
+  timeout certificate of view t moves the fleet to VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength), the
+  start of the next leader-tenure window (clamped to the next epoch boundary), not to t + 1. The hand floors are
+  therefore: **VAT(F) + 1** for a member that lost its datadir (F = highest current view from >= n − f = 4 members),
+  **VAT(L) + 1** when the key's last signed view L is known, **VAT(q + 1)** for a CP1 start, where q is the highest
+  verified certificate view in the bundle (a view, not a block number); take the maximum of those that apply.
+  - **This testnet's genesis: `leaderTenure` 1, `epochLength` 10800**, so VAT(t) = t + 1 and every floor is the
+    familiar + 2. Worked: fleet view F = 41,000 gives floor 41,002; a CP1 start with q = 41,000 (highest verified view) gives 41,002.
+  - **A tenure-8 genesis (the replay round: `leaderTenure` 8, `epochLength` 200)**: F = 41,000 gives VAT(41,000)
+    + 1 = 41,009 (VAT(41,000) = 41,008, the next window start); the old F + 2 = 41,002 would be too low. Never use
+    + 2 on a genesis whose `leaderTenure` is above 1. Compute VAT with the client's own function
+    (rs `LeaderSelector::view_after_timeout`, gov5 `ViewAfterTimeout`, n42-26 `view_after_tc`); the three agree
+    on the sync-standard 10.4 vectors and the v1.4 vector file's tables.
 
 ### 4.1 The general rule (all chains)
 
@@ -474,7 +595,7 @@ four; report `devnet/mem-rs8/report.txt`). Slopes are least squares over the las
   4 GB of memory for the EL and the validator together, and watch RssAnon: above 2 GB, take a heap profile.
 - mem-rs8 ran 7 h. A testnet runs for weeks, so the operator sheet keeps a weekly RSS check (F-4).
 
-**gov5:** no memory knobs. No CLI flag sets a cache or memory size, and Profile 1 forbids `N42_*` env (S3b).
+**gov5:** no memory knobs. No CLI flag sets a cache or memory size, and S10 allows no other `N42_*` env.
 The only levers are Go's own `GOMEMLIMIT` / `GOGC`; leave them unset unless an operator needs a hard cap.
 Steady-state memory of a P1 validator (gov5 9d2c521a, measured 2026-11-30 on the 14.7M-block replay data): about
 1.1-1.9 GB anonymous per node; the rest of RSS is the MDBX file mapping, which the kernel can reclaim. Source: the

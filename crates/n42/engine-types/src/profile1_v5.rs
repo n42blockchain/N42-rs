@@ -117,7 +117,7 @@ fn run_chain() -> Chain {
     let vector = v5();
     let spec = chain(&vector["allocAdditions"]);
     let n42_spec = Arc::new(Spec::from((*spec).clone()));
-    let consensus = HotStuffConsensus::new(n42_spec.clone());
+    let consensus = HotStuffConsensus::new(n42_spec.clone()).expect("the genesis committee pool builds");
     assert!(consensus.header_rules().is_profile1(), "a profile-1 chain");
     let c = config(&spec);
 

@@ -71,7 +71,7 @@ pub struct HotStuffConsensus<ChainSpec> {
     /// The chain's committee pool, when its genesis enables one: every
     /// header's parent beacon root must be the Blake3 of the parent's
     /// committee evidence, which the pool rebuilds from the parent header.
-    committee: Option<SimulatedCommitteePool>,
+    committee: Option<Arc<SimulatedCommitteePool>>,
     /// The mixed production standard's profile-1 header rules, when the
     /// chain runs profile 1 ([`chain_header_rules`]); the default checks
     /// nothing more than before.
@@ -132,27 +132,81 @@ pub struct CommitteeLinkError {
     pub expected: B256,
 }
 
+/// Why the committee pool a genesis declares could not be put in force.
+/// Every variant refuses the start: running on without the pool would skip
+/// the parent beacon root's committee link.
+#[derive(Debug, thiserror::Error)]
+pub enum CommitteePoolSetupError {
+    /// The genesis enables a committee pool (or is a profile-1 genesis,
+    /// where it is mandatory) but its `hotstuff` block does not read.
+    #[error("genesis declares a committee pool but its hotstuff block does not read: {0}")]
+    Config(String),
+    /// `hotstuff.committeePool` is enabled but the pool cannot be built
+    /// (a seed that is not 32-byte hex, an empty pool, a committee larger
+    /// than the pool, a key that does not derive).
+    #[error("genesis hotstuff.committeePool cannot be built: {0}")]
+    Build(String),
+    /// A profile-1 genesis without an enabled `hotstuff.committeePool`
+    /// (A19 makes it mandatory).
+    #[error("profile-1 genesis has no hotstuff.committeePool (mandatory under A19)")]
+    MissingOnProfile1,
+}
+
+/// Whether `genesis` declares a committee pool that must be in force: a
+/// profile-1 genesis always does (A19), any other one when its raw
+/// `hotstuff.committeePool.enabled` is `true`. Read from the raw JSON so a
+/// `hotstuff` block that does not deserialize still answers.
+pub fn genesis_declares_committee_pool(genesis: &alloy_genesis::Genesis) -> bool {
+    if reth_chainspec::qmdb::is_profile1(genesis) {
+        return true;
+    }
+    genesis
+        .config
+        .extra_fields
+        .get(n42_qmdb_reth::hotstuff::HOTSTUFF_KEY)
+        .and_then(|hotstuff| hotstuff.get("committeePool"))
+        .and_then(|pool| pool.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The committee pool `genesis` runs: `None` only when it declares none
+/// ([`genesis_declares_committee_pool`]); an error, never `None`, when it
+/// declares one that cannot be built.
+pub fn genesis_committee_pool(
+    genesis: &alloy_genesis::Genesis,
+) -> Result<Option<SimulatedCommitteePool>, CommitteePoolSetupError> {
+    let declared = genesis_declares_committee_pool(genesis);
+    let config = match n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(genesis) {
+        Ok(config) => config,
+        Err(err) if declared => return Err(CommitteePoolSetupError::Config(err.to_string())),
+        Err(_) => return Ok(None),
+    };
+    match config.committee_pool() {
+        Ok(Some(pool)) => Ok(Some(pool)),
+        Ok(None) if declared => Err(CommitteePoolSetupError::MissingOnProfile1),
+        Ok(None) => Ok(None),
+        Err(err) => Err(CommitteePoolSetupError::Build(err)),
+    }
+}
+
 impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
     /// Rules for `chain_spec`.
-    pub fn new(chain_spec: Arc<ChainSpec>) -> Self {
-        let committee = match n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(chain_spec.genesis()) {
-            Ok(config) => match config.committee_pool() {
-                Ok(pool) => pool,
-                Err(err) => {
-                    tracing::warn!(target: "n42::consensus", %err, "committee pool in the genesis could not be built; headers will not be checked against it");
-                    None
-                }
-            },
-            Err(_) => None,
-        };
+    ///
+    /// Refused when the genesis enables a committee pool that cannot be
+    /// built, or is a profile-1 genesis without one (A19): a node that ran
+    /// without the pool would accept headers whose parent beacon root is not
+    /// linked to the parent's committee evidence ([`genesis_committee_pool`]).
+    pub fn new(chain_spec: Arc<ChainSpec>) -> Result<Self, CommitteePoolSetupError> {
+        let committee = genesis_committee_pool(chain_spec.genesis())?.map(Arc::new);
         let header_rules = chain_header_rules(chain_spec.as_ref());
-        Self {
+        Ok(Self {
             ethereum: EthBeaconConsensus::new(chain_spec.clone()),
             chain_spec,
             signer: RwLock::new(None),
             committee,
             header_rules: Box::new(header_rules),
-        }
+        })
     }
 
     /// The same rules under the profile-1 header rules `rules`.
@@ -201,12 +255,20 @@ impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
     pub fn without_header_signatures(&self) -> Self {
         let mut rules = (*self.header_rules).clone();
         rules.proposers = None;
-        Self::new(self.chain_spec.clone()).with_header_rules(rules)
+        // The same pool, never rebuilt: the committee link is not a
+        // signature check and stays in force.
+        Self {
+            ethereum: EthBeaconConsensus::new(self.chain_spec.clone()),
+            chain_spec: self.chain_spec.clone(),
+            signer: RwLock::new(None),
+            committee: self.committee.clone(),
+            header_rules: Box::new(rules),
+        }
     }
 
     /// The committee pool the chain runs, if any.
-    pub const fn committee_pool(&self) -> Option<&SimulatedCommitteePool> {
-        self.committee.as_ref()
+    pub fn committee_pool(&self) -> Option<&SimulatedCommitteePool> {
+        self.committee.as_deref()
     }
 
     /// The chain.
@@ -1064,7 +1126,8 @@ mod tests {
     /// the same headers the other way -- the mixed-fleet refusal, at unit level.
     #[test]
     fn each_depth_refuses_the_other_depths_header() {
-        let d2 = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpecBuilder::mainnet().genesis(depth_two_genesis()).build()))));
+        let d2 = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpecBuilder::mainnet().genesis(depth_two_genesis()).build()))))
+            .expect("the genesis committee pool builds");
         let d1 = deferred_consensus();
         let grandparent = alloy_primitives::keccak256(b"depth-two-consensus-0x90");
         crate::executed_fields::remember(grandparent, fields(0x92)); // result(N-2)
@@ -1179,6 +1242,7 @@ mod tests {
 
     fn consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
         HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(MAINNET.clone())))
+            .expect("the genesis committee pool builds")
     }
 
     /// A header the profile and Ethereum's standalone rules accept at `ts`.
@@ -1237,7 +1301,8 @@ mod tests {
         );
         let c = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(
             ChainSpecBuilder::mainnet().genesis(genesis).build(),
-        )));
+        )))
+            .expect("the genesis committee pool builds");
         let with = |header: Header, slot: Option<u64>, root: Option<B256>| {
             SealedHeader::seal_slow(n42_header::N42Header::new(Header { slot_number: slot, ..header }, root))
         };
@@ -1504,6 +1569,7 @@ mod tests {
 
     fn deferred_consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
         HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpecBuilder::mainnet().genesis(deferred_genesis()).build()))))
+            .expect("the genesis committee pool builds")
     }
 
     #[test]
@@ -1607,7 +1673,8 @@ mod tests {
     fn a_committee_chain_links_the_parent_beacon_root_to_the_parents_evidence() {
         let genesis: alloy_genesis::Genesis =
             serde_json::from_str(include_str!("../../../chainspec/res/genesis/n42_devnet.json")).unwrap();
-        let c = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis)))));
+        let c = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis)))))
+            .expect("the genesis committee pool builds");
         let pool = c.committee_pool().expect("the devnet genesis names a committee pool");
 
         let mut parent_header = good_header(7, 1_000);
@@ -1648,6 +1715,123 @@ mod tests {
         child.parent_beacon_block_root = Some(B256::repeat_byte(0x66));
         let err = c.validate_header_against_parent(&sealed(child), &parent).unwrap_err();
         assert_eq!(other_err::<CommitteeLinkError>(&err).unwrap().expected, expected);
+    }
+
+    /// The catch-up import's lean rules (no header signatures) keep the
+    /// pool: a wrong parent beacon root is still a committee link error.
+    #[test]
+    fn the_lean_rules_keep_the_committee_link() {
+        let genesis: alloy_genesis::Genesis =
+            serde_json::from_str(include_str!("../../../chainspec/res/genesis/n42_devnet.json")).unwrap();
+        let full = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis)))))
+            .expect("the genesis committee pool builds");
+        let c = full.without_header_signatures();
+        let pool = c.committee_pool().expect("the lean rules keep the pool");
+        let mut parent_header = good_header(7, 1_000);
+        parent_header.receipts_root = B256::repeat_byte(0x55);
+        let parent = sealed(parent_header);
+        let expected = pool.parent_beacon_root(parent.number, &parent.hash(), &parent.receipts_root).unwrap();
+        let mut child = good_header(8, 1_003);
+        child.parent_hash = parent.hash();
+        child.base_fee_per_gas = Some(875);
+        child.blob_gas_used = Some(0);
+        child.excess_blob_gas = Some(0);
+        child.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
+        child.withdrawals_root = Some(EMPTY_ROOT_HASH);
+        child.parent_beacon_block_root = Some(B256::repeat_byte(0x66));
+        let err = c.validate_header_against_parent(&sealed(child.clone()), &parent).unwrap_err();
+        assert_eq!(other_err::<CommitteeLinkError>(&err).expect("a committee link error").expected, expected);
+        child.parent_beacon_block_root = Some(expected);
+        c.validate_header_against_parent(&sealed(child), &parent).unwrap();
+    }
+
+    /// gov5's profile-1 V1 genesis with its `hotstuff.committeePool`
+    /// replaced by `pool` (`None` removes it).
+    fn profile1_genesis_with_pool(pool: Option<serde_json::Value>) -> alloy_genesis::Genesis {
+        let mut raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../h2-consensus/testdata/profile1/genesis_8s.json")).expect("parses");
+        let hotstuff = raw["config"]["hotstuff"].as_object_mut().expect("a hotstuff block");
+        match pool {
+            Some(pool) => hotstuff.insert("committeePool".into(), pool),
+            None => hotstuff.remove("committeePool"),
+        };
+        serde_json::from_value(raw).expect("a genesis")
+    }
+
+    fn hotstuff_consensus_for(
+        genesis: alloy_genesis::Genesis,
+    ) -> Result<HotStuffConsensus<n42_header::N42ChainSpec>, CommitteePoolSetupError> {
+        HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis)))))
+    }
+
+    const SEED: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
+
+    /// A19: on a profile-1 genesis a committee pool that cannot be built --
+    /// or none at all -- refuses the consensus, naming the cause; it never
+    /// runs on without the parent beacon root's link.
+    #[test]
+    fn profile1_refuses_a_committee_pool_that_cannot_be_built() {
+        let cases = [
+            (Some(serde_json::json!({"seedHex": SEED, "poolSize": 8, "committeeSize": 9})), "committee"),
+            (Some(serde_json::json!({"seedHex": SEED, "poolSize": 0, "committeeSize": 0})), "committee"),
+            (Some(serde_json::json!({"seedHex": "0x1234", "poolSize": 64, "committeeSize": 8})), "seedHex"),
+        ];
+        for (pool, cause) in cases {
+            let genesis = profile1_genesis_with_pool(pool.clone());
+            assert!(reth_chainspec::qmdb::is_profile1(&genesis));
+            let err = hotstuff_consensus_for(genesis).expect_err("a pool that cannot be built is refused");
+            assert!(matches!(err, CommitteePoolSetupError::Build(_)), "{pool:?}: {err:?}");
+            assert!(err.to_string().contains(cause), "{pool:?}: {err}");
+        }
+        let err = hotstuff_consensus_for(profile1_genesis_with_pool(None)).expect_err("A19: the pool is mandatory");
+        assert!(matches!(err, CommitteePoolSetupError::MissingOnProfile1), "{err:?}");
+    }
+
+    /// A profile-1 pool that builds is in force, in the lean rules too.
+    #[test]
+    fn profile1_with_a_buildable_pool_keeps_it() {
+        let genesis =
+            profile1_genesis_with_pool(Some(serde_json::json!({"seedHex": SEED, "poolSize": 64, "committeeSize": 8})));
+        let c = hotstuff_consensus_for(genesis).expect("a pool that builds");
+        assert_eq!(c.committee_pool().expect("the pool").config().pool_size, 64);
+        assert!(c.without_header_signatures().committee_pool().is_some());
+    }
+
+    /// Off profile 1: an enabled pool that cannot be built is refused too; a
+    /// chain without a pool, or with a disabled one, runs as before.
+    #[test]
+    fn off_profile1_only_an_enabled_pool_is_required() {
+        let with_pool = |pool: serde_json::Value| {
+            let mut raw: serde_json::Value =
+                serde_json::from_str(include_str!("../../../chainspec/res/genesis/n42_devnet.json")).unwrap();
+            raw["config"]["hotstuff"]["committeePool"] = pool;
+            let genesis: alloy_genesis::Genesis = serde_json::from_value(raw).unwrap();
+            assert!(!reth_chainspec::qmdb::is_profile1(&genesis));
+            genesis
+        };
+        let err = hotstuff_consensus_for(with_pool(
+            serde_json::json!({"enabled": true, "seedHex": SEED, "poolSize": 4, "committeeSize": 8}),
+        ))
+        .expect_err("an enabled pool that cannot be built is refused");
+        assert!(matches!(err, CommitteePoolSetupError::Build(_)), "{err:?}");
+        let c = hotstuff_consensus_for(with_pool(
+            serde_json::json!({"enabled": false, "seedHex": "0x12", "poolSize": 4, "committeeSize": 8}),
+        ))
+        .expect("a disabled pool is no pool");
+        assert!(c.committee_pool().is_none());
+        // No hotstuff block at all (mainnet): no pool, no refusal.
+        assert!(consensus().committee_pool().is_none());
+        assert!(!genesis_declares_committee_pool(&MAINNET.genesis));
+
+        // An enabled pool in a hotstuff block that does not read: declared,
+        // so the start is refused rather than run without the link.
+        let mut raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../chainspec/res/genesis/n42_devnet.json")).unwrap();
+        raw["config"]["hotstuff"]["validators"] = serde_json::json!("not a list");
+        let genesis: alloy_genesis::Genesis = serde_json::from_value(raw).unwrap();
+        assert!(genesis_declares_committee_pool(&genesis));
+        let err = genesis_committee_pool(&genesis).expect_err("declared but unreadable");
+        assert!(matches!(err, CommitteePoolSetupError::Config(_)), "{err:?}");
     }
 
     fn block_of(header: Header, body: EthBlockBody) -> SealedBlock<EthBlock> {

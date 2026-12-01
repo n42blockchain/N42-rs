@@ -4295,7 +4295,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             if let Some(header) = self.block_headers.get(block_hash) {
                 self.engine.remember_parent(*block_hash, header.parent_hash);
             }
-            if let Err(err) = self.engine.process_event(ConsensusEvent::BlockImported(*block_hash)) {
+            // Through the driver: on profile 1 the Round-1 vote needs the
+            // execution layer's includability verdict, whatever road
+            // imported the block (`vote_gate_executed`).
+            let event = self.driver.imported_event(*block_hash).await;
+            if let Err(err) = self.engine.process_event(event) {
                 debug!(target: "n42.h2.node", ?block_hash, "engine refused an import it had already been told of");
                 report_engine_error(&err, "repeated import", &mut self.fatal);
             }
@@ -5285,8 +5289,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             DriverAction::Consensus(event) => {
                 // A block gov5 refuses for its header QC is not voted for,
                 // nor built on (audit 2026-10 round 3, R3-C2).
-                if let ConsensusEvent::BlockImported(block_hash) | ConsensusEvent::BlockChecked(block_hash) =
-                    event.as_ref()
+                if let ConsensusEvent::BlockImported(block_hash)
+                | ConsensusEvent::BlockChecked(block_hash)
+                | ConsensusEvent::BlockNotIncludable(block_hash) = event.as_ref()
                     && let Some(reason) = self.vote_refusal(block_hash)
                 {
                     self.note_block_refused(*block_hash, &reason);

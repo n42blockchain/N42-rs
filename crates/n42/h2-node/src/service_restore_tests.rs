@@ -511,3 +511,67 @@ async fn a_restored_block_releases_round1_only_with_a_passed_verdict() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A profile-1 rig whose execution layer answers `verdict`, and block 1
+/// (header and body) valid under its rules.
+async fn p1_rig(verdict: Option<Result<(), String>>) -> (Rig, B256, Header) {
+    let mut rig = node(4, 0, None).await;
+    rig.el.set_behaviour(n42_h2_execution::MockBehaviour { includability: verdict, ..Default::default() });
+    let schedule = n42_h2_consensus::ProposerSchedule {
+        validators: rig
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| n42_h2_consensus::ValidatorInfo {
+                address: alloy_primitives::Address::with_last_byte(0x10 + i as u8),
+                bls_public_key: key.public_key(),
+                p2p_peer_id: None,
+            })
+            .collect(),
+        leader_tenure: 1,
+    };
+    let genesis_time = 1_700_000_000;
+    let grid = n42_h2_consensus::SlotGrid { genesis_time, interval_ms: 2_000 };
+    let rules =
+        n42_h2_consensus::HeaderRules::profile1(P1_GAS_LIMIT, n42_h2_consensus::PROFILE1_MAX_BLOCK_BYTES, Some(schedule.clone()))
+            .with_slot_grid(Some(grid));
+    let (a, header_a, _) = profile1_block(&rig, &schedule, None, 1, 1, genesis_time + 2);
+    let svc = rig.svc;
+    rig.svc = svc
+        .with_header_profile(HeaderProfile::Gov5H2)
+        .with_header_rules(rules)
+        .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+    (rig, a, header_a)
+}
+
+/// Finding (1): a block some other road already imported (`imported`, no
+/// verdict asked) answers the engine's ExecuteBlock through the driver: on
+/// profile 1 Round 1 is released only by a passed includability verdict.
+#[tokio::test]
+async fn an_already_imported_block_releases_round1_only_with_a_passed_verdict() {
+    for (verdict, released) in [(None, false), (Some(Err("balance".to_owned())), false), (Some(Ok(())), true)] {
+        let (mut rig, a, header_a) = p1_rig(verdict.clone()).await;
+        rig.svc.remember_block(a, &header_a);
+        rig.svc.engine.remember_parent(a, header_a.parent_hash);
+        rig.svc.remember_imported(a);
+        assert_eq!(rig.svc.vote_refusal(&a), None, "the header is acceptable");
+        let mut events = Vec::new();
+        within(rig.svc.handle_output(EngineOutput::ExecuteBlock(a), &mut events)).await.expect("handled");
+        assert!(rig.svc.engine.has_imported_block(&a), "{verdict:?}: import evidence");
+        assert_eq!(rig.svc.engine.round1_released(&a), released, "{verdict:?}");
+    }
+}
+
+/// Finding (4): a block whose header this node refuses gives no import
+/// evidence, whichever import event the driver sends.
+#[tokio::test]
+async fn a_header_refused_block_gives_no_import_evidence_when_not_includable() {
+    let (mut rig, _, _) = p1_rig(None).await;
+    let unknown = B256::repeat_byte(0x5A);
+    assert!(rig.svc.vote_refusal(&unknown).is_some(), "no header held: refused on profile 1");
+    let mut events = Vec::new();
+    rig.svc
+        .apply_driver_action(DriverAction::Consensus(Box::new(ConsensusEvent::BlockNotIncludable(unknown))), &mut events)
+        .expect("ok");
+    assert!(!rig.svc.engine.has_imported_block(&unknown), "no import evidence for a refused header");
+}

@@ -2,7 +2,7 @@ use super::{
     PreparedTx, execute_initial_frame, initial_gas_and_reservoir, intrinsic_and_floor_gas,
     prepare_initial_frame, validate_block_gas_limit, validate_chain_id, validate_create_initcode,
     validate_execution_gas_limit_cap, validate_floor_gas, validate_gas_price,
-    validate_intrinsic_gas, validate_nonce_not_overflow, validate_sender_and_bump_nonce,
+    validate_intrinsic_gas, validate_nonce_not_overflow, checked_max_upfront_cost, validate_sender_and_bump_nonce,
     validate_tx_gas_limit_cap, warm_base_accounts,
 };
 use crate::{
@@ -58,13 +58,10 @@ pub fn prepare_with_hooks<T: EvmTypes, H: TxHandlerHooks<T>>(
     validate_floor_gas(tx.gas_limit, floor_gas)?;
     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
 
+    // N42: checked, an overflowing up-front cost is an invalid transaction (upstream saturates).
     let max_gas_cost = U256::from(tx.gas_limit) * gas_price;
-    let sender_nonce = validate_sender_and_bump_nonce(
-        req.host,
-        caller,
-        tx.nonce,
-        max_gas_cost.saturating_add(tx.value),
-    )?;
+    let max_upfront = checked_max_upfront_cost(tx.gas_limit, gas_price, U256::ZERO, tx.value)?;
+    let sender_nonce = validate_sender_and_bump_nonce(req.host, caller, tx.nonce, max_upfront)?;
 
     warm_base_accounts(req.host, tx.to);
 

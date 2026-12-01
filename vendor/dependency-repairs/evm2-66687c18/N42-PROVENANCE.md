@@ -28,8 +28,9 @@ Patch (`N42-PATCH.diff`, against `crates/evm2/src` of the base):
   `finish` uses).
 
 Default behaviour is upstream's: nothing changes unless an embedder calls
-`set_eip8282_builder_requests(false)`. No other system call, gas rule,
-signature, wire format or commitment changes.
+`set_eip8282_builder_requests(false)`. This repair changes no other system
+call, gas rule, signature, wire format or commitment (the up-front cost repair
+below is separate).
 
 Why: evm2 gates the EIP-8282 calls on its spec alone, never on the chain.
 n42-26 runs evm2's Amsterdam rules on Profile 1 from `amsterdamTime` while the
@@ -49,6 +50,32 @@ D2): a chain split. n42-26 sets the switch in
 `crates/n42-node/tests/profile1_vectors.rs` (`*eip8282*`: genesis deploy,
 mid-chain deploy, non-native counterpart).
 
+Second repair, up-front cost overflow (consensus, every chain; n42-rs only,
+not in n42-26's copy):
+
+- `ethereum/mod.rs`: new `checked_max_upfront_cost(gas_limit, max_fee_per_gas,
+  max_blob_gas_cost, value)` and `checked_max_blob_gas_cost(blob_gas,
+  max_fee_per_blob_gas)`, checked 256-bit arithmetic returning
+  `HandlerError::OverflowPaymentInTransaction` on overflow.
+- `evm/registry.rs`: the new variant `HandlerError::OverflowPaymentInTransaction`
+  ("overflow payment in transaction"); `block/ethereum/execution.rs` classifies
+  it as an invalid transaction (`EthInvalidTxError`).
+- `ethereum/{legacy,eip2930,eip1559,eip7702,eip4844}.rs`: the up-front cost
+  handed to `validate_sender_and_bump_nonce` comes from those functions
+  instead of `max_gas_cost.saturating_add(tx.value)` (4844:
+  `.saturating_add(max_blob_gas_cost)` too).
+
+Why: upstream saturates the cost, so a sender with a balance of 2^256 - 1
+passes the balance check with a value of 2^256 - 1 plus gas and the block is
+valid; geth (`ErrInsufficientFunds`, "required balance exceeds 256 bits"),
+gov5 and revm (`OverflowPaymentInTransaction`) make the transaction, and so
+the block, invalid. N42's own copy of the stock prepare
+(`crates/n42/engine-types/src/native_tx_rules.rs`, `prepare`) calls
+`checked_max_upfront_cost` too. Tests: `crates/n42/engine-types/src/upfront_overflow.rs`
+(each type at a cost of exactly the balance and one wei over; the P1
+includability vector `refuse_balance_value_overflow` executed as a block).
+Drop this repair when upstream evm2 checks the cost itself.
+
 Re-applying on an evm2 upgrade (new rev R):
 
 1. If upstream evm2 has gained its own embedder switch for the EIP-8282 calls
@@ -64,7 +91,8 @@ Re-applying on an evm2 upgrade (new rev R):
    workspace manifest, keeping `evm2-macros` as a git dependency at R, and move
    the workspace `evm2`, `evm2-macros`, `evm2-jit` revisions to R together.
 4. Check `cargo tree -i evm2` shows the path package only, `Cargo.lock` has a
-   single `evm2`, and the `*_eip8282_*` tests pass.
+   single `evm2`, and the `*_eip8282_*` tests and
+   `cargo test -p n42-engine-types --lib upfront_overflow` pass.
 
 Remove this replacement when the maintained dependency provides the same
 switch.

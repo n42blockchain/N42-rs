@@ -425,6 +425,30 @@ pub const fn validate_floor_gas(gas_limit: u64, floor_gas: u64) -> HandlerResult
     Ok(())
 }
 
+/// N42: a transaction's maximum up-front cost, `gas_limit * max_fee_per_gas + max_blob_gas_cost
+/// + value`, in checked 256-bit arithmetic. A cost that overflows makes the transaction invalid
+/// ([`HandlerError::OverflowPaymentInTransaction`]), as in geth and revm; upstream evm2 saturates
+/// it, which lets a balance of 2^256 - 1 pay any value
+/// (vendor/dependency-repairs/evm2-66687c18/N42-PROVENANCE.md).
+pub fn checked_max_upfront_cost(
+    gas_limit: u64,
+    max_fee_per_gas: U256,
+    max_blob_gas_cost: U256,
+    value: U256,
+) -> HandlerResult<U256> {
+    U256::from(gas_limit)
+        .checked_mul(max_fee_per_gas)
+        .and_then(|cost| cost.checked_add(max_blob_gas_cost))
+        .and_then(|cost| cost.checked_add(value))
+        .ok_or(HandlerError::OverflowPaymentInTransaction)
+}
+
+/// N42: an EIP-4844 transaction's maximum blob gas cost, `blob_count * DATA_GAS_PER_BLOB *
+/// max_fee_per_blob_gas`, in checked 256-bit arithmetic (see [`checked_max_upfront_cost`]).
+pub fn checked_max_blob_gas_cost(blob_gas: U256, max_fee_per_blob_gas: U256) -> HandlerResult<U256> {
+    blob_gas.checked_mul(max_fee_per_blob_gas).ok_or(HandlerError::OverflowPaymentInTransaction)
+}
+
 /// Loads and validates the sender account, then marks it warm and bumps its nonce.
 /// Returns the sender's pre-bump state nonce.
 ///

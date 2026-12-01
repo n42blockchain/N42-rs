@@ -673,7 +673,8 @@ written; on Profile 1 the default has to be refusal.
    **refuses to start** if any variable whose name begins with `N42_` is not in that client's **allowed set**.
    The refusal names the variable and does not print its value.
 2. A name in the allowed set may further restrict its values (gov5: `N42_SYNC_ANCHOR` only `enforce`,
-   `N42_MDBX_SYNC` only `durable`); a disallowed value is refused like a disallowed name.
+   `N42_MDBX_SYNC` only `durable`); a disallowed value is refused like a disallowed name. A client may allow a
+   name without restricting its value, but its published set says which names carry value restrictions.
 3. A variable the binary sets for itself at start (a profile default applied inside the process) is not part of
    the operator's environment and is not checked; the check runs on the environment as the process received it.
 4. The allowed set is **published per client** in its release notes and in this spec's table below, each name
@@ -690,7 +691,7 @@ written; on Profile 1 the default has to be refusal.
 |---|---|---|
 | gov5 | `N42_SYNC_ANCHOR=enforce`, `N42_MDBX_SYNC=durable` | gov5 pin audit (above) |
 | n42-rs | `N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split` (both the defaults); `N42_PROFILE` refused on P1 before it is applied; the binary's own memory defaults are set in-process and exempt (rule 3) | rs pin audit `devnet/rs-pin-cc2b119c3-forbidden-modes.md` (its check at the pin is a denylist too) |
-| n42-26 | pending | n42-26 pin audit, in progress |
+| n42-26 | `N42_VALIDATOR_KEY` (hex or @file), `N42_KEYSTORE_PATH` / `N42_KEYSTORE_PASSWORD`, `N42_P2P_KEY`, `N42_FOLLOWER_MODE`, `N42_DATA_DIR`, `N42_CONSENSUS_VOTE_FLOOR`, transport only (`N42_TRUSTED_PEERS`, `N42_CONSENSUS_PORT`, `N42_STARHUB_PORT`, `N42_LISTEN_IP`, `N42_ENABLE_MDNS`, `N42_ENABLE_DHT`, `N42_NO_AUTO_CONNECT`, `N42_H2_IDENTIFY_PRIVATE`), `N42_ENABLE_HTTP_RPC`, `N42_MEM_LOG_SECS`, `TWIG_NO_SIMD` (byte-identical scalar twig hashes). Byte match on names, values not checked; every other `N42_*` or `TWIG_*` refuses a P1 start. Left out: `N42_ALLOW_DETERMINISTIC_P2P`, `N42_ADMIN_TOKEN`, `N42_OBSERVER_MODE`, `N42_BLOCK_JOURNAL`. | n42-26 `PROFILE1_ALLOWED_ENV`, PR #96 at `1616ae9`; the check runs in every `node` mode, before every datadir-opening command, and in `n42-init-snapshot` |
 
 ### Until v1.4 is deployed
 

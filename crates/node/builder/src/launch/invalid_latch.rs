@@ -218,7 +218,11 @@ where
         &self,
         block: BuiltPayloadExecutedBlock<N>,
     ) -> ProviderResult<ExecutedBlock<N>> {
-        self.inner.on_inserted_executed_block(block)
+        let executed = self.inner.on_inserted_executed_block(block)?;
+        if let Some(observer) = EXECUTED_OBSERVER.get() {
+            observer(&executed);
+        }
+        Ok(executed)
     }
 
     fn on_canonical_head_changed(&self, hash: B256, state: &EngineApiTreeState<N>) {

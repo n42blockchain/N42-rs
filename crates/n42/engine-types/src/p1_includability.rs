@@ -17,7 +17,7 @@
 //! is conforming whatever else the block violates.
 
 use alloy_consensus::Transaction as _;
-use alloy_eips::{eip7702::SignedAuthorization, Typed2718 as _};
+use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{map::AddressHashMap, Address, U256};
 #[cfg(test)]
 use n42_tx_types::N42TxEnvelope;
@@ -356,6 +356,50 @@ impl BuilderRules {
     }
 }
 
+/// Transactions this node's builder found to make its own block fail the
+/// check (a refusal the screen did not foresee): excluded from every later
+/// build, so one unincludable transaction cannot fail the leader's builds
+/// for good. Bounded; the oldest goes first.
+pub mod excluded {
+    use alloy_primitives::B256;
+    use std::{
+        collections::{HashSet, VecDeque},
+        sync::Mutex,
+    };
+
+    /// How many exclusions are kept.
+    pub const KEPT: usize = 1 << 14;
+
+    static SET: Mutex<Option<(HashSet<B256>, VecDeque<B256>)>> = Mutex::new(None);
+
+    /// Excludes `tx` from later builds.
+    pub fn record(tx: B256) {
+        let mut guard = SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (set, order) = guard.get_or_insert_with(Default::default);
+        if set.insert(tx) {
+            order.push_back(tx);
+            while order.len() > KEPT {
+                if let Some(old) = order.pop_front() {
+                    set.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Whether `tx` is excluded.
+    pub fn contains(tx: &B256) -> bool {
+        let guard = SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|(set, _)| set.contains(tx))
+    }
+}
+
+/// The transaction a refusal of a built block names, among the block's
+/// transaction hashes: the one to exclude from the next build. `None` for a
+/// block-level id (`block_gas`, which the builder's gas budget prevents).
+pub fn offender(refusal: &Refusal, tx_hashes: &[alloy_primitives::B256]) -> Option<alloy_primitives::B256> {
+    refusal.index.and_then(|index| tx_hashes.get(index).copied())
+}
+
 /// The check over a block this node executed, reading each sender's
 /// parent-state account from the execution's bundle: every sender is
 /// touched (its nonce moves), so its `original_info` is its account in the
@@ -402,6 +446,45 @@ pub fn install_observer(chain_id: u64) -> bool {
     }))
 }
 
+/// The stored verdict on `block_hash`, or, when none is stored (the node
+/// restarted, the store moved on, or the block reached the engine by a road
+/// the observer does not see), the check computed now from the block and
+/// its parent's state and stored. `load` gives the block's context,
+/// transactions and senders (`None`: this node does not hold the block);
+/// `read` a sender's account in the parent's state. `None` when the block
+/// is not held or its state cannot be read: no verdict.
+pub fn verdict_or_compute<T, E>(
+    block_hash: alloy_primitives::B256,
+    load: impl FnOnce() -> Result<Option<(BlockContext, Vec<T>, Vec<Address>)>, E>,
+    read: impl FnMut(Address) -> Result<ParentAccount, E>,
+) -> Option<Result<(), Refusal>>
+where
+    T: alloy_consensus::Transaction,
+    E: std::fmt::Display,
+{
+    if let Some(verdict) = verdicts::get(&block_hash) {
+        return Some(verdict);
+    }
+    let (ctx, txs, senders) = match load() {
+        Ok(Some(block)) => block,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::warn!(target: "n42::p1", block = ?block_hash, %err, "includability: the block could not be read");
+            return None;
+        }
+    };
+    match check(ctx, &txs, &senders, read) {
+        Ok(verdict) => {
+            verdicts::record(block_hash, verdict.clone());
+            Some(verdict)
+        }
+        Err(err) => {
+            tracing::warn!(target: "n42::p1", block = ?block_hash, %err, "includability: the parent's state could not be read");
+            None
+        }
+    }
+}
+
 /// Verdicts of this execution layer's check on blocks it executed, by block
 /// hash, for the validator's Round-1 gate (`n42Engine_includability`). The
 /// last [`VERDICTS_KEPT`] are kept.
@@ -414,7 +497,7 @@ pub mod verdicts {
     };
 
     /// How many verdicts are kept.
-    pub const VERDICTS_KEPT: usize = 1024;
+    pub const VERDICTS_KEPT: usize = 1 << 16;
 
     #[derive(Default)]
     struct Store {
@@ -630,12 +713,57 @@ mod tests {
         assert_eq!(screen(&mut rules, &delegation(3, 3), false), Some("authority_is_sender"));
     }
 
+    /// Finding (2): a built block the check refuses names its offender;
+    /// excluded, the next build's screen skips it and the rest of the pool
+    /// makes an includable block.
+    #[test]
+    fn a_refused_build_excludes_its_offender_from_the_next() {
+        let bad = transfer(11, 0, 21_000, 0);
+        let good = transfer(12, 0, 21_000, 0);
+        let hashes = [B256::repeat_byte(0xB1), B256::repeat_byte(0xB2)];
+        let bad_sender = bad.1;
+        let coded = move |sender: Address| {
+            Ok::<_, ()>(ParentAccount { nonce: 0, balance: U256::MAX, has_code: sender == bad_sender })
+        };
+        // The first build took both (say the screen could not see the code).
+        let (txs, senders): (Vec<_>, Vec<_>) = [bad.clone(), good.clone()].into_iter().unzip();
+        let refusal = check(CTX, &txs, &senders, coded).expect("reads").expect_err("sender_code");
+        let offender = offender(&refusal, &hashes).expect("a transaction");
+        assert_eq!(offender, hashes[0]);
+        excluded::record(offender);
+        // The next build: the excluded transaction is skipped, the block passes.
+        let next: Vec<_> = [(bad, hashes[0]), (good, hashes[1])]
+            .into_iter()
+            .filter(|(_, hash)| !excluded::contains(hash))
+            .map(|(pair, _)| pair)
+            .collect();
+        let (txs, senders): (Vec<_>, Vec<_>) = next.into_iter().unzip();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(check(CTX, &txs, &senders, coded).expect("reads"), Ok(()));
+    }
+
+    /// Finding (3): a block the store has no verdict for gets one computed
+    /// on request from the block and its parent's state, and stored; a
+    /// block not held gets none.
+    #[test]
+    fn a_missing_verdict_is_computed_on_request() {
+        let (tx, sender) = transfer(9, 0, 21_000, 1);
+        let hash = B256::repeat_byte(0xC3);
+        let coded = |_: Address| Ok::<_, String>(ParentAccount { nonce: 0, balance: U256::MAX, has_code: true });
+        let load = || Ok::<_, String>(Some((CTX, vec![tx.clone()], vec![sender])));
+        let verdict = verdict_or_compute(hash, load, coded).expect("computed");
+        assert_eq!(verdict.map_err(|r| r.check), Err("sender_code"));
+        assert_eq!(verdicts::get(&hash).map(|v| v.map_err(|r| r.check)), Some(Err("sender_code")), "stored");
+        let none = || Ok::<Option<(BlockContext, Vec<N42TxEnvelope>, Vec<Address>)>, String>(None);
+        assert_eq!(verdict_or_compute(B256::repeat_byte(0xC4), none, coded), None, "not held: no verdict");
+    }
+
     #[test]
     fn the_verdict_store_keeps_the_last_ones() {
         let first = B256::repeat_byte(0xE1);
         verdicts::record(first, Ok(()));
         assert_eq!(verdicts::get(&first), Some(Ok(())));
-        for n in 0..verdicts::VERDICTS_KEPT as u64 {
+        for n in 0..verdicts::VERDICTS_KEPT as u64 + 1 {
             verdicts::record(B256::from(U256::from(n + 1_000_000)), Ok(()));
         }
         assert_eq!(verdicts::get(&first), None);

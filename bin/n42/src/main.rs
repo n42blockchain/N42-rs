@@ -836,6 +836,67 @@ fn main() {
                             n42::catchup_import::serve(provider, evm_config, qmdb, lean, full, prefetch, chain_spec, validator)
                         })
                     };
+                    // Profile 1: a block whose includability verdict is not
+                    // stored has it computed from the block and its parent's
+                    // state, so a missing verdict withholds a vote only while
+                    // the block or its parent is not held here.
+                    let includability: Option<n42::engine_ext::IncludabilityOnDemand> = {
+                        use reth_chainspec::EthChainSpec as _;
+                        use reth_provider::ChainSpecProvider;
+                        let chain_spec = ctx.provider().chain_spec();
+                        reth_chainspec::qmdb::is_profile1(chain_spec.genesis()).then(|| {
+                            let provider = ctx.provider().clone();
+                            let chain_id = chain_spec.chain().id();
+                            let compute: n42::engine_ext::IncludabilityOnDemand = std::sync::Arc::new(move |hash| {
+                                use n42_engine_types::p1_includability as p1;
+                                let state = std::cell::RefCell::new(None);
+                                p1::verdict_or_compute(
+                                    hash,
+                                    || -> Result<_, String> {
+                                        let Some(block) = reth_provider::BlockReader::recovered_block(
+                                            &provider,
+                                            hash.into(),
+                                            reth_provider::TransactionVariant::NoHash,
+                                        )
+                                        .map_err(|err| err.to_string())?
+                                        else {
+                                            return Ok(None);
+                                        };
+                                        let parent = reth_provider::StateProviderFactory::state_by_block_hash(
+                                            &provider,
+                                            block.header().parent_hash,
+                                        )
+                                        .map_err(|err| err.to_string())?;
+                                        *state.borrow_mut() = Some(parent);
+                                        let header = block.header();
+                                        let ctx = p1::BlockContext {
+                                            chain_id,
+                                            base_fee: header.base_fee_per_gas.unwrap_or_default(),
+                                            gas_limit: header.gas_limit,
+                                        };
+                                        let senders = block.senders().to_vec();
+                                        Ok(Some((ctx, block.body().transactions.clone(), senders)))
+                                    },
+                                    |sender| {
+                                        let state = state.borrow();
+                                        let Some(state) = state.as_ref() else {
+                                            return Err("no parent state".to_owned());
+                                        };
+                                        let account = reth_provider::AccountReader::basic_account(&**state, &sender)
+                                            .map_err(|err| err.to_string())?;
+                                        Ok(account.map_or_else(p1::ParentAccount::default, |account| p1::ParentAccount {
+                                            nonce: account.nonce,
+                                            balance: account.balance,
+                                            has_code: account
+                                                .bytecode_hash
+                                                .is_some_and(|code| code != alloy_primitives::KECCAK256_EMPTY),
+                                        }))
+                                    },
+                                )
+                            });
+                            compute
+                        })
+                    };
                     let engine_ext = N42EngineExt {
                         payloads: ctx.node().payload_builder_handle().clone(),
                         raw_endpoint,
@@ -843,6 +904,7 @@ fn main() {
                         persisted_block: Some(persisted_block),
                         blocks_by_range: Some(blocks_by_range),
                         import_range,
+                        includability,
                     };
 
                     // A QMDB chain proves state from the forest: `n42_getProof`

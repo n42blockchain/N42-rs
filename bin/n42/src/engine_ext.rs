@@ -154,7 +154,15 @@ pub struct N42EngineExt<T: PayloadTypes> {
     pub blocks_by_range: Option<BlocksByRange>,
     /// The committed-range import, when the node offers it.
     pub import_range: Option<ImportRange>,
+    /// Profile 1: the includability verdict computed for a block with none
+    /// stored (`p1_includability::verdict_or_compute`).
+    pub includability: Option<IncludabilityOnDemand>,
 }
+
+/// Computes a block's includability verdict on request; see
+/// [`N42EngineApi::includability`].
+pub type IncludabilityOnDemand =
+    std::sync::Arc<dyn Fn(alloy_primitives::B256) -> Option<Result<(), n42_engine_types::p1_includability::Refusal>> + Send + Sync>;
 
 impl<T: PayloadTypes> std::fmt::Debug for N42EngineExt<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -198,7 +206,18 @@ where
     }
 
     async fn includability(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<IncludabilityVerdict>> {
-        Ok(n42_engine_types::p1_includability::verdicts::get(&block_hash).map(|verdict| match verdict {
+        let verdict = match n42_engine_types::p1_includability::verdicts::get(&block_hash) {
+            Some(verdict) => Some(verdict),
+            // Not stored: computed from the block and its parent's state
+            // when this node holds them (off the async workers).
+            None => match self.includability.clone() {
+                Some(compute) => tokio::task::spawn_blocking(move || compute(block_hash))
+                    .await
+                    .map_err(|err| ErrorObject::owned(INTERNAL_ERROR_CODE, err.to_string(), Option::<()>::None))?,
+                None => None,
+            },
+        };
+        Ok(verdict.map(|verdict| match verdict {
             Ok(()) => IncludabilityVerdict { passed: true, check: None, reason: None },
             Err(refusal) => IncludabilityVerdict {
                 passed: false,

@@ -51,6 +51,12 @@ Review log:
   this text, not the generator (AggregateVerify per view through its own multi-message verifier); all 30 item-1
   entries give the expected outcome and the accepted JCs re-encode byte for byte; mutations JC.view = min (no −1)
   and one message for all groups are caught. gov5's re-check is pending.
+- n42-26 re-check of `1071d87df` (schema 4, its `feat/v14-items` `334665b`): PASS, no disagreements. Item 1's 32 entries
+  (12 kind 4) recomputed; the tenure-8 block (3 accept, 4 refuse) through its own `view_after_tc`, refused under no
+  rotation as expected; the three responder cases (max enter, then view, then QC > TC > JC); the 16 + 10 + 50 VAT rows;
+  the property sweep with 0 violations and the t = 0 exception pinned. Mutations caught: TC enter = view + 1,
+  highest-view responder, TC > QC tie order. Its decoder maps the two new JC refusals to its own reason texts
+  (`signer out of range`, `view zero`); reason texts are informative, outcomes must match.
 - **Tenure amendment (2026-12-01, gov5's finding, n42-58 final).** On Profile 1 every client rotates on timeout
   (A22), so a TC of view t enters `ViewAfterTimeout(t)`, up to t + tenure; "a certificate of view ≥ w − 1" and
   `W0 + 2` hold only at tenure 1, and every engine test ran at tenure 1. Ruled: `enter(cert)` (QC c + 1, genesis

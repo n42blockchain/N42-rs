@@ -248,9 +248,6 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     // AM39: refused before the datadir is opened.
     n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&chain.genesis)
         .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
-    let Environment { provider_factory, data_dir, .. } =
-        args.env.init::<N42Node>(AccessRights::RW, runtime)?;
-
     let (state_path, header_path, qmdb_path) = match &args.bundle {
         Some(dir) => (dir.join(bundle::STATE), dir.join(bundle::HEADER), dir.join(bundle::QMDB)),
         None => (
@@ -293,6 +290,26 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let root = anchor.as_ref().map_or(header.state_root, |anchor| anchor.state_root);
     println!("head: block {number} {hash} state root {root}");
 
+    let reader = BufReader::new(fs::File::open(&state_path).wrap_err("state file")?);
+    let mut lines = reader.lines();
+    let first = lines.next().ok_or_else(|| eyre::eyre!("state file is empty"))??;
+    let dump_root: RootLine = serde_json::from_str(&first).wrap_err("first line must be {\"root\": ...}")?;
+    if dump_root.root != root {
+        bail!("state dump root {} is not the header's state root {root}", dump_root.root);
+    }
+    // The dump's first line is its own word; the portable snapshot, checked
+    // against the header, is what authenticates each row (audit 2026-10
+    // round 3, R3-P1).
+    let format = read_portable_format(&qmdb_path)?;
+    // Profile 1 refuses a 0x01 snapshot; any unknown layout fails verification below.
+    profile1_format(&chain.genesis, format)?;
+
+    // Every refusal the inputs decide alone is above: only now is the datadir
+    // opened, so a refused init leaves it as it was (absent, or empty) and a
+    // retry with good inputs is not met by the non-empty-datadir refusal.
+    let Environment { provider_factory, data_dir, .. } =
+        args.env.init::<N42Node>(AccessRights::RW, runtime)?;
+
     // The chain up to the head: dummy headers below it, the head itself, and
     // every stage checkpointed there.
     {
@@ -327,19 +344,6 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
             bail!("the datadir uses reth's legacy storage layout; only the current layout is supported");
         }
     }
-    let reader = BufReader::new(fs::File::open(&state_path).wrap_err("state file")?);
-    let mut lines = reader.lines();
-    let first = lines.next().ok_or_else(|| eyre::eyre!("state file is empty"))??;
-    let dump_root: RootLine = serde_json::from_str(&first).wrap_err("first line must be {\"root\": ...}")?;
-    if dump_root.root != root {
-        bail!("state dump root {} is not the header's state root {root}", dump_root.root);
-    }
-    // The dump's first line is its own word; the portable snapshot, checked
-    // against the header, is what authenticates each row (audit 2026-10
-    // round 3, R3-P1).
-    let format = read_portable_format(&qmdb_path)?;
-    // Profile 1 refuses a 0x01 snapshot; any unknown layout fails verification below.
-    profile1_format(&chain.genesis, format)?;
     // A 0x03 snapshot carries dead slots as tombstones (leaf hash only),
     // which only the file mode holds; the node keeps that mode at start
     // (`QmdbNodeState::new` reads the checkpoint it leaves).

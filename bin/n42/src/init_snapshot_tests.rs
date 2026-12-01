@@ -222,13 +222,10 @@ fn init_refuses_an_empty_malformed_or_missing_state_file() {
     let err = run_init(&scratch).unwrap_err();
     assert!(err.to_string().contains("state file is empty"), "{err}");
 
-    // Each refused init has written the chain below the head: start over.
-    fs::remove_dir_all(scratch.path("datadir")).unwrap();
     fs::write(scratch.path("state.jsonl"), "not json\n").unwrap();
     let err = run_init(&scratch).unwrap_err();
     assert!(format!("{err:#}").contains("first line must be"), "{err:#}");
 
-    fs::remove_dir_all(scratch.path("datadir")).unwrap();
     fs::remove_file(scratch.path("state.jsonl")).unwrap();
     let err = run_init(&scratch).unwrap_err();
     assert!(format!("{err:#}").contains("state file"), "{err:#}");
@@ -537,22 +534,49 @@ fn init_starts_at_a_head_that_carries_a_registry_root() {
 
 /// CP1 section 7: H is told from a genesis sync by the stored bodies (genesis
 /// and H only), which at H = 1 look like a synced node's first block, so a
-/// snapshot below block 2 is refused before the datadir is written to; block 2
-/// is the lowest accepted.
+/// snapshot below block 2 is refused -- before the datadir is opened, so a
+/// refused init leaves no datadir (or an empty one untouched) and a retry with
+/// a good snapshot into the same path succeeds.
 #[test]
 fn init_refuses_a_snapshot_below_block_2() {
-    for number in [0u64, 1] {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    for (number, existing) in [(0u64, false), (1, false), (1, true)] {
         let scratch = Scratch::new();
-        write_header(&scratch, number, B256::repeat_byte(1));
-        fs::write(scratch.path("state.jsonl"), root_line(B256::repeat_byte(1))).unwrap();
+        let datadir = scratch.path("datadir");
+        if existing {
+            fs::create_dir_all(&datadir).unwrap();
+        }
+        // Every input good but the head's number: only the height check refuses.
+        let good = write_snapshot_files(&scratch, alice, bob, &code);
+        let good_rlp = fs::read(scratch.path("header.rlp")).unwrap();
+        let dump = format!(
+            "{}{}\n{}\n",
+            root_line(good.state_root),
+            account_line(alice, 1_000, None, &[]),
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        );
+        fs::write(scratch.path("state.jsonl"), &dump).unwrap();
+        write_header(&scratch, number, good.state_root);
         let err = run_init(&scratch).unwrap_err();
         assert!(err.to_string().contains("must be block 2 or later"), "block {number}: {err}");
+        if existing {
+            assert_eq!(fs::read_dir(&datadir).unwrap().count(), 0, "block {number}: the empty datadir is untouched");
+        } else {
+            assert!(!datadir.exists(), "block {number}: no datadir was created");
+        }
+        // The good snapshot at block 2 into the same path: init succeeds.
+        assert_eq!(good.number, 2);
+        fs::write(scratch.path("header.rlp"), good_rlp).unwrap();
+        run_init(&scratch).expect("the retry at block 2");
     }
+    // Block 2 gets past the check (and is refused later, for its dump).
     let scratch = Scratch::new();
     write_header(&scratch, 2, B256::repeat_byte(1));
     fs::write(scratch.path("state.jsonl"), root_line(B256::repeat_byte(2))).unwrap();
     let err = run_init(&scratch).unwrap_err();
-    assert!(err.to_string().contains("is not the header's state root"), "block 2 gets past the check: {err}");
+    assert!(err.to_string().contains("is not the header's state root"), "block 2: {err}");
+    assert!(!scratch.path("datadir").exists(), "a dump refused by its root line opens no datadir");
 }
 
 /// A four-member set, its rules (the `CommitQC` check only: `profile1` off so

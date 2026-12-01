@@ -24,6 +24,7 @@ The tested binary is what deploys, as with every v1.3 merge. Record the sha256 o
 | | main `a328a0100` (tool only, not part of the round-tested pair) | `examples/h2_keygen` (`h2_keygen-a328a0100`: key files 0600 at creation, `--libp2p-peer-id-file` / `--bls-public-key-file`) | `2e0ff9e25af425a3f1092d5a3c76a1cb9e36154bfdcb1a916d7ee1339cd2da14` |
 | gov5 | v1.3.1c main `9d2c521a` (v1.3 + the QMDB twig-0 fix `82a4bba1`, 2.1, + v1.3.1 / AM44 G1-G8); the round-tested commit, **not gov5 main** (main moved on to `c9c022c3`: v1.4 unwind marks and the replay branch, not through a mixed round) | `n42` (`catchup/bin/n42-main-9d2c521a`; mixed round mxv131) | `981a96aee8d9ec321ce2cc2caf92a715082965774f8ff1233de03395007d6379` |
 | n42-26 | v1.3.1 `1e35881` (fix/v131-consensus `20f82ca` + main `546e08e`, #89) | `n42-node` (`n42-node-v131-1e35881`; mixed round mxv131) | `7dfb6dc42aa6b381e36cbe89d56fad2bc99c918b93f54ea55dcb1b90a012c714` |
+| | main `fdf5d6f` (PR #91; tool only, not part of the round-tested node) | `n42-keygen` (`n42-keygen-fdf5d6f`: key files 0600 with create_new, secrets never printed) | `114205148b8254014466956d99482b8df8400a0274a3375e5ae850fc265d9257` |
 
 mxv131 ran the rs consensus code of `fix/v131-paper` (`f14960773`). main `cc2b119c3` is that code merged with
 `feat/rpc-gzip-request` (gzip-compressed JSON-RPC requests, its own test 3/3) and the F-2 key-file start (bkf1), so
@@ -67,10 +68,10 @@ K1. Each validator operator generates its BLS key with its own client's tool, on
   - n42-26: `n42-keygen bls --out <dir>/bls.hex` (prints `blsKey 0x…` for K4) and `n42-keygen p2p --out
     <dir>/p2p.hex` (prints `peerId 12D3KooW…`), as the validator's user. The BLS secret is redrawn until n42-26's
     own parser accepts it; files are created 0600 with create_new, an existing file is refused, the secret is
-    never printed; `n42-keygen bls-pubkey <file>` / `p2p-id <file>` read an existing file. **Open item blocking
-    K:** `n42-keygen` is on n42-26 branch feat/n42-keygen (`c1213df`), waiting for its owner's merge; its
-    sha256 is posted from the merge build. Fallback until then (no tool): a raw 32-byte hex file with the top
-    nibble cleared, `(umask 077; openssl rand -hex 32 | sed 's/^./0/' > bls.hex)`, and the public key from
+    never printed; `n42-keygen bls-pubkey <file>` / `p2p-id <file>` read an existing file. The tool is n42-26 main `fdf5d6f` (PR #91), release binary
+    `n42-keygen-fdf5d6f`, sha256 `114205148b8254014466956d99482b8df8400a0274a3375e5ae850fc265d9257`; the node binary stays
+    `1e35881`. Without the tool: a raw 32-byte hex file with the top nibble cleared,
+    `(umask 077; openssl rand -hex 32 | sed 's/^./0/' > bls.hex)`, and the public key from
     `n42-keygen bls-pubkey` or rs's `h2_keygen --bls-public-key-file bls.hex`. The plain `openssl rand -hex 32`
     is NOT enough: about 55% of 256-bit values are at or above the BLS12-381 group
     order r (`0x73ed…0001`), and n42-26 then exits with an invalid-key error (found in the tr1 rehearsal). Since

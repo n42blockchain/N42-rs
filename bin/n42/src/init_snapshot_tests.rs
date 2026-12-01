@@ -819,3 +819,37 @@ fn the_streamed_init_refuses_a_damaged_snapshot_and_leaves_nothing_usable() {
     assert_eq!(qmdb.head(), Some((header.number, header.hash_slow())));
     FILE_MODE.set(None);
 }
+
+/// CP1: a snapshot that is consistent in itself (its stream root checks)
+/// but whose root is not the trusted header's is refused by the streamed
+/// init, with nothing usable left behind.
+#[test]
+fn the_streamed_init_refuses_a_root_other_than_the_headers() {
+    FILE_MODE.set(Some(true));
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    // The header names another root; the snapshot is relabelled to its hash.
+    let other = Header { state_root: B256::repeat_byte(0x5a), ..header };
+    fs::write(scratch.path("header.rlp"), header_rlp(&other)).unwrap();
+    let mut snapshot = fs::read(scratch.path("snapshot.bin")).unwrap();
+    snapshot[8 + 8 + 32 + 8..8 + 8 + 32 + 8 + 32].copy_from_slice(other.hash_slow().as_slice());
+    snapshot.truncate(snapshot.len() - 32);
+    let digest = blake3::hash(&snapshot);
+    snapshot.extend_from_slice(digest.as_bytes());
+    fs::write(scratch.path("snapshot.bin"), snapshot).unwrap();
+    let dump = format!(
+        "{}{}\n{}\n",
+        root_line(other.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    let err = run_init(&scratch).unwrap_err();
+    assert!(format!("{err:#}").contains("is not the header's state root"), "{err:#}");
+    let qmdb = scratch.path("datadir").join("qmdb");
+    assert!(!qmdb.join("entries.log").exists() && !qmdb.join("forest.ckpt").exists());
+    assert!(qmdb.join(REFUSED_MARKER).exists());
+    FILE_MODE.set(None);
+}

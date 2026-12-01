@@ -523,3 +523,157 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Peak memory of a large streamed import, measured in two processes:
+///
+/// ```text
+/// N42_CP1_STREAM_FILE=/data/x.bin N42_CP1_STREAM_TWIGS=10000 \
+///   cargo test --release -p n42-twig-core --lib -- --ignored --exact \
+///   qmdb_compat::portable_stream::rss::write_large_stream
+/// N42_CP1_STREAM_FILE=/data/x.bin cargo test ... rss::import_large_stream --nocapture
+/// ```
+///
+/// The writer streams a v2 file (every third twig whole dead, every third
+/// partly dead, the rest live) without holding it; the importer streams it
+/// into an entry file beside it and prints the file size and `VmHWM`.
+#[cfg(test)]
+mod rss {
+    use super::*;
+    use crate::qmdb_compat::{fold_portable_twig_roots, hash_bits, hash_node, PORTABLE_SNAPSHOT_MAGIC_V2};
+    use std::io::{Seek, SeekFrom, Write};
+
+    const CHAIN_ID: u64 = 1143;
+    const GENESIS: Hash = [0x11; 32];
+
+    fn path() -> PathBuf {
+        PathBuf::from(std::env::var("N42_CP1_STREAM_FILE").expect("N42_CP1_STREAM_FILE"))
+    }
+
+    fn key(slot: u64) -> Hash {
+        *blake3::hash(&slot.to_le_bytes()).as_bytes()
+    }
+
+    #[test]
+    #[ignore = "writes a multi-GB file; run by hand"]
+    fn write_large_stream() {
+        let twigs: u64 = std::env::var("N42_CP1_STREAM_TWIGS").map_or(10_000, |v| v.parse().unwrap());
+        let path = path();
+        let mut out = std::io::BufWriter::with_capacity(
+            8 << 20,
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap(),
+        );
+        let next_slot = twigs * TWIG_SIZE as u64;
+        let header_len = 8 + 8 + 32 + 8 + 32 + 32 + 8 + 8 + 8;
+        out.write_all(&[0; 8 + 8 + 32 + 8 + 32 + 32 + 8 + 8 + 8]).unwrap();
+        let nulls = null_level();
+        let mut roots = Vec::new();
+        let mut tombstones = 0_u64;
+        let value = [1_u8; 40];
+        for twig in 0..twigs {
+            let base = twig * TWIG_SIZE as u64;
+            if twig % 3 == 0 {
+                let leaf_root = key(twig ^ 0xdead);
+                out.write_all(&base.to_le_bytes()).unwrap();
+                out.write_all(&[PORTABLE_KIND_DEAD_TWIG]).unwrap();
+                out.write_all(&(TWIG_SIZE as u16).to_le_bytes()).unwrap();
+                out.write_all(&leaf_root).unwrap();
+                roots.push(hash_node(&leaf_root, &hash_bits(&[0; crate::qmdb_compat::BITS_BYTES])));
+                tombstones += 1;
+                continue;
+            }
+            let mut current = Twig::new(&nulls);
+            for local in 0..TWIG_SIZE {
+                let slot = base + local as u64;
+                out.write_all(&slot.to_le_bytes()).unwrap();
+                if twig % 3 == 1 && local % 2 == 0 {
+                    let leaf = key(!slot);
+                    out.write_all(&[PORTABLE_KIND_TOMBSTONE]).unwrap();
+                    out.write_all(&leaf).unwrap();
+                    current.set_leaf_unchecked(local, leaf);
+                    tombstones += 1;
+                } else {
+                    let key = key(slot);
+                    out.write_all(&[PORTABLE_KIND_LIVE]).unwrap();
+                    out.write_all(&key).unwrap();
+                    out.write_all(&(value.len() as u32).to_le_bytes()).unwrap();
+                    out.write_all(&value).unwrap();
+                    current.set_leaf_unchecked(local, hash_leaf(&key, &value));
+                    current.bits[local / 8] |= 1 << (local % 8);
+                }
+            }
+            current.recompute();
+            roots.push(current.root);
+        }
+        let root = fold_portable_twig_roots(&roots);
+        let mut file = out.into_inner().unwrap();
+        let mut header = Vec::with_capacity(header_len);
+        header.extend_from_slice(PORTABLE_SNAPSHOT_MAGIC_V2);
+        header.extend_from_slice(&CHAIN_ID.to_le_bytes());
+        header.extend_from_slice(&GENESIS);
+        header.extend_from_slice(&7_u64.to_le_bytes());
+        header.extend_from_slice(&[0x22; 32]);
+        header.extend_from_slice(&root);
+        header.extend_from_slice(&next_slot.to_le_bytes());
+        header.extend_from_slice(&next_slot.to_le_bytes());
+        header.extend_from_slice(&tombstones.to_le_bytes());
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&header).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        std::io::copy(&mut std::io::BufReader::with_capacity(8 << 20, &mut file), &mut hasher).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(hasher.finalize().as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        println!("wrote {} twigs, {next_slot} slots, root {}", twigs, alloy_hex(&root));
+    }
+
+    fn alloy_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn vm_hwm_kib() -> u64 {
+        status_kib("VmHWM:")
+    }
+
+    /// A `/proc/self/status` field in KiB (`RssAnon:` is the heap, `RssFile:`
+    /// the mapped entry log's resident pages, which the kernel can reclaim).
+    fn status_kib(field: &str) -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    #[ignore = "reads the file write_large_stream wrote; run by hand"]
+    fn import_large_stream() {
+        let path = path();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let entries = path.with_extension("entries.log");
+        let before = vm_hwm_kib();
+        let started = std::time::Instant::now();
+        let reader = std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(&path).unwrap());
+        let import = import_portable_stream(reader, CHAIN_ID, &GENESIS, Some(&entries), |_, _| {}).unwrap();
+        let elapsed = started.elapsed();
+        let after = vm_hwm_kib();
+        let (anon, file) = (status_kib("RssAnon:"), status_kib("RssFile:"));
+        println!(
+            "file {} MiB, {} slots, {} live, {} twigs: {:.1}s; VmHWM {} MiB before, {} MiB after (now RssAnon {} MiB, RssFile {} MiB); index {} MiB; stats {:?}",
+            size >> 20,
+            import.verification.next_slot,
+            import.verification.live_count,
+            import.stats.twigs,
+            elapsed.as_secs_f64(),
+            before >> 10,
+            after >> 10,
+            anon >> 10,
+            file >> 10,
+            import.tree.index_bytes() >> 20,
+            import.stats,
+        );
+        drop(import);
+        let _ = remove_entry_files(&entries);
+    }
+}

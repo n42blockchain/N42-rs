@@ -71,6 +71,7 @@ const RS_DISAGREES_TODAY: &[(&str, &str)] = &[
     // block_body.rs skips the verifiers list and reads a fifth element as the
     // access list: neither is refused today.
     ("refuse_body_verifiers", "accept"),
+    ("refuse_body_verifiers_well_formed", "accept"),
     ("refuse_body_zkproof", "accept"),
     ("refuse_body_zkproof_explicit_empty", "accept"),
     // frame_scan::tx_cost and the run totals saturate (frame_scan.rs:132,

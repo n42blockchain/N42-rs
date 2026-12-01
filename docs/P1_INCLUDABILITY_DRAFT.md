@@ -928,7 +928,7 @@ integer-width pairs (`width_*`, section 3.2 "Integer widths"). Schema 3: `body.z
 
 rs against the vectors (`bin/n42/src/follower_import_p1_vectors.rs`): rs's import header and binding checks
 (stage H, the code that runs before rs's vote on P1) followed by the direct path's `check_includable` (which P1 does
-not call today). 103 agree, 28 disagree, listed and asserted exactly:
+not call today). 136 agree, 27 disagree, listed and asserted exactly:
 
 | Vector | rule | rs today |
 |---|---|---|
@@ -941,7 +941,7 @@ not call today). 103 agree, 28 disagree, listed and asserted exactly:
 | `refuse_sender_with_code`, `refuse_delegated_sender`, `refuse_delegated_sender_second` | `sender_code` | accept |
 | `refuse_rewards_body_amount`, `refuse_rewards_body_dropped`, `refuse_rewards_body_added` | `rewards_body` | `rewards_root` (rs compares body and root, cannot tell the side) |
 | `accept_more_transactions_than_gas_limit_over_21000` | accept | **refused by the count cap (F6)** |
-| `refuse_body_verifiers` | `body_verifiers` | accept |
+| `refuse_body_verifiers`, `refuse_body_verifiers_well_formed` | `body_verifiers` | accept |
 | `refuse_body_zkproof`, `refuse_body_zkproof_explicit_empty` | `body_zkproof` | accept (rs reads any fifth element, the empty one too, as the access list) |
 | `refuse_balance_value_overflow`, `refuse_balance_sum_overflow` | `balance` | accept (F4) |
 

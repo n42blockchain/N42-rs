@@ -315,11 +315,11 @@ fn v6_sizes_and_the_100_member_certificates() {
 // ------------------------------------------------------------- verdicts --
 
 /// `round1_gate`: proposal_v2 to validator 0. The header alone casts no
-/// vote, nor does the check without the import ... in this engine the
-/// execution layer's check (`BlockChecked`) is the release, and it cannot pass
-/// before the parent's import (the check compares the header's carried
-/// execution with this node's own execution of the parent). The vote cast is
-/// gov5's prepare_vote_v2, byte for byte.
+/// vote, nor does the check alone: under `vote_gate_executed`
+/// (docs/P1_INCLUDABILITY_DRAFT.md 3.1, and the V6 README's reading below
+/// its Verdicts table) Round 1 waits for this node's own execution with the
+/// includability check passed (`BlockImported` on profile 1). The vote cast
+/// is gov5's prepare_vote_v2, byte for byte.
 #[test]
 fn v6_round1_gate() {
     let v6 = load();
@@ -331,8 +331,10 @@ fn v6_round1_gate() {
     engine.header_known(block, parent).expect("the header");
     assert_eq!(votes(&outputs(&mut rx)).len(), 0, "no Round 1 on the header");
     engine.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+    assert_eq!(votes(&outputs(&mut rx)).len(), 0, "no Round 1 on the check alone");
+    engine.process_event(ConsensusEvent::BlockImported(block)).expect("executed, check passed");
     let cast = votes(&outputs(&mut rx));
-    assert_eq!(cast.len(), 1, "Round 1 on the check");
+    assert_eq!(cast.len(), 1, "Round 1 on the execution and the check");
     let gov5 = v6.wire("prepare_vote_v2");
     let H2Message::Vote(want) = &gov5 else { panic!("a vote") };
     assert_eq!((cast[0].view, cast[0].block_hash, cast[0].voter), (want.view, want.block_hash, want.voter));
@@ -468,7 +470,7 @@ fn v6_lock_rules() {
         let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
         engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
         engine.header_known(p2.block_hash, view1_qc.block_hash).expect("the header");
-        engine.process_event(ConsensusEvent::BlockChecked(p2.block_hash)).expect("the check");
+        engine.process_event(ConsensusEvent::BlockImported(p2.block_hash)).expect("executed, check passed");
         let pqc = v6.engine_message(H2Message::PrepareQc(pqc2.clone())).expect("bridged");
         engine.process_event(ConsensusEvent::Message(pqc)).expect("accepted");
         (engine, rx)
@@ -486,7 +488,7 @@ fn v6_lock_rules() {
 
     // Locked at view 1 (proposal_v2 seen, no PrepareQC yet): the view-3
     // proposal justified by the view-2 PrepareQC is accepted, the lock moves,
-    // and the prepare vote follows the check.
+    // and the prepare vote follows the execution.
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
@@ -494,7 +496,7 @@ fn v6_lock_rules() {
     engine.process_event(ConsensusEvent::Message(proposal3(pqc2.qc.clone()))).expect("accepted");
     assert_eq!(engine.locked_qc().view, 2, "the lock moved to view 2");
     engine.header_known(block3, p2.block_hash).expect("the header");
-    engine.process_event(ConsensusEvent::BlockChecked(block3)).expect("the check");
+    engine.process_event(ConsensusEvent::BlockImported(block3)).expect("executed, check passed");
     assert!(votes(&outputs(&mut rx)).iter().any(|v| v.view == 3 && v.block_hash == block3), "the prepare vote for view 3");
 }
 

@@ -66,7 +66,7 @@ fn a_hidden_lock_reported_after_the_tc_justifies_the_next_proposal() {
     let _ = outputs(&mut arx);
     a.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("A takes the proposal");
     a.remember_parent(y, x);
-    a.process_event(ConsensusEvent::BlockChecked(y)).expect("the check");
+    a.process_event(ConsensusEvent::BlockImported(y)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut arx), y), 1, "A votes: the hidden lock is released");
 }
 
@@ -131,7 +131,7 @@ fn the_header_view_lies_between_the_justify_and_the_proposal() {
             e.remember_header_view(y, header_view);
         }
         e.remember_parent(y, x);
-        let _ = e.process_event(ConsensusEvent::BlockChecked(y));
+        let _ = e.process_event(ConsensusEvent::BlockImported(y));
         (taken, votes_for(&outputs(&mut rx), y))
     };
 
@@ -187,7 +187,7 @@ fn a_proposal_carrying_another_leaders_block_is_refused() {
             e.remember_header_view(y, header_view);
         }
         e.remember_parent(y, x);
-        let _ = e.process_event(ConsensusEvent::BlockChecked(y));
+        let _ = e.process_event(ConsensusEvent::BlockImported(y));
         (taken, votes_for(&outputs(&mut rx), y))
     };
 
@@ -294,6 +294,6 @@ fn the_leader_checks_the_header_range_against_the_justify_it_sends() {
     a.remember_header_view(y, next);
     a.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("A takes the proposal");
     a.remember_parent(y, x);
-    a.process_event(ConsensusEvent::BlockChecked(y)).expect("the check");
+    a.process_event(ConsensusEvent::BlockImported(y)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut arx), y), 1, "A votes for the fresh proposal");
 }

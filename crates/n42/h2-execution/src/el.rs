@@ -417,6 +417,17 @@ pub trait ExecutionLayer: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Profile 1's includability verdict on a block this execution layer
+    /// executed (`n42Engine_includability`, docs/P1_INCLUDABILITY_DRAFT.md
+    /// 3.2): `Ok(Some(Ok(())))` passed, `Ok(Some(Err(reason)))` refused,
+    /// `Ok(None)` no verdict (not executed there, or not offered). The
+    /// default offers none; profile 1's Round-1 gate treats that as a
+    /// refusal.
+    async fn includability(&self, block_hash: B256) -> Result<Option<Result<(), String>>, ElError> {
+        let _ = block_hash;
+        Ok(None)
+    }
+
     /// Hands a transaction to the execution layer's pool
     /// (`eth_sendRawTransaction`), returning its hash. The default declines:
     /// an execution layer that does not offer the method.

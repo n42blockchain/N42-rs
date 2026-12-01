@@ -589,7 +589,7 @@ impl ConsensusEngine {
                     justify_view: proposal.justify_qc.view,
                 });
             }
-            if self.imported_blocks.contains(&proposal.block_hash) {
+            if self.round1_ready(proposal.block_hash) {
                 if !self.extends_justify(proposal.block_hash) {
                     return Ok(());
                 }
@@ -893,6 +893,17 @@ impl ConsensusEngine {
         Ok(())
     }
 
+    /// Whether a block's Round-1 vote may go: on profile 1
+    /// (`vote_gate_executed`) this node executed it and its includability
+    /// check passed; otherwise it is imported or checked.
+    pub(super) fn round1_ready(&self, block_hash: B256) -> bool {
+        if self.vote_rules.round1_needs_own_execution() {
+            self.executed_blocks.contains(&block_hash) && !self.not_includable_blocks.contains(&block_hash)
+        } else {
+            self.imported_blocks.contains(&block_hash)
+        }
+    }
+
     /// Withdraws a block's import evidence (see `ConsensusEvent::BlockRejected`).
     pub(super) fn on_block_rejected(&mut self, block_hash: B256) {
         self.executed_blocks.remove(&block_hash);
@@ -942,6 +953,12 @@ impl ConsensusEngine {
             })
             .map(|pending| pending.view);
         let gated = self.signing_profile.is_gov5() || self.vote_rules.round1_needs_check();
+        if self.vote_rules.round1_needs_own_execution() && !self.round1_ready(block_hash) {
+            if pending_vote_view.is_some() {
+                tracing::info!(target: "n42::interop::h2v4", %block_hash, executed, includable = !self.not_includable_blocks.contains(&block_hash), "profile 1: no Round-1 vote without this node's execution and a passed includability check");
+            }
+            return Ok(());
+        }
         if let Some(view) = pending_vote_view.filter(|_| gated) {
             if !self.extends_justify(block_hash) {
                 return Ok(());
@@ -1112,6 +1129,7 @@ impl ConsensusEngine {
             }
             self.imported_blocks.remove(&oldest);
             self.executed_blocks.remove(&oldest);
+            self.not_includable_blocks.remove(&oldest);
             self.imported_parents.remove(&oldest);
             return;
         }

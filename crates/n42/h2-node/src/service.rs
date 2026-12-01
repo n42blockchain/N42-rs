@@ -5311,7 +5311,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                         "fill converged"
                     );
                 }
-                if let ConsensusEvent::BlockImported(block_hash) = event.as_ref() {
+                if let ConsensusEvent::BlockImported(block_hash) | ConsensusEvent::BlockNotIncludable(block_hash) =
+                    event.as_ref()
+                {
                     self.remember_imported(*block_hash);
                     if let Some(header) = self.block_headers.get(block_hash) {
                         self.engine.remember_parent(*block_hash, header.parent_hash);

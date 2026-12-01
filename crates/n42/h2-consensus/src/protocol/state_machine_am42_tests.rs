@@ -43,7 +43,7 @@ fn no_vote_in_a_view_after_its_timeout() {
             assert_eq!((e.last_voted_view(), e.last_commit_voted_view()), (1, 1), "E7a watermarks at the timed-out view");
             propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("a valid proposal");
             e.remember_parent(block, B256::repeat_byte(0x01));
-            e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+            e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
             e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
             let out = outputs(&mut rx);
             assert_eq!(votes_for(&out, block), 0, "no vote after Timeout(1) (rules {rules:?}, h2 {h2})");
@@ -69,7 +69,7 @@ fn announce_leaves_a_standing_proposal_to_its_vote() {
     assert_eq!(own_timeouts(&outputs(&mut rx), 1), 0);
     assert!(e.pacemaker().remaining() <= BASE);
     e.remember_parent(block, B256::repeat_byte(0x01));
-    e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+    e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), block), 1, "the standing proposal is voted for");
 }
 

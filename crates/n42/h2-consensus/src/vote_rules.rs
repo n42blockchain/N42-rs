@@ -42,6 +42,15 @@ impl VoteRules {
         self.profile1
     }
 
+    /// `vote_gate_executed` (docs/P1_INCLUDABILITY_DRAFT.md 3.1): Round 1
+    /// needs this node's own successful execution of the block AND its
+    /// includability check; a check alone (`BlockChecked`) does not release
+    /// it, and a block executed but refused by the check
+    /// (`BlockNotIncludable`) is never voted for in Round 1.
+    pub const fn round1_needs_own_execution(self) -> bool {
+        self.profile1
+    }
+
     /// The CommitVote waits for this node's own import of the block; a check
     /// does not release it.
     pub const fn commit_vote_needs_own_import(self) -> bool {

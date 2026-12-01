@@ -223,6 +223,11 @@ pub enum ConsensusEvent {
     /// node (answers [`EngineOutput::DurabilityWanted`]). Releases a commit
     /// vote held for it.
     BlockDurable(B256),
+    /// Profile 1: the execution layer executed the block (VALID: import
+    /// evidence, the CommitVote may go) but its includability check refused
+    /// it, or could not say (docs/P1_INCLUDABILITY_DRAFT.md 3.1): no Round-1
+    /// vote for it.
+    BlockNotIncludable(B256),
 }
 
 /// A vote message whose single-validator BLS signature was verified by the
@@ -477,6 +482,9 @@ pub struct ConsensusEngine {
     /// to only checked: what the profile-1 CommitVote waits for. Bounded with
     /// `imported_blocks`, of which it is a subset.
     pub(super) executed_blocks: HashSet<B256>,
+    /// Profile 1: blocks executed here whose includability check refused
+    /// them (`BlockNotIncludable`); never voted for in Round 1.
+    pub(super) not_includable_blocks: HashSet<B256>,
     /// The PrepareQC whose commit vote the two-phase gate holds.
     pub(super) held_prepare_qc: Option<PrepareQC>,
     /// AM35: blocks whose data (and every ancestor's) the node reported
@@ -720,6 +728,7 @@ impl ConsensusEngine {
             vote_rules: crate::VoteRules::TODAY,
             genesis_block: B256::ZERO,
             executed_blocks: HashSet::new(),
+            not_includable_blocks: HashSet::new(),
             held_prepare_qc: None,
             durable_blocks: HashSet::new(),
             durable_fifo: VecDeque::new(),
@@ -861,6 +870,7 @@ impl ConsensusEngine {
             vote_rules: crate::VoteRules::TODAY,
             genesis_block: B256::ZERO,
             executed_blocks: HashSet::new(),
+            not_includable_blocks: HashSet::new(),
             held_prepare_qc: None,
             durable_blocks: HashSet::new(),
             durable_fifo: VecDeque::new(),
@@ -1695,6 +1705,7 @@ impl ConsensusEngine {
             ConsensusEvent::BlockChecked(_) => "block_checked",
             ConsensusEvent::BlockRejected(_) => "block_rejected",
             ConsensusEvent::BlockDurable(_) => "block_durable",
+            ConsensusEvent::BlockNotIncludable(_) => "block_not_includable",
         };
         let _span = tracing::info_span!(
             target: "n42.cl.consensus.event",
@@ -1715,6 +1726,10 @@ impl ConsensusEngine {
                 Ok(())
             }
             ConsensusEvent::BlockDurable(block_hash) => self.on_block_durable(block_hash),
+            ConsensusEvent::BlockNotIncludable(block_hash) => {
+                self.not_includable_blocks.insert(block_hash);
+                self.on_block_imported(block_hash, true)
+            }
         }
     }
 

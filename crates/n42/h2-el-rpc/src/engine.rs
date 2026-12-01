@@ -1538,6 +1538,24 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
         }
     }
 
+    async fn includability(&self, block_hash: B256) -> Result<Option<Result<(), String>>, ElError> {
+        match self.transport.call("n42Engine_includability", vec![json!(block_hash)]).await {
+            Ok(Value::Null) => Ok(None),
+            Ok(value) => {
+                let passed = value.get("passed").and_then(Value::as_bool).ok_or_else(|| {
+                    ElError::new(format!("unusable includability answer: {value}"))
+                })?;
+                if passed {
+                    Ok(Some(Ok(())))
+                } else {
+                    Ok(Some(Err(value.get("reason").and_then(Value::as_str).unwrap_or("refused").to_owned())))
+                }
+            }
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(None),
+            Err(err) => Err(ElError::new(err)),
+        }
+    }
+
     async fn import_range(&self, payloads: Vec<ExecutionData>) -> Result<Option<n42_h2_execution::RangeImport>, ElError> {
         if !self.range_imports.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(None);

@@ -47,6 +47,9 @@ pub enum ElCall {
 /// Behaviour a test wants from the execution layer.
 #[derive(Debug, Clone)]
 pub struct MockBehaviour {
+    /// The includability verdict every executed block gets
+    /// (`ExecutionLayer::includability`); passed by default.
+    pub includability: Option<Result<(), String>>,
     /// Status returned by `new_payload`.
     pub new_payload_status: PayloadStatusEnum,
     /// Whether a build request yields a payload id.
@@ -117,6 +120,7 @@ pub struct MockBehaviour {
 impl Default for MockBehaviour {
     fn default() -> Self {
         Self {
+            includability: Some(Ok(())),
             new_payload_status: PayloadStatusEnum::Valid,
             start_builds: true,
             new_payload_error: None,
@@ -377,6 +381,10 @@ impl ExecutionLayer for MockExecutionLayer {
         let Some(named) = answer else { return false };
         let status = PayloadStatus::from_status(PayloadStatusEnum::Valid).with_latest_valid_hash(named.unwrap_or(block_hash));
         crate::el::vouches_for(block_hash, &status)
+    }
+
+    async fn includability(&self, _block_hash: B256) -> Result<Option<Result<(), String>>, ElError> {
+        Ok(self.behaviour.lock().expect("mock behaviour").includability.clone())
     }
 
     async fn new_payload(&self, payload: ExecutionData) -> Result<PayloadStatus, ElError> {

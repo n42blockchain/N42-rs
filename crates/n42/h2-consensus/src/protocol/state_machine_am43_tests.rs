@@ -94,7 +94,7 @@ fn vote_count(e: &mut ConsensusEngine, rx: &mut mpsc::Receiver<EngineOutput>, sk
     let _ = outputs(rx);
     let _ = propose(e, sks, view, block, justify);
     e.remember_parent(block, parent);
-    let _ = e.process_event(ConsensusEvent::BlockChecked(block));
+    let _ = e.process_event(ConsensusEvent::BlockImported(block));
     votes_for(&outputs(rx), block)
 }
 

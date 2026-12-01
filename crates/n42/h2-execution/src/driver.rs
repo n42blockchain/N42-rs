@@ -2886,6 +2886,30 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         DriverAction::Ignored
     }
 
+    /// The event a VALID import of `block_hash` gives the engine. On
+    /// profile 1 (`vote_gate_executed`, docs/P1_INCLUDABILITY_DRAFT.md 3.1)
+    /// the Round-1 vote needs the includability check as well as the
+    /// execution: the execution layer's verdict is asked for, and a refusal
+    /// -- or no verdict -- is `BlockNotIncludable` (import evidence, no
+    /// Round-1 vote). Elsewhere `BlockImported`.
+    async fn imported_event(&self, block_hash: B256) -> ConsensusEvent {
+        if !self.vote_rules.round1_needs_own_execution() {
+            return ConsensusEvent::BlockImported(block_hash);
+        }
+        let verdict = match self.el.includability(block_hash).await {
+            Ok(Some(verdict)) => verdict,
+            Ok(None) => Err("no includability verdict from the execution layer".to_owned()),
+            Err(err) => Err(format!("includability query failed: {err}")),
+        };
+        match verdict {
+            Ok(()) => ConsensusEvent::BlockImported(block_hash),
+            Err(reason) => {
+                warn!(target: "n42.h2.el", block = ?block_hash, %reason, "profile 1: executed but not includable; no Round-1 vote");
+                ConsensusEvent::BlockNotIncludable(block_hash)
+            }
+        }
+    }
+
     /// A spawned import's report. A check releases the vote and nothing
     /// else. A verdict: the head moves, a commit that waited runs its
     /// forkchoice, the next queued import starts, and the loop gets the same
@@ -2934,7 +2958,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                     // forkchoice is idempotent; it runs again now.
                     let _ = self.commit(block_hash).await;
                 }
-                DriverAction::Consensus(Box::new(ConsensusEvent::BlockImported(block_hash)))
+                DriverAction::Consensus(Box::new(self.imported_event(block_hash).await))
             }
             // Not executed: asked for again, as the awaited path does. A
             // commit that waited keeps waiting for the import that follows.
@@ -3170,7 +3194,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                         // with.
                         let _ = self.commit(block_hash).await;
                     }
-                    DriverAction::Consensus(Box::new(ConsensusEvent::BlockImported(block_hash)))
+                    DriverAction::Consensus(Box::new(self.imported_event(block_hash).await))
                 }
                 // SYNCING/ACCEPTED are not a verdict: the EL has not executed the
                 // block yet, so voting now would be voting blind. Treat it the

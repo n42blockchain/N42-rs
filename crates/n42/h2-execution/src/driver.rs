@@ -2892,7 +2892,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// execution: the execution layer's verdict is asked for, and a refusal
     /// -- or no verdict -- is `BlockNotIncludable` (import evidence, no
     /// Round-1 vote). Elsewhere `BlockImported`.
-    async fn imported_event(&self, block_hash: B256) -> ConsensusEvent {
+    pub async fn imported_event(&self, block_hash: B256) -> ConsensusEvent {
         if !self.vote_rules.round1_needs_own_execution() {
             return ConsensusEvent::BlockImported(block_hash);
         }

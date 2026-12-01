@@ -7938,11 +7938,17 @@ impl<E: ExecutionLayer> H2Service<E> {
                 && matches!(self.driver.execution_layer().block_by_hash(hash).await, Ok(Some(_)))
             {
                 self.remember_imported(hash);
-                self.engine.process_event(ConsensusEvent::BlockImported(hash))?;
+                let event = self.driver.imported_event(hash).await;
+                self.engine.process_event(event)?;
             }
         }
+        // On profile 1 a restored block releases Round 1 only with a passed
+        // includability verdict from the execution layer (it answers for a
+        // block it executed, the re-imports above included); none is
+        // `BlockNotIncludable`, fail-closed (`vote_gate_executed`).
         for hash in restored {
-            self.engine.process_event(ConsensusEvent::BlockImported(hash))?;
+            let event = self.driver.imported_event(hash).await;
+            self.engine.process_event(event)?;
             self.engine.process_event(ConsensusEvent::BlockDurable(hash))?;
         }
         Ok(imported)

@@ -2585,6 +2585,12 @@ impl ConsensusEngine {
         self.imported_blocks.contains(block_hash)
     }
 
+    /// Whether a pending proposal of this block would get its Round-1 vote
+    /// now (profile 1: executed here with a passed includability check).
+    pub fn round1_released(&self, block_hash: &B256) -> bool {
+        self.round1_ready(*block_hash)
+    }
+
     pub fn verify_header_qc(
         &self,
         wire: &n42_h2_wire::h2_wire::H2QuorumCertificate,

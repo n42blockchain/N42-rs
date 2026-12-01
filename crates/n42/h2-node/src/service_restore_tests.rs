@@ -460,3 +460,54 @@ async fn profile1_intake_refuses_verifiers_and_a_fifth_item() {
     assert_eq!((got, fresh), (hash, true));
     rig.svc.decode_body(&body).expect("the four-item body decodes");
 }
+
+/// `vote_gate_executed`, fail-closed across a restart: a journalled block
+/// restored on profile 1 releases Round 1 only with a passed includability
+/// verdict from the execution layer; with none (the layer did not execute
+/// it in this run, or refused it) it is import evidence only, and a pending
+/// proposal of it gets no Round-1 vote.
+#[tokio::test]
+async fn a_restored_block_releases_round1_only_with_a_passed_verdict() {
+    for (verdict, released) in [(None, false), (Some(Err("sender_code".to_owned())), false), (Some(Ok(())), true)] {
+        let dir = std::env::temp_dir().join(format!("n42-p1-restore-verdict-{}-{released}-{}", std::process::id(), verdict.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rig = node(4, 0, None).await;
+        rig.el.set_behaviour(n42_h2_execution::MockBehaviour { includability: verdict.clone(), ..Default::default() });
+        let schedule = n42_h2_consensus::ProposerSchedule {
+            validators: rig
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| n42_h2_consensus::ValidatorInfo {
+                    address: alloy_primitives::Address::with_last_byte(0x10 + i as u8),
+                    bls_public_key: key.public_key(),
+                    p2p_peer_id: None,
+                })
+                .collect(),
+            leader_tenure: 1,
+        };
+        let genesis_time = 1_700_000_000;
+        let grid = n42_h2_consensus::SlotGrid { genesis_time, interval_ms: 2_000 };
+        let rules = n42_h2_consensus::HeaderRules::profile1(
+            P1_GAS_LIMIT,
+            n42_h2_consensus::PROFILE1_MAX_BLOCK_BYTES,
+            Some(schedule.clone()),
+        )
+        .with_slot_grid(Some(grid));
+        let (a, _, body_a) = profile1_block(&rig, &schedule, None, 1, 1, genesis_time + 2);
+        {
+            let mut journal = crate::block_journal::BlockJournal::open(&dir).expect("journal");
+            journal.append(1, a, ID.genesis_hash, &body_a).expect("append a");
+        }
+        let svc = rig.svc;
+        rig.svc = svc
+            .with_header_profile(HeaderProfile::Gov5H2)
+            .with_header_rules(rules)
+            .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1)
+            .with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+        within(rig.svc.restore_block_journal()).await.expect("restore");
+        assert!(rig.svc.engine.has_imported_block(&a), "{verdict:?}: import evidence either way");
+        assert_eq!(rig.svc.engine.round1_released(&a), released, "{verdict:?}: Round 1 only with a passed verdict");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

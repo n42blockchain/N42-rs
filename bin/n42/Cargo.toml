@@ -111,6 +111,9 @@ eyre.workspace = true
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 
 [dev-dependencies]
+# The payload builder over a mock provider, for the block-gas rule tests.
+n42-engine-types = { workspace = true, features = ["test-utils"] }
+alloy-signer.workspace = true
 flate2 = "1"
 reqwest.workspace = true
 backon.workspace = true

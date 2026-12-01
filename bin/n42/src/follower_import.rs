@@ -4825,3 +4825,7 @@ mod tests {
 #[cfg(test)]
 #[path = "follower_import_tests.rs"]
 mod branch_tests;
+
+#[cfg(test)]
+#[path = "follower_import_block_gas_tests.rs"]
+mod block_gas_current_rule_tests;

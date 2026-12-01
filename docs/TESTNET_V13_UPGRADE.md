@@ -198,7 +198,29 @@ Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; b
   --p2p.no-discovery --p2p.tcp-port <p2p> --p2p.peer <multiaddr> … --http --http.addr 127.0.0.1 …
   --consensus.vote-floor 0`, BLS secret in `<d>/keystore/bls_<address>.key` (mode 0600), node key in
   `<d>/network-keys`. The follower for public RPC and the explorer: the same without `--engine.miner`, the
-  keystore and the floor.
+  keystore and the floor; its exact form is below.
+- **gov5 follower** (public RPC and explorer, O-3; binary `9d2c521a`; gov5's form, 2026-11-30). No BLS key, no
+  `--engine.miner`, no `--engine.etherbase`, no `N42_*` env. Init once:
+  `n42 init --data.dir <D> --chain private --profile n42 <testnet genesis.json>`. Its only key is
+  `<D>/network-keys` (libp2p), written under `umask 077` (mode 0600, owned by the process user). There must be no
+  `<D>/keystore/bls_*.key`: the follower holds no validator key. Run:
+
+      n42 --chain private --profile n42 --data.dir <D> \
+        --p2p.no-discovery --p2p.tcp-port <tcp> --p2p.udp-port <udp> --p2p.min-sync-peers 0 --p2p.max-peers 16 \
+        --p2p.peer <member0 multiaddr> … --p2p.peer <member4 multiaddr> \
+        --http --http.addr 127.0.0.1 --http.port <rpc> --http.api eth,web3,net --http.corsdomain <explorer origin> \
+        --ws --ws.addr 127.0.0.1 --ws.port <ws> --ws.api eth,web3,net --ws.origins <explorer origin> \
+        --mobileverify.http 127.0.0.1:<mport>
+
+  The public API is `eth,web3,net` only: no `txpool`, `debug` or `admin`, and pprof stays off. `<rpc>` and `<ws>`
+  bind 127.0.0.1 (or the interface only the proxy reaches): a reverse proxy with rate limits serves them, and
+  **only the proxy listens publicly**. `--p2p.min-sync-peers 0` matches
+  the members; the follower syncs by HotStuff catch-up from them. S6/S7 apply: before the start, check that no
+  other process holds `<D>` (its LOCK) and that the ports are free. The key-holder check does not apply, since
+  there is no BLS key. Memory: like a validator (gov5 1.1-1.9 GB anonymous, section 5) plus the RPC load. 
+  `n42_lowestAvailableBlock` (CP1 section 7) is **not** available on the pinned `9d2c521a` and is not part of the
+  v1.3.1 testnet launch. It comes only with a later pin change to a gov5 build that has CP1 section 7. A
+  genesis-synced follower then returns 0 with the genesis hash.
 - **n42-26** (v1.3.1 `1e35881`; run verbatim in tr1):
 
       n42-node node --chain genesis-testnet-1144.json --datadir <dir>/reth --disable-discovery \
@@ -454,7 +476,9 @@ four; report `devnet/mem-rs8/report.txt`). Slopes are least squares over the las
 
 **gov5:** no memory knobs. No CLI flag sets a cache or memory size, and Profile 1 forbids `N42_*` env (S3b).
 The only levers are Go's own `GOMEMLIMIT` / `GOGC`; leave them unset unless an operator needs a hard cap.
-Steady-state RSS of a P1 validator: TBD (gov5 measures it in the next round, `VmRSS` every minute).
+Steady-state memory of a P1 validator (gov5 9d2c521a, measured 2026-11-30 on the 14.7M-block replay data): about
+1.1-1.9 GB anonymous per node; the rest of RSS is the MDBX file mapping, which the kernel can reclaim. Source: the
+gov5-only 4-node continuation, 202 commits, hash and stateRoot equal on 14,700,556..14,700,763, 0 panics.
 
 **n42-26 (node `1e35881`):** no memory knobs required; the defaults are what tr1 and mxv131 ran.
 - Recommended on the testnet: `N42_MEM_LOG_SECS=60`, which logs an `N42_MEM rss_mib=...` line every 60 s so
@@ -487,7 +511,7 @@ For the clients:
 | # | Item | Who |
 |---|---|---|
 | O-6 | Production start flags and key tools | done (gov5 and n42-26, phases K and S); gov5's binary is `9d2c521a` = sha256 `981a96aee8d9ec321ce2cc2caf92a715082965774f8ff1233de03395007d6379`, built from a clean tree at that commit (gov5's build record `bprep/gov5-v131c-build.txt`; table 1.1) |
-| F-1 | Section 5: done for n42-rs (mem-rs8), n42-26 (no knobs required, 300-550 MiB measured) and gov5 (no knobs; RSS TBD, measured next round) | gov5 (RSS) |
+| F-1 | DONE 2026-11-30. Section 5: n42-rs (mem-rs8), n42-26 (no knobs required, 300-550 MiB measured), gov5 (no knobs; 1.1-1.9 GB anonymous per node on 14.7M blocks, the rest MDBX mapping) | - |
 | F-2 | DONE, merged into main (`h2_validator --bls-key-file`, mode/owner refusal, `--bls-key` warns; bkf1 PASS; tr1/tr1c ran it) | n42-rs |
 | F-5 | DONE: n42-26 PR #89 (`fix/secret-file-perms`) merged as `546e08ea6`, inside the pinned `1e35881`: refuses `N42_VALIDATOR_KEY=@`, `N42_P2P_KEY=@` and `N42_KEYSTORE_PATH` files unless regular, mode & 077 == 0 and owned by the node's uid (exit 1, "chmod 600"); `N42_KEYSTORE_PASSWORD` takes `@<path>`; inline env secrets log a WARN | n42-26 |
 | F-3 | Pin a tested Blockscout 9.x image tag (section 3) | explorer operator |

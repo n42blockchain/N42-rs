@@ -7016,6 +7016,7 @@ dependencies = [
  "alloy-signer-local",
  "aquamarine",
  "backon",
+ "blake3",
  "clap",
  "consensus-client",
  "evm2",

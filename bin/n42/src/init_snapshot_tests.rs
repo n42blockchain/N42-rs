@@ -12,6 +12,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+thread_local! {
+    /// The QMDB storage mode `init` takes off profile 1 on this test's
+    /// thread, instead of `N42_QMDB_ENTRY_FILE` (process-wide).
+    pub(super) static FILE_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// A unique scratch directory under the system temp dir, removed on drop.
 struct Scratch(PathBuf);
 
@@ -437,6 +443,15 @@ fn write_snapshot_files_on(
 /// and every live leaf but a retained empty account must be in the dump.
 #[test]
 fn init_refuses_a_dump_the_snapshot_does_not_authenticate() {
+    // Both storage modes: the heap's decoded tree and the streamed entry file.
+    for file_mode in [false, true] {
+        FILE_MODE.set(Some(file_mode));
+        refuses_a_dump_the_snapshot_does_not_authenticate(file_mode);
+    }
+    FILE_MODE.set(None);
+}
+
+fn refuses_a_dump_the_snapshot_does_not_authenticate(file_mode: bool) {
     let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
     let code = [0x60u8, 0x00, 0x60, 0x00];
     let run = |lines: &[String]| {
@@ -448,7 +463,14 @@ fn init_refuses_a_dump_the_snapshot_does_not_authenticate() {
             dump.push('\n');
         }
         fs::write(scratch.path("state.jsonl"), dump).unwrap();
-        run_init(&scratch)
+        let result = run_init(&scratch);
+        let qmdb = scratch.path("datadir").join("qmdb");
+        if file_mode {
+            // A refusal leaves no entry file or checkpoint, only its reason.
+            assert_eq!(qmdb.join("entries.log").exists(), result.is_ok(), "{result:?}");
+            assert_eq!(qmdb.join(REFUSED_MARKER).exists(), result.is_err(), "{result:?}");
+        }
+        result
     };
     let honest_bob = account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]);
     run(&[account_line(alice, 1_000, None, &[]), honest_bob.clone()]).expect("the honest dump");
@@ -732,4 +754,180 @@ fn the_dump_leaves_out_empty_accounts_only() {
     let slots = BTreeMap::from([(B256::with_last_byte(1), B256::with_last_byte(2))]);
     let row = dump_account(0, U256::ZERO, None, slots.clone()).unwrap();
     assert_eq!(row.storage, Some(slots));
+}
+
+/// CP1: the streamed import refuses a snapshot whose leaf or trailer is
+/// damaged, or whose root is not the header's, and leaves nothing a node
+/// could start from: no entry file, no checkpoint, a marker with the reason.
+/// The honest one leaves a QMDB that reopens at the head's root.
+#[test]
+fn the_streamed_init_refuses_a_damaged_snapshot_and_leaves_nothing_usable() {
+    FILE_MODE.set(Some(true));
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let run = |damage: &dyn Fn(&mut Vec<u8>)| {
+        let scratch = Scratch::new();
+        let header = write_snapshot_files(&scratch, alice, bob, &code);
+        let dump = format!(
+            "{}{}\n{}\n",
+            root_line(header.state_root),
+            account_line(alice, 1_000, None, &[]),
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        );
+        fs::write(scratch.path("state.jsonl"), dump).unwrap();
+        let mut snapshot = fs::read(scratch.path("snapshot.bin")).unwrap();
+        damage(&mut snapshot);
+        fs::write(scratch.path("snapshot.bin"), snapshot).unwrap();
+        let result = run_init(&scratch);
+        let qmdb = scratch.path("datadir").join("qmdb");
+        let usable = qmdb.join("entries.log").exists() || qmdb.join("forest.ckpt").exists();
+        let marker = qmdb.join(REFUSED_MARKER).exists();
+        (scratch, header, result, usable, marker)
+    };
+    let reseal = |bytes: &mut Vec<u8>| {
+        bytes.truncate(bytes.len() - 32);
+        let digest = blake3::hash(bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+    };
+    // The first record's value: v1 header (152 bytes), slot 8, flag 1, key 32, len 4.
+    let leaf = |bytes: &mut Vec<u8>| {
+        bytes[152 + 8 + 1 + 32 + 4] ^= 1;
+        reseal(bytes);
+    };
+    let trailer = |bytes: &mut Vec<u8>| {
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+    };
+    // The claimed root (after magic, chain id, genesis, number, hash).
+    let root = |bytes: &mut Vec<u8>| {
+        bytes[8 + 8 + 32 + 8 + 32] ^= 1;
+        reseal(bytes);
+    };
+    for (case, damage) in [("leaf", &leaf as &dyn Fn(&mut Vec<u8>)), ("trailer", &trailer), ("root", &root)] {
+        let (_scratch, _, result, usable, marker) = run(damage);
+        let err = result.expect_err(case);
+        assert!(format!("{err:#}").contains("portable snapshot"), "{case}: {err:#}");
+        assert!(!usable, "{case}: QMDB files left behind");
+        assert!(marker, "{case}: no refusal marker");
+    }
+    let (scratch, header, result, usable, marker) = run(&|_| {});
+    result.expect("the honest snapshot");
+    assert!(usable && !marker);
+    let chain = init_args(&scratch, Some("qmdb")).env.chain;
+    let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), scratch.path("datadir").join("qmdb"), true);
+    qmdb.initialize((header.number, header.hash_slow())).expect("the QMDB reopens at the head");
+    assert_eq!(qmdb.head(), Some((header.number, header.hash_slow())));
+    FILE_MODE.set(None);
+}
+
+/// CP1: a snapshot that is consistent in itself (its stream root checks)
+/// but whose root is not the trusted header's is refused by the streamed
+/// init, with nothing usable left behind.
+#[test]
+fn the_streamed_init_refuses_a_root_other_than_the_headers() {
+    FILE_MODE.set(Some(true));
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    // The header names another root; the snapshot is relabelled to its hash.
+    let other = Header { state_root: B256::repeat_byte(0x5a), ..header };
+    fs::write(scratch.path("header.rlp"), header_rlp(&other)).unwrap();
+    let mut snapshot = fs::read(scratch.path("snapshot.bin")).unwrap();
+    snapshot[8 + 8 + 32 + 8..8 + 8 + 32 + 8 + 32].copy_from_slice(other.hash_slow().as_slice());
+    snapshot.truncate(snapshot.len() - 32);
+    let digest = blake3::hash(&snapshot);
+    snapshot.extend_from_slice(digest.as_bytes());
+    fs::write(scratch.path("snapshot.bin"), snapshot).unwrap();
+    let dump = format!(
+        "{}{}\n{}\n",
+        root_line(other.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    let err = run_init(&scratch).unwrap_err();
+    assert!(format!("{err:#}").contains("is not the header's state root"), "{err:#}");
+    let qmdb = scratch.path("datadir").join("qmdb");
+    assert!(!qmdb.join("entries.log").exists() && !qmdb.join("forest.ckpt").exists());
+    assert!(qmdb.join(REFUSED_MARKER).exists());
+    FILE_MODE.set(None);
+}
+
+/// CP1 rules 1 and 2: the QC names P+1..=P+256, `commit-qc.bin` starts at
+/// its block and ends at exactly max(P-255, 1); shorter, further, a QC past
+/// P+256 or a manifest naming another lowest header are refused.
+#[test]
+fn a_bundle_window_is_exactly_the_blockhash_headers_under_a_near_qc() {
+    // P = 300: the headers run 302..=45.
+    check_bundle_window(300, 302, Some(302), Some(45), 45).expect("the strict shape");
+    check_bundle_window(300, 556, Some(556), Some(45), 45).expect("a QC on P+256");
+    // A short chain: P = 10 carries 1..
+    check_bundle_window(10, 11, Some(11), Some(1), 1).expect("down to block 1");
+    let refused = |pivot, named, top, bottom, lowest, what: &str| {
+        let err = check_bundle_window(pivot, named, top, bottom, lowest).expect_err(what);
+        assert!(!err.to_string().is_empty(), "{what}");
+    };
+    refused(300, 302, Some(302), Some(46), 45, "stops short of P-255");
+    refused(300, 302, Some(302), Some(44), 45, "goes below P-255");
+    refused(300, 302, Some(303), Some(45), 45, "headers above the QC's block");
+    refused(300, 557, Some(557), Some(45), 45, "a QC beyond P+256");
+    refused(300, 300, Some(300), Some(45), 45, "a QC on P itself");
+    refused(300, 302, Some(302), Some(45), 46, "the manifest's lowest header");
+    refused(10, 11, Some(11), Some(2), 2, "a short chain that does not reach block 1");
+}
+
+/// CP1 rule 3: a bundle header file is raw canonical RLP only.
+#[test]
+fn a_bundle_header_is_raw_canonical_rlp_only() {
+    let scratch = Scratch::new();
+    let header = sample_header();
+    let raw = header_rlp(&header);
+    let path = scratch.path("h.rlp");
+    fs::write(&path, &raw).unwrap();
+    assert_eq!(read_raw_header(&path).unwrap(), header.clone().into());
+    for (case, bytes) in [
+        ("hex", hex::encode_prefixed(&raw).into_bytes()),
+        ("bare hex", hex::encode(&raw).into_bytes()),
+        ("trailing", [raw.clone(), vec![0]].concat()),
+        // The list length in a longer form than it needs (0xf9 -> 0xfa 00 ...).
+        ("non-canonical", {
+            assert_eq!(raw[0], 0xf9);
+            [vec![0xfa, 0x00], raw[1..].to_vec()].concat()
+        }),
+    ] {
+        fs::write(&path, &bytes).unwrap();
+        assert!(read_raw_header(&path).is_err(), "{case}");
+    }
+    // The payload's headers too.
+    let qc = vec![1, 2, 3];
+    let mut payload = n42::snapshot_bundle::encode_commit_qc_payload(&qc, &[header.into()]).unwrap();
+    n42::snapshot_bundle::decode_commit_qc_payload(&payload).expect("canonical");
+    let at = 4 + qc.len() + 2 + 4;
+    assert_eq!(payload[at], 0xf9);
+    payload[at] = 0xfa;
+    payload.insert(at + 1, 0);
+    let len = u32::from_le_bytes(payload[at - 4..at].try_into().unwrap()) + 1;
+    payload[at - 4..at].copy_from_slice(&len.to_le_bytes());
+    assert!(n42::snapshot_bundle::decode_commit_qc_payload(&payload).is_err());
+}
+
+/// CP1 rule 4: init takes only an empty datadir; one already at the
+/// snapshot's head is refused like any other.
+#[test]
+fn init_refuses_a_datadir_already_at_the_head() {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    let dump = format!(
+        "{}{}\n{}\n",
+        root_line(header.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    run_init(&scratch).expect("the first init");
+    let err = run_init(&scratch).unwrap_err();
+    assert!(format!("{err:#}").contains("init needs an empty datadir"), "{err:#}");
 }

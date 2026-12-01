@@ -117,6 +117,7 @@ backon.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 similar-asserts.workspace = true
 tempfile.workspace = true
+blake3.workspace = true
 
 [features]
 # TEST ONLY: the fault injectors (`--test-qmdb-mislabel` with

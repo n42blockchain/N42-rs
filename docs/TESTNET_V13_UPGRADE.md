@@ -493,7 +493,8 @@ floor is 0 (S3). Two rules on top of the general one below:
   carries floor 0 lets that key vote again in views it already voted in. Without the setting, the member
   abstains (Timeouts only) until an operator gives it a floor >= the view it may have voted in.
 - **A member that loses its consensus datadir after the start** gets a floor >= the highest view it may have
-  voted in: take the highest current view F read from at least 2f+1 = 4 live members (log or RPC) and use
+  voted in: take the highest current view F read from at least n − f = 4 live members (the quorum size; log or RPC. The proof needs
+  2f + 1 = 3 at n = 5, f = 1; 4 is the margin) and use
   **VAT(F) + 1** (below). The closing round's step 3 ran the tenure-1 form of this, F + 2, for all three clients
   (`docs/MIXED_PRODUCTION_STATUS.md`, mxclose2).
 - **A key that may have signed outside its journal** gets the same floor (VAT(F) + 1; and at least VAT(L) + 1 when
@@ -525,11 +526,11 @@ floor is 0 (S3). Two rules on top of the general one below:
 - **The floor arithmetic depends on the genesis's rotation (v1.4 amendment, n42-58 2026-12-01).** On Profile 1 a
   timeout certificate of view t moves the fleet to VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength), the
   start of the next leader-tenure window (clamped to the next epoch boundary), not to t + 1. The hand floors are
-  therefore: **VAT(F) + 1** for a member that lost its datadir (F = highest current view from >= 4 members),
-  **VAT(L) + 1** when the key's last signed view L is known, **VAT(q + 1)** for a CP1 start from block q's
-  certificate; take the maximum of those that apply.
+  therefore: **VAT(F) + 1** for a member that lost its datadir (F = highest current view from >= n − f = 4 members),
+  **VAT(L) + 1** when the key's last signed view L is known, **VAT(q + 1)** for a CP1 start, where q is the highest
+  verified certificate view in the bundle (a view, not a block number); take the maximum of those that apply.
   - **This testnet's genesis: `leaderTenure` 1, `epochLength` 10800**, so VAT(t) = t + 1 and every floor is the
-    familiar + 2. Worked: fleet view F = 41,000 gives floor 41,002; a CP1 start from q = 41,000 gives 41,002.
+    familiar + 2. Worked: fleet view F = 41,000 gives floor 41,002; a CP1 start with q = 41,000 (highest verified view) gives 41,002.
   - **A tenure-8 genesis (the replay round: `leaderTenure` 8, `epochLength` 200)**: F = 41,000 gives VAT(41,000)
     + 1 = 41,009 (VAT(41,000) = 41,008, the next window start); the old F + 2 = 41,002 would be too low. Never use
     + 2 on a genesis whose `leaderTenure` is above 1. Compute VAT with the client's own function

@@ -420,3 +420,50 @@ fn every_rule_names_a_distinct_method() {
         assert!(seen.insert(*name, ()).is_none(), "{name} twice");
     }
 }
+
+/// Section 7, by hash: below the snapshot a block or header looked up by hash
+/// is `null`, never a dummy header or an empty body. The stand-in answers as
+/// reth's provider does on a snapshot datadir: any hash the chain indexes
+/// (real headers from headersFrom, bodies empty below H+1) is found; a dummy's
+/// stored hash is zero and not indexed.
+#[tokio::test]
+async fn by_hash_below_the_snapshot_answers_null_never_a_dummy() {
+    let chain = Arc::new(FakeChain::snapshot());
+    let mut module = RpcModule::new(());
+    for name in ["eth_getBlockByHash", "eth_getHeaderByHash"] {
+        let chain = chain.clone();
+        module
+            .register_method(name, move |params, _, _| -> Result<Value, ErrorObjectOwned> {
+                let hash: B256 = params.sequence().next().unwrap();
+                Ok(chain.block_number(hash).map_or(Value::Null, |n| {
+                    json!({ "number": hex(n), "dummy": n != 0 && n < HEADERS_FROM, "emptyBody": n <= H })
+                }))
+            })
+            .unwrap();
+    }
+    let header_rpc: HeaderRpc = Arc::new(|n| Some(json!({ "number": hex(n), "real": true })));
+    let gate = Arc::new(SnapshotGate::new(chain, None).with_header_rpc(header_rpc));
+    let module = gated_module(gate, &module.into());
+
+    // A dummy (below headersFrom) carries a zero hash: by that hash, or by a
+    // hash nothing indexes, both answer null.
+    for hash in [B256::ZERO, B256::repeat_byte(0x77)] {
+        for method in ["eth_getBlockByHash", "eth_getHeaderByHash"] {
+            let out: Value = module.call(method, (hash, false)).await.unwrap();
+            assert_eq!(out, Value::Null, "{method} {hash}");
+        }
+    }
+    // A real header below H+1: its block (empty body) is null; the header
+    // itself is the real one.
+    for n in [HEADERS_FROM, H - 1, H] {
+        let block: Value = module.call("eth_getBlockByHash", (real_hash(n), false)).await.unwrap();
+        assert_eq!(block, Value::Null, "block {n} by hash");
+        let header: Value = module.call("eth_getHeaderByHash", [real_hash(n)]).await.unwrap();
+        assert_eq!(header, json!({"number": hex(n), "real": true}), "header {n} by hash");
+    }
+    // From H+1, and the genesis: as reth answers.
+    let block: Value = module.call("eth_getBlockByHash", (real_hash(H + 1), false)).await.unwrap();
+    assert_eq!(block["number"], hex(H + 1));
+    let genesis: Value = module.call("eth_getBlockByHash", (real_hash(0), false)).await.unwrap();
+    assert_eq!(genesis["number"], hex(0));
+}

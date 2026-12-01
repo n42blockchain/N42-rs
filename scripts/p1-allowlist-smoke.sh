@@ -197,9 +197,36 @@ for n in range(to + 1):
     rows = [get(p, n) for p in (ports[:3] if 0 < n <= pivot else ports)]
     if len(set(rows)) != 1 or rows[0] is None:
         bad += 1; print(f"DIFF {n} {rows}")
+# CP1 section 7 (docs/CP1_CHECKPOINT_START.md): bodies start at H+1, so the joined member answers
+# eth_getBlockByNumber(H) with -32010 (not a null); real headers from headersFrom to H are served and
+# equal the others'; n42_lowestAvailableBlock states the bounds.
+def call(p, method, params):
+    r = urllib.request.Request(f"http://127.0.0.1:{p}", json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(), {"content-type": "application/json"})
+    return json.load(urllib.request.urlopen(r, timeout=10))
+m3 = ports[3]
+low = call(m3, "n42_lowestAvailableBlock", []).get("result") or {}
+hf = int(low.get("headersFrom", "0x0"), 16)
+lo_ok = low.get("number") == hex(pivot + 1) and low.get("stateFrom") == hex(pivot) and hf >= 1
+print(f"m3 n42_lowestAvailableBlock: number {low.get('number')} stateFrom {low.get('stateFrom')} headersFrom {low.get('headersFrom')} (want number {hex(pivot + 1)} stateFrom {hex(pivot)}): {'ok' if lo_ok else 'BAD'}")
+bad += 0 if lo_ok else 1
+err = call(m3, "eth_getBlockByNumber", [hex(pivot), False]).get("error") or {}
+e_ok = err.get("code") == -32010
+print(f"m3 eth_getBlockByNumber({pivot}) error code {err.get('code')} (want -32010): {'ok' if e_ok else 'BAD'}")
+bad += 0 if e_ok else 1
+hdr_bad = 0
+for n in range(hf, pivot + 1):
+    rows = []
+    for p in (ports[0], ports[1], ports[2], m3):
+        h = call(p, "eth_getHeaderByNumber", [hex(n)]).get("result")
+        rows.append((h["hash"], h["stateRoot"]) if h else None)
+    if len(set(rows)) != 1 or rows[0] is None:
+        hdr_bad += 1; print(f"HDRDIFF {n} {rows}")
+print(f"m3 eth_getHeaderByNumber {hf}..{pivot} equals members 0-2 (hash, stateRoot): {hdr_bad} differing")
+bad += hdr_bad
 print(f"headers checked 0..{to}: {bad} differing")
 PY
-/usr/bin/grep -aq '^DIFF' "$OUT" && fail "header DIFF"
+/usr/bin/grep -aqE '^(DIFF|HDRDIFF)' "$OUT" && fail "header DIFF"
+/usr/bin/grep -aq ': BAD$' "$OUT" && fail "CP1 section 7 header-section check"
 /usr/bin/grep -aq '^headers checked 0\.\.[0-9]*: 0 differing' "$OUT" || fail "header check did not complete"
 "$SCRIPT" status 2>&1 | tee -a "$OUT"
 /usr/bin/grep -qE ' YES ' <("$SCRIPT" status 2>&1) && fail "halt"

@@ -198,7 +198,27 @@ Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; b
   --p2p.no-discovery --p2p.tcp-port <p2p> --p2p.peer <multiaddr> … --http --http.addr 127.0.0.1 …
   --consensus.vote-floor 0`, BLS secret in `<d>/keystore/bls_<address>.key` (mode 0600), node key in
   `<d>/network-keys`. The follower for public RPC and the explorer: the same without `--engine.miner`, the
-  keystore and the floor.
+  keystore and the floor; its exact form is below.
+- **gov5 follower** (public RPC and explorer, O-3; binary `9d2c521a`; gov5's form, 2026-11-30). No BLS key, no
+  `--engine.miner`, no `--engine.etherbase`, no `N42_*` env. Init once:
+  `n42 init --data.dir <D> --chain private --profile n42 <testnet genesis.json>`. Its only key is
+  `<D>/network-keys` (libp2p), written under `umask 077` (mode 0600, owned by the process user). There must be no
+  `<D>/keystore/bls_*.key`: the follower holds no validator key. Run:
+
+      n42 --chain private --profile n42 --data.dir <D> \
+        --p2p.no-discovery --p2p.tcp-port <tcp> --p2p.udp-port <udp> --p2p.min-sync-peers 0 --p2p.max-peers 16 \
+        --p2p.peer <member0 multiaddr> … --p2p.peer <member4 multiaddr> \
+        --http --http.addr 0.0.0.0 --http.port <rpc> --http.api eth,web3,net --http.corsdomain <explorer origin> \
+        --ws --ws.addr 0.0.0.0 --ws.port <ws> --ws.api eth,web3,net --ws.origins <explorer origin> \
+        --mobileverify.http 127.0.0.1:<mport>
+
+  The public API is `eth,web3,net` only: no `txpool`, `debug` or `admin`, and pprof stays off. Put a reverse
+  proxy with rate limits in front of `<rpc>`/`<ws>` instead of exposing them raw. `--p2p.min-sync-peers 0` matches
+  the members; the follower syncs by HotStuff catch-up from them. S6/S7 apply: before the start, check that no
+  other process holds `<D>` (its LOCK) and that the ports are free. The key-holder check does not apply, since
+  there is no BLS key. Memory: like a validator (gov5 1.1-1.9 GB anonymous, section 5) plus the RPC load. Once
+  gov5 implements CP1 section 7, the explorer can call `n42_lowestAvailableBlock`, which on this genesis-synced
+  node returns 0 with the genesis hash.
 - **n42-26** (v1.3.1 `1e35881`; run verbatim in tr1):
 
       n42-node node --chain genesis-testnet-1144.json --datadir <dir>/reth --disable-discovery \

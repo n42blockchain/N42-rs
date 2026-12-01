@@ -29,7 +29,7 @@ use evm2::{
 };
 use n42_tx_types::N42TxEnvelope;
 use reth_chainspec::EthChainSpec as _;
-use reth_consensus::{FullConsensus as _, HeaderValidator as _};
+use reth_consensus::{Consensus as _, FullConsensus as _, HeaderValidator as _};
 use reth_evm::{execute::Executor as _, ConfigureEvm as _};
 use reth_primitives_traits::{RecoveredBlock, SealedHeader, SignedTransaction as _};
 use reth_trie::bundle_state::BundleState;
@@ -257,4 +257,44 @@ fn off_profile_1_the_requests_hash_is_not_a_deferred_field() {
         crate::executed_fields::fields_from_child_header_deferring_requests(&header, true).requests_hash,
         B256::repeat_byte(9)
     );
+}
+
+/// CURRENT behaviour, a split risk at the pins (`docs/P1_INCLUDABILITY_DRAFT.md`
+/// F5): a profile-1 block whose rewards are arbitrary -- here 1,000 ETH to the
+/// coinbase and nothing to the faucet -- but consistent with the header's
+/// withdrawalsRoot passes `validate_block_pre_execution` and executes. rs's
+/// import never compares the body's rewards with the rewards the block pays
+/// (`HotStuffGenesisConfig::block_rewards`, `qmdb-reth` `hotstuff.rs:216`);
+/// gov5 refuses this block (`profile1_rewards.go:27-42`). The rule makes both
+/// `rewards_root` and `rewards_body` import rules: this test flips (and is to be
+/// inverted) when rs's import derives the rewards (branch
+/// `fix/p1-import-rewards`).
+#[test]
+fn current_rule_import_accepts_wrong_rewards() {
+    let spec = chain();
+    let c = HotStuffConsensus::new(Arc::clone(&spec)).expect("the genesis committee pool builds");
+    let config = N42EvmConfig::new(Arc::clone(&spec));
+    let genesis = SealedHeader::seal_slow(spec.genesis_header().clone());
+    let carried = crate::hotstuff_consensus::parent_executed_fields(spec.genesis(), &genesis).expect("the genesis result");
+    let mut header = child(&c, &spec, &genesis, carried);
+    let paid = n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(spec.genesis())
+        .expect("a hotstuff genesis")
+        .block_rewards(header.beneficiary);
+    assert_eq!(paid.len(), 2, "the block pays the coinbase and the faucet");
+    let minted = vec![(header.beneficiary, U256::from(1_000u64) * U256::from(10u64).pow(U256::from(18u64)))];
+    assert_ne!(minted, paid);
+    header.withdrawals_root = Some(n42_h2_consensus::gov5_rewards_root(minted.iter().copied()));
+    let sealed = SealedHeader::seal_slow(header.clone());
+    c.validate_header_against_parent(&sealed, &genesis).expect("the header is valid against its parent");
+    let body = n42_tx_types::BlockBody {
+        transactions: Vec::new(),
+        ommers: Vec::new(),
+        withdrawals: Some(n42_h2_consensus::rewards_to_withdrawals(&minted).expect("whole gwei").into()),
+    };
+    let block = reth_primitives_traits::SealedBlock::from_sealed_parts(sealed, body);
+    c.validate_block_pre_execution(&block).expect("today: the minted rewards pass the pre-execution checks");
+    let block = RecoveredBlock::new_sealed(block, Vec::new());
+    let output = config.executor(genesis_state(&spec)).execute(&block).expect("today: the block executes");
+    let credited = output.state.account(&header.beneficiary).and_then(|account| account.info.as_ref()).map(|info| info.balance);
+    assert_eq!(credited, Some(minted[0].1), "today: the coinbase is credited the minted 1,000 ETH");
 }

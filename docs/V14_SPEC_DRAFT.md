@@ -242,7 +242,7 @@ ProposalV2 preimage (264 bytes):
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 56 | `base(6, view)` |
-| 56 | 8 | epoch (u64 LE): 0 until the Profile-2 set-change amendment (AM40 rule 2) defines it |
+| 56 | 8 | epoch (u64 LE): AM40's set epoch, Profile 2 only (ruling 3); 0 until the set-change amendment defines it |
 | 64 | 32 | block_hash |
 | 96 | 32 | changes_hash (as today, AM40: keccak256 of the full next set, or zero) |
 | 128 | 8 | justify_qc.view (u64 LE) |
@@ -266,9 +266,23 @@ justify it actually sends). Re-signing on a rebuild (AM38 item 6 "rebuild once p
 the new justify; the old one was never sent.
 
 Activation: **Profile 2 only.** The phase byte differs (6 instead of 1), so a v1.3 signature never verifies as V2
-and back. A v1.3 binary must refuse a Profile-2 genesis (AM39's configDigest carries a version; that a v1.3 build refuses an
-unknown version is an assumption each client has to confirm), so no chain mixes the two rules;
-a Profile-1 chain keeps phase 1 forever. A v1.3 peer that somehow sees a V2 proposal reads a bad proposer
+and back. A v1.3 binary must refuse a Profile-2 genesis, so no chain mixes the two rules; a Profile-1 chain keeps
+phase 1 forever. n42-58 ruled that each client proves the refusal with a test:
+
+| Client | Test | Commit | Result |
+|---|---|---|---|
+| n42-rs | `n42-qmdb-reth` `profile1_digest::tests::a_profile_2_genesis_is_refused` | `6a3967dd1` on branch `test/am39-refuse-profile2` (from main `a328a0100`) | PASS (`cargo test -p n42-qmdb-reth --lib a_profile_2_genesis_is_refused`) |
+| gov5 | to add | | |
+| n42-26 | to add | | |
+
+What the rs test shows: mxa1-am39 with `n42Profile` = 2 and `extraData` = the digest of its config under encoding
+version 2 is refused by the chain-spec parser and by the strict start-up check
+(`genesis config n42Profile = 2: this node implements profile 1 only`); the profile-1 original loads; a profile-1
+config whose `extraData` is a version-2 digest is refused as a digest mismatch (`is not the configDigest`).
+Note: the refusal comes from the `n42Profile` value (`profile1::profile1`, `UnsupportedProfile`), not from reading
+the digest's version byte. The version byte exists only inside the hashed preimage, so no client can read it back
+from a genesis; a node recomputes the digest under the one version it implements and compares. The other clients'
+tests should assert both refusals the same way. A v1.3 peer that somehow sees a V2 proposal reads a bad proposer
 signature and drops it (AM44 item 2 lists that as a rejection before QC verification).
 
 ### Safety and liveness
@@ -298,17 +312,23 @@ same swap (the residual, reproduced); and a v1.3 signature does not verify under
 
 ### Open questions
 
-1. Epoch slot: this draft reserves 8 bytes for AM40's epoch number. If the Profile-2 set-change amendment puts the
-   epoch into `base` for every phase instead, drop the slot here. Either way, decide both in one amendment.
-2. Same class, not in the deferred list: NewView signs only `base(5, view)`, so a relay can replace its TC (and the
-   TC's HighQC) with another genuine one; a Timeout's signature does not cover its HighQC (AM43, "Why a nonce").
-   Both only cost views. Proposal: bind them the same way in Profile 2 (phase 8 NewViewV2 with the TC digest,
-   phase 9 TimeoutV2 with the HighQC view and digest); a separate item if n42-58 agrees.
-3. Should tx_root_hash and prepare_qc be bound? This draft binds them: they are proposal fields a relay can edit
+1. RESOLVED (n42-58, 2026-11-30): the epoch slot is tied to AM40 and exists on Profile 2 only; its value is the
+   set epoch the Profile-2 set-change amendment defines (0 until then).
+2. Should tx_root_hash and prepare_qc be bound? This draft binds them: they are proposal fields a relay can edit
    today, and binding costs 64 bytes of preimage. gov5 and n42-26 to confirm neither client mutates them after
    the leader signs.
-4. Alternative activation: a fork time (`proposalV2Time`) on Profile 1. n42-rs prefers Profile 2 only, since
+3. Alternative activation: a fork time (`proposalV2Time`) on Profile 1. n42-rs prefers Profile 2 only, since
    AM40 already makes Profile 2 the wire-change profile.
+
+### Non-issues (ruled by n42-58, 2026-11-30; do not "fix")
+
+The TC carried in a NewView and the HighQC carried in a Timeout are not covered by their sender's signature
+(NewView signs `base(5, view)`, Timeout `base(4, view)`). This is not a gap. Per the HotStuff-2 paper both are
+self-certifying: each is an aggregate of 2f+1 signatures and is verified on its own (AM38 item 1), so whoever
+relays it, it proves what it says, and the sender's signature would add no safety. A relay that swaps in another
+genuine TC or HighQC only changes which valid evidence a node sees. The one exception is the proposal's justify
+(V14-2): there the signature binds the proposer to the content it chose, and a follower's vote depends on that
+choice (rank rule, AM38 item 6 range), so the binding matters for liveness.
 
 ---
 
@@ -365,9 +385,12 @@ at or below the node's lock may be dropped early, since AM44 item 2 never verifi
 never persisted, cleared on restart.
 
 What the cache does not do: it removes the cost of **replays** of one junk QC, not of fresh junk (each new random
-aggregate is a new key). Fresh junk is bounded by the peer, not the cache: a gossip message whose embedded QC
-fails is a GossipSub `Reject` (P4 penalty), and a req/resp reply with one counts against the peer. Clients should
-agree on that outcome (open question 1).
+aggregate is a new key). Fresh junk is bounded by the peer, not the cache. Gossip outcome
+(ruled by n42-58, 2026-11-30, all three clients):
+- a message whose embedded QC fails its aggregate check against a **known, final** set is `Reject` (GossipSub P4
+  penalty on the peer that sent it); a req/resp reply with one counts against the peer the same way;
+- a QC that cannot be checked because its set is **unknown** (a future epoch, Profile 2) is `Ignore`, not
+  `Reject`: the peer may be ahead, not faulty. This is the same line as rule 1 of "must NOT be cached".
 
 ### Wire and semantic contract
 
@@ -403,8 +426,7 @@ client (count BLS calls):
 
 ### Open questions
 
-1. Peer outcome for a message whose embedded QC fails: gov5 and n42-26 to state whether they `Reject` (penalize) or
-   `Ignore`; n42-rs proposes `Reject` everywhere, so the three clients score a junk relayer the same way.
+1. RESOLVED (n42-58, 2026-11-30): `Reject` against a known final set, `Ignore` against an unknown set (above).
 2. Capacity: 4,096 is a guess sized for n ≤ 64 and a few views of junk; no measurement backs it.
 3. Should a TC's failure be cached under the same rule? Its aggregate is over the single message `base(4, tc.view)`,
    so the same key applies with that message; proposal: yes. Its embedded HighQC is a separate entry.

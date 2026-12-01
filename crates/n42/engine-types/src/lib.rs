@@ -22,6 +22,9 @@ mod node;
 pub use node::N42Node;
 
 mod payload;
+/// Test-only: the payload builder over a mock provider (`test-utils`).
+#[cfg(any(test, feature = "test-utils"))]
+pub mod build_harness;
 pub mod assembler;
 pub mod engine_types;
 pub mod n42_evm;

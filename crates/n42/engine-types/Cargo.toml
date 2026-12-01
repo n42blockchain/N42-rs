@@ -104,6 +104,8 @@ metrics.workspace = true
 
 [features]
 default = []
+# Test-only: `build_harness`, the payload builder over a mock provider.
+test-utils = ["reth-provider/test-utils"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

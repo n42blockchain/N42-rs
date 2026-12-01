@@ -7013,6 +7013,7 @@ dependencies = [
  "alloy-rpc-types",
  "alloy-rpc-types-engine",
  "alloy-rpc-types-trace",
+ "alloy-signer",
  "alloy-signer-local",
  "aquamarine",
  "backon",

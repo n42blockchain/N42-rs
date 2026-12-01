@@ -228,7 +228,7 @@ fn carried_fields_for_seal_untraced(
     )
 }
 
-type BestTransactionsIter<Pool> = Box<
+pub(crate) type BestTransactionsIter<Pool> = Box<
     dyn BestTransactions<Item = Arc<ValidPoolTransaction<<Pool as TransactionPool>::Transaction>>>,
 >;
 

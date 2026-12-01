@@ -2382,4 +2382,64 @@ mod tests {
         assert!(c.validate_body_against_header(&body, &sealed(header)).is_ok());
     }
 
+    /// gov5's P1 reward vectors (gov5 `test/p1-reward-vectors` 4fadc0a8,
+    /// `internal/testdata/profile1/rewards/p1_reward_vectors.json`, copied
+    /// byte for byte; sha256 da66fe51...5388c8): for each header, this node's
+    /// derivation (`block_rewards` of the coinbase) is gov5's list, its
+    /// commitment is gov5's `withdrawalsRoot`, and a block paying it imports.
+    #[test]
+    fn gov5_p1_reward_vectors_match_the_derivation_and_import() {
+        const RAW: &[u8] = include_bytes!("../testdata/profile1/gov5/rewards/p1_reward_vectors.json");
+        let doc: serde_json::Value = serde_json::from_slice(RAW).expect("parses");
+        assert_eq!(doc["schema"], "n42-p1-reward-vectors/1");
+        let configs = doc["configs"].as_array().expect("configs");
+        let vectors = doc["vectors"].as_array().expect("vectors");
+        assert_eq!(vectors.len(), 16);
+        for v in vectors {
+            let name = v["name"].as_str().expect("a name");
+            let config = configs.iter().find(|c| c["name"] == v["config"]).expect("the vector's config");
+            let mut raw: serde_json::Value =
+                serde_json::from_str(include_str!("../../h2-consensus/testdata/profile1/genesis_8s.json")).expect("parses");
+            let hotstuff = raw["config"]["hotstuff"].as_object_mut().expect("a hotstuff block");
+            hotstuff.insert(
+                "committeePool".into(),
+                serde_json::json!({"seedHex": SEED, "poolSize": 64, "committeeSize": 8}),
+            );
+            hotstuff.insert("devBlockReward".into(), config["devBlockReward"].clone());
+            hotstuff.insert("devFaucetAddress".into(), config["devFaucetAddress"].clone());
+            let c = hotstuff_consensus_for(serde_json::from_value(raw).expect("a genesis")).expect(name);
+            let coinbase: Address = v["header"]["coinbase"].as_str().expect("coinbase").parse().expect("address");
+            let want: Vec<(Address, U256)> = v["rewards"]
+                .as_array()
+                .expect("rewards")
+                .iter()
+                .map(|r| {
+                    let address: Address = r["address"].as_str().expect("address").parse().expect("address");
+                    let wei: U256 = r["amountWei"].as_str().expect("wei").parse().expect("wei");
+                    (address, wei)
+                })
+                .collect();
+            let root: B256 = v["withdrawalsRoot"].as_str().expect("root").parse().expect("root");
+
+            let derived = c.profile1_rewards.as_ref().expect("profile 1").block_rewards(coinbase);
+            assert_eq!(derived, want, "{name}: the derived list");
+            assert_eq!(gov5_rewards_root(derived.clone()), root, "{name}: the commitment");
+
+            // The import path: the list as withdrawals and back.
+            let withdrawals = n42_h2_consensus::rewards_to_withdrawals(&derived).expect("whole gwei");
+            assert_eq!(withdrawals_to_rewards(&withdrawals), want, "{name}: through withdrawals");
+            let header = Header {
+                number: v["header"]["number"].as_u64().expect("number"),
+                timestamp: v["header"]["timestamp"].as_u64().expect("timestamp"),
+                beneficiary: coinbase,
+                transactions_root: EMPTY_ROOT_HASH,
+                withdrawals_root: Some(root),
+                blob_gas_used: Some(0),
+                excess_blob_gas: Some(0),
+                ..Default::default()
+            };
+            let body = EthBlockBody { transactions: vec![], ommers: vec![], withdrawals: Some(Withdrawals::new(withdrawals)) };
+            c.validate_block_pre_execution(&block_of(header, body)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
 }

@@ -261,8 +261,8 @@ pub enum Profile1Error {
     /// ([`refuse_env`]). Never carries the value.
     #[error(
         "profile 1: environment variable {name} is not allowed: {reason}. A profile-1 start accepts, of \
-         the policed families, only N42_SYNC_ANCHOR=enforce, N42_SETTLEMENT_TAGS=split and the binary's own \
-         MALLOC_CONF (standard P3, J4, AM10); unset it (its value is not shown)"
+         the policed families, only N42_SYNC_ANCHOR=enforce, N42_SETTLEMENT_TAGS=split, \
+         N42_H2_IDENTIFY_PRIVATE=1, TWIG_NO_SIMD=1 and the binary's own MALLOC_CONF (standard P3, J4, AM10); unset it (its value is not shown)"
     )]
     EnvNotAllowed {
         /// The variable.
@@ -725,10 +725,21 @@ impl Rule {
     }
 }
 
-/// The only `N42_*` variables a profile-1 start accepts, each with the one
-/// value it accepts (compared exactly). Both are the defaults, so a member
-/// needs neither; they are allowed so an operator can state them.
-pub const ALLOWED_ENV: &[(&str, &str)] = &[("N42_SYNC_ANCHOR", "enforce"), ("N42_SETTLEMENT_TAGS", "split")];
+/// The only policed variables a profile-1 start accepts, each with the one
+/// value it accepts (compared exactly):
+///
+/// - `N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split`: the defaults,
+///   allowed so an operator can state them;
+/// - `N42_H2_IDENTIFY_PRIVATE=1`: identify announces no listen address (the
+///   netfault proxy's rounds); no consensus-visible value;
+/// - `TWIG_NO_SIMD=1`: the scalar twig hasher, the same bytes as the SIMD
+///   kernels (twig-core reads exactly `1`).
+pub const ALLOWED_ENV: &[(&str, &str)] = &[
+    ("N42_SYNC_ANCHOR", "enforce"),
+    ("N42_SETTLEMENT_TAGS", "split"),
+    ("N42_H2_IDENTIFY_PRIVATE", "1"),
+    ("TWIG_NO_SIMD", "1"),
+];
 
 /// The variable families a profile-1 start polices: every name with one of
 /// these prefixes is refused unless [`ALLOWED_ENV`] lists it with its value.
@@ -736,7 +747,7 @@ pub const POLICED_ENV_PREFIXES: &[&str] = &["N42_", "RETH_"];
 
 /// Single variables a profile-1 start refuses whatever their value.
 pub const REFUSED_ENV: &[Rule] = &[
-    Rule { name: "TWIG_NO_SIMD", when: When::Set, reason: "the twig hasher's path is the build's, not the operator's" },
+    Rule { name: "TWIG_NO_SIMD", when: When::Set, reason: "only TWIG_NO_SIMD=1 (the scalar kernel) is accepted" },
     Rule { name: "LD_PRELOAD", when: When::Set, reason: "a preloaded library replaces code of this binary" },
     Rule {
         name: "CONSENSUS_SIGNER_PRIVATE_KEY",
@@ -844,11 +855,13 @@ impl ExecEnv {
 /// `RAYON_NUM_THREADS`, `OTEL_*`, ...):
 ///
 /// - `N42_*`: refused, except the [`ALLOWED_ENV`] pairs with exactly their
-///   value (`N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split`).
+///   value (`N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split`,
+///   `N42_H2_IDENTIFY_PRIVATE=1`).
 ///   `N42_PROFILE`, the `N42_P1_*` memory knobs and every bench knob are
 ///   refused with the rest.
 /// - `RETH_*` (reth's clap `env =` names): refused.
-/// - `TWIG_NO_SIMD`, `LD_PRELOAD`, `CONSENSUS_SIGNER_PRIVATE_KEY`: refused.
+/// - `LD_PRELOAD`, `CONSENSUS_SIGNER_PRIVATE_KEY`: refused; `TWIG_NO_SIMD`
+///   refused unless exactly `1`.
 /// - `MALLOC_CONF`: accepted only byte for byte as the binary sets it itself
 ///   ([`ExecEnv::with_own_malloc_conf`]); refused otherwise.
 ///
@@ -861,10 +874,10 @@ pub fn refuse_env(is_p1: bool, env: &ExecEnv) -> Result<(), Profile1Error> {
         env.vars.iter().map(|(name, value)| (name.to_string_lossy().into_owned(), value)).collect();
     vars.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, value) in vars {
+        if ALLOWED_ENV.iter().any(|(ok, want)| *ok == name && value.to_str() == Some(*want)) {
+            continue;
+        }
         let reason = if POLICED_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
-            if ALLOWED_ENV.iter().any(|(ok, want)| *ok == name && value.to_str() == Some(*want)) {
-                continue;
-            }
             FORBIDDEN_ENV.iter().find(|rule| rule.names(&name)).map_or(NOT_ALLOWED, |rule| rule.reason)
         } else if name == MALLOC_CONF {
             if env.own_malloc_conf.as_deref().is_some_and(|own| value.to_str() == Some(own)) {
@@ -1370,6 +1383,8 @@ mod tests {
         let all_allowed = env(&[
             ("N42_SYNC_ANCHOR", "enforce"),
             ("N42_SETTLEMENT_TAGS", "split"),
+            ("N42_H2_IDENTIFY_PRIVATE", "1"),
+            ("TWIG_NO_SIMD", "1"),
             // Not policed: logging, the shell's own, thread counts.
             ("RUST_LOG", "info,n42=debug"),
             ("RUST_BACKTRACE", "full"),
@@ -1390,6 +1405,11 @@ mod tests {
             ("N42_SETTLEMENT_TAGS", "legacy"),
             ("N42_SETTLEMENT_TAGS", "SPLIT"),
             ("N42_SETTLEMENT_TAGS", ""),
+            ("N42_H2_IDENTIFY_PRIVATE", "0"),
+            ("N42_H2_IDENTIFY_PRIVATE", "true"),
+            ("TWIG_NO_SIMD", "0"),
+            ("TWIG_NO_SIMD", "yes"),
+            ("TWIG_NO_SIMD", ""),
         ] {
             let err = refuse_env(true, &env(&[(name, value)])).expect_err(name);
             assert!(err.to_string().contains(name), "{name}={value:?}: {err}");

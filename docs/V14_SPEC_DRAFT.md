@@ -479,8 +479,14 @@ of one exact view, which left members restarted at scattered views stalled for g
 `scattered_future_timeouts_join_the_f_plus_first_highest_view`, `state_machine.rs` 7345). gov5 (`handleFutureViewTimeout`)
 and n42-rs follow it; n42-26 joins only on f + 1 Timeouts of exactly w and aligns as a v1.4 item (not a testnet
 blocker). An exact-view join is the special case where every view_i of the JC is equal. Liveness gate, the **J
-bound**: after members restart at scattered views, the first new commit comes at most 3 base timeouts after the last
-restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall (Gate, JC amendment leg).
+bound**: after members restart at scattered views, the first new commit comes at most **3 × T** after the last restarted member is up,
+where T is the longest view timeout in force among the members at that moment (n42-90, 2026-12-01). T follows the
+survivors' backoff: members that stayed up through the outage time out with no TC (fewer than a quorum up), their
+consecutive-timeout count grows and resets only on a commit QC or a QC jump (AM33), so T can be anything from the
+base timeout to maxTimeout (72 s to 288 s on the 8 s P1 genesis, 24 s / 96 s). The round computes the bound from its
+own logs: each member's timeout in force at that moment is quoted from its log, and the pass line states the computed
+bound beside the measured time. A measured time above 3 × the logged T fails even when it is under 3 × maxTimeout.
+No commit within 10 minutes is a stall, and the leg fails. (Gate, JC amendment leg)
 
 *Join target and tenure windows (tenure amendment).* The target is a raw view, and at tenure > 1 it can lie in the
 middle of a window (members inside a window move by QCs, one view at a time, and time out wherever they are). That
@@ -1037,6 +1043,12 @@ restart and **no** operator floor (the fleet resumes within the stall bound; the
 proxy (Matrix group C) that re-sends proposals with the other genuine justify ahead of the leader's copy.
 JC amendment leg (5 members, v1.4 on all): restart 3 of the 5 members so that they come back at three different
 views (journals intact); they must reach a common view through the (f+1)-th-highest join and the fleet must commit
-again within the J bound. **J bound (n42-58):** the first new commit comes at most 3 base timeouts after the last
-restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall, and the leg fails.
+again within the J bound. **J bound (n42-58; corrected by n42-90 2026-12-01 for AM33 backoff):** the first new commit comes at most **3 × T** after the last restarted member is up,
+where T is the longest view timeout in force among the members at that moment (n42-90, 2026-12-01). T follows the
+survivors' backoff: members that stayed up through the outage time out with no TC (fewer than a quorum up), their
+consecutive-timeout count grows and resets only on a commit QC or a QC jump (AM33), so T can be anything from the
+base timeout to maxTimeout (72 s to 288 s on the 8 s P1 genesis, 24 s / 96 s). The round computes the bound from its
+own logs: each member's timeout in force at that moment is quoted from its log, and the pass line states the computed
+bound beside the measured time. A measured time above 3 × the logged T fails even when it is under 3 × maxTimeout.
+No commit within 10 minutes is a stall, and the leg fails.
 The V14-1 leg runs only with the rollout condition met (≥ 2f+1 other members on v1.4).

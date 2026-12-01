@@ -60,15 +60,12 @@ const RS_DISAGREES_TODAY: &[(&str, &str)] = &[
     ("refuse_sender_with_code", "accept"),
     ("refuse_delegated_sender", "accept"),
     ("refuse_delegated_sender_second", "accept"),
-    // rs compares the body's rewards with the header's root only
-    // (block_body.rs:322-327, hotstuff_consensus.rs:693-711): it cannot tell
-    // which side is wrong, and never derives the rewards the block pays.
+    // rs checks the body's rewards against the header's root before it
+    // derives the rewards the block pays (block_body.rs:322-327): a body that
+    // disagrees with its root is refused as rewards_root, not rewards_body.
     ("refuse_rewards_body_amount", "rewards_root"),
     ("refuse_rewards_body_dropped", "rewards_root"),
     ("refuse_rewards_body_added", "rewards_root"),
-    ("refuse_rewards_root_minted", "accept"),
-    ("refuse_rewards_root_order", "accept"),
-    ("refuse_rewards_root_none_paid", "accept"),
     // block_body.rs:290-302 caps the count at gasLimit / 21,000.
     ("accept_more_transactions_than_gas_limit_over_21000", "rs_tx_count_cap"),
     // block_body.rs skips the verifiers list and reads a fifth element as the
@@ -186,6 +183,11 @@ fn rs_import_binding(vector: &Value, chain: &Value) -> Option<&'static str> {
     if header.withdrawals_root != Some(n42_h2_consensus::gov5_rewards_root(body.rewards.iter().copied())) {
         return Some("rewards_root");
     }
+    // `HotStuffConsensus::check_profile1_rewards`: the body pays exactly the
+    // rewards the header implies (`block_rewards` of the coinbase).
+    if body.rewards != p1_vector_rewards_config(chain).block_rewards(header.beneficiary) {
+        return Some("rewards_body");
+    }
     let root = alloy_consensus::proofs::ordered_trie_root_with_encoder(&body.transactions, |tx, out| out.extend_from_slice(tx));
     if root != header.transactions_root {
         return Some("tx_root");
@@ -227,6 +229,19 @@ fn rs_import_binding(vector: &Value, chain: &Value) -> Option<&'static str> {
         return Some("committee_evidence");
     }
     None
+}
+
+/// The chain's `hotstuff` block as rs reads it: the vectors' generator ran on
+/// gov5's profile-1 test genesis (`genesis_8s.json`, whose faucet every
+/// vector pays), with the vector file's `devBlockReward`.
+fn p1_vector_rewards_config(chain: &Value) -> n42_qmdb_reth::HotStuffGenesisConfig {
+    let genesis: alloy_genesis::Genesis =
+        serde_json::from_str(include_str!("../../../crates/n42/h2-consensus/testdata/profile1/genesis_8s.json"))
+            .expect("the profile-1 test genesis");
+    let config = n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(&genesis).expect("a hotstuff genesis");
+    let reward: U256 = chain["devBlockReward"].as_str().expect("devBlockReward").parse().expect("wei");
+    assert_eq!(config.dev_block_reward, reward, "the vectors' reward is the test genesis's");
+    config
 }
 
 fn hex_bytes(value: &Value) -> Bytes {

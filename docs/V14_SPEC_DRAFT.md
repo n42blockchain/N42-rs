@@ -64,6 +64,7 @@ Scope: three of the items under "DEFERRED to v1.4" in `docs/MIXED_PRODUCTION_STA
 | V14-1 | Signed view report for a journal-less validator (AM43's "nonce-signed status extension", vector V14) | STATUS 853, 863-866; STANDARD AM43 rule 1 | new req/resp protocol, signing phase 7 | Profile 1, per peer (no fork) |
 | V14-2 | The proposer signs the justify (AM44 item 3's residual) | STATUS 860-862; STANDARD AM44 item 3 | message kind 8, signing phase 6 | Profile 2 only |
 | V14-3 | Cache failed aggregate checks (junk QCs above the lock) | STATUS 860-862; STANDARD AM44 item 2 | none | local rule |
+| V14-4 | Profile-1 environment allowlist (AM44's env check becomes an allowlist) | n42-58 ruling 2026-12-01, gov5 pin audit | none | Profile 1, at every start |
 
 Conventions (from the code as it is today, checked in gov5 and n42-rs):
 - `base(phase, view)` is the 56-byte H2-v4 domain: `"N42H2V4"` ‖ phase (u8) ‖ chain_id (u64 LE) ‖
@@ -651,6 +652,57 @@ View 20, block `keccak256("n42-v14-vector-block-20")`, set_id as above, Vote dom
 Unit test per client (count BLS calls): (1) `bad` as a HighQC: miss, one check, false, insert; (2) `bad` inside another
 message: hit, zero checks; (3) `good_other_bitmap`: miss, one check, true, not inserted; (4) `good_same_bitmap`: miss,
 one check, true; (5) after a restart, `bad`: one check.
+
+---
+
+## V14-4: Profile-1 environment allowlist (n42-58, 2026-12-01)
+
+### Motivation
+
+AM44 (and rs's AM10) refuse a named list of `N42_*` variables on a Profile-1 start. The audit of gov5's testnet pin
+(`9d2c521a`, `devnet/gov5-pin-9d2c521a-forbidden-modes.md`) found that list to be a **denylist**: siblings of
+refused modes were accepted silently on P1, among them a state-read routing with a known reader/eviction race
+(`N42_STATE_READ_QMDB`), an irreversible state-write routing, an asynchronous leader write, a push of blocks before
+the leader's own write, and a separate vote-safety journal. A denylist misses every mode added after it was
+written; on Profile 1 the default has to be refusal.
+
+### Rule (MUST, every client, Profile 1)
+
+1. At every start of every process that runs on a Profile-1 chain (validator, follower, RPC-only node; the
+   execution node and the consensus process where a client has two), the node enumerates its environment and
+   **refuses to start** if any variable whose name begins with `N42_` is not in that client's **allowed set**.
+   The refusal names the variable and does not print its value.
+2. A name in the allowed set may further restrict its values (gov5: `N42_SYNC_ANCHOR` only `enforce`,
+   `N42_MDBX_SYNC` only `durable`); a disallowed value is refused like a disallowed name.
+3. A variable the binary sets for itself at start (a profile default applied inside the process) is not part of
+   the operator's environment and is not checked; the check runs on the environment as the process received it.
+4. The allowed set is **published per client** in its release notes and in this spec's table below, each name
+   with a one-line reason. Adding a name is a reviewed change (coordinator approval), like a wire change.
+5. Test hooks and bench switches are never in the allowed set; a release build refuses them on Profile 1
+   whatever other gate (such as a bench-unsafe flag) is set.
+6. Flags and config keys follow the same principle where a client has experimental ones: on Profile 1 an
+   experimental or unsafe flag or config key is refused at start, not silently honoured. Each client publishes
+   its refused set beside its allowed env set.
+
+### Allowed sets (to be completed from each client's pin audit)
+
+| Client | Allowed `N42_*` | Source |
+|---|---|---|
+| gov5 | `N42_SYNC_ANCHOR=enforce`, `N42_MDBX_SYNC=durable` | gov5 pin audit (above) |
+| n42-rs | pending: `devnet/rs-pin-cc2b119c3-forbidden-modes.md` | rs pin audit, in progress |
+| n42-26 | pending | n42-26 pin audit, in progress |
+
+### Until v1.4 is deployed
+
+The v1.3 testnet keeps the clients' current denylists. The runbook closes the gap operationally: after every start
+and restart of every member and follower process, the operator reads `/proc/<pid>/environ` and stops if any `N42_*`
+name lies outside that client's allowed set (one S check and one post-restart check, n42-58 ruling 1).
+
+### Gate
+
+Per client: a start with an allowed name succeeds; a start with an unknown `N42_*` name (for example
+`N42_V14_4_PROBE=1`) is refused on Profile 1 and accepted off Profile 1; a disallowed value of an allowed name is
+refused; the refusal message names the variable without its value.
 
 ---
 

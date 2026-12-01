@@ -1,0 +1,1146 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Generator for the vectors of `docs/P1_INCLUDABILITY_DRAFT.md` (DRAFT):
+//! the Profile-1 pre-vote includability rule.
+//!
+//! Every transaction is signed here from keys derived from public labels
+//! (`keccak256("n42-p1-includability-key" ‖ label)`), so the output is
+//! byte-reproducible: secp256k1 signing is RFC 6979 deterministic. Each
+//! vector's expected result is computed by [`reference_check`], a direct
+//! transcription of the draft's rule in its evaluation order, and is also
+//! written down by hand next to the vector; the generator refuses to print a
+//! file where the two differ. Nothing here is normative: where this file and
+//! the draft disagree, the draft wins and this file has a bug.
+//!
+//! ```text
+//! cargo run -p n42-engine-types --example p1_includability_vectors \
+//!     > crates/n42/engine-types/testdata/p1_includability_vectors.json
+//! ```
+
+use alloy_consensus::{
+    transaction::SignerRecoverable as _, SignableTransaction, Transaction as _, TxEip1559, TxEip4844, TxEip7702,
+    TxEnvelope, TxLegacy,
+};
+use alloy_eips::{
+    eip2718::{Decodable2718, Encodable2718},
+    eip2930::{AccessList, AccessListItem},
+    eip7702::{Authorization, SignedAuthorization},
+    Typed2718 as _,
+};
+use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use alloy_signer::SignerSync as _;
+use alloy_signer_local::PrivateKeySigner;
+use evm2::{SpecId, Version};
+use n42_tx_types::N42TxEnvelope;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const SCHEMA: &str = "n42-p1-includability-vectors-1";
+/// Profile 1's chain id (`crates/n42/qmdb-reth/testdata/profile1`).
+const CHAIN_ID: u64 = 1144;
+/// Profile 1's fixed block gas limit (AM22).
+const GAS_LIMIT: u64 = 480_000_000;
+/// Profile 1's genesis base fee, 1 gwei.
+const BASE_FEE: u64 = 1_000_000_000;
+const GWEI: u128 = 1_000_000_000;
+const ETH: u128 = 1_000_000_000_000_000_000;
+/// The header every vector is checked under, unless it says otherwise.
+const NUMBER: u64 = 2;
+const TIMESTAMP: u64 = 16;
+/// EIP-8037's cap on a transaction's regular (execution) gas, which binds the
+/// intrinsic and floor gas on Profile 1: `MAX_TX_GAS_LIMIT_OSAKA`, 2^24.
+const EXECUTION_GAS_CAP: u64 = 1 << 24;
+/// The EIP-7702 delegation designator's prefix.
+const DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
+
+/// The check ids in the draft's evaluation order.
+const CHECK_ORDER: &[&str] = &[
+    // Stage 0: the envelope, per transaction in block order.
+    "tx_decode",
+    "tx_type",
+    "chain_id",
+    "signature",
+    // Stage 1: the transaction alone, per transaction in block order.
+    "priority_fee_above_fee_cap",
+    "fee_cap_below_base_fee",
+    "empty_authorization_list",
+    "initcode_size",
+    "nonce_max",
+    "intrinsic_gas",
+    "floor_gas",
+    "execution_gas_cap",
+    // Stage 2 and 3: the block, no state.
+    "block_gas",
+    "authority_is_sender",
+    // Stage 4: the parent state, per transaction in block order.
+    "sender_code",
+    "nonce",
+    // Stage 5: the parent state, per sender.
+    "balance",
+];
+
+fn version() -> Version {
+    Version::new(SpecId::AMSTERDAM)
+}
+
+// ---------------------------------------------------------------------------
+// Keys and transactions
+// ---------------------------------------------------------------------------
+
+/// The signer of `label`: `keccak256("n42-p1-includability-key" ‖ label)`.
+fn key(label: &str) -> PrivateKeySigner {
+    let mut preimage = b"n42-p1-includability-key".to_vec();
+    preimage.extend_from_slice(label.as_bytes());
+    PrivateKeySigner::from_bytes(&keccak256(&preimage)).expect("a valid secret")
+}
+
+fn addr(label: &str) -> Address {
+    key(label).address()
+}
+
+const LABELS: &[&str] = &["alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi", "contract", "delegate"];
+
+/// An EIP-1559 transaction's fields; the defaults are a 1 wei transfer to
+/// `dave` at 2 gwei, tip 1 gwei, gas 21,000.
+#[derive(Clone)]
+struct T1559 {
+    nonce: u64,
+    to: Option<Address>,
+    value: u128,
+    gas: u64,
+    max_fee: u128,
+    tip: u128,
+    input: Bytes,
+    access_list: AccessList,
+    chain_id: u64,
+}
+
+impl Default for T1559 {
+    fn default() -> Self {
+        Self {
+            nonce: 0,
+            to: Some(addr("dave")),
+            value: 1,
+            gas: 21_000,
+            max_fee: 2 * GWEI,
+            tip: GWEI,
+            input: Bytes::new(),
+            access_list: AccessList::default(),
+            chain_id: CHAIN_ID,
+        }
+    }
+}
+
+fn tx1559(from: &str, t: T1559) -> Bytes {
+    let tx = TxEip1559 {
+        chain_id: t.chain_id,
+        nonce: t.nonce,
+        gas_limit: t.gas,
+        max_fee_per_gas: t.max_fee,
+        max_priority_fee_per_gas: t.tip,
+        to: t.to.map_or(TxKind::Create, TxKind::Call),
+        value: U256::from(t.value),
+        access_list: t.access_list,
+        input: t.input,
+    };
+    let signature = key(from).sign_hash_sync(&tx.signature_hash()).expect("signs");
+    TxEnvelope::from(tx.into_signed(signature)).encoded_2718().into()
+}
+
+fn tx_legacy(from: &str, nonce: u64, gas: u64, gas_price: u128) -> Bytes {
+    tx_legacy_on(from, nonce, gas, gas_price, Some(CHAIN_ID))
+}
+
+fn tx_legacy_on(from: &str, nonce: u64, gas: u64, gas_price: u128, chain_id: Option<u64>) -> Bytes {
+    let tx = TxLegacy {
+        chain_id,
+        nonce,
+        gas_price,
+        gas_limit: gas,
+        to: TxKind::Call(addr("dave")),
+        value: U256::from(1),
+        input: Bytes::new(),
+    };
+    let signature = key(from).sign_hash_sync(&tx.signature_hash()).expect("signs");
+    TxEnvelope::from(tx.into_signed(signature)).encoded_2718().into()
+}
+
+/// A set-code transaction of `from` to `dave` carrying `auths`.
+fn tx7702(from: &str, nonce: u64, gas: u64, auths: Vec<SignedAuthorization>) -> Bytes {
+    tx7702_to(from, nonce, gas, addr("dave"), 0, auths)
+}
+
+/// A set-code transaction of `from` paying `value` to `to`, carrying `auths`.
+fn tx7702_to(from: &str, nonce: u64, gas: u64, to: Address, value: u128, auths: Vec<SignedAuthorization>) -> Bytes {
+    let tx = TxEip7702 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit: gas,
+        max_fee_per_gas: 2 * GWEI,
+        max_priority_fee_per_gas: GWEI,
+        to,
+        value: U256::from(value),
+        access_list: AccessList::default(),
+        authorization_list: auths,
+        input: Bytes::new(),
+    };
+    let signature = key(from).sign_hash_sync(&tx.signature_hash()).expect("signs");
+    TxEnvelope::from(tx.into_signed(signature)).encoded_2718().into()
+}
+
+fn tx4844(from: &str, nonce: u64) -> Bytes {
+    let tx = TxEip4844 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit: 21_000,
+        max_fee_per_gas: 2 * GWEI,
+        max_priority_fee_per_gas: GWEI,
+        to: addr("dave"),
+        value: U256::from(1),
+        access_list: AccessList::default(),
+        blob_versioned_hashes: vec![B256::with_last_byte(1)],
+        max_fee_per_blob_gas: GWEI,
+        input: Bytes::new(),
+    };
+    let signature = key(from).sign_hash_sync(&tx.signature_hash()).expect("signs");
+    TxEnvelope::from(tx.into_signed(signature)).encoded_2718().into()
+}
+
+/// An authorization by `authority` delegating to `delegate`, at `nonce`.
+fn auth(authority: &str, nonce: u64) -> SignedAuthorization {
+    let authorization = Authorization { chain_id: U256::from(CHAIN_ID), address: addr("delegate"), nonce };
+    let signature = key(authority).sign_hash_sync(&authorization.signature_hash()).expect("signs");
+    authorization.into_signed(signature)
+}
+
+/// An authorization whose signature recovers no authority (r = 0).
+fn unrecoverable_auth() -> SignedAuthorization {
+    let authorization = Authorization { chain_id: U256::from(CHAIN_ID), address: addr("delegate"), nonce: 0 };
+    SignedAuthorization::new_unchecked(authorization, 0, U256::ZERO, U256::from(1))
+}
+
+/// `raw` re-signed with the high-s twin of its signature (same key under
+/// plain ECDSA, refused by EIP-2).
+fn high_s(raw: &Bytes) -> Bytes {
+    const N: U256 = U256::from_be_bytes(alloy_primitives::hex!(
+        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+    ));
+    let TxEnvelope::Eip1559(signed) = TxEnvelope::decode_2718_exact(raw).expect("decodes") else {
+        panic!("an EIP-1559 transaction")
+    };
+    let sig = *signed.signature();
+    let twin = Signature::new(sig.r(), N - sig.s(), !sig.v());
+    TxEnvelope::from(signed.strip_signature().into_signed(twin)).encoded_2718().into()
+}
+
+/// The 0x50 (Ed25519) transaction of `crates/n42/tx-types/testdata/altsig_vectors.json`,
+/// entry 0: a well-formed 0x50 transaction, which Profile 1 does not admit.
+fn altsig_tx() -> Bytes {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../tx-types/testdata/altsig_vectors.json")).expect("altsig vectors");
+    let encoded = vectors[0]["encoded"].as_str().expect("encoded");
+    alloy_primitives::hex::decode(encoded).expect("hex").into()
+}
+
+// ---------------------------------------------------------------------------
+// Gas arithmetic (evm2 at Amsterdam: EIP-2780 base, EIP-7623/7976 floor)
+// ---------------------------------------------------------------------------
+
+/// `(intrinsic incl. 7702 authorizations, floor)` of a transaction from
+/// `caller`, as evm2's Amsterdam version computes them.
+fn intrinsic_and_floor(tx: &N42TxEnvelope, caller: Address) -> (u64, u64) {
+    let version = version();
+    let (accounts, keys) = tx
+        .access_list()
+        .map(|list| (list.len() as u64, list.iter().map(|item| item.storage_keys.len() as u64).sum::<u64>()))
+        .unwrap_or((0, 0));
+    let (mut intrinsic, floor) =
+        evm2::ethereum::intrinsic_and_floor_gas(&version, caller, tx.kind(), tx.input(), accounts, keys, tx.value());
+    if version.feature(evm2::EvmFeatures::EIP7702) {
+        // As reth's validation rules and rs's `frame_scan` add it (7,816 a
+        // tuple at Amsterdam).
+        intrinsic += tx.authorization_list().map_or(0, |list| list.len() as u64)
+            * version.gas_params.get(evm2::version::GasId::TxEip7702PerEmptyAccountCost);
+    }
+    (intrinsic, floor)
+}
+
+/// The gas a transaction needs at least: `max(intrinsic, floor)`.
+fn required_gas(raw: &Bytes, caller: Address) -> u64 {
+    let tx = N42TxEnvelope::decode_2718_exact(raw).expect("decodes");
+    let (intrinsic, floor) = intrinsic_and_floor(&tx, caller);
+    intrinsic.max(floor)
+}
+
+/// `required_gas` of an EIP-1559 transaction of `from` built with `t` (its
+/// gas field is ignored).
+fn required(from: &str, t: &T1559) -> u64 {
+    required_gas(&tx1559(from, t.clone()), addr(from))
+}
+
+// ---------------------------------------------------------------------------
+// The reference check
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct Account {
+    nonce: u64,
+    balance: U256,
+    code: Bytes,
+}
+
+struct Header {
+    number: u64,
+    timestamp: u64,
+    gas_limit: u64,
+    base_fee: u64,
+}
+
+const HEADER: Header = Header { number: NUMBER, timestamp: TIMESTAMP, gas_limit: GAS_LIMIT, base_fee: BASE_FEE };
+
+/// A refusal: the check id and the block position it was found at (`None`
+/// for a block-level check).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refusal {
+    check: &'static str,
+    index: Option<usize>,
+}
+
+fn refuse(check: &'static str, index: Option<usize>) -> Result<(), Refusal> {
+    Err(Refusal { check, index })
+}
+
+/// The draft's rule, in its evaluation order (section "Evaluation order").
+fn reference_check(header: &Header, state: &BTreeMap<Address, Account>, raws: &[Bytes]) -> Result<(), Refusal> {
+    let version = version();
+
+    // Stage 0: the envelope.
+    let mut txs = Vec::with_capacity(raws.len());
+    let mut senders = Vec::with_capacity(raws.len());
+    for (index, raw) in raws.iter().enumerate() {
+        let Ok(tx) = N42TxEnvelope::decode_2718_exact(raw) else { return refuse("tx_decode", Some(index)) };
+        // Types 0, 1, 2 and 4; no blob transaction on a native chain (D4),
+        // no 0x50 on Profile 1 (altSigTx is refused in its genesis).
+        if tx.is_eip4844() || matches!(tx, N42TxEnvelope::AltSig(_)) {
+            return refuse("tx_type", Some(index));
+        }
+        // A transaction without a chain id (pre-EIP-155 legacy) is refused
+        // too: replayable across chains, and not every client's signer
+        // admits it.
+        if tx.chain_id() != Some(CHAIN_ID) {
+            return refuse("chain_id", Some(index));
+        }
+        let Ok(sender) = tx.recover_signer() else { return refuse("signature", Some(index)) };
+        txs.push(tx);
+        senders.push(sender);
+    }
+
+    // Stage 1: each transaction alone.
+    for (index, (tx, sender)) in txs.iter().zip(&senders).enumerate() {
+        let cap = tx.max_fee_per_gas();
+        if tx.max_priority_fee_per_gas().is_some_and(|tip| tip > cap) {
+            return refuse("priority_fee_above_fee_cap", Some(index));
+        }
+        if cap < u128::from(header.base_fee) {
+            return refuse("fee_cap_below_base_fee", Some(index));
+        }
+        if tx.authorization_list().is_some_and(<[SignedAuthorization]>::is_empty) {
+            return refuse("empty_authorization_list", Some(index));
+        }
+        if tx.kind().is_create() && tx.input().len() > version.max_initcode_size {
+            return refuse("initcode_size", Some(index));
+        }
+        if tx.nonce() == u64::MAX {
+            return refuse("nonce_max", Some(index));
+        }
+        let (intrinsic, floor) = intrinsic_and_floor(tx, *sender);
+        if tx.gas_limit() < intrinsic {
+            return refuse("intrinsic_gas", Some(index));
+        }
+        if tx.gas_limit() < floor {
+            return refuse("floor_gas", Some(index));
+        }
+        if intrinsic.max(floor) > EXECUTION_GAS_CAP {
+            return refuse("execution_gas_cap", Some(index));
+        }
+    }
+
+    // Stage 2: the declared gas.
+    let declared: u128 = txs.iter().map(|tx| u128::from(tx.gas_limit())).sum();
+    if declared > u128::from(header.gas_limit) {
+        return refuse("block_gas", None);
+    }
+
+    // Stage 3: no recovered authority is a sender.
+    let sender_set: HashSet<Address> = senders.iter().copied().collect();
+    for (index, tx) in txs.iter().enumerate() {
+        for authorization in tx.authorization_list().unwrap_or_default() {
+            if let Ok(authority) = authorization.recover_authority()
+                && sender_set.contains(&authority)
+            {
+                return refuse("authority_is_sender", Some(index));
+            }
+        }
+    }
+
+    // Stage 4: code and nonces against the parent state, in block order.
+    let mut next_nonce: HashMap<Address, u64> = HashMap::new();
+    for (index, (tx, sender)) in txs.iter().zip(&senders).enumerate() {
+        let account = state.get(sender).cloned().unwrap_or_default();
+        let expected = match next_nonce.get(sender) {
+            Some(nonce) => *nonce,
+            None => {
+                if !account.code.is_empty() {
+                    return refuse("sender_code", Some(index));
+                }
+                account.nonce
+            }
+        };
+        if tx.nonce() != expected {
+            return refuse("nonce", Some(index));
+        }
+        next_nonce.insert(*sender, expected + 1);
+    }
+
+    // Stage 5: each sender's worst case against its parent balance, no
+    // credit from the block; the sender of the lowest first index decides.
+    let mut cost: Vec<(Address, usize, U256)> = Vec::new();
+    for (index, (tx, sender)) in txs.iter().zip(&senders).enumerate() {
+        let worst = U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas())
+            + tx.value()
+            + U256::from(tx.blob_gas_used().unwrap_or(0)) * U256::from(tx.max_fee_per_blob_gas().unwrap_or(0));
+        match cost.iter_mut().find(|(held, _, _)| held == sender) {
+            Some((_, _, total)) => *total += worst,
+            None => cost.push((*sender, index, worst)),
+        }
+    }
+    for (sender, first, total) in cost {
+        if total > state.get(&sender).map_or(U256::ZERO, |account| account.balance) {
+            return refuse("balance", Some(first));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Vectors
+// ---------------------------------------------------------------------------
+
+struct Vector {
+    name: &'static str,
+    description: &'static str,
+    state: BTreeMap<Address, Account>,
+    header: Header,
+    txs: Vec<Bytes>,
+    /// The expected result, written by hand: `None` accept, else the check id.
+    expect: Option<&'static str>,
+}
+
+/// A parent state: `(label, nonce, balance)`; every account has no code.
+fn state(accounts: &[(&str, u64, U256)]) -> BTreeMap<Address, Account> {
+    accounts
+        .iter()
+        .map(|(label, nonce, balance)| (addr(label), Account { nonce: *nonce, balance: *balance, code: Bytes::new() }))
+        .collect()
+}
+
+fn eth(n: u128) -> U256 {
+    U256::from(n * ETH)
+}
+
+/// The worst-case cost of a default-priced transaction: `gas * 2 gwei + value`.
+fn cost(gas: u64, value: u128) -> U256 {
+    U256::from(u128::from(gas) * 2 * GWEI + value)
+}
+
+fn v(name: &'static str, description: &'static str, state: BTreeMap<Address, Account>, txs: Vec<Bytes>, expect: Option<&'static str>) -> Vector {
+    Vector { name, description, state, header: HEADER, txs, expect }
+}
+
+#[allow(clippy::too_many_lines)]
+fn vectors() -> Vec<Vector> {
+    let rich = |labels: &[&str]| state(&labels.iter().map(|l| (*l, 0u64, eth(100))).collect::<Vec<_>>());
+    let mut out = Vec::new();
+
+    // --- accept baselines ---
+    out.push(v("accept_empty_block", "no transactions", rich(&[]), vec![], None));
+    out.push(v(
+        "accept_one_transfer",
+        "one funded 1559 transfer",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559::default())],
+        None,
+    ));
+    out.push(v(
+        "accept_legacy_eip155",
+        "a type-0 transaction with chain id 1144 (EIP-155)",
+        rich(&["alice"]),
+        vec![tx_legacy("alice", 0, 21_000, 2 * GWEI)],
+        None,
+    ));
+
+    // --- stage 0 ---
+    out.push(v(
+        "refuse_tx_decode",
+        "a type-2 byte followed by an empty RLP list",
+        rich(&["alice"]),
+        vec![Bytes::from_static(&[0x02, 0xc0])],
+        Some("tx_decode"),
+    ));
+    out.push(v(
+        "refuse_tx_type_blob",
+        "a type-3 blob transaction (invalid on a native chain, D4)",
+        rich(&["alice"]),
+        vec![tx4844("alice", 0)],
+        Some("tx_type"),
+    ));
+    out.push(v(
+        "refuse_tx_type_altsig",
+        "a well-formed 0x50 transaction (chain 94); Profile 1 has no altSigTx, and the type check precedes the chain id",
+        rich(&["alice"]),
+        vec![altsig_tx()],
+        Some("tx_type"),
+    ));
+    out.push(v(
+        "refuse_chain_id",
+        "chain id 1143 on chain 1144",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { chain_id: 1143, ..Default::default() })],
+        Some("chain_id"),
+    ));
+    out.push(v(
+        "refuse_legacy_without_chain_id",
+        "a pre-EIP-155 type-0 transaction (no chain id)",
+        rich(&["alice"]),
+        vec![tx_legacy_on("alice", 0, 21_000, 2 * GWEI, None)],
+        Some("chain_id"),
+    ));
+    out.push(v(
+        "refuse_signature_high_s",
+        "the high-s twin of a valid signature (EIP-2)",
+        rich(&["alice"]),
+        vec![high_s(&tx1559("alice", T1559::default()))],
+        Some("signature"),
+    ));
+
+    // --- stage 1 ---
+    out.push(v(
+        "accept_priority_fee_equal_fee_cap",
+        "tip = fee cap",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { tip: 2 * GWEI, ..Default::default() })],
+        None,
+    ));
+    out.push(v(
+        "refuse_priority_fee_above_fee_cap",
+        "tip = fee cap + 1",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { tip: 2 * GWEI + 1, ..Default::default() })],
+        Some("priority_fee_above_fee_cap"),
+    ));
+    out.push(v(
+        "accept_fee_cap_equal_base_fee",
+        "fee cap = base fee",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { max_fee: GWEI, tip: 0, ..Default::default() })],
+        None,
+    ));
+    out.push(v(
+        "refuse_fee_cap_below_base_fee",
+        "fee cap = base fee - 1",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { max_fee: GWEI - 1, tip: 0, ..Default::default() })],
+        Some("fee_cap_below_base_fee"),
+    ));
+    out.push(v(
+        "refuse_empty_authorization_list",
+        "a set-code transaction with no authorization",
+        rich(&["bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![])],
+        Some("empty_authorization_list"),
+    ));
+    let max_initcode = version().max_initcode_size;
+    let create = |size: usize| T1559 { to: None, value: 0, input: Bytes::from(vec![0u8; size]), ..Default::default() };
+    let at_cap = create(max_initcode);
+    let over_cap = create(max_initcode + 1);
+    out.push(v(
+        "accept_initcode_at_cap",
+        "a creation with initcode of exactly the Amsterdam cap (EIP-7954, 131,072 bytes), gas = its required gas",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: required("alice", &at_cap), ..at_cap })],
+        None,
+    ));
+    out.push(v(
+        "refuse_initcode_over_cap",
+        "a creation with initcode one byte over the cap, gas = its required gas",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: required("alice", &over_cap), ..over_cap })],
+        Some("initcode_size"),
+    ));
+    out.push(v(
+        "refuse_nonce_max",
+        "a transaction with nonce 2^64-1 from an account at nonce 2^64-1 (EIP-2681)",
+        state(&[("alice", u64::MAX, eth(100))]),
+        vec![tx1559("alice", T1559 { nonce: u64::MAX, ..Default::default() })],
+        Some("nonce_max"),
+    ));
+    // Intrinsic gas, EIP-2780 at Amsterdam: a transfer with value to another
+    // account (12,000 + 3,000 + 6,000).
+    let transfer = T1559::default();
+    let need = required("alice", &transfer);
+    out.push(v(
+        "accept_intrinsic_transfer_exact",
+        "a value transfer to another account with gas = its intrinsic gas (EIP-2780: 21,000)",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: need, ..transfer.clone() })],
+        None,
+    ));
+    out.push(v(
+        "refuse_intrinsic_transfer_short",
+        "the same with gas = intrinsic - 1",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: need - 1, ..transfer })],
+        Some("intrinsic_gas"),
+    ));
+    let self_transfer = T1559 { to: Some(addr("alice")), value: 0, ..Default::default() };
+    let need = required("alice", &self_transfer);
+    out.push(v(
+        "accept_intrinsic_self_transfer_exact",
+        "a zero-value self-transfer with gas = its intrinsic gas (EIP-2780: 12,000)",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: need, ..self_transfer.clone() })],
+        None,
+    ));
+    out.push(v(
+        "refuse_intrinsic_self_transfer_short",
+        "the same with gas = intrinsic - 1",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: need - 1, ..self_transfer })],
+        Some("intrinsic_gas"),
+    ));
+    let calldata = T1559 { value: 0, input: Bytes::from(vec![0xab; 256]), ..Default::default() };
+    let need = required("alice", &calldata);
+    out.push(v(
+        "accept_floor_gas_exact",
+        "256 non-zero calldata bytes, whose EIP-7623/7976 floor exceeds the intrinsic gas; gas = floor",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: need, ..calldata.clone() })],
+        None,
+    ));
+    out.push(v(
+        "refuse_floor_gas_short",
+        "the same with gas = floor - 1 (above the intrinsic gas without the floor)",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: need - 1, ..calldata })],
+        Some("floor_gas"),
+    ));
+    let listed = T1559 {
+        access_list: AccessList(vec![AccessListItem { address: addr("erin"), storage_keys: vec![B256::ZERO] }]),
+        ..Default::default()
+    };
+    let need = required("alice", &listed);
+    out.push(v(
+        "accept_intrinsic_access_list_exact",
+        "a transfer with one access-list address and one key (EIP-8038 and EIP-7981 prices), gas = intrinsic",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: need, ..listed.clone() })],
+        None,
+    ));
+    out.push(v(
+        "refuse_intrinsic_access_list_short",
+        "the same with gas = intrinsic - 1",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: need - 1, ..listed })],
+        Some("intrinsic_gas"),
+    ));
+    let need = required_gas(&tx7702("bob", 0, 0, vec![auth("carol", 0)]), addr("bob"));
+    out.push(v(
+        "accept_intrinsic_authorization_exact",
+        "a set-code transaction of bob with one authorization by carol (not a sender), gas = intrinsic (per authorization 7,816 at Amsterdam)",
+        rich(&["bob", "carol"]),
+        vec![tx7702("bob", 0, need, vec![auth("carol", 0)])],
+        None,
+    ));
+    out.push(v(
+        "refuse_intrinsic_authorization_short",
+        "the same with gas = intrinsic - 1",
+        rich(&["bob", "carol"]),
+        vec![tx7702("bob", 0, need - 1, vec![auth("carol", 0)])],
+        Some("intrinsic_gas"),
+    ));
+    // The execution-gas cap: the largest calldata whose floor fits 2^24, and
+    // one byte more.
+    let fits = |bytes: usize| required("alice", &T1559 { value: 0, input: Bytes::from(vec![0xab; bytes]), ..Default::default() }) <= EXECUTION_GAS_CAP;
+    let (mut lo, mut hi) = (0usize, 4 << 20);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let at = T1559 { value: 0, input: Bytes::from(vec![0xab; lo]), ..Default::default() };
+    let over = T1559 { value: 0, input: Bytes::from(vec![0xab; hi]), ..Default::default() };
+    out.push(v(
+        "accept_execution_gas_at_cap",
+        "the largest non-zero calldata whose floor gas is at most 2^24, gas = floor",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: required("alice", &at), ..at })],
+        None,
+    ));
+    out.push(v(
+        "refuse_execution_gas_over_cap",
+        "one calldata byte more: the floor gas exceeds 2^24 (EIP-8037's regular-gas cap), gas = floor",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: required("alice", &over), ..over })],
+        Some("execution_gas_cap"),
+    ));
+
+    // --- stage 2: declared gas ---
+    let big = |gases: &[u64]| -> Vec<Bytes> {
+        gases
+            .iter()
+            .enumerate()
+            .map(|(nonce, gas)| tx1559("alice", T1559 { nonce: nonce as u64, gas: *gas, ..Default::default() }))
+            .collect()
+    };
+    out.push(v(
+        "accept_block_gas_at_limit",
+        "three transfers of 160,000,000 gas: the sum is exactly the 480,000,000 limit",
+        rich(&["alice"]),
+        big(&[160_000_000; 3]),
+        None,
+    ));
+    out.push(v(
+        "refuse_block_gas_over_by_one",
+        "the same with the last at 160,000,001",
+        rich(&["alice"]),
+        big(&[160_000_000, 160_000_000, 160_000_001]),
+        Some("block_gas"),
+    ));
+    out.push(v(
+        "refuse_three_170m_transfers",
+        "three transfers of 170,000,000 gas (510,000,000 declared); each alone is valid on Profile 1 (EIP-8037's total cap is 2^32-1)",
+        rich(&["alice"]),
+        big(&[170_000_000; 3]),
+        Some("block_gas"),
+    ));
+    out.push(v(
+        "accept_two_170m_one_140m",
+        "170,000,000 + 170,000,000 + 140,000,000 = the limit",
+        rich(&["alice"]),
+        big(&[170_000_000, 170_000_000, 140_000_000]),
+        None,
+    ));
+
+    // --- stage 3: authorities ---
+    out.push(v(
+        "accept_relayed_authorization",
+        "bob relays carol's authorization; carol sends nothing",
+        rich(&["bob", "carol"]),
+        vec![tx7702("bob", 0, 100_000, vec![auth("carol", 0)])],
+        None,
+    ));
+    out.push(v(
+        "refuse_authority_then_sender",
+        "tx0: bob relays alice's authorization at alice's parent nonce; tx1: alice at her parent nonce. Execution: tx0 bumps alice's nonce, tx1 fails",
+        rich(&["alice", "bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![auth("alice", 0)]), tx1559("alice", T1559::default())],
+        Some("authority_is_sender"),
+    ));
+    out.push(v(
+        "refuse_sender_then_authority",
+        "tx0: alice at her parent nonce; tx1: bob relays alice's authorization at alice's parent nonce (execution would skip it, the rule refuses the block)",
+        rich(&["alice", "bob"]),
+        vec![tx1559("alice", T1559::default()), tx7702("bob", 0, 100_000, vec![auth("alice", 0)])],
+        Some("authority_is_sender"),
+    ));
+    out.push(v(
+        "refuse_sender_then_authority_next_nonce",
+        "tx0: alice at nonce 0; tx1: bob relays alice's authorization at nonce 1, which execution applies (alice is delegated after her own transaction)",
+        rich(&["alice", "bob"]),
+        vec![tx1559("alice", T1559::default()), tx7702("bob", 0, 100_000, vec![auth("alice", 1)])],
+        Some("authority_is_sender"),
+    ));
+    out.push(v(
+        "refuse_self_sponsored_authorization",
+        "bob's set-code transaction carries bob's own authorization (nonce + 1), then bob's next transaction: execution bumps bob's nonce twice",
+        rich(&["bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![auth("bob", 1)]), tx1559("bob", T1559 { nonce: 1, ..Default::default() })],
+        Some("authority_is_sender"),
+    ));
+    out.push(v(
+        "refuse_self_sponsored_authorization_alone",
+        "bob's one set-code transaction carries bob's own authorization: refused too (Profile 1 sets a delegation only by relay)",
+        rich(&["bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![auth("bob", 1)])],
+        Some("authority_is_sender"),
+    ));
+    out.push(v(
+        "accept_unrecoverable_authorization_ignored",
+        "bob relays an authorization whose signature recovers nothing (r = 0); alice sends. Execution skips it, so the rule ignores it",
+        rich(&["alice", "bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![unrecoverable_auth()]), tx1559("alice", T1559::default())],
+        None,
+    ));
+
+    // --- stage 4: code and nonces ---
+    let with_code = |label: &str, code: Bytes| {
+        let mut s = rich(&["alice", "bob"]);
+        s.insert(addr(label), Account { nonce: 0, balance: eth(100), code });
+        s
+    };
+    out.push(v(
+        "refuse_sender_with_code",
+        "alice's parent-state code is PUSH0 STOP (0x5f00)",
+        with_code("alice", Bytes::from_static(&[0x5f, 0x00])),
+        vec![tx1559("alice", T1559::default())],
+        Some("sender_code"),
+    ));
+    let mut designator = DELEGATION_PREFIX.to_vec();
+    designator.extend_from_slice(addr("delegate").as_slice());
+    out.push(v(
+        "refuse_delegated_sender",
+        "alice's parent-state code is an EIP-7702 delegation designator (0xef0100 ‖ delegate)",
+        with_code("alice", Bytes::from(designator.clone())),
+        vec![tx1559("alice", T1559::default())],
+        Some("sender_code"),
+    ));
+    out.push(v(
+        "refuse_delegated_sender_second",
+        "bob sends first; alice, delegated, sends second",
+        with_code("alice", Bytes::from(designator)),
+        vec![tx1559("bob", T1559::default()), tx1559("alice", T1559::default())],
+        Some("sender_code"),
+    ));
+    let at5 = state(&[("alice", 5, eth(100)), ("bob", 0, eth(100))]);
+    let a = |nonce: u64| tx1559("alice", T1559 { nonce, ..Default::default() });
+    let b = |nonce: u64| tx1559("bob", T1559 { nonce, ..Default::default() });
+    out.push(v("accept_nonces_contiguous", "alice at 5 sends 5, 6, 7", at5.clone(), vec![a(5), a(6), a(7)], None));
+    out.push(v("accept_nonces_interleaved", "alice 5, bob 0, alice 6", at5.clone(), vec![a(5), b(0), a(6)], None));
+    out.push(v("refuse_nonce_gap_first", "alice at 5 sends 6", at5.clone(), vec![a(6)], Some("nonce")));
+    out.push(v("refuse_nonce_too_low", "alice at 5 sends 4", at5.clone(), vec![a(4)], Some("nonce")));
+    out.push(v("refuse_nonce_duplicate", "alice at 5 sends 5, 5", at5.clone(), vec![a(5), a(5)], Some("nonce")));
+    out.push(v("refuse_nonce_gap_later", "alice 5, bob 0, alice 7", at5.clone(), vec![a(5), b(0), a(7)], Some("nonce")));
+    out.push(v(
+        "refuse_nonce_unknown_sender",
+        "frank, absent from the state (nonce 0, balance 0), sends nonce 1",
+        at5,
+        vec![tx1559("frank", T1559 { nonce: 1, ..Default::default() })],
+        Some("nonce"),
+    ));
+
+    // --- stage 5: balance ---
+    let one = cost(21_000, 1);
+    out.push(v(
+        "accept_balance_exact",
+        "alice's balance is exactly gas * fee cap + value",
+        state(&[("alice", 0, one)]),
+        vec![tx1559("alice", T1559::default())],
+        None,
+    ));
+    out.push(v(
+        "refuse_balance_one_wei_short",
+        "one wei less",
+        state(&[("alice", 0, one - U256::from(1))]),
+        vec![tx1559("alice", T1559::default())],
+        Some("balance"),
+    ));
+    out.push(v(
+        "accept_balance_two_transactions_exact",
+        "two transactions whose summed worst case is exactly the balance",
+        state(&[("alice", 0, one + one)]),
+        vec![a(0), a(1)],
+        None,
+    ));
+    out.push(v(
+        "refuse_balance_two_transactions_one_wei_short",
+        "one wei less",
+        state(&[("alice", 0, one + one - U256::from(1))]),
+        vec![a(0), a(1)],
+        Some("balance"),
+    ));
+    out.push(v(
+        "accept_balance_worst_case_at_fee_cap",
+        "the worst case is at the fee cap (10 gwei), not the effective price (base fee + tip = 2 gwei)",
+        state(&[("alice", 0, U256::from(21_000u128 * 10 * GWEI + 1))]),
+        vec![tx1559("alice", T1559 { max_fee: 10 * GWEI, ..Default::default() })],
+        None,
+    ));
+    out.push(v(
+        "refuse_balance_worst_case_at_fee_cap",
+        "one wei less than gas * fee cap + value, though gas * effective price + value is covered",
+        state(&[("alice", 0, U256::from(21_000u128 * 10 * GWEI))]),
+        vec![tx1559("alice", T1559 { max_fee: 10 * GWEI, ..Default::default() })],
+        Some("balance"),
+    ));
+    out.push(v(
+        "refuse_fund_then_spend",
+        "tx0: alice pays carol 1 ETH; tx1: carol (parent balance 0) spends from it. No in-block credit",
+        state(&[("alice", 0, eth(100)), ("carol", 0, U256::ZERO)]),
+        vec![
+            tx1559("alice", T1559 { to: Some(addr("carol")), value: ETH, ..Default::default() }),
+            tx1559("carol", T1559 { value: ETH / 2, ..Default::default() }),
+        ],
+        Some("balance"),
+    ));
+    out.push(v(
+        "refuse_fund_then_spend_partial",
+        "carol holds half her worst case at the parent; alice's earlier payment would cover the rest",
+        state(&[("alice", 0, eth(100)), ("carol", 0, cost(21_000, ETH) / U256::from(2))]),
+        vec![
+            tx1559("alice", T1559 { to: Some(addr("carol")), value: ETH, ..Default::default() }),
+            tx1559("carol", T1559 { value: ETH, ..Default::default() }),
+        ],
+        Some("balance"),
+    ));
+    out.push(v(
+        "accept_spend_then_receive",
+        "carol spends what she holds, then alice pays her: credits after are irrelevant",
+        state(&[("alice", 0, eth(100)), ("carol", 0, cost(21_000, 1))]),
+        vec![
+            tx1559("carol", T1559::default()),
+            tx1559("alice", T1559 { to: Some(addr("carol")), value: ETH, ..Default::default() }),
+        ],
+        None,
+    ));
+
+    // --- gov5's five shapes that break "passes => importable" at its pin ---
+    out.push(v(
+        "gov5_shape1_credit_to_fresh_account",
+        "gov5 shape 1: tx0 alice pays carol (absent from the state) 1 ETH at gas 21,000, valid intrinsically under EIP-2780, but carol's new-account state gas (EIP-8037) halts it and the value is not delivered; tx1 carol spends it",
+        state(&[("alice", 0, eth(100))]),
+        vec![
+            tx1559("alice", T1559 { to: Some(addr("carol")), value: ETH, ..Default::default() }),
+            tx1559("carol", T1559 { value: ETH / 2, ..Default::default() }),
+        ],
+        Some("balance"),
+    ));
+    let shape2_gas = required_gas(&tx7702_to("bob", 0, 0, addr("carol"), ETH, vec![auth("erin", 0)]), addr("bob"));
+    out.push(v(
+        "gov5_shape2_credit_from_underfunded_type4",
+        "gov5 shape 2: tx0 bob's set-code transaction pays carol 1 ETH with gas = its intrinsic gas, which does not cover erin's authorization's runtime gas, so the value is not delivered; tx1 carol spends it",
+        state(&[("bob", 0, eth(100)), ("erin", 0, U256::ZERO)]),
+        vec![
+            tx7702_to("bob", 0, shape2_gas, addr("carol"), ETH, vec![auth("erin", 0)]),
+            tx1559("carol", T1559 { value: ETH / 2, ..Default::default() }),
+        ],
+        Some("balance"),
+    ));
+    let mut reverting = state(&[("alice", 0, eth(100)), ("bob", 0, eth(100))]);
+    reverting.insert(addr("delegate"), Account { nonce: 1, balance: U256::ZERO, code: Bytes::from_static(&[0x5f, 0x5f, 0xfd]) });
+    out.push(v(
+        "gov5_shape3_credit_to_payee_delegated_in_block",
+        "gov5 shape 3: tx0 bob relays carol's authorization to a contract that reverts (PUSH0 PUSH0 REVERT); tx1 alice pays carol 1 ETH, which reverts in carol's new code; tx2 carol spends it. Refused because carol is an authority and a sender",
+        reverting,
+        vec![
+            tx7702("bob", 0, 100_000, vec![auth("carol", 0)]),
+            tx1559("alice", T1559 { to: Some(addr("carol")), value: ETH, gas: 100_000, ..Default::default() }),
+            tx1559("carol", T1559 { value: ETH / 2, ..Default::default() }),
+        ],
+        Some("authority_is_sender"),
+    ));
+    out.push(v(
+        "gov5_shape4_authority_then_sender",
+        "gov5 shape 4: B's set-code transaction with auth(A, n), then A's transaction n",
+        rich(&["alice", "bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![auth("alice", 0)]), tx1559("alice", T1559::default())],
+        Some("authority_is_sender"),
+    ));
+    out.push(v(
+        "gov5_shape4_self_sponsored",
+        "gov5 shape 4, self-sponsored: bob's set-code transaction with auth(bob, n + 1), then bob's transaction n + 1",
+        rich(&["bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![auth("bob", 1)]), tx1559("bob", T1559 { nonce: 1, ..Default::default() })],
+        Some("authority_is_sender"),
+    ));
+    let floor_case = T1559 { value: 0, input: Bytes::from(vec![0xab; 1024]), ..Default::default() };
+    let floor_tx = N42TxEnvelope::decode_2718_exact(&tx1559("alice", floor_case.clone())).expect("decodes");
+    let (intrinsic, floor) = intrinsic_and_floor(&floor_tx, addr("alice"));
+    assert!(floor > intrinsic + 1);
+    out.push(v(
+        "gov5_shape5_gas_between_intrinsic_and_floor",
+        "gov5 shape 5: 1,024 non-zero calldata bytes with gas halfway between the intrinsic gas and the floor",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: (intrinsic + floor) / 2, ..floor_case })],
+        Some("floor_gas"),
+    ));
+    let over_floor = T1559 { value: 0, input: Bytes::from(vec![0xab; hi + 4096]), ..Default::default() };
+    out.push(v(
+        "gov5_shape5_floor_over_cap",
+        "gov5 shape 5: calldata whose floor exceeds 2^24, gas = floor",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { gas: required("alice", &over_floor), ..over_floor })],
+        Some("execution_gas_cap"),
+    ));
+
+    // --- evaluation order ---
+    out.push(v(
+        "order_envelope_before_transaction",
+        "tx0 (alice): fee cap under the base fee; tx1 (bob): chain id 1143. Stage 0 outranks stage 1 at any index",
+        rich(&["alice", "bob"]),
+        vec![
+            tx1559("alice", T1559 { max_fee: GWEI - 1, tip: 0, ..Default::default() }),
+            tx1559("bob", T1559 { chain_id: 1143, ..Default::default() }),
+        ],
+        Some("chain_id"),
+    ));
+    out.push(v(
+        "order_transaction_lowest_index",
+        "tx0 (alice): gas one under the intrinsic; tx1 (bob): fee cap under the base fee. Within stage 1 the lowest index decides",
+        rich(&["alice", "bob"]),
+        vec![
+            tx1559("alice", T1559 { gas: 20_999, ..Default::default() }),
+            tx1559("bob", T1559 { max_fee: GWEI - 1, tip: 0, ..Default::default() }),
+        ],
+        Some("intrinsic_gas"),
+    ));
+    out.push(v(
+        "order_within_transaction",
+        "one transaction with tip over the fee cap AND the fee cap under the base fee: the priority check is first",
+        rich(&["alice"]),
+        vec![tx1559("alice", T1559 { max_fee: GWEI - 1, tip: GWEI, ..Default::default() })],
+        Some("priority_fee_above_fee_cap"),
+    ));
+    out.push(v(
+        "order_transaction_before_block_gas",
+        "three 170M transfers, the last also with tip over its fee cap: stage 1 outranks the declared gas",
+        rich(&["alice"]),
+        vec![
+            tx1559("alice", T1559 { nonce: 0, gas: 170_000_000, ..Default::default() }),
+            tx1559("alice", T1559 { nonce: 1, gas: 170_000_000, ..Default::default() }),
+            tx1559("alice", T1559 { nonce: 2, gas: 170_000_000, tip: 3 * GWEI, ..Default::default() }),
+        ],
+        Some("priority_fee_above_fee_cap"),
+    ));
+    out.push(v(
+        "order_block_gas_before_state",
+        "three 170M transfers whose nonces also skip: the declared gas outranks the nonces",
+        rich(&["alice"]),
+        vec![
+            tx1559("alice", T1559 { nonce: 0, gas: 170_000_000, ..Default::default() }),
+            tx1559("alice", T1559 { nonce: 2, gas: 170_000_000, ..Default::default() }),
+            tx1559("alice", T1559 { nonce: 3, gas: 170_000_000, ..Default::default() }),
+        ],
+        Some("block_gas"),
+    ));
+    out.push(v(
+        "order_authority_before_state",
+        "tx0: erin with a nonce gap; tx1: bob relays alice's authorization; tx2: alice. The authority check outranks every state check",
+        rich(&["alice", "bob", "erin"]),
+        vec![
+            tx1559("erin", T1559 { nonce: 3, ..Default::default() }),
+            tx7702("bob", 0, 100_000, vec![auth("alice", 0)]),
+            tx1559("alice", T1559::default()),
+        ],
+        Some("authority_is_sender"),
+    ));
+    out.push(v(
+        "order_code_before_nonce",
+        "alice has code AND sends a wrong nonce: the code check is first at her first transaction",
+        with_code("alice", Bytes::from_static(&[0x5f, 0x00])),
+        vec![tx1559("alice", T1559 { nonce: 9, ..Default::default() })],
+        Some("sender_code"),
+    ));
+    out.push(v(
+        "order_state_before_balance",
+        "tx0: grace cannot pay; tx1: heidi with a nonce gap. Every code and nonce check outranks every balance check",
+        state(&[("grace", 0, U256::from(1)), ("heidi", 0, eth(100))]),
+        vec![tx1559("grace", T1559::default()), tx1559("heidi", T1559 { nonce: 1, ..Default::default() })],
+        Some("nonce"),
+    ));
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    format!("0x{}", alloy_primitives::hex::encode(bytes))
+}
+
+fn quantity(value: U256) -> String {
+    format!("{value:#x}")
+}
+
+fn main() {
+    let mut keys = Map::new();
+    for label in LABELS {
+        let mut preimage = b"n42-p1-includability-key".to_vec();
+        preimage.extend_from_slice(label.as_bytes());
+        keys.insert(
+            (*label).to_owned(),
+            json!({"secret": hex(keccak256(&preimage).as_slice()), "address": addr(label).to_checksum(None)}),
+        );
+    }
+    let mut names = HashSet::new();
+    let mut entries = Vec::new();
+    let mut ids_seen: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for vector in vectors() {
+        assert!(names.insert(vector.name), "duplicate vector {}", vector.name);
+        let computed = reference_check(&vector.header, &vector.state, &vector.txs);
+        let computed_id = computed.as_ref().err().map(|refusal| refusal.check);
+        assert_eq!(computed_id, vector.expect, "{}: the reference disagrees with the hand-written expectation", vector.name);
+        assert!(
+            vector.expect.is_none_or(|id| CHECK_ORDER.contains(&id)),
+            "{}: unknown check id",
+            vector.name
+        );
+        let expected = match &computed {
+            Ok(()) => json!({"result": "accept"}),
+            Err(refusal) => json!({"result": "refuse", "check": refusal.check, "index": refusal.index}),
+        };
+        if let Err(refusal) = &computed {
+            ids_seen.entry(refusal.check).or_default().1 += 1;
+        }
+        let state: Map<String, Value> = vector
+            .state
+            .iter()
+            .map(|(address, account)| {
+                (
+                    address.to_checksum(None),
+                    json!({
+                        "nonce": format!("{:#x}", account.nonce),
+                        "balance": quantity(account.balance),
+                        "code": hex(&account.code),
+                    }),
+                )
+            })
+            .collect();
+        entries.push(json!({
+            "name": vector.name,
+            "description": vector.description,
+            "header": {
+                "number": vector.header.number,
+                "timestamp": vector.header.timestamp,
+                "gasLimit": vector.header.gas_limit,
+                "baseFeePerGas": vector.header.base_fee,
+            },
+            "parentState": state,
+            "transactions": vector.txs.iter().map(|raw| hex(raw)).collect::<Vec<_>>(),
+            "expected": expected,
+        }));
+    }
+    // Every check id has a refuse vector.
+    for id in CHECK_ORDER {
+        assert!(ids_seen.contains_key(id), "no refuse vector for {id}");
+    }
+    let version = version();
+    let file = json!({
+        "schema": SCHEMA,
+        "status": "DRAFT: docs/P1_INCLUDABILITY_DRAFT.md; the rule is PROVISIONAL (n42-90)",
+        "generator": "cargo run -p n42-engine-types --example p1_includability_vectors",
+        "chain": {
+            "chainId": CHAIN_ID,
+            "fork": "Profile 1: every fork through Osaka at 0, plus gov5's Amsterdam execution set (amsterdamTime 0); evm2 SpecId::AMSTERDAM",
+            "maxInitcodeSize": version.max_initcode_size,
+            "executionGasCap": EXECUTION_GAS_CAP,
+            "altSigTx": false,
+        },
+        "keys": keys,
+        "keyDerivation": "secret = keccak256(\"n42-p1-includability-key\" ‖ utf8(label))",
+        "checkOrder": CHECK_ORDER,
+        "compare": "per vector: the result (accept / refuse) and, for a refusal, the check id; `index` (the block position the reference found it at, null for a block-level check) is informative",
+        "vectors": entries,
+    });
+    println!("{}", serde_json::to_string_pretty(&file).expect("json"));
+}

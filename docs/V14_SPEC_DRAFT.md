@@ -1,6 +1,6 @@
 # v1.4 cross-client spec: signed view reports, signed justify, failed-aggregate cache
 
-**Status: ADOPTED 2026-11-30, AMENDED 2026-12-01 (join certificate, n42-58).** Adopted by n42-58 (under the
+**Status: ADOPTED 2026-11-30, AMENDED 2026-12-01 (join certificate; tenure-aware enter() and floor; n42-58).** Adopted by n42-58 (under the
 owner's delegation) at `20dc9b60f`, with the vectors confirmed by all three clients (n42-26 `24774b6`, gov5 main
 `afa3357e`); the amendment (V14-1 "Join certificate", schema 3 of the vectors) needs the same re-check. Proposed by n42-rs as amendments to
 `docs/MIXED_PRODUCTION_STANDARD.md`. Implementation: V14-1 and V14-3 now (Profile 1); V14-2 with Profile 2. v1.4 is
@@ -51,8 +51,24 @@ Review log:
   this text, not the generator (AggregateVerify per view through its own multi-message verifier); all 30 item-1
   entries give the expected outcome and the accepted JCs re-encode byte for byte; mutations JC.view = min (no −1)
   and one message for all groups are caught. gov5's re-check is pending.
+- **Tenure amendment (2026-12-01, gov5's finding, n42-58 final).** On Profile 1 every client rotates on timeout
+  (A22), so a TC of view t enters `ViewAfterTimeout(t)`, up to t + tenure; "a certificate of view ≥ w − 1" and
+  `W0 + 2` hold only at tenure 1, and every engine test ran at tenure 1. Ruled: `enter(cert)` (QC c + 1, genesis
+  QC 1; TC VAT(t) for t ≥ 1; JC min(view_i)); the invariant and the journal record keep a certificate with
+  `enter() ≥ w`, the **maximal** one (ties: higher view, then QC, TC, JC); `v_m = min(view, enter)`; check 5
+  `enter(cert) ≥ v_m`; floor `VAT(N0)`; hand floors `VAT(q + 1)` (CP1, node-enforced), `VAT(L) + 1`, `VAT(F) + 1`.
+  n42-rs tried to break it and found the responder rule (gov5 point A, the same): reporting the highest **view**
+  lets a member that entered 16 by TC(9) report QC(9), enter 10 (counterexample under "Safety and liveness"); with
+  the maximal-`enter()` report the proof closes. Vectors schema 4 (`n42-v14-draft-vectors-4`), file sha256
+  `ac5172ec65773df68acd1afb1ba133c8794520b53222c0d4543dddd1dd492cc1`: every schema-3 entry byte-identical (63 of
+  63 entries by sha256 of their canonical JSON; only the schema string changed), plus gov5's `refuse_jc_view_0` and
+  `refuse_jc_signer_not_a_member`, `item1_view_report_tenure8` (tenure 8, epoch 200: rotated TC, unrotated QC,
+  epoch clamp, mid-window JC, three responder cases) and `view_after_timeout` (the 16 sync-standard tuples and two
+  tables). All three clients re-check V14-1 against schema 4 and add the VAT sweep.
 
-**Schema 3 (`n42-v14-draft-vectors-3`, the JC amendment as ruled; schema 2 was its first draft with two JC forms)**
+**Schema 4 (`n42-v14-draft-vectors-4`, the tenure amendment)** adds the tenure-8 entries, the VAT tables and two JC
+refusals; schema-3 entries are unchanged. **Schema 3 (`n42-v14-draft-vectors-3`, the JC amendment as ruled; schema 2
+was its first draft with two JC forms)**
 adds kind 4 and its vectors and raises the size caps; all three clients re-check V14-1. Before it, **the vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
 acceptance rule changed, and ProposalV2 gained a field. The V14-3 vectors and the justify QCs of V14-2 are
 byte-identical to schema 0. gov5 and n42-26 need to re-check V14-1 and V14-2.
@@ -124,7 +140,8 @@ Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-
 ### Motivation
 
 AM43 (STANDARD "## Amendment AM43", rule 1) has a validator that starts without its consensus journal take a vote
-floor `W0 + 2`, where W0 is the highest certificate view reported by at least 2f+1 other members, but only from
+floor `W0 + 2` (since the tenure amendment `VAT(N0)`, "Floor" below), where W0 is the highest certificate view
+reported by at least 2f+1 other members, but only from
 replies signed over a fresh nonce: a gossiped or pushed message cannot tell "m says this now" from "m forwarded its
 own old message" (AM43, "Why a nonce"). The extension was deferred (STATUS 853), so v1.3 runs the interim: the
 operator passes `--consensus.vote-floor` (rule 7), otherwise the node only sends Timeouts and logs
@@ -179,12 +196,16 @@ refused by the checks below. A no-reply never counts toward W0.
 ### Semantics
 
 **Responder** (any validator running a v1.4 binary, journal or not):
-- sends its highest-view certificate that it has verified or formed, QC, TC or JC (on a tie, the QC, then the TC,
-  then the JC: fewest pairings first). A certificate restored from its journal counts as held.
+- sends the certificate with the **maximal `enter(cert)`** (see "Entering a view" below) that it has verified or
+  formed, QC, TC or JC; on an `enter()` tie the higher view, then the QC, then the TC, then the JC (fewest pairings
+  first). The value it reports never goes down. A certificate restored from its journal counts as held.
+  *Tenure amendment:* the highest **view** is not the right choice once a TC enters a later window: at tenure 8 a
+  member that entered 16 by TC(9) and also holds QC(9) (TC(9)'s HighQC, the same view) would report QC(9), whose
+  `enter()` is 10, below the view it signed in (counterexample under "Safety and liveness").
   A node that holds only the genesis QC sends it (kind 1, n42-58 round 2). A journal-less node that is itself
   still collecting answers too (round 3): it reports only certificates it verified.
-- sets `v_m = min(current view, cert.view + 1)`. `v_m < cert.view` is allowed (a node that adopted a late QC above
-  the view it is in); the requester uses only `cert.view` for W0.
+- sets `v_m = min(current view, enter(cert))`. `v_m < cert.view` is allowed (a node that adopted a late QC above
+  the view it is in); the requester uses only `enter(cert)` for N0.
 - answers a peer at most once per second (default); excess requests get no reply. Phase 7 cannot verify as a vote,
   commit, timeout or proposal, so a report has no safety meaning for the responder.
 
@@ -200,15 +221,50 @@ if all hold:
      admissible as an embedded QC (genesis, Vote, or Commit with the carried changes_hash);
    - kind 4: changes_hash is zero; the JC decodes canonically against the set (see "Join certificate") and its
      aggregate verifies; its view is `min(view_i) − 1`;
-5. `cert.view + 1 >= v_m` (written so it cannot underflow at v_m = 0). A QC for view c and a TC for view c are the
-   same evidence: each lets any holder enter c + 1. For a JC the check reads `min(view_i) >= v_m`, unchanged.
+5. `enter(cert) >= v_m`, under the genesis's `leaderTenure` and `epochLength`. At tenure 1 this is the schema-3
+   check `cert.view + 1 >= v_m` for every kind (a QC and a TC of view c both enter c + 1); at tenure > 1 a TC of
+   view t enters `VAT(t)`, which can be up to t + tenure. For a JC it reads `min(view_i) >= v_m`, unchanged.
+
+**Entering a view (tenure amendment, n42-58 final).** On Profile 1 every client rotates on timeout from view 0
+(A22, `hotstuff.rotateOnTimeoutView` implied): a TC of view t moves its holder to `ViewAfterTimeout(t)`, the start of
+the next tenure window, not to t + 1. So the view a certificate lets its holder enter is
+
+| Certificate | `enter(cert)` |
+|---|---|
+| QC of view c (Vote or Commit domain) | c + 1; the genesis QC gives 1 |
+| TC of view t (t ≥ 1; a TC of view 0 is refused) | `VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength)` |
+| JC | `min(view_i)` (= JC.view + 1) |
+
+**`ViewAfterTimeout` (VAT)** is the sync standard's section 10.4 rule (N42-SYNC-SPEC "Leader rotation on timeout";
+gov5 `ViewAfterTimeout`, `internal/consensus/hotstuff/validator.go`; n42-rs `LeaderSelector::view_after_timeout`,
+`crates/n42/h2-consensus/src/validator/selection.rs` 57-82, through `ConsensusEngine::view_after_tc`,
+`state_machine.rs` 1425 at the pin `cc2b119c3` (1419 on main `14ba879b3`); n42-26 `view_after_tc`, `crates/n42-consensus/src/validator/selection.rs` 248-277),
+a pure function of t and the genesis (`leaderTenure` T, `epochLength` E, rotation active):
+- T ≤ 1 (0 reads as 1): `t + 1`, whatever E;
+- otherwise the next window start `W = (⌊t / T⌋ + 1) · T`; if E > 0 and t ≥ 1, the first epoch boundary
+  `B = (⌊(t − 1) / E⌋ + 1) · E + 1` (a boundary b has `(b − 1) mod E = 0`) replaces it when `t < B < W`;
+- overflow: a window start that overflows u64 gives `t + 1`; VAT is defined for `1 ≤ t < 2^64 − 1` (AM34 refuses a
+  certificate of the last view; at t = 2^64 − 1 gov5 and n42-26 return 2^64 − 1 and n42-rs's pure function wraps to
+  0, which its engine maps to 2^64 − 1; no caller reaches it).
+
+The proof needs two properties, for t ≥ 1 only: **VAT(t) ≥ t + 1** and **VAT is non-decreasing**. Both hold (each
+of W and B is the least value of an arithmetic progression above t, and VAT is their minimum); every client tests
+them by sweeping T ∈ {1, 2, 3, 8, 16} × E ∈ {0, 1, 7, 200, 256} × 1 ≤ t ≤ 20,000 (gov5: 0 violations; n42-rs:
+`view_after_timeout_is_monotone_for_t_from_1`, also over the last 20,000 views below 2^64 − 1). At **t = 0** VAT is
+not monotone with a small epoch (T = 8, E = 1: VAT(0) = 8, VAT(1) = 2, because the clamp needs t ≥ 1); the proof
+never evaluates it there, because a TC of view 0 is refused and N0 ≥ 1 (the genesis QC enters 1).
+
+On the testnet genesis (chain 1144: `leaderTenure` 1, `epochLength` 10,800) VAT(t) = t + 1 and every rule below is
+the schema-3 rule. On the replay genesis (`leaderTenure` 8, `epochLength` 200) it is not.
 
 **Rounds.** A round is one nonce sent to every member. A reply is valid only for the nonce of the round it answers,
 and W0 needs counted replies from at least 2f+1 distinct other members **of one round**; replies never combine
 across rounds. A round that does not reach 2f+1 is discarded and a new round starts with a fresh nonce (default
-every 2 s). W0 is the highest `cert.view` among the counted replies of the completed round.
+every 2 s). W0 is the highest `cert.view` and **N0 the highest `enter(cert)`** among the counted replies of the
+completed round (N0 = W0 + 1 at tenure 1).
 
-**Floor.** As AM43 rules 2-7: floor `W0 + 2`, Timeouts allowed, the floor persisted with the first journal write
+**Floor.** As AM43 rules 2-7: floor **`VAT(N0)`** (tenure amendment; at tenure 1 it is `N0 + 1 = W0 + 2`),
+Timeouts allowed, the floor persisted with the first journal write
 (rule 4), damaged journals refused, the operator floor wins when given and never lowers a journal floor. The floor is
 **final** once persisted: no later round raises or lowers it (the node has a journal from then on, and AM38 item 9
 applies). While no round has completed the node keeps the v1.3 behaviour (Timeouts only, the abstaining log line).
@@ -216,16 +272,31 @@ Abstain-without-journal, and V14-1 with it, applies to Profile 1 only (c3, resta
 3); legacy (non-Profile-1) geneses keep their current behaviour and are out of scope. The knob is `--consensus.vote-floor` in all three clients (n42-26 adds it as an alias of
 `N42_CONSENSUS_VOTE_FLOOR`).
 
-**The floor is W0 + 2 always, including a genesis-only W0, where it is 2** (n42-58 round 3, withdrawing round 2's
+**At tenure 1 the floor is W0 + 2 always, including a genesis-only W0, where it is 2** (at any tenure:
+`VAT(1)`, the genesis QC entering 1) (n42-58 round 3, withdrawing round 2's
 "W0 = 0 means floor 0"). W0 is only a lower bound on the fleet's progress: a key may have voted at W0 + 1 without any
 responder holding that QC. The counterexample that decided it, at n = 5, f = 1: the wiped key voted in view 1 for the
 leader's block X (it entered view 1 on the genesis QC). Its 2f+1 = 3 responders are three members other than the
 view-1 leader, all still holding only the genesis QC, so W0 = 0. At floor 0 the key may vote again in view 1; a faulty
 view-1 leader (within f) proposes Y and gets a second vote from a correct key in one view. AM43's bound is
-V ≤ C_max + 1, and with C_max = 0 that still allows V = 1. Floor 0 comes only from the operator knob, for keys known
+V ≤ C_max + 1, and with C_max = 0 that still allows V = 1 (in enter() terms: N0 = 1 and the floor VAT(1) = 2 at
+tenure 1). Floor 0 comes only from the operator knob, for keys known
 never to have signed (runbook S3). An all-fresh fleet without the knob loses views 1-2 (about 48 s), which is
 accepted. What survives of round-2 ruling 1: the genesis QC is a valid certificate, so a fresh fleet's collection
 completes and the protocol does not deadlock.
+
+**Hand floors (tenure amendment, n42-58 final).** Every floor set by hand or by a start path is tenure-aware. An
+operator floor (`--consensus.vote-floor`, AM43 rule 7) is at least the maximum of the sources the operator has:
+- **`VAT(q + 1)`** for a CP1 checkpoint start, where q is the view of the bundle's highest verified QC (the QC enters
+  q + 1, and the key may have signed up to VAT of that); this is also the **minimum the node enforces** on a CP1
+  start (CP1's "floor ≥ q + 2" is the tenure-1 case);
+- **`VAT(L) + 1`** when the key's last signed view L is known (from its stopped process's log or journal);
+- **`VAT(F) + 1`** for the highest current view F read from at least 2f+1 members (their RPCs, v1.3's transitional
+  source).
+At tenure 1 these are q + 2, L + 2 and F + 2, the v1.3 runbook's numbers. Worked numbers: with a highest counted
+QC at view 41,000 (N0 = 41,001) the V14-1 floor is 41,002 on the testnet genesis (T = 1) and 41,008 on the replay
+genesis (T = 8, E = 200: the window start above 41,001); with a TC at 41,000 instead (N0 = VAT(41,000) = 41,008 at
+T = 8) it is 41,016. A CP1 start from q = 41,000 enforces at least 41,002 (T = 1) or 41,008 (T = 8, E = 200).
 
 Timing defaults (round 3, item C; **unmeasured**, to be measured in the first v1.4 mixed round): reply timeout 5 s, a
 new round every 2 s while incomplete, one reply per peer per second.
@@ -244,13 +315,17 @@ fewer than 2f+1 v1.4 members reachable the operator floor stays necessary.
 
 **Rollout (amendment 2026-12-01).** V14-1 works only once at least 2f+1 **other** members run v1.4 (with the JC
 rules and their journal records): a v1.3 member does not answer, and a v1.4 member without the JC record can report
-a certificate below C_max − 1. On the 5-member testnet layout that is at least 4 of the 5 members upgraded before
+a certificate whose `enter()` is below the view it signed in. On the 5-member testnet layout that is at least 4 of the 5 members upgraded before
 any member relies on V14-1. Members are upgraded one at a time with their journals intact (each restart then keeps
 its own floor from the journal, AM38 item 9, and never needs V14-1); until the condition holds the operator floor
 (`--consensus.vote-floor`, AM43 rule 7) stays mandatory for any journal-less start. A v1.3 member still follows the
 old AM43 rule 3 and may sign Timeouts for views it never entered; it does not answer V14-1, but its Timeout can be
 one of a JC's f + 1 entries. The worst effect on a v1.4 requester is a JC, and so a W0, above C_max: a floor that is
-too high (views lost, liveness), never one that is too low.
+too high (views lost, liveness), never one that is too low. *Tenure amendment:* a v1.3 member also does not journal
+the TC it entered by and reports by highest view; on a genesis with tenure > 1 its report can enter far below the
+view it signed in (up to a tenure window), which is the same reason it does not count toward the 2f+1. The v1.3
+operator floors become tenure-aware now ("Hand floors"): `F + 2` and `q + 2` are wrong at tenure > 1 (n42-26 agrees
+for its `cert.view + 2`); the testnet genesis has tenure 1, so its runbook numbers are unchanged.
 
 ### Join certificate (kind 4; amendment 2026-12-01, n42-58)
 
@@ -277,10 +352,22 @@ blocker). An exact-view join is the special case where every view_i of the JC is
 bound**: after members restart at scattered views, the first new commit comes at most 3 base timeouts after the last
 restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall (Gate, JC amendment leg).
 
+*Join target and tenure windows (tenure amendment).* The target is a raw view, and at tenure > 1 it can lie in the
+middle of a window (members inside a window move by QCs, one view at a time, and time out wherever they are). That
+is legal and **not normalised**: the leader of every view is the pure function `⌊view / T⌋ mod n` in all three
+clients, so a joiner and the fleet agree on the leader of the joined view; the joiner times it out at once
+(AM33(b)) and the TC of that view moves everyone to the next window start. Rounding down to the window start gains
+nothing (the joiner would sit below the f + 1 Timeouts); rounding up to the next window start enters a view no
+correct member is known to have reached, which point 1 of the proof forbids (a JC would then not be bounded by a
+correct member's view). gov5 (`handleFutureViewTimeout`, `timeout.go` 491-623, `views[threshold-1]`) and n42-rs
+(`weak_sync_target`, `timeout.rs` 176-185) join the raw target; n42-26 joins an exact view. Vectors
+`accept_jc_mid_window` / `refuse_jc_mid_window_bound` pin it.
+
 **Definition.** A JC is f + 1 entries `(signer_i, view_i)`, the signers distinct members of the set, each with its
 Timeout signature at view_i, every view_i ≥ w ≥ 1, combined into **one** aggregate signature. `JC.view = min(view_i) − 1`.
 The member that joins w forms it from the f + 1 Timeouts it joined on (the top f + 1 senders, so `min(view_i) = w`
-and `JC.view = w − 1`). It counts toward W0 like any certificate, and check 5 applies to it unchanged.
+and `JC.view = w − 1`). It counts toward W0 like any certificate, `enter(JC) = min(view_i)`, and check 5 applies to
+it unchanged.
 
 **Verification.** The aggregate is a canonical compressed G2 point in the subgroup. It is checked with BLS
 **AggregateVerify** (POP ciphersuite, the H2-v4 DST) over the pairs `(pk_signer_i, base(4, view_i))`; an
@@ -306,24 +393,29 @@ entries alone, so one JC has one encoding. Size: 2 + 10·g + 2·(f+1) + 96 bytes
 and a two-view JC 122; at 4,096 a one-view JC is 2,842 bytes and the largest, with 1,366 distinct views, is
 2 + 1,366 × 12 + 96 = **16,490** bytes, which sets the response cap.
 
-**Invariant (all clients, MUST).** For every view w in which a correct member signs anything (a vote of either
-phase, a Timeout, a proposal or a NewView), it holds a QC, TC or JC of view ≥ w − 1, and it holds it across a
-restart with its journal intact. Entering w by a QC or TC of w − 1 (a NewView, a TC formed locally or embedded, a
-QC jump, a Decide) satisfies it; the weak-sync join satisfies it with the JC above. The AM33(b') early time-out of
+**Invariant (all clients, MUST; tenure amendment).** For every view w in which a correct member signs anything (a
+vote of either phase, a Timeout, a proposal or a NewView), it holds a QC, TC or JC with **`enter(cert) ≥ w`**, and it
+holds it across a restart with its journal intact. (Before the tenure amendment: "of view ≥ w − 1", the same at
+tenure 1 and false for a TC entry at tenure > 1, where TC(t) enters VAT(t) up to t + tenure.) Entering w by a
+certificate C with `enter(C) = w` (a NewView, a TC formed locally or embedded, a QC jump, a Decide) satisfies it;
+the weak-sync join satisfies it with the JC above. The AM33(b') early time-out of
 the **current** view on f + 1 Timeouts (n42-rs `timeout.rs` 613-625) enters no view, so the member already holds
 the certificate it entered by; it MAY also keep the JC of those Timeouts but needs none. A journal-less member is
 bound too: it times out only the view it is in, reached by the normal rules (erratum to AM43 rule 3 below).
 
 **Durability (MUST, all clients; AM38 item 9; n42-58).** Before a member sends anything signed in view w, its
-journal durably holds a QC, TC or JC of view ≥ w − 1. A QC entry is already covered: the lock is durable before any
+journal durably holds a QC, TC or JC with `enter(cert) ≥ w`. A QC entry is already covered: the lock is durable before any
 signature (AM35, E7a), and AM38 item 1 adopts every verified QC above it, so the QC a member entered by is its lock
 or below a lock it holds. The new journal records are therefore two:
-- **entered by TC**: the TC of w − 1, written with the view entry (`record_view`) when the member enters w on it;
+- **entered by TC**: the TC of view t with `VAT(t) = w` (t = w − 1 at tenure 1), written with the view entry
+  (`record_view`) when the member enters w on it;
 - **entered by JC**: the JC, written with the view entry when the member joins w, and before the E7a Timeout(w)
   record (n42-26's proposal), both before the Timeout is sent.
 
 On restart the journalled certificate counts as held: it is what V14-1 reports, and it keeps the invariant. Only
-the highest such certificate needs keeping.
+the certificate with the **maximal `enter()`** needs keeping (ties as the responder's), and the kept value never
+goes down; a journal that keeps "the highest view" instead loses a TC entry as soon as a QC of a later view but a
+lower `enter()` arrives.
 
 *n42-rs today (main `ec9a175d5`):* the journal persists the view number on entry and the lock, **not** the TC or the
 join evidence. `VoteRecord` (`crates/n42/h2-node/src/persistence.rs` 409-422) holds the two vote watermarks,
@@ -334,30 +426,45 @@ alone; the locked QC is written with `record_vote` / `record_timeout` (persisten
 `timeout.rs` 400-404); the f + 1 Timeout signatures live in the in-memory `future_timeout_collectors`
 (`timeout.rs` 101-110). So an rs member restarted after entering a view by a TC or by the join holds only its lock,
 possibly ≤ w − 2: **rs needs a code change** (the entry TC or JC in the `record_view` record; the record is written
-by temp file and rename, so its size, up to 1,292 + 16,490 bytes at 4,096, costs only the write). n42-26 reports the
+by temp file and rename, so its size, up to 1,292 + 16,490 bytes at 4,096, costs only the write). The in-memory
+`high_tc` is kept by view (`timeout.rs` 400-404), which is also enter() order among TCs (VAT is non-decreasing),
+but the lock and the report compare QCs and TCs by view; the record must keep the maximal-`enter()` certificate. n42-26 reports the
 same gap (its two join paths install no certificate, the signatures are dropped on view change and never persisted).
 
 ### Safety and liveness
 
-*Rewritten by the JC amendment.* The proof rests on the invariant above. Let C_max be the highest QC or TC (a
-quorum certificate, n − f signers) that exists when the requester's round is answered.
+*Rewritten by the JC amendment, and again by the tenure amendment (n42-58 final).* The proof rests on the
+invariant above and on two properties of VAT for t ≥ 1: VAT(t) ≥ t + 1 and VAT non-decreasing. Write V for the
+wiped key's last signed view and C for the certificate it held when it signed there, so `enter(C) ≥ V`.
 
-1. **The wiped key's last signed view V is at most C_max + 1.** It signed in V, so by the invariant it held a QC, TC
-   or JC of view ≥ V − 1. A QC or TC is at most C_max. A JC is at most C_max too (point 3). So V ≤ C_max + 1.
-2. **W0 ≥ C_max − 1.** C_max has n − f signers, at least n − f − 1 other than the wiped key; any 2f + 1 responders
-   among the n − 1 others share at least f + 1 members with them, so a correct signer of C_max answers. It signed
-   in view C_max, so by the invariant (durable across its own restarts) it holds a QC, TC or JC ≥ C_max − 1 and
-   reports its highest one, with `v_m` that check 5 accepts. In particular a signer that **joined** C_max by the
-   weak-sync join signed its Timeout(C_max) after joining on f + 1 Timeouts at views ≥ C_max, so it holds a JC of
-   view ≥ C_max − 1: that closes the counterexample (c1 reports JC(v − 2), W0 ≥ v − 2, the floor is ≥ v).
-3. **A JC never exceeds C_max, so it cannot inflate W0 or hide V.** A JC's f + 1 signers include a correct one,
-   whose view_c ≥ min(view_i). Order the correct members' view entries in time: the first correct entry into any
-   view ≥ x cannot be a weak-sync join (that needs an earlier correct Timeout at a view ≥ x), so it is by a QC or TC
-   of view ≥ x − 1. Hence a correct member at view_c implies a QC or TC ≥ view_c − 1 exists, and
-   `JC.view = min(view_i) − 1 ≤ view_c − 1 ≤ C_max`. Faulty signers can only raise min(view_i) up to the correct
-   signer's view, which costs liveness (a higher floor), never safety.
-4. So `W0 + 2 ≥ C_max + 1 ≥ V`, and the floor (no vote, no proposal at or below `W0 + 2`) forbids a second
-   signature in V.
+1. **C reduces to a quorum certificate Q with `V ≤ enter(Q) ≤ VAT(Q.view)`.** If C is a QC or TC, take Q = C:
+   `enter(QC q) = q + 1 ≤ VAT(q)` and `enter(TC t) = VAT(t)`. If C is a JC, let x = enter(C) = min(view_i) ≥ V. Its
+   f + 1 signers include a correct one, at a view ≥ x. Order the correct members' view entries in time: the first
+   correct entry into any view ≥ x cannot be a weak-sync join (that needs an earlier correct Timeout at a view
+   ≥ x, under the AM43 rule-3 erratum), so it is by a QC or TC Q with `enter(Q) ≥ x ≥ V`.
+2. **A correct signer of Q is counted and reports `enter ≥ Q.view`.** Q has n − f signers, at least n − f − 1 other
+   than the wiped key; any 2f + 1 responders among the n − 1 others share at least f + 1 members with them, so a
+   correct signer s of Q answers. s signed in Q.view, so by the invariant (durable across its own restarts) it holds
+   D with `enter(D) ≥ Q.view`, and it reports its **maximal-`enter()`** certificate E, so
+   `enter(E) ≥ enter(D) ≥ Q.view`, with `v_m = min(view, enter(E))`, which check 5 accepts. Hence **N0 ≥ Q.view**.
+   A signer that joined Q.view by the weak-sync join holds the JC of that join, `enter = Q.view` (that closes the
+   JC counterexample: c1 reports JC(v − 2), enter v − 1, N0 ≥ v − 1, floor VAT(v − 1) ≥ v).
+3. **So `V ≤ VAT(Q.view) ≤ VAT(N0)`** (VAT non-decreasing, both arguments ≥ 1), and the floor (no vote, no proposal
+   at or below `VAT(N0)`) forbids a second signature in V. At tenure 1 this is the schema-3 chain
+   `W0 + 2 ≥ C_max + 1 ≥ V`.
+4. **A JC cannot inflate N0 unboundedly or hide V.** By point 1 a JC's `enter()` is at most the `enter()` of a
+   quorum certificate that exists; faulty signers can only raise min(view_i) up to the correct signer's view, which
+   costs liveness (a higher floor), never safety.
+
+**The tenure counterexample (gov5, n42-58; why the responder reports by `enter()`).** n = 5, f = 1, quorum 4,
+tenure 8, epoch 200; k is wiped, x faulty, c1-c3 correct; everyone holds QC(7) and is in view 8. In view 8, x and
+c1-c3 vote and enter 9 by QC(8); k times out 8. In view 9 they vote (QC(9) forms), then time out; TC(9), whose
+HighQC is QC(9), moves them to VAT(9) = 16. They vote in 16; QC(16) reaches only k, which enters 17 and votes. k's
+responders c1, c3 and x: by highest **view** c1 and c3 report QC(9) (a tie with TC(9), the QC first), enter 10, and
+x reports the genesis QC, so W0 = 9 and the schema-3 floor W0 + 2 = 11, and even `VAT(N0)` with N0 = 10 is only 16:
+k can vote in 17 again. By maximal `enter()` they report TC(9), N0 = 16, floor VAT(16) = 24 ≥ 17. A second shape
+needs the VAT in the floor, not `N0 + 1`: TC(9) reaching only k (which enters 16 and signs) while its signers are
+still in 9 holding QC(8): N0 = 9 and the floor must be VAT(9) = 16, where N0 + 1 = 10 would not do.
 
 V14-1 makes the intersecting member's report **current** (its signature covers a nonce drawn after the requester
 started, so it is not a replay) and **intact** (it covers the kind, changes_hash and certificate digest, so a
@@ -367,11 +474,12 @@ all of them), and the rollout condition above.
 
 *Embedded TC.* gov5's Timeouts may carry a TC (`processEmbeddedTC`; STANDARD AM33(b'), "a TC (also one embedded in a
 Timeout)"), and n42-rs adopts an inbound `high_tc` (`adopt_embedded_tc`, `timeout.rs` 718-746). When a joiner
-receives one for view ≥ w − 1 it enters by a real certificate and holds it. But it is optional and not covered by
+receives one with `enter() ≥ w` it enters by a real certificate and holds it. But it is optional and not covered by
 the Timeout's signature (a relay can strip it), so the joiner cannot count on it: the JC is still required.
 
-*Before the amendment* the proof (AM43 rule 2) claimed that every correct signer of C_max holds a QC or TC
+*Before the JC amendment* the proof (AM43 rule 2) claimed that every correct signer of C_max holds a QC or TC
 ≥ C_max − 1; the counterexample under "Join certificate" refutes that for a signer that joined by the weak-sync join.
+*Before the tenure amendment* it used "view ≥ w − 1" and `W0 + 2`, true only at tenure 1.
 
 ### AM43 erratum (n42-58 round 1, all three points agreed; tag renamed after gov5's review)
 
@@ -386,14 +494,16 @@ AM43 rule 1's "an added optional field" on the status message is replaced by the
 acceptance check by checks 1-5 above (TC and genesis certificates included).
 
 AM43 rule 2's premise "a correct node can only have voted in a view it entered through a certificate" and "that
-signer ... holds a certificate ≥ C_max − 1" are replaced by the invariant of "Join certificate" (QC, TC **or JC**),
-with its durability rule (amendment 2026-12-01).
+signer ... holds a certificate ≥ C_max − 1" are replaced by the invariant of "Join certificate" (QC, TC **or JC**,
+with `enter(cert) ≥ w`), with its durability rule (amendments 2026-12-01).
 
 **Erratum to AM43 rule 3 (n42-58, on the JC amendment).** Rule 3's "MAY send Timeouts for any view ≥ W0" is narrowed:
 a journal-less member times out only the view it is in, a view it reached by the normal rules (a QC, a TC or the
 weak-sync join, with the certificate the invariant requires). It never signs a Timeout for a view it has not
-entered. Otherwise its Timeout could seed a JC above C_max (point 3 of the proof assumes every correct Timeout at w
-comes from a member holding a certificate ≥ w − 1).
+entered. Otherwise its Timeout could seed a JC above any quorum certificate (point 1 of the proof assumes every correct Timeout at w
+comes from a member holding a certificate with `enter() ≥ w`). Under rotation the view a journal-less member is in
+is the one its certificate entered (a TC of t puts it at VAT(t), never in between), so the erratum needs no
+change for tenure > 1.
 
 ### Vectors (`item1_view_report` in the JSON; nonce `keccak256("n42-v14-vector-nonce")`)
 
@@ -435,11 +545,41 @@ sk_signer over `base(4, view)`.
 | `refuse_jc_empty_group` | groups (41: {1, 3}), (43: {}) | refuse: `JC: empty group` |
 | `refuse_jc_bound` | groups (40: {1}), (42: {3}): JC.view 39 under v_m 41 | refuse: bound 39 + 1 < 41 |
 | `refuse_jc_bad_aggregate` | groups (41: {1}), (43: {3}) with sk_3's part signed at 42 | refuse: `JC aggregate` |
+| `refuse_jc_view_0` | group (0: {0, 3}) with `accept_jc_one_view`'s aggregate (gov5 `TestJCCodec`) | refuse: `JC: view 0` |
+| `refuse_jc_signer_not_a_member` | group (41: {0, 4}) at n = 4, the same aggregate (gov5 `TestJCCodec`) | refuse: `JC: signer not a member` |
 
-Scenario test (n42-rs): `crates/n42/h2-wire/tests/v14_join_certificate.rs`,
-`jc_closes_the_weak_sync_counterexample`, models the n = 5 counterexample under this section's rules (join target,
-invariant, responder choice, checks 5, W0, floor) and asserts the wiped key's floor is ≥ v; with kind 4 not
-reportable the floor is v − 1 and the test fails (mutation checked by hand, not committed).
+Tenure-8 entries (schema 4, `item1_view_report_tenure8`: `leader_tenure` 8, `epoch_length` 200, rotation from view
+0; nonce as above; accepted results carry `enter`). A client that ignores the tenure, the epoch clamp, or reports by
+view fails at least one of them:
+
+| Entry | Content | Result |
+|---|---|---|
+| `accept_tc_rotated` | m = 1, `accept_tc`'s TC(40) under v_m 48 | accept, cert_view 40, enter VAT(40) = 48 (refused at tenure 1) |
+| `refuse_tc_rotated_bound` | the same TC under v_m 49 | refuse: `bound: enter 48 < 49` |
+| `refuse_qc_not_rotated` | m = 2, `accept_qc`'s QC(40) under v_m 48 | refuse: `bound: 40 + 1 < 48` (a QC is never rotated) |
+| `accept_tc_epoch_clamp` | m = 3, TC(200) ({0,2,3}, HighQC a view-199 QC) under v_m 201 | accept, enter 201 (the boundary, not the window start 208) |
+| `refuse_tc_epoch_clamp_bound` | the same under v_m 202 | refuse: `bound: 200 + 1 < 202` |
+| `accept_jc_mid_window` | m = 2, JC groups (43: {1}), (45: {3}) under v_m 43 | accept, cert_view 42, enter 43 (mid-window, not rounded) |
+| `refuse_jc_mid_window_bound` | the same under v_m 44 | refuse: `bound: 42 + 1 < 44` |
+| `responder` | three cases, each with the held certificates, the current view (48), the expected choice, v_m, `floor_if_highest` = VAT(enter), the highest-view choice for contrast, and the signed report: `max_enter_is_not_max_view` (TC(40) enter 48 vs QC(41) enter 42: report TC(40)), `same_view_qc_and_tc` (QC(40) enter 41 vs TC(40) enter 48: report TC(40)), `enter_tie_goes_to_the_higher_view` (TC(40) and QC(47), both enter 48: report QC(47)) | each report accepted |
+
+The bound reason keeps the schema-3 text `bound: <cert.view> + 1 < <v_m>` whenever `enter(cert) = cert.view + 1`,
+and reads `bound: enter <enter> < <v_m>` otherwise.
+
+`view_after_timeout` (schema 4): the rule in words; `standard_10_4`, the sync standard's 16 tuples
+(`[tc_view, tenure, epoch_length, rotate, result]`, the same tuples gov5 `TestViewAfterTimeoutVectors`, n42-26
+`view_after_tc_matches_the_standard_vectors` and n42-rs `view_after_timeout_vectors` already check); `tenure8_epoch200`,
+`[t, VAT(t)]` for t in 1-17, 38-49 and 190-210; `tenure1`, t in 1-10. Every client checks its function against all
+three tables and runs the monotonicity sweep above.
+
+Scenario test (n42-rs): `crates/n42/h2-wire/tests/v14_join_certificate.rs`, a model of this section's rules
+(join target, `enter()`, invariant, maximal-`enter()` responder, check 5, N0, floor VAT(N0)):
+`jc_closes_the_weak_sync_counterexample` (the n = 5 JC counterexample at tenure 1),
+`max_enter_report_closes_the_rotation_counterexample` and `vat_floor_closes_the_tc_entry_counterexample` (the two
+tenure-8 shapes above), and `floor_and_view_after_timeout_match_the_vectors` (its VAT against the schema-4 tables,
+VAT(N0) = W0 + 2 at tenure 1, the three responder cases). Mutations checked by hand, not committed: kind 4 not
+reportable fails the JC test; a responder choosing by view fails the rotation test and the responder cases; a floor
+of N0 + 1 fails the TC-entry test.
 
 Quoted for a first check:
 
@@ -737,7 +877,7 @@ join reports that certificate (or one higher) after a restart with its journal; 
 the Profile-2 commit-justify case, and a relay-first test where the follower still votes on the leader's copy; V14-3
 the five-step sequence. Then one mixed round: V14-1 as an AM37 leg with one member's journal deleted between kill and
 restart and **no** operator floor (the fleet resumes within the stall bound; the member logs
-`journal missing, vote floor <W0+2> (W0 from <k> members)`), and V14-2 on the first Profile-2 genesis with a relay
+`journal missing, vote floor <VAT(N0)> (N0 from <k> members)`; `<W0+2>` at tenure 1), and V14-2 on the first Profile-2 genesis with a relay
 proxy (Matrix group C) that re-sends proposals with the other genuine justify ahead of the leader's copy.
 JC amendment leg (5 members, v1.4 on all): restart 3 of the 5 members so that they come back at three different
 views (journals intact); they must reach a common view through the (f+1)-th-highest join and the fleet must commit

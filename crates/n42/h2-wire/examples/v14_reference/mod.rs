@@ -7,6 +7,8 @@
 //! the view-report codec and the requester's acceptance check. Nothing here is
 //! normative: where it disagrees with the draft's text, the text wins.
 
+use std::collections::BTreeSet;
+
 pub use alloy_primitives::{B256, keccak256};
 pub use n42_h2_primitives::{BlsPublicKey, BlsSecretKey, BlsSignature, bls::AggregateSignature};
 pub use n42_h2_wire::{
@@ -194,7 +196,11 @@ pub fn verify_qc(keys: &[BlsSecretKey], qc: &H2QuorumCertificate) -> bool {
 
 /// An embedded QC (HighQC, justify): genesis, else Vote, else Commit with the
 /// explicitly carried changes_hash; refused only after every domain failed.
-pub fn verify_embedded_qc(keys: &[BlsSecretKey], qc: &H2QuorumCertificate, changes_hash: B256) -> bool {
+pub fn verify_embedded_qc(
+    keys: &[BlsSecretKey],
+    qc: &H2QuorumCertificate,
+    changes_hash: B256,
+) -> bool {
     if qc.view == 0 {
         return is_genesis_qc(qc);
     }
@@ -319,10 +325,16 @@ pub struct Rules {
 
 /// Tenure 1: `VAT(t) = t + 1` whatever the epoch length. The rules of every
 /// vector written before the tenure amendment (schemas 0-3).
-pub const TENURE_1: Rules = Rules { tenure: 1, epoch_length: 0 };
+pub const TENURE_1: Rules = Rules {
+    tenure: 1,
+    epoch_length: 0,
+};
 
 /// The replay genesis's rules (tenure 8, epoch 200).
-pub const TENURE_8: Rules = Rules { tenure: 8, epoch_length: 200 };
+pub const TENURE_8: Rules = Rules {
+    tenure: 8,
+    epoch_length: 200,
+};
 
 /// ViewAfterTimeout (sync standard section 10.4; gov5 `ViewAfterTimeout`,
 /// n42-rs `LeaderSelector::view_after_timeout`, n42-26 `view_after_tc`):
@@ -457,13 +469,77 @@ pub fn read_u64(data: &[u8], at: &mut usize) -> Option<u64> {
     Some(v)
 }
 
+/// Why a JC fails its decode against the set (the `jc_*` check ids of the
+/// draft's table, except `jc_aggregate`, which is [`Refusal::JcAggregate`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JcError {
+    /// The bytes end inside the layout (`jc_length`).
+    Truncated,
+    /// Bytes after the aggregate (`jc_length`).
+    TrailingBytes,
+    /// g = 0 (`jc_no_group`).
+    NoGroup,
+    /// A group with count 0 (`jc_empty_group`).
+    EmptyGroup,
+    /// Group views not strictly ascending (`jc_view_order`).
+    ViewsNotAscending,
+    /// Signers not strictly ascending within a group (`jc_signer_order`).
+    SignersNotAscending,
+    /// A signer seen before (`jc_duplicate`).
+    DuplicateSigner,
+    /// Not exactly f + 1 entries (`jc_count`).
+    Count { entries: usize, need: usize },
+    /// A signer index >= n (`jc_non_member`).
+    SignerNotAMember,
+    /// A group at view 0 (`jc_view_zero`).
+    ViewZero,
+}
+
+impl JcError {
+    /// The draft's check id.
+    pub const fn check(&self) -> &'static str {
+        match self {
+            Self::Truncated | Self::TrailingBytes => "jc_length",
+            Self::NoGroup => "jc_no_group",
+            Self::EmptyGroup => "jc_empty_group",
+            Self::ViewsNotAscending => "jc_view_order",
+            Self::SignersNotAscending => "jc_signer_order",
+            Self::DuplicateSigner => "jc_duplicate",
+            Self::Count { .. } => "jc_count",
+            Self::SignerNotAMember => "jc_non_member",
+            Self::ViewZero => "jc_view_zero",
+        }
+    }
+}
+
+impl std::fmt::Display for JcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("JC: truncated"),
+            Self::TrailingBytes => f.write_str("JC: trailing bytes"),
+            Self::NoGroup => f.write_str("JC: no group"),
+            Self::EmptyGroup => f.write_str("JC: empty group"),
+            Self::ViewsNotAscending => f.write_str("JC: views not ascending"),
+            Self::SignersNotAscending => f.write_str("JC: signers not ascending"),
+            Self::DuplicateSigner => f.write_str("JC: duplicate signer"),
+            Self::Count { entries, need } => write!(f, "JC: {entries} entries, needs f+1 = {need}"),
+            Self::SignerNotAMember => f.write_str("JC: signer not a member"),
+            Self::ViewZero => f.write_str("JC: view 0"),
+        }
+    }
+}
+
 /// Appends a signer, refusing a repeat or a descent.
-pub fn push_signer(seen: &mut Vec<u16>, last: &mut Option<u16>, signer: u16) -> Result<(), String> {
+pub fn push_signer(
+    seen: &mut Vec<u16>,
+    last: &mut Option<u16>,
+    signer: u16,
+) -> Result<(), JcError> {
     if seen.contains(&signer) {
-        return Err("JC: duplicate signer".into());
+        return Err(JcError::DuplicateSigner);
     }
     if last.is_some_and(|l| signer < l) {
-        return Err("JC: signers not ascending".into());
+        return Err(JcError::SignersNotAscending);
     }
     *last = Some(signer);
     seen.push(signer);
@@ -476,25 +552,25 @@ pub type DecodedJc = (Vec<(u16, u64)>, [u8; 96]);
 /// Decodes a JC against a set of `n` members: structure, f+1 entries,
 /// members, views >= 1. Returns the entries (by signer)
 /// and the aggregate.
-pub fn decode_jc(data: &[u8], n: usize) -> Result<DecodedJc, String> {
-    let truncated = || "JC: truncated".to_string();
+pub fn decode_jc(data: &[u8], n: usize) -> Result<DecodedJc, JcError> {
+    let truncated = || JcError::Truncated;
     let mut at = 0;
     let mut entries = Vec::new();
     let mut seen = Vec::new();
     let groups = read_u16(data, &mut at).ok_or_else(truncated)?;
     if groups == 0 {
-        return Err("JC: no group".into());
+        return Err(JcError::NoGroup);
     }
     let mut last_view: Option<u64> = None;
     for _ in 0..groups {
         let view = read_u64(data, &mut at).ok_or_else(truncated)?;
         if last_view.is_some_and(|l| view <= l) {
-            return Err("JC: views not ascending".into());
+            return Err(JcError::ViewsNotAscending);
         }
         last_view = Some(view);
         let count = read_u16(data, &mut at).ok_or_else(truncated)?;
         if count == 0 {
-            return Err("JC: empty group".into());
+            return Err(JcError::EmptyGroup);
         }
         let mut last = None;
         for _ in 0..count {
@@ -510,24 +586,31 @@ pub fn decode_jc(data: &[u8], n: usize) -> Result<DecodedJc, String> {
         .try_into()
         .expect("96");
     if at + 96 != data.len() {
-        return Err("JC: trailing bytes".into());
+        return Err(JcError::TrailingBytes);
     }
     let need = fault_tolerance(n) + 1;
     if entries.len() != need {
-        return Err(format!("JC: {} entries, needs f+1 = {need}", entries.len()));
+        return Err(JcError::Count {
+            entries: entries.len(),
+            need,
+        });
     }
     if entries.iter().any(|&(s, _)| s as usize >= n) {
-        return Err("JC: signer not a member".into());
+        return Err(JcError::SignerNotAMember);
     }
     if entries.iter().any(|&(_, v)| v == 0) {
-        return Err("JC: view 0".into());
+        return Err(JcError::ViewZero);
     }
     Ok((entries, aggregate))
 }
 
 /// BLS AggregateVerify over the distinct per-view messages `base(4, view)`:
 /// the keys of one view are summed, then one pairing per distinct view.
-pub fn jc_aggregate_ok(keys: &[BlsSecretKey], entries: &[(u16, u64)], aggregate: &[u8; 96]) -> bool {
+pub fn jc_aggregate_ok(
+    keys: &[BlsSecretKey],
+    entries: &[(u16, u64)],
+    aggregate: &[u8; 96],
+) -> bool {
     let Ok(sig) = blst::min_pk::Signature::sig_validate(aggregate, true) else {
         return false;
     };
@@ -563,6 +646,108 @@ pub fn hx(bytes: impl AsRef<[u8]>) -> String {
 }
 
 // ------------------------------------------------------------- V14-1 --
+
+/// Why the requester refuses a view report: one variant per cause, each
+/// mapped to exactly one check id of the draft's table ([`Refusal::check`]).
+/// `Display` is the informative `reason` text of the vectors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The body is longer than the response cap (`over_cap`).
+    OverCap { len: usize, cap: usize },
+    /// The body ends inside its layout (`body_length`).
+    Truncated,
+    /// Bytes after the signature (`body_length`).
+    TrailingBytes,
+    /// Version other than 1 (`version`).
+    Version(u8),
+    /// m is not a member of the set (`non_member`).
+    NotAMember,
+    /// The signature bytes are not a valid G2 point (`signature`).
+    SignatureEncoding,
+    /// m's signature does not verify over the preimage (`signature`).
+    Signature,
+    /// cert_kind outside 1-4 (`unknown_kind`).
+    UnknownKind(u8),
+    /// Kind 1 with a non-zero changes_hash (`changes_hash`).
+    Kind1ChangesHash,
+    /// Kind 4 with a non-zero changes_hash (`changes_hash`).
+    Kind4ChangesHash,
+    /// A QC or TC that fails the strict decode or the re-encode compare
+    /// (`cert_encoding`); the text is the codec's.
+    CertEncoding(String),
+    /// A QC (kinds 1-2) that is neither the genesis QC nor verifies in its
+    /// kind's domain (`qc_aggregate`).
+    QcAggregate,
+    /// A TC whose aggregate does not verify over base(4, view) (`tc_aggregate`).
+    TcAggregate,
+    /// A TC whose HighQC is not below it or not admissible (`tc_high_qc`).
+    TcHighQc,
+    /// A JC that fails its decode against the set (the `jc_*` ids).
+    Jc(JcError),
+    /// A JC whose aggregate does not verify (`jc_aggregate`).
+    JcAggregate,
+    /// Check 5: enter(cert) < v_m (`bound`).
+    Bound {
+        cert_view: u64,
+        enter: u64,
+        v_m: u64,
+    },
+}
+
+impl Refusal {
+    /// The draft's check id for this refusal.
+    pub const fn check(&self) -> &'static str {
+        match self {
+            Self::OverCap { .. } => "over_cap",
+            Self::Truncated | Self::TrailingBytes => "body_length",
+            Self::Version(_) => "version",
+            Self::NotAMember => "non_member",
+            Self::SignatureEncoding | Self::Signature => "signature",
+            Self::UnknownKind(_) => "unknown_kind",
+            Self::Kind1ChangesHash | Self::Kind4ChangesHash => "changes_hash",
+            Self::CertEncoding(_) => "cert_encoding",
+            Self::QcAggregate => "qc_aggregate",
+            Self::TcAggregate => "tc_aggregate",
+            Self::TcHighQc => "tc_high_qc",
+            Self::Jc(e) => e.check(),
+            Self::JcAggregate => "jc_aggregate",
+            Self::Bound { .. } => "bound",
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OverCap { len, cap } => write!(f, "body {len} bytes above the cap {cap}"),
+            Self::Truncated => f.write_str("truncated"),
+            Self::TrailingBytes => f.write_str("trailing bytes"),
+            Self::Version(v) => write!(f, "version {v}"),
+            Self::NotAMember => f.write_str("not a member"),
+            Self::SignatureEncoding => f.write_str("bad signature encoding"),
+            Self::Signature => f.write_str("signature"),
+            Self::UnknownKind(k) => write!(f, "cert_kind {k}"),
+            Self::Kind1ChangesHash => f.write_str("changes_hash must be zero for kind 1"),
+            Self::Kind4ChangesHash => f.write_str("changes_hash must be zero for kind 4"),
+            Self::CertEncoding(text) => f.write_str(text),
+            Self::QcAggregate => f.write_str("certificate does not verify"),
+            Self::TcAggregate => f.write_str("TC aggregate"),
+            Self::TcHighQc => f.write_str("TC HighQC"),
+            Self::Jc(e) => e.fmt(f),
+            Self::JcAggregate => f.write_str("JC aggregate"),
+            // Where enter(cert) = cert.view + 1 (a QC, a JC, any TC at
+            // tenure 1) the text is the schema-3 one.
+            Self::Bound {
+                cert_view,
+                enter,
+                v_m,
+            } if *enter == cert_view + 1 => {
+                write!(f, "bound: {cert_view} + 1 < {v_m}")
+            }
+            Self::Bound { enter, v_m, .. } => write!(f, "bound: enter {enter} < {v_m}"),
+        }
+    }
+}
 
 /// The signed preimage (130 bytes).
 pub fn view_report_preimage(
@@ -628,30 +813,33 @@ impl Report {
         out
     }
 
-    pub fn decode(body: &[u8], cap: usize) -> Result<Self, String> {
+    pub fn decode(body: &[u8], cap: usize) -> Result<Self, Refusal> {
         if body.len() > cap {
-            return Err(format!("body {} bytes above the cap {cap}", body.len()));
+            return Err(Refusal::OverCap {
+                len: body.len(),
+                cap,
+            });
         }
         if body.len() < REPORT_FIXED {
-            return Err("truncated".into());
+            return Err(Refusal::Truncated);
         }
         let version = body[0];
         if version != 1 {
-            return Err(format!("version {version}"));
+            return Err(Refusal::Version(version));
         }
         let member = u32::from_le_bytes(body[1..5].try_into().expect("4"));
         let v_m = u64::from_le_bytes(body[5..13].try_into().expect("8"));
         let kind = body[13];
         let changes_hash = B256::from_slice(&body[14..46]);
         let mut at = 46;
-        let cert = take(body, &mut at).ok_or("truncated")?.to_vec();
+        let cert = take(body, &mut at).ok_or(Refusal::Truncated)?.to_vec();
         let signature: [u8; 96] = body
             .get(at..at + 96)
-            .ok_or("truncated")?
+            .ok_or(Refusal::Truncated)?
             .try_into()
             .expect("96");
         if at + 96 != body.len() {
-            return Err("trailing bytes".into());
+            return Err(Refusal::TrailingBytes);
         }
         Ok(Self {
             version,
@@ -665,92 +853,303 @@ impl Report {
     }
 }
 
-/// The requester's acceptance check under the chain's `rules`. Ok((cert view,
-/// enter(cert))) when the reply counts.
+/// Decodes a kind-1/2 certificate strictly and compares its re-encoding.
+fn decode_qc_cert(cert: &[u8]) -> Result<H2QuorumCertificate, Refusal> {
+    let q = decode_h2_qc(cert).map_err(|e| Refusal::CertEncoding(format!("cert: {e}")))?;
+    if encode_h2_qc(&q).map_err(|e| Refusal::CertEncoding(e.to_string()))? != cert {
+        return Err(Refusal::CertEncoding("non-canonical cert".into()));
+    }
+    Ok(q)
+}
+
+/// Kinds 1-2: the genesis QC (kind 1 only), else the aggregate in the kind's
+/// domain.
+fn qc_cert_verifies(
+    keys: &[BlsSecretKey],
+    kind: u8,
+    changes_hash: B256,
+    q: &H2QuorumCertificate,
+) -> bool {
+    if q.view == 0 {
+        kind == KIND_QC_VOTE && is_genesis_qc(q)
+    } else if kind == KIND_QC_VOTE {
+        verify_qc(keys, q)
+    } else {
+        aggregate_ok(
+            keys,
+            &qc_message(Domain::Commit(changes_hash), q.view, q.block_hash),
+            &q.aggregate_signature,
+            &q.signers_bitmap,
+        )
+    }
+}
+
+fn tc_aggregate_ok(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> bool {
+    aggregate_ok(
+        keys,
+        &timeout_signing_message(identity(), t.view),
+        &t.aggregate_signature,
+        &t.signers_bitmap,
+    )
+}
+
+fn tc_high_qc_ok(keys: &[BlsSecretKey], t: &H2TimeoutCertificate, changes_hash: B256) -> bool {
+    t.high_qc.view < t.view && verify_embedded_qc(keys, &t.high_qc, changes_hash)
+}
+
+fn signature_ok(keys: &[BlsSecretKey], r: &Report, nonce: B256) -> Result<(), Refusal> {
+    let sig = BlsSignature::from_bytes(&r.signature).map_err(|_| Refusal::SignatureEncoding)?;
+    if !verify_single(
+        keys,
+        r.member as usize,
+        &view_report_preimage(nonce, r.v_m, r.kind, r.changes_hash, &r.cert),
+        &sig,
+    ) {
+        return Err(Refusal::Signature);
+    }
+    Ok(())
+}
+
+/// The requester's acceptance check under the chain's `rules`, in the
+/// reference order (decode, member, signature, certificate, bound). Ok((cert
+/// view, enter(cert))) when the reply counts, else the first refusal.
 pub fn check_report(
     keys: &[BlsSecretKey],
     body: &[u8],
     nonce: B256,
     cap: usize,
     rules: Rules,
-) -> Result<(u64, u64), String> {
+) -> Result<(u64, u64), Refusal> {
     let r = Report::decode(body, cap)?;
-    let m = r.member as usize;
-    if m >= N {
-        return Err("not a member".into());
+    if r.member as usize >= N {
+        return Err(Refusal::NotAMember);
     }
-    let sig = BlsSignature::from_bytes(&r.signature).map_err(|_| "bad signature encoding")?;
-    if !verify_single(
-        keys,
-        m,
-        &view_report_preimage(nonce, r.v_m, r.kind, r.changes_hash, &r.cert),
-        &sig,
-    ) {
-        return Err("signature".into());
-    }
+    signature_ok(keys, &r, nonce)?;
     let cert_view = match r.kind {
         KIND_QC_VOTE | KIND_QC_COMMIT => {
-            let q = decode_h2_qc(&r.cert).map_err(|e| format!("cert: {e}"))?;
-            if encode_h2_qc(&q).map_err(|e| e.to_string())? != r.cert {
-                return Err("non-canonical cert".into());
-            }
+            let q = decode_qc_cert(&r.cert)?;
             if r.kind == KIND_QC_VOTE && r.changes_hash != B256::ZERO {
-                return Err("changes_hash must be zero for kind 1".into());
+                return Err(Refusal::Kind1ChangesHash);
             }
-            let ok = if q.view == 0 {
-                r.kind == KIND_QC_VOTE && is_genesis_qc(&q)
-            } else if r.kind == KIND_QC_VOTE {
-                verify_qc(keys, &q)
-            } else {
-                aggregate_ok(
-                    keys,
-                    &qc_message(Domain::Commit(r.changes_hash), q.view, q.block_hash),
-                    &q.aggregate_signature,
-                    &q.signers_bitmap,
-                )
-            };
-            if !ok {
-                return Err("certificate does not verify".into());
+            if !qc_cert_verifies(keys, r.kind, r.changes_hash, &q) {
+                return Err(Refusal::QcAggregate);
             }
             q.view
         }
         KIND_TC => {
-            let t = decode_tc(keys, &r.cert)?;
-            if !aggregate_ok(
-                keys,
-                &timeout_signing_message(identity(), t.view),
-                &t.aggregate_signature,
-                &t.signers_bitmap,
-            ) {
-                return Err("TC aggregate".into());
+            let t = decode_tc(keys, &r.cert).map_err(Refusal::CertEncoding)?;
+            if !tc_aggregate_ok(keys, &t) {
+                return Err(Refusal::TcAggregate);
             }
-            if t.high_qc.view >= t.view || !verify_embedded_qc(keys, &t.high_qc, r.changes_hash) {
-                return Err("TC HighQC".into());
+            if !tc_high_qc_ok(keys, &t, r.changes_hash) {
+                return Err(Refusal::TcHighQc);
             }
             t.view
         }
         KIND_JC => {
             if r.changes_hash != B256::ZERO {
-                return Err("changes_hash must be zero for kind 4".into());
+                return Err(Refusal::Kind4ChangesHash);
             }
-            let (entries, aggregate) = decode_jc(&r.cert, N)?;
+            let (entries, aggregate) = decode_jc(&r.cert, N).map_err(Refusal::Jc)?;
             if !jc_aggregate_ok(keys, &entries, &aggregate) {
-                return Err("JC aggregate".into());
+                return Err(Refusal::JcAggregate);
             }
             // view_i >= 1 is checked at decode.
             entries.iter().map(|e| e.1).min().expect("f+1 >= 1 entries") - 1
         }
-        other => return Err(format!("cert_kind {other}")),
+        other => return Err(Refusal::UnknownKind(other)),
     };
-    // Check 5: enter(cert) >= v_m. Where enter(cert) = cert.view + 1 (a QC,
-    // a JC, any TC at tenure 1) the reason keeps the schema-3 text.
+    // Check 5: enter(cert) >= v_m.
     let entered = enter(r.kind, cert_view, rules);
     if entered < r.v_m {
-        if entered == cert_view + 1 {
-            return Err(format!("bound: {cert_view} + 1 < {}", r.v_m));
-        }
-        return Err(format!("bound: enter {entered} < {}", r.v_m));
+        return Err(Refusal::Bound {
+            cert_view,
+            enter: entered,
+            v_m: r.v_m,
+        });
     }
     Ok((cert_view, entered))
 }
 
+/// Every JC rule the bytes break, read leniently (no rule stops the parse;
+/// only running out of bytes does). Returns the ids and, when the layout is
+/// complete, the entries and the aggregate.
+fn jc_failing(data: &[u8], n: usize, ids: &mut BTreeSet<&'static str>) -> Option<DecodedJc> {
+    let mut at = 0;
+    let Some(groups) = read_u16(data, &mut at) else {
+        ids.insert("jc_length");
+        return None;
+    };
+    if groups == 0 {
+        ids.insert("jc_no_group");
+    }
+    let mut entries = Vec::new();
+    let mut seen: Vec<u16> = Vec::new();
+    let mut last_view: Option<u64> = None;
+    for _ in 0..groups {
+        let Some(view) = read_u64(data, &mut at) else {
+            ids.insert("jc_length");
+            return None;
+        };
+        if last_view.is_some_and(|l| view <= l) {
+            ids.insert("jc_view_order");
+        }
+        if view == 0 {
+            ids.insert("jc_view_zero");
+        }
+        last_view = Some(view);
+        let Some(count) = read_u16(data, &mut at) else {
+            ids.insert("jc_length");
+            return None;
+        };
+        if count == 0 {
+            ids.insert("jc_empty_group");
+        }
+        let mut last: Option<u16> = None;
+        for _ in 0..count {
+            let Some(signer) = read_u16(data, &mut at) else {
+                ids.insert("jc_length");
+                return None;
+            };
+            if seen.contains(&signer) {
+                ids.insert("jc_duplicate");
+            }
+            if last.is_some_and(|l| signer <= l) {
+                ids.insert("jc_signer_order");
+            }
+            if signer as usize >= n {
+                ids.insert("jc_non_member");
+            }
+            last = Some(signer);
+            seen.push(signer);
+            entries.push((signer, view));
+        }
+    }
+    let Some(aggregate) = data.get(at..at + 96) else {
+        ids.insert("jc_length");
+        return None;
+    };
+    if at + 96 != data.len() {
+        ids.insert("jc_length");
+    }
+    if entries.len() != fault_tolerance(n) + 1 {
+        ids.insert("jc_count");
+    }
+    entries.sort_unstable();
+    Some((entries, aggregate.try_into().expect("96")))
+}
+
+/// Every check of the draft that this reply fails, each evaluated on its own
+/// wherever the bytes allow it (no check order assumed), except that the cap
+/// is checked before anything is read and a body that does not fill its
+/// layout exposes no field. An entry whose set has one id can be refused for
+/// one reason only; the generator emits the set otherwise.
+pub fn failing_checks(
+    keys: &[BlsSecretKey],
+    body: &[u8],
+    nonce: B256,
+    cap: usize,
+    rules: Rules,
+) -> BTreeSet<&'static str> {
+    let mut ids = BTreeSet::new();
+    if body.len() > cap {
+        ids.insert("over_cap");
+        return ids;
+    }
+    if body.first().is_some_and(|&v| v != 1) {
+        ids.insert("version");
+    }
+    // Decode as version 1 whatever the byte says, to see what else fails.
+    let mut v1 = body.to_vec();
+    if let Some(v) = v1.first_mut() {
+        *v = 1;
+    }
+    let r = match Report::decode(&v1, cap) {
+        Ok(r) => r,
+        Err(e) => {
+            ids.insert(e.check());
+            return ids;
+        }
+    };
+    if r.member as usize >= N {
+        ids.insert("non_member");
+    } else if let Err(e) = signature_ok(keys, &r, nonce) {
+        ids.insert(e.check());
+    }
+    // The view the certificate enters, when it can be read.
+    let entered: Option<u64> = match r.kind {
+        KIND_QC_VOTE | KIND_QC_COMMIT => {
+            if r.kind == KIND_QC_VOTE && r.changes_hash != B256::ZERO {
+                ids.insert("changes_hash");
+            }
+            match decode_qc_cert(&r.cert) {
+                Ok(q) => {
+                    if !qc_cert_verifies(keys, r.kind, r.changes_hash, &q) {
+                        ids.insert("qc_aggregate");
+                    }
+                    Some(enter(r.kind, q.view, rules))
+                }
+                Err(e) => {
+                    ids.insert(e.check());
+                    None
+                }
+            }
+        }
+        KIND_TC => match decode_tc(keys, &r.cert) {
+            Ok(t) => {
+                if !tc_aggregate_ok(keys, &t) {
+                    ids.insert("tc_aggregate");
+                }
+                if !tc_high_qc_ok(keys, &t, r.changes_hash) {
+                    ids.insert("tc_high_qc");
+                }
+                Some(enter(KIND_TC, t.view, rules))
+            }
+            Err(_) => {
+                ids.insert("cert_encoding");
+                None
+            }
+        },
+        KIND_JC => {
+            if r.changes_hash != B256::ZERO {
+                ids.insert("changes_hash");
+            }
+            match jc_failing(&r.cert, N, &mut ids) {
+                Some((entries, aggregate)) if !entries.is_empty() => {
+                    // The aggregate needs every signer's key.
+                    if entries.iter().all(|&(s, _)| (s as usize) < N)
+                        && !jc_aggregate_ok(keys, &entries, &aggregate)
+                    {
+                        ids.insert("jc_aggregate");
+                    }
+                    entries.iter().map(|e| e.1).min()
+                }
+                _ => None,
+            }
+        }
+        _ => {
+            ids.insert("unknown_kind");
+            None
+        }
+    };
+    if entered.is_some_and(|e| e < r.v_m) {
+        ids.insert("bound");
+    }
+    ids
+}
+
+/// The `check` value of a refusal: the id when the input fails one check
+/// only, else the sorted array of every id it fails (the reference's own id
+/// among them).
+pub fn check_json(refusal: &Refusal, ids: &BTreeSet<&'static str>) -> Value {
+    assert!(
+        ids.contains(refusal.check()),
+        "the reference refuses with {} ({refusal}), outside the failing set {ids:?}",
+        refusal.check()
+    );
+    if ids.len() == 1 {
+        json!(refusal.check())
+    } else {
+        json!(ids.iter().collect::<Vec<_>>())
+    }
+}

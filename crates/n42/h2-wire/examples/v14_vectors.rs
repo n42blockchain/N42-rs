@@ -26,13 +26,23 @@ mod v14_reference;
 
 use v14_reference::*;
 
-/// The result object. Under [`TENURE_1`] it is the schema-3 shape (no
-/// `enter`), so every earlier entry stays byte-identical.
-fn result_json(outcome: Result<(u64, u64), String>, rules: Rules) -> Value {
-    match outcome {
+/// The result object of checking `body`. Under [`TENURE_1`] an accept is
+/// the schema-3 shape (no `enter`). A refusal carries the check id (schema
+/// 5), derived from the reference's refusal variant, or the set of ids when
+/// the input fails more than one check ([`failing_checks`]), and the
+/// informative reason text.
+fn result_json(keys: &[BlsSecretKey], body: &[u8], nonce: B256, cap: usize, rules: Rules) -> Value {
+    match check_report(keys, body, nonce, cap, rules) {
         Ok((view, _)) if rules == TENURE_1 => json!({"accept": true, "cert_view": view}),
         Ok((view, entered)) => json!({"accept": true, "cert_view": view, "enter": entered}),
-        Err(reason) => json!({"accept": false, "reason": reason}),
+        Err(refusal) => {
+            let ids = failing_checks(keys, body, nonce, cap, rules);
+            json!({
+                "accept": false,
+                "check": check_json(&refusal, &ids),
+                "reason": refusal.to_string(),
+            })
+        }
     }
 }
 
@@ -57,14 +67,14 @@ fn report_json_under(
         "preimage": hx(view_report_preimage(nonce, r.v_m, r.kind, r.changes_hash, &r.cert)),
         "signature": hx(r.signature),
         "response_body": hx(&body),
-        "result": result_json(check_report(keys, &body, nonce, cap, rules), rules),
+        "result": result_json(keys, &body, nonce, cap, rules),
     })
 }
 
 fn raw_json(keys: &[BlsSecretKey], body: &[u8], nonce: B256, cap: usize) -> Value {
     json!({
         "response_body": hx(body),
-        "result": result_json(check_report(keys, body, nonce, cap, TENURE_1), TENURE_1),
+        "result": result_json(keys, body, nonce, cap, TENURE_1),
     })
 }
 
@@ -383,14 +393,28 @@ fn main() {
     // ---------------- V14-1 at tenure 8, epoch 200 ----------------
     let t8 = TENURE_8;
     let t8_report = |member: usize, v_m: u64, kind: u8, cert: Vec<u8>| {
-        Report::signed(&keys, member, nonce, member as u32, v_m, kind, B256::ZERO, cert)
+        Report::signed(
+            &keys,
+            member,
+            nonce,
+            member as u32,
+            v_m,
+            kind,
+            B256::ZERO,
+            cert,
+        )
     };
     let h41 = keccak256(b"n42-v14-vector-block-41");
     let h47 = keccak256(b"n42-v14-vector-block-47");
     let h199 = keccak256(b"n42-v14-vector-block-199");
     let qc41_ssz = encode_h2_qc(&qc(&keys, 41, h41, h41, &[0, 1, 2])).expect("qc");
     let qc47_ssz = encode_h2_qc(&qc(&keys, 47, h47, h47, &[1, 2, 3])).expect("qc");
-    let tc200 = tc(&keys, 200, &[0, 2, 3], qc(&keys, 199, h199, h199, &[0, 1, 2]));
+    let tc200 = tc(
+        &keys,
+        200,
+        &[0, 2, 3],
+        qc(&keys, 199, h199, h199, &[0, 1, 2]),
+    );
     let tc200_ssz = tc_ssz(&keys, &tc200);
     // TC(40) enters VAT(40) = 48: v_m 48 counts only under the tenure.
     let t8_accept_tc = t8_report(1, 48, KIND_TC, tc40_ssz.clone());
@@ -486,10 +510,23 @@ fn main() {
         (u64::MAX - 3, 8, 0, true, u64::MAX - 2),
     ];
     for &(t, tenure, epoch_length, rotate, want) in &standard_10_4 {
-        assert_eq!(vat(t, Rules { tenure, epoch_length }, rotate), want, "10.4 tuple {t}");
+        assert_eq!(
+            vat(
+                t,
+                Rules {
+                    tenure,
+                    epoch_length
+                },
+                rotate
+            ),
+            want,
+            "10.4 tuple {t}"
+        );
     }
     let table = |rules: Rules, views: &mut dyn Iterator<Item = u64>| {
-        views.map(|t| json!([t, vat(t, rules, true)])).collect::<Vec<_>>()
+        views
+            .map(|t| json!([t, vat(t, rules, true)]))
+            .collect::<Vec<_>>()
     };
     let t8_views: Vec<u64> = (1..=17).chain(38..=49).chain(190..=210).collect();
 
@@ -570,7 +607,7 @@ fn main() {
     };
 
     let out: Value = json!({
-        "schema": "n42-v14-draft-vectors-4",
+        "schema": "n42-v14-draft-vectors-5",
         "generator": "cargo run -p n42-h2-wire --example v14_vectors",
         "chain_id": id.chain_id,
         "genesis_hash": hx(id.genesis_hash),
@@ -592,10 +629,7 @@ fn main() {
             "refuse_wrong_nonce": {
                 "response_body": hx(accept_qc.encode()),
                 "checked_against_nonce": hx(wrong_nonce),
-                "result": result_json(
-                    check_report(&keys, &accept_qc.encode(), wrong_nonce, body_cap, TENURE_1),
-                    TENURE_1,
-                ),
+                "result": result_json(&keys, &accept_qc.encode(), wrong_nonce, body_cap, TENURE_1),
             },
             "refuse_other_member": report_json(&keys, &other_member, nonce, body_cap),
             "refuse_swapped_cert": report_json(&keys, &swapped, nonce, body_cap),

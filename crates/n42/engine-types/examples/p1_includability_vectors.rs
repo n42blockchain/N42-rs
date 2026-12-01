@@ -58,6 +58,8 @@ const TIMESTAMP: u64 = GENESIS_TIME + NUMBER * INTERVAL_SECS;
 const MAX_BLOCK_BYTES: u64 = 67_108_864;
 /// Profile 1's `devBlockReward`, 1 ETH.
 const DEV_BLOCK_REWARD: u128 = 1_000_000_000_000_000_000;
+/// Profile 1's `devFaucetAddress` (`n42_profile1_draft.json`).
+const FAUCET: Address = alloy_primitives::address!("0x42e9819036f61bF665D5f727E8C03121f12f586e");
 /// EIP-8037's cap on a transaction's regular (execution) gas, which binds the
 /// intrinsic and floor gas on Profile 1: `MAX_TX_GAS_LIMIT_OSAKA`, 2^24.
 const EXECUTION_GAS_CAP: u64 = 1 << 24;
@@ -74,6 +76,7 @@ const CHECK_ORDER: &[&str] = &[
     "deferred_fields",
     "tx_root",
     "rewards_root",
+    "rewards_body",
     "body_verifiers",
     "body_zkproof",
     // Stage 0: the envelope, per transaction in block order.
@@ -445,10 +448,17 @@ fn extra(view: u64) -> Bytes {
     out.into()
 }
 
+/// The rewards a block whose coinbase is `coinbase` pays (gov5's
+/// `Finalize`; rs `HotStuffGenesisConfig::block_rewards`): `devBlockReward`
+/// to the coinbase, then to the faucet.
+fn expected_rewards(coinbase: Address) -> Vec<(Address, U256)> {
+    vec![(coinbase, U256::from(DEV_BLOCK_REWARD)), (FAUCET, U256::from(DEV_BLOCK_REWARD))]
+}
+
 /// The consistent block of `txs`: every header field what the rule expects.
 fn block_of(txs: Vec<Bytes>) -> Block {
     let parent = parent();
-    let rewards = vec![(proposer(), U256::from(DEV_BLOCK_REWARD))];
+    let rewards = expected_rewards(proposer());
     let inner = alloy_consensus::Header {
         parent_hash: parent.hash,
         ommers_hash: B256::ZERO,
@@ -599,12 +609,16 @@ fn binding_violations(block: &Block) -> BTreeSet<&'static str> {
     if header.transactions_root != tx_root(&block.txs) {
         out.insert("tx_root");
     }
-    let gwei = U256::from(GWEI);
-    let rewards_ok = block.rewards.iter().all(|(_, amount)| {
-        (*amount % gwei).is_zero() && *amount / gwei <= U256::from(u64::MAX)
-    }) && header.withdrawals_root == Some(n42_h2_consensus::gov5_rewards_root(block.rewards.iter().copied()));
-    if !rewards_ok {
+    // The rewards the block pays are derived from the header (its coinbase,
+    // then the faucet, `devBlockReward` each; whole gwei within u64 by the
+    // genesis rules, AM12). `rewards_root`: the header's withdrawalsRoot
+    // commits to that list. `rewards_body`: the body carries that list.
+    let paid = expected_rewards(header.beneficiary);
+    if header.withdrawals_root != Some(n42_h2_consensus::gov5_rewards_root(paid.iter().copied())) {
         out.insert("rewards_root");
+    }
+    if block.rewards != paid {
+        out.insert("rewards_body");
     }
     if !block.verifiers.is_empty() {
         out.insert("body_verifiers");
@@ -1399,17 +1413,6 @@ fn vectors() -> Vec<Vector> {
     let ab = || rich(&["alice", "bob"]);
     out.push(v("accept_binding_consistent", "the baseline block of two transfers: every header field as the rule expects", ab(), two(), None));
     out.push(v("accept_binding_empty_block", "no transactions: the transactions root is the empty trie root", ab(), vec![], None));
-    out.push(vm(
-        "accept_binding_no_rewards",
-        "an empty rewards list under keccak256(\"\") (B6)",
-        ab(),
-        one(),
-        |b| {
-            b.rewards.clear();
-            b.header.inner.withdrawals_root = Some(keccak256([]));
-        },
-        None,
-    ));
     // block_size
     out.push(vm(
         "accept_block_size_at_cap",
@@ -1506,27 +1509,54 @@ fn vectors() -> Vec<Vector> {
     for (name, description, mutate) in tx_roots {
         out.push(vm(name, description, rich(&["alice", "bob", "carol"]), two(), mutate, Some("tx_root")));
     }
-    // rewards_root
-    let rewards: [(&'static str, &'static str, fn(&mut Block)); 6] = [
-        ("refuse_rewards_root_amount", "the reward is 2 ETH, the header commits to 1 ETH", |b| b.rewards[0].1 = U256::from(2 * DEV_BLOCK_REWARD)),
-        ("refuse_rewards_root_dropped", "the body carries no reward, the header commits to one", |b| b.rewards.clear()),
-        ("refuse_rewards_root_added", "the body adds a reward to bob", |b| b.rewards.push((addr("bob"), U256::from(DEV_BLOCK_REWARD)))),
-        ("refuse_rewards_root_empty_trie_spelling", "no rewards under the empty trie root: profile 1 has one spelling, keccak256(\"\") (B6)", |b| {
+    // rewards_root (the header's commitment) and rewards_body (the body's
+    // list), both against the rewards the block pays.
+    let rewards: [(&'static str, &'static str, fn(&mut Block), &'static str); 10] = [
+        ("refuse_rewards_root_header_only", "the header's withdrawalsRoot is another hash; the body's list is the one paid", |b| {
+            b.header.inner.withdrawals_root = Some(label_hash("other-rewards-root"));
+        }, "rewards_root"),
+        ("refuse_rewards_body_amount", "the body's coinbase reward is 2 ETH; the header commits to the list paid", |b| b.rewards[0].1 = U256::from(2 * DEV_BLOCK_REWARD), "rewards_body"),
+        ("refuse_rewards_body_dropped", "the body carries no rewards; the header commits to the list paid", |b| b.rewards.clear(), "rewards_body"),
+        ("refuse_rewards_body_added", "the body adds a reward to bob; the header commits to the list paid", |b| b.rewards.push((addr("bob"), U256::from(DEV_BLOCK_REWARD))), "rewards_body"),
+        ("refuse_rewards_root_minted", "the coinbase's reward is 1,000 ETH and the header commits to that list: consistent with each other, but not what the block pays (a leader minting)", |b| {
+            b.rewards[0].1 = U256::from(1000 * DEV_BLOCK_REWARD);
+            b.header.inner.withdrawals_root = Some(n42_h2_consensus::gov5_rewards_root(b.rewards.iter().copied()));
+        }, "rewards_root"),
+        ("refuse_rewards_root_order", "the coinbase's and the faucet's rewards in the other order, the root following them", |b| {
+            b.rewards.swap(0, 1);
+            b.header.inner.withdrawals_root = Some(n42_h2_consensus::gov5_rewards_root(b.rewards.iter().copied()));
+        }, "rewards_root"),
+        ("refuse_rewards_root_none_paid", "an empty rewards list under keccak256(\"\"), consistent with itself, where the block pays 1 ETH to its coinbase and to the faucet (B6)", |b| {
+            b.rewards.clear();
+            b.header.inner.withdrawals_root = Some(keccak256([]));
+        }, "rewards_root"),
+        ("refuse_rewards_root_empty_trie_spelling", "no rewards under the empty trie root (profile 1 has one spelling, keccak256(\"\"), B6)", |b| {
             b.rewards.clear();
             b.header.inner.withdrawals_root = Some(alloy_consensus::EMPTY_ROOT_HASH);
-        }),
-        ("refuse_rewards_root_not_whole_gwei", "a reward of 1 ETH + 1 wei with a root that matches it: not a whole number of gwei, no withdrawal can pay it", |b| {
+        }, "rewards_root"),
+        ("refuse_rewards_root_not_whole_gwei", "the coinbase's reward 1 ETH + 1 wei, the root following it: not paid, and no withdrawal can pay it", |b| {
             b.rewards[0].1 = U256::from(DEV_BLOCK_REWARD + 1);
             b.header.inner.withdrawals_root = Some(n42_h2_consensus::gov5_rewards_root(b.rewards.iter().copied()));
-        }),
-        ("refuse_rewards_root_over_u64_gwei", "a reward of 2^64 gwei with a root that matches it: past a withdrawal's u64 amount", |b| {
+        }, "rewards_root"),
+        ("refuse_rewards_root_over_u64_gwei", "the coinbase's reward 2^64 gwei, the root following it: past a withdrawal's u64 amount", |b| {
             b.rewards[0].1 = U256::from(u64::MAX) * U256::from(GWEI) + U256::from(GWEI);
             b.header.inner.withdrawals_root = Some(n42_h2_consensus::gov5_rewards_root(b.rewards.iter().copied()));
-        }),
+        }, "rewards_root"),
     ];
-    for (name, description, mutate) in rewards {
-        out.push(vm(name, description, ab(), one(), mutate, Some("rewards_root")));
+    for (name, description, mutate, id) in rewards {
+        out.push(vm(name, description, ab(), one(), mutate, Some(id)));
     }
+    // No transaction-count bound: gas and bytes bound a block (B16).
+    out.push(v(
+        "accept_more_transactions_than_gas_limit_over_21000",
+        "22,858 self-transfers of 12,000 gas (EIP-2780): 274,296,000 gas, one more transaction than 480,000,000 / 21,000; no count bound applies (B16)",
+        state(&[("alice", 0, eth(100))]),
+        (0..22_858u64)
+            .map(|nonce| tx1559("alice", T1559 { nonce, to: Some(addr("alice")), gas: 12_000, value: 0, ..Default::default() }))
+            .collect(),
+        None,
+    ));
+
     // body_verifiers, body_zkproof: both MUST be empty on profile 1.
     out.push(vm(
         "refuse_body_verifiers",
@@ -1783,6 +1813,97 @@ fn vectors() -> Vec<Vector> {
     out
 }
 
+/// The largest profile-1 block the gas rules allow, recomputed from evm2's
+/// intrinsic and floor gas (the functions the reference uses), and the caps
+/// every carrier must stay above (section 9.6 of the draft).
+fn derived_block_bound() -> Value {
+    // The calldata byte value does not matter on Amsterdam (EIP-7976: four
+    // tokens a byte); 0xff is the worst case before it.
+    // The cheapest shape: a zero-value call to the sender itself (EIP-2780's
+    // base 12,000, nothing for another account or for value).
+    let with_calldata = |nonce: u64, bytes: usize, gas: u64| T1559 {
+        nonce,
+        to: Some(addr("alice")),
+        value: 0,
+        input: Bytes::from(vec![0xffu8; bytes]),
+        gas,
+        ..Default::default()
+    };
+    let largest_under = |budget: u64| {
+        let (mut lo, mut hi) = (0usize, 1usize << 22);
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if required("alice", &with_calldata(0, mid, 0)) <= budget { lo = mid } else { hi = mid }
+        }
+        lo
+    };
+    let per_tx_bytes = largest_under(EXECUTION_GAS_CAP);
+    let per_tx_gas = required("alice", &with_calldata(0, per_tx_bytes, 0));
+    let full = GAS_LIMIT / per_tx_gas;
+    let rest = GAS_LIMIT - full * per_tx_gas;
+    let last_bytes = largest_under(rest);
+    let mut txs: Vec<Bytes> =
+        (0..full).map(|nonce| tx1559("alice", with_calldata(nonce, per_tx_bytes, per_tx_gas))).collect();
+    if required("alice", &with_calldata(full, last_bytes, 0)) <= rest {
+        txs.push(tx1559("alice", with_calldata(full, last_bytes, rest)));
+    }
+    let gas: u64 = txs.iter().map(|raw| N42TxEnvelope::decode_2718_exact(raw).expect("decodes").gas_limit()).sum();
+    assert!(gas <= GAS_LIMIT);
+    let block = block_of(txs);
+    let bytes = block_bytes(&block) as u64;
+    // Gas per encoded byte of the other byte-bearing fields: the extra gas
+    // and the extra bytes one more item adds.
+    let delta = |small: T1559, large: T1559| {
+        let gas = required("alice", &large) - required("alice", &small);
+        let bytes = tx1559("alice", large).len() - tx1559("alice", small).len();
+        gas as f64 / bytes as f64
+    };
+    let item = |keys: usize| AccessListItem { address: addr("erin"), storage_keys: vec![B256::repeat_byte(7); keys] };
+    let address_gas_per_byte = delta(
+        T1559 { access_list: AccessList(vec![item(0)]), ..Default::default() },
+        T1559 { access_list: AccessList(vec![item(0), AccessListItem { address: addr("frank"), storage_keys: vec![] }]), ..Default::default() },
+    );
+    let key_gas_per_byte = delta(
+        T1559 { access_list: AccessList(vec![item(1)]), ..Default::default() },
+        T1559 { access_list: AccessList(vec![item(2)]), ..Default::default() },
+    );
+    let auth_gas = |n: u64| {
+        let raw = tx7702("bob", 0, 1_000_000, (0..n).map(|i| auth("carol", i)).collect());
+        (required_gas(&raw, addr("bob")), raw.len())
+    };
+    let ((g1, b1), (g2, b2)) = (auth_gas(1), auth_gas(2));
+    let auth_gas_per_byte = (g2 - g1) as f64 / (b2 - b1) as f64;
+    let calldata_gas_per_byte = per_tx_gas as f64 / per_tx_bytes as f64;
+    assert!(address_gas_per_byte > calldata_gas_per_byte && key_gas_per_byte > calldata_gas_per_byte && auth_gas_per_byte > calldata_gas_per_byte);
+    // Every carrier's cap must hold the bound. rs's caps on profile 1:
+    // gossip and every req/resp chunk = maxBlockBytes (`h2-net` `config.rs`
+    // `set_max_block_bytes`, `max_gossip_size`, `max_block_chunk`); the
+    // Engine API request limit is reth's 128 MiB (`rpc-builder` `auth.rs`),
+    // which carries the transactions as hex (twice the bytes, plus framing).
+    const ENGINE_API_REQUEST: u64 = 128 << 20;
+    assert!(bytes < MAX_BLOCK_BYTES, "{bytes} bytes is past maxBlockBytes");
+    assert!(2 * bytes + (1 << 20) < ENGINE_API_REQUEST, "{bytes} bytes does not fit the Engine API request as hex");
+    let round = |x: f64| (x * 10.0).round() / 10.0;
+    json!({
+        "perTxCalldataMax": per_tx_bytes,
+        "perTxGas": per_tx_gas,
+        "fullTxs": full,
+        "lastTxCalldata": last_bytes,
+        "blockGas": gas,
+        "blockBytes": bytes,
+        "gasPerByte": {
+            "calldata": round(calldata_gas_per_byte),
+            "accessListAddress": round(address_gas_per_byte),
+            "accessListStorageKey": round(key_gas_per_byte),
+            "authorization": round(auth_gas_per_byte),
+        },
+        "rsCaps": {
+            "maxBlockBytes (B15, gossip, req/resp chunks)": MAX_BLOCK_BYTES,
+            "engineApiRequest (reth auth server, hex body)": ENGINE_API_REQUEST,
+        },
+    })
+}
+
 fn parent_json(parent: &Parent) -> Value {
     json!({
         "hash": parent.hash,
@@ -1918,6 +2039,7 @@ fn main() {
             "devBlockReward": DEV_BLOCK_REWARD.to_string(),
         },
         "fixedHashes": "the parent's hash, committee link and executed roots, the proposer (its low 20 bytes) and the mobile registry root are keccak256(\"n42-p1-includability-\" ‖ label) for the labels parent, committee-link, parent-state-root, parent-receipts-root, proposer, mobile-registry-root; the seal in the extra data is 96 zero bytes and is not checked (stage H, arguments)",
+        "derivedBlockBound": derived_block_bound(),
         "keys": keys,
         "keyDerivation": "secret = keccak256(\"n42-p1-includability-key\" ‖ utf8(label))",
         "checkOrder": CHECK_ORDER,

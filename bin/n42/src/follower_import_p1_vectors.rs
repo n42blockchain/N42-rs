@@ -60,6 +60,17 @@ const RS_DISAGREES_TODAY: &[(&str, &str)] = &[
     ("refuse_sender_with_code", "accept"),
     ("refuse_delegated_sender", "accept"),
     ("refuse_delegated_sender_second", "accept"),
+    // rs compares the body's rewards with the header's root only
+    // (block_body.rs:322-327, hotstuff_consensus.rs:693-711): it cannot tell
+    // which side is wrong, and never derives the rewards the block pays.
+    ("refuse_rewards_body_amount", "rewards_root"),
+    ("refuse_rewards_body_dropped", "rewards_root"),
+    ("refuse_rewards_body_added", "rewards_root"),
+    ("refuse_rewards_root_minted", "accept"),
+    ("refuse_rewards_root_order", "accept"),
+    ("refuse_rewards_root_none_paid", "accept"),
+    // block_body.rs:290-302 caps the count at gasLimit / 21,000.
+    ("accept_more_transactions_than_gas_limit_over_21000", "rs_tx_count_cap"),
     // block_body.rs skips the verifiers list and reads a fifth element as the
     // access list: neither is refused today.
     ("refuse_body_verifiers", "accept"),
@@ -164,6 +175,9 @@ fn rs_import_binding(vector: &Value, chain: &Value) -> Option<&'static str> {
     let body = match n42_h2_consensus::decode_raw_block_body_ref(&wire, N42HeaderProfile::Gov5H2) {
         Ok(body) => body,
         Err(BlockBodyError::RewardsRootMismatch | BlockBodyError::InvalidRewards(_)) => return Some("rewards_root"),
+        // `block_body.rs`: at most gasLimit / 21,000 transactions, a bound the
+        // rule does not have (B16; EIP-2780 transactions cost from 12,000).
+        Err(BlockBodyError::TooManyTransactions { .. }) => return Some("rs_tx_count_cap"),
         Err(_) => return Some("unmapped"),
     };
     // `validate_body_against_header` on profile 1 (B6): the rewards

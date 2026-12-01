@@ -291,6 +291,20 @@ fn main() {
         tc_ssz(&keys, &tc3_genesis),
     );
 
+    // A TC of view 0 (whose HighQC can only be the genesis QC, view 0, not
+    // below it) is refused; enter() is defined for t >= 1 only.
+    let tc0_genesis = tc(&keys, 0, &[1, 2, 3], genesis_qc());
+    let tc_view_0 = Report::signed(
+        &keys,
+        3,
+        nonce,
+        3,
+        1,
+        KIND_TC,
+        B256::ZERO,
+        tc_ssz(&keys, &tc0_genesis),
+    );
+
     // Kind 2: a CommitQC with a non-zero changes_hash (the Profile-2 case).
     let changes = keccak256(b"n42-v14-vector-changes-40");
     let commit40 = encode_h2_qc(&qc_in(
@@ -640,6 +654,7 @@ fn main() {
             "accept_genesis_qc": report_json(&keys, &genesis_reply, nonce, body_cap),
             "refuse_genesis_qc_v_m_2": report_json(&keys, &genesis_v2, nonce, body_cap),
             "accept_tc_with_genesis_high_qc": report_json(&keys, &tc_genesis_high, nonce, body_cap),
+            "refuse_tc_view_0": report_json(&keys, &tc_view_0, nonce, body_cap),
             "accept_commit_qc_with_changes_hash": report_json(&keys, &accept_commit, nonce, body_cap),
             "refuse_commit_qc_wrong_changes_hash": report_json(&keys, &wrong_changes, nonce, body_cap),
             "refuse_kind1_nonzero_changes_hash": report_json(&keys, &kind1_nonzero, nonce, body_cap),

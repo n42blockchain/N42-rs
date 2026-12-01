@@ -28,13 +28,14 @@ use alloy_eips::{
     eip7702::{Authorization, SignedAuthorization},
     Typed2718 as _,
 };
-use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use alloy_primitives::{keccak256, Address, Bloom, Bytes, Signature, TxKind, B256, U256};
+use n42_header::N42Header;
 use alloy_signer::SignerSync as _;
 use alloy_signer_local::PrivateKeySigner;
 use evm2::{SpecId, Version};
 use n42_tx_types::N42TxEnvelope;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const SCHEMA: &str = "n42-p1-includability-vectors-2";
 /// Profile 1's chain id (`crates/n42/qmdb-reth/testdata/profile1`).
@@ -45,9 +46,18 @@ const GAS_LIMIT: u64 = 480_000_000;
 const BASE_FEE: u64 = 1_000_000_000;
 const GWEI: u128 = 1_000_000_000;
 const ETH: u128 = 1_000_000_000_000_000_000;
-/// The header every vector is checked under, unless it says otherwise.
+/// The block every vector is checked as, unless it says otherwise: number 2,
+/// on the slot grid one interval after its parent.
 const NUMBER: u64 = 2;
-const TIMESTAMP: u64 = 16;
+/// Profile 1's genesis timestamp G (`n42_profile1_draft.json`).
+const GENESIS_TIME: u64 = 0x6924_0000;
+/// Profile 1's `blockIntervalMs` in whole seconds (8000 ms): B4's grid.
+const INTERVAL_SECS: u64 = 8;
+const TIMESTAMP: u64 = GENESIS_TIME + NUMBER * INTERVAL_SECS;
+/// Profile 1's `maxBlockBytes` (B15).
+const MAX_BLOCK_BYTES: u64 = 67_108_864;
+/// Profile 1's `devBlockReward`, 1 ETH.
+const DEV_BLOCK_REWARD: u128 = 1_000_000_000_000_000_000;
 /// EIP-8037's cap on a transaction's regular (execution) gas, which binds the
 /// intrinsic and floor gas on Profile 1: `MAX_TX_GAS_LIMIT_OSAKA`, 2^24.
 const EXECUTION_GAS_CAP: u64 = 1 << 24;
@@ -56,6 +66,16 @@ const DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
 
 /// The check ids in the draft's evaluation order.
 const CHECK_ORDER: &[&str] = &[
+    // Stage H: the header alone, against its parent, and bound to the body.
+    "block_size",
+    "header_form",
+    "header_link",
+    "committee_link",
+    "deferred_fields",
+    "tx_root",
+    "rewards_root",
+    "body_verifiers",
+    "body_zkproof",
     // Stage 0: the envelope, per transaction in block order.
     "tx_decode",
     "tx_type",
@@ -339,14 +359,261 @@ struct Account {
     code: Bytes,
 }
 
-struct Header {
+/// The execution fields of the block a header carries under deferred
+/// execution (depth 1: the parent's).
+#[derive(Clone)]
+struct Executed {
+    state_root: B256,
+    receipts_root: B256,
+    logs_bloom: Bloom,
+    gas_used: u64,
+    requests_hash: B256,
+}
+
+/// What a voter knows of the parent: its header's fields that the rule reads,
+/// its hash, the committee link its evidence gives, and its execution.
+#[derive(Clone)]
+struct Parent {
+    hash: B256,
     number: u64,
     timestamp: u64,
     gas_limit: u64,
+    gas_used: u64,
     base_fee: u64,
+    committee_link: B256,
+    executed: Executed,
 }
 
-const HEADER: Header = Header { number: NUMBER, timestamp: TIMESTAMP, gas_limit: GAS_LIMIT, base_fee: BASE_FEE };
+/// The block under check: its header, its body (transactions and rewards),
+/// the parent it is checked against and the size bound.
+#[derive(Clone)]
+struct Block {
+    header: N42Header,
+    parent: Parent,
+    txs: Vec<Bytes>,
+    rewards: Vec<(Address, U256)>,
+    /// gov5's `Verifiers` body element: MUST be empty on profile 1.
+    verifiers: Vec<Bytes>,
+    /// gov5's free-form `zkproof` body element: MUST be empty on profile 1.
+    zkproof: Bytes,
+    max_block_bytes: u64,
+}
+
+/// `keccak256("n42-p1-includability-" ‖ label)`: the fixed hashes the
+/// vectors' parent and header carry where no computation decides them.
+fn label_hash(label: &str) -> B256 {
+    keccak256(format!("n42-p1-includability-{label}"))
+}
+
+fn proposer() -> Address {
+    Address::from_word(label_hash("proposer"))
+}
+
+fn parent() -> Parent {
+    Parent {
+        hash: label_hash("parent"),
+        number: NUMBER - 1,
+        timestamp: TIMESTAMP - INTERVAL_SECS,
+        gas_limit: GAS_LIMIT,
+        // At the target: the base fee stays 1 gwei (B14).
+        gas_used: GAS_LIMIT / 2,
+        base_fee: BASE_FEE,
+        committee_link: label_hash("committee-link"),
+        executed: Executed {
+            state_root: label_hash("parent-state-root"),
+            receipts_root: label_hash("parent-receipts-root"),
+            logs_bloom: Bloom::ZERO,
+            gas_used: 21_000,
+            requests_hash: alloy_eips::eip7685::EMPTY_REQUESTS_HASH,
+        },
+    }
+}
+
+/// The ordered trie root of the transactions' EIP-2718 bytes, whatever they
+/// decode to.
+fn tx_root(txs: &[Bytes]) -> B256 {
+    alloy_trie::root::ordered_trie_root_with_encoder(txs, |tx, out| out.extend_from_slice(tx))
+}
+
+/// B1's extra data: `"N42H" ‖ view u64 LE ‖ QC (absent) ‖ seal (96 bytes)`.
+/// The seal is zeros: verifying it needs the proposer schedule and is not
+/// part of the rule (section "Stage H").
+fn extra(view: u64) -> Bytes {
+    let mut out = b"N42H".to_vec();
+    out.extend_from_slice(&view.to_le_bytes());
+    out.extend_from_slice(&[0u8; 96]);
+    out.into()
+}
+
+/// The consistent block of `txs`: every header field what the rule expects.
+fn block_of(txs: Vec<Bytes>) -> Block {
+    let parent = parent();
+    let rewards = vec![(proposer(), U256::from(DEV_BLOCK_REWARD))];
+    let inner = alloy_consensus::Header {
+        parent_hash: parent.hash,
+        ommers_hash: B256::ZERO,
+        beneficiary: proposer(),
+        state_root: parent.executed.state_root,
+        transactions_root: tx_root(&txs),
+        receipts_root: parent.executed.receipts_root,
+        logs_bloom: parent.executed.logs_bloom,
+        difficulty: U256::ZERO,
+        number: NUMBER,
+        gas_limit: GAS_LIMIT,
+        gas_used: parent.executed.gas_used,
+        timestamp: TIMESTAMP,
+        extra_data: extra(NUMBER),
+        mix_hash: B256::ZERO,
+        nonce: Default::default(),
+        base_fee_per_gas: Some(BASE_FEE),
+        withdrawals_root: Some(n42_h2_consensus::gov5_rewards_root(rewards.iter().copied())),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        parent_beacon_block_root: Some(parent.committee_link),
+        requests_hash: Some(parent.executed.requests_hash),
+        block_access_list_hash: None,
+        slot_number: Some(NUMBER),
+    };
+    let header = N42Header::new(inner, Some(label_hash("mobile-registry-root")));
+    Block { header, parent, txs, rewards, verifiers: Vec::new(), zkproof: Bytes::new(), max_block_bytes: MAX_BLOCK_BYTES }
+}
+
+/// The block on the wire: the RLP list `[header, txs, verifiers, rewards]`,
+/// with the zkproof as a fifth element when it is not empty (section
+/// "Stage H"). An empty verifiers list and no fifth element is exactly what
+/// `n42_h2_consensus::encode_block_rlp_raw` writes.
+fn wire_block(block: &Block) -> Vec<u8> {
+    use alloy_rlp::Encodable as _;
+    fn list(items: &[Vec<u8>]) -> Vec<u8> {
+        let payload = items.concat();
+        let mut out = Vec::new();
+        alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+        out.extend_from_slice(&payload);
+        out
+    }
+    let string = |bytes: &[u8]| {
+        let mut out = Vec::new();
+        bytes.encode(&mut out);
+        out
+    };
+    let mut header = Vec::new();
+    block.header.encode(&mut header);
+    let txs: Vec<Vec<u8>> = block.txs.iter().map(|tx| string(tx)).collect();
+    let verifiers: Vec<Vec<u8>> = block.verifiers.iter().map(|v| string(v)).collect();
+    let rewards: Vec<Vec<u8>> = block
+        .rewards
+        .iter()
+        .map(|(address, amount)| {
+            let mut a = Vec::new();
+            address.encode(&mut a);
+            let mut m = Vec::new();
+            amount.encode(&mut m);
+            list(&[a, m])
+        })
+        .collect();
+    let mut items = vec![header, list(&txs), list(&verifiers), list(&rewards)];
+    if !block.zkproof.is_empty() {
+        items.push(string(&block.zkproof));
+    }
+    list(&items)
+}
+
+/// The block's size: its wire bytes (B15).
+fn block_bytes(block: &Block) -> usize {
+    let wire = wire_block(block);
+    if block.verifiers.is_empty() && block.zkproof.is_empty() {
+        debug_assert_eq!(
+            wire,
+            n42_h2_consensus::encode_block_rlp_raw(&block.header, &block.txs, &block.rewards, None),
+            "rs's encoder"
+        );
+    }
+    wire.len()
+}
+
+/// Stage H: the header alone (`header_form`), against the parent
+/// (`header_link`, `committee_link`, `deferred_fields`), and bound to the
+/// body (`block_size`, `tx_root`, `rewards_root`).
+fn binding_check(block: &Block) -> Result<(), Refusal> {
+    let found = binding_violations(block);
+    match CHECK_ORDER.iter().find(|id| found.contains(*id)) {
+        Some(id) => refuse(id, None),
+        None => Ok(()),
+    }
+}
+
+/// Every stage-H condition `block` violates.
+fn binding_violations(block: &Block) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    let (header, parent) = (&block.header, &block.parent);
+    if block_bytes(block) as u64 > block.max_block_bytes {
+        out.insert("block_size");
+    }
+    let extra = &header.extra_data;
+    let extra_ok = extra.len() >= 4 + 8 + 96 && extra.len() <= 4096 && extra[..4] == *b"N42H";
+    let form_ok = extra_ok
+        && header.ommers_hash == B256::ZERO
+        && header.difficulty.is_zero()
+        && header.nonce.is_zero()
+        && header.mix_hash == B256::ZERO
+        && header.gas_limit == GAS_LIMIT
+        && header.withdrawals_root.is_some()
+        && header.parent_beacon_block_root.is_some()
+        && header.requests_hash.is_some()
+        && header.blob_gas_used == Some(0)
+        && header.excess_blob_gas == Some(0)
+        && header.block_access_list_hash.is_none()
+        && header.slot_number == Some(header.number)
+        && header.mobile_registry_root.is_some();
+    if !form_ok {
+        out.insert("header_form");
+    }
+    let base_fee = alloy_eips::calc_next_block_base_fee(
+        parent.gas_used,
+        parent.gas_limit,
+        parent.base_fee,
+        alloy_eips::eip1559::BaseFeeParams::ethereum(),
+    );
+    let on_grid = header.timestamp >= GENESIS_TIME && (header.timestamp - GENESIS_TIME) % INTERVAL_SECS == 0;
+    if header.parent_hash != parent.hash
+        || header.number != parent.number + 1
+        || !on_grid
+        || header.timestamp < parent.timestamp + INTERVAL_SECS
+        || header.base_fee_per_gas != Some(base_fee)
+    {
+        out.insert("header_link");
+    }
+    if header.parent_beacon_block_root != Some(parent.committee_link) {
+        out.insert("committee_link");
+    }
+    let executed = &parent.executed;
+    if header.state_root != executed.state_root
+        || header.receipts_root != executed.receipts_root
+        || header.logs_bloom != executed.logs_bloom
+        || header.gas_used != executed.gas_used
+        || header.gas_used > parent.gas_limit
+        || header.requests_hash != Some(executed.requests_hash)
+    {
+        out.insert("deferred_fields");
+    }
+    if header.transactions_root != tx_root(&block.txs) {
+        out.insert("tx_root");
+    }
+    let gwei = U256::from(GWEI);
+    let rewards_ok = block.rewards.iter().all(|(_, amount)| {
+        (*amount % gwei).is_zero() && *amount / gwei <= U256::from(u64::MAX)
+    }) && header.withdrawals_root == Some(n42_h2_consensus::gov5_rewards_root(block.rewards.iter().copied()));
+    if !rewards_ok {
+        out.insert("rewards_root");
+    }
+    if !block.verifiers.is_empty() {
+        out.insert("body_verifiers");
+    }
+    if !block.zkproof.is_empty() {
+        out.insert("body_zkproof");
+    }
+    out
+}
 
 /// A refusal: the check id and the block position it was found at (`None`
 /// for a block-level check).
@@ -361,7 +628,10 @@ fn refuse(check: &'static str, index: Option<usize>) -> Result<(), Refusal> {
 }
 
 /// The draft's rule, in its evaluation order (section "Evaluation order").
-fn reference_check(header: &Header, state: &BTreeMap<Address, Account>, raws: &[Bytes]) -> Result<(), Refusal> {
+fn reference_check(block: &Block, state: &BTreeMap<Address, Account>) -> Result<(), Refusal> {
+    binding_check(block)?;
+    let header = &block.header;
+    let raws = &block.txs;
     let version = version();
 
     // Stage 0: the envelope.
@@ -391,7 +661,7 @@ fn reference_check(header: &Header, state: &BTreeMap<Address, Account>, raws: &[
         if tx.max_priority_fee_per_gas().is_some_and(|tip| tip > cap) {
             return refuse("priority_fee_above_fee_cap", Some(index));
         }
-        if cap < u128::from(header.base_fee) {
+        if cap < u128::from(header.base_fee_per_gas.unwrap_or_default()) {
             return refuse("fee_cap_below_base_fee", Some(index));
         }
         if tx.authorization_list().is_some_and(<[SignedAuthorization]>::is_empty) {
@@ -425,7 +695,7 @@ fn reference_check(header: &Header, state: &BTreeMap<Address, Account>, raws: &[
     let sender_set: HashSet<Address> = senders.iter().copied().collect();
     for (index, tx) in txs.iter().enumerate() {
         for authorization in tx.authorization_list().unwrap_or_default() {
-            if let Ok(authority) = authorization.recover_authority()
+            if let Some(authority) = recovers(authorization)
                 && sender_set.contains(&authority)
             {
                 return refuse("authority_is_sender", Some(index));
@@ -458,14 +728,7 @@ fn reference_check(header: &Header, state: &BTreeMap<Address, Account>, raws: &[
     // no balance covers.
     let mut cost: Vec<(Address, usize, Option<U256>)> = Vec::new();
     for (index, (tx, sender)) in txs.iter().zip(&senders).enumerate() {
-        let worst = U256::from(tx.gas_limit())
-            .checked_mul(U256::from(tx.max_fee_per_gas()))
-            .and_then(|gas| gas.checked_add(tx.value()))
-            .and_then(|sum| {
-                U256::from(tx.blob_gas_used().unwrap_or(0))
-                    .checked_mul(U256::from(tx.max_fee_per_blob_gas().unwrap_or(0)))
-                    .and_then(|blob| sum.checked_add(blob))
-            });
+        let worst = worst_case(tx);
         match cost.iter_mut().find(|(held, _, _)| held == sender) {
             Some((_, _, total)) => *total = total.and_then(|total| worst.and_then(|worst| total.checked_add(worst))),
             None => cost.push((*sender, index, worst)),
@@ -480,6 +743,148 @@ fn reference_check(header: &Header, state: &BTreeMap<Address, Account>, raws: &[
     Ok(())
 }
 
+/// A transaction's worst-case cost, `None` past 2^256 - 1.
+fn worst_case(tx: &N42TxEnvelope) -> Option<U256> {
+    U256::from(tx.gas_limit())
+        .checked_mul(U256::from(tx.max_fee_per_gas()))
+        .and_then(|gas| gas.checked_add(tx.value()))
+        .and_then(|sum| {
+            U256::from(tx.blob_gas_used().unwrap_or(0))
+                .checked_mul(U256::from(tx.max_fee_per_blob_gas().unwrap_or(0)))
+                .and_then(|blob| sum.checked_add(blob))
+        })
+}
+
+/// F3: the authority an authorization recovers to under EIP-7702's bounds
+/// (y-parity 0 or 1, 0 < r < n, 0 < s <= n/2, ecrecover succeeds).
+fn recovers(authorization: &SignedAuthorization) -> Option<Address> {
+    let (r, s) = (authorization.r(), authorization.s());
+    let bounded = authorization.y_parity() <= 1
+        && !r.is_zero()
+        && r < SECP256K1_N
+        && !s.is_zero()
+        && s <= SECP256K1_N >> 1;
+    if !bounded {
+        return None;
+    }
+    authorization.recover_authority().ok()
+}
+
+/// Every condition of the rule the block violates, whatever the order: the
+/// ids a conforming check may report ("the outcome binds", section 3.3).
+/// A transaction that fails stage 0 takes no part in the later stages (no
+/// client evaluates a transaction it could not decode, type or recover);
+/// every other condition is evaluated on its own.
+fn violations(block: &Block, state: &BTreeMap<Address, Account>) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    let header = &block.header;
+    // Stage H, each condition on its own.
+    out.extend(binding_violations(block));
+
+    let version = version();
+    let mut txs = Vec::new();
+    let mut senders = Vec::new();
+    for raw in &block.txs {
+        let Ok(tx) = N42TxEnvelope::decode_2718_exact(raw) else {
+            out.insert("tx_decode");
+            // An unknown type byte may be reported as either (ruling 2).
+            if raw.first().is_some_and(|byte| *byte < 0x7f && ![0, 1, 2, 3, 4].contains(byte)) {
+                out.insert("tx_type");
+            }
+            continue;
+        };
+        let mut passes = true;
+        if tx.is_eip4844() || matches!(tx, N42TxEnvelope::AltSig(_)) {
+            out.insert("tx_type");
+            if matches!(tx, N42TxEnvelope::AltSig(_)) {
+                // A client without the 0x50 codec cannot decode it.
+                out.insert("tx_decode");
+            }
+            passes = false;
+        }
+        if tx.chain_id() != Some(CHAIN_ID) {
+            out.insert("chain_id");
+            passes = false;
+        }
+        let sender = tx.recover_signer();
+        if sender.is_err() {
+            out.insert("signature");
+            passes = false;
+        }
+        if let (true, Ok(sender)) = (passes, sender) {
+            txs.push(tx);
+            senders.push(sender);
+        }
+    }
+    for (tx, sender) in txs.iter().zip(&senders) {
+        let cap = tx.max_fee_per_gas();
+        if tx.max_priority_fee_per_gas().is_some_and(|tip| tip > cap) {
+            out.insert("priority_fee_above_fee_cap");
+        }
+        if cap < u128::from(header.base_fee_per_gas.unwrap_or_default()) {
+            out.insert("fee_cap_below_base_fee");
+        }
+        if tx.authorization_list().is_some_and(<[SignedAuthorization]>::is_empty) {
+            out.insert("empty_authorization_list");
+        }
+        if tx.kind().is_create() && tx.input().len() > version.max_initcode_size {
+            out.insert("initcode_size");
+        }
+        if tx.nonce() == u64::MAX {
+            out.insert("nonce_max");
+        }
+        let (intrinsic, floor) = intrinsic_and_floor(tx, *sender);
+        if tx.gas_limit() < intrinsic {
+            out.insert("intrinsic_gas");
+        }
+        if tx.gas_limit() < floor {
+            out.insert("floor_gas");
+        }
+        if intrinsic.max(floor) > EXECUTION_GAS_CAP {
+            out.insert("execution_gas_cap");
+        }
+    }
+    let declared: u128 = txs.iter().map(|tx| u128::from(tx.gas_limit())).sum();
+    if declared > u128::from(header.gas_limit) {
+        out.insert("block_gas");
+    }
+    let sender_set: HashSet<Address> = senders.iter().copied().collect();
+    for tx in &txs {
+        for authorization in tx.authorization_list().unwrap_or_default() {
+            if recovers(authorization).is_some_and(|authority| sender_set.contains(&authority)) {
+                out.insert("authority_is_sender");
+            }
+        }
+    }
+    let mut next_nonce: HashMap<Address, u64> = HashMap::new();
+    for (tx, sender) in txs.iter().zip(&senders) {
+        let account = state.get(sender).cloned().unwrap_or_default();
+        let expected = *next_nonce.entry(*sender).or_insert_with(|| {
+            if !account.code.is_empty() {
+                out.insert("sender_code");
+            }
+            account.nonce
+        });
+        if tx.nonce() != expected {
+            out.insert("nonce");
+        }
+        next_nonce.insert(*sender, expected.saturating_add(1));
+    }
+    let mut cost: BTreeMap<Address, Option<U256>> = BTreeMap::new();
+    for (tx, sender) in txs.iter().zip(&senders) {
+        let worst = worst_case(tx);
+        let total = cost.entry(*sender).or_insert(Some(U256::ZERO));
+        *total = total.and_then(|total| worst.and_then(|worst| total.checked_add(worst)));
+    }
+    for (sender, total) in cost {
+        let balance = state.get(&sender).map_or(U256::ZERO, |account| account.balance);
+        if total.is_none_or(|total| total > balance) {
+            out.insert("balance");
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Vectors
 // ---------------------------------------------------------------------------
@@ -488,8 +893,7 @@ struct Vector {
     name: &'static str,
     description: &'static str,
     state: BTreeMap<Address, Account>,
-    header: Header,
-    txs: Vec<Bytes>,
+    block: Block,
     /// The expected result, written by hand: `None` accept, else the check id.
     expect: Option<&'static str>,
 }
@@ -512,7 +916,21 @@ fn cost(gas: u64, value: u128) -> U256 {
 }
 
 fn v(name: &'static str, description: &'static str, state: BTreeMap<Address, Account>, txs: Vec<Bytes>, expect: Option<&'static str>) -> Vector {
-    Vector { name, description, state, header: HEADER, txs, expect }
+    Vector { name, description, state, block: block_of(txs), expect }
+}
+
+/// [`v`] with the consistent block changed by `mutate`.
+fn vm(
+    name: &'static str,
+    description: &'static str,
+    state: BTreeMap<Address, Account>,
+    txs: Vec<Bytes>,
+    mutate: impl FnOnce(&mut Block),
+    expect: Option<&'static str>,
+) -> Vector {
+    let mut block = block_of(txs);
+    mutate(&mut block);
+    Vector { name, description, state, block, expect }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -558,6 +976,17 @@ fn vectors() -> Vec<Vector> {
         rich(&["alice"]),
         vec![altsig_tx()],
         Some("tx_type"),
+    ));
+    out.push(v(
+        "refuse_tx_unknown_type_byte",
+        "type byte 0x05 followed by a type-2 payload: no client decodes it; tx_decode or tx_type",
+        rich(&["alice"]),
+        vec![{
+            let mut raw = tx1559("alice", T1559::default()).to_vec();
+            raw[0] = 0x05;
+            raw.into()
+        }],
+        Some("tx_decode"),
     ));
     out.push(v(
         "refuse_chain_id",
@@ -964,6 +1393,179 @@ fn vectors() -> Vec<Vector> {
         None,
     ));
 
+    // --- Stage H: the header and its binding to the body ---
+    let one = || vec![tx1559("alice", T1559::default())];
+    let two = || vec![tx1559("alice", T1559::default()), tx1559("bob", T1559::default())];
+    let ab = || rich(&["alice", "bob"]);
+    out.push(v("accept_binding_consistent", "the baseline block of two transfers: every header field as the rule expects", ab(), two(), None));
+    out.push(v("accept_binding_empty_block", "no transactions: the transactions root is the empty trie root", ab(), vec![], None));
+    out.push(vm(
+        "accept_binding_no_rewards",
+        "an empty rewards list under keccak256(\"\") (B6)",
+        ab(),
+        one(),
+        |b| {
+            b.rewards.clear();
+            b.header.inner.withdrawals_root = Some(keccak256([]));
+        },
+        None,
+    ));
+    // block_size
+    out.push(vm(
+        "accept_block_size_at_cap",
+        "maxBlockBytes set to the block's own size (a small cap keeps the file small; the rule is the same at 64 MiB)",
+        ab(),
+        two(),
+        |b| b.max_block_bytes = block_bytes(b) as u64,
+        None,
+    ));
+    out.push(vm(
+        "refuse_block_size_one_over",
+        "maxBlockBytes one byte under the block's size",
+        ab(),
+        two(),
+        |b| b.max_block_bytes = block_bytes(b) as u64 - 1,
+        Some("block_size"),
+    ));
+    // header_form
+    let forms: [(&'static str, &'static str, fn(&mut Block)); 11] = [
+        ("refuse_header_form_ommers_hash_empty_list", "ommersHash is the empty-list hash, not zero (B3)", |b| {
+            b.header.inner.ommers_hash = alloy_consensus::EMPTY_OMMER_ROOT_HASH;
+        }),
+        ("refuse_header_form_difficulty", "difficulty 1 (B3)", |b| b.header.inner.difficulty = U256::from(1)),
+        ("refuse_header_form_gas_limit", "gasLimit 480,000,001 (A23)", |b| b.header.inner.gas_limit = GAS_LIMIT + 1),
+        ("refuse_header_form_blob_gas_used", "blobGasUsed 131072 (B9)", |b| b.header.inner.blob_gas_used = Some(131_072)),
+        ("refuse_header_form_excess_blob_gas", "excessBlobGas 1 (B9)", |b| b.header.inner.excess_blob_gas = Some(1)),
+        ("refuse_header_form_access_list_hash", "element 22 present (B12)", |b| {
+            b.header.inner.block_access_list_hash = Some(label_hash("bal"));
+        }),
+        ("refuse_header_form_slot_number", "slotNumber 3 at number 2 (B10)", |b| b.header.inner.slot_number = Some(NUMBER + 1)),
+        ("refuse_header_form_no_registry_root", "mobileRegistryRoot absent (B11)", |b| b.header.mobile_registry_root = None),
+        ("refuse_header_form_no_requests_hash", "requestsHash absent (B8)", |b| b.header.inner.requests_hash = None),
+        ("refuse_header_form_no_withdrawals_root", "withdrawalsRoot absent (B6)", |b| b.header.inner.withdrawals_root = None),
+        ("refuse_header_form_legacy_extra", "extra data without the 96-byte seal (B1)", |b| {
+            b.header.inner.extra_data = Bytes::from([&b"N42H"[..], &NUMBER.to_le_bytes()].concat());
+        }),
+    ];
+    for (name, description, mutate) in forms {
+        out.push(vm(name, description, ab(), one(), mutate, Some("header_form")));
+    }
+    // header_link
+    let links: [(&'static str, &'static str, fn(&mut Block)); 5] = [
+        ("refuse_header_link_parent_hash", "parentHash is not the parent's hash", |b| b.header.inner.parent_hash = label_hash("other-parent")),
+        ("refuse_header_link_number", "number 3 over a parent at 1 (slotNumber follows)", |b| {
+            b.header.inner.number = NUMBER + 1;
+            b.header.inner.slot_number = Some(NUMBER + 1);
+        }),
+        ("refuse_header_link_timestamp_same_slot", "timestamp equal to the parent's (B4: at least one interval later)", |b| {
+            b.header.inner.timestamp = b.parent.timestamp;
+        }),
+        ("refuse_header_link_timestamp_off_grid", "timestamp one second past the slot boundary (B4)", |b| b.header.inner.timestamp += 1),
+        ("refuse_header_link_base_fee", "base fee 2 gwei where EIP-1559 from the parent gives 1 gwei (B14)", |b| {
+            b.header.inner.base_fee_per_gas = Some(2 * BASE_FEE);
+        }),
+    ];
+    for (name, description, mutate) in links {
+        out.push(vm(name, description, ab(), one(), mutate, Some("header_link")));
+    }
+    // committee_link
+    out.push(vm(
+        "refuse_committee_link",
+        "parentBeaconRoot is not the parent's committee link (B5)",
+        ab(),
+        one(),
+        |b| b.header.inner.parent_beacon_block_root = Some(label_hash("other-committee-link")),
+        Some("committee_link"),
+    ));
+    // deferred_fields
+    let deferred: [(&'static str, &'static str, fn(&mut Block)); 5] = [
+        ("refuse_deferred_state_root", "stateRoot is not the parent's post-state root", |b| b.header.inner.state_root = label_hash("other-state-root")),
+        ("refuse_deferred_receipts_root", "receiptsRoot is not the parent's", |b| b.header.inner.receipts_root = label_hash("other-receipts-root")),
+        ("refuse_deferred_logs_bloom", "logsBloom is not the parent's", |b| b.header.inner.logs_bloom = Bloom::repeat_byte(0x01)),
+        ("refuse_deferred_gas_used", "gasUsed is not the parent's", |b| b.header.inner.gas_used += 1),
+        ("refuse_deferred_requests_hash", "requestsHash is not the parent's execution's (AM25)", |b| {
+            b.header.inner.requests_hash = Some(label_hash("other-requests-hash"));
+        }),
+    ];
+    for (name, description, mutate) in deferred {
+        out.push(vm(name, description, ab(), one(), mutate, Some("deferred_fields")));
+    }
+    // tx_root
+    let tx_roots: [(&'static str, &'static str, fn(&mut Block)); 4] = [
+        ("refuse_tx_root_dropped_tx", "the header commits to two transfers, the body carries the first", |b| {
+            b.txs.truncate(1);
+        }),
+        ("refuse_tx_root_added_tx", "the header commits to two transfers, the body adds a third", |b| {
+            b.txs.push(tx1559("alice", T1559 { nonce: 1, ..Default::default() }));
+        }),
+        ("refuse_tx_root_reordered", "the body carries the two transfers in the other order", |b| b.txs.swap(0, 1)),
+        ("refuse_tx_root_swapped_body", "a passing body under a header that commits to a different one: the header is the two transfers', the body is carol's", |b| {
+            b.txs = vec![tx1559("carol", T1559::default())];
+        }),
+    ];
+    for (name, description, mutate) in tx_roots {
+        out.push(vm(name, description, rich(&["alice", "bob", "carol"]), two(), mutate, Some("tx_root")));
+    }
+    // rewards_root
+    let rewards: [(&'static str, &'static str, fn(&mut Block)); 6] = [
+        ("refuse_rewards_root_amount", "the reward is 2 ETH, the header commits to 1 ETH", |b| b.rewards[0].1 = U256::from(2 * DEV_BLOCK_REWARD)),
+        ("refuse_rewards_root_dropped", "the body carries no reward, the header commits to one", |b| b.rewards.clear()),
+        ("refuse_rewards_root_added", "the body adds a reward to bob", |b| b.rewards.push((addr("bob"), U256::from(DEV_BLOCK_REWARD)))),
+        ("refuse_rewards_root_empty_trie_spelling", "no rewards under the empty trie root: profile 1 has one spelling, keccak256(\"\") (B6)", |b| {
+            b.rewards.clear();
+            b.header.inner.withdrawals_root = Some(alloy_consensus::EMPTY_ROOT_HASH);
+        }),
+        ("refuse_rewards_root_not_whole_gwei", "a reward of 1 ETH + 1 wei with a root that matches it: not a whole number of gwei, no withdrawal can pay it", |b| {
+            b.rewards[0].1 = U256::from(DEV_BLOCK_REWARD + 1);
+            b.header.inner.withdrawals_root = Some(n42_h2_consensus::gov5_rewards_root(b.rewards.iter().copied()));
+        }),
+        ("refuse_rewards_root_over_u64_gwei", "a reward of 2^64 gwei with a root that matches it: past a withdrawal's u64 amount", |b| {
+            b.rewards[0].1 = U256::from(u64::MAX) * U256::from(GWEI) + U256::from(GWEI);
+            b.header.inner.withdrawals_root = Some(n42_h2_consensus::gov5_rewards_root(b.rewards.iter().copied()));
+        }),
+    ];
+    for (name, description, mutate) in rewards {
+        out.push(vm(name, description, ab(), one(), mutate, Some("rewards_root")));
+    }
+    // body_verifiers, body_zkproof: both MUST be empty on profile 1.
+    out.push(vm(
+        "refuse_body_verifiers",
+        "the body's verifiers list carries one 48-byte entry (a BLS public key's length); no header field binds it",
+        ab(),
+        one(),
+        |b| b.verifiers = vec![Bytes::from(vec![0x11u8; 48])],
+        Some("body_verifiers"),
+    ));
+    out.push(vm(
+        "refuse_body_zkproof",
+        "the body carries a 4-byte zkproof; no header field binds it",
+        ab(),
+        one(),
+        |b| b.zkproof = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+        Some("body_zkproof"),
+    ));
+
+    // Stage H before stage 0, and the header before the body.
+    out.push(vm(
+        "order_binding_before_envelope",
+        "the body differs from the header's commitment and its transaction carries the wrong chain id: tx_root",
+        ab(),
+        one(),
+        |b| b.txs = vec![tx1559("alice", T1559 { chain_id: CHAIN_ID + 1, ..Default::default() })],
+        Some("tx_root"),
+    ));
+    out.push(vm(
+        "order_header_before_body",
+        "a wrong parent hash and a dropped transaction: header_link",
+        ab(),
+        two(),
+        |b| {
+            b.header.inner.parent_hash = label_hash("other-parent");
+            b.txs.truncate(1);
+        },
+        Some("header_link"),
+    ));
+
     // --- F3: what "recovers" means for an authorization (EIP-7702 bounds) ---
     out.push(v(
         "accept_high_s_authorization_of_a_sender",
@@ -1181,6 +1783,36 @@ fn vectors() -> Vec<Vector> {
     out
 }
 
+fn parent_json(parent: &Parent) -> Value {
+    json!({
+        "hash": parent.hash,
+        "number": parent.number,
+        "timestamp": parent.timestamp,
+        "gasLimit": parent.gas_limit,
+        "gasUsed": parent.gas_used,
+        "baseFeePerGas": parent.base_fee,
+        "committeeLink": parent.committee_link,
+        "executed": {
+            "stateRoot": parent.executed.state_root,
+            "receiptsRoot": parent.executed.receipts_root,
+            "logsBloom": parent.executed.logs_bloom,
+            "gasUsed": parent.executed.gas_used,
+            "requestsHash": parent.executed.requests_hash,
+        },
+    })
+}
+
+/// The header's fields (alloy's JSON names), its RLP and its hash.
+fn header_json(header: &N42Header) -> Value {
+    use alloy_rlp::Encodable as _;
+    let mut fields = serde_json::to_value(header).expect("header json");
+    let mut rlp = Vec::new();
+    header.encode(&mut rlp);
+    fields["rlp"] = Value::String(hex(&rlp));
+    fields["hash"] = Value::String(format!("{:#x}", keccak256(&rlp)));
+    fields
+}
+
 fn hex(bytes: &[u8]) -> String {
     format!("0x{}", alloy_primitives::hex::encode(bytes))
 }
@@ -1204,7 +1836,7 @@ fn main() {
     let mut ids_seen: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for vector in vectors() {
         assert!(names.insert(vector.name), "duplicate vector {}", vector.name);
-        let computed = reference_check(&vector.header, &vector.state, &vector.txs);
+        let computed = reference_check(&vector.block, &vector.state);
         let computed_id = computed.as_ref().err().map(|refusal| refusal.check);
         assert_eq!(computed_id, vector.expect, "{}: the reference disagrees with the hand-written expectation", vector.name);
         assert!(
@@ -1212,9 +1844,18 @@ fn main() {
             "{}: unknown check id",
             vector.name
         );
+        // The outcome binds: the ordered reference's id is one the block
+        // really violates, and a block that violates nothing is accepted.
+        let found = violations(&vector.block, &vector.state);
+        match &computed {
+            Ok(()) => assert!(found.is_empty(), "{}: accepted, yet violates {found:?}", vector.name),
+            Err(refusal) => assert!(found.contains(refusal.check), "{}: {} is not among {found:?}", vector.name, refusal.check),
+        }
+        let acceptable: Vec<&str> = CHECK_ORDER.iter().copied().filter(|id| found.contains(id)).collect();
+        let check = if acceptable.len() == 1 { json!(acceptable[0]) } else { json!(acceptable) };
         let expected = match &computed {
             Ok(()) => json!({"result": "accept"}),
-            Err(refusal) => json!({"result": "refuse", "check": refusal.check, "index": refusal.index}),
+            Err(refusal) => json!({"result": "refuse", "check": check, "orderedCheck": refusal.check, "index": refusal.index}),
         };
         if let Err(refusal) = &computed {
             ids_seen.entry(refusal.check).or_default().1 += 1;
@@ -1233,17 +1874,24 @@ fn main() {
                 )
             })
             .collect();
+        let block = &vector.block;
         entries.push(json!({
             "name": vector.name,
             "description": vector.description,
-            "header": {
-                "number": vector.header.number,
-                "timestamp": vector.header.timestamp,
-                "gasLimit": vector.header.gas_limit,
-                "baseFeePerGas": vector.header.base_fee,
+            "parent": parent_json(&block.parent),
+            "header": header_json(&block.header),
+            "body": {
+                "transactions": block.txs.iter().map(|raw| hex(raw)).collect::<Vec<_>>(),
+                "rewards": block.rewards.iter().map(|(address, amount)| json!({
+                    "address": address.to_checksum(None),
+                    "amount": quantity(*amount),
+                })).collect::<Vec<_>>(),
+                "verifiers": block.verifiers.iter().map(|raw| hex(raw)).collect::<Vec<_>>(),
+                "zkproof": hex(&block.zkproof),
             },
+            "maxBlockBytes": block.max_block_bytes,
+            "blockBytes": block_bytes(block),
             "parentState": state,
-            "transactions": vector.txs.iter().map(|raw| hex(raw)).collect::<Vec<_>>(),
             "expected": expected,
         }));
     }
@@ -1262,11 +1910,18 @@ fn main() {
             "maxInitcodeSize": version.max_initcode_size,
             "executionGasCap": EXECUTION_GAS_CAP,
             "altSigTx": false,
+            "gasLimit": GAS_LIMIT,
+            "genesisTimestamp": GENESIS_TIME,
+            "blockIntervalMs": INTERVAL_SECS * 1000,
+            "maxBlockBytes": MAX_BLOCK_BYTES,
+            "deferredExecutionDepth": 1,
+            "devBlockReward": DEV_BLOCK_REWARD.to_string(),
         },
+        "fixedHashes": "the parent's hash, committee link and executed roots, the proposer (its low 20 bytes) and the mobile registry root are keccak256(\"n42-p1-includability-\" ‖ label) for the labels parent, committee-link, parent-state-root, parent-receipts-root, proposer, mobile-registry-root; the seal in the extra data is 96 zero bytes and is not checked (stage H, arguments)",
         "keys": keys,
         "keyDerivation": "secret = keccak256(\"n42-p1-includability-key\" ‖ utf8(label))",
         "checkOrder": CHECK_ORDER,
-        "compare": "per vector: the result (accept / refuse) and, for a refusal, the check id; `index` (the block position the reference found it at, null for a block-level check) is informative",
+        "compare": "per vector: the result (accept / refuse) and, for a refusal, the check id: `check` is the id, or the array of every id the block violates (the outcome binds: a conforming check reports one of them); `orderedCheck` (the id section 3.3 order gives) and `index` (where the reference found it, null for a block-level check) are informative",
         "vectors": entries,
     });
     println!("{}", serde_json::to_string_pretty(&file).expect("json"));

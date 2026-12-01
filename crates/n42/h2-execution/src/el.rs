@@ -388,6 +388,15 @@ pub trait ExecutionLayer: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The first block with a body and receipts (CP1 section 7,
+    /// `n42_lowestAvailableBlock`): H+1 on an execution layer initialised from
+    /// a state snapshot at H, 0 on one synced from genesis. A peer asking for
+    /// a block below it, other than the genesis, is answered as for an unknown
+    /// block: what the layer holds there are placeholders. The default is 0.
+    async fn lowest_available_block(&self) -> Result<u64, ElError> {
+        Ok(0)
+    }
+
     /// Canonical blocks `start..start+count` in one read, in order, ending at
     /// the first block not held or once `max_bytes` of block RLP is reached
     /// (the block that reaches it included). `Ok(None)` when the execution

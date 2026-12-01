@@ -876,6 +876,9 @@ pub struct EngineApiClient<T> {
     /// Whether the execution layer answers `n42Engine_importRange`, assumed
     /// until it says "method not found" or `null` once.
     range_imports: std::sync::atomic::AtomicBool,
+    /// The execution layer's `n42_lowestAvailableBlock` number, once it has
+    /// answered (fixed for its life: the snapshot it was initialised from).
+    lowest_available: std::sync::OnceLock<u64>,
     /// The loopback channel this repo's execution layer serves built blocks
     /// on as bytes (`payload_serve`), once its address has been asked for.
     raw_channel: tokio::sync::Mutex<RawChannel>,
@@ -921,6 +924,7 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
             raw_payloads: std::sync::atomic::AtomicBool::new(true),
             raw_ranges: std::sync::atomic::AtomicBool::new(true),
             range_imports: std::sync::atomic::AtomicBool::new(true),
+            lowest_available: std::sync::OnceLock::new(),
             raw_channel: tokio::sync::Mutex::new(RawChannel::default()),
             raw_import: tokio::sync::Mutex::new(RawChannel::default()),
             raw_build: tokio::sync::Mutex::new(RawChannel::default()),
@@ -1482,6 +1486,26 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
             .await
             .map_err(|e| ElError::new(e.to_string()))?;
         Ok(block.map(block_parts))
+    }
+
+    async fn lowest_available_block(&self) -> Result<u64, ElError> {
+        if let Some(number) = self.lowest_available.get() {
+            return Ok(*number);
+        }
+        let number = match self.transport.call("n42_lowestAvailableBlock", Vec::new()).await {
+            Ok(value) => {
+                let number = value.get("number").and_then(Value::as_str).ok_or_else(|| {
+                    ElError::new(format!("unusable n42_lowestAvailableBlock answer: {value}"))
+                })?;
+                let digits = number.strip_prefix("0x").unwrap_or(number);
+                u64::from_str_radix(digits, 16)
+                    .map_err(|e| ElError::new(format!("unusable n42_lowestAvailableBlock number {number}: {e}")))?
+            }
+            // An execution layer without the method holds its whole chain.
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => 0,
+            Err(err) => return Err(ElError::new(err)),
+        };
+        Ok(*self.lowest_available.get_or_init(|| number))
     }
 
     async fn blocks_by_range(&self, start: u64, count: u64, max_bytes: usize) -> Result<Option<Vec<ChainBlock>>, ElError> {

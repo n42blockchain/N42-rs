@@ -332,6 +332,57 @@ async fn a_bulk_range_read_serves_what_the_block_by_block_read_does() {
     }
 }
 
+/// CP1 section 7: below the execution layer's lowest available block (H+1
+/// on a snapshot-initialised layer, whose blocks below are placeholders) a
+/// peer's range or by-hash request is answered as for an unknown block, on
+/// both range protocols and with or without the bulk read.
+#[tokio::test]
+async fn nothing_below_the_snapshot_is_served_to_peers() {
+    use n42_h2_execution::ExecutionLayer;
+    let el = MockExecutionLayer::new();
+    let mut hashes = vec![B256::ZERO];
+    for number in 1..=6 {
+        let built = MockExecutionLayer::built_block_on(number, hashes[number as usize - 1]);
+        hashes.push(built.hash);
+        within(el.new_payload(built.execution_data)).await.expect("accepted");
+    }
+    let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(1 << 20));
+    let numbers = |rlps: &[Vec<u8>]| -> Vec<u64> {
+        rlps.iter()
+            .map(|rlp| n42_h2_consensus::decode_block_body_header(rlp, HeaderProfile::Ethereum).expect("a body").1.number)
+            .collect()
+    };
+    let v2 = |start, count| n42_h2_net::sync_v11::bodies::RangeV2Request { start, count, max_bytes: 0, flags: 0 };
+    let v2_items = |reply: &n42_h2_net::sync_v11::bodies::RangeV2Reply| match reply {
+        n42_h2_net::sync_v11::bodies::RangeV2Reply::Served { payloads, .. } => payloads.len(),
+        n42_h2_net::sync_v11::bodies::RangeV2Reply::Refused(_) => 0,
+    };
+    for bulk in [false, true] {
+        // H = 3: blocks 1..=3 are placeholders, 4 is the first served.
+        el.set_behaviour(n42_h2_execution::MockBehaviour { bulk_ranges: bulk, lowest_available: 4, ..Default::default() });
+        let ceiling = ServeCeiling::Height(6);
+        let range = |start, count| within(serve_range(&el, n42_h2_net::RangeRequest { start, count, step: 1 }, &budget, ceiling));
+        assert!(range(1, 10).await.rlps.is_empty(), "bulk {bulk}: a range starting below H+1 is unknown");
+        assert!(range(3, 10).await.rlps.is_empty(), "bulk {bulk}");
+        assert_eq!(numbers(&range(4, 10).await.rlps), vec![4, 5, 6], "bulk {bulk}");
+        let (reply, _) = within(serve_range_v2_metered(&el, v2(2, 10), &budget, ceiling, None)).await;
+        assert_eq!(v2_items(&reply), 0, "bulk {bulk}: /2 below H+1");
+        let (reply, _) = within(serve_range_v2_metered(&el, v2(4, 10), &budget, ceiling, None)).await;
+        assert_eq!(v2_items(&reply), 3, "bulk {bulk}: /2 from H+1");
+    }
+    // By hash: a block below H+1 is not here; one above is.
+    assert!(block_from_execution_layer(&el, hashes[3]).await.is_none());
+    assert!(block_from_execution_layer(&el, hashes[4]).await.is_some());
+    let txns = |hash| n42_h2_net::BlockTxnsRequest { hash, indices: Vec::new() };
+    assert!(txns_from_execution_layer(&el, &txns(hashes[2])).await.is_err());
+    assert!(txns_from_execution_layer(&el, &txns(hashes[5])).await.is_ok());
+    // A layer synced from genesis serves everything, as before.
+    el.set_behaviour(n42_h2_execution::MockBehaviour::default());
+    let served = within(serve_range(&el, n42_h2_net::RangeRequest { start: 1, count: 10, step: 1 }, &budget, ServeCeiling::Height(6))).await;
+    assert_eq!(numbers(&served.rlps), vec![1, 2, 3, 4, 5, 6]);
+    assert!(block_from_execution_layer(&el, hashes[3]).await.is_some());
+}
+
 #[test]
 fn transport_event_kinds_name_what_the_loop_logs() {
     assert_eq!(transport_event_kind(&TransportEvent::Rejected { from: None, reason: "x".into() }), "rejected");

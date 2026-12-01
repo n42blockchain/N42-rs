@@ -1,7 +1,13 @@
 # v1.4 cross-client spec: signed view reports, signed justify, failed-aggregate cache
 
-**Status: ADOPTED 2026-11-30 by n42-58 (under the owner's delegation), at `20dc9b60f`; the vectors are confirmed
-by all three clients (n42-26 `24774b6`, gov5 main `afa3357e`). Proposed by n42-rs as amendments to
+**Status: ADOPTED 2026-11-30, AMENDED 2026-12-01 (join certificate; tenure-aware enter() and floor; n42-58).** Adopted by n42-58 (under the
+owner's delegation) at `20dc9b60f`, with the vectors confirmed by all three clients (n42-26 `24774b6`, gov5 main
+`afa3357e`); the amendment (join certificate, tenure-aware enter() and floor, check ids; vectors schema 5, sha256
+`63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20`) was merged into n42-rs main on 2026-12-01 under
+n42-90's approval (the coordinator formerly n42-58). Re-checks: gov5 passes schema 4 by outcome (`feat/v14-view-report`
+`d9cfaa7b`) and schema 5 by outcome and check id (`de289c69`); n42-26 passes schema 4 by outcome (`feat/v14-items`
+`334665b`), schema 5 by check id pending; n42-rs passes schema 5 by outcome and check id (`crates/n42/h2-wire/tests/
+v14_vectors.rs`). Proposed by n42-rs as amendments to
 `docs/MIXED_PRODUCTION_STANDARD.md`. Implementation: V14-1 and V14-3 now (Profile 1); V14-2 with Profile 2. v1.4 is
 not part of the testnet cutover: it follows as an upgrade after its own mixed round.**
 Base: main `a328a0100`. Clients: gov5 (Go), n42-26 and n42-rs (Rust).
@@ -27,8 +33,68 @@ Review log:
 - gov5 re-check of `20dc9b60f` (gov5 main `afa3357e`, codec + blst): no mismatch. Caps 662 / 1,292 / 1,438; all 20
   V14-1 entries with refusals at the same checks; V14-2 kind 8, the 296-byte preimage and identical signatures; V14-3
   keys and sequence. gov5's review points are all closed. With it the adoption condition is met.
+- **Amendment 2026-12-01 (n42-58, final): join certificate.** n42-rs found V14-1's proof false for TC signers that
+  entered a view by the weak-sync join (they hold no certificate of that view, counterexample under "Join
+  certificate"). Ruled: report certificate kind 4, the JC; the invariant every signature rests on; its durability;
+  the canonical JC encoding; the weak-sync join target as a MUST (n42-26 aligns as a v1.4 item); the rollout
+  condition; a mixed-round leg with three members restarted at three different views. Vectors schema 2: every
+  earlier vector byte-identical except the size caps, `refuse_over_cap` (rebuilt at the new cap) and the reason
+  text of `refuse_unknown_kind` (same bytes; kind 4 is now the JC, so it fails at the JC decode); new file sha256
+  `d3591126...a844` (superseded by schema 3 below). **V14-2, V14-3 and the strict-decode rule are unaffected.** n42-26 input taken: its two join
+  paths install no certificate and drop the f+1 signatures on view change, and it proposes the JC journal record
+  before the Timeout record (now the durability MUST).
+- **n42-58 rulings on the amendment (on `f78904fcf`, final).** Durability stated as a MUST on what the journal holds
+  before anything signed in w is sent, with the two new records "entered by TC" and "entered by JC" (a QC entry is
+  covered by the durable lock); the invariant binds journal-less members, recorded as an erratum narrowing AM43
+  rule 3; JC.view ≤ C_max agreed as written; **one JC encoding**, the grouped form (the form byte and the
+  shorter-form rule of schema 2 dropped); the J bound defined. Vectors schema 3 (`n42-v14-draft-vectors-3`), file
+  sha256 `fd29e27de6e815491b40eec1a6462df9766b6295948c4fbda016803b56fa2a01`: kind-4 vectors regenerated,
+  `refuse_jc_non_canonical_form` dropped, `refuse_jc_views_not_ascending` and `refuse_jc_empty_group` added; against
+  schema 1 every entry is byte-identical except the size caps, `refuse_over_cap` (rebuilt at the new cap: its body
+  grew from 1,439 to 16,637 bytes) and the reason text of `refuse_unknown_kind` (same bytes, now `JC: empty group`).
+- n42-26 re-check of `fc80d6a48` (schema 3, its branch `feat/v14-items` `66b205f`): PASS. Kind 4 implemented from
+  this text, not the generator (AggregateVerify per view through its own multi-message verifier); all 30 item-1
+  entries give the expected outcome and the accepted JCs re-encode byte for byte; mutations JC.view = min (no −1)
+  and one message for all groups are caught. gov5's re-check is pending.
+- n42-26 re-check of `1071d87df` (schema 4, its `feat/v14-items` `334665b`): PASS, no disagreements. Item 1's 32 entries
+  (12 kind 4) recomputed; the tenure-8 block (3 accept, 4 refuse) through its own `view_after_tc`, refused under no
+  rotation as expected; the three responder cases (max enter, then view, then QC > TC > JC); the 16 + 10 + 50 VAT rows;
+  the property sweep with 0 violations and the t = 0 exception pinned. Mutations caught: TC enter = view + 1,
+  highest-view responder, TC > QC tie order. Its decoder maps the two new JC refusals to its own reason texts
+  (`signer out of range`, `view zero`); reason texts are informative, outcomes must match.
+- **Tenure amendment (2026-12-01, gov5's finding, n42-58 final).** On Profile 1 every client rotates on timeout
+  (A22), so a TC of view t enters `ViewAfterTimeout(t)`, up to t + tenure; "a certificate of view ≥ w − 1" and
+  `W0 + 2` hold only at tenure 1, and every engine test ran at tenure 1. Ruled: `enter(cert)` (QC c + 1, genesis
+  QC 1; TC VAT(t) for t ≥ 1; JC min(view_i)); the invariant and the journal record keep a certificate with
+  `enter() ≥ w`, the **maximal** one (ties: higher view, then QC, TC, JC); `v_m = min(view, enter)`; check 5
+  `enter(cert) ≥ v_m`; floor `VAT(N0)`; hand floors `VAT(q + 1)` (CP1, node-enforced), `VAT(L) + 1`, `VAT(F) + 1`.
+  n42-rs tried to break it and found the responder rule (gov5 point A, the same): reporting the highest **view**
+  lets a member that entered 16 by TC(9) report QC(9), enter 10 (counterexample under "Safety and liveness"); with
+  the maximal-`enter()` report the proof closes. Vectors schema 4 (`n42-v14-draft-vectors-4`), file sha256
+  `ac5172ec65773df68acd1afb1ba133c8794520b53222c0d4543dddd1dd492cc1`: every schema-3 entry byte-identical (63 of
+  63 entries by sha256 of their canonical JSON; only the schema string changed), plus gov5's `refuse_jc_view_0` and
+  `refuse_jc_signer_not_a_member`, `item1_view_report_tenure8` (tenure 8, epoch 200: rotated TC, unrotated QC,
+  epoch clamp, mid-window JC, three responder cases) and `view_after_timeout` (the 16 sync-standard tuples and two
+  tables). All three clients re-check V14-1 against schema 4 and add the VAT sweep.
+- **Check ids (n42-90, 2026-12-01, ruled).** The reason text is informative, but a refusal must be for the right
+  cause: every refuse entry carries a stable `check` id from the table in "Test vectors" (also given inline at each
+  check), each client maps its own errors to the ids in its vector test, and an entry that fails several checks lists
+  the set (four entries; table there). Vectors schema 5 (`n42-v14-draft-vectors-5`), file sha256
+  `63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20`: with `result.check` removed and the schema
+  string ignored, the file is equal to schema 4 as JSON, entry by entry (87 of 87 second-level entries; every byte
+  field, outcome, reason and derived value unchanged) apart from one new entry; 29 schema-4 refuse entries gained
+  `check` (25 tenure-1, 4 tenure-8), 25 with one id and 4 with a set. New entry (n42-90): `refuse_tc_view_0`, a TC of
+  view 0 with the genesis HighQC, check `tc_high_qc` (one id: the rs reference, gov5 and n42-26's
+  `high_qc.view >= tc.view` all fire it, and its aggregate and bound pass), with the TC-of-view-0 refusal now stated
+  at check 4. The first schema-5 file (`16a3c62d3`, without the new entry, sha256 `f6a42ad9...819b`) matched gov5 by
+  check id. n42-rs asserts the id per entry (`crates/n42/h2-wire/tests/v14_vectors.rs`); gov5 and n42-26 add the
+  mapping to theirs.
 
-**The vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
+**Schema 5 (`n42-v14-draft-vectors-5`, check ids)** adds `result.check` to every refuse entry and the entry `refuse_tc_view_0`; nothing else changes.
+**Schema 4 (`n42-v14-draft-vectors-4`, the tenure amendment)** adds the tenure-8 entries, the VAT tables and two JC
+refusals; schema-3 entries are unchanged. **Schema 3 (`n42-v14-draft-vectors-3`, the JC amendment as ruled; schema 2
+was its first draft with two JC forms)**
+adds kind 4 and its vectors and raises the size caps; all three clients re-check V14-1. Before it, **the vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
 acceptance rule changed, and ProposalV2 gained a field. The V14-3 vectors and the justify QCs of V14-2 are
 byte-identical to schema 0. gov5 and n42-26 need to re-check V14-1 and V14-2.
 
@@ -39,6 +105,7 @@ Scope: three of the items under "DEFERRED to v1.4" in `docs/MIXED_PRODUCTION_STA
 | V14-1 | Signed view report for a journal-less validator (AM43's "nonce-signed status extension", vector V14) | STATUS 853, 863-866; STANDARD AM43 rule 1 | new req/resp protocol, signing phase 7 | Profile 1, per peer (no fork) |
 | V14-2 | The proposer signs the justify (AM44 item 3's residual) | STATUS 860-862; STANDARD AM44 item 3 | message kind 8, signing phase 6 | Profile 2 only |
 | V14-3 | Cache failed aggregate checks (junk QCs above the lock) | STATUS 860-862; STANDARD AM44 item 2 | none | local rule |
+| V14-4 | Profile-1 environment allowlist (AM44's env check becomes an allowlist) | n42-58 ruling 2026-12-01, gov5 pin audit | none | Profile 1, at every start |
 
 Conventions (from the code as it is today, checked in gov5 and n42-rs):
 - `base(phase, view)` is the 56-byte H2-v4 domain: `"N42H2V4"` ‖ phase (u8) ‖ chain_id (u64 LE) ‖
@@ -79,6 +146,62 @@ cargo run -p n42-h2-wire --example v14_vectors > crates/n42/h2-wire/testdata/v14
 Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-wire/testdata/v14_draft_vectors.json`
 (deterministic: BLS signing is deterministic and the keys come from a fixed seed).
 
+**What must match (n42-90, 2026-12-01; ruled).** The `reason` text is informative only, but a refusal must be for the
+right cause. Per entry:
+- the outcome (accept or refuse) must match;
+- for a refusal, the `check` id must match: each client maps its own error to an id of the table below in its vector
+  test and asserts it (n42-26's `view zero` and `signer out of range` map to `jc_view_zero` and `jc_non_member`);
+- for an accept, the re-encoded bytes and the derived values (floor, v_m, enter) must match.
+
+`result.check` (schema 5) is on every refuse entry and nowhere else. It is a **string** when the input fails exactly
+one check, and an **array** of ids, sorted, when it fails several; a client's id must equal the string, or be one of
+the array. The generator derives it from the reference checker's error variant (`Refusal::check` in
+`crates/n42/h2-wire/examples/v14_reference/mod.rs`), not from the entry name, and computes the array by evaluating
+every check on its own, wherever the bytes allow it, with no order assumed (`failing_checks`). Two orders are part of
+the rules and so are assumed: the size cap is checked before anything is decompressed or read (`over_cap` alone), and
+a body that does not fill its layout exposes no field to check (`body_length` alone). Adding the field changed no
+vector bytes (review log, schema 5).
+
+Check ids (one per refusal path; each is also given where its check is defined):
+
+| Check id | Spec check | Refused when |
+|---|---|---|
+| `over_cap` | Wire, size caps | the response body is longer than the cap (16,636 bytes); checked before decompression |
+| `body_length` | check 1 | the body does not fill its layout, or bytes follow the signature |
+| `version` | check 1 | version ≠ 1 |
+| `non_member` | check 2 | m is not a member of the set, or is this node |
+| `signature` | check 3 | m's signature (or its encoding) does not verify over the preimage with this round's nonce |
+| `unknown_kind` | check 4 | cert_kind is not 1-4 |
+| `changes_hash` | check 4 (kinds 1 and 4) | kind 1 or kind 4 carries a non-zero changes_hash |
+| `cert_encoding` | check 4, canonical encoding and strict decode (kinds 1-3) | the QC or TC does not decode strictly or does not re-encode to the same bytes (padding bit, trailing byte, wrong lengths) |
+| `qc_aggregate` | check 4 (kinds 1-2) | kind 1: not the genesis QC and the aggregate fails in the Vote domain; kind 2: the aggregate fails in the Commit domain with the carried changes_hash, or view 0 |
+| `tc_aggregate` | check 4 (kind 3) | the TC aggregate fails over `base(4, tc.view)` |
+| `tc_high_qc` | check 4 (kind 3) | `high_qc.view ≥ tc.view`, which includes every TC of view 0 (its HighQC cannot be below 0), or the HighQC is not admissible as an embedded QC |
+| `jc_length` | JC encoding | the JC ends inside its layout, or bytes follow the aggregate |
+| `jc_no_group` | JC encoding | g = 0 |
+| `jc_empty_group` | JC encoding | a group with count 0 |
+| `jc_view_order` | JC encoding | group views not strictly ascending |
+| `jc_signer_order` | JC encoding | signers not strictly ascending within a group |
+| `jc_duplicate` | JC encoding | a signer appears twice (in two groups, or repeated in one, which is also `jc_signer_order`) |
+| `jc_count` | JC encoding | not exactly f + 1 entries |
+| `jc_non_member` | JC encoding | a signer index ≥ n |
+| `jc_view_zero` | JC encoding | a group at view 0 |
+| `jc_aggregate` | JC verification | AggregateVerify over `(pk_signer_i, base(4, view_i))` fails |
+| `bound` | check 5 | `enter(cert) < v_m` |
+
+Refuse entries that carry an id set (schema 5), all others carry one id:
+
+| Entry | `check` | Why |
+|---|---|---|
+| `refuse_swapped_cert` | `["bound", "signature"]` | the swapped-in QC(39) is genuine but enters 40 < 41 |
+| `refuse_tc_relabelled_as_qc` | `["cert_encoding", "signature"]` | the TC bytes do not decode as a QC |
+| `refuse_jc_view_0` | `["bound", "jc_aggregate", "jc_view_zero"]` | the reused aggregate is over view 41, and min(view_i) = 0 enters 0 |
+| `refuse_unknown_kind` | `["jc_duplicate", "jc_empty_group", "jc_length", "jc_non_member", "jc_signer_order"]` | a QC's bytes read as a JC break several JC rules; a decoder that stops at the first meets `jc_empty_group` |
+
+V14-2 and V14-3 have no refuse entries: V14-2's vectors are booleans over signatures and QC domains, and a V14-3
+cache hit refuses with the id of the aggregate check it memoizes. V14-2's own refusal paths have ids under "Wire and
+semantics" of V14-2.
+
 | Field | Value |
 |---|---|
 | chain_id | 1143 |
@@ -89,7 +212,7 @@ Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-
 | pk_2 | `0xa47239a60761d412b8460f9d89844c13d6f7d2f82b8c0cb7d1b88f5d9cea2b54f3632c161e02a72724d33c6cbba750d9` |
 | pk_3 | `0xa5c6ff24692dca568678e9cb085db94e48e9a5675e90fbd6ca1ce4c512e382b71d3f0587cc5f42233465d43842bde72f` |
 | set_id | `keccak256(pk_0 ‖ pk_1 ‖ pk_2 ‖ pk_3)` = `0xf0eb63ab4c4bf69bece3681c0cded421a967409676fbd4d8bfd66d818587e787` |
-| size caps (4096 validators, computed) | QC 662 bytes, TC 1,292 bytes, view-report body 1,438 bytes (`size_caps_4096_validators`) |
+| size caps (4096 validators, computed) | QC 662 bytes, TC 1,292 bytes, JC 16,490 bytes, view-report body 16,636 bytes (`size_caps_4096_validators`; 1,438 before the JC amendment) |
 
 ---
 
@@ -98,7 +221,8 @@ Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-
 ### Motivation
 
 AM43 (STANDARD "## Amendment AM43", rule 1) has a validator that starts without its consensus journal take a vote
-floor `W0 + 2`, where W0 is the highest certificate view reported by at least 2f+1 other members, but only from
+floor `W0 + 2` (since the tenure amendment `VAT(N0)`, "Floor" below), where W0 is the highest certificate view
+reported by at least 2f+1 other members, but only from
 replies signed over a fresh nonce: a gossiped or pushed message cannot tell "m says this now" from "m forwarded its
 own old message" (AM43, "Why a nonce"). The extension was deferred (STATUS 853), so v1.3 runs the interim: the
 operator passes `--consensus.vote-floor` (rule 7), otherwise the node only sends Timeouts and logs
@@ -120,9 +244,10 @@ Protocol id: `/rpc/view_report/1/ssz_snappy`. Framing exactly as the status RPC:
 response per stream. **The body is not SSZ** despite the protocol suffix (kept for gov5's RPC stack); it is the
 fixed little-endian layout below, which a client may wrap in an SSZ-shaped type.
 
-Size caps, checked on the varint **before** decompressing, and again on the decompressed length (it must equal the
-varint): request exactly 32; response at most **1,438** (`REPORT_FIXED` 146 + the largest certificate, a TC at
-4,096 validators, 1,292; computed by the generator; the QC cap is 662).
+Size caps (`over_cap`), checked on the varint **before** decompressing, and again on the decompressed length (it must equal the
+varint): request exactly 32; response at most **16,636** (`REPORT_FIXED` 146 + the largest certificate, a JC at
+4,096 validators with f + 1 = 1,366 distinct views, 16,490; computed by the generator; the TC cap is 1,292, the QC cap 662). Before
+the JC amendment the response cap was 1,438.
 
 Request body: `nonce` (32 bytes), drawn from a CSPRNG for each round (see "Rounds").
 
@@ -133,13 +258,13 @@ Response body (integers LE, as in the H2 codec):
 | 0 | 1 | version = 1 |
 | 1 | 4 | member index m (u32) |
 | 5 | 8 | v_m (u64) |
-| 13 | 1 | cert_kind: 1 = QC, Vote domain (also the genesis QC); 2 = QC, Commit domain; 3 = TC |
-| 14 | 32 | changes_hash: kind 2, the Commit-domain changes_hash of the QC; kind 3, the changes_hash for a Commit-domain HighQC (zero when the HighQC is Vote-domain or genesis, and on Profile 1); kind 1, MUST be zero |
+| 13 | 1 | cert_kind: 1 = QC, Vote domain (also the genesis QC); 2 = QC, Commit domain; 3 = TC; 4 = JC (join certificate, amendment 2026-12-01) |
+| 14 | 32 | changes_hash: kind 2, the Commit-domain changes_hash of the QC; kind 3, the changes_hash for a Commit-domain HighQC (zero when the HighQC is Vote-domain or genesis, and on Profile 1); kinds 1 and 4, MUST be zero (`changes_hash`) |
 | 46 | 4 | cert_len (u32) |
-| 50 | cert_len | cert: `qc_ssz` for kinds 1-2, `tc_ssz` for kind 3, canonical |
+| 50 | cert_len | cert: `qc_ssz` for kinds 1-2, `tc_ssz` for kind 3, `jc_ssz` for kind 4, canonical |
 | 50+cert_len | 96 | signature of m |
 
-The body is exactly that long. Signed preimage (130 bytes), with m's consensus key:
+The body is exactly that long (`body_length`). Signed preimage (130 bytes), with m's consensus key:
 
 ```
 base(7, v_m) ‖ "N42VIEWRPT" ‖ nonce ‖ keccak256(cert_kind ‖ changes_hash ‖ cert)
@@ -152,33 +277,82 @@ refused by the checks below. A no-reply never counts toward W0.
 ### Semantics
 
 **Responder** (any validator running a v1.4 binary, journal or not):
-- sends its highest-view certificate that it has verified, QC or TC (on a tie, the QC: one aggregate check fewer).
+- sends the certificate with the **maximal `enter(cert)`** (see "Entering a view" below) that it has verified or
+  formed, QC, TC or JC; on an `enter()` tie the higher view, then the QC, then the TC, then the JC (fewest pairings
+  first). The value it reports never goes down. A certificate restored from its journal counts as held.
+  *Tenure amendment:* the highest **view** is not the right choice once a TC enters a later window: at tenure 8 a
+  member that entered 16 by TC(9) and also holds QC(9) (TC(9)'s HighQC, the same view) would report QC(9), whose
+  `enter()` is 10, below the view it signed in (counterexample under "Safety and liveness").
   A node that holds only the genesis QC sends it (kind 1, n42-58 round 2). A journal-less node that is itself
   still collecting answers too (round 3): it reports only certificates it verified.
-- sets `v_m = min(current view, cert.view + 1)`. `v_m < cert.view` is allowed (a node that adopted a late QC above
-  the view it is in); the requester uses only `cert.view` for W0.
+- sets `v_m = min(current view, enter(cert))`. `v_m < cert.view` is allowed (a node that adopted a late QC above
+  the view it is in); the requester uses only `enter(cert)` for N0.
 - answers a peer at most once per second (default); excess requests get no reply. Phase 7 cannot verify as a vote,
   commit, timeout or proposal, so a report has no safety meaning for the responder.
 
 **Requester** (a node with no AM35 vote/lock record, no E7a timeout view and no operator floor). A reply counts only
 if all hold:
-1. it decodes under the caps and layout above, version 1, no trailing bytes;
-2. m is a member of the validator set (Profile 1: the genesis set, AM40 rule 1) and not this node;
-3. m's signature verifies over the preimage built with **this round's nonce**;
-4. the certificate is canonical and verifies:
-   - kind 1: changes_hash is zero; the QC is the genesis QC, or its aggregate verifies in the Vote domain;
-   - kind 2: the aggregate verifies in the Commit domain with the carried changes_hash (view > 0);
-   - kind 3: the TC aggregate verifies over `base(4, tc.view)`; its HighQC has `high_qc.view < tc.view` and is
-     admissible as an embedded QC (genesis, Vote, or Commit with the carried changes_hash);
-5. `cert.view + 1 >= v_m` (written so it cannot underflow at v_m = 0). A QC for view c and a TC for view c are the
-   same evidence: each lets any holder enter c + 1.
+1. it decodes under the caps and layout above (`over_cap`, `body_length`), version 1 (`version`), no trailing bytes
+   (`body_length`);
+2. m is a member of the validator set (Profile 1: the genesis set, AM40 rule 1) and not this node (`non_member`);
+3. m's signature verifies over the preimage built with **this round's nonce** (`signature`);
+4. the certificate kind is 1-4 (`unknown_kind`), and the certificate is canonical (`cert_encoding` for kinds 1-3; the
+   `jc_*` decode ids for kind 4) and verifies:
+   - kind 1: changes_hash is zero (`changes_hash`); the QC is the genesis QC, or its aggregate verifies in the Vote
+     domain (`qc_aggregate`);
+   - kind 2: the aggregate verifies in the Commit domain with the carried changes_hash (view > 0) (`qc_aggregate`);
+   - kind 3: the TC aggregate verifies over `base(4, tc.view)` (`tc_aggregate`); its HighQC has
+     `high_qc.view < tc.view` and is admissible as an embedded QC (genesis, Vote, or Commit with the carried
+     changes_hash) (`tc_high_qc`). **A TC of view 0 is refused** by this rule (`tc_high_qc`): no HighQC is below
+     view 0, so no separate view-0 check is needed (gov5 dropped its own), and `enter()` is never evaluated at t = 0
+     (vector `refuse_tc_view_0`);
+   - kind 4: changes_hash is zero (`changes_hash`); the JC decodes canonically against the set (see "Join
+     certificate", ids `jc_length` to `jc_view_zero`) and its aggregate verifies (`jc_aggregate`); its view is
+     `min(view_i) − 1`;
+5. `enter(cert) >= v_m` (`bound`), under the genesis's `leaderTenure` and `epochLength`. At tenure 1 this is the schema-3
+   check `cert.view + 1 >= v_m` for every kind (a QC and a TC of view c both enter c + 1); at tenure > 1 a TC of
+   view t enters `VAT(t)`, which can be up to t + tenure. For a JC it reads `min(view_i) >= v_m`, unchanged.
+
+**Entering a view (tenure amendment, n42-58 final).** On Profile 1 every client rotates on timeout from view 0
+(A22, `hotstuff.rotateOnTimeoutView` implied): a TC of view t moves its holder to `ViewAfterTimeout(t)`, the start of
+the next tenure window, not to t + 1. So the view a certificate lets its holder enter is
+
+| Certificate | `enter(cert)` |
+|---|---|
+| QC of view c (Vote or Commit domain) | c + 1; the genesis QC gives 1 |
+| TC of view t (t ≥ 1; a TC of view 0 is refused at check 4, `tc_high_qc`) | `VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength)` |
+| JC | `min(view_i)` (= JC.view + 1) |
+
+**`ViewAfterTimeout` (VAT)** is the sync standard's section 10.4 rule (N42-SYNC-SPEC "Leader rotation on timeout";
+gov5 `ViewAfterTimeout`, `internal/consensus/hotstuff/validator.go`; n42-rs `LeaderSelector::view_after_timeout`,
+`crates/n42/h2-consensus/src/validator/selection.rs` 57-82, through `ConsensusEngine::view_after_tc`,
+`state_machine.rs` 1425 at the pin `cc2b119c3` (1419 on main `14ba879b3`); n42-26 `view_after_tc`, `crates/n42-consensus/src/validator/selection.rs` 248-277),
+a pure function of t and the genesis (`leaderTenure` T, `epochLength` E, rotation active):
+- T ≤ 1 (0 reads as 1): `t + 1`, whatever E;
+- otherwise the next window start `W = (⌊t / T⌋ + 1) · T`; if E > 0 and t ≥ 1, the first epoch boundary
+  `B = (⌊(t − 1) / E⌋ + 1) · E + 1` (a boundary b has `(b − 1) mod E = 0`) replaces it when `t < B < W`;
+- overflow: a window start that overflows u64 gives `t + 1`; VAT is defined for `1 ≤ t < 2^64 − 1` (AM34 refuses a
+  certificate of the last view; at t = 2^64 − 1 gov5 and n42-26 return 2^64 − 1 and n42-rs's pure function wraps to
+  0, which its engine maps to 2^64 − 1; no caller reaches it).
+
+The proof needs two properties, for t ≥ 1 only: **VAT(t) ≥ t + 1** and **VAT is non-decreasing**. Both hold (each
+of W and B is the least value of an arithmetic progression above t, and VAT is their minimum); every client tests
+them by sweeping T ∈ {1, 2, 3, 8, 16} × E ∈ {0, 1, 7, 200, 256} × 1 ≤ t ≤ 20,000 (gov5: 0 violations; n42-rs:
+`view_after_timeout_is_monotone_for_t_from_1`, also over the last 20,000 views below 2^64 − 1). At **t = 0** VAT is
+not monotone with a small epoch (T = 8, E = 1: VAT(0) = 8, VAT(1) = 2, because the clamp needs t ≥ 1); the proof
+never evaluates it there, because a TC of view 0 is refused and N0 ≥ 1 (the genesis QC enters 1).
+
+On the testnet genesis (chain 1144: `leaderTenure` 1, `epochLength` 10,800) VAT(t) = t + 1 and every rule below is
+the schema-3 rule. On the replay genesis (`leaderTenure` 8, `epochLength` 200) it is not.
 
 **Rounds.** A round is one nonce sent to every member. A reply is valid only for the nonce of the round it answers,
 and W0 needs counted replies from at least 2f+1 distinct other members **of one round**; replies never combine
 across rounds. A round that does not reach 2f+1 is discarded and a new round starts with a fresh nonce (default
-every 2 s). W0 is the highest `cert.view` among the counted replies of the completed round.
+every 2 s). W0 is the highest `cert.view` and **N0 the highest `enter(cert)`** among the counted replies of the
+completed round (N0 = W0 + 1 at tenure 1).
 
-**Floor.** As AM43 rules 2-7: floor `W0 + 2`, Timeouts allowed, the floor persisted with the first journal write
+**Floor.** As AM43 rules 2-7: floor **`VAT(N0)`** (tenure amendment; at tenure 1 it is `N0 + 1 = W0 + 2`),
+Timeouts allowed, the floor persisted with the first journal write
 (rule 4), damaged journals refused, the operator floor wins when given and never lowers a journal floor. The floor is
 **final** once persisted: no later round raises or lowers it (the node has a journal from then on, and AM38 item 9
 applies). While no round has completed the node keeps the v1.3 behaviour (Timeouts only, the abstaining log line).
@@ -186,22 +360,38 @@ Abstain-without-journal, and V14-1 with it, applies to Profile 1 only (c3, resta
 3); legacy (non-Profile-1) geneses keep their current behaviour and are out of scope. The knob is `--consensus.vote-floor` in all three clients (n42-26 adds it as an alias of
 `N42_CONSENSUS_VOTE_FLOOR`).
 
-**The floor is W0 + 2 always, including a genesis-only W0, where it is 2** (n42-58 round 3, withdrawing round 2's
+**At tenure 1 the floor is W0 + 2 always, including a genesis-only W0, where it is 2** (at any tenure:
+`VAT(1)`, the genesis QC entering 1) (n42-58 round 3, withdrawing round 2's
 "W0 = 0 means floor 0"). W0 is only a lower bound on the fleet's progress: a key may have voted at W0 + 1 without any
 responder holding that QC. The counterexample that decided it, at n = 5, f = 1: the wiped key voted in view 1 for the
 leader's block X (it entered view 1 on the genesis QC). Its 2f+1 = 3 responders are three members other than the
 view-1 leader, all still holding only the genesis QC, so W0 = 0. At floor 0 the key may vote again in view 1; a faulty
 view-1 leader (within f) proposes Y and gets a second vote from a correct key in one view. AM43's bound is
-V ≤ C_max + 1, and with C_max = 0 that still allows V = 1. Floor 0 comes only from the operator knob, for keys known
+V ≤ C_max + 1, and with C_max = 0 that still allows V = 1 (in enter() terms: N0 = 1 and the floor VAT(1) = 2 at
+tenure 1). Floor 0 comes only from the operator knob, for keys known
 never to have signed (runbook S3). An all-fresh fleet without the knob loses views 1-2 (about 48 s), which is
 accepted. What survives of round-2 ruling 1: the genesis QC is a valid certificate, so a fresh fleet's collection
 completes and the protocol does not deadlock.
+
+**Hand floors (tenure amendment, n42-58 final).** Every floor set by hand or by a start path is tenure-aware. An
+operator floor (`--consensus.vote-floor`, AM43 rule 7) is at least the maximum of the sources the operator has:
+- **`VAT(q + 1)`** for a CP1 checkpoint start, where q is the view of the bundle's highest verified QC (the QC enters
+  q + 1, and the key may have signed up to VAT of that); this is also the **minimum the node enforces** on a CP1
+  start (CP1's "floor ≥ q + 2" is the tenure-1 case);
+- **`VAT(L) + 1`** when the key's last signed view L is known (from its stopped process's log or journal);
+- **`VAT(F) + 1`** for the highest current view F read from at least 2f+1 members (the runbook reads n − f = 4 at n = 5 as a margin) (their RPCs, v1.3's transitional
+  source).
+At tenure 1 these are q + 2, L + 2 and F + 2, the v1.3 runbook's numbers. Worked numbers: with a highest counted
+QC at view 41,000 (N0 = 41,001) the V14-1 floor is 41,002 on the testnet genesis (T = 1) and 41,008 on the replay
+genesis (T = 8, E = 200: the window start above 41,001); with a TC at 41,000 instead (N0 = VAT(41,000) = 41,008 at
+T = 8) it is 41,016. A CP1 start from q = 41,000 enforces at least 41,002 (T = 1) or 41,008 (T = 8, E = 200).
 
 Timing defaults (round 3, item C; **unmeasured**, to be measured in the first v1.4 mixed round): reply timeout 5 s, a
 new round every 2 s while incomplete, one reply per peer per second.
 
 **Certificates in a report are verified certificates** for AM44 item 2: a QC from a counted report that is above the
-lock is adopted like an AM38 item-1 HighQC; a TC's HighQC likewise.
+lock is adopted like an AM38 item-1 HighQC; a TC's HighQC likewise. A JC from a report is used for W0 only: v1.4 adds
+no way to enter a view on a received JC.
 
 **Peer scoring** (n42-58 round 3, item H). A reply that fails checks 1, 3 or 4 counts against the responding peer
 with the weight of one gossip `Reject` (a provably bad message signed or sent by that peer); a reply that fails only
@@ -211,15 +401,180 @@ Activation: none beyond the profile. A v1.4 binary serves and uses the protocol 
 it has no journal). Whether Profile 2 adopts it, with the epoch's set for check 2, is for the AM40 amendment. With
 fewer than 2f+1 v1.4 members reachable the operator floor stays necessary.
 
+**Rollout (amendment 2026-12-01).** V14-1 works only once at least 2f+1 **other** members run v1.4 (with the JC
+rules and their journal records): a v1.3 member does not answer, and a v1.4 member without the JC record can report
+a certificate whose `enter()` is below the view it signed in. On the 5-member testnet layout that is at least 4 of the 5 members upgraded before
+any member relies on V14-1. Members are upgraded one at a time with their journals intact (each restart then keeps
+its own floor from the journal, AM38 item 9, and never needs V14-1); until the condition holds the operator floor
+(`--consensus.vote-floor`, AM43 rule 7) stays mandatory for any journal-less start. A v1.3 member still follows the
+old AM43 rule 3 and may sign Timeouts for views it never entered; it does not answer V14-1, but its Timeout can be
+one of a JC's f + 1 entries. The worst effect on a v1.4 requester is a JC, and so a W0, above C_max: a floor that is
+too high (views lost, liveness), never one that is too low. *Tenure amendment:* a v1.3 member also does not journal
+the TC it entered by and reports by highest view; on a genesis with tenure > 1 its report can enter far below the
+view it signed in (up to a tenure window), which is the same reason it does not count toward the 2f+1. The v1.3
+operator floors become tenure-aware now ("Hand floors"): `F + 2` and `q + 2` are wrong at tenure > 1 (n42-26 agrees
+for its `cert.view + 2`); the testnet genesis has tenure 1, so its runbook numbers are unchanged.
+
+### Join certificate (kind 4; amendment 2026-12-01, n42-58)
+
+**The gap.** The proof below needs every correct signer of the fleet's highest certificate C_max to hold a
+certificate ≥ C_max − 1. A member that entered a view through the weak-sync join holds none: the join installs no
+QC or TC (n42-rs `crates/n42/h2-consensus/src/protocol/timeout.rs` 126-160, `weak_sync_target` 176-185), the member
+then times the view out at once (AM33(b)), and its Timeout signs `base(4, view)` only (56 bytes, n42-rs
+`h2-primitives/src/consensus/h2_v4.rs`; `TimeoutMessage` carries a HighQC but no certificate of the view,
+`h2-primitives/src/consensus/messages.rs` 180-190). Its signature fills a TC of that view while its highest
+certificate stays old. Counterexample, n = 5, f = 1, quorum 4: k enters v − 1 with a certificate only k holds and
+times out; faulty x times out in v − 1; c1 and c2 see f + 1 Timeouts, join v − 1 and time out; TC(v − 1) =
+{k, x, c1, c2} reaches only k; k enters v, votes, and is wiped. k's responders c1, c3 and x all report an old
+certificate u, so the floor is u + 2 < v and k can vote in v again.
+
+**The weak-sync join target (MUST, all clients; n42-58, final).** A member that holds verified Timeouts from f + 1
+distinct senders for views above its current view joins the **(f+1)-th highest** of those views (each sender
+counted at its highest such view), and times that view out at once (AM33(b)). The f + 1 senders at or above the
+target include a correct one, so the join is safe, and it is strictly more live than joining only on f + 1 Timeouts
+of one exact view, which left members restarted at scattered views stalled for good (audit R2-C1,
+`docs/audit/2026-10-5m/ROUND2.md` lines 22 and 54; n42-rs test
+`scattered_future_timeouts_join_the_f_plus_first_highest_view`, `state_machine.rs` 7345). gov5 (`handleFutureViewTimeout`)
+and n42-rs follow it; n42-26 joins only on f + 1 Timeouts of exactly w and aligns as a v1.4 item (not a testnet
+blocker). An exact-view join is the special case where every view_i of the JC is equal. Liveness gate, the **J
+bound**: after members restart at scattered views, the first new commit comes at most 3 base timeouts after the last
+restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall (Gate, JC amendment leg).
+
+*Join target and tenure windows (tenure amendment).* The target is a raw view, and at tenure > 1 it can lie in the
+middle of a window (members inside a window move by QCs, one view at a time, and time out wherever they are). That
+is legal and **not normalised**: the leader of every view is the pure function `⌊view / T⌋ mod n` in all three
+clients, so a joiner and the fleet agree on the leader of the joined view; the joiner times it out at once
+(AM33(b)) and the TC of that view moves everyone to the next window start. Rounding down to the window start gains
+nothing (the joiner would sit below the f + 1 Timeouts); rounding up to the next window start enters a view no
+correct member is known to have reached, which point 1 of the proof forbids (a JC would then not be bounded by a
+correct member's view). gov5 (`handleFutureViewTimeout`, `timeout.go` 491-623, `views[threshold-1]`) and n42-rs
+(`weak_sync_target`, `timeout.rs` 176-185) join the raw target; n42-26 joins an exact view. Vectors
+`accept_jc_mid_window` / `refuse_jc_mid_window_bound` pin it.
+
+**Definition.** A JC is f + 1 entries `(signer_i, view_i)`, the signers distinct members of the set, each with its
+Timeout signature at view_i, every view_i ≥ w ≥ 1, combined into **one** aggregate signature. `JC.view = min(view_i) − 1`.
+The member that joins w forms it from the f + 1 Timeouts it joined on (the top f + 1 senders, so `min(view_i) = w`
+and `JC.view = w − 1`). It counts toward W0 like any certificate, `enter(JC) = min(view_i)`, and check 5 applies to
+it unchanged.
+
+**Verification** (`jc_aggregate`). The aggregate is a canonical compressed G2 point in the subgroup. It is checked with BLS
+**AggregateVerify** (POP ciphersuite, the H2-v4 DST) over the pairs `(pk_signer_i, base(4, view_i))`; an
+implementation sums the keys of the signers that share a view and pairs once per **distinct** view message (plus
+one), which is the same predicate. Repeated messages are sound here because every key is a proof-of-possession key,
+as for the QC and TC aggregates. The Timeout signatures the member received are aggregated as they are: no member
+signs anything new for a JC.
+
+**Encoding `jc_ssz` (one encoding, canonical, MUST; n42-58).** Integers little-endian, as in the H2 codec; the signer
+index is u16 (the bitmap count is u16, and the codec caps the set at 4,096). There is no form byte: kind 4 is always
+this grouped layout.
+
+| Field | Size | Content |
+|---|---|---|
+| g | 2 | u16 group count, g ≥ 1 |
+| per group | 10 + 2·count | view u64 ‖ u16 count ≥ 1 ‖ count × signer u16 |
+| aggregate | 96 | the aggregate signature, no length prefix; nothing follows it |
+
+Rules, each with its check id: g ≥ 1 (`jc_no_group`); every count ≥ 1 (`jc_empty_group`); group views strictly
+ascending (`jc_view_order`); signers strictly ascending within a group (`jc_signer_order`); no signer in two groups,
+so each (signer, view) pair appears once (`jc_duplicate`); exactly f + 1 entries in total, where f = ⌊(n − 1)/3⌋ of
+the set (f + 1 = 2 at n = 4 and 5; 1,366 at 4,096) (`jc_count`); every signer < n (`jc_non_member`); every view ≥ 1
+(`jc_view_zero`); the layout complete and no trailing bytes (`jc_length`). The layout follows from the
+entries alone, so one JC has one encoding. Size: 2 + 10·g + 2·(f+1) + 96 bytes. At n = 4 a one-view JC is 112 bytes
+and a two-view JC 122; at 4,096 a one-view JC is 2,842 bytes and the largest, with 1,366 distinct views, is
+2 + 1,366 × 12 + 96 = **16,490** bytes, which sets the response cap.
+
+**Invariant (all clients, MUST; tenure amendment).** For every view w in which a correct member signs anything (a
+vote of either phase, a Timeout, a proposal or a NewView), it holds a QC, TC or JC with **`enter(cert) ≥ w`**, and it
+holds it across a restart with its journal intact. (Before the tenure amendment: "of view ≥ w − 1", the same at
+tenure 1 and false for a TC entry at tenure > 1, where TC(t) enters VAT(t) up to t + tenure.) Entering w by a
+certificate C with `enter(C) = w` (a NewView, a TC formed locally or embedded, a QC jump, a Decide) satisfies it;
+the weak-sync join satisfies it with the JC above. The AM33(b') early time-out of
+the **current** view on f + 1 Timeouts (n42-rs `timeout.rs` 613-625) enters no view, so the member already holds
+the certificate it entered by; it MAY also keep the JC of those Timeouts but needs none. A journal-less member is
+bound too: it times out only the view it is in, reached by the normal rules (erratum to AM43 rule 3 below).
+
+**Durability (MUST, all clients; AM38 item 9; n42-58).** Before a member sends anything signed in view w, its
+journal durably holds a QC, TC or JC with `enter(cert) ≥ w`. A QC entry is already covered: the lock is durable before any
+signature (AM35, E7a), and AM38 item 1 adopts every verified QC above it, so the QC a member entered by is its lock
+or below a lock it holds. The new journal records are therefore two:
+- **entered by TC**: the TC of view t with `VAT(t) = w` (t = w − 1 at tenure 1), written with the view entry
+  (`record_view`) when the member enters w on it;
+- **entered by JC**: the JC, written with the view entry when the member joins w, and before the E7a Timeout(w)
+  record (n42-26's proposal), both before the Timeout is sent.
+
+On restart the journalled certificate counts as held: it is what V14-1 reports, and it keeps the invariant. Only
+the certificate with the **maximal `enter()`** needs keeping (ties as the responder's), and the kept value never
+goes down; a journal that keeps "the highest view" instead loses a TC entry as soon as a QC of a later view but a
+lower `enter()` arrives.
+
+*n42-rs today (main `ec9a175d5`):* the journal persists the view number on entry and the lock, **not** the TC or the
+join evidence. `VoteRecord` (`crates/n42/h2-node/src/persistence.rs` 409-422) holds the two vote watermarks,
+`locked_qc` and `current_view`; `record_view` (persistence.rs 755-764, called from `advance_to_view`,
+`crates/n42/h2-consensus/src/protocol/state_machine.rs` 2285, before anything is done in the view) writes the view
+alone; the locked QC is written with `record_vote` / `record_timeout` (persistence.rs 734-753); the checkpoint
+(persistence.rs 107-120) holds `locked_qc` and `last_committed_qc` only; the highest TC is memory-only (`high_tc`,
+`timeout.rs` 400-404); the f + 1 Timeout signatures live in the in-memory `future_timeout_collectors`
+(`timeout.rs` 101-110). So an rs member restarted after entering a view by a TC or by the join holds only its lock,
+possibly ≤ w − 2: **rs needs a code change** (the entry TC or JC in the `record_view` record; the record is written
+by temp file and rename, so its size, up to 1,292 + 16,490 bytes at 4,096, costs only the write). The in-memory
+`high_tc` is kept by view (`timeout.rs` 400-404), which is also enter() order among TCs (VAT is non-decreasing),
+but the lock and the report compare QCs and TCs by view; the record must keep the maximal-`enter()` certificate. n42-26 reports the
+same gap (its two join paths install no certificate, the signatures are dropped on view change and never persisted).
+
 ### Safety and liveness
 
-AM43 rule 2 carries the proof: any 2f+1 responders among the other n−1 members share a correct member with the n−f
-signers of the fleet's highest certificate C_max, and that member holds a certificate ≥ C_max − 1, so
-W0 + 2 ≥ C_max + 1 ≥ V (the wiped key's last voted view). V14-1 makes that member's report **current** (its
-signature covers a nonce drawn after the requester started, so it is not a replay) and **intact** (it covers the
-kind, changes_hash and certificate digest, so a relaying peer cannot swap in a lower certificate). Faulty members can
-only raise W0 with a genuine higher certificate, which costs views, never safety. Liveness: as AM43 (2f+1 other
-members reachable; at n = 3f+1 that is all of them).
+*Rewritten by the JC amendment, and again by the tenure amendment (n42-58 final).* The proof rests on the
+invariant above and on two properties of VAT for t ≥ 1: VAT(t) ≥ t + 1 and VAT non-decreasing. Write V for the
+wiped key's last signed view and C for the certificate it held when it signed there, so `enter(C) ≥ V`.
+
+1. **C reduces to a quorum certificate Q with `V ≤ enter(Q) ≤ VAT(Q.view)`.** If C is a QC or TC, take Q = C:
+   `enter(QC q) = q + 1 ≤ VAT(q)` and `enter(TC t) = VAT(t)`. If C is a JC, let x = enter(C) = min(view_i) ≥ V. Its
+   f + 1 signers include a correct one, at a view ≥ x. Order the correct members' view entries in time: the first
+   correct entry into any view ≥ x cannot be a weak-sync join (that needs an earlier correct Timeout at a view
+   ≥ x, under the AM43 rule-3 erratum), so it is by a QC or TC Q with `enter(Q) ≥ x ≥ V`.
+2. **A correct signer of Q is counted and reports `enter ≥ Q.view`.** Q has n − f signers, at least n − f − 1 other
+   than the wiped key; any 2f + 1 responders among the n − 1 others share at least f + 1 members with them, so a
+   correct signer s of Q answers. s signed in Q.view, so by the invariant (durable across its own restarts) it holds
+   D with `enter(D) ≥ Q.view`, and it reports its **maximal-`enter()`** certificate E, so
+   `enter(E) ≥ enter(D) ≥ Q.view`, with `v_m = min(view, enter(E))`, which check 5 accepts. Hence **N0 ≥ Q.view**.
+   A signer that joined Q.view by the weak-sync join holds the JC of that join, `enter = Q.view` (that closes the
+   JC counterexample: c1 reports JC(v − 2), enter v − 1, N0 ≥ v − 1, floor VAT(v − 1) ≥ v).
+3. **So `V ≤ VAT(Q.view) ≤ VAT(N0)`** (VAT non-decreasing, both arguments ≥ 1), and the floor (no vote, no proposal
+   at or below `VAT(N0)`) forbids a second signature in V. At tenure 1 this is the schema-3 chain
+   `W0 + 2 ≥ C_max + 1 ≥ V`.
+4. **A JC cannot inflate N0 unboundedly or hide V.** By point 1 a JC's `enter()` is at most the `enter()` of a
+   quorum certificate that exists; faulty signers can only raise min(view_i) up to the correct signer's view, which
+   costs liveness (a higher floor), never safety.
+
+**The tenure counterexample (gov5, n42-58; why the responder reports by `enter()`).** n = 5, f = 1, quorum 4,
+tenure 8, epoch 200; k is wiped, x faulty, c1-c3 correct; everyone holds QC(7) and is in view 8. In view 8, x and
+c1-c3 vote and enter 9 by QC(8); k times out 8. In view 9 they vote (QC(9) forms), then time out; TC(9), whose
+HighQC is QC(9), moves them to VAT(9) = 16. They vote in 16; QC(16) reaches only k, which enters 17 and votes. k's
+responders c1, c3 and x: by highest **view** c1 and c3 report QC(9) (a tie with TC(9), the QC first), enter 10, and
+x reports the genesis QC, so W0 = 9 and the schema-3 floor W0 + 2 = 11, and even `VAT(N0)` with N0 = 10 is only 16:
+k can vote in 17 again. By maximal `enter()` they report TC(9), N0 = 16, floor VAT(16) = 24 ≥ 17. A second shape
+needs the VAT in the floor, not `N0 + 1`: TC(9) reaching only k (which enters 16 and signs) while its signers are
+still in 9 holding QC(8): N0 = 9 and the floor must be VAT(9) = 16, where N0 + 1 = 10 would not do.
+
+V14-1 makes the intersecting member's report **current** (its signature covers a nonce drawn after the requester
+started, so it is not a replay) and **intact** (it covers the kind, changes_hash and certificate digest, so a
+relaying peer cannot swap in a lower certificate). Faulty members can only raise W0 with a genuine higher
+certificate, which costs views, never safety. Liveness: as AM43 (2f+1 other members reachable; at n = 4 that is all
+three others, at the testnet's n = 5 three of the four), and the rollout condition above.
+
+**Counting (n42-58, 2026-12-01).** f = ⌊(n − 1)/3⌋. A quorum certificate (QC, TC) carries **n − f** signatures (4 at
+n = 5). The V14-1 floor counts replies from at least **2f + 1** distinct other members (3 at n = 5): that is what proof
+step 2 needs for any n, since (n − f − 1) + (2f + 1) − (n − 1) = f + 1. A client may wait for more (the runbook's hand
+rule reads n − f = 4 as a margin), never fewer. The JC carries exactly f + 1 entries.
+
+*Embedded TC.* gov5's Timeouts may carry a TC (`processEmbeddedTC`; STANDARD AM33(b'), "a TC (also one embedded in a
+Timeout)"), and n42-rs adopts an inbound `high_tc` (`adopt_embedded_tc`, `timeout.rs` 718-746). When a joiner
+receives one with `enter() ≥ w` it enters by a real certificate and holds it. But it is optional and not covered by
+the Timeout's signature (a relay can strip it), so the joiner cannot count on it: the JC is still required.
+
+*Before the JC amendment* the proof (AM43 rule 2) claimed that every correct signer of C_max holds a QC or TC
+≥ C_max − 1; the counterexample under "Join certificate" refutes that for a signer that joined by the weak-sync join.
+*Before the tenure amendment* it used "view ≥ w − 1" and `W0 + 2`, true only at tenure 1.
 
 ### AM43 erratum (n42-58 round 1, all three points agreed; tag renamed after gov5's review)
 
@@ -233,30 +588,95 @@ the preimage above, which:
 AM43 rule 1's "an added optional field" on the status message is replaced by the separate protocol, and its
 acceptance check by checks 1-5 above (TC and genesis certificates included).
 
+AM43 rule 2's premise "a correct node can only have voted in a view it entered through a certificate" and "that
+signer ... holds a certificate ≥ C_max − 1" are replaced by the invariant of "Join certificate" (QC, TC **or JC**,
+with `enter(cert) ≥ w`), with its durability rule (amendments 2026-12-01).
+
+**Erratum to AM43 rule 3 (n42-58, on the JC amendment).** Rule 3's "MAY send Timeouts for any view ≥ W0" is narrowed:
+a journal-less member times out only the view it is in, a view it reached by the normal rules (a QC, a TC or the
+weak-sync join, with the certificate the invariant requires). It never signs a Timeout for a view it has not
+entered. Otherwise its Timeout could seed a JC above any quorum certificate (point 1 of the proof assumes every correct Timeout at w
+comes from a member holding a certificate with `enter() ≥ w`). Under rotation the view a journal-less member is in
+is the one its certificate entered (a TC of t puts it at VAT(t), never in between), so the erratum needs no
+change for tenure > 1.
+
 ### Vectors (`item1_view_report` in the JSON; nonce `keccak256("n42-v14-vector-nonce")`)
 
-Each entry carries the reply body, the preimage, the signature and the computed result with its reason.
+Each entry carries the reply body, the preimage, the signature and the computed result with its reason and, for a
+refusal, its check id (`result.check`, schema 5; "What must match").
 
 | Entry | Content | Result |
 |---|---|---|
 | `accept_qc` | m = 2, v_m 41, kind 1, QC view 40 on `keccak256("n42-v14-vector-block-40")`, signers {0,1,2}; body 297 bytes | accept, W0 candidate 40 |
-| `refuse_wrong_nonce` | `accept_qc` checked against `keccak256("n42-v14-vector-other-nonce")` | refuse: signature |
-| `refuse_other_member` | `accept_qc`'s preimage signed by sk_1, sent as m = 2 | refuse: signature |
-| `refuse_swapped_cert` | `accept_qc` with its cert replaced by a genuine QC at view 39 ({0,1,3}), m's original signature | refuse: signature |
-| `refuse_low_qc` | m = 2 signs a reply carrying the view-39 QC, v_m 41 | refuse: bound 39 + 1 < 41 |
+| `refuse_wrong_nonce` | `accept_qc` checked against `keccak256("n42-v14-vector-other-nonce")` | refuse: signature (check `signature`) |
+| `refuse_other_member` | `accept_qc`'s preimage signed by sk_1, sent as m = 2 | refuse: signature (check `signature`) |
+| `refuse_swapped_cert` | `accept_qc` with its cert replaced by a genuine QC at view 39 ({0,1,3}), m's original signature | refuse: signature (check `["bound", "signature"]`) |
+| `refuse_low_qc` | m = 2 signs a reply carrying the view-39 QC, v_m 41 | refuse: bound 39 + 1 < 41 (check `bound`) |
 | `accept_tc` | m = 1, v_m 41, kind 3, TC view 40 ({0,2,3}) with HighQC = the view-39 QC; body 416 bytes | accept, 40 |
-| `refuse_tc_relabelled_as_qc` | `accept_tc` with cert_kind changed to 1 | refuse: signature (kind is signed) |
-| `refuse_low_tc` | genuine TC view 39 (HighQC 38) under v_m 41 | refuse: bound |
+| `refuse_tc_relabelled_as_qc` | `accept_tc` with cert_kind changed to 1 | refuse: signature (kind is signed) (check `["cert_encoding", "signature"]`) |
+| `refuse_low_tc` | genuine TC view 39 (HighQC 38) under v_m 41 | refuse: bound (check `bound`) |
+| `refuse_tc_view_0` | m = 3, v_m 1, kind 3, a genuine TC of view 0 ({1,2,3} over `base(4, 0)`) whose HighQC is the genesis QC (n42-90, 2026-12-01) | refuse: `TC HighQC` (check `tc_high_qc`; gov5, n42-26 and n42-rs all fire this check) |
 | `accept_genesis_qc` | m = 0, v_m 0, kind 1, the genesis QC (52 bytes); body 198 bytes | accept, 0 |
-| `refuse_genesis_qc_v_m_2` | the same with v_m 2 | refuse: bound 0 + 1 < 2 |
+| `refuse_genesis_qc_v_m_2` | the same with v_m 2 | refuse: bound 0 + 1 < 2 (check `bound`) |
 | `accept_tc_with_genesis_high_qc` | m = 3, v_m 4, TC view 3 ({1,2,3}) whose HighQC is the genesis QC | accept, 3 |
 | `accept_commit_qc_with_changes_hash` | m = 3, kind 2, Commit-domain QC view 40, changes_hash `keccak256("n42-v14-vector-changes-40")` | accept, 40 |
-| `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse: certificate |
-| `refuse_kind1_nonzero_changes_hash` | kind 1 with a non-zero changes_hash | refuse |
-| `refuse_unknown_kind` | cert_kind 4 | refuse |
-| `refuse_version_2`, `refuse_truncated`, `refuse_trailing_byte` | `accept_qc`'s body with version 2, one byte short, one byte extra | refuse at decode |
-| `refuse_over_cap` | a 1,439-byte body | refuse before decompression |
-| `refuse_bitmap_padding_bit` | a signed reply whose QC bitmap has padding bit 7 set | refuse: non-canonical bitmap |
+| `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse: certificate (check `qc_aggregate`) |
+| `refuse_kind1_nonzero_changes_hash` | kind 1 with a non-zero changes_hash | refuse (check `changes_hash`) |
+| `refuse_unknown_kind` | cert_kind 4 carrying `accept_qc`'s QC (bytes unchanged since schema 1) | refuse; since the JC amendment at the JC decode (schema 3: `JC: empty group`), before it as an unknown kind (check `["jc_duplicate", "jc_empty_group", "jc_length", "jc_non_member", "jc_signer_order"]`) |
+| `refuse_unknown_kind_5` | cert_kind 5 | refuse: unknown kind (check `unknown_kind`) |
+| `refuse_version_2`, `refuse_truncated`, `refuse_trailing_byte` | `accept_qc`'s body with version 2, one byte short, one byte extra | refuse at decode (check `version`, `body_length`, `body_length`) |
+| `refuse_over_cap` | a 16,637-byte body (schema 3; 1,439 bytes under schema 1) | refuse before decompression (check `over_cap`) |
+| `refuse_bitmap_padding_bit` | a signed reply whose QC bitmap has padding bit 7 set | refuse: non-canonical bitmap (check `cert_encoding`) |
+
+JC entries (schema 3): m = 2, v_m 41, kind 4, changes_hash zero; f + 1 = 2 at n = 4; each entry's signature is
+sk_signer over `base(4, view)`.
+
+| Entry | JC | Result |
+|---|---|---|
+| `accept_jc_mixed_views` | groups (41: {1}), (43: {3}) (122 bytes); body 268 bytes | accept, 40 |
+| `accept_jc_one_view` | group (41: {0, 3}) (112 bytes; the exact-view case) | accept, 40 |
+| `refuse_jc_f_signers` | group (41: {1}): f entries | refuse: `JC: 1 entries, needs f+1 = 2` (check `jc_count`) |
+| `refuse_jc_duplicate_signer` | groups (41: {1}), (43: {1}), valid aggregate | refuse: `JC: duplicate signer` (check `jc_duplicate`) |
+| `refuse_jc_non_ascending_signers` | group (41: {3, 1}), valid aggregate | refuse: `JC: signers not ascending` (check `jc_signer_order`) |
+| `refuse_jc_views_not_ascending` | groups (43: {3}), (41: {1}), valid aggregate | refuse: `JC: views not ascending` (check `jc_view_order`) |
+| `refuse_jc_empty_group` | groups (41: {1, 3}), (43: {}) | refuse: `JC: empty group` (check `jc_empty_group`) |
+| `refuse_jc_bound` | groups (40: {1}), (42: {3}): JC.view 39 under v_m 41 | refuse: bound 39 + 1 < 41 (check `bound`) |
+| `refuse_jc_bad_aggregate` | groups (41: {1}), (43: {3}) with sk_3's part signed at 42 | refuse: `JC aggregate` (check `jc_aggregate`) |
+| `refuse_jc_view_0` | group (0: {0, 3}) with `accept_jc_one_view`'s aggregate (gov5 `TestJCCodec`) | refuse: `JC: view 0` (check `["bound", "jc_aggregate", "jc_view_zero"]`) |
+| `refuse_jc_signer_not_a_member` | group (41: {0, 4}) at n = 4, the same aggregate (gov5 `TestJCCodec`) | refuse: `JC: signer not a member` (check `jc_non_member`) |
+
+Tenure-8 entries (schema 4, `item1_view_report_tenure8`: `leader_tenure` 8, `epoch_length` 200, rotation from view
+0; nonce as above; accepted results carry `enter`). A client that ignores the tenure, the epoch clamp, or reports by
+view fails at least one of them:
+
+| Entry | Content | Result |
+|---|---|---|
+| `accept_tc_rotated` | m = 1, `accept_tc`'s TC(40) under v_m 48 | accept, cert_view 40, enter VAT(40) = 48 (refused at tenure 1) |
+| `refuse_tc_rotated_bound` | the same TC under v_m 49 | refuse: `bound: enter 48 < 49` (check `bound`) |
+| `refuse_qc_not_rotated` | m = 2, `accept_qc`'s QC(40) under v_m 48 | refuse: `bound: 40 + 1 < 48` (a QC is never rotated) (check `bound`) |
+| `accept_tc_epoch_clamp` | m = 3, TC(200) ({0,2,3}, HighQC a view-199 QC) under v_m 201 | accept, enter 201 (the boundary, not the window start 208) |
+| `refuse_tc_epoch_clamp_bound` | the same under v_m 202 | refuse: `bound: 200 + 1 < 202` (check `bound`) |
+| `accept_jc_mid_window` | m = 2, JC groups (43: {1}), (45: {3}) under v_m 43 | accept, cert_view 42, enter 43 (mid-window, not rounded) |
+| `refuse_jc_mid_window_bound` | the same under v_m 44 | refuse: `bound: 42 + 1 < 44` (check `bound`) |
+| `responder` | three cases, each with the held certificates, the current view (48), the expected choice, v_m, `floor_if_highest` = VAT(enter), the highest-view choice for contrast, and the signed report: `max_enter_is_not_max_view` (TC(40) enter 48 vs QC(41) enter 42: report TC(40)), `same_view_qc_and_tc` (QC(40) enter 41 vs TC(40) enter 48: report TC(40)), `enter_tie_goes_to_the_higher_view` (TC(40) and QC(47), both enter 48: report QC(47)) | each report accepted |
+
+The bound reason keeps the schema-3 text `bound: <cert.view> + 1 < <v_m>` whenever `enter(cert) = cert.view + 1`,
+and reads `bound: enter <enter> < <v_m>` otherwise.
+
+`view_after_timeout` (schema 4): the rule in words; `standard_10_4`, the sync standard's 16 tuples
+(`[tc_view, tenure, epoch_length, rotate, result]`, the same tuples gov5 `TestViewAfterTimeoutVectors`, n42-26
+`view_after_tc_matches_the_standard_vectors` and n42-rs `view_after_timeout_vectors` already check); `tenure8_epoch200`,
+`[t, VAT(t)]` for t in 1-17, 38-49 and 190-210; `tenure1`, t in 1-10. Every client checks its function against all
+three tables and runs the monotonicity sweep above.
+
+Scenario test (n42-rs): `crates/n42/h2-wire/tests/v14_join_certificate.rs`, a model of this section's rules
+(join target, `enter()`, invariant, maximal-`enter()` responder, check 5, N0, floor VAT(N0)):
+`jc_closes_the_weak_sync_counterexample` (the n = 5 JC counterexample at tenure 1),
+`max_enter_report_closes_the_rotation_counterexample` and `vat_floor_closes_the_tc_entry_counterexample` (the two
+tenure-8 shapes above), and `floor_and_view_after_timeout_match_the_vectors` (its VAT against the schema-4 tables,
+VAT(N0) = W0 + 2 at tenure 1, the three responder cases). Mutations checked by hand, not committed: kind 4 not
+reportable fails the JC test; a responder choosing by view fails the rotation test and the responder cases; a floor
+of N0 + 1 fails the TC-entry test.
 
 Quoted for a first check:
 
@@ -308,9 +728,18 @@ ProposalV2 preimage (296 bytes):
 | 232 | 32 | keccak256(qc_ssz(prepare_qc)), or 32 zero bytes when absent |
 | 264 | 32 | tx_root_hash |
 
-Follower order: decode (canonical); leader check; the proposer signature over the V2 preimage built from the
-**received** fields (one pairing); then the QC checks (justify: genesis, Vote, or Commit with `justify_changes_hash`;
-prepare_qc: Vote). A copy with any field replaced fails the signature and is refused as forged: it is not leader
+Follower order: decode (canonical; `pv2_decode`, also a kind 8 on a non-Profile-2 chain or a kind 1 on a Profile-2
+chain); leader check (`pv2_leader`); the proposer signature over the V2 preimage built from the **received** fields
+(one pairing; `pv2_signature`); then the QC checks (justify: genesis, Vote, or Commit with `justify_changes_hash`,
+`pv2_justify`; prepare_qc: Vote, `pv2_prepare_qc`).
+
+| Check id | Refused when |
+|---|---|
+| `pv2_decode` | the kind-8 message does not decode canonically, or the kind does not match the chain's profile |
+| `pv2_leader` | the proposer is not the view's leader |
+| `pv2_signature` | the proposer's signature fails over the V2 preimage built from the received fields |
+| `pv2_justify` | the justify is not the genesis QC and verifies in neither the Vote domain nor the Commit domain with `justify_changes_hash` |
+| `pv2_prepare_qc` | a present prepare_qc fails in the Vote domain | A copy with any field replaced fails the signature and is refused as forged: it is not leader
 equivocation, does not occupy the view's proposal slot and carries no adoption duty (its QC was never verified). Two
 copies that pass are equal in every signed field, so AM44 item 3's repeat rule holds trivially.
 
@@ -375,7 +804,7 @@ verifies, and is refused when the message carries another `justify_changes_hash`
 
 The TC carried in a NewView and the HighQC carried in a Timeout are not covered by their sender's signature
 (NewView signs `base(5, view)`, Timeout `base(4, view)`). This is not a gap. Per the HotStuff-2 paper both are
-self-certifying: each is an aggregate of 2f+1 signatures and is verified on its own (AM38 item 1), so whoever relays
+self-certifying: each is an aggregate of a quorum, n − f signatures (2f+1 at n = 3f+1) and is verified on its own (AM38 item 1), so whoever relays
 it, it proves what it says, and the sender's signature would add no safety. The one exception is the proposal's
 justify (V14-2): there the signature binds the proposer to the content it chose, and a follower's vote depends on that
 choice.
@@ -472,6 +901,58 @@ one check, true; (5) after a restart, `bad`: one check.
 
 ---
 
+## V14-4: Profile-1 environment allowlist (n42-58, 2026-12-01)
+
+### Motivation
+
+AM44 (and rs's AM10) refuse a named list of `N42_*` variables on a Profile-1 start. The audit of gov5's testnet pin
+(`9d2c521a`, `devnet/gov5-pin-9d2c521a-forbidden-modes.md`) found that list to be a **denylist**: siblings of
+refused modes were accepted silently on P1, among them a state-read routing with a known reader/eviction race
+(`N42_STATE_READ_QMDB`), an irreversible state-write routing, an asynchronous leader write, a push of blocks before
+the leader's own write, and a separate vote-safety journal. A denylist misses every mode added after it was
+written; on Profile 1 the default has to be refusal.
+
+### Rule (MUST, every client, Profile 1)
+
+1. At every start of every process that runs on a Profile-1 chain (validator, follower, RPC-only node; the
+   execution node and the consensus process where a client has two), the node enumerates its environment and
+   **refuses to start** if any variable whose name begins with `N42_` is not in that client's **allowed set**.
+   The refusal names the variable and does not print its value.
+2. A name in the allowed set may further restrict its values (gov5: `N42_SYNC_ANCHOR` only `enforce`,
+   `N42_MDBX_SYNC` only `durable`); a disallowed value is refused like a disallowed name. A client may allow a
+   name without restricting its value, but its published set says which names carry value restrictions.
+3. A variable the binary sets for itself at start (a profile default applied inside the process) is not part of
+   the operator's environment and is not checked; the check runs on the environment as the process received it.
+4. The allowed set is **published per client** in its release notes and in this spec's table below, each name
+   with a one-line reason. Adding a name is a reviewed change (coordinator approval), like a wire change.
+5. Test hooks and bench switches are never in the allowed set; a release build refuses them on Profile 1
+   whatever other gate (such as a bench-unsafe flag) is set.
+6. Flags and config keys follow the same principle where a client has experimental ones: on Profile 1 an
+   experimental or unsafe flag or config key is refused at start, not silently honoured. Each client publishes
+   its refused set beside its allowed env set.
+
+### Allowed sets (to be completed from each client's pin audit)
+
+| Client | Allowed `N42_*` | Source |
+|---|---|---|
+| gov5 | `N42_SYNC_ANCHOR=enforce`, `N42_MDBX_SYNC=durable` | gov5 pin audit (above) |
+| n42-rs | `N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split` (both the defaults); `N42_PROFILE` refused on P1 before it is applied; the binary's own memory defaults are set in-process and exempt (rule 3) | rs pin audit `devnet/rs-pin-cc2b119c3-forbidden-modes.md` (its check at the pin is a denylist too) |
+| n42-26 | `N42_VALIDATOR_KEY` (hex or @file), `N42_KEYSTORE_PATH` / `N42_KEYSTORE_PASSWORD`, `N42_P2P_KEY`, `N42_FOLLOWER_MODE`, `N42_DATA_DIR`, `N42_CONSENSUS_VOTE_FLOOR`, transport only (`N42_TRUSTED_PEERS`, `N42_CONSENSUS_PORT`, `N42_STARHUB_PORT`, `N42_LISTEN_IP`, `N42_ENABLE_MDNS`, `N42_ENABLE_DHT`, `N42_NO_AUTO_CONNECT`, `N42_H2_IDENTIFY_PRIVATE`), `N42_ENABLE_HTTP_RPC`, `N42_MEM_LOG_SECS`, `TWIG_NO_SIMD` (byte-identical scalar twig hashes). Byte match on names, values not checked; every other `N42_*` or `TWIG_*` refuses a P1 start. Left out: `N42_ALLOW_DETERMINISTIC_P2P`, `N42_ADMIN_TOKEN`, `N42_OBSERVER_MODE`, `N42_BLOCK_JOURNAL`. | n42-26 `PROFILE1_ALLOWED_ENV`, PR #96 at `1616ae9`; the check runs in every `node` mode, before every datadir-opening command, and in `n42-init-snapshot` |
+
+### Until v1.4 is deployed
+
+The v1.3 testnet keeps the clients' current denylists. The runbook closes the gap operationally: after every start
+and restart of every member and follower process, the operator reads `/proc/<pid>/environ` and stops if any `N42_*`
+name lies outside that client's allowed set (one S check and one post-restart check, n42-58 ruling 1).
+
+### Gate
+
+Per client: a start with an allowed name succeeds; a start with an unknown `N42_*` name (for example
+`N42_V14_4_PROBE=1`) is refused on Profile 1 and accepted off Profile 1; a disallowed value of an allowed name is
+refused; the refusal message names the variable without its value.
+
+---
+
 ## AM40 list (for the Profile-2 set-change amendment)
 
 Items the AM40 amendment must carry, collected from this draft:
@@ -496,9 +977,16 @@ Items the AM40 amendment must carry, collected from this draft:
 
 ## Gate (proposal, after adoption)
 
-Per client: every V14-1 entry (accept, refusals and decode cases, round-tripping the body); V14-2 accept, swap refusal,
+Per client: every V14-1 entry (accept, refusals and decode cases, round-tripping the body), the JC entries included,
+and the counterexample scenario (floor ≥ v); a restart test that a member which entered a view by a TC or by the
+join reports that certificate (or one higher) after a restart with its journal; V14-2 accept, swap refusal,
 the Profile-2 commit-justify case, and a relay-first test where the follower still votes on the leader's copy; V14-3
 the five-step sequence. Then one mixed round: V14-1 as an AM37 leg with one member's journal deleted between kill and
 restart and **no** operator floor (the fleet resumes within the stall bound; the member logs
-`journal missing, vote floor <W0+2> (W0 from <k> members)`), and V14-2 on the first Profile-2 genesis with a relay
+`journal missing, vote floor <VAT(N0)> (N0 from <k> members)`; `<W0+2>` at tenure 1), and V14-2 on the first Profile-2 genesis with a relay
 proxy (Matrix group C) that re-sends proposals with the other genuine justify ahead of the leader's copy.
+JC amendment leg (5 members, v1.4 on all): restart 3 of the 5 members so that they come back at three different
+views (journals intact); they must reach a common view through the (f+1)-th-highest join and the fleet must commit
+again within the J bound. **J bound (n42-58):** the first new commit comes at most 3 base timeouts after the last
+restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall, and the leg fails.
+The V14-1 leg runs only with the rollout condition met (≥ 2f+1 other members on v1.4).

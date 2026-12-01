@@ -9239,6 +9239,7 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
 ) -> (n42_h2_net::sync_v11::bodies::RangeV2Reply, ServedRange) {
     use n42_h2_net::sync_v11::{bodies::RangeItem, bodies::RangeV2Builder, frame::EndReason};
     let (ceiling, restored) = resolve_serve_ceiling(el, ceiling).await;
+    let floor = serve_floor(el).await;
     let mut builder = RangeV2Builder::new(request, ceiling);
     let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let mut short_of_budget = false;
@@ -9257,6 +9258,10 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
     while let Some(number) = builder.wanted() {
         if served >= MAX_SERVED_RANGE_BLOCKS {
             builder.stop(EndReason::CountCap);
+            break;
+        }
+        if below_serve_floor(number, floor) {
+            builder.offer(None);
             break;
         }
         let pre = bulk.as_mut().and_then(|blocks| blocks.next_if(|block| block.header.number == number));
@@ -9374,6 +9379,7 @@ async fn serve_range_metered<E: ExecutionLayer>(
     // block goes through the same caps below, in order.
     // One read is held to BULK_RANGE_READ_BYTES (its answer is hex inside
     // JSON); a reply it leaves short is asked on from where it ended.
+    let floor = serve_floor(el).await;
     let bulk_bytes = n42_h2_net::MAX_RANGE_REPLY_BYTES.min(BULK_RANGE_READ_BYTES);
     let mut bulk = match el.blocks_by_range(request.start, count, bulk_bytes).await {
         Ok(Some(blocks)) => Some(blocks.into_iter()),
@@ -9384,6 +9390,9 @@ async fn serve_range_metered<E: ExecutionLayer>(
         }
     };
     for number in request.start..request.start.saturating_add(count) {
+        if below_serve_floor(number, floor) {
+            break;
+        }
         let read = match bulk.as_mut() {
             Some(blocks) => Ok(blocks.next().filter(|block| block.header.number == number)),
             None => el.block_by_number(number).await,
@@ -9553,6 +9562,23 @@ impl VerifiedHeaderQcs {
     }
 }
 
+/// The first block this node serves a peer (CP1 section 7): the execution
+/// layer's lowest available block, H+1 on one initialised from a snapshot at
+/// H, whose blocks below are placeholders (dummy headers, empty bodies). 0
+/// when the layer cannot say, which serves as before.
+async fn serve_floor<E: ExecutionLayer>(el: &E) -> u64 {
+    el.lowest_available_block().await.unwrap_or_else(|err| {
+        debug!(target: "n42.h2.node", %err, "execution layer could not give its lowest available block");
+        0
+    })
+}
+
+/// Whether block `number` is below the serve floor: answered as unknown. The
+/// genesis is stored for real and always served.
+const fn below_serve_floor(number: u64, floor: u64) -> bool {
+    number != 0 && number < floor
+}
+
 /// The block RLP one bulk range read asks the execution layer for at most:
 /// the answer travels hex-encoded in JSON, so 32 MiB of blocks is a 64 MB
 /// response, well inside the auth server's limit.
@@ -9568,6 +9594,7 @@ const fn range_reply_takes(blocks: usize, bytes: usize, next: usize) -> bool {
 /// A block by hash as gov5 block RLP, from the execution layer.
 async fn block_from_execution_layer<E: ExecutionLayer>(el: &E, hash: B256) -> Option<alloy_primitives::Bytes> {
     match el.block_by_hash(hash).await {
+        Ok(Some(block)) if below_serve_floor(block.header.number, serve_floor(el).await) => None,
         Ok(Some(block)) => Some(alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(
             &block.header,
             &block.transactions,
@@ -9588,6 +9615,9 @@ async fn txns_from_execution_layer<E: ExecutionLayer>(
     request: &n42_h2_net::BlockTxnsRequest,
 ) -> n42_h2_net::BlockTxnsReply {
     let reply = match el.block_by_hash(request.hash).await {
+        Ok(Some(block)) if below_serve_floor(block.header.number, serve_floor(el).await) => {
+            Err(format!("block {} is not here", request.hash))
+        }
         Ok(Some(block)) => named_txns(&block.transactions, request),
         Ok(None) => Err(format!("block {} is not here", request.hash)),
         Err(err) => Err(err.to_string()),

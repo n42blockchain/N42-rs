@@ -6,8 +6,10 @@
 //! Every byte the draft quotes is produced here by the real codec
 //! (`encode_h2_qc`, `decode_h2_qc`, `encode_message`, the H2-v4 signing
 //! domains) and blst (gov5's POP ciphersuite, `sign_h2_v4`). The view-report
-//! and ProposalV2 encoders, the view-report decoder and the requester's
-//! acceptance check below are reference code for the draft, run here so every
+//! and ProposalV2 encoders, the join-certificate (kind 4) codec with its
+//! distinct-message aggregate check, the view-report decoder and the
+//! requester's acceptance check (in `v14_reference/mod.rs`, shared with the
+//! vector test) are reference code for the draft, run here so every
 //! accept / refuse result in the JSON is computed, not asserted. Nothing in
 //! this file is normative: where it disagrees with the draft's text, the text
 //! wins and this file has a bug. Regenerate with
@@ -20,476 +22,41 @@
 
 #![recursion_limit = "512"]
 
-use alloy_primitives::{B256, keccak256};
-use n42_h2_primitives::{BlsPublicKey, BlsSecretKey, BlsSignature, bls::AggregateSignature};
-use n42_h2_wire::{
-    H2V4ChainIdentity, commit_signing_message,
-    h2_wire::{
-        H2Message, H2NewView, H2Proposal, H2QuorumCertificate, H2TimeoutCertificate, decode_h2_qc,
-        encode_h2_qc, encode_message,
-    },
-    proposal_signing_message, timeout_signing_message, vote_signing_message,
-};
-use serde_json::{Value, json};
+mod v14_reference;
 
-const N: usize = 4;
-const QUORUM: usize = 3;
+use v14_reference::*;
 
-/// v1.4 phase bytes, continuing gov5's `h2V4Proposal..h2V4NewView` (1..5).
-const PHASE_PROPOSAL_V2: u8 = 6;
-const PHASE_VIEW_REPORT: u8 = 7;
-
-/// The view report's tag (renamed from AM43's "N42P1VIEW": the protocol runs on
-/// every profile).
-const VIEW_REPORT_TAG: &[u8; 10] = b"N42VIEWRPT";
-
-/// Kind byte of the Profile-2 ProposalV2 message (kinds 1-7 are v1.3).
-const KIND_PROPOSAL_V2: u8 = 8;
-
-/// Certificate kinds of a view report.
-const KIND_QC_VOTE: u8 = 1;
-const KIND_QC_COMMIT: u8 = 2;
-const KIND_TC: u8 = 3;
-
-/// Response body: version, member, v_m, kind, changes_hash, cert_len, then the
-/// certificate and the signature.
-const REPORT_FIXED: usize = 1 + 4 + 8 + 1 + 32 + 4 + 96;
-
-/// Validator cap of the H2 codec (`MAX_VALIDATORS`).
-const MAX_VALIDATORS: usize = 4096;
-
-fn identity() -> H2V4ChainIdentity {
-    H2V4ChainIdentity {
-        chain_id: 1143,
-        genesis_hash: keccak256(b"n42-v14-vector-genesis"),
-    }
-}
-
-fn keys() -> Vec<BlsSecretKey> {
-    (0..N)
-        .map(|i| {
-            let ikm = keccak256([b"n42-v14-vector-key".as_slice(), &[i as u8]].concat());
-            BlsSecretKey::key_gen(&ikm.0).expect("key_gen")
-        })
-        .collect()
-}
-
-/// gov5's `h2V4Base`: prefix, phase, chain id LE, genesis hash, view LE.
-fn base(phase: u8, view: u64) -> Vec<u8> {
-    let id = identity();
-    let mut out = Vec::with_capacity(56);
-    out.extend_from_slice(b"N42H2V4");
-    out.push(phase);
-    out.extend_from_slice(&id.chain_id.to_le_bytes());
-    out.extend_from_slice(id.genesis_hash.as_slice());
-    out.extend_from_slice(&view.to_le_bytes());
-    out
-}
-
-/// gov5 bitmap: u16 LE validator count, then LSB-first bits.
-fn bitmap_n(n: usize, signers: &[usize]) -> Vec<u8> {
-    let mut out = (n as u16).to_le_bytes().to_vec();
-    out.resize(2 + n.div_ceil(8), 0);
-    for &i in signers {
-        out[2 + i / 8] |= 1 << (i % 8);
-    }
-    out
-}
-
-fn bitmap(signers: &[usize]) -> Vec<u8> {
-    bitmap_n(N, signers)
-}
-
-fn signers_of(bitmap: &[u8]) -> Option<Vec<usize>> {
-    if bitmap.len() != 2 + N.div_ceil(8) || u16::from_le_bytes([bitmap[0], bitmap[1]]) as usize != N
-    {
-        return None;
-    }
-    Some(
-        (0..N)
-            .filter(|i| bitmap[2 + i / 8] & (1 << (i % 8)) != 0)
-            .collect(),
-    )
-}
-
-/// The domain a QC's aggregate is over.
-#[derive(Clone, Copy)]
-enum Domain {
-    Vote,
-    Commit(B256),
-}
-
-fn qc_message(domain: Domain, view: u64, hash: B256) -> Vec<u8> {
-    match domain {
-        Domain::Vote => vote_signing_message(identity(), view, hash).to_vec(),
-        Domain::Commit(changes) => commit_signing_message(identity(), view, hash, changes).to_vec(),
-    }
-}
-
-/// A QC on `(view, hash)` signed by `signers` in `domain`; the aggregate is
-/// over `signed_hash`, which differs from `hash` for a forged QC.
-fn qc_in(
-    keys: &[BlsSecretKey],
-    domain: Domain,
-    view: u64,
-    hash: B256,
-    signed_hash: B256,
-    signers: &[usize],
-) -> H2QuorumCertificate {
-    let msg = qc_message(domain, view, signed_hash);
-    let sigs: Vec<BlsSignature> = signers.iter().map(|&i| keys[i].sign_h2_v4(&msg)).collect();
-    let refs: Vec<&BlsSignature> = sigs.iter().collect();
-    let agg = AggregateSignature::aggregate(&refs).expect("aggregate");
-    H2QuorumCertificate {
-        view,
-        block_hash: hash,
-        aggregate_signature: agg.to_bytes().to_vec(),
-        signers_bitmap: bitmap(signers),
-    }
-}
-
-fn qc(
-    keys: &[BlsSecretKey],
-    view: u64,
-    hash: B256,
-    signed_hash: B256,
-    signers: &[usize],
-) -> H2QuorumCertificate {
-    qc_in(keys, Domain::Vote, view, hash, signed_hash, signers)
-}
-
-/// The canonical genesis QC on the wire: view 0, zero block hash, empty
-/// aggregate and empty bitmap (n42-rs `wire_bridge::is_genesis_qc`).
-fn genesis_qc() -> H2QuorumCertificate {
-    H2QuorumCertificate {
-        view: 0,
-        block_hash: B256::ZERO,
-        aggregate_signature: Vec::new(),
-        signers_bitmap: Vec::new(),
-    }
-}
-
-fn is_genesis_qc(qc: &H2QuorumCertificate) -> bool {
-    *qc == genesis_qc()
-}
-
-/// One aggregate check in one domain (the BLS cost item 3 caches).
-fn aggregate_ok(keys: &[BlsSecretKey], msg: &[u8], aggregate: &[u8], bitmap: &[u8]) -> bool {
-    let Some(signers) = signers_of(bitmap) else {
-        return false;
-    };
-    if signers.len() < QUORUM {
-        return false;
-    }
-    let pks: Vec<BlsPublicKey> = signers.iter().map(|&i| keys[i].public_key()).collect();
-    let refs: Vec<&BlsPublicKey> = pks.iter().collect();
-    let Ok(bytes) = <[u8; 96]>::try_from(aggregate) else {
-        return false;
-    };
-    let Ok(sig) = BlsSignature::from_bytes(&bytes) else {
-        return false;
-    };
-    AggregateSignature::verify_h2_v4_aggregate(msg, &sig, &refs).is_ok()
-}
-
-/// A QC in the Vote domain only (a Round-1 QC).
-fn verify_qc(keys: &[BlsSecretKey], qc: &H2QuorumCertificate) -> bool {
-    aggregate_ok(
-        keys,
-        &qc_message(Domain::Vote, qc.view, qc.block_hash),
-        &qc.aggregate_signature,
-        &qc.signers_bitmap,
-    )
-}
-
-/// An embedded QC (HighQC, justify): genesis, else Vote, else Commit with the
-/// explicitly carried changes_hash; refused only after every domain failed.
-fn verify_embedded_qc(keys: &[BlsSecretKey], qc: &H2QuorumCertificate, changes_hash: B256) -> bool {
-    if qc.view == 0 {
-        return is_genesis_qc(qc);
-    }
-    verify_qc(keys, qc)
-        || aggregate_ok(
-            keys,
-            &qc_message(Domain::Commit(changes_hash), qc.view, qc.block_hash),
-            &qc.aggregate_signature,
-            &qc.signers_bitmap,
-        )
-}
-
-/// A TC on `view` signed by `signers` over `base(4, view)`, carrying `high_qc`.
-fn tc(
-    keys: &[BlsSecretKey],
-    view: u64,
-    signers: &[usize],
-    high_qc: H2QuorumCertificate,
-) -> H2TimeoutCertificate {
-    let msg = timeout_signing_message(identity(), view);
-    let sigs: Vec<BlsSignature> = signers.iter().map(|&i| keys[i].sign_h2_v4(&msg)).collect();
-    let refs: Vec<&BlsSignature> = sigs.iter().collect();
-    let agg = AggregateSignature::aggregate(&refs).expect("aggregate");
-    H2TimeoutCertificate {
-        view,
-        aggregate_signature: agg.to_bytes().to_vec(),
-        signers_bitmap: bitmap(signers),
-        high_qc,
-    }
-}
-
-fn put(out: &mut Vec<u8>, field: &[u8]) {
-    out.extend_from_slice(&(field.len() as u32).to_le_bytes());
-    out.extend_from_slice(field);
-}
-
-/// The TC codec of `NewView.timeout_certificate` (h2_wire.rs `encode_tc`, which
-/// is private): view LE, then u32-LE-prefixed aggregate, bitmap and HighQC. The
-/// result is checked against the real codec by locating it inside an encoded
-/// NewView.
-fn tc_ssz(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> Vec<u8> {
-    let mut out = t.view.to_le_bytes().to_vec();
-    put(&mut out, &t.aggregate_signature);
-    put(&mut out, &t.signers_bitmap);
-    put(&mut out, &encode_h2_qc(&t.high_qc).expect("qc"));
-    let new_view = H2Message::NewView(H2NewView {
-        view: t.view + 1,
-        timeout_certificate: t.clone(),
-        leader: 0,
-        signature: keys[0].sign_h2_v4(b"placeholder"),
-    });
-    let wire = encode_message(&new_view).expect("encode");
-    let mut framed = (out.len() as u32).to_le_bytes().to_vec();
-    framed.extend_from_slice(&out);
-    assert!(
-        wire.windows(framed.len()).any(|w| w == framed.as_slice()),
-        "TC bytes match the codec"
-    );
-    out
-}
-
-/// Reads one u32-LE-prefixed field.
-fn take<'a>(data: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-    let len = u32::from_le_bytes(data.get(*at..*at + 4)?.try_into().ok()?) as usize;
-    let field = data.get(*at + 4..*at + 4 + len)?;
-    *at += 4 + len;
-    Some(field)
-}
-
-/// Decodes a TC and re-encodes it through the real codec (canonical check).
-fn decode_tc(keys: &[BlsSecretKey], data: &[u8]) -> Result<H2TimeoutCertificate, String> {
-    let view = u64::from_le_bytes(data.get(..8).ok_or("truncated TC")?.try_into().expect("8"));
-    let mut at = 8;
-    let aggregate_signature = take(data, &mut at).ok_or("truncated TC")?.to_vec();
-    let signers_bitmap = take(data, &mut at).ok_or("truncated TC")?.to_vec();
-    let high_qc =
-        decode_h2_qc(take(data, &mut at).ok_or("truncated TC")?).map_err(|e| e.to_string())?;
-    if at != data.len() {
-        return Err("trailing bytes in TC".into());
-    }
-    // The codec refuses a non-canonical bitmap; check it through a QC encode.
-    encode_h2_qc(&H2QuorumCertificate {
-        view,
-        block_hash: B256::ZERO,
-        aggregate_signature: Vec::new(),
-        signers_bitmap: signers_bitmap.clone(),
-    })
-    .map_err(|e| format!("TC bitmap: {e}"))?;
-    let t = H2TimeoutCertificate {
-        view,
-        aggregate_signature,
-        signers_bitmap,
-        high_qc,
-    };
-    if tc_ssz(keys, &t) != data {
-        return Err("non-canonical TC".into());
-    }
-    Ok(t)
-}
-
-fn verify_single(keys: &[BlsSecretKey], signer: usize, msg: &[u8], sig: &BlsSignature) -> bool {
-    keys[signer]
-        .public_key()
-        .verify_h2_v4_prevalidated(msg, sig)
-        .is_ok()
-}
-
-fn hx(bytes: impl AsRef<[u8]>) -> String {
-    format!("0x{}", hex::encode(bytes))
-}
-
-// ------------------------------------------------------------- V14-1 --
-
-/// The signed preimage (130 bytes).
-fn view_report_preimage(
-    nonce: B256,
-    v_m: u64,
-    kind: u8,
-    changes_hash: B256,
-    cert: &[u8],
-) -> Vec<u8> {
-    let mut digest_input = vec![kind];
-    digest_input.extend_from_slice(changes_hash.as_slice());
-    digest_input.extend_from_slice(cert);
-    let mut out = base(PHASE_VIEW_REPORT, v_m);
-    out.extend_from_slice(VIEW_REPORT_TAG);
-    out.extend_from_slice(nonce.as_slice());
-    out.extend_from_slice(keccak256(&digest_input).as_slice());
-    out
-}
-
-struct Report {
-    version: u8,
-    member: u32,
-    v_m: u64,
-    kind: u8,
-    changes_hash: B256,
-    cert: Vec<u8>,
-    signature: [u8; 96],
-}
-
-impl Report {
-    fn signed(
-        keys: &[BlsSecretKey],
-        signer: usize,
-        nonce: B256,
-        member: u32,
-        v_m: u64,
-        kind: u8,
-        changes_hash: B256,
-        cert: Vec<u8>,
-    ) -> Self {
-        let sig =
-            keys[signer].sign_h2_v4(&view_report_preimage(nonce, v_m, kind, changes_hash, &cert));
-        Self {
-            version: 1,
-            member,
-            v_m,
-            kind,
-            changes_hash,
-            cert,
-            signature: sig.to_bytes(),
+/// The result object of checking `body`. Under [`TENURE_1`] an accept is
+/// the schema-3 shape (no `enter`). A refusal carries the check id (schema
+/// 5), derived from the reference's refusal variant, or the set of ids when
+/// the input fails more than one check ([`failing_checks`]), and the
+/// informative reason text.
+fn result_json(keys: &[BlsSecretKey], body: &[u8], nonce: B256, cap: usize, rules: Rules) -> Value {
+    match check_report(keys, body, nonce, cap, rules) {
+        Ok((view, _)) if rules == TENURE_1 => json!({"accept": true, "cert_view": view}),
+        Ok((view, entered)) => json!({"accept": true, "cert_view": view, "enter": entered}),
+        Err(refusal) => {
+            let ids = failing_checks(keys, body, nonce, cap, rules);
+            json!({
+                "accept": false,
+                "check": check_json(&refusal, &ids),
+                "reason": refusal.to_string(),
+            })
         }
     }
-
-    /// Response body, before the ssz_snappy framing.
-    fn encode(&self) -> Vec<u8> {
-        let mut out = vec![self.version];
-        out.extend_from_slice(&self.member.to_le_bytes());
-        out.extend_from_slice(&self.v_m.to_le_bytes());
-        out.push(self.kind);
-        out.extend_from_slice(self.changes_hash.as_slice());
-        put(&mut out, &self.cert);
-        out.extend_from_slice(&self.signature);
-        out
-    }
-
-    fn decode(body: &[u8], cap: usize) -> Result<Self, String> {
-        if body.len() > cap {
-            return Err(format!("body {} bytes above the cap {cap}", body.len()));
-        }
-        if body.len() < REPORT_FIXED {
-            return Err("truncated".into());
-        }
-        let version = body[0];
-        if version != 1 {
-            return Err(format!("version {version}"));
-        }
-        let member = u32::from_le_bytes(body[1..5].try_into().expect("4"));
-        let v_m = u64::from_le_bytes(body[5..13].try_into().expect("8"));
-        let kind = body[13];
-        let changes_hash = B256::from_slice(&body[14..46]);
-        let mut at = 46;
-        let cert = take(body, &mut at).ok_or("truncated")?.to_vec();
-        let signature: [u8; 96] = body
-            .get(at..at + 96)
-            .ok_or("truncated")?
-            .try_into()
-            .expect("96");
-        if at + 96 != body.len() {
-            return Err("trailing bytes".into());
-        }
-        Ok(Self {
-            version,
-            member,
-            v_m,
-            kind,
-            changes_hash,
-            cert,
-            signature,
-        })
-    }
-}
-
-/// The requester's acceptance check. Ok(cert view) when the reply counts.
-fn check_report(
-    keys: &[BlsSecretKey],
-    body: &[u8],
-    nonce: B256,
-    cap: usize,
-) -> Result<u64, String> {
-    let r = Report::decode(body, cap)?;
-    let m = r.member as usize;
-    if m >= N {
-        return Err("not a member".into());
-    }
-    let sig = BlsSignature::from_bytes(&r.signature).map_err(|_| "bad signature encoding")?;
-    if !verify_single(
-        keys,
-        m,
-        &view_report_preimage(nonce, r.v_m, r.kind, r.changes_hash, &r.cert),
-        &sig,
-    ) {
-        return Err("signature".into());
-    }
-    let cert_view = match r.kind {
-        KIND_QC_VOTE | KIND_QC_COMMIT => {
-            let q = decode_h2_qc(&r.cert).map_err(|e| format!("cert: {e}"))?;
-            if encode_h2_qc(&q).map_err(|e| e.to_string())? != r.cert {
-                return Err("non-canonical cert".into());
-            }
-            if r.kind == KIND_QC_VOTE && r.changes_hash != B256::ZERO {
-                return Err("changes_hash must be zero for kind 1".into());
-            }
-            let ok = if q.view == 0 {
-                r.kind == KIND_QC_VOTE && is_genesis_qc(&q)
-            } else if r.kind == KIND_QC_VOTE {
-                verify_qc(keys, &q)
-            } else {
-                aggregate_ok(
-                    keys,
-                    &qc_message(Domain::Commit(r.changes_hash), q.view, q.block_hash),
-                    &q.aggregate_signature,
-                    &q.signers_bitmap,
-                )
-            };
-            if !ok {
-                return Err("certificate does not verify".into());
-            }
-            q.view
-        }
-        KIND_TC => {
-            let t = decode_tc(keys, &r.cert)?;
-            if !aggregate_ok(
-                keys,
-                &timeout_signing_message(identity(), t.view),
-                &t.aggregate_signature,
-                &t.signers_bitmap,
-            ) {
-                return Err("TC aggregate".into());
-            }
-            if t.high_qc.view >= t.view || !verify_embedded_qc(keys, &t.high_qc, r.changes_hash) {
-                return Err("TC HighQC".into());
-            }
-            t.view
-        }
-        other => return Err(format!("cert_kind {other}")),
-    };
-    if cert_view + 1 < r.v_m {
-        return Err(format!("bound: {cert_view} + 1 < {}", r.v_m));
-    }
-    Ok(cert_view)
 }
 
 fn report_json(keys: &[BlsSecretKey], r: &Report, nonce: B256, cap: usize) -> Value {
+    report_json_under(keys, r, nonce, cap, TENURE_1)
+}
+
+fn report_json_under(
+    keys: &[BlsSecretKey],
+    r: &Report,
+    nonce: B256,
+    cap: usize,
+    rules: Rules,
+) -> Value {
     let body = r.encode();
     json!({
         "member": r.member,
@@ -500,20 +67,14 @@ fn report_json(keys: &[BlsSecretKey], r: &Report, nonce: B256, cap: usize) -> Va
         "preimage": hx(view_report_preimage(nonce, r.v_m, r.kind, r.changes_hash, &r.cert)),
         "signature": hx(r.signature),
         "response_body": hx(&body),
-        "result": match check_report(keys, &body, nonce, cap) {
-            Ok(view) => json!({"accept": true, "cert_view": view}),
-            Err(reason) => json!({"accept": false, "reason": reason}),
-        },
+        "result": result_json(keys, &body, nonce, cap, rules),
     })
 }
 
 fn raw_json(keys: &[BlsSecretKey], body: &[u8], nonce: B256, cap: usize) -> Value {
     json!({
         "response_body": hx(body),
-        "result": match check_report(keys, body, nonce, cap) {
-            Ok(view) => json!({"accept": true, "cert_view": view}),
-            Err(reason) => json!({"accept": false, "reason": reason}),
-        },
+        "result": result_json(keys, body, nonce, cap, TENURE_1),
     })
 }
 
@@ -595,7 +156,13 @@ fn main() {
     put(&mut max_tc, &[0xff; 96]);
     put(&mut max_tc, &max_bitmap);
     put(&mut max_tc, &max_qc);
-    let cert_cap = max_qc.len().max(max_tc.len());
+    // The largest JC: f+1 entries at 4,096 members, all views distinct (one
+    // group per signer).
+    let max_jc_entries: Vec<(u16, u64)> = (0..=fault_tolerance(MAX_VALIDATORS))
+        .map(|i| (i as u16, u64::MAX - i as u64))
+        .collect();
+    let max_jc = encode_jc(&max_jc_entries, &[0xff; 96]);
+    let cert_cap = max_qc.len().max(max_tc.len()).max(max_jc.len());
     let body_cap = REPORT_FIXED + cert_cap;
 
     // ---------------- V14-1: view reports ----------------
@@ -724,6 +291,20 @@ fn main() {
         tc_ssz(&keys, &tc3_genesis),
     );
 
+    // A TC of view 0 (whose HighQC can only be the genesis QC, view 0, not
+    // below it) is refused; enter() is defined for t >= 1 only.
+    let tc0_genesis = tc(&keys, 0, &[1, 2, 3], genesis_qc());
+    let tc_view_0 = Report::signed(
+        &keys,
+        3,
+        nonce,
+        3,
+        1,
+        KIND_TC,
+        B256::ZERO,
+        tc_ssz(&keys, &tc0_genesis),
+    );
+
     // Kind 2: a CommitQC with a non-zero changes_hash (the Profile-2 case).
     let changes = keccak256(b"n42-v14-vector-changes-40");
     let commit40 = encode_h2_qc(&qc_in(
@@ -787,7 +368,181 @@ fn main() {
         put(&mut cert, &q.signers_bitmap);
         Report::signed(&keys, 2, nonce, 2, v_m, KIND_QC_VOTE, B256::ZERO, cert).encode()
     };
+    // Since the JC amendment kind 4 is the JC: this entry (unchanged bytes)
+    // is now refused at the JC decode. Kind 5 is the unknown kind.
     let unknown_kind = Report::signed(&keys, 2, nonce, 2, v_m, 4, B256::ZERO, qc40.clone());
+    let unknown_kind_5 = Report::signed(&keys, 2, nonce, 2, v_m, 5, B256::ZERO, qc40.clone());
+
+    // Kind 4: join certificates (m = 2, v_m 41). f+1 = 2 at n = 4.
+    let jc_report =
+        |cert: Vec<u8>| Report::signed(&keys, 2, nonce, 2, v_m, KIND_JC, B256::ZERO, cert);
+    let mixed = [(1u16, 41u64), (3, 43)];
+    let jc_mixed = jc_report(encode_jc(&mixed, &jc_aggregate(&keys, &mixed)));
+    let one_view = [(0u16, 41u64), (3, 41)];
+    let one_view_agg = jc_aggregate(&keys, &one_view);
+    let jc_one_view = jc_report(encode_jc(&one_view, &one_view_agg));
+    let one = [(1u16, 41u64)];
+    let jc_f_signers = jc_report(encode_jc(&one, &jc_aggregate(&keys, &one)));
+    let dup = [(1u16, 41u64), (1, 43)];
+    let jc_duplicate = jc_report(encode_jc_groups(
+        &[(41, &[1]), (43, &[1])],
+        &jc_aggregate(&keys, &dup),
+    ));
+    let both_41 = [(1u16, 41u64), (3, 41)];
+    let both_41_agg = jc_aggregate(&keys, &both_41);
+    let jc_descending = jc_report(encode_jc_groups(&[(41, &[3, 1])], &both_41_agg));
+    let low = [(1u16, 40u64), (3, 42)];
+    let jc_low = jc_report(encode_jc(&low, &jc_aggregate(&keys, &low)));
+    let jc_bad_agg = jc_report(encode_jc(&mixed, &jc_aggregate(&keys, &[(1, 41), (3, 42)])));
+    let jc_views_descending = jc_report(encode_jc_groups(
+        &[(43, &[3]), (41, &[1])],
+        &jc_aggregate(&keys, &mixed),
+    ));
+    let jc_empty_group = jc_report(encode_jc_groups(&[(41, &[1, 3]), (43, &[])], &both_41_agg));
+    // gov5's two structural refusals (its `TestJCCodec`), with the aggregate
+    // of the one-view JC: a group at view 0, and signer 4 of a 4-member set.
+    let jc_view_0 = jc_report(encode_jc_groups(&[(0, &[0, 3])], &one_view_agg));
+    let jc_non_member = jc_report(encode_jc_groups(&[(41, &[0, 4])], &one_view_agg));
+
+    // ---------------- V14-1 at tenure 8, epoch 200 ----------------
+    let t8 = TENURE_8;
+    let t8_report = |member: usize, v_m: u64, kind: u8, cert: Vec<u8>| {
+        Report::signed(
+            &keys,
+            member,
+            nonce,
+            member as u32,
+            v_m,
+            kind,
+            B256::ZERO,
+            cert,
+        )
+    };
+    let h41 = keccak256(b"n42-v14-vector-block-41");
+    let h47 = keccak256(b"n42-v14-vector-block-47");
+    let h199 = keccak256(b"n42-v14-vector-block-199");
+    let qc41_ssz = encode_h2_qc(&qc(&keys, 41, h41, h41, &[0, 1, 2])).expect("qc");
+    let qc47_ssz = encode_h2_qc(&qc(&keys, 47, h47, h47, &[1, 2, 3])).expect("qc");
+    let tc200 = tc(
+        &keys,
+        200,
+        &[0, 2, 3],
+        qc(&keys, 199, h199, h199, &[0, 1, 2]),
+    );
+    let tc200_ssz = tc_ssz(&keys, &tc200);
+    // TC(40) enters VAT(40) = 48: v_m 48 counts only under the tenure.
+    let t8_accept_tc = t8_report(1, 48, KIND_TC, tc40_ssz.clone());
+    let t8_refuse_tc = t8_report(1, 49, KIND_TC, tc40_ssz.clone());
+    // A QC is never rotated: QC(40) enters 41.
+    let t8_refuse_qc = t8_report(2, 48, KIND_QC_VOTE, qc40.clone());
+    // The epoch clamp: TC(200) enters 201, not the window start 208.
+    let t8_accept_clamp = t8_report(3, 201, KIND_TC, tc200_ssz.clone());
+    let t8_refuse_clamp = t8_report(3, 202, KIND_TC, tc200_ssz.clone());
+    // A JC whose min(view_i) is mid-window (window 40-47): it enters 43, as
+    // written, with no rounding to a window start.
+    let mid = [(1u16, 43u64), (3, 45)];
+    let mid_cert = encode_jc(&mid, &jc_aggregate(&keys, &mid));
+    let t8_accept_jc_mid = t8_report(2, 43, KIND_JC, mid_cert.clone());
+    let t8_refuse_jc_mid = t8_report(2, 44, KIND_JC, mid_cert.clone());
+
+    // Responder: the certificate with the maximal enter(), not the highest
+    // view. Each case: the held (kind, view, cert bytes), the current view.
+    let responder = |name: &str, member: usize, held: &[(u8, u64, &Vec<u8>)], current: u64| {
+        let pairs: Vec<(u8, u64)> = held.iter().map(|h| (h.0, h.1)).collect();
+        let (kind, view) = choose_report(&pairs, t8);
+        let by_view = *pairs
+            .iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then(kind_rank(b.0).cmp(&kind_rank(a.0))))
+            .expect("held");
+        let cert = held
+            .iter()
+            .find(|h| h.0 == kind && h.1 == view)
+            .expect("chosen")
+            .2
+            .clone();
+        let entered = enter(kind, view, t8);
+        let v_m = current.min(entered);
+        let report = t8_report(member, v_m, kind, cert);
+        json!({
+            "case": name,
+            "held": held
+                .iter()
+                .map(|h| json!({"cert_kind": h.0, "view": h.1, "enter": enter(h.0, h.1, t8)}))
+                .collect::<Vec<_>>(),
+            "current_view": current,
+            "chosen": {"cert_kind": kind, "view": view, "enter": entered},
+            "v_m": v_m,
+            "floor_if_highest": vat(entered, t8, true),
+            "highest_view_choice": {
+                "cert_kind": by_view.0,
+                "view": by_view.1,
+                "enter": enter(by_view.0, by_view.1, t8),
+                "floor_if_highest": vat(enter(by_view.0, by_view.1, t8), t8, true),
+            },
+            "report": report_json_under(&keys, &report, nonce, body_cap, t8),
+        })
+    };
+    let tc40_bytes = tc40_ssz.clone();
+    let responder_vectors = vec![
+        responder(
+            "max_enter_is_not_max_view",
+            1,
+            &[(KIND_TC, 40, &tc40_bytes), (KIND_QC_VOTE, 41, &qc41_ssz)],
+            48,
+        ),
+        responder(
+            "same_view_qc_and_tc",
+            1,
+            &[(KIND_QC_VOTE, 40, &qc40), (KIND_TC, 40, &tc40_bytes)],
+            48,
+        ),
+        responder(
+            "enter_tie_goes_to_the_higher_view",
+            1,
+            &[(KIND_TC, 40, &tc40_bytes), (KIND_QC_VOTE, 47, &qc47_ssz)],
+            48,
+        ),
+    ];
+
+    // ViewAfterTimeout tables.
+    let standard_10_4: [(u64, u64, u64, bool, u64); 16] = [
+        (8, 8, 0, false, 9),
+        (8, 8, 0, true, 16),
+        (9, 8, 0, true, 16),
+        (15, 8, 0, true, 16),
+        (16, 8, 0, true, 24),
+        (7, 8, 0, true, 8),
+        (0, 8, 0, true, 8),
+        (5, 1, 0, true, 6),
+        (5, 0, 0, true, 6),
+        (8, 8, 10, true, 11),
+        (10, 8, 10, true, 11),
+        (11, 8, 10, true, 16),
+        (17, 8, 10, true, 21),
+        (100, 32, 0, true, 128),
+        (u64::MAX - 1, 8, 0, true, u64::MAX),
+        (u64::MAX - 3, 8, 0, true, u64::MAX - 2),
+    ];
+    for &(t, tenure, epoch_length, rotate, want) in &standard_10_4 {
+        assert_eq!(
+            vat(
+                t,
+                Rules {
+                    tenure,
+                    epoch_length
+                },
+                rotate
+            ),
+            want,
+            "10.4 tuple {t}"
+        );
+    }
+    let table = |rules: Rules, views: &mut dyn Iterator<Item = u64>| {
+        views
+            .map(|t| json!([t, vat(t, rules, true)]))
+            .collect::<Vec<_>>()
+    };
+    let t8_views: Vec<u64> = (1..=17).chain(38..=49).chain(190..=210).collect();
 
     // ---------------- V14-2: ProposalV2 ----------------
     let view = 12u64;
@@ -866,7 +621,7 @@ fn main() {
     };
 
     let out: Value = json!({
-        "schema": "n42-v14-draft-vectors-1",
+        "schema": "n42-v14-draft-vectors-5",
         "generator": "cargo run -p n42-h2-wire --example v14_vectors",
         "chain_id": id.chain_id,
         "genesis_hash": hx(id.genesis_hash),
@@ -876,6 +631,7 @@ fn main() {
         "size_caps_4096_validators": {
             "qc_bytes": max_qc.len(),
             "tc_bytes": max_tc.len(),
+            "jc_bytes": max_jc.len(),
             "cert_cap": cert_cap,
             "response_body_cap": body_cap,
             "request_body": 32,
@@ -887,10 +643,7 @@ fn main() {
             "refuse_wrong_nonce": {
                 "response_body": hx(accept_qc.encode()),
                 "checked_against_nonce": hx(wrong_nonce),
-                "result": match check_report(&keys, &accept_qc.encode(), wrong_nonce, body_cap) {
-                    Ok(view) => json!({"accept": true, "cert_view": view}),
-                    Err(reason) => json!({"accept": false, "reason": reason}),
-                },
+                "result": result_json(&keys, &accept_qc.encode(), wrong_nonce, body_cap, TENURE_1),
             },
             "refuse_other_member": report_json(&keys, &other_member, nonce, body_cap),
             "refuse_swapped_cert": report_json(&keys, &swapped, nonce, body_cap),
@@ -901,15 +654,52 @@ fn main() {
             "accept_genesis_qc": report_json(&keys, &genesis_reply, nonce, body_cap),
             "refuse_genesis_qc_v_m_2": report_json(&keys, &genesis_v2, nonce, body_cap),
             "accept_tc_with_genesis_high_qc": report_json(&keys, &tc_genesis_high, nonce, body_cap),
+            "refuse_tc_view_0": report_json(&keys, &tc_view_0, nonce, body_cap),
             "accept_commit_qc_with_changes_hash": report_json(&keys, &accept_commit, nonce, body_cap),
             "refuse_commit_qc_wrong_changes_hash": report_json(&keys, &wrong_changes, nonce, body_cap),
             "refuse_kind1_nonzero_changes_hash": report_json(&keys, &kind1_nonzero, nonce, body_cap),
             "refuse_unknown_kind": report_json(&keys, &unknown_kind, nonce, body_cap),
+            "refuse_unknown_kind_5": report_json(&keys, &unknown_kind_5, nonce, body_cap),
+            "accept_jc_mixed_views": report_json(&keys, &jc_mixed, nonce, body_cap),
+            "accept_jc_one_view": report_json(&keys, &jc_one_view, nonce, body_cap),
+            "refuse_jc_f_signers": report_json(&keys, &jc_f_signers, nonce, body_cap),
+            "refuse_jc_duplicate_signer": report_json(&keys, &jc_duplicate, nonce, body_cap),
+            "refuse_jc_non_ascending_signers": report_json(&keys, &jc_descending, nonce, body_cap),
+            "refuse_jc_bound": report_json(&keys, &jc_low, nonce, body_cap),
+            "refuse_jc_bad_aggregate": report_json(&keys, &jc_bad_agg, nonce, body_cap),
+            "refuse_jc_views_not_ascending": report_json(&keys, &jc_views_descending, nonce, body_cap),
+            "refuse_jc_empty_group": report_json(&keys, &jc_empty_group, nonce, body_cap),
+            "refuse_jc_view_0": report_json(&keys, &jc_view_0, nonce, body_cap),
+            "refuse_jc_signer_not_a_member": report_json(&keys, &jc_non_member, nonce, body_cap),
             "refuse_version_2": raw_json(&keys, &version2, nonce, body_cap),
             "refuse_truncated": raw_json(&keys, &truncated, nonce, body_cap),
             "refuse_trailing_byte": raw_json(&keys, &trailing, nonce, body_cap),
             "refuse_over_cap": raw_json(&keys, &over_cap, nonce, body_cap),
             "refuse_bitmap_padding_bit": raw_json(&keys, &padding_bit, nonce, body_cap),
+        },
+        "item1_view_report_tenure8": {
+            "leader_tenure": t8.tenure,
+            "epoch_length": t8.epoch_length,
+            "rotate_on_timeout_view": 0,
+            "nonce": hx(nonce),
+            "accept_tc_rotated": report_json_under(&keys, &t8_accept_tc, nonce, body_cap, t8),
+            "refuse_tc_rotated_bound": report_json_under(&keys, &t8_refuse_tc, nonce, body_cap, t8),
+            "refuse_qc_not_rotated": report_json_under(&keys, &t8_refuse_qc, nonce, body_cap, t8),
+            "accept_tc_epoch_clamp": report_json_under(&keys, &t8_accept_clamp, nonce, body_cap, t8),
+            "refuse_tc_epoch_clamp_bound": report_json_under(&keys, &t8_refuse_clamp, nonce, body_cap, t8),
+            "accept_jc_mid_window": report_json_under(&keys, &t8_accept_jc_mid, nonce, body_cap, t8),
+            "refuse_jc_mid_window_bound": report_json_under(&keys, &t8_refuse_jc_mid, nonce, body_cap, t8),
+            "responder": responder_vectors,
+        },
+        "view_after_timeout": {
+            "rule": "sync standard 10.4: t + 1 when rotation is off or tenure <= 1; else the next tenure window start ((t / T) + 1) * T, clamped to the first epoch boundary b > t ((b - 1) % E == 0) when E > 0, t >= 1 and b is below the window start; an overflowing window start gives t + 1; defined for 1 <= t < 2^64 - 1 (VAT(2^64 - 1) = 2^64 - 1)",
+            "fields": ["tc_view", "tenure", "epoch_length", "rotate", "view_after_timeout"],
+            "standard_10_4": standard_10_4
+                .iter()
+                .map(|v| json!([v.0, v.1, v.2, v.3, v.4]))
+                .collect::<Vec<_>>(),
+            "tenure8_epoch200": table(t8, &mut t8_views.iter().copied()),
+            "tenure1": table(TENURE_1, &mut (1..=10)),
         },
         "item2_proposal_v2": {
             "view": view,

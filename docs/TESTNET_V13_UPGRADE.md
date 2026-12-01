@@ -195,8 +195,11 @@ S10. **Process environment check (after every start: C2, C5's follower, every re
     and import paths, a `N42_PROFILE` that turns on rs's whole bench stack, and a keep-voting-after-Invalid
     switch). So the operator checks the environment each process actually received. Start every process from a
     clean environment (`env -i PATH=… HOME=… <the variables below> <command>`) and, within one minute of each
-    start, run the check for that process's pid (S7: the node's own pid). **It must print nothing**; anything
-    printed means stop that process (S7) and start it again from a clean environment:
+    start, run the check for that process's pid (S7: the node's own pid). **It must print nothing.** If it prints
+    anything: stop that process (S7) at once. For a **member**, keep its datadirs exactly as they are and report
+    to the coordinator before any restart: it may already have voted or written state under the wrong mode, so a
+    silent clean restart is not enough (the coordinator decides, with the journal and logs, whether it restarts
+    from that datadir, with a floor, or from a fresh one). For the **follower**, a clean restart is enough:
   - **gov5** (member and follower): allowed `N42_SYNC_ANCHOR=enforce`, `N42_MDBX_SYNC=durable` (both optional).
 
         tr '\0' '\n' < /proc/<pid>/environ | grep '^N42_' | grep -vxE 'N42_SYNC_ANCHOR=enforce|N42_MDBX_SYNC=durable'
@@ -235,10 +238,12 @@ S11. **Command-line check (with S10, same moments).** From `tr '\0' ' ' < /proc/
     `--lightkdf`, `--dev.txgen` (except the faucet service's own process), `--ingest`, `--dev`, `--ethdev`,
     `--testnet`, `--state.qmdb-history.reseed`, `--sync.catchup-pipeline`, `--sync.defer-history`,
     `--pprof` off loopback, `--http.corsdomain '*'`, `--ws.origins '*'`, and no `debug`, `admin`, `personal`,
-    `txpool` in `--http.api` / `--ws.api`; `--consensus.vote-floor` only on C2's start. Its config file (if any)
+    `txpool` in `--http.api` / `--ws.api`; `--http.addr`, `--ws.addr`, `--mobileverify.http` and `--pprof` (if
+    present) bind 127.0.0.1; `--consensus.vote-floor` only on C2's start. Its config file (if any)
     has no `prefetch` (or `false`), no `parallel_evm` (or `false`) and no `layered_db.enable`;
   - n42-26 `n42-node`: no reth `--debug.*` flag (not gated at its pin); `--engine.persistence-threshold 0` is
-    allowed (the binary requires 0).
+    allowed (the binary requires 0); `--http.addr` and `--authrpc.addr` are `127.0.0.1`, and `N42_LISTEN_IP` (its
+    StarHub listener) is 127.0.0.1 or the operator's firewalled interface.
   - `--consensus.vote-floor` (rs, gov5) or `N42_CONSENSUS_VOTE_FLOOR` (n42-26) appears only on C2's start and on
     a wiped restart under section 4, never on an ordinary restart (C7).
 S12. **CPU check (every member and follower host; at O-1 and again at T0 - 30 min).** Record `lscpu | grep -E
@@ -488,9 +493,12 @@ floor is 0 (S3). Two rules on top of the general one below:
   carries floor 0 lets that key vote again in views it already voted in. Without the setting, the member
   abstains (Timeouts only) until an operator gives it a floor >= the view it may have voted in.
 - **A member that loses its consensus datadir after the start** gets a floor >= the highest view it may have
-  voted in: take the fleet's current view from a live member's log or RPC and add 2 (AM43 rule 2's margin). The
-  closing round's step 3 ran exactly this for all three clients (`docs/MIXED_PRODUCTION_STATUS.md`, mxclose2).
-- **A key that may have signed outside its journal** gets the same floor (fleet view + 2), even when its own
+  voted in: take the highest current view F read from at least n − f = 4 live members (the quorum size; log or RPC. The proof needs
+  2f + 1 = 3 at n = 5, f = 1; 4 is the margin) and use
+  **VAT(F) + 1** (below). The closing round's step 3 ran the tenure-1 form of this, F + 2, for all three clients
+  (`docs/MIXED_PRODUCTION_STATUS.md`, mxclose2).
+- **A key that may have signed outside its journal** gets the same floor (VAT(F) + 1; and at least VAT(L) + 1 when
+  the last view L that key signed in is known from its stopped process's log), even when its own
   datadir is intact: the journal binds only what this process signed. The tr1 rehearsal (2026-11-30) hit it: a
   copy of gov5 member 0's datadir, started to check C7, stayed up because the kill reached its `setsid` wrapper
   and not the node. With the member's key it sent Timeouts in views 163 and 212 (re-broadcast in each; it passed
@@ -514,6 +522,20 @@ floor is 0 (S3). Two rules on top of the general one below:
   effect. Seen once in mxv131 (view 430, 3 s after the K-gov5 restart); the fix (start the worker at once
   under HotStuff and replay an early trigger) is on gov5's v1.4 queue. Restarting gov5 members one at a time
   keeps the cost at one view each.
+
+- **The floor arithmetic depends on the genesis's rotation (v1.4 amendment, n42-58 2026-12-01).** On Profile 1 a
+  timeout certificate of view t moves the fleet to VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength), the
+  start of the next leader-tenure window (clamped to the next epoch boundary), not to t + 1. The hand floors are
+  therefore: **VAT(F) + 1** for a member that lost its datadir (F = highest current view from >= n − f = 4 members),
+  **VAT(L) + 1** when the key's last signed view L is known, **VAT(q + 1)** for a CP1 start, where q is the highest
+  verified certificate view in the bundle (a view, not a block number); take the maximum of those that apply.
+  - **This testnet's genesis: `leaderTenure` 1, `epochLength` 10800**, so VAT(t) = t + 1 and every floor is the
+    familiar + 2. Worked: fleet view F = 41,000 gives floor 41,002; a CP1 start with q = 41,000 (highest verified view) gives 41,002.
+  - **A tenure-8 genesis (the replay round: `leaderTenure` 8, `epochLength` 200)**: F = 41,000 gives VAT(41,000)
+    + 1 = 41,009 (VAT(41,000) = 41,008, the next window start); the old F + 2 = 41,002 would be too low. Never use
+    + 2 on a genesis whose `leaderTenure` is above 1. Compute VAT with the client's own function
+    (rs `LeaderSelector::view_after_timeout`, gov5 `ViewAfterTimeout`, n42-26 `view_after_tc`); the three agree
+    on the sync-standard 10.4 vectors and the v1.4 vector file's tables.
 
 ### 4.1 The general rule (all chains)
 

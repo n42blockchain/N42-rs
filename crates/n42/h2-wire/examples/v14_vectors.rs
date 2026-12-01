@@ -19,8 +19,11 @@ use alloy_primitives::{B256, keccak256};
 use n42_h2_primitives::{BlsPublicKey, BlsSecretKey, BlsSignature, bls::AggregateSignature};
 use n42_h2_wire::{
     H2V4ChainIdentity,
-    h2_wire::{H2Message, H2Proposal, H2QuorumCertificate, encode_h2_qc, encode_message},
-    proposal_signing_message, vote_signing_message,
+    h2_wire::{
+        H2Message, H2NewView, H2Proposal, H2QuorumCertificate, H2TimeoutCertificate, encode_h2_qc,
+        encode_message,
+    },
+    proposal_signing_message, timeout_signing_message, vote_signing_message,
 };
 use serde_json::{Value, json};
 
@@ -110,6 +113,72 @@ fn verify_qc(keys: &[BlsSecretKey], qc: &H2QuorumCertificate) -> bool {
         return false;
     };
     let msg = vote_signing_message(identity(), qc.view, qc.block_hash);
+    AggregateSignature::verify_h2_v4_aggregate(&msg, &sig, &refs).is_ok()
+}
+
+/// A TC on `view` signed by `signers` over `base(4, view)`, carrying `high_qc`.
+fn tc(
+    keys: &[BlsSecretKey],
+    view: u64,
+    signers: &[usize],
+    high_qc: H2QuorumCertificate,
+) -> H2TimeoutCertificate {
+    let msg = timeout_signing_message(identity(), view);
+    let sigs: Vec<BlsSignature> = signers.iter().map(|&i| keys[i].sign_h2_v4(&msg)).collect();
+    let refs: Vec<&BlsSignature> = sigs.iter().collect();
+    let agg = AggregateSignature::aggregate(&refs).expect("aggregate");
+    H2TimeoutCertificate {
+        view,
+        aggregate_signature: agg.to_bytes().to_vec(),
+        signers_bitmap: bitmap(signers),
+        high_qc,
+    }
+}
+
+/// The TC codec of `NewView.timeout_certificate` (h2_wire.rs `encode_tc`, which
+/// is private): view LE, then u32-LE-prefixed aggregate, bitmap and HighQC. The
+/// result is checked against the real codec by locating it inside an encoded
+/// NewView.
+fn tc_ssz(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> Vec<u8> {
+    let mut out = t.view.to_le_bytes().to_vec();
+    for field in [
+        t.aggregate_signature.clone(),
+        t.signers_bitmap.clone(),
+        encode_h2_qc(&t.high_qc).expect("qc"),
+    ] {
+        out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        out.extend_from_slice(&field);
+    }
+    let new_view = H2Message::NewView(H2NewView {
+        view: t.view + 1,
+        timeout_certificate: t.clone(),
+        leader: 0,
+        signature: keys[0].sign_h2_v4(b"placeholder"),
+    });
+    let wire = encode_message(&new_view).expect("encode");
+    let mut framed = (out.len() as u32).to_le_bytes().to_vec();
+    framed.extend_from_slice(&out);
+    assert!(
+        wire.windows(framed.len()).any(|w| w == framed.as_slice()),
+        "TC bytes match the codec"
+    );
+    out
+}
+
+/// The aggregate check of a TC (its HighQC is checked separately).
+fn verify_tc(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> bool {
+    let signers = signers_of(&t.signers_bitmap);
+    if signers.len() < QUORUM {
+        return false;
+    }
+    let pks: Vec<BlsPublicKey> = signers.iter().map(|&i| keys[i].public_key()).collect();
+    let refs: Vec<&BlsPublicKey> = pks.iter().collect();
+    let Ok(sig) =
+        BlsSignature::from_bytes(&t.aggregate_signature.clone().try_into().expect("96 bytes"))
+    else {
+        return false;
+    };
+    let msg = timeout_signing_message(identity(), t.view);
     AggregateSignature::verify_h2_v4_aggregate(&msg, &sig, &refs).is_ok()
 }
 
@@ -223,6 +292,46 @@ fn main() {
         &sig,
     );
 
+    // TC as the certificate (cert_kind 3): member 1, v_m = 41, TC at view 40
+    // (signers {0,2,3}) whose HighQC is the view-39 QC.
+    let tc_member = 1usize;
+    let low_qc = qc(&keys, 39, low_hash, low_hash, &[0, 1, 3]);
+    let tc40 = tc(&keys, 40, &[0, 2, 3], low_qc.clone());
+    let tc40_ssz = tc_ssz(&keys, &tc40);
+    let tc_pre = view_report_preimage(nonce, v_m, 3, &tc40_ssz);
+    let tc_sig = keys[tc_member].sign_h2_v4(&tc_pre);
+    let tc_report = view_report_bytes(tc_member as u32, v_m, 3, &tc40_ssz, &tc_sig);
+    let tc_accept = verify_single(&keys, tc_member, &tc_pre, &tc_sig)
+        && verify_tc(&keys, &tc40)
+        && verify_qc(&keys, &tc40.high_qc)
+        && tc40.view + 1 >= v_m;
+    // A TC at view 39 under v_m = 41: signature and aggregate verify, bound fails.
+    let tc39 = tc(
+        &keys,
+        39,
+        &[0, 2, 3],
+        qc(
+            &keys,
+            38,
+            keccak256(b"n42-v14-vector-block-38"),
+            keccak256(b"n42-v14-vector-block-38"),
+            &[0, 1, 2],
+        ),
+    );
+    let tc39_ssz = tc_ssz(&keys, &tc39);
+    let tc39_pre = view_report_preimage(nonce, v_m, 3, &tc39_ssz);
+    let tc39_sig = keys[tc_member].sign_h2_v4(&tc39_pre);
+    let tc_low_refused = verify_single(&keys, tc_member, &tc39_pre, &tc39_sig)
+        && verify_tc(&keys, &tc39)
+        && tc39.view + 1 < v_m;
+    // The same TC bytes presented as kind 1 do not verify under m's signature.
+    let tc_kind_bound = !verify_single(
+        &keys,
+        tc_member,
+        &view_report_preimage(nonce, v_m, 1, &tc40_ssz),
+        &tc_sig,
+    );
+
     // ---------------- item 2: ProposalV2 ----------------
     let view = 12u64;
     let block = keccak256(b"n42-v14-vector-block-12");
@@ -304,6 +413,24 @@ fn main() {
             "refuse_swapped_certificate": refuse_swap,
             "low_cert_view": 39,
             "low_cert_signature_verifies_but_view_below_v_m_minus_1": low_ok_sig && 39 < v_m - 1,
+            "tc": {
+                "member": tc_member,
+                "v_m": v_m,
+                "cert_kind": 3,
+                "tc_view": 40,
+                "tc_signers_bitmap": hx(&tc40.signers_bitmap),
+                "tc_aggregate_ok": verify_tc(&keys, &tc40),
+                "high_qc_view": 39,
+                "high_qc_aggregate_ok": verify_qc(&keys, &tc40.high_qc),
+                "cert": hx(&tc40_ssz),
+                "preimage": hx(&tc_pre),
+                "signature": hx(tc_sig.to_bytes()),
+                "response_body": hx(&tc_report),
+                "accept": tc_accept,
+                "refuse_kind_relabelled_as_qc": tc_kind_bound,
+                "low_tc_view": 39,
+                "low_tc_verifies_but_view_below_v_m_minus_1": tc_low_refused,
+            },
         },
         "item2_proposal_v2": {
             "view": view,

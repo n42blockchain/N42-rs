@@ -1,23 +1,26 @@
 # Profile-1 includability (pre-vote block check)
 
-**Status: DRAFT, rule content FINAL (n42-90, 2026-12-01); round 2 rulings folded in.** The criterion, the
+**Status: DRAFT, rule content FINAL (n42-90, 2026-12-01); round 2 and round 3 rulings folded in.** The criterion, the
 parent-only balance, the sender-code rule, the authority rule, the calldata floor and the executed-vote gate
 (`vote_gate_executed`) are ruled by n42-90 after gov5's soundness analysis and n42-26's reproduction of gov5's five
 shapes. Round 2 (n42-90): O1 refuse; F3 pinned to EIP-7702's bounds; no-wrap arithmetic; the outcome binds and the
 order is informative (section 3.3); the header/body binding stage H with its ids (section 3.2); `rewards_body`;
-`body_verifiers`. **Open, pending a ruling:** slot 5 of the block wire list (`body_zkproof`, section 3.2 "Slot 5").
+`body_verifiers`. Round 3 (n42-90): slot 5 of the block wire list MUST be absent on P1, an explicit empty
+encoding included (id `body_zkproof`, gov5's name, kept so the clients agree on one; section 3.2 "Slot 5"); the
+22,858-transaction vector
+is committed as a template the harness expands.
 Still a draft: the rollout vehicle (section 15). Every client pin implements a different rule today (section 10);
 this blocks the testnet launch until all three move together.
 
 Base: n42-rs main `62b7df3b3` (round 1, branch `docs/p1-includability-draft`, merged as `7bc2caf0c`); round 2 on
-branch `docs/p1-includability-r2`. Pins read in round 2: gov5 `9d2c521a`, n42-26 `1e35881` (both read with
+branch `docs/p1-includability-r2` (merged as main `8dc6fa2d4`); round 3 on the same branch. Pins read in round 2: gov5 `9d2c521a`, n42-26 `1e35881` (both read with
 `git show <pin>:<path>`, never the checkout's HEAD), rs at the branch's base. Clients: gov5 (Go), n42-26 and n42-rs
 (Rust). Supersedes, for Profile 1, the includability list of `docs/PHASE_D_DEFERRED_EXECUTION.md` sections 2
 and 4 and the rule list in `crates/n42/engine-types/src/includability.rs`'s module docs.
 
 Vectors: `crates/n42/engine-types/testdata/p1_includability_vectors.json`, schema
-`n42-p1-includability-vectors-2`, 131 vectors (30 accept, 101 refuse), sha256
-`fbadcfc407c1516eb1bbf81cdaf5ce2e989ad2148cd7d8c22f5c9fa398388a23` (section 16).
+`n42-p1-includability-vectors-3`, 163 vectors (36 accept, 127 refuse), sha256
+`2f65c5ec4b835266fa919a2d2de11482b9a70567be7ba5d80b9e5bb22638d712`, 3,178,703 bytes (section 16).
 
 Review log:
 - n42-90 rulings 2026-12-01, in three steps: provisional (criterion, parent-only balance, code, authorities,
@@ -29,10 +32,26 @@ Review log:
 - n42-26: reproduced all five shapes at its pin and traced the exit (section 11); measured the cost of the
   executed-vote gate as at most one QC hop per block (section 12).
 - Round 2 (n42-90, 2026-12-01): O1 refuse; F3 pinned; no-wrap arithmetic; F1/F2 closed here (section 9.4).
-  gov5 ran the 74 schema-1 vectors at its pin (53 match; the final rule closes 17 of the 21 others) and fuzzed its
+  gov5 ran the 74 schema-1 vectors at its pin (53 match; the final rule closes 17 of the 21 others; commits: sha pending from gov5) and fuzzed its
   check: 200k adversarial blocks at the pin gave 4,512 pass-then-fail, all in known classes, and 1M under the
   final rule gave none; the fuzz found the two binding gaps (`tx_root`, the rewards) that stage H closes. The
-  outcome binds, the order is informative (gov5 keeps its order); `body_verifiers`, `rewards_body`; slot 5 open.
+  outcome binds, the order is informative (gov5 keeps its order); `body_verifiers`, `rewards_body`.
+- Round 3 (n42-90, 2026-12-01): slot 5 ruled (option (b), absent-only, id `body_zkproof`); the large vector parametric; n42-26's
+  column corrected by n42-26 at `1e35881` and re-verified here. gov5 commits (all N42-gov5, as gov5 gives them):
+  - executed-vote gate: main `23d5c22a4d440bd6dc4b01a4bfd7c976eafe3362` (production commit `e5ae937c`, tests
+    `714defda` and `eb5df11f`);
+  - final rule: branch `fix/p1-includability-final-rule` head `a3e8882a9a8e7eb646e3fc50cebf879553ea6ecc`, not on
+    main (supersedes `9b537ccf`; adds the 128-bit fee bound at vote, import, builder and pool). It carries the slot-5 rule (`56d590e6`, test `bca5fd84`: `checkProfile1BodyZkProof` refuses a present
+    fifth slot, `0x80` included, by presence not length, one function for the vote's binding stage and for
+    import's `ValidateBody`) and merges main `23d5c22a` as `64ded371`; the binding stage runs before the
+    applied-block branch;
+  - schema-1 vectors: branch `test/p1-includability-vectors` `03fee42d`, 74/74 by id;
+  - schema-2 (round 2) vectors: 131/131 at final-rule head `a3e8882a`, harness branch
+    `test/p1-includability-vectors-r2` `d255fe29` (`docs/P1_INCLUDABILITY_R2_RESULTS.md`), empty discrepancy table;
+  - fuzz: branch `test/p1-includability-soundness` `e7aab4d6d6979f1fe46d689f07948b684f14414c`
+    (`docs/P1_INCLUDABILITY_COMPLETENESS.md`, 36 rows): 5,000 property seeds, 0 unsound and 0 inexact; 1.5M+
+    differential and header/body blocks, 0 violations; 2,039/2,039 parentBeaconRoot mutations refused at vote and
+    import. The round-2 figures above (200k / 4,512, 1M) were reported without a commit: sha pending from gov5.
 
 ---
 
@@ -119,7 +138,7 @@ committee link and executed fields (this node's own execution of the parent, dep
 **Stage H: the header, and its binding to the body** (once per block, before stage 0)
 
 The votes are on the header hash. A check of a body the header does not commit to checks nothing: a Byzantine
-leader shows followers a passing body under a header that commits to another (gov5's fuzz). So stage H is part of
+leader shows followers a passing body under a header that commits to another (gov5's fuzz, `test/p1-includability-soundness` `e7aab4d6`). So stage H is part of
 the rule, and it is open-ended: **every header field that commits to body content, or that import recomputes,
 has an id here or an argument below.**
 
@@ -135,7 +154,7 @@ has an id here or an argument below.**
 | `rewards_root` | withdrawalsRoot is not the rewards commitment (B6: `keccak256(concat(rlp([address, amount])))`, `keccak256("")` when empty, one spelling) of **the rewards the block pays**, derived from the header (below) |
 | `rewards_body` | the body's rewards list is not exactly that derived list (same entries, same order) |
 | `body_verifiers` | the body's verifiers list is not empty. No header field binds it; gov5's import parses each entry as a BLS key, nothing else reads it; on P1 it MUST be empty |
-| `body_zkproof` | **OPEN, pending a ruling** ("Slot 5" below). Interim, in the vectors: a non-empty fifth element is refused |
+| `body_zkproof` | the block wire list has a fifth element (the "fifth slot", gov5's `ZkProof`), whatever it holds, an explicit empty string (`0x80`) included: presence, not length ("Slot 5" below). The id keeps gov5's name |
 
 **The reward derivation (normative).** For a block with coinbase `C` (header `beneficiary`) on a genesis with
 `devBlockReward` `R` and `devFaucetAddress` `F`: the list is empty when `R = 0`; otherwise `[(C, R)]`, followed by
@@ -144,10 +163,17 @@ after the transactions as EIP-4895 withdrawals (index = position, validator inde
 `rewards_body` are **import rules as well as vote rules**: a block whose header commits to another list, or whose
 body carries another list, is invalid at import too. The three clients MUST compute identical lists: rs
 `HotStuffGenesisConfig::block_rewards` (`crates/n42/qmdb-reth/src/hotstuff.rs:216-226`; today used only by the
-builder, `crates/n42/h2-node/examples/h2_validator.rs:870`, F5), gov5 `Finalize` / `Profile1HeaderRewards`
-(to be cross-checked by gov5), n42-26 (to be confirmed). rs's import does not derive the list today; the
-current-behaviour test `profile1_requests::current_rule_import_accepts_wrong_rewards`
-(`crates/n42/engine-types/src/profile1_requests.rs`) pins that and flips when `fix/p1-import-rewards` merges.
+builder, `crates/n42/h2-node/examples/h2_validator.rs:870`; since main `a672cb063` also by the import,
+`hotstuff_consensus.rs:307`), gov5 `Finalize` / `Profile1HeaderRewards`
+(to be cross-checked by gov5), n42-26 (none at `1e35881`: the decode compares body and root only, F5; fix in
+progress). rs's import derives the list since main `a672cb063` (F5 fixed; test
+`profile1_requests::import_refuses_wrong_rewards`).
+
+**Not part of the block: the withdrawal index and validator index.** The rewards travel to the execution layer as
+EIP-4895 withdrawals; n42-26 additionally requires, on an Engine API payload, withdrawal index = position and
+validator index = 0, and rs ignores both fields. Neither is on gov5's wire (a reward is `[address, amount]`) nor
+under the block hash (withdrawalsRoot is the rewards commitment of B6, not the EIP-4895 trie), so they are not part
+of the block and no id checks them; a client's Engine API conversion fills them.
 
 Arguments for the header fields without an id:
 - **Seal and coinbase (B2, B3's coinbase).** They need the proposer schedule, not the body; every client verifies
@@ -163,7 +189,9 @@ Arguments for the header fields without an id:
   in the vectors means that encoding; a field that cannot be absent on the wire (for example excessBlobGas before
   a present parentBeaconRoot) has no absent vector.
 
-**Slot 5 (OPEN, pending the coordinator's ruling).** gov5's `blockRLP` has an optional fifth element `ZkProof`
+**Slot 5 (normative, ruled by n42-90 in round 3).** On P1 the block wire list has exactly four elements: the
+fifth slot MUST be absent, and a fifth element is refused at vote and at import (`body_zkproof`), an explicit empty
+encoding (`0x80`) included, so the body bytes are unique. A block access list on P1 is a v1.5 profile item. Background: gov5's `blockRLP` has an optional fifth element `ZkProof`
 (`common/block/block.go:177`, `rlp:"optional"`), which nothing in `internal/` reads and no header field binds;
 in gov5's RLP an absent element and an explicit `0x80` both decode to an empty proof under the same block hash, so
 body bytes are not unique. rs reads any fifth element as the EIP-7928 block access list
@@ -174,23 +202,60 @@ profile-1 genesis (`crates/chainspec/src/spec.rs:1036-1039`), so the builder's a
 (`crates/n42/engine-types/src/payload.rs:1438`, `:1533-1535`), the built payload has no access list and is not
 V4, and `bal` is `None`: slot 5 is absent on every rs-built P1 block. n42-26 builds four elements
 (`crates/n42-network/src/gov5_block.rs:840-889` at `1e35881`) and accepts and ignores a fifth byte string
-(`:1041-1043`). The two options:
-- (a) slot 5 on P1 is the access list, bound by a new id `body_bal`: `keccak256(rlp(bal)) == header.blockAccessListHash`
+(`:1041-1043`). Two options were weighed:
+- (a), not taken: slot 5 on P1 is the access list, bound by a new id `body_bal`: `keccak256(rlp(bal)) == header.blockAccessListHash`
   (which then needs element 22 on P1, against B12 today);
-- (b) slot 5 is `ZkProof` and MUST be absent on P1 (an explicit empty encoding refused too, at vote and import,
-  so the body bytes are unique); id `body_zkproof` (or `body_slot5`); an access list on P1 is a v1.5 item.
-Since no client writes slot 5 on P1 today, (b) costs no client a format change; it is the likely ruling, and it
-is written here as a proposal only. The vectors' `refuse_body_zkproof` (a non-empty fifth element) is refused
-under both options; the explicit-empty case gets its vector once the ruling is in.
+- (b), the rule: slot 5 MUST be absent on P1, as above.
+No client writes slot 5 on P1 today, so (b) costs no client a format change. Vectors: `refuse_body_zkproof` (a
+4-byte fifth element) and `refuse_body_zkproof_explicit_empty` (a fifth element `0x80`). gov5: `checkProfile1BodyZkProof`
+on `fix/p1-includability-final-rule` (`56d590e6`, test `bca5fd84`; head `a3e8882a`).
 
 **Stage 0: the envelope** (per transaction, block order)
 
 | Id | Refused when |
 |---|---|
-| `tx_decode` | the transaction's bytes are not exactly one EIP-2718 envelope of a known type (trailing bytes, bad RLP) |
+| `tx_decode` | the transaction's bytes are not exactly one EIP-2718 envelope of a known type (trailing bytes, bad RLP, non-canonical RLP: leading zeros, a wrapped single byte, a long form under 56 bytes), or an integer field is wider than its width below (the fee fields at most 128 bits, ruled round 3) |
 | `tx_type` | its type is not 0, 1, 2 or 4: type 3 (blob; D4) and 0x50 (Ed25519; not in P1) are refused, and so is any other. A type byte no client decodes (and 0x50, which gov5 cannot decode) MAY be reported as `tx_decode` or `tx_type` |
 | `chain_id` | it carries a chain id other than the chain's, **or none** (pre-EIP-155 legacy: ruled O1, refused) |
 | `signature` | the sender does not recover: r or s zero or ≥ n, s > n/2 (EIP-2), y-parity not 0/1 (which a decoder holding the parity as a bool refuses as `tx_decode`: either id), or ecrecover fails |
+
+**Integer widths (normative, round 3).** Every client decodes each field at exactly this width; a value that fits
+decodes (and may be refused by a later id), one more is `tx_decode`. Each pair is a vector (`width_*_max` /
+`width_*_over`; the exact-width byte fields have an `_exact` / `_over` pair). rs and n42-26 decode with alloy
+(rs: alloy-consensus 2.5.0, alloy-eip7702 0.6.4, alloy-rlp 0.3.17; n42-26 at `1e35881`: alloy-consensus 2.6.1,
+alloy-eip7702 0.6.4, alloy-rlp 0.3.17, `N42TxEnvelope::decode_2718_exact` at `el/deferred.rs:273`); gov5 at
+`9b537ccf` decodes with its own RLP (`common/transaction/ethereum_rlp.go:12-152`, authorizations
+`setcode_tx.go:94-120`).
+
+| Field | Rule | rs (alloy) | gov5 `9b537ccf` | n42-26 `1e35881` | Vectors (max → id, over → `tx_decode`) |
+|---|---|---|---|---|---|
+| nonce | 64 | `u64` (`eip1559.rs:22`) | `uint64` | `u64` | `width_nonce_max` → `nonce_max` |
+| gasLimit | 64 | `u64` (`:32`) | `uint64` | `u64` | `width_gas_max` → `block_gas` |
+| chainId (typed) | 64 | `ChainId` = `u64` (`:19`) | `*uint256.Int` (256): **id-only split** | `u64` | `width_chain_id_max` → `chain_id`; over: {`tx_decode`, `chain_id`, `signature`} |
+| legacy v (EIP-155 chain id) | v ∈ {27, 28} or 35 + 2·chainId + parity, chainId < 2^64 | `u128`, `from_eip155_value` (`legacy.rs:200-205`, `:423-435`) | `*uint256.Int` (256): **id-only split** | as rs | `width_legacy_v_chain_id_over`: {`tx_decode`, `chain_id`, `signature`} |
+| value | 256 | `U256` (`:61`) | `*uint256.Int` | `U256` | `width_value_max` → `balance` (over is 33 bytes) |
+| maxPriorityFeePerGas | **128** | `u128` (`:52`) | 256 at `9b537ccf`: **split (F9)**, fixed at `a3e8882a` | `u128` | `width_tip_max` → `balance` |
+| maxFeePerGas | **128** | `u128` (`:43`) | as above | `u128` | `width_fee_max` → `balance`; also `refuse_tx_decode_fee_wider_than_128_bits`, `refuse_tx_decode_fee_near_2_256_over_gas` |
+| gasPrice (types 0, 1) | **128** | `u128` (`legacy.rs:45`, `eip2930.rs:31`) | as above | `u128` | `width_gas_price_max` → `balance` |
+| maxFeePerBlobGas | **128** | `u128` (`eip4844.rs:796`) | 256: **id-only** (type 3 is refused anyway) | `u128` | `width_blob_fee_over`: {`tx_decode`, `tx_type`} |
+| access-list address | exactly 20 bytes | `Address` | `[20]byte` | `Address` | `width_access_list_exact` (accept), `width_access_list_address_over` |
+| access-list storage key | exactly 32 bytes | `B256` | `[32]byte` | `B256` | `width_access_list_key_over` |
+| tx yParity (typed) | {0, 1} | `bool` | 256, then checked | `bool` | `refuse_signature_y_parity_2`: {`tx_decode`, `signature`} |
+| tx r, s | 256 | `U256` | `*uint256.Int` | `U256` | (33 bytes is over) |
+| authorization chainId | 256 | `U256` (`auth_list.rs:64`) | `uint256.Int` | `U256` | `width_auth_chain_id_max` → accept (tuple skipped) |
+| authorization address | exactly 20 bytes | `Address` (`:66`) | `[20]byte` | `Address` | `width_auth_address_over` |
+| authorization nonce | 64 | `u64` (`:69`) | `uint64` | `u64` | `width_auth_nonce_max` → accept (tuple skipped) |
+| authorization yParity | 8 | `U8` (`:130`) | `uint8` (`setcode_tx.go:102`) | `U8` | `width_auth_y_parity_max` → accept (tuple skipped) |
+| authorization r, s | 256 | `U256` (`:132-134`) | `uint256.Int` | `U256` | `width_auth_r_max`, `width_auth_s_max` → accept (tuple skipped) |
+
+RLP canonicality is the same in all three (leading zeros, a wrapped single byte, a long form under 56 bytes and
+trailing bytes are refused; gov5's audit against rs's `Cargo.lock`, re-checked here). Splits: **F9** (fees, the
+only accept/refuse split, gov5 fixed it at `a3e8882a`, at vote, import, builder and pool) and **F10** (id-only:
+a typed chainId of 2^64 or more, or a legacy v alloy cannot read, decodes in gov5 and is refused as `chain_id` or
+`signature`; a blob fee of 2^128 or more as `tx_type`). Ruled round 3: for F10 either id is accepted (the sets
+above; a typed yParity above 1 is {`tx_decode`, `signature`} as in round 2). The header's number and baseFee are
+wider in gov5 than in alloy, but `header_link` pins them (parent + 1, and the base-fee rule), so no header value
+reaches the difference.
 
 **Stage 1: the transaction alone** (per transaction, block order)
 
@@ -459,8 +524,10 @@ parentBeaconRoot lines `adapter.go:561-577` were spot-checked only). That covers
 n42-26 executes with evm2 (`vendor/dependency-repairs/evm2-66687c18`), so section 9.1's table applies to its
 executor. Its wire decode checks the transactions root and the rewards against the header
 (`crates/n42-network/src/gov5_block.rs:1048-1064`), consumes the verifiers list unchecked (`:1038`) and accepts and
-ignores a fifth byte string (`:1041-1043`). **To be confirmed by n42-26:** its handler glue, block-level errors
-and the rewards derivation at import.
+ignores a fifth byte string (`:1041-1043`); both are being closed on n42-26's `feat/p1-includability-final`. The
+rewards: the decode compares the body's list with the header root (`gov5_block.rs:1052-1062`) and nothing
+derives the expected list, so F5 applies to n42-26 as well (its fix is in progress). Header rules: section 9.6's
+table (n42-26's column, corrected by n42-26 and re-read here at the pin).
 
 ### 9.4 Findings
 
@@ -473,7 +540,10 @@ and the rewards derivation at import.
   y-parity 2, r = 0, each with the would-be authority sending: accepted.
 - F4 (rs): the cost sums saturate instead of refusing (`crates/n42/engine-types/src/frame_scan.rs:132`,
   `bin/n42/src/follower_import.rs:1127`, `:1170`); visible only at a balance of 2^256 − 1, but not the rule.
-- **F5 (rs, live): rs never checks the rewards a block pays.** It checks only that the body's list hashes to the
+- **F5 (rs, fixed on main `a672cb063`): rs never checked the rewards a block pays.** The fix,
+  `HotStuffConsensus::check_profile1_rewards` (`crates/n42/engine-types/src/hotstuff_consensus.rs:307`, called at
+  `:767`), refuses a body whose rewards are not `block_rewards` of the coinbase; it matches gov5's 16 reward vectors,
+  and `profile1_requests::import_refuses_wrong_rewards` replaces the current-behaviour test. As found at the pins: It checks only that the body's list hashes to the
   header's withdrawalsRoot (`crates/n42/h2-consensus/src/block_body.rs:322-327`,
   `crates/n42/engine-types/src/hotstuff_consensus.rs:693-711`) and pays whatever list that is, as withdrawals. A
   leader can mint (`refuse_rewards_root_minted`: 1,000 ETH to itself, consistent root), and rs imports it where
@@ -483,14 +553,20 @@ and the rewards derivation at import.
 - **F6 (rs, live): rs refuses a valid P1 block with more than gasLimit / 21,000 = 22,857 transactions**
   (`crates/n42/h2-consensus/src/block_body.rs:290-302`, mapped to `InvalidRlp` in `h2-net`). EIP-2780 makes a
   self-transfer 12,000 gas, so 40,000 fit a block; gov5 and n42-26 have no count bound (B16: none). Vector
-  `accept_more_transactions_than_gas_limit_over_21000`. The bound should be 480,000,000 / 12,000.
+  `accept_more_transactions_than_gas_limit_over_21000`. rs now bounds the count at gasLimit / 12,000 (40,000), on
+  `fix/p1-txcount-overflow` `efe8d66eb` (pending approval).
 - F7 (all): the verifiers list and slot 5 are unbound by the header and unchecked before any vote; gov5's import
   parses verifier keys (`block_validator.go:120-132`), rs and n42-26 skip them: an invalid key splits gov5 from the
   Rust clients at import. Closed by `body_verifiers` and the slot-5 ruling.
 - F8 (n42-26): its pre-vote check lets 0x50 through (`el/deferred.rs:273` decodes it; the plan refuses only blobs,
   `deferred_check.rs:255-259`).
+- F9 (gov5, fixed): fee fields decoded at 256 bits (`*uint256.Int`), so a fee of 2^128 or more decoded in gov5 and
+  not in alloy: an accept/refuse split. Ruled round 3: at most 128 bits, `tx_decode`. gov5 fixed it on
+  `fix/p1-includability-final-rule` `a3e8882a` (vote, import, builder, pool); its r2 run at that head is 131/131.
+- F10 (gov5, id-only, ruled): chainId and legacy v decoded at 256 bits; a blob fee at 256. Both clients refuse; the
+  ids differ, and the round-3 sets accept either (section 3.2, "Integer widths").
 
-### 9.5 Differential fuzz (specified; not implemented in this branch; gov5 ran it at its pin, see the review log)
+### 9.5 Differential fuzz (specified; not implemented in this branch; gov5 ran it on `test/p1-includability-soundness` `e7aab4d6`, see the review log)
 
 Property: **passes the check ⇒ imports**, on adversarial blocks, not builder-made ones. Generator: a parent state
 of 4-16 accounts (random nonces, balances near the boundaries, code ∈ {empty, `0x5f00`, a designator, a
@@ -543,12 +619,13 @@ least the bound above; a cap one client applies below a block another accepts sp
 
 | Carrier | rs | gov5 | n42-26 |
 |---|---|---|---|
-| P1 block bound (B15) | 64 MiB from the genesis `maxBlockBytes` (`set_max_block_bytes`, `crates/n42/h2-net/src/config.rs:90`; `crates/n42/h2-node/src/service.rs:2563`), checked on the decoded wire bytes at intake (`service.rs:7184-7188`) | 64 MiB pinned by `ValidateProfile1` (`params/profile1_validate.go:41`, `:348-349`), set at `node/profile1_limits.go:27` | `profile1/mod.rs:134-143` |
+| P1 block bound (B15) | 64 MiB from the genesis `maxBlockBytes` (`set_max_block_bytes`, `crates/n42/h2-net/src/config.rs:90`; `crates/n42/h2-node/src/service.rs:2563`), checked on the decoded wire bytes at intake (`service.rs:7184-7188`) | 64 MiB pinned by `ValidateProfile1` (`params/profile1_validate.go:41`, `:348-349`), set at `node/profile1_limits.go:27` | `crates/n42-chainspec/src/profile1/mod.rs:134-148` (`block_rlp_size_limit`) |
 | gossip, decompressed | `max_gossip_size()` = the B15 bound (`config.rs:68-72`), checked in `block_gossip.rs:149` | `DecodeSnappy` against `MaxGossipSize` (`p2p/encoder/ssz.go:190-208`) | the gov5 block topic's cap |
 | gossip, on the wire | snappy max encoded length of 64 MiB = 78,293,706 (`config.rs:136-139`) | 78,293,706 (`p2p/pubsub.go:270`) | the same formula (`profile1.rs:76-77`, `:134`) |
-| req/resp chunk (push, by-hash, range) | `max_block_chunk()` = the B15 bound (`config.rs:107-109`; used at `h2-net/src/rpc.rs:459`, `:800`, `:1096`) | varint length checked before snappy decode (`sync/rpc_chunked_response.go:203-246`, `ssz.go:221-226`), `MaxBlockChunkSize` = 64 MiB | not located |
-| range response | 1,024 blocks, 128 MiB (`rpc.rs:964`, `:971`) | not located | not located |
-| Engine API request (validator → EL) | 128 MiB (reth v2.11.0 auth server, `crates/rpc/rpc-builder/src/auth.rs:308`; no n42 override); the body travels as hex, ~2× its bytes | n/a (in-process) | reth's auth server (version to be confirmed) |
+| req/resp chunk (push, by-hash, range) | `max_block_chunk()` = the B15 bound (`config.rs:107-109`; used at `h2-net/src/rpc.rs:459`, `:800`, `:1096`) | varint length checked before snappy decode (`sync/rpc_chunked_response.go:203-246`, `ssz.go:221-226`), `MaxBlockChunkSize` = 64 MiB | `MAX_GOV5_BLOCK_SIZE` = 64 MiB (`crates/n42-network/src/gov5_rpc.rs:25`); range chunk `MAX_GOV5_RANGE_BLOCK_SIZE` = 64 MiB (`:33`) |
+| range response | 1,024 blocks, 128 MiB (`rpc.rs:964`, `:971`) | not located | 1,024 blocks (`gov5_rpc.rs:428`, `:434`, `:446`; response check `:1233`), `MAX_GOV5_RANGE_RESPONSE_BYTES` = 256 MiB decoded (`:40-41` → `finalized_range.rs:14`), read at `:1198` |
+| own leader → member channel | n/a | n/a | `/n42/block-direct/3`: `MAX_BLOCK_DIRECT_SIZE` = 256 MiB per reassembled block (`crates/n42-network/src/block_direct.rs:17`, checked `:154`, `:293`); chunks of 2-4 MiB (`:18-19`, checked `service.rs:3566`), the chunk size is not a block cap |
+| Engine API request (validator → EL) | 128 MiB (reth v2.11.0 auth server, `crates/rpc/rpc-builder/src/auth.rs:308`; no n42 override); the body travels as hex, ~2× its bytes | n/a (in-process) | reth's auth server; version not found at `1e35881` (searched: `Cargo.toml`: reth is a `../reth` path dependency, no tag in the tree) |
 | decoded-size re-measure | none beyond intake | none (gov5's claim 6, confirmed at the pin) | none found |
 | transaction count | **gasLimit / 21,000** (`block_body.rs:290-302`; F6) | none | none |
 
@@ -569,16 +646,16 @@ root (`engine_validator.rs:190-205`) and the block hash (`:226-228`).
 | Id | rs import (file:line) | gov5 at the pin | n42-26 at the pin |
 |---|---|---|---|
 | `payload_header` | `engine_validator.rs:226-228` (the block sealed from the payload against the announced hash), before execution | the block hash is keccak of the header it decodes | the engine seals with the received hash |
-| `block_size` | `service.rs:7184-7188` at intake (`accept_body_once`, `:8202`) | stream cap before decode (above) | `consensus/adapter.go:517-530` (agent read; to be confirmed) |
-| `header_form` | `HeaderRules::check_header` → `validate_profile1_header` (`header_rules.rs:282-295`, `:603-642`) at intake (`service.rs:7192`) and in the EL (`hotstuff_consensus.rs:554`) | `header_profile.go:150-178`, `:415`, `:450-461` at vote and import | to be confirmed |
-| `header_link` | `HeaderRules::check_against_parent` (`header_rules.rs:359-372`, `:679-715`, slot grid `:729-743`) from `validate_header_against_parent` (`hotstuff_consensus.rs:568-579`) | `adapter.go:423`, `:434`, `:584` | to be confirmed |
-| `committee_evidence` | `hotstuff_consensus.rs:618-625` | `adapter.go:561-577` (spot-checked) | to be confirmed |
+| `block_size` | `service.rs:7184-7188` at intake (`accept_body_once`, `:8202`) | stream cap before decode (above) | `crates/n42-consensus/src/adapter.rs:519-530` (`profile1_config().max_block_bytes` → `block_rlp_size_limit`; `rlp_length > limit` → `BlockTooLarge`), at import only, not before the vote |
+| `header_form` | `HeaderRules::check_header` → `validate_profile1_header` (`header_rules.rs:282-295`, `:603-642`) at intake (`service.rs:7192`) and in the EL (`hotstuff_consensus.rs:554`) | `header_profile.go:150-178`, `:415`, `:450-461` at vote and import | `crates/n42-consensus-service/src/profile1_header.rs:299` `validate_profile1_header` (rules `:299-454`), called by `Profile1ImportGate` (`:826`), which the orchestrator applies on every intake path (`orchestrator/mod.rs:2090-2150`): before the vote and before import |
+| `header_link` | `HeaderRules::check_against_parent` (`header_rules.rs:359-372`, `:679-715`, slot grid `:729-743`) from `validate_header_against_parent` (`hotstuff_consensus.rs:568-579`) | `adapter.go:423`, `:434`, `:584` | `adapter.rs:580-620` (parent hash `:586`, number `:595`), at import |
+| `committee_evidence` | `hotstuff_consensus.rs:618-625` | `adapter.go:561-577` (spot-checked) | `adapter.rs:606-616`, at import only |
 | `deferred_fields` | `hotstuff_consensus.rs:586-615` (gasUsed bound `:593-598`) | `deferred_execution.go:81-94` | `el/deferred.rs:235-258` |
 | `tx_root` | `engine_validator.rs:199-205`; `hotstuff_consensus.rs:678-683` | `block_validator.go:148-152` (import only) | `gov5_block.rs:1048-1050` (decode) |
-| `rewards_root` | body vs root only (`block_body.rs:322-327`; P1 spelling `hotstuff_consensus.rs:693-711`); **no derivation (F5): split risk at the pins**, pinned by `current_rule_import_accepts_wrong_rewards` | `profile1_rewards.go:27-42` via `state_processor.go:367-370` (derived and body) | `gov5_block.rs:1052-1064` (body vs root) |
-| `rewards_body` | not checked (F5) | the same | to be confirmed |
+| `rewards_root` | body vs root (`block_body.rs:322-327`; P1 spelling `hotstuff_consensus.rs:693-711`), then the derived list (`check_profile1_rewards`, `:307`) since main `a672cb063` (F5 fixed) | `profile1_rewards.go:27-42` via `state_processor.go:367-370` (derived and body) | `gov5_block.rs:1052-1064` (body vs root) |
+| `rewards_body` | `check_profile1_rewards` (`hotstuff_consensus.rs:307`, `:767`), since main `a672cb063` (F5 fixed) | the same | not checked: the decode compares body and root (`gov5_block.rs:1052-1062`), nothing derives the list (F5; fix in progress) |
 | `body_verifiers` | skipped (`block_body.rs:306`, no emptiness check) | keys parsed at import (`block_validator.go:120-132`) | skipped (`gov5_block.rs:1038`) |
-| slot 5 | read as the access list (`block_body.rs:309-313`) | `ZkProof`, never read | read and ignored (`gov5_block.rs:1041-1043`) |
+| `body_zkproof` | read as the access list (`block_body.rs:309-313`) | `ZkProof`, never read | read and ignored (`gov5_block.rs:1041-1043`) |
 
 Bloom, receipts root and state root are the parent's on P1 (deferred, depth 1) and are checked by
 `deferred_fields` against this node's own execution of the parent; this block's own are checked when its child
@@ -604,7 +681,7 @@ vote is off on P1, `:431`, and so is an "already imported" vote, `:399`). n42-26
 
 | Id | rs P1 path | rs direct path (`follower_import.rs`) | gov5 P1 path (`9d2c521a`) | n42-26 P1 path (`1e35881`) |
 |---|---|---|---|---|
-| `vote_gate_executed` | yes: Round 1 on import (el.rs:540-546) | no: Round 1 on the check | no: Round 1 on the check (`proposal.go:466-505`); on gov5's branch `fix/p1-round1-execution-gate` | no: Round 1 on the check |
+| `vote_gate_executed` | yes: Round 1 on import (el.rs:540-546) | no: Round 1 on the check | no: Round 1 on the check (`proposal.go:466-505`); gov5 main `23d5c22a` carries the gate (production commit `e5ae937c`) | no: Round 1 on the check |
 | stage H | import, before rs's vote (section 9.6) | not part of the check | header rules at vote (`:57-61` → `hotstuff/vote_gate_profile1.go:60`), deferred fields (`:82-88`); tx root, rewards, verifiers at import only | deferred fields (`el/deferred.rs:235-258`); tx root and rewards at decode (`gov5_block.rs:1048-1064`) |
 | `tx_decode` | execution decides | conversion, before the check | `common/block/block.go:207-220` → `decodeBlockTxs` `:428-441` → `common/transaction/ethereum_rlp.go:162`; an unknown type, 0x50 included, fails here (`:279-280`) | `el/deferred.rs:272-283` |
 | `tx_type` | execution decides | blob `:1074-1076` and consensus gates (`engine-types/src/consensus.rs:233-247`) | `CheckProfile1TxType` over every transaction first (`:154-166`; `profile1_tx.go:32-40`, 0/1/2/4); blob `:233-236` | blob only `:255-259` (**0x50 passes**, F8) |
@@ -625,8 +702,8 @@ vote is off on P1, `:431`, and so is an "already imported" vote, `:399`). n42-26
 | `balance` | execution decides | `:1241-1250` (parent only) | `:401-404` **with in-block credit** (recorded `:276-299`, applied `:396-400`) | `:392-396` **with in-block credit** (`:295-316`, `:389-391`) |
 | overflow | n/a | saturating (F4) | `:378-394` (refused) | `:376-386` |
 
-gov5 says the final-rule branch adds `floor_gas`, `execution_gas_cap`, `authority_is_sender`, the missing-chain-id
-refusal, drops the credit, and carries the execution gate. rs against the vectors: see section 16. On P1 rs runs
+gov5 says the final-rule branch (`fix/p1-includability-final-rule` at `a3e8882a`) adds `floor_gas`, `execution_gas_cap`, `authority_is_sender`, the missing-chain-id
+refusal and drops the credit; the execution gate is on gov5 main `23d5c22a`. rs against the vectors: see section 16. On P1 rs runs
 no check before execution, so for rs the vectors describe the check it must add (section 14.1).
 
 ## 11. What happens when a voted block fails execution
@@ -640,6 +717,11 @@ child cannot be built or checked (its header must carry the unexecutable block's
 rises, every TC re-supplies the block, no skip exists; n42-26's trace finds the only way out an unsupported
 fleet-wide journal wipe. **One Byzantine leader halts the chain permanently, with no fork.** On the pinned trio a
 Byzantine leader plus gov5 (one member) plus n42-26 (two members) is a quorum of four.
+
+gov5's reproduction (gov5 report, 2026-12-01): at the pins a Byzantine leader proposed an 18,001-transaction
+block with the bad transaction last; it got Round-1 votes before import failed, a PrepareQC formed, two members
+locked, and the height froze at 48 on all five nodes. This is the halt `vote_gate_executed` plus the includability
+check prevent.
 
 ### 11.2 rs, traced
 
@@ -743,7 +825,7 @@ Each client's current text (kept; the common line is added beside it):
 | Client | Current text | Where |
 |---|---|---|
 | gov5 | "deferred execution: header N carries parent state root X, this node executed Y" (no proposer) and "deferred check FAILED" | gov5 (to be cited by gov5) |
-| n42-26 | "REJECTING block: its deferred execution fields" | n42-26 (to be cited by n42-26) |
+| n42-26 | "REJECTING block: its deferred execution fields are not this node's result for its parent" (ERROR, target `n42::qmdb`) | `crates/n42-node/src/qmdb_state_root.rs:2837-2847` at `1e35881` |
 | rs, execution layer | `deferred execution: header carries {got:?} for parent {parent}, this node executed {expected:?}` | `crates/n42/engine-types/src/hotstuff_consensus.rs:291` |
 | rs, validator | `execution layer rejected a block` (no proposer field yet) | `crates/n42/h2-node/src/service.rs:5426` |
 
@@ -760,7 +842,7 @@ Each client's current text (kept; the common line is added beside it):
    `nonce_max`, `floor_gas` (split from `intrinsic_gas`), `execution_gas_cap`, the missing-chain-id refusal (O1),
    no-wrap cost sums (F4); report ids that are really violated (section 3.3; the reference order is recommended).
 4. Stage H on the P1 path: derive the rewards the block pays and check both the header's commitment and the
-   body's list against them (`rewards_root`, `rewards_body`; F5, live); refuse a non-empty verifiers list
+   body's list against them (`rewards_root`, `rewards_body`; F5, done on main `a672cb063`); refuse a non-empty verifiers list
    (`body_verifiers`, `block_body.rs:306`); slot 5 per the ruling (rs writes none on P1 today); drop the
    gasLimit / 21,000 transaction-count cap (F6, live, `block_body.rs:290-302`).
 5. **Builder rules** (P1): every block it proposes passes the check (property test A), and the leader's own
@@ -780,9 +862,10 @@ Each client's current text (kept; the common line is added beside it):
 
 ### 14.3 gov5 and n42-26
 
-gov5 (at `9d2c521a`; its final-rule branch covers the first four): drop the in-block credit; add `floor_gas`,
+gov5 (at `9d2c521a`; its final-rule branch `fix/p1-includability-final-rule` at `a3e8882a` covers the first four and
+the slot-5 rule): drop the in-block credit; add `floor_gas`,
 `execution_gas_cap`, `authority_is_sender`, the missing-chain-id refusal (O1); gate Round 1 on the node's own
-execution (`vote_gate_executed`, branch `fix/p1-round1-execution-gate`); bring the import-only binding checks
+execution (`vote_gate_executed`, on gov5 main `23d5c22a`); bring the import-only binding checks
 (tx root, rewards, verifiers) before the vote (stage H). Its order may stay (section 3.3).
 
 n42-26 (at `1e35881`): the same, plus `empty_authorization_list`, `initcode_size`, the 0x50 refusal (F8), and
@@ -805,18 +888,28 @@ cargo run -p n42-engine-types --example p1_includability_vectors \
 ```
 
 Generator: `crates/n42/engine-types/examples/p1_includability_vectors.rs`. Schema
-`n42-p1-includability-vectors-2`, 131 vectors (30 accept, 101 refuse), sha256
-`fbadcfc407c1516eb1bbf81cdaf5ce2e989ad2148cd7d8c22f5c9fa398388a23` (byte-reproducible: keys
+`n42-p1-includability-vectors-3`, 163 vectors (36 accept, 127 refuse), sha256
+`2f65c5ec4b835266fa919a2d2de11482b9a70567be7ba5d80b9e5bb22638d712`, 3,178,703 bytes (byte-reproducible: keys
 `secret = keccak256("n42-p1-includability-key" ‖ utf8(label))`, RFC 6979 signing; the fixed hashes of the
 parent and header are `keccak256("n42-p1-includability-" ‖ label)`, listed in the file's `fixedHashes`).
 
 Each vector: `parent` (hash, number, timestamp, gasLimit, gasUsed, baseFeePerGas, `committeeLink`, `executed`:
 this node's execution of the parent), `header` (every field in alloy's JSON names, plus `rlp` and `hash`; consistent
 unless the vector mutates it), `votedBlockHash` (the hash the proposal names), `body` (`transactions` as raw
-EIP-2718 hex, `rewards` as `{address, amount}`, `verifiers`, `zkproof` as slot 5, empty = absent),
+EIP-2718 hex, `rewards` as `{address, amount}`, `verifiers` as each entry's raw RLP item (schema 2 gave byte
+strings), `zkproof`: the fifth slot, null when absent, else its hex, `"0x"` being the explicit empty encoding;
+schema 2 round 2 wrote `"0x"` for absent), or, for a body too large to commit, `transactions` null and `transactionTemplate` (below),
 `maxBlockBytes`, `blockBytes` (informative), `parentState`, and `expected`: `accept`, or `refuse` with `check`
 (an id, or the array of every id the block violates), `orderedCheck` and `index` (informative). The file also
 carries `derivedBlockBound` (section 9.6).
+
+**Templated bodies (round 3).** `accept_more_transactions_than_gas_limit_over_21000` (22,858 transactions, ~2.7 MB
+expanded) is not committed expanded. Its `body.transactionTemplate` gives the EIP-1559 fields (`type`, `chainId`,
+`to`, `value`, `gas`, `maxFeePerGas`, `maxPriorityFeePerGas`, `input`, an empty `accessList`), `from` (a key label),
+`count` and `nonceStart`; the rule: transaction i (i = 0 .. count − 1, in this order) is that transaction with
+nonce = nonceStart + i, signed with `keys[from].secret` by RFC 6979 ECDSA, low s. Each client's harness expands it
+before checking; the header's `transactionsRoot` binds the expansion, and `first` / `last` give transactions 0 and
+count − 1 as raw hex for a quick check. rs's harness: `expanded` in `bin/n42/src/follower_import_p1_vectors.rs`.
 
 The generator computes each vector's result with a reference transcription of section 3 in the recommended order,
 checks it against a hand-written expectation, derives the acceptable set by evaluating every condition on its own,
@@ -827,7 +920,11 @@ Round 2 adds: stage H (every id; header-only mutations, a swapped body, a droppe
 transaction, the rewards header-only, body-only and consistent-but-not-paid, the verifiers, slot 5, the size at
 the cap and one over, the voted hash), F3 (high-s, y-parity 2, r = 0 tuples of a sender: accepted), no-wrap
 (`refuse_balance_value_overflow`, `refuse_balance_sum_overflow`, fee caps at 2^128 − 1 and past 128 bits), the
-unknown type byte and y-parity 2 (sets), and `accept_more_transactions_than_gas_limit_over_21000`.
+unknown type byte and y-parity 2 (sets), and `accept_more_transactions_than_gas_limit_over_21000`. Round 3 adds
+`refuse_body_zkproof_explicit_empty`, `refuse_body_verifiers_well_formed` (a decodable gov5 `Verify`; the
+48-byte string entry of `refuse_body_verifiers` is not one, so its set also holds `tx_decode`), and the
+integer-width pairs (`width_*`, section 3.2 "Integer widths"). Schema 3: `body.zkproof` nullable (null = absent),
+`body.verifiers` as raw RLP items, `body.transactions` null where `body.transactionTemplate` is given.
 
 rs against the vectors (`bin/n42/src/follower_import_p1_vectors.rs`): rs's import header and binding checks
 (stage H, the code that runs before rs's vote on P1) followed by the direct path's `check_includable` (which P1 does
@@ -843,10 +940,9 @@ not call today). 103 agree, 28 disagree, listed and asserted exactly:
 | `refuse_authority_then_sender`, `refuse_sender_then_authority`, `refuse_sender_then_authority_next_nonce`, `refuse_self_sponsored_authorization`, `refuse_self_sponsored_authorization_alone`, `gov5_shape4_authority_then_sender`, `gov5_shape4_self_sponsored` | `authority_is_sender` | accept |
 | `refuse_sender_with_code`, `refuse_delegated_sender`, `refuse_delegated_sender_second` | `sender_code` | accept |
 | `refuse_rewards_body_amount`, `refuse_rewards_body_dropped`, `refuse_rewards_body_added` | `rewards_body` | `rewards_root` (rs compares body and root, cannot tell the side) |
-| `refuse_rewards_root_minted`, `refuse_rewards_root_order`, `refuse_rewards_root_none_paid` | `rewards_root` / `rewards_body` | **accept (F5)** |
 | `accept_more_transactions_than_gas_limit_over_21000` | accept | **refused by the count cap (F6)** |
 | `refuse_body_verifiers` | `body_verifiers` | accept |
-| `refuse_body_zkproof` | `body_zkproof` (open) | accept (read as an access list) |
+| `refuse_body_zkproof`, `refuse_body_zkproof_explicit_empty` | `body_zkproof` | accept (rs reads any fifth element, the empty one too, as the access list) |
 | `refuse_balance_value_overflow`, `refuse_balance_sum_overflow` | `balance` | accept (F4) |
 
 The round-1 order disagreements are gone: the outcome binds, and rs's ids are in their vectors' sets.
@@ -882,10 +978,10 @@ per-transaction total-cap check. The gate of section 3.1 is what keeps any resid
 **(a) Block-level limits and header/body checks.** Section 9.6. No client enforces EIP-7934 on P1 import; B15
 (64 MiB) is the bound, and the gas rules cap a block at 7,498,899 bytes (recomputed from evm2, hand-checkable in
 9.6), below every cap of every client: no rs cap is below it. No sixth shape from size. Two live rs findings at
-import: rs never derives the rewards (F5: minted rewards import on rs, gov5 refuses; split risk, pinned by
-`current_rule_import_accepts_wrong_rewards`) and rs caps the transaction count at gasLimit / 21,000 (F6: refuses
+import: rs never derived the rewards (F5: minted rewards imported on rs, gov5 refused; fixed on main `a672cb063`,
+`import_refuses_wrong_rewards`) and rs caps the transaction count at gasLimit / 21,000 (F6: refuses
 a valid block of cheap transactions). The binding ids (`payload_header`, `tx_root`, `rewards_root`,
-`rewards_body`, `body_verifiers`, slot 5) and header ids are stage H, with rs's file:line per id; on P1 all of
+`rewards_body`, `body_verifiers`, `body_zkproof`) and header ids are stage H, with rs's file:line per id; on P1 all of
 rs's run before its vote because it votes after import; gov5 and n42-26 check tx root and rewards only at import or
 decode.
 

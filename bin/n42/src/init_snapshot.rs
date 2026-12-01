@@ -209,7 +209,13 @@ fn read_header_from_file(path: &std::path::Path) -> eyre::Result<n42_header::N42
     Ok(header)
 }
 
+/// The environment this process was exec'd with, captured first thing in
+/// `main` for the profile-1 allowlist (this binary writes no variable of its
+/// own and sets no `MALLOC_CONF`, so it accepts none).
+static EXEC_ENV: std::sync::OnceLock<n42_qmdb_reth::profile1::ExecEnv> = std::sync::OnceLock::new();
+
 fn main() -> eyre::Result<()> {
+    let _ = EXEC_ENV.set(n42_qmdb_reth::profile1::ExecEnv::capture());
     let cli = Cli::parse();
     let runner = reth_cli_runner::CliRunner::try_default_runtime()?;
     let runtime = runner.runtime();
@@ -231,7 +237,8 @@ fn require_qmdb(chain: &reth_chainspec::ChainSpec) -> eyre::Result<()> {
 /// refuse `n42` (`bin/n42/src/main.rs`), as soon as the chain is known,
 /// before anything is read or opened.
 fn refuse_profile1_overrides(genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
-    n42_qmdb_reth::profile1::refuse_process_overrides(genesis).map_err(|err| eyre::eyre!("{err}"))
+    let env = EXEC_ENV.get_or_init(n42_qmdb_reth::profile1::ExecEnv::capture);
+    n42_qmdb_reth::profile1::refuse_process_overrides(genesis, env).map_err(|err| eyre::eyre!("{err}"))
 }
 
 fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {

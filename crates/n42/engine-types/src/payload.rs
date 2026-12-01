@@ -5930,6 +5930,66 @@ mod includability_tests {
         block
     }
 
+    /// Amsterdam (EIP-8037) on a 480M block: five 65,536-byte creates at
+    /// 200M gas from five senders (100,453,680 state gas each, 502M
+    /// together) and a plain transfer with a 1,000,000,000 gas limit.
+    ///
+    /// Without deferred execution the builder admits by reth's rule (the
+    /// block's gas used so far plus the gas limit within the block's), which
+    /// implies the stock import's two dimensions (evm2
+    /// `validate_transaction_gas_limit`: min(gas, 2^24) within the regular
+    /// gas left, the gas limit within the state gas left): three creates
+    /// (the fourth's 200M is over the 178,638,960 left in either). Under
+    /// deferred execution (Profile 1 always) the follower's includability
+    /// rule binds, the gas limits summed within the block's: two creates.
+    /// The transfer never fits. The parallel step changes neither.
+    #[test]
+    fn an_amsterdam_build_keeps_200m_creates_within_the_block() {
+        let create = |sender: u64, gas_limit: u64, to: TxKind, input: Bytes| {
+            let inner = TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to,
+                value: U256::ZERO,
+                input,
+                ..Default::default()
+            };
+            let signed = Signed::new_unchecked(inner, Signature::test_signature(), B256::random());
+            candidate(address(sender), 0, TransactionSigned::from(reth_ethereum_primitives::TransactionSigned::from(signed)))
+        };
+        let initcode = Bytes::from_static(&[0x62, 0x01, 0x00, 0x00, 0x5f, 0xf3]);
+        let accounts: Vec<_> = (1..=6).map(|s| (address(s), 0, RICH)).collect();
+        let mut txs: Vec<_> = (1..=5).map(|s| create(s, 200_000_000, TxKind::Create, initcode.clone())).collect();
+        txs.push(create(6, 1_000_000_000, TxKind::Call(address(77)), Bytes::new()));
+        for deferred in [false, true] {
+            let mut genesis = alloy_genesis::Genesis::default();
+            if deferred {
+                genesis
+                    .config
+                    .extra_fields
+                    .insert(reth_chainspec::qmdb::DEFERRED_EXECUTION_TIME_KEY.to_owned(), serde_json::json!(TIMESTAMP));
+            }
+            let spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).amsterdam_activated().build());
+            for parallel in [false, true] {
+                GAS_LIMIT_FOR_TEST.with(|limit| limit.set(480_000_000));
+                PARALLEL_BUILD_FOR_TEST.with(|on| on.set(Some(parallel)));
+                let block = build_on(spec.clone(), Some(1_000_000_001), None, &accounts, txs.clone());
+                PARALLEL_BUILD_FOR_TEST.with(|on| on.set(None));
+                GAS_LIMIT_FOR_TEST.with(|limit| limit.set(GAS_LIMIT));
+                let want: &[Address] = if deferred { &[address(1), address(2)] } else { &[address(1), address(2), address(3)] };
+                assert_eq!(block.senders(), want, "deferred {deferred} parallel {parallel}");
+                if deferred {
+                    follower_verdict(&block, &accounts).expect("the follower accepts the block");
+                } else {
+                    assert_eq!(block.header().gas_used, 3 * 100_453_680, "parallel {parallel}: gasUsed = the state gas");
+                }
+            }
+        }
+    }
+
     /// `envelope` from `sender` at `nonce`, as the pool holds it.
     fn candidate(sender: Address, nonce: u64, envelope: TransactionSigned) -> Candidate {
         let encoded = alloy_eips::eip2718::Encodable2718::encode_2718_len(&envelope);

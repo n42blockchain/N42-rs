@@ -261,7 +261,14 @@ C6. **Freeze the old chain.** Stop the old chain's validators (all of them; the 
     the old datadirs or the C1 backups.
 C7. Remove the vote-floor setting from every new member's start command (rs `--consensus.vote-floor`, gov5
     `--consensus.vote-floor`, n42-26 `N42_CONSENSUS_VOTE_FLOOR`), so the next start reads the floor from the
-    journal only. Section 4 says why.
+    journal only. Section 4 says why. At the next start, check that each member restored from its journal (the
+    lines below are from the tr1 rehearsal, a SIGTERM restart at view 163). No `abstaining` line should appear:
+  - rs: `restored view=163 (persisted entry)`, `resuming at view 163 (last voted 162)`, then
+    `vote floor set ... floor=0` (the persisted floor, not an operator one);
+  - gov5: `recovering persisted state` (committedQC and lock 162), then `HotStuff service started` at view 163. There is
+    no floor line;
+  - n42-26: `recovered consensus state from snapshot view=163 locked_qc_view=162 ...`, then
+    `AM43: effective vote floor 0 (journal vote clocks only) journal=Present(VoteLogRecord { last_voted_view: 162, ... })`.
 
 **Downtime:** none for users. The old chain runs until C6, the new one is open from C5.
 

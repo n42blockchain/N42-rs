@@ -208,17 +208,19 @@ Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; b
       n42 --chain private --profile n42 --data.dir <D> \
         --p2p.no-discovery --p2p.tcp-port <tcp> --p2p.udp-port <udp> --p2p.min-sync-peers 0 --p2p.max-peers 16 \
         --p2p.peer <member0 multiaddr> … --p2p.peer <member4 multiaddr> \
-        --http --http.addr 0.0.0.0 --http.port <rpc> --http.api eth,web3,net --http.corsdomain <explorer origin> \
-        --ws --ws.addr 0.0.0.0 --ws.port <ws> --ws.api eth,web3,net --ws.origins <explorer origin> \
+        --http --http.addr 127.0.0.1 --http.port <rpc> --http.api eth,web3,net --http.corsdomain <explorer origin> \
+        --ws --ws.addr 127.0.0.1 --ws.port <ws> --ws.api eth,web3,net --ws.origins <explorer origin> \
         --mobileverify.http 127.0.0.1:<mport>
 
-  The public API is `eth,web3,net` only: no `txpool`, `debug` or `admin`, and pprof stays off. Put a reverse
-  proxy with rate limits in front of `<rpc>`/`<ws>` instead of exposing them raw. `--p2p.min-sync-peers 0` matches
+  The public API is `eth,web3,net` only: no `txpool`, `debug` or `admin`, and pprof stays off. `<rpc>` and `<ws>`
+  bind 127.0.0.1 (or the interface only the proxy reaches): a reverse proxy with rate limits serves them, and
+  **only the proxy listens publicly**. `--p2p.min-sync-peers 0` matches
   the members; the follower syncs by HotStuff catch-up from them. S6/S7 apply: before the start, check that no
   other process holds `<D>` (its LOCK) and that the ports are free. The key-holder check does not apply, since
-  there is no BLS key. Memory: like a validator (gov5 1.1-1.9 GB anonymous, section 5) plus the RPC load. Once
-  gov5 implements CP1 section 7, the explorer can call `n42_lowestAvailableBlock`, which on this genesis-synced
-  node returns 0 with the genesis hash.
+  there is no BLS key. Memory: like a validator (gov5 1.1-1.9 GB anonymous, section 5) plus the RPC load. 
+  `n42_lowestAvailableBlock` (CP1 section 7) is **not** available on the pinned `9d2c521a` and is not part of the
+  v1.3.1 testnet launch. It comes only with a later pin change to a gov5 build that has CP1 section 7. A
+  genesis-synced follower then returns 0 with the genesis hash.
 - **n42-26** (v1.3.1 `1e35881`; run verbatim in tr1):
 
       n42-node node --chain genesis-testnet-1144.json --datadir <dir>/reth --disable-discovery \

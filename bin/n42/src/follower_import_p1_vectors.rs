@@ -47,6 +47,10 @@ const RS_DISAGREES_TODAY: &[(&str, &str)] = &[
     ("refuse_sender_with_code", "accept"),
     ("refuse_delegated_sender", "accept"),
     ("refuse_delegated_sender_second", "accept"),
+    // frame_scan::tx_cost and the run totals saturate (frame_scan.rs:132,
+    // follower_import.rs:1127/1170): a balance of 2^256 - 1 covers a wrapped sum.
+    ("refuse_balance_value_overflow", "accept"),
+    ("refuse_balance_sum_overflow", "accept"),
     ("gov5_shape3_credit_to_payee_delegated_in_block", "balance"),
     ("gov5_shape4_authority_then_sender", "accept"),
     ("gov5_shape4_self_sponsored", "accept"),
@@ -155,7 +159,7 @@ fn rs_verdict(vector: &Value, chain_id: u64) -> Option<&'static str> {
 #[test]
 fn p1_includability_vectors_against_the_direct_path_check() {
     let file: Value = serde_json::from_str(VECTORS).expect("the vector file");
-    assert_eq!(file["schema"], "n42-p1-includability-vectors-1");
+    assert_eq!(file["schema"], "n42-p1-includability-vectors-2");
     let chain_id = file["chain"]["chainId"].as_u64().expect("chainId");
     let mut disagreements = Vec::new();
     let mut lines = Vec::new();

@@ -36,7 +36,7 @@ use n42_tx_types::N42TxEnvelope;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA: &str = "n42-p1-includability-vectors-1";
+const SCHEMA: &str = "n42-p1-includability-vectors-2";
 /// Profile 1's chain id (`crates/n42/qmdb-reth/testdata/profile1`).
 const CHAIN_ID: u64 = 1144;
 /// Profile 1's fixed block gas limit (AM22).
@@ -108,6 +108,8 @@ struct T1559 {
     nonce: u64,
     to: Option<Address>,
     value: u128,
+    /// A value wider than `u128`, used instead of `value` when set.
+    big_value: Option<U256>,
     gas: u64,
     max_fee: u128,
     tip: u128,
@@ -122,6 +124,7 @@ impl Default for T1559 {
             nonce: 0,
             to: Some(addr("dave")),
             value: 1,
+            big_value: None,
             gas: 21_000,
             max_fee: 2 * GWEI,
             tip: GWEI,
@@ -140,7 +143,7 @@ fn tx1559(from: &str, t: T1559) -> Bytes {
         max_fee_per_gas: t.max_fee,
         max_priority_fee_per_gas: t.tip,
         to: t.to.map_or(TxKind::Create, TxKind::Call),
-        value: U256::from(t.value),
+        value: t.big_value.unwrap_or(U256::from(t.value)),
         access_list: t.access_list,
         input: t.input,
     };
@@ -220,12 +223,58 @@ fn unrecoverable_auth() -> SignedAuthorization {
     SignedAuthorization::new_unchecked(authorization, 0, U256::ZERO, U256::from(1))
 }
 
+/// SECP256K1's group order n.
+const SECP256K1_N: U256 = U256::from_be_bytes(alloy_primitives::hex!(
+    "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+));
+
+/// `authority`'s authorization at `nonce` with the high-s twin of its
+/// signature: plain ECDSA recovers `authority`, EIP-7702's bounds refuse it.
+fn high_s_auth(authority: &str, nonce: u64) -> SignedAuthorization {
+    let signed = auth(authority, nonce);
+    let (inner, y, r, s) = (signed.inner().clone(), signed.y_parity(), signed.r(), signed.s());
+    SignedAuthorization::new_unchecked(inner, y ^ 1, r, SECP256K1_N - s)
+}
+
+/// `authority`'s authorization at `nonce` with its y-parity set to 2.
+fn parity2_auth(authority: &str, nonce: u64) -> SignedAuthorization {
+    let signed = auth(authority, nonce);
+    let (inner, r, s) = (signed.inner().clone(), signed.r(), signed.s());
+    SignedAuthorization::new_unchecked(inner, 2, r, s)
+}
+
+/// A type-2 transfer of `from` to `dave` whose fee cap is `max_fee`, encoded
+/// by hand: the RLP scalar may be wider than the 128 bits alloy's
+/// `TxEip1559` holds.
+fn tx1559_wide_fee(from: &str, max_fee: U256) -> Bytes {
+    use alloy_rlp::Encodable as _;
+    let mut payload = Vec::new();
+    CHAIN_ID.encode(&mut payload);
+    0u64.encode(&mut payload);
+    U256::from(GWEI).encode(&mut payload);
+    max_fee.encode(&mut payload);
+    21_000u64.encode(&mut payload);
+    addr("dave").encode(&mut payload);
+    U256::from(1).encode(&mut payload);
+    Bytes::new().encode(&mut payload);
+    payload.push(alloy_rlp::EMPTY_LIST_CODE);
+    let wrap = |payload: &[u8]| {
+        let mut out = vec![0x02];
+        alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+        out.extend_from_slice(payload);
+        out
+    };
+    let signature = key(from).sign_hash_sync(&keccak256(wrap(&payload))).expect("signs");
+    u8::from(signature.v()).encode(&mut payload);
+    signature.r().encode(&mut payload);
+    signature.s().encode(&mut payload);
+    wrap(&payload).into()
+}
+
 /// `raw` re-signed with the high-s twin of its signature (same key under
 /// plain ECDSA, refused by EIP-2).
 fn high_s(raw: &Bytes) -> Bytes {
-    const N: U256 = U256::from_be_bytes(alloy_primitives::hex!(
-        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
-    ));
+    const N: U256 = SECP256K1_N;
     let TxEnvelope::Eip1559(signed) = TxEnvelope::decode_2718_exact(raw).expect("decodes") else {
         panic!("an EIP-1559 transaction")
     };
@@ -405,18 +454,26 @@ fn reference_check(header: &Header, state: &BTreeMap<Address, Account>, raws: &[
 
     // Stage 5: each sender's worst case against its parent balance, no
     // credit from the block; the sender of the lowest first index decides.
-    let mut cost: Vec<(Address, usize, U256)> = Vec::new();
+    // Computed without wrap: a sum or product past 2^256 - 1 is `None`, which
+    // no balance covers.
+    let mut cost: Vec<(Address, usize, Option<U256>)> = Vec::new();
     for (index, (tx, sender)) in txs.iter().zip(&senders).enumerate() {
-        let worst = U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas())
-            + tx.value()
-            + U256::from(tx.blob_gas_used().unwrap_or(0)) * U256::from(tx.max_fee_per_blob_gas().unwrap_or(0));
+        let worst = U256::from(tx.gas_limit())
+            .checked_mul(U256::from(tx.max_fee_per_gas()))
+            .and_then(|gas| gas.checked_add(tx.value()))
+            .and_then(|sum| {
+                U256::from(tx.blob_gas_used().unwrap_or(0))
+                    .checked_mul(U256::from(tx.max_fee_per_blob_gas().unwrap_or(0)))
+                    .and_then(|blob| sum.checked_add(blob))
+            });
         match cost.iter_mut().find(|(held, _, _)| held == sender) {
-            Some((_, _, total)) => *total += worst,
+            Some((_, _, total)) => *total = total.and_then(|total| worst.and_then(|worst| total.checked_add(worst))),
             None => cost.push((*sender, index, worst)),
         }
     }
     for (sender, first, total) in cost {
-        if total > state.get(&sender).map_or(U256::ZERO, |account| account.balance) {
+        let balance = state.get(&sender).map_or(U256::ZERO, |account| account.balance);
+        if total.is_none_or(|total| total > balance) {
             return refuse("balance", Some(first));
         }
     }
@@ -907,6 +964,76 @@ fn vectors() -> Vec<Vector> {
         None,
     ));
 
+    // --- F3: what "recovers" means for an authorization (EIP-7702 bounds) ---
+    out.push(v(
+        "accept_high_s_authorization_of_a_sender",
+        "bob relays alice's authorization with the high-s twin of its signature (plain ECDSA recovers alice); alice sends. The tuple does not recover under EIP-7702's bounds, execution skips it, so the block is ACCEPTED",
+        rich(&["alice", "bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![high_s_auth("alice", 0)]), tx1559("alice", T1559::default())],
+        None,
+    ));
+    out.push(v(
+        "accept_parity_2_authorization_of_a_sender",
+        "bob relays alice's authorization with y-parity 2; alice sends. Not recoverable, ignored: accepted",
+        rich(&["alice", "bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![parity2_auth("alice", 0)]), tx1559("alice", T1559::default())],
+        None,
+    ));
+    out.push(v(
+        "accept_r_zero_authorization",
+        "bob relays a tuple with r = 0 (and s = 1); alice sends. Not recoverable, ignored: accepted",
+        rich(&["alice", "bob"]),
+        vec![tx7702("bob", 0, 100_000, vec![unrecoverable_auth()]), tx1559("alice", T1559::default())],
+        None,
+    ));
+
+    // --- arithmetic: no wrap ---
+    out.push(v(
+        "refuse_balance_value_overflow",
+        "value 2^256 - 1 plus gas at the fee cap: the worst case exceeds 2^256 - 1, so no balance covers it (balance 2^256 - 1)",
+        state(&[("alice", 0, U256::MAX)]),
+        vec![tx1559("alice", T1559 { big_value: Some(U256::MAX), ..Default::default() })],
+        Some("balance"),
+    ));
+    out.push(v(
+        "refuse_balance_sum_overflow",
+        "two transactions of value 2^255 each: their sum is 2^256 (balance 2^256 - 1)",
+        state(&[("alice", 0, U256::MAX)]),
+        vec![
+            tx1559("alice", T1559 { big_value: Some(U256::from(1) << 255), ..Default::default() }),
+            tx1559("alice", T1559 { nonce: 1, big_value: Some(U256::from(1) << 255), ..Default::default() }),
+        ],
+        Some("balance"),
+    ));
+    out.push(v(
+        "accept_balance_max_fee_u128_max",
+        "fee cap 2^128 - 1 (the widest any client decodes), gas 21,000, a balance that covers exactly gas * fee cap + value",
+        state(&[("alice", 0, U256::from(21_000u64) * U256::from(u128::MAX) + U256::from(1))]),
+        vec![tx1559("alice", T1559 { max_fee: u128::MAX, ..Default::default() })],
+        None,
+    ));
+    out.push(v(
+        "refuse_balance_max_fee_u128_max",
+        "the same, one wei short",
+        state(&[("alice", 0, U256::from(21_000u64) * U256::from(u128::MAX))]),
+        vec![tx1559("alice", T1559 { max_fee: u128::MAX, ..Default::default() })],
+        Some("balance"),
+    ));
+    out.push(v(
+        "refuse_tx_decode_fee_wider_than_128_bits",
+        "fee cap 2^128 (hand-encoded): wider than the 128 bits a fee field may hold, refused as tx_decode",
+        state(&[("alice", 0, U256::MAX)]),
+        vec![tx1559_wide_fee("alice", U256::from(1) << 128)],
+        Some("tx_decode"),
+    ));
+    out.push(v(
+        "refuse_tx_decode_fee_near_2_256_over_gas",
+        "fee cap floor((2^256 - 1) / 21,000), hand-encoded as the 2^256 / gasLimit case: refused as tx_decode (fee wider than 128 bits) before any product is formed",
+        state(&[("alice", 0, U256::MAX)]),
+        vec![tx1559_wide_fee("alice", U256::MAX / U256::from(21_000u64))],
+        Some("tx_decode"),
+    ));
+
     // --- gov5's five shapes that break "passes => importable" at its pin ---
     out.push(v(
         "gov5_shape1_credit_to_fresh_account",
@@ -1127,7 +1254,7 @@ fn main() {
     let version = version();
     let file = json!({
         "schema": SCHEMA,
-        "status": "DRAFT: docs/P1_INCLUDABILITY_DRAFT.md; the rule is PROVISIONAL (n42-90)",
+        "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings",
         "generator": "cargo run -p n42-engine-types --example p1_includability_vectors",
         "chain": {
             "chainId": CHAIN_ID,

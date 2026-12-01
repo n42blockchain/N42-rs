@@ -70,8 +70,8 @@
       "secret": "0x6f2d2513ce0ef1585f546f3027aa287279491c73f661d7708bb05f17d85f3066"
     }
   },
-  "schema": "n42-p1-includability-vectors-1",
-  "status": "DRAFT: docs/P1_INCLUDABILITY_DRAFT.md; the rule is PROVISIONAL (n42-90)",
+  "schema": "n42-p1-includability-vectors-2",
+  "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings",
   "vectors": [
     {
       "description": "no transactions",
@@ -1620,6 +1620,242 @@
       "transactions": [
         "0x02f86c82047880843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d30180c080a086de2b67fbcef825800263181b4a1199a0a69a06577f122cc2c214490967b16fa001b6fe1d7569e932f0ce67b7ea3123d01ff516f367279635eb4526f766c56a36",
         "0x02f87482047880843b9aca008477359400825208942bc67cda3d2eb5190b2a8c7ce91ebc696cd6c0a9880de0b6b3a764000080c080a02ac9f32624749118212a33fd70608fad34c1220392cff942d7fbe77ed24fd313a0134572d9f12c7ad7d530fdc5e205ef2ca556b42787af03788b93726af159b53b"
+      ]
+    },
+    {
+      "description": "bob relays alice's authorization with the high-s twin of its signature (plain ECDSA recovers alice); alice sends. The tuple does not recover under EIP-7702's bounds, execution skips it, so the block is ACCEPTED",
+      "expected": {
+        "result": "accept"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "accept_high_s_authorization_of_a_sender",
+      "parentState": {
+        "0xb27b1ecA1Bc23aEE38C2c33593d0c905AF26e52e": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        },
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x04f8cd82047880843b9aca008477359400830186a094fa664da53704ab59def807fe605f2fe6fbf001d38080c0f85ef85c82047894881355cd75b844312c86a020e46fe488d3f4e9db8080a00cc4cff59ec3052f975007c486f0b89ba73c71ce61022f453f0ab55831e38b2aa0bc3c13dd4a236169aa2cc9302fa3de55ed1999e7210d9e19279e0c840505e88480a09ecde4345c216dd02d0199d7cfab5b515f8398153bd747f694142f066e462e20a04b5f7634a0019cca48c0583a354653cc97f672cff001d3d4aec511168b5debea",
+        "0x02f86c82047880843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d30180c001a0f224b251ec6924aca592bfa2b303a73ec29b99bc1dc380be1349e60732103904a02f1adf2e4a71315d4f7a0a63d11bcde5528bd10e68aec3e142fa0ed909e7fcc8"
+      ]
+    },
+    {
+      "description": "bob relays alice's authorization with y-parity 2; alice sends. Not recoverable, ignored: accepted",
+      "expected": {
+        "result": "accept"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "accept_parity_2_authorization_of_a_sender",
+      "parentState": {
+        "0xb27b1ecA1Bc23aEE38C2c33593d0c905AF26e52e": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        },
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x04f8cd82047880843b9aca008477359400830186a094fa664da53704ab59def807fe605f2fe6fbf001d38080c0f85ef85c82047894881355cd75b844312c86a020e46fe488d3f4e9db8002a00cc4cff59ec3052f975007c486f0b89ba73c71ce61022f453f0ab55831e38b2aa043c3ec22b5dc9e9655d336cfd05c21a8cd9542ff8e3b022298345208cb3058bd01a0359caf3e35a34445916f72ff08bcb5551255ab8663747ce01f2e274776716676a004030429d4b024bb84631e6ef3353e928a2ab0cfc93bf02bf657fd49e9872708",
+        "0x02f86c82047880843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d30180c001a0f224b251ec6924aca592bfa2b303a73ec29b99bc1dc380be1349e60732103904a02f1adf2e4a71315d4f7a0a63d11bcde5528bd10e68aec3e142fa0ed909e7fcc8"
+      ]
+    },
+    {
+      "description": "bob relays a tuple with r = 0 (and s = 1); alice sends. Not recoverable, ignored: accepted",
+      "expected": {
+        "result": "accept"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "accept_r_zero_authorization",
+      "parentState": {
+        "0xb27b1ecA1Bc23aEE38C2c33593d0c905AF26e52e": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        },
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x04f88b82047880843b9aca008477359400830186a094fa664da53704ab59def807fe605f2fe6fbf001d38080c0dddc82047894881355cd75b844312c86a020e46fe488d3f4e9db8080800101a0520d5c912b33e5364955dcbeaec8e613fef7e16ffc60d4936dcef835956d3390a039b6696c49453dc8bfdd5381ba3009996376e51154b93f4ab495c9a1d0bd5810",
+        "0x02f86c82047880843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d30180c001a0f224b251ec6924aca592bfa2b303a73ec29b99bc1dc380be1349e60732103904a02f1adf2e4a71315d4f7a0a63d11bcde5528bd10e68aec3e142fa0ed909e7fcc8"
+      ]
+    },
+    {
+      "description": "value 2^256 - 1 plus gas at the fee cap: the worst case exceeds 2^256 - 1, so no balance covers it (balance 2^256 - 1)",
+      "expected": {
+        "check": "balance",
+        "index": 0,
+        "result": "refuse"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "refuse_balance_value_overflow",
+      "parentState": {
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x02f88c82047880843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d3a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80c001a0fcda0867ba330be6c6d8328cdce9ae5e577ca2a3154f706f40d8a651039911b1a07aa43e08623b1493474b6a6d63dce4b1759c43e85f1a88a20a4bf7c1de3c88c0"
+      ]
+    },
+    {
+      "description": "two transactions of value 2^255 each: their sum is 2^256 (balance 2^256 - 1)",
+      "expected": {
+        "check": "balance",
+        "index": 0,
+        "result": "refuse"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "refuse_balance_sum_overflow",
+      "parentState": {
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x02f88c82047880843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d3a0800000000000000000000000000000000000000000000000000000000000000080c080a051b082eadad57bc4a3234a177575b5083ef8772f64adeef7990a207c2ada68e2a048c5fffd73473629ff869f189501fa09340cceae81669b07326f9cfcb360f6e0",
+        "0x02f88c82047801843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d3a0800000000000000000000000000000000000000000000000000000000000000080c080a069b577228cad2b9551478708bc07b9cbc80f1c2e49545998551f867850145984a024994e94f393f394c8255cbf4a011b13501ba1589373ffa7658a9632915eb097"
+      ]
+    },
+    {
+      "description": "fee cap 2^128 - 1 (the widest any client decodes), gas 21,000, a balance that covers exactly gas * fee cap + value",
+      "expected": {
+        "result": "accept"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "accept_balance_max_fee_u128_max",
+      "parentState": {
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0x5207ffffffffffffffffffffffffffffadf9",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x02f87882047880843b9aca0090ffffffffffffffffffffffffffffffff82520894fa664da53704ab59def807fe605f2fe6fbf001d30180c080a05f04fe7c24e39a9a45fabbc874f99e5abd2e9a30ea8d034963dc06b78739dadaa0354c59e23e170665c2c32ba0feced9e0b6132dc5e1e0acadafd27789831b9be7"
+      ]
+    },
+    {
+      "description": "the same, one wei short",
+      "expected": {
+        "check": "balance",
+        "index": 0,
+        "result": "refuse"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "refuse_balance_max_fee_u128_max",
+      "parentState": {
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0x5207ffffffffffffffffffffffffffffadf8",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x02f87882047880843b9aca0090ffffffffffffffffffffffffffffffff82520894fa664da53704ab59def807fe605f2fe6fbf001d30180c080a05f04fe7c24e39a9a45fabbc874f99e5abd2e9a30ea8d034963dc06b78739dadaa0354c59e23e170665c2c32ba0feced9e0b6132dc5e1e0acadafd27789831b9be7"
+      ]
+    },
+    {
+      "description": "fee cap 2^128 (hand-encoded): wider than the 128 bits a fee field may hold, refused as tx_decode",
+      "expected": {
+        "check": "tx_decode",
+        "index": 0,
+        "result": "refuse"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "refuse_tx_decode_fee_wider_than_128_bits",
+      "parentState": {
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x02f87982047880843b9aca0091010000000000000000000000000000000082520894fa664da53704ab59def807fe605f2fe6fbf001d30180c080a0690029db1ad1533e2a9cd181ff683dd15ea7e786615680cca7c021b8b0a4a2b2a077a0507234f703820070c3ab4619a44327fa7dfd2c4a9120b9d6de4d95bffcbb"
+      ]
+    },
+    {
+      "description": "fee cap floor((2^256 - 1) / 21,000), hand-encoded as the 2^256 / gasLimit case: refused as tx_decode (fee wider than 128 bits) before any product is formed",
+      "expected": {
+        "check": "tx_decode",
+        "index": 0,
+        "result": "refuse"
+      },
+      "header": {
+        "baseFeePerGas": 1000000000,
+        "gasLimit": 480000000,
+        "number": 2,
+        "timestamp": 16
+      },
+      "name": "refuse_tx_decode_fee_near_2_256_over_gas",
+      "parentState": {
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "transactions": [
+        "0x02f88782047880843b9aca009f031eea408f8e1799cb883da2927b1336521d73c2c14accfebb70d5c5ae466982520894fa664da53704ab59def807fe605f2fe6fbf001d30180c080a043bef7bc0ad6a983f71527812e3f669e4f7ad2f107a15326af8588e937d4e89aa0645d5fa17dcf137c5a84c8fcb9223c02f39740643cc499e8bb930e8bc4befa69"
       ]
     },
     {

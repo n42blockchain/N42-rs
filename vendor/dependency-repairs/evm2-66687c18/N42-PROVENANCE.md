@@ -50,8 +50,8 @@ D2): a chain split. n42-26 sets the switch in
 `crates/n42-node/tests/profile1_vectors.rs` (`*eip8282*`: genesis deploy,
 mid-chain deploy, non-native counterpart).
 
-Second repair, up-front cost overflow (consensus, every chain; n42-rs only,
-not in n42-26's copy):
+Second repair, up-front cost overflow (consensus, every chain; carried by n42-rs and
+n42-26):
 
 - `ethereum/mod.rs`: new `checked_max_upfront_cost(gas_limit, max_fee_per_gas,
   max_blob_gas_cost, value)` and `checked_max_blob_gas_cost(blob_gas,
@@ -69,11 +69,12 @@ Why: upstream saturates the cost, so a sender with a balance of 2^256 - 1
 passes the balance check with a value of 2^256 - 1 plus gas and the block is
 valid; geth (`ErrInsufficientFunds`, "required balance exceeds 256 bits"),
 gov5 and revm (`OverflowPaymentInTransaction`) make the transaction, and so
-the block, invalid. N42's own copy of the stock prepare
-(`crates/n42/engine-types/src/native_tx_rules.rs`, `prepare`) calls
-`checked_max_upfront_cost` too. Tests: `crates/n42/engine-types/src/upfront_overflow.rs`
-(each type at a cost of exactly the balance and one wei over; the P1
-includability vector `refuse_balance_value_overflow` executed as a block).
+the block, invalid. A client's own copy of the stock prepare, if it has one,
+must call `checked_max_upfront_cost` too. Tests, per client (each type at a
+cost of exactly the balance and one wei over; the P1 includability vector
+`refuse_balance_value_overflow` executed as a block): n42-rs
+`crates/n42/engine-types/src/upfront_overflow.rs`; n42-26
+`crates/n42-execution/tests/evm2_upfront_overflow.rs`.
 Drop this repair when upstream evm2 checks the cost itself.
 
 Re-applying on an evm2 upgrade (new rev R):
@@ -91,8 +92,8 @@ Re-applying on an evm2 upgrade (new rev R):
    workspace manifest, keeping `evm2-macros` as a git dependency at R, and move
    the workspace `evm2`, `evm2-macros`, `evm2-jit` revisions to R together.
 4. Check `cargo tree -i evm2` shows the path package only, `Cargo.lock` has a
-   single `evm2`, and the `*_eip8282_*` tests and
-   `cargo test -p n42-engine-types --lib upfront_overflow` pass.
+   single `evm2`, and the `*_eip8282_*` tests and each client's
+   up-front overflow tests (listed under the second repair) pass.
 
 Remove this replacement when the maintained dependency provides the same
 switch.

@@ -4825,3 +4825,7 @@ mod tests {
 #[cfg(test)]
 #[path = "follower_import_tests.rs"]
 mod branch_tests;
+
+#[cfg(test)]
+#[path = "follower_import_p1_vectors.rs"]
+mod p1_vectors;

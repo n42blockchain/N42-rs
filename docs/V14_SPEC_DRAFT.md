@@ -439,12 +439,13 @@ QC-entry paths whose journal held no certificate entering the signed view):
 - **E ≥ S:** consistent.
 - **E < S with a vote record** (first upgrade from v1.3, a v1.3 interlude, a damaged or missing entry record): the node
   does **not** abstain; it keeps signing by its vote record, as v1.3 does. It **MUST NOT answer V14-1 view requests**
-  (it stays silent, like a v1.3 member, and so is never counted in any 2f+1) until it has entered a view by a
+  (it sends **no reply at all**, not a refusal message, exactly as a v1.3 member; the requester counts only valid
+  replies, so the node is never counted in any 2f+1) until it has entered a view by a
   journalled certificate with `enter ≥ S`, that is until E ≥ S holds again. This makes the rollout condition
   self-enforcing.
 - **No journal:** unchanged (abstain; the floor comes from the view reports or the operator floor).
 
-Required test in every client (named, no wire vector needed): a node started with E < S refuses (does not answer) a
+Required test in every client (named, no wire vector needed): a node started with E < S sends no reply to a
 view request, then answers after its next entry by a journalled certificate with `enter ≥ S`. The test needs no stored watermark: in normal v1.4 running the vote
 record moves ahead of any earlier entry record, and E ≥ S still holds because the invariant is kept before each
 signature. The invariant therefore covers views entered by a **QC** too: before the first signature in a view

@@ -1,0 +1,86 @@
+{
+  "application": "each vector applies two blocks to an empty tree, each block one batch of its operations sorted by key; the stream is the tree after the second block",
+  "format": "FMT_03_TOMBSTONE (N42QMDB\\x03)",
+  "keyDerivation": "key(i) = BE64(i) || 0xcd x 24 (32 bytes)",
+  "spec": "n42-rs docs/QMDB_COMPACTION_DESIGN.md section 6; docs/CP1_CHECKPOINT_START.md section 5",
+  "twigSize": 2048,
+  "valueDerivation": "value(i) = [gen, i mod 251] (2 bytes): gen 1 for a key's first write, 2 for a rewrite; a delete carries no value",
+  "vectors": [
+    {
+      "about": "keys 0..2100, then 0..2048 deleted: twig 0 is full and wholly dead (one kind-3 record at slot 0), twig 1 open with 52 live slots",
+      "blockHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "blockNumber": 42,
+      "bytes": 2663,
+      "chainId": 1143,
+      "file": "cp1_fmt03_hollow_twig.n42qmdb",
+      "genesisHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "live": 52,
+      "nextSlot": 2100,
+      "records": {
+        "deadTwig": 1,
+        "live": 52,
+        "tombstone": 0
+      },
+      "root": "0xdc9f745c978b5ff186dd64697fe6ea3ed4c97f71546e383a081b0e0525e83ceb",
+      "sha256": "2391b679b603d642470106a9b0a4bc8dbb7fe80d9db25cc286d8604024c9756b",
+      "tombstonesHeader": 1
+    },
+    {
+      "about": "keys 0..4000, then 2000..2100 rewritten: tombstones on slots 2000..2099 straddle the twig 0/1 boundary, the rewrites append 4000..4099 into twig 1 and the open twig 2",
+      "blockHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "blockNumber": 42,
+      "bytes": 192276,
+      "chainId": 1143,
+      "file": "cp1_fmt03_tombstones_across_boundary.n42qmdb",
+      "genesisHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "live": 4000,
+      "nextSlot": 4100,
+      "records": {
+        "deadTwig": 0,
+        "live": 4000,
+        "tombstone": 100
+      },
+      "root": "0xa3c8fb020d79c3c6248643dbf849636e2c8a57db28c3bdbf2e25255ff1ca9975",
+      "sha256": "bb6322eb3c8d518fb5cc68d5f62c0a071c9ad60a37c8290f96df31c4106fc9a7",
+      "tombstonesHeader": 100
+    },
+    {
+      "about": "keys 0..300, then 0..50 rewritten and 100..110 deleted: one open twig of 350 slots with tombstones on 0..49 and 100..109",
+      "blockHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "blockNumber": 42,
+      "bytes": 16266,
+      "chainId": 1143,
+      "file": "cp1_fmt03_open_twig.n42qmdb",
+      "genesisHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "live": 290,
+      "nextSlot": 350,
+      "records": {
+        "deadTwig": 0,
+        "live": 290,
+        "tombstone": 60
+      },
+      "root": "0xd1baad4f9f0b8806836624e5e147aa2f37a1d81e6533416cf11a4d0bbc98da7c",
+      "sha256": "5e819d179164f4f50d1dee33b7a6b8b038ec071d311d5b6ff14baba818276f27",
+      "tombstonesHeader": 60
+    },
+    {
+      "about": "keys 0..10, then all deleted: an open twig with no live slot is 10 tombstones, never a kind-3 record (kind 3 needs a full twig)",
+      "blockHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "blockNumber": 42,
+      "bytes": 586,
+      "chainId": 1143,
+      "file": "cp1_fmt03_open_twig_all_dead.n42qmdb",
+      "genesisHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "live": 0,
+      "nextSlot": 10,
+      "records": {
+        "deadTwig": 0,
+        "live": 0,
+        "tombstone": 10
+      },
+      "root": "0xf8de30b0398f823a02be5914d5a8068467d9153c6d4ce48461bf52826c64cce9",
+      "sha256": "50b2779d46c0ea87881d798d1040e15afb2ee73183df7fd2f20b5f7ee512d180",
+      "tombstonesHeader": 10
+    }
+  ]
+}

@@ -13,14 +13,16 @@ Still a draft: the rollout vehicle (section 15). Every client pin implements a d
 this blocks the testnet launch until all three move together.
 
 Base: n42-rs main `62b7df3b3` (round 1, branch `docs/p1-includability-draft`, merged as `7bc2caf0c`); round 2 on
-branch `docs/p1-includability-r2` (merged as main `8dc6fa2d4`); round 3 on the same branch. Pins read in round 2: gov5 `9d2c521a`, n42-26 `1e35881` (both read with
-`git show <pin>:<path>`, never the checkout's HEAD), rs at the branch's base. Clients: gov5 (Go), n42-26 and n42-rs
+branch `docs/p1-includability-r2` (merged as main `8dc6fa2d4`); round 3 on the same branch (merged as main
+`fb9b7d70e`); round 3.1 on `docs/p1-includability-r3-1`. Pins (rounds 2 and 3): gov5 `9d2c521a` for today's
+behaviour, n42-26 `1e35881`; gov5's fixes are cited at their branch heads (review log; the final rule at
+`a3e8882a`). All read with `git show <sha>:<path>`, never the checkout's HEAD; rs at the branch's base. Clients: gov5 (Go), n42-26 and n42-rs
 (Rust). Supersedes, for Profile 1, the includability list of `docs/PHASE_D_DEFERRED_EXECUTION.md` sections 2
 and 4 and the rule list in `crates/n42/engine-types/src/includability.rs`'s module docs.
 
 Vectors: `crates/n42/engine-types/testdata/p1_includability_vectors.json`, schema
-`n42-p1-includability-vectors-3`, 163 vectors (36 accept, 127 refuse), sha256
-`2f65c5ec4b835266fa919a2d2de11482b9a70567be7ba5d80b9e5bb22638d712`, 3,178,703 bytes (section 16).
+`n42-p1-includability-vectors-3`, 169 vectors (36 accept, 133 refuse), sha256
+`d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac`, 3,216,780 bytes (section 16).
 
 Review log:
 - n42-90 rulings 2026-12-01, in three steps: provisional (criterion, parent-only balance, code, authorities,
@@ -48,6 +50,10 @@ Review log:
   - schema-1 vectors: branch `test/p1-includability-vectors` `03fee42d`, 74/74 by id;
   - schema-2 (round 2) vectors: 131/131 at final-rule head `a3e8882a`, harness branch
     `test/p1-includability-vectors-r2` `d255fe29` (`docs/P1_INCLUDABILITY_R2_RESULTS.md`), empty discrepancy table;
+  - schema-3 (round 3) vectors: 163/163 at final-rule head `a3e8882a`, no harness exceptions; the 22,858-transaction
+    template expands with gov5's signer to exactly 2,628,862 bytes and the voted hash. Harness branch
+    `test/p1-includability-vectors-r3` `c209a940` (`docs/P1_INCLUDABILITY_R3_RESULTS.md`). Round 3.1's six new
+    vectors are not in that run;
   - fuzz: branch `test/p1-includability-soundness` `e7aab4d6d6979f1fe46d689f07948b684f14414c`
     (`docs/P1_INCLUDABILITY_COMPLETENESS.md`, 36 rows): 5,000 property seeds, 0 unsound and 0 inexact; 1.5M+
     differential and header/body blocks, 0 violations; 2,039/2,039 parentBeaconRoot mutations refused at vote and
@@ -221,32 +227,35 @@ on `fix/p1-includability-final-rule` (`56d590e6`, test `bca5fd84`; head `a3e8882
 
 **Integer widths (normative, round 3).** Every client decodes each field at exactly this width; a value that fits
 decodes (and may be refused by a later id), one more is `tx_decode`. Each pair is a vector (`width_*_max` /
-`width_*_over`; the exact-width byte fields have an `_exact` / `_over` pair). rs and n42-26 decode with alloy
-(rs: alloy-consensus 2.5.0, alloy-eip7702 0.6.4, alloy-rlp 0.3.17; n42-26 at `1e35881`: alloy-consensus 2.6.1,
-alloy-eip7702 0.6.4, alloy-rlp 0.3.17, `N42TxEnvelope::decode_2718_exact` at `el/deferred.rs:273`); gov5 at
-`9b537ccf` decodes with its own RLP (`common/transaction/ethereum_rlp.go:12-152`, authorizations
-`setcode_tx.go:94-120`).
+`width_*_over`; the exact-width byte fields have an `_exact` / `_over` pair). Columns and the sha each is read at:
+rs at main `fb9b7d70e` (alloy: alloy-consensus 2.5.0, alloy-eip7702 0.6.4, alloy-rlp 0.3.17; unqualified lines are
+in alloy-consensus `transaction/eip1559.rs` and alloy-eip7702 `auth_list.rs`); gov5 at its pin `9d2c521a` (today's
+behaviour: its own RLP, `common/transaction/ethereum_rlp.go:12-152`, authorizations `setcode_tx.go:94-105`) and at
+the final-rule head `a3e8882a` (the fix: the same decoder plus `CheckProfile1FeeWidth`,
+`internal/profile1_tx.go:77`, run first at vote, import, builder and pool, reported as `tx_decode`); n42-26 at its
+pin `1e35881` (alloy-consensus 2.6.1, alloy-eip7702 0.6.4, alloy-rlp 0.3.17; `N42TxEnvelope::decode_2718_exact`,
+`el/deferred.rs:273`).
 
-| Field | Rule | rs (alloy) | gov5 `9b537ccf` | n42-26 `1e35881` | Vectors (max → id, over → `tx_decode`) |
-|---|---|---|---|---|---|
-| nonce | 64 | `u64` (`eip1559.rs:22`) | `uint64` | `u64` | `width_nonce_max` → `nonce_max` |
-| gasLimit | 64 | `u64` (`:32`) | `uint64` | `u64` | `width_gas_max` → `block_gas` |
-| chainId (typed) | 64 | `ChainId` = `u64` (`:19`) | `*uint256.Int` (256): **id-only split** | `u64` | `width_chain_id_max` → `chain_id`; over: {`tx_decode`, `chain_id`, `signature`} |
-| legacy v (EIP-155 chain id) | v ∈ {27, 28} or 35 + 2·chainId + parity, chainId < 2^64 | `u128`, `from_eip155_value` (`legacy.rs:200-205`, `:423-435`) | `*uint256.Int` (256): **id-only split** | as rs | `width_legacy_v_chain_id_over`: {`tx_decode`, `chain_id`, `signature`} |
-| value | 256 | `U256` (`:61`) | `*uint256.Int` | `U256` | `width_value_max` → `balance` (over is 33 bytes) |
-| maxPriorityFeePerGas | **128** | `u128` (`:52`) | 256 at `9b537ccf`: **split (F9)**, fixed at `a3e8882a` | `u128` | `width_tip_max` → `balance` |
-| maxFeePerGas | **128** | `u128` (`:43`) | as above | `u128` | `width_fee_max` → `balance`; also `refuse_tx_decode_fee_wider_than_128_bits`, `refuse_tx_decode_fee_near_2_256_over_gas` |
-| gasPrice (types 0, 1) | **128** | `u128` (`legacy.rs:45`, `eip2930.rs:31`) | as above | `u128` | `width_gas_price_max` → `balance` |
-| maxFeePerBlobGas | **128** | `u128` (`eip4844.rs:796`) | 256: **id-only** (type 3 is refused anyway) | `u128` | `width_blob_fee_over`: {`tx_decode`, `tx_type`} |
-| access-list address | exactly 20 bytes | `Address` | `[20]byte` | `Address` | `width_access_list_exact` (accept), `width_access_list_address_over` |
-| access-list storage key | exactly 32 bytes | `B256` | `[32]byte` | `B256` | `width_access_list_key_over` |
-| tx yParity (typed) | {0, 1} | `bool` | 256, then checked | `bool` | `refuse_signature_y_parity_2`: {`tx_decode`, `signature`} |
-| tx r, s | 256 | `U256` | `*uint256.Int` | `U256` | (33 bytes is over) |
-| authorization chainId | 256 | `U256` (`auth_list.rs:64`) | `uint256.Int` | `U256` | `width_auth_chain_id_max` → accept (tuple skipped) |
-| authorization address | exactly 20 bytes | `Address` (`:66`) | `[20]byte` | `Address` | `width_auth_address_over` |
-| authorization nonce | 64 | `u64` (`:69`) | `uint64` | `u64` | `width_auth_nonce_max` → accept (tuple skipped) |
-| authorization yParity | 8 | `U8` (`:130`) | `uint8` (`setcode_tx.go:102`) | `U8` | `width_auth_y_parity_max` → accept (tuple skipped) |
-| authorization r, s | 256 | `U256` (`:132-134`) | `uint256.Int` | `U256` | `width_auth_r_max`, `width_auth_s_max` → accept (tuple skipped) |
+| Field | Rule | rs `fb9b7d70e` (alloy) | gov5 pin `9d2c521a` | gov5 fix `a3e8882a` | n42-26 `1e35881` | Vectors (max → id, over → `tx_decode`) |
+|---|---|---|---|---|---|---|
+| nonce | 64 | `u64` (`eip1559.rs:22`) | `uint64` | as pin | `u64` | `width_nonce_max` → `nonce_max` |
+| gasLimit | 64 | `u64` (`:32`) | `uint64` | as pin | `u64` | `width_gas_max` → `block_gas` |
+| chainId (typed) | 64 | `ChainId` = `u64` (`:19`) | `*uint256.Int` (256): **id-only split** | as pin | `u64` | `width_chain_id_max` → `chain_id`; over: {`tx_decode`, `chain_id`, `signature`} |
+| legacy v (EIP-155 chain id) | v ∈ {27, 28} or 35 + 2·chainId + parity, chainId < 2^64 | `u128`, `from_eip155_value` (`legacy.rs:200-205`, `:423-435`) | `*uint256.Int` (256): **id-only split** | as pin | as rs | `width_legacy_v_chain_id_max` → `chain_id`; `width_legacy_v_chain_id_over`: {`tx_decode`, `chain_id`, `signature`} |
+| value | 256 | `U256` (`:61`) | `*uint256.Int` | as pin | `U256` | `width_value_max` → `balance` (over is 33 bytes) |
+| maxPriorityFeePerGas | **128** | `u128` (`:52`) | `*uint256.Int` (256): **split (F9)** | 128 (`CheckProfile1FeeWidth`) | `u128` | `width_tip_max` → `balance` |
+| maxFeePerGas | **128** | `u128` (`:43`) | 256: **split (F9)** | 128 | `u128` | `width_fee_max` → `balance`; also `refuse_tx_decode_fee_wider_than_128_bits`, `refuse_tx_decode_fee_near_2_256_over_gas` |
+| gasPrice (types 0, 1) | **128** | `u128` (`legacy.rs:45`, `eip2930.rs:31`) | 256: **split (F9)** | 128 | `u128` | `width_gas_price_max` → `balance` |
+| maxFeePerBlobGas | **128** | `u128` (`eip4844.rs:796`) | 256: **id-only** (type 3 is refused anyway) | as pin (not in `CheckProfile1FeeWidth`) | `u128` | `width_blob_fee_max` → `tx_type`; `width_blob_fee_over`: {`tx_decode`, `tx_type`} |
+| access-list address | exactly 20 bytes | `Address` | `[20]byte` | as pin | `Address` | `width_access_list_exact` (accept), `width_access_list_address_over` |
+| access-list storage key | exactly 32 bytes | `B256` | `[32]byte` | as pin | `B256` | `width_access_list_key_over` |
+| tx yParity (typed) | {0, 1} | `bool` | 256, then checked | as pin | `bool` | `refuse_signature_y_parity_2`: {`tx_decode`, `signature`} |
+| tx r, s | 256 | `U256` | `*uint256.Int` | as pin | `U256` | `width_tx_r_max`, `width_tx_s_max` → `signature`; `width_tx_r_over`, `width_tx_s_over` |
+| authorization chainId | 256 | `U256` (`auth_list.rs:64`) | `uint256.Int` | as pin | `U256` | `width_auth_chain_id_max` → accept (tuple skipped) |
+| authorization address | exactly 20 bytes | `Address` (`:66`) | `[20]byte` | as pin | `Address` | `width_auth_address_over` |
+| authorization nonce | 64 | `u64` (`:69`) | `uint64` | as pin | `u64` | `width_auth_nonce_max` → accept (tuple skipped) |
+| authorization yParity | 8 | `U8` (`:130`) | `uint8` (`setcode_tx.go:102`) | as pin | `U8` | `width_auth_y_parity_max` → accept (tuple skipped) |
+| authorization r, s | 256 | `U256` (`:132-134`) | `uint256.Int` | as pin | `U256` | `width_auth_r_max`, `width_auth_s_max` → accept (tuple skipped) |
 
 RLP canonicality is the same in all three (leading zeros, a wrapped single byte, a long form under 56 bytes and
 trailing bytes are refused; gov5's audit against rs's `Cargo.lock`, re-checked here). Splits: **F9** (fees, the
@@ -632,9 +641,11 @@ least the bound above; a cap one client applies below a block another accepts sp
 All three clients' caps are at least 64 MiB on every block path, and the bound (7.5 MB; ~15 MB as Engine API hex)
 sits far below every one of them: **no rs cap is below the bound** (the generator asserts it against 64 MiB and
 against 128 MiB for twice the bytes). The one cap that split honest blocks was rs's transaction count (F6, fixed at `2f09bd496`). One
-gap remains while slot 5 and the verifiers are unbound: a body padded there to near 64 MiB passes every
-transport, and rs would route a fifth element into a V4 payload's access list, ~2× in Engine API JSON, past the
-128 MiB request limit; stage H refuses such a body before it gets there.
+gap was open while slot 5 and the verifiers were unbound (round 2): a body padded there to near 64 MiB passes
+every transport, and rs would route a fifth element into a V4 payload's access list, ~2× in Engine API JSON, past
+the 128 MiB request limit. The round-3 rule closes it: `body_zkproof` refuses any fifth element and `body_verifiers`
+any verifier entry, at vote and at import, so such a body is refused before it reaches the Engine API (rs does not
+enforce either yet, section 16; gov5 does at `a3e8882a`).
 
 **Header/body checks at import, and where rs runs them.** On P1 rs votes Round 1 after its own import, so every
 row below runs before rs's vote today. For the pre-vote check rs adds (section 14.1), the binding is computed in
@@ -888,8 +899,8 @@ cargo run -p n42-engine-types --example p1_includability_vectors \
 ```
 
 Generator: `crates/n42/engine-types/examples/p1_includability_vectors.rs`. Schema
-`n42-p1-includability-vectors-3`, 163 vectors (36 accept, 127 refuse), sha256
-`2f65c5ec4b835266fa919a2d2de11482b9a70567be7ba5d80b9e5bb22638d712`, 3,178,703 bytes (byte-reproducible: keys
+`n42-p1-includability-vectors-3`, 169 vectors (36 accept, 133 refuse), sha256
+`d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac`, 3,216,780 bytes (byte-reproducible: keys
 `secret = keccak256("n42-p1-includability-key" ‖ utf8(label))`, RFC 6979 signing; the fixed hashes of the
 parent and header are `keccak256("n42-p1-includability-" ‖ label)`, listed in the file's `fixedHashes`).
 
@@ -923,12 +934,13 @@ the cap and one over, the voted hash), F3 (high-s, y-parity 2, r = 0 tuples of a
 unknown type byte and y-parity 2 (sets), and `accept_more_transactions_than_gas_limit_over_21000`. Round 3 adds
 `refuse_body_zkproof_explicit_empty`, `refuse_body_verifiers_well_formed` (a decodable gov5 `Verify`; the
 48-byte string entry of `refuse_body_verifiers` is not one, so its set also holds `tx_decode`), and the
-integer-width pairs (`width_*`, section 3.2 "Integer widths"). Schema 3: `body.zkproof` nullable (null = absent),
+integer-width pairs (`width_*`, section 3.2 "Integer widths"; round 3.1 adds `width_tx_r_*`, `width_tx_s_*`,
+`width_legacy_v_chain_id_max` and `width_blob_fee_max`). Schema 3: `body.zkproof` nullable (null = absent),
 `body.verifiers` as raw RLP items, `body.transactions` null where `body.transactionTemplate` is given.
 
 rs against the vectors (`bin/n42/src/follower_import_p1_vectors.rs`): rs's import header and binding checks
 (stage H, the code that runs before rs's vote on P1) followed by the direct path's `check_includable` (which P1 does
-not call today). 139 agree, 24 disagree, listed and asserted exactly:
+not call today). 145 agree, 24 disagree, listed and asserted exactly:
 
 | Vector | rule | rs today |
 |---|---|---|

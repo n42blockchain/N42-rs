@@ -35,6 +35,12 @@
 #   P1M_GENESIS_NOW=0   init uses P1M_GENESIS byte for byte (a shared mixed-round
 #                       genesis); default 1 stamps "timestamp" = now
 #
+# NOT RUNNABLE ON A PROFILE-1 GENESIS since the start-up environment allowlist
+# (2026-11-30, crates/n42/qmdb-reth/src/profile1.rs refuse_env): the layers need
+# N42_IMPORT_ONCE=1 to share one import among many keys, and profile 1 accepts only
+# N42_SYNC_ANCHOR=enforce, N42_SETTLEMENT_TAGS=split, N42_H2_IDENTIFY_PRIVATE=1 of the
+# N42_* family, so every layer refuses to start.
+#
 # Every other N42_* variable is unset (profile 1 refuses the overrides); the ports
 # stay off gov5's mixed-round ranges (307xx, 201xx, 21140+, 6210+).
 set -u

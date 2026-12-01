@@ -53,8 +53,9 @@
 #                         set after the N42_* clean-out below: profile 1 allows only
 #                         N42_SYNC_ANCHOR=enforce and N42_SETTLEMENT_TAGS=split of the N42_*
 #                         family, no RETH_* (anything else stops the member at start-up)
-#   P1_TEST_QMDB_MISLABEL=<member>:<block>  TEST ONLY, and refused since the profile-1
-#                         environment allowlist (N42_TEST_QMDB_MISLABEL_AT is an N42_* knob;
+#   P1_TEST_QMDB_MISLABEL=<member>:<block>  TEST ONLY; DOES NOT RUN ON A PROFILE-1 GENESIS
+#                         since the start-up environment allowlist (2026-11-30): the EL refuses
+#                         to start (N42_TEST_QMDB_MISLABEL_AT is an N42_* knob outside it;
 #                         a chain-4242 test genesis is profile 1 too): that member's EL files that
 #                         block's QMDB root with one bit flipped, once (N42_TEST_QMDB_MISLABEL_AT
 #                         + --test-qmdb-mislabel, set after the N42_* clean-out). Needs an n42

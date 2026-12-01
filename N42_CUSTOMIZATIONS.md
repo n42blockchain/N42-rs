@@ -558,6 +558,15 @@
 - `crates/n42/qmdb-reth/src/profile1.rs`：封闭键表（`config`、`hotstuff`、`committeePool`、validator）、旧激活字段
   拒绝、必填与取值检查、`Profile1Config`（`HotStuffGenesisConfig::profile1()`）、环境变量/命令行拒绝表
   （`refuse_process_overrides`，`n42` 与 `h2_validator` 启动时调用）。`check_genesis` 调用 `profile1()`。
+- 启动白名单（2026-11-30，`feat/p1-env-allowlist`）：profile 1 上按 exec 时的环境（`ExecEnv::capture()`，`main`
+  第一句）检查：`N42_*` 只允许 `N42_SYNC_ANCHOR=enforce`、`N42_SETTLEMENT_TAGS=split`、`N42_H2_IDENTIFY_PRIVATE=1`，
+  `TWIG_NO_SIMD` 只允许 `1`，`RETH_*`、`LD_PRELOAD`、`CONSENSUS_SIGNER_PRIVATE_KEY` 拒绝，`MALLOC_CONF` 只允许二进制
+  自己重启时设的形式；`N42_PROFILE` 在应用前拒绝。`n42 node` 另拒 `--debug.*`、`--dev*`、`--ethstats`、三个
+  `--engine.*` 开关和 `--http.api`/`--ws.api` 中的 admin/debug/trace/all；`h2_validator` 另拒 `--bls-key`、字面
+  `--node-key`、`--el-ingest`、`--direct-block-push`、`--body-port-offset`、`--test-equivocate`
+  （`crates/n42/h2-node/src/p1_args.rs`）。**行为变更（所有链）**：`h2_validator` 不带 `--chain` 的启动
+  （`--chain-id/--genesis/--validators`）一律拒绝，因为它无法判断链是否为 profile 1。`TWIG_NO_SIMD` 只在值恰为 `1`
+  时选标量内核（以前 `true`/`yes` 也算）。拒绝信息只给变量或参数名，不给值。
 - 草案创世 `crates/chainspec/res/genesis/n42_profile1_draft.json`（DRAFT，权威文件由 gov5 发布）；拒绝用例
   `crates/n42/qmdb-reth/testdata/profile1/`。
 

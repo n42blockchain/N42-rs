@@ -1,19 +1,23 @@
 # Profile-1 includability (pre-vote block check)
 
-**Status: DRAFT, rule content FINAL (n42-90, 2026-12-01).** The criterion, the parent-only balance, the
-sender-code rule, the authority rule, the calldata floor and the executed-vote gate (`vote_gate_executed`) are
-ruled by n42-90 after gov5's soundness analysis and n42-26's reproduction of gov5's five shapes. What is still a
-draft: the exact evaluation order and check ids (proposed here by n42-rs, the spec holder), the pre-EIP-155
-refusal folded into `chain_id` (section 3.2, open point O1), and the rollout vehicle (section 15). Every client
-pin implements a different rule today (section 10); this blocks the testnet launch until all three move together.
+**Status: DRAFT, rule content FINAL (n42-90, 2026-12-01); round 2 rulings folded in.** The criterion, the
+parent-only balance, the sender-code rule, the authority rule, the calldata floor and the executed-vote gate
+(`vote_gate_executed`) are ruled by n42-90 after gov5's soundness analysis and n42-26's reproduction of gov5's five
+shapes. Round 2 (n42-90): O1 refuse; F3 pinned to EIP-7702's bounds; no-wrap arithmetic; the outcome binds and the
+order is informative (section 3.3); the header/body binding stage H with its ids (section 3.2); `rewards_body`;
+`body_verifiers`. **Open, pending a ruling:** slot 5 of the block wire list (`body_zkproof`, section 3.2 "Slot 5").
+Still a draft: the rollout vehicle (section 15). Every client pin implements a different rule today (section 10);
+this blocks the testnet launch until all three move together.
 
-Base: n42-rs main `62b7df3b3`. Branch `docs/p1-includability-draft`. Clients: gov5 (Go), n42-26 and n42-rs
+Base: n42-rs main `62b7df3b3` (round 1, branch `docs/p1-includability-draft`, merged as `7bc2caf0c`); round 2 on
+branch `docs/p1-includability-r2`. Pins read in round 2: gov5 `9d2c521a`, n42-26 `1e35881` (both read with
+`git show <pin>:<path>`, never the checkout's HEAD), rs at the branch's base. Clients: gov5 (Go), n42-26 and n42-rs
 (Rust). Supersedes, for Profile 1, the includability list of `docs/PHASE_D_DEFERRED_EXECUTION.md` sections 2
 and 4 and the rule list in `crates/n42/engine-types/src/includability.rs`'s module docs.
 
 Vectors: `crates/n42/engine-types/testdata/p1_includability_vectors.json`, schema
-`n42-p1-includability-vectors-1`, 74 vectors (22 accept, 52 refuse), sha256
-`33f7bec5ecc86989cce3cc5875e66993cb3d815bd3487b5bf12299a5391229ec` (section 16).
+`n42-p1-includability-vectors-2`, 131 vectors (30 accept, 101 refuse), sha256
+`fbadcfc407c1516eb1bbf81cdaf5ce2e989ad2148cd7d8c22f5c9fa398388a23` (section 16).
 
 Review log:
 - n42-90 rulings 2026-12-01, in three steps: provisional (criterion, parent-only balance, code, authorities,
@@ -24,6 +28,11 @@ Review log:
   Five shapes break "passes ⇒ importable" at gov5's pin (section 9.1); each is a vector here.
 - n42-26: reproduced all five shapes at its pin and traced the exit (section 11); measured the cost of the
   executed-vote gate as at most one QC hop per block (section 12).
+- Round 2 (n42-90, 2026-12-01): O1 refuse; F3 pinned; no-wrap arithmetic; F1/F2 closed here (section 9.4).
+  gov5 ran the 74 schema-1 vectors at its pin (53 match; the final rule closes 17 of the 21 others) and fuzzed its
+  check: 200k adversarial blocks at the pin gave 4,512 pass-then-fail, all in known classes, and 1M under the
+  final rule gave none; the fuzz found the two binding gaps (`tx_root`, the rewards) that stage H closes. The
+  outcome binds, the order is informative (gov5 keeps its order); `body_verifiers`, `rewards_body`; slot 5 open.
 
 ---
 
@@ -71,19 +80,117 @@ executor) can still produce a block that passes and fails. The gate makes such a
 PrepareQC from honest members, so the failure costs one view, not the chain (section 11). A defined recovery from a
 locked unexecutable block is a v1.5 item (section 13).
 
+The shared V6 fixture's `round1_gate` prose ("check + parent import") predates the gate; its reading under
+`vote_gate_executed` is recorded in `crates/n42/h2-consensus/testdata/profile1/gov5/V6/README.md` (below the
+Verdicts table), which supersedes the fixture's prose. The fixture's bytes are unchanged.
+
+#### 3.1.1 The leader's own block
+
+The leader casts its Round-1 vote for its own proposal without receiving it, so "executed" has to say which
+execution counts:
+
+1. The block MUST pass the check of section 3.2 (the builder obligation, section 14.1 item 4 and property test
+   A). A leader that finds its own block failing the check MUST NOT propose it.
+2. **The build is the leader's execution.** The leader's self-vote MAY rest on the execution its builder ran to
+   assemble the block: every transaction in the block was executed by this node, in block order, on the parent's
+   post-state, by the same executor and rules the import uses, and the block contains no transaction the build
+   did not execute successfully. Sealing changes only the extra data (view, QC, seal), which execution does not
+   read; the coinbase, timestamp and every other field execution reads are the build's.
+3. A build that did not cover the whole block (an aborted, partial or replaced build; an execution result with
+   fewer receipts than the block has transactions) is not an execution, and the leader MUST NOT self-vote on it.
+4. The CommitVote stays gated on the leader's own import of the sealed block (A13), as for every member: it
+   re-executes the sealed block and casts the CommitVote only on a VALID import.
+
+rs today: the leader builds through `getPayload` (the build executes every transaction it includes), seals, and
+emits `ConsensusEvent::BlockReady` (`crates/n42/h2-node/src/service.rs:5112`); `on_block_ready` casts the
+self-vote at once (`crates/n42/h2-consensus/src/protocol/proposal.rs:208-247`), and the sealed block's import is
+started after the proposal (`spawn_import_own_block`, `crates/n42/h2-execution/src/driver.rs:1940-1975`). The
+leader's CommitVote waits for that import (`held_leader_commit`, `proposal.rs:884-891`). rs does not run the check
+over its own block before proposing it (section 14.1 item 4). gov5 and n42-26: to be confirmed.
+
 ### 3.2 The check: ids and conditions
 
 A block is includable iff no condition below fires. Each condition has one check id. Numbers are those of
-Profile 1 (section 2).
+Profile 1 (section 2). The check reads the block as received: the header, the parent's header fields, hash,
+committee link and executed fields (this node's own execution of the parent, depth 1), and the body
+`[header, transactions, verifiers, rewards]` (gov5's `blockRLP`, `common/block/block.go:171-178` at gov5
+`9d2c521a`).
+
+**Stage H: the header, and its binding to the body** (once per block, before stage 0)
+
+The votes are on the header hash. A check of a body the header does not commit to checks nothing: a Byzantine
+leader shows followers a passing body under a header that commits to another (gov5's fuzz). So stage H is part of
+the rule, and it is open-ended: **every header field that commits to body content, or that import recomputes,
+has an id here or an argument below.**
+
+| Id | Refused when |
+|---|---|
+| `block_size` | the block's wire RLP `[header, txs, verifiers, rewards(, slot 5)]` is longer than `maxBlockBytes` (B15, 64 MiB on P1). Section 9.6 shows gas bounds an honest block to ~7.5 MB |
+| `payload_header` | the header the body arrives with does not hash to the block hash the proposal names (the header rebuilt from all payload fields, rs `convert_body_to_block`, `engine_validator.rs:226-228`) |
+| `header_form` | the header alone breaks a profile-1 rule: B1 extra data (`"N42H" ‖ view ‖ QC ‖ 96-byte seal`, at most 4,096 bytes), B3 (difficulty 0, nonce 0, mixHash 0, ommersHash exactly zero), A23 (gasLimit 480,000,000), B5/B6/B8 presence (parentBeaconRoot, withdrawalsRoot, requestsHash), B9 (blobGasUsed 0 and excessBlobGas 0, both present), B10 (slotNumber = number), B11 (mobileRegistryRoot present), B12 (element 22, the access-list hash, absent) |
+| `header_link` | against the parent header: parentHash, number = parent + 1, B4 (on the slot grid and at least one interval after the parent), B14 (baseFee = EIP-1559 from the parent's gasUsed as written) |
+| `committee_evidence` | parentBeaconRoot is not the committee link of the parent's evidence (B5) |
+| `deferred_fields` | stateRoot, receiptsRoot, logsBloom, gasUsed or requestsHash differ from this node's execution of the parent (depth 1; requestsHash is deferred on P1, AM25: header N carries block N−1's), or gasUsed > the parent's gasLimit (B13) |
+| `tx_root` | transactionsRoot is not the ordered trie root of the body's transactions as received (their EIP-2718 bytes, whatever they decode to) |
+| `rewards_root` | withdrawalsRoot is not the rewards commitment (B6: `keccak256(concat(rlp([address, amount])))`, `keccak256("")` when empty, one spelling) of **the rewards the block pays**, derived from the header (below) |
+| `rewards_body` | the body's rewards list is not exactly that derived list (same entries, same order) |
+| `body_verifiers` | the body's verifiers list is not empty. No header field binds it; gov5's import parses each entry as a BLS key, nothing else reads it; on P1 it MUST be empty |
+| `body_zkproof` | **OPEN, pending a ruling** ("Slot 5" below). Interim, in the vectors: a non-empty fifth element is refused |
+
+**The reward derivation (normative).** For a block with coinbase `C` (header `beneficiary`) on a genesis with
+`devBlockReward` `R` and `devFaucetAddress` `F`: the list is empty when `R = 0`; otherwise `[(C, R)]`, followed by
+`(F, R)` when `F` is set and non-zero. Amounts in wei (whole gwei within u64 by the genesis rules, AM12); paid
+after the transactions as EIP-4895 withdrawals (index = position, validator index 0). `rewards_root` and
+`rewards_body` are **import rules as well as vote rules**: a block whose header commits to another list, or whose
+body carries another list, is invalid at import too. The three clients MUST compute identical lists: rs
+`HotStuffGenesisConfig::block_rewards` (`crates/n42/qmdb-reth/src/hotstuff.rs:216-226`; today used only by the
+builder, `crates/n42/h2-node/examples/h2_validator.rs:870`, F5), gov5 `Finalize` / `Profile1HeaderRewards`
+(to be cross-checked by gov5), n42-26 (to be confirmed). rs's import does not derive the list today; the
+current-behaviour test `profile1_requests::current_rule_import_accepts_wrong_rewards`
+(`crates/n42/engine-types/src/profile1_requests.rs`) pins that and flips when `fix/p1-import-rewards` merges.
+
+Arguments for the header fields without an id:
+- **Seal and coinbase (B2, B3's coinbase).** They need the proposer schedule, not the body; every client verifies
+  both before it votes (rs `HeaderRules::check_header` with the schedule, `crates/n42/h2-consensus/src/header_rules.rs:282-295`).
+  The vectors carry a zero seal and do not exercise it.
+- **mobileRegistryRoot's value (B11, AM12).** The proposer's statement, covered by the seal and the QC, not
+  re-derived by followers; only its presence is a rule (`header_form`).
+- **AM39** binds the genesis extraData to the config digest; it is a genesis rule, not a block rule. A block's
+  extra data is B1 (`header_form`).
+- **Element 22 (BAL hash).** Absent on P1 (`header_form`, B12); gov5 refuses it at vote and import
+  (`internal/consensus/hotstuff/header_profile.go:460-461`, `ErrProfile1Element22`).
+- **The 0x80 gap.** An absent optional header field that precedes a present one is RLP's empty string. "Absent"
+  in the vectors means that encoding; a field that cannot be absent on the wire (for example excessBlobGas before
+  a present parentBeaconRoot) has no absent vector.
+
+**Slot 5 (OPEN, pending the coordinator's ruling).** gov5's `blockRLP` has an optional fifth element `ZkProof`
+(`common/block/block.go:177`, `rlp:"optional"`), which nothing in `internal/` reads and no header field binds;
+in gov5's RLP an absent element and an explicit `0x80` both decode to an empty proof under the same block hash, so
+body bytes are not unique. rs reads any fifth element as the EIP-7928 block access list
+(`crates/n42/h2-consensus/src/block_body.rs:309-313`) and writes one whenever the payload is V4
+(`encode_block_rlp_raw`, `block_body.rs:120-122`; callers `crates/n42/engine-types/src/engine_validator.rs:1173-1182`,
+`crates/n42/h2-node/src/service.rs:1295-1304`). **On P1 rs never writes it**: reth's Amsterdam is unscheduled on a
+profile-1 genesis (`crates/chainspec/src/spec.rs:1036-1039`), so the builder's access-list recorder is off
+(`crates/n42/engine-types/src/payload.rs:1438`, `:1533-1535`), the built payload has no access list and is not
+V4, and `bal` is `None`: slot 5 is absent on every rs-built P1 block. n42-26 builds four elements
+(`crates/n42-network/src/gov5_block.rs:840-889` at `1e35881`) and accepts and ignores a fifth byte string
+(`:1041-1043`). The two options:
+- (a) slot 5 on P1 is the access list, bound by a new id `body_bal`: `keccak256(rlp(bal)) == header.blockAccessListHash`
+  (which then needs element 22 on P1, against B12 today);
+- (b) slot 5 is `ZkProof` and MUST be absent on P1 (an explicit empty encoding refused too, at vote and import,
+  so the body bytes are unique); id `body_zkproof` (or `body_slot5`); an access list on P1 is a v1.5 item.
+Since no client writes slot 5 on P1 today, (b) costs no client a format change; it is the likely ruling, and it
+is written here as a proposal only. The vectors' `refuse_body_zkproof` (a non-empty fifth element) is refused
+under both options; the explicit-empty case gets its vector once the ruling is in.
 
 **Stage 0: the envelope** (per transaction, block order)
 
 | Id | Refused when |
 |---|---|
 | `tx_decode` | the transaction's bytes are not exactly one EIP-2718 envelope of a known type (trailing bytes, bad RLP) |
-| `tx_type` | its type is not 0, 1, 2 or 4: type 3 (blob; D4) and 0x50 (Ed25519; not in P1) are refused, and so is any other |
-| `chain_id` | it carries a chain id other than the chain's, **or none** (pre-EIP-155 legacy; open point O1) |
-| `signature` | the sender does not recover: r or s zero or ≥ n, s > n/2 (EIP-2), y-parity not 0/1, or ecrecover fails |
+| `tx_type` | its type is not 0, 1, 2 or 4: type 3 (blob; D4) and 0x50 (Ed25519; not in P1) are refused, and so is any other. A type byte no client decodes (and 0x50, which gov5 cannot decode) MAY be reported as `tx_decode` or `tx_type` |
+| `chain_id` | it carries a chain id other than the chain's, **or none** (pre-EIP-155 legacy: ruled O1, refused) |
+| `signature` | the sender does not recover: r or s zero or ≥ n, s > n/2 (EIP-2), y-parity not 0/1 (which a decoder holding the parity as a bool refuses as `tx_decode`: either id), or ecrecover fails |
 
 **Stage 1: the transaction alone** (per transaction, block order)
 
@@ -103,7 +210,7 @@ Profile 1 (section 2).
 | Id | Refused when |
 |---|---|
 | `block_gas` | `Σ gasLimit` over the block's transactions `> header.gasLimit`. No per-transaction cap beyond this on P1: EIP-8037's total cap is 2^32 − 1 > 480,000,000, so three 170M transfers are refused here and not earlier |
-| `authority_is_sender` | an authorization tuple of any type-4 transaction in the block recovers to an authority that is also the sender of any transaction in the block, in either order, **including the transaction's own sender** (self-sponsored). A tuple that does not recover is ignored (execution skips it too). Recovery is attempted whatever the tuple's chain id or nonce |
+| `authority_is_sender` | an authorization tuple of any type-4 transaction in the block recovers to an authority that is also the sender of any transaction in the block, in either order, **including the transaction's own sender** (self-sponsored). Recovery is attempted whatever the tuple's chain id or nonce. **A tuple "recovers" iff y-parity ∈ {0, 1}, 0 < r < n, 0 < s ≤ n/2 and ecrecover succeeds** (EIP-7702's bounds; F3, ruled). A tuple that does not recover is ignored, because execution skips it too: so a block whose only offending tuple is high-s (or r = 0, or y-parity 2) is **accepted**, although plain ECDSA would recover the high-s tuple to a sender (`accept_high_s_authorization_of_a_sender`) |
 
 **Stage 4: the parent state, per transaction in block order**
 
@@ -116,34 +223,41 @@ Profile 1 (section 2).
 
 | Id | Refused when |
 |---|---|
-| `balance` | `Σ (gasLimit · maxFeePerGas + value + blobGas · maxFeePerBlobGas)` over the sender's transactions `>` the sender's **parent** balance. No credit from the block (section 4). Absent account: balance 0, nonce 0, no code |
+| `balance` | `Σ (gasLimit · maxFeePerGas + value + blobGas · maxFeePerBlobGas)` over the sender's transactions `>` the sender's **parent** balance. No credit from the block (section 4). Absent account: balance 0, nonce 0, no code. **Computed without wrap** (unbounded, or checked 256-bit arithmetic): a product or sum past 2^256 − 1 refuses under `balance`, whatever the balance. A fee field wider than 128 bits is refused earlier, at `tx_decode` (every client's decoder holds fees in 128 bits), so one transaction's `gasLimit · maxFeePerGas` is below 2^192 and cannot overflow; the sum with a value near 2^256 or across transactions can (`refuse_balance_value_overflow`, `refuse_balance_sum_overflow`; `refuse_tx_decode_fee_near_2_256_over_gas` is the "maxFeePerGas ≈ 2^256 / gasLimit" case) |
 
-### 3.3 Evaluation order (which id a refusal reports)
+### 3.3 Which id a refusal reports: the outcome binds
 
-A block can fail several conditions; the reported id MUST be the first by this order:
+**Normative.** A client MUST accept a block that violates no condition of section 3.2, MUST refuse one that
+violates any, and the id it reports MUST be the id of a condition the block really violates. When a block violates
+several, any of their ids is conforming.
 
-1. Stage 0 over the whole block, by transaction index; within one transaction in the table's order.
-2. Stage 1 over the whole block, by transaction index; within one transaction in the table's order.
-3. `block_gas`.
-4. `authority_is_sender` (reported at the lowest index of a type-4 transaction carrying such a tuple).
-5. Stage 4 by transaction index; at one index `sender_code` before `nonce`.
-6. `balance`: the failing sender whose first transaction has the lowest index.
+**Informative (SHOULD).** The order below is the reference's and the recommended one:
 
-So a later stage never outranks an earlier one, whatever the indices: a chain-id error at transaction 9 outranks a
-fee-cap error at transaction 0 (`order_envelope_before_transaction`), and a nonce gap at transaction 3 outranks
-an unpayable sender at transaction 0 (`order_state_before_balance`).
+1. Stage H (in the table's order).
+2. Stage 0 over the whole block, by transaction index; within one transaction in the table's order.
+3. Stage 1 over the whole block, by transaction index; within one transaction in the table's order.
+4. `block_gas`.
+5. `authority_is_sender` (reported at the lowest index of a type-4 transaction carrying such a tuple).
+6. Stage 4 by transaction index; at one index `sender_code` before `nonce`.
+7. `balance`: the failing sender whose first transaction has the lowest index.
 
-Why this order: stage 0 is what every client does before it has a sender (gov5 recovers every sender first,
-`internal/deferred_includable.go:139-177`; n42-26 decodes and checks chain ids first, `el/deferred.rs:271-292`;
-rs decodes at conversion and recovers before `check_includable`). Within stage 1 the fee checks follow
-evm2's and gov5's `CheckEip1559TxGasFeeCap` (tip, then base fee), and the gas checks evm2's `prepare` order
-(intrinsic, floor, cap). rs's `fault_order` (`bin/n42/src/follower_import.rs:1189-1191`) is the model for a total
-order; the order above changes rs in three places (section 14.1).
+gov5 keeps its own order and conforms (gov5 `9d2c521a`, `internal/deferred_includable.go`): the type check over the
+whole block first (`:154-166`), then every sender (`:174-218`); then one loop per transaction in which `block_gas`
+is a prefix sum tested before that transaction's stage-1 checks (`:229-232`); `nonce_max` after the nonce
+equality (`:365-371`); stages 4-5 per sender in first-appearance order (`:274-282`, `:345-404`; up to 16 workers,
+first error in chunk order, `:409-413`). n42-26 (`1e35881`) interleaves the same way.
 
-O1 (open): rs's and n42-26's executors accept a pre-EIP-155 legacy transaction (evm2 `legacy.rs:40`,
-`allow_missing = true`). Refusing it is sound (it only refuses more) and keeps the signer question out of the
-cross-client rule. If n42-90 prefers to admit it, `chain_id` becomes "carries a chain id other than the chain's"
-and the vector `refuse_legacy_without_chain_id` flips to accept.
+**Vectors.** A refusal's `expected.check` is the id, or the array of every id the block violates; the generator
+derives the array by evaluating every condition on its own (a transaction that fails stage 0 takes no part in
+later stages), so no hand-written set can miss one, and it asserts that the ordered reference's id is in it
+(`orderedCheck`, informative). Compare: the result, and for a refusal membership of the reported id. Every
+`order_*` vector's set contains gov5's answer.
+
+O1 (ruled): a legacy transaction without a chain id is refused under `chain_id` (replay protection, and it keeps
+the signer question out of the rule). Builders exclude it; pools SHOULD reject it on P1. rs's and n42-26's
+executors would accept it (evm2 `legacy.rs:40`, `allow_missing = true`), and so does gov5's signer at its pin (a
+Homestead fallback, `common/transaction/transaction_signing.go:440-442`): refusing it only refuses more, so it is
+sound in every client.
 
 ## 4. Balance: parent only, no in-block credit
 
@@ -161,8 +275,8 @@ The standard's own text already settles it this way. `docs/PHASE_D_DEFERRED_EXEC
 > ordinary path); the provisional post-state is a bundle clone per block (~60 MB) until the
 > finish replaces it."
 
-gov5 and n42-26 drop their in-block credit (`deferredSender.credit`, `internal/deferred_includable.go:219-244,
-341-345`; `SenderPlan::credit`, `deferred_check.rs:295-316, 389-391`). rs never had one.
+gov5 and n42-26 drop their in-block credit (gov5 `9d2c521a` `internal/deferred_includable.go`: recorded `:276-299`,
+applied `:396-400`; n42-26 `1e35881` `SenderPlan::credit`, `deferred_check.rs:295-316`, `:389-391`). rs never had one.
 
 ## 5. Sender code and authorities
 
@@ -208,15 +322,22 @@ a nonce mid-block.
 EIP-7623 (floor) as EIP-7976 sets it on P1 is a separate stateless rule with its own ids: `floor_gas`
 (`gasLimit ≥ floor`) and `execution_gas_cap` (`max(intrinsic, floor) ≤ 2^24`, EIP-8037). rs folds the floor into
 its intrinsic check today (`frame_scan::intrinsic_gas_shortfall_from`, `max(intrinsic, floor)`); gov5's and
-n42-26's checks omit it, while gov5's executor refuses it (`internal/state_transition.go:540-546`) — gov5 shape 5.
+n42-26's checks omit it, while gov5's executor refuses it (`internal/state_transition_amsterdam.go:104-110` at
+`9d2c521a`) — gov5 shape 5.
 
 ## 8. Soundness argument: passes ⇒ importable
 
 Let a block pass the check against parent state S. Execution runs its transactions in order on S, then the
 post-block system calls and withdrawals.
 
+0. **The block is the one voted for.** Stage H binds every body element import reads to the header the votes sign
+   (transactions by `tx_root`, rewards by `rewards_root` and `rewards_body`, nothing else in the body by
+   `body_verifiers` and slot 5), and checks every header field import recomputes (`header_form`, `header_link`,
+   `committee_evidence`, `deferred_fields`). So import executes exactly the transactions and rewards the check saw, on
+   the parent the check assumed.
+
 1. **Per-transaction validity.** Every condition execution checks on a transaction alone (evm2 `prepare`:
-   `ethereum/mod.rs:283-430`; gov5 `preCheck` and `TransitionDb`, `state_transition.go:447-546`) is a stage-0/1 id
+   `ethereum/mod.rs:283-430`; gov5 `preCheck` `state_transition.go:489-591` and `transitionAmsterdam` `state_transition_amsterdam.go:83-123` at `9d2c521a`) is a stage-0/1 id
    (section 9 maps them one by one). These do not depend on state, so they hold at whatever point the
    transaction runs.
 2. **Nonce and code.** By the criterion (sections 5, 6), no transaction other than X's own changes sender X's
@@ -233,13 +354,31 @@ post-block system calls and withdrawals.
    (EIP-7778: pre-refund, at least the floor, which `floor_gas` keeps ≤ gasLimit). With `block_gas`, evm2's
    `validate_transaction_gas_limit` (`block/ethereum/mod.rs:514-541`) never fires, and the post-block
    `BlockGasExceeded` neither.
+   The executor's rule that state gas consumed ≤ gasLimit (evm2 `66687c18`, `vendor/dependency-repairs/evm2-66687c18`):
+   - The budget. `initial_gas_and_reservoir` (`src/ethereum/mod.rs:513-536`) splits `gasLimit − intrinsic` into
+     execution gas `min(gasLimit, 2^24) − intrinsic` and a state-gas reservoir, the rest; the two sum to
+     `gasLimit − intrinsic`, nothing is added later.
+   - The charge. Every state-gas charge goes through `GasTracker::spend_state` (`src/interpreter/gas.rs:350-364`):
+     from the reservoir, the shortfall spilled into execution gas through `spend`, which fails (out of gas) when
+     that is short too. So state gas consumed ≤ reservoir + execution gas = `gasLimit − intrinsic`.
+   - The type-4 charges gov5's shape 2 depends on. Under EIP-2780 the authorization charges are runtime charges on
+     the same tracker (`RuntimeAuthCharges::accepted`, `src/ethereum/eip7702.rs:357-376`: `spend_state` for a new
+     account leaf and for the delegation bytes, `spend` for the account write); an unaffordable one stops the
+     list (`apply_auth_list`, `eip7702.rs:138-142`) and the transaction settles as an out-of-gas halt with the
+     delegations reverted (`eip7702.rs:175-185`, "consuming all execution gas and returning the reservoir"): the
+     **transaction** halts, the block does not fail, and the gas charged is still ≤ gasLimit.
+   - The block. `validate_transaction_gas_limit` with EIP-8037's separate block gas (`block/ethereum/mod.rs:514-541`)
+     refuses a transaction only if `min(gasLimit, 2^24)` exceeds the block's remaining regular gas or `gasLimit`
+     its remaining state gas. Each used dimension so far is ≤ the sum of earlier gasLimits, and `block_gas` keeps
+     the sum of all gasLimits ≤ the header's gasLimit, so neither fires.
 5. **After the transactions.** System calls and withdrawals cannot fail on a P1 state (section 9, rows
    `*ContractCall`, `IncrementBalanceFailed`).
 6. A transaction that reverts or halts is not a block failure; its nonce advances and its fee is charged.
 
-Hence execution succeeds. The argument holds only if every client's check and executor compute the same
-intrinsic gas, floor, initcode cap and recovery: the vectors pin those numbers; anything outside them is what the
-gate of section 3.1 is for.
+Hence execution succeeds, and import's recomputations (the transactions root, the rewards, the carried fields)
+match. The argument holds only if every client's check and executor compute the same
+intrinsic gas, floor, initcode cap, recovery and rewards: the vectors pin those numbers; anything outside them is
+what the gate of section 3.1 is for.
 
 ## 9. Completeness: every execution error that invalidates a block
 
@@ -268,7 +407,7 @@ Transaction errors that make the block invalid are `HandlerError` variants conve
 | `InsufficientFunds` (`:453-458`) | `balance` + criterion |
 | `BlobFeeCapLessThanBlobBaseFee`, `EmptyBlobs`, `TooManyBlobs`, `BlobVersionNotSupported` | `tx_type` |
 | `External(BlobTxOnNativeChain)` (`crates/n42/engine-types/src/native_tx_rules.rs:43-47`) | `tx_type` |
-| `External(_)`, other | **to be enumerated by rs** (the N42 handler registry: fast transfer, parallel paths) — finding F1 |
+| `External(_)`, other | none on P1 (F1, closed): the only `External` producer in rs is `BlobTxOnNativeChain` (`native_tx_rules.rs:67`, `:70`); the `InitcodeUncapped` wrappers apply only before Amsterdam (`native_tx_rules.rs:54-56`, `:74-80`), not on P1 |
 | `Database`, `Fatal`, `WrongTransactionType` | not a verdict on the block (a local fault; the import reports no verdict, `driver.rs` R2-I7) |
 
 Block-level errors (`src/block/error.rs:34-100`):
@@ -281,36 +420,77 @@ Block-level errors (`src/block/error.rs:34-100`):
 | `MissingParentBeaconBlockRoot`, `CancunGenesisParentBeaconBlockRootNotZero` | header rules, checked before the vote (AM19's carried-field check) |
 | `BeaconRootContractCall`, `BlockHashContractCall` | the predeploys are in the P1 genesis alloc and their code accepts every system call; no user transaction can change their code |
 | `WithdrawalRequestsContractCall`, `ConsolidationRequestsContractCall` | the same; their dequeue path does not revert for any queue state (AM25 scenario, `crates/n42/engine-types/src/profile1_requests.rs`) |
-| `DepositRequestDecode` | P1 has no deposit contract in its alloc; only a log from the configured deposit address is decoded. **To be confirmed by rs** which address reth's executor reads on P1 — finding F2 |
+| `DepositRequestDecode` | F2, closed: the P1 genesis names no `depositContractAddress`, so evm2 scans Ethereum mainnet's `0x00000000219ab540356cBB839Cbe05303d7705Fa` (`src/block/ethereum/execution.rs:327`, `:347`); it holds no code on P1 and is not deployable there, so the scan is inert (pinned by `profile1_eips::eip6110_the_deposit_scan_reads_the_mainnet_address`, `crates/n42/engine-types/src/profile1_eips.rs:180-215`; gov5 and n42-26 the same) |
 | `IncrementBalanceFailed` | withdrawals credit; an overflow needs ~2^256 wei |
-| `Other(_)`, `InvalidTx` from N42's executor glue (`n42_evm.rs:91`, `graft_fold`) | local; **to be enumerated by rs** — part of F1 |
+| N42 executor glue (F1, closed) | `n42_evm.rs:91` (`graft_fold::fold_into` → `FoldRefused`): the follower graft path, behind `N42_FOLLOWER_GRAFT` / `N42_PARALLEL_BUILD` (off by default), which a P1 start refuses (every `N42_*` outside the allowlist, `crates/n42/qmdb-reth/src/profile1.rs:737-742`, `:851-881`); `n42_evm.rs:693`, `:707` (the payload's transaction decode and sender recovery) → `tx_decode`, `signature`; `assembler.rs:331` (a missing registry root) is the builder's, not import's; `payload.rs:4432` is the builder skipping a transaction. No other glue error reaches a P1 import |
 
-### 9.2 gov5 (read-only, `641d5153`)
+### 9.2 gov5 (read-only, at the pin `9d2c521a`)
 
-`internal/state_transition.go`: `preCheck` (`:459-500`): nonce too high / too low / max (`:460-471` →
-`nonce`, `nonce_max`), EIP-3607 with the delegation exception (`:473-481` → `sender_code`), fee cap and tip
-(`:484-490`, `:447-457` → stage 1), blob fee cap (`:491-497` → `tx_type`), `buyGas` insufficient funds (`:398-423`
-→ `balance`); `TransitionDb`: intrinsic gas (`:530-537` → `intrinsic_gas`), floor (`:540-546` → `floor_gas`);
-`applyAuthorizations` never returns an error (`:731-817`). **To be confirmed by gov5:** top-level initcode over
-131,072 bytes (gov5 enforces it in Engine API payload validation, `internal/api/engine_payload_validation.go:374-389`,
-which the HotStuff import may not run; the rule refuses it anyway); `empty_authorization_list` at execution;
-whether gov5's executor has any regular-gas cap (`execution_gas_cap`); and gov5's block-level errors.
+Round 1 read gov5 at `641d5153`, a non-P1 branch; every line below is re-read at the pin (`git show
+9d2c521a:<path>`) and checked against gov5's own table. Paths are under `internal/` unless noted.
 
-### 9.3 n42-26 (read-only, `9b75e13`)
+| Execution error | gov5 at the pin | Excluded by |
+|---|---|---|
+| nonce too high / low, max | `preCheck` `state_transition.go:491-501` (ErrNonceMax after the equality, `:498-500`) | `nonce`, `nonce_max` |
+| total gas cap 2^32 − 1 | `:513-515` | `block_gas` |
+| EIP-3607 (delegation allowed) | `:517-525` | `sender_code` (stricter) |
+| fee cap, tip | `:528-535` | stage 1 |
+| P1 type | `:546-558` | `tx_type` |
+| blob | `:559-589` | `tx_type` |
+| empty authorization list | `checkSetCodeTxShape` `:597-613` (`:609-611`) | `empty_authorization_list` |
+| insufficient funds, overflow | `buyGas` `:419-474` (funds `:445-448`, overflow `:422-437`); `CheckGasAmsterdam` `:453-458` (two-dimensional, regular = min(gas, 2^24)) | `balance`, `block_gas` |
+| intrinsic | `transitionAmsterdam` `state_transition_amsterdam.go:97-103` (from `TransitionDb` `state_transition.go:617` → `:83`) | `intrinsic_gas` |
+| floor | `state_transition_amsterdam.go:104-110` (`ErrFloorDataGas`) | `floor_gas` |
+| regular cap | `:111-115`, `max(intrinsic, floor) > fixedgas.MaxTxnGasLimit` (2^24, `lib/common/fixedgas/protocol.go:51`), reported as `ErrFloorDataGas` | `execution_gas_cap` |
+| initcode cap | `:116-118` (also on HotStuff import) | `initcode_size` |
+| `CanTransfer` | `:119-123` | `balance` |
+| authorizations | `applyAuthorizationsAmsterdam` `:304-370` returns a bool, never an error; an uncovered charge halts the top frame (`executeCallAmsterdam` `:242-245`): the transaction, never the block. The pre-Amsterdam `applyAuthorizations` (round 1's `:731-817`) is now `state_transition.go:840` | criterion (`authority_is_sender`) |
+| authorization recovery (F3) | `Authorization.RecoverSigner`, `common/transaction/setcode_tx.go:132-161`: V ≤ 1, 0 < r < n, 0 < s ≤ n/2 | `authority_is_sender` |
+| block level at import | `ValidateBody` `block_validator.go:67`: verifier BLS keys `:120-132`, tx root `:148-152`, tx types `:153-161`; carried fields `deferred_execution.go:81-94`; rewards `profile1_rewards.go:27-42` via `state_processor.go:367-370` (both the executed rewards and the body's list against withdrawalsRoot) | stage H |
+
+Header-only fields cannot differ between gov5's vote and its import: the vote runs `StaticHeaderCheck` →
+`verifyHeaderWithBatch`, as import does (`consensus/hotstuff/adapter.go:423`, `:434`, `:584`; gov5's table; the
+parentBeaconRoot lines `adapter.go:561-577` were spot-checked only). That covers ommers
+(`consensus/hotstuff/header_profile.go:415`), extra (`:150-178`), the blob gas fields (`:456-459`), element 22
+(`:460-461`), and gasLimit, baseFee and time.
+
+### 9.3 n42-26 (read-only, at the pin `1e35881`)
 
 n42-26 executes with evm2 (`vendor/dependency-repairs/evm2-66687c18`), so section 9.1's table applies to its
-executor. **To be confirmed by n42-26:** its own handler glue and block-level errors.
+executor. Its wire decode checks the transactions root and the rewards against the header
+(`crates/n42-network/src/gov5_block.rs:1048-1064`), consumes the verifiers list unchecked (`:1038`) and accepts and
+ignores a fifth byte string (`:1041-1043`). **To be confirmed by n42-26:** its handler glue, block-level errors
+and the rewards derivation at import.
 
 ### 9.4 Findings
 
-- F1: rs's `External(_)` handler errors and executor glue errors are not enumerated here.
-- F2: the deposit-request decode on P1 (which contract address, if any).
-- F3: "recoverable authorization" must be identical in every client (`authority_is_sender`): EIP-7702's
-  signature bounds (y-parity 0/1, 0 < r < n, 0 < s ≤ n/2). A client that recovers a high-s tuple refuses a block
-  the others accept (a liveness split, not a safety hole). Needs a vector (`authority` with a high-s tuple); not
-  in schema 1.
+- F1 (closed): rs's `External(_)` errors and executor glue, enumerated in section 9.1; none reaches a P1 import
+  beyond the ids.
+- F2 (closed): the deposit scan reads mainnet's address, inert on P1 (section 9.1).
+- F3 (ruled, section 3.2): "recovers" is EIP-7702's bounds. gov5's `RecoverSigner` already applies them
+  (`common/transaction/setcode_tx.go:132-161`), as do evm2 (`src/ethereum/lazy_eip7702.rs:275-284`) and alloy
+  (`SignedAuthorization::recover_authority`, `alloy-eip7702` 0.6.4 `auth_list.rs:264-272`). Vectors: high-s,
+  y-parity 2, r = 0, each with the would-be authority sending: accepted.
+- F4 (rs): the cost sums saturate instead of refusing (`crates/n42/engine-types/src/frame_scan.rs:132`,
+  `bin/n42/src/follower_import.rs:1127`, `:1170`); visible only at a balance of 2^256 − 1, but not the rule.
+- **F5 (rs, live): rs never checks the rewards a block pays.** It checks only that the body's list hashes to the
+  header's withdrawalsRoot (`crates/n42/h2-consensus/src/block_body.rs:322-327`,
+  `crates/n42/engine-types/src/hotstuff_consensus.rs:693-711`) and pays whatever list that is, as withdrawals. A
+  leader can mint (`refuse_rewards_root_minted`: 1,000 ETH to itself, consistent root), and rs imports it where
+  gov5 refuses it (`profile1_rewards.go:27-42` compares against the rewards its `Finalize` paid). An rs majority
+  would commit the minted block; with gov5 in the quorum the deferred state root then splits. The derivation rs
+  needs exists for the builder (`crates/n42/qmdb-reth/src/hotstuff.rs:216-226`).
+- **F6 (rs, live): rs refuses a valid P1 block with more than gasLimit / 21,000 = 22,857 transactions**
+  (`crates/n42/h2-consensus/src/block_body.rs:290-302`, mapped to `InvalidRlp` in `h2-net`). EIP-2780 makes a
+  self-transfer 12,000 gas, so 40,000 fit a block; gov5 and n42-26 have no count bound (B16: none). Vector
+  `accept_more_transactions_than_gas_limit_over_21000`. The bound should be 480,000,000 / 12,000.
+- F7 (all): the verifiers list and slot 5 are unbound by the header and unchecked before any vote; gov5's import
+  parses verifier keys (`block_validator.go:120-132`), rs and n42-26 skip them: an invalid key splits gov5 from the
+  Rust clients at import. Closed by `body_verifiers` and the slot-5 ruling.
+- F8 (n42-26): its pre-vote check lets 0x50 through (`el/deferred.rs:273` decodes it; the plan refuses only blobs,
+  `deferred_check.rs:255-259`).
 
-### 9.5 Differential fuzz (specified; not implemented in this branch)
+### 9.5 Differential fuzz (specified; not implemented in this branch; gov5 ran it at its pin, see the review log)
 
 Property: **passes the check ⇒ imports**, on adversarial blocks, not builder-made ones. Generator: a parent state
 of 4-16 accounts (random nonces, balances near the boundaries, code ∈ {empty, `0x5f00`, a designator, a
@@ -321,50 +501,133 @@ delegated in the block; creations at and over the initcode cap). For each block:
 passes, execute with the client's own executor on the same state; report every block that passes and fails, with
 the executor's error (a counterexample), and every block the check refuses with an id other than the reference's.
 Cross-client: run the same seeds through every client's check (the vector schema is the exchange format) and
-report disagreements. rs's harness: the builder harness of `test/p1-block-gas-declared-vs-used`
+report disagreements.
+
+**Header/body mutation (stage H).** Each generated block is also sent through mutations of its binding, each
+checked against the client's import: swap the body under the header (another block's body, same parent);
+drop, add, duplicate or reorder a transaction; mutate the rewards (amount ±1 gwei, ±1 wei, drop, add, reorder,
+the empty list under either empty spelling, a consistent root over a wrong list); a non-empty verifiers list, a
+verifier that is not a BLS key; slot 5 absent, explicit empty, non-empty; and each committed or recomputed header
+field in turn (parentHash, number, timestamp off-grid and same-slot, baseFee ±1, gasLimit, gasUsed ±1, stateRoot,
+receiptsRoot, logsBloom, requestsHash, parentBeaconRoot, withdrawalsRoot, transactionsRoot, ommersHash,
+difficulty, mixHash, nonce, blob gas fields, element 22 present, slotNumber, mobileRegistryRoot absent, extra data
+truncated / legacy / over 4,096 bytes) and the block's size at maxBlockBytes ± 1. Property: a mutated block the
+check passes must import, and one import refuses must be refused by the check with an id of stage H. rs's harness: the builder harness of `test/p1-block-gas-declared-vs-used`
 (`/data/n42-build/wt-blockgas`) drives `N42EvmConfig`'s executor on a mock state; the fuzz adds the generator and
 calls the check under test (today `check_includable`, after section 14.1 the P1 path's check).
+
+### 9.6 Block-level limits and header/body checks (round 2, item a)
+
+**No EIP-7934 cap on P1.** None of the three clients applies Osaka's 8 MiB RLP bound on HotStuff import (rs pins
+it with `a_block_past_the_eip7934_bound_is_not_refused_on_a_native_chain`,
+`crates/n42/engine-types/src/hotstuff_consensus.rs:1964-1993`; gov5: Engine API only). P1's bound is B15
+(`block_size`). No transaction-count bound (B16), no per-transaction size bound beyond gas and the initcode cap.
+
+**The largest block the gas rules allow** (recomputed by the generator from evm2's intrinsic and floor gas,
+`derivedBlockBound` in the vector file; gov5 and n42-26 are asked to recompute it from their own executors):
+- Calldata is the cheapest byte: the Amsterdam floor is 64 gas a byte whatever its value (EIP-7976: 4 tokens ×
+  16), and the cheapest transaction shape is a zero-value call to the sender itself (EIP-2780 base 12,000).
+- One transaction: `max(intrinsic, floor) ≤ 2^24` → `12,000 + 64·n ≤ 16,777,216` → n ≤ 261,956 calldata bytes
+  (gas 16,777,184; the intrinsic, `12,000 + 16·n`, is lower).
+- One block: 480,000,000 / 16,777,184 = 28 such transactions, remainder 10,238,848 gas → a 29th with
+  (10,238,848 − 12,000) / 64 = 159,794 bytes. Calldata 28 · 261,956 + 159,794 = 7,494,562 bytes; with envelopes,
+  header and rewards the wire block is **7,498,899 bytes (~7.5 MB)**.
+- Every other byte-bearing field costs more gas per byte, so it lowers the bound: an access-list address ~181.7
+  gas/byte, a storage key ~115.7, an authorization tuple ~82.3 (the generator's deltas; gov5's estimates 209 /
+  126 / 78 differ in the RLP overhead counted, not in the conclusion).
+- Not metered by gas: the verifiers list, slot 5 and the rewards. Stage H fixes all three on P1 (empty, absent,
+  the derived list of two), so they add a constant (~100 bytes).
+
+**Caps per carrier** (rs at this branch's base; gov5 at `9d2c521a`; n42-26 at `1e35881`). Every cap must be at
+least the bound above; a cap one client applies below a block another accepts splits them.
+
+| Carrier | rs | gov5 | n42-26 |
+|---|---|---|---|
+| P1 block bound (B15) | 64 MiB from the genesis `maxBlockBytes` (`set_max_block_bytes`, `crates/n42/h2-net/src/config.rs:90`; `crates/n42/h2-node/src/service.rs:2563`), checked on the decoded wire bytes at intake (`service.rs:7184-7188`) | 64 MiB pinned by `ValidateProfile1` (`params/profile1_validate.go:41`, `:348-349`), set at `node/profile1_limits.go:27` | `profile1/mod.rs:134-143` |
+| gossip, decompressed | `max_gossip_size()` = the B15 bound (`config.rs:68-72`), checked in `block_gossip.rs:149` | `DecodeSnappy` against `MaxGossipSize` (`p2p/encoder/ssz.go:190-208`) | the gov5 block topic's cap |
+| gossip, on the wire | snappy max encoded length of 64 MiB = 78,293,706 (`config.rs:136-139`) | 78,293,706 (`p2p/pubsub.go:270`) | the same formula (`profile1.rs:76-77`, `:134`) |
+| req/resp chunk (push, by-hash, range) | `max_block_chunk()` = the B15 bound (`config.rs:107-109`; used at `h2-net/src/rpc.rs:459`, `:800`, `:1096`) | varint length checked before snappy decode (`sync/rpc_chunked_response.go:203-246`, `ssz.go:221-226`), `MaxBlockChunkSize` = 64 MiB | not located |
+| range response | 1,024 blocks, 128 MiB (`rpc.rs:964`, `:971`) | not located | not located |
+| Engine API request (validator → EL) | 128 MiB (reth v2.11.0 auth server, `crates/rpc/rpc-builder/src/auth.rs:308`; no n42 override); the body travels as hex, ~2× its bytes | n/a (in-process) | reth's auth server (version to be confirmed) |
+| decoded-size re-measure | none beyond intake | none (gov5's claim 6, confirmed at the pin) | none found |
+| transaction count | **gasLimit / 21,000** (`block_body.rs:290-302`; F6) | none | none |
+
+All three clients' caps are at least 64 MiB on every block path, and the bound (7.5 MB; ~15 MB as Engine API hex)
+sits far below every one of them: **no rs cap is below the bound** (the generator asserts it against 64 MiB and
+against 128 MiB for twice the bytes). The one cap that splits honest blocks is rs's transaction count (F6). One
+gap remains while slot 5 and the verifiers are unbound: a body padded there to near 64 MiB passes every
+transport, and rs would route a fifth element into a V4 payload's access list, ~2× in Engine API JSON, past the
+128 MiB request limit; stage H refuses such a body before it gets there.
+
+**Header/body checks at import, and where rs runs them.** On P1 rs votes Round 1 after its own import, so every
+row below runs before rs's vote today. For the pre-vote check rs adds (section 14.1), the binding is computed in
+the execution layer's body conversion, before execution: `convert_body_to_block`
+(`crates/n42/engine-types/src/engine_validator.rs:133-228`) decodes the rewards and checks them against the root
+(`decode_raw_block_body_ref`, `crates/n42/h2-consensus/src/block_body.rs:267-339`), computes the transactions
+root (`engine_validator.rs:190-205`) and the block hash (`:226-228`).
+
+| Id | rs import (file:line) | gov5 at the pin | n42-26 at the pin |
+|---|---|---|---|
+| `payload_header` | `engine_validator.rs:226-228` (the block sealed from the payload against the announced hash), before execution | the block hash is keccak of the header it decodes | the engine seals with the received hash |
+| `block_size` | `service.rs:7184-7188` at intake (`accept_body_once`, `:8202`) | stream cap before decode (above) | `consensus/adapter.go:517-530` (agent read; to be confirmed) |
+| `header_form` | `HeaderRules::check_header` → `validate_profile1_header` (`header_rules.rs:282-295`, `:603-642`) at intake (`service.rs:7192`) and in the EL (`hotstuff_consensus.rs:554`) | `header_profile.go:150-178`, `:415`, `:450-461` at vote and import | to be confirmed |
+| `header_link` | `HeaderRules::check_against_parent` (`header_rules.rs:359-372`, `:679-715`, slot grid `:729-743`) from `validate_header_against_parent` (`hotstuff_consensus.rs:568-579`) | `adapter.go:423`, `:434`, `:584` | to be confirmed |
+| `committee_evidence` | `hotstuff_consensus.rs:618-625` | `adapter.go:561-577` (spot-checked) | to be confirmed |
+| `deferred_fields` | `hotstuff_consensus.rs:586-615` (gasUsed bound `:593-598`) | `deferred_execution.go:81-94` | `el/deferred.rs:235-258` |
+| `tx_root` | `engine_validator.rs:199-205`; `hotstuff_consensus.rs:678-683` | `block_validator.go:148-152` (import only) | `gov5_block.rs:1048-1050` (decode) |
+| `rewards_root` | body vs root only (`block_body.rs:322-327`; P1 spelling `hotstuff_consensus.rs:693-711`); **no derivation (F5): split risk at the pins**, pinned by `current_rule_import_accepts_wrong_rewards` | `profile1_rewards.go:27-42` via `state_processor.go:367-370` (derived and body) | `gov5_block.rs:1052-1064` (body vs root) |
+| `rewards_body` | not checked (F5) | the same | to be confirmed |
+| `body_verifiers` | skipped (`block_body.rs:306`, no emptiness check) | keys parsed at import (`block_validator.go:120-132`) | skipped (`gov5_block.rs:1038`) |
+| slot 5 | read as the access list (`block_body.rs:309-313`) | `ZkProof`, never read | read and ignored (`gov5_block.rs:1041-1043`) |
+
+Bloom, receipts root and state root are the parent's on P1 (deferred, depth 1) and are checked by
+`deferred_fields` against this node's own execution of the parent; this block's own are checked when its child
+arrives. gasUsed likewise.
 
 ## 10. The three pins today
 
 Columns: what runs **on the P1 validator path** before the Round-1 vote. rs's direct path is a separate column:
-it exists, but P1 does not run it. gov5 and n42-26 columns are read from their code; the coordinator is asking
-both to confirm.
+it exists, but P1 does not run it. gov5 at its pin `9d2c521a` (round 1 read `641d5153`, a non-P1 branch; every gov5
+cell below is re-read at the pin and checked against gov5's own table), n42-26 at `1e35881`.
 
-rs pin: `62b7df3b3`. rs's P1 validator path uses the JSON Engine API, whose `new_payload_checked` drops the
+rs pin: this branch's base. rs's P1 validator path uses the JSON Engine API, whose `new_payload_checked` drops the
 early `checked` answer (`crates/n42/h2-el-rpc/src/engine.rs:1666-1680`; default
 `crates/n42/h2-execution/src/el.rs:540-546`), so the Round-1 vote waits for the import (`BlockImported`); the
 check runs only on the direct-import path (`import_foreign_block`, `bin/n42/src/follower_import.rs:1896`,
-`timed_check` at `:1735`, `N42_FOLLOWER_DIRECT_IMPORT`), which P1 does not use. gov5 pin `641d5153`
-(`internal/deferred_includable.go`, called before the vote at `internal/sync/rpc_block_push.go:174`). n42-26
-pin `9b75e13` (`crates/n42-consensus-service/src/deferred_check.rs`, called from
-`crates/n42-node/src/el/deferred.rs:262-350`, verdict to the engine at
-`crates/n42-consensus-service/src/orchestrator/mod.rs:4132-4157`).
+`timed_check` at `:1735`, `N42_FOLLOWER_DIRECT_IMPORT`), which P1 does not use. gov5: `internal/deferred_includable.go`,
+called before the vote from `internal/sync/rpc_block_push.go:187` → `NotifyBlockChecked` `:201` →
+`consensus/hotstuff/service.go:2202` → `tryDeferredVote` (`consensus/hotstuff/proposal.go:466-505`; a header-only
+vote is off on P1, `:431`, and so is an "already imported" vote, `:399`). n42-26: `crates/n42-node/src/el/deferred.rs:214-350`
+→ `crates/n42-consensus-service/src/deferred_check.rs`, verdict to the engine at
+`crates/n42-consensus-service/src/orchestrator/mod.rs:4408-4431`. Unqualified gov5 lines are in
+`deferred_includable.go`, n42-26 lines in `deferred_check.rs`.
 
-| Id | rs P1 path | rs direct path (`follower_import.rs`) | gov5 P1 path (to be confirmed by gov5) | n42-26 P1 path (to be confirmed by n42-26) |
+| Id | rs P1 path | rs direct path (`follower_import.rs`) | gov5 P1 path (`9d2c521a`) | n42-26 P1 path (`1e35881`) |
 |---|---|---|---|---|
-| `vote_gate_executed` | yes: Round 1 on import (el.rs:540-546) | no: Round 1 on the check | no: Round 1 on the check (`NotifyBlockChecked`, `hotstuff/service.go:1795`) | no: Round 1 on the check (`orchestrator/mod.rs:4140`) |
-| `tx_decode` | execution decides | conversion, before the check | decode on receipt | `el/deferred.rs:274-281` |
-| `tx_type` | execution decides | blob `:1074-1076` and consensus gates (`engine-types/src/consensus.rs:233-247`) | blob only `:191-194` | blob only `deferred_check.rs:255-259` |
-| `chain_id` | execution decides | `:1063-1070` (none: accepted) | in `transaction.Sender` `:165-168` | `el/deferred.rs:286-291` (none: accepted) |
-| `signature` | execution decides | recovery before the check | `:165-168` | `deferred_check.rs:234-242` |
-| `priority_fee_above_fee_cap` | execution decides | `:1085-1089` (after the base fee) | `:205`, `state_transition.go:448` | `:262-266` |
-| `fee_cap_below_base_fee` | execution decides | `:1078-1084` | `:205`, `state_transition.go:452` | `:267-273` |
-| `empty_authorization_list` | execution decides | `:1090-1094` | **no** | **no** |
-| `initcode_size` | execution decides | **no** | **no** | **no** |
-| `nonce_max` | execution decides | **no** | `:314-317` (state nonce) | `:370-374` |
-| `intrinsic_gas` | execution decides | `:1111-1123` (with the floor) | `:212-218` | `:277-294` |
+| `vote_gate_executed` | yes: Round 1 on import (el.rs:540-546) | no: Round 1 on the check | no: Round 1 on the check (`proposal.go:466-505`); on gov5's branch `fix/p1-round1-execution-gate` | no: Round 1 on the check |
+| stage H | import, before rs's vote (section 9.6) | not part of the check | header rules at vote (`:57-61` → `hotstuff/vote_gate_profile1.go:60`), deferred fields (`:82-88`); tx root, rewards, verifiers at import only | deferred fields (`el/deferred.rs:235-258`); tx root and rewards at decode (`gov5_block.rs:1048-1064`) |
+| `tx_decode` | execution decides | conversion, before the check | `common/block/block.go:207-220` → `decodeBlockTxs` `:428-441` → `common/transaction/ethereum_rlp.go:162`; an unknown type, 0x50 included, fails here (`:279-280`) | `el/deferred.rs:272-283` |
+| `tx_type` | execution decides | blob `:1074-1076` and consensus gates (`engine-types/src/consensus.rs:233-247`) | `CheckProfile1TxType` over every transaction first (`:154-166`; `profile1_tx.go:32-40`, 0/1/2/4); blob `:233-236` | blob only `:255-259` (**0x50 passes**, F8) |
+| `chain_id` | execution decides | `:1063-1070` (none: accepted) | `transaction.Sender` `:207` (none: **accepted**, `transaction_signing.go:440-442`) | `el/deferred.rs:287-291` (none: accepted) |
+| `signature` | execution decides | recovery before the check | `:207` (low-s) | `:234-242` |
+| `priority_fee_above_fee_cap` | execution decides | `:1085-1089` (after the base fee) | `:247` → `state_transition.go:477-487` (tip first) | `:262-266` |
+| `fee_cap_below_base_fee` | execution decides | `:1078-1084` | `:247` (same) | `:267-273` |
+| `empty_authorization_list` | execution decides | `:1090-1094` | **`:259-262`** (a set-code create refused at `:257-258`) | **no** |
+| `initcode_size` | execution decides | **no** | **`:264`** (`CheckProfile1InitCode`, `profile1_tx.go:48-59`) | **no** |
+| `nonce_max` | execution decides | **no** | `:369-371` (after the equality) | `:370-374` |
+| `intrinsic_gas` | execution decides | `:1111-1123` (with the floor) | `:267-273` | `:277-294` |
 | `floor_gas` | execution decides | folded into `intrinsic_gas` | **no** | **no** |
 | `execution_gas_cap` | execution decides | **no** | **no** | **no** |
-| `block_gas` | execution decides | `:937-942` (sum after stage 1) | `:187-190` (prefix sum, first) | `:249-254` (prefix sum, first) |
+| `block_gas` | execution decides | `:937-942` (sum after stage 1) | `:229-232` (prefix sum, first in each transaction's step) | `:249-254` (prefix sum) |
 | `authority_is_sender` | execution decides | **no** | **no** | **no** |
-| `sender_code` | execution decides (designator allowed) | **no** | `:302-306` (designator refused) | `:354-361` (designator refused) |
-| `nonce` | execution decides | `:1104-1118`, `:1231-1240` | `:310-313` | `:365-369` |
-| `balance` | execution decides | `:1241-1250` (parent only) | `:319-348` **with in-block credit** (`:219-244`) | `:376-396` **with in-block credit** (`:295-316`) |
-| overflow refusals | n/a | saturating (refuses) | `:323-339` | `:376-386` |
+| `sender_code` | execution decides (designator allowed) | **no** | `:358-361` (code hash, designator refused) | `:354-361` (designator refused) |
+| `nonce` | execution decides | `:1104-1118`, `:1231-1240` | `:365-368` | `:365-369` |
+| `balance` | execution decides | `:1241-1250` (parent only) | `:401-404` **with in-block credit** (recorded `:276-299`, applied `:396-400`) | `:392-396` **with in-block credit** (`:295-316`, `:389-391`) |
+| overflow | n/a | saturating (F4) | `:378-394` (refused) | `:376-386` |
 
-rs today against the vectors: its direct-path check disagrees with 23 of 74 (section 16). On P1 rs runs no
-check, so for rs the vectors describe the check it must add (section 14.1).
+gov5 says the final-rule branch adds `floor_gas`, `execution_gas_cap`, `authority_is_sender`, the missing-chain-id
+refusal, drops the credit, and carries the execution gate. rs against the vectors: see section 16. On P1 rs runs
+no check before execution, so for rs the vectors describe the check it must add (section 14.1).
 
 ## 11. What happens when a voted block fails execution
 
@@ -407,10 +670,10 @@ that never commits. rs's executed-vote gate protects the chain only while rs mem
 
 ### 11.3 gov5 and n42-26
 
-gov5: `NotifyBlockRejected` withdraws the check evidence of a block that failed on import
-(`internal/consensus/hotstuff/service.go:1778-1787`, `proposal.go:812-829`); the lock behaviour is section 11.1
-(gov5's own trace). n42-26: a refused check withholds Round 1 (`orchestrator/mod.rs:4144-4147`); its exit trace is
-section 11.1. Exact file:line of the lock path: **to be confirmed by gov5 and by n42-26.**
+gov5 (at `9d2c521a`): `NotifyBlockRejected` withdraws the check evidence of a block that failed on import
+(`internal/consensus/hotstuff/service.go:2186-2195` → `onBlockRejected`, `proposal.go:1074-1089`; round 1 cited
+`641d5153`'s `:1778-1787` and `:812-829`); the lock behaviour is section 11.1 (gov5's own trace). n42-26: a refused
+check withholds Round 1 (verdict at `orchestrator/mod.rs:4408-4431` at `1e35881`); its exit trace is section 11.1.
 
 ## 12. The vote gate: cost and alternatives
 
@@ -493,11 +756,15 @@ Each client's current text (kept; the common line is added beside it):
    before (or beside) execution, release Round 1 only when both the check passed and the import is VALID, and
    refuse the vote, with the check id, when the check fails even if execution succeeds. (Today rs runs no check
    on P1; the direct path's `check_includable` is the implementation to lift, with the changes below.)
-3. Change the check to the rule: add `sender_code`, `authority_is_sender`, `initcode_size`, `nonce_max`,
-   `floor_gas` (split from `intrinsic_gas`), `execution_gas_cap`, the missing-chain-id refusal (O1), and the
-   evaluation order of section 3.3 (stage 0 before stage 1; intrinsic gas into stage 1; the priority check before
-   the base-fee check; `balance` ties by lowest first index instead of by message).
-4. **Builder rules** (P1): every block it proposes passes the check (property test A). Today the builder keeps
+3. Change the check to the rule: add `sender_code`, `authority_is_sender` (with F3's bounds), `initcode_size`,
+   `nonce_max`, `floor_gas` (split from `intrinsic_gas`), `execution_gas_cap`, the missing-chain-id refusal (O1),
+   no-wrap cost sums (F4); report ids that are really violated (section 3.3; the reference order is recommended).
+4. Stage H on the P1 path: derive the rewards the block pays and check both the header's commitment and the
+   body's list against them (`rewards_root`, `rewards_body`; F5, live); refuse a non-empty verifiers list
+   (`body_verifiers`, `block_body.rs:306`); slot 5 per the ruling (rs writes none on P1 today); drop the
+   gasLimit / 21,000 transaction-count cap (F6, live, `block_body.rs:290-302`).
+5. **Builder rules** (P1): every block it proposes passes the check (property test A), and the leader's own
+   block follows section 3.1.1. Today the builder keeps
    gas by declared limits and a parent-only ledger (`crates/n42/engine-types/src/includability.rs`); add the
    refusal of code-bearing senders, of any transaction whose authority is a sender of the block (and of a sender
    that is an authority already in the block), and of the floor and the cap.
@@ -513,9 +780,13 @@ Each client's current text (kept; the common line is added beside it):
 
 ### 14.3 gov5 and n42-26
 
-Drop the in-block credit; add `empty_authorization_list`, `initcode_size`, `floor_gas`, `execution_gas_cap`,
-`authority_is_sender`, the missing-chain-id refusal (O1); move `block_gas` after stage 1 (from a prefix test at
-each transaction to the sum); gate Round 1 on the node's own execution as well (`vote_gate_executed`).
+gov5 (at `9d2c521a`; its final-rule branch covers the first four): drop the in-block credit; add `floor_gas`,
+`execution_gas_cap`, `authority_is_sender`, the missing-chain-id refusal (O1); gate Round 1 on the node's own
+execution (`vote_gate_executed`, branch `fix/p1-round1-execution-gate`); bring the import-only binding checks
+(tx root, rewards, verifiers) before the vote (stage H). Its order may stay (section 3.3).
+
+n42-26 (at `1e35881`): the same, plus `empty_authorization_list`, `initcode_size`, the 0x50 refusal (F8), and
+`body_verifiers`, `rewards_body` and the rewards derivation in stage H.
 
 ## 15. Rollout
 
@@ -533,27 +804,34 @@ cargo run -p n42-engine-types --example p1_includability_vectors \
   > crates/n42/engine-types/testdata/p1_includability_vectors.json
 ```
 
-Generator: `crates/n42/engine-types/examples/p1_includability_vectors.rs`. Keys:
-`secret = keccak256("n42-p1-includability-key" ‖ utf8(label))` for the labels in the file's `keys`; secp256k1
-signing is RFC 6979, so the file is byte-reproducible (sha256
-`33f7bec5ecc86989cce3cc5875e66993cb3d815bd3487b5bf12299a5391229ec`). Each vector's expected result is computed by a
-reference transcription of section 3 (`reference_check`) and checked against a hand-written expectation; the
-generator refuses to print a file where they differ, and one where any id lacks a refuse vector.
+Generator: `crates/n42/engine-types/examples/p1_includability_vectors.rs`. Schema
+`n42-p1-includability-vectors-2`, 131 vectors (30 accept, 101 refuse), sha256
+`fbadcfc407c1516eb1bbf81cdaf5ce2e989ad2148cd7d8c22f5c9fa398388a23` (byte-reproducible: keys
+`secret = keccak256("n42-p1-includability-key" ‖ utf8(label))`, RFC 6979 signing; the fixed hashes of the
+parent and header are `keccak256("n42-p1-includability-" ‖ label)`, listed in the file's `fixedHashes`).
 
-Each vector: `header` (number, timestamp, gasLimit 480,000,000, baseFeePerGas 1 gwei), `parentState` (address →
-nonce, balance, code), `transactions` (raw EIP-2718 hex), `expected` (`accept`, or `refuse` with `check` and an
-informative `index`). Compare by outcome and check id.
+Each vector: `parent` (hash, number, timestamp, gasLimit, gasUsed, baseFeePerGas, `committeeLink`, `executed`:
+this node's execution of the parent), `header` (every field in alloy's JSON names, plus `rlp` and `hash`; consistent
+unless the vector mutates it), `votedBlockHash` (the hash the proposal names), `body` (`transactions` as raw
+EIP-2718 hex, `rewards` as `{address, amount}`, `verifiers`, `zkproof` as slot 5, empty = absent),
+`maxBlockBytes`, `blockBytes` (informative), `parentState`, and `expected`: `accept`, or `refuse` with `check`
+(an id, or the array of every id the block violates), `orderedCheck` and `index` (informative). The file also
+carries `derivedBlockBound` (section 9.6).
 
-Coverage: every id has refuse vectors and every boundary an accept on the other side: one wei short
-(`refuse_balance_one_wei_short`), the gas sum at the limit and +1 (`accept_block_gas_at_limit`,
-`refuse_block_gas_over_by_one`), three 170M transfers, fund-then-spend, delegated and real-code senders,
-authority/sender in both orders and self-sponsored, nonce gaps and duplicates, intrinsic boundaries (transfer
-21,000, self-transfer 12,000, access list 29,228, one authorization 22,816), the floor (256 bytes: 31,384), the
-initcode cap, the 2^24 cap (16,777,176 accepted, 16,777,240 refused), the order rules (`order_*`), and gov5's five
-shapes (`gov5_shape*`).
+The generator computes each vector's result with a reference transcription of section 3 in the recommended order,
+checks it against a hand-written expectation, derives the acceptable set by evaluating every condition on its own,
+asserts the ordered id is in the set and that an accepted block violates nothing, and refuses to print a file in
+which an id lacks a refuse vector.
 
-rs's direct-path check against the vectors (`bin/n42/src/follower_import_p1_vectors.rs`, which states that P1
-does not call that check today): 51 agree, 23 disagree, listed and asserted exactly:
+Round 2 adds: stage H (every id; header-only mutations, a swapped body, a dropped / added / reordered
+transaction, the rewards header-only, body-only and consistent-but-not-paid, the verifiers, slot 5, the size at
+the cap and one over, the voted hash), F3 (high-s, y-parity 2, r = 0 tuples of a sender: accepted), no-wrap
+(`refuse_balance_value_overflow`, `refuse_balance_sum_overflow`, fee caps at 2^128 − 1 and past 128 bits), the
+unknown type byte and y-parity 2 (sets), and `accept_more_transactions_than_gas_limit_over_21000`.
+
+rs against the vectors (`bin/n42/src/follower_import_p1_vectors.rs`): rs's import header and binding checks
+(stage H, the code that runs before rs's vote on P1) followed by the direct path's `check_includable` (which P1 does
+not call today). 103 agree, 28 disagree, listed and asserted exactly:
 
 | Vector | rule | rs today |
 |---|---|---|
@@ -563,14 +841,15 @@ does not call that check today): 51 agree, 23 disagree, listed and asserted exac
 | `refuse_floor_gas_short`, `gov5_shape5_gas_between_intrinsic_and_floor` | `floor_gas` | `intrinsic_gas` |
 | `refuse_execution_gas_over_cap`, `gov5_shape5_floor_over_cap` | `execution_gas_cap` | accept |
 | `refuse_authority_then_sender`, `refuse_sender_then_authority`, `refuse_sender_then_authority_next_nonce`, `refuse_self_sponsored_authorization`, `refuse_self_sponsored_authorization_alone`, `gov5_shape4_authority_then_sender`, `gov5_shape4_self_sponsored` | `authority_is_sender` | accept |
-| `gov5_shape3_credit_to_payee_delegated_in_block` | `authority_is_sender` | `balance` |
 | `refuse_sender_with_code`, `refuse_delegated_sender`, `refuse_delegated_sender_second` | `sender_code` | accept |
-| `order_envelope_before_transaction`, `order_transaction_lowest_index`, `order_within_transaction` | `chain_id`, `intrinsic_gas`, `priority_fee_above_fee_cap` | `fee_cap_below_base_fee` |
-| `order_authority_before_state`, `order_code_before_nonce` | `authority_is_sender`, `sender_code` | `nonce` |
+| `refuse_rewards_body_amount`, `refuse_rewards_body_dropped`, `refuse_rewards_body_added` | `rewards_body` | `rewards_root` (rs compares body and root, cannot tell the side) |
+| `refuse_rewards_root_minted`, `refuse_rewards_root_order`, `refuse_rewards_root_none_paid` | `rewards_root` / `rewards_body` | **accept (F5)** |
+| `accept_more_transactions_than_gas_limit_over_21000` | accept | **refused by the count cap (F6)** |
+| `refuse_body_verifiers` | `body_verifiers` | accept |
+| `refuse_body_zkproof` | `body_zkproof` (open) | accept (read as an access list) |
+| `refuse_balance_value_overflow`, `refuse_balance_sum_overflow` | `balance` | accept (F4) |
 
-Of these, 16 are soundness gaps (rs's direct path would vote for a block that cannot execute, or that the rule
-refuses for the criterion): every `authority_is_sender` and `sender_code` row, `refuse_initcode_over_cap`,
-`refuse_nonce_max`, both `execution_gas_cap` rows; the rest differ only in id or are O1.
+The round-1 order disagreements are gone: the outcome binds, and rs's ids are in their vectors' sets.
 
 ## 17. Answers recorded for the coordinator
 
@@ -590,10 +869,34 @@ with the tuple at n + 1 instead, execution applies it after A's transaction and 
 refused by `authority_is_sender` (vectors `refuse_authority_then_sender`, `refuse_sender_then_authority`,
 `refuse_sender_then_authority_next_nonce`).
 
-**Where the rule may still be unsound or split.** (1) F3: "recoverable" must be pinned per EIP-7702's signature
+**Where the rule may still be unsound or split** (round 1; F1-F3 are closed in round 2, section 9.4). (1) F3: "recoverable" must be pinned per EIP-7702's signature
 bounds, else clients split on high-s tuples. (2) The rule is sound only if the clients' intrinsic gas, floor and
 caps are the same numbers as their executors'; the vectors pin the boundaries, but gov5's EIP-8038 / EIP-7981
 access-list prices and the 7,816 per authorization should be re-derived by gov5 from its executor, not from rs's
 generator. (3) F1, F2: rs's executor errors outside evm2's `HandlerError` set are not yet enumerated. (4) The
 `block_gas` argument assumes P1's header gasLimit stays below 2^32 − 1; a profile that raises it needs a
 per-transaction total-cap check. The gate of section 3.1 is what keeps any residual gap from halting the chain.
+
+### Round 2 answers
+
+**(a) Block-level limits and header/body checks.** Section 9.6. No client enforces EIP-7934 on P1 import; B15
+(64 MiB) is the bound, and the gas rules cap a block at 7,498,899 bytes (recomputed from evm2, hand-checkable in
+9.6), below every cap of every client: no rs cap is below it. No sixth shape from size. Two live rs findings at
+import: rs never derives the rewards (F5: minted rewards import on rs, gov5 refuses; split risk, pinned by
+`current_rule_import_accepts_wrong_rewards`) and rs caps the transaction count at gasLimit / 21,000 (F6: refuses
+a valid block of cheap transactions). The binding ids (`payload_header`, `tx_root`, `rewards_root`,
+`rewards_body`, `body_verifiers`, slot 5) and header ids are stage H, with rs's file:line per id; on P1 all of
+rs's run before its vote because it votes after import; gov5 and n42-26 check tx root and rewards only at import or
+decode.
+
+**(b) State gas in step 4.** Section 8 item 4: `initial_gas_and_reservoir` (`src/ethereum/mod.rs:513-536`) caps
+execution gas plus reservoir at `gasLimit − intrinsic`; `spend_state` (`src/interpreter/gas.rs:350-364`) spills
+into execution gas and fails when both are short; the EIP-2780 authorization charges (`eip7702.rs:357-376`) stop
+the list and halt the transaction, not the block (`:138-142`, `:175-185`); the block check
+(`block/ethereum/mod.rs:514-541`) never fires under `block_gas`.
+
+**(c) The leader's own block.** Section 3.1.1: the build is the leader's execution (every transaction executed by
+this node on the parent's post-state; sealing touches nothing execution reads); a partial build is not; the
+leader MUST NOT propose a block failing the check; its CommitVote waits for the import of the sealed block. rs
+self-votes at `BlockReady` after `getPayload` and imports the sealed block after the proposal; it runs no check on
+its own block yet.

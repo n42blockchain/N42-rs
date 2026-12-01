@@ -15,9 +15,15 @@ Review log:
 - n42-58 rulings, round 2 (on gov5 points 1-4): genesis QC is a valid certificate; canonical encoding is a MUST;
   changes_hash is always explicit; gossip MUST never act, SHOULD Reject, Ignore plus out-of-band penalty allowed.
 - n42-58 rulings, round 3 (2026-11-30; "item A-H" below names the entry of the former "Open for n42-58" list): round 2's "W0 = 0 means floor 0" withdrawn on n42-rs's counterexample (the
-  floor is W0 + 2 always); legacy mode, timing defaults, same-block re-signing, the AM40 list, cache capacity,
+  floor is W0 + 2 always); timing defaults, same-block re-signing, the AM40 list, cache capacity,
   journal-less responders and peer scoring decided; wire changes accepted (kind 8, `N42VIEWRPT`, the size caps at
   4,096 validators). No item of this draft is left open for n42-58.
+- n42-58 correction to round 3, item B: the earlier c3 ruling stands. In v1.4 abstain-without-journal, and so V14-1,
+  applies to Profile 1 only; legacy (non-Profile-1) geneses keep their current behaviour and are out of scope,
+  including n42-26's fresh legacy datadir voting at floor 0. That risk is a v1.5 item (see "v1.5 items").
+- n42-26 re-check of `f9a59cc6e`: no mismatch (its branch `test/v14-draft-vectors` `24774b6`; vectors file sha256
+  `b18640d9...dff7`; 20 V14-1 entries, 5 accept and 15 refuse, plus V14-2 and V14-3). gov5's re-check is pending; it
+  runs after the box window.
 
 **The vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
 acceptance rule changed, and ProposalV2 gained a field. The V14-3 vectors and the justify QCs of V14-2 are
@@ -27,7 +33,7 @@ Scope: three of the items under "DEFERRED to v1.4" in `docs/MIXED_PRODUCTION_STA
 
 | # | Item | Source | Wire change | Activation |
 |---|---|---|---|---|
-| V14-1 | Signed view report for a journal-less validator (AM43's "nonce-signed status extension", vector V14) | STATUS 853, 863-866; STANDARD AM43 rule 1 | new req/resp protocol, signing phase 7 | per peer (no fork) |
+| V14-1 | Signed view report for a journal-less validator (AM43's "nonce-signed status extension", vector V14) | STATUS 853, 863-866; STANDARD AM43 rule 1 | new req/resp protocol, signing phase 7 | Profile 1, per peer (no fork) |
 | V14-2 | The proposer signs the justify (AM44 item 3's residual) | STATUS 860-862; STANDARD AM44 item 3 | message kind 8, signing phase 6 | Profile 2 only |
 | V14-3 | Cache failed aggregate checks (junk QCs above the lock) | STATUS 860-862; STANDARD AM44 item 2 | none | local rule |
 
@@ -151,9 +157,7 @@ refused by the checks below. A no-reply never counts toward W0.
 **Requester** (a node with no AM35 vote/lock record, no E7a timeout view and no operator floor). A reply counts only
 if all hold:
 1. it decodes under the caps and layout above, version 1, no trailing bytes;
-2. m is a member of the validator set and not this node. The set is the chain's validator set in every mode: on
-   Profile 1 and on a legacy (non-Profile-1) HotStuff chain the configured (genesis) set, on Profile 2 the current
-   epoch's set (n42-58 round 3, item B: V14-1 applies in legacy mode too);
+2. m is a member of the validator set (Profile 1: the genesis set, AM40 rule 1) and not this node;
 3. m's signature verifies over the preimage built with **this round's nonce**;
 4. the certificate is canonical and verifies:
    - kind 1: changes_hash is zero; the QC is the genesis QC, or its aggregate verifies in the Vote domain;
@@ -172,8 +176,8 @@ every 2 s). W0 is the highest `cert.view` among the counted replies of the compl
 (rule 4), damaged journals refused, the operator floor wins when given and never lowers a journal floor. The floor is
 **final** once persisted: no later round raises or lowers it (the node has a journal from then on, and AM38 item 9
 applies). While no round has completed the node keeps the v1.3 behaviour (Timeouts only, the abstaining log line).
-Every mode abstains without a journal (round 3, item B; n42-26 must change its fresh legacy datadir, which votes at
-floor 0 today). The knob is `--consensus.vote-floor` in all three clients (n42-26 adds it as an alias of
+Abstain-without-journal, and V14-1 with it, applies to Profile 1 only (c3, restated by n42-58's correction to round
+3); legacy (non-Profile-1) geneses keep their current behaviour and are out of scope. The knob is `--consensus.vote-floor` in all three clients (n42-26 adds it as an alias of
 `N42_CONSENSUS_VOTE_FLOOR`).
 
 **The floor is W0 + 2 always, including a genesis-only W0, where it is 2** (n42-58 round 3, withdrawing round 2's
@@ -197,7 +201,8 @@ lock is adopted like an AM38 item-1 HighQC; a TC's HighQC likewise.
 with the weight of one gossip `Reject` (a provably bad message signed or sent by that peer); a reply that fails only
 check 5 or 2 is dropped without a penalty (stale or misaddressed, not forged). A no-reply costs nothing (a v1.3 peer).
 
-Activation: none. A v1.4 binary serves the protocol on every profile and uses it when it has no journal. With
+Activation: none beyond the profile. A v1.4 binary serves and uses the protocol on Profile 1 chains (it uses it when
+it has no journal). Whether Profile 2 adopts it, with the epoch's set for check 2, is for the AM40 amendment. With
 fewer than 2f+1 v1.4 members reachable the operator floor stays necessary.
 
 ### Safety and liveness
@@ -217,7 +222,7 @@ the preimage above, which:
 1. uses `base(7, v_m)`: the chain identity every other H2-v4 signature carries, and its own phase byte;
 2. writes the view **little-endian**, as every other H2-v4 domain;
 3. binds the certificate (with its kind and changes_hash) by digest, so a relay cannot replace it;
-4. uses the tag `"N42VIEWRPT"` instead of `"N42P1VIEW"`, because the protocol runs on every profile (gov5 point 14).
+4. uses the tag `"N42VIEWRPT"` instead of `"N42P1VIEW"`, because the protocol is not meant to be tied to one profile's name (gov5 point 14; Profile 2 may reuse it).
 
 AM43 rule 1's "an added optional field" on the status message is replaced by the separate protocol, and its
 acceptance check by checks 1-5 above (TC and genesis certificates included).
@@ -470,7 +475,16 @@ Items the AM40 amendment must carry, collected from this draft:
    do. No implicit field and no domain switching: a receiver verifies in the domain the message names, with the hash it
    carries.
 2. The epoch number for ProposalV2's epoch slot (V14-2) and for set_id (V14-3).
-3. The Profile-2 validator set that V14-1's membership check and V14-3's set_id resolve against.
+3. The Profile-2 validator set that V14-3's set_id resolves against, and whether V14-1 applies on Profile 2 (with the
+   epoch's set for its membership check).
+
+---
+
+## v1.5 items
+
+1. **Legacy fresh-datadir floor** (owner decision): on a legacy (non-Profile-1) genesis a journal-less validator may
+   vote at floor 0 today (n42-26's fresh legacy datadir). That is the same double-vote risk as the round-3
+   counterexample above (a key that voted at view V restarts below V). Out of scope for v1.4 by c3.
 
 ---
 

@@ -644,6 +644,30 @@ failed with all 100,000 gas used: under EIP-8037 a contract creation needs far m
 Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
 into main after this round.
 
+## Constructor-written slots in the QMDB write set (2026-11-30) -- rs CLOSED
+
+Trigger: gov5's replay-v2 dropped slots a constructor stored in a contract's creation tx from the QMDB write set
+(it wrote plain state per tx and read its own write back as the pre-block value; 14 slots in 4 contracts, roots
+wrong from block 7.71M; gov5 re-replays behind a mandatory plain-vs-QMDB scan gate). gov5's node paths use a
+no-op writer per tx. n42-58 asked each client to prove its write set.
+
+n42-rs: no such path. Every path turns the execution bundle straight into QMDB ops (`crates/n42/qmdb-reth/src/changes.rs`,
+`changes_from_bundle` / `encode_account_pieces`): each slot of `BundleAccount.storage` from its present value, zero as
+a delete, nothing filtered on the original value, nothing read back. Pinned by
+`crates/n42/engine-types/src/parallel_build/tests/constructor_slots.rs` (main `fb8f89e13`, approved by n42-58):
+real EVM execution and bytecode, Prague and Osaka, constructor-only / rewrite plus new slot / zeroed in the same
+block, on the stock import, the leader's executor and evm2 batches, and the follower import; ops equal on every
+path, a zeroed slot never stored as zero, leaves and proofs equal to the plain state, and the root equal to one
+built through `twig_core::qmdb_compat` alone. Mutations (skip a new account's storage; skip slots whose original
+value is zero) make it fail.
+
+Side finding (safe): when leading batches credit the future contract address and the serial tail then creates the
+contract, the graft fold refuses (`FoldRefused::SerialStorage`, `crates/n42/engine-types/src/graft_fold.rs:274`) and
+the block falls back to the serial path on the leader (`finish_or_rebuild`) and the follower. The test pins the
+refusal. Not run end to end: the `N42_OUTPUT_SHARDS` leader path (read: no drop) and `BasicBlockBuilder::finish`
+itself (same executor and ops call). The cross-client devnet part runs in the CP1 snapshot-join devnet with n42-26
+(a deploy with constructor SSTOREs, a rewrite and a zeroing, checked by `eth_getStorageAt` on both clients).
+
 ## Decisions of 2026-11-30 (n42-58, under the owner's delegation "等我决定的你来仔细评估决定")
 
 - **v1.4 ADOPTED** at `docs/v14-spec-draft` `20dc9b60f` (V14-1 signed view reports, V14-2 signed justify, V14-3

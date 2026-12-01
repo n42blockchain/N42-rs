@@ -466,6 +466,7 @@ fn main() {
                                 chain_spec.genesis_hash(),
                             )
                             .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
+                            info!(target: "reth::cli", hash = %stored.hash(), "AM39: genesis header 0 checked, its extraData is the configDigest");
                         }
                     }
                     if let Some(qmdb) = &qmdb_before_launch {

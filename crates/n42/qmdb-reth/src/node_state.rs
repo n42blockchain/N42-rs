@@ -3077,9 +3077,15 @@ impl QmdbNodeState {
     /// file-mode checkpoint for its head and starts a fresh log; the cursor
     /// describes the result.
     fn adopt_entry_file(&self, forest: QmdbForest, cursor: &mut PersistCursor) -> Result<QmdbForest, NodeStateError> {
+        let forest = forest.with_entry_file(&self.entry_file_path())?;
+        self.adopt_filed_forest(forest, cursor)
+    }
+
+    /// [`Self::adopt_entry_file`] for a forest whose entries are already in
+    /// this node's entry file (a streamed import).
+    fn adopt_filed_forest(&self, mut forest: QmdbForest, cursor: &mut PersistCursor) -> Result<QmdbForest, NodeStateError> {
         let entry_path = self.entry_file_path();
         let started = std::time::Instant::now();
-        let mut forest = forest.with_entry_file(&entry_path)?;
         forest.sync_entries()?;
         let ckpt = forest.checkpoint()?;
         forest.forget_changes();
@@ -3212,6 +3218,38 @@ impl QmdbNodeState {
         };
         info!(target: "n42.qmdb", block = expected_head.0, head = %expected_head.1, %root, "restored the QMDB forest from a portable snapshot");
         *self.lock_as("initialize_from_portable#2") = Some(self.configured(forest)?);
+        Ok(())
+    }
+
+    /// Adopts a tree a streaming import built straight into this node's
+    /// entry file ([`n42_twig_core::qmdb_compat::import_portable_stream`] at
+    /// [`Self::entry_file_path`]) as the forest at `head`, after checking its
+    /// root against `expected_root`, the state root of the header the caller
+    /// trusts: what [`Self::initialize_from_portable`] does with a decoded
+    /// snapshot, without holding the file. Persisted at once.
+    pub fn initialize_from_imported_tree(
+        &self,
+        tree: n42_twig_core::qmdb_compat::QmdbCompatTree,
+        head: (u64, B256),
+        expected_root: B256,
+    ) -> Result<(), NodeStateError> {
+        if !self.inner.entry_file {
+            return Err(NodeStateError::Portable("a streamed import needs the QMDB entry file".to_owned()));
+        }
+        let path = self.entry_file_path();
+        if tree.entry_file() != Some(path.as_path()) {
+            return Err(NodeStateError::Portable(format!(
+                "the imported tree's entries are not in this node's entry file {}",
+                path.display()
+            )));
+        }
+        let root = B256::from(tree.root());
+        Self::check_portable_head_and_root(head, root, head, expected_root)?;
+        let forest = QmdbForest::from_tree(head.0, head.1, tree);
+        let mut cursor = self.cursor();
+        let forest = self.adopt_filed_forest(forest, &mut cursor)?;
+        info!(target: "n42.qmdb", block = head.0, head = %head.1, %root, "restored the QMDB forest from a streamed portable snapshot");
+        *self.lock_as("initialize_from_imported_tree") = Some(self.configured(forest)?);
         Ok(())
     }
 

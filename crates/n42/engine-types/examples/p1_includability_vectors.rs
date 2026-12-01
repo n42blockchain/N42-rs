@@ -220,6 +220,12 @@ const BLS_G1_GENERATOR: [u8; 48] = alloy_primitives::hex!(
 /// A typed transaction of `from` with its payload fields given as raw RLP
 /// items, signed over exactly those items (the integer-width vectors).
 fn raw_typed(from: &str, ty: u8, items: &[Vec<u8>]) -> Bytes {
+    raw_typed_signed(from, ty, items, |_| {})
+}
+
+/// [`raw_typed`] with the signature's raw items `[yParity, r, s]` changed by
+/// `edit` after signing.
+fn raw_typed_signed(from: &str, ty: u8, items: &[Vec<u8>], edit: impl FnOnce(&mut [Vec<u8>; 3])) -> Bytes {
     let mut payload = items.concat();
     let signing = {
         let mut out = vec![ty];
@@ -227,9 +233,9 @@ fn raw_typed(from: &str, ty: u8, items: &[Vec<u8>]) -> Bytes {
         out
     };
     let signature = key(from).sign_hash_sync(&keccak256(&signing)).expect("signs");
-    payload.extend(rlp_of(u8::from(signature.v())));
-    payload.extend(rlp_of(signature.r()));
-    payload.extend(rlp_of(signature.s()));
+    let mut vrs = [rlp_of(u8::from(signature.v())), rlp_of(signature.r()), rlp_of(signature.s())];
+    edit(&mut vrs);
+    payload.extend(vrs.concat());
     let mut out = vec![ty];
     out.extend_from_slice(&rlp_list(&[payload]));
     out.into()
@@ -2041,6 +2047,54 @@ fn vectors() -> Vec<Vector> {
         state(&[("alice", 0, eth(100))]),
         vec![price(scalar_over(128))],
         Some("tx_decode"),
+    ));
+    for (name, index) in [("r", 1usize), ("s", 2usize)] {
+        let with = |item: Vec<u8>| raw_typed_signed("alice", 0x02, &items_1559(21_000), |vrs| vrs[index] = item);
+        let max_name: &'static str = Box::leak(format!("width_tx_{name}_max").into_boxed_str());
+        let max_desc: &'static str = Box::leak(
+            format!("type 2, the signature's {name} = 2^256 - 1 (hand-encoded): decodes; the sender does not recover").into_boxed_str(),
+        );
+        let over_name: &'static str = Box::leak(format!("width_tx_{name}_over").into_boxed_str());
+        let over_desc: &'static str =
+            Box::leak(format!("type 2, the signature's {name} = 2^256 (hand-encoded, 33 bytes): refused as tx_decode").into_boxed_str());
+        out.push(v(max_name, max_desc, state(&[("alice", 0, eth(100))]), vec![with(scalar_max(256))], Some("signature")));
+        out.push(v(over_name, over_desc, state(&[("alice", 0, eth(100))]), vec![with(scalar_over(256))], Some("tx_decode")));
+    }
+    out.push(v(
+        "width_legacy_v_chain_id_max",
+        "a legacy transaction whose v is 35 + 2 * (2^64 - 1) + 1 (chain id 2^64 - 1, the widest alloy holds, hand-encoded): decodes; refused for its chain id",
+        state(&[("alice", 0, eth(100))]),
+        vec![{
+            // 35 + 2 * (2^64 - 1) + 1 = 2^65 + 34.
+            let mut v_bytes = vec![0u8; 9];
+            v_bytes[0] = 2;
+            v_bytes[8] = 34;
+            let items = vec![
+                rlp_of(0u64),
+                rlp_of(2 * GWEI),
+                rlp_of(21_000u64),
+                rlp_of(addr("dave")),
+                rlp_of(U256::from(1)),
+                rlp_of(Bytes::new()),
+                rlp_string(&v_bytes),
+                rlp_of(U256::from(1)),
+                rlp_of(U256::from(1)),
+            ];
+            rlp_list(&items).into()
+        }],
+        Some("chain_id"),
+    ));
+    out.push(v(
+        "width_blob_fee_max",
+        "a type-3 transaction whose maxFeePerBlobGas is 2^128 - 1 (hand-encoded): decodes; refused for its type on P1",
+        state(&[("alice", 0, eth(100))]),
+        vec![{
+            let mut items = items_1559(21_000);
+            items.push(scalar_max(128));
+            items.push(rlp_list(&[rlp_of(B256::with_last_byte(1))]));
+            raw_typed("alice", 0x03, &items)
+        }],
+        Some("tx_type"),
     ));
     out.push(v(
         "width_legacy_v_chain_id_over",

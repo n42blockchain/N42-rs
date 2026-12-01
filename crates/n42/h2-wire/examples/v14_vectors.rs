@@ -413,6 +413,32 @@ fn main() {
             "refuse_swapped_certificate": refuse_swap,
             "low_cert_view": 39,
             "low_cert_signature_verifies_but_view_below_v_m_minus_1": low_ok_sig && 39 < v_m - 1,
+            // Full bytes of the two certificate refusals. `swapped_cert`: m's
+            // original signature over the view-40 reply, with the view-39 QC put
+            // in its place; `preimage` is what a verifier builds from the
+            // received reply, which m never signed.
+            "swapped_cert": {
+                "member": member,
+                "v_m": v_m,
+                "cert_kind": 1,
+                "cert": hx(&low_cert),
+                "preimage": hx(view_report_preimage(nonce, v_m, 1, &low_cert)),
+                "signature": hx(sig.to_bytes()),
+                "response_body": hx(view_report_bytes(member as u32, v_m, 1, &low_cert, &sig)),
+                "signature_verifies": !refuse_swap,
+            },
+            // `low_cert`: m itself signs a reply carrying the view-39 QC; the
+            // signature verifies, the bound 39 >= 41 - 1 does not hold.
+            "low_cert": {
+                "member": member,
+                "v_m": v_m,
+                "cert_kind": 1,
+                "cert": hx(&low_cert),
+                "preimage": hx(&low_pre),
+                "signature": hx(low_sig.to_bytes()),
+                "response_body": hx(view_report_bytes(member as u32, v_m, 1, &low_cert, &low_sig)),
+                "signature_verifies": low_ok_sig,
+            },
             "tc": {
                 "member": tc_member,
                 "v_m": v_m,

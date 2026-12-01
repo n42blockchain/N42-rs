@@ -22,8 +22,10 @@
 //! node on the chain were initialised from. Chain id, genesis hash, validator
 //! set (in QC bitmap order), view timeouts and block period all come from its
 //! `hotstuff` block, so the three clients cannot disagree about the fleet.
-//! `--chain-id`/`--genesis`/`--validators` remain for a chain that keeps its
-//! validators elsewhere.
+//! `--chain` is required: a start without a genesis file cannot tell a
+//! profile-1 chain from another, so it is refused on every chain
+//! (`n42_h2_node::p1_args::require_chain`). `--chain-id`/`--genesis`/
+//! `--validators` only override the file's values, off profile 1.
 //!
 //! `--el` is the *auth* port (reth's `--authrpc.port`, default 8551), not the
 //! public JSON-RPC port. Pointing it at the public port makes every Engine API
@@ -100,11 +102,30 @@ fn reconcile_profile(frame_blocks: bool) {
 // ~570 KB frame lives for the process and the main thread's stack holds it.
 #[allow(clippy::large_stack_frames)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Profile 1 checks the environment this process was exec'd with, before
+    // this binary writes anything into it (the profile's knobs, the memory
+    // defaults) or restarts itself for the allocator: captured first. The
+    // restarted image sees the MALLOC_CONF it set itself, which is the one
+    // form the check accepts.
+    let exec_env = n42_qmdb_reth::profile1::ExecEnv::capture()
+        .with_own_malloc_conf(Some(n42_qmdb_reth::profile1_memory::profile1_malloc_conf()));
+    let process_args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    // Every start names its genesis (a start without one cannot tell a
+    // profile-1 chain from another), and on a profile-1 genesis the
+    // environment allowlist and the flag rules hold before anything is
+    // applied: `N42_PROFILE` is refused here, never applied.
+    let p1_args = n42_qmdb_reth::profile1_memory::peek_args(&process_args);
+    if let Err(err) = n42_h2_node::p1_args::require_chain(&process_args)
+        .and_then(|()| n42_qmdb_reth::profile1::refuse_start(&exec_env, &process_args).map_err(|err| err.to_string()))
+        .and_then(|()| n42_h2_node::p1_args::refuse_validator_args(p1_args, &process_args))
+    {
+        eprintln!("h2_validator: error: {err}");
+        std::process::exit(2);
+    }
     // Profile 1's allocator options (docs/P1_MEMORY.md): jemalloc reads them
     // before `main`, so a validator started without them restarts itself once
     // with them in MALLOC_CONF (same pid and arguments). First, before any
     // thread exists.
-    let process_args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
     let p1_memory = n42_qmdb_reth::profile1_memory::MemoryDefaults::for_args(&process_args);
     if let Some(defaults) = &p1_memory
         && let Some(err) = n42_qmdb_reth::profile1_memory::reexec_with_malloc_conf(defaults)
@@ -316,7 +337,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // the only source of consensus-visible values; a variable or
             // flag that could change one refuses the start, and the block
             // size bound is the genesis's `maxBlockBytes`.
-            n42_qmdb_reth::profile1::refuse_process_overrides(&spec.genesis)?;
+            n42_qmdb_reth::profile1::refuse_process_overrides(&spec.genesis, &exec_env)?;
+            n42_h2_node::p1_args::refuse_validator_args(
+                n42_qmdb_reth::profile1::is_profile1(&spec.genesis),
+                &process_args,
+            )?;
             if let Some(bytes) = n42_qmdb_reth::profile1::max_block_bytes(&spec.genesis) {
                 n42_h2_net::set_max_block_bytes(bytes as u64).map_err(|cap| {
                     format!("the block size bound was fixed at {cap} bytes before the genesis's maxBlockBytes {bytes}")
@@ -1204,21 +1229,23 @@ fn load_or_create_identity(
 const USAGE: &str = "\
 h2_validator — run a participating HotStuff-2 v4 node against an execution layer
 
-  --chain <genesis.json>    the chain's genesis; supplies id, hash, validators, timeouts, period
+  --chain <genesis.json>    the chain's genesis (required); supplies id, hash, validators, timeouts, period
   --el-rpc <url>            the execution layer's public JSON-RPC; its pool's transactions are gossiped to the fleet
   --el-ingest <addr>        the execution layer's binary ingest (N42_TX_INGEST); gossiped transactions go to the pool through it
-  --chain-id <u64>          fleet chain id (without --chain)
-  --genesis <0x…>           fleet genesis hash (without --chain)
-  --validators <path>       JSON array of {address, bls_public_key} (without --chain)
+                            (refused on profile 1)
+  --chain-id <u64>          override the genesis's chain id (refused on profile 1)
+  --genesis <0x…>           override the genesis hash (refused on profile 1)
+  --validators <path>       JSON array of {address, bls_public_key} (refused on profile 1)
   --index <u32>             this node's position in that array
   --bls-key-file <path>     this node's BLS secret key (32 bytes, hex), in a file of mode 0600
                             (no group/other bits) owned by the user the validator runs as
   --bls-key <0x…>           the same secret as a literal: tests only (other users can read
-                            the command line); not together with --bls-key-file
+                            the command line); not together with --bls-key-file; refused on profile 1
   --el <url>                Engine API auth endpoint (reth --authrpc.port, 8551)
   --jwt <path>              the execution layer's JWT secret file
   --peer <multiaddr>        fleet member to dial (repeatable)
-  --body-port-offset <n>    plain TCP body channel on each member's libp2p port + n (default 1000; 0 = off)
+  --body-port-offset <n>    plain TCP body channel on each member's libp2p port + n (default 1000; 0 = off;
+                            refused on profile 1)
   --listen <multiaddr>      address to listen on (repeatable)
   --propose                 build blocks when leader (default: vote only)
   --observer                follow and verify only; --bls-key must not be in the set
@@ -1238,9 +1265,10 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             a validator without its consensus journal, which
                             otherwise abstains (Timeouts only). Never lowers a
                             floor the journal already holds
-  --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key
+  --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key; on profile 1
+                            only the path of a file of mode 0600 owned by the validator's user
   --direct-block-push       hand each block body straight to every member as
-                            well as publishing it; the topic stays the fallback
+                            well as publishing it; the topic stays the fallback (refused on profile 1)
   --block-interval-ms <n>   pace in milliseconds, overriding the chain's period.
   --straggler-grace-ms <n>  as leader, wait up to n ms after a view is decided for the
                             votes of the validators outside the quorum before proposing

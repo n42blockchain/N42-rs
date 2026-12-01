@@ -5,10 +5,9 @@
 # all-Rust smoke, or a subset beside another client's validators (the mixed
 # round of /data/blockchain/gov5-work/p1mixed/MIXED-ROUND-PLAN.md).
 #
-# DEVNET TEST KEYS ONLY. This script passes the BLS secret as a literal `--bls-key` and serves
-# `debug` on the HTTP API. Both are fine for derived devnet test keys and forbidden on the testnet:
-# launch testnet or mixed pre-T0 rounds with the runbook forms (docs/TESTNET_V13_UPGRADE.md, S10/S11:
-# `--bls-key-file`, no debug API, a clean environment).
+# DEVNET TEST KEYS ONLY. The keys are derived devnet test keys (0600 files, passed with
+# `--bls-key-file`), and test hooks such as P1_MEMBER_ENV exist. Launch testnet or mixed pre-T0
+# rounds with the runbook forms (docs/TESTNET_V13_UPGRADE.md, S10/S11).
 #
 #   scripts/profile1-round.sh init | up | status | headers <from> <to> | catchup <i> |
 #                             load <tx/s> <seconds> | load-genesis <out> | stop | down |
@@ -24,7 +23,8 @@
 #                         <from> is stopped, `n42-init-snapshot export --bundle`ed (gov5's
 #                         bundle layout) and restarted; once the chain is past
 #                         N+P1_ANCHOR_HEADERS, headers max(N-255,1).. are read
-#                         (debug_getRawHeader) from a running member and `anchor` adds
+#                         (n42Engine_blocksByRange on the auth port: profile 1 refuses
+#                         the debug namespace) from a running member and `anchor` adds
 #                         next-header.rlp, commit-qc.bin and bundle.json; member i's
 #                         datadirs are wiped, its EL is `init --bundle`ed (k=1: checked
 #                         against N+1's root under a CommitQC), and it is started.
@@ -50,9 +50,13 @@
 #   P1_EL_ARGS="<args>"   extra `n42 node` arguments for `up` (pool sizing, --rpc.txfeecap,
 #                         --metrics; scripts/catchup-bench.sh uses it). Unset: none
 #   P1_MEMBER_ENV="K=V .." environment for the members `up` starts (EL and validator),
-#                         set after the N42_* clean-out below: only knobs profile 1 allows
-#                         (refused ones stop the member at start-up, which is loud)
-#   P1_TEST_QMDB_MISLABEL=<member>:<block>  TEST ONLY: that member's EL files that
+#                         set after the N42_* clean-out below: profile 1 allows only
+#                         N42_SYNC_ANCHOR=enforce and N42_SETTLEMENT_TAGS=split of the N42_*
+#                         family, no RETH_* (anything else stops the member at start-up)
+#   P1_TEST_QMDB_MISLABEL=<member>:<block>  TEST ONLY; DOES NOT RUN ON A PROFILE-1 GENESIS
+#                         since the start-up environment allowlist (2026-11-30): the EL refuses
+#                         to start (N42_TEST_QMDB_MISLABEL_AT is an N42_* knob outside it;
+#                         a chain-4242 test genesis is profile 1 too): that member's EL files that
 #                         block's QMDB root with one bit flipped, once (N42_TEST_QMDB_MISLABEL_AT
 #                         + --test-qmdb-mislabel, set after the N42_* clean-out). Needs an n42
 #                         built with --features test-hooks and a genesis with chainId 4242
@@ -220,7 +224,7 @@ cmd_up() {
     # shellcheck disable=SC2086 # P1_MEMBER_ENV / P1_EL_ARGS split on purpose
     env ${P1_MEMBER_ENV:-} $(mislabel_env "$i") setsid taskset -c "$P1_CPUS" "$EL" node --datadir "$d/el" --chain "$G" \
       --authrpc.addr 127.0.0.1 --authrpc.port "$(auth_port "$i")" --authrpc.jwtsecret "$P1_DIR/jwt.hex" \
-      --http --http.addr 127.0.0.1 --http.port "$(http_port "$i")" --http.api eth,net,web3,txpool,debug \
+      --http --http.addr 127.0.0.1 --http.port "$(http_port "$i")" --http.api eth,net,web3,txpool \
       --ipcdisable --port "$(devp2p_port "$i")" --discovery.port "$(devp2p_port "$i")" \
       --disable-discovery --no-persist-peers --max-inbound-peers 0 --max-outbound-peers 0 --disable-tx-gossip \
       --log.file.max-files 0 --color never ${P1_EL_ARGS:-} $(mislabel_flag "$i") \
@@ -238,7 +242,7 @@ cmd_up() {
     local floor; floor=$(vote_floor_args "$d")
     # shellcheck disable=SC2086
     env ${P1_MEMBER_ENV:-} RUST_LOG=${P1_RUST_LOG:-info,n42=debug} setsid taskset -c "$P1_CPUS" "$VAL" --datadir "$d/consensus" \
-      --chain "$G" --index "$i" --bls-key "$(cat "$d/bls.key")" --node-key "$d/node.key" \
+      --chain "$G" --index "$i" --bls-key-file "$d/bls.key" --node-key "$d/node.key" \
       --el "http://127.0.0.1:$(auth_port "$i")" --el-rpc "http://127.0.0.1:$(http_port "$i")" --jwt "$P1_DIR/jwt.hex" \
       --listen "/ip4/127.0.0.1/tcp/$(p2p_port "$i")" --propose "${peers[@]}" $floor \
       > "$d/v.log" 2>&1 < /dev/null &
@@ -504,13 +508,38 @@ cmd_snapshot_export() {
   [ "$(height "$src")" -ge "$want" ] || { echo "member $src did not reach block $want" >&2; exit 1; }
   # Headers max(N-255,1)..N+P1_ANCHOR_HEADERS: the anchor (N+1 and a later header
   # embedding its CommitQC) and the ancestors gov5's bundle carries.
-  python3 -I - "$(http_port "$src")" $(( n > 256 ? n - 255 : 1 )) "$want" > "$snap/anchor.hex" <<'PY' || exit 1
-import json, sys, urllib.request
-port, a, b = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-reqs = [{"jsonrpc": "2.0", "id": k, "method": "debug_getRawHeader", "params": [hex(k)]} for k in range(a, b + 1)]
-r = urllib.request.Request(f"http://127.0.0.1:{port}", json.dumps(reqs).encode(), {"content-type": "application/json"})
-for x in sorted(json.load(urllib.request.urlopen(r, timeout=30)), key=lambda x: x["id"]):
-    print(x["result"])
+  # Raw headers through the auth port's n42Engine_blocksByRange (each block's
+  # RLP, [header, transactions, ommers, withdrawals]; the header is its first
+  # item): a profile-1 member serves no debug namespace, so debug_getRawHeader
+  # is not there.
+  python3 -I - "$(auth_port "$src")" $(( n > 256 ? n - 255 : 1 )) "$want" "$P1_DIR/jwt.hex" > "$snap/anchor.hex" <<'PY' || exit 1
+import base64, hashlib, hmac, json, sys, time, urllib.request
+port, a, b, jwt = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+secret = bytes.fromhex(open(jwt).read().strip().removeprefix("0x"))
+b64 = lambda x: base64.urlsafe_b64encode(x).rstrip(b"=")
+head = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()) + b"." + b64(json.dumps({"iat": int(time.time())}).encode())
+token = (head + b"." + b64(hmac.new(secret, head, hashlib.sha256).digest())).decode()
+def span(buf, off):  # (payload start, item end) of the RLP item at off
+    p = buf[off]
+    if p < 0x80: return off, off + 1
+    if p < 0xb8: return off + 1, off + 1 + p - 0x80
+    if p < 0xc0: n = p - 0xb7; return off + 1 + n, off + 1 + n + int.from_bytes(buf[off + 1:off + 1 + n], "big")
+    if p < 0xf8: return off + 1, off + 1 + p - 0xc0
+    n = p - 0xf7; return off + 1 + n, off + 1 + n + int.from_bytes(buf[off + 1:off + 1 + n], "big")
+k = a
+while k <= b:
+    body = {"jsonrpc": "2.0", "id": 1, "method": "n42Engine_blocksByRange", "params": [k, b - k + 1, 64 << 20]}
+    r = urllib.request.Request(f"http://127.0.0.1:{port}", json.dumps(body).encode(),
+                               {"content-type": "application/json", "authorization": f"Bearer {token}"})
+    blocks = json.load(urllib.request.urlopen(r, timeout=60)).get("result")
+    if not blocks:
+        sys.exit(f"n42Engine_blocksByRange returned no block at {k}")
+    for raw in blocks:
+        blk = bytes.fromhex(raw.removeprefix("0x"))
+        start, _ = span(blk, 0)
+        _, end = span(blk, start)
+        print("0x" + blk[start:end].hex())
+        k += 1
 PY
   taskset -c "$P1_CPUS" "$init_bin" anchor --chain "$G" --bundle "$snap/bundle" --headers "$snap/anchor.hex" \
     > "$snap/anchor.log" 2>&1 || { echo "anchor failed: $snap/anchor.log" >&2; tail -5 "$snap/anchor.log" >&2; exit 1; }

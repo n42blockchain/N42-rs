@@ -16,6 +16,12 @@
 #                                               the EL's metrics before/after; then all down.
 #                                               CB_ENV="K=V,K=V" (comma or space) goes to member 3 only,
 #                                               CB_EL_ARGS="--flag,value" (comma or space) to its EL.
+#                                               NOT ON A PROFILE-1 GENESIS since the start-up
+#                                               allowlist (2026-11-30): its genesis is P1, so any
+#                                               N42_* knob in CB_ENV other than N42_SYNC_ANCHOR=enforce,
+#                                               N42_SETTLEMENT_TAGS=split, N42_H2_IDENTIFY_PRIVATE=1
+#                                               (and any RETH_*) stops member 3 at start, and a
+#                                               refused flag in CB_EL_ARGS stops its EL.
 #   scripts/catchup-bench.sh report <name>      blocks/s, txs/s, bytes/s overall and per segment
 #
 # Everything lives under CB_DIR (default /data/n42-build/p1-catchup); the

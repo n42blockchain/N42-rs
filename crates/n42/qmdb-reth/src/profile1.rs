@@ -21,8 +21,10 @@
 //!   0x50, frame blocks, QMDB) and [`crate::HotStuffGenesisConfig::from_genesis`]
 //!   (timeouts, pacing, rotate-on-timeout, the two-phase vote gate, H2-v4,
 //!   the committee pool). [`ACTIVATIONS`] lists them.
-//! - [`refuse_overrides`] refuses the environment variables and flags that
-//!   could change a consensus-visible value (P3, J4, AM10).
+//! - [`refuse_start`] and [`refuse_overrides`] hold a start to an
+//!   allowlist of the environment it was exec'd with ([`refuse_env`]) and
+//!   refuse the flags that could change a consensus-visible value or open a
+//!   debug or dev path ([`refuse_flags`]) (P3, J4, AM10, AM35).
 //!
 //! A genesis without `n42Profile` is untouched by all of this (AM9).
 
@@ -30,6 +32,7 @@ use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, U256};
 pub use reth_chainspec::qmdb::{is_profile1, N42_PROFILE_1, N42_PROFILE_KEY};
 use serde_json::{Map, Value};
+use std::ffi::OsString;
 
 use crate::hotstuff::{parse_decimal_wei, GenesisValidator, HotStuffGenesisConfig, HOTSTUFF_KEY};
 
@@ -240,8 +243,8 @@ pub enum Profile1Error {
         /// The digest of this config.
         digest: B256,
     },
-    /// An environment variable or flag that could change a consensus-visible
-    /// value.
+    /// A flag that could change a consensus-visible value, or one profile 1
+    /// refuses for another reason. Never carries the value.
     #[error(
         "profile 1: {name} is set{detail}: {reason}. On a profile-1 chain the genesis is the only \
          source of consensus-visible values (standard P3, J4, AM10); unset it"
@@ -249,8 +252,21 @@ pub enum Profile1Error {
     Override {
         /// The variable or flag.
         name: String,
-        /// The value, when the rule depends on it.
+        /// What about the value refuses (never the value itself).
         detail: String,
+        /// Why it is refused.
+        reason: &'static str,
+    },
+    /// An exec-time environment variable outside profile 1's allowlist
+    /// ([`refuse_env`]). Never carries the value.
+    #[error(
+        "profile 1: environment variable {name} is not allowed: {reason}. A profile-1 start accepts, of \
+         the policed families, only N42_SYNC_ANCHOR=enforce, N42_SETTLEMENT_TAGS=split, \
+         N42_H2_IDENTIFY_PRIVATE=1, TWIG_NO_SIMD=1 and the binary's own MALLOC_CONF (standard P3, J4, AM10); unset it (its value is not shown)"
+    )]
+    EnvNotAllowed {
+        /// The variable.
+        name: String,
         /// Why it is refused.
         reason: &'static str,
     },
@@ -639,6 +655,16 @@ fn hotstuff_u64(genesis: &Genesis, key: &str) -> Option<u64> {
 }
 
 // ------------------------------------------------------- environment, flags --
+//
+// Profile 1's start-up policy (P3, J4, AM10, AM35), in two halves:
+//
+// - the environment is an ALLOWLIST over the families this node reads its
+//   knobs from ([`refuse_env`]), checked against the environment the process
+//   was exec'd with ([`ExecEnv::capture`], the first statement of `main`), not
+//   the one left after the binary's own writes;
+// - the command line is a denylist of flags and flag families
+//   ([`FORBIDDEN_FLAGS`], [`RPC_API_FLAGS`]): clap rejects what it does not
+//   know, so only the flags that exist need a rule.
 
 /// When a variable or flag in [`FORBIDDEN_ENV`] / [`FORBIDDEN_FLAGS`] refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,6 +686,19 @@ impl When {
             }
         }
     }
+
+    /// What a refusal says about the value, without the value itself (it may
+    /// be a secret, and a log line is readable by more people than the
+    /// command line).
+    fn detail(self) -> String {
+        match self {
+            Self::Set => String::new(),
+            Self::NotOneOf(allowed) => {
+                let allowed: Vec<String> = allowed.iter().map(|ok| format!("{ok:?}")).collect();
+                format!(" to a value other than {}", allowed.join(" / "))
+            }
+        }
+    }
 }
 
 /// Values that read as "off" for an `n42_env::flag` switch.
@@ -677,24 +716,55 @@ pub struct Rule {
     pub reason: &'static str,
 }
 
-/// Environment variables refused on a profile-1 chain (J4, AM10). Variables
-/// this node reads that change no consensus-visible value (threads,
-/// allocator, parallel build/import, persistence and caches, ingest, logging,
-/// the `N42_PROFILE=x22` knobs) stay allowed. The ones the standard's review
-/// asked about, each allowed for the reason given:
+impl Rule {
+    fn names(self, name: &str) -> bool {
+        match self.name.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => name == self.name,
+        }
+    }
+}
+
+/// The only policed variables a profile-1 start accepts, each with the one
+/// value it accepts (compared exactly):
 ///
-/// | Knob | Why it stays allowed |
-/// |---|---|
-/// | `N42_CHECK_BEFORE_SLOT` | the vote still waits for this execution layer's check of that very block (a check-only answer it vouches for); the commit vote still waits for the own import (`VoteRules`) |
-/// | `N42_IMPORT_ONCE` | keys sharing one execution layer share its one import and check of the block; the answer is the same |
-/// | `N42_COMPACT_BODY` | the body's shape on the direct push channel between this client's members; the block and the topic's body are unchanged |
-/// | `N42_BLOCK_BY_DESCRIPTION` | the follower checks the same transactions, held by reference instead of copied |
-/// | `N42_BODY_ONCE` | the body reaches the execution layer as it arrived instead of decoded twice |
-/// | `N42_TAKE_COMPACT` | the leader's build answer leaves out bytes it never reads; the block is the same |
-/// | `N42_BLOCK_TOPIC_ALWAYS` | the topic is skipped only when the direct push reached every connected member, so a member without it (gov5) still gets the topic |
-/// | `N42_FOLLOWER_EXEC_GATE` | how many executions overlap on this node's worker pool |
-/// | `--builder.extradata` | this node's builder ignores it: a header's `extraData` is the HotStuff seal |
+/// - `N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split`: the defaults,
+///   allowed so an operator can state them;
+/// - `N42_H2_IDENTIFY_PRIVATE=1`: identify announces no listen address (the
+///   netfault proxy's rounds); no consensus-visible value;
+/// - `TWIG_NO_SIMD=1`: the scalar twig hasher, the same bytes as the SIMD
+///   kernels (twig-core reads exactly `1`).
+pub const ALLOWED_ENV: &[(&str, &str)] = &[
+    ("N42_SYNC_ANCHOR", "enforce"),
+    ("N42_SETTLEMENT_TAGS", "split"),
+    ("N42_H2_IDENTIFY_PRIVATE", "1"),
+    ("TWIG_NO_SIMD", "1"),
+];
+
+/// The variable families a profile-1 start polices: every name with one of
+/// these prefixes is refused unless [`ALLOWED_ENV`] lists it with its value.
+pub const POLICED_ENV_PREFIXES: &[&str] = &["N42_", "RETH_"];
+
+/// Single variables a profile-1 start refuses whatever their value.
+pub const REFUSED_ENV: &[Rule] = &[
+    Rule { name: "TWIG_NO_SIMD", when: When::Set, reason: "only TWIG_NO_SIMD=1 (the scalar kernel) is accepted" },
+    Rule { name: "LD_PRELOAD", when: When::Set, reason: "a preloaded library replaces code of this binary" },
+    Rule {
+        name: "CONSENSUS_SIGNER_PRIVATE_KEY",
+        when: When::Set,
+        reason: "a signing key in the environment is readable through /proc/<pid>/environ, and the APoS signer is not part of profile 1",
+    },
+];
+
+/// The allocator's options: allowed only in exactly the form the binary sets
+/// itself ([`ExecEnv::with_own_malloc_conf`]).
+pub const MALLOC_CONF: &str = "MALLOC_CONF";
+
+/// Why each well-known `N42_*` / `RETH_*` variable is refused, for the
+/// refusal's text; every other name in [`POLICED_ENV_PREFIXES`] is refused
+/// too, as "not on the allowlist". The table no longer decides anything.
 pub const FORBIDDEN_ENV: &[Rule] = &[
+    Rule { name: "N42_PROFILE", when: When::Set, reason: "a knob profile is a benchmark configuration; it is refused before any of its knobs is applied" },
     Rule { name: "N42_MAX_GOSSIP_MB", when: When::Set, reason: "the block size bound is config.hotstuff.maxBlockBytes (B15)" },
     Rule { name: "N42_FRAME_BLOCKS", when: When::NotOneOf(OFF), reason: "frame blocks are not in profile 1 (A12)" },
     Rule { name: "N42_VOTE_TRANSPORT", when: When::NotOneOf(&["", "gossip", "both"]), reason: "every consensus message goes on the gossip topic; direct-only votes are not standard (E16)" },
@@ -704,16 +774,131 @@ pub const FORBIDDEN_ENV: &[Rule] = &[
     Rule { name: "N42_BENCH_UNSAFE", when: When::NotOneOf(OFF), reason: "it unlocks paths that skip checks (J4)" },
     Rule { name: "N42_INGEST_VERIFY", when: When::NotOneOf(&["", "all"]), reason: "a node takes another's word for a sender (J4)" },
     Rule { name: "N42_FRAME_GATEWAYS", when: When::Set, reason: "frames attested by a bench gateway key skip checks; no frames in profile 1 (A12, J4)" },
-    Rule { name: "N42_SYNC_ANCHOR", when: When::NotOneOf(&["", "enforce", "on", "1", "true"]), reason: "anchored ranges are enforced (section 3)" },
-    Rule { name: "N42_SETTLEMENT_TAGS", when: When::NotOneOf(&["", "split"]), reason: "safe and finalized are the split tags; legacy reports uncertified blocks as finalized (E14, AM19)" },
+    Rule { name: "N42_SYNC_ANCHOR", when: When::NotOneOf(&["enforce"]), reason: "anchored ranges are enforced (section 3)" },
+    Rule { name: "N42_SETTLEMENT_TAGS", when: When::NotOneOf(&["split"]), reason: "safe and finalized are the split tags; legacy reports uncertified blocks as finalized (E14, AM19)" },
     Rule { name: "N42_DEFERRED_DEPTH*", when: When::Set, reason: "the depth is config.hotstuff.deferredExecutionDepth (A10; gov5's name)" },
     Rule { name: "N42_ROCKSDB_NOSYNC", when: When::NotOneOf(OFF), reason: "no profile-1 mode may defer or skip the durable write (AM35)" },
+    Rule { name: "N42_P1_*", when: When::Set, reason: "the profile-1 memory defaults are the binary's; it sets them itself" },
     Rule { name: "RETH_DB_SYNC_MODE", when: When::NotOneOf(&["", "durable"]), reason: "safe-no-sync skips the durable write (AM35)" },
     Rule { name: "RETH_ENGINE_PERSISTENCE_THRESHOLD", when: When::NotOneOf(&["", "0"]), reason: "every canonical block is persisted at once on profile 1; a threshold defers the durable write (AM35)" },
+    Rule { name: "RETH_*", when: When::Set, reason: "reth's flags are set on the command line, where the profile-1 flag rules see them" },
 ];
 
-/// Command-line flags refused on a profile-1 chain. `n42` and `h2_validator`
-/// share one table; a flag one of them does not have is never present there.
+/// The default reason for a policed variable without its own entry.
+const NOT_ALLOWED: &str = "profile 1 allows no knob outside its allowlist";
+
+/// The environment a process was exec'd with -- what `/proc/<pid>/environ`
+/// shows -- captured before the binary writes any variable of its own
+/// (`N42_PROFILE`'s knobs, the profile-1 memory defaults, `RUST_BACKTRACE`,
+/// `RAYON_NUM_THREADS`), plus the `MALLOC_CONF` the binary itself restarts
+/// with, if any.
+///
+/// Its `Debug` names the variables and never shows a value.
+#[derive(Clone, Default)]
+pub struct ExecEnv {
+    vars: Vec<(OsString, OsString)>,
+    own_malloc_conf: Option<String>,
+}
+
+impl std::fmt::Debug for ExecEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecEnv")
+            .field("names", &self.vars.iter().map(|(name, _)| name).collect::<Vec<_>>())
+            .field("own_malloc_conf", &self.own_malloc_conf)
+            .finish()
+    }
+}
+
+impl ExecEnv {
+    /// This process's environment, now. Call it as the first statement of
+    /// `main`, before anything writes the environment.
+    pub fn capture() -> Self {
+        Self { vars: std::env::vars_os().collect(), own_malloc_conf: None }
+    }
+
+    /// An environment from `(name, value)` pairs (tests, tools).
+    pub fn from_vars<I, K, V>(vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        Self { vars: vars.into_iter().map(|(name, value)| (name.into(), value.into())).collect(), own_malloc_conf: None }
+    }
+
+    /// The exact `MALLOC_CONF` this binary restarts itself with
+    /// ([`crate::profile1_memory::profile1_malloc_conf`]); `None` for a
+    /// binary that sets none, which then refuses any `MALLOC_CONF`.
+    ///
+    /// A restarted process sees that value as if the operator had set it; an
+    /// operator who sets exactly that value starts exactly the same process
+    /// (no restart follows, the allocator has the same options), so the two
+    /// are not told apart. Any other operator-set `MALLOC_CONF` is refused,
+    /// in the first image, before the restart.
+    #[must_use]
+    pub fn with_own_malloc_conf(mut self, conf: Option<String>) -> Self {
+        self.own_malloc_conf = conf;
+        self
+    }
+
+    /// The captured variables.
+    pub fn vars(&self) -> &[(OsString, OsString)] {
+        &self.vars
+    }
+}
+
+/// Refuses, when `is_p1`, an exec-time environment outside profile 1's
+/// allowlist. Off profile 1 it accepts everything.
+///
+/// The policy, by family (a name outside every family is left alone:
+/// `RUST_LOG`, `RUST_BACKTRACE`, `HOME`, `PATH`, `TOKIO_WORKER_THREADS`,
+/// `RAYON_NUM_THREADS`, `OTEL_*`, ...):
+///
+/// - `N42_*`: refused, except the [`ALLOWED_ENV`] pairs with exactly their
+///   value (`N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split`,
+///   `N42_H2_IDENTIFY_PRIVATE=1`).
+///   `N42_PROFILE`, the `N42_P1_*` memory knobs and every bench knob are
+///   refused with the rest.
+/// - `RETH_*` (reth's clap `env =` names): refused.
+/// - `LD_PRELOAD`, `CONSENSUS_SIGNER_PRIVATE_KEY`: refused; `TWIG_NO_SIMD`
+///   refused unless exactly `1`.
+/// - `MALLOC_CONF`: accepted only byte for byte as the binary sets it itself
+///   ([`ExecEnv::with_own_malloc_conf`]); refused otherwise.
+///
+/// The refusal names the variable and never its value.
+pub fn refuse_env(is_p1: bool, env: &ExecEnv) -> Result<(), Profile1Error> {
+    if !is_p1 {
+        return Ok(());
+    }
+    let mut vars: Vec<(String, &OsString)> =
+        env.vars.iter().map(|(name, value)| (name.to_string_lossy().into_owned(), value)).collect();
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, value) in vars {
+        if ALLOWED_ENV.iter().any(|(ok, want)| *ok == name && value.to_str() == Some(*want)) {
+            continue;
+        }
+        let reason = if POLICED_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
+            FORBIDDEN_ENV.iter().find(|rule| rule.names(&name)).map_or(NOT_ALLOWED, |rule| rule.reason)
+        } else if name == MALLOC_CONF {
+            if env.own_malloc_conf.as_deref().is_some_and(|own| value.to_str() == Some(own)) {
+                continue;
+            }
+            "the allocator's options are the binary's own (narenas and background threads, set by its restart)"
+        } else if let Some(rule) = REFUSED_ENV.iter().find(|rule| rule.names(&name)) {
+            rule.reason
+        } else {
+            continue;
+        };
+        return Err(Profile1Error::EnvNotAllowed { name, reason });
+    }
+    Ok(())
+}
+
+/// Command-line flags refused on a profile-1 chain (a trailing `*` matches
+/// a flag family). `n42` and `h2_validator` share one table; a flag one of
+/// them does not have is never present there (clap and the validator's
+/// parser reject unknown flags). `h2_validator`'s own secret and bench flags
+/// are refused by `n42_h2_node::p1_args`.
 pub const FORBIDDEN_FLAGS: &[Rule] = &[
     Rule { name: "--builder.gaslimit", when: When::Set, reason: "every header's gas limit is config.hotstuff.gasLimit (A23)" },
     Rule { name: "--block-interval-ms", when: When::Set, reason: "pacing is config.hotstuff.blockIntervalMs (A17)" },
@@ -726,66 +911,102 @@ pub const FORBIDDEN_FLAGS: &[Rule] = &[
     Rule { name: "--engine.persistence-threshold", when: When::NotOneOf(&["0"]), reason: "every canonical block is persisted at once on profile 1; a threshold defers the durable write (AM35)" },
     Rule { name: "--engine.memory-block-buffer-target", when: When::NotOneOf(&["0"]), reason: "every canonical block is persisted at once on profile 1; a buffer target defers the durable write (AM35)" },
     Rule { name: "--db.sync-mode", when: When::NotOneOf(&["durable"]), reason: "safe-no-sync and utterly-no-sync skip the durable write (AM35)" },
+    Rule { name: "--debug.*", when: When::Set, reason: "the debug flags drive the engine from another source, skip checks or inject reorgs" },
+    Rule { name: "--dev", when: When::Set, reason: "dev mode mines on its own; a profile-1 chain's blocks come from the validator" },
+    Rule { name: "--auto-mine", when: When::Set, reason: "dev mode mines on its own; a profile-1 chain's blocks come from the validator" },
+    Rule { name: "--dev.*", when: When::Set, reason: "the dev flags configure dev mining, an APoS signer key or the old-chain migrator" },
+    Rule { name: "--ethstats", when: When::Set, reason: "a member reports to no stats server" },
+    Rule { name: "--engine.allow-unwind-canonical-header", when: When::Set, reason: "a committed block is never unwound" },
+    Rule { name: "--engine.state-root-fallback", when: When::Set, reason: "the state root is computed one way on profile 1" },
+    Rule { name: "--engine.accept-execution-requests-hash", when: When::Set, reason: "a payload carries its execution requests, not only their hash" },
 ];
 
-/// Refuses, on a profile-1 genesis, any of [`FORBIDDEN_ENV`] in `vars` and
-/// any of [`FORBIDDEN_FLAGS`] in `args` (both `--flag value` and
-/// `--flag=value`). Does nothing on any other genesis (AM10).
-pub fn refuse_overrides<V, A>(genesis: &Genesis, vars: V, args: A) -> Result<(), Profile1Error>
-where
-    V: IntoIterator<Item = (String, String)>,
-    A: IntoIterator<Item = String>,
-{
-    if !is_profile1(genesis) {
+/// RPC module lists checked for [`REFUSED_RPC_MODULES`].
+pub const RPC_API_FLAGS: &[&str] = &["--http.api", "--ws.api"];
+
+/// RPC modules refused in [`RPC_API_FLAGS`] on profile 1 (compared
+/// case-insensitively; `all` turns every one of them on).
+pub const REFUSED_RPC_MODULES: &[&str] = &["admin", "debug", "trace", "all"];
+
+/// The value of `rule`'s flag at `args[position]`, when that argument is the
+/// flag: `--flag value` (or no value at the end), `--flag=value`, and for a
+/// family (`--debug.*`) any member of it.
+fn flag_value<'a>(rule: &Rule, args: &'a [String], position: usize) -> Option<(&'a str, &'a str)> {
+    let arg = args[position].as_str();
+    let (name, inline) = match arg.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (arg, None),
+    };
+    if !name.starts_with("--") || !rule.names(name) {
+        return None;
+    }
+    let value = inline.unwrap_or_else(|| args.get(position + 1).map_or("", String::as_str));
+    Some((name, value))
+}
+
+/// Refuses, when `is_p1`, any of [`FORBIDDEN_FLAGS`] in `args` (both
+/// `--flag value` and `--flag=value`) and any of [`REFUSED_RPC_MODULES`] in
+/// [`RPC_API_FLAGS`]. The refusal names the flag and never its value.
+pub fn refuse_flags(is_p1: bool, args: &[String]) -> Result<(), Profile1Error> {
+    if !is_p1 {
         return Ok(());
     }
-    let mut vars: Vec<(String, String)> = vars.into_iter().collect();
-    vars.sort();
-    for rule in FORBIDDEN_ENV {
-        for (name, value) in &vars {
-            let matches = match rule.name.strip_suffix('*') {
-                Some(prefix) => name.starts_with(prefix),
-                None => name == rule.name,
-            };
-            if matches && rule.when.refuses(value) {
-                let detail = match rule.when {
-                    When::Set if rule.name.ends_with('*') => format!(" ({name}={value:?})"),
-                    When::Set => String::new(),
-                    When::NotOneOf(_) => format!(" to {value:?}"),
-                };
-                return Err(Profile1Error::Override { name: name.clone(), detail, reason: rule.reason });
+    for position in 0..args.len() {
+        for rule in FORBIDDEN_FLAGS {
+            if let Some((name, value)) = flag_value(rule, args, position)
+                && rule.when.refuses(value)
+            {
+                return Err(Profile1Error::Override { name: name.to_owned(), detail: rule.when.detail(), reason: rule.reason });
             }
         }
-    }
-    let args: Vec<String> = args.into_iter().collect();
-    for (position, arg) in args.iter().enumerate() {
-        for rule in FORBIDDEN_FLAGS {
-            let value = if arg == rule.name {
-                Some(args.get(position + 1).map_or("", String::as_str))
-            } else {
-                arg.strip_prefix(rule.name).and_then(|rest| rest.strip_prefix('='))
-            };
-            if let Some(value) = value.filter(|value| rule.when.refuses(value)) {
-                let detail = match rule.when {
-                    When::Set => String::new(),
-                    When::NotOneOf(_) => format!(" to {value:?}"),
-                };
-                return Err(Profile1Error::Override { name: rule.name.to_owned(), detail, reason: rule.reason });
+        for flag in RPC_API_FLAGS {
+            let rule = Rule { name: flag, when: When::Set, reason: "" };
+            if let Some((name, value)) = flag_value(&rule, args, position)
+                && let Some(module) = value
+                    .split(',')
+                    .map(str::trim)
+                    .find(|module| REFUSED_RPC_MODULES.iter().any(|refused| refused.eq_ignore_ascii_case(module)))
+            {
+                return Err(Profile1Error::Override {
+                    name: name.to_owned(),
+                    detail: format!(" with the {} module", module.to_ascii_lowercase()),
+                    reason: "admin, debug and trace (and `all`, which includes them) are not served by a profile-1 member",
+                });
             }
         }
     }
     Ok(())
 }
 
-/// [`refuse_overrides`] over this process's environment and command line:
-/// the one check `n42` (every command with a chain: `node`, `init`, ...)
-/// and `h2_validator --chain` run at start-up, after the `N42_PROFILE`
-/// knobs are applied and reconciled with the chain.
-pub fn refuse_process_overrides(genesis: &Genesis) -> Result<(), Profile1Error> {
-    let vars = std::env::vars_os()
-        .map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()));
-    let args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
-    refuse_overrides(genesis, vars, args)
+/// Refuses, on a profile-1 genesis, an exec-time environment outside the
+/// allowlist ([`refuse_env`]) and a forbidden flag in `args`
+/// ([`refuse_flags`]). Does nothing on any other genesis (AM10).
+pub fn refuse_overrides(genesis: &Genesis, env: &ExecEnv, args: &[String]) -> Result<(), Profile1Error> {
+    let is_p1 = is_profile1(genesis);
+    refuse_env(is_p1, env)?;
+    refuse_flags(is_p1, args)
+}
+
+/// [`refuse_overrides`] over `env` (captured first thing in `main`) and this
+/// process's command line: the check `n42` (every command with a chain:
+/// `node`, `init`, ...), `n42-init-snapshot` and `h2_validator` run once the
+/// chain is parsed.
+pub fn refuse_process_overrides(genesis: &Genesis, env: &ExecEnv) -> Result<(), Profile1Error> {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    refuse_overrides(genesis, env, &args)
+}
+
+/// The start-up gate, before the binary writes anything into its own
+/// environment, applies `N42_PROFILE` or restarts itself for the allocator:
+/// when `--chain` in `args` names a profile-1 genesis file
+/// ([`crate::profile1_memory::peek_args`]), [`refuse_env`] and
+/// [`refuse_flags`]. `N42_PROFILE` is refused here, so none of its knobs is
+/// ever applied on profile 1. The authoritative check on the parsed chain
+/// ([`refuse_overrides`]) runs again later on the same `env`.
+pub fn refuse_start(env: &ExecEnv, args: &[String]) -> Result<(), Profile1Error> {
+    let is_p1 = crate::profile1_memory::peek_args(args);
+    refuse_env(is_p1, env)?;
+    refuse_flags(is_p1, args)
 }
 
 #[cfg(test)]
@@ -913,8 +1134,8 @@ mod tests {
                 }
                 refuse_overrides(
                     &spec.genesis,
-                    [("N42_FRAME_BLOCKS".to_owned(), "1".to_owned()), ("N42_MAX_GOSSIP_MB".to_owned(), "64".to_owned())],
-                    ["--builder.gaslimit".to_owned(), "1".to_owned()],
+                    &ExecEnv::from_vars([("N42_FRAME_BLOCKS", "1"), ("N42_PROFILE", "x22"), ("MALLOC_CONF", "prof:true")]),
+                    &["--builder.gaslimit".to_owned(), "1".to_owned(), "--dev".to_owned(), "--http.api=debug".to_owned()],
                 )
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
                 checked += 1;
@@ -1099,39 +1320,155 @@ mod tests {
         assert_eq!(expected.len(), 33);
     }
 
-    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    fn env(pairs: &[(&str, &str)]) -> ExecEnv {
+        ExecEnv::from_vars(pairs.iter().map(|(k, v)| (*k, *v)))
     }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|a| (*a).to_owned()).collect()
     }
 
+    /// A value no refusal may print.
+    const SECRET: &str = "s3cret-VALUE-0xdeadbeef";
+
+    /// One variable of every refused class.
+    const REFUSED_CLASSES: &[&str] = &[
+        "N42_PROFILE",
+        "N42_PARALLEL_BUILD",
+        "N42_CHECK_BEFORE_SLOT",
+        "N42_IMPORT_ONCE",
+        "N42_COMPACT_BODY",
+        "N42_P1_MEMORY",
+        "N42_P1_CORES",
+        "N42_TWIG_POOL_FLOOR",
+        "N42_H2_IDENTIFY_PRIVATE",
+        "N42_HALT_ON_COMMIT_INVALID",
+        "N42_MAX_GOSSIP_MB",
+        "N42_SYNC_ANCHOR",
+        "N42_SETTLEMENT_TAGS",
+        "RETH_ENGINE_BACKFILL_THRESHOLD",
+        "RETH_DB_SYNC_MODE",
+        "TWIG_NO_SIMD",
+        "LD_PRELOAD",
+        "CONSENSUS_SIGNER_PRIVATE_KEY",
+        "MALLOC_CONF",
+    ];
+
     #[test]
-    fn a_consensus_visible_override_refuses_naming_it() {
+    fn every_refused_env_class_is_refused_on_profile_1_only() {
+        let own = Some(crate::profile1_memory::profile1_malloc_conf());
+        for name in REFUSED_CLASSES {
+            let vars = env(&[(name, SECRET), ("RUST_LOG", "info")]).with_own_malloc_conf(own.clone());
+            let err = refuse_env(true, &vars).expect_err(name);
+            let text = err.to_string();
+            assert!(matches!(&err, Profile1Error::EnvNotAllowed { name: refused, .. } if refused == name), "{name}: {err:?}");
+            assert!(text.contains(name), "{name}: {text}");
+            assert!(!text.contains(SECRET) && !format!("{err:?}").contains(SECRET), "{name} shows its value: {text}");
+            refuse_env(false, &vars).unwrap_or_else(|err| panic!("{name} off profile 1: {err}"));
+        }
+        // The empty value is refused as well: set is set.
+        refuse_env(true, &env(&[("N42_BENCH_UNSAFE", "")])).expect_err("an empty N42_*");
+        // A name that is not UTF-8 is still seen by its family.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let name = OsString::from_vec(b"N42_\xffX".to_vec());
+            refuse_env(true, &ExecEnv::from_vars([(name, OsString::from("1"))])).expect_err("a non-UTF-8 N42_ name");
+        }
+    }
+
+    #[test]
+    fn allowed_values_pass_and_any_other_value_of_an_allowed_name_refuses() {
+        let draft = draft();
+        let all_allowed = env(&[
+            ("N42_SYNC_ANCHOR", "enforce"),
+            ("N42_SETTLEMENT_TAGS", "split"),
+            ("N42_H2_IDENTIFY_PRIVATE", "1"),
+            ("TWIG_NO_SIMD", "1"),
+            // Not policed: logging, the shell's own, thread counts.
+            ("RUST_LOG", "info,n42=debug"),
+            ("RUST_BACKTRACE", "full"),
+            ("HOME", "/home/x"),
+            ("PATH", "/usr/bin:/bin"),
+            ("RAYON_NUM_THREADS", "4"),
+            ("TOKIO_WORKER_THREADS", "4"),
+            ("n42_lowercase", "1"),
+        ]);
+        refuse_env(true, &all_allowed).expect("the allowlist");
+        refuse_overrides(&draft.genesis, &all_allowed, &args(&["node", "--chain", "x.json"])).expect("the allowlist");
+        for (name, value) in [
+            ("N42_SYNC_ANCHOR", "on"),
+            ("N42_SYNC_ANCHOR", "Enforce"),
+            ("N42_SYNC_ANCHOR", " enforce"),
+            ("N42_SYNC_ANCHOR", ""),
+            ("N42_SYNC_ANCHOR", "observe"),
+            ("N42_SETTLEMENT_TAGS", "legacy"),
+            ("N42_SETTLEMENT_TAGS", "SPLIT"),
+            ("N42_SETTLEMENT_TAGS", ""),
+            ("N42_H2_IDENTIFY_PRIVATE", "0"),
+            ("N42_H2_IDENTIFY_PRIVATE", "true"),
+            ("TWIG_NO_SIMD", "0"),
+            ("TWIG_NO_SIMD", "yes"),
+            ("TWIG_NO_SIMD", ""),
+        ] {
+            let err = refuse_env(true, &env(&[(name, value)])).expect_err(name);
+            assert!(err.to_string().contains(name), "{name}={value:?}: {err}");
+            refuse_env(false, &env(&[(name, value)])).expect("off profile 1");
+        }
+    }
+
+    #[test]
+    fn only_the_binarys_own_malloc_conf_passes() {
+        let own = crate::profile1_memory::profile1_malloc_conf();
+        let vars = |value: &str| env(&[(MALLOC_CONF, value)]).with_own_malloc_conf(Some(own.clone()));
+        // What the restarted image sees.
+        refuse_env(true, &vars(&own)).expect("the self-set form");
+        for other in [
+            "narenas:999,background_thread:true",
+            "narenas:8",
+            "prof:true",
+            "thp:always",
+            "",
+            &format!("{own},prof:true"),
+            &format!("{own} "),
+        ] {
+            let err = refuse_env(true, &vars(other)).expect_err(other);
+            assert!(err.to_string().contains(MALLOC_CONF), "{err}");
+            if !other.is_empty() {
+                assert!(!err.to_string().contains(other), "{err}");
+            }
+            refuse_env(false, &vars(other)).expect("off profile 1");
+        }
+        // A binary that sets no MALLOC_CONF (n42-init-snapshot) accepts none.
+        refuse_env(true, &env(&[(MALLOC_CONF, &own)])).expect_err("no own form");
+    }
+
+    #[test]
+    fn n42_profile_is_refused_on_profile_1_before_it_is_applied() {
+        let draft = draft_path();
+        let p1_start = args(&["node", "--chain", draft.to_str().expect("utf-8"), "--http"]);
+        let err = refuse_start(&env(&[("N42_PROFILE", "x22")]), &p1_start).expect_err("x22 on profile 1");
+        assert!(err.to_string().contains("N42_PROFILE"), "{err}");
+        // Off profile 1 the same start passes the gate.
+        refuse_start(&env(&[("N42_PROFILE", "x22")]), &args(&["node", "--chain", "dev"])).expect("off profile 1");
+        refuse_start(&env(&[("N42_PROFILE", "x22")]), &args(&["node"])).expect("no chain");
+        // In process: the gate reads the environment the process holds, as
+        // `main` captures it first thing, before `apply_or_exit` could write a
+        // single knob.
+        // SAFETY: test-only; no other test in this crate reads N42_PROFILE.
+        unsafe { std::env::set_var("N42_PROFILE", "x22") };
+        let captured = ExecEnv::capture();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("N42_PROFILE") };
+        let err = refuse_start(&captured, &p1_start).expect_err("x22 in this process");
+        assert!(matches!(&err, Profile1Error::EnvNotAllowed { name, .. } if name == "N42_PROFILE"), "{err:?}");
+        assert!(!err.to_string().contains("x22"), "{err}");
+    }
+
+    #[test]
+    fn a_forbidden_flag_refuses_on_profile_1_without_its_value() {
         let spec = draft();
         let g = &spec.genesis;
-        for (name, value) in [
-            ("N42_MAX_GOSSIP_MB", "64"),
-            ("N42_FRAME_BLOCKS", "1"),
-            ("N42_VOTE_TRANSPORT", "direct"),
-            ("N42_VOTE_BEFORE_SLOT", "1"),
-            ("N42_VOTE_BEFORE_IMPORT", "true"),
-            ("N42_VOTE_LOG_NOSYNC", "1"),
-            ("N42_BENCH_UNSAFE", "1"),
-            ("N42_INGEST_VERIFY", "leader"),
-            ("N42_FRAME_GATEWAYS", "0xabc"),
-            ("N42_SYNC_ANCHOR", "observe"),
-            ("N42_SYNC_ANCHOR", "off"),
-            ("N42_DEFERRED_DEPTH_K", "2"),
-            ("N42_SETTLEMENT_TAGS", "legacy"),
-            ("N42_ROCKSDB_NOSYNC", "1"),
-            ("RETH_DB_SYNC_MODE", "safe-no-sync"),
-            ("RETH_ENGINE_PERSISTENCE_THRESHOLD", "8"),
-        ] {
-            let err = refuse_overrides(g, env(&[("N42_PROFILE", "x22"), (name, value)]), args(&[])).expect_err(name);
-            assert!(err.to_string().contains(name), "{name}: {err}");
-        }
         for flags in [
             &["node", "--builder.gaslimit", "480000000"][..],
             &["node", "--builder.gaslimit=60000000"],
@@ -1147,44 +1484,49 @@ mod tests {
             &["node", "--engine.memory-block-buffer-target", "6"],
             &["node", "--db.sync-mode", "safe-no-sync"],
             &["node", "--db.sync-mode=utterly-no-sync"],
+            &["node", "--debug.tip", "0xabc"],
+            &["node", "--debug.skip-fcu=4"],
+            &["node", "--debug.terminate"],
+            &["node", "--dev"],
+            &["node", "--auto-mine"],
+            &["node", "--dev.block-time", "4s"],
+            &["node", "--dev.consensus-signer-private-key", SECRET],
+            &["node", "--dev.consensus-signer-private-key=s3cret-VALUE-0xdeadbeef"],
+            &["node", "--dev.migrate-old-chain-data-from-rpc", "http://x"],
+            &["node", "--ethstats", "n:s@host:1"],
+            &["node", "--engine.allow-unwind-canonical-header"],
+            &["node", "--engine.state-root-fallback"],
+            &["node", "--engine.accept-execution-requests-hash=true"],
+            &["node", "--http.api", "eth,net,web3,txpool,debug"],
+            &["node", "--http.api=admin"],
+            &["node", "--http.api", "eth, Trace"],
+            &["node", "--http.api", "all"],
+            &["node", "--ws.api", "eth,debug"],
         ] {
-            let err = refuse_overrides(g, env(&[]), args(flags)).expect_err(flags[flags.len() - 1]);
+            let err = refuse_overrides(g, &env(&[]), &args(flags)).expect_err(flags[flags.len() - 1]);
             let flag = flags.iter().find(|f| f.starts_with("--")).expect("a flag");
             let flag = flag.split('=').next().expect("a name");
-            assert!(err.to_string().contains(flag), "{flags:?}: {err}");
+            let text = err.to_string();
+            assert!(text.contains(flag), "{flags:?}: {text}");
+            assert!(!text.contains(SECRET), "{flags:?} shows its value: {text}");
+            refuse_flags(false, &args(flags)).expect("off profile 1");
         }
     }
 
     #[test]
-    fn local_knobs_stay_allowed_on_profile_1() {
+    fn standard_flags_pass_on_profile_1() {
         let spec = draft();
         refuse_overrides(
             &spec.genesis,
-            env(&[
-                ("N42_PROFILE", "x22"),
-                ("N42_SETTLEMENT_TAGS", "split"),
-                ("N42_VOTE_TRANSPORT", "both"),
-                ("N42_CHECK_BEFORE_SLOT", "1"),
-                ("N42_IMPORT_ONCE", "1"),
-                ("N42_COMPACT_BODY", "1"),
-                ("N42_BLOCK_BY_DESCRIPTION", "1"),
-                ("N42_BODY_ONCE", "1"),
-                ("N42_TAKE_COMPACT", "1"),
-                ("N42_BLOCK_TOPIC_ALWAYS", "1"),
-                ("N42_FOLLOWER_EXEC_GATE", "0"),
-                ("N42_SYNC_ANCHOR", "enforce"),
-                ("N42_FRAME_BLOCKS", "0"),
-                ("N42_BENCH_UNSAFE", ""),
-                ("N42_INGEST_VERIFY", "all"),
-                ("N42_PARALLEL_BUILD", "1"),
-                ("MALLOC_CONF", "thp:always"),
-            ]),
-            args(&[
+            &env(&[]),
+            &args(&[
                 "node", "--chain", "x.json", "--straggler-grace-ms", "0", "--http", "--genesis-extra", "1", "--builder.extradata", "n42",
+                "--http.api", "eth,net,web3,txpool", "--ws.api=eth", "--development-notes", "--devp2p-x", "--debugx",
+                "--engine.state-root-task-timeout", "1s",
                 // AM35: 0 and durable are what profile 1 runs anyway.
                 "--engine.persistence-threshold", "0", "--engine.memory-block-buffer-target=0", "--db.sync-mode", "durable",
             ]),
         )
-        .expect("nothing consensus-visible");
+        .expect("nothing forbidden");
     }
 }

@@ -64,6 +64,7 @@ alloy-rlp.workspace = true
 n42-qmdb-reth.workspace = true
 reth-cli.workspace = true
 url.workspace = true
+tempfile.workspace = true
 
 [features]
 # The assembly Keccak backend for the fleet examples (h2_validator, tx_flood):

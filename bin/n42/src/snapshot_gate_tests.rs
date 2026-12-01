@@ -467,3 +467,91 @@ async fn by_hash_below_the_snapshot_answers_null_never_a_dummy() {
     let genesis: Value = module.call("eth_getBlockByHash", (real_hash(0), false)).await.unwrap();
     assert_eq!(genesis["number"], hex(0));
 }
+
+/// Section 7, logs by block hash: a block below H+1 has no receipts, and
+/// reth would fail on its missing body. `eth_getLogs` answers `[]` without
+/// reaching reth; `eth_newFilter` is pointed at H (receipts stored empty) so
+/// its polls answer `[]`. Unknown hashes and blocks from H+1 go on as sent.
+#[tokio::test]
+async fn logs_by_hash_below_the_snapshot_are_empty() {
+    let gate = gate();
+    for n in [HEADERS_FROM, H - 1, H] {
+        let filter = json!({"blockHash": real_hash(n), "address": "0x0000000000000000000000000000000000000001"});
+        assert_eq!(check(&gate, "eth_getLogs", vec![filter.clone()]).0, Decision::Empty, "getLogs at {n}");
+        let (decision, params) = check(&gate, "eth_newFilter", vec![filter]);
+        assert_eq!(decision, Decision::Forward, "newFilter at {n}");
+        assert_eq!(params[0]["blockHash"], json!(real_hash(H)), "newFilter at {n} points at H");
+        assert_eq!(params[0]["address"], json!("0x0000000000000000000000000000000000000001"));
+    }
+    for hash in [real_hash(H + 1), real_hash(0), B256::ZERO, B256::repeat_byte(0x77)] {
+        let filter = json!({"blockHash": hash});
+        let (decision, params) = check(&gate, "eth_getLogs", vec![filter.clone()]);
+        assert_eq!((decision, params[0].clone()), (Decision::Forward, filter.clone()), "{hash}");
+        let (decision, params) = check(&gate, "eth_newFilter", vec![filter.clone()]);
+        assert_eq!((decision, params[0].clone()), (Decision::Forward, filter), "{hash}");
+    }
+    // Through the module: `[]`, reth's handler never called.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let module = gated_module(Arc::new(gate), &inner_methods(calls.clone()));
+    let logs: Value = module.call("eth_getLogs", [json!({"blockHash": real_hash(H - 1)})]).await.unwrap();
+    assert_eq!((logs, calls.load(Ordering::Relaxed)), (json!([]), 0));
+}
+
+/// Section 7, named parameters: a gated method called with a JSON object
+/// would carry its block past the gate. On a snapshot node it is refused
+/// (-32602) before reth's handler runs; a genesis-synced node forwards it.
+#[tokio::test]
+async fn named_parameters_never_pass_the_gate() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let module = gated_module(Arc::new(gate()), &inner_methods(calls.clone()));
+    let mut named = jsonrpsee::core::params::ObjectParams::new();
+    named.insert("block", hex(5)).unwrap();
+    named.insert("full", false).unwrap();
+    for method in ["eth_getBlockByNumber", "eth_getHeaderByNumber", "debug_getRawHeader", "eth_getBalance", "eth_getLogs"] {
+        let err = module.call::<_, Value>(method, named.clone()).await.unwrap_err();
+        let MethodsError::JsonRpc(err) = err else { panic!("{method}: {err:?}") };
+        assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE, "{method}");
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "no named call reached a handler");
+    let genesis = Arc::new(SnapshotGate::new(Arc::new(FakeChain::genesis_synced()), None));
+    let module = gated_module(genesis, &inner_methods(calls.clone()));
+    let out: Value = module.call("eth_getBlockByNumber", named).await.unwrap();
+    assert_eq!(out, json!({"echo": {"block": "0x5", "full": false}}));
+}
+
+/// Section 7, transactions by hash: they are not in the gate's table, and
+/// need not be. A snapshot datadir holds no transaction and no receipt below
+/// H+1, so reth finds none: `eth_getTransactionByHash` and
+/// `eth_getTransactionReceipt` answer `null`, and `debug_traceTransaction`
+/// answers reth's unknown-transaction error (-32000 "transaction not found",
+/// `EthApiError::TracingTransactionNotFound`), as for any unknown hash.
+#[test]
+fn transactions_below_the_snapshot_are_unknown() {
+    use reth_provider::{
+        test_utils::create_test_provider_factory, BlockBodyIndicesProvider, DatabaseProviderFactory,
+        ReceiptProvider, TransactionsProvider,
+    };
+    for method in ["eth_getTransactionByHash", "eth_getTransactionReceipt", "debug_traceTransaction"] {
+        assert!(rule(method).is_none(), "{method} reaches reth unchanged");
+    }
+    let factory = create_test_provider_factory();
+    reth_db_common::init::init_genesis(&factory).unwrap();
+    let head = 300u64;
+    let sealed = reth_primitives_traits::SealedHeader::seal_slow(alloy_consensus::Header { number: head, ..Default::default() });
+    {
+        let provider_rw = factory.database_provider_rw().unwrap();
+        reth_cli_commands::init_state::without_evm::setup_without_evm(&provider_rw, sealed, |number| {
+            alloy_consensus::Header { number, ..Default::default() }
+        })
+        .unwrap();
+        reth_provider::StaticFileWriter::commit(&reth_provider::StaticFileProviderFactory::static_file_provider(&provider_rw)).unwrap();
+        reth_provider::DBProvider::commit(provider_rw).unwrap();
+    }
+    let provider = factory.provider().unwrap();
+    assert_eq!(provider.transaction_by_id(0).unwrap(), None, "no transaction is stored at all");
+    for hash in [B256::ZERO, B256::repeat_byte(0x55)] {
+        assert_eq!(provider.transaction_by_hash(hash).unwrap(), None);
+        assert_eq!(provider.receipt_by_hash(hash).unwrap(), None);
+    }
+    assert_eq!(provider.block_body_indices(head).unwrap().map(|b| b.tx_count), Some(0), "H's body is empty");
+}

@@ -80,13 +80,27 @@ fn parse_history_mode(raw: &str) -> Result<n42_qmdb_reth::history::HistoryMode, 
 
 #[allow(clippy::iter_with_drain)] // the batch buffer is reused, so it is drained rather than consumed
 fn main() {
+    // Profile 1 checks the environment this process was exec'd with, before
+    // this binary writes anything into it (`N42_PROFILE`'s knobs, the memory
+    // defaults, RUST_BACKTRACE, RAYON_NUM_THREADS) or restarts itself for the
+    // allocator: captured first. The restarted image sees the MALLOC_CONF it
+    // set itself, which is the one form the check accepts.
+    let exec_env = n42_qmdb_reth::profile1::ExecEnv::capture()
+        .with_own_malloc_conf(Some(n42_qmdb_reth::profile1_memory::profile1_malloc_conf()));
+    let process_args = n42::profile1_memory::process_args();
+    // On a profile-1 genesis (`--chain` names one) the environment allowlist
+    // and the flag rules hold before anything is applied: `N42_PROFILE` is
+    // refused here, never applied. Checked again on the parsed chain below.
+    if let Err(err) = n42_qmdb_reth::profile1::refuse_start(&exec_env, &process_args) {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
     // Profile 1 sizes the allocator, its thread pools and caches for
     // 8-second blocks (docs/P1_MEMORY.md). jemalloc reads its options before
     // `main`, so a member started without them restarts itself once with
     // them in MALLOC_CONF (same pid and arguments), before anything else
     // runs. A flag or variable the operator set wins; `N42_P1_MEMORY=0`
     // turns all of it off; a chain without `n42Profile` is untouched.
-    let process_args = n42::profile1_memory::process_args();
     let p1_memory = n42_qmdb_reth::profile1_memory::MemoryDefaults::for_args(&process_args);
     if let Some(defaults) = &p1_memory
         && let Some(err) = n42_qmdb_reth::profile1_memory::reexec_with_malloc_conf(defaults)
@@ -187,7 +201,7 @@ fn main() {
     // change one refuses the start (every command with a chain: `node`,
     // `init`, ...); the block size bound is the genesis's `maxBlockBytes`.
     if let Some(spec) = cli.command.chain_spec() {
-        if let Err(err) = n42_qmdb_reth::profile1::refuse_process_overrides(&spec.genesis) {
+        if let Err(err) = n42_qmdb_reth::profile1::refuse_process_overrides(&spec.genesis, &exec_env) {
             eprintln!("error: {err}");
             std::process::exit(2);
         }

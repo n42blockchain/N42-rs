@@ -12,7 +12,7 @@
 //! set it is final for this datadir (no later round runs). A reply that fails
 //! a forged check (1, 3, 4) counts against the peer with the weight of one
 //! gossip Reject; this build keeps that as a per-peer penalty count (logged,
-//! [`ViewReports::penalty`]), since its GossipSub runs without peer scoring.
+//! [`ViewReports::penalty`]), since its `GossipSub` runs without peer scoring.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -34,6 +34,8 @@ pub struct ViewReports {
     penalties: HashMap<PeerId, u32>,
     /// The completed round, once there is one.
     outcome: Option<W0Outcome>,
+    /// When the V14-3 cache's counters were last logged, and what they read.
+    cache_logged: Option<(Instant, n42_h2_consensus::protocol::failed_aggregate::FailedAggregateStats)>,
 }
 
 #[derive(Debug)]
@@ -46,7 +48,7 @@ struct Collecting {
 
 impl ViewReports {
     /// Serves reports (Profile 1).
-    pub fn serve(&mut self) {
+    pub const fn serve(&mut self) {
         self.serve = true;
     }
 
@@ -168,5 +170,20 @@ impl ViewReports {
             }
         }
     }
-}
 
+    /// Logs the V14-3 failed-aggregate cache's counters every 30 s when they
+    /// moved: what the checks decided (valid / invalid), how many of the
+    /// invalid ones a hit decided, and the BLS checks actually run. Two runs,
+    /// one with `N42_FAILED_AGGREGATE_CACHE=off`, compare on these.
+    pub fn log_cache_stats(&mut self, now: Instant) {
+        if self.cache_logged.is_some_and(|(at, _)| now.duration_since(at) < std::time::Duration::from_secs(30)) {
+            return;
+        }
+        let stats = n42_h2_consensus::protocol::failed_aggregate::stats();
+        if self.cache_logged.is_none_or(|(_, last)| last != stats) {
+            info!(target: "n42.h2.node", valid = stats.valid, invalid = stats.invalid, hits = stats.hits,
+                bls_checks = stats.bls_checks, enabled = stats.enabled, "failed-aggregate cache (V14-3)");
+        }
+        self.cache_logged = Some((now, stats));
+    }
+}

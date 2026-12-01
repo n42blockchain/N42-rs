@@ -3428,6 +3428,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             _ => "transport_other",
         };
         let answer = self.handle_transport_event_inner(event);
+        self.view_reports.log_cache_stats(at);
         self.loop_spend.note(kind, at);
         answer
     }

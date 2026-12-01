@@ -109,6 +109,9 @@ pub struct MockBehaviour {
     /// (`import_range`, each block as `new_payload` would take it); `false`
     /// answers `None`, as a stock one does.
     pub range_imports: bool,
+    /// What `lowest_available_block` answers (H+1 of a snapshot-initialised
+    /// layer; 0 by default).
+    pub lowest_available: u64,
 }
 
 impl Default for MockBehaviour {
@@ -132,6 +135,7 @@ impl Default for MockBehaviour {
             check_refused: false,
             bulk_ranges: false,
             range_imports: false,
+            lowest_available: 0,
         }
     }
 }
@@ -518,6 +522,10 @@ impl ExecutionLayer for MockExecutionLayer {
             }
         }
         Ok(Some(out))
+    }
+
+    async fn lowest_available_block(&self) -> Result<u64, ElError> {
+        Ok(self.behaviour.lock().expect("mock behaviour lock").lowest_available)
     }
 
     async fn blocks_by_range(&self, start: u64, count: u64, max_bytes: usize) -> Result<Option<Vec<ChainBlock>>, ElError> {

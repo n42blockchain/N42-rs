@@ -59,6 +59,8 @@ pub mod road_runtime;
 pub mod rpc_defaults;
 pub mod snapshot_anchor;
 pub mod snapshot_bundle;
+/// CP1 section 7: no history below the snapshot (`n42_lowestAvailableBlock`, the -32010 gate).
+pub mod snapshot_gate;
 pub mod stacks;
 pub mod trace_cache;
 

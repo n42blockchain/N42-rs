@@ -584,3 +584,23 @@ async fn chain_lookups_come_back_as_consensus_types() {
     assert_eq!(recorder.params(0), vec![json!("0x7"), json!(true)]);
     assert_eq!(recorder.params(1), vec![json!(hash), json!(true)]);
 }
+
+/// CP1 section 7: the serve floor is `n42_lowestAvailableBlock`'s `number`,
+/// asked once and kept; a layer without the method holds its whole chain;
+/// a transport error is not taken as an answer.
+#[tokio::test]
+async fn the_lowest_available_block_is_asked_once_and_kept() {
+    let recorder = Recorder::with_answers(vec![
+        Err(-32000),
+        Ok(json!({"number": "0x3e9", "hash": B256::repeat_byte(7), "stateFrom": "0x3e8", "headersFrom": "0x2e9"})),
+    ]);
+    let client = EngineApiClient::new(SharedRecorder(recorder.clone()));
+    assert!(client.lowest_available_block().await.is_err(), "an error is not a floor");
+    assert_eq!(client.lowest_available_block().await.unwrap(), 1001);
+    assert_eq!(client.lowest_available_block().await.unwrap(), 1001);
+    assert_eq!(recorder.methods(), vec!["n42_lowestAvailableBlock", "n42_lowestAvailableBlock"], "kept after the answer");
+
+    let stock = Recorder::with_answers(vec![Err(-32601)]);
+    let client = EngineApiClient::new(SharedRecorder(stock));
+    assert_eq!(client.lowest_available_block().await.unwrap(), 0, "no method: the whole chain");
+}

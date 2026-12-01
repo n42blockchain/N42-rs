@@ -269,22 +269,33 @@ block transactions before the vote against the **parent** state: nonces run on f
   balance at the second's parent (>= W). LH-large (value 2 x 250,000 x fee, W = 3 x 250,000 x fee): after the first the
   balance is under W, so the second can **never** be included: held, judged after `--held-blocks` (12) blocks; the
   check wants no receipt and nonce 1 on every RPC.
-- **L7, EIP-7702 senders** (last, up to `--sender-reps` 3 rounds of five): the run EOA sponsors one type-4 tx
-  delegating five fresh EOAs to a small contract (CHILD_RT); each EOA's code becomes `0xef0100 || target`, and its
-  nonce 1. Then each sends a plain transfer, one per new head, so consecutive leaders see a sender with code; rounds
-  repeat until every client led a block holding such a transfer. Pass: every transfer included, status 1; every member
-  votes for those blocks and no proposal is refused; six RPCs agree (code, nonce, balance of every delegated EOA).
-  Votes: no client exposes per-block vote counts over RPC; `mxevm-votes.py` reads every rs member's log for its
-  Round-1 ("sending vote to leader") and commit vote on each such block, and an rs leader's `votes=R1+R2` line (the
-  leader proceeds at quorum, so a fifth vote is not in that figure); gov5 and n42-26 report their members' votes
-  (handoff). **Predicted finding**: gov5 9d2c521a refuses any sender with code in its pre-vote includability check
-  (`internal/deferred_includable.go:357-361`, EIP-3607 without the EIP-7702 delegation exemption), and n42-26 ports it
-  (`deferred_check.rs:359` and `:495`); rs checks nonce and balance only. A block holding a delegated sender's
-  transfer would then get only the rs votes (2 of 5, quorum 4) in the mixed layout: no QC, the view times out. To keep
-  that from poisoning the rest of the round, the first transfer is a probe: if it is not included within
-  `--l7-probe-wait` (120 s), the loader records the finding (with the leaders meanwhile), clears the five delegations
-  (a type-4 tx authorising the zero address at nonce 1, which makes the stuck transfer's nonce stale so every pool drops
-  it) and ends L7; the check then wants the probe never included and the EOA's nonce 2 on every RPC.
+- **LA, an authority that also sends** (2 reps): fresh B sends a type-4 tx carrying fresh A's authorization, and A
+  sends a transfer, both submitted together through the same RPC. Ruling: a block where a recovered 7702 authority is
+  also a sender of any tx is refused (self-sponsored included), so **the two are never in the same block**, and both
+  are included. Design: A's authorization delegates to the **zero address** at **nonce 1**. The zero-address target keeps
+  A code-free (it clears a delegation and only bumps the nonce), so the code-bearing-sender rule never blocks A's own
+  transfer and the pair's only conflict is the authority rule. Nonce 1 is valid once A's transfer (nonce 0) is in: A
+  first, then B in a later block applies it (A's nonce ends at 2); B first leaves it stale, skipped while the tx stays
+  valid (A's nonce ends at 1). Either order passes; the same block never does. The check also wants A's code empty.
+- **L7, EIP-7702 senders** (last; one round of five). Ruling: a code-bearing sender, the delegation designator
+  included, is refused, and every builder skips it. The run EOA relays one type-4 tx delegating five fresh EOAs to a
+  small contract (CHILD_RT): relayed, not self-sponsored. Each EOA's code becomes `0xef0100 || target` and its nonce 1.
+  Each then sends a transfer, one per new head, through the RPCs in turn, and the loader waits (`--l7-wait-blocks`, 5)
+  until every client has led a block while they are pending. **Pass: no leader includes any of them** (one included is
+  a FAIL: a builder without the rule), **no proposal is refused and no vote is missing** in that window (a FAIL too),
+  every client led there; each pool's answer is recorded (admitted or the refusal). Votes: no client exposes per-block
+  vote counts over RPC; `mxevm-votes.py` reads every rs member's Round-1 ("sending vote to leader") and commit vote for
+  every block of the window, and an rs leader's `votes=R1+R2` (the leader proceeds at quorum, so a fifth vote is not in
+  that figure); gov5 and n42-26 report their members' votes (handoff). At the end the run EOA clears the five
+  delegations (authorizations to the zero address at each EOA's current nonce): a pending transfer (nonce 1) goes stale
+  and leaves every pool; the check wants it never included, the EOA's nonce 2 and its code empty on every RPC.
+  Before the rulings, gov5 9d2c521a already refused senders with code in its pre-vote check
+  (`internal/deferred_includable.go:357-361`) and n42-26 ported it (`deferred_check.rs:359/495`); rs's
+  `check_senders` checked nonce and balance only, so an rs builder must now skip such senders for L7 to pass.
+
+Leg-A time (8 s blocks, TA+2m..TA+13m, ~80 blocks; the sets take ~25): the ladder ~24 blocks with `--pack-reps` 3,
+the sender groups ~35 with `--ls-reps` 2, `--auth-reps` 2, `--held-blocks` 4, `--l7-wait-blocks` 5 (the runner's
+defaults, env `MXE_PACK_REPS`, `MXE_LS_REPS`, `MXE_AUTH_REPS`, `MXE_HELD_BLOCKS`, `MXE_L7_WAIT`).
 
 ## 6. Checks and pass rule
 
@@ -315,11 +326,12 @@ Leg A (`mx-evm-check.py`, six RPCs, every value against the first RPC and agains
   deferred execution), on every RPC; exact for blocks of designed txs only, a lower bound otherwise;
 - LP: at most two of a group per block, all included as designed, every client led a block while a group was pending;
 - LT: no receipt and nonce 0 on every RPC (admission answers printed; a difference is a FINDING, not a failure);
-- sender groups: LS B in a later block than A; LH never both in one block, LH-small's second later with its parent
-  balance >= W, LH-large's second held (no receipt, nonce 1 on every RPC); L7 every delegated EOA's code
-  `0xef0100 || target` on every RPC, every transfer included, every client led such a block, every rs member voted on
-  each (`mxevm-votes.py`; gov5 and n42-26 report theirs), or, if the probe stuck, the recorded finding and the probe
-  never included (nonce 2) on every RPC;
+- sender groups (provisional rulings): LS B in a later block than A; LH never both in one block, LH-small's second
+  later with its parent balance >= W, LH-large's second held (no receipt, nonce 1 on every RPC); LA B's type-4 and A's
+  transfer never in one block, both included, A code-free; L7 every delegated EOA's code `0xef0100 || target`, **none
+  of their transfers included** while every client led, every rs member voted on every block of the window
+  (`mxevm-votes.py`; gov5 and n42-26 report theirs), then the delegations cleared and the transfers never included
+  (nonce 2, empty code) on every RPC;
 - **re-org-free**: receipts and logs fetched twice, >= 100 blocks apart (after leg B), identical.
 
 Leg B (`mxevm-legb.py`): **J bound (n42-58): the first new commit comes at most 3 base timeouts after the last
@@ -367,16 +379,17 @@ split and fails the leg. **Grep your logs for refused proposals, includability r
 packing window** (the runner posts it as UTC times and block ranges in `mxevm.out`, "A packing window") and report the
 count; it must be 0 (a builder skip of the fifth create or of the LT transfer is expected and is not a refusal).
 
-**Then the sender groups** (section 5; the runner posts the window as "A sender window" in `mxevm.out` with the
-blocks). LS: a freshly funded account spends right after its funding: when you lead, do not put the spend in the
-funding's block (its parent balance is zero); include it later. LH: a sender holding 1.5x one transfer's worst case
-sends two: never both in one block; the large-value one never. L7: five EOAs get an EIP-7702 delegation, then each
-sends a plain transfer. **For every block in the window, report your members' votes (Round 1 and commit) and any
-includability refusal or withheld vote; in particular for each block holding a delegated sender's transfer.** Your
-pre-vote check refuses any sender with code (gov5 `internal/deferred_includable.go:357-361`, n42-26
-`deferred_check.rs:359/495`), and a delegated EOA has code, so we expect you to withhold those votes; the loader
-then defuses the probe after 120 s. Report what your check did, and whether your pool admitted the delegated EOAs'
-transfers and B's spend before its funding (the loader records each RPC's answer).
+**Then the sender groups** (section 5; provisional includability rulings, final after gov5's soundness analysis:
+a code-bearing sender, the 7702 delegation designator included, is refused and every builder skips it; a block where a
+recovered 7702 authority also sends a tx is refused, self-sponsored included; balance is the parent's only). The
+runner posts the window as "A sender window" in `mxevm.out`. LS: a freshly funded account spends right after its
+funding: never in the funding's block. LH: a sender holding 1.5x one transfer's worst case sends two: never both in
+one block; the large-value one never. LA: B's type-4 tx carries A's authorization (to the zero address) while A sends a
+transfer: never in one block. L7: five EOAs get a relayed EIP-7702 delegation and each sends a transfer: **your builder
+must never include them**, and no proposal may be refused or vote withheld over them. **Report, for every block in
+the window: your members' votes (Round 1 and commit), any includability refusal or withheld vote, and any builder
+skip; and your RPC's answer to the delegated EOAs' transfers, B's spend before its funding and the LA pair** (the loader
+records each answer too).
 
 **gov5** (binary `GOV5_BIN`, commit `GOV5_COMMIT`):
 1. Before T0: check the sha256 of genesis-mxevm-c.json and -ab.json and their hashes against `handoff-peers.txt`.

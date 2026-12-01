@@ -20,10 +20,11 @@
 #              coordinator's 8 rungs (gov5's PUSH3 n PUSH0 RETURN), LX 4 extra rungs, LT a 1,000,000,000-gas transfer
 #              through every RPC (admission answers recorded, never included), LP five 64 KiB creates at 200M
 #              pending together, repeated until every client led a block meanwhile (at most 2 per block);
-#              then the sender groups (mx-evm-load.py --senders, tag <round>-senders): L7 five EOAs delegated by one
-#              EIP-7702 tx then each sends a transfer, one per head, until every client led such a block; LS A funds a
-#              fresh B and B spends right after (B must land later); LH two transfers from a sender funded for 1.5x the
-#              worst case (never both in a block; the large-value one is held); mxevm-votes.py reads the rs votes;
+#              then the sender groups (mx-evm-load.py --senders, tag <round>-senders; provisional rulings): LS A funds
+#              a fresh B and B spends right after (B lands later); LH two transfers from a sender funded for 1.5x the
+#              worst case (never both in a block; the large-value one held); LA B's type-4 with A's authorization and
+#              A's transfer together (never one block); L7 five relayed-delegated EOAs each send a transfer: never
+#              included while every client leads, then the delegations are cleared; mxevm-votes.py reads the rs votes;
 #              then mx-evm-check.py on every RPC (saved: snap 1)
 #   TA+13m     every client stops its members (SIGTERM); TA+14m restarts them WITHOUT any fallback env
 #   TA+16m     leg B case S1: X1 = rs 1, X2 = gov5 0, X3 = n42-26 3   (mxevm-legb.py: kills at S+0/60/200,
@@ -139,7 +140,7 @@ log "A: $(python3 -I $D/mx-evm-check.py $MANS --rpc http://127.0.0.1:$MY $GCL --
 SENDS=""; for i in 1 0 3 2 4; do SENDS="$SENDS --send-rpc http://127.0.0.1:$((20140 + OFF + i))"; done
 [ "$FOL" = 1 ] && SENDS="$SENDS --send-rpc http://127.0.0.1:$MXE_FOLLOWER_RPC"
 LT0=$(date -u +%FT%TZ); log "A: deployment size ladder + packing + never-includable (EOA tag $ROUND-ladder) through rs 1, gov5 0, n42-26 3, ... in turn, heights $(hall)"
-timeout 600 python3 -I $D/mx-evm-load.py --ladder --rpc http://127.0.0.1:$MY $SENDS $GCL --pack-reps ${MXE_PACK_REPS:-6} \
+timeout 600 python3 -I $D/mx-evm-load.py --ladder --rpc http://127.0.0.1:$MY $SENDS $GCL --pack-reps ${MXE_PACK_REPS:-3} \
   --tag $ROUND-ladder --manifest $RD/evm-manifest-ladder.json > $RD/evm-load-ladder.out 2>&1 \
   || stop_round "leg A: the deployment size ladder failed: $(/usr/bin/tail -n 1 $RD/evm-load-ladder.out)"
 LT1=$(date -u +%FT%TZ)
@@ -150,18 +151,19 @@ log "A packing window: $LT0 .. $LT1 UTC, blocks $PW (handoff: gov5 and n42-26 gr
 PE=$(rs_errs $RD/ab); log "A rs refusal/panic lines so far (packing window included): $(echo -n "$PE" | /usr/bin/grep -c .)"
 MANS="$MANS $RD/evm-manifest-ladder.json"
 ST0=$(date -u +%FT%TZ); log "A: sender groups L7 (EIP-7702 senders), LS (fund-spend), LH (1.5x worst case) (EOA tag $ROUND-senders) through the RPCs in turn, heights $(hall)"
-timeout 900 python3 -I $D/mx-evm-load.py --senders --rpc http://127.0.0.1:$MY $SENDS $GCL --sender-reps ${MXE_SENDER_REPS:-3} \
+timeout 900 python3 -I $D/mx-evm-load.py --senders --rpc http://127.0.0.1:$MY $SENDS $GCL --ls-reps ${MXE_LS_REPS:-2} --auth-reps ${MXE_AUTH_REPS:-2} \
+  --held-blocks ${MXE_HELD_BLOCKS:-4} --l7-wait-blocks ${MXE_L7_WAIT:-5} \
   --tag $ROUND-senders --manifest $RD/evm-manifest-senders.json > $RD/evm-load-senders.out 2>&1; SRC=$?
 ST1=$(date -u +%FT%TZ)
 log "A senders: $(/usr/bin/tail -n 1 $RD/evm-load-senders.out | cut -c1-200)"
 /usr/bin/grep -a '  ok  L\|  BAD ' $RD/evm-load-senders.out | /usr/bin/grep -av ' status [01] (designed' | cut -c1-220
-SW=$(python3 -c "import json;m=json.load(open('$RD/evm-manifest-senders.json'));s=m['senders'];print('L7 blocks', sorted({e.get('block') or 0 for e in s['l7']}), 'stuck', s.get('l7_stuck'), 'LS', [(e['block_a'], e['block_b']) for e in s['ls']], 'LH', [(e['kind'], e.get('block_1'), e.get('block_2', 'held')) for e in s['lh']])" 2>&1)
+SW=$(python3 -c "import json;m=json.load(open('$RD/evm-manifest-senders.json'));s=m['senders'];w=[x['block'] for x in s['l7_window']];print('L7 pending window', min(w), '..', max(w), 'LA', [(e['block_b'], e['block_a']) for e in s['la']], 'LS', [(e['block_a'], e['block_b']) for e in s['ls']], 'LH', [(e['kind'], e.get('block_1'), e.get('block_2', 'held')) for e in s['lh']])" 2>&1)
 log "A sender window: $ST0 .. $ST1 UTC, $SW (handoff: gov5 and n42-26 grep their logs for refused proposals and withheld or missed votes on these blocks)"
 python3 -I $D/mxevm-votes.py $RD/evm-manifest-senders.json $RD/ab --rs "$(echo $RSM | tr ' ' ',')" > $RD/evm-votes.out 2>&1; VRC=$?
 /usr/bin/grep -a '^mxevm-votes' $RD/evm-votes.out; /usr/bin/grep -a '^  ' $RD/evm-votes.out | head -20 | cut -c1-220
-/usr/bin/grep -a 'L7 FINDING' $RD/evm-load-senders.out | cut -c1-400
+/usr/bin/grep -a ' L7: \| LA ' $RD/evm-load-senders.out | cut -c1-400
 [ "$SRC" = 0 ] || stop_round "leg A: the sender groups failed: $(/usr/bin/tail -n 1 $RD/evm-load-senders.out | cut -c1-200)"
-[ "$VRC" = 0 ] || stop_round "leg A: an rs member did not vote on a block holding a 7702 sender's transfer"
+[ "$VRC" = 0 ] || stop_round "leg A: an rs member missed a vote on a block led while 7702 senders' transfers were pending"
 MANS="$MANS $RD/evm-manifest-senders.json"
 [ "$MXE_ALLRS" = 1 ] && log "A: all-rs dry run: client labels are the mixed layout's slots (0 gov5, 1-2 rs, 3-4 n42-26); every member is rs"
 sleep 20; log "A check 1 (every RPC), heights $(hall)"

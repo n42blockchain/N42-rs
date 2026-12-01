@@ -146,6 +146,64 @@ fn a_tombstoned_snapshot_restored_in_file_mode_reopens_in_file_mode() {
     assert_eq!(source_root, target_root);
 }
 
+/// The streamed import (CP1): a tombstoned `0x03` export and the kind-3
+/// fixture, imported in one pass straight into the node's entry file, give
+/// the node [`QmdbNodeState::initialize_from_portable`] gives: the same
+/// root, the same re-export, a reopen at the head, and the same next root.
+/// A wrong expected root is refused.
+#[test]
+fn a_streamed_import_starts_the_node_the_decoded_import_starts() {
+    use n42_twig_core::qmdb_compat::{import_portable_stream, PortableFormat};
+    let (source, chain, _, head, root) = node_at("stream-source", false, 3);
+    let bytes = source.portable_export_as(1143, chain.genesis_hash(), Some(PortableFormat::V2)).expect("export");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../twig-core/testdata/portable_v2");
+    let kind3 = std::fs::read(fixtures.join("v2.bin")).expect("v2.bin");
+    let kind3_root = std::fs::read_to_string(fixtures.join("root.hex")).expect("root.hex");
+    let kind3_root = B256::from_slice(&alloy_primitives::hex::decode(kind3_root.trim()).expect("hex"));
+    let cases = [
+        ("tomb", bytes, chain.genesis_hash(), (3, head), root),
+        ("kind3", kind3, B256::repeat_byte(0x11), (42, B256::repeat_byte(0x22)), kind3_root),
+    ];
+    for (name, bytes, genesis, at, root) in cases {
+        let decoded_dir = scratch(&format!("stream-decoded-{name}"));
+        let decoded = QmdbNodeState::new_with_entry_file(chain.clone(), &decoded_dir, true);
+        decoded.initialize_from_portable(&bytes, 1143, genesis, at, root).expect("decoded import");
+
+        let dir = scratch(&format!("stream-target-{name}"));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let node = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+        let stream = || {
+            import_portable_stream(bytes.as_slice(), 1143, &genesis.0, Some(&node.entry_file_path()), |_, _| {})
+                .expect("streamed import")
+        };
+        // A wrong root, or entries outside the node's entry file, are refused
+        // before anything is filed.
+        assert!(node.initialize_from_imported_tree(stream().tree, at, B256::repeat_byte(9)).is_err(), "{name}");
+        let elsewhere = import_portable_stream(bytes.as_slice(), 1143, &genesis.0, Some(&dir.join("other.log")), |_, _| {})
+            .expect("import");
+        assert!(node.initialize_from_imported_tree(elsewhere.tree, at, root).is_err(), "{name}");
+        assert!(!node.ckpt_path().exists(), "{name}: nothing filed");
+        let import = stream();
+        assert_eq!((import.verification.block_number, B256::from(import.verification.block_hash)), at);
+        node.initialize_from_imported_tree(import.tree, at, root).expect("adopt");
+        assert_eq!(node.state_root(), root, "{name}");
+        assert_eq!(
+            node.portable_export(1143, genesis).expect("export"),
+            decoded.portable_export(1143, genesis).expect("export"),
+            "{name}"
+        );
+        drop(node);
+        let reopened = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+        reopened.initialize(at).expect("reopen");
+        assert_eq!(reopened.state_root(), root, "{name}");
+        let (_, streamed_next) = advance(&reopened, at.0 + 1, at.1);
+        let (_, decoded_next) = advance(&decoded, at.0 + 1, at.1);
+        assert_eq!(streamed_next, decoded_next, "{name}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&decoded_dir);
+    }
+}
+
 /// The cross-client kind-3 fixture (`n42-twig-core` `testdata/portable_v2/v2.bin`,
 /// its twig 0 a whole dead twig carried as its leaf root): a node with the
 /// entry file starts from it, reads its live keys, re-exports it byte for

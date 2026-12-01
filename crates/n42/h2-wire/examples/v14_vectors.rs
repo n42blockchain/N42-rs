@@ -4,10 +4,13 @@
 //! Generator for the test vectors of `docs/V14_SPEC_DRAFT.md` (DRAFT, v1.4).
 //!
 //! Every byte the draft quotes is produced here by the real codec
-//! (`encode_h2_qc`, `encode_message`, the H2-v4 signing domains) and blst
-//! (gov5's POP ciphersuite, `sign_h2_v4`). Nothing in this file is normative:
-//! where it disagrees with the draft's text, the text wins and this file has a
-//! bug. Regenerate with
+//! (`encode_h2_qc`, `decode_h2_qc`, `encode_message`, the H2-v4 signing
+//! domains) and blst (gov5's POP ciphersuite, `sign_h2_v4`). The view-report
+//! and ProposalV2 encoders, the view-report decoder and the requester's
+//! acceptance check below are reference code for the draft, run here so every
+//! accept / refuse result in the JSON is computed, not asserted. Nothing in
+//! this file is normative: where it disagrees with the draft's text, the text
+//! wins and this file has a bug. Regenerate with
 //!
 //! ```text
 //! cargo run -p n42-h2-wire --example v14_vectors
@@ -15,13 +18,15 @@
 //!
 //! Output is one JSON object on stdout.
 
+#![recursion_limit = "512"]
+
 use alloy_primitives::{B256, keccak256};
 use n42_h2_primitives::{BlsPublicKey, BlsSecretKey, BlsSignature, bls::AggregateSignature};
 use n42_h2_wire::{
-    H2V4ChainIdentity,
+    H2V4ChainIdentity, commit_signing_message,
     h2_wire::{
-        H2Message, H2NewView, H2Proposal, H2QuorumCertificate, H2TimeoutCertificate, encode_h2_qc,
-        encode_message,
+        H2Message, H2NewView, H2Proposal, H2QuorumCertificate, H2TimeoutCertificate, decode_h2_qc,
+        encode_h2_qc, encode_message,
     },
     proposal_signing_message, timeout_signing_message, vote_signing_message,
 };
@@ -33,6 +38,25 @@ const QUORUM: usize = 3;
 /// v1.4 phase bytes, continuing gov5's `h2V4Proposal..h2V4NewView` (1..5).
 const PHASE_PROPOSAL_V2: u8 = 6;
 const PHASE_VIEW_REPORT: u8 = 7;
+
+/// The view report's tag (renamed from AM43's "N42P1VIEW": the protocol runs on
+/// every profile).
+const VIEW_REPORT_TAG: &[u8; 10] = b"N42VIEWRPT";
+
+/// Kind byte of the Profile-2 ProposalV2 message (kinds 1-7 are v1.3).
+const KIND_PROPOSAL_V2: u8 = 8;
+
+/// Certificate kinds of a view report.
+const KIND_QC_VOTE: u8 = 1;
+const KIND_QC_COMMIT: u8 = 2;
+const KIND_TC: u8 = 3;
+
+/// Response body: version, member, v_m, kind, changes_hash, cert_len, then the
+/// certificate and the signature.
+const REPORT_FIXED: usize = 1 + 4 + 8 + 1 + 32 + 4 + 96;
+
+/// Validator cap of the H2 codec (`MAX_VALIDATORS`).
+const MAX_VALIDATORS: usize = 4096;
 
 fn identity() -> H2V4ChainIdentity {
     H2V4ChainIdentity {
@@ -63,31 +87,56 @@ fn base(phase: u8, view: u64) -> Vec<u8> {
 }
 
 /// gov5 bitmap: u16 LE validator count, then LSB-first bits.
-fn bitmap(signers: &[usize]) -> Vec<u8> {
-    let mut out = (N as u16).to_le_bytes().to_vec();
-    out.resize(2 + N.div_ceil(8), 0);
+fn bitmap_n(n: usize, signers: &[usize]) -> Vec<u8> {
+    let mut out = (n as u16).to_le_bytes().to_vec();
+    out.resize(2 + n.div_ceil(8), 0);
     for &i in signers {
         out[2 + i / 8] |= 1 << (i % 8);
     }
     out
 }
 
-fn signers_of(bitmap: &[u8]) -> Vec<usize> {
-    (0..N)
-        .filter(|i| bitmap[2 + i / 8] & (1 << (i % 8)) != 0)
-        .collect()
+fn bitmap(signers: &[usize]) -> Vec<u8> {
+    bitmap_n(N, signers)
 }
 
-/// A Round-1 (Vote-domain) QC on `(view, hash)` signed by `signers`; the
-/// aggregate is over `signed_hash`, which differs from `hash` for a forged QC.
-fn qc(
+fn signers_of(bitmap: &[u8]) -> Option<Vec<usize>> {
+    if bitmap.len() != 2 + N.div_ceil(8) || u16::from_le_bytes([bitmap[0], bitmap[1]]) as usize != N
+    {
+        return None;
+    }
+    Some(
+        (0..N)
+            .filter(|i| bitmap[2 + i / 8] & (1 << (i % 8)) != 0)
+            .collect(),
+    )
+}
+
+/// The domain a QC's aggregate is over.
+#[derive(Clone, Copy)]
+enum Domain {
+    Vote,
+    Commit(B256),
+}
+
+fn qc_message(domain: Domain, view: u64, hash: B256) -> Vec<u8> {
+    match domain {
+        Domain::Vote => vote_signing_message(identity(), view, hash).to_vec(),
+        Domain::Commit(changes) => commit_signing_message(identity(), view, hash, changes).to_vec(),
+    }
+}
+
+/// A QC on `(view, hash)` signed by `signers` in `domain`; the aggregate is
+/// over `signed_hash`, which differs from `hash` for a forged QC.
+fn qc_in(
     keys: &[BlsSecretKey],
+    domain: Domain,
     view: u64,
     hash: B256,
     signed_hash: B256,
     signers: &[usize],
 ) -> H2QuorumCertificate {
-    let msg = vote_signing_message(identity(), view, signed_hash);
+    let msg = qc_message(domain, view, signed_hash);
     let sigs: Vec<BlsSignature> = signers.iter().map(|&i| keys[i].sign_h2_v4(&msg)).collect();
     let refs: Vec<&BlsSignature> = sigs.iter().collect();
     let agg = AggregateSignature::aggregate(&refs).expect("aggregate");
@@ -99,21 +148,73 @@ fn qc(
     }
 }
 
-/// The aggregate check a QC needs (the BLS cost item 3 caches).
-fn verify_qc(keys: &[BlsSecretKey], qc: &H2QuorumCertificate) -> bool {
-    let signers = signers_of(&qc.signers_bitmap);
+fn qc(
+    keys: &[BlsSecretKey],
+    view: u64,
+    hash: B256,
+    signed_hash: B256,
+    signers: &[usize],
+) -> H2QuorumCertificate {
+    qc_in(keys, Domain::Vote, view, hash, signed_hash, signers)
+}
+
+/// The canonical genesis QC on the wire: view 0, zero block hash, empty
+/// aggregate and empty bitmap (n42-rs `wire_bridge::is_genesis_qc`).
+fn genesis_qc() -> H2QuorumCertificate {
+    H2QuorumCertificate {
+        view: 0,
+        block_hash: B256::ZERO,
+        aggregate_signature: Vec::new(),
+        signers_bitmap: Vec::new(),
+    }
+}
+
+fn is_genesis_qc(qc: &H2QuorumCertificate) -> bool {
+    *qc == genesis_qc()
+}
+
+/// One aggregate check in one domain (the BLS cost item 3 caches).
+fn aggregate_ok(keys: &[BlsSecretKey], msg: &[u8], aggregate: &[u8], bitmap: &[u8]) -> bool {
+    let Some(signers) = signers_of(bitmap) else {
+        return false;
+    };
     if signers.len() < QUORUM {
         return false;
     }
     let pks: Vec<BlsPublicKey> = signers.iter().map(|&i| keys[i].public_key()).collect();
     let refs: Vec<&BlsPublicKey> = pks.iter().collect();
-    let Ok(sig) =
-        BlsSignature::from_bytes(&qc.aggregate_signature.clone().try_into().expect("96 bytes"))
-    else {
+    let Ok(bytes) = <[u8; 96]>::try_from(aggregate) else {
         return false;
     };
-    let msg = vote_signing_message(identity(), qc.view, qc.block_hash);
-    AggregateSignature::verify_h2_v4_aggregate(&msg, &sig, &refs).is_ok()
+    let Ok(sig) = BlsSignature::from_bytes(&bytes) else {
+        return false;
+    };
+    AggregateSignature::verify_h2_v4_aggregate(msg, &sig, &refs).is_ok()
+}
+
+/// A QC in the Vote domain only (a Round-1 QC).
+fn verify_qc(keys: &[BlsSecretKey], qc: &H2QuorumCertificate) -> bool {
+    aggregate_ok(
+        keys,
+        &qc_message(Domain::Vote, qc.view, qc.block_hash),
+        &qc.aggregate_signature,
+        &qc.signers_bitmap,
+    )
+}
+
+/// An embedded QC (HighQC, justify): genesis, else Vote, else Commit with the
+/// explicitly carried changes_hash; refused only after every domain failed.
+fn verify_embedded_qc(keys: &[BlsSecretKey], qc: &H2QuorumCertificate, changes_hash: B256) -> bool {
+    if qc.view == 0 {
+        return is_genesis_qc(qc);
+    }
+    verify_qc(keys, qc)
+        || aggregate_ok(
+            keys,
+            &qc_message(Domain::Commit(changes_hash), qc.view, qc.block_hash),
+            &qc.aggregate_signature,
+            &qc.signers_bitmap,
+        )
 }
 
 /// A TC on `view` signed by `signers` over `base(4, view)`, carrying `high_qc`.
@@ -135,20 +236,20 @@ fn tc(
     }
 }
 
+fn put(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+    out.extend_from_slice(field);
+}
+
 /// The TC codec of `NewView.timeout_certificate` (h2_wire.rs `encode_tc`, which
 /// is private): view LE, then u32-LE-prefixed aggregate, bitmap and HighQC. The
 /// result is checked against the real codec by locating it inside an encoded
 /// NewView.
 fn tc_ssz(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> Vec<u8> {
     let mut out = t.view.to_le_bytes().to_vec();
-    for field in [
-        t.aggregate_signature.clone(),
-        t.signers_bitmap.clone(),
-        encode_h2_qc(&t.high_qc).expect("qc"),
-    ] {
-        out.extend_from_slice(&(field.len() as u32).to_le_bytes());
-        out.extend_from_slice(&field);
-    }
+    put(&mut out, &t.aggregate_signature);
+    put(&mut out, &t.signers_bitmap);
+    put(&mut out, &encode_h2_qc(&t.high_qc).expect("qc"));
     let new_view = H2Message::NewView(H2NewView {
         view: t.view + 1,
         timeout_certificate: t.clone(),
@@ -165,21 +266,43 @@ fn tc_ssz(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> Vec<u8> {
     out
 }
 
-/// The aggregate check of a TC (its HighQC is checked separately).
-fn verify_tc(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> bool {
-    let signers = signers_of(&t.signers_bitmap);
-    if signers.len() < QUORUM {
-        return false;
+/// Reads one u32-LE-prefixed field.
+fn take<'a>(data: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    let len = u32::from_le_bytes(data.get(*at..*at + 4)?.try_into().ok()?) as usize;
+    let field = data.get(*at + 4..*at + 4 + len)?;
+    *at += 4 + len;
+    Some(field)
+}
+
+/// Decodes a TC and re-encodes it through the real codec (canonical check).
+fn decode_tc(keys: &[BlsSecretKey], data: &[u8]) -> Result<H2TimeoutCertificate, String> {
+    let view = u64::from_le_bytes(data.get(..8).ok_or("truncated TC")?.try_into().expect("8"));
+    let mut at = 8;
+    let aggregate_signature = take(data, &mut at).ok_or("truncated TC")?.to_vec();
+    let signers_bitmap = take(data, &mut at).ok_or("truncated TC")?.to_vec();
+    let high_qc =
+        decode_h2_qc(take(data, &mut at).ok_or("truncated TC")?).map_err(|e| e.to_string())?;
+    if at != data.len() {
+        return Err("trailing bytes in TC".into());
     }
-    let pks: Vec<BlsPublicKey> = signers.iter().map(|&i| keys[i].public_key()).collect();
-    let refs: Vec<&BlsPublicKey> = pks.iter().collect();
-    let Ok(sig) =
-        BlsSignature::from_bytes(&t.aggregate_signature.clone().try_into().expect("96 bytes"))
-    else {
-        return false;
+    // The codec refuses a non-canonical bitmap; check it through a QC encode.
+    encode_h2_qc(&H2QuorumCertificate {
+        view,
+        block_hash: B256::ZERO,
+        aggregate_signature: Vec::new(),
+        signers_bitmap: signers_bitmap.clone(),
+    })
+    .map_err(|e| format!("TC bitmap: {e}"))?;
+    let t = H2TimeoutCertificate {
+        view,
+        aggregate_signature,
+        signers_bitmap,
+        high_qc,
     };
-    let msg = timeout_signing_message(identity(), t.view);
-    AggregateSignature::verify_h2_v4_aggregate(&msg, &sig, &refs).is_ok()
+    if tc_ssz(keys, &t) != data {
+        return Err("non-canonical TC".into());
+    }
+    Ok(t)
 }
 
 fn verify_single(keys: &[BlsSecretKey], signer: usize, msg: &[u8], sig: &BlsSignature) -> bool {
@@ -193,8 +316,216 @@ fn hx(bytes: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
-/// Item 2: ProposalV2 preimage.
-fn proposal_v2_preimage(p: &H2Proposal, epoch: u64, changes_hash: B256) -> Vec<u8> {
+// ------------------------------------------------------------- V14-1 --
+
+/// The signed preimage (130 bytes).
+fn view_report_preimage(
+    nonce: B256,
+    v_m: u64,
+    kind: u8,
+    changes_hash: B256,
+    cert: &[u8],
+) -> Vec<u8> {
+    let mut digest_input = vec![kind];
+    digest_input.extend_from_slice(changes_hash.as_slice());
+    digest_input.extend_from_slice(cert);
+    let mut out = base(PHASE_VIEW_REPORT, v_m);
+    out.extend_from_slice(VIEW_REPORT_TAG);
+    out.extend_from_slice(nonce.as_slice());
+    out.extend_from_slice(keccak256(&digest_input).as_slice());
+    out
+}
+
+struct Report {
+    version: u8,
+    member: u32,
+    v_m: u64,
+    kind: u8,
+    changes_hash: B256,
+    cert: Vec<u8>,
+    signature: [u8; 96],
+}
+
+impl Report {
+    fn signed(
+        keys: &[BlsSecretKey],
+        signer: usize,
+        nonce: B256,
+        member: u32,
+        v_m: u64,
+        kind: u8,
+        changes_hash: B256,
+        cert: Vec<u8>,
+    ) -> Self {
+        let sig =
+            keys[signer].sign_h2_v4(&view_report_preimage(nonce, v_m, kind, changes_hash, &cert));
+        Self {
+            version: 1,
+            member,
+            v_m,
+            kind,
+            changes_hash,
+            cert,
+            signature: sig.to_bytes(),
+        }
+    }
+
+    /// Response body, before the ssz_snappy framing.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![self.version];
+        out.extend_from_slice(&self.member.to_le_bytes());
+        out.extend_from_slice(&self.v_m.to_le_bytes());
+        out.push(self.kind);
+        out.extend_from_slice(self.changes_hash.as_slice());
+        put(&mut out, &self.cert);
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    fn decode(body: &[u8], cap: usize) -> Result<Self, String> {
+        if body.len() > cap {
+            return Err(format!("body {} bytes above the cap {cap}", body.len()));
+        }
+        if body.len() < REPORT_FIXED {
+            return Err("truncated".into());
+        }
+        let version = body[0];
+        if version != 1 {
+            return Err(format!("version {version}"));
+        }
+        let member = u32::from_le_bytes(body[1..5].try_into().expect("4"));
+        let v_m = u64::from_le_bytes(body[5..13].try_into().expect("8"));
+        let kind = body[13];
+        let changes_hash = B256::from_slice(&body[14..46]);
+        let mut at = 46;
+        let cert = take(body, &mut at).ok_or("truncated")?.to_vec();
+        let signature: [u8; 96] = body
+            .get(at..at + 96)
+            .ok_or("truncated")?
+            .try_into()
+            .expect("96");
+        if at + 96 != body.len() {
+            return Err("trailing bytes".into());
+        }
+        Ok(Self {
+            version,
+            member,
+            v_m,
+            kind,
+            changes_hash,
+            cert,
+            signature,
+        })
+    }
+}
+
+/// The requester's acceptance check. Ok(cert view) when the reply counts.
+fn check_report(
+    keys: &[BlsSecretKey],
+    body: &[u8],
+    nonce: B256,
+    cap: usize,
+) -> Result<u64, String> {
+    let r = Report::decode(body, cap)?;
+    let m = r.member as usize;
+    if m >= N {
+        return Err("not a member".into());
+    }
+    let sig = BlsSignature::from_bytes(&r.signature).map_err(|_| "bad signature encoding")?;
+    if !verify_single(
+        keys,
+        m,
+        &view_report_preimage(nonce, r.v_m, r.kind, r.changes_hash, &r.cert),
+        &sig,
+    ) {
+        return Err("signature".into());
+    }
+    let cert_view = match r.kind {
+        KIND_QC_VOTE | KIND_QC_COMMIT => {
+            let q = decode_h2_qc(&r.cert).map_err(|e| format!("cert: {e}"))?;
+            if encode_h2_qc(&q).map_err(|e| e.to_string())? != r.cert {
+                return Err("non-canonical cert".into());
+            }
+            if r.kind == KIND_QC_VOTE && r.changes_hash != B256::ZERO {
+                return Err("changes_hash must be zero for kind 1".into());
+            }
+            let ok = if q.view == 0 {
+                r.kind == KIND_QC_VOTE && is_genesis_qc(&q)
+            } else if r.kind == KIND_QC_VOTE {
+                verify_qc(keys, &q)
+            } else {
+                aggregate_ok(
+                    keys,
+                    &qc_message(Domain::Commit(r.changes_hash), q.view, q.block_hash),
+                    &q.aggregate_signature,
+                    &q.signers_bitmap,
+                )
+            };
+            if !ok {
+                return Err("certificate does not verify".into());
+            }
+            q.view
+        }
+        KIND_TC => {
+            let t = decode_tc(keys, &r.cert)?;
+            if !aggregate_ok(
+                keys,
+                &timeout_signing_message(identity(), t.view),
+                &t.aggregate_signature,
+                &t.signers_bitmap,
+            ) {
+                return Err("TC aggregate".into());
+            }
+            if t.high_qc.view >= t.view || !verify_embedded_qc(keys, &t.high_qc, r.changes_hash) {
+                return Err("TC HighQC".into());
+            }
+            t.view
+        }
+        other => return Err(format!("cert_kind {other}")),
+    };
+    if cert_view + 1 < r.v_m {
+        return Err(format!("bound: {cert_view} + 1 < {}", r.v_m));
+    }
+    Ok(cert_view)
+}
+
+fn report_json(keys: &[BlsSecretKey], r: &Report, nonce: B256, cap: usize) -> Value {
+    let body = r.encode();
+    json!({
+        "member": r.member,
+        "v_m": r.v_m,
+        "cert_kind": r.kind,
+        "changes_hash": hx(r.changes_hash),
+        "cert": hx(&r.cert),
+        "preimage": hx(view_report_preimage(nonce, r.v_m, r.kind, r.changes_hash, &r.cert)),
+        "signature": hx(r.signature),
+        "response_body": hx(&body),
+        "result": match check_report(keys, &body, nonce, cap) {
+            Ok(view) => json!({"accept": true, "cert_view": view}),
+            Err(reason) => json!({"accept": false, "reason": reason}),
+        },
+    })
+}
+
+fn raw_json(keys: &[BlsSecretKey], body: &[u8], nonce: B256, cap: usize) -> Value {
+    json!({
+        "response_body": hx(body),
+        "result": match check_report(keys, body, nonce, cap) {
+            Ok(view) => json!({"accept": true, "cert_view": view}),
+            Err(reason) => json!({"accept": false, "reason": reason}),
+        },
+    })
+}
+
+// ------------------------------------------------------------- V14-2 --
+
+/// ProposalV2 preimage (296 bytes).
+fn proposal_v2_preimage(
+    p: &H2Proposal,
+    epoch: u64,
+    changes_hash: B256,
+    justify_changes_hash: B256,
+) -> Vec<u8> {
     let justify = encode_h2_qc(&p.justify_qc).expect("qc");
     let prepare = p.prepare_qc.as_ref().map(|q| encode_h2_qc(q).expect("qc"));
     let mut out = base(PHASE_PROPOSAL_V2, p.view);
@@ -203,50 +534,41 @@ fn proposal_v2_preimage(p: &H2Proposal, epoch: u64, changes_hash: B256) -> Vec<u
     out.extend_from_slice(changes_hash.as_slice());
     out.extend_from_slice(&p.justify_qc.view.to_le_bytes());
     out.extend_from_slice(p.justify_qc.block_hash.as_slice());
+    out.extend_from_slice(justify_changes_hash.as_slice());
     out.extend_from_slice(keccak256(&justify).as_slice());
     out.extend_from_slice(prepare.map(keccak256).unwrap_or(B256::ZERO).as_slice());
     out.extend_from_slice(p.tx_root_hash.as_slice());
     out
 }
 
-/// Item 1: ViewReport preimage.
-fn view_report_preimage(nonce: B256, view: u64, cert_kind: u8, cert: &[u8]) -> Vec<u8> {
-    let mut digest_input = vec![cert_kind];
-    digest_input.extend_from_slice(cert);
-    let mut out = base(PHASE_VIEW_REPORT, view);
-    out.extend_from_slice(b"N42P1VIEW");
-    out.extend_from_slice(nonce.as_slice());
-    out.extend_from_slice(keccak256(&digest_input).as_slice());
+/// Kind-8 message: the kind-1 payload from the real codec, then the
+/// u32-LE-prefixed justify_changes_hash, in the H2 envelope (kind u8, u32 LE
+/// payload length).
+fn proposal_v2_wire(p: &H2Proposal, justify_changes_hash: B256) -> Vec<u8> {
+    let kind1 = encode_message(&H2Message::Proposal(p.clone())).expect("encode");
+    assert_eq!(kind1[0], 1);
+    assert_eq!(
+        u32::from_le_bytes(kind1[1..5].try_into().expect("4")) as usize,
+        kind1.len() - 5
+    );
+    let mut payload = kind1[5..].to_vec();
+    put(&mut payload, justify_changes_hash.as_slice());
+    let mut out = vec![KIND_PROPOSAL_V2];
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
     out
 }
 
-/// Item 1: ViewReport response body (before ssz_snappy framing).
-fn view_report_bytes(
-    member: u32,
-    view: u64,
-    cert_kind: u8,
-    cert: &[u8],
-    sig: &BlsSignature,
-) -> Vec<u8> {
-    let mut out = vec![1u8];
-    out.extend_from_slice(&member.to_le_bytes());
-    out.extend_from_slice(&view.to_le_bytes());
-    out.push(cert_kind);
-    out.extend_from_slice(&(cert.len() as u32).to_le_bytes());
-    out.extend_from_slice(cert);
-    out.extend_from_slice(&sig.to_bytes());
-    out
-}
+// ------------------------------------------------------------- V14-3 --
 
-/// Item 3 (informative): the failed-check cache key.
-fn cache_key(set_id: B256, qc: &H2QuorumCertificate) -> B256 {
-    let msg = vote_signing_message(identity(), qc.view, qc.block_hash);
+/// The failed-check cache key (informative).
+fn cache_key(set_id: B256, msg: &[u8], aggregate: &[u8], bitmap: &[u8]) -> B256 {
     let mut input = b"N42V14QCFAIL".to_vec();
     input.extend_from_slice(set_id.as_slice());
     input.extend_from_slice(&(msg.len() as u32).to_le_bytes());
-    input.extend_from_slice(&msg);
-    input.extend_from_slice(&qc.aggregate_signature);
-    input.extend_from_slice(&qc.signers_bitmap);
+    input.extend_from_slice(msg);
+    input.extend_from_slice(aggregate);
+    input.extend_from_slice(bitmap);
     keccak256(input)
 }
 
@@ -260,79 +582,214 @@ fn main() {
     }
     let set_id = keccak256(&set_bytes);
 
-    // ---------------- item 1: ViewReport ----------------
+    // ---------------- size caps at 4096 validators ----------------
+    let max_bitmap = bitmap_n(MAX_VALIDATORS, &(0..MAX_VALIDATORS).collect::<Vec<_>>());
+    let max_qc = encode_h2_qc(&H2QuorumCertificate {
+        view: u64::MAX,
+        block_hash: B256::repeat_byte(0xff),
+        aggregate_signature: vec![0xff; 96],
+        signers_bitmap: max_bitmap.clone(),
+    })
+    .expect("max qc");
+    let mut max_tc = u64::MAX.to_le_bytes().to_vec();
+    put(&mut max_tc, &[0xff; 96]);
+    put(&mut max_tc, &max_bitmap);
+    put(&mut max_tc, &max_qc);
+    let cert_cap = max_qc.len().max(max_tc.len());
+    let body_cap = REPORT_FIXED + cert_cap;
+
+    // ---------------- V14-1: view reports ----------------
     let nonce = keccak256(b"n42-v14-vector-nonce");
-    let member = 2usize;
-    let v_m = 41u64;
-    let cert_hash = keccak256(b"n42-v14-vector-block-40");
-    let cert = encode_h2_qc(&qc(&keys, 40, cert_hash, cert_hash, &[0, 1, 2])).expect("qc");
-    let pre = view_report_preimage(nonce, v_m, 1, &cert);
-    let sig = keys[member].sign_h2_v4(&pre);
-    let report = view_report_bytes(member as u32, v_m, 1, &cert, &sig);
-    let accept = verify_single(&keys, member, &pre, &sig);
     let wrong_nonce = keccak256(b"n42-v14-vector-other-nonce");
-    let refuse_nonce = !verify_single(
-        &keys,
-        member,
-        &view_report_preimage(wrong_nonce, v_m, 1, &cert),
-        &sig,
-    );
-    let low_hash = keccak256(b"n42-v14-vector-block-39");
-    let low_cert = encode_h2_qc(&qc(&keys, 39, low_hash, low_hash, &[0, 1, 3])).expect("qc");
-    let low_pre = view_report_preimage(nonce, v_m, 1, &low_cert);
-    let low_sig = keys[member].sign_h2_v4(&low_pre);
-    let low_ok_sig = verify_single(&keys, member, &low_pre, &low_sig);
-    let other_sig = keys[1].sign_h2_v4(&pre);
-    let refuse_other = !verify_single(&keys, member, &pre, &other_sig);
-    // A relay swapping m's certificate for another genuine one breaks m's signature.
-    let refuse_swap = !verify_single(
-        &keys,
-        member,
-        &view_report_preimage(nonce, v_m, 1, &low_cert),
-        &sig,
-    );
+    let v_m = 41u64;
+    let h40 = keccak256(b"n42-v14-vector-block-40");
+    let h39 = keccak256(b"n42-v14-vector-block-39");
+    let h38 = keccak256(b"n42-v14-vector-block-38");
+    let qc40 = encode_h2_qc(&qc(&keys, 40, h40, h40, &[0, 1, 2])).expect("qc");
+    let qc39 = qc(&keys, 39, h39, h39, &[0, 1, 3]);
+    let qc39_ssz = encode_h2_qc(&qc39).expect("qc");
 
-    // TC as the certificate (cert_kind 3): member 1, v_m = 41, TC at view 40
-    // (signers {0,2,3}) whose HighQC is the view-39 QC.
-    let tc_member = 1usize;
-    let low_qc = qc(&keys, 39, low_hash, low_hash, &[0, 1, 3]);
-    let tc40 = tc(&keys, 40, &[0, 2, 3], low_qc.clone());
-    let tc40_ssz = tc_ssz(&keys, &tc40);
-    let tc_pre = view_report_preimage(nonce, v_m, 3, &tc40_ssz);
-    let tc_sig = keys[tc_member].sign_h2_v4(&tc_pre);
-    let tc_report = view_report_bytes(tc_member as u32, v_m, 3, &tc40_ssz, &tc_sig);
-    let tc_accept = verify_single(&keys, tc_member, &tc_pre, &tc_sig)
-        && verify_tc(&keys, &tc40)
-        && verify_qc(&keys, &tc40.high_qc)
-        && tc40.view + 1 >= v_m;
-    // A TC at view 39 under v_m = 41: signature and aggregate verify, bound fails.
-    let tc39 = tc(
+    let accept_qc = Report::signed(
         &keys,
-        39,
-        &[0, 2, 3],
-        qc(
+        2,
+        nonce,
+        2,
+        v_m,
+        KIND_QC_VOTE,
+        B256::ZERO,
+        qc40.clone(),
+    );
+    let other_member = Report::signed(
+        &keys,
+        1,
+        nonce,
+        2,
+        v_m,
+        KIND_QC_VOTE,
+        B256::ZERO,
+        qc40.clone(),
+    );
+    let swapped = Report {
+        cert: qc39_ssz.clone(),
+        ..Report::signed(
             &keys,
-            38,
-            keccak256(b"n42-v14-vector-block-38"),
-            keccak256(b"n42-v14-vector-block-38"),
-            &[0, 1, 2],
-        ),
-    );
-    let tc39_ssz = tc_ssz(&keys, &tc39);
-    let tc39_pre = view_report_preimage(nonce, v_m, 3, &tc39_ssz);
-    let tc39_sig = keys[tc_member].sign_h2_v4(&tc39_pre);
-    let tc_low_refused = verify_single(&keys, tc_member, &tc39_pre, &tc39_sig)
-        && verify_tc(&keys, &tc39)
-        && tc39.view + 1 < v_m;
-    // The same TC bytes presented as kind 1 do not verify under m's signature.
-    let tc_kind_bound = !verify_single(
+            2,
+            nonce,
+            2,
+            v_m,
+            KIND_QC_VOTE,
+            B256::ZERO,
+            qc40.clone(),
+        )
+    };
+    let low_qc = Report::signed(
         &keys,
-        tc_member,
-        &view_report_preimage(nonce, v_m, 1, &tc40_ssz),
-        &tc_sig,
+        2,
+        nonce,
+        2,
+        v_m,
+        KIND_QC_VOTE,
+        B256::ZERO,
+        qc39_ssz.clone(),
     );
 
-    // ---------------- item 2: ProposalV2 ----------------
+    let tc40 = tc(&keys, 40, &[0, 2, 3], qc39.clone());
+    let tc40_ssz = tc_ssz(&keys, &tc40);
+    let accept_tc = Report::signed(
+        &keys,
+        1,
+        nonce,
+        1,
+        v_m,
+        KIND_TC,
+        B256::ZERO,
+        tc40_ssz.clone(),
+    );
+    let tc_relabelled = Report {
+        kind: KIND_QC_VOTE,
+        ..Report::signed(
+            &keys,
+            1,
+            nonce,
+            1,
+            v_m,
+            KIND_TC,
+            B256::ZERO,
+            tc40_ssz.clone(),
+        )
+    };
+    let tc39 = tc(&keys, 39, &[0, 2, 3], qc(&keys, 38, h38, h38, &[0, 1, 2]));
+    let low_tc = Report::signed(
+        &keys,
+        1,
+        nonce,
+        1,
+        v_m,
+        KIND_TC,
+        B256::ZERO,
+        tc_ssz(&keys, &tc39),
+    );
+
+    // Genesis: the canonical genesis QC is a certificate (n42-58 ruling 1).
+    let genesis_ssz = encode_h2_qc(&genesis_qc()).expect("genesis qc");
+    let genesis_reply = Report::signed(
+        &keys,
+        0,
+        nonce,
+        0,
+        0,
+        KIND_QC_VOTE,
+        B256::ZERO,
+        genesis_ssz.clone(),
+    );
+    let genesis_v2 = Report::signed(
+        &keys,
+        0,
+        nonce,
+        0,
+        2,
+        KIND_QC_VOTE,
+        B256::ZERO,
+        genesis_ssz.clone(),
+    );
+    let tc3_genesis = tc(&keys, 3, &[1, 2, 3], genesis_qc());
+    let tc_genesis_high = Report::signed(
+        &keys,
+        3,
+        nonce,
+        3,
+        4,
+        KIND_TC,
+        B256::ZERO,
+        tc_ssz(&keys, &tc3_genesis),
+    );
+
+    // Kind 2: a CommitQC with a non-zero changes_hash (the Profile-2 case).
+    let changes = keccak256(b"n42-v14-vector-changes-40");
+    let commit40 = encode_h2_qc(&qc_in(
+        &keys,
+        Domain::Commit(changes),
+        40,
+        h40,
+        h40,
+        &[0, 1, 2],
+    ))
+    .expect("qc");
+    let accept_commit = Report::signed(
+        &keys,
+        3,
+        nonce,
+        3,
+        v_m,
+        KIND_QC_COMMIT,
+        changes,
+        commit40.clone(),
+    );
+    let wrong_changes = Report::signed(
+        &keys,
+        3,
+        nonce,
+        3,
+        v_m,
+        KIND_QC_COMMIT,
+        keccak256(b"n42-v14-vector-other-changes"),
+        commit40.clone(),
+    );
+    let kind1_nonzero =
+        Report::signed(&keys, 2, nonce, 2, v_m, KIND_QC_VOTE, changes, qc40.clone());
+
+    // Negative decode vectors, from the accepted QC reply.
+    let good = accept_qc.encode();
+    let version2 = {
+        let mut b = good.clone();
+        b[0] = 2;
+        b
+    };
+    let truncated = good[..good.len() - 1].to_vec();
+    let trailing = {
+        let mut b = good.clone();
+        b.push(0);
+        b
+    };
+    let over_cap = {
+        // A syntactically complete reply whose cert field is padded past the cap.
+        let mut cert = qc40.clone();
+        cert.resize(cert_cap + 1, 0);
+        Report::signed(&keys, 2, nonce, 2, v_m, KIND_QC_VOTE, B256::ZERO, cert).encode()
+    };
+    let padding_bit = {
+        // The QC with bit 7 of its bitmap byte set (count 4: bits 4-7 are padding).
+        let mut q = qc(&keys, 40, h40, h40, &[0, 1, 2]);
+        q.signers_bitmap[2] |= 0x80;
+        let mut cert = 40u64.to_le_bytes().to_vec();
+        put(&mut cert, h40.as_slice());
+        put(&mut cert, &q.aggregate_signature);
+        put(&mut cert, &q.signers_bitmap);
+        Report::signed(&keys, 2, nonce, 2, v_m, KIND_QC_VOTE, B256::ZERO, cert).encode()
+    };
+    let unknown_kind = Report::signed(&keys, 2, nonce, 2, v_m, 4, B256::ZERO, qc40.clone());
+
+    // ---------------- V14-2: ProposalV2 ----------------
     let view = 12u64;
     let block = keccak256(b"n42-v14-vector-block-12");
     let parent = keccak256(b"n42-v14-vector-block-11");
@@ -348,37 +805,55 @@ fn main() {
         prepare_qc: None,
         tx_root_hash: keccak256(b"n42-v14-vector-txroot-12"),
     };
-    let v2_pre = proposal_v2_preimage(&proposal, 0, B256::ZERO);
+    let v2_pre = proposal_v2_preimage(&proposal, 0, B256::ZERO, B256::ZERO);
     let v2_sig = keys[leader].sign_h2_v4(&v2_pre);
-    let v13_pre = proposal_signing_message(id, view, block, B256::ZERO);
-    let v13_sig = keys[leader].sign_h2_v4(&v13_pre);
     let signed = H2Proposal {
         signature: v2_sig.clone(),
         ..proposal.clone()
     };
-    let wire = encode_message(&H2Message::Proposal(signed.clone())).expect("encode");
-    let swapped = H2Proposal {
+    let wire_v2 = proposal_v2_wire(&signed, B256::ZERO);
+    let swapped_p = H2Proposal {
         justify_qc: justify_b.clone(),
         ..signed.clone()
     };
-    let swapped_pre = proposal_v2_preimage(&swapped, 0, B256::ZERO);
-    let v2_accept = verify_single(&keys, leader, &v2_pre, &v2_sig);
-    let v2_refuse_swap = !verify_single(&keys, leader, &swapped_pre, &v2_sig);
-    let v13_accepts_swap = verify_single(&keys, leader, &v13_pre, &v13_sig);
-    let v13_sig_fails_v2 = !verify_single(&keys, leader, &v2_pre, &v13_sig);
-    let both_justify_valid = verify_qc(&keys, &justify_a) && verify_qc(&keys, &justify_b);
+    let swapped_pre = proposal_v2_preimage(&swapped_p, 0, B256::ZERO, B256::ZERO);
+    // v1.3: the leader signs the original; a verifier rebuilds the v1.3
+    // preimage from the swapped proposal's own fields.
+    let v13_pre = proposal_signing_message(id, view, block, B256::ZERO);
+    let v13_sig = keys[leader].sign_h2_v4(&v13_pre);
+    let v13_swapped_pre =
+        proposal_signing_message(id, swapped_p.view, swapped_p.block_hash, B256::ZERO);
+    // A Profile-2 proposal whose justify is a Commit-domain QC.
+    let parent_changes = keccak256(b"n42-v14-vector-changes-11");
+    let justify_c = qc_in(
+        &keys,
+        Domain::Commit(parent_changes),
+        11,
+        parent,
+        parent,
+        &[0, 2, 3],
+    );
+    let p2 = H2Proposal {
+        justify_qc: justify_c.clone(),
+        ..proposal.clone()
+    };
+    let p2_changes = keccak256(b"n42-v14-vector-changes-12");
+    let p2_pre = proposal_v2_preimage(&p2, 1, p2_changes, parent_changes);
+    let p2_sig = keys[leader].sign_h2_v4(&p2_pre);
+    let p2_signed = H2Proposal {
+        signature: p2_sig.clone(),
+        ..p2.clone()
+    };
 
-    // ---------------- item 3: failed aggregate cache ----------------
+    // ---------------- V14-3: failed aggregate cache ----------------
     let qview = 20u64;
     let qhash = keccak256(b"n42-v14-vector-block-20");
     let junk_hash = keccak256(b"n42-v14-vector-junk");
-    // bitmap {0,1,2}, aggregate over another hash: fails.
     let bad = qc(&keys, qview, qhash, junk_hash, &[0, 1, 2]);
-    // bitmap {1,2,3}, same view/hash, correct aggregate: valid.
     let good_other_bitmap = qc(&keys, qview, qhash, qhash, &[1, 2, 3]);
-    // bitmap {0,1,2} (same as `bad`), correct aggregate: valid.
     let good_same_bitmap = qc(&keys, qview, qhash, qhash, &[0, 1, 2]);
     let qc_json = |q: &H2QuorumCertificate| {
+        let msg = qc_message(Domain::Vote, q.view, q.block_hash);
         json!({
             "view": q.view,
             "block_hash": hx(q.block_hash),
@@ -386,77 +861,55 @@ fn main() {
             "signers_bitmap": hx(&q.signers_bitmap),
             "ssz": hx(encode_h2_qc(q).expect("qc")),
             "aggregate_ok": verify_qc(&keys, q),
-            "cache_key": hx(cache_key(set_id, q)),
+            "cache_key": hx(cache_key(set_id, &msg, &q.aggregate_signature, &q.signers_bitmap)),
         })
     };
 
     let out: Value = json!({
-        "schema": "n42-v14-draft-vectors-0",
+        "schema": "n42-v14-draft-vectors-1",
         "generator": "cargo run -p n42-h2-wire --example v14_vectors",
         "chain_id": id.chain_id,
         "genesis_hash": hx(id.genesis_hash),
         "key_derivation": "BLS KeyGen(ikm = keccak256(\"n42-v14-vector-key\" || u8 i)), i = 0..3; POP ciphersuite",
         "pubkeys": pubkeys,
         "set_id": hx(set_id),
+        "size_caps_4096_validators": {
+            "qc_bytes": max_qc.len(),
+            "tc_bytes": max_tc.len(),
+            "cert_cap": cert_cap,
+            "response_body_cap": body_cap,
+            "request_body": 32,
+        },
         "item1_view_report": {
             "nonce": hx(nonce),
-            "member": member,
-            "v_m": v_m,
-            "cert_kind": 1,
-            "cert_ssz": hx(&cert),
-            "preimage": hx(&pre),
-            "signature": hx(sig.to_bytes()),
-            "response_body": hx(&report),
-            "accept": accept,
-            "refuse_wrong_nonce": refuse_nonce,
-            "refuse_other_members_signature": refuse_other,
-            "refuse_swapped_certificate": refuse_swap,
-            "low_cert_view": 39,
-            "low_cert_signature_verifies_but_view_below_v_m_minus_1": low_ok_sig && 39 < v_m - 1,
-            // Full bytes of the two certificate refusals. `swapped_cert`: m's
-            // original signature over the view-40 reply, with the view-39 QC put
-            // in its place; `preimage` is what a verifier builds from the
-            // received reply, which m never signed.
-            "swapped_cert": {
-                "member": member,
-                "v_m": v_m,
-                "cert_kind": 1,
-                "cert": hx(&low_cert),
-                "preimage": hx(view_report_preimage(nonce, v_m, 1, &low_cert)),
-                "signature": hx(sig.to_bytes()),
-                "response_body": hx(view_report_bytes(member as u32, v_m, 1, &low_cert, &sig)),
-                "signature_verifies": !refuse_swap,
+            "wrong_nonce": hx(wrong_nonce),
+            "accept_qc": report_json(&keys, &accept_qc, nonce, body_cap),
+            "refuse_wrong_nonce": {
+                "response_body": hx(accept_qc.encode()),
+                "checked_against_nonce": hx(wrong_nonce),
+                "result": match check_report(&keys, &accept_qc.encode(), wrong_nonce, body_cap) {
+                    Ok(view) => json!({"accept": true, "cert_view": view}),
+                    Err(reason) => json!({"accept": false, "reason": reason}),
+                },
             },
-            // `low_cert`: m itself signs a reply carrying the view-39 QC; the
-            // signature verifies, the bound 39 >= 41 - 1 does not hold.
-            "low_cert": {
-                "member": member,
-                "v_m": v_m,
-                "cert_kind": 1,
-                "cert": hx(&low_cert),
-                "preimage": hx(&low_pre),
-                "signature": hx(low_sig.to_bytes()),
-                "response_body": hx(view_report_bytes(member as u32, v_m, 1, &low_cert, &low_sig)),
-                "signature_verifies": low_ok_sig,
-            },
-            "tc": {
-                "member": tc_member,
-                "v_m": v_m,
-                "cert_kind": 3,
-                "tc_view": 40,
-                "tc_signers_bitmap": hx(&tc40.signers_bitmap),
-                "tc_aggregate_ok": verify_tc(&keys, &tc40),
-                "high_qc_view": 39,
-                "high_qc_aggregate_ok": verify_qc(&keys, &tc40.high_qc),
-                "cert": hx(&tc40_ssz),
-                "preimage": hx(&tc_pre),
-                "signature": hx(tc_sig.to_bytes()),
-                "response_body": hx(&tc_report),
-                "accept": tc_accept,
-                "refuse_kind_relabelled_as_qc": tc_kind_bound,
-                "low_tc_view": 39,
-                "low_tc_verifies_but_view_below_v_m_minus_1": tc_low_refused,
-            },
+            "refuse_other_member": report_json(&keys, &other_member, nonce, body_cap),
+            "refuse_swapped_cert": report_json(&keys, &swapped, nonce, body_cap),
+            "refuse_low_qc": report_json(&keys, &low_qc, nonce, body_cap),
+            "accept_tc": report_json(&keys, &accept_tc, nonce, body_cap),
+            "refuse_tc_relabelled_as_qc": report_json(&keys, &tc_relabelled, nonce, body_cap),
+            "refuse_low_tc": report_json(&keys, &low_tc, nonce, body_cap),
+            "accept_genesis_qc": report_json(&keys, &genesis_reply, nonce, body_cap),
+            "refuse_genesis_qc_v_m_2": report_json(&keys, &genesis_v2, nonce, body_cap),
+            "accept_tc_with_genesis_high_qc": report_json(&keys, &tc_genesis_high, nonce, body_cap),
+            "accept_commit_qc_with_changes_hash": report_json(&keys, &accept_commit, nonce, body_cap),
+            "refuse_commit_qc_wrong_changes_hash": report_json(&keys, &wrong_changes, nonce, body_cap),
+            "refuse_kind1_nonzero_changes_hash": report_json(&keys, &kind1_nonzero, nonce, body_cap),
+            "refuse_unknown_kind": report_json(&keys, &unknown_kind, nonce, body_cap),
+            "refuse_version_2": raw_json(&keys, &version2, nonce, body_cap),
+            "refuse_truncated": raw_json(&keys, &truncated, nonce, body_cap),
+            "refuse_trailing_byte": raw_json(&keys, &trailing, nonce, body_cap),
+            "refuse_over_cap": raw_json(&keys, &over_cap, nonce, body_cap),
+            "refuse_bitmap_padding_bit": raw_json(&keys, &padding_bit, nonce, body_cap),
         },
         "item2_proposal_v2": {
             "view": view,
@@ -464,18 +917,40 @@ fn main() {
             "leader": leader,
             "epoch": 0,
             "changes_hash": hx(B256::ZERO),
+            "justify_changes_hash": hx(B256::ZERO),
             "justify_a": qc_json(&justify_a),
             "justify_b": qc_json(&justify_b),
-            "v13_preimage": hx(v13_pre),
             "v2_preimage": hx(&v2_pre),
             "v2_signature": hx(v2_sig.to_bytes()),
-            "proposal_wire_kind1": hx(&wire),
+            "proposal_v2_wire_kind8": hx(&wire_v2),
             "swapped_v2_preimage": hx(&swapped_pre),
-            "both_justify_qcs_valid": both_justify_valid,
-            "v2_accept": v2_accept,
-            "v2_refuse_swapped_justify": v2_refuse_swap,
-            "v13_signature_survives_swap": v13_accepts_swap,
-            "v13_signature_refused_under_v2": v13_sig_fails_v2,
+            "both_justify_qcs_valid": verify_qc(&keys, &justify_a) && verify_qc(&keys, &justify_b),
+            "v2_accept": verify_single(&keys, leader, &v2_pre, &v2_sig),
+            "v2_refuse_swapped_justify": !verify_single(&keys, leader, &swapped_pre, &v2_sig),
+            "v13_preimage": hx(v13_pre),
+            "v13_signature": hx(v13_sig.to_bytes()),
+            "v13_preimage_rebuilt_from_swapped_proposal": hx(v13_swapped_pre),
+            "v13_signature_verifies_on_swapped_proposal": verify_single(&keys, leader, &v13_swapped_pre, &v13_sig),
+            "v13_signature_refused_under_v2": !verify_single(&keys, leader, &v2_pre, &v13_sig),
+            "profile2_commit_justify": {
+                "epoch": 1,
+                "changes_hash": hx(p2_changes),
+                "justify_changes_hash": hx(parent_changes),
+                "justify": qc_json(&justify_c),
+                "justify_vote_domain_ok": verify_qc(&keys, &justify_c),
+                "justify_commit_domain_ok": verify_embedded_qc(&keys, &justify_c, parent_changes),
+                "justify_commit_domain_wrong_changes_ok": verify_embedded_qc(&keys, &justify_c, B256::ZERO),
+                "v2_preimage": hx(&p2_pre),
+                "v2_signature": hx(p2_sig.to_bytes()),
+                "proposal_v2_wire_kind8": hx(proposal_v2_wire(&p2_signed, parent_changes)),
+                "v2_accept": verify_single(&keys, leader, &p2_pre, &p2_sig),
+                "v2_refuse_other_justify_changes_hash": !verify_single(
+                    &keys,
+                    leader,
+                    &proposal_v2_preimage(&p2, 1, p2_changes, B256::ZERO),
+                    &p2_sig,
+                ),
+            },
         },
         "item3_failed_aggregate_cache": {
             "bad": qc_json(&bad),

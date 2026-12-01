@@ -112,6 +112,7 @@ def mstore_op(op):        # memory[0] = op << 248
     return [op, 248, "SHL", 0, "MSTORE"]
 
 
+PC_CALL_GAS = 1_000_000   # gas MAIN forwards to a precompile (op 0a); over every vector's cost (BLS pairing ~103k)
 # MAIN runtime: byte 0 of calldata selects the operation; empty calldata accepts value.
 OPTAB = [(1, "set"), (2, "logs"), (3, "callrev"), (4, "inner"), (5, "toprev"), (6, "nest"), (7, "oog"),
          (8, "c2"), (9, "sd"), (10, "pc"), (12, "c2sd"), (13, "inoog")]
@@ -145,14 +146,18 @@ MAIN_RT = asm(
     # 07: loop until out of gas
     + [":oog", ":oogloop", "@oogloop", "JUMP"]
     # 08 | salt | initcode: CREATE2 (value = callvalue); slot 0x301+n = result (0 on collision), slot 0x300 = n+1
+    #      (n counts every attempt, so three CREATE2s, one a collision, leave 0x300 = 3)
     + [":c2", "POP", 33, "CALLDATASIZE", "SUB", "DUP1", 33, 0, "CALLDATACOPY",
        1, "CALLDATALOAD", "SWAP1", 0, "CALLVALUE", "CREATE2",
        0x300, "SLOAD", "DUP1", 1, "ADD", 0x300, "SSTORE", 0x301, "ADD", "SSTORE", "STOP"]
     # 09 | beneficiary: SELFDESTRUCT
     + [":sd", "POP", 1, "CALLDATALOAD", "SELFDESTRUCT"]
-    # 0a | key | target | input: STATICCALL target; key = success + 0x100, key+1 = keccak(out), key+2 = len(out); LOG1(target, out)
+    # 0a | key | target | input: STATICCALL target with PC_CALL_GAS; key = success + 0x100, key+1 = keccak(out),
+    #      key+2 = len(out); LOG1(target, out). The forwarded gas is bounded: a failing precompile consumes all of it,
+    #      and with GAS (63/64 forwarded) the 1/64 left (~46k of a 3M tx) cannot pay the SSTOREs that follow, whose
+    #      EIP-8037 state gas (64 x 1530 = 97,920 per new slot) spills into the regular budget below 2^24 (mxevmd3)
     + [":pc", "POP", 65, "CALLDATASIZE", "SUB", "DUP1", 65, 0, "CALLDATACOPY",
-       0, 0, "DUP3", 0, 33, "CALLDATALOAD", "GAS", "STATICCALL", 0x100, "ADD", 1, "CALLDATALOAD", "SSTORE", "POP",
+       0, 0, "DUP3", 0, 33, "CALLDATALOAD", PC_CALL_GAS, "STATICCALL", 0x100, "ADD", 1, "CALLDATALOAD", "SSTORE", "POP",
        "RETURNDATASIZE", 0, 0, "RETURNDATACOPY",
        "RETURNDATASIZE", 0, "SHA3", 1, "CALLDATALOAD", 1, "ADD", "SSTORE",
        "RETURNDATASIZE", 1, "CALLDATALOAD", 2, "ADD", "SSTORE",
@@ -814,7 +819,8 @@ def main():
     send("G2", "top-level creation that SELFDESTRUCTs in its initcode (EIP-6780)", None, xinit, value=10 ** 9, kind="create")
     send("G2", "CREATE2 child C and SELFDESTRUCT it in the same tx", main_a, b"\x0c" + w(3) + w(ben[1]) + K1, value=2 * 10 ** 9)
     settle("G2")
-    expect(main_a, 0x300, 2); expect(main_a, 0x301, int.from_bytes(ca, "big")); expect(main_a, 0x302, 0)
+    # slot 0x300 counts CREATE2 attempts, the collision included (op 08 writes n+1 after every CREATE2): 3
+    expect(main_a, 0x300, 3); expect(main_a, 0x301, int.from_bytes(ca, "big")); expect(main_a, 0x302, 0)
     expect(main_a, 0x303, int.from_bytes(cb, "big")); expect(main_a, 0x3ff, int.from_bytes(cc, "big")); expect(main_a, 0x3fe, 0x101)
     expect(cb, 1, 0xc1); expect(cb, 2, int.from_bytes(main_a, "big")); expect(x_a, 1, 0); expect(cc, 1, 0)
     M["expect_code"].update({hx(ca): hx(CHILD_RT), hx(cb): hx(CHILD_RT), hx(cc): "0x", hx(x_a): "0x", hx(main_a): hx(MAIN_RT)})

@@ -5,15 +5,13 @@
 //! vectors (`crates/n42/engine-types/testdata/p1_includability_vectors.json`,
 //! `docs/P1_INCLUDABILITY_DRAFT.md`).
 //!
-//! What runs: [`check_includable`], the direct-import path's pre-vote check
-//! (`import_foreign_block`, `N42_FOLLOWER_DIRECT_IMPORT`). **A Profile-1
-//! validator does not call it today**: its JSON Engine API path drops the
-//! early `checked` answer (`n42-h2-execution` `el.rs` `new_payload_checked`,
-//! `n42-h2-el-rpc` `engine.rs`), so its Round-1 vote waits for the import and
-//! execution decides. Around the check the test stands in for what the direct
-//! path does before it: the payload's decoding (`tx_decode`), the consensus
-//! gates for type 3 and 0x50 (`N42Consensus::validate_block_pre_execution`,
-//! `tx_type`) and sender recovery (`signature`).
+//! What runs: [`n42_engine_types::p1_includability::check`], profile 1's
+//! check. A profile-1 validator's Round-1 vote needs this node's own
+//! execution AND that check (`vote_gate_executed`): the execution layer runs
+//! it on every block it executes and answers `n42Engine_includability`, and
+//! the builder keeps the same rules. Around the check the test stands in for
+//! what comes before it: the payload's decoding (`tx_decode`), the type gate
+//! (`tx_type`) and sender recovery (`signature`).
 //!
 //! Before the check the test runs what rs's import checks of a block's
 //! header and its binding to the body ([`rs_import_binding`], stage H of the
@@ -27,8 +25,7 @@
 //! Profile 1 all of them run before rs's Round-1 vote, because that vote waits
 //! for the import.
 //!
-//! The test compares, per vector, the outcome and the check id (rs's message
-//! mapped to an id by [`id_of`]); a refusal agrees when its id is among the
+//! The test compares, per vector, the outcome and the check id; a refusal agrees when its id is among the
 //! vector's acceptable ids (`check`, an id or an array: the outcome binds). The vectors encode the drafted rule, which
 //! rs's check does not implement in full yet; the vectors rs disagrees with
 //! today are listed in [`RS_DISAGREES_TODAY`], and the test asserts that the
@@ -38,8 +35,6 @@
 use super::*;
 use alloy_eips::eip2718::Decodable2718 as _;
 use alloy_primitives::{Bytes, U256};
-use reth_primitives_traits::Account;
-use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde_json::Value;
 
 const VECTORS: &str = include_str!("../../../crates/n42/engine-types/testdata/p1_includability_vectors.json");
@@ -47,35 +42,13 @@ const VECTORS: &str = include_str!("../../../crates/n42/engine-types/testdata/p1
 /// Vectors on which rs's current check gives another outcome or another
 /// check id than the drafted rule, with what rs says instead.
 const RS_DISAGREES_TODAY: &[(&str, &str)] = &[
-    ("refuse_legacy_without_chain_id", "accept"),
-    ("refuse_initcode_over_cap", "accept"),
-    ("refuse_nonce_max", "accept"),
-    ("refuse_floor_gas_short", "intrinsic_gas"),
-    ("refuse_execution_gas_over_cap", "accept"),
-    ("refuse_authority_then_sender", "accept"),
-    ("refuse_sender_then_authority", "accept"),
-    ("refuse_sender_then_authority_next_nonce", "accept"),
-    ("refuse_self_sponsored_authorization", "accept"),
-    ("refuse_self_sponsored_authorization_alone", "accept"),
-    ("refuse_sender_with_code", "accept"),
-    ("refuse_delegated_sender", "accept"),
-    ("refuse_delegated_sender_second", "accept"),
-    // rs checks the body's rewards against the header's root before it
-    // derives the rewards the block pays (block_body.rs:322-327): a body that
-    // disagrees with its root is refused as rewards_root, not rewards_body.
+    // Id only, both refused: rs checks the body's rewards against the
+    // header's root before it derives the rewards the block pays
+    // (block_body.rs, the decode), so a body that disagrees with a correct
+    // root is refused as rewards_root, not rewards_body.
     ("refuse_rewards_body_amount", "rewards_root"),
     ("refuse_rewards_body_dropped", "rewards_root"),
     ("refuse_rewards_body_added", "rewards_root"),
-    // block_body.rs skips the verifiers list and reads a fifth element as the
-    // access list: neither is refused today.
-    ("refuse_body_verifiers", "accept"),
-    ("refuse_body_verifiers_well_formed", "accept"),
-    ("refuse_body_zkproof", "accept"),
-    ("refuse_body_zkproof_explicit_empty", "accept"),
-    ("gov5_shape4_authority_then_sender", "accept"),
-    ("gov5_shape4_self_sponsored", "accept"),
-    ("gov5_shape5_gas_between_intrinsic_and_floor", "intrinsic_gas"),
-    ("gov5_shape5_floor_over_cap", "accept"),
 ];
 
 /// A list of RLP items, each already encoded.
@@ -165,8 +138,10 @@ fn rs_import_binding(vector: &Value, chain: &Value) -> Option<&'static str> {
     }
     // The execution layer's body conversion: the rewards against the root
     // (and as withdrawals), then the transactions root.
-    let body = match n42_h2_consensus::decode_raw_block_body_ref(&wire, N42HeaderProfile::Gov5H2) {
+    let body = match n42_h2_consensus::decode_raw_block_body_ref_with(&wire, N42HeaderProfile::Gov5H2, true) {
         Ok(body) => body,
+        Err(BlockBodyError::Profile1Verifiers(_)) => return Some("body_verifiers"),
+        Err(BlockBodyError::Profile1SlotFive) => return Some("body_zkproof"),
         Err(BlockBodyError::RewardsRootMismatch | BlockBodyError::InvalidRewards(_)) => return Some("rewards_root"),
         // `block_body.rs`: at most gasLimit / 12,000 transactions (the cheapest
         // EIP-2780 transfer); the rule has no count bound (B16), so a block
@@ -252,32 +227,6 @@ fn quantity_u256(value: &Value) -> U256 {
     U256::from_str_radix(value.as_str().expect("a quantity").trim_start_matches("0x"), 16).expect("u256")
 }
 
-/// rs's refusal message, as a check id of the draft.
-fn id_of(message: &str) -> &'static str {
-    if message.contains("chain id") {
-        "chain_id"
-    } else if message.contains("blob transactions are not includable") {
-        "tx_type"
-    } else if message.contains("under the base fee") {
-        "fee_cap_below_base_fee"
-    } else if message.contains("priority fee over the fee cap") {
-        "priority_fee_above_fee_cap"
-    } else if message.contains("empty authorization list") {
-        "empty_authorization_list"
-    } else if message.contains("gas limits sum to") {
-        "block_gas"
-    } else if message.contains("under the intrinsic") {
-        // rs checks max(intrinsic, floor) as one condition.
-        "intrinsic_gas"
-    } else if message.contains(": nonce ") {
-        "nonce"
-    } else if message.contains("of a balance of") {
-        "balance"
-    } else {
-        "unmapped"
-    }
-}
-
 /// What rs's direct path says about one vector: `None` accept, else the id.
 fn rs_verdict(vector: &Value, chain: &Value) -> Option<&'static str> {
     if let Some(id) = rs_import_binding(vector, chain) {
@@ -304,26 +253,30 @@ fn rs_verdict(vector: &Value, chain: &Value) -> Option<&'static str> {
             Err(_) => return Some("signature"),
         }
     }
-    let block_header: n42_header::N42Header =
+    // Profile 1's check (`n42_engine_types::p1_includability`), what the
+    // execution layer answers the validator's Round-1 gate with and the
+    // builder keeps, against the vector's parent state.
+    let header: n42_header::N42Header =
         alloy_rlp::Decodable::decode(&mut hex_bytes(&header["rlp"]).as_ref()).expect("the header's RLP");
-    let body = n42_tx_types::BlockBody { transactions: txs, ommers: Vec::new(), withdrawals: Some(Vec::new().into()) };
-    let block = RecoveredBlock::new_sealed(SealedBlock::new_unhashed(Block { header: block_header, body }), senders);
-    let provider = MockEthProvider::<n42_tx_types::N42Primitives>::new();
-    provider.extend_accounts(vector["parentState"].as_object().expect("parentState").iter().map(|(address, account)| {
-        let account = Account {
-            nonce: quantity_u64(&account["nonce"]),
-            balance: quantity_u256(&account["balance"]),
-            bytecode_hash: None,
-        };
-        let code = hex_bytes(&vector["parentState"][address.as_str()]["code"]);
-        let extended = ExtendedAccount::new(account.nonce, account.balance);
-        let extended = if code.is_empty() { extended } else { extended.with_bytecode(code) };
-        (address.parse::<Address>().expect("an address"), extended)
-    }));
-    // Profile 1 is checked under evm2's Amsterdam (`spec_for_intrinsic_gas`).
-    match check_includable(&provider, B256::ZERO, None, &block, chain_id, evm2::SpecId::AMSTERDAM) {
+    let ctx = n42_engine_types::p1_includability::BlockContext {
+        chain_id,
+        base_fee: header.base_fee_per_gas.unwrap_or_default(),
+        gas_limit: header.gas_limit,
+    };
+    let state = vector["parentState"].as_object().expect("parentState");
+    let parent = |sender: Address| {
+        Ok::<_, ()>(state.iter().find(|(address, _)| address.parse::<Address>().ok() == Some(sender)).map_or_else(
+            Default::default,
+            |(_, account)| n42_engine_types::p1_includability::ParentAccount {
+                nonce: quantity_u64(&account["nonce"]),
+                balance: quantity_u256(&account["balance"]),
+                has_code: !hex_bytes(&account["code"]).is_empty(),
+            },
+        ))
+    };
+    match n42_engine_types::p1_includability::check(ctx, &txs, &senders, parent).expect("reads") {
         Ok(()) => None,
-        Err(message) => Some(id_of(&message)),
+        Err(refusal) => Some(refusal.check),
     }
 }
 

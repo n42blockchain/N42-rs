@@ -2,7 +2,7 @@
 
 **Status: ADOPTED 2026-11-30, AMENDED 2026-12-01 (join certificate, n42-58).** Adopted by n42-58 (under the
 owner's delegation) at `20dc9b60f`, with the vectors confirmed by all three clients (n42-26 `24774b6`, gov5 main
-`afa3357e`); the amendment (V14-1 "Join certificate", schema 2 of the vectors) needs the same re-check. Proposed by n42-rs as amendments to
+`afa3357e`); the amendment (V14-1 "Join certificate", schema 3 of the vectors) needs the same re-check. Proposed by n42-rs as amendments to
 `docs/MIXED_PRODUCTION_STANDARD.md`. Implementation: V14-1 and V14-3 now (Profile 1); V14-2 with Profile 2. v1.4 is
 not part of the testnet cutover: it follows as an upgrade after its own mixed round.**
 Base: main `a328a0100`. Clients: gov5 (Go), n42-26 and n42-rs (Rust).
@@ -35,12 +35,21 @@ Review log:
   condition; a mixed-round leg with three members restarted at three different views. Vectors schema 2: every
   earlier vector byte-identical except the size caps, `refuse_over_cap` (rebuilt at the new cap) and the reason
   text of `refuse_unknown_kind` (same bytes; kind 4 is now the JC, so it fails at the JC decode); new file sha256
-  `d3591126...a844`. **V14-2, V14-3 and the strict-decode rule are unaffected.** n42-26 input taken: its two join
+  `d3591126...a844` (superseded by schema 3 below). **V14-2, V14-3 and the strict-decode rule are unaffected.** n42-26 input taken: its two join
   paths install no certificate and drop the f+1 signatures on view change, and it proposes the JC journal record
   before the Timeout record (now the durability MUST).
+- **n42-58 rulings on the amendment (on `f78904fcf`, final).** Durability stated as a MUST on what the journal holds
+  before anything signed in w is sent, with the two new records "entered by TC" and "entered by JC" (a QC entry is
+  covered by the durable lock); the invariant binds journal-less members, recorded as an erratum narrowing AM43
+  rule 3; JC.view ≤ C_max agreed as written; **one JC encoding**, the grouped form (the form byte and the
+  shorter-form rule of schema 2 dropped); the J bound defined. Vectors schema 3 (`n42-v14-draft-vectors-3`), file
+  sha256 `fd29e27de6e815491b40eec1a6462df9766b6295948c4fbda016803b56fa2a01`: kind-4 vectors regenerated,
+  `refuse_jc_non_canonical_form` dropped, `refuse_jc_views_not_ascending` and `refuse_jc_empty_group` added; against
+  schema 1 every entry is byte-identical except the size caps, `refuse_over_cap` (rebuilt at the new cap) and the
+  reason text of `refuse_unknown_kind` (same bytes, now `JC: empty group`).
 
-**Schema 2 (`n42-v14-draft-vectors-2`, the JC amendment)** adds kind 4 and its vectors and raises the size caps; all
-three clients re-check V14-1. Before it, **the vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
+**Schema 3 (`n42-v14-draft-vectors-3`, the JC amendment as ruled; schema 2 was its first draft with two JC forms)**
+adds kind 4 and its vectors and raises the size caps; all three clients re-check V14-1. Before it, **the vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
 acceptance rule changed, and ProposalV2 gained a field. The V14-3 vectors and the justify QCs of V14-2 are
 byte-identical to schema 0. gov5 and n42-26 need to re-check V14-1 and V14-2.
 
@@ -101,7 +110,7 @@ Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-
 | pk_2 | `0xa47239a60761d412b8460f9d89844c13d6f7d2f82b8c0cb7d1b88f5d9cea2b54f3632c161e02a72724d33c6cbba750d9` |
 | pk_3 | `0xa5c6ff24692dca568678e9cb085db94e48e9a5675e90fbd6ca1ce4c512e382b71d3f0587cc5f42233465d43842bde72f` |
 | set_id | `keccak256(pk_0 ‖ pk_1 ‖ pk_2 ‖ pk_3)` = `0xf0eb63ab4c4bf69bece3681c0cded421a967409676fbd4d8bfd66d818587e787` |
-| size caps (4096 validators, computed) | QC 662 bytes, TC 1,292 bytes, JC 13,759 bytes, view-report body 13,905 bytes (`size_caps_4096_validators`; 1,438 before the JC amendment) |
+| size caps (4096 validators, computed) | QC 662 bytes, TC 1,292 bytes, JC 16,490 bytes, view-report body 16,636 bytes (`size_caps_4096_validators`; 1,438 before the JC amendment) |
 
 ---
 
@@ -133,8 +142,8 @@ response per stream. **The body is not SSZ** despite the protocol suffix (kept f
 fixed little-endian layout below, which a client may wrap in an SSZ-shaped type.
 
 Size caps, checked on the varint **before** decompressing, and again on the decompressed length (it must equal the
-varint): request exactly 32; response at most **13,905** (`REPORT_FIXED` 146 + the largest certificate, a JC at
-4,096 validators in its list form, 13,759; computed by the generator; the TC cap is 1,292, the QC cap 662). Before
+varint): request exactly 32; response at most **16,636** (`REPORT_FIXED` 146 + the largest certificate, a JC at
+4,096 validators with f + 1 = 1,366 distinct views, 16,490; computed by the generator; the TC cap is 1,292, the QC cap 662). Before
 the JC amendment the response cap was 1,438.
 
 Request body: `nonce` (32 bytes), drawn from a CSPRNG for each round (see "Rounds").
@@ -233,7 +242,10 @@ rules and their journal records): a v1.3 member does not answer, and a v1.4 memb
 a certificate below C_max − 1. On the 5-member testnet layout that is at least 4 of the 5 members upgraded before
 any member relies on V14-1. Members are upgraded one at a time with their journals intact (each restart then keeps
 its own floor from the journal, AM38 item 9, and never needs V14-1); until the condition holds the operator floor
-(`--consensus.vote-floor`, AM43 rule 7) stays mandatory for any journal-less start.
+(`--consensus.vote-floor`, AM43 rule 7) stays mandatory for any journal-less start. A v1.3 member still follows the
+old AM43 rule 3 and may sign Timeouts for views it never entered; it does not answer V14-1, but its Timeout can be
+one of a JC's f + 1 entries. The worst effect on a v1.4 requester is a JC, and so a W0, above C_max: a floor that is
+too high (views lost, liveness), never one that is too low.
 
 ### Join certificate (kind 4; amendment 2026-12-01, n42-58)
 
@@ -256,7 +268,9 @@ of one exact view, which left members restarted at scattered views stalled for g
 `docs/audit/2026-10-5m/ROUND2.md` lines 22 and 54; n42-rs test
 `scattered_future_timeouts_join_the_f_plus_first_highest_view`, `state_machine.rs` 7345). gov5 (`handleFutureViewTimeout`)
 and n42-rs follow it; n42-26 joins only on f + 1 Timeouts of exactly w and aligns as a v1.4 item (not a testnet
-blocker). An exact-view join is the special case where every view_i of the JC is equal.
+blocker). An exact-view join is the special case where every view_i of the JC is equal. Liveness gate, the **J
+bound**: after members restart at scattered views, the first new commit comes at most 3 base timeouts after the last
+restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall (Gate, JC amendment leg).
 
 **Definition.** A JC is f + 1 entries `(signer_i, view_i)`, the signers distinct members of the set, each with its
 Timeout signature at view_i, every view_i ≥ w ≥ 1, combined into **one** aggregate signature. `JC.view = min(view_i) − 1`.
@@ -270,24 +284,22 @@ one), which is the same predicate. Repeated messages are sound here because ever
 as for the QC and TC aggregates. The Timeout signatures the member received are aggregated as they are: no member
 signs anything new for a JC.
 
-**Encoding `jc_ssz` (canonical, MUST).** Integers little-endian, as in the H2 codec; the signer index is u16 (the
-bitmap count is u16, and the codec caps the set at 4,096).
+**Encoding `jc_ssz` (one encoding, canonical, MUST; n42-58).** Integers little-endian, as in the H2 codec; the signer
+index is u16 (the bitmap count is u16, and the codec caps the set at 4,096). There is no form byte: kind 4 is always
+this grouped layout.
 
 | Field | Size | Content |
 |---|---|---|
-| form | 1 | 1 = list, 2 = grouped |
-| list form | 2 + 10·(f+1) | u16 count, then count × (signer u16 ‖ view u64), signers strictly ascending |
-| grouped form | 2 + 10·g + 2·(f+1) | u16 group count g, then per group: view u64 ‖ u16 count ≥ 1 ‖ count × signer u16 (ascending); groups by strictly ascending view; no signer in two groups |
-| aggregate | 96 | the aggregate signature, no length prefix |
+| g | 2 | u16 group count, g ≥ 1 |
+| per group | 10 + 2·count | view u64 ‖ u16 count ≥ 1 ‖ count × signer u16 |
+| aggregate | 96 | the aggregate signature, no length prefix; nothing follows it |
 
-Rules: exactly f + 1 entries, where f = ⌊(n − 1)/3⌋ of the set (2 at n = 4 and 5; 1,366 at 4,096); every signer
-< n and listed once, so each (signer, view) pair appears once; every view_i ≥ 1; no trailing bytes. **Form rule:**
-the canonical form is the grouped one exactly when it is strictly shorter, i.e. when `5·g < 4·(f+1)` for g distinct
-views, else the list form (a tie goes to the list). The form follows from the entries alone, so one JC has one
-encoding; a decoder re-encodes and byte-compares, and a JC in the other form is refused ("non-canonical form").
-At n = 4 (f + 1 = 2) a one-view JC is grouped (111 bytes), a two-view JC is a list (119 bytes); at 4,096 the grouped
-form wins for g ≤ 1,092 (one view: 2,841 bytes) and the largest JC is the list form, 1 + 2 + 13,660 + 96 = **13,759**
-bytes, which sets the response cap.
+Rules: group views strictly ascending; signers strictly ascending within a group; no signer in two groups, so each
+(signer, view) pair appears once; exactly f + 1 entries in total, where f = ⌊(n − 1)/3⌋ of the set (f + 1 = 2 at
+n = 4 and 5; 1,366 at 4,096); every signer < n; every view ≥ 1; no trailing bytes. The layout follows from the
+entries alone, so one JC has one encoding. Size: 2 + 10·g + 2·(f+1) + 96 bytes. At n = 4 a one-view JC is 112 bytes
+and a two-view JC 122; at 4,096 a one-view JC is 2,842 bytes and the largest, with 1,366 distinct views, is
+2 + 1,366 × 12 + 96 = **16,490** bytes, which sets the response cap.
 
 **Invariant (all clients, MUST).** For every view w in which a correct member signs anything (a vote of either
 phase, a Timeout, a proposal or a NewView), it holds a QC, TC or JC of view ≥ w − 1, and it holds it across a
@@ -295,14 +307,18 @@ restart with its journal intact. Entering w by a QC or TC of w − 1 (a NewView,
 QC jump, a Decide) satisfies it; the weak-sync join satisfies it with the JC above. The AM33(b') early time-out of
 the **current** view on f + 1 Timeouts (n42-rs `timeout.rs` 613-625) enters no view, so the member already holds
 the certificate it entered by; it MAY also keep the JC of those Timeouts but needs none. A journal-less member is
-bound too: it reaches each view by the same rules (AM43 rule 3's Timeouts are sent in the view it is in).
+bound too: it times out only the view it is in, reached by the normal rules (erratum to AM43 rule 3 below).
 
-**Durability (MUST, all clients; AM38 item 9).** The certificate a member entered a view by is journalled with the
-view entry, durably, before the member acts in the view: a TC or JC with the `record_view` entry, and a JC before
-the Timeout(w) record (n42-26's proposal: the JC record precedes the E7a Timeout record, both before the Timeout is
-sent). A QC entry may be journalled with the lock, provided it is durable before the first message signed in the
-view. On restart the journalled certificate counts as held: it is what V14-1 reports, and it keeps the invariant.
-Only the highest such certificate needs keeping.
+**Durability (MUST, all clients; AM38 item 9; n42-58).** Before a member sends anything signed in view w, its
+journal durably holds a QC, TC or JC of view ≥ w − 1. A QC entry is already covered: the lock is durable before any
+signature (AM35, E7a), and AM38 item 1 adopts every verified QC above it, so the QC a member entered by is its lock
+or below a lock it holds. The new journal records are therefore two:
+- **entered by TC**: the TC of w − 1, written with the view entry (`record_view`) when the member enters w on it;
+- **entered by JC**: the JC, written with the view entry when the member joins w, and before the E7a Timeout(w)
+  record (n42-26's proposal), both before the Timeout is sent.
+
+On restart the journalled certificate counts as held: it is what V14-1 reports, and it keeps the invariant. Only
+the highest such certificate needs keeping.
 
 *n42-rs today (main `ec9a175d5`):* the journal persists the view number on entry and the lock, **not** the TC or the
 join evidence. `VoteRecord` (`crates/n42/h2-node/src/persistence.rs` 409-422) holds the two vote watermarks,
@@ -313,7 +329,7 @@ alone; the locked QC is written with `record_vote` / `record_timeout` (persisten
 `timeout.rs` 400-404); the f + 1 Timeout signatures live in the in-memory `future_timeout_collectors`
 (`timeout.rs` 101-110). So an rs member restarted after entering a view by a TC or by the join holds only its lock,
 possibly ≤ w − 2: **rs needs a code change** (the entry TC or JC in the `record_view` record; the record is written
-by temp file and rename, so its size, up to 1,292 + 13,759 bytes at 4,096, costs only the write). n42-26 reports the
+by temp file and rename, so its size, up to 1,292 + 16,490 bytes at 4,096, costs only the write). n42-26 reports the
 same gap (its two join paths install no certificate, the signatures are dropped on view change and never persisted).
 
 ### Safety and liveness
@@ -368,6 +384,12 @@ AM43 rule 2's premise "a correct node can only have voted in a view it entered t
 signer ... holds a certificate ≥ C_max − 1" are replaced by the invariant of "Join certificate" (QC, TC **or JC**),
 with its durability rule (amendment 2026-12-01).
 
+**Erratum to AM43 rule 3 (n42-58, on the JC amendment).** Rule 3's "MAY send Timeouts for any view ≥ W0" is narrowed:
+a journal-less member times out only the view it is in, a view it reached by the normal rules (a QC, a TC or the
+weak-sync join, with the certificate the invariant requires). It never signs a Timeout for a view it has not
+entered. Otherwise its Timeout could seed a JC above C_max (point 3 of the proof assumes every correct Timeout at w
+comes from a member holding a certificate ≥ w − 1).
+
 ### Vectors (`item1_view_report` in the JSON; nonce `keccak256("n42-v14-vector-nonce")`)
 
 Each entry carries the reply body, the preimage, the signature and the computed result with its reason.
@@ -388,25 +410,26 @@ Each entry carries the reply body, the preimage, the signature and the computed 
 | `accept_commit_qc_with_changes_hash` | m = 3, kind 2, Commit-domain QC view 40, changes_hash `keccak256("n42-v14-vector-changes-40")` | accept, 40 |
 | `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse: certificate |
 | `refuse_kind1_nonzero_changes_hash` | kind 1 with a non-zero changes_hash | refuse |
-| `refuse_unknown_kind` | cert_kind 4 carrying `accept_qc`'s QC (bytes unchanged since schema 1) | refuse; since schema 2 at the JC decode (`JC: form 40`), before it as an unknown kind |
+| `refuse_unknown_kind` | cert_kind 4 carrying `accept_qc`'s QC (bytes unchanged since schema 1) | refuse; since the JC amendment at the JC decode (schema 3: `JC: empty group`), before it as an unknown kind |
 | `refuse_unknown_kind_5` | cert_kind 5 | refuse: unknown kind |
 | `refuse_version_2`, `refuse_truncated`, `refuse_trailing_byte` | `accept_qc`'s body with version 2, one byte short, one byte extra | refuse at decode |
-| `refuse_over_cap` | a 13,906-byte body (schema 2; 1,439 bytes under schema 1) | refuse before decompression |
+| `refuse_over_cap` | a 16,637-byte body (schema 3; 1,439 bytes under schema 1) | refuse before decompression |
 | `refuse_bitmap_padding_bit` | a signed reply whose QC bitmap has padding bit 7 set | refuse: non-canonical bitmap |
 
-JC entries (schema 2): m = 2, v_m 41, kind 4, changes_hash zero; f + 1 = 2 at n = 4; each entry's signature is
+JC entries (schema 3): m = 2, v_m 41, kind 4, changes_hash zero; f + 1 = 2 at n = 4; each entry's signature is
 sk_signer over `base(4, view)`.
 
 | Entry | JC | Result |
 |---|---|---|
-| `accept_jc_mixed_views` | {(1, 41), (3, 43)}, list form (119 bytes); body 265 bytes | accept, 40 |
-| `accept_jc_one_view` | {(0, 41), (3, 41)}, grouped form (111 bytes; the exact-view case) | accept, 40 |
-| `refuse_jc_f_signers` | {(1, 41)}: f entries | refuse: `JC: 1 entries, needs f+1 = 2` |
-| `refuse_jc_duplicate_signer` | (1, 41), (1, 43), valid aggregate | refuse: `JC: duplicate signer` |
-| `refuse_jc_non_ascending_signers` | (3, 43), (1, 41) in that order, valid aggregate | refuse: `JC: signers not ascending` |
-| `refuse_jc_bound` | {(1, 40), (3, 42)}: JC.view 39 under v_m 41 | refuse: bound 39 + 1 < 41 |
-| `refuse_jc_bad_aggregate` | {(1, 41), (3, 43)} with sk_3's part signed at 42 | refuse: `JC aggregate` |
-| `refuse_jc_non_canonical_form` | `accept_jc_one_view`'s entries in the list form | refuse: `JC: non-canonical form` |
+| `accept_jc_mixed_views` | groups (41: {1}), (43: {3}) (122 bytes); body 268 bytes | accept, 40 |
+| `accept_jc_one_view` | group (41: {0, 3}) (112 bytes; the exact-view case) | accept, 40 |
+| `refuse_jc_f_signers` | group (41: {1}): f entries | refuse: `JC: 1 entries, needs f+1 = 2` |
+| `refuse_jc_duplicate_signer` | groups (41: {1}), (43: {1}), valid aggregate | refuse: `JC: duplicate signer` |
+| `refuse_jc_non_ascending_signers` | group (41: {3, 1}), valid aggregate | refuse: `JC: signers not ascending` |
+| `refuse_jc_views_not_ascending` | groups (43: {3}), (41: {1}), valid aggregate | refuse: `JC: views not ascending` |
+| `refuse_jc_empty_group` | groups (41: {1, 3}), (43: {}) | refuse: `JC: empty group` |
+| `refuse_jc_bound` | groups (40: {1}), (42: {3}): JC.view 39 under v_m 41 | refuse: bound 39 + 1 < 41 |
+| `refuse_jc_bad_aggregate` | groups (41: {1}), (43: {3}) with sk_3's part signed at 42 | refuse: `JC aggregate` |
 
 Scenario test (n42-rs): `crates/n42/h2-wire/tests/v14_join_certificate.rs`,
 `jc_closes_the_weak_sync_counterexample`, models the n = 5 counterexample under this section's rules (join target,
@@ -661,4 +684,6 @@ restart and **no** operator floor (the fleet resumes within the stall bound; the
 proxy (Matrix group C) that re-sends proposals with the other genuine justify ahead of the leader's copy.
 JC amendment leg (5 members, v1.4 on all): restart 3 of the 5 members so that they come back at three different
 views (journals intact); they must reach a common view through the (f+1)-th-highest join and the fleet must commit
-again within the J bound. The V14-1 leg runs only with the rollout condition met (≥ 2f+1 other members on v1.4).
+again within the J bound. **J bound (n42-58):** the first new commit comes at most 3 base timeouts after the last
+restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall, and the leg fails.
+The V14-1 leg runs only with the rollout condition met (≥ 2f+1 other members on v1.4).

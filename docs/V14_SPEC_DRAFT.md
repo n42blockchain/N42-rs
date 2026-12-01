@@ -45,8 +45,12 @@ Review log:
   shorter-form rule of schema 2 dropped); the J bound defined. Vectors schema 3 (`n42-v14-draft-vectors-3`), file
   sha256 `fd29e27de6e815491b40eec1a6462df9766b6295948c4fbda016803b56fa2a01`: kind-4 vectors regenerated,
   `refuse_jc_non_canonical_form` dropped, `refuse_jc_views_not_ascending` and `refuse_jc_empty_group` added; against
-  schema 1 every entry is byte-identical except the size caps, `refuse_over_cap` (rebuilt at the new cap) and the
-  reason text of `refuse_unknown_kind` (same bytes, now `JC: empty group`).
+  schema 1 every entry is byte-identical except the size caps, `refuse_over_cap` (rebuilt at the new cap: its body
+  grew from 1,439 to 16,637 bytes) and the reason text of `refuse_unknown_kind` (same bytes, now `JC: empty group`).
+- n42-26 re-check of `fc80d6a48` (schema 3, its branch `feat/v14-items` `66b205f`): PASS. Kind 4 implemented from
+  this text, not the generator (AggregateVerify per view through its own multi-message verifier); all 30 item-1
+  entries give the expected outcome and the accepted JCs re-encode byte for byte; mutations JC.view = min (no −1)
+  and one message for all groups are caught. gov5's re-check is pending.
 
 **Schema 3 (`n42-v14-draft-vectors-3`, the JC amendment as ruled; schema 2 was its first draft with two JC forms)**
 adds kind 4 and its vectors and raises the size caps; all three clients re-check V14-1. Before it, **the vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and

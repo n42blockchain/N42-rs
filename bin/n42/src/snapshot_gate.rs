@@ -256,6 +256,8 @@ pub enum Decision {
     Forward,
     /// Answer `null`, as for an unknown block.
     Null,
+    /// Answer `[]`: logs of a block below the snapshot.
+    Empty,
     /// Refuse it.
     Refuse(ErrorObjectOwned),
     /// Answer with the stored header of this block, read directly: a real
@@ -389,7 +391,25 @@ impl SnapshotGate {
             },
             Style::Filter => {
                 let Value::Object(filter) = param else { return Decision::Forward };
-                if filter.contains_key("blockHash") {
+                if let Some(value) = filter.get_mut("blockHash") {
+                    // A block below H+1 has no receipts to read (reth would
+                    // answer "header not found" for its missing body): its
+                    // logs are none. `eth_getLogs` answers `[]`; a filter is
+                    // pointed at H, whose receipts init stores empty, so its
+                    // polls answer `[]` too. An unknown hash goes on as sent.
+                    let BlockRef::Hash(hash) = parse_ref(value, true) else { return Decision::Forward };
+                    match self.lookup.block_number(hash) {
+                        Some(n) if n != 0 && n < bounds.number() => {
+                            if method == "eth_getLogs" {
+                                return Decision::Empty;
+                            }
+                            match self.lookup.block_hash(bounds.head) {
+                                Some(head) if head != B256::ZERO => *value = json!(head),
+                                _ => return Decision::Empty,
+                            }
+                        }
+                        _ => {}
+                    }
                     return Decision::Forward;
                 }
                 for key in ["fromBlock", "toBlock"] {
@@ -441,10 +461,20 @@ impl SnapshotGate {
                 ErrorObjectOwned::owned(jsonrpsee::types::error::INVALID_PARAMS_CODE, e.to_string(), None::<()>)
             })?),
         };
+        if self.bounds.is_some() && matches!(value, Some(Value::Object(_))) {
+            // Named parameters would pass the block unchecked; reth's
+            // handlers take them by position only, so nothing is lost.
+            return Err(ErrorObjectOwned::owned(
+                jsonrpsee::types::error::INVALID_PARAMS_CODE,
+                format!("{method} takes its parameters by position (a JSON array)"),
+                None::<()>,
+            ));
+        }
         if let Some(Value::Array(list)) = value.as_mut() {
             match self.check(method, list) {
                 Decision::Forward => {}
                 Decision::Null => return Ok(Value::Null),
+                Decision::Empty => return Ok(json!([])),
                 Decision::Refuse(err) => return Err(err),
                 Decision::Header(n) => {
                     if let Some(header_rpc) = &self.header_rpc {

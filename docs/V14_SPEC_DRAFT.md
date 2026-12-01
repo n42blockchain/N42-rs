@@ -433,10 +433,19 @@ both directions with the wrong order failing, damaged slots) come with its V14-1
 entry certificate, so a later field does not break a rollback to v1.4. **A re-upgrade to v1.4 counts as a first
 upgrade:** a view entered while on v1.3 (by a weak join) has no certificate with `enter ≥ w` in the journal, so the
 rollout condition above applies again. **Consistency test at start (common to all three clients, n42-90 2026-12-01).** Let E be the
-maximal `enter()` over the certificates the node holds (its high QC and its journalled entry TC/JC) and S the highest
-view its vote record says it signed in (votes, CommitVotes, Timeouts). If E ≥ S the journal is consistent (this is the
-durability invariant read back); otherwise the node is in the first-upgrade state and follows the rollout rule (the
-operator floor until the rollout condition holds). The test needs no stored watermark: in normal v1.4 running the vote
+maximal `enter()` over the certificates the node holds in its journal (QC, TC or JC) and S the highest view its vote
+record says it signed in (votes, CommitVotes, Timeouts). Three cases (n42-90 ruling 2026-12-01, after gov5 found two
+QC-entry paths whose journal held no certificate entering the signed view):
+- **E ≥ S:** consistent.
+- **E < S with a vote record** (first upgrade from v1.3, a v1.3 interlude, a damaged or missing entry record): the node
+  does **not** abstain; it keeps signing by its vote record, as v1.3 does. It **MUST NOT answer V14-1 view requests**
+  (it stays silent, like a v1.3 member, and so is never counted in any 2f+1) until it has entered a view by a
+  journalled certificate with `enter ≥ S`, that is until E ≥ S holds again. This makes the rollout condition
+  self-enforcing.
+- **No journal:** unchanged (abstain; the floor comes from the view reports or the operator floor).
+
+Required test in every client (named, no wire vector needed): a node started with E < S refuses (does not answer) a
+view request, then answers after its next entry by a journalled certificate with `enter ≥ S`. The test needs no stored watermark: in normal v1.4 running the vote
 record moves ahead of any earlier entry record, and E ≥ S still holds because the invariant is kept before each
 signature. The invariant therefore covers views entered by a **QC** too: before the first signature in a view
 w, a certificate (QC, TC or JC) with `enter ≥ w` is durable in the journal, whatever kind entered w; a high QC that is

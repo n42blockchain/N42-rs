@@ -8063,6 +8063,10 @@ mod scale_tests;
 mod profile1_tests;
 
 #[cfg(test)]
+#[path = "state_machine_v14_3_tests.rs"]
+mod v14_3_tests;
+
+#[cfg(test)]
 #[path = "state_machine_am38_tests.rs"]
 mod am38_tests;
 

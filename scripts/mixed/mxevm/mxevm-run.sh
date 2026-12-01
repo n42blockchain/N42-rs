@@ -15,8 +15,12 @@
 #   TA+1m      background plain transfers MXE_BG_RATE tx/s over the five RPCs (mx-load.sh) to TA+30m
 #   TA+2m      leg A: the 47-tx set three times from three EOAs (tags <round>-s1..s3), started 5 blocks apart, all
 #              through rs member 1's RPC; then up to two more sets until every client proposed a block holding a G1/G2
-#              creation; then the deployment size ladder (mx-evm-load.py --ladder, tag <round>-ladder: 14 creations of
-#              1 KB..64 KB+1 in three groups, gas from the EIP-8037 rules); then mx-evm-check.py on every RPC (saved: snap 1)
+#              creation; then the deployment size ladder (mx-evm-load.py --ladder, tag <round>-ladder, each tx from
+#              its own fresh EOA through the RPCs in turn rs 1, gov5 0, n42-26 3, rs 2, n42-26 4, follower): LC the
+#              coordinator's 8 rungs (gov5's PUSH3 n PUSH0 RETURN), LX 4 extra rungs, LT a 1,000,000,000-gas transfer
+#              through every RPC (admission answers recorded, never included), LP five 64 KiB creates at 200M
+#              pending together, repeated until every client led a block meanwhile (at most 2 per block);
+#              then mx-evm-check.py on every RPC (saved: snap 1)
 #   TA+13m     every client stops its members (SIGTERM); TA+14m restarts them WITHOUT any fallback env
 #   TA+16m     leg B case S1: X1 = rs 1, X2 = gov5 0, X3 = n42-26 3   (mxevm-legb.py: kills at S+0/60/200,
 #   TA+23m     leg B case S2: X1 = n42-26 3, X2 = n42-26 4, X3 = rs 2  restarts at S+110 and S+250; J after each)
@@ -128,11 +132,18 @@ for k in 4 5; do
   loader $k || stop_round "leg A: set $k failed: $(/usr/bin/tail -n 1 $RD/evm-load-s$k.out)"; MANS="$MANS $RD/evm-manifest-s$k.json"
 done
 log "A: $(python3 -I $D/mx-evm-check.py $MANS --rpc http://127.0.0.1:$MY $GCL --coverage-only 2>&1 | /usr/bin/grep -a 'creation blocks' | cut -c1-240)"
-log "A: deployment size ladder (EOA tag $ROUND-ladder) through rs 1, heights $(hall)"
-timeout 600 python3 -I $D/mx-evm-load.py --ladder --rpc http://127.0.0.1:$MY --tag $ROUND-ladder \
-  --manifest $RD/evm-manifest-ladder.json > $RD/evm-load-ladder.out 2>&1 \
+SENDS=""; for i in 1 0 3 2 4; do SENDS="$SENDS --send-rpc http://127.0.0.1:$((20140 + OFF + i))"; done
+[ "$FOL" = 1 ] && SENDS="$SENDS --send-rpc http://127.0.0.1:$MXE_FOLLOWER_RPC"
+LT0=$(date -u +%FT%TZ); log "A: deployment size ladder + packing + never-includable (EOA tag $ROUND-ladder) through rs 1, gov5 0, n42-26 3, ... in turn, heights $(hall)"
+timeout 600 python3 -I $D/mx-evm-load.py --ladder --rpc http://127.0.0.1:$MY $SENDS $GCL --pack-reps ${MXE_PACK_REPS:-6} \
+  --tag $ROUND-ladder --manifest $RD/evm-manifest-ladder.json > $RD/evm-load-ladder.out 2>&1 \
   || stop_round "leg A: the deployment size ladder failed: $(/usr/bin/tail -n 1 $RD/evm-load-ladder.out)"
+LT1=$(date -u +%FT%TZ)
 log "A ladder: $(/usr/bin/tail -n 1 $RD/evm-load-ladder.out | cut -c1-200)"
+/usr/bin/grep -a 'pack \|FINDING' $RD/evm-load-ladder.out | cut -c1-220
+PW=$(python3 -c "import json;m=json.load(open('$RD/evm-manifest-ladder.json'));print(' '.join('%d..%d' % (g['head_at_submit'], g['last_block']) for g in m['pack']))")
+log "A packing window: $LT0 .. $LT1 UTC, blocks $PW (handoff: gov5 and n42-26 grep their logs for refused proposals in this window)"
+PE=$(rs_errs $RD/ab); log "A rs refusal/panic lines so far (packing window included): $(echo -n "$PE" | /usr/bin/grep -c .)"
 MANS="$MANS $RD/evm-manifest-ladder.json"
 [ "$MXE_ALLRS" = 1 ] && log "A: all-rs dry run: client labels are the mixed layout's slots (0 gov5, 1-2 rs, 3-4 n42-26); every member is rs"
 sleep 20; log "A check 1 (every RPC), heights $(hall)"

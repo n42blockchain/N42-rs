@@ -418,12 +418,16 @@ for its `cert.view + 2`); the testnet genesis has tenure 1, so its runbook numbe
 
 **Rollback v1.4 → v1.3 (n42-90, 2026-12-01, from gov5's and n42-rs's journal checks).** A rollback needs **no journal
 action**, and the journal **must not be cleared**: clearing it loses the last voted view, the highest timeout and the
-vote floor, forces abstention, and risks a double signature. Each client's v1.4 journal record is a v1.3 record with
-the entry certificate ("entered by TC/JC") appended, so the v1.3 pin loads it with every v1.3 field intact and drops
-the certificate at its first rewrite (gov5: `9d2c521a` loads the 827-byte v1.4 record and rewrites it as 427 bytes,
+vote floor, forces abstention, and risks a double signature. Each client keeps its v1.3 journal readable by its v1.3
+pin. gov5 and n42-rs append the entry certificate ("entered by TC/JC") to the v1.3 record, so the pin loads it with
+every v1.3 field intact and drops the certificate at its first rewrite (gov5: `9d2c521a` loads the 827-byte v1.4 record and rewrites it as 427 bytes,
 tests `TestJournalDowngradeV14RecordIsPinPrefixed` / `TestJournalUpgradeLoadsPinRecord`; n42-rs: `persistence.rs`
 ignores every byte past the record, identical on `cc2b119c3` and main, and rs's v1.4 record must be a trailing
-magic-tagged extension with a downgrade and an upgrade test). Each v1.4 decoder also ignores unknown bytes after the
+magic-tagged extension with a downgrade and an upgrade test). n42-26 does not ignore trailing bytes at its pin `1e35881`
+(`vote_log.bin` must be 8/16/24/32 bytes, `blocks.journal` truncates at the first frame it cannot decode), so it
+stores the entry certificate in a separate file the v1.3 binary does not read; its v1.3 journal files are unchanged.
+That record carries the vote-log watermarks it was written against, so after a rollback, once the vote log has moved
+on, it reads as stale (downgrade, upgrade and stale-record tests come with its V14-1 implementation). Each v1.4 decoder also ignores unknown bytes after the
 entry certificate, so a later field does not break a rollback to v1.4. **A re-upgrade to v1.4 counts as a first
 upgrade:** a view entered while on v1.3 (by a weak join) has no certificate with `enter ≥ w` in the journal, so the
 rollout condition above applies again.

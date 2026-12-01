@@ -70,9 +70,10 @@ const DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
 const CHECK_ORDER: &[&str] = &[
     // Stage H: the header alone, against its parent, and bound to the body.
     "block_size",
+    "payload_header",
     "header_form",
     "header_link",
-    "committee_link",
+    "committee_evidence",
     "deferred_fields",
     "tx_root",
     "rewards_root",
@@ -294,6 +295,59 @@ fn tx1559_wide_fee(from: &str, max_fee: U256) -> Bytes {
     wrap(&payload).into()
 }
 
+/// A default type-2 transfer of `from` signed properly, its y-parity then
+/// replaced by `parity` (hand-encoded).
+fn tx1559_parity(from: &str, parity: u8) -> Bytes {
+    use alloy_rlp::Encodable as _;
+    let tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: 2 * GWEI,
+        max_priority_fee_per_gas: GWEI,
+        to: TxKind::Call(addr("dave")),
+        value: U256::from(1),
+        access_list: AccessList::default(),
+        input: Bytes::new(),
+    };
+    let signature = key(from).sign_hash_sync(&tx.signature_hash()).expect("signs");
+    let mut payload = Vec::new();
+    alloy_consensus::transaction::RlpEcdsaEncodableTx::rlp_encode_fields(&tx, &mut payload);
+    parity.encode(&mut payload);
+    signature.r().encode(&mut payload);
+    signature.s().encode(&mut payload);
+    let mut out = vec![0x02];
+    alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+    out.extend_from_slice(&payload);
+    out.into()
+}
+
+/// Whether `raw` is a typed transaction whose y-parity item (third from
+/// last in its list) is an integer above 1.
+fn parity_out_of_range(raw: &[u8]) -> bool {
+    use alloy_rlp::Decodable as _;
+    let Some((&kind, mut rest)) = raw.split_first() else { return false };
+    if kind > 0x7f {
+        return false;
+    }
+    let Ok(header) = alloy_rlp::Header::decode(&mut rest) else { return false };
+    if !header.list || header.payload_length != rest.len() {
+        return false;
+    }
+    let mut items = Vec::new();
+    while !rest.is_empty() {
+        let start = rest;
+        let Ok(item) = alloy_rlp::Header::decode(&mut rest) else { return false };
+        let Some(after) = rest.get(item.payload_length..) else { return false };
+        items.push(&start[..start.len() - after.len()]);
+        rest = after;
+    }
+    items.len() >= 3 && {
+        let mut parity = items[items.len() - 3];
+        u64::decode(&mut parity).is_ok_and(|value| value > 1)
+    }
+}
+
 /// `raw` re-signed with the high-s twin of its signature (same key under
 /// plain ECDSA, refused by EIP-2).
 fn high_s(raw: &Bytes) -> Bytes {
@@ -399,6 +453,9 @@ struct Block {
     verifiers: Vec<Bytes>,
     /// gov5's free-form `zkproof` body element: MUST be empty on profile 1.
     zkproof: Bytes,
+    /// The block hash the proposal names (the votes sign it); the header's
+    /// own hash unless a vector says otherwise.
+    voted_hash: Option<B256>,
     max_block_bytes: u64,
 }
 
@@ -485,7 +542,7 @@ fn block_of(txs: Vec<Bytes>) -> Block {
         slot_number: Some(NUMBER),
     };
     let header = N42Header::new(inner, Some(label_hash("mobile-registry-root")));
-    Block { header, parent, txs, rewards, verifiers: Vec::new(), zkproof: Bytes::new(), max_block_bytes: MAX_BLOCK_BYTES }
+    Block { header, parent, txs, rewards, verifiers: Vec::new(), zkproof: Bytes::new(), voted_hash: None, max_block_bytes: MAX_BLOCK_BYTES }
 }
 
 /// The block on the wire: the RLP list `[header, txs, verifiers, rewards]`,
@@ -559,6 +616,9 @@ fn binding_violations(block: &Block) -> BTreeSet<&'static str> {
     if block_bytes(block) as u64 > block.max_block_bytes {
         out.insert("block_size");
     }
+    if block.voted_hash.is_some_and(|voted| voted != header.hash_slow()) {
+        out.insert("payload_header");
+    }
     let extra = &header.extra_data;
     let extra_ok = extra.len() >= 4 + 8 + 96 && extra.len() <= 4096 && extra[..4] == *b"N42H";
     let form_ok = extra_ok
@@ -594,7 +654,7 @@ fn binding_violations(block: &Block) -> BTreeSet<&'static str> {
         out.insert("header_link");
     }
     if header.parent_beacon_block_root != Some(parent.committee_link) {
-        out.insert("committee_link");
+        out.insert("committee_evidence");
     }
     let executed = &parent.executed;
     if header.state_root != executed.state_root
@@ -801,6 +861,10 @@ fn violations(block: &Block, state: &BTreeMap<Address, Account>) -> BTreeSet<&'s
     for raw in &block.txs {
         let Ok(tx) = N42TxEnvelope::decode_2718_exact(raw) else {
             out.insert("tx_decode");
+            // A y-parity outside {0, 1}: tx_decode or signature.
+            if parity_out_of_range(raw) {
+                out.insert("signature");
+            }
             // An unknown type byte may be reported as either (ruling 2).
             if raw.first().is_some_and(|byte| *byte < 0x7f && ![0, 1, 2, 3, 4].contains(byte)) {
                 out.insert("tx_type");
@@ -990,6 +1054,13 @@ fn vectors() -> Vec<Vector> {
         rich(&["alice"]),
         vec![altsig_tx()],
         Some("tx_type"),
+    ));
+    out.push(v(
+        "refuse_signature_y_parity_2",
+        "a type-2 transfer whose signature's y-parity is 2: a decoder that holds the parity as a bool refuses it (tx_decode), one that holds the byte refuses the signature",
+        rich(&["alice"]),
+        vec![tx1559_parity("alice", 2)],
+        Some("tx_decode"),
     ));
     out.push(v(
         "refuse_tx_unknown_type_byte",
@@ -1471,14 +1542,23 @@ fn vectors() -> Vec<Vector> {
     for (name, description, mutate) in links {
         out.push(vm(name, description, ab(), one(), mutate, Some("header_link")));
     }
-    // committee_link
+    // payload_header: the header the body arrives with is not the one voted
     out.push(vm(
-        "refuse_committee_link",
+        "refuse_payload_header",
+        "the proposal names another block hash than the header's (keccak256 of its RLP): the header rebuilt from the payload is not the block voted on",
+        ab(),
+        one(),
+        |b| b.voted_hash = Some(label_hash("other-block")),
+        Some("payload_header"),
+    ));
+    // committee_evidence
+    out.push(vm(
+        "refuse_committee_evidence",
         "parentBeaconRoot is not the parent's committee link (B5)",
         ab(),
         one(),
         |b| b.header.inner.parent_beacon_block_root = Some(label_hash("other-committee-link")),
-        Some("committee_link"),
+        Some("committee_evidence"),
     ));
     // deferred_fields
     let deferred: [(&'static str, &'static str, fn(&mut Block)); 5] = [
@@ -2000,6 +2080,7 @@ fn main() {
             "name": vector.name,
             "description": vector.description,
             "parent": parent_json(&block.parent),
+            "votedBlockHash": format!("{:#x}", block.voted_hash.unwrap_or_else(|| block.header.hash_slow())),
             "header": header_json(&block.header),
             "body": {
                 "transactions": block.txs.iter().map(|raw| hex(raw)).collect::<Vec<_>>(),

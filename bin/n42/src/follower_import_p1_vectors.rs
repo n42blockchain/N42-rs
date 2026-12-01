@@ -189,6 +189,12 @@ fn rs_import_binding(vector: &Value, chain: &Value) -> Option<&'static str> {
     if root != header.transactions_root {
         return Some("tx_root");
     }
+    // `convert_body_to_block` (`engine_validator.rs:226-228`): the block
+    // sealed from the payload must hash to the hash the proposal named.
+    let voted: B256 = vector["votedBlockHash"].as_str().expect("votedBlockHash").parse().expect("votedBlockHash");
+    if alloy_primitives::keccak256(hex_bytes(&vector["header"]["rlp"])) != voted {
+        return Some("payload_header");
+    }
     // `validate_header_against_parent`: B4, B13, B14 and the link; the
     // deferred fields against the parent's execution; the committee link.
     let parent = &vector["parent"];
@@ -217,7 +223,7 @@ fn rs_import_binding(vector: &Value, chain: &Value) -> Option<&'static str> {
     }
     let link: B256 = parent["committeeLink"].as_str().expect("committeeLink").parse().expect("committeeLink");
     if header.parent_beacon_block_root != Some(link) {
-        return Some("committee_link");
+        return Some("committee_evidence");
     }
     None
 }

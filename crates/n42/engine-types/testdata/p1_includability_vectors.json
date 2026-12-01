@@ -14,9 +14,10 @@
   },
   "checkOrder": [
     "block_size",
+    "payload_header",
     "header_form",
     "header_link",
-    "committee_link",
+    "committee_evidence",
     "deferred_fields",
     "tx_root",
     "rewards_root",
@@ -174,7 +175,8 @@
         "number": 1,
         "timestamp": 1763966984
       },
-      "parentState": {}
+      "parentState": {},
+      "votedBlockHash": "0x626f9fd5846c9bc453600f614d569b2ab1a36e85f1702fc977660b37eb8708a2"
     },
     {
       "blockBytes": 939,
@@ -250,7 +252,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 931,
@@ -326,7 +329,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x42ddd5acc1492a8bce10b14456a86d82284939552a6cd20e66779d282a8c004f"
     },
     {
       "blockBytes": 828,
@@ -405,7 +409,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x0e84c2e6c982b8c7304bdf97b0e7d2eac6972a1001feec25a5fe5c8daa40293a"
     },
     {
       "blockBytes": 978,
@@ -484,7 +489,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x9f323964918ebe882322aa2ad9314e559d70de9d119c85f27e26f7b44c749df5"
     },
     {
       "blockBytes": 973,
@@ -567,7 +573,91 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x3687fd38af50e906cae5aa7635b90d800505ef144764c661adb35ba76084351f"
+    },
+    {
+      "blockBytes": 939,
+      "body": {
+        "rewards": [
+          {
+            "address": "0x12DF3eBeB22b47409534175aAD0D46ca3daFd1D6",
+            "amount": "0xde0b6b3a7640000"
+          },
+          {
+            "address": "0x42e9819036f61bF665D5f727E8C03121f12f586e",
+            "amount": "0xde0b6b3a7640000"
+          }
+        ],
+        "transactions": [
+          "0x02f86c82047880843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d30180c002a0f224b251ec6924aca592bfa2b303a73ec29b99bc1dc380be1349e60732103904a02f1adf2e4a71315d4f7a0a63d11bcde5528bd10e68aec3e142fa0ed909e7fcc8"
+        ],
+        "verifiers": [],
+        "zkproof": "0x"
+      },
+      "description": "a type-2 transfer whose signature's y-parity is 2: a decoder that holds the parity as a bool refuses it (tx_decode), one that holds the byte refuses the signature",
+      "expected": {
+        "check": [
+          "tx_decode",
+          "signature"
+        ],
+        "index": 0,
+        "orderedCheck": "tx_decode",
+        "result": "refuse"
+      },
+      "header": {
+        "baseFeePerGas": "0x3b9aca00",
+        "blobGasUsed": "0x0",
+        "difficulty": "0x0",
+        "excessBlobGas": "0x0",
+        "extraData": "0x4e3432480200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "gasLimit": "0x1c9c3800",
+        "gasUsed": "0x5208",
+        "hash": "0xeb7cc7374a41350a32ec980b774f029dfbf17e5d999a39dfd9f1017b61159adf",
+        "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "miner": "0x12df3ebeb22b47409534175aad0d46ca3dafd1d6",
+        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "mobileRegistryRoot": "0x08b27bc1804f7219467f82e82f8baeee5d7bf10afa43ab37a1c4e05d999f91b4",
+        "nonce": "0x0000000000000000",
+        "number": "0x2",
+        "parentBeaconBlockRoot": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
+        "parentHash": "0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "receiptsRoot": "0x43344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94",
+        "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "rlp": "0xf902f1a078ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7a000000000000000000000000000000000000000000000000000000000000000009412df3ebeb22b47409534175aad0d46ca3dafd1d6a06730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794aa0e55dd5eb92fac4c4882280a9b7baf7a818e8e1fadc353230edc63e03f75c72fda043344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94b90100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008002841c9c38008252088469240010b86c4e3432480200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000880000000000000000843b9aca00a0d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f408080a0af84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8558002a008b27bc1804f7219467f82e82f8baeee5d7bf10afa43ab37a1c4e05d999f91b4",
+        "sha3Uncles": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "slotNumber": "0x2",
+        "stateRoot": "0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a",
+        "timestamp": "0x69240010",
+        "transactionsRoot": "0xe55dd5eb92fac4c4882280a9b7baf7a818e8e1fadc353230edc63e03f75c72fd",
+        "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "maxBlockBytes": 67108864,
+      "name": "refuse_signature_y_parity_2",
+      "parent": {
+        "baseFeePerGas": 1000000000,
+        "committeeLink": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
+        "executed": {
+          "gasUsed": 21000,
+          "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "receiptsRoot": "0x43344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94",
+          "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stateRoot": "0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a"
+        },
+        "gasLimit": 480000000,
+        "gasUsed": 240000000,
+        "hash": "0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "number": 1,
+        "timestamp": 1763966984
+      },
+      "parentState": {
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "votedBlockHash": "0xeb7cc7374a41350a32ec980b774f029dfbf17e5d999a39dfd9f1017b61159adf"
     },
     {
       "blockBytes": 939,
@@ -649,7 +739,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x375a8c2d9eed67b193814496cfcc2c024e5dda495569794aeb59ef149f66f67a"
     },
     {
       "blockBytes": 939,
@@ -728,7 +819,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x79f2eaedc4379eae146080243c07bba9753b736d8c0b0a0d41df994218276aa8"
     },
     {
       "blockBytes": 929,
@@ -807,7 +899,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x4be7e37e8878a3191f67ed087a91a7fcb4231efb110af58d1d38e487f7fe00a8"
     },
     {
       "blockBytes": 939,
@@ -886,7 +979,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x2014731c77aeb8e9c88bd72ba592d3fe266ad33a516b9b1c361cde5e70b9ab0b"
     },
     {
       "blockBytes": 939,
@@ -962,7 +1056,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x7d23d6ad6edc8a376abf709fc92a145d6c97e8753491014d0a1fc31a04deb38f"
     },
     {
       "blockBytes": 939,
@@ -1041,7 +1136,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x1bbcfb5068aef770c9b3b0f5c4398c6e2429d4f5285ee66a24abdc49b44985ea"
     },
     {
       "blockBytes": 935,
@@ -1117,7 +1213,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xec2ba5920c34ea68064b75974080d2199aad79ab5c7ed7a4bdbc781feea5b801"
     },
     {
       "blockBytes": 935,
@@ -1196,7 +1293,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x7674592cbb2d511ef2fd7ad55afd5f6427a25da32e1fffc3f7f2d4caaa3c95b6"
     },
     {
       "blockBytes": 941,
@@ -1275,7 +1373,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xb85097a65fcc03085713ff83828329e86505a292a1d4aaaaa5fcc7cb7ab6726f"
     },
     {
       "blockBytes": 132001,
@@ -1351,7 +1450,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xd1a07f223018d96c2ba0a973c907f74611dcaf1545d80425baea0a39a663bea7"
     },
     {
       "blockBytes": 132003,
@@ -1430,7 +1530,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xc8be978a8408ad80317e79ac22b00e4114b002128cdf6b933f98b88c88e01bc1"
     },
     {
       "blockBytes": 947,
@@ -1509,7 +1610,8 @@
           "code": "0x",
           "nonce": "0xffffffffffffffff"
         }
-      }
+      },
+      "votedBlockHash": "0x10e1074365cb6cc628e05e0d5ff6d359d8fb9117c9bc04b81e5a2ca7055df409"
     },
     {
       "blockBytes": 939,
@@ -1585,7 +1687,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 939,
@@ -1667,7 +1770,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x9dc040be17206e9be7fe8759321f806d0dc76ffa3bdb3c36a92ae1e897d1b3bd"
     },
     {
       "blockBytes": 939,
@@ -1743,7 +1847,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x40875aa47e740cb80a15c43531ead308e08f3e43811553e7c6787af1233f9aec"
     },
     {
       "blockBytes": 939,
@@ -1825,7 +1930,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xf374b4235ecb3dd25f91b8dbe20c93d94d4621ef3de8f8c52062eb472fa34a42"
     },
     {
       "blockBytes": 1200,
@@ -1901,7 +2007,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x82bb99c199f48f84106924d610e32b96a25077c65828b8b1f52aa4888ff2417e"
     },
     {
       "blockBytes": 1200,
@@ -1980,7 +2087,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x25c4799ffcbbf141dcdbc0af076181adc55f42e7f5e9f3841ee66e234bd15599"
     },
     {
       "blockBytes": 996,
@@ -2056,7 +2164,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x65383d018167d380e75fae88d2f949836b5d4a47bbae3590b02a4fe30b082f18"
     },
     {
       "blockBytes": 996,
@@ -2135,7 +2244,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x2f6311a97bce366f822f543dfac11a15128ad0f0cf0ab1ac8ab82e195b9242b4"
     },
     {
       "blockBytes": 1035,
@@ -2216,7 +2326,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x5ce0b0d923d98d61bd11d383b9859114c96d3dae51310609d7f2cf884e026bb3"
     },
     {
       "blockBytes": 1035,
@@ -2300,7 +2411,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x7be6e12aba0db9051cf94e69b4e9381b77f59a8b653989e0932b1659e3a2a769"
     },
     {
       "blockBytes": 262859,
@@ -2376,7 +2488,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x76379f5215c6ff56be0369eafe1ec49ba9d058fe490990c1bbea34d677c54093"
     },
     {
       "blockBytes": 262861,
@@ -2455,7 +2568,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x7f4b0f817f51d5c777777ad7d3cf06e0182b22d0be5898d562b752197de34a97"
     },
     {
       "blockBytes": 1172,
@@ -2533,7 +2647,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x00cc40565f99d6f880cef31e0668d3c45a9fa2d43fb1b7246fae4c1119980e2a"
     },
     {
       "blockBytes": 1172,
@@ -2614,7 +2729,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x1048508ee308d22a4f729f08cd0c2ca852f1b02cc73e09744234967f4f812210"
     },
     {
       "blockBytes": 1172,
@@ -2695,7 +2811,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x06036c40ec3588f09476111099a3398bb98e1f661c5933f41f01d5f3aade11ab"
     },
     {
       "blockBytes": 1172,
@@ -2773,7 +2890,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x86b311df072164b40021dc722b9f9332c28c84b143b0dff98ecf8b43afa6ea27"
     },
     {
       "blockBytes": 1036,
@@ -2854,7 +2972,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x1d5aee7422b5f566e356e81dd7210f9d7ade0621f47ae214e3d4cdfcfe94c322"
     },
     {
       "blockBytes": 1150,
@@ -2939,7 +3058,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x7844ad6af61f38f162efb070ca7676f84528ce64e63a679503804575082dd6e8"
     },
     {
       "blockBytes": 1150,
@@ -3024,7 +3144,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x1eba1a3bb5db7bfa5a1182707fc64caaa6059c425a3b04056fd001c4ebc1105f"
     },
     {
       "blockBytes": 1150,
@@ -3109,7 +3230,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xf3ce5dd06570cfd77498bc98865562d05df1f1b8cff54601a2cf4d71838de869"
     },
     {
       "blockBytes": 1150,
@@ -3189,7 +3311,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x814c40614b25356e891ff9bf583f178594445925d81e336a5428a985a004baf2"
     },
     {
       "blockBytes": 1036,
@@ -3268,7 +3391,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xb9932c6cc7e49b25a0abd8fb3f0037925353900c9c999680a4dddc10d43b5b0f"
     },
     {
       "blockBytes": 1084,
@@ -3350,7 +3474,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x895adad133542421bc330101c47a269b805c77da2b1f799b2cb8006f106c04f8"
     },
     {
       "blockBytes": 939,
@@ -3434,7 +3559,8 @@
           "code": "0x5f00",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 939,
@@ -3518,7 +3644,8 @@
           "code": "0xef0100881355cd75b844312c86a020e46fe488d3f4e9db",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 1052,
@@ -3603,7 +3730,8 @@
           "code": "0xef0100881355cd75b844312c86a020e46fe488d3f4e9db",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x60d982d52e46503dc09e3444d164a909b05243bf3c24929f957f4e4ad73a33fc"
     },
     {
       "blockBytes": 1166,
@@ -3686,7 +3814,8 @@
           "code": "0x",
           "nonce": "0x5"
         }
-      }
+      },
+      "votedBlockHash": "0x7aa93e9d061ee1cc93d590dba5c1707dc8f912c2585c13c4b62a881cd5619068"
     },
     {
       "blockBytes": 1166,
@@ -3769,7 +3898,8 @@
           "code": "0x",
           "nonce": "0x5"
         }
-      }
+      },
+      "votedBlockHash": "0x4eedb5f7c2c20091fa49a2af3c0f9181712fad99a9e4ecd8a03faec6f487b1c2"
     },
     {
       "blockBytes": 939,
@@ -3853,7 +3983,8 @@
           "code": "0x",
           "nonce": "0x5"
         }
-      }
+      },
+      "votedBlockHash": "0x803965aa08b21a4da1dc0b10d14c2d32380a0aa595606a0e807fb7905553cb1a"
     },
     {
       "blockBytes": 939,
@@ -3937,7 +4068,8 @@
           "code": "0x",
           "nonce": "0x5"
         }
-      }
+      },
+      "votedBlockHash": "0xb07dfcb36d42536b3b44177c01e54402c20a92ce4bbbbc0f3de8a33aac1779b4"
     },
     {
       "blockBytes": 1052,
@@ -4022,7 +4154,8 @@
           "code": "0x",
           "nonce": "0x5"
         }
-      }
+      },
+      "votedBlockHash": "0x4ff829e0c90f9a95c3b307c14ab47669e4cffed85b345b53d3430b99ff1304e3"
     },
     {
       "blockBytes": 1166,
@@ -4108,7 +4241,8 @@
           "code": "0x",
           "nonce": "0x5"
         }
-      }
+      },
+      "votedBlockHash": "0x23d347097a31fd95e69de7286b36fa92199995d888beb4c1ac4b8879396f6aaa"
     },
     {
       "blockBytes": 939,
@@ -4195,7 +4329,8 @@
           "code": "0x",
           "nonce": "0x5"
         }
-      }
+      },
+      "votedBlockHash": "0x3c031314609921cdbc24c9c7b0a8f417831b4445f89d6c2bd39cf525f23d8012"
     },
     {
       "blockBytes": 939,
@@ -4271,7 +4406,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 939,
@@ -4350,7 +4486,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 1052,
@@ -4427,7 +4564,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xf4f2a7ddf624b070a47137c16dc8887a613a9ba815e9696cf568359492d8c892"
     },
     {
       "blockBytes": 1052,
@@ -4507,7 +4645,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xf4f2a7ddf624b070a47137c16dc8887a613a9ba815e9696cf568359492d8c892"
     },
     {
       "blockBytes": 940,
@@ -4583,7 +4722,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xd3204bbc0f24d95b3c0b1b6d0f165667511da98d6ac003ff657ee4dada4ef5cf"
     },
     {
       "blockBytes": 940,
@@ -4662,7 +4802,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xd3204bbc0f24d95b3c0b1b6d0f165667511da98d6ac003ff657ee4dada4ef5cf"
     },
     {
       "blockBytes": 1068,
@@ -4747,7 +4888,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xabea78328e59285e59c38619f16a1653ae28a778761928253f0c5b090920d272"
     },
     {
       "blockBytes": 1068,
@@ -4832,7 +4974,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xe9893def76528786ac4d50faab0de0a9dd5205dcf6e82e54167bb2f77faebc0f"
     },
     {
       "blockBytes": 1060,
@@ -4914,7 +5057,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xa130b8800771b991f3b3722916f49f7742783a7606b79d378a9a502117f84584"
     },
     {
       "blockBytes": 1052,
@@ -4996,7 +5140,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xe25e622ef12b6a1b1bfc189743020d784d9c5c17df124395f52a50dec2df2fc5"
     },
     {
       "blockBytes": 825,
@@ -5075,7 +5220,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x626f9fd5846c9bc453600f614d569b2ab1a36e85f1702fc977660b37eb8708a2"
     },
     {
       "blockBytes": 1052,
@@ -5157,7 +5303,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xe25e622ef12b6a1b1bfc189743020d784d9c5c17df124395f52a50dec2df2fc5"
     },
     {
       "blockBytes": 1052,
@@ -5242,7 +5389,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xe25e622ef12b6a1b1bfc189743020d784d9c5c17df124395f52a50dec2df2fc5"
     },
     {
       "blockBytes": 939,
@@ -5326,7 +5474,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x612be0849d2c6e2ed66af63a0118fd51417d31bd5d79e53e7d6cb47eaf211b46"
     },
     {
       "blockBytes": 939,
@@ -5410,7 +5559,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xf053f15233bb41efbcb7e31eea51931071c96f452414a1f8c31e433e3604ee95"
     },
     {
       "blockBytes": 939,
@@ -5494,7 +5644,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x3c222c429727223fb4c929383a0c3976eb1c8767174cc276862da1c64085c66a"
     },
     {
       "blockBytes": 942,
@@ -5578,7 +5729,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xbbc1cfb5b5418fd2db65557e746e12586cdb1c08e052f36fa091afd3bce26e4b"
     },
     {
       "blockBytes": 939,
@@ -5662,7 +5814,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x3d6a2b4ea4eb3689956c219a8052a15ae125b8bcc4379f8223382401b44de402"
     },
     {
       "blockBytes": 971,
@@ -5747,7 +5900,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x033af11ee57a17d4a0d989af9a8a76fc8ff5a6323421053aeee5b52fe3ef7f19"
     },
     {
       "blockBytes": 939,
@@ -5831,7 +5985,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x050a31192e22251867bea7ecda61e699bea387ebf0f1dd5820c468051d36bba7"
     },
     {
       "blockBytes": 906,
@@ -5914,7 +6069,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xafb6a160bf2627e11159badc699822bbac3bfdde661612abf0677ee3e9fc6c0b"
     },
     {
       "blockBytes": 907,
@@ -6000,7 +6156,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfb3defa300fd41b1b69e173dbf1d18c50fbc66499ef6bd6c1313b95abc430b55"
     },
     {
       "blockBytes": 907,
@@ -6086,7 +6243,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x235f4d79c7bf66cce291be513a8964046048efe4c4447efb685606b173c8932e"
     },
     {
       "blockBytes": 842,
@@ -6170,7 +6328,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xdf662f21bfcc4253eaf3297b1fc1b43a90aad445f36bf344d183afb746114290"
     },
     {
       "blockBytes": 939,
@@ -6254,7 +6413,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xab7804bcb26c8ce77f5d7450a50a4f080a2d9ec1a0eee6bb0460b7d101b8a667"
     },
     {
       "blockBytes": 939,
@@ -6338,7 +6498,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x0701c716258507afeacf5402b2cd10e1782b687173cb019ec7d07b6fb2d7c564"
     },
     {
       "blockBytes": 939,
@@ -6422,7 +6583,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xdce281d083339175a78c822e8aa133f901acb4a0ebd049fa895a3fed2cb85471"
     },
     {
       "blockBytes": 939,
@@ -6506,7 +6668,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x630513197cfb73c6733e6b7bf96dee9efdc5c6569b6da1c490f0be40723c6e08"
     },
     {
       "blockBytes": 939,
@@ -6590,7 +6753,93 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x9592fa20d35f521e3713f49772d0ec78c1d544457a1fd2bdd4b90a61c4e2bfcc"
+    },
+    {
+      "blockBytes": 939,
+      "body": {
+        "rewards": [
+          {
+            "address": "0x12DF3eBeB22b47409534175aAD0D46ca3daFd1D6",
+            "amount": "0xde0b6b3a7640000"
+          },
+          {
+            "address": "0x42e9819036f61bF665D5f727E8C03121f12f586e",
+            "amount": "0xde0b6b3a7640000"
+          }
+        ],
+        "transactions": [
+          "0x02f86c82047880843b9aca00847735940082520894fa664da53704ab59def807fe605f2fe6fbf001d30180c001a0f224b251ec6924aca592bfa2b303a73ec29b99bc1dc380be1349e60732103904a02f1adf2e4a71315d4f7a0a63d11bcde5528bd10e68aec3e142fa0ed909e7fcc8"
+        ],
+        "verifiers": [],
+        "zkproof": "0x"
+      },
+      "description": "the proposal names another block hash than the header's (keccak256 of its RLP): the header rebuilt from the payload is not the block voted on",
+      "expected": {
+        "check": "payload_header",
+        "index": null,
+        "orderedCheck": "payload_header",
+        "result": "refuse"
+      },
+      "header": {
+        "baseFeePerGas": "0x3b9aca00",
+        "blobGasUsed": "0x0",
+        "difficulty": "0x0",
+        "excessBlobGas": "0x0",
+        "extraData": "0x4e3432480200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "gasLimit": "0x1c9c3800",
+        "gasUsed": "0x5208",
+        "hash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537",
+        "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "miner": "0x12df3ebeb22b47409534175aad0d46ca3dafd1d6",
+        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "mobileRegistryRoot": "0x08b27bc1804f7219467f82e82f8baeee5d7bf10afa43ab37a1c4e05d999f91b4",
+        "nonce": "0x0000000000000000",
+        "number": "0x2",
+        "parentBeaconBlockRoot": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
+        "parentHash": "0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "receiptsRoot": "0x43344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94",
+        "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "rlp": "0xf902f1a078ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7a000000000000000000000000000000000000000000000000000000000000000009412df3ebeb22b47409534175aad0d46ca3dafd1d6a06730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794aa0bb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2aa043344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94b90100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008002841c9c38008252088469240010b86c4e3432480200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000880000000000000000843b9aca00a0d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f408080a0af84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8558002a008b27bc1804f7219467f82e82f8baeee5d7bf10afa43ab37a1c4e05d999f91b4",
+        "sha3Uncles": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "slotNumber": "0x2",
+        "stateRoot": "0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a",
+        "timestamp": "0x69240010",
+        "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
+        "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "maxBlockBytes": 67108864,
+      "name": "refuse_payload_header",
+      "parent": {
+        "baseFeePerGas": 1000000000,
+        "committeeLink": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
+        "executed": {
+          "gasUsed": 21000,
+          "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "receiptsRoot": "0x43344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94",
+          "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stateRoot": "0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a"
+        },
+        "gasLimit": 480000000,
+        "gasUsed": 240000000,
+        "hash": "0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "number": 1,
+        "timestamp": 1763966984
+      },
+      "parentState": {
+        "0xb27b1ecA1Bc23aEE38C2c33593d0c905AF26e52e": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        },
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "votedBlockHash": "0x5547b64090ca2a092337fe56b9d7e7d0d0cdef80337a437775c9328b4a6da398"
     },
     {
       "blockBytes": 939,
@@ -6613,9 +6862,9 @@
       },
       "description": "parentBeaconRoot is not the parent's committee link (B5)",
       "expected": {
-        "check": "committee_link",
+        "check": "committee_evidence",
         "index": null,
-        "orderedCheck": "committee_link",
+        "orderedCheck": "committee_evidence",
         "result": "refuse"
       },
       "header": {
@@ -6646,7 +6895,7 @@
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
       "maxBlockBytes": 67108864,
-      "name": "refuse_committee_link",
+      "name": "refuse_committee_evidence",
       "parent": {
         "baseFeePerGas": 1000000000,
         "committeeLink": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
@@ -6674,7 +6923,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x23e8dec9cc3a926b0949fe94532cf35204cce41ec5442675c1660df292c4b6a0"
     },
     {
       "blockBytes": 939,
@@ -6758,7 +7008,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x4c77fb80f59a4afe2b9e0c79510d813c69d787aad8d689e555207ed1d27e1857"
     },
     {
       "blockBytes": 939,
@@ -6842,7 +7093,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x598be8d60b8c2b6bcb25e463835c6179bce084e6fbc6b64beaf7ef7893728b68"
     },
     {
       "blockBytes": 939,
@@ -6926,7 +7178,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfb354047f8cc7ea054fcb21bc91eee742bcd5773aae6310b49bbbebbcf1c3e8a"
     },
     {
       "blockBytes": 939,
@@ -7010,7 +7263,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x3757ae4db66abec73d1e6160da9480e38356bcf86354c1e5b4342987f41f1b4f"
     },
     {
       "blockBytes": 939,
@@ -7094,7 +7348,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x5c1de7470290738311d1c0bb4fe7121173b92ec171ec3d09bd667d3b51c076c4"
     },
     {
       "blockBytes": 939,
@@ -7183,7 +7438,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xe25e622ef12b6a1b1bfc189743020d784d9c5c17df124395f52a50dec2df2fc5"
     },
     {
       "blockBytes": 1166,
@@ -7274,7 +7530,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xe25e622ef12b6a1b1bfc189743020d784d9c5c17df124395f52a50dec2df2fc5"
     },
     {
       "blockBytes": 1052,
@@ -7364,7 +7621,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xe25e622ef12b6a1b1bfc189743020d784d9c5c17df124395f52a50dec2df2fc5"
     },
     {
       "blockBytes": 939,
@@ -7453,7 +7711,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xe25e622ef12b6a1b1bfc189743020d784d9c5c17df124395f52a50dec2df2fc5"
     },
     {
       "blockBytes": 939,
@@ -7537,7 +7796,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x08b6293dca8374d46ac2df151a6a7aebb4c925f3d50a4ed4b87072498715dd9a"
     },
     {
       "blockBytes": 939,
@@ -7621,7 +7881,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 876,
@@ -7696,7 +7957,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 970,
@@ -7784,7 +8046,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 940,
@@ -7871,7 +8134,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x67f327c57fa39c155029ffa3a028414846a34518d531c3df01a0beae8725c1ce"
     },
     {
       "blockBytes": 939,
@@ -7958,7 +8222,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x42228ef3b463906077e45d6819b7692549c77b9f31fda7699c16857b958b78ae"
     },
     {
       "blockBytes": 876,
@@ -8036,7 +8301,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x21488c12dc618621f37343bb431d0a3bea6550c6d70e76c4a1da5811903f62b5"
     },
     {
       "blockBytes": 876,
@@ -8114,7 +8380,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x50307ae07f6eccb4c9e06bca9432cc2b9ac5c7d290d077903991d435439f597d"
     },
     {
       "blockBytes": 939,
@@ -8201,7 +8468,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xc3d9a964e155d2edd9e1d9f341ffe650ae0f2ec680f2f773b0bce219dd4ef1aa"
     },
     {
       "blockBytes": 943,
@@ -8288,7 +8556,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xc8be8525e9a08795d831f04890a5d7cb7b4d7a084e2069d32c0676e5c4120c2d"
     },
     {
       "blockBytes": 2628862,
@@ -31221,7 +31490,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x554a7ff462fcdb7c7c8459b1b6a4a5f6d51a3b2829f8845ed924c601ef163e8c"
     },
     {
       "blockBytes": 988,
@@ -31307,7 +31577,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 944,
@@ -31391,7 +31662,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 939,
@@ -31478,7 +31750,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537"
     },
     {
       "blockBytes": 939,
@@ -31565,7 +31838,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x32a935bf278033d8b41b8fe5729f650883cbec8ee74fd8ef5917d572a5585e03"
     },
     {
       "blockBytes": 1150,
@@ -31647,7 +31921,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xa8854182ea9c98f8eeb61770e5176c62591da3c2612c4aada667e180514f0235"
     },
     {
       "blockBytes": 1150,
@@ -31729,7 +32004,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xead4d00f571a78d9b4921f23e12f5cbb4dd89b244aaee17af90524a1497ecd41"
     },
     {
       "blockBytes": 1084,
@@ -31811,7 +32087,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x895adad133542421bc330101c47a269b805c77da2b1f799b2cb8006f106c04f8"
     },
     {
       "blockBytes": 971,
@@ -31890,7 +32167,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x4e2265ab0ad7572ac1de6d7898c42c9cc881a172a4c572975f0d3b53c2f3d96d"
     },
     {
       "blockBytes": 1117,
@@ -31970,7 +32248,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x60272d0d67c2989a4cba3568dcfb0fd7b61acef5262bf231a3f8e983e5170e46"
     },
     {
       "blockBytes": 951,
@@ -32046,7 +32325,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x1672d28718672250381430d21ff6d01be1c0e2f7a5aff72886e76d89d25ada32"
     },
     {
       "blockBytes": 951,
@@ -32125,7 +32405,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x1672d28718672250381430d21ff6d01be1c0e2f7a5aff72886e76d89d25ada32"
     },
     {
       "blockBytes": 952,
@@ -32204,7 +32485,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x07461b2396bc179d9e9c2d452331ca96dff69d2bb2348b77f5b5c5c9d245aca4"
     },
     {
       "blockBytes": 966,
@@ -32283,7 +32565,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xc9ecb5eedff96c0e8fbd4d914c539195556468b52c4d017085864dab2c8f5537"
     },
     {
       "blockBytes": 1068,
@@ -32363,7 +32646,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xabea78328e59285e59c38619f16a1653ae28a778761928253f0c5b090920d272"
     },
     {
       "blockBytes": 1165,
@@ -32448,7 +32732,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x45de12f416467281dd360a16fc02e50d2f3750a2881fcf88cd6acebae7325fcf"
     },
     {
       "blockBytes": 1280,
@@ -32542,7 +32827,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xd8ef95f875fad6feaaa423bcba7f2ee3db0fde1f63c724e28d276d1c00dac253"
     },
     {
       "blockBytes": 1150,
@@ -32627,7 +32913,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x7844ad6af61f38f162efb070ca7676f84528ce64e63a679503804575082dd6e8"
     },
     {
       "blockBytes": 1150,
@@ -32707,7 +32994,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x814c40614b25356e891ff9bf583f178594445925d81e336a5428a985a004baf2"
     },
     {
       "blockBytes": 1968,
@@ -32786,7 +33074,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xcecfc67063be00c686105f33d240182505d521fd12575bad094d4189ef8bb663"
     },
     {
       "blockBytes": 266957,
@@ -32865,7 +33154,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xec471a8f6b0d1d37de7ccdb31da330cba12cec94c1d96ee003f9d4394c807e69"
     },
     {
       "blockBytes": 1048,
@@ -32953,7 +33243,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x2bbf09803b951917de99d5d421ec5c90c51230adadce35fb82e492efd2a581c9"
     },
     {
       "blockBytes": 1048,
@@ -33042,7 +33333,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x1cac400a33ada8bb0beeb2258aeb794cea09f3dcac3a77ad94255998f61727da"
     },
     {
       "blockBytes": 939,
@@ -33124,7 +33416,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x7c70c38ddcc0136cb87a6ee65e506cc1cdfec516962bd831a56f882968dd8974"
     },
     {
       "blockBytes": 1172,
@@ -33208,7 +33501,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x34d21bb2b6d8bea77db7b8ef3514a45b3e01089fd5934a99250763cfb957c54b"
     },
     {
       "blockBytes": 1172,
@@ -33292,7 +33586,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x25618292ce8878185649646ef987cd59fb4ee8db5f4791160ff73b4cd083ec9b"
     },
     {
       "blockBytes": 1263,
@@ -33386,7 +33681,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x39674f7a2ea0b1dca23d3328fbc27ccb29a86f8b60ddb8b268022e49e157dce8"
     },
     {
       "blockBytes": 939,
@@ -33473,7 +33769,8 @@
           "code": "0x5f00",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0x93dca1b564fa7efa0fa6f0670c441f41050b06abd017da412c31d6128b847bd9"
     },
     {
       "blockBytes": 1052,
@@ -33561,7 +33858,8 @@
           "code": "0x",
           "nonce": "0x0"
         }
-      }
+      },
+      "votedBlockHash": "0xcee6ecbb928184b838221ca0c08aa70374388df5b3f90ed754b9f4d7416467fd"
     }
   ]
 }

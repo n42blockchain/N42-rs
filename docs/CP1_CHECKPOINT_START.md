@@ -1,6 +1,7 @@
 # CP1: a Profile-1 checkpoint start (DRAFT)
 
-Status: **DRAFT**: rulings of n42-58 applied, 2026-11-30; open for cross-client review. Proposed by n42-rs
+Status: **DRAFT**: rulings of n42-58 applied, 2026-11-30 (two rounds; n42-26's and gov5's reviews of
+98dd2b970 included); open for cross-client review. Proposed by n42-rs
 (first draft 95b7edb91). Code reading only; nothing here has been run. Line numbers refer to n42-rs
 `origin/main` f4fbefa8a.
 
@@ -17,8 +18,14 @@ section 8. Every item is marked **[exists]**, **[in progress]** or **[new]**.
   (`PROFILE1_SNAPSHOT_JOIN.md` "What the standard fixes"; `init_snapshot.rs:270`). "The root" below always
   means `header(H+1).stateRoot`. A pairing of the snapshot with `header(H).stateRoot` is refused.
   **Ruling 1 (n42-58):** the anchor CommitQC certifies block H+1, or a later block plus the header chain down to
-  H+1. The state at H is accepted only if the root recomputed from the v2 tree equals that committed
+  H+1. The state at H is accepted only if the root recomputed from the FMT_03_TOMBSTONE (`N42QMDB\x03`) tree equals that committed
   `header(H+1).stateRoot`.
+- **Format names (n42-58):** a portable snapshot is named by its magic byte, never "v1"/"v2":
+  - FMT_01_V1 (`N42QMDB\x01`): every slot with its key and value. Refused on P1.
+  - FMT_02_LEAF_FORM (`N42QMDB\x02`): gov5's leaf-form. gov5-internal, not CP1. n42-26's code names this magic
+    `PORTABLE_SNAPSHOT_MAGIC_V2`, and n42-rs's `PortableFormat::V2` means `\x03`. Hence the byte names.
+  - FMT_03_TOMBSTONE (`N42QMDB\x03`): the canonical tombstone layout (`QMDB_COMPACTION_DESIGN.md` §6). The
+    only CP1 form.
 - n and f are the size of the genesis validator set and f = (n-1)/3. G is the genesis hash, computed from the
   genesis file. Under AM39 that hash covers `extraData = configDigest`.
 
@@ -27,7 +34,7 @@ section 8. Every item is marked **[exists]**, **[in progress]** or **[new]**.
 | Input | Content | Today |
 | --- | --- | --- |
 | genesis | the P1 genesis file, which already passed P4 and AM39 | [exists] |
-| `qmdb.bin` | the portable QMDB tree at H, labelled (chainId, G, H, hash(H)) | [exists] `N42QMDB\x03` only |
+| `qmdb.bin` | the portable QMDB tree at H, labelled (chainId, G, H, hash(H)) | [exists] FMT_03_TOMBSTONE (`N42QMDB\x03`) only |
 | `state.jsonl` | reth `init-state` JSONL: a `{"root": ...}` line, then accounts in ascending address order | [exists] |
 | `state.jsonl.header.rlp`, `next-header.rlp` | headers H and H+1 | [exists] |
 | `commit-qc.bin` | the SYNC §5.2 `commit_qc/1` payload: one CommitQC, plus headers from the QC's block down to max(H-255, 1) | [exists] |
@@ -44,7 +51,11 @@ operator-supplied number, the v1.3 transitional vote floor, is bounded from belo
    guarantees once a few blocks have passed, or given separately. It must verify as a commit-domain QC with a
    zero changes hash and a quorum of the **genesis** validator set, over the signing domain `chainId ‖ G`
    (E2, E10, E11, E13). **[exists]** `check_anchor_chain`, `init_snapshot.rs:559`, using
-   `verify_profile1_qc` against `chain_header_rules(chain)`.
+   `verify_profile1_qc` against `chain_header_rules(chain)`. A commit-domain QC with a **non-zero changes hash is
+   refused**, not merely unexpected: on P1 the set never changes (AM5), and `verify_profile1_qc`
+   (`h2-consensus/src/header_rules.rs:542-565`) verifies the aggregate signature over the commit message built
+   with `changes_hash = B256::ZERO` (`protocol/quorum.rs:678`). A QC signed over any other changes hash fails
+   verification. The same holds for every QC embedded in H+1..H+k.
 2. Headers H+1..H+k link parent to child, H+1's parent is hash(H), and every header passes the chain's header
    rules: its fields, the proposer's seal, and any embedded QC. **[exists]** `init_snapshot.rs:559-600`,
    `bundle_anchor` `:403`.
@@ -85,29 +96,40 @@ operator-supplied number, the v1.3 transitional vote floor, is bounded from belo
 4. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
    forest root equals the header's: gov5 `n42-qmdb-export`, `n42-init-snapshot export` `:821`.
 
-## 5. Accepted export forms (finding 2; ruling 2: v2 only)
+## 5. Accepted export forms (finding 2; ruling 2: FMT_03_TOMBSTONE only)
 
-- **`N42QMDB\x03` (v2, the canonical tombstone layout, `QMDB_COMPACTION_DESIGN.md` §6): accepted.** It is the only
-  form P1 accepts (`profile1_format`, `:353`). gov5 writes it with `n42-qmdb-export --format v2`
+- **FMT_03_TOMBSTONE (`N42QMDB\x03`, the canonical tombstone layout, `QMDB_COMPACTION_DESIGN.md` §6): accepted.** It is the only
+  form P1 accepts (`profile1_format`, `:353`). gov5 writes it with `n42-qmdb-export --format v2` (gov5's flag name for FMT_03_TOMBSTONE)
   (`WritePortableSnapshotTombstone`, gov5 `lib/qmdb/portable_tombstone.go`, on gov5 main). That writer needs
   no `--qmdb-history`. It writes a dead slot from the twig's leaf blob, or else from the dead row. It writes a
   full twig with no live slot as kind 3 from the frozen leaf root, so a full hollow twig is fine. It fails,
   correctly, on a dead slot that has neither a blob nor a row: "dead slot %d has neither a row nor a leaf hash".
-- **`N42QMDB\x01` (v1): refused on P1** (P5). gov5 cannot write it from a tree that drops dead rows anyway ("entry
+- **FMT_01_V1 (`N42QMDB\x01`): refused on P1** (P5). gov5 cannot write it from a tree that drops dead rows anyway ("entry
   log is not contiguous at slot 0").
-- **`N42QMDB\x02` (gov5 leaf-form, `--leaf-form`, gov5 `lib/qmdb/portable_v2.go`): not accepted by n42-rs.**
+- **FMT_02_LEAF_FORM (`N42QMDB\x02`, gov5 `--leaf-form`, gov5 `lib/qmdb/portable_v2.go`): not accepted by n42-rs.**
   `PortableFormat::of_magic` knows only `\x01` and `\x03` (`portable_v2.rs:65-75`), so the stream is refused with
-  `UnsupportedVersion` (`qmdb_compat.rs:322`). The layout differs from v2. After the header (with numTwigs and
+  `UnsupportedVersion` (`qmdb_compat.rs:322`). The layout differs from FMT_03_TOMBSTONE. After the header (with numTwigs and
   liveCount), it has, per twig, the frozen leaf root, the 256-byte active bits and a tag: 0 hollow, or 1 followed
   by one leaf hash per appended slot. Then come the live entries only, (slot, key, len, value). Leaf-form is
   also **not canonical**: whether a twig is hollow depends on that node's leaf store. A reader could still
   recompute every root. It would recompute a tagged-1 twig's leaf root from its leaves and require it to equal
   the stated frozen root. It would require `hash_leaf(key, value)` of each live entry to equal `leaves[slot]`,
   require the live set to equal the set bits, and require a hollow twig to carry zero bits. It would recompute
-  the bits hash, twig roots and upper root. **Ruling 2 (n42-58):** v2 is the only CP1 form. Leaf-form stays a
-  gov5-internal intermediate, and no client implements a `\x02` reader for CP1. If gov5 cannot write v2 from a store (a partial hollow twig with no rows), the fix is a
-  leaf-form→v2 converter, or a re-replay with `--qmdb-history` (about 6 h, same roots). It is not a second
+  the bits hash, twig roots and upper root. **Ruling 2 (n42-58):** FMT_03_TOMBSTONE is the only CP1 form. Leaf-form stays a
+  gov5-internal intermediate, and no client implements a `\x02` reader for CP1. If gov5 cannot write FMT_03_TOMBSTONE from a store (a partial hollow twig with no rows), the fix is a
+  FMT_02_LEAF_FORM→FMT_03_TOMBSTONE converter, or a re-replay with `--qmdb-history` (about 6 h, same roots). It is not a second
   importer.
+
+**Reader vectors [exists, this branch].** `crates/n42/twig-core/testdata/cp1/` holds four small
+FMT_03_TOMBSTONE files written by n42-rs's canonical encoder, plus `cp1_fmt03_vectors.json` with each file's
+sha256, root, nextSlot, live count and record counts (chain 1143, genesis `0x11..11`, block 42, hash
+`0x22..22`). The cases are a full hollow twig as one kind-3 record (`cp1_fmt03_hollow_twig`), tombstones across
+the twig 0/1 boundary (`cp1_fmt03_tombstones_across_boundary`), an open partial twig with tombstones
+(`cp1_fmt03_open_twig`), and an open twig with no live slot, which is tombstones and never kind 3
+(`cp1_fmt03_open_twig_all_dead`). The test `cp1_vectors.rs` checks them byte for byte against the encoder, the
+streaming verifier and a full decode and rebuild. A reader passes when it accepts each file and recomputes the
+listed root. Regenerate with `N42_REGEN_CP1_VECTORS=1 cargo test -p n42-twig-core regenerate_cp1_vectors --
+--ignored`.
 
 ## 6. Vote floor: W + 2 from a verified source
 
@@ -116,21 +138,24 @@ below `W0 + 2`, Timeouts allowed, and the floor persisted with the first journal
 `persistence.rs:40-52`). Today the node either takes `--consensus.vote-floor` or abstains
 (`h2_validator.rs:632-639`).
 
-- The CommitQC shipped with the bundle proves only that the fleet reached its view q when the bundle was made.
-  It is not by itself a floor, because the key may have voted later, up to C_max(now) + 1. **Ruling 3:** q + 2
-  is a **hard lower bound**: the node refuses any floor below q + 2. This is consistent with floor = W0 + 2,
-  since q <= W0.
+- **q** is the highest view of any verified certificate in the bundle: the anchor CommitQC and every QC/TC
+  embedded in headers H+1..H+k, all verified as in section 3. q proves only that the fleet reached view q when
+  the bundle was made. It is not by itself a floor, because the key may have voted later, up to C_max(now) + 1.
+  **Ruling 3:** q + 2 is a **hard lower bound**: the node refuses any floor below q + 2. This is consistent with
+  floor = W0 + 2, since q <= W0.
 - **v1.4 source: V14-1** (`/rpc/view_report/1`, `docs/V14_SPEC_DRAFT.md` on `docs/v14-spec-draft`). It needs
   2f+1 fresh nonce-signed reports, and W0 is their highest verified certificate. **[new: v1.4]** It replaces the
   transitional rule below.
-- **v1.3 transitional rule (ruling 4), until V14-1 ships.** An operator floor (`--consensus.vote-floor`) is
-  allowed only if it is >= max(q + 2, fleet view + 2), where the fleet view is read at start from the RPCs of
-  at least 2f+1 members (the highest view among them). The node records the floor, q, the members it read and
-  their views in its start log, as in runbook S6 (`TESTNET_V13_UPGRADE.md` on `docs/testnet-v13-upgrade`). A
-  key that signed before therefore starts through this rule and does not abstain forever, which matters in the
-  replay round. A key that has never signed may still use floor 0 (runbook S3), but q + 2 still applies on a
-  CP1 start. **[new]** The node-side check refuses a floor below q + 2. The 2f+1 RPC read is a runbook step
-  whose result the operator passes. The RPC-read fleet view is not signed, which is why V14-1 replaces it.
+- **v1.3 transitional rule (ruling 4), until V14-1 ships. The split is agreed (n42-58, n42-26, gov5):**
+  - *Runbook:* the operator reads the fleet view from the RPCs of at least 2f+1 members at start, takes the
+    highest, and passes `--consensus.vote-floor` >= max(q + 2, fleet view + 2) together with an evidence string
+    (the members read and their views). This is how a key that signed before starts in the replay round instead
+    of abstaining forever.
+  - *Node:* it enforces only floor >= q + 2, with q computed by the node from the bundle as above. It refuses the
+    start otherwise. It logs the floor, q and the operator's evidence string in its start log, as in runbook S6
+    (`TESTNET_V13_UPGRADE.md` on `docs/testnet-v13-upgrade`). **[new]**
+  - A key that has never signed (runbook S3) still gets at least q + 2 on a CP1 start. The RPC-read fleet view
+    is not signed, which is why V14-1 replaces this rule.
 - Without a floor the node keeps AM43's v1.3 behaviour: Timeouts only, `journal missing, no floor source,
   abstaining`.
 
@@ -145,11 +170,23 @@ H+1 (SYNC §5.3.8). **[new]** Proposed common behaviour for all three clients (r
   `number` is the first block with a body and receipts, `stateFrom` is the first block whose state is readable,
   and `headersFrom` is the first real header. A genesis-synced node returns 0 for all of them.
 - **Error.** Any JSON-RPC request that needs a block, header, body, receipt, log, trace or state below what
-  the node holds fails with code **`-32001`**, message **`"block below the snapshot"`**, and
+  the node holds fails with code **`-32010`** (decision, see below), message **`"block below the snapshot"`**, and
   `data = {"requested": "0x<n>", "lowestAvailableBlock": "0x<number>", "stateFrom": "0x<H>",
   "headersFrom": "0x<...>"}`. This covers `eth_getBlockBy*`, `eth_getHeaderBy*`, `debug_getRawHeader`,
   `eth_getBalance` and friends at an old tag, and an `eth_getLogs` range starting below `number`. A header
   request between `headersFrom` and H returns the real header, since those are stored with their hashes.
+- **Error code decision: -32010.** It is in the JSON-RPC server-error range (-32000..-32099). It collides
+  neither with EIP-1474's codes (-32000..-32005, -32700, -32600..-32603) nor with n42-26, which uses -32001
+  ("invalid admin token", "JMT not enabled"). gov5 uses no -32001 today and accepts either. `data.lowestAvailableBlock`
+  is the discriminator a caller should test, not the code alone.
+- **`earliest` (decision).** The tag `earliest` maps to the lowest block the node can serve for that kind of
+  request: `headersFrom` for `eth_getHeaderByNumber` / `debug_getRawHeader`, `number` (H+1) for
+  `eth_getBlockByNumber` (a block needs its body), `stateFrom` (H) for state reads, and `number` for
+  `eth_getLogs` `fromBlock: "earliest"`. An explicit number below that bound (including `fromBlock: 0`) returns
+  the -32010 error. Reason: wallets and explorers send `earliest` and `fromBlock: 0` routinely. Mapping the tag
+  keeps them working, while an explicit old number still fails loudly instead of silently returning a
+  truncated range. Block 0 itself is the one exception: genesis is stored for real, so `0x0` returns the genesis
+  header and block. **Never** a dummy header, for any tag or number.
 - **P2p.** `bodies_by_range` and `block_by_hash` below H+1 answer as for an unknown block (an empty response),
   as today (SYNC §5.3.8).
 - **Never** serve reth's zero-hash dummy header (blocks 1..headersFrom-1, `setup_with_ancestors`). Today a
@@ -159,18 +196,23 @@ H+1 (SYNC §5.3.8). **[new]** Proposed common behaviour for all three clients (r
 
 | Item | n42-rs | gov5 | n42-26 |
 | --- | --- | --- | --- |
-| Bundle export, v2 snapshot + dump at a frozen H | [exists] `export --bundle`, `anchor` | [exists] `n42-qmdb-export --format v2`, `n42-reth-state-dump --bundle` | [new] |
+| Bundle export, FMT_03_TOMBSTONE snapshot + dump at a frozen H | [exists] `export --bundle`, `anchor` | [exists] `n42-qmdb-export --format v2`, `n42-reth-state-dump --bundle`; `--bundle` from a running member already checks header(P+1).Root (`snapshotjoin.PostStateHeader`) | [new] |
 | Anchor check (§3) | [exists] | [exists] (gate 4a) | [new] |
 | Stream root recompute + dump coverage (§4) | [exists] | [exists] `verifyExportValue/Coverage` | [new] |
-| Refuse leaf-form / v1 on P1 (§5) | [exists] | confirm | [new] |
-| `refuse_process_overrides` in the init binary | **[in progress]** (b) (n42-init-snapshot never calls it today, so a forbidden variable set during init is not refused, although init reads none) | confirm | [new] |
-| Streaming v2 import at 140M slots | **[in progress]** (a) (`init` reads the whole file today, `:315`, and builds the full tree 3 times) | check | [new] |
+| Refuse FMT_02_LEAF_FORM / FMT_01_V1 on P1 (§5) | [exists] | [new] `fix/cp1-conformance`: P1 import must require `\x03` (accepts `\x01` today, root still checked) | [new] |
+| `refuse_process_overrides` in the init binary | **[in progress]** (b) (n42-init-snapshot never calls it today, so a forbidden variable set during init is not refused, although init reads none) | [new] `fix/cp1-conformance`: init-snapshot does not run the env refusal | [new] |
+| Streaming FMT_03_TOMBSTONE import at 140M slots | **[in progress]** (a) (`init` reads the whole file today, `:315`, and builds the full tree 3 times) | check | [new], moderate: streams straight into its split leaf tree (~68k twigs, ~20 MB, plus the live index) |
 | Devnet test: init-snapshot then the P1 header-0 check | **[in progress]** (c) | [new] | [new] |
-| Manifest `n42-cp1-bundle/1`, old name only off P1 (§2) | [new] | [new] | [new] |
+| Manifest `n42-cp1-bundle/1`, old name only off P1 (§2) | [new] | [new] `fix/cp1-conformance` (rename) | [new] |
+| FMT_03_TOMBSTONE reader vectors pass (§5) | [exists] | [new] | [new] |
 | Floor: q+2 hard bound, v1.3 transitional rule, start log (§6) | [new] | [new] | [new] |
 | Floor from V14-1 (§6) | [new: v1.4] | [new: v1.4] | [new: v1.4] |
-| `n42_lowestAvailableBlock`, error -32001, no dummy header (§7) | [new] | [new] | [new] |
+| `n42_lowestAvailableBlock`, error -32010, `earliest` mapping, no dummy header (§7) | [new] | [new] | [new] |
 | devnet-fleet `LATE_SNAPSHOT` with anchor | [new] (`devnet-fleet.sh:126-129` passes no `--anchor`, so it fails on any deferred chain; use `profile1-round.sh snapshot-join`) | - | - |
+
+n42-26's order: the `\x03` streaming reader, then the anchor and bundle checks, then the floor bound and start
+log, then section 7. The dry run ships gov5's old manifest name `n42-profile1-snapshot-bundle/1` as a one-off
+exception to ruling 6.
 
 ## 9. Test plan
 
@@ -180,27 +222,32 @@ H+1 (SYNC §5.3.8). **[new]** Proposed common behaviour for all three clients (r
    `profile1_init` (`main.rs:65-75`); rs work item (c). Check that the member pulls H+1.. and has equal hashes.
    Check that it abstains without a floor, refuses a floor below q + 2, and votes with a floor that satisfies the
    v1.3 transitional rule. Run once with a never-signed key (S3) and once with a key that signed before.
-   Check `n42_lowestAvailableBlock` and the -32001 error below H, including on a block number in the dummy
+   Check `n42_lowestAvailableBlock`, the `earliest` mapping and the -32010 error below H, including on a block number in the dummy
    range. Run both directions with
    gov5. Negative cases: a flipped byte in each file (sha256 and root refusals), a dump with one extra or one
    missing row, a QC from another genesis, a QC naming only H (refused: the state after H needs H+1), a
-   leaf-form or v1 file, and any `FORBIDDEN_ENV` variable set.
-2. **Large round**: chain 94 at about 14.57M blocks (about 8-9M live keys, about 140M slots; v2 export about
+   FMT_02_LEAF_FORM or FMT_01_V1 file, any `FORBIDDEN_ENV` variable set, a bundle whose chainId or genesis hash
+   differs from the genesis file given to the node (refused by the manifest and by the snapshot label), and a
+   valid bundle at H into a datadir that already holds blocks (init must refuse a non-empty datadir: today
+   `init_snapshot.rs:280-290` refuses a datadir at any block other than H, but accepts one already at H; CP1
+   tightens this to any block above 0).
+2. **Large round**: chain 94 at about 14.57M blocks (about 8-9M live keys, about 140M slots; FMT_03_TOMBSTONE export about
    4-5 GB in 15-30 min, dump about 2-4 GB in 10-20 min, both from one frozen copy). Measure init time and peak
    RSS. Record the hollow-twig count from gov5's export log. Pass when the recomputed root equals
    `header(H+1).stateRoot` and the node follows the head.
 
 ## 10. Rulings (n42-58, 2026-11-30) and what is open
 
-1. The anchor CommitQC certifies H+1, or a later block plus the header chain down to H+1. The v2 root must equal
+1. The anchor CommitQC certifies H+1, or a later block plus the header chain down to H+1. The FMT_03_TOMBSTONE root must equal
    that committed `header(H+1).stateRoot` (sections 1, 3).
-2. v2 is the only CP1 form. Leaf-form stays gov5-internal (section 5).
+2. FMT_03_TOMBSTONE is the only CP1 form; formats are named by magic byte. Leaf-form stays gov5-internal (section 5).
 3. q + 2 is a hard lower bound on the floor (section 6).
-4. v1.3 transitional floor: >= max(q + 2, fleet view + 2 from >= 2f+1 members' RPCs at start), recorded in the
-   start log. V14-1 replaces it (section 6).
-5. One common below-snapshot error and a lowest-available-block method. The values proposed in section 7
-   (`n42_lowestAvailableBlock`, code -32001) are **open for cross-client review**.
+4. v1.3 transitional floor: >= max(q + 2, fleet view + 2 from >= 2f+1 members' RPCs at start). The RPC read
+   is a runbook step. The node enforces >= q + 2 from the bundle's highest verified view and logs floor, q and
+   the evidence. V14-1 replaces it (section 6).
+5. One common below-snapshot error, **-32010**, with `data.lowestAvailableBlock`, the method
+   `n42_lowestAvailableBlock`, and the `earliest` mapping of section 7.
 6. Manifest `n42-cp1-bundle/1`. The old name is accepted only by non-P1 tooling (section 2).
 
-Open for cross-client review: the exact method name, error code and field names of section 7. Also open:
-whether the 2f+1 RPC read in ruling 4 is done by the node or by the runbook.
+Open for cross-client review: the field names inside `n42_lowestAvailableBlock` and the error `data`, and the
+exact text of the start-log line.

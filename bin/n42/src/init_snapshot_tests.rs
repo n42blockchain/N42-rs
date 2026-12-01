@@ -853,3 +853,81 @@ fn the_streamed_init_refuses_a_root_other_than_the_headers() {
     assert!(qmdb.join(REFUSED_MARKER).exists());
     FILE_MODE.set(None);
 }
+
+/// CP1 rules 1 and 2: the QC names P+1..=P+256, `commit-qc.bin` starts at
+/// its block and ends at exactly max(P-255, 1); shorter, further, a QC past
+/// P+256 or a manifest naming another lowest header are refused.
+#[test]
+fn a_bundle_window_is_exactly_the_blockhash_headers_under_a_near_qc() {
+    // P = 300: the headers run 302..=45.
+    check_bundle_window(300, 302, Some(302), Some(45), 45).expect("the strict shape");
+    check_bundle_window(300, 556, Some(556), Some(45), 45).expect("a QC on P+256");
+    // A short chain: P = 10 carries 1..
+    check_bundle_window(10, 11, Some(11), Some(1), 1).expect("down to block 1");
+    let refused = |pivot, named, top, bottom, lowest, what: &str| {
+        let err = check_bundle_window(pivot, named, top, bottom, lowest).expect_err(what);
+        assert!(!err.to_string().is_empty(), "{what}");
+    };
+    refused(300, 302, Some(302), Some(46), 45, "stops short of P-255");
+    refused(300, 302, Some(302), Some(44), 45, "goes below P-255");
+    refused(300, 302, Some(303), Some(45), 45, "headers above the QC's block");
+    refused(300, 557, Some(557), Some(45), 45, "a QC beyond P+256");
+    refused(300, 300, Some(300), Some(45), 45, "a QC on P itself");
+    refused(300, 302, Some(302), Some(45), 46, "the manifest's lowest header");
+    refused(10, 11, Some(11), Some(2), 2, "a short chain that does not reach block 1");
+}
+
+/// CP1 rule 3: a bundle header file is raw canonical RLP only.
+#[test]
+fn a_bundle_header_is_raw_canonical_rlp_only() {
+    let scratch = Scratch::new();
+    let header = sample_header();
+    let raw = header_rlp(&header);
+    let path = scratch.path("h.rlp");
+    fs::write(&path, &raw).unwrap();
+    assert_eq!(read_raw_header(&path).unwrap(), header.clone().into());
+    for (case, bytes) in [
+        ("hex", hex::encode_prefixed(&raw).into_bytes()),
+        ("bare hex", hex::encode(&raw).into_bytes()),
+        ("trailing", [raw.clone(), vec![0]].concat()),
+        // The list length in a longer form than it needs (0xf9 -> 0xfa 00 ...).
+        ("non-canonical", {
+            assert_eq!(raw[0], 0xf9);
+            [vec![0xfa, 0x00], raw[1..].to_vec()].concat()
+        }),
+    ] {
+        fs::write(&path, &bytes).unwrap();
+        assert!(read_raw_header(&path).is_err(), "{case}");
+    }
+    // The payload's headers too.
+    let qc = vec![1, 2, 3];
+    let mut payload = n42::snapshot_bundle::encode_commit_qc_payload(&qc, &[header.into()]).unwrap();
+    n42::snapshot_bundle::decode_commit_qc_payload(&payload).expect("canonical");
+    let at = 4 + qc.len() + 2 + 4;
+    assert_eq!(payload[at], 0xf9);
+    payload[at] = 0xfa;
+    payload.insert(at + 1, 0);
+    let len = u32::from_le_bytes(payload[at - 4..at].try_into().unwrap()) + 1;
+    payload[at - 4..at].copy_from_slice(&len.to_le_bytes());
+    assert!(n42::snapshot_bundle::decode_commit_qc_payload(&payload).is_err());
+}
+
+/// CP1 rule 4: init takes only an empty datadir; one already at the
+/// snapshot's head is refused like any other.
+#[test]
+fn init_refuses_a_datadir_already_at_the_head() {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    let dump = format!(
+        "{}{}\n{}\n",
+        root_line(header.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    run_init(&scratch).expect("the first init");
+    let err = run_init(&scratch).unwrap_err();
+    assert!(format!("{err:#}").contains("init needs an empty datadir"), "{err:#}");
+}

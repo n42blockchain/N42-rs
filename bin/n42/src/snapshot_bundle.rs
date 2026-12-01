@@ -94,6 +94,16 @@ pub fn check_format(format: &str, profile1: bool) -> eyre::Result<()> {
     }
 }
 
+/// A header's bytes must be its canonical RLP: what it re-encodes to (CP1).
+pub fn check_canonical(header: &N42Header, bytes: &[u8]) -> eyre::Result<()> {
+    let mut encoded = Vec::with_capacity(bytes.len());
+    alloy_rlp::Encodable::encode(header, &mut encoded);
+    if encoded != bytes {
+        eyre::bail!("header {} is not in canonical RLP", header.number);
+    }
+    Ok(())
+}
+
 /// Checks the manifest of the bundle in `dir`: format, chain, genesis and the
 /// sha256 of every file it lists (which must include the six data files
 /// this importer reads, `block.rlp` excepted). On profile 1 only [`FORMAT`]
@@ -147,10 +157,12 @@ pub fn decode_commit_qc_payload(bytes: &[u8]) -> eyre::Result<(Vec<u8>, Vec<N42H
     for _ in 0..count {
         let len = u32::from_le_bytes(take(4)?.try_into()?) as usize;
         let mut rlp = take(len)?;
+        let blob = rlp;
         let header = <N42Header as alloy_rlp::Decodable>::decode(&mut rlp)?;
         if !rlp.is_empty() {
             eyre::bail!("commit_qc payload: a header with trailing bytes");
         }
+        check_canonical(&header, blob).map_err(|e| eyre::eyre!("commit_qc payload: header {}: {e}", header.number))?;
         headers.push(header);
     }
     if at != bytes.len() {

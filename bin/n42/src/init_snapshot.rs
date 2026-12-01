@@ -252,7 +252,8 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
             args.qmdb.clone().ok_or_else(|| eyre::eyre!("--qmdb"))?,
         ),
     };
-    let header = read_header_from_file(&header_path)?;
+    // CP1: a bundle's headers are raw canonical RLP, never hex.
+    let header = if args.bundle.is_some() { read_raw_header(&header_path)? } else { read_header_from_file(&header_path)? };
     let hash = header.hash_slow();
     let number = header.number;
     let (anchor, ancestors) = match &args.bundle {
@@ -283,7 +284,11 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     {
         let provider_rw = provider_factory.database_provider_rw()?;
         let last = provider_rw.last_block_number()?;
-        if last == 0 && number > 0 {
+        // CP1: only an empty datadir; one already at the head is refused too.
+        if last != 0 {
+            bail!("the datadir is at block {last}; init needs an empty datadir (wipe it first)");
+        }
+        if number > 0 {
             // The head is stored as read, registry root included; the dummy
             // headers below it are Ethereum's and carry none.
             if ancestors.is_empty() {
@@ -294,8 +299,6 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
                 setup_with_ancestors(&provider_rw, SealedHeader::new(header, hash), &ancestors)?;
             }
             provider_factory.static_file_provider().commit()?;
-        } else if last != number {
-            bail!("the datadir is at block {last}, the snapshot at {number}; init needs an empty datadir");
         }
         provider_rw.commit()?;
     }
@@ -541,9 +544,10 @@ fn bundle_anchor(
     if (manifest.pivot_number, manifest.pivot_hash) != (header.number, hash) {
         bail!("bundle manifest pivot {} {} is not header {} {hash}", manifest.pivot_number, manifest.pivot_hash, header.number);
     }
-    let next = read_header_from_file(&dir.join(bundle::NEXT_HEADER))?;
+    let next = read_raw_header(&dir.join(bundle::NEXT_HEADER))?;
     let (qc, descending) = bundle::decode_commit_qc_payload(&fs::read(dir.join(bundle::COMMIT_QC))?)?;
     bundle::check_descending_links(&descending, chain.genesis_hash())?;
+    let (top, bottom) = (descending.first().map(|h| h.number), descending.last().map(|h| h.number));
     if descending.iter().find(|h| h.number == header.number + 1) != Some(&next) {
         bail!("commit-qc.bin does not hold next-header.rlp as block {}", header.number + 1);
     }
@@ -556,6 +560,7 @@ fn bundle_anchor(
     anchors.reverse();
     let rules = n42_engine_types::hotstuff_consensus::chain_header_rules(chain);
     let named = check_anchor_chain(&rules, (header.number, hash), &anchors, Some(&qc))?;
+    check_bundle_window(header.number, named, top, bottom, manifest.anchor_lowest_header)?;
     if (named, manifest.post_state_root) != (manifest.anchor_block_number, next.state_root) {
         bail!(
             "bundle manifest: anchor block {} / root {}, the payload certifies block {named} / root {}",
@@ -566,6 +571,50 @@ fn bundle_anchor(
     }
     println!("bundle: pivot {} certified by a CommitQC on block {named}", header.number);
     Ok((next, ancestors))
+}
+
+/// The headers below and at a bundle's pivot that `BLOCKHASH` can read.
+const BLOCKHASH_WINDOW: u64 = 256;
+
+/// CP1's shape of a bundle at pivot `pivot` whose `CommitQC` names block
+/// `named`, with `commit-qc.bin`'s headers running from `top` down to
+/// `bottom`: the QC names P+1..=P+256, the headers start at its block, and
+/// they end at exactly max(P-255, 1), the 256 headers `BLOCKHASH` reads (as
+/// the manifest says), no shorter and no further.
+fn check_bundle_window(pivot: u64, named: u64, top: Option<u64>, bottom: Option<u64>, manifest_lowest: u64) -> eyre::Result<()> {
+    if named <= pivot || named > pivot + BLOCKHASH_WINDOW {
+        bail!("the CommitQC names block {named}; a bundle at {pivot} needs one on {}..={}", pivot + 1, pivot + BLOCKHASH_WINDOW);
+    }
+    if top != Some(named) {
+        bail!("commit-qc.bin's headers start at block {top:?}, not at the CommitQC's block {named}");
+    }
+    let lowest = pivot.saturating_sub(BLOCKHASH_WINDOW - 1).max(1);
+    if bottom != Some(lowest) {
+        bail!("commit-qc.bin's headers end at block {bottom:?}; a bundle at {pivot} carries them down to exactly {lowest}");
+    }
+    if manifest_lowest != lowest {
+        bail!("bundle manifest: lowest header {manifest_lowest}, the bundle's is {lowest}");
+    }
+    Ok(())
+}
+
+/// A bundle's header file (CP1): one header as raw canonical RLP, nothing
+/// else -- no hex, no trailing bytes, no encoding the header does not
+/// re-encode to.
+fn read_raw_header(path: &std::path::Path) -> eyre::Result<n42_header::N42Header> {
+    let bytes = fs::read(path).wrap_err_with(|| format!("{}", path.display()))?;
+    let text = bytes.strip_prefix(b"0x").unwrap_or(&bytes);
+    if !text.is_empty() && text.iter().all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace()) {
+        bail!("{}: a bundle header is raw RLP, not hex", path.display());
+    }
+    let mut cursor = bytes.as_slice();
+    let header = <n42_header::N42Header as alloy_rlp::Decodable>::decode(&mut cursor)
+        .wrap_err_with(|| format!("{}: header RLP", path.display()))?;
+    if !cursor.is_empty() {
+        bail!("{}: {} trailing bytes after the header", path.display(), cursor.len());
+    }
+    bundle::check_canonical(&header, &bytes).wrap_err_with(|| format!("{}", path.display()))?;
+    Ok(header)
 }
 
 /// Checks that `ancestors` (ascending) are the headers right below `header`:

@@ -144,8 +144,11 @@ impl ViewReports {
                 return None;
             }
         };
-        if engine.adopt_view_report(&counted) {
-            info!(target: "n42.h2.node", member = counted.member, view = counted.cert_view, "a view report's QC raised the lock");
+        match engine.adopt_view_report(&counted) {
+            Ok(true) => info!(target: "n42.h2.node", member = counted.member, view = counted.cert_view,
+                "a view report's QC is above the view: locked, jumped, sync requested"),
+            Ok(false) => {}
+            Err(err) => warn!(target: "n42.h2.node", %err, "a view report's QC jump failed"),
         }
         c.responders.insert(counted.member, peer);
         debug!(target: "n42.h2.node", %peer, member = counted.member, cert_view = counted.cert_view, counted = c.w0.counted() + 1, "view report counted");

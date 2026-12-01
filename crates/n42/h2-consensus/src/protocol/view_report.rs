@@ -375,18 +375,38 @@ impl ConsensusEngine {
     }
 
     /// A counted report's certificate is a verified certificate (AM44 item
-    /// 2): its QC (a TC's HighQC) above the lock is adopted as an AM38
-    /// item-1 HighQC. Returns whether the lock moved.
-    pub fn adopt_view_report(&mut self, report: &CountedViewReport) -> bool {
+    /// 2, AM38 item 1): its QC (a TC's HighQC) above the lock is adopted as
+    /// the lock, and a QC at or above the current view takes the normal QC
+    /// jump: the node moves to `qc.view + 1` and asks for sync
+    /// ([`super::EngineOutput::SyncRequired`]). The vote floor is untouched,
+    /// so a journal-less node keeps abstaining until its floor is set.
+    /// Returns whether the view moved.
+    pub fn adopt_view_report(&mut self, report: &CountedViewReport) -> crate::ConsensusResult<bool> {
         let set_len = self.validator_set().len() as usize;
         let wire = match &report.cert {
             ViewReportCert::Qc(qc) => qc,
             ViewReportCert::Tc(tc) => &tc.high_qc,
         };
-        match wire_bridge::qc_to_engine(wire, set_len, "view report QC") {
-            Ok(qc) => self.adopt_verified_qc(&qc),
-            Err(_) => false,
+        let Ok(qc) = wire_bridge::qc_to_engine(wire, set_len, "view report QC") else {
+            return Ok(false);
+        };
+        if qc.view == 0 {
+            return Ok(false);
         }
+        self.adopt_verified_qc(&qc);
+        let current_view = self.round_state.current_view();
+        let target_view = qc.view.saturating_add(1);
+        if target_view <= current_view {
+            return Ok(false);
+        }
+        tracing::info!(target: "n42::cl::view_report", current_view, target_view, qc_view = qc.view,
+            member = report.member, "a view report's QC is above the view: QC jump");
+        self.round_state.reset_consecutive_timeouts();
+        self.emit(super::EngineOutput::SyncRequired { local_view: current_view, target_view })?;
+        self.advance_to_view(target_view)?;
+        let new_view = self.round_state.current_view();
+        self.emit(super::EngineOutput::ViewChanged { new_view })?;
+        Ok(true)
     }
 }
 

@@ -19,15 +19,16 @@ The tested binary is what deploys, as with every v1.3 merge. Record the sha256 o
 
 | Client | Commit | Binary that ran the matrix | sha256 |
 |---|---|---|---|
-| n42-rs | main `40073678b` (= `36b3e67c8` + scripts/docs only: netfault proxy, docs) | `n42` | `0dd4ec6a2e23eb9135f595a344861c8e90ef75e33d7ff9af26acdfbc41ebc2f5` |
-| | `fix/bls-key-file` `856656152` (main `14ba879b3` + F-2; merge needs the owner's go) | `examples/h2_validator` (F-2: `--bls-key-file`; run in bkf1) | `d6c087746336926cfa1f0945b3bd8c841127c128ae89c0d9d62eb1b06a7931e7` |
-| | | `examples/h2_keygen` (writes key files 0600 at creation) | `8751d46c4038cb3e0695f8e3f84df969ce6ffe812c9775a0db5d7635946dd7e3` |
+| n42-rs | main `cc2b119c3` (v1.3.1: mxv131's `843fc3cae` + `feat/rpc-gzip-request` + the mxv131 status record; release build, `/data/n42-build/bin-v131m`) | `n42` (tr1 / tr1c) | `962c8a23241348aedf12234674518187a6f182a31e66f3ec7bbe718e191d0016` |
+| | | `examples/h2_validator` (`--bls-key-file`; tr1 / tr1c) | `59b5bacf5a4e44cec31ed305489c025676bc3f9fc6a3843487d69038b9908484` |
+| | main `a328a0100` (tool only, not part of the round-tested pair) | `examples/h2_keygen` (`h2_keygen-a328a0100`: key files 0600 at creation, `--libp2p-peer-id-file` / `--bls-public-key-file`) | `2e0ff9e25af425a3f1092d5a3c76a1cb9e36154bfdcb1a916d7ee1339cd2da14` |
 | gov5 | v1.3.1c main `9d2c521a` (v1.3 + the QMDB twig-0 fix `82a4bba1`, 2.1, + v1.3.1 / AM44 G1-G8); the round-tested commit, **not gov5 main** (main moved on to `c9c022c3`: v1.4 unwind marks and the replay branch, not through a mixed round) | `n42` (`catchup/bin/n42-main-9d2c521a`; mixed round mxv131) | `981a96aee8d9ec321ce2cc2caf92a715082965774f8ff1233de03395007d6379` |
 | n42-26 | v1.3.1 `1e35881` (fix/v131-consensus `20f82ca` + main `546e08e`, #89) | `n42-node` (`n42-node-v131-1e35881`; mixed round mxv131) | `7dfb6dc42aa6b381e36cbe89d56fad2bc99c918b93f54ea55dcb1b90a012c714` |
 
-The matrix ran `h2_validator` `5455a993…` (36b3e67c8). The F-2 build changes only how the validator reads its BLS
-secret (no wire byte, no consensus rule), so it was checked by a single-client round (bkf1: five rs members
-started from key files) instead of a mixed one; `n42` is the matrix binary unchanged. The rs binaries are a release build: the AM41 injectors (`--test-equivocate`, the netfault hooks) are compiled
+mxv131 ran the rs consensus code of `fix/v131-paper` (`f14960773`). main `cc2b119c3` is that code merged with
+`feat/rpc-gzip-request` (gzip-compressed JSON-RPC requests, its own test 3/3) and the F-2 key-file start (bkf1), so
+n42-58 ruled that the deployed build is checked by a mixed rehearsal on the 1.1 trio instead of a further matrix
+round: tr1 and tr1c (section 4) ran exactly the files and sha256 above. The rs binaries are a release build: the AM41 injectors (`--test-equivocate`, the netfault hooks) are compiled
 out and the binary refuses a genesis without the AM39 digest.
 
 ### 1.2 Layout
@@ -374,7 +375,15 @@ floor is 0 (S3). Two rules on top of the general one below:
   the views between by catch-up and TCs without signing, and sent no vote or proposal), which the original's
   journal (last voted 162) did not hold. The copy also held the member's RPC/p2p ports, so the original's
   restart (tr1b, 14:55) recovered its journal and then died with `bind: address already in use`: S6's port
-  check catches exactly this. The original is restarted with floor 214 in tr1c. Hence S6 and S7.
+  check catches exactly this. The original was restarted with floor 214 in tr1c (below). Hence S6 and S7.
+- **C7 proof, the tr1c rehearsal (2026-11-30, chain 1144, the 1.1 binaries).** All five members of the tr1
+  fleet were stopped (SIGTERM) and restarted from their own datadirs, with no floor setting anywhere except gov5
+  member 0 (floor 214, the case above). rs 1/2 restored view 212 from the journal (`restored view=212 (persisted
+  entry)`, persisted floor 0); n42-26 3/4 and gov5 0 logged their journal restore lines (C7). There were no
+  `abstaining` lines. All five RPCs answered; heights 205 -> 288 (83 commits after the restart); headers 0..288
+  equal on all five (hash, stateRoot, miner), 25,258 transactions; 0 panic, refusal, twig-metadata or ERROR lines
+  on rs. Earlier, tr1 (same fleet) checked G4's hash on all three clients, 0600 key files, a gzip JSON-RPC
+  request, 159 commits from a first start at floor 0, and a SIGTERM restart of rs and n42-26 from the journal.
 
 - **A restarted gov5 member may miss its first led view.** gov5's miner starts its block worker only after
   the first downloader-finished event plus a fixed 5 s sleep, and drops a build trigger that arrives before
@@ -462,7 +471,7 @@ For the clients:
 |---|---|---|
 | O-6 | Production start flags and key tools | done (gov5 and n42-26, phases K and S); gov5's binary sha pending its build record |
 | F-1 | Section 5: done for n42-rs (mem-rs8); gov5 and n42-26 add their rows if they have memory knobs | gov5, n42-26 |
-| F-2 | DONE on branch `fix/bls-key-file` (`h2_validator --bls-key-file`, mode/owner refusal, `--bls-key` warns; bkf1 PASS); merge needs the owner's go | n42-rs |
+| F-2 | DONE, merged into main (`h2_validator --bls-key-file`, mode/owner refusal, `--bls-key` warns; bkf1 PASS; tr1/tr1c ran it) | n42-rs |
 | F-5 | n42-26 PR #89 (`fix/secret-file-perms`, `382a3b0`, pending its owner): refuses `N42_VALIDATOR_KEY=@`, `N42_P2P_KEY=@` and `N42_KEYSTORE_PATH` files unless regular, mode & 077 == 0 and owned by the node's uid (exit 1, "chmod 600"); `N42_KEYSTORE_PASSWORD` takes `@<path>`; inline env secrets log a WARN | n42-26 |
 | F-3 | Pin a tested Blockscout 9.x image tag (section 3) | explorer operator |
 | F-4 | Weekly RSS check of every member (section 5) | operators |

@@ -2,7 +2,12 @@
 
 **Status: ADOPTED 2026-11-30, AMENDED 2026-12-01 (join certificate; tenure-aware enter() and floor; n42-58).** Adopted by n42-58 (under the
 owner's delegation) at `20dc9b60f`, with the vectors confirmed by all three clients (n42-26 `24774b6`, gov5 main
-`afa3357e`); the amendment (V14-1 "Join certificate", schema 3 of the vectors) needs the same re-check. Proposed by n42-rs as amendments to
+`afa3357e`); the amendment (join certificate, tenure-aware enter() and floor, check ids; vectors schema 5, sha256
+`63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20`) was merged into n42-rs main on 2026-12-01 under
+n42-90's approval (the coordinator formerly n42-58). Re-checks: gov5 passes schema 4 by outcome (`feat/v14-view-report`
+`d9cfaa7b`) and schema 5 by outcome and check id (`de289c69`); n42-26 passes schema 4 by outcome (`feat/v14-items`
+`334665b`), schema 5 by check id pending; n42-rs passes schema 5 by outcome and check id (`crates/n42/h2-wire/tests/
+v14_vectors.rs`). Proposed by n42-rs as amendments to
 `docs/MIXED_PRODUCTION_STANDARD.md`. Implementation: V14-1 and V14-3 now (Profile 1); V14-2 with Profile 2. v1.4 is
 not part of the testnet cutover: it follows as an upgrade after its own mixed round.**
 Base: main `a328a0100`. Clients: gov5 (Go), n42-26 and n42-rs (Rust).

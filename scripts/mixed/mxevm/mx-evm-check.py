@@ -17,7 +17,11 @@ nothing the loader touched changes after it, the faucet excepted, which is skipp
 Several manifests (leg A's sets, one EOA each) are merged. A manifest with a "ladder" (mx-evm-load.py --ladder, the
 deployment size ladder) is checked rung by rung on EVERY RPC against its design: receipt status, gasUsed (the EIP-8037
 rules' figure) and the code (eth_getCode equal to the runtime, so its keccak too, or empty); a rung designed to be
-refused must have been refused. One line per rung follows the verdict line. With --genesis, the miner of every tx's block is mapped
+refused must have been refused. One line per rung follows the verdict line. Also from such a manifest: the header gasUsed of
+every block holding a tx with designed gas figures, max(sum exec, sum state) (exact when the block holds only such txs,
+a lower bound otherwise; with --genesis on a deferred-execution chain read `depth` headers later), on every RPC; each
+packing group (LP) at most floor(block gas limit / 200M) per block and all included; the never-includable transfer (LT)
+without a receipt and with its EOA's nonce 0 on every RPC (differing admission answers are printed as a FINDING). With --genesis, the miner of every tx's block is mapped
 to its member and client (--client, default 0:gov5,1:rs,2:rs,3:n42-26,4:n42-26) and printed; the check requires that
 every client proposed at least one block holding a creation tx of G1 or G2 (--coverage-only: just that, exit 0 when
 covered, 4 when a client is missing).
@@ -186,7 +190,7 @@ def main():
                                     f"{'refusal' if e.get('expect_refused') else 'status %d' % e['expect_status']} {'ok' if ok else 'BAD'}")
                 continue
             rs_ = each("eth_getTransactionReceipt", [e["hash"]], norm_receipt)
-            want = e["runtime"].lower() if e["expect_status"] == 1 else "0x"
+            want = (e["runtime"].lower() if "runtime" in e else "0x" + "00" * e["size"]) if e["expect_status"] == 1 else "0x"
             codes = each("eth_getCode", [e["address"], at], b)
             st = [r_["status"] if isinstance(r_, dict) else r_ for r_ in rs_]
             gu = [r_["gasUsed"] if isinstance(r_, dict) else r_ for r_ in rs_]
@@ -200,6 +204,74 @@ def main():
             ladder_lines.append(f"{lab}: status {same(st)} gasUsed {same(gu)} code {same(cp)} on {len(urls)} RPCs; designed "
                                 f"{e['expect_status']} / {e['expect_gasUsed']} / {'present' if want != '0x' else 'empty'} "
                                 f"{'ok' if not bad_u else 'BAD'}")
+
+    # header gasUsed of every block holding a tx with designed gas figures (ladder, packing): max(sum exec, sum
+    # state) (EIP-8037), exact when the block holds only such txs, a lower bound otherwise (other txs only add). Under
+    # deferred execution (Profile 1 always) the figure is in the header `depth` blocks later.
+    gas_lines = []
+    exp = {t["hash"]: t for t in M["txs"] if "expect_exec" in t}
+    if exp:
+        depth = 0
+        if a.genesis:
+            cfg = json.load(open(a.genesis))["config"]
+            if cfg.get("n42Profile") == 1:
+                depth = int(cfg.get("hotstuff", {}).get("deferredExecutionDepth", 1))
+            elif "deferredExecutionTime" in cfg:
+                depth = int(cfg.get("deferredExecutionDepth", 1))
+        blocks = {}
+        for h in exp:
+            r_ = rpc(ref, "eth_getTransactionReceipt", [h])
+            if r_:
+                blocks.setdefault(int(r_["blockNumber"], 16), []).append(h)
+        for bn, ours in sorted(blocks.items()):
+            txs = rpc(ref, "eth_getBlockByNumber", [hex(bn), False])["transactions"]
+            sx = sum(exp[h]["expect_exec"] for h in ours); ss = sum(exp[h]["expect_state"] for h in ours)
+            want, exact = max(sx, ss), len(txs) == len(ours)
+            got = each("eth_getBlockByNumber", [hex(bn + depth), False], lambda h_: q(h_["gasUsed"]) if h_ else None)
+            bad_u = [u for u, g_ in zip(urls, got) if not isinstance(g_, int) or (g_ != want if exact else g_ < want)]
+            for u in bad_u:
+                design.append(f"header {bn + depth} gasUsed on {u}: {got[urls.index(u)]}, designed "
+                              f"{'' if exact else '>= '}{want} (block {bn}: {len(ours)} designed txs of {len(txs)})")
+            same = lambda xs: str(xs[0]) if len(set(map(str, xs))) == 1 else "/".join(map(str, xs))
+            gas_lines.append(f"block {bn} ({len(ours)} designed of {len(txs)} txs): header {bn + depth} gasUsed {same(got)} "
+                             f"on {len(urls)} RPCs; designed {'' if exact else '>= '}{want} = max(exec {sx}, state {ss}) "
+                             f"{'ok' if not bad_u else 'BAD'}")
+
+    # packing groups (LP) on the reference RPC (receipts are compared across RPCs above): at most floor(gas limit /
+    # tx gas) per block, all included, spread over enough blocks
+    for m in Ms:
+        bgl = m.get("block_gas_limit")
+        for g in m.get("pack", []):
+            per = {}
+            for e in g["txs"]:
+                r_ = rpc(ref, "eth_getTransactionReceipt", [e["hash"]]) if e.get("hash") and e.get("refused") is None else None
+                per.setdefault(q(r_["blockNumber"]) if r_ else None, []).append(e["hash"])
+            cap = bgl // e["gas"] if bgl and "gas" in e else bgl // 200_000_000 if bgl else 2
+            ok = None not in per and max(map(len, per.values())) <= cap and len(per) >= -(-len(g["txs"]) // cap)
+            line = (f"pack {m.get('tag')} {g['rep']}: per block {dict(sorted((k, len(v)) for k, v in per.items() if k is not None))}"
+                    f"{' (some not included)' if None in per else ''}, at most {cap}; leaders "
+                    f"{sorted(set(c for _, c in g.get('leaders', {}).values()))} {'ok' if ok else 'BAD'}")
+            gas_lines.append(line)
+            if not ok:
+                design.append(line)
+        if m.get("pack_coverage") is not None:
+            gas_lines.append(f"pack coverage {m.get('tag')}: {m['pack_coverage']}")
+
+    # the never-includable transfer (LT): on every RPC no receipt and its EOA's nonce still 0
+    for m in Ms:
+        for e in m.get("never", []):
+            rs_ = each("eth_getTransactionReceipt", [e["hash"]], lambda r_: r_ is not None)
+            ns_ = each("eth_getTransactionCount", [e["eoa"], at], q)
+            bad_u = [u for u, r_, n_ in zip(urls, rs_, ns_) if r_ is not False or n_ != 0]
+            for u in bad_u:
+                design.append(f"never-includable {e['hash']} (via {e['rpc']}) on {u}: receipt {rs_[urls.index(u)]}, "
+                              f"nonce {ns_[urls.index(u)]}")
+            gas_lines.append(f"never-includable gas {e.get('gas')} via {e['rpc']}: "
+                             f"{'admitted' if e.get('admitted') else 'refused: ' + str(e.get('refused'))[:90]}; "
+                             f"{'never included on every RPC' if not bad_u else 'INCLUDED or nonce moved'}")
+        ans = {("admitted" if e.get("admitted") else str(e.get("refused"))[:60]) for e in m.get("never", [])}
+        if len(ans) > 1:
+            gas_lines.append("FINDING (not a failure): the RPCs' admission answers to the never-includable transfer differ")
 
     # logs over the round's range
     lo, hi = M["first_block"], M["last_block"]
@@ -238,7 +310,7 @@ def main():
     print(f"mx-evm-check: {'PASS' if ok else 'FAIL'} on {len(urls)} RPCs: {len(M['txs'])} receipts, {nlogs} logs in "
           f"{lo}..{hi}, headers 0..{H}, {sum(len(s) for s in M['slots'].values())} slots, {len(addrs)} addresses; "
           f"{len(diffs)} cross-RPC diffs, {len(design)} design diffs" + (f"; re-org check against {a.against}" if a.against else ""))
-    for d in ladder_lines:
+    for d in ladder_lines + gas_lines:
         print("  " + d)
     for d in diffs[:40] + design[:40]:
         print("  " + d)

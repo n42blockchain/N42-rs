@@ -54,12 +54,6 @@ const IMPORT_ACCEPTS: &[&str] = &[
     "refuse_balance_two_transactions_one_wei_short",
     "refuse_fund_then_spend_partial",
     "refuse_balance_sum_overflow",
-    // Split against gov5 (which refuses at import): stage H's slot 5 and
-    // verifiers, not refused by rs's decode yet.
-    "refuse_body_verifiers",
-    "refuse_body_verifiers_well_formed",
-    "refuse_body_zkproof",
-    "refuse_body_zkproof_explicit_empty",
     // Split against gov5: evm2 sums the up-front cost with saturation
     // (`ethereum/eip1559.rs:79`), so value 2^256-1 plus gas passes the
     // balance check of a 2^256-1 balance (`ethereum/mod.rs:453`); geth and
@@ -219,7 +213,10 @@ fn import_verdict(
         .check_block_bytes(wire.len())
         .map_err(|err| format!("block_size (service.rs intake): {err}"))?;
     let profile = n42_h2_consensus::N42HeaderProfile::Gov5H2;
-    n42_h2_consensus::decode_raw_block_body_ref(&wire, profile).map_err(|err| format!("decode (block_body.rs): {err}"))?;
+    // As the profile-1 validator and execution layer decode it (stage H's
+    // body shape included).
+    n42_h2_consensus::decode_raw_block_body_ref_with(&wire, profile, true)
+        .map_err(|err| format!("decode (block_body.rs): {err}"))?;
     let header: n42_header::N42Header =
         alloy_rlp::Decodable::decode(&mut hex_bytes(&vector["header"]["rlp"]).as_ref()).map_err(|err| format!("header rlp: {err}"))?;
     let voted: B256 = vector["votedBlockHash"].as_str().expect("voted").parse().expect("voted");

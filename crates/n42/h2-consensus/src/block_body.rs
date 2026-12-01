@@ -52,6 +52,69 @@ pub enum BlockBodyError {
         /// The header's gas limit.
         gas_limit: u64,
     },
+    /// Profile 1 (`docs/P1_INCLUDABILITY_DRAFT.md` stage H, `body_verifiers`):
+    /// the verifiers list must be empty.
+    #[error("body_verifiers: a profile-1 block carries {0} verifier entries; the list must be empty")]
+    Profile1Verifiers(usize),
+    /// Profile 1 (`body_zkproof`): the block wire list has exactly four
+    /// items; a fifth one, an explicit empty string included, is refused.
+    #[error("body_zkproof: a profile-1 block carries a fifth wire item; slot 5 must be absent")]
+    Profile1SlotFive,
+}
+
+/// Whether this process runs profile 1's body rules (stage H's
+/// `body_verifiers` and `body_zkproof`): set once at start by the validator
+/// and the execution layer on a profile-1 chain
+/// ([`set_profile1_body_rules`]); off, a fifth item is the EIP-7928 access
+/// list and the verifiers are skipped, as before.
+static PROFILE1_BODY_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns profile 1's body rules on for every decode in this process
+/// ([`decode_raw_block_body_ref`] and the callers built on it).
+pub fn set_profile1_body_rules(on: bool) {
+    PROFILE1_BODY_RULES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_profile1_body_rules`] turned profile 1's body rules on.
+pub fn profile1_body_rules() -> bool {
+    PROFILE1_BODY_RULES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Profile 1's body shape (stage H, `body_verifiers` and `body_zkproof`):
+/// the verifiers list (third item) is empty and there is no fifth item --
+/// by presence, not by length, so an explicit `0x80` is refused too. Reads
+/// only the list structure; whatever else is wrong with the bytes is the
+/// decoder's to say. The same function at intake and in every decode, so
+/// the vote and the import refuse the same bodies.
+pub fn check_profile1_body_shape(encoded: &[u8]) -> Result<(), BlockBodyError> {
+    let mut payload = encoded;
+    let outer = RlpHeader::decode(&mut payload).map_err(|_| BlockBodyError::InvalidRlp)?;
+    if !outer.list || outer.payload_length != payload.len() {
+        return Err(BlockBodyError::InvalidRlp);
+    }
+    take_rlp_item(&mut payload).ok_or(BlockBodyError::InvalidRlp)?;
+    take_rlp_item(&mut payload).ok_or(BlockBodyError::InvalidRlp)?;
+    let mut verifiers = take_rlp_list_item(&mut payload).ok_or(BlockBodyError::InvalidRlp)?;
+    // The list's own header off; what is left is its entries.
+    RlpHeader::decode(&mut verifiers).map_err(|_| BlockBodyError::InvalidRlp)?;
+    if !verifiers.is_empty() {
+        let mut cursor = verifiers;
+        let mut count = 0usize;
+        while !cursor.is_empty() {
+            if take_rlp_item(&mut cursor).is_none() {
+                // A malformed entry is still an entry.
+                count += 1;
+                break;
+            }
+            count += 1;
+        }
+        return Err(BlockBodyError::Profile1Verifiers(count));
+    }
+    take_rlp_item(&mut payload).ok_or(BlockBodyError::InvalidRlp)?;
+    if !payload.is_empty() {
+        return Err(BlockBodyError::Profile1SlotFive);
+    }
+    Ok(())
 }
 
 /// The least gas any transaction costs under any rules this decoder serves:
@@ -124,6 +187,23 @@ pub fn encode_block_rlp_raw(
         bal.encode(&mut encoded);
     }
     encoded
+}
+
+/// The length of [`encode_block_rlp_raw`]'s output with no fifth item --
+/// the canonical gov5 wire form of a block, `[header, txs, [], rewards]`,
+/// which is unique once slot 5 is absent and the verifiers empty (profile
+/// 1's body rules) -- computed without encoding it. B15 (`block_size`) is
+/// measured on this form; a path that never saw the wire bytes (the Engine
+/// API's newPayload) measures the block this way.
+pub fn gov5_wire_len(header: &Header, transaction_bytes: &[Bytes], rewards: &[(Address, U256)]) -> usize {
+    let items_length: usize = transaction_bytes.iter().map(Encodable::length).sum();
+    let transactions_length = RlpHeader { list: true, payload_length: items_length }.length_with_payload();
+    let rewards = rewards
+        .iter()
+        .map(|(address, amount)| RewardRlp { address: *address, amount: *amount })
+        .collect::<Vec<_>>();
+    let payload_length = header.length() + transactions_length + Vec::<Bytes>::new().length() + rewards.length();
+    RlpHeader { list: true, payload_length }.length_with_payload()
 }
 
 /// A block body with its transactions left as the bytes they arrived as.
@@ -226,7 +306,18 @@ pub fn decode_raw_block_body(
     shared: Option<&Bytes>,
     profile: N42HeaderProfile,
 ) -> Result<RawBlockBody, BlockBodyError> {
-    let body = decode_raw_block_body_ref(encoded, profile)?;
+    decode_raw_block_body_with(encoded, shared, profile, profile1_body_rules())
+}
+
+/// [`decode_raw_block_body`] with profile 1's body rules given (see
+/// [`decode_raw_block_body_ref_with`]).
+pub fn decode_raw_block_body_with(
+    encoded: &[u8],
+    shared: Option<&Bytes>,
+    profile: N42HeaderProfile,
+    profile1: bool,
+) -> Result<RawBlockBody, BlockBodyError> {
+    let body = decode_raw_block_body_ref_with(encoded, profile, profile1)?;
     let own = |part: &[u8]| match shared {
         Some(whole) => shared_slice(whole, part),
         None => Bytes::copy_from_slice(part),
@@ -267,10 +358,28 @@ pub struct RawBlockBodyRef<'a> {
 
 /// [`decode_raw_block_body`] without owning anything. See
 /// [`RawBlockBodyRef`].
+///
+/// Under profile 1's body rules ([`set_profile1_body_rules`]) a gov5 body
+/// with a verifier entry or a fifth item is refused
+/// ([`check_profile1_body_shape`]).
 pub fn decode_raw_block_body_ref(
     encoded: &[u8],
     profile: N42HeaderProfile,
 ) -> Result<RawBlockBodyRef<'_>, BlockBodyError> {
+    decode_raw_block_body_ref_with(encoded, profile, profile1_body_rules())
+}
+
+/// [`decode_raw_block_body_ref`] with profile 1's body rules given rather
+/// than read from the process (`profile1` on: a gov5 body must pass
+/// [`check_profile1_body_shape`]).
+pub fn decode_raw_block_body_ref_with(
+    encoded: &[u8],
+    profile: N42HeaderProfile,
+    profile1: bool,
+) -> Result<RawBlockBodyRef<'_>, BlockBodyError> {
+    if profile1 && profile == N42HeaderProfile::Gov5H2 {
+        check_profile1_body_shape(encoded)?;
+    }
     let mut payload = encoded;
     let outer = RlpHeader::decode(&mut payload).map_err(|_| BlockBodyError::InvalidRlp)?;
     if !outer.list || outer.payload_length != payload.len() {
@@ -430,5 +539,97 @@ mod txcount_tests {
         let body = body_with(gas_limit, new_cap + 1);
         let err = decode_raw_block_body_ref(&body, N42HeaderProfile::Ethereum).unwrap_err();
         assert!(matches!(err, BlockBodyError::TooManyTransactions { .. }));
+    }
+}
+
+#[cfg(test)]
+mod profile1_body_tests {
+    use super::*;
+
+    /// `[header, txs, verifiers, rewards(, slot 5)]` with the given verifier
+    /// list payload and fifth item, over a default header.
+    fn body(verifier_items: &[u8], slot5: Option<&[u8]>) -> Vec<u8> {
+        let header: Header = alloy_consensus::Header { gas_limit: 30_000_000, ..Default::default() }.into();
+        let mut items = Vec::new();
+        header.encode(&mut items);
+        RlpHeader { list: true, payload_length: 0 }.encode(&mut items);
+        RlpHeader { list: true, payload_length: verifier_items.len() }.encode(&mut items);
+        items.extend_from_slice(verifier_items);
+        RlpHeader { list: true, payload_length: 0 }.encode(&mut items);
+        if let Some(raw) = slot5 {
+            items.extend_from_slice(raw);
+        }
+        let mut out = Vec::new();
+        RlpHeader { list: true, payload_length: items.len() }.encode(&mut out);
+        out.extend_from_slice(&items);
+        out
+    }
+
+    /// A 48-byte BLS key as an RLP string: a well-formed verifier entry.
+    fn well_formed_verifier() -> Vec<u8> {
+        let mut out = Vec::new();
+        Bytes::from(vec![0xa5; 48]).encode(&mut out);
+        out
+    }
+
+    #[test]
+    fn the_wire_length_is_the_encoding_length() {
+        let header: Header = alloy_consensus::Header { gas_limit: 30_000_000, number: 7, ..Default::default() }.into();
+        let txs = vec![Bytes::from(vec![0x02; 120]), Bytes::from_static(&[0x01]), Bytes::from(vec![0x7f; 70_000])];
+        let rewards = vec![(Address::repeat_byte(1), U256::from(10u64).pow(U256::from(18u64))), (Address::repeat_byte(2), U256::from(1u64))];
+        for (txs, rewards) in [(&txs[..], &rewards[..]), (&[][..], &[][..]), (&txs[..1], &rewards[..1])] {
+            assert_eq!(gov5_wire_len(&header, txs, rewards), encode_block_rlp_raw(&header, txs, rewards, None).len());
+        }
+    }
+
+    #[test]
+    fn a_four_item_body_with_no_verifiers_passes() {
+        let wire = body(&[], None);
+        check_profile1_body_shape(&wire).expect("four items, no verifiers");
+        decode_raw_block_body_ref_with(&wire, N42HeaderProfile::Ethereum, true).expect("decodes");
+    }
+
+    #[test]
+    fn a_well_formed_verifier_is_refused() {
+        let wire = body(&well_formed_verifier(), None);
+        assert_eq!(check_profile1_body_shape(&wire), Err(BlockBodyError::Profile1Verifiers(1)));
+        // The gov5 decode refuses it before reading the header.
+        assert_eq!(
+            decode_raw_block_body_ref_with(&wire, N42HeaderProfile::Gov5H2, true).unwrap_err(),
+            BlockBodyError::Profile1Verifiers(1)
+        );
+    }
+
+    #[test]
+    fn a_malformed_verifier_is_refused_as_a_verifier() {
+        // A list header promising more than the entry holds: still an entry.
+        let wire = body(&[0xb8, 0x40, 0x01], None);
+        assert_eq!(check_profile1_body_shape(&wire), Err(BlockBodyError::Profile1Verifiers(1)));
+    }
+
+    #[test]
+    fn an_explicit_empty_slot_five_is_refused_by_presence() {
+        let wire = body(&[], Some(&[0x80]));
+        assert_eq!(check_profile1_body_shape(&wire), Err(BlockBodyError::Profile1SlotFive));
+        assert_eq!(
+            decode_raw_block_body_ref_with(&wire, N42HeaderProfile::Gov5H2, true).unwrap_err(),
+            BlockBodyError::Profile1SlotFive
+        );
+    }
+
+    #[test]
+    fn a_non_empty_slot_five_is_refused() {
+        let wire = body(&[], Some(&[0x84, 1, 2, 3, 4]));
+        assert_eq!(check_profile1_body_shape(&wire), Err(BlockBodyError::Profile1SlotFive));
+    }
+
+    #[test]
+    fn off_profile_1_slot_five_is_the_access_list_and_verifiers_are_skipped() {
+        let wire = body(&well_formed_verifier(), Some(&[0x84, 1, 2, 3, 4]));
+        let decoded = decode_raw_block_body_ref_with(&wire, N42HeaderProfile::Ethereum, false).expect("decodes off profile 1");
+        assert_eq!(decoded.bal, Some(&[1u8, 2, 3, 4][..]));
+        // The process switch is off by default: the plain decode is today's.
+        assert!(!profile1_body_rules());
+        decode_raw_block_body_ref(&wire, N42HeaderProfile::Ethereum).expect("the default decode");
     }
 }

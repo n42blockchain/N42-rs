@@ -348,6 +348,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })?;
             }
             if n42_qmdb_reth::profile1::is_profile1(&spec.genesis) {
+                // Stage H's body shape (no verifier entry, no fifth item)
+                // for every body this process decodes.
+                n42_h2_consensus::set_profile1_body_rules(true);
                 n42_h2_node::block_journal::require_datadir(true, observer, datadir.as_deref())?;
                 // `--block-interval-ms` is refused above; the pacing is the
                 // genesis's `blockIntervalMs` in milliseconds, not the

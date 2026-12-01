@@ -36,6 +36,7 @@ pub mod deferred_depth;
 pub mod committee_pool;
 pub mod compact_body;
 pub use block_body::{
+    check_profile1_body_shape, gov5_wire_len, decode_raw_block_body_ref_with, decode_raw_block_body_with, profile1_body_rules, set_profile1_body_rules,
     decode_block_body_header, decode_raw_block_body, decode_raw_block_body_ref,
     encode_block_rlp_raw, validate_body_header, BlockBodyError, RawBlockBody, RawBlockBodyRef,
 };

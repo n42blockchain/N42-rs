@@ -147,7 +147,10 @@ where
         let started = std::time::Instant::now();
         // One walk of the body: the header, the transactions as slices of
         // it, the rewards as withdrawals, the access list.
-        let body = n42_h2_consensus::decode_raw_block_body_ref(rlp, profile)
+        // Profile 1's body shape (stage H) on this chain's rules, whatever
+        // the process-wide switch says.
+        let profile1 = self.header_rules.is_profile1() || n42_h2_consensus::profile1_body_rules();
+        let body = n42_h2_consensus::decode_raw_block_body_ref_with(rlp, profile, profile1)
             .map_err(|err| other(err.to_string()))?;
         if body.block_hash != announced {
             return Err(other(format!(
@@ -738,6 +741,16 @@ where
         }
 
         let expected_hash = payload.block_hash();
+        // Profile 1 has no access list (`body_zkproof`, B12): a payload that
+        // brings one, by any road, is not a profile-1 block.
+        if self.header_rules.is_profile1()
+            && let Some(v4) = payload.payload.as_v4()
+            && !v4.block_access_list.is_empty()
+        {
+            return Err(NewPayloadError::Other(
+                format!("body_zkproof: profile-1 payload {expected_hash} carries a block access list").into(),
+            ));
+        }
         // A block this node built and has just handed to the engine as
         // executed: the payload is its own, and the block is already made.
         if let Some(block) = crate::built_executions::find_or_take_sealed(
@@ -889,6 +902,20 @@ where
                 reconstruct_ms = started.elapsed().saturating_sub(checked).as_millis() as u64,
                 "payload converted"
             );
+        }
+        // B15 (`block_size`) on profile 1, measured on the block's canonical
+        // gov5 wire form, `[header, txs, [], rewards]`: a payload brings no
+        // wire bytes, and with slot 5 absent and the verifiers empty that
+        // form is unique, so the bound is the one the validator's intake
+        // applies to the bytes it received.
+        if self.header_rules.is_profile1() {
+            let rewards = n42_h2_consensus::withdrawals_to_rewards(
+                sealed.body().withdrawals.as_ref().map_or(&[][..], |w| w.as_slice()),
+            );
+            let bytes = n42_h2_consensus::gov5_wire_len(sealed.header(), &raw_transactions, &rewards);
+            if let Err(err) = self.header_rules.check_block_bytes(bytes) {
+                return Err(NewPayloadError::Other(format!("block_size: {err}").into()));
+            }
         }
         if sealed.hash() != expected_hash {
             // Cannot happen after reconstruction confirmed the hash; kept

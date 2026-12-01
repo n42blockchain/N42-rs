@@ -60,7 +60,7 @@ use n42_h2_consensus::{ConsensusEngine, ConsensusEvent, EngineOutput};
 use n42_h2_execution::{DriverAction, ExecutionDriver, ExecutionLayer};
 use alloy_rpc_types_engine::PayloadAttributes;
 use n42_h2_net::{
-    compress_block_rlp, decode_block_rlp_raw, decode_tx_batch, decompress_block_gossip,
+    compress_block_rlp, decode_tx_batch, decompress_block_gossip,
     encode_block_rlp, encode_tx_batch, BlockChunk, H2V4Transport, HeaderProfile, PeerId, RangeRequest,
     TransportEvent, MAX_RANGE_BLOCKS,
 };
@@ -1297,8 +1297,11 @@ fn encode_own_body(
     // The access list travels with the block or the fleet cannot import it:
     // on an Amsterdam chain a payload without one is refused, and on any
     // chain a block without one is executed serially.
+    // Never on profile 1, whose wire list has four items (`body_zkproof`).
     let bal = match &execution.payload {
-        alloy_rpc_types_engine::ExecutionPayload::V4(v4) => Some(v4.block_access_list.clone()),
+        alloy_rpc_types_engine::ExecutionPayload::V4(v4) if !n42_h2_consensus::profile1_body_rules() => {
+            Some(v4.block_access_list.clone())
+        }
         _ => None,
     };
     n42_h2_net::encode_block_rlp_raw(header, &execution.payload.as_v1().transactions, &rewards, bal.as_ref())
@@ -3467,7 +3470,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     return Ok(());
                 }
                 let decoded = decompress_block_gossip(&data).and_then(|rlp| {
-                    decode_block_rlp_raw(&rlp, self.header_profile).map(|block| (block, rlp))
+                    self.decode_body(&rlp).map(|block| (block, rlp))
                 });
                 match decoded {
                     Ok((block, rlp)) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(rlp.len())) => {
@@ -3724,7 +3727,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 Ok(chunk) => {
                     // The same path a gossiped body takes; the hash the peer
                     // sent it under is checked by the decode, not trusted.
-                    match n42_h2_net::decode_block_rlp_shared(&chunk.rlp, self.header_profile) {
+                    match self.decode_body_shared(&chunk.rlp) {
                         Ok(block) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(chunk.rlp.len())) => {
                             self.note_block_refused(hash, &reason);
                             debug!(target: "n42.h2.node", %peer, ?hash, %reason, "peer answered a block request with a block profile 1 refuses");
@@ -3772,7 +3775,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Arriving twice — pushed and then gossiped — costs one decode:
                 // everything below is idempotent, and `awaiting_bodies` has
                 // already been emptied by whichever copy came first.
-                match n42_h2_net::decode_block_rlp_shared(&chunk.rlp, self.header_profile) {
+                match self.decode_body_shared(&chunk.rlp) {
                     Ok(block) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(chunk.rlp.len())) => {
                         self.note_block_refused(block.block_hash, &reason);
                         debug!(target: "n42.h2.node", %peer, hash = ?block.block_hash, %reason, "a pushed body profile 1 refuses");
@@ -5879,7 +5882,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 budget -= 1;
                 let screened_at = std::time::Instant::now();
                 let expected = self.catch_up.as_ref().map(|c| c.next).unwrap_or_default();
-                let block = match decode_block_rlp_raw(&chunk.rlp, self.header_profile) {
+                let block = match self.decode_body(&chunk.rlp) {
                     Ok(block) => block,
                     Err(err) => {
                         warn!(target: "n42.h2.node", %peer, %err, "peer served a block this node cannot read");
@@ -5941,7 +5944,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // layer sees the block: the first block that fails ends the
                 // batch (what passed before it stays imported), and its peer
                 // is not asked for this gap again.
-                let proven = match self.check_pulled_block(&block.header) {
+                let proven = match self.check_pulled_block(&block.header, chunk.rlp.len()) {
                     Ok(proven) => {
                         if self.header_rules.is_profile1() {
                             self.last_pulled_header = Some(block.header.clone());
@@ -6979,10 +6982,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// `Ok(Some(height))` when a certificate verified and names the block at
     /// `height` on this block's parent chain (the chain up to it is the one
     /// the validator set certified), `Ok(None)` when nothing was proven.
-    fn check_pulled_block(&self, header: &Header) -> Result<Option<u64>, String> {
+    fn check_pulled_block(&self, header: &Header, block_bytes: usize) -> Result<Option<u64>, String> {
         // Profile 1: every header rule but the clock, seal included (AM4:
-        // import of a committed block is checked too, B4's bound is not).
-        if let Some(reason) = self.profile1_pulled_refusal(header, None, true) {
+        // import of a committed block is checked too, B4's bound is not),
+        // and B15 on the wire bytes the peer served.
+        if let Some(reason) = self.profile1_pulled_refusal(header, Some(block_bytes), true) {
             return Err(reason);
         }
         if let Some(prev) = self.catch_up.as_ref().and_then(|c| c.prev_hash)
@@ -7162,6 +7166,28 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Some(err.to_string());
         }
         None
+    }
+
+    /// A gov5 body as this node decodes it: under profile 1 a body with a
+    /// verifier entry or a fifth item is refused (stage H, `body_verifiers`
+    /// and `body_zkproof`; [`n42_h2_consensus::check_profile1_body_shape`]),
+    /// on every road a body arrives by, as the execution layer's decode does.
+    fn decode_body(&self, rlp: &[u8]) -> Result<n42_h2_net::RawGossipBlock, n42_h2_net::BlockGossipError> {
+        Ok(n42_h2_consensus::decode_raw_block_body_with(rlp, None, self.header_profile, self.profile1_body())?)
+    }
+
+    /// [`Self::decode_body`] over a shared buffer (the transactions are slices of it).
+    fn decode_body_shared(
+        &self,
+        rlp: &alloy_primitives::Bytes,
+    ) -> Result<n42_h2_net::RawGossipBlock, n42_h2_net::BlockGossipError> {
+        Ok(n42_h2_consensus::decode_raw_block_body_with(rlp, Some(rlp), self.header_profile, self.profile1_body())?)
+    }
+
+    /// Whether profile 1's body rules hold here: the chain's header rules
+    /// say profile 1, or the process was started on a profile-1 genesis.
+    fn profile1_body(&self) -> bool {
+        self.header_rules.is_profile1() || n42_h2_consensus::profile1_body_rules()
     }
 
     /// Why a header that arrived on any road is not taken on profile 1:
@@ -7849,7 +7875,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut imported = 0;
         let mut restored = Vec::new();
         for entry in entries {
-            let block = match decode_block_rlp_raw(&entry.body, self.header_profile) {
+            let block = match self.decode_body(&entry.body) {
                 Ok(block) if block.block_hash == entry.hash => block,
                 Ok(block) => {
                     warn!(target: "n42.h2.node", file_hash = ?entry.hash, body_hash = ?block.block_hash, "a journalled body does not hash to its file name; skipped");
@@ -8199,6 +8225,18 @@ impl<E: ExecutionLayer> H2Service<E> {
     ) -> Result<(B256, Header, bool), n42_h2_consensus::BlockBodyError> {
         let (block_hash, header) =
             n42_h2_consensus::decode_block_body_header(&rlp, self.header_profile)?;
+        // Profile 1's body shape before the body is kept or imported: the
+        // rest of it is read by the execution layer, which refuses the same.
+        if self.profile1_body()
+            && self.header_profile == HeaderProfile::Gov5H2
+            && let Err(err) = n42_h2_consensus::check_profile1_body_shape(&rlp)
+        {
+            // The bytes are refused, not the block: the header hashes the
+            // same under a padded copy, and the four-item body of the same
+            // block is still taken from whoever sends it.
+            debug!(target: "n42.h2.node", ?block_hash, %err, "refused a profile-1 body by its shape");
+            return Err(err);
+        }
         if let Some(reason) = self.profile1_import_refusal(&header, Some(rlp.len())) {
             self.note_block_refused(block_hash, &reason);
             return Err(n42_h2_consensus::BlockBodyError::HeaderProfile(self.header_profile, reason));
@@ -9103,7 +9141,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             return;
         }
-        match decode_block_rlp_raw(&rlp[..], self.header_profile) {
+        match self.decode_body(&rlp[..]) {
+            // The direct channel is refused on profile 1 (`p1_args`); were a
+            // body to come this way, it meets the intake's rules, B15 on the
+            // bytes received included.
+            Ok(block) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(rlp.len())) => {
+                debug!(target: "n42.h2.node", block_hash = ?block.block_hash, %reason, "a channel body profile 1 refuses");
+            }
             Ok(block) => {
                 let hash = block.block_hash;
                 if !self.body_store.contains_key(&hash) {

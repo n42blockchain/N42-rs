@@ -55,10 +55,6 @@ const KIND_TC: u8 = 3;
 /// views >= w, one aggregate; its view is min(view_i) - 1.
 const KIND_JC: u8 = 4;
 
-/// The two JC encodings; the canonical one is the shorter (list on a tie).
-const JC_FORM_LIST: u8 = 1;
-const JC_FORM_GROUPED: u8 = 2;
-
 /// Response body: version, member, v_m, kind, changes_hash, cert_len, then the
 /// certificate and the signature.
 const REPORT_FIXED: usize = 1 + 4 + 8 + 1 + 32 + 4 + 96;
@@ -330,65 +326,16 @@ const H2_V4_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 // ------------------------------------------------------------- V14-1 JC --
 
-/// Length of a JC body (form byte and aggregate excluded) in the list form:
-/// u16 count, then 10 bytes per (signer u16, view u64) entry.
-const fn jc_list_len(entries: usize) -> usize {
-    2 + 10 * entries
-}
-
-/// Length in the grouped form: u16 group count, then per group view u64 and
-/// u16 count, then 2 bytes per signer.
-const fn jc_grouped_len(groups: usize, entries: usize) -> usize {
-    2 + 10 * groups + 2 * entries
-}
-
-/// Distinct views of the entries.
-fn jc_groups(entries: &[(u16, u64)]) -> usize {
-    let mut views: Vec<u64> = entries.iter().map(|e| e.1).collect();
-    views.sort_unstable();
-    views.dedup();
-    views.len()
-}
-
-/// The canonical form: grouped only when strictly shorter.
-fn jc_canonical_form(entries: &[(u16, u64)]) -> u8 {
-    if jc_grouped_len(jc_groups(entries), entries.len()) < jc_list_len(entries.len()) {
-        JC_FORM_GROUPED
-    } else {
-        JC_FORM_LIST
-    }
-}
-
-/// The list form with the entries in the order given (refusal vectors pass
-/// them out of order on purpose).
-fn encode_jc_list(entries: &[(u16, u64)], aggregate: &[u8; 96]) -> Vec<u8> {
-    let mut out = vec![JC_FORM_LIST];
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for (signer, view) in entries {
-        out.extend_from_slice(&signer.to_le_bytes());
-        out.extend_from_slice(&view.to_le_bytes());
-    }
-    out.extend_from_slice(aggregate);
-    out
-}
-
-/// The grouped form: groups by ascending view, signers ascending in each.
-fn encode_jc_grouped(entries: &[(u16, u64)], aggregate: &[u8; 96]) -> Vec<u8> {
-    let mut views: Vec<u64> = entries.iter().map(|e| e.1).collect();
-    views.sort_unstable();
-    views.dedup();
-    let mut out = vec![JC_FORM_GROUPED];
-    out.extend_from_slice(&(views.len() as u16).to_le_bytes());
-    for view in views {
-        let mut signers: Vec<u16> = entries
-            .iter()
-            .filter(|e| e.1 == view)
-            .map(|e| e.0)
-            .collect();
-        signers.sort_unstable();
+/// A JC as groups `(view, signers)` in the order given; refusal vectors pass
+/// them out of order on purpose. The one encoding (n42-58, 2026-12-01):
+/// u16 group count, then per group view u64, u16 count, the u16 signers, then
+/// the 96-byte aggregate.
+fn encode_jc_groups(groups: &[(u64, &[u16])], aggregate: &[u8; 96]) -> Vec<u8> {
+    let mut out = (groups.len() as u16).to_le_bytes().to_vec();
+    for (view, signers) in groups {
         out.extend_from_slice(&view.to_le_bytes());
         out.extend_from_slice(&(signers.len() as u16).to_le_bytes());
-        for signer in signers {
+        for signer in *signers {
             out.extend_from_slice(&signer.to_le_bytes());
         }
     }
@@ -396,15 +343,26 @@ fn encode_jc_grouped(entries: &[(u16, u64)], aggregate: &[u8; 96]) -> Vec<u8> {
     out
 }
 
-/// The canonical encoding: entries sorted by signer, then the shorter form.
+/// The canonical encoding of a set of entries: groups by ascending view,
+/// signers ascending in each.
 fn encode_jc(entries: &[(u16, u64)], aggregate: &[u8; 96]) -> Vec<u8> {
-    let mut sorted = entries.to_vec();
-    sorted.sort_unstable();
-    if jc_canonical_form(&sorted) == JC_FORM_GROUPED {
-        encode_jc_grouped(&sorted, aggregate)
-    } else {
-        encode_jc_list(&sorted, aggregate)
-    }
+    let mut views: Vec<u64> = entries.iter().map(|e| e.1).collect();
+    views.sort_unstable();
+    views.dedup();
+    let groups: Vec<(u64, Vec<u16>)> = views
+        .into_iter()
+        .map(|view| {
+            let mut signers: Vec<u16> = entries
+                .iter()
+                .filter(|e| e.1 == view)
+                .map(|e| e.0)
+                .collect();
+            signers.sort_unstable();
+            (view, signers)
+        })
+        .collect();
+    let refs: Vec<(u64, &[u16])> = groups.iter().map(|(v, s)| (*v, s.as_slice())).collect();
+    encode_jc_groups(&refs, aggregate)
 }
 
 /// Each signer's Timeout signature at its view, aggregated.
@@ -448,49 +406,36 @@ fn push_signer(seen: &mut Vec<u16>, last: &mut Option<u16>, signer: u16) -> Resu
 type DecodedJc = (Vec<(u16, u64)>, [u8; 96]);
 
 /// Decodes a JC against a set of `n` members: structure, f+1 entries,
-/// members, views >= 1, the canonical form. Returns the entries (by signer)
+/// members, views >= 1. Returns the entries (by signer)
 /// and the aggregate.
 fn decode_jc(data: &[u8], n: usize) -> Result<DecodedJc, String> {
     let truncated = || "JC: truncated".to_string();
-    let form = *data.first().ok_or_else(truncated)?;
-    let mut at = 1;
+    let mut at = 0;
     let mut entries = Vec::new();
     let mut seen = Vec::new();
-    match form {
-        JC_FORM_LIST => {
-            let count = read_u16(data, &mut at).ok_or_else(truncated)?;
-            let mut last = None;
-            for _ in 0..count {
-                let signer = read_u16(data, &mut at).ok_or_else(truncated)?;
-                let view = read_u64(data, &mut at).ok_or_else(truncated)?;
-                push_signer(&mut seen, &mut last, signer)?;
-                entries.push((signer, view));
-            }
-        }
-        JC_FORM_GROUPED => {
-            let groups = read_u16(data, &mut at).ok_or_else(truncated)?;
-            let mut last_view: Option<u64> = None;
-            for _ in 0..groups {
-                let view = read_u64(data, &mut at).ok_or_else(truncated)?;
-                if last_view.is_some_and(|l| view <= l) {
-                    return Err("JC: group views not ascending".into());
-                }
-                last_view = Some(view);
-                let count = read_u16(data, &mut at).ok_or_else(truncated)?;
-                if count == 0 {
-                    return Err("JC: empty group".into());
-                }
-                let mut last = None;
-                for _ in 0..count {
-                    let signer = read_u16(data, &mut at).ok_or_else(truncated)?;
-                    push_signer(&mut seen, &mut last, signer)?;
-                    entries.push((signer, view));
-                }
-            }
-            entries.sort_unstable();
-        }
-        other => return Err(format!("JC: form {other}")),
+    let groups = read_u16(data, &mut at).ok_or_else(truncated)?;
+    if groups == 0 {
+        return Err("JC: no group".into());
     }
+    let mut last_view: Option<u64> = None;
+    for _ in 0..groups {
+        let view = read_u64(data, &mut at).ok_or_else(truncated)?;
+        if last_view.is_some_and(|l| view <= l) {
+            return Err("JC: views not ascending".into());
+        }
+        last_view = Some(view);
+        let count = read_u16(data, &mut at).ok_or_else(truncated)?;
+        if count == 0 {
+            return Err("JC: empty group".into());
+        }
+        let mut last = None;
+        for _ in 0..count {
+            let signer = read_u16(data, &mut at).ok_or_else(truncated)?;
+            push_signer(&mut seen, &mut last, signer)?;
+            entries.push((signer, view));
+        }
+    }
+    entries.sort_unstable();
     let aggregate: [u8; 96] = data
         .get(at..at + 96)
         .ok_or_else(truncated)?
@@ -508,9 +453,6 @@ fn decode_jc(data: &[u8], n: usize) -> Result<DecodedJc, String> {
     }
     if entries.iter().any(|&(_, v)| v == 0) {
         return Err("JC: view 0".into());
-    }
-    if jc_canonical_form(&entries) != form {
-        return Err("JC: non-canonical form".into());
     }
     Ok((entries, aggregate))
 }
@@ -842,13 +784,12 @@ fn main() {
     put(&mut max_tc, &[0xff; 96]);
     put(&mut max_tc, &max_bitmap);
     put(&mut max_tc, &max_qc);
-    // The largest JC: f+1 entries at 4,096 members, all views distinct, so
-    // the list form is the canonical (shorter) one.
+    // The largest JC: f+1 entries at 4,096 members, all views distinct (one
+    // group per signer).
     let max_jc_entries: Vec<(u16, u64)> = (0..=fault_tolerance(MAX_VALIDATORS))
         .map(|i| (i as u16, u64::MAX - i as u64))
         .collect();
     let max_jc = encode_jc(&max_jc_entries, &[0xff; 96]);
-    assert_eq!(max_jc[0], JC_FORM_LIST);
     let cert_cap = max_qc.len().max(max_tc.len()).max(max_jc.len());
     let body_cap = REPORT_FIXED + cert_cap;
 
@@ -1055,18 +996,23 @@ fn main() {
     let one_view_agg = jc_aggregate(&keys, &one_view);
     let jc_one_view = jc_report(encode_jc(&one_view, &one_view_agg));
     let one = [(1u16, 41u64)];
-    let jc_f_signers = jc_report(encode_jc_list(&one, &jc_aggregate(&keys, &one)));
+    let jc_f_signers = jc_report(encode_jc(&one, &jc_aggregate(&keys, &one)));
     let dup = [(1u16, 41u64), (1, 43)];
-    let jc_duplicate = jc_report(encode_jc_list(&dup, &jc_aggregate(&keys, &dup)));
-    let descending = [(3u16, 43u64), (1, 41)];
-    let jc_descending = jc_report(encode_jc_list(
-        &descending,
-        &jc_aggregate(&keys, &descending),
+    let jc_duplicate = jc_report(encode_jc_groups(
+        &[(41, &[1]), (43, &[1])],
+        &jc_aggregate(&keys, &dup),
     ));
+    let both_41 = [(1u16, 41u64), (3, 41)];
+    let both_41_agg = jc_aggregate(&keys, &both_41);
+    let jc_descending = jc_report(encode_jc_groups(&[(41, &[3, 1])], &both_41_agg));
     let low = [(1u16, 40u64), (3, 42)];
     let jc_low = jc_report(encode_jc(&low, &jc_aggregate(&keys, &low)));
     let jc_bad_agg = jc_report(encode_jc(&mixed, &jc_aggregate(&keys, &[(1, 41), (3, 42)])));
-    let jc_wrong_form = jc_report(encode_jc_list(&one_view, &one_view_agg));
+    let jc_views_descending = jc_report(encode_jc_groups(
+        &[(43, &[3]), (41, &[1])],
+        &jc_aggregate(&keys, &mixed),
+    ));
+    let jc_empty_group = jc_report(encode_jc_groups(&[(41, &[1, 3]), (43, &[])], &both_41_agg));
 
     // ---------------- V14-2: ProposalV2 ----------------
     let view = 12u64;
@@ -1145,7 +1091,7 @@ fn main() {
     };
 
     let out: Value = json!({
-        "schema": "n42-v14-draft-vectors-2",
+        "schema": "n42-v14-draft-vectors-3",
         "generator": "cargo run -p n42-h2-wire --example v14_vectors",
         "chain_id": id.chain_id,
         "genesis_hash": hx(id.genesis_hash),
@@ -1193,7 +1139,8 @@ fn main() {
             "refuse_jc_non_ascending_signers": report_json(&keys, &jc_descending, nonce, body_cap),
             "refuse_jc_bound": report_json(&keys, &jc_low, nonce, body_cap),
             "refuse_jc_bad_aggregate": report_json(&keys, &jc_bad_agg, nonce, body_cap),
-            "refuse_jc_non_canonical_form": report_json(&keys, &jc_wrong_form, nonce, body_cap),
+            "refuse_jc_views_not_ascending": report_json(&keys, &jc_views_descending, nonce, body_cap),
+            "refuse_jc_empty_group": report_json(&keys, &jc_empty_group, nonce, body_cap),
             "refuse_version_2": raw_json(&keys, &version2, nonce, body_cap),
             "refuse_truncated": raw_json(&keys, &truncated, nonce, body_cap),
             "refuse_trailing_byte": raw_json(&keys, &trailing, nonce, body_cap),

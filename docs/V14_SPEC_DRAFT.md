@@ -438,7 +438,9 @@ view its vote record says it signed in (votes, CommitVotes, Timeouts). If E ≥ 
 durability invariant read back); otherwise the node is in the first-upgrade state and follows the rollout rule (the
 operator floor until the rollout condition holds). The test needs no stored watermark: in normal v1.4 running the vote
 record moves ahead of any earlier entry record, and E ≥ S still holds because the invariant is kept before each
-signature.
+signature. The invariant therefore covers views entered by a **QC** too: before the first signature in a view
+w, a certificate (QC, TC or JC) with `enter ≥ w` is durable in the journal, whatever kind entered w; a high QC that is
+saved lazily does not count. A fresh datadir is a fresh start, not the first-upgrade state.
 
 ### Join certificate (kind 4; amendment 2026-12-01, n42-58)
 

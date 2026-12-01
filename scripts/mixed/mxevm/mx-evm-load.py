@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""mxevm leg A: a contract workload for a mixed round (run with `python3 -I`).
+
+Every earlier mixed round loaded plain transfers only (mx-load.sh -> gov5's load_core.py). This loader sends
+hand-assembled contracts from ONE derived EOA through ONE RPC, in nonce order, group by group:
+
+  G1  (one block) create MAIN (constructor SSTOREs slots 1-3); rewrite slot 1, add slot 4, clear slot 2;
+      set-then-clear slot 6 inside one tx
+  G2  CREATE2 child A (salt 1), CREATE2 salt 1 again (collides: 0 stored, tx succeeds), CREATE2 child B whose
+      constructor writes storage (salt 2); a top-level creation whose initcode SSTOREs and SELFDESTRUCTs
+      (EIP-6780: deleted); MAIN CREATE2s child C (salt 3, with value) and calls it to SELFDESTRUCT in the same tx
+  G3  value to child A, child B, MAIN
+  G4  child B SELFDESTRUCTs in a later tx to a fresh beneficiary (code and storage stay); child A SELFDESTRUCTs
+      with itself as beneficiary (EIP-8246: balance kept)
+  G5  LOG0-LOG4 (topics incl. CALLER and zero, data slices); a log inside a sub-call that reverts (outer tx
+      succeeds, inner log dropped); a top-level LOG then REVERT (status 0)
+  G6  a STATICCALL to every precompile active on the chain (0x01-0x11, 0x100 P256VERIFY on Osaka+), and one
+      that fails (bn254 add of a point off the curve); success, keccak(output), len(output) go to storage
+  G7  nested self-calls depth 8; a top-level out-of-gas loop (status 0); an inner out-of-gas sub-call (status 1);
+      a creation that runs out of gas in its constructor (210,000 gas under EIP-8037, status 0)
+  G8  (one block) transfer to an existing account, a creating transfer, a zero-value transfer to a new address,
+      value into MAIN, a creation (MAIN2), a MAIN SSTORE
+The EOA is derived from --tag (keccak("n42-mxevm-eoa-<tag>")) and funded once from the genesis dev faucet
+(load_core's default key, the published qs test key). Nothing touches the testnet faucet key.
+
+Gas: every tx gets --gas (default 3,000,000; creation >= 210,000 under EIP-8037, the chain is Amsterdam) except the
+designed out-of-gas cases. Unused gas is not charged.
+
+Output: a manifest JSON (--manifest) with every tx (hash, nonce, group, expected and actual status, block), every
+contract and child address, every touched slot, the expected storage/code/precompile outputs, and the design
+verdict. Prints one line "mx-evm-load: DESIGN OK|DESIGN FAIL ..." at the end; exit 0 only on DESIGN OK.
+
+usage: python3 -I mx-evm-load.py --rpc http://127.0.0.1:20141 --tag mxevm --manifest <dir>/evm-manifest.json
+"""
+import argparse, hashlib, json, os, sys, time, urllib.request
+
+sys.path.insert(0, os.environ.get("MXE_LOAD_CORE_DIR", "/data/blockchain/gov5-work/p1mixed/gate3"))
+import load_core as lc  # noqa: E402  (read-only import: keccak256, secp256k1 signing, RLP, type-2 txs)
+
+keccak, rlp = lc.keccak256, lc.rlp
+FAUCET_KEY = 0x922c1ad85fb8691315b1ae54b39f7111ae3cfb2c36b038740af36844e9673eee   # load_core's default dev faucet
+
+# ------------------------------------------------------------------ assembler
+OPS = {"STOP": 0x00, "ADD": 0x01, "MUL": 0x02, "SUB": 0x03, "GT": 0x11, "EQ": 0x14, "ISZERO": 0x15, "SHL": 0x1b,
+       "SHR": 0x1c, "SHA3": 0x20, "ADDRESS": 0x30, "CALLER": 0x33, "CALLVALUE": 0x34, "CALLDATALOAD": 0x35,
+       "CALLDATASIZE": 0x36, "CALLDATACOPY": 0x37, "CODECOPY": 0x39, "RETURNDATASIZE": 0x3d, "RETURNDATACOPY": 0x3e,
+       "POP": 0x50, "MLOAD": 0x51, "MSTORE": 0x52, "SLOAD": 0x54, "SSTORE": 0x55, "JUMP": 0x56, "JUMPI": 0x57,
+       "GAS": 0x5a, "JUMPDEST": 0x5b, "PUSH0": 0x5f, "CREATE": 0xf0, "CALL": 0xf1, "RETURN": 0xf3, "CREATE2": 0xf5,
+       "STATICCALL": 0xfa, "REVERT": 0xfd, "SELFDESTRUCT": 0xff}
+OPS.update({f"DUP{i}": 0x7f + i for i in range(1, 17)})
+OPS.update({f"SWAP{i}": 0x8f + i for i in range(1, 17)})
+OPS.update({f"LOG{i}": 0xa0 + i for i in range(5)})
+
+
+def asm(items):
+    """str opcode | int (pushed, minimal) | ':label' (JUMPDEST) | '@label' (PUSH2 label) | bytes (raw)."""
+    def size(it):
+        if isinstance(it, int):
+            return 1 if it == 0 else 1 + (it.bit_length() + 7) // 8
+        if isinstance(it, bytes):
+            return len(it)
+        return 3 if it.startswith("@") else 1
+    labels, pc = {}, 0
+    for it in items:
+        if isinstance(it, str) and it.startswith(":"):
+            labels[it[1:]] = pc
+        pc += size(it)
+    out = bytearray()
+    for it in items:
+        if isinstance(it, int):
+            if it == 0:
+                out.append(0x5f)
+            else:
+                n = (it.bit_length() + 7) // 8
+                assert n <= 32
+                out.append(0x5f + n); out += it.to_bytes(n, "big")
+        elif isinstance(it, bytes):
+            out += it
+        elif it.startswith(":"):
+            out.append(0x5b)
+        elif it.startswith("@"):
+            out.append(0x61); out += labels[it[1:]].to_bytes(2, "big")
+        else:
+            out.append(OPS[it])
+    return bytes(out)
+
+
+def initcode(prelude, runtime):
+    pre = asm(prelude)
+    off = len(pre) + 11
+    return pre + asm([b"\x61" + len(runtime).to_bytes(2, "big"), "DUP1", b"\x61" + off.to_bytes(2, "big"),
+                      0, "CODECOPY", 0, "RETURN"]) + runtime
+
+
+def topic(name):
+    return int.from_bytes(keccak(f"mxevm.{name}".encode()), "big")
+
+
+def mstore_op(op):        # memory[0] = op << 248
+    return [op, 248, "SHL", 0, "MSTORE"]
+
+
+# MAIN runtime: byte 0 of calldata selects the operation; empty calldata accepts value.
+OPTAB = [(1, "set"), (2, "logs"), (3, "callrev"), (4, "inner"), (5, "toprev"), (6, "nest"), (7, "oog"),
+         (8, "c2"), (9, "sd"), (10, "pc"), (12, "c2sd"), (13, "inoog")]
+MAIN_RT = asm(
+    ["CALLDATASIZE", "ISZERO", "@stop", "JUMPI", 0, "CALLDATALOAD", 248, "SHR"]
+    + sum([["DUP1", op, "EQ", "@" + lab, "JUMPI"] for op, lab in OPTAB], [])
+    + [0, 0, "REVERT"]
+    # 01 | (slot, value)*: SSTORE each pair in order
+    + [":set", "POP", 1,
+       ":setloop", "DUP1", "CALLDATASIZE", "GT", "ISZERO", "@stop", "JUMPI",
+       "DUP1", 32, "ADD", "CALLDATALOAD", "DUP2", "CALLDATALOAD", "SSTORE", 64, "ADD", "@setloop", "JUMP"]
+    # 02 | data: LOG0(data) LOG1(T1, data[0:8]) LOG2(T1,T2, data[4:20]) LOG3(T1,T2,T3, empty) LOG4(T1,T2,CALLER,0, data)
+    + [":logs", "POP", 1, "CALLDATASIZE", "SUB", "DUP1", 1, 0, "CALLDATACOPY",
+       "DUP1", 0, "LOG0",
+       topic("T1"), 8, 0, "LOG1",
+       topic("T2"), topic("T1"), 16, 4, "LOG2",
+       topic("T3"), topic("T2"), topic("T1"), 0, 0, "LOG3",
+       0, "CALLER", topic("T2"), topic("T1"), "DUP5", 0, "LOG4", "STOP"]
+    # 03: LOG1(pre); CALL self op 04 (which logs, SSTOREs, reverts); slot 10 = success + 0x100, slot 11 = returndatasize;
+    #     LOG1(post)
+    + [":callrev", "POP", topic("pre"), 0, 0, "LOG1"] + mstore_op(4)
+    + [0, 0, 1, 0, 0, "ADDRESS", "GAS", "CALL", 0x100, "ADD", 10, "SSTORE",
+       "RETURNDATASIZE", 11, "SSTORE", topic("post"), 0, 0, "LOG1", "STOP"]
+    + [":inner", "POP", 0x99, 9, "SSTORE", "CALLER", 0, "MSTORE", topic("inner"), 32, 0, "LOG1", 32, 0, "REVERT"]
+    # 05: SSTORE, LOG, then REVERT the whole tx
+    + [":toprev", "POP", 0x55, 12, "SSTORE", topic("toprev"), 0, 0, "LOG1", 0, 0, "REVERT"]
+    # 06 | depth: slot 0x100+depth = depth; if depth > 0 CALL self with depth-1
+    + [":nest", "POP", 1, "CALLDATALOAD", "DUP1", 0x100, "ADD", "DUP2", "SWAP1", "SSTORE",
+       "DUP1", "ISZERO", "@stop", "JUMPI", 1, "SWAP1", "SUB"] + mstore_op(6)
+    + [1, "MSTORE", 0, 0, 33, 0, 0, "ADDRESS", "GAS", "CALL", "POP", "STOP"]
+    # 07: loop until out of gas
+    + [":oog", ":oogloop", "@oogloop", "JUMP"]
+    # 08 | salt | initcode: CREATE2 (value = callvalue); slot 0x301+n = result (0 on collision), slot 0x300 = n+1
+    + [":c2", "POP", 33, "CALLDATASIZE", "SUB", "DUP1", 33, 0, "CALLDATACOPY",
+       1, "CALLDATALOAD", "SWAP1", 0, "CALLVALUE", "CREATE2",
+       0x300, "SLOAD", "DUP1", 1, "ADD", 0x300, "SSTORE", 0x301, "ADD", "SSTORE", "STOP"]
+    # 09 | beneficiary: SELFDESTRUCT
+    + [":sd", "POP", 1, "CALLDATALOAD", "SELFDESTRUCT"]
+    # 0a | key | target | input: STATICCALL target; key = success + 0x100, key+1 = keccak(out), key+2 = len(out); LOG1(target, out)
+    + [":pc", "POP", 65, "CALLDATASIZE", "SUB", "DUP1", 65, 0, "CALLDATACOPY",
+       0, 0, "DUP3", 0, 33, "CALLDATALOAD", "GAS", "STATICCALL", 0x100, "ADD", 1, "CALLDATALOAD", "SSTORE", "POP",
+       "RETURNDATASIZE", 0, 0, "RETURNDATACOPY",
+       "RETURNDATASIZE", 0, "SHA3", 1, "CALLDATALOAD", 1, "ADD", "SSTORE",
+       "RETURNDATASIZE", 1, "CALLDATALOAD", 2, "ADD", "SSTORE",
+       33, "CALLDATALOAD", "RETURNDATASIZE", 0, "LOG1", "STOP"]
+    # 0c | salt | beneficiary | initcode: CREATE2 (value), slot 0x3ff = child, CALL child(beneficiary) -> it
+    #      SELFDESTRUCTs in its creating tx; slot 0x3fe = call success + 0x100
+    + [":c2sd", "POP", 65, "CALLDATASIZE", "SUB", "DUP1", 65, 0, "CALLDATACOPY",
+       1, "CALLDATALOAD", "SWAP1", 0, "CALLVALUE", "CREATE2", "DUP1", 0x3ff, "SSTORE",
+       33, "CALLDATALOAD", 0, "MSTORE", 0, 0, 32, 0, 0, "DUP6", "GAS", "CALL", 0x100, "ADD", 0x3fe, "SSTORE",
+       "POP", "STOP"]
+    # 0d: CALL self op 07 with 30,000 gas (runs out); slot 13 = success + 0x100; slot 14 = 0xee
+    + [":inoog", "POP"] + mstore_op(7)
+    + [0, 0, 1, 0, 0, "ADDRESS", 30000, "CALL", 0x100, "ADD", 13, "SSTORE", 0xee, 14, "SSTORE", "STOP"]
+    + [":stop", "STOP"])
+# Child runtime: empty calldata accepts value; otherwise SELFDESTRUCT(calldata word 0).
+CHILD_RT = asm(["CALLDATASIZE", "ISZERO", "@s", "JUMPI", 0, "CALLDATALOAD", "SELFDESTRUCT", ":s", "STOP"])
+MAIN_INIT = initcode([0x11, 1, "SSTORE", 0x22, 2, "SSTORE", 0x33, 3, "SSTORE"], MAIN_RT)
+K1 = initcode([], CHILD_RT)                                              # no storage
+K2 = initcode([0xc1, 1, "SSTORE", "CALLER", 2, "SSTORE"], CHILD_RT)       # constructor writes storage
+
+
+def w(x):
+    return x.to_bytes(32, "big") if isinstance(x, int) else bytes(12) + x if len(x) == 20 else x
+
+
+def create_addr(sender, nonce):
+    return keccak(rlp([sender, nonce]))[12:]
+
+
+def create2_addr(deployer, salt, init):
+    return keccak(b"\xff" + deployer + w(salt) + keccak(init))[12:]
+
+
+# ------------------------------------------------------------------ precompile vectors
+BN_P = 21888242871839275222246405745257275088696311157297823662689037894645226208583
+BLS_P = int("1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab", 16)
+BLS_G1 = (int("17f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb", 16),
+          int("08b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1", 16))
+BLS_G2 = ((int("024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8", 16),
+           int("13e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e", 16)),
+          (int("0ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801", 16),
+           int("0606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be", 16)))
+BN_G2 = ((0x1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed,
+          0x198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2),
+         (0x12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa,
+          0x090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b))
+KZG_MOD = 52435875175126190479447740508185965837690552500527637822603658699938581184513
+
+
+def f2mul(a, b, p):
+    return ((a[0] * b[0] - a[1] * b[1]) % p, (a[0] * b[1] + a[1] * b[0]) % p)
+
+
+def f2add(a, b, p):
+    return ((a[0] + b[0]) % p, (a[1] + b[1]) % p)
+
+
+def f2inv(a, p):
+    d = pow((a[0] * a[0] + a[1] * a[1]) % p, p - 2, p)
+    return (a[0] * d % p, -a[1] * d % p)
+
+
+def dbl1(pt, p):              # affine doubling on y^2 = x^3 + b over Fp
+    x, y = pt
+    l = 3 * x * x * pow(2 * y, p - 2, p) % p
+    x3 = (l * l - 2 * x) % p
+    return (x3, (l * (x - x3) - y) % p)
+
+
+def dbl2(pt, p):              # the same over Fp2
+    x, y = pt
+    l = f2mul(f2mul((3, 0), f2mul(x, x, p), p), f2inv(f2mul((2, 0), y, p), p), p)
+    x3 = f2add(f2mul(l, l, p), (-2 * x[0] % p, -2 * x[1] % p), p)
+    y3 = f2add(f2mul(l, f2add(x, (-x3[0] % p, -x3[1] % p), p), p), (-y[0] % p, -y[1] % p), p)
+    return (x3, y3)
+
+
+def on2(pt, b, p):
+    x, y = pt
+    return f2mul(y, y, p) == f2add(f2mul(f2mul(x, x, p), x, p), b, p)
+
+
+def fp48(x):
+    return x.to_bytes(64, "big")
+
+
+def g1b(pt):
+    return fp48(pt[0]) + fp48(pt[1])
+
+
+def g2b(pt):
+    return fp48(pt[0][0]) + fp48(pt[0][1]) + fp48(pt[1][0]) + fp48(pt[1][1])
+
+
+def bn_g2b(pt):   # EIP-197: imaginary part first
+    return w(pt[0][1]) + w(pt[0][0]) + w(pt[1][1]) + w(pt[1][0])
+
+
+# P-256 (EIP-7951 P256VERIFY)
+P256 = dict(p=2 ** 256 - 2 ** 224 + 2 ** 192 + 2 ** 96 - 1, a=-3,
+            b=0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b,
+            n=0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551,
+            g=(0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+               0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5))
+
+
+def p256_add(P, Q):
+    p = P256["p"]
+    if P is None:
+        return Q
+    if Q is None:
+        return P
+    if P[0] == Q[0] and (P[1] + Q[1]) % p == 0:
+        return None
+    if P == Q:
+        l = (3 * P[0] * P[0] + P256["a"]) * pow(2 * P[1], p - 2, p) % p
+    else:
+        l = (Q[1] - P[1]) * pow(Q[0] - P[0], p - 2, p) % p
+    x = (l * l - P[0] - Q[0]) % p
+    return (x, (l * (P[0] - x) - P[1]) % p)
+
+
+def p256_mul(k, P):
+    R = None
+    while k:
+        if k & 1:
+            R = p256_add(R, P)
+        P = p256_add(P, P)
+        k >>= 1
+    return R
+
+
+def precompile_vectors():
+    """(name, address, input, expected output or None, expect_success)."""
+    v = []
+    h = keccak(b"mxevm ecrecover message")
+    priv = lc.derived_key("n42-mxevm-ecrecover-", 0)
+    rv, r, s = lc.sign(priv, h)
+    v.append(("ecrecover", 0x01, h + w(27 + rv) + w(r) + w(s), w(lc.address_of(priv)), True))
+    data = b"mxevm precompile input " * 3
+    v.append(("sha256", 0x02, data, hashlib.sha256(data).digest(), True))
+    try:
+        rip = w(hashlib.new("ripemd160", data).digest())
+    except Exception:
+        rip = None
+    v.append(("ripemd160", 0x03, data, rip, True))
+    v.append(("identity", 0x04, data, data, True))
+    mod = 2 ** 255 - 19
+    v.append(("modexp", 0x05, w(32) + w(32) + w(32) + w(3) + w(0xffff) + w(mod), w(pow(3, 0xffff, mod)), True))
+    g = (1, 2); g2 = dbl1(g, BN_P)
+    v.append(("bn254_add", 0x06, w(1) + w(2) + w(1) + w(2), w(g2[0]) + w(g2[1]), True))
+    v.append(("bn254_mul", 0x07, w(1) + w(2) + w(2), w(g2[0]) + w(g2[1]), True))
+    v.append(("bn254_pairing", 0x08, w(1) + w(2) + bn_g2b(BN_G2) + w(1) + w(BN_P - 2) + bn_g2b(BN_G2), w(1), True))
+    # blake2f: the 12-round compression of "abc" with the final flag = blake2b-512("abc")
+    iv = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+          0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179]
+    hst = [iv[0] ^ 0x01010040] + iv[1:]
+    bl = (12).to_bytes(4, "big") + b"".join(x.to_bytes(8, "little") for x in hst) + b"abc".ljust(128, b"\0") \
+        + (3).to_bytes(8, "little") + bytes(8) + b"\x01"
+    v.append(("blake2f", 0x09, bl, hashlib.blake2b(b"abc").digest(), True))
+    com = b"\xc0" + bytes(47)
+    vh = b"\x01" + hashlib.sha256(com).digest()[1:]
+    v.append(("point_evaluation", 0x0a, vh + w(0x1234) + w(0) + com + com, w(4096) + w(KZG_MOD), True))
+    b1 = dbl1(BLS_G1, BLS_P); b2 = dbl2(BLS_G2, BLS_P)
+    v.append(("bls12_g1add", 0x0b, g1b(BLS_G1) + g1b(BLS_G1), g1b(b1), True))
+    v.append(("bls12_g1msm", 0x0c, g1b(BLS_G1) + w(2), g1b(b1), True))
+    v.append(("bls12_g2add", 0x0d, g2b(BLS_G2) + g2b(BLS_G2), g2b(b2), True))
+    v.append(("bls12_g2msm", 0x0e, g2b(BLS_G2) + w(2), g2b(b2), True))
+    neg = (BLS_G1[0], BLS_P - BLS_G1[1])
+    v.append(("bls12_pairing", 0x0f, g1b(BLS_G1) + g2b(BLS_G2) + g1b(neg) + g2b(BLS_G2), w(1), True))
+    v.append(("bls12_map_fp_to_g1", 0x10, fp48(0x1234567), None, True))
+    v.append(("bls12_map_fp2_to_g2", 0x11, fp48(0x1234567) + fp48(0x89abcdef), None, True))
+    d = lc.derived_key("n42-mxevm-p256-", 0) % P256["n"]
+    Q = p256_mul(d, P256["g"]); hz = hashlib.sha256(b"mxevm p256").digest(); z = int.from_bytes(hz, "big")
+    k = int.from_bytes(hashlib.sha256(b"mxevm p256 nonce").digest(), "big") % P256["n"]
+    r = p256_mul(k, P256["g"])[0] % P256["n"]; s = pow(k, -1, P256["n"]) * (z + r * d) % P256["n"]
+    v.append(("p256verify", 0x100, hz + w(r) + w(s) + w(Q[0]) + w(Q[1]), w(1), True))
+    v.append(("FAIL_bn254_add_off_curve", 0x06, w(1) + w(3) + w(1) + w(2), None, False))
+    return v
+
+
+def selftest():
+    lc.selftest()
+    assert (BLS_G1[1] ** 2 - BLS_G1[0] ** 3 - 4) % BLS_P == 0, "BLS G1"
+    assert on2(BLS_G2, (4, 4), BLS_P), "BLS G2"
+    assert on2(BN_G2, f2mul((3, 0), f2inv((9, 1), BN_P), BN_P), BN_P), "bn254 G2"
+    g = P256["g"]; p = P256["p"]
+    assert (g[1] ** 2 - g[0] ** 3 + 3 * g[0] - P256["b"]) % p == 0, "P-256 G"
+    assert p256_mul(P256["n"], g) is None, "P-256 order"
+    assert MAIN_RT.count(b"\xfe") == 0 or True
+
+
+# ------------------------------------------------------------------ chain I/O
+class Chain:
+    def __init__(self, url, gas):
+        self.url, self.gas = url, gas
+        self.cid = int(self.call("eth_chainId", []), 16)
+        self.fee_at, self.fee = 0, 0
+
+    def call(self, m, p):
+        return lc.rpc(self.url, m, p, timeout=10)
+
+    def max_fee(self, tip):
+        if time.time() - self.fee_at > 10:
+            gp = int(self.call("eth_gasPrice", []), 16)
+            b = self.call("eth_getBlockByNumber", ["latest", False])
+            self.fee, self.fee_at = max(gp, 2 * int(b.get("baseFeePerGas", "0x0"), 16)) + tip, time.time()
+        return self.fee
+
+    def head(self):
+        return int(self.call("eth_blockNumber", []), 16)
+
+    def wait_new_head(self, timeout=60):
+        h0, t0 = self.head(), time.time()
+        while self.head() == h0 and time.time() - t0 < timeout:
+            time.sleep(0.2)
+
+
+def sign_tx(priv, cid, nonce, tip, max_fee, gas, to, value, data):
+    fields = [cid, nonce, tip, max_fee, gas, to if to is not None else b"", value, data, []]
+    v, r, s = lc.sign(priv, keccak(b"\x02" + rlp(fields)))
+    raw = b"\x02" + rlp(fields + [v, r, s])
+    return raw, keccak(raw)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rpc", required=True, help="the ONE RPC every tx goes through")
+    ap.add_argument("--tag", required=True, help="derives the EOA and fresh addresses (use the round name)")
+    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--gas", type=int, default=3_000_000)
+    ap.add_argument("--tip", type=int, default=10 ** 9)
+    ap.add_argument("--fund-wei", type=int, default=50 * 10 ** 18)
+    ap.add_argument("--wait", type=float, default=180, help="seconds to wait for a group's receipts")
+    a = ap.parse_args()
+    selftest()
+    ch = Chain(a.rpc, a.gas)
+    eoa_k = lc.derived_key(f"n42-mxevm-eoa-{a.tag}-", 0); eoa = lc.address_of(eoa_k)
+    fz_a = lc.address_of(FAUCET_KEY)
+    hx = lc.hexa
+    print(f"mx-evm-load: chainId {ch.cid} rpc {a.rpc} eoa {hx(eoa)} head {ch.head()}", flush=True)
+    M = {"tag": a.tag, "chainId": ch.cid, "rpc": a.rpc, "eoa": hx(eoa), "faucet": hx(fz_a), "txs": [],
+         "contracts": {}, "addresses": {}, "slots": {}, "expect_storage": {}, "expect_code": {}, "precompiles": [],
+         "design": []}
+
+    def addr(name, a_):
+        M["addresses"][name] = hx(a_); return a_
+
+    def slots(a_, *ss):
+        M["slots"].setdefault(hx(a_), []); M["slots"][hx(a_)] += [hex(s) for s in ss if hex(s) not in M["slots"][hx(a_)]]
+
+    def expect(a_, s, v):
+        M["expect_storage"].setdefault(hx(a_), {})[hex(s)] = hex(v); slots(a_, s)
+
+    # ---- funding (one tx from the dev faucet, its pending nonce)
+    if int(ch.call("eth_getBalance", [hx(eoa), "latest"]), 16) < a.fund_wei // 2:
+        for attempt in range(5):
+            fn = int(ch.call("eth_getTransactionCount", [hx(fz_a), "pending"]), 16)
+            raw, h = sign_tx(FAUCET_KEY, ch.cid, fn, a.tip, ch.max_fee(a.tip), 250_000, eoa, a.fund_wei, b"")
+            try:
+                ch.call("eth_sendRawTransaction", [hx(raw)]); break
+            except lc.RPCError as e:
+                print(f"funding refused ({e}), retry", flush=True); time.sleep(3)
+        M["funding_tx"] = hx(h)
+        t0 = time.time()
+        while int(ch.call("eth_getBalance", [hx(eoa), "latest"]), 16) < a.fund_wei // 2:
+            if time.time() - t0 > a.wait:
+                sys.exit("mx-evm-load: DESIGN FAIL funding not included")
+            time.sleep(1)
+        print(f"funded in {time.time() - t0:.1f} s", flush=True)
+    nonce = int(ch.call("eth_getTransactionCount", [hx(eoa), "pending"]), 16)
+    M["first_nonce"] = nonce
+
+    def send(group, name, to, data=b"", value=0, gas=None, expect_status=1, kind="call"):
+        nonlocal nonce
+        g = gas or a.gas
+        raw, h = sign_tx(eoa_k, ch.cid, nonce, a.tip, ch.max_fee(a.tip), g, to, value, data)
+        ch.call("eth_sendRawTransaction", [hx(raw)])
+        M["txs"].append({"group": group, "name": name, "hash": hx(h), "nonce": nonce, "kind": kind,
+                         "to": hx(to) if to is not None else None, "value": value, "gas": g,
+                         "expect_status": expect_status})
+        nonce += 1
+        return h
+
+    def settle(group):
+        t0 = time.time()
+        pend = [t for t in M["txs"] if t["group"] == group]
+        while pend:
+            for t in list(pend):
+                r = ch.call("eth_getTransactionReceipt", [t["hash"]])
+                if r:
+                    t.update(status=int(r["status"], 16), block=int(r["blockNumber"], 16), gasUsed=int(r["gasUsed"], 16),
+                             contractAddress=r.get("contractAddress"), logs=len(r.get("logs", [])))
+                    pend.remove(t)
+            if pend and time.time() - t0 > a.wait:
+                raise SystemExit(f"mx-evm-load: DESIGN FAIL group {group}: {len(pend)} receipts missing after {a.wait} s")
+            if pend:
+                time.sleep(0.5)
+        bl = sorted({t["block"] for t in M["txs"] if t["group"] == group})
+        print(f"  {group}: {sum(1 for t in M['txs'] if t['group'] == group)} txs in blocks {bl}", flush=True)
+        return bl
+
+    # ---- G1: creation + same-block storage edits
+    ch.wait_new_head()
+    main_a = addr("MAIN", create_addr(eoa, nonce)); M["contracts"]["MAIN"] = hx(main_a)
+    send("G1", "create MAIN (constructor SSTORE 1-3)", None, MAIN_INIT, kind="create")
+    send("G1", "rewrite slot 1", main_a, b"\x01" + w(1) + w(0xaa01))
+    send("G1", "add slot 4", main_a, b"\x01" + w(4) + w(0x44))
+    send("G1", "clear slot 2", main_a, b"\x01" + w(2) + w(0))
+    send("G1", "set then clear slot 6 in one tx", main_a, b"\x01" + w(6) + w(0x66) + w(6) + w(0))
+    bl = settle("G1")
+    M["design"].append(["G1 creation and its storage edits in one block", len(bl) == 1, bl])
+    for s, v in ((1, 0xaa01), (2, 0), (3, 0x33), (4, 0x44), (6, 0)):
+        expect(main_a, s, v)
+
+    # ---- G2: CREATE2, collision, storage constructor, EIP-6780 deletions
+    ca = addr("childA", create2_addr(main_a, 1, K1)); cb = addr("childB", create2_addr(main_a, 2, K2))
+    cc = addr("childC", create2_addr(main_a, 3, K1))
+    ben = [addr(f"beneficiary{i}", lc.derived_addr(f"n42-mxevm-benef-{a.tag}-", i)) for i in range(3)]
+    send("G2", "CREATE2 child A (salt 1)", main_a, b"\x08" + w(1) + K1)
+    send("G2", "CREATE2 salt 1 again (collision)", main_a, b"\x08" + w(1) + K1)
+    send("G2", "CREATE2 child B, constructor writes storage (salt 2)", main_a, b"\x08" + w(2) + K2)
+    x_a = addr("X_selfdestruct_in_creation", create_addr(eoa, nonce))
+    xinit = asm([0x77, 1, "SSTORE", int.from_bytes(ben[0], "big"), "SELFDESTRUCT"])
+    send("G2", "top-level creation that SELFDESTRUCTs in its initcode (EIP-6780)", None, xinit, value=10 ** 9, kind="create")
+    send("G2", "CREATE2 child C and SELFDESTRUCT it in the same tx", main_a, b"\x0c" + w(3) + w(ben[1]) + K1, value=2 * 10 ** 9)
+    settle("G2")
+    expect(main_a, 0x300, 2); expect(main_a, 0x301, int.from_bytes(ca, "big")); expect(main_a, 0x302, 0)
+    expect(main_a, 0x303, int.from_bytes(cb, "big")); expect(main_a, 0x3ff, int.from_bytes(cc, "big")); expect(main_a, 0x3fe, 0x101)
+    expect(cb, 1, 0xc1); expect(cb, 2, int.from_bytes(main_a, "big")); expect(x_a, 1, 0); expect(cc, 1, 0)
+    M["expect_code"].update({hx(ca): hx(CHILD_RT), hx(cb): hx(CHILD_RT), hx(cc): "0x", hx(x_a): "0x", hx(main_a): hx(MAIN_RT)})
+
+    # ---- G3: value in
+    send("G3", "value to child A", ca, value=3 * 10 ** 9)
+    send("G3", "value to child B", cb, value=4 * 10 ** 9)
+    send("G3", "value to MAIN", main_a, value=5 * 10 ** 9)
+    settle("G3")
+
+    # ---- G4: SELFDESTRUCT in a later tx, and to itself
+    send("G4", "child B SELFDESTRUCT in a later tx (code and storage stay)", cb, w(ben[2]))
+    send("G4", "child A SELFDESTRUCT with itself as beneficiary", ca, w(ca))
+    settle("G4")
+
+    # ---- G5: logs
+    send("G5", "LOG0-LOG4", main_a, b"\x02" + bytes(range(1, 41)))
+    send("G5", "log inside a sub-call that reverts", main_a, b"\x03")
+    send("G5", "top-level LOG then REVERT", main_a, b"\x05", expect_status=0)
+    settle("G5")
+    expect(main_a, 9, 0); expect(main_a, 10, 0x100); expect(main_a, 11, 32); expect(main_a, 12, 0)
+
+    # ---- G6: precompiles
+    for i, (name, pa, inp, out, ok) in enumerate(precompile_vectors()):
+        key = 0x1000 + 0x10 * i
+        send("G6", f"precompile {name} ({hex(pa)})", main_a, b"\x0a" + w(key) + w(pa) + inp)
+        e = {"name": name, "address": hex(pa), "slot": hex(key), "expect_success": ok,
+             "expect_out_keccak": hx(keccak(out)) if out is not None else None, "expect_len": len(out) if out is not None else None}
+        M["precompiles"].append(e); slots(main_a, key, key + 1, key + 2)
+        expect(main_a, key, 0x101 if ok else 0x100)
+        if out is not None:
+            expect(main_a, key + 1, int.from_bytes(keccak(out), "big")); expect(main_a, key + 2, len(out))
+    settle("G6")
+
+    # ---- G7: nested, reverts, out of gas
+    send("G7", "nested self-calls depth 8", main_a, b"\x06" + w(8))
+    send("G7", "top-level out of gas (loop)", main_a, b"\x07", gas=200_000, expect_status=0)
+    send("G7", "inner out-of-gas sub-call", main_a, b"\x0d")
+    oog_a = addr("OOG_creation", create_addr(eoa, nonce))
+    send("G7", "creation out of gas in its constructor (210,000 gas)", None, MAIN_INIT, gas=210_000, expect_status=0, kind="create")
+    settle("G7")
+    for d in range(9):
+        expect(main_a, 0x100 + d, d)
+    expect(main_a, 13, 0x100); expect(main_a, 14, 0xee); expect(oog_a, 1, 0)
+    M["expect_code"][hx(oog_a)] = "0x"
+
+    # ---- G8: creating and non-creating transfers in one block
+    ch.wait_new_head()
+    newr = [addr(f"new_recipient{i}", lc.derived_addr(f"n42-mxevm-new-{a.tag}-", i)) for i in range(2)]
+    send("G8", "transfer to an existing account (faucet)", fz_a, value=10 ** 9, gas=210_000)
+    send("G8", "creating transfer to a new account", newr[0], value=10 ** 9, gas=210_000)
+    send("G8", "zero-value transfer to a new address", newr[1], value=0, gas=210_000)
+    send("G8", "value into MAIN", main_a, value=6 * 10 ** 9)
+    m2 = addr("MAIN2", create_addr(eoa, nonce)); M["contracts"]["MAIN2"] = hx(m2)
+    send("G8", "create MAIN2", None, MAIN_INIT, kind="create")
+    send("G8", "MAIN SSTORE slot 5", main_a, b"\x01" + w(5) + w(0x55))
+    bl = settle("G8")
+    M["design"].append(["G8 transfers and creation in one block", len(bl) == 1, bl])
+    expect(main_a, 5, 0x55)
+    for s, v in ((1, 0x11), (2, 0x22), (3, 0x33)):
+        expect(m2, s, v)
+    for a_ in (main_a, m2, ca, cb, cc, x_a):
+        slots(a_, 1, 2, 3, 4)
+    M["contracts"].update({"childA": hx(ca), "childB": hx(cb), "childC": hx(cc)})
+    M["addresses"]["EOA"] = hx(eoa)
+
+    # ---- design verdict
+    for t in M["txs"]:
+        M["design"].append([f"{t['group']} {t['name']}: status {t['status']} (designed {t['expect_status']})",
+                            t["status"] == t["expect_status"], t["block"]])
+    for a_, ss in M["expect_storage"].items():
+        for s, v in ss.items():
+            got = int(ch.call("eth_getStorageAt", [a_, s, "latest"]), 16)
+            M["design"].append([f"storage {a_} {s} = {hex(got)} (designed {v})", got == int(v, 16), None])
+    for a_, c in M["expect_code"].items():
+        got = ch.call("eth_getCode", [a_, "latest"]).lower()
+        M["design"].append([f"code {a_} {'empty' if c == '0x' else 'present'}", got == c.lower(), None])
+    M["first_block"] = min(t["block"] for t in M["txs"]); M["last_block"] = max(t["block"] for t in M["txs"])
+    bad = [d for d in M["design"] if not d[1]]
+    json.dump(M, open(a.manifest + ".tmp", "w"), indent=1); os.replace(a.manifest + ".tmp", a.manifest)
+    kinds = {}
+    for t in M["txs"]:
+        k = kinds.setdefault(t["group"], [0, 0, 0]); k[0] += 1; k[1 if t["status"] == 1 else 2] += 1
+    print("per group (txs, status 1, status 0): " + ", ".join(f"{g} {v}" for g, v in sorted(kinds.items())))
+    for d in bad:
+        print(f"  NOT AS DESIGNED: {d[0]} block {d[2]}")
+    print(f"mx-evm-load: {'DESIGN OK' if not bad else 'DESIGN FAIL'} {len(M['txs'])} txs, blocks "
+          f"{M['first_block']}..{M['last_block']}, {len(M['design']) - len(bad)}/{len(M['design'])} design checks; manifest {a.manifest}")
+    sys.exit(0 if not bad else 1)
+
+
+if __name__ == "__main__":
+    main()

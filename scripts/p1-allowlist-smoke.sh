@@ -53,10 +53,15 @@ neg() { # neg <tag> <name regex> <value token> -- cmd...   (own scratch dir NEG/
 neg_eval() {
   local tag=$1 name=$2 val=$3 rc=$4 log=$5
   local line; line=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | /usr/bin/grep -aiE "$name" | head -n 1)
-  say "neg $tag rc=$rc: $line"
+  # A refusal line that carries the value (a key, for tag d) is never echoed: only that it did.
+  if [ -n "$val" ] && echo "$line" | /usr/bin/grep -qF -- "$val"; then
+    say "neg $tag rc=$rc: [refusal line withheld: it contains the value]"
+    fail "neg $tag: refusal prints the value (not shown here)"
+  else
+    say "neg $tag rc=$rc: $line"
+  fi
   { [ "$rc" != 0 ] && [ "$rc" != 124 ]; } || fail "neg $tag exit $rc"
   [ -n "$line" ] || fail "neg $tag: no refusal line naming $name"
-  if [ -n "$val" ] && echo "$line" | /usr/bin/grep -qF -- "$val"; then fail "neg $tag: refusal prints the value $val"; fi
 }
 if [ "$OFFLINE" = 1 ]; then
   neg_eval a N42_PROFILE 'N42_PROFILE=x22' "$(cat $NEG/a.rc)" $NEG/a.log
@@ -103,12 +108,14 @@ envcheck() {
   for p in $(pgrep -f "$(mine_re | sed "s#m\[0-9\]#m$i#")"); do
     kind=$(tr '\0' '\n' < /proc/$p/cmdline | head -1 | sed 's#.*/##')
     out=$(tr '\0' '\n' < /proc/$p/environ | /usr/bin/grep '^N42_' | /usr/bin/grep -vxE 'N42_SYNC_ANCHOR=enforce|N42_SETTLEMENT_TAGS=split')
+    # Names only: a stray N42_* variable's value could be a secret.
+    out=$(echo "$out" | sed 's/=.*//' | tr '\n' ' ' | sed 's/ $//')
     say "env   m$i $kind pid $p: [${out}]"; [ -z "$out" ] || fail "env m$i $kind"
     if [ "$kind" = h2_validator ]; then
       c=$(tr '\0' ' ' < /proc/$p/cmdline)
       echo "$c" | /usr/bin/grep -q -- '--chain ' || fail "m$i validator lacks --chain"
       lit=$(echo "$c" | /usr/bin/grep -o -- '--bls-key [^ ]*')
-      say "cmd   m$i validator literal --bls-key: [${lit}]"; [ -z "$lit" ] || fail "literal bls key m$i"
+      if [ -z "$lit" ]; then say "cmd   m$i validator literal --bls-key: none"; else say "cmd   m$i validator literal --bls-key: FOUND (value not printed)"; fail "literal bls key m$i"; fi
     else
       api=$(tr '\0' '\n' < /proc/$p/cmdline | /usr/bin/grep -A1 -x -- '--http.api' | tail -n 1)
       say "cmd   m$i n42 http.api=$api"; echo "$api" | /usr/bin/grep -q debug && fail "debug in http.api m$i"

@@ -828,6 +828,9 @@ fn main() {
                     // `N42_QMDB_HISTORY` keeps), and `eth_getProof` -- whose
                     // Merkle-Patricia proofs would not verify against a QMDB
                     // header -- refused with a pointer to it.
+                    let qmdb_dir = qmdb_for_rpc
+                        .as_ref()
+                        .and_then(|qmdb| qmdb.snapshot_path().parent().map(std::path::Path::to_path_buf));
                     if let Some(qmdb) = qmdb_for_rpc {
                         use reth_provider::ChainSpecProvider;
                         let genesis = ctx.provider().chain_spec().genesis().clone();
@@ -945,6 +948,20 @@ fn main() {
                             ctx.modules.replace_configured(cache.into_rpc())?;
                             info!(target: "reth::cli", max_txs = config.max_txs, min_block_txs = config.min_block_txs,
                                 "debug_traceTransaction answered from block traces (N42_TRACE_BLOCK_CACHE_TXS=0 turns it off)");
+                        }
+                    }
+
+                    // CP1 section 7: `n42_lowestAvailableBlock` on every node; on
+                    // one initialised from a snapshot, no history below it (no
+                    // dummy header, body or state served; -32010 instead).
+                    // Installed last, so it wraps every handler above.
+                    {
+                        let lookup: std::sync::Arc<dyn n42::snapshot_gate::ChainLookup> =
+                            std::sync::Arc::new(n42::snapshot_gate::ProviderLookup(ctx.provider().clone()));
+                        let gate = n42::snapshot_gate::install(ctx.modules, lookup, qmdb_dir.as_deref())?;
+                        if let Some(bounds) = gate.bounds() {
+                            info!(target: "reth::cli", head = bounds.head, headers_from = bounds.headers_from,
+                                "snapshot-initialised node: no history below the snapshot (-32010)");
                         }
                     }
 

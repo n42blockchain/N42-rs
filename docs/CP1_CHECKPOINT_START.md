@@ -168,13 +168,19 @@ H+1 (SYNC §5.3.8). **[new]** Proposed common behaviour for all three clients (r
 - **Lowest available block.** A new method `n42_lowestAvailableBlock` (no parameters) returns
   `{"number": "0x<H+1>", "hash": "0x...", "stateFrom": "0x<H>", "headersFrom": "0x<max(H-255,1)>"}`:
   `number` is the first block with a body and receipts, `stateFrom` is the first block whose state is readable,
-  and `headersFrom` is the first real header. A genesis-synced node returns 0 for all of them.
+  and `headersFrom` is the first real header. `hash` is always the hash of block `number`. A genesis-synced node
+  returns 0 for the three numbers and the **genesis hash** (not a zero hash): block 0 is stored for real, and a
+  zero hash would be a sentinel a caller could mistake for a real value (n42-26 proposed zeros; decided here for
+  one definition of `hash`, pending n42-58).
 - **Error.** Any JSON-RPC request that needs a block, header, body, receipt, log, trace or state below what
   the node holds fails with code **`-32010`** (decision, see below), message **`"block below the snapshot"`**, and
   `data = {"requested": "0x<n>", "lowestAvailableBlock": "0x<number>", "stateFrom": "0x<H>",
   "headersFrom": "0x<...>"}`. This covers `eth_getBlockBy*`, `eth_getHeaderBy*`, `debug_getRawHeader`,
   `eth_getBalance` and friends at an old tag, and an `eth_getLogs` range starting below `number`. A header
   request between `headersFrom` and H returns the real header, since those are stored with their hashes.
+- **By hash.** A request by hash for a block below `headersFrom` returns `null` (unknown), not -32010: a node
+  cannot tell from a hash alone that it names a block below the snapshot, and dummy headers are not indexed by
+  hash (n42-26 `feat/cp1-fmt03` `106c6a9`).
 - **Error code decision: -32010.** It is in the JSON-RPC server-error range (-32000..-32099). It collides
   neither with EIP-1474's codes (-32000..-32005, -32700, -32600..-32603) nor with n42-26, which uses -32001
   ("invalid admin token", "JMT not enabled"). gov5 uses no -32001 today and accepts either. `data.lowestAvailableBlock`

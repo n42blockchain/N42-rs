@@ -75,6 +75,7 @@ const RS_DISAGREES_TODAY: &[(&str, &str)] = &[
     // access list: neither is refused today.
     ("refuse_body_verifiers", "accept"),
     ("refuse_body_zkproof", "accept"),
+    ("refuse_body_zkproof_explicit_empty", "accept"),
     // frame_scan::tx_cost and the run totals saturate (frame_scan.rs:132,
     // follower_import.rs:1127/1170): a balance of 2^256 - 1 covers a wrapped sum.
     ("refuse_balance_value_overflow", "accept"),
@@ -103,7 +104,8 @@ fn rlp_bytes(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The vector's block on the wire: `[header, txs, verifiers, rewards]`, and
-/// the zkproof as a fifth element when it is not empty (the draft's stage H).
+/// a fifth element when `body.zkproof` is not null, even an empty one (the
+/// draft's stage H, `body_zkproof`).
 fn wire_block(vector: &Value) -> Vec<u8> {
     use alloy_rlp::Encodable as _;
     let body = &vector["body"];
@@ -111,7 +113,7 @@ fn wire_block(vector: &Value) -> Vec<u8> {
     let txs: Vec<Vec<u8>> =
         body["transactions"].as_array().expect("transactions").iter().map(|raw| rlp_bytes(&hex_bytes(raw))).collect();
     let verifiers: Vec<Vec<u8>> =
-        body["verifiers"].as_array().expect("verifiers").iter().map(|raw| rlp_bytes(&hex_bytes(raw))).collect();
+        body["verifiers"].as_array().expect("verifiers").iter().map(|item| hex_bytes(item).to_vec()).collect();
     let rewards: Vec<Vec<u8>> = body["rewards"]
         .as_array()
         .expect("rewards")
@@ -126,9 +128,8 @@ fn wire_block(vector: &Value) -> Vec<u8> {
         })
         .collect();
     let mut items = vec![header, rlp_list(&txs), rlp_list(&verifiers), rlp_list(&rewards)];
-    let zkproof = hex_bytes(&body["zkproof"]);
-    if !zkproof.is_empty() {
-        items.push(rlp_bytes(&zkproof));
+    if !body["zkproof"].is_null() {
+        items.push(rlp_bytes(&hex_bytes(&body["zkproof"])));
     }
     rlp_list(&items)
 }
@@ -315,14 +316,58 @@ fn rs_verdict(vector: &Value, chain: &Value) -> Option<&'static str> {
     }
 }
 
+/// The vector with `body.transactionTemplate` expanded into
+/// `body.transactions` (the file's rule: transaction i is the template with
+/// nonce = nonceStart + i, signed by keys[from] with RFC 6979 ECDSA).
+fn expanded(vector: &Value, keys: &Value) -> Value {
+    use alloy_consensus::SignableTransaction as _;
+    use alloy_eips::eip2718::Encodable2718 as _;
+    let template = &vector["body"]["transactionTemplate"];
+    if template.is_null() {
+        return vector.clone();
+    }
+    assert_eq!(template["type"], "0x2", "only EIP-1559 templates");
+    assert!(template["accessList"].as_array().expect("accessList").is_empty(), "no access lists");
+    let secret: B256 = keys[template["from"].as_str().expect("from")]["secret"].as_str().expect("secret").parse().expect("secret");
+    let signer = alloy_signer_local::PrivateKeySigner::from_bytes(&secret).expect("a valid secret");
+    let to = template["to"].as_str().map(|to| to.parse::<Address>().expect("to"));
+    let nonce_start = quantity_u64(&template["nonceStart"]);
+    let transactions: Vec<Value> = (0..template["count"].as_u64().expect("count"))
+        .map(|i| {
+            let tx = alloy_consensus::TxEip1559 {
+                chain_id: quantity_u64(&template["chainId"]),
+                nonce: nonce_start + i,
+                gas_limit: quantity_u64(&template["gas"]),
+                max_fee_per_gas: quantity_u256(&template["maxFeePerGas"]).to::<u128>(),
+                max_priority_fee_per_gas: quantity_u256(&template["maxPriorityFeePerGas"]).to::<u128>(),
+                to: to.map_or(alloy_primitives::TxKind::Create, alloy_primitives::TxKind::Call),
+                value: quantity_u256(&template["value"]),
+                access_list: Default::default(),
+                input: hex_bytes(&template["input"]),
+            };
+            let (signature, recovery) =
+                signer.credential().sign_prehash_recoverable(tx.signature_hash().as_slice()).expect("signs");
+            let signature = alloy_primitives::Signature::from((signature, recovery));
+            let raw = alloy_consensus::TxEnvelope::from(tx.into_signed(signature)).encoded_2718();
+            Value::String(alloy_primitives::hex::encode_prefixed(raw))
+        })
+        .collect();
+    assert_eq!(transactions.first(), Some(&template["first"]), "the template's first transaction");
+    assert_eq!(transactions.last(), Some(&template["last"]), "the template's last transaction");
+    let mut out = vector.clone();
+    out["body"]["transactions"] = Value::Array(transactions);
+    out
+}
+
 #[test]
 fn p1_includability_vectors_against_the_direct_path_check() {
     let file: Value = serde_json::from_str(VECTORS).expect("the vector file");
-    assert_eq!(file["schema"], "n42-p1-includability-vectors-2");
+    assert_eq!(file["schema"], "n42-p1-includability-vectors-3");
     let chain = &file["chain"];
     let mut disagreements = Vec::new();
     let mut lines = Vec::new();
     for vector in file["vectors"].as_array().expect("vectors") {
+        let vector = &expanded(vector, &file["keys"]);
         let name = vector["name"].as_str().expect("name");
         let expected = &vector["expected"];
         let acceptable: Option<Vec<&str>> = (expected["result"] == "refuse").then(|| match &expected["check"] {

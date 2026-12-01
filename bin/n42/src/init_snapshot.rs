@@ -535,7 +535,8 @@ fn bundle_anchor(
     {
         bail!("a snapshot bundle is for a chain under deferred execution at depth 1");
     }
-    let manifest = bundle::check_manifest(dir, chain.chain().id(), chain.genesis_hash())?;
+    let profile1 = n42_qmdb_reth::profile1::is_profile1(genesis);
+    let manifest = bundle::check_manifest(dir, chain.chain().id(), chain.genesis_hash(), profile1)?;
     let hash = header.hash_slow();
     if (manifest.pivot_number, manifest.pivot_hash) != (header.number, hash) {
         bail!("bundle manifest pivot {} {} is not header {} {hash}", manifest.pivot_number, manifest.pivot_hash, header.number);

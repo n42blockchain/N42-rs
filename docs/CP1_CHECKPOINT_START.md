@@ -131,7 +131,16 @@ streaming verifier and a full decode and rebuild. A reader passes when it accept
 listed root. Regenerate with `N42_REGEN_CP1_VECTORS=1 cargo test -p n42-twig-core regenerate_cp1_vectors --
 --ignored`.
 
-## 6. Vote floor: W + 2 from a verified source
+## 6. Vote floor: VAT(q + 1) from a verified source
+
+**Tenure (v1.4 amendment, n42-58 2026-12-01; supersedes every "+ 2" below where they differ).** On Profile 1 a TC of
+view t moves the fleet to VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength), the next tenure-window start
+(clamped to the epoch boundary), not t + 1. So the CP1 lower bound is **VAT(q + 1)**, the hand floor is
+**max(VAT(q + 1), VAT(L) + 1, VAT(F) + 1)** (L = the key's last signed view when known from its stopped process, F =
+highest current view read from >= 2f+1 members), and V14-1's floor is VAT(N0) (`docs/V14_SPEC_DRAFT.md`). At
+`leaderTenure` 1 VAT(t) = t + 1 and these are the q + 2 / fleet view + 2 forms written below. The replay genesis
+has `leaderTenure` 8, `epochLength` 200: there q = 41,000 gives VAT(41,001) = 41,008, not 41,002.
+
 
 A CP1 validator starts with no consensus journal. AM43 applies: no Round-1 vote, CommitVote or proposal at or
 below `W0 + 2`, Timeouts allowed, and the floor persisted with the first journal write (h2-node
@@ -141,21 +150,28 @@ below `W0 + 2`, Timeouts allowed, and the floor persisted with the first journal
 - **q** is the highest view of any verified certificate in the bundle: the anchor CommitQC and every QC/TC
   embedded in headers H+1..H+k, all verified as in section 3. q proves only that the fleet reached view q when
   the bundle was made. It is not by itself a floor, because the key may have voted later, up to C_max(now) + 1.
-  **Ruling 3:** q + 2 is a **hard lower bound**: the node refuses any floor below q + 2. This is consistent with
+  **Ruling 3:** VAT(q + 1) (q + 2 at tenure 1) is a **hard lower bound**: the node refuses any floor below it. This is consistent with
   floor = W0 + 2, since q <= W0.
 - **v1.4 source: V14-1** (`/rpc/view_report/1`, `docs/V14_SPEC_DRAFT.md` on `docs/v14-spec-draft`). It needs
   2f+1 fresh nonce-signed reports, and W0 is their highest verified certificate. **[new: v1.4]** It replaces the
   transitional rule below.
 - **v1.3 transitional rule (ruling 4), until V14-1 ships. The split is agreed (n42-58, n42-26, gov5):**
   - *Runbook:* the operator reads the fleet view from the RPCs of at least 2f+1 members at start, takes the
-    highest, and passes `--consensus.vote-floor` >= max(q + 2, fleet view + 2) together with an evidence string
+    highest, and passes `--consensus.vote-floor` >= max(VAT(q + 1), VAT(L) + 1, VAT(F) + 1) together with an evidence string
     (the members read and their views). This is how a key that signed before starts in the replay round instead
     of abstaining forever.
-  - *Node:* it enforces only floor >= q + 2, with q computed by the node from the bundle as above. It refuses the
+  - *Node:* it enforces only floor >= VAT(q + 1), with q computed by the node from the bundle as above. It refuses the
     start otherwise. It logs the floor, q and the operator's evidence string in its start log, as in runbook S6
     (`TESTNET_V13_UPGRADE.md` on `docs/testnet-v13-upgrade`). **[new]**
   - A key that has never signed (runbook S3) still gets at least q + 2 on a CP1 start. The RPC-read fleet view
     is not signed, which is why V14-1 replaces this rule.
+- **Until rs enforces it (n42-58, 2026-12-01).** n42-rs has no node-side CP1 floor check yet (`--consensus.vote-floor`
+  takes a raw number, `h2_validator.rs:217-219`). Until it exists, every rs start from a CP1 bundle, the replay round
+  included, passes `--consensus.vote-floor` explicitly with max(VAT(q + 1), VAT(L) + 1, VAT(F) + 1), the value
+  computed independently by two clients' VAT functions (rs `LeaderSelector::view_after_timeout`, gov5
+  `ViewAfterTimeout`, n42-26 `view_after_tc`) and recorded with the evidence string. Work item: rs enforces
+  VAT(q + 1) from the bundle at start, with a test that a lower floor refuses the start and VAT(q + 1) is accepted,
+  at tenure 1 and at tenure 8.
 - Without a floor the node keeps AM43's v1.3 behaviour: Timeouts only, `journal missing, no floor source,
   abstaining`.
 
@@ -211,7 +227,7 @@ H+1 (SYNC §5.3.8). **[new]** Proposed common behaviour for all three clients (r
 | Devnet test: init-snapshot then the P1 header-0 check | **[in progress]** (c) | [new] | [new] |
 | Manifest `n42-cp1-bundle/1`, old name only off P1 (§2) | [new] | [new] `fix/cp1-conformance` (rename) | [new] |
 | FMT_03_TOMBSTONE reader vectors pass (§5) | [exists] | [new] | [new] |
-| Floor: q+2 hard bound, v1.3 transitional rule, start log (§6) | [new] | [new] | [new] |
+| Floor: VAT(q+1) hard bound, v1.3 transitional rule, start log (§6) | [new] | [new] | [new] |
 | Floor from V14-1 (§6) | [new: v1.4] | [new: v1.4] | [new: v1.4] |
 | `n42_lowestAvailableBlock`, error -32010, `earliest` mapping, no dummy header (§7) | [new] | [new] | [new] |
 | devnet-fleet `LATE_SNAPSHOT` with anchor | [new] (`devnet-fleet.sh:126-129` passes no `--anchor`, so it fails on any deferred chain; use `profile1-round.sh snapshot-join`) | - | - |
@@ -226,7 +242,7 @@ exception to ruling 6.
    `init --bundle` into a wiped member. Check that the start passes the AM39 header-0 check. This is untested:
    gate 4a predates AM39, but init writes header 0 through `N42ChainSpec` + `N42Node` (`:237`), the same path as
    `profile1_init` (`main.rs:65-75`); rs work item (c). Check that the member pulls H+1.. and has equal hashes.
-   Check that it abstains without a floor, refuses a floor below q + 2, and votes with a floor that satisfies the
+   Check that it abstains without a floor, refuses a floor below VAT(q + 1) (at tenure 1 and on a tenure-8 genesis), and votes with a floor that satisfies the
    v1.3 transitional rule. Run once with a never-signed key (S3) and once with a key that signed before.
    Check `n42_lowestAvailableBlock`, the `earliest` mapping and the -32010 error below H, including on a block number in the dummy
    range. Run both directions with
@@ -254,9 +270,9 @@ exception to ruling 6.
 1. The anchor CommitQC certifies H+1, or a later block plus the header chain down to H+1. The FMT_03_TOMBSTONE root must equal
    that committed `header(H+1).stateRoot` (sections 1, 3).
 2. FMT_03_TOMBSTONE is the only CP1 form; formats are named by magic byte. Leaf-form stays gov5-internal (section 5).
-3. q + 2 is a hard lower bound on the floor (section 6).
-4. v1.3 transitional floor: >= max(q + 2, fleet view + 2 from >= 2f+1 members' RPCs at start). The RPC read
-   is a runbook step. The node enforces >= q + 2 from the bundle's highest verified view and logs floor, q and
+3. VAT(q + 1) is a hard lower bound on the floor (q + 2 at tenure 1; section 6, as amended 2026-12-01).
+4. v1.3 transitional floor: >= max(VAT(q + 1), VAT(L) + 1, VAT(F) + 1), F from >= 2f+1 members' RPCs at start. The RPC read
+   is a runbook step. The node enforces >= VAT(q + 1) from the bundle's highest verified view and logs floor, q and
    the evidence. V14-1 replaces it (section 6).
 5. One common below-snapshot error, **-32010**, with `data.lowestAvailableBlock`, the method
    `n42_lowestAvailableBlock`, and the `earliest` mapping of section 7.

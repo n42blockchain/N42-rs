@@ -1907,6 +1907,9 @@ where
     let mut direct_root_ahead: Option<crate::frame_blocks::RootAhead> = None;
     let mut seal_root_ahead = false;
     let deferred_now = reth_chainspec::qmdb::deferred_execution_active_at(chain_spec.genesis(), attributes.timestamp);
+    // Profile 1's includability rules (docs/P1_INCLUDABILITY_DRAFT.md 3.2,
+    // 3.1.1, 14.1 item 4) bind this builder.
+    let p1_rules = reth_chainspec::qmdb::is_profile1(chain_spec.genesis());
     // What the seal-first path needs of the chain and the block, short of
     // the block being full (known after the parallel step).
     let seal_early_possible = early_seal.is_some() && deferred_now && hotstuff && !is_amsterdam && qmdb.is_some();
@@ -4213,6 +4216,13 @@ where
     // Whether the parallel step put transactions in the block: a sender of
     // theirs met again here has a worst case the ledger has not counted.
     let built_before_loop = tx_count > 0;
+    let mut p1_builder = p1_rules.then(|| {
+        let mut rules = crate::p1_includability::BuilderRules::default();
+        for tx in &builder.transactions {
+            rules.note(tx.inner(), tx.signer());
+        }
+        rules
+    });
     loop {
         // Once the block cannot fit even the smallest transaction there is
         // nothing left to take: every further candidate would only be
@@ -4363,6 +4373,36 @@ where
                     )
                 );
                 continue;
+            }
+        }
+
+        // Profile 1: what execution does not enforce of the includability
+        // rule (chain id, calldata floor and cap, sender code, authority is
+        // a sender), screened before the transaction is taken.
+        if let Some(rules) = p1_builder.as_mut() {
+            let sender = pool_tx.sender();
+            let screened = rules.screen(tx.inner(), sender, chain_spec.chain().id(), || {
+                let parent = parent_state_ref()
+                    .map_err(|err| std::io::Error::other(format!("account {sender}: {err}")))
+                    .and_then(|provider| {
+                        reth_storage_api::AccountReader::basic_account(provider, &sender)
+                            .map_err(|err| std::io::Error::other(format!("account {sender}: {err}")))
+                    })?;
+                Ok::<_, std::io::Error>(parent.is_some_and(|account| {
+                    account.bytecode_hash.is_some_and(|hash| hash != alloy_primitives::KECCAK256_EMPTY)
+                }))
+            });
+            match screened {
+                Ok(None) => {}
+                Ok(Some(check)) => {
+                    trace!(target: "payload_builder", tx = ?tx.hash(), check, "profile 1: skipping a transaction the includability rule refuses");
+                    refuse!(
+                        &pool_tx,
+                        InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported)
+                    );
+                    continue;
+                }
+                Err(err) => return Err(PayloadBuilderError::other(err)),
             }
         }
 
@@ -4632,6 +4672,27 @@ where
         }
     };
     let finished_at = build_started.elapsed();
+
+    // Profile 1, section 3.1.1: the leader never proposes a block that fails
+    // the includability check. The admission below keeps the rules; this is
+    // the whole block, against the parent's accounts the execution read
+    // (every sender's original state in the bundle).
+    if p1_rules {
+        let header = block.header();
+        let ctx = crate::p1_includability::BlockContext {
+            chain_id: chain_spec.chain().id(),
+            base_fee: header.base_fee_per_gas.unwrap_or_default(),
+            gas_limit: header.gas_limit,
+        };
+        if let Err(refusal) =
+            crate::p1_includability::check_executed(ctx, &block.body().transactions, block.senders(), &execution_state)
+        {
+            warn!(target: "payload_builder", number = header.number, %refusal, "profile 1: the built block fails the includability check; not proposed");
+            return Err(PayloadBuilderError::other(std::io::Error::other(format!(
+                "profile 1: the built block fails the includability check: {refusal}"
+            ))));
+        }
+    }
 
     let requests = chain_spec
         .is_prague_active_at_timestamp(attributes.timestamp)

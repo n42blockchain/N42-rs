@@ -1028,6 +1028,11 @@ Items the AM40 amendment must carry, collected from this draft:
    cacheable on both sides. The server verifies it against the validator set current at serve time (a proof stops
    counting when the member leaves the set), serves members from a reserved per-member budget and everyone else
    from a global bucket.
+3. **Phone (mobile) validator rewards after Profile 1: direction** (owner, 2026-12-01, relayed by n42-90; recorded,
+   not work yet). They follow the Ethereum staking model: in principle only staked validators earn rewards, and
+   inactivity ("lazy") is **not** penalised or slashed. Profile 1 is unchanged by this (AM20: phone rewards, staking
+   and slashing are a later profile change; the dev reward and the faucet are a testnet mechanism). Open, undecided:
+   whether provable misbehaviour (double signing) is slashed; the stake size; the reward source and rate; exits.
 
 ---
 

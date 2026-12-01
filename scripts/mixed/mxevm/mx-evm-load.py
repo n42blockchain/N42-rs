@@ -679,6 +679,243 @@ def run_ladder(a, ch, M, plan, eoa_k, eoa, nonce):
     sys.exit(0 if not bad else 1)
 
 
+def sign_tx4(priv, cid, nonce, tip, max_fee, gas, to, value, data, auths):
+    """EIP-7702 set-code tx (type 4)."""
+    fields = [cid, nonce, tip, max_fee, gas, to, value, data, [], auths]
+    v, r, s = lc.sign(priv, keccak(b"\x04" + rlp(fields)))
+    raw = b"\x04" + rlp(fields + [v, r, s])
+    return raw, keccak(raw)
+
+
+def sign_auth(priv, cid, target, nonce):
+    """An EIP-7702 authorization tuple [chain_id, address, nonce, y_parity, r, s]."""
+    y, r, s = lc.sign(priv, keccak(b"\x05" + rlp([cid, target, nonce])))
+    return [cid, target, nonce, y, r, s]
+
+
+SENDER_GAS = 250_000          # gas limit of every sender-group transfer (to an existing account)
+
+
+def run_senders(a, ch, M, eoa_k, eoa, nonce):
+    """Sender-state groups (--senders), every tx from fresh EOAs, through the --send-rpc list in turn:
+      L7  EIP-7702: the run EOA sponsors one type-4 tx delegating five fresh EOAs X to a small contract (CHILD_RT);
+          then each X sends a plain transfer, one per new head, so consecutive leaders see a sender with code;
+          repeated (--sender-reps) until every client led a block holding such a transfer.
+      LS  fund-spend: fresh A funds fresh B, and B's transfer is submitted right after A's (same RPC); a refused B is
+          resubmitted once A's funding is in. Deferred execution checks a sender's worst case against its PARENT
+          balance, so B's tx must land in a later block than A's, never the same one.
+      LH  1.5x: a fresh sender funded with 1.5 x the worst case W (gas x max fee + value) of one transfer submits two
+          (nonces 0 and 1) together. Never both in one block. LH-small (value 1 gwei): after the first the balance still
+          covers W, so the second lands later. LH-large (value 2 x gas x fee): after the first the balance is under W,
+          so the second can never be included (held)."""
+    hx = lc.hexa
+    sends = a.send_rpc or [a.rpc]
+    chs = {u: (ch if u == a.rpc else Chain(u, a.gas)) for u in sends}
+    latest = ch.call("eth_getBlockByNumber", ["latest", False])
+    base = int(latest.get("baseFeePerGas", "0x0"), 16)
+    fee, tip = max(GOV5_MAX_FEE, 2 * base + GOV5_TIP), GOV5_TIP
+    clients, vals = {}, []
+    if a.genesis:
+        vals = [v["address"].lower() for v in json.load(open(a.genesis))["config"]["hotstuff"]["validators"]]
+        clients = {int(k): v for k, v in (x.split(":") for x in a.client.split(","))}
+
+    def leader(bn):
+        b_ = ch.call("eth_getBlockByNumber", [hex(bn), False])
+        mn = b_["miner"].lower(); m_ = vals.index(mn) if mn in vals else -1
+        return m_, clients.get(m_, "?"), b_["hash"]
+
+    kid = iter(range(10 ** 6))
+    def fresh():
+        k = lc.derived_key(f"n42-mxevm-senders-{a.tag}-", next(kid)); return k, lc.address_of(k)
+
+    W_small = SENDER_GAS * fee + 10 ** 9
+    v_large = 2 * SENDER_GAS * fee
+    W_large = SENDER_GAS * fee + v_large
+    xs = [[fresh() for _ in range(5)] for _ in range(a.sender_reps)]
+    ls = [(fresh(), fresh()) for _ in range(3)]
+    lh = [("small", fresh(), W_small, 10 ** 9), ("large", fresh(), W_large, v_large)]
+    M.update(senders={"fee": fee, "tip": tip, "W_small": W_small, "W_large": W_large, "l7": [], "ls": [], "lh": []},
+             held=[], send_rpcs=sends)
+
+    # ---- funding and the delegation target (run EOA, nonce order, one RPC)
+    funds = [(x[1], 10 ** 17) for rep in xs for x in rep] + [(A[1], 10 ** 18) for A, _ in ls]
+    funds += [(k_[1], W * 3 // 2) for _, k_, W, _ in lh]
+    for to, v in funds:
+        raw, h = sign_tx(eoa_k, ch.cid, nonce, a.tip, ch.max_fee(a.tip), SENDER_GAS, to, v, b"")
+        ch.call("eth_sendRawTransaction", [hx(raw)])
+        M["txs"].append({"group": "SF", "name": f"fund {hx(to)}", "hash": hx(h), "nonce": nonce, "kind": "call",
+                         "to": hx(to), "value": v, "gas": SENDER_GAS, "expect_status": 1})
+        nonce += 1
+    deleg = create_addr(eoa, nonce)
+    raw, h = sign_tx(eoa_k, ch.cid, nonce, a.tip, ch.max_fee(a.tip), 1_000_000, None, 0, K1)
+    ch.call("eth_sendRawTransaction", [hx(raw)])
+    M["txs"].append({"group": "SF", "name": "create the delegation target (CHILD_RT)", "hash": hx(h), "nonce": nonce,
+                     "kind": "create", "to": None, "value": 0, "gas": 1_000_000, "expect_status": 1})
+    nonce += 1
+    M["contracts"]["delegation target"] = hx(deleg)
+    settle_txs(ch, M, "SF", a.wait)
+
+    def submit(group, name, k_eoa, n_, to, value, i, gas=SENDER_GAS, expect=1, record=True):
+        u = sends[i % len(sends)]
+        raw, h = sign_tx(k_eoa[0], ch.cid, n_, tip, fee, gas, to, value, b"")
+        try:
+            chs[u].call("eth_sendRawTransaction", [hx(raw)]); err = None
+        except lc.RPCError as ex:
+            err = str(ex)[:200]
+        if err is None and record:
+            M["txs"].append({"group": group, "name": name, "hash": hx(h), "nonce": n_, "kind": "call", "to": hx(to),
+                             "value": value, "gas": gas, "expect_status": expect})
+        return hx(h), u, err
+
+    # ---- LS: fund then spend in one pool batch
+    for rep, (A, B) in enumerate(ls):
+        ch.wait_new_head()
+        WB = SENDER_GAS * fee + 10 ** 9
+        ha, ua, ea = submit(f"LS{rep}", f"LS {rep} A funds B", A, 0, B[1], 3 * WB, rep)
+        hb, ub, eb = submit(f"LS{rep}", f"LS {rep} B spends", B, 0, eoa, 10 ** 9, rep)
+        e = {"rep": rep, "A": hx(A[1]), "B": hx(B[1]), "hash_a": ha, "hash_b": hb, "rpc": ua, "refused_a": ea,
+             "first_answer_b": eb or "admitted", "resubmitted_b": False}
+        if ea:
+            M["design"].append([f"LS {rep}: A's funding refused at {ua}: {ea}", False, None])
+        if eb:
+            t0 = time.time()
+            while not ch.call("eth_getTransactionReceipt", [ha]) and time.time() - t0 < a.wait:
+                time.sleep(0.5)
+            hb, ub, eb2 = submit(f"LS{rep}", f"LS {rep} B spends (resubmitted after A's funding)", B, 0, eoa, 10 ** 9, rep)
+            e.update(hash_b=hb, resubmitted_b=True, refused_b_again=eb2)
+        settle_txs(ch, M, f"LS{rep}", a.wait)
+        by_hash = {t["hash"]: t for t in M["txs"]}
+        ba, bb = by_hash.get(ha, {}).get("block"), by_hash.get(e["hash_b"], {}).get("block")
+        e.update(block_a=ba, block_b=bb)
+        M["senders"]["ls"].append(e)
+        M["design"].append([f"LS {rep}: A's funding in block {ba}, B's spend in block {bb} (B first answered "
+                            f"{e['first_answer_b'][:80]}{', resubmitted' if e['resubmitted_b'] else ''}); B later than A",
+                            ba is not None and bb is not None and bb > ba, bb])
+
+    # ---- LH: 1.5 x the worst case, two transfers
+    for rep, (kind, S, W, value) in enumerate(lh):
+        ch.wait_new_head()
+        h1, u, e1 = submit(f"LH{rep}", f"LH {kind} tx 1", S, 0, eoa, value, rep)
+        h2, u2, e2 = submit(f"LH{rep}", f"LH {kind} tx 2", S, 1, eoa, value, rep, record=(kind == "small"))
+        e = {"kind": kind, "eoa": hx(S[1]), "W": W, "funded": W * 3 // 2, "value": value, "hash_1": h1, "hash_2": h2,
+             "rpc": u, "answer_1": e1 or "admitted", "answer_2": e2 or "admitted"}
+        if e1:
+            M["design"].append([f"LH {kind}: tx 1 refused at {u}: {e1}", False, None])
+        settle_txs(ch, M, f"LH{rep}", a.wait)
+        by_hash = {t["hash"]: t for t in M["txs"]}
+        b1 = by_hash.get(h1, {}).get("block")
+        if kind == "small":
+            b2 = by_hash.get(h2, {}).get("block")
+            par = int(ch.call("eth_getBalance", [hx(S[1]), hex(b2 - 1)]), 16) if b2 else None
+            e.update(block_1=b1, block_2=b2, balance_at_parent_2=par)
+            M["design"].append([f"LH small: tx 1 in block {b1}, tx 2 in block {b2}; balance at tx 2's parent {par} "
+                                f">= W {W}", b1 is not None and b2 is not None and b2 > b1 and par is not None and par >= W, b2])
+        else:
+            for _ in range(a.held_blocks):
+                ch.wait_new_head()
+            r2 = ch.call("eth_getTransactionReceipt", [h2])
+            bal = int(ch.call("eth_getBalance", [hx(S[1]), "latest"]), 16)
+            n_ = int(ch.call("eth_getTransactionCount", [hx(S[1]), "latest"]), 16)
+            e.update(block_1=b1, included_2=r2 is not None, balance_after=bal, nonce_after=n_)
+            if e2 is None:
+                M["held"].append({"hash": h2, "eoa": hx(S[1]), "nonce": 1, "why": f"LH large: balance {bal} < W {W}"})
+            M["design"].append([f"LH large: tx 1 in block {b1}; tx 2 ({e['answer_2'][:60]}) not included after "
+                                f"{a.held_blocks} blocks: balance {bal} < W {W}, nonce {n_}",
+                                b1 is not None and r2 is None and bal < W and n_ == 1, b1])
+        M["senders"]["lh"].append(e)
+        M["addresses"][f"LH {kind}"] = hx(S[1])
+
+    # ---- L7: senders with a delegation (last: a client that refuses senders with code withholds its vote)
+    covered, stuck = {}, False
+    for rep, X in enumerate(xs):
+        ch.wait_new_head()
+        auths = [sign_auth(k, ch.cid, deleg, 0) for k, _ in X]
+        raw, h = sign_tx4(eoa_k, ch.cid, nonce, a.tip, ch.max_fee(a.tip), 2_000_000, deleg, 0, b"", auths)
+        ch.call("eth_sendRawTransaction", [hx(raw)])
+        M["txs"].append({"group": f"L7d{rep}", "name": f"7702 delegate 5 EOAs to {hx(deleg)}", "hash": hx(h),
+                         "nonce": nonce, "kind": "call", "to": hx(deleg), "value": 0, "gas": 2_000_000, "expect_status": 1})
+        nonce += 1
+        settle_txs(ch, M, f"L7d{rep}", a.wait)
+        want = "0xef0100" + deleg.hex()
+        for j, (k, x) in enumerate(X):
+            M["addresses"][f"7702 sender {rep}.{j}"] = hx(x)
+            code = ch.call("eth_getCode", [hx(x), "latest"]).lower()
+            M["design"].append([f"L7 {rep}.{j}: {hx(x)} code {code} (designed {want})", code == want, None])
+        for j, (k, x) in enumerate(X):
+            ch.wait_new_head()
+            # the authorization bumped X's nonce to 1
+            h_, u, err = submit(f"L7t{rep}", f"7702 sender {rep}.{j} transfer", (k, x), 1, eoa, 10 ** 9, rep * 5 + j)
+            M["senders"]["l7"].append({"rep": rep, "j": j, "eoa": hx(x), "hash": h_, "rpc": u, "refused": err})
+            if err:
+                M["design"].append([f"L7 {rep}.{j}: the transfer from a delegated EOA refused at {u}: {err}", False, None])
+            if rep == 0 and j == 0 and not err:
+                # the probe: one delegated sender's transfer must land before more are sent
+                probe_head, t0 = ch.head(), time.time()
+                while not ch.call("eth_getTransactionReceipt", [h_]) and time.time() - t0 < a.l7_probe_wait:
+                    time.sleep(0.5)
+                if not ch.call("eth_getTransactionReceipt", [h_]):
+                    stuck = True
+                    break
+        if stuck:
+            # defuse: clear every delegation of this rep (auth to the zero address at nonce 1) from the run EOA; X's
+            # nonce moves to 2, so the stuck transfer (nonce 1) becomes stale and leaves every pool
+            leaders = {}
+            M["txs"] = [t for t in M["txs"] if t["hash"] != h_]
+            M["held"].append({"hash": h_, "eoa": hx(X[0][1]), "nonce": 2,
+                              "why": "L7 probe: a delegated sender's transfer, stale once the delegation is cleared"})
+            for bn in range(probe_head + 1, ch.head() + 1):
+                m_, c_, _ = leader(bn); leaders.setdefault(c_, []).append(bn)
+            auths = [sign_auth(k, ch.cid, bytes(20), 1) for k, _ in X]
+            raw, h = sign_tx4(eoa_k, ch.cid, nonce, a.tip, ch.max_fee(a.tip), 2_000_000, eoa, 0, b"", auths)
+            ch.call("eth_sendRawTransaction", [hx(raw)])
+            M["txs"].append({"group": "L7x", "name": "7702 clear the delegations (defuse the stuck transfer)", "hash": hx(h),
+                             "nonce": nonce, "kind": "call", "to": hx(eoa), "value": 0, "gas": 2_000_000, "expect_status": 1})
+            nonce += 1
+            settle_txs(ch, M, "L7x", a.wait)
+            M["senders"]["l7_stuck"] = {"hash": M["senders"]["l7"][0]["hash"], "waited_s": a.l7_probe_wait,
+                                        "leaders_meanwhile": leaders}
+            M["design"].append([f"L7 FINDING: a delegated EOA's transfer was not included within {a.l7_probe_wait} s "
+                                f"(leaders meanwhile {leaders}); delegations cleared to defuse it. Expected where a "
+                                f"client's pre-vote check refuses senders with code (EIP-3607 without the EIP-7702 "
+                                f"exemption): gov5 9d2c521a internal/deferred_includable.go:357-361, n42-26 "
+                                f"n42-consensus-service/src/deferred_check.rs:359/495; rs checks nonce and balance only "
+                                f"(bin/n42/src/follower_import.rs check_senders)", False, None])
+            break
+        settle_txs(ch, M, f"L7t{rep}", a.wait)
+        by_hash = {t["hash"]: t for t in M["txs"]}
+        for e in M["senders"]["l7"]:
+            t = by_hash.get(e["hash"])
+            if e["rep"] == rep and t:
+                m_, c_, bh = leader(t["block"])
+                e.update(block=t["block"], block_hash=bh, leader=m_, client=c_, status=t["status"])
+                covered.setdefault(c_, set()).add(t["block"])
+                M["design"].append([f"L7 {rep}.{e['j']}: transfer from {e['eoa']} (code: delegation) via {e['rpc']} in "
+                                    f"block {t['block']} led by member {m_} ({c_}), status {t['status']}",
+                                    t["status"] == 1, t["block"]])
+        if clients and set(clients.values()) <= set(covered):
+            break
+    miss = sorted(set(clients.values()) - set(covered))
+    M["senders"]["l7_coverage"] = {c: sorted(b_) for c, b_ in covered.items()}
+    M["design"].append([f"L7 coverage: blocks holding a delegated sender's transfer, by leader {M['senders']['l7_coverage']}"
+                        + (f"; MISSING {miss}" if miss else ""), not miss, None])
+
+    for t in M["txs"]:
+        M["design"].append([f"{t['group']} {t['name']}: status {t.get('status')} (designed {t['expect_status']})",
+                            t.get("status") == t["expect_status"], t.get("block")])
+    M["addresses"]["EOA"] = hx(eoa)
+    blocks = [t["block"] for t in M["txs"] if t.get("block") is not None] or [ch.head()]
+    M["first_block"], M["last_block"] = min(blocks), max(blocks)
+    bad = [d for d in M["design"] if not d[1]]
+    json.dump(M, open(a.manifest + ".tmp", "w"), indent=1); os.replace(a.manifest + ".tmp", a.manifest)
+    for d in M["design"]:
+        if d[0][:2] in ("L7", "LS", "LH") and " status " not in d[0][:40] or not d[1]:
+            print(f"  {'ok  ' if d[1] else 'BAD '}{d[0]} block {d[2]}")
+    print(f"mx-evm-load: {'DESIGN OK' if not bad else 'DESIGN FAIL'} senders: L7 {len(M['senders']['l7'])} delegated "
+          f"transfers, LS {len(M['senders']['ls'])}, LH {len(M['senders']['lh'])}; blocks {M['first_block']}..{M['last_block']}, "
+          f"{len(M['design']) - len(bad)}/{len(M['design'])} design checks; manifest {a.manifest}")
+    sys.exit(0 if not bad else 1)
+
+
 def settle_txs(ch, M, group, wait):
     t0 = time.time()
     pend = [t for t in M["txs"] if t["group"] == group]
@@ -715,6 +952,12 @@ def main():
     ap.add_argument("--client", default="0:gov5,1:rs,2:rs,3:n42-26,4:n42-26")
     ap.add_argument("--pack-reps", type=int, default=6, help="--ladder: at most this many packing groups")
     ap.add_argument("--ladder-plan", action="store_true", help="print the ladder's design offline and exit")
+    ap.add_argument("--senders", action="store_true",
+                    help="send the sender-state groups (L7 EIP-7702 senders, LS fund-spend, LH 1.5x worst case)")
+    ap.add_argument("--sender-reps", type=int, default=3, help="--senders: at most this many L7 rounds of five")
+    ap.add_argument("--held-blocks", type=int, default=12, help="--senders: blocks to wait before judging LH-large")
+    ap.add_argument("--l7-probe-wait", type=float, default=120,
+                    help="--senders: seconds the first delegated sender's transfer may take before L7 is defused")
     a = ap.parse_args()
     selftest()
     if a.ladder_plan:
@@ -793,6 +1036,8 @@ def main():
 
     if plan:
         return run_ladder(a, ch, M, plan, eoa_k, eoa, nonce)
+    if a.senders:
+        return run_senders(a, ch, M, eoa_k, eoa, nonce)
 
     # ---- G1: creation + same-block storage edits
     ch.wait_new_head()

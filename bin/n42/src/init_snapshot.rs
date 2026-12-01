@@ -227,8 +227,16 @@ fn require_qmdb(chain: &reth_chainspec::ChainSpec) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Profile 1: the forbidden process overrides refuse this command as they
+/// refuse `n42` (`bin/n42/src/main.rs`), as soon as the chain is known,
+/// before anything is read or opened.
+fn refuse_profile1_overrides(genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    n42_qmdb_reth::profile1::refuse_process_overrides(genesis).map_err(|err| eyre::eyre!("{err}"))
+}
+
 fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let chain = args.env.chain.clone();
+    refuse_profile1_overrides(&chain.genesis)?;
     require_qmdb(&chain)?;
     // AM39: refused before the datadir is opened.
     n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&chain.genesis)
@@ -944,6 +952,7 @@ where
 
 fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let chain = args.env.chain.clone();
+    refuse_profile1_overrides(&chain.genesis)?;
     require_qmdb(&chain)?;
     let Environment { provider_factory, data_dir, .. } =
         args.env.init::<N42Node>(AccessRights::RO, runtime)?;
@@ -1009,6 +1018,7 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
 
 fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     let chain = <SnapshotChainSpecParser as reth_cli::chainspec::ChainSpecParser>::parse(&args.chain)?;
+    refuse_profile1_overrides(&chain.genesis)?;
     let dir = &args.bundle;
     let header = read_header_from_file(&dir.join(bundle::HEADER))?;
     let head = (header.number, header.hash_slow());

@@ -189,18 +189,18 @@ import json, sys, urllib.request
 to, pivot, ports = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
 def get(p, n):
     r = urllib.request.Request(f"http://127.0.0.1:{p}", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [hex(n), False]}).encode(), {"content-type": "application/json"})
-    b = json.load(urllib.request.urlopen(r, timeout=10))["result"]
+    b = json.load(urllib.request.urlopen(r, timeout=10)).get("result")
     return (b["hash"], b["stateRoot"], b["miner"], len(b["transactions"])) if b else None
 bad = 0
 for n in range(to + 1):
-    rows = [get(p, n) for p in ports]
-    if n != 0 and n < pivot:
-        rows = rows[:3]  # the joined member holds nothing between genesis and its pivot
+    # the joined member holds nothing between genesis and its pivot
+    rows = [get(p, n) for p in (ports[:3] if 0 < n < pivot else ports)]
     if len(set(rows)) != 1 or rows[0] is None:
         bad += 1; print(f"DIFF {n} {rows}")
 print(f"headers checked 0..{to}: {bad} differing")
 PY
 /usr/bin/grep -aq '^DIFF' "$OUT" && fail "header DIFF"
+/usr/bin/grep -aq '^headers checked 0\.\.[0-9]*: 0 differing' "$OUT" || fail "header check did not complete"
 "$SCRIPT" status 2>&1 | tee -a "$OUT"
 /usr/bin/grep -qE ' YES ' <("$SCRIPT" status 2>&1) && fail "halt"
 

@@ -263,6 +263,13 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let header = if args.bundle.is_some() { read_raw_header(&header_path)? } else { read_header_from_file(&header_path)? };
     let hash = header.hash_slow();
     let number = header.number;
+    // CP1 section 7: a node tells a snapshot start from a genesis sync by its
+    // stored bodies (genesis and H only), which at H = 1 look like a genesis
+    // sync's first block; a snapshot that close to genesis has nothing to
+    // skip, so it is refused (sync from genesis instead).
+    if number < 2 {
+        bail!("a snapshot at block {number} is refused: the snapshot head must be block 2 or later; sync from genesis instead");
+    }
     let (anchor, ancestors) = match &args.bundle {
         Some(dir) => {
             let (anchor, ancestors) = bundle_anchor(&chain, dir, &header)?;

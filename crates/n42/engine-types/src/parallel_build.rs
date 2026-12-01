@@ -3214,4 +3214,8 @@ mod tests {
             cpu[cpu.len() / 2] * 1000 / keys.len() as u128,
         );
     }
+
+    /// Constructor-written slots in the QMDB write set, on every execution
+    /// path (`parallel_build/tests/constructor_slots.rs`).
+    mod constructor_slots;
 }

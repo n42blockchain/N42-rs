@@ -11,6 +11,7 @@ pub mod state_machine;
 pub mod test_equivocation;
 mod timeout;
 mod vote_batch;
+pub mod view_report;
 pub mod vote_floor;
 pub mod vote_hello;
 mod voting;

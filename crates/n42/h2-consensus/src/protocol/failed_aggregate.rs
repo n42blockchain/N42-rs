@@ -26,6 +26,7 @@
 //! the aggregate and bitmap in their canonical wire bytes.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, B256};
@@ -136,6 +137,51 @@ impl FailedAggregateCache {
     }
 }
 
+/// `N42_FAILED_AGGREGATE_CACHE=off` bypasses the cache (every check runs):
+/// for comparing outcomes with and without it.
+pub const FAILED_AGGREGATE_CACHE_ENV: &str = "N42_FAILED_AGGREGATE_CACHE";
+
+fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var(FAILED_AGGREGATE_CACHE_ENV).ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("off" | "0" | "false" | "no")
+        )
+    })
+}
+
+static VALID: AtomicU64 = AtomicU64::new(0);
+static INVALID: AtomicU64 = AtomicU64::new(0);
+static HITS: AtomicU64 = AtomicU64::new(0);
+static BLS_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// What the cached checks decided since start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FailedAggregateStats {
+    /// Checks that returned valid.
+    pub valid: u64,
+    /// Checks that returned invalid (computed, refused inputs, or hits).
+    pub invalid: u64,
+    /// Of `invalid`, the ones a cache hit decided with no BLS work.
+    pub hits: u64,
+    /// Aggregate checks actually run.
+    pub bls_checks: u64,
+    /// Whether the cache is on.
+    pub enabled: bool,
+}
+
+/// The process-wide counters of [`check_global`].
+pub fn stats() -> FailedAggregateStats {
+    FailedAggregateStats {
+        valid: VALID.load(Ordering::Relaxed),
+        invalid: INVALID.load(Ordering::Relaxed),
+        hits: HITS.load(Ordering::Relaxed),
+        bls_checks: BLS_CHECKS.load(Ordering::Relaxed),
+        enabled: enabled(),
+    }
+}
+
 /// The process's cache: every engine and verifier in the node shares it
 /// (sets are told apart by `set_id`). Cleared on restart.
 pub fn global() -> &'static Mutex<FailedAggregateCache> {
@@ -147,13 +193,33 @@ pub fn global() -> &'static Mutex<FailedAggregateCache> {
 /// bypasses the cache (the check runs, nothing is recorded): the memo is an
 /// optimisation and never a reason to refuse.
 pub fn check_global(key: B256, view: ViewNumber, check: impl FnOnce() -> Option<bool>) -> bool {
+    let valid = check_global_inner(key, view, check);
+    if valid {
+        VALID.fetch_add(1, Ordering::Relaxed);
+    } else {
+        INVALID.fetch_add(1, Ordering::Relaxed);
+    }
+    valid
+}
+
+fn check_global_inner(key: B256, view: ViewNumber, check: impl FnOnce() -> Option<bool>) -> bool {
+    let counted = || {
+        BLS_CHECKS.fetch_add(1, Ordering::Relaxed);
+        check()
+    };
+    if !enabled() {
+        return counted() == Some(true);
+    }
     match global().lock() {
-        Ok(cache) if cache.contains(&key) => return false,
+        Ok(cache) if cache.contains(&key) => {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         Ok(_) => {}
-        Err(_) => return check() == Some(true),
+        Err(_) => return counted() == Some(true),
     }
     // The pairing runs without the lock held.
-    let outcome = check();
+    let outcome = counted();
     if outcome == Some(false)
         && let Ok(mut cache) = global().lock()
     {

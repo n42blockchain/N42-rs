@@ -770,6 +770,27 @@ pub fn verify_qc_any_domain_with_profile(
         })
 }
 
+/// A certificate's aggregate over an explicit H2-v4 `message`, through the
+/// failed-aggregate cache: the v1.4 view report verifies a Commit-domain QC
+/// under the changes_hash it carries, which [`ConsensusSigningProfile`]'s
+/// messages do not take. The bitmap and quorum checks are the others'.
+pub fn verify_h2_v4_certificate_over(
+    view: ViewNumber,
+    signers: &BitVec<u8, Msb0>,
+    aggregate_signature: &BlsSignature,
+    validator_set: &ValidatorSet,
+    identity: H2V4ChainIdentity,
+    message: &[u8],
+    is_tc: bool,
+) -> ConsensusResult<()> {
+    let kind = if is_tc { CertKind::TC } else { CertKind::QC };
+    let signer_pks = collect_signer_keys(signers, validator_set, validator_set.quorum_size(), view, kind)?;
+    ConsensusSigningProfile::H2V4(identity)
+        .verify_certificate_aggregate(validator_set, view, message, aggregate_signature, signers, &signer_pks)
+        .then_some(())
+        .ok_or_else(|| kind.invalid_error(view, "aggregated signature verification failed".to_string()))
+}
+
 /// Verifies a TimeoutCertificate against the validator set.
 pub fn verify_tc(tc: &TimeoutCertificate, validator_set: &ValidatorSet) -> ConsensusResult<()> {
     verify_tc_with_profile(tc, validator_set, ConsensusSigningProfile::Native)

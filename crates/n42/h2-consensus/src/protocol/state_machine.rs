@@ -647,6 +647,10 @@ pub struct ConsensusEngine {
     /// answered for: one answer per pair. Views below the current one are
     /// pruned on every answer, so it holds at most one entry per validator.
     pub(super) stale_timeout_answered: std::collections::HashSet<(u32, ViewNumber)>,
+    /// v1.4 V14-1: the certificate this node last chose for a view report,
+    /// with its domain, so repeated requests cost a signature and no
+    /// aggregate check.
+    pub(super) view_report_memo: Option<super::view_report::ReportMemo>,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -773,6 +777,7 @@ impl ConsensusEngine {
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
+            view_report_memo: None,
         }
     }
 
@@ -921,6 +926,7 @@ impl ConsensusEngine {
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
+            view_report_memo: None,
         }
     }
 
@@ -8073,3 +8079,7 @@ mod am43_tests;
 #[cfg(test)]
 #[path = "state_machine_am42_tests.rs"]
 mod am42_tests;
+
+#[cfg(test)]
+#[path = "state_machine_v14_tests.rs"]
+mod v14_tests;

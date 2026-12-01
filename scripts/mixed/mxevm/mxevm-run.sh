@@ -15,7 +15,8 @@
 #   TA+1m      background plain transfers MXE_BG_RATE tx/s over the five RPCs (mx-load.sh) to TA+30m
 #   TA+2m      leg A: the 47-tx set three times from three EOAs (tags <round>-s1..s3), started 5 blocks apart, all
 #              through rs member 1's RPC; then up to two more sets until every client proposed a block holding a G1/G2
-#              creation; then mx-evm-check.py on every RPC (saved: snap 1)
+#              creation; then the deployment size ladder (mx-evm-load.py --ladder, tag <round>-ladder: 14 creations of
+#              1 KB..64 KB+1 in three groups, gas from the EIP-8037 rules); then mx-evm-check.py on every RPC (saved: snap 1)
 #   TA+13m     every client stops its members (SIGTERM); TA+14m restarts them WITHOUT any fallback env
 #   TA+16m     leg B case S1: X1 = rs 1, X2 = gov5 0, X3 = n42-26 3   (mxevm-legb.py: kills at S+0/60/200,
 #   TA+23m     leg B case S2: X1 = n42-26 3, X2 = n42-26 4, X3 = rs 2  restarts at S+110 and S+250; J after each)
@@ -127,6 +128,12 @@ for k in 4 5; do
   loader $k || stop_round "leg A: set $k failed: $(/usr/bin/tail -n 1 $RD/evm-load-s$k.out)"; MANS="$MANS $RD/evm-manifest-s$k.json"
 done
 log "A: $(python3 -I $D/mx-evm-check.py $MANS --rpc http://127.0.0.1:$MY $GCL --coverage-only 2>&1 | /usr/bin/grep -a 'creation blocks' | cut -c1-240)"
+log "A: deployment size ladder (EOA tag $ROUND-ladder) through rs 1, heights $(hall)"
+timeout 600 python3 -I $D/mx-evm-load.py --ladder --rpc http://127.0.0.1:$MY --tag $ROUND-ladder \
+  --manifest $RD/evm-manifest-ladder.json > $RD/evm-load-ladder.out 2>&1 \
+  || stop_round "leg A: the deployment size ladder failed: $(/usr/bin/tail -n 1 $RD/evm-load-ladder.out)"
+log "A ladder: $(/usr/bin/tail -n 1 $RD/evm-load-ladder.out | cut -c1-200)"
+MANS="$MANS $RD/evm-manifest-ladder.json"
 [ "$MXE_ALLRS" = 1 ] && log "A: all-rs dry run: client labels are the mixed layout's slots (0 gov5, 1-2 rs, 3-4 n42-26); every member is rs"
 sleep 20; log "A check 1 (every RPC), heights $(hall)"
 python3 -I $D/mx-evm-check.py $MANS $URLS $GCL --save $RD/evm-snap1.json > $RD/evm-check1.out 2>&1; KRC=$?

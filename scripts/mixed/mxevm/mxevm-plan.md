@@ -109,7 +109,7 @@ Every start and restart below is followed by the environment check (section 3).
 | TA | gov5, n42-26 | start 0, 3, 4 and a fresh follower on genesis-ab (fallback env) |
 | TA+10s | rs | rs 1, 2 up on genesis-ab (`TWIG_NO_SIMD=1` on 2) |
 | TA+1m | rs | background plain transfers `MXE_BG_RATE` = 10 tx/s over the five RPCs (mx-load.sh) to TA+30m |
-| TA+2m | rs | **leg A**: the 47-tx set three times from three EOAs, started 5 blocks apart (section 5); up to two more sets until every client proposed a block holding a G1/G2 creation; then the **deployment size ladder** (section 5, 14 creations up to 64 KB+1); then `mx-evm-check.py` on six RPCs (snapshot 1); FAIL = stop trigger |
+| TA+2m | rs | **leg A**: the 47-tx set three times from three EOAs, started 5 blocks apart (section 5); up to two more sets until every client proposed a block holding a G1/G2 creation; then the **deployment size ladder** (LC 8 coordinator rungs, LX 4 extra, through the RPCs in turn), **LT** (a 1,000,000,000-gas transfer through every RPC) and **LP** (five 64 KiB creates at 200M pending together, repeated until every client led meanwhile) (section 5); then `mx-evm-check.py` on six RPCs (snapshot 1); FAIL = stop trigger |
 | TA+13m | all | stop every member (SIGTERM, datadirs kept); the follower keeps running |
 | TA+14m | all | restart every member **without fallback env** |
 | TA+16m | all | **leg B case S1**: X1 = rs 1, X2 = gov5 0, X3 = n42-26 3 |
@@ -158,38 +158,78 @@ and n42-26 must have proposed at least one block holding a G1 or G2 tx; if one i
 and then a fifth set are sent before judging. In the all-rs dry run the labels are the mixed slots (0 gov5, 1-2 rs,
 3-4 n42-26), which exercises the miner-to-member logic on rs indices.
 
-**Deployment size ladder** (`mx-evm-load.py --ladder`, tag `mxevm-ladder`, its own derived EOA funded from the same
-faucet with at least 3x the ladder's upfront gas, run after the sets, through rs 1's RPC, manifest
-`evm-manifest-ladder.json`). Profile 1 runs Amsterdam from block 0, so a creation pays EIP-8037 state gas: 120 x 1530
-for the new account and **1530 per deployed byte**, after the EIP-7954 size check (65,536 bytes). The EIP-7825 cap
-2^24 bounds only the regular (execution) gas: tx.gas may go up to 2^32-1, the part above 2^24 is the state-gas
-reservoir, and state gas spills into the regular budget when the reservoir is short (rs = evm2 rev 66687c18
-`ethereum/mod.rs:513`; gov5 9d2c521a `internal/state_transition_amsterdam.go:111-133`; n42-26 1e35881 vendors the same
-evm2). Each rung's gas is that requirement + 5% unless stated; gasUsed is exact (checked offline against evm2: 14/14).
-Three groups, each from a new head, each far below the 480M block gas limit in both EIP-8037 dimensions:
+**Deployment size ladder, packing group, never-includable transfer** (`mx-evm-load.py --ladder`, tag
+`<round>-ladder`, manifest `evm-manifest-ladder.json`, after the sets). The run's EOA is funded from the dev faucet and
+funds one **fresh EOA per tx** (nonce 0), so no tx waits on another's nonce and a pool refusal cannot cascade. The txs
+go through the RPCs **in turn: rs 1, gov5 0, n42-26 3, rs 2, n42-26 4, the follower** (`--send-rpc`), so every client's
+pool admission is exercised. Every creation is **gov5's TestProfile1DeploySizeBoundary transaction**: type 2, value 0,
+empty access list, max fee 2 gwei and tip 1 gwei (raised only if the base fee needs it), initcode
+`62 <n, 3 bytes> 5f f3` (PUSH3 n, PUSH0, RETURN), so the runtime is n zero bytes.
 
-| Rung | Bytes | Gas limit | gasUsed (rules) | Designed | Why |
-|---|---|---|---|---|---|
-| L1 1KB | 1,024 | 1,881,000 | 1,791,192 | 1 | under 2^24; state 1.75M spills into the regular budget |
-| L1 5KB | 5,120 | 8,532,000 | 8,125,316 | 1 | as above |
-| L1 10KB | 10,240 | 16,846,000 | 16,042,950 | 1 | tx gas just over 2^24 (reservoir 68,784) |
-| L1 10KB@2^24 | 10,240 | 16,777,216 | 16,043,046 | 1 | fits under the cap whole (margin 734k) |
-| L1 11KB | 11,264 | 18,508,000 | 17,626,532 | 1 | **over 2^24**: state 17.4M alone exceeds the cap, the reservoir pays |
-| L1 11KB@2^24 | 11,264 | 16,777,216 | 16,777,216 | 0 | code deposit out of gas; state rolled back, regular burned |
-| L1 11KB exact | 11,264 | 17,626,436 | 17,626,436 | 1 | gas = the requirement exactly |
-| L1 11KB exact-1 | 11,264 | 17,626,351 | 16,777,216 | 0 | one gas short: code deposit out of gas |
-| L1 16KB | 16,384 | 26,822,000 | 25,544,154 | 1 | reservoir |
-| L2 24KB | 24,576 | 40,124,000 | 38,212,946 | 1 | the old EIP-170 limit |
-| L2 24KB+1 | 24,577 | 40,126,000 | 38,214,327 | 1 | EIP-170 limit+1: superseded by EIP-7954 on Amsterdam |
-| L2 48KB+1 | 49,153 | 80,034,000 | 76,222,086 | 1 | EIP-7907 limit+1: not active on Profile 1 |
-| L3 64KB | 65,536 | 106,639,000 | 101,560,074 | 1 | the EIP-7954 limit; state 100.45M |
-| L3 64KB+1 | 65,537 | 106,639,000 | 16,777,216 | 0 | CreateContractSizeLimit; regular budget burned, reservoir returned |
+Profile 1 runs Amsterdam from block 0: a creation pays EIP-8037 state gas, 120 x 1530 for the new account and **1530
+per deployed byte**, after the EIP-7954 size check (65,536 bytes). EIP-7825's 2^24 bounds only the regular gas: tx.gas
+may go up to 2^32-1, the part above 2^24 is the state-gas reservoir, and state gas spills into the regular budget when
+the reservoir is short (rs = evm2 rev 66687c18 `ethereum/mod.rs:513`; gov5 9d2c521a
+`internal/state_transition_amsterdam.go:111-133`; n42-26 1e35881 vendors the same evm2). A failed creation burns the
+regular budget and rolls the state gas back: gasUsed = min(gas, 2^24). The figures below are pinned three ways: gov5's
+`TestProfile1DeploySizeBoundary` (0e4e0342), rs's unit test `crates/n42/engine-types/src/profile1_deploy_size.rs`
+(branch `test/p1-deploy-size-boundary`, every row equal to gov5's to the gas, block gasUsed = max(exec, state)), and
+the loader's cost model, which asserts gov5's rows offline and agrees with evm2 on all 12 rungs.
 
-No rung is designed to be refused at the pool or RPC: every initcode is under EIP-7954's 131,072 bytes and the
-128 KiB pool size limit, every gas limit under 2^32-1 and the block gas limit, every max fee x gas under the 1 ETH RPC
-fee cap (the loader lowers the fee to stay at 0.9 ETH). A refusal at any client is a failure. The largest contract one
-transaction can deploy on a P1 chain is therefore **65,536 bytes** (EIP-7954), at ~101.6M gas; the binding limit is
-the code size, not the gas cap. `python3 -I mx-evm-load.py --ladder-plan --rpc - --tag - --manifest -` prints the table.
+| Group | Rung | Bytes | Gas limit | Exec | State | gasUsed | Designed |
+|---|---|---|---|---|---|---|---|
+| LC | 1KB@2^24 | 1,024 | 16,777,216 | 24,384 (floor) | 1,750,320 | 1,774,689 | 1 |
+| LC | 5KB@2^24 | 5,120 | 16,777,216 | 25,569 | 8,017,200 | 8,042,769 | 1 |
+| LC | 10827@2^24 | 10,827 | 16,777,216 | 27,366 | 16,748,910 | 16,776,276 | 1 (margin 940) |
+| LC | 10828@2^24 | 10,828 | 16,777,216 | 16,777,216 | 0 | 16,777,216 | 0: deposit out of gas |
+| LC | 16KB@200M | 16,384 | 200,000,000 | 29,199 | 25,251,120 | 25,280,319 | 1 |
+| LC | 24KB@200M | 24,576 | 200,000,000 | 32,143 | 37,784,880 | 37,817,023 | 1 |
+| LC | 64KB@200M | 65,536 | 200,000,000 | 50,703 | 100,453,680 | 100,504,383 | 1: the EIP-7954 limit |
+| LC | 64KB+1@200M | 65,537 | 200,000,000 | 16,777,216 | 0 | 16,777,216 | 0: CreateContractSizeLimit |
+| LX | 11KB exact | 11,264 | 17,445,009 | 27,489 | 17,417,520 | 17,445,009 | 1: gas = the requirement |
+| LX | 11KB exact-1 | 11,264 | 17,445,008 | 16,777,216 | 0 | 16,777,216 | 0: one gas short |
+| LX | 24KB+1@200M | 24,577 | 200,000,000 | 32,167 | 37,786,410 | 37,818,577 | 1: EIP-170 limit+1, superseded |
+| LX | 48KB+1@200M | 49,153 | 200,000,000 | 42,538 | 75,387,690 | 75,430,228 | 1: EIP-7907 limit+1, not active |
+
+LC (the coordinator's rungs) are sent first, from one head, then LX. No rung is designed to be refused: every tx is
+under 128 KiB, every gas limit under 2^32-1 and the block gas limit, every upfront fee (200M x 2 gwei = 0.4 ETH) under
+the 1 ETH RPC fee cap. A refusal at any client is a failure. The largest contract one transaction can deploy on P1 is
+**65,536 bytes** (EIP-7954) at 100,504,383 gas; at a 2^24 gas limit it is **10,827 bytes**.
+
+**LT, the never-includable transfer.** One plain transfer per RPC (fresh EOA each, 3 ETH) with gas limit
+**1,000,000,000** on the 480M chain: by the stock rule (gas limit within the block's state gas left) and by the
+deferred-execution includability rule (gas limits summed within the block's) it can never be included. rs's pool
+refuses it at admission (`ExceedsGasLimit`, reth-transaction-pool 2.11.0 vendored `validate/eth.rs:534-541`, tx gas >
+the block gas limit, checked before the fee cap at :563); a builder that got it anyway skips it (`payload.rs:4278`,
+the gas budget) and the import refuses a block holding it (evm2 `block/ethereum/mod.rs:514-533`; pinned by
+`import_refuses_a_transfer_whose_gas_limit_is_over_the_block`). The fee is 2 gwei, so its upfront cost (2 ETH) is also
+over the 1 ETH RPC fee cap: a client that checks the fee cap first answers with that reason, which is recorded too.
+Pass: **never included** (no receipt and the EOA's nonce 0 on every RPC); each RPC's answer is recorded; **differing
+admission answers are a finding, not a failure**.
+
+**LP, the packing group.** Five creates of 65,536 bytes at gas 200M (state 100,453,680 each, 502M together against
+the 480M limit), from **five distinct fresh EOAs**, submitted together through the RPCs in turn. Distinct EOAs, not one
+EOA's consecutive nonces: with one sender a builder that skips nonce k must skip k+1.. (and gov5 / reth mark the
+sender's later txs invalid for the block), so a fifth landing later would show nonce handling, not packing; distinct
+senders leave the block gas rule as the only limit. Each fresh EOA holds twice its upfront gas (0.8 ETH at 2 gwei), so
+all five are pending at once. On Profile 1 the binding rule is deferred execution's includability check -- a block's
+transaction **gas limits summed within its gas limit** (rs `bin/n42/src/follower_import.rs:938-941` and the builder's
+`includability::GasBudget`, `payload.rs:4210`; gov5 `internal/deferred_includable.go:229`; n42-26
+`n42-consensus-service/src/deferred_check.rs:251`) -- which is stricter than EIP-8037's two dimensions (those would
+allow three: 3 x 100.45M state < 480M, a fourth's 200M over the 178.6M left; rs pins both in
+`import_refuses_a_fourth_200m_create_on_the_state_dimension` and `an_amsterdam_build_keeps_200m_creates_within_the_block`).
+So **at most two per block** (400M), the fifth in a later block (2 + 2 + 1). The group is repeated (`--pack-reps`,
+default 6) until every client has led at least one block between a group's submission and its last inclusion. Pass:
+every block holds at most two of a group; all five included with status 1 and gasUsed 100,504,383; at least three
+blocks per group; every client led a block while a group was pending; all six RPCs agree on blocks, receipts and
+header gasUsed; **no proposal refused** in the packing window (the runner logs the window as UTC times and block
+ranges; rs greps its own logs, gov5 and n42-26 grep theirs -- handoff).
+
+**Header gasUsed.** For every block holding a designed tx the check reads the header's gasUsed on every RPC and
+requires **max(sum exec, sum state)** (EIP-8037) -- exactly when the block holds only designed txs, as a lower bound
+when the background load shares it. Profile 1 runs deferred execution, so a block's figure is in the header
+`deferredExecutionDepth` blocks later (from the genesis); the check reads that one.
+`python3 -I mx-evm-load.py --ladder-plan --rpc - --tag - --manifest -` prints the table.
 
 ## 6. Checks and pass rule
 
@@ -215,7 +255,11 @@ Leg A (`mx-evm-check.py`, six RPCs, every value against the first RPC and agains
 - every tx's status, every designed slot, code presence/absence and precompile output as designed;
 - the miner of every tx's block; every client proposed a block holding a creation (section 5);
 - the deployment size ladder (section 5) **on every RPC**: each rung's status and exact gasUsed as designed, and
-  eth_getCode equal to the rung's runtime (keccak equal) where designed status 1, empty where status 0;
+  eth_getCode equal to the runtime (n zero bytes) where designed status 1, empty where status 0;
+- header gasUsed = max(sum exec, sum state) for every block holding a designed tx (the header `depth` later under
+  deferred execution), on every RPC; exact for blocks of designed txs only, a lower bound otherwise;
+- LP: at most two of a group per block, all included as designed, every client led a block while a group was pending;
+- LT: no receipt and nonce 0 on every RPC (admission answers printed; a difference is a FINDING, not a failure);
 - **re-org-free**: receipts and logs fetched twice, >= 100 blocks apart (after leg B), identical.
 
 Leg B (`mxevm-legb.py`): **J bound (n42-58): the first new commit comes at most 3 base timeouts after the last
@@ -232,7 +276,7 @@ written and the round stops.** All five heads within 2 of the fleet head within 
 - gov5's plain-vs-QMDB scan on member 0's stopped datadir: **0 mismatches**.
 
 Outputs: `devnet/mxevm.out`, `devnet/mxevm/legC-check.out`, `evm-load-s<k>.out`, `evm-manifest-s<k>.json`,
-`evm-load-ladder.out`, `evm-manifest-ladder.json`,
+`evm-load-ladder.out` (LC/LX/LT/LP lines, the packing leaders, any admission FINDING), `evm-manifest-ladder.json`,
 `evm-check{1,2}.out`, `evm-coverage.out`, `ab/legs.log`, `ab/leg-S{1,2}.json`, `{c,ab}/heights.tsv`.
 
 ## 7. Handoff (draft; n42-58 posts it)
@@ -245,14 +289,22 @@ table on the cmdline, and post the output; a violation means you write the stop 
 it appears, stop your processes and **keep every datadir and log**. In leg B, for every member you restart, report
 its stored view at restart and the fleet view at that moment.
 
-**Leg A now ends with a deployment size ladder** (section 5): 14 contract creations from rs 1's RPC, 1 KB to 64 KB+1,
-with tx gas limits up to 106,639,000 (above EIP-7825's 2^24: under Amsterdam the excess is the EIP-8037 state-gas
-reservoir) and initcode up to 65,548 bytes. Your pool must admit them from gossip (gas <= 2^32-1 and <= the block gas
-limit, tx under 128 KiB) and your builder may include them when you lead. Designed: status 1 up to 64 KB with gasUsed
-= 1530 per byte + 183,600 + regular; status 0 with gasUsed exactly 16,777,216 for 11 KB at 2^24 gas, 11 KB one gas
-short, and 64 KB+1 (EIP-7954). The check reads status, gasUsed and eth_getCode on every RPC; any difference from rs or
-from the table is a consensus split and fails the leg. Report any pool refusal or builder skip of these txs in your
-logs.
+**Leg A now ends with a deployment size ladder, a packing group and a never-includable transfer** (section 5). Every
+tx comes from its own fresh EOA and goes through the RPCs in turn (rs 1, gov5 0, n42-26 3, rs 2, n42-26 4, follower),
+so **your RPC admits some of them directly**, the rest arrive by gossip. The creations are gov5's
+TestProfile1DeploySizeBoundary transaction (PUSH3 n PUSH0 RETURN, runtime n zero bytes, max fee 2 gwei, tip 1 gwei)
+at gas limits 2^24, 17.4M and 200M (above EIP-7825's 2^24: under Amsterdam the excess is the EIP-8037 state-gas
+reservoir). Designed (section 5 table): status 1 up to 65,536 bytes with gasUsed = regular + 183,600 + 1530 per byte
+(e.g. 10,827 B at 2^24: 16,776,276; 65,536 B at 200M: 100,504,383); status 0 with gasUsed exactly 16,777,216 for
+10,828 B at 2^24, 11 KB one gas short and 65,537 B (EIP-7954). **LP**: five 65,536-byte creates at 200M from five
+EOAs pending together, repeated up to six times: when you lead, include **at most two** (deferred execution's rule,
+gas limits summed within 480M); a third would be refused by every follower. **LT**: a transfer with gas limit
+1,000,000,000 is sent to your RPC once: report your RPC's answer (the loader records it too) and confirm it never
+appears in a block you build. The check reads status, gasUsed, header gasUsed (= max(exec, state), the header
+`deferredExecutionDepth` later) and eth_getCode on every RPC; any difference from rs or from the table is a consensus
+split and fails the leg. **Grep your logs for refused proposals, includability refusals and builder skips in the
+packing window** (the runner posts it as UTC times and block ranges in `mxevm.out`, "A packing window") and report the
+count; it must be 0 (a builder skip of the fifth create or of the LT transfer is expected and is not a refusal).
 
 **gov5** (binary `GOV5_BIN`, commit `GOV5_COMMIT`):
 1. Before T0: check the sha256 of genesis-mxevm-c.json and -ab.json and their hashes against `handoff-peers.txt`.

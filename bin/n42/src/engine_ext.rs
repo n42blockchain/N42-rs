@@ -43,6 +43,18 @@ pub struct RawBuiltPayload {
     pub block_access_list: Option<Bytes>,
 }
 
+/// `n42Engine_includability`'s answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncludabilityVerdict {
+    /// Whether the block passed.
+    pub passed: bool,
+    /// The refusal's check id (docs/P1_INCLUDABILITY_DRAFT.md 3.2).
+    pub check: Option<String>,
+    /// The refusal, as text.
+    pub reason: Option<String>,
+}
+
 /// The `n42Engine` namespace.
 #[cfg_attr(not(test), rpc(server, namespace = "n42Engine"))]
 #[cfg_attr(test, rpc(server, client, namespace = "n42Engine"))]
@@ -71,6 +83,13 @@ pub trait N42EngineApi {
     /// `n42_h2_execution::settlement`), polled with `inMemoryBlocks`.
     #[method(name = "persistedBlock")]
     async fn persisted_block(&self) -> RpcResult<Option<u64>>;
+
+    /// Profile 1's includability verdict on a block this node executed
+    /// (`n42_engine_types::p1_includability`), read by the validator's
+    /// Round-1 gate; `null` for a block this node has not executed or
+    /// checked (the gate takes that as a refusal).
+    #[method(name = "includability")]
+    async fn includability(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<IncludabilityVerdict>>;
 
     /// Canonical blocks `start..start+count` as their RLP
     /// (`[header, transactions, ommers, withdrawals]`, what
@@ -176,6 +195,17 @@ where
 
     async fn persisted_block(&self) -> RpcResult<Option<u64>> {
         Ok(self.persisted_block.as_ref().map(|number| number()))
+    }
+
+    async fn includability(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<IncludabilityVerdict>> {
+        Ok(n42_engine_types::p1_includability::verdicts::get(&block_hash).map(|verdict| match verdict {
+            Ok(()) => IncludabilityVerdict { passed: true, check: None, reason: None },
+            Err(refusal) => IncludabilityVerdict {
+                passed: false,
+                check: Some(refusal.check.to_owned()),
+                reason: Some(refusal.to_string()),
+            },
+        }))
     }
 
     async fn blocks_by_range(&self, start: u64, count: u64, max_bytes: u64) -> RpcResult<Option<Vec<Bytes>>> {

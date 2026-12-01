@@ -469,6 +469,13 @@ fn main() {
                         let chain_spec = node.provider.chain_spec();
                         let genesis = chain_spec.genesis().clone();
                         if reth_chainspec::qmdb::is_profile1(&genesis) {
+                            // Profile 1's includability check on every block
+                            // the engine executes, for the validator's Round-1
+                            // gate (`n42Engine_includability`); before the
+                            // engine launches.
+                            if !n42_engine_types::p1_includability::install_observer(chain_spec.chain().id()) {
+                                return Err(eyre::eyre!("the engine's executed-block observer was already installed"));
+                            }
                             let stored = node
                                 .provider
                                 .sealed_header(0)?

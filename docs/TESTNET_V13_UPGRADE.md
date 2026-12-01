@@ -15,6 +15,25 @@ document into main needs the same go.
 
 ### 1.1 The binaries (deploy these files, do not rebuild)
 
+**Pins moved 2026-12-01 (n42-90, owner decision delegated): the P1 includability final rule.** The trio is now
+gov5 `b7bce74f5bed2f83682262c9418035a5dbc8526a`, n42-26 `2d323a1fcf9ec5afc7f5a03be13490d27e3e6aba`, rs main
+`9f1928175`, replacing `9d2c521a` / `1e35881` / `cc2b119c3`. This is the pin, not the live cutover (no testnet action).
+Evidence, mixed round mxpin2 (8 s P1 genesis, gov5 0 + follower, rs 1-2, n42-26 3-4): every client led (gov5 35,
+rs 71, n42-26 71), headers 0..177 equal on all six RPCs, S6 with a 24,232-transfer backlog drained without a stall,
+one restart per client rejoined, zero refusal / mismatch / deferred-check lines. Binaries that ran it:
+
+| Client | Binary | sha256 |
+|---|---|---|
+| n42-rs `9f1928175` | `n42` (`/data/n42-build/bin-rs-9f19281`) | `674eef3b7be911ac650f1b24dae05ead7761915340156e5e0cc150b153865f71` |
+| | `n42-init-snapshot` | `0e366a3fdb66c1e27464f82bd44af215a3ba6c223720e136e38755bf4eb0e859` |
+| | `examples/h2_validator` | `728268d4eefcd67439c46b02700105a674e7d73ba526449cf6c79ef5d424138b` |
+| | `examples/h2_keygen` | `37d798033f3fd3b9f3b4718fe95027130935a9d61dcf55e3b46a2e7d63eb36ef` |
+| gov5 `b7bce74f` | `n42` (`gov5-work/p1mixed/bin/n42-b7bce74f`) | `4e69a894ec430869403c26a7c64fee7f6886af39390e2adec6ff46decf17d044` |
+| n42-26 `2d323a1` | `n42-node` (`bin-v13-n42-26/n42-node-pin-2d323a1`) | `64ea1b86fc9d5143210cad5c5591b3028c57a5c6ccbf7d1ac56fdcd4e9af1b7f` |
+
+Open, deferred: 88 S6 submissions were rejected by the rs RPCs (not analysed). The table below is the previous
+(v1.3.1) trio, kept for history; the start flags and key rules in section 2 were written against it.
+
 The tested binary is what deploys, as with every v1.3 merge. Record the sha256 on every host before start.
 
 | Client | Commit | Binary that ran the matrix | sha256 |

@@ -127,6 +127,11 @@ cargo run -p n42-h2-wire --example v14_vectors > crates/n42/h2-wire/testdata/v14
 Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-wire/testdata/v14_draft_vectors.json`
 (deterministic: BLS signing is deterministic and the keys come from a fixed seed).
 
+**What must match (proposed, for n42-58's ruling).** For each entry a client must produce the same outcome (accept or
+refuse) and, for an accept, the same re-encoded bytes and derived values (floor, v_m, enter). The `reason` text is
+the generator's and is informative: a client may name the cause in its own words (n42-26 maps `JC: view 0` and `JC:
+signer not a member` to `view zero` and `signer out of range`; gov5 uses the generator's texts).
+
 | Field | Value |
 |---|---|
 | chain_id | 1143 |

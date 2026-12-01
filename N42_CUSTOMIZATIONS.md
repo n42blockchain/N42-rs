@@ -123,6 +123,12 @@
 ### 定制内容:
 - `evm_env()` 中使用 `recover_address()` 获取 beneficiary（已过时：该 fork 早已退回上游。2026-09-13 起此逻辑在 `crates/n42/engine-types/src/n42_evm.rs`：非 HotStuff 链执行区块时，`evm_env` 与 `evm_env_for_payload` 以 Clique 封签恢复出的签名者为 beneficiary，与出块器的 coinbase 一致；HotStuff 链沿用区块头 beneficiary）
 - `blob_max_and_target_count_by_hardfork()` 方法
+- `vendor/dependency-repairs/evm2-66687c18`（vendored evm2，所有链生效）：交易预付成本
+  `gas_limit * 费用上限 + blob 成本 + value` 改用 checked 256 位运算（`ethereum::checked_max_upfront_cost`），
+  溢出即交易无效（新增 `HandlerError::OverflowPaymentInTransaction`，与 geth/gov5/revm 一致）；上游用
+  `saturating_add`，余额 2^256-1 的发送者可通过余额检查。五个交易类型（legacy/2930/1559/7702/4844）
+  与 `crates/n42/engine-types/src/native_tx_rules.rs` 的 `prepare` 同改；测试 `engine-types/src/upfront_overflow.rs`。
+  升级 evm2 时须随 `N42-PATCH.diff` 一起重放（见其 `N42-PROVENANCE.md`）
 
 ## 模块6: node/builder
 ### 定制文件:

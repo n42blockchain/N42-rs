@@ -138,6 +138,9 @@ fn manifest() -> serde_json::Value {
         "format": "FMT_03_TOMBSTONE (N42QMDB\\x03)",
         "spec": "n42-rs docs/QMDB_COMPACTION_DESIGN.md section 6; docs/CP1_CHECKPOINT_START.md section 5",
         "twigSize": TWIG_SIZE,
+        "keyDerivation": "key(i) = BE64(i) || 0xcd x 24 (32 bytes)",
+        "valueDerivation": "value(i) = [gen, i mod 251] (2 bytes): gen 1 for a key's first write, 2 for a rewrite; a delete carries no value",
+        "application": "each vector applies two blocks to an empty tree, each block one batch of its operations sorted by key; the stream is the tree after the second block",
         "vectors": vectors,
     })
 }

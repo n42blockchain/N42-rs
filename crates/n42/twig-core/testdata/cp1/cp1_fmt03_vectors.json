@@ -1,7 +1,10 @@
 {
+  "application": "each vector applies two blocks to an empty tree, each block one batch of its operations sorted by key; the stream is the tree after the second block",
   "format": "FMT_03_TOMBSTONE (N42QMDB\\x03)",
+  "keyDerivation": "key(i) = BE64(i) || 0xcd x 24 (32 bytes)",
   "spec": "n42-rs docs/QMDB_COMPACTION_DESIGN.md section 6; docs/CP1_CHECKPOINT_START.md section 5",
   "twigSize": 2048,
+  "valueDerivation": "value(i) = [gen, i mod 251] (2 bytes): gen 1 for a key's first write, 2 for a rewrite; a delete carries no value",
   "vectors": [
     {
       "about": "keys 0..2100, then 0..2048 deleted: twig 0 is full and wholly dead (one kind-3 record at slot 0), twig 1 open with 52 live slots",

@@ -321,6 +321,88 @@ const fn fault_tolerance(n: usize) -> usize {
     (n - 1) / 3
 }
 
+// ------------------------------------------------- ViewAfterTimeout --
+
+/// The chain's view-change rules (Profile 1: rotate-on-timeout active from
+/// view 0, A22): `hotstuff.leaderTenure` and `hotstuff.epochLength`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rules {
+    tenure: u64,
+    epoch_length: u64,
+}
+
+/// Tenure 1: `VAT(t) = t + 1` whatever the epoch length. The rules of every
+/// vector written before the tenure amendment (schemas 0-3).
+const TENURE_1: Rules = Rules { tenure: 1, epoch_length: 0 };
+
+/// The replay genesis's rules (tenure 8, epoch 200).
+const TENURE_8: Rules = Rules { tenure: 8, epoch_length: 200 };
+
+/// ViewAfterTimeout (sync standard section 10.4; gov5 `ViewAfterTimeout`,
+/// n42-rs `LeaderSelector::view_after_timeout`, n42-26 `view_after_tc`):
+/// the view a TC of view `t` enters. Defined for `1 <= t < 2^64 - 1` (a TC
+/// of view 0 or of the last view is refused); the last view saturates.
+const fn vat(t: u64, rules: Rules, rotate: bool) -> u64 {
+    if t == u64::MAX {
+        return u64::MAX;
+    }
+    let next = t + 1;
+    let tenure = rules.tenure;
+    if !rotate || tenure <= 1 {
+        return next;
+    }
+    let window = t / tenure + 1;
+    let Some(target) = window.checked_mul(tenure) else {
+        return next;
+    };
+    if target < next {
+        return next;
+    }
+    if rules.epoch_length > 0 && t >= 1 {
+        if let Some(boundary) = ((t - 1) / rules.epoch_length + 1).checked_mul(rules.epoch_length) {
+            if let Some(boundary) = boundary.checked_add(1) {
+                if boundary > t && boundary < target {
+                    return boundary;
+                }
+            }
+        }
+    }
+    target
+}
+
+/// `enter(cert)` (n42-58, tenure amendment): the view a certificate lets its
+/// holder enter. QC of view c (the genesis QC included): c + 1. TC of view
+/// t >= 1: VAT(t). JC: min(view_i) = JC.view + 1.
+const fn enter(kind: u8, cert_view: u64, rules: Rules) -> u64 {
+    match kind {
+        KIND_TC => vat(cert_view, rules, true),
+        _ => cert_view + 1,
+    }
+}
+
+/// The kind order on an enter() and view tie: QC, then TC, then JC.
+const fn kind_rank(kind: u8) -> u8 {
+    match kind {
+        KIND_QC_VOTE | KIND_QC_COMMIT => 0,
+        KIND_TC => 1,
+        _ => 2,
+    }
+}
+
+/// The responder's choice among held certificates `(kind, view)`: the
+/// maximal enter(), then the higher view, then QC > TC > JC.
+fn choose_report(held: &[(u8, u64)], rules: Rules) -> (u8, u64) {
+    *held
+        .iter()
+        .max_by(|a, b| {
+            enter(a.0, a.1, rules)
+                .cmp(&enter(b.0, b.1, rules))
+                .then(a.1.cmp(&b.1))
+                .then(kind_rank(b.0).cmp(&kind_rank(a.0)))
+        })
+        .expect("a held certificate")
+}
+
 /// The H2-v4 DST (gov5's POP ciphersuite), for the distinct-message check.
 const H2_V4_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
@@ -597,13 +679,15 @@ impl Report {
     }
 }
 
-/// The requester's acceptance check. Ok(cert view) when the reply counts.
+/// The requester's acceptance check under the chain's `rules`. Ok((cert view,
+/// enter(cert))) when the reply counts.
 fn check_report(
     keys: &[BlsSecretKey],
     body: &[u8],
     nonce: B256,
     cap: usize,
-) -> Result<u64, String> {
+    rules: Rules,
+) -> Result<(u64, u64), String> {
     let r = Report::decode(body, cap)?;
     let m = r.member as usize;
     if m >= N {
@@ -672,13 +756,39 @@ fn check_report(
         }
         other => return Err(format!("cert_kind {other}")),
     };
-    if cert_view + 1 < r.v_m {
-        return Err(format!("bound: {cert_view} + 1 < {}", r.v_m));
+    // Check 5: enter(cert) >= v_m. Where enter(cert) = cert.view + 1 (a QC,
+    // a JC, any TC at tenure 1) the reason keeps the schema-3 text.
+    let entered = enter(r.kind, cert_view, rules);
+    if entered < r.v_m {
+        if entered == cert_view + 1 {
+            return Err(format!("bound: {cert_view} + 1 < {}", r.v_m));
+        }
+        return Err(format!("bound: enter {entered} < {}", r.v_m));
     }
-    Ok(cert_view)
+    Ok((cert_view, entered))
+}
+
+/// The result object. Under [`TENURE_1`] it is the schema-3 shape (no
+/// `enter`), so every earlier entry stays byte-identical.
+fn result_json(outcome: Result<(u64, u64), String>, rules: Rules) -> Value {
+    match outcome {
+        Ok((view, _)) if rules == TENURE_1 => json!({"accept": true, "cert_view": view}),
+        Ok((view, entered)) => json!({"accept": true, "cert_view": view, "enter": entered}),
+        Err(reason) => json!({"accept": false, "reason": reason}),
+    }
 }
 
 fn report_json(keys: &[BlsSecretKey], r: &Report, nonce: B256, cap: usize) -> Value {
+    report_json_under(keys, r, nonce, cap, TENURE_1)
+}
+
+fn report_json_under(
+    keys: &[BlsSecretKey],
+    r: &Report,
+    nonce: B256,
+    cap: usize,
+    rules: Rules,
+) -> Value {
     let body = r.encode();
     json!({
         "member": r.member,
@@ -689,20 +799,14 @@ fn report_json(keys: &[BlsSecretKey], r: &Report, nonce: B256, cap: usize) -> Va
         "preimage": hx(view_report_preimage(nonce, r.v_m, r.kind, r.changes_hash, &r.cert)),
         "signature": hx(r.signature),
         "response_body": hx(&body),
-        "result": match check_report(keys, &body, nonce, cap) {
-            Ok(view) => json!({"accept": true, "cert_view": view}),
-            Err(reason) => json!({"accept": false, "reason": reason}),
-        },
+        "result": result_json(check_report(keys, &body, nonce, cap, rules), rules),
     })
 }
 
 fn raw_json(keys: &[BlsSecretKey], body: &[u8], nonce: B256, cap: usize) -> Value {
     json!({
         "response_body": hx(body),
-        "result": match check_report(keys, body, nonce, cap) {
-            Ok(view) => json!({"accept": true, "cert_view": view}),
-            Err(reason) => json!({"accept": false, "reason": reason}),
-        },
+        "result": result_json(check_report(keys, body, nonce, cap, TENURE_1), TENURE_1),
     })
 }
 
@@ -1013,6 +1117,123 @@ fn main() {
         &jc_aggregate(&keys, &mixed),
     ));
     let jc_empty_group = jc_report(encode_jc_groups(&[(41, &[1, 3]), (43, &[])], &both_41_agg));
+    // gov5's two structural refusals (its `TestJCCodec`), with the aggregate
+    // of the one-view JC: a group at view 0, and signer 4 of a 4-member set.
+    let jc_view_0 = jc_report(encode_jc_groups(&[(0, &[0, 3])], &one_view_agg));
+    let jc_non_member = jc_report(encode_jc_groups(&[(41, &[0, 4])], &one_view_agg));
+
+    // ---------------- V14-1 at tenure 8, epoch 200 ----------------
+    let t8 = TENURE_8;
+    let t8_report = |member: usize, v_m: u64, kind: u8, cert: Vec<u8>| {
+        Report::signed(&keys, member, nonce, member as u32, v_m, kind, B256::ZERO, cert)
+    };
+    let h41 = keccak256(b"n42-v14-vector-block-41");
+    let h47 = keccak256(b"n42-v14-vector-block-47");
+    let h199 = keccak256(b"n42-v14-vector-block-199");
+    let qc41_ssz = encode_h2_qc(&qc(&keys, 41, h41, h41, &[0, 1, 2])).expect("qc");
+    let qc47_ssz = encode_h2_qc(&qc(&keys, 47, h47, h47, &[1, 2, 3])).expect("qc");
+    let tc200 = tc(&keys, 200, &[0, 2, 3], qc(&keys, 199, h199, h199, &[0, 1, 2]));
+    let tc200_ssz = tc_ssz(&keys, &tc200);
+    // TC(40) enters VAT(40) = 48: v_m 48 counts only under the tenure.
+    let t8_accept_tc = t8_report(1, 48, KIND_TC, tc40_ssz.clone());
+    let t8_refuse_tc = t8_report(1, 49, KIND_TC, tc40_ssz.clone());
+    // A QC is never rotated: QC(40) enters 41.
+    let t8_refuse_qc = t8_report(2, 48, KIND_QC_VOTE, qc40.clone());
+    // The epoch clamp: TC(200) enters 201, not the window start 208.
+    let t8_accept_clamp = t8_report(3, 201, KIND_TC, tc200_ssz.clone());
+    let t8_refuse_clamp = t8_report(3, 202, KIND_TC, tc200_ssz.clone());
+    // A JC whose min(view_i) is mid-window (window 40-47): it enters 43, as
+    // written, with no rounding to a window start.
+    let mid = [(1u16, 43u64), (3, 45)];
+    let mid_cert = encode_jc(&mid, &jc_aggregate(&keys, &mid));
+    let t8_accept_jc_mid = t8_report(2, 43, KIND_JC, mid_cert.clone());
+    let t8_refuse_jc_mid = t8_report(2, 44, KIND_JC, mid_cert.clone());
+
+    // Responder: the certificate with the maximal enter(), not the highest
+    // view. Each case: the held (kind, view, cert bytes), the current view.
+    let responder = |name: &str, member: usize, held: &[(u8, u64, &Vec<u8>)], current: u64| {
+        let pairs: Vec<(u8, u64)> = held.iter().map(|h| (h.0, h.1)).collect();
+        let (kind, view) = choose_report(&pairs, t8);
+        let by_view = *pairs
+            .iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then(kind_rank(b.0).cmp(&kind_rank(a.0))))
+            .expect("held");
+        let cert = held
+            .iter()
+            .find(|h| h.0 == kind && h.1 == view)
+            .expect("chosen")
+            .2
+            .clone();
+        let entered = enter(kind, view, t8);
+        let v_m = current.min(entered);
+        let report = t8_report(member, v_m, kind, cert);
+        json!({
+            "case": name,
+            "held": held
+                .iter()
+                .map(|h| json!({"cert_kind": h.0, "view": h.1, "enter": enter(h.0, h.1, t8)}))
+                .collect::<Vec<_>>(),
+            "current_view": current,
+            "chosen": {"cert_kind": kind, "view": view, "enter": entered},
+            "v_m": v_m,
+            "floor_if_highest": vat(entered, t8, true),
+            "highest_view_choice": {
+                "cert_kind": by_view.0,
+                "view": by_view.1,
+                "enter": enter(by_view.0, by_view.1, t8),
+                "floor_if_highest": vat(enter(by_view.0, by_view.1, t8), t8, true),
+            },
+            "report": report_json_under(&keys, &report, nonce, body_cap, t8),
+        })
+    };
+    let tc40_bytes = tc40_ssz.clone();
+    let responder_vectors = vec![
+        responder(
+            "max_enter_is_not_max_view",
+            1,
+            &[(KIND_TC, 40, &tc40_bytes), (KIND_QC_VOTE, 41, &qc41_ssz)],
+            48,
+        ),
+        responder(
+            "same_view_qc_and_tc",
+            1,
+            &[(KIND_QC_VOTE, 40, &qc40), (KIND_TC, 40, &tc40_bytes)],
+            48,
+        ),
+        responder(
+            "enter_tie_goes_to_the_higher_view",
+            1,
+            &[(KIND_TC, 40, &tc40_bytes), (KIND_QC_VOTE, 47, &qc47_ssz)],
+            48,
+        ),
+    ];
+
+    // ViewAfterTimeout tables.
+    let standard_10_4: [(u64, u64, u64, bool, u64); 16] = [
+        (8, 8, 0, false, 9),
+        (8, 8, 0, true, 16),
+        (9, 8, 0, true, 16),
+        (15, 8, 0, true, 16),
+        (16, 8, 0, true, 24),
+        (7, 8, 0, true, 8),
+        (0, 8, 0, true, 8),
+        (5, 1, 0, true, 6),
+        (5, 0, 0, true, 6),
+        (8, 8, 10, true, 11),
+        (10, 8, 10, true, 11),
+        (11, 8, 10, true, 16),
+        (17, 8, 10, true, 21),
+        (100, 32, 0, true, 128),
+        (u64::MAX - 1, 8, 0, true, u64::MAX),
+        (u64::MAX - 3, 8, 0, true, u64::MAX - 2),
+    ];
+    for &(t, tenure, epoch_length, rotate, want) in &standard_10_4 {
+        assert_eq!(vat(t, Rules { tenure, epoch_length }, rotate), want, "10.4 tuple {t}");
+    }
+    let table = |rules: Rules, views: &mut dyn Iterator<Item = u64>| {
+        views.map(|t| json!([t, vat(t, rules, true)])).collect::<Vec<_>>()
+    };
+    let t8_views: Vec<u64> = (1..=17).chain(38..=49).chain(190..=210).collect();
 
     // ---------------- V14-2: ProposalV2 ----------------
     let view = 12u64;
@@ -1091,7 +1312,7 @@ fn main() {
     };
 
     let out: Value = json!({
-        "schema": "n42-v14-draft-vectors-3",
+        "schema": "n42-v14-draft-vectors-4",
         "generator": "cargo run -p n42-h2-wire --example v14_vectors",
         "chain_id": id.chain_id,
         "genesis_hash": hx(id.genesis_hash),
@@ -1113,10 +1334,10 @@ fn main() {
             "refuse_wrong_nonce": {
                 "response_body": hx(accept_qc.encode()),
                 "checked_against_nonce": hx(wrong_nonce),
-                "result": match check_report(&keys, &accept_qc.encode(), wrong_nonce, body_cap) {
-                    Ok(view) => json!({"accept": true, "cert_view": view}),
-                    Err(reason) => json!({"accept": false, "reason": reason}),
-                },
+                "result": result_json(
+                    check_report(&keys, &accept_qc.encode(), wrong_nonce, body_cap, TENURE_1),
+                    TENURE_1,
+                ),
             },
             "refuse_other_member": report_json(&keys, &other_member, nonce, body_cap),
             "refuse_swapped_cert": report_json(&keys, &swapped, nonce, body_cap),
@@ -1141,11 +1362,37 @@ fn main() {
             "refuse_jc_bad_aggregate": report_json(&keys, &jc_bad_agg, nonce, body_cap),
             "refuse_jc_views_not_ascending": report_json(&keys, &jc_views_descending, nonce, body_cap),
             "refuse_jc_empty_group": report_json(&keys, &jc_empty_group, nonce, body_cap),
+            "refuse_jc_view_0": report_json(&keys, &jc_view_0, nonce, body_cap),
+            "refuse_jc_signer_not_a_member": report_json(&keys, &jc_non_member, nonce, body_cap),
             "refuse_version_2": raw_json(&keys, &version2, nonce, body_cap),
             "refuse_truncated": raw_json(&keys, &truncated, nonce, body_cap),
             "refuse_trailing_byte": raw_json(&keys, &trailing, nonce, body_cap),
             "refuse_over_cap": raw_json(&keys, &over_cap, nonce, body_cap),
             "refuse_bitmap_padding_bit": raw_json(&keys, &padding_bit, nonce, body_cap),
+        },
+        "item1_view_report_tenure8": {
+            "leader_tenure": t8.tenure,
+            "epoch_length": t8.epoch_length,
+            "rotate_on_timeout_view": 0,
+            "nonce": hx(nonce),
+            "accept_tc_rotated": report_json_under(&keys, &t8_accept_tc, nonce, body_cap, t8),
+            "refuse_tc_rotated_bound": report_json_under(&keys, &t8_refuse_tc, nonce, body_cap, t8),
+            "refuse_qc_not_rotated": report_json_under(&keys, &t8_refuse_qc, nonce, body_cap, t8),
+            "accept_tc_epoch_clamp": report_json_under(&keys, &t8_accept_clamp, nonce, body_cap, t8),
+            "refuse_tc_epoch_clamp_bound": report_json_under(&keys, &t8_refuse_clamp, nonce, body_cap, t8),
+            "accept_jc_mid_window": report_json_under(&keys, &t8_accept_jc_mid, nonce, body_cap, t8),
+            "refuse_jc_mid_window_bound": report_json_under(&keys, &t8_refuse_jc_mid, nonce, body_cap, t8),
+            "responder": responder_vectors,
+        },
+        "view_after_timeout": {
+            "rule": "sync standard 10.4: t + 1 when rotation is off or tenure <= 1; else the next tenure window start ((t / T) + 1) * T, clamped to the first epoch boundary b > t ((b - 1) % E == 0) when E > 0, t >= 1 and b is below the window start; an overflowing window start gives t + 1; defined for 1 <= t < 2^64 - 1 (VAT(2^64 - 1) = 2^64 - 1)",
+            "fields": ["tc_view", "tenure", "epoch_length", "rotate", "view_after_timeout"],
+            "standard_10_4": standard_10_4
+                .iter()
+                .map(|v| json!([v.0, v.1, v.2, v.3, v.4]))
+                .collect::<Vec<_>>(),
+            "tenure8_epoch200": table(t8, &mut t8_views.iter().copied()),
+            "tenure1": table(TENURE_1, &mut (1..=10)),
         },
         "item2_proposal_v2": {
             "view": view,

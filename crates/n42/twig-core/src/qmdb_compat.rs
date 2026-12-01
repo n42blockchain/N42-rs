@@ -23,9 +23,11 @@ const PORTABLE_SNAPSHOT_HEADER_SIZE: usize = 8 + 8 + 32 + 8 + 32 + 32 + 8 + 8;
 const PORTABLE_SNAPSHOT_ENTRY_SIZE: usize = 8 + 1 + 32 + 4;
 const MAX_PORTABLE_VALUE_SIZE: usize = 16 << 20;
 
+mod portable_stream;
 mod portable_v2;
 #[cfg(test)]
 mod cp1_vectors;
+pub use portable_stream::{import_portable_stream, remove_entry_files, PortableStreamImport, PortableStreamStats};
 pub use portable_v2::{
     PortableFormat, QmdbPortableTree, PORTABLE_KIND_DEAD, PORTABLE_KIND_DEAD_TWIG, PORTABLE_KIND_LIVE,
     PORTABLE_KIND_TOMBSTONE, PORTABLE_SNAPSHOT_MAGIC_V2,

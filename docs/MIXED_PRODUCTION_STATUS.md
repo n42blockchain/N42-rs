@@ -644,6 +644,47 @@ failed with all 100,000 gas used: under EIP-8037 a contract creation needs far m
 Nick's transaction, so the EIP-7997 factory cannot be deployed keylessly on Profile 1. Merged n42-rs's gate
 into main after this round.
 
+## Constructor-written slots in the QMDB write set (2026-11-30) -- rs CLOSED
+
+Trigger: gov5's replay-v2 dropped slots a constructor stored in a contract's creation tx from the QMDB write set
+(it wrote plain state per tx and read its own write back as the pre-block value; 14 slots in 4 contracts, roots
+wrong from block 7.71M; gov5 re-replays behind a mandatory plain-vs-QMDB scan gate). gov5's node paths use a
+no-op writer per tx. n42-58 asked each client to prove its write set.
+
+n42-rs: no such path. Every path turns the execution bundle straight into QMDB ops (`crates/n42/qmdb-reth/src/changes.rs`,
+`changes_from_bundle` / `encode_account_pieces`): each slot of `BundleAccount.storage` from its present value, zero as
+a delete, nothing filtered on the original value, nothing read back. Pinned by
+`crates/n42/engine-types/src/parallel_build/tests/constructor_slots.rs` (main `fb8f89e13`, approved by n42-58):
+real EVM execution and bytecode, Prague and Osaka, constructor-only / rewrite plus new slot / zeroed in the same
+block, on the stock import, the leader's executor and evm2 batches, and the follower import; ops equal on every
+path, a zeroed slot never stored as zero, leaves and proofs equal to the plain state, and the root equal to one
+built through `twig_core::qmdb_compat` alone. Mutations (skip a new account's storage; skip slots whose original
+value is zero) make it fail.
+
+Side finding (safe): when leading batches credit the future contract address and the serial tail then creates the
+contract, the graft fold refuses (`FoldRefused::SerialStorage`, `crates/n42/engine-types/src/graft_fold.rs:274`) and
+the block falls back to the serial path on the leader (`finish_or_rebuild`) and the follower. The test pins the
+refusal. Not run end to end: the `N42_OUTPUT_SHARDS` leader path (read: no drop) and `BasicBlockBuilder::finish`
+itself (same executor and ops call). The cross-client devnet part runs in the CP1 snapshot-join devnet with n42-26
+(a deploy with constructor SSTOREs, a rewrite and a zeroing, checked by `eth_getStorageAt` on both clients).
+
+## Decisions of 2026-11-30 (n42-58, under the owner's delegation "等我决定的你来仔细评估决定")
+
+- **v1.4 ADOPTED** at `docs/v14-spec-draft` `20dc9b60f` (V14-1 signed view reports, V14-2 signed justify, V14-3
+  failed-aggregate cache, the AM43 erratum), conditional on gov5's vector re-check; any mismatch sends it back to
+  draft. n42-26 re-checked the vectors with no mismatch (`test/v14-draft-vectors` `24774b6`). Implementation:
+  V14-1 and V14-3 now (Profile 1); V14-2 waits for Profile 2. v1.4 is not part of the testnet cutover: the testnet
+  launches on the v1.3.1 trio, and v1.4 follows as an upgrade after its own mixed round.
+- **Testnet** (`docs/TESTNET_V13_UPGRADE.md` section 6):
+  - O-3: chain id 1144 and the 1.2 layout, with the public RPC and explorer on a gov5 follower.
+  - O-5: the old chain's archive is kept at least 90 days, then reviewed.
+  - O-2: T0 is a working day at least 3 days after the hosts (O-1) are delivered, outside any performance window,
+    proposed by n42-rs and confirmed by n42-58.
+  - O-7: conditional GO for the cutover once O-1, the runbook cleanup, phase K and every pre-T0 check are done.
+- **v1.5 item 1** (legacy fresh-datadir floor) is deferred to the v1.5 design, with no change to legacy chains now.
+- **CP1** (`docs/cp1-checkpoint-start`): the Profile-1 checkpoint start for the replay-data mixed round is drafted,
+  ruled and under cross-client review. rs is implementing a streaming v2 import (`feat/cp1-streaming-import`).
+
 ## tr1 / tr1c -- testnet runbook rehearsal on the deploy trio (2026-11-30, PASSED)
 
 The runbook (`docs/TESTNET_V13_UPGRADE.md`) run verbatim on the binaries that deploy: gov5 `9d2c521a`

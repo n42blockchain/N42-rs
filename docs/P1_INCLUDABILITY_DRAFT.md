@@ -137,7 +137,7 @@ Why this order: stage 0 is what every client does before it has a sender (gov5 r
 `internal/deferred_includable.go:139-177`; n42-26 decodes and checks chain ids first, `el/deferred.rs:271-292`;
 rs decodes at conversion and recovers before `check_includable`). Within stage 1 the fee checks follow
 evm2's and gov5's `CheckEip1559TxGasFeeCap` (tip, then base fee), and the gas checks evm2's `prepare` order
-(intrinsic, floor, cap). rs's `fault_order` (`bin/n42/src/follower_import.rs:1180-1194`) is the model for a total
+(intrinsic, floor, cap). rs's `fault_order` (`bin/n42/src/follower_import.rs:1189-1191`) is the model for a total
 order; the order above changes rs in three places (section 14.1).
 
 O1 (open): rs's and n42-26's executors accept a pre-EIP-155 legacy transaction (evm2 `legacy.rs:40`,

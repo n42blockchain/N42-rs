@@ -54,11 +54,8 @@ const IMPORT_ACCEPTS: &[&str] = &[
     "refuse_balance_two_transactions_one_wei_short",
     "refuse_fund_then_spend_partial",
     "refuse_balance_sum_overflow",
-    // Split against gov5: evm2 sums the up-front cost with saturation
-    // (`ethereum/eip1559.rs:79`), so value 2^256-1 plus gas passes the
-    // balance check of a 2^256-1 balance (`ethereum/mod.rs:453`); geth and
-    // gov5 refuse the transaction.
-    "refuse_balance_value_overflow",
+    // `refuse_balance_value_overflow` is refused since the evm2 up-front
+    // cost repair (an overflowing cost is an invalid transaction).
 ];
 
 fn hex_bytes(value: &Value) -> Bytes {

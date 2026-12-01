@@ -76,6 +76,10 @@ pub struct HotStuffConsensus<ChainSpec> {
     /// chain runs profile 1 ([`chain_header_rules`]); the default checks
     /// nothing more than before.
     header_rules: Box<HeaderRules>,
+    /// The chain's `hotstuff` block on a profile-1 genesis: the source of the
+    /// reward list every block must pay ([`Self::check_profile1_rewards`]).
+    /// `None` off profile 1, where the rewards are not checked here.
+    profile1_rewards: Option<Arc<n42_qmdb_reth::HotStuffGenesisConfig>>,
 }
 
 /// The header rules of the chain `genesis` describes: profile 1's on a
@@ -152,6 +156,20 @@ pub enum CommitteePoolSetupError {
     MissingOnProfile1,
 }
 
+/// A profile-1 block whose withdrawals are not the rewards its header
+/// implies ([`HotStuffConsensus`]'s body check): refused at import, as gov5
+/// refuses it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("profile 1: block {number} pays rewards {got:?}, the header implies {expected:?}")]
+pub struct Profile1RewardsMismatch {
+    /// The block number.
+    pub number: u64,
+    /// The rewards the body pays: (recipient, wei), in order.
+    pub got: Vec<(Address, U256)>,
+    /// The rewards the header implies: (recipient, wei), in order.
+    pub expected: Vec<(Address, U256)>,
+}
+
 /// Whether `genesis` declares a committee pool that must be in force: a
 /// profile-1 genesis always does (A19), any other one when its raw
 /// `hotstuff.committeePool.enabled` is `true`. Read from the raw JSON so a
@@ -200,12 +218,20 @@ impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
     pub fn new(chain_spec: Arc<ChainSpec>) -> Result<Self, CommitteePoolSetupError> {
         let committee = genesis_committee_pool(chain_spec.genesis())?.map(Arc::new);
         let header_rules = chain_header_rules(chain_spec.as_ref());
+        let profile1_rewards = if reth_chainspec::qmdb::is_profile1(chain_spec.genesis()) {
+            let config = n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(chain_spec.genesis())
+                .map_err(|e| CommitteePoolSetupError::Config(e.to_string()))?;
+            Some(Arc::new(config))
+        } else {
+            None
+        };
         Ok(Self {
             ethereum: EthBeaconConsensus::new(chain_spec.clone()),
             chain_spec,
             signer: RwLock::new(None),
             committee,
             header_rules: Box::new(header_rules),
+            profile1_rewards,
         })
     }
 
@@ -263,7 +289,35 @@ impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
             signer: RwLock::new(None),
             committee: self.committee.clone(),
             header_rules: Box::new(rules),
+            profile1_rewards: self.profile1_rewards.clone(),
         }
+    }
+
+    /// Profile 1: the block's withdrawals must be exactly the rewards the
+    /// header implies, as the leader pays them
+    /// ([`n42_qmdb_reth::HotStuffGenesisConfig::block_rewards`] of the
+    /// header's beneficiary) and as gov5 derives them for import
+    /// (`Profile1HeaderRewards`): `devBlockReward` to the coinbase, then the
+    /// same amount to `devFaucetAddress` when set and non-zero; nothing when
+    /// the reward is zero. Recipients, amounts, count and order are compared
+    /// as gov5 commits them (address and wei; the withdrawal index fields are
+    /// not part of the commitment). Matching `withdrawalsRoot` alone is not
+    /// enough: the root commits to whatever list the leader chose. Nothing
+    /// off profile 1.
+    fn check_profile1_rewards(
+        &self,
+        body: &EthBlockBody,
+        header: &SealedHeader<Header>,
+    ) -> Result<(), ConsensusError> {
+        let Some(config) = self.profile1_rewards.as_ref() else {
+            return Ok(());
+        };
+        let expected = config.block_rewards(header.beneficiary);
+        let got = body.withdrawals.as_ref().map(|w| withdrawals_to_rewards(w.as_slice())).unwrap_or_default();
+        if got != expected {
+            return Err(ConsensusError::other(Profile1RewardsMismatch { number: header.number, got, expected }));
+        }
+        Ok(())
     }
 
     /// The committee pool the chain runs, if any.
@@ -710,7 +764,7 @@ where
             (None, Some(_)) => return Err(ConsensusError::WithdrawalsRootUnexpected),
             (None, None) => {}
         }
-        Ok(())
+        self.check_profile1_rewards(body, header)
     }
 
     fn validate_block_pre_execution(&self, block: &SealedBlock<EthBlock>) -> Result<(), ConsensusError> {
@@ -2221,4 +2275,111 @@ mod tests {
             assert_eq!(root, B256::from_slice(&hex(&row["receiptsRoot"])), "{}", row["name"]);
         }
     }
+
+    /// The profile-1 genesis of the tests above, with a pool that builds:
+    /// `devBlockReward` 1 ETH, a non-zero `devFaucetAddress`.
+    fn profile1_rewards_consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
+        hotstuff_consensus_for(profile1_genesis_with_pool(Some(
+            serde_json::json!({"seedHex": SEED, "poolSize": 64, "committeeSize": 8}),
+        )))
+        .expect("a profile-1 consensus")
+    }
+
+    const P1_COINBASE: Address = Address::repeat_byte(0xc0);
+
+    /// The rewards a profile-1 block with coinbase `P1_COINBASE` must pay.
+    fn p1_due() -> Vec<Withdrawal> {
+        let c = profile1_rewards_consensus();
+        let config = c.profile1_rewards.as_ref().expect("profile 1");
+        n42_h2_consensus::rewards_to_withdrawals(&config.block_rewards(P1_COINBASE)).expect("whole gwei")
+    }
+
+    /// A block with coinbase `P1_COINBASE` paying `withdrawals`, whose
+    /// `withdrawalsRoot` commits to exactly that list: only the reward rule
+    /// can refuse it.
+    fn p1_block(withdrawals: Vec<Withdrawal>) -> SealedBlock<EthBlock> {
+        let header = Header {
+            number: 7,
+            timestamp: 1_700_000_000,
+            beneficiary: P1_COINBASE,
+            transactions_root: EMPTY_ROOT_HASH,
+            withdrawals_root: Some(gov5_rewards_root(withdrawals_to_rewards(&withdrawals))),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            ..Default::default()
+        };
+        let body = EthBlockBody { transactions: vec![], ommers: vec![], withdrawals: Some(Withdrawals::new(withdrawals)) };
+        block_of(header, body)
+    }
+
+    fn assert_p1_refused(withdrawals: Vec<Withdrawal>, case: &str) {
+        let c = profile1_rewards_consensus();
+        let err = c.validate_block_pre_execution(&p1_block(withdrawals)).expect_err(case);
+        let mismatch = other_err::<Profile1RewardsMismatch>(&err).unwrap_or_else(|| panic!("{case}: {err}"));
+        assert_eq!(mismatch.expected, withdrawals_to_rewards(&p1_due()), "{case}");
+    }
+
+    #[test]
+    fn p1_rewards_the_header_implies_import() {
+        let due = p1_due();
+        assert_eq!(due.len(), 2, "coinbase and faucet");
+        assert_eq!(due[0].address, P1_COINBASE);
+        assert_eq!(due[0].amount, 1_000_000_000, "1 ETH in gwei");
+        let c = profile1_rewards_consensus();
+        c.validate_block_pre_execution(&p1_block(due)).expect("the rewards the header implies");
+    }
+
+    #[test]
+    fn p1_rewards_to_a_wrong_recipient_are_refused() {
+        let mut w = p1_due();
+        w[0].address = Address::repeat_byte(0xbd);
+        assert_p1_refused(w, "wrong recipient");
+    }
+
+    #[test]
+    fn p1_rewards_of_a_wrong_amount_are_refused() {
+        let mut w = p1_due();
+        w[1].amount += 1;
+        assert_p1_refused(w, "wrong amount");
+    }
+
+    #[test]
+    fn p1_rewards_missing_an_entry_are_refused() {
+        let mut w = p1_due();
+        w.pop();
+        assert_p1_refused(w, "missing entry");
+    }
+
+    #[test]
+    fn p1_rewards_with_an_extra_entry_are_refused() {
+        let mut w = p1_due();
+        let extra = Withdrawal { index: 2, validator_index: 2, address: Address::repeat_byte(0xee), amount: 1 };
+        w.push(extra);
+        assert_p1_refused(w, "extra entry");
+    }
+
+    #[test]
+    fn p1_rewards_in_swapped_order_are_refused() {
+        let mut w = p1_due();
+        w.swap(0, 1);
+        assert_p1_refused(w, "swapped order");
+    }
+
+    #[test]
+    fn p1_no_rewards_where_they_are_due_are_refused() {
+        assert_p1_refused(Vec::new(), "empty where rewards are due");
+    }
+
+    /// Off profile 1 the body's withdrawals are only bound to the root.
+    #[test]
+    fn off_profile1_the_rewards_rule_does_not_apply() {
+        let c = consensus();
+        assert!(c.profile1_rewards.is_none());
+        let withdrawals = vec![Withdrawal { index: 0, validator_index: 0, address: Address::repeat_byte(9), amount: 5 }];
+        let mut header = good_header(5, TS_SHANGHAI);
+        let body = EthBlockBody { transactions: vec![], ommers: vec![], withdrawals: Some(Withdrawals::new(withdrawals)) };
+        header.withdrawals_root = body.calculate_withdrawals_root();
+        assert!(c.validate_body_against_header(&body, &sealed(header)).is_ok());
+    }
+
 }

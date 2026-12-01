@@ -185,3 +185,31 @@ fn profile1_keeps_the_split_settlement_tags() {
     after.set_settlement_tags(SettlementTags::Legacy);
     assert_eq!(after.settlement_tags(), SettlementTags::Split);
 }
+
+/// `vote_gate_executed` (docs/P1_INCLUDABILITY_DRAFT.md 3.1): a VALID
+/// import on profile 1 becomes `BlockImported` only when the execution
+/// layer's includability verdict passed; a refusal, or no verdict, is
+/// `BlockNotIncludable` (import evidence, no Round-1 vote). Off profile 1
+/// the verdict is not asked.
+#[tokio::test]
+async fn a_valid_import_votes_only_with_a_passed_includability_verdict() {
+    for (rules, verdict, includable) in [
+        (VoteRules::PROFILE1, Some(Ok(())), true),
+        (VoteRules::PROFILE1, Some(Err("sender_code: transaction 0".to_owned())), false),
+        (VoteRules::PROFILE1, None, false),
+        (VoteRules::TODAY, None, true),
+    ] {
+        let el = MockExecutionLayer::with_behaviour(MockBehaviour { includability: verdict.clone(), ..Default::default() });
+        let (mut driver, mut rx) = deferred_driver(&el);
+        driver.set_vote_rules(rules);
+        let block = &chain(1)[0];
+        let mut actions = vec![arrive(&mut driver, block).await];
+        if matches!(actions[0], DriverAction::Ignored) {
+            let report = next_report(&mut rx).await;
+            actions = driver.finish_execute(report).await;
+        }
+        let imported = actions.iter().any(|a| matches!(a, DriverAction::Consensus(e) if matches!(e.as_ref(), ConsensusEvent::BlockImported(h) if *h == block.hash)));
+        let refused = actions.iter().any(|a| matches!(a, DriverAction::Consensus(e) if matches!(e.as_ref(), ConsensusEvent::BlockNotIncludable(h) if *h == block.hash)));
+        assert_eq!((imported, refused), (includable, !includable), "{rules:?} {verdict:?}: {actions:?}");
+    }
+}

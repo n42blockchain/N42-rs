@@ -290,6 +290,11 @@ refused by the checks below. A no-reply never counts toward W0.
   the view it is in); the requester uses only `enter(cert)` for N0.
 - answers a peer at most once per second (default); excess requests get no reply. Phase 7 cannot verify as a vote,
   commit, timeout or proposal, so a report has no safety meaning for the responder.
+- **Serve load (n42-90, 2026-12-01).** The per-peer limit bounds a server's work to (connected peers) x 1 report per
+  second, one BLS signature each. A server **MUST NOT** add a global limit that can starve committee members: a
+  stranger minting peer ids would then crowd out the one requester that matters, a restarting member collecting
+  2f+1 reports, and a cost limit would become a liveness hole. No membership proof and no wire change in v1.4; the
+  design for a limit, if one is ever needed, is the v1.5 item "View-report membership proof".
 
 **Requester** (a node with no AM35 vote/lock record, no E7a timeout view and no operator floor). A reply counts only
 if all hold:
@@ -1009,6 +1014,14 @@ Items the AM40 amendment must carry, collected from this draft:
 1. **Legacy fresh-datadir floor** (owner decision): on a legacy (non-Profile-1) genesis a journal-less validator may
    vote at floor 0 today (n42-26's fresh legacy datadir). That is the same double-vote risk as the round-3
    counterexample above (a key that voted at view V restarts below V). Out of scope for v1.4 by c3.
+2. **View-report membership proof** (gov5 and n42-rs converged, 2026-12-01; not in v1.4 by n42-90's decision). Only
+   if a global serve limit is ever needed: the requester appends `member index (u16) || BLS signature (96)` (+98
+   bytes) over `"n42/v14-vr-member/1" || chainId || genesis hash || requester libp2p peer id`. The domain is distinct
+   from every consensus prefix and from the direct-vote hello (`"n42/vote-hello/1"`). No nonce: Noise authenticates
+   the peer id, so only that key's holder can present the proof, which is therefore static per (member, peer id) and
+   cacheable on both sides. The server verifies it against the validator set current at serve time (a proof stops
+   counting when the member leaves the set), serves members from a reserved per-member budget and everyone else
+   from a global bucket.
 
 ---
 

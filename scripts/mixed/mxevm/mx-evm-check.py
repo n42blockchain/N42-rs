@@ -21,7 +21,9 @@ refused must have been refused. One line per rung follows the verdict line. Also
 every block holding a tx with designed gas figures, max(sum exec, sum state) (exact when the block holds only such txs,
 a lower bound otherwise; with --genesis on a deferred-execution chain read `depth` headers later), on every RPC; each
 packing group (LP) at most floor(block gas limit / 200M) per block and all included; the never-includable transfer (LT)
-without a receipt and with its EOA's nonce 0 on every RPC (differing admission answers are printed as a FINDING). With --genesis, the miner of every tx's block is mapped
+without a receipt and with its EOA's nonce 0 on every RPC (differing admission answers are printed as a FINDING).
+A --senders manifest (L7 / LS / LH) is covered by the same receipt, code (the 7702 delegations), balance and nonce
+comparisons; its held tx (LH-large's second transfer) must have no receipt on any RPC and its sender the recorded nonce. With --genesis, the miner of every tx's block is mapped
 to its member and client (--client, default 0:gov5,1:rs,2:rs,3:n42-26,4:n42-26) and printed; the check requires that
 every client proposed at least one block holding a creation tx of G1 or G2 (--coverage-only: just that, exit 0 when
 covered, 4 when a client is missing).
@@ -272,6 +274,23 @@ def main():
         ans = {("admitted" if e.get("admitted") else str(e.get("refused"))[:60]) for e in m.get("never", [])}
         if len(ans) > 1:
             gas_lines.append("FINDING (not a failure): the RPCs' admission answers to the never-includable transfer differ")
+
+    # held txs (--senders LH-large's second transfer): never includable while its sender's balance is under the worst
+    # case; on every RPC no receipt and the sender's nonce as recorded
+    for m in Ms:
+        for e in m.get("held", []):
+            rs_ = each("eth_getTransactionReceipt", [e["hash"]], lambda r_: r_ is not None)
+            ns_ = each("eth_getTransactionCount", [e["eoa"], at], q)
+            bad_u = [u for u, r_, n_ in zip(urls, rs_, ns_) if r_ is not False or n_ != e["nonce"]]
+            for u in bad_u:
+                design.append(f"held {e['hash']} on {u}: receipt {rs_[urls.index(u)]}, nonce {ns_[urls.index(u)]} "
+                              f"(designed none, {e['nonce']})")
+            gas_lines.append(f"held {e['hash'][:12]} ({e['why']}): {'not included, nonce ' + str(e['nonce']) + ' on every RPC' if not bad_u else 'BAD'}")
+        sd = m.get("senders")
+        if sd:
+            gas_lines.append(f"senders {m.get('tag')}: L7 coverage {sd.get('l7_coverage')}; LS blocks "
+                             f"{[(e['block_a'], e['block_b'], e['first_answer_b'][:30]) for e in sd.get('ls', [])]}; LH "
+                             f"{[(e['kind'], e.get('block_1'), e.get('block_2', 'held')) for e in sd.get('lh', [])]}")
 
     # logs over the round's range
     lo, hi = M["first_block"], M["last_block"]

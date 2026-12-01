@@ -235,6 +235,13 @@ exception to ruling 6.
    4-5 GB in 15-30 min, dump about 2-4 GB in 10-20 min, both from one frozen copy). Measure init time and peak
    RSS. Record the hollow-twig count from gov5's export log. Pass when the recomputed root equals
    `header(H+1).stateRoot` and the node follows the head.
+3. **Operator note: memory per account (rs `feat/cp1-streaming-import`).** The QMDB snapshot streams one twig at a
+   time; on a synthetic 40.96M-slot / 1.9 GB stream it took 17-26 s at about 694 MiB anonymous memory (key index,
+   per-slot offsets, the 256 MiB entry write buffer; about 1.5 GB is the estimate at 140M slots, not measured). The
+   dump check, however, reads one JSONL line per account and builds that account's storage map whole, so a single
+   contract with millions of slots needs memory in proportion to it (roughly 100-150 bytes per slot). Before a large
+   init, take the largest account's slot count from the exporter (gov5 reports it from its scan) and keep that much
+   headroom. The entry log needs about the snapshot's size of disk inside the datadir.
 
 ## 10. Rulings (n42-58, 2026-11-30) and what is open
 

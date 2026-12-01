@@ -5693,7 +5693,7 @@ mod includability_tests {
             EthereumBuilderConfig::new().with_gas_limit(gas_limit()),
             args,
             move |_| Box::new(listed) as BestTransactionsIter<NoopTransactionPool<Pooled>>,
-            Arc::new(crate::hotstuff_consensus::HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(spec)))),
+            Arc::new(crate::hotstuff_consensus::HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(spec))).expect("the genesis committee pool builds")),
             None,
             None,
             None,

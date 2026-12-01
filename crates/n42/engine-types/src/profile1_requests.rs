@@ -157,7 +157,7 @@ fn with_requests_hash(header: &n42_header::N42Header, hash: B256) -> SealedHeade
 #[test]
 fn a_block_that_produces_requests_is_valid_and_its_child_carries_their_hash() {
     let spec = chain();
-    let c = HotStuffConsensus::new(Arc::clone(&spec));
+    let c = HotStuffConsensus::new(Arc::clone(&spec)).expect("the genesis committee pool builds");
     let config = N42EvmConfig::new(Arc::clone(&spec));
     let chain_id = spec.chain().id();
     let genesis = SealedHeader::seal_slow(spec.genesis_header().clone());

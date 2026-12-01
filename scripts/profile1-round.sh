@@ -5,10 +5,9 @@
 # all-Rust smoke, or a subset beside another client's validators (the mixed
 # round of /data/blockchain/gov5-work/p1mixed/MIXED-ROUND-PLAN.md).
 #
-# DEVNET TEST KEYS ONLY. This script passes the BLS secret as a literal `--bls-key` and serves
-# `debug` on the HTTP API. Both are fine for derived devnet test keys and forbidden on the testnet:
-# launch testnet or mixed pre-T0 rounds with the runbook forms (docs/TESTNET_V13_UPGRADE.md, S10/S11:
-# `--bls-key-file`, no debug API, a clean environment).
+# DEVNET TEST KEYS ONLY. The keys are derived devnet test keys (0600 files, passed with
+# `--bls-key-file`), and test hooks such as P1_MEMBER_ENV exist. Launch testnet or mixed pre-T0
+# rounds with the runbook forms (docs/TESTNET_V13_UPGRADE.md, S10/S11).
 #
 #   scripts/profile1-round.sh init | up | status | headers <from> <to> | catchup <i> |
 #                             load <tx/s> <seconds> | load-genesis <out> | stop | down |

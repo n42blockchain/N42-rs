@@ -689,7 +689,7 @@ written; on Profile 1 the default has to be refusal.
 | Client | Allowed `N42_*` | Source |
 |---|---|---|
 | gov5 | `N42_SYNC_ANCHOR=enforce`, `N42_MDBX_SYNC=durable` | gov5 pin audit (above) |
-| n42-rs | pending: `devnet/rs-pin-cc2b119c3-forbidden-modes.md` | rs pin audit, in progress |
+| n42-rs | `N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split` (both the defaults); `N42_PROFILE` refused on P1 before it is applied; the binary's own memory defaults are set in-process and exempt (rule 3) | rs pin audit `devnet/rs-pin-cc2b119c3-forbidden-modes.md` (its check at the pin is a denylist too) |
 | n42-26 | pending | n42-26 pin audit, in progress |
 
 ### Until v1.4 is deployed

@@ -380,3 +380,83 @@ async fn a_journalled_block_the_layer_persisted_is_admitted_and_its_child_replay
     assert!(rig.svc.profile1_import_refusal(&early, Some(early_body.len())).is_some(), "B4 against the parent");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `rlp` (a four-item gov5 body) with its verifiers list payload replaced by
+/// `verifiers` and `slot5` appended as a fifth item when given.
+fn reshaped_body(rlp: &[u8], verifiers: &[u8], slot5: Option<&[u8]>) -> alloy_primitives::Bytes {
+    use alloy_rlp::{Decodable as _, Encodable as _};
+    let mut payload = rlp;
+    let outer = alloy_rlp::Header::decode(&mut payload).expect("a list");
+    assert!(outer.list);
+    let header = n42_h2_consensus::block_body::take_rlp_item(&mut payload).expect("header");
+    let txs = n42_h2_consensus::block_body::take_rlp_item(&mut payload).expect("txs");
+    let _ = n42_h2_consensus::block_body::take_rlp_item(&mut payload).expect("verifiers");
+    let rewards = n42_h2_consensus::block_body::take_rlp_item(&mut payload).expect("rewards");
+    let mut items = Vec::new();
+    items.extend_from_slice(header);
+    items.extend_from_slice(txs);
+    alloy_rlp::Header { list: true, payload_length: verifiers.len() }.encode(&mut items);
+    items.extend_from_slice(verifiers);
+    items.extend_from_slice(rewards);
+    if let Some(raw) = slot5 {
+        items.extend_from_slice(raw);
+    }
+    let mut out = Vec::new();
+    alloy_rlp::Header { list: true, payload_length: items.len() }.encode(&mut out);
+    out.extend_from_slice(&items);
+    out.into()
+}
+
+/// Stage H's body shape at the validator's intake (`body_verifiers`,
+/// `body_zkproof`, `docs/P1_INCLUDABILITY_DRAFT.md` 3.2): on profile 1 a
+/// body with a verifier entry, or with a fifth item (an explicit `0x80`
+/// included), is refused before it is kept or imported; the four-item body
+/// of the same block is taken. Every road decodes the same way
+/// (`Service::decode_body`).
+#[tokio::test]
+async fn profile1_intake_refuses_verifiers_and_a_fifth_item() {
+    let mut rig = node(4, 0, None).await;
+    let schedule = n42_h2_consensus::ProposerSchedule {
+        validators: rig
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| n42_h2_consensus::ValidatorInfo {
+                address: alloy_primitives::Address::with_last_byte(0x10 + i as u8),
+                bls_public_key: key.public_key(),
+                p2p_peer_id: None,
+            })
+            .collect(),
+        leader_tenure: 1,
+    };
+    let rules = n42_h2_consensus::HeaderRules::profile1(
+        P1_GAS_LIMIT,
+        n42_h2_consensus::PROFILE1_MAX_BLOCK_BYTES,
+        Some(schedule.clone()),
+    );
+    let (hash, _, body) = profile1_block(&rig, &schedule, None, 1, 1, 1_700_000_002);
+    let svc = rig.svc;
+    rig.svc = svc.with_header_profile(HeaderProfile::Gov5H2).with_header_rules(rules);
+    let bls = {
+        let mut out = Vec::new();
+        alloy_rlp::Encodable::encode(&alloy_primitives::Bytes::from(vec![0xa5u8; 48]), &mut out);
+        out
+    };
+    for (what, bad) in [
+        ("a well-formed verifier", reshaped_body(&body, &bls, None)),
+        ("a malformed verifier", reshaped_body(&body, &[0xb8, 0x40, 0x01], None)),
+        ("an explicit empty fifth item", reshaped_body(&body, &[], Some(&[0x80]))),
+        ("a non-empty fifth item", reshaped_body(&body, &[], Some(&[0x84, 1, 2, 3, 4]))),
+    ] {
+        let err = rig.svc.accept_body_once(bad.clone()).expect_err(what);
+        assert!(
+            matches!(err, n42_h2_consensus::BlockBodyError::Profile1Verifiers(_) | n42_h2_consensus::BlockBodyError::Profile1SlotFive),
+            "{what}: {err}"
+        );
+        assert!(rig.svc.decode_body(&bad).is_err(), "{what}: every road's decode refuses it");
+        assert!(!rig.svc.body_store.contains_key(&hash), "{what}: not kept");
+    }
+    let (got, _, fresh) = rig.svc.accept_body_once(body.clone()).expect("the four-item body");
+    assert_eq!((got, fresh), (hash, true));
+    rig.svc.decode_body(&body).expect("the four-item body decodes");
+}

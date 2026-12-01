@@ -733,19 +733,19 @@ async fn a_pulled_block_whose_qc_names_an_unknown_epoch_is_checked_by_its_parent
     // Epoch 2 (views 21..=30): neither the current epoch nor a staged one.
     let unknown = header_qc(&rig.svc, &keys, &quorum, 25, parent, B256::repeat_byte(0x77));
     let (_, header, _) = block_with_extra(1, parent, 30, unknown);
-    rig.svc.check_pulled_block(&header).expect("an unknown set leaves the QC unchecked");
+    rig.svc.check_pulled_block(&header, 0).expect("an unknown set leaves the QC unchecked");
 
     // A known view whose certificate is forged: refused as before.
     let forged = header_qc(&rig.svc, &keys, &quorum, 3, parent, B256::repeat_byte(0x77));
     let (_, header, _) = block_with_extra(1, parent, 4, forged);
-    assert!(rig.svc.check_pulled_block(&header).is_err(), "a known set still verifies the QC");
+    assert!(rig.svc.check_pulled_block(&header, 0).is_err(), "a known set still verifies the QC");
 
     // The parent link is checked either way.
     let unknown = header_qc(&rig.svc, &keys, &quorum, 25, parent, parent);
     let (_, header, _) = block_with_extra(2, B256::repeat_byte(0x09), 30, unknown);
     rig.svc.catch_up =
         Some(CatchUp { next: 2, prev_hash: Some(B256::repeat_byte(0x01)), ..CatchUp::new(PeerId::random(), 0, 4) });
-    assert!(rig.svc.check_pulled_block(&header).is_err(), "a block that does not extend the last one");
+    assert!(rig.svc.check_pulled_block(&header, 0).is_err(), "a block that does not extend the last one");
 }
 
 /// Audit 2026-10 B-1 and sync standard §3.4.6: a range server whose chain

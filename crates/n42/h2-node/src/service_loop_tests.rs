@@ -620,7 +620,7 @@ async fn a_leaders_headers_carry_its_last_committed_qc_once_it_has_one() {
         let wire = n42_h2_wire::h2_wire::decode_h2_qc(&extra.qc).expect("the embedded QC decodes");
         assert_eq!((wire.view, wire.block_hash), before, "the commit before this block");
         assert!(wire.view < extra.view);
-        svc.check_pulled_block(&header).expect("a cold node's range-pull check accepts it");
+        svc.check_pulled_block(&header, 0).expect("a cold node's range-pull check accepts it");
     }
     let held = svc.header_qc.lock().unwrap();
     assert_eq!(held.view, svc.engine().last_committed_qc().view);

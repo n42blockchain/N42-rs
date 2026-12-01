@@ -97,6 +97,9 @@ pub enum BlockGossipError {
     /// The rewards do not hash to the header's withdrawals root.
     #[error("block rewards root mismatch")]
     RewardsRootMismatch,
+    /// Profile 1's body shape (stage H): a verifier entry or a fifth item.
+    #[error("{0}")]
+    Profile1Body(String),
 }
 
 impl From<n42_h2_consensus::BlockBodyError> for BlockGossipError {
@@ -107,6 +110,7 @@ impl From<n42_h2_consensus::BlockBodyError> for BlockGossipError {
             E::HeaderProfile(profile, reason) => Self::HeaderProfile(profile, reason),
             E::InvalidRewards(reason) => Self::InvalidRewards(reason),
             E::RewardsRootMismatch => Self::RewardsRootMismatch,
+            error @ (E::Profile1Verifiers(_) | E::Profile1SlotFive) => Self::Profile1Body(error.to_string()),
         }
     }
 }
@@ -206,6 +210,11 @@ pub fn decode_block_rlp(
     encoded: &[u8],
     profile: HeaderProfile,
 ) -> Result<GossipBlock, BlockGossipError> {
+    // Profile 1 (stage H, `body_verifiers` / `body_zkproof`): no verifier
+    // entry and no fifth item, the decoder's own rule in this process.
+    if profile == HeaderProfile::Gov5H2 && n42_h2_consensus::profile1_body_rules() {
+        n42_h2_consensus::check_profile1_body_shape(encoded)?;
+    }
     let mut payload = encoded;
     let outer = RlpHeader::decode(&mut payload).map_err(|_| BlockGossipError::InvalidRlp)?;
     if !outer.list || outer.payload_length != payload.len() {

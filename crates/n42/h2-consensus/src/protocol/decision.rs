@@ -13,6 +13,8 @@ impl ConsensusEngine {
         let current_view = self.round_state.current_view();
 
         if decide.view < current_view {
+            // AM38 item 1 (v1.3.1 R4a): its CommitQC still raises the lock.
+            self.adopt_qc(&decide.commit_qc);
             tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
             return Ok(());
         }

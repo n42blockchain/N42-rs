@@ -289,6 +289,10 @@ compare the deployment with this reproduction:
    `debug_traceTransaction answered from block traces ... max_txs=...` (the trace cache is on).
 3. **Methods**: `../N42-26/scripts/verify-blockscout-rpc.sh <http> <ws>`; and
    `scripts/explorer-load.py --rpc <http> ws --ws <ws> --seconds 30`: newHeads must arrive once a block.
+   Blockscout v12 gzips the request body of `eth_getBlockReceipts`, `debug_*` and `trace_*`
+   (PR 14303) and cuts batches at 500 calls (PR 14319): `scripts/explorer-load.py --rpc <http>
+   gzip-check [--trace]` must print `ok` (the node decompresses gzip and deflate by default,
+   `--http.decompression`); `--gzip` and `--batch-chunk` give `run` the same request shape.
 4. **The hop** from the explorer host: 20 x `curl -s -o /dev/null -w '%{time_total}\n' -X POST -H
    'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' <http>`
    for the RTT, one large `eth_getBlockByNumber(n, true)` for the bandwidth; place them in section 5.

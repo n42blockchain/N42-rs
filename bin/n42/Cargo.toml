@@ -111,6 +111,8 @@ eyre.workspace = true
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 
 [dev-dependencies]
+flate2 = "1"
+reqwest.workspace = true
 backon.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 similar-asserts.workspace = true

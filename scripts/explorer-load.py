@@ -15,6 +15,7 @@ CPU (utime+stime from /proc) is sampled around the run when --pid is given.
   explorer-load.py --rpc URL run --from A --to B --fetchers blocks,receipts [--duration S]
   explorer-load.py --rpc URL dump --from A --to B --out FILE   # responses for a diff
   explorer-load.py --rpc URL ws --ws ws://HOST:PORT [--seconds S] # the realtime newHeads subscription
+  explorer-load.py --rpc URL gzip-check [--block N]             # gzip/deflate request bodies accepted?
 
 Fetchers and their defaults (Blockscout's documented env defaults; see the
 doc for the assumptions behind them):
@@ -35,6 +36,15 @@ the response size at M Mbit/s, after the response arrives, inside the
 measured latency): with Blockscout's fixed concurrency a fetcher's ceiling
 is conc * batch / (rtt + transfer + service), so a run with and without the
 hop tells a node-bound fetcher from a latency-bound one. Python stdlib only.
+
+Blockscout v12 compresses the request body of its heavy calls (PR 14303:
+eth_getBlockReceipts, debug_*, trace_*) with Content-Encoding: gzip, and
+cuts a batch into chunks of at most 500 calls (PR 14319). --gzip does the
+first for every subcommand (a batch is compressed when any of its calls is
+a heavy one); --batch-chunk N (default 500, 0 = off) does the second.
+gzip-check sends eth_getBlockReceipts and debug_traceBlockByNumber /
+trace_block plain, gzip and deflate, as a single call and as a batch, and
+fails unless every compressed answer equals the plain one.
 """
 
 import argparse
@@ -46,6 +56,7 @@ import statistics
 import sys
 import time
 import urllib.parse
+import zlib
 
 DEFAULTS = {
     "blocks": (10, 10),
@@ -61,6 +72,31 @@ DEFAULTS = {
 CALL_TRACER = {"tracer": "callTracer", "timeout": "60s"}
 BALANCE_OF = "0x70a08231"
 
+# Request options shared by every Rpc, set once in main() before the workers
+# fork: gzip the heavy calls (Blockscout PR 14303), chunk batches (PR 14319).
+GZIP_REQUESTS = False
+BATCH_CHUNK = 500
+HEAVY_PREFIXES = ("debug_", "trace_")
+HEAVY_METHODS = ("eth_getBlockReceipts",)
+
+
+def is_heavy(method):
+    return method in HEAVY_METHODS or method.startswith(HEAVY_PREFIXES)
+
+
+def encode_body(body, encoding):
+    """Compress a request body for Content-Encoding `encoding` (None = as is)."""
+    if encoding == "gzip":
+        return gzip_bytes(body)
+    if encoding == "deflate":  # HTTP's deflate is the zlib format (RFC 9110 8.4.1.2)
+        return zlib.compress(body)
+    return body  # identity, or a coding the caller sends uncompressed on purpose
+
+
+def gzip_bytes(body):
+    c = zlib.compressobj(wbits=31)  # gzip container, no timestamp: reproducible bytes
+    return c.compress(body) + c.flush()
+
 
 class Rpc:
     """Keep-alive JSON-RPC over http.client (one connection per worker)."""
@@ -74,13 +110,18 @@ class Rpc:
     def _connect(self):
         self.conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
 
-    def post(self, body):
-        """Send raw bytes; returns (status, raw response bytes)."""
+    def post(self, body, encoding=None):
+        """Send raw bytes, compressed for Content-Encoding `encoding` when one
+        is given; returns (status, raw response bytes)."""
+        headers = {"content-type": "application/json"}
+        if encoding:
+            body = encode_body(body, encoding)
+            headers["content-encoding"] = encoding
         for attempt in (0, 1):
             if self.conn is None:
                 self._connect()
             try:
-                self.conn.request("POST", self.path, body, {"content-type": "application/json"})
+                self.conn.request("POST", self.path, body, headers)
                 r = self.conn.getresponse()
                 return r.status, r.read()
             except (http.client.HTTPException, OSError):
@@ -94,10 +135,30 @@ class Rpc:
         """With parse=False an answer with no error and no null result is not
         decoded (its calls are counted as answered): the load generator then
         costs the bytes, not a JSON decode, so a fast node is not hidden
-        behind the client."""
-        body = json.dumps([{"jsonrpc": "2.0", "id": i, "method": m, "params": p}
+        behind the client.
+
+        A batch longer than BATCH_CHUNK goes out as several requests, one
+        after the other on this connection, as Blockscout v12 sends it; the
+        answers are joined (raw is the concatenation, status the first
+        failure). With GZIP_REQUESTS a chunk holding a heavy call is
+        gzip-compressed."""
+        chunk = BATCH_CHUNK if BATCH_CHUNK > 0 else len(calls) or 1
+        status, raws, outs = 200, [], []
+        for s in range(0, len(calls), chunk):
+            part = calls[s:s + chunk]
+            st, raw, out = self._batch_once(part, s, parse)
+            raws.append(raw)
+            if out is None:
+                return st, b"".join(raws), None
+            status = st
+            outs.extend(out)
+        return status, b"".join(raws), outs
+
+    def _batch_once(self, calls, first_id, parse):
+        body = json.dumps([{"jsonrpc": "2.0", "id": first_id + i, "method": m, "params": p}
                            for i, (m, p) in enumerate(calls)]).encode()
-        status, raw = self.post(body)
+        encoding = "gzip" if GZIP_REQUESTS and any(is_heavy(m) for m, _ in calls) else None
+        status, raw = self.post(body, encoding)
         if status != 200:
             return status, raw, None
         if not parse and b'"error"' not in raw and b'"result":null' not in raw:
@@ -391,6 +452,57 @@ def cmd_dump(o):
     print(f"wrote {o.out}")
 
 
+def parse_answer(status, raw):
+    """A 200 answer as JSON with a batch in id order; None for anything else."""
+    if status != 200:
+        return None
+    try:
+        out = json.loads(raw)
+    except ValueError:
+        return None
+    return sorted(out, key=lambda x: x.get("id", 0)) if isinstance(out, list) else out
+
+
+def cmd_gzip_check(o):
+    """Heavy calls with compressed request bodies, as Blockscout v12 sends
+    them: each must answer 200 with the same JSON as the plain request. A
+    bogus encoding must be refused (4xx), not parsed as JSON."""
+    rpc = Rpc(o.rpc)
+    n = o.block if o.block is not None else int(rpc.call("eth_blockNumber", []), 16)
+    calls = [("eth_getBlockReceipts", [hex(n)]),
+             ("debug_traceBlockByNumber", [hex(n), CALL_TRACER])]
+    if o.trace:
+        calls.append(("trace_block", [hex(n)]))
+    cases = [[c] for c in calls] + [calls]  # each call alone, then all as one batch
+    failed = 0
+    for case in cases:
+        body = json.dumps([{"jsonrpc": "2.0", "id": i, "method": m, "params": p}
+                           for i, (m, p) in enumerate(case)]).encode()
+        if len(case) == 1:  # a single call is sent as an object, not a one-element batch
+            body = json.dumps({"jsonrpc": "2.0", "id": 0, "method": case[0][0],
+                               "params": case[0][1]}).encode()
+        label = case[0][0] if len(case) == 1 else f"batch[{len(case)}]"
+        status, plain = rpc.post(body)
+        ref = parse_answer(status, plain)
+        print(f"{label:<28} plain    HTTP {status} {len(plain)} B")
+        if ref is None:
+            failed += 1
+            continue
+        for enc in ("gzip", "deflate"):
+            status, raw = rpc.post(body, enc)
+            same = parse_answer(status, raw) == ref
+            failed += not same
+            print(f"{label:<28} {enc:<8} HTTP {status} {len(raw)} B "
+                  f"{'same as plain' if same else 'DIFFERENT: ' + repr(raw[:200])}")
+    # Sent as is under a bogus coding: the server must refuse it, not parse it.
+    status, raw = rpc.post(body, "x-bogus")
+    ok = 400 <= status < 500
+    failed += not ok
+    print(f"{label:<28} x-bogus  HTTP {status} {'refused' if ok else 'NOT REFUSED'}")
+    print(f"block {n}: {'ok' if not failed else f'{failed} failed'}")
+    return 1 if failed else 0
+
+
 def cmd_ws(o):
     """Blockscout's realtime fetcher subscribes to newHeads over WebSocket:
     check the subscription is accepted and count the heads that arrive."""
@@ -456,6 +568,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rpc", required=True)
     ap.add_argument("--cache", default="/data/n42-build/explorer-rpc/cache")
+    ap.add_argument("--gzip", action="store_true",
+                    help="gzip the request body of eth_getBlockReceipts, debug_* and trace_* "
+                         "(Content-Encoding: gzip, Blockscout v12)")
+    ap.add_argument("--batch-chunk", type=int, default=500,
+                    help="send a batch longer than N as several requests (Blockscout v12: 500; 0 = off)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("prepare", "run", "dump"):
         p = sub.add_parser(name)
@@ -479,11 +596,17 @@ def main():
             p.add_argument("--out", required=True)
             p.add_argument("--sample-blocks", type=int, default=3)
             p.add_argument("--sample-calls", type=int, default=5)
+    p = sub.add_parser("gzip-check", help="check compressed request bodies on the heavy calls")
+    p.add_argument("--block", type=int, help="block to ask for (default: the head)")
+    p.add_argument("--trace", action="store_true", help="also trace_block (needs the trace namespace)")
     p = sub.add_parser("ws", help="check the newHeads subscription")
     p.add_argument("--ws", required=True, help="ws://host:port")
     p.add_argument("--seconds", type=float, default=10.0)
     o = ap.parse_args()
-    {"prepare": cmd_prepare, "run": cmd_run, "dump": cmd_dump, "ws": cmd_ws}[o.cmd](o)
+    global GZIP_REQUESTS, BATCH_CHUNK
+    GZIP_REQUESTS, BATCH_CHUNK = o.gzip, o.batch_chunk
+    return {"prepare": cmd_prepare, "run": cmd_run, "dump": cmd_dump, "ws": cmd_ws,
+            "gzip-check": cmd_gzip_check}[o.cmd](o)
 
 
 if __name__ == "__main__":

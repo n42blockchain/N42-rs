@@ -454,6 +454,13 @@ impl ConsensusEngine {
             });
         }
 
+        // AM38 item 1 (v1.3.1 R4a): the justify verified above raises the lock
+        // even when item 6 refuses the proposal below. Raising first changes
+        // no outcome of the safe-to-vote check: the lock only moves up to the
+        // justify, and `justify >= max(lock, justify)` holds exactly when
+        // `justify >= lock` did.
+        self.round_state.update_locked_qc(&proposal.justify_qc);
+
         // AM38 item 6: the header (when known here) was built after the
         // justify QC's view and claims no future view.
         if let Some(header_view) =
@@ -563,12 +570,25 @@ impl ConsensusEngine {
         if (self.signing_profile.is_gov5() && !self.vote_before_import)
             || self.vote_rules.round1_needs_check()
         {
-            self.pending_proposal = Some(super::state_machine::PendingProposal {
-                view,
-                block_hash: proposal.block_hash,
-                justify_block: proposal.justify_qc.block_hash,
-                justify_view: proposal.justify_qc.view,
-            });
+            // v1.3.1 R4d: the proposer's signature does not cover the justify,
+            // so a relayed repeat of the same proposal may carry another
+            // (genuine) QC. The first justify taken for this view's block
+            // stays; a repeat never overwrites it (it would withhold the vote).
+            let same_pending = self
+                .pending_proposal
+                .as_ref()
+                .is_some_and(|pending| pending.view == view && pending.block_hash == proposal.block_hash);
+            if same_pending {
+                tracing::debug!(target: "n42::cl::proposal", view, block_hash = %proposal.block_hash,
+                    justify_view = proposal.justify_qc.view, "a repeat of the pending proposal; its first justify is kept");
+            } else {
+                self.pending_proposal = Some(super::state_machine::PendingProposal {
+                    view,
+                    block_hash: proposal.block_hash,
+                    justify_block: proposal.justify_qc.block_hash,
+                    justify_view: proposal.justify_qc.view,
+                });
+            }
             if self.imported_blocks.contains(&proposal.block_hash) {
                 if !self.extends_justify(proposal.block_hash) {
                     return Ok(());
@@ -731,6 +751,11 @@ impl ConsensusEngine {
             .record_commit_vote(view, &lock)
             .inspect_err(|_| self.round_state.rollback_commit_vote(previous));
         let wrote = logged.is_ok();
+        if !wrote {
+            // The hold that released this vote is gone; retried before the
+            // next event (v1.3.1).
+            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::CommitVote(pqc.clone()));
+        }
         self.note_vote_log(logged)?;
         if wrote && self.vote_rules.commit_vote_needs_durable_block() {
             // AM35 E9 trigger T2 (fixed text, matched by the cross-client
@@ -799,6 +824,11 @@ impl ConsensusEngine {
             .vote_log
             .record_vote(view, &lock)
             .inspect_err(|_| self.round_state.rollback_vote(previous));
+        if logged.is_err() {
+            // A deferred vote's release event does not come again; retried
+            // before the next event (v1.3.1).
+            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::Round1Vote { view, block_hash });
+        }
         self.note_vote_log(logged)?;
 
         let leader = self.leader_index_for_view(view);
@@ -964,10 +994,54 @@ impl ConsensusEngine {
     /// client votes on a parent it cannot judge (audit 2026-10 A-2). The
     /// service records the parent of every block it imports or checks with a
     /// header, before the event that releases the vote.
+    /// AM44 item 3's extends clause: `block_hash` extends the lock's block
+    /// by hash links -- it is that block, its justify block is, or the lock's
+    /// block is a known ancestor (parents recorded by `remember_parent`).
+    /// Unknown ancestry is not an extension (the rank rule then decides);
+    /// heights are never used.
+    pub(super) fn extends_lock_block(&self, block_hash: B256, justify_block: B256) -> bool {
+        /// Bounds the walk; the parents map holds far fewer entries.
+        const MAX_ANCESTORS: usize = 1024;
+        let lock_block = self.round_state.locked_qc().block_hash;
+        if lock_block == B256::ZERO {
+            return false;
+        }
+        let mut cursor = block_hash;
+        for _ in 0..MAX_ANCESTORS {
+            if cursor == lock_block || (cursor == block_hash && justify_block == lock_block) {
+                return true;
+            }
+            match self.imported_parents.get(&cursor) {
+                Some(parent) if *parent != B256::ZERO => cursor = *parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };
+        // v1.3.1 R3 / AM44 item 3: the safe-to-vote rule is checked again
+        // when the deferred vote is cast, not only when the proposal arrived:
+        // the lock may have risen in between (a late QC adopted under AM38
+        // item 1). At cast time the vote stands if the justify still ranks
+        // (justify.view >= lock.view) or the block extends the lock's block
+        // by hash links (HotStuff's safeNode clause): the block's own
+        // PrepareQC arriving before its import moves the lock onto the very
+        // block being voted (gov5 vector v6_round2_gate). Every deferred
+        // Round-1 vote passes through here.
+        if pending.justify_view < self.round_state.locked_qc().view
+            && !self.extends_lock_block(block_hash, pending.justify_block)
+        {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, justify_view = pending.justify_view,
+                locked_view = self.round_state.locked_qc().view,
+                "deferred vote REFUSED: the justify QC is now below the lock (safe-to-vote re-check)"
+            );
+            return false;
+        }
         let justify_block = if pending.justify_block != B256::ZERO {
             pending.justify_block
         } else if self.vote_rules.genesis_justify_extends_genesis() && self.genesis_block != B256::ZERO {

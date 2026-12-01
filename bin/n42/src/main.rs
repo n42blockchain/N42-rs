@@ -63,6 +63,7 @@ impl reth_cli::chainspec::ChainSpecParser for N42HeaderChainSpecParser {
 /// `n42 init` on the node's own types ([`N42Node`]: `N42Header` storage), so
 /// the genesis header written is the one the node serves and hashes.
 fn profile1_init() -> eyre::Result<()> {
+    n42::rpc_defaults::init_rpc_server_defaults();
     let mut cli = Cli::<N42HeaderChainSpecParser, N42Args>::parse();
     let runner = reth_cli_runner::CliRunner::try_default_runtime()?;
     let _guards = cli.init_tracing(&runner, reth_tracing::Layers::new())?;
@@ -141,6 +142,9 @@ fn main() {
         p1_memory_set.extend(unsafe { n42_qmdb_reth::profile1_memory::set_env_defaults(defaults) });
         p1_memory_set.extend(std::env::var("MALLOC_CONF").ok().map(|conf| format!("MALLOC_CONF={conf}")));
     }
+    // The node's RPC flag defaults (gzip/deflate request bodies), before
+    // clap reads them.
+    n42::rpc_defaults::init_rpc_server_defaults();
     let mut cli = Cli::<N42ChainSpecParser, N42Args>::parse();
     if let Some(defaults) = &p1_memory
         && let Some(node) = cli.as_node_command_mut()

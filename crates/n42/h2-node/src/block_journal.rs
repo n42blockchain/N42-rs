@@ -27,6 +27,20 @@ use std::path::{Path, PathBuf};
 
 use alloy_primitives::B256;
 
+/// AM35 on profile 1 (v1.3.1 R4b): a voting validator needs a datadir, the
+/// journal's home. Without one there is nothing to make a block durable in,
+/// and a commit vote would be sent for a block this node keeps nowhere, so
+/// the start is refused instead of the old "durable with a warning" path.
+/// An observer casts no vote and may run without one; off profile 1 the
+/// datadir stays optional.
+pub fn require_datadir(profile1: bool, observer: bool, datadir: Option<&str>) -> Result<(), &'static str> {
+    if profile1 && !observer && datadir.is_none() {
+        return Err("profile 1: a validator needs --datadir (AM35: a commit vote waits for its block's synced copy \
+                    in <datadir>/block-journal, and the vote log keeps it from voting twice after a restart)");
+    }
+    Ok(())
+}
+
 /// The journal's directory under the validator's datadir.
 pub const JOURNAL_DIR: &str = "block-journal";
 
@@ -249,6 +263,19 @@ fn read_parent(path: &Path) -> Result<B256, JournalError> {
 
 #[cfg(test)]
 mod tests {
+    use super::require_datadir;
+
+    /// v1.3.1 R4b: a profile-1 validator without a datadir is refused; an
+    /// observer, or any node off profile 1, is not.
+    #[test]
+    fn a_profile1_validator_without_a_datadir_is_refused() {
+        let err = require_datadir(true, false, None).expect_err("refused");
+        assert!(err.contains("--datadir") && err.contains("AM35"), "{err}");
+        assert!(require_datadir(true, false, Some("/d")).is_ok());
+        assert!(require_datadir(true, true, None).is_ok(), "an observer casts no vote");
+        assert!(require_datadir(false, false, None).is_ok(), "off profile 1 the datadir stays optional");
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {

@@ -180,9 +180,10 @@ Expected results (all produced by the generator):
 - refuse, wrong nonce: the same reply checked against `keccak256("n42-v14-vector-other-nonce")`;
 - refuse, another member's signature: the preimage signed by sk_1, presented as m = 2;
 - refuse, swapped certificate: the reply with its cert replaced by a genuine QC at view 39 (signers {0,1,3}) under
-  m's original signature (the digest no longer matches);
+  m's original signature (the digest no longer matches). Full bytes: `item1_view_report.swapped_cert` (the reply as
+  received, the preimage a verifier builds from it, and m's original signature);
 - refuse, low certificate: m = 2 itself signs a report with the view-39 QC; the signature verifies but
-  39 < 41 − 1.
+  39 < 41 − 1. Full bytes: `item1_view_report.low_cert` (reply, signed preimage, signature).
 
 TC case (`item1_view_report.tc` in the JSON): member m = 1, same nonce, v_m = 41, cert_kind 3, a TC at view 40
 (signers {0,2,3}, bitmap `0x04000d`) whose HighQC is the view-39 QC above. The generator checks its 270 TC bytes
@@ -204,8 +205,8 @@ against the real codec by finding them inside an encoded NewView.
 
 1. Legacy (non-Profile-1) mode: STATUS 863-866 notes that rs and gov5 abstain on a fresh datadir in every mode,
    n42-26 only under Profile 1 (a fresh legacy datadir votes at floor 0). V14-1 proposes: every mode abstains
-   without a journal and uses V14-1 or the operator floor. Also unify the operator knob name (rs/gov5
-   `--consensus.vote-floor`, n42-26 `N42_CONSENSUS_VOTE_FLOOR`); proposal: the flag, with the variable as an alias.
+   without a journal and uses V14-1 or the operator floor. The knob name is SETTLED: `--consensus.vote-floor` in
+   all three clients (n42-26 adds it as an alias of its `N42_CONSENSUS_VOTE_FLOOR`, review 2026-11-30).
 2. RESOLVED (n42-58, 2026-11-30): a TC is accepted as the certificate, with the bound in rule 3.
 3. Should a member that is itself journal-less (still collecting) answer? Proposal: yes; it reports only
    certificates it verified, and it is one of the at most f faulty-equivalent replies at worst.
@@ -265,15 +266,16 @@ Leader: signs after its justify is final, which AM38 item 6 already requires (th
 justify it actually sends). Re-signing on a rebuild (AM38 item 6 "rebuild once per view") is a new signature over
 the new justify; the old one was never sent.
 
-Activation: **Profile 2 only.** The phase byte differs (6 instead of 1), so a v1.3 signature never verifies as V2
+Activation: **Profile 2 only.** V14-2 activates only with Profile 2; legacy (non-Profile-1) geneses are out of
+scope and keep the v1.3 proposal signature. The phase byte differs (6 instead of 1), so a v1.3 signature never verifies as V2
 and back. A v1.3 binary must refuse a Profile-2 genesis, so no chain mixes the two rules; a Profile-1 chain keeps
 phase 1 forever. n42-58 ruled that each client proves the refusal with a test:
 
 | Client | Test | Commit | Result |
 |---|---|---|---|
 | n42-rs | `n42-qmdb-reth` `profile1_digest::tests::a_profile_2_genesis_is_refused` | `6a3967dd1` on branch `test/am39-refuse-profile2` (from main `a328a0100`) | PASS (`cargo test -p n42-qmdb-reth --lib a_profile_2_genesis_is_refused`) |
-| gov5 | to add | | |
-| n42-26 | to add | | |
+| gov5 | open (review pending) | | |
+| n42-26 | proven by test; its codec and BLS also reproduce every vector of this draft | `8e4f285` on branch `test/v14-draft-vectors` | PASS (n42-26 review, 2026-11-30) |
 
 What the rs test shows: mxa1-am39 with `n42Profile` = 2 and `extraData` = the digest of its config under encoding
 version 2 is refused by the chain-spec parser and by the strict start-up check
@@ -385,10 +387,13 @@ at or below the node's lock may be dropped early, since AM44 item 2 never verifi
 never persisted, cleared on restart.
 
 What the cache does not do: it removes the cost of **replays** of one junk QC, not of fresh junk (each new random
-aggregate is a new key). Fresh junk is bounded by the peer, not the cache. Gossip outcome
-(ruled by n42-58, 2026-11-30, all three clients):
-- a message whose embedded QC fails its aggregate check against a **known, final** set is `Reject` (GossipSub P4
-  penalty on the peer that sent it); a req/resp reply with one counts against the peer the same way;
+aggregate is a new key). Fresh junk is bounded by the peer, not the cache. Rule
+(ruled by n42-58, 2026-11-30, amended by n42-26's review):
+- a node MUST never act on a QC whose aggregate check failed (no adoption, no vote, no view entry, no commit);
+- against a **known, final** set, the message carrying it SHOULD be `Reject` at gossip (GossipSub P4 penalty on
+  the peer that sent it); a req/resp reply with one counts against the peer the same way. n42-26 checks
+  aggregates only in the engine today (so it acts on nothing but does not penalise at gossip) and moves the
+  check to gossip validation in v1.5;
 - a QC that cannot be checked because its set is **unknown** (a future epoch, Profile 2) is `Ignore`, not
   `Reject`: the peer may be ahead, not faulty. This is the same line as rule 1 of "must NOT be cached".
 
@@ -426,7 +431,8 @@ client (count BLS calls):
 
 ### Open questions
 
-1. RESOLVED (n42-58, 2026-11-30): `Reject` against a known final set, `Ignore` against an unknown set (above).
+1. RESOLVED (n42-58, 2026-11-30; n42-26 review): never act on a failed QC (MUST); `Reject` against a known final
+   set (SHOULD), `Ignore` against an unknown set (above).
 2. Capacity: 4,096 is a guess sized for n ≤ 64 and a few views of junk; no measurement backs it.
 3. Should a TC's failure be cached under the same rule? Its aggregate is over the single message `base(4, tc.view)`,
    so the same key applies with that message; proposal: yes. Its embedded HighQC is a separate entry.

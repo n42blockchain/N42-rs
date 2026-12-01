@@ -958,7 +958,23 @@ fn main() {
                     {
                         let lookup: std::sync::Arc<dyn n42::snapshot_gate::ChainLookup> =
                             std::sync::Arc::new(n42::snapshot_gate::ProviderLookup(ctx.provider().clone()));
-                        let gate = n42::snapshot_gate::install(ctx.modules, lookup, qmdb_dir.as_deref())?;
+                        // A real header below H+1 rendered as reth's eth namespace does,
+                        // from the header store (reth's handler reads the block).
+                        let header_rpc: n42::snapshot_gate::HeaderRpc = {
+                            let eth = ctx.registry.eth_api().clone();
+                            let headers = ctx.provider().clone();
+                            std::sync::Arc::new(move |number| {
+                                use reth_rpc_eth_api::{EthApiTypes, RpcConvert};
+                                let sealed = reth_provider::HeaderProvider::sealed_header(&headers, number).ok()??;
+                                let header = eth.converter().convert_header(sealed, None).ok()?;
+                                serde_json::to_value(header).ok()
+                            })
+                        };
+                        let gate = n42::snapshot_gate::install(ctx.modules, lookup, qmdb_dir.as_deref(), header_rpc)?;
+                        // The validator asks it over the auth transport, so a peer's
+                        // range or by-hash request below the snapshot is answered as
+                        // for an unknown block.
+                        ctx.auth_module.merge_auth_methods(n42::snapshot_gate::lowest_available_module(gate.clone()))?;
                         if let Some(bounds) = gate.bounds() {
                             info!(target: "reth::cli", head = bounds.head, headers_from = bounds.headers_from,
                                 "snapshot-initialised node: no history below the snapshot (-32010)");

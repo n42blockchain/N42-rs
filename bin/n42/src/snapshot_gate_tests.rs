@@ -141,9 +141,13 @@ fn numbers_below_the_bound_of_each_kind_are_refused() {
         assert_refused(&check(&gate, "debug_getRawHeader", vec![hex(n)]).0, n);
     }
     for n in [HEADERS_FROM, H, H + 1] {
-        assert_eq!(check(&gate, "eth_getHeaderByNumber", vec![hex(n)]).0, Decision::Forward);
         assert_eq!(check(&gate, "debug_getRawHeader", vec![hex(n)]).0, Decision::Forward);
     }
+    // Real headers below H+1 are answered from the header store.
+    for n in [HEADERS_FROM, H] {
+        assert_eq!(check(&gate, "eth_getHeaderByNumber", vec![hex(n)]).0, Decision::Header(n));
+    }
+    assert_eq!(check(&gate, "eth_getHeaderByNumber", vec![hex(H + 1)]).0, Decision::Forward);
     // Blocks and receipts: from H+1 (H's own body is empty).
     for n in [1, HEADERS_FROM, H] {
         assert_refused(&check(&gate, "eth_getBlockByNumber", vec![hex(n), json!(false)]).0, n);
@@ -191,8 +195,8 @@ fn the_genesis_is_served_as_itself() {
 fn earliest_maps_to_the_bound_of_each_kind() {
     let gate = gate();
     let addr = json!("0x0000000000000000000000000000000000000001");
-    let cases: [(&str, Vec<Value>, usize, u64); 6] = [
-        ("eth_getHeaderByNumber", vec![json!("earliest")], 0, HEADERS_FROM),
+    // eth_getHeaderByNumber's earliest: in the header test below.
+    let cases: [(&str, Vec<Value>, usize, u64); 5] = [
         ("debug_getRawHeader", vec![json!("earliest")], 0, HEADERS_FROM),
         ("eth_getBlockByNumber", vec![json!("earliest"), json!(false)], 0, H + 1),
         ("eth_getBlockReceipts", vec![json!("earliest")], 0, H + 1),
@@ -372,6 +376,41 @@ fn the_bounds_of_a_real_snapshot_datadir() {
 fn assert_refused_at(gate: &SnapshotGate, n: u64) {
     let mut params = vec![hex(n)];
     assert!(matches!(gate.check("eth_getHeaderByNumber", &mut params), Decision::Refuse(_)));
+}
+
+/// The real headers between headersFrom and H have no body indices, so
+/// reth's `eth_getHeaderBy*` (which reads the block) answers null for them:
+/// the gate answers them from the header store, by number and by hash.
+#[tokio::test]
+async fn real_headers_below_the_snapshot_are_served_by_number_and_by_hash() {
+    let gate = gate();
+    for n in [HEADERS_FROM, HEADERS_FROM + 1, H - 1, H] {
+        assert_eq!(check(&gate, "eth_getHeaderByNumber", vec![hex(n)]).0, Decision::Header(n), "{n}");
+        assert_eq!(check(&gate, "eth_getHeaderByHash", vec![json!(real_hash(n))]).0, Decision::Header(n), "{n}");
+    }
+    // earliest is headersFrom, a real header.
+    let (decision, params) = check(&gate, "eth_getHeaderByNumber", vec![json!("earliest")]);
+    assert_eq!((decision, &params[0]), (Decision::Header(HEADERS_FROM), &hex(HEADERS_FROM)));
+    // Above H, genesis, dummies, unknown hashes: as before.
+    assert_eq!(check(&gate, "eth_getHeaderByHash", vec![json!(real_hash(H + 1))]).0, Decision::Forward);
+    assert_eq!(check(&gate, "eth_getHeaderByHash", vec![json!(real_hash(0))]).0, Decision::Forward);
+    assert_eq!(check(&gate, "eth_getHeaderByNumber", vec![json!("0x0")]).0, Decision::Forward);
+    assert_eq!(check(&gate, "eth_getHeaderByHash", vec![json!(B256::ZERO)]).0, Decision::Forward);
+    assert_refused(&check(&gate, "eth_getHeaderByNumber", vec![hex(HEADERS_FROM - 1)]).0, HEADERS_FROM - 1);
+
+    // Through the module: rendered by `header_rpc`, never by reth's handler.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inner = inner_methods(calls.clone());
+    let header_rpc: HeaderRpc = Arc::new(|n| Some(json!({ "number": hex(n), "hash": real_hash(n) })));
+    let gate = Arc::new(SnapshotGate::new(Arc::new(FakeChain::snapshot()), None).with_header_rpc(header_rpc));
+    let module = gated_module(gate, &inner);
+    let by_number: Value = module.call("eth_getHeaderByNumber", [hex(H - 7)]).await.unwrap();
+    assert_eq!(by_number, json!({"number": hex(H - 7), "hash": real_hash(H - 7)}));
+    let by_hash: Value = module.call("eth_getHeaderByHash", [real_hash(HEADERS_FROM)]).await.unwrap();
+    assert_eq!(by_hash, json!({"number": hex(HEADERS_FROM), "hash": real_hash(HEADERS_FROM)}));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let above: Value = module.call("eth_getHeaderByNumber", [hex(H + 1)]).await.unwrap();
+    assert_eq!(above, json!({"echo": [hex(H + 1)]}), "from H+1 reth's handler serves");
 }
 
 #[test]

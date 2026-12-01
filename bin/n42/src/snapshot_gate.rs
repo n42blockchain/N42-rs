@@ -114,6 +114,7 @@ pub type Rule = (&'static str, Kind, usize, Style);
 pub const RULES: &[Rule] = &[
     // Headers.
     ("eth_getHeaderByNumber", Kind::Header, 0, Style::Tag),
+    ("eth_getHeaderByHash", Kind::Header, 0, Style::Hash),
     ("debug_getRawHeader", Kind::Header, 0, Style::Id),
     // Blocks, receipts, traces.
     ("eth_getBlockByNumber", Kind::Block, 0, Style::Tag),
@@ -257,7 +258,15 @@ pub enum Decision {
     Null,
     /// Refuse it.
     Refuse(ErrorObjectOwned),
+    /// Answer with the stored header of this block, read directly: a real
+    /// header below H+1 has no body indices, and reth's `eth_getHeaderBy*`
+    /// reads the block, so it would answer `null`.
+    Header(u64),
 }
+
+/// A stored header as the eth namespace renders it, read from the header
+/// store alone (no body). `None` when not held.
+pub type HeaderRpc = Arc<dyn Fn(u64) -> Option<Value> + Send + Sync>;
 
 /// The gate of a node: its bounds (`None` on a genesis-synced node) and the
 /// chain it reads.
@@ -267,6 +276,8 @@ pub struct SnapshotGate {
     /// The hash of H+1 from the snapshot's anchor, for before the node holds
     /// that block.
     next_hash: Option<B256>,
+    /// Renders a stored header for `eth_getHeaderBy*` below H+1.
+    header_rpc: Option<HeaderRpc>,
 }
 
 impl std::fmt::Debug for SnapshotGate {
@@ -279,12 +290,18 @@ impl SnapshotGate {
     /// The gate over `lookup`, its bounds read from it.
     pub fn new(lookup: Arc<dyn ChainLookup>, next_hash: Option<B256>) -> Self {
         let bounds = derive_bounds(lookup.as_ref());
-        Self { bounds, lookup, next_hash }
+        Self { bounds, lookup, next_hash, header_rpc: None }
     }
 
     /// The gate with given bounds.
     pub fn with_bounds(lookup: Arc<dyn ChainLookup>, bounds: Option<SnapshotBounds>, next_hash: Option<B256>) -> Self {
-        Self { bounds, lookup, next_hash }
+        Self { bounds, lookup, next_hash, header_rpc: None }
+    }
+
+    /// The gate with `header_rpc` rendering the real headers below H+1.
+    pub fn with_header_rpc(mut self, header_rpc: HeaderRpc) -> Self {
+        self.header_rpc = Some(header_rpc);
+        self
     }
 
     /// The node's bounds; `None` on a genesis-synced node.
@@ -328,6 +345,26 @@ impl SnapshotGate {
     /// Decides on `method` with positional `params`, rewriting `earliest`
     /// (and `eth_feeHistory`'s count) in place.
     pub fn check(&self, method: &str, params: &mut [Value]) -> Decision {
+        let decision = self.check_bound(method, params);
+        // A real header between headersFrom and H: reth's handler reads the
+        // block, which has no body indices there; answer from the header
+        // store. `debug_getRawHeader` reads the header store itself.
+        if decision == Decision::Forward && matches!(method, "eth_getHeaderByNumber" | "eth_getHeaderByHash") {
+            if let (Some(bounds), Some(param)) = (self.bounds, params.first()) {
+                let number = match parse_ref(param, method == "eth_getHeaderByHash") {
+                    BlockRef::Number(n) => Some(n),
+                    BlockRef::Hash(hash) => self.lookup.block_number(hash),
+                    _ => None,
+                };
+                if let Some(n) = number.filter(|n| *n >= bounds.headers_from && *n < bounds.number() && *n != 0) {
+                    return Decision::Header(n);
+                }
+            }
+        }
+        decision
+    }
+
+    fn check_bound(&self, method: &str, params: &mut [Value]) -> Decision {
         let (Some(bounds), Some((_, kind, at, style))) = (self.bounds, rule(method)) else {
             return Decision::Forward;
         };
@@ -409,6 +446,11 @@ impl SnapshotGate {
                 Decision::Forward => {}
                 Decision::Null => return Ok(Value::Null),
                 Decision::Refuse(err) => return Err(err),
+                Decision::Header(n) => {
+                    if let Some(header_rpc) = &self.header_rpc {
+                        return Ok(header_rpc(n).unwrap_or(Value::Null));
+                    }
+                }
             }
         }
         match inner.call::<_, Value>(method, Forwarded(value)).await {
@@ -480,10 +522,11 @@ pub fn install(
     modules: &mut reth_rpc_builder::TransportRpcModules,
     lookup: Arc<dyn ChainLookup>,
     qmdb_dir: Option<&std::path::Path>,
+    header_rpc: HeaderRpc,
 ) -> Result<Arc<SnapshotGate>, jsonrpsee::core::RegisterMethodError> {
     let bounds = derive_bounds(lookup.as_ref());
     let next_hash = bounds.zip(qmdb_dir).and_then(|(b, dir)| anchor_hash(dir, b.number()));
-    let gate = Arc::new(SnapshotGate::with_bounds(lookup, bounds, next_hash));
+    let gate = Arc::new(SnapshotGate::with_bounds(lookup, bounds, next_hash).with_header_rpc(header_rpc));
     modules.merge_configured(lowest_available_module(gate.clone()))?;
     if bounds.is_some() {
         let gated = |name: &str| rule(name).is_some();

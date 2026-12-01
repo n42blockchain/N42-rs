@@ -1408,7 +1408,11 @@ where
     // access list) stays serial below (`is_amsterdam`).
     let glamsterdam_execution =
         reth_chainspec::qmdb::glamsterdam_execution_active_at(client.chain_spec().genesis(), attributes.timestamp);
-    let parallel_build = parallel_build() && (!glamsterdam_execution || crate::parallel_build::amsterdam_parallel());
+    // Never on profile 1 (whose process refuses N42_PARALLEL_BUILD anyway):
+    // the parallel step's transfers would bypass the includability screen.
+    let parallel_build = parallel_build()
+        && (!glamsterdam_execution || crate::parallel_build::amsterdam_parallel())
+        && !reth_chainspec::qmdb::is_profile1(client.chain_spec().genesis());
     let defer_state = state_after_pull() && parallel_build && builder_puller() != 0;
     let parent_state_slot: std::cell::OnceCell<reth_storage_api::StateProviderBox> = std::cell::OnceCell::new();
     if !defer_state {
@@ -4210,16 +4214,29 @@ where
     // sender's in nonce order), and only with its fee cap at or over the
     // base fee and its tip at or under the cap (revm's checks, none disabled
     // here).
-    let mut gas_budget = crate::includability::GasBudget::new(block_gas_limit, deferred_now);
+    // Profile 1's rule budgets by declared gas and parent balance whatever
+    // the deferral schedule says.
+    let mut gas_budget = crate::includability::GasBudget::new(block_gas_limit, deferred_now || p1_rules);
     gas_budget.admit(cumulative_gas_used);
-    let mut sender_ledger = deferred_now.then(crate::includability::SenderLedger::new);
+    let mut sender_ledger = (deferred_now || p1_rules).then(crate::includability::SenderLedger::new);
     // Whether the parallel step put transactions in the block: a sender of
     // theirs met again here has a worst case the ledger has not counted.
     let built_before_loop = tx_count > 0;
     let mut p1_builder = p1_rules.then(|| {
         let mut rules = crate::p1_includability::BuilderRules::default();
+        // Whatever a road before the loop put in the block is screened too
+        // (none runs on profile 1; the whole-block check below is the
+        // backstop and excludes an offender from the next build).
         for tx in &builder.transactions {
-            rules.note(tx.inner(), tx.signer());
+            match rules.screen(tx.inner(), tx.signer(), chain_spec.chain().id(), || Ok::<_, std::convert::Infallible>(false)) {
+                Ok(None) => {}
+                Ok(Some(check)) => {
+                    warn!(target: "payload_builder", tx = ?tx.hash(), check, "profile 1: a transaction taken before the serial loop fails the includability screen; excluded from later builds");
+                    crate::p1_includability::excluded::record(*tx.hash());
+                    rules.note(tx.inner(), tx.signer());
+                }
+                Err(never) => match never {},
+            }
         }
         rules
     });
@@ -4380,6 +4397,10 @@ where
         // rule (chain id, calldata floor and cap, sender code, authority is
         // a sender), screened before the transaction is taken.
         if let Some(rules) = p1_builder.as_mut() {
+            if crate::p1_includability::excluded::contains(tx.hash()) {
+                refuse!(&pool_tx, InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported));
+                continue;
+            }
             let sender = pool_tx.sender();
             let screened = rules.screen(tx.inner(), sender, chain_spec.chain().id(), || {
                 let parent = parent_state_ref()
@@ -4688,6 +4709,13 @@ where
             crate::p1_includability::check_executed(ctx, &block.body().transactions, block.senders(), &execution_state)
         {
             warn!(target: "payload_builder", number = header.number, %refusal, "profile 1: the built block fails the includability check; not proposed");
+            // The offender is excluded from every later build and dropped
+            // from the pool, so the next build makes a block without it.
+            let hashes: Vec<B256> = block.body().transactions.iter().map(|tx| *tx.hash()).collect();
+            if let Some(offender) = crate::p1_includability::offender(&refusal, &hashes) {
+                crate::p1_includability::excluded::record(offender);
+                let _ = pool.remove_transactions(vec![offender]);
+            }
             return Err(PayloadBuilderError::other(std::io::Error::other(format!(
                 "profile 1: the built block fails the includability check: {refusal}"
             ))));

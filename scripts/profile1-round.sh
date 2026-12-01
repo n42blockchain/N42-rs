@@ -35,7 +35,8 @@
 #                         (a late member: init all, `up` 0 1 2, later `up` 3)
 #   P1_MEMBERS_ALL="..."  the members every started validator dials (default: every
 #                         member initialised in P1_DIR), so a late one reaches everyone
-#   P1_GENESIS=<file>     the profile-1 genesis (default: the V1 genesis_8s.json)
+#   P1_GENESIS=<file>     the profile-1 genesis (default: genesis_8s_am39.json,
+#                         the V1 genesis_8s.json with the AM39 configDigest in extraData)
 #   P1_GENESIS_NOW=1      init copies the genesis with "timestamp" = now (only that
 #                         field; the hash changes); 0 uses P1_GENESIS byte for byte
 #   P1_EXTRA_PEERS="<multiaddr> ..."  more static peers (the other client's validators)
@@ -86,7 +87,9 @@
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 P1_MEMBERS=${P1_MEMBERS:-0 1 2 3}
-P1_GENESIS=${P1_GENESIS:-$REPO/crates/n42/qmdb-reth/testdata/profile1/gov5/V1/genesis_8s.json}
+# gov5's V1/genesis_8s.json (a byte-exact fixture, extraData 0x) is refused since AM39; the default is
+# that file with only extraData set to its configDigest (scripts/p1-config-digest.py --check).
+P1_GENESIS=${P1_GENESIS:-$REPO/crates/n42/qmdb-reth/testdata/profile1/genesis_8s_am39.json}
 P1_GENESIS_NOW=${P1_GENESIS_NOW:-1}
 P1_EXTRA_PEERS=${P1_EXTRA_PEERS:-}
 P1_DIR=${P1_DIR:-/data/n42-build/p1-round}

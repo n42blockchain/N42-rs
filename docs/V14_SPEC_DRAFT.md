@@ -290,6 +290,11 @@ refused by the checks below. A no-reply never counts toward W0.
   the view it is in); the requester uses only `enter(cert)` for N0.
 - answers a peer at most once per second (default); excess requests get no reply. Phase 7 cannot verify as a vote,
   commit, timeout or proposal, so a report has no safety meaning for the responder.
+- **Serve load (n42-90, 2026-12-01).** The per-peer limit bounds a server's work to (connected peers) x 1 report per
+  second, one BLS signature each. A server **MUST NOT** add a global limit that can starve committee members: a
+  stranger minting peer ids would then crowd out the one requester that matters, a restarting member collecting
+  2f+1 reports, and a cost limit would become a liveness hole. No membership proof and no wire change in v1.4; the
+  design for a limit, if one is ever needed, is the v1.5 item "View-report membership proof".
 
 **Requester** (a node with no AM35 vote/lock record, no E7a timeout view and no operator floor). A reply counts only
 if all hold:
@@ -474,8 +479,14 @@ of one exact view, which left members restarted at scattered views stalled for g
 `scattered_future_timeouts_join_the_f_plus_first_highest_view`, `state_machine.rs` 7345). gov5 (`handleFutureViewTimeout`)
 and n42-rs follow it; n42-26 joins only on f + 1 Timeouts of exactly w and aligns as a v1.4 item (not a testnet
 blocker). An exact-view join is the special case where every view_i of the JC is equal. Liveness gate, the **J
-bound**: after members restart at scattered views, the first new commit comes at most 3 base timeouts after the last
-restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall (Gate, JC amendment leg).
+bound**: after members restart at scattered views, the first new commit comes at most **3 × T** after the last restarted member is up,
+where T is the longest view timeout in force among the members at that moment (n42-90, 2026-12-01). T follows the
+survivors' backoff: members that stayed up through the outage time out with no TC (fewer than a quorum up), their
+consecutive-timeout count grows and resets only on a commit QC or a QC jump (AM33), so T can be anything from the
+base timeout to maxTimeout (72 s to 288 s on the 8 s P1 genesis, 24 s / 96 s). The round computes the bound from its
+own logs: each member's timeout in force at that moment is quoted from its log, and the pass line states the computed
+bound beside the measured time. A measured time above 3 × the logged T fails even when it is under 3 × maxTimeout.
+No commit within 10 minutes is a stall, and the leg fails. (Gate, JC amendment leg)
 
 *Join target and tenure windows (tenure amendment).* The target is a raw view, and at tenure > 1 it can lie in the
 middle of a window (members inside a window move by QCs, one view at a time, and time out wherever they are). That
@@ -1009,6 +1020,14 @@ Items the AM40 amendment must carry, collected from this draft:
 1. **Legacy fresh-datadir floor** (owner decision): on a legacy (non-Profile-1) genesis a journal-less validator may
    vote at floor 0 today (n42-26's fresh legacy datadir). That is the same double-vote risk as the round-3
    counterexample above (a key that voted at view V restarts below V). Out of scope for v1.4 by c3.
+2. **View-report membership proof** (gov5 and n42-rs converged, 2026-12-01; not in v1.4 by n42-90's decision). Only
+   if a global serve limit is ever needed: the requester appends `member index (u16) || BLS signature (96)` (+98
+   bytes) over `"n42/v14-vr-member/1" || chainId || genesis hash || requester libp2p peer id`. The domain is distinct
+   from every consensus prefix and from the direct-vote hello (`"n42/vote-hello/1"`). No nonce: Noise authenticates
+   the peer id, so only that key's holder can present the proof, which is therefore static per (member, peer id) and
+   cacheable on both sides. The server verifies it against the validator set current at serve time (a proof stops
+   counting when the member leaves the set), serves members from a reserved per-member budget and everyone else
+   from a global bucket.
 
 ---
 
@@ -1024,6 +1043,12 @@ restart and **no** operator floor (the fleet resumes within the stall bound; the
 proxy (Matrix group C) that re-sends proposals with the other genuine justify ahead of the leader's copy.
 JC amendment leg (5 members, v1.4 on all): restart 3 of the 5 members so that they come back at three different
 views (journals intact); they must reach a common view through the (f+1)-th-highest join and the fleet must commit
-again within the J bound. **J bound (n42-58):** the first new commit comes at most 3 base timeouts after the last
-restarted member is up (72 s at a 24 s base timeout); no commit within 10 minutes is a stall, and the leg fails.
+again within the J bound. **J bound (n42-58; corrected by n42-90 2026-12-01 for AM33 backoff):** the first new commit comes at most **3 × T** after the last restarted member is up,
+where T is the longest view timeout in force among the members at that moment (n42-90, 2026-12-01). T follows the
+survivors' backoff: members that stayed up through the outage time out with no TC (fewer than a quorum up), their
+consecutive-timeout count grows and resets only on a commit QC or a QC jump (AM33), so T can be anything from the
+base timeout to maxTimeout (72 s to 288 s on the 8 s P1 genesis, 24 s / 96 s). The round computes the bound from its
+own logs: each member's timeout in force at that moment is quoted from its log, and the pass line states the computed
+bound beside the measured time. A measured time above 3 × the logged T fails even when it is under 3 × maxTimeout.
+No commit within 10 minutes is a stall, and the leg fails.
 The V14-1 leg runs only with the rollout condition met (≥ 2f+1 other members on v1.4).

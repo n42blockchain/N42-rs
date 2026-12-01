@@ -538,23 +538,23 @@ table (n42-26's column, corrected by n42-26 and re-read here at the pin).
   (`common/transaction/setcode_tx.go:132-161`), as do evm2 (`src/ethereum/lazy_eip7702.rs:275-284`) and alloy
   (`SignedAuthorization::recover_authority`, `alloy-eip7702` 0.6.4 `auth_list.rs:264-272`). Vectors: high-s,
   y-parity 2, r = 0, each with the would-be authority sending: accepted.
-- F4 (rs): the cost sums saturate instead of refusing (`crates/n42/engine-types/src/frame_scan.rs:132`,
+- F4 (rs, fixed on main `2f09bd496`: an overflowing sum is a balance fault, `frame_scan.rs:125-137`): the cost sums saturated instead of refusing (`crates/n42/engine-types/src/frame_scan.rs:132`,
   `bin/n42/src/follower_import.rs:1127`, `:1170`); visible only at a balance of 2^256 − 1, but not the rule.
 - **F5 (rs, fixed on main `a672cb063`): rs never checked the rewards a block pays.** The fix,
   `HotStuffConsensus::check_profile1_rewards` (`crates/n42/engine-types/src/hotstuff_consensus.rs:307`, called at
   `:767`), refuses a body whose rewards are not `block_rewards` of the coinbase; it matches gov5's 16 reward vectors,
-  and `profile1_requests::import_refuses_wrong_rewards` replaces the current-behaviour test. As found at the pins: It checks only that the body's list hashes to the
+  and `profile1_requests::import_refuses_wrong_rewards` replaces the current-behaviour test. As found at the pins: it checked only that the body's list hashes to the
   header's withdrawalsRoot (`crates/n42/h2-consensus/src/block_body.rs:322-327`,
   `crates/n42/engine-types/src/hotstuff_consensus.rs:693-711`) and pays whatever list that is, as withdrawals. A
   leader can mint (`refuse_rewards_root_minted`: 1,000 ETH to itself, consistent root), and rs imports it where
   gov5 refuses it (`profile1_rewards.go:27-42` compares against the rewards its `Finalize` paid). An rs majority
   would commit the minted block; with gov5 in the quorum the deferred state root then splits. The derivation rs
   needs exists for the builder (`crates/n42/qmdb-reth/src/hotstuff.rs:216-226`).
-- **F6 (rs, live): rs refuses a valid P1 block with more than gasLimit / 21,000 = 22,857 transactions**
+- **F6 (rs, fixed on main `2f09bd496`): rs refused a valid P1 block with more than gasLimit / 21,000 = 22,857 transactions**
   (`crates/n42/h2-consensus/src/block_body.rs:290-302`, mapped to `InvalidRlp` in `h2-net`). EIP-2780 makes a
   self-transfer 12,000 gas, so 40,000 fit a block; gov5 and n42-26 have no count bound (B16: none). Vector
-  `accept_more_transactions_than_gas_limit_over_21000`. rs now bounds the count at gasLimit / 12,000 (40,000), on
-  `fix/p1-txcount-overflow` `efe8d66eb` (pending approval).
+  `accept_more_transactions_than_gas_limit_over_21000`. rs now bounds the count at gasLimit / 12,000 (40,000;
+  `block_body.rs:61`, `:304`), main `2f09bd496`.
 - F7 (all): the verifiers list and slot 5 are unbound by the header and unchecked before any vote; gov5's import
   parses verifier keys (`block_validator.go:120-132`), rs and n42-26 skip them: an invalid key splits gov5 from the
   Rust clients at import. Closed by `body_verifiers` and the slot-5 ruling.
@@ -627,11 +627,11 @@ least the bound above; a cap one client applies below a block another accepts sp
 | own leader → member channel | n/a | n/a | `/n42/block-direct/3`: `MAX_BLOCK_DIRECT_SIZE` = 256 MiB per reassembled block (`crates/n42-network/src/block_direct.rs:17`, checked `:154`, `:293`); chunks of 2-4 MiB (`:18-19`, checked `service.rs:3566`), the chunk size is not a block cap |
 | Engine API request (validator → EL) | 128 MiB (reth v2.11.0 auth server, `crates/rpc/rpc-builder/src/auth.rs:308`; no n42 override); the body travels as hex, ~2× its bytes | n/a (in-process) | reth's auth server; version not found at `1e35881` (searched: `Cargo.toml`: reth is a `../reth` path dependency, no tag in the tree) |
 | decoded-size re-measure | none beyond intake | none (gov5's claim 6, confirmed at the pin) | none found |
-| transaction count | **gasLimit / 21,000** (`block_body.rs:290-302`; F6) | none | none |
+| transaction count | gasLimit / 12,000 (`block_body.rs:61`, `:304`; F6 fixed at `2f09bd496`, was gasLimit / 21,000) | none | none |
 
 All three clients' caps are at least 64 MiB on every block path, and the bound (7.5 MB; ~15 MB as Engine API hex)
 sits far below every one of them: **no rs cap is below the bound** (the generator asserts it against 64 MiB and
-against 128 MiB for twice the bytes). The one cap that splits honest blocks is rs's transaction count (F6). One
+against 128 MiB for twice the bytes). The one cap that split honest blocks was rs's transaction count (F6, fixed at `2f09bd496`). One
 gap remains while slot 5 and the verifiers are unbound: a body padded there to near 64 MiB passes every
 transport, and rs would route a fifth element into a V4 payload's access list, ~2× in Engine API JSON, past the
 128 MiB request limit; stage H refuses such a body before it gets there.
@@ -700,7 +700,7 @@ vote is off on P1, `:431`, and so is an "already imported" vote, `:399`). n42-26
 | `sender_code` | execution decides (designator allowed) | **no** | `:358-361` (code hash, designator refused) | `:354-361` (designator refused) |
 | `nonce` | execution decides | `:1104-1118`, `:1231-1240` | `:365-368` | `:365-369` |
 | `balance` | execution decides | `:1241-1250` (parent only) | `:401-404` **with in-block credit** (recorded `:276-299`, applied `:396-400`) | `:392-396` **with in-block credit** (`:295-316`, `:389-391`) |
-| overflow | n/a | saturating (F4) | `:378-394` (refused) | `:376-386` |
+| overflow | n/a | refused (F4 fixed at `2f09bd496`) | `:378-394` (refused) | `:376-386` |
 
 gov5 says the final-rule branch (`fix/p1-includability-final-rule` at `a3e8882a`) adds `floor_gas`, `execution_gas_cap`, `authority_is_sender`, the missing-chain-id
 refusal and drops the credit; the execution gate is on gov5 main `23d5c22a`. rs against the vectors: see section 16. On P1 rs runs
@@ -840,11 +840,11 @@ Each client's current text (kept; the common line is added beside it):
    on P1; the direct path's `check_includable` is the implementation to lift, with the changes below.)
 3. Change the check to the rule: add `sender_code`, `authority_is_sender` (with F3's bounds), `initcode_size`,
    `nonce_max`, `floor_gas` (split from `intrinsic_gas`), `execution_gas_cap`, the missing-chain-id refusal (O1),
-   no-wrap cost sums (F4); report ids that are really violated (section 3.3; the reference order is recommended).
+   no-wrap cost sums (F4, done on main `2f09bd496`); report ids that are really violated (section 3.3; the reference order is recommended).
 4. Stage H on the P1 path: derive the rewards the block pays and check both the header's commitment and the
    body's list against them (`rewards_root`, `rewards_body`; F5, done on main `a672cb063`); refuse a non-empty verifiers list
    (`body_verifiers`, `block_body.rs:306`); slot 5 per the ruling (rs writes none on P1 today); drop the
-   gasLimit / 21,000 transaction-count cap (F6, live, `block_body.rs:290-302`).
+   gasLimit / 21,000 transaction-count cap (F6, done on main `2f09bd496`: gasLimit / 12,000).
 5. **Builder rules** (P1): every block it proposes passes the check (property test A), and the leader's own
    block follows section 3.1.1. Today the builder keeps
    gas by declared limits and a parent-only ledger (`crates/n42/engine-types/src/includability.rs`); add the
@@ -928,7 +928,7 @@ integer-width pairs (`width_*`, section 3.2 "Integer widths"). Schema 3: `body.z
 
 rs against the vectors (`bin/n42/src/follower_import_p1_vectors.rs`): rs's import header and binding checks
 (stage H, the code that runs before rs's vote on P1) followed by the direct path's `check_includable` (which P1 does
-not call today). 136 agree, 27 disagree, listed and asserted exactly:
+not call today). 139 agree, 24 disagree, listed and asserted exactly:
 
 | Vector | rule | rs today |
 |---|---|---|
@@ -940,10 +940,8 @@ not call today). 136 agree, 27 disagree, listed and asserted exactly:
 | `refuse_authority_then_sender`, `refuse_sender_then_authority`, `refuse_sender_then_authority_next_nonce`, `refuse_self_sponsored_authorization`, `refuse_self_sponsored_authorization_alone`, `gov5_shape4_authority_then_sender`, `gov5_shape4_self_sponsored` | `authority_is_sender` | accept |
 | `refuse_sender_with_code`, `refuse_delegated_sender`, `refuse_delegated_sender_second` | `sender_code` | accept |
 | `refuse_rewards_body_amount`, `refuse_rewards_body_dropped`, `refuse_rewards_body_added` | `rewards_body` | `rewards_root` (rs compares body and root, cannot tell the side) |
-| `accept_more_transactions_than_gas_limit_over_21000` | accept | **refused by the count cap (F6)** |
 | `refuse_body_verifiers`, `refuse_body_verifiers_well_formed` | `body_verifiers` | accept |
 | `refuse_body_zkproof`, `refuse_body_zkproof_explicit_empty` | `body_zkproof` | accept (rs reads any fifth element, the empty one too, as the access list) |
-| `refuse_balance_value_overflow`, `refuse_balance_sum_overflow` | `balance` | accept (F4) |
 
 The round-1 order disagreements are gone: the outcome binds, and rs's ids are in their vectors' sets.
 

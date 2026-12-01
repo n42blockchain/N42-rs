@@ -66,18 +66,12 @@ const RS_DISAGREES_TODAY: &[(&str, &str)] = &[
     ("refuse_rewards_body_amount", "rewards_root"),
     ("refuse_rewards_body_dropped", "rewards_root"),
     ("refuse_rewards_body_added", "rewards_root"),
-    // block_body.rs:290-302 caps the count at gasLimit / 21,000.
-    ("accept_more_transactions_than_gas_limit_over_21000", "rs_tx_count_cap"),
     // block_body.rs skips the verifiers list and reads a fifth element as the
     // access list: neither is refused today.
     ("refuse_body_verifiers", "accept"),
     ("refuse_body_verifiers_well_formed", "accept"),
     ("refuse_body_zkproof", "accept"),
     ("refuse_body_zkproof_explicit_empty", "accept"),
-    // frame_scan::tx_cost and the run totals saturate (frame_scan.rs:132,
-    // follower_import.rs:1127/1170): a balance of 2^256 - 1 covers a wrapped sum.
-    ("refuse_balance_value_overflow", "accept"),
-    ("refuse_balance_sum_overflow", "accept"),
     ("gov5_shape4_authority_then_sender", "accept"),
     ("gov5_shape4_self_sponsored", "accept"),
     ("gov5_shape5_gas_between_intrinsic_and_floor", "intrinsic_gas"),
@@ -174,8 +168,9 @@ fn rs_import_binding(vector: &Value, chain: &Value) -> Option<&'static str> {
     let body = match n42_h2_consensus::decode_raw_block_body_ref(&wire, N42HeaderProfile::Gov5H2) {
         Ok(body) => body,
         Err(BlockBodyError::RewardsRootMismatch | BlockBodyError::InvalidRewards(_)) => return Some("rewards_root"),
-        // `block_body.rs`: at most gasLimit / 21,000 transactions, a bound the
-        // rule does not have (B16; EIP-2780 transactions cost from 12,000).
+        // `block_body.rs`: at most gasLimit / 12,000 transactions (the cheapest
+        // EIP-2780 transfer); the rule has no count bound (B16), so a block
+        // over even that is refused here only as a DoS bound.
         Err(BlockBodyError::TooManyTransactions { .. }) => return Some("rs_tx_count_cap"),
         Err(_) => return Some("unmapped"),
     };

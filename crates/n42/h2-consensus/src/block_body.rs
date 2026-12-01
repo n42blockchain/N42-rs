@@ -54,8 +54,11 @@ pub enum BlockBodyError {
     },
 }
 
-/// The least gas any transaction costs (its intrinsic gas).
-const MIN_TX_GAS: u64 = 21_000;
+/// The least gas any transaction costs under any rules this decoder serves:
+/// a plain transfer is 21,000 before EIP-2780 and 12,000 after it (Amsterdam,
+/// chain P1). The decoder sees only the header, not the fork schedule, so the
+/// bound is the cheapest case; a block over it is refused whatever the fork.
+const MIN_TX_GAS: u64 = 12_000;
 
 /// One reward on the wire: gov5's `Reward{Address, Amount}` under reflective
 /// RLP, `[address, amount]`.
@@ -287,7 +290,7 @@ pub fn decode_raw_block_body_ref(
     if !list.list || list.payload_length != cursor.len() {
         return Err(BlockBodyError::InvalidRlp);
     }
-    // No transaction costs less than 21,000 gas, so a block holds at most
+    // No transaction costs less than MIN_TX_GAS, so a block holds at most
     // its gas limit over that; one-byte "transactions" without number made
     // a 64 MiB body tens of millions of slices (audit 2026-10 round 3, R3-N3).
     let most = header.gas_limit / MIN_TX_GAS;
@@ -399,4 +402,33 @@ pub fn take_rlp_bytes<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (item, rest) = cursor.split_at(total);
     *cursor = rest;
     Some(&item[header_len..])
+}
+
+#[cfg(test)]
+mod txcount_tests {
+    use super::*;
+
+    fn body_with(gas_limit: u64, count: usize) -> Vec<u8> {
+        let header: Header =
+            alloy_consensus::Header { gas_limit, ..Default::default() }.into();
+        // One-byte payloads are enough: the cap is checked before any parse.
+        let txs = vec![Bytes::from_static(&[0x01]); count];
+        encode_block_rlp_raw(&header, &txs, &[], None)
+    }
+
+    #[test]
+    fn cap_admits_amsterdam_self_transfers_and_refuses_beyond() {
+        let gas_limit = 2_100_000u64;
+        let old_cap = (gas_limit / 21_000) as usize;
+        let new_cap = (gas_limit / 12_000) as usize;
+        let body = body_with(gas_limit, old_cap + 1);
+        let ok = decode_raw_block_body_ref(&body, N42HeaderProfile::Ethereum)
+            .expect("gasLimit/21000+1 self-transfers at 12,000 gas fit");
+        assert_eq!(ok.transactions.len(), old_cap + 1);
+        let body = body_with(gas_limit, new_cap);
+        decode_raw_block_body_ref(&body, N42HeaderProfile::Ethereum).expect("exactly the cap");
+        let body = body_with(gas_limit, new_cap + 1);
+        let err = decode_raw_block_body_ref(&body, N42HeaderProfile::Ethereum).unwrap_err();
+        assert!(matches!(err, BlockBodyError::TooManyTransactions { .. }));
+    }
 }

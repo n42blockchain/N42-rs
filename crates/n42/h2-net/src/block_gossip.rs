@@ -555,13 +555,14 @@ mod tests {
     /// Audit 2026-10 round 3 (R3-N3): a body may hold 64 MiB, and the
     /// decoder took one-byte transactions without number -- 64 million
     /// slices, then as many owned copies, from a 3 MB snappy push. No
-    /// transaction costs less than 21,000 gas, so a block cannot hold more
-    /// than its gas limit over that, and one that claims to is refused
+    /// transaction costs less than 12,000 gas (an EIP-2780 self-transfer), so
+    /// a block cannot hold more than its gas limit over that, and one that
+    /// claims to is refused
     /// before its transactions are listed.
     #[test]
     fn a_body_with_more_transactions_than_its_gas_limit_allows_is_refused() {
         let mut sealed = header(Bytes::new());
-        sealed.gas_limit = 2 * 21_000;
+        sealed.gas_limit = 2 * 12_000;
         let txs: Vec<Bytes> = (0..3u8).map(|i| Bytes::from(vec![0x02, i])).collect();
         let fits = crate::encode_block_rlp_raw(&sealed, &txs[..2], &[], None);
         assert_eq!(decode_block_rlp_raw(&fits, HeaderProfile::Ethereum).unwrap().transactions.len(), 2);

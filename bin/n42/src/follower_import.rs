@@ -808,7 +808,7 @@ struct SenderRun {
     first_index: usize,
     first_nonce: u64,
     len: u64,
-    /// Value plus gas at the fee cap plus blob gas at its cap, saturating.
+    /// Value plus gas at the fee cap plus blob gas at its cap; `COST_OVERFLOW` on overflow.
     cost: alloy_primitives::U256,
     /// The first transaction of this run that is wrong on its own terms:
     /// its nonce does not continue the run, or its gas limit does not cover
@@ -1124,7 +1124,7 @@ fn scan_range(
             }
         }
         run.len += 1;
-        run.cost = run.cost.saturating_add(n42_engine_types::frame_scan::tx_cost(tx));
+        run.cost = n42_engine_types::frame_scan::cost_add(run.cost, n42_engine_types::frame_scan::tx_cost(tx));
     }
     scan
 }
@@ -1167,7 +1167,7 @@ fn fold_runs(scans: Vec<ChunkScan>) -> Vec<(Address, SenderTotal)> {
                     }
                     total.next_nonce = run.first_nonce.saturating_add(run.len);
                     total.count += run.len;
-                    total.cost = total.cost.saturating_add(run.cost);
+                    total.cost = n42_engine_types::frame_scan::cost_add(total.cost, run.cost);
                 }
             }
         }
@@ -1238,7 +1238,7 @@ where
                     })
                 } else if let Some(fault) = &total.fault {
                     Some(Fault { index: fault.index, message: fault.message.clone() })
-                } else if total.cost > account.balance {
+                } else if n42_engine_types::frame_scan::cost_over(total.cost, account.balance) {
                     // Checked after every transaction of the sender, so it
                     // loses to any of them: the block's last word about it.
                     Some(Fault {
@@ -4800,6 +4800,35 @@ mod tests {
             assert!(old.as_ref().is_err_and(|err| err.starts_with("gas limits sum to")), "{old:?}");
             assert_eq!(old, new);
         }
+    }
+
+    /// A sender's worst-case cost that does not fit in 256 bits is a balance
+    /// fault, even against a balance of `U256::MAX`; the sum is not capped.
+    #[test]
+    fn a_per_sender_cost_overflow_is_a_balance_fault() {
+        use alloy_primitives::U256;
+        let sender = Address::repeat_byte(0x77);
+        let half_plus = (U256::MAX >> 1) + U256::from(1);
+        let run = |first_index: usize, first_nonce: u64| SenderRun {
+            sender,
+            first_index,
+            first_nonce,
+            len: 1,
+            cost: half_plus,
+            fault: None,
+        };
+        let scans = vec![
+            ChunkScan { runs: vec![run(0, 0)], ..Default::default() },
+            ChunkScan { runs: vec![run(1, 1)], ..Default::default() },
+        ];
+        let folded = fold_runs(scans);
+        let rich = Account { nonce: 0, balance: U256::MAX, bytecode_hash: None };
+        let state = provider(&[(sender, rich)]);
+        let refused = check_senders(&state, B256::random(), None, &folded).expect_err("overflow refused");
+        assert!(refused.contains("transactions cost"), "{refused}");
+        // One run alone, within the balance, still passes.
+        let single = fold_runs(vec![ChunkScan { runs: vec![run(0, 0)], ..Default::default() }]);
+        assert_eq!(check_senders(&state, B256::random(), None, &single), Ok(()));
     }
 
     /// A sender whose share is split across the scan's chunks: the nonces

@@ -55,6 +55,7 @@ cmd_up() {
       d=$(f7_node_dir "$i")
       f7_rotate_logs "$d"
       rm -rf "$d/el" "$d/consensus" "$d/el.pid" "$d/v.pid"
+      : > "$d/.fresh-floor0"   # AM43: the first start passes vote floor 0
     done
   fi
 
@@ -102,6 +103,7 @@ cmd_up() {
     # (N42_H2_TRACE_MSGS=1; a line per message, so at 99 keys it is never set fleet-wide).
     N42_H2_TRACE_MSGS="$(f7_trace_of "$i")" \
     RUST_LOG="$F7_LOG_V" f7_spawn "$d/v.pid" "$d/v.log" $pin ${F7_VAL_NO_MALLOC_CONF:+env -u MALLOC_CONF -u _RJEM_MALLOC_CONF} ${F7_VAL_MALLOC_CONF:+env MALLOC_CONF=$F7_VAL_MALLOC_CONF} "$F7_BIN/examples/h2_validator" "${F7_V_ARGS[@]}"
+    rm -f "$d/.fresh-floor0"
   done
   echo "validators up"
 }
@@ -383,6 +385,7 @@ cmd_roll() {
   for _ in $(seq 1 120); do grep -aq "RPC auth server started" "$d/el.log" 2>/dev/null && break; sleep 1; done
   f7_validator_args "$i"
   RUST_LOG="$F7_LOG_V" f7_spawn "$d/v.pid" "$d/v.log" $pin ${F7_VAL_NO_MALLOC_CONF:+env -u MALLOC_CONF -u _RJEM_MALLOC_CONF} ${F7_VAL_MALLOC_CONF:+env MALLOC_CONF=$F7_VAL_MALLOC_CONF} "$F7_BIN/examples/h2_validator" "${F7_V_ARGS[@]}"
+  rm -f "$d/.fresh-floor0"
   if ((kill)); then
     echo "node $i: checkpoint at the kill: $cp (the binary vote log next to it may be ahead and wins on load)"
     sleep 5

@@ -141,6 +141,22 @@ impl n42_h2_consensus::VoteLogWriter for TapLog {
     fn record_commit_vote(&self, view: u64, locked_qc: &n42_h2_primitives::consensus::QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
         self.inner.record_commit_vote(view, locked_qc)
     }
+
+    // A Timeout is not an R1 signature: a member that voted in a view may
+    // still time it out (AM33(b) does so at once on f+1 Timeouts). Forwarded
+    // untapped, as the view record is, so the file log sees both as
+    // h2_validator's does.
+    fn record_timeout(&self, view: u64, locked_qc: &n42_h2_primitives::consensus::QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_timeout(view, locked_qc)
+    }
+
+    fn record_view(&self, view: u64) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_view(view)
+    }
+
+    fn record_vote_floor(&self, floor: u64) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_vote_floor(floor)
+    }
 }
 
 /// `build_node`, optionally backed by a `ConsensusStore` wired the way
@@ -463,6 +479,11 @@ async fn a_member_that_starts_behind_pulls_the_chain_from_its_peers() {
     // execution layer. Its peers' status shows them ahead, it pulls the gap
     // by range, imports each block through its execution layer, and ends
     // level with them. Views are the engine's problem and not asserted here.
+    //
+    // Under gov5's header profile, so every header embeds its parent's
+    // commit QC and the pull runs the anchor rule as a node does by default
+    // (`N42_SYNC_ANCHOR=enforce`): only blocks those QCs authenticate are
+    // executed.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
@@ -475,7 +496,7 @@ async fn a_member_that_starts_behind_pulls_the_chain_from_its_peers() {
     let mut handles = Vec::new();
     let mut first_addr = None;
     for (index, key) in keys.into_iter().enumerate() {
-        let (node, addr) = build_node(index, key, &validator_set, identity, first_addr.clone(), true, false).await;
+        let (node, addr) = build_node(index, key, &validator_set, identity, first_addr.clone(), true, true).await;
         if first_addr.is_none() {
             first_addr = Some(addr);
         }
@@ -497,7 +518,8 @@ async fn a_member_that_starts_behind_pulls_the_chain_from_its_peers() {
     .await;
     started.expect("the three-member fleet commits five blocks");
 
-    let (late, _) = build_node(3, late_key, &validator_set, identity, first_addr, false, false).await;
+    let (mut late, _) = build_node(3, late_key, &validator_set, identity, first_addr, false, true).await;
+    late.service = late.service.with_sync_anchor_mode(n42_h2_node::sync_anchor::SyncAnchorMode::Enforce);
     handles.push(spawn_node(3, late, tx.clone()));
 
     let synced = tokio::time::timeout(Duration::from_secs(60), async {

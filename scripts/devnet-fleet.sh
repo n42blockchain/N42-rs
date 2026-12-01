@@ -11,6 +11,11 @@
 #   PACKETD=<binary> with MOBILEVERIFY=1: gov5's cmd/mobileverify-packetd beside Rust validator 0
 #     (follows the EL on 18545 -- debug_getRawBlock, hence --http.api ...,debug -- and PUTs each
 #     block's StreamPacket to 127.0.0.1:21010, which publishes it to the fleet)
+#   EQUIVOCATE_VALIDATOR=<i> EQUIVOCATE=<kind>:<view|every-n> TEST ONLY: Rust member i signs a
+#     conflicting twin of its vote / commit_vote / proposal (docs/P1_EQUIVOCATION_INJECTOR.md)
+#   DEVNET_VOTE_FLOOR=<view> AM43: pass --consensus.vote-floor <view> to every validator start.
+#     Unset: 0 only for a consensus dir this script just wiped (marker consensus-<i>.fresh-floor0,
+#     consumed at that start); a --keep restart relies on its journal, a lost one abstains
 #   PACKETD_WS=1 with PACKETD: the main EL also serves WebSocket on 18546 (eth) and packetd
 #     subscribes to its newHeads there (-ws), the 250 ms head poll kept as fallback
 #
@@ -33,6 +38,9 @@ GENESIS=${DEVNET_GENESIS:-$REPO/crates/chainspec/res/genesis/n42_devnet.json}
 BIN=${DEVNET_BIN:-$REPO/target/debug}
 # MOBILEVERIFY=1: the phone surface on every member (validator i: port 2101<i>).
 mv_flag() { [ "${MOBILEVERIFY:-}" = 1 ] && echo "--mobileverify.http 127.0.0.1:2101$1"; }
+# The test-only equivocation injector: both its switches, for one member only.
+equiv_env() { [ -n "${EQUIVOCATE:-}" ] && [ "${EQUIVOCATE_VALIDATOR:-}" = "$1" ] && echo "N42_TEST_EQUIVOCATE=$EQUIVOCATE"; }
+equiv_flag() { [ -n "${EQUIVOCATE:-}" ] && [ "${EQUIVOCATE_VALIDATOR:-}" = "$1" ] && echo "--test-equivocate"; }
 GOV5_MV=; [ "${MOBILEVERIFY:-}" = 1 ] && GOV5_MV="--mobileverify --mobileverify.http 127.0.0.1:21020"
 # DEVNET_PAYLOAD_SERVE=1: each execution layer serves the raw payload channel
 # (N42_PAYLOAD_SERVE; main 127.0.0.1:18571, the late/absent member's 18581),
@@ -42,6 +50,16 @@ serve() { [ "${DEVNET_PAYLOAD_SERVE:-}" = 1 ] && echo "N42_PAYLOAD_SERVE=127.0.0
 # PACKETD_WS=1: WebSocket on the main EL, and packetd wakes on its newHeads.
 el_ws() { [ "${PACKETD_WS:-}" = 1 ] && echo "--ws --ws.port 18546 --ws.api eth"; }
 packetd_ws() { [ "${PACKETD_WS:-}" = 1 ] && echo "-ws ws://127.0.0.1:18546"; }
+# AM43 vote floor for validator $1 (nothing for a binary without the flag).
+VF_OK=; $BIN/examples/h2_validator --help 2>&1 | grep -q -- --consensus.vote-floor && VF_OK=1
+# Only on a fresh chain: under --keep the key may have signed on it before.
+fresh_floor() { [ -n "$KEEP" ] || : > $F/consensus-$1.fresh-floor0; }
+vf_flag() {
+  [ -n "$VF_OK" ] || { rm -f $F/consensus-$1.fresh-floor0; return 0; }
+  if [ -n "${DEVNET_VOTE_FLOOR:-}" ]; then echo "--consensus.vote-floor $DEVNET_VOTE_FLOOR"
+  elif [ -e $F/consensus-$1.fresh-floor0 ] && [ ! -e $F/consensus-$1/vote-log.bin ]; then echo "--consensus.vote-floor 0"; fi
+  rm -f $F/consensus-$1.fresh-floor0
+}
 mkdir -p $F
 [ -f $F/jwt.hex ] || openssl rand -hex 32 > $F/jwt.hex
 if [ ! -d $F/keys ]; then
@@ -50,7 +68,7 @@ if [ ! -d $F/keys ]; then
 fi
 [ -n "${PACKETD:-}" ] && pkill -f "^$PACKETD " 2>/dev/null
 pkill -f "^$BIN/examples/h2_validator" 2>/dev/null; pkill -f "^$BIN/n42 node" 2>/dev/null; pkill -f "^$GOV5/build/bin/n42 " 2>/dev/null; sleep 1
-if [ -z "$KEEP" ]; then rm -rf $F/datadir $F/consensus-{0..3} $F/gov5; fi
+if [ -z "$KEEP" ]; then rm -rf $F/datadir $F/consensus-{0..3} $F/gov5; for i in 0 1 2 3; do fresh_floor $i; done; fi
 env $(serve 18571) RUST_LOG=${RUST_LOG_EL:-info} $BIN/n42 node --chain $GENESIS --datadir $F/datadir \
   --authrpc.port 18551 --authrpc.jwtsecret $F/jwt.hex --http --http.port 18545 --http.api eth,net,web3,debug --port 30313 $(el_ws) \
   --disable-discovery --ipcdisable > $F/el-$TAG.log 2>&1 &
@@ -75,14 +93,14 @@ for i in $(seq 0 $LAST); do
   # has to rejoin a chain that moved on without it. Its logs carry the
   # "-back" suffix after the return. Not index 0: the others peer through it.
   if [ "${ABSENT_VALIDATOR:-}" = "$i" ]; then
-    rm -rf $F/consensus-$i $F/datadir-late
+    rm -rf $F/consensus-$i $F/datadir-late; fresh_floor $i
     own_el() { env $(serve 18581) RUST_LOG=${RUST_LOG_EL:-info} $BIN/n42 node --chain $GENESIS --datadir $F/datadir-late \
         --authrpc.port 18561 --authrpc.jwtsecret $F/jwt.hex --http --http.port 18555 --http.api eth,net,web3,debug --port 30323 \
         --disable-discovery --ipcdisable > $F/el-late-$TAG$1.log 2>&1 &
       for _ in $(seq 1 60); do grep -aq "RPC auth server started" $F/el-late-$TAG$1.log 2>/dev/null && break; sleep 1; done; }
     own_v() { RUST_LOG=${RUST_LOG_V:-n42=debug} $BIN/examples/h2_validator --chain $GENESIS --index $i \
         --bls-key $(cat $F/keys/validator-$i.key) --el http://127.0.0.1:18561 --el-rpc http://127.0.0.1:18555 --jwt $F/jwt.hex \
-        --listen /ip4/127.0.0.1/tcp/$((19000+i)) --propose --datadir $F/consensus-$i $PEER ${DIALGO:-} $(mv_flag $i) \
+        --listen /ip4/127.0.0.1/tcp/$((19000+i)) --propose --datadir $F/consensus-$i $PEER ${DIALGO:-} $(mv_flag $i) $(vf_flag $i) \
         > $F/v$i-$TAG$1.log 2>&1 & }
     own_el ""; own_v ""
     (sleep ${ABSENT_AT:-300}
@@ -99,7 +117,7 @@ for i in $(seq 0 $LAST); do
   if [ "${LATE_VALIDATOR:-}" = "$i" ]; then
     # Its own execution layer, fresh, with no devp2p peers: the only way it
     # can get the chain is the pull this exercises.
-    (sleep ${LATE_DELAY:-60}; rm -rf $F/consensus-$i $F/datadir-late
+    (sleep ${LATE_DELAY:-60}; rm -rf $F/consensus-$i $F/datadir-late; fresh_floor $i
       # LATE_SNAPSHOT=<dir> starts that execution layer at a chain's head
       # instead of at genesis: <dir> holds state.jsonl (+ .header.rlp) and
       # state.qmdb, as n42-reth-state-dump / n42-qmdb-export / the export
@@ -116,13 +134,13 @@ for i in $(seq 0 $LAST); do
       for _ in $(seq 1 60); do grep -aq "RPC auth server started" $F/el-late-$TAG.log 2>/dev/null && break; sleep 1; done
       RUST_LOG=${RUST_LOG_V:-n42=debug} $BIN/examples/h2_validator --chain $GENESIS --index $i \
         --bls-key $(cat $F/keys/validator-$i.key) --el http://127.0.0.1:18561 --el-rpc http://127.0.0.1:18555 --jwt $F/jwt.hex \
-        --listen /ip4/127.0.0.1/tcp/$((19000+i)) --propose --datadir $F/consensus-$i $PEER ${DIALGO:-} $(mv_flag $i) \
+        --listen /ip4/127.0.0.1/tcp/$((19000+i)) --propose --datadir $F/consensus-$i $PEER ${DIALGO:-} $(mv_flag $i) $(vf_flag $i) \
         > $F/v$i-$TAG.log 2>&1) > /dev/null 2>&1 &
     continue
   fi
-  RUST_LOG=${RUST_LOG_V:-n42=debug} $BIN/examples/h2_validator --chain $GENESIS --index $i \
+  env $(equiv_env $i) RUST_LOG=${RUST_LOG_V:-n42=debug} $BIN/examples/h2_validator --chain $GENESIS --index $i \
     --bls-key $(cat $F/keys/validator-$i.key) --el http://127.0.0.1:18551 --el-rpc http://127.0.0.1:18545 --jwt $F/jwt.hex \
-    --listen /ip4/127.0.0.1/tcp/$((19000+i)) --propose --datadir $F/consensus-$i $PEER ${DIALGO:-} $(mv_flag $i) \
+    --listen /ip4/127.0.0.1/tcp/$((19000+i)) --propose --datadir $F/consensus-$i $PEER ${DIALGO:-} $(mv_flag $i) $(vf_flag $i) $(equiv_flag $i) \
     > $F/v$i-$TAG.log 2>&1 &
   if [ $i = 0 ]; then
     for _ in $(seq 1 30); do grep -aq "node peer id" $F/v0-$TAG.log 2>/dev/null && break; sleep 1; done

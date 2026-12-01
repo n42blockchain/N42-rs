@@ -20,12 +20,22 @@
 
 pub mod build_throttle;
 pub mod direct_votes;
+pub mod equivocations;
 pub mod mobile;
+pub mod ops;
 pub mod persistence;
+pub mod safety_halt;
+pub mod secret_file;
 pub mod service;
 pub mod straggler;
+pub mod sync_anchor;
+pub mod sync_pipeline;
+pub mod sync_safety;
+#[cfg(feature = "test-hooks")]
+pub mod test_equivocate;
 pub mod tx_source;
 
+pub mod block_journal;
 pub mod body_channel;
-pub use persistence::{ConsensusCheckpoint, ConsensusStore, FileVoteLog, StoreError, VoteRecord};
+pub use persistence::{ConsensusCheckpoint, ConsensusStore, FileVoteLog, FloorStart, StoreError, VoteFloorRecord, VoteRecord};
 pub use service::{H2Service, ServiceError, ServiceEvent, ProposalContext};

@@ -25,8 +25,10 @@ pub mod observer;
 mod pump;
 pub mod rpc;
 pub mod status;
+pub mod sync_v11;
 pub mod topic;
 pub mod transport;
+pub mod validate;
 
 pub use block_gossip::{
     compress_block_rlp, decode_block_gossip, decode_block_rlp, decompress_block_gossip,
@@ -39,9 +41,9 @@ pub use libp2p::PeerId;
 pub use rpc::{
     BlockChunk, BlockReply, BlockTxnsReply, BlockTxnsRequest, RangeReply, RangeRequest,
     BLOCK_BY_HASH_PROTOCOL, BLOCK_PUSH_PROTOCOL, BLOCK_TXNS_PROTOCOL, BODIES_BY_RANGE_PROTOCOL,
-    MAX_BLOCK_TXNS_BYTES, MAX_RANGE_BLOCKS, MAX_RANGE_READ_BYTES, MAX_RANGE_REPLY_BYTES, VOTE_PROTOCOL, VoteRequest, vote_hello_message,
+    MAX_BLOCK_TXNS_BYTES, MAX_RANGE_BLOCKS, MAX_RANGE_READ_BYTES, MAX_RANGE_REPLY_BYTES, RANGE_REQUEST_TIMEOUT, VOTE_PROTOCOL, VoteRequest, vote_hello_message,
 };
-pub use config::{gov5_gossipsub_config, max_gossip_size, max_gossip_wire_size};
+pub use config::{gov5_gossipsub_config, max_block_chunk, max_gossip_size, max_gossip_wire_size, set_max_block_bytes};
 pub use message_id::{gov5_message_id_fn, gov5_message_id_parts};
 pub use observer::{H2V4Observer, ObserverConfig, ObserverError, ObserverEvent};
 pub use status::{Status, StatusError, STATUS_PROTOCOL};
@@ -51,5 +53,6 @@ pub use transport::{
     TransportError, TransportEvent, MAX_CONNECTIONS_PER_PEER, MobileTopic, MOBILEVERIFY_PACKET_KIND,
     MOBILEVERIFY_REGISTRATION_KIND,
 };
+pub use validate::{CommitViewHint, GossipVerdict, MobilePacketCheck, MobilePacketGate, Profile1Gossip};
 pub use pump::{INBOUND_CAPACITY, PUBLISH_CAPACITY, RETRY_CAPACITY};
 pub use tx_gossip::{decode_tx_batch, encode_tx_batch, TxGossipError, TX_BATCH_MAX_BYTES, TX_BATCH_MAX_TXS};

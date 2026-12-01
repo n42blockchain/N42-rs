@@ -18,6 +18,7 @@ n42-clique-utils.workspace = true
 n42-consensus-traits.workspace = true
 n42-qmdb-reth.workspace = true
 n42-h2-consensus.workspace = true
+n42-h2-primitives.workspace = true
 n42-primitives.workspace = true
 reth-ethereum-consensus.workspace = true
 reth-consensus-common.workspace = true
@@ -77,6 +78,8 @@ reth-provider.workspace = true
 
 eyre.workspace = true
 tokio.workspace = true
+jsonrpsee = { workspace = true, features = ["server"] }
+tower.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -103,11 +106,18 @@ metrics.workspace = true
 default = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 # `claimed_build`'s tests sign the transactions they check the claim of.
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast"] }
 secp256k1.workspace = true
+# `profile1_requests` signs its request calls.
+alloy-signer.workspace = true
 # `fields_at_seal`'s tests read QMDB operations.
 n42-twig-core.workspace = true
 # `parallel_build`'s import tests compare QMDB roots.
 n42-qmdb-state.workspace = true
+# `profile1_node_paths` parses a genesis file as the CLI does and stores
+# headers as the database does.
+reth-cli.workspace = true
+reth-codecs.workspace = true

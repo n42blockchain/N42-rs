@@ -35,7 +35,10 @@ pub struct GenesisValidator {
 /// Unknown fields are ignored on purpose: `gov5`'s block carries settings for
 /// subsystems this node does not have (the simulated committee pool, dev
 /// rewards), and a genesis that adds one must not stop a Rust node reading
-/// the rest.
+/// the rest. A profile-1 genesis (`"n42Profile": 1`) is the exception: its
+/// key list is closed and checked at start-up by [`crate::profile1`], and
+/// [`Self::from_genesis`] writes the profile's from-view-0 switches into the
+/// fields below.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HotStuffGenesisConfig {
@@ -75,8 +78,12 @@ pub struct HotStuffGenesisConfig {
     /// coinbase (the leader) and, when one is named, to the dev faucet
     /// address as well (`hotstuff/adapter.go` `Finalize`). Consensus-relevant:
     /// it is in every block's state root. Zero pays nothing.
-    #[serde(default)]
-    pub dev_block_reward: u64,
+    ///
+    /// Read from a JSON integer (gov5's `uint64`, every pre-profile genesis)
+    /// or a decimal string of wei (profile 1, standard AM8, where a number is
+    /// refused by `crate::profile1`).
+    #[serde(default, deserialize_with = "deserialize_wei")]
+    pub dev_block_reward: alloy_primitives::U256,
     /// The dev faucet paid the same reward each block, if any.
     #[serde(default)]
     pub dev_faucet_address: Option<alloy_primitives::Address>,
@@ -91,6 +98,66 @@ pub struct HotStuffGenesisConfig {
     /// the same way; its Round 1 stays import-gated.
     #[serde(default)]
     pub two_phase_vote_gate: bool,
+    /// gov5's `rotateOnTimeoutView` (`params.HotStuffConfig`, branch
+    /// `feat/hotstuff-rotate-on-timeout`): a timeout certificate for a view
+    /// at or above this one moves the chain to the first view of the next
+    /// leader-tenure window instead of `view + 1`, so a dead leader loses the
+    /// rest of its tenure (N42-SYNC-SPEC section 10). Absent (or `null`) is
+    /// the classic view change; 0 applies from the first view. Consensus-
+    /// critical: every member must carry the same value, and no environment
+    /// variable changes it.
+    #[serde(default)]
+    pub rotate_on_timeout_view: Option<u64>,
+    /// Profile 1's pacing (`blockIntervalMs`, standard A17): a leader
+    /// proposes no earlier than this long after it first held the parent.
+    /// Absent on pre-profile chains, which pace by `period`.
+    #[serde(default)]
+    pub block_interval_ms: Option<u64>,
+    /// Profile 1's first view timeout (`baseTimeoutMs`, A16).
+    #[serde(default)]
+    pub base_timeout_ms: Option<u64>,
+    /// Profile 1's backoff ceiling (`maxTimeoutMs`, A16).
+    #[serde(default)]
+    pub max_timeout_ms: Option<u64>,
+    /// Profile 1's fixed block gas limit (`gasLimit`, A23).
+    #[serde(default)]
+    pub gas_limit: Option<u64>,
+    /// Profile 1's block size bound in decoded RLP bytes (`maxBlockBytes`,
+    /// B15), for production and every carrier.
+    #[serde(default)]
+    pub max_block_bytes: Option<u64>,
+    /// Profile 1's deferred-execution depth (`deferredExecutionDepth`, A10).
+    /// Read through `reth_chainspec::qmdb::deferred_execution_depth`, which
+    /// knows where each kind of chain keeps it.
+    #[serde(default)]
+    pub deferred_execution_depth: Option<u64>,
+    /// The validated profile-1 view of the genesis, when it declares
+    /// `"n42Profile": 1` and passes [`crate::profile1::profile1`]; see
+    /// [`Self::profile1`]. Never read from JSON.
+    #[serde(skip)]
+    pub profile1: Option<crate::profile1::Profile1Config>,
+}
+
+/// Reads a wei amount from a JSON unsigned integer or a decimal string.
+fn deserialize_wei<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<alloy_primitives::U256, D::Error> {
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .map(alloy_primitives::U256::from)
+            .ok_or_else(|| D::Error::custom(format!("a wei amount must be an unsigned integer, found {number}"))),
+        serde_json::Value::String(text) => parse_decimal_wei(&text).map_err(D::Error::custom),
+        serde_json::Value::Null => Ok(alloy_primitives::U256::ZERO),
+        other => Err(D::Error::custom(format!("a wei amount must be an integer or a decimal string, found {other}"))),
+    }
+}
+
+/// A decimal string of wei: digits only, no sign, no `0x`, no exponent.
+pub(crate) fn parse_decimal_wei(text: &str) -> Result<alloy_primitives::U256, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("a wei amount string must be decimal digits, found {text:?}"));
+    }
+    alloy_primitives::U256::from_str_radix(text, 10).map_err(|e| format!("{text:?} is not a 256-bit wei amount: {e}"))
 }
 
 /// `hotstuff.committeePool` in the genesis.
@@ -147,10 +214,10 @@ impl HotStuffGenesisConfig {
     /// gov5's order: the coinbase first, then the faucet. Empty when the
     /// chain pays none.
     pub fn block_rewards(&self, coinbase: alloy_primitives::Address) -> Vec<(alloy_primitives::Address, alloy_primitives::U256)> {
-        if self.dev_block_reward == 0 {
+        if self.dev_block_reward.is_zero() {
             return Vec::new();
         }
-        let amount = alloy_primitives::U256::from(self.dev_block_reward);
+        let amount = self.dev_block_reward;
         let mut rewards = vec![(coinbase, amount)];
         if let Some(faucet) = self.dev_faucet_address.filter(|faucet| !faucet.is_zero()) {
             rewards.push((faucet, amount));
@@ -193,18 +260,142 @@ pub enum HotStuffConfigError {
     /// The chain says it is `HotStuff` but lists nobody to run it.
     #[error("genesis \"hotstuff\" block lists no validators")]
     NoValidators,
+    /// The block turns on a consensus rule this node does not implement, so
+    /// running it would split the fleet the moment the rule applies.
+    #[error(
+        "genesis \"hotstuff\" block sets {field} = {value}, a consensus rule this node does not \
+         implement; it would not follow the rest of the fleet once the rule applies. Remove the \
+         field (absent or null keeps the rule off) or run a build that implements it"
+    )]
+    Unimplemented {
+        /// The genesis key, as gov5 spells it.
+        field: &'static str,
+        /// Its value, as JSON.
+        value: String,
+    },
+}
+
+/// `hotstuff` keys that switch on a consensus rule this node does not
+/// implement. [`HotStuffGenesisConfig`] ignores keys it does not know, so a
+/// key listed here is refused by [`refuse_unimplemented_rules`] instead of
+/// being dropped in silence.
+///
+/// Empty today: `rotateOnTimeoutView` (sync standard section 10.3), the one
+/// key listed until now, is implemented and read into
+/// [`HotStuffGenesisConfig::rotate_on_timeout_view`]. A gov5 rule this node
+/// does not run yet goes here until it does.
+///
+/// Only listed keys are refused, not every unknown key: gov5 writes settings
+/// for subsystems this node does not have, and those must still load.
+pub const UNIMPLEMENTED_ACTIVATING_FIELDS: &[&str] = &[];
+
+/// Refuses a genesis whose `hotstuff` block sets one of
+/// [`UNIMPLEMENTED_ACTIVATING_FIELDS`] to anything but `null`. A genesis
+/// without a `hotstuff` block, or with a malformed one, is left to
+/// [`HotStuffGenesisConfig::from_genesis`].
+pub fn refuse_unimplemented_rules(genesis: &Genesis) -> Result<(), HotStuffConfigError> {
+    refuse_listed_rules(genesis, UNIMPLEMENTED_ACTIVATING_FIELDS)
+}
+
+/// [`refuse_unimplemented_rules`] over an explicit key list, so the
+/// mechanism stays testable while the shipped list is empty.
+fn refuse_listed_rules(genesis: &Genesis, fields: &[&'static str]) -> Result<(), HotStuffConfigError> {
+    let Some(hotstuff) = genesis.config.extra_fields.get(HOTSTUFF_KEY).and_then(serde_json::Value::as_object) else {
+        return Ok(());
+    };
+    for &field in fields {
+        match hotstuff.get(field) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(value) => return Err(HotStuffConfigError::Unimplemented { field, value: value.to_string() }),
+        }
+    }
+    Ok(())
 }
 
 impl HotStuffGenesisConfig {
     /// Reads the block from a genesis, or `None` if there is none.
+    ///
+    /// On a profile-1 genesis the profile's switches are written into the
+    /// fields (`apply_profile1`) and, when the genesis is valid, the typed
+    /// [`crate::profile1::Profile1Config`] is attached ([`Self::profile1`]).
+    /// An invalid profile-1 genesis is refused at start-up by
+    /// [`crate::check_genesis`]; here it reads without the attachment.
     pub fn from_genesis(genesis: &Genesis) -> Result<Self, HotStuffConfigError> {
+        let mut config = Self::from_genesis_unvalidated(genesis)?;
+        if reth_chainspec::qmdb::is_profile1(genesis) {
+            config.profile1 = crate::profile1::profile1(genesis).ok().flatten();
+        }
+        Ok(config)
+    }
+
+    /// The validated profile-1 parameters of the chain, or `None` on a
+    /// chain without `"n42Profile": 1`. The one typed source the header,
+    /// vote and pacing rules of profile 1 read.
+    pub const fn profile1(&self) -> Option<&crate::profile1::Profile1Config> {
+        self.profile1.as_ref()
+    }
+
+    /// The vote and execution-write rules the chain runs: profile 1's when
+    /// the genesis is a valid profile-1 genesis ([`Self::profile1`]),
+    /// today's otherwise. What `h2_validator` hands
+    /// `H2Service::with_vote_rules`.
+    pub const fn vote_rules(&self) -> n42_h2_consensus::VoteRules {
+        if self.profile1.is_some() {
+            n42_h2_consensus::VoteRules::PROFILE1
+        } else {
+            n42_h2_consensus::VoteRules::TODAY
+        }
+    }
+
+    /// [`Self::from_genesis`] without the profile-1 validation (which itself
+    /// reads the block through this).
+    pub(crate) fn from_genesis_unvalidated(genesis: &Genesis) -> Result<Self, HotStuffConfigError> {
         let raw: serde_json::Value = genesis
             .config
             .extra_fields
             .get_deserialized(HOTSTUFF_KEY)
             .ok_or(HotStuffConfigError::Missing)?
             .map_err(|e| HotStuffConfigError::Shape(e.to_string()))?;
-        serde_json::from_value(raw).map_err(|e| HotStuffConfigError::Shape(e.to_string()))
+        let mut config: Self = serde_json::from_value(raw).map_err(|e| HotStuffConfigError::Shape(e.to_string()))?;
+        if reth_chainspec::qmdb::is_profile1(genesis) {
+            config.apply_profile1();
+        }
+        Ok(config)
+    }
+
+    /// The switches profile 1 turns on from view 0 / block 0, written into
+    /// the fields every consumer already reads, so no call site needs to
+    /// know about the profile (`docs/MIXED_PRODUCTION_STANDARD.md`). The
+    /// genesis itself is validated by [`crate::profile1::profile1`] at
+    /// start-up; a field it makes mandatory but this finds absent keeps the
+    /// pre-profile value here, and the start-up refusal names it.
+    fn apply_profile1(&mut self) {
+        // A16: the `*Ms` names replace `baseTimeout` / `maxTimeout`.
+        if let Some(base) = self.base_timeout_ms {
+            self.base_timeout = base;
+        }
+        if let Some(max) = self.max_timeout_ms {
+            self.max_timeout = max;
+        }
+        // A17: `blockIntervalMs` replaces `period`. Engine API timestamps
+        // are whole seconds, so the period the leader stamps from is the
+        // interval rounded up to a second.
+        if let Some(interval) = self.block_interval_ms {
+            self.period = interval.div_ceil(1000).max(1);
+        }
+        // A22: rotate-on-timeout from view 0.
+        self.rotate_on_timeout_view = Some(0);
+        // A13 / AM19 / AM23: the vote gates are `n42_h2_consensus::VoteRules`
+        // (`Self::vote_rules`), not gov5's `twoPhaseVoteGate` (refused on
+        // profile 1): its header-vote road is closed there, so the flag stays
+        // off and the two cannot pull in different directions.
+        self.two_phase_vote_gate = false;
+        // A14: H2-v4 signing only.
+        self.interop_v4 = true;
+        // A19: the committee pool is always on; the `enabled` flag is gone.
+        if let Some(pool) = self.committee_pool.as_mut() {
+            pool.enabled = true;
+        }
     }
 
     /// The validator set in the form the consensus engine takes, in genesis
@@ -290,6 +481,19 @@ mod tests {
         let off: HotStuffGenesisConfig = serde_json::from_str("{}").unwrap();
         assert!(!off.two_phase_vote_gate);
         assert!(!HotStuffGenesisConfig::from_genesis(&N42_DEVNET.genesis).unwrap().two_phase_vote_gate);
+    }
+
+    /// gov5's `rotateOnTimeoutView`: absent or null is off, a number is the
+    /// first TC view the rule applies to (0 included).
+    #[test]
+    fn the_rotate_on_timeout_view_is_read() {
+        let parse = |json: &str| serde_json::from_str::<HotStuffGenesisConfig>(json).unwrap().rotate_on_timeout_view;
+        assert_eq!(parse("{}"), None);
+        assert_eq!(parse(r#"{"rotateOnTimeoutView":null}"#), None);
+        assert_eq!(parse(r#"{"rotateOnTimeoutView":0}"#), Some(0));
+        assert_eq!(parse(r#"{"rotateOnTimeoutView":100}"#), Some(100));
+        assert!(serde_json::from_str::<HotStuffGenesisConfig>(r#"{"rotateOnTimeoutView":-1}"#).is_err());
+        assert_eq!(HotStuffGenesisConfig::from_genesis(&N42_DEVNET.genesis).unwrap().rotate_on_timeout_view, None);
     }
 
     #[test]
@@ -417,5 +621,56 @@ mod tests {
     fn the_two_fleets_share_a_genesis_hash() {
         assert_eq!(spec_of(FLEET7).genesis_hash(), spec_of(FLEET4).genesis_hash());
         assert_eq!(spec_of(FLEET7_BENCH).genesis_hash(), spec_of(FLEET4_BENCH).genesis_hash());
+    }
+
+    fn with_hotstuff(hotstuff: &str) -> Genesis {
+        serde_json::from_str(&format!(r#"{{"config":{{"chainId":1,"hotstuff":{hotstuff}}},"alloc":{{}}}}"#))
+            .expect("a genesis")
+    }
+
+    /// A listed key is refused only when it activates: absent or null is
+    /// off, any value switches the rule on. Run over a test-only list, since
+    /// the shipped list is empty.
+    #[test]
+    fn a_listed_rule_is_refused_only_when_it_activates() {
+        const LIST: &[&str] = &["testOnlyRuleView"];
+        for off in [r#"{"leaderTenure":8}"#, r#"{"leaderTenure":8,"testOnlyRuleView":null}"#] {
+            refuse_listed_rules(&with_hotstuff(off), LIST).expect(off);
+        }
+        for on in ["0", "100", "18446744073709551615"] {
+            let genesis = with_hotstuff(&format!(r#"{{"leaderTenure":8,"testOnlyRuleView":{on}}}"#));
+            match refuse_listed_rules(&genesis, LIST) {
+                Err(HotStuffConfigError::Unimplemented { field: "testOnlyRuleView", value }) => {
+                    assert_eq!(value, on);
+                }
+                other => panic!("{on}: {other:?}"),
+            }
+            // The config reader itself still ignores the key.
+            HotStuffGenesisConfig::from_genesis(&genesis).expect("still a hotstuff block");
+        }
+        // Unknown keys outside the list keep loading.
+        refuse_listed_rules(&with_hotstuff(r#"{"fastPropose":true,"ethELCompat":true}"#), LIST).expect("not listed");
+        // No hotstuff block at all: nothing to refuse.
+        let plain: Genesis = serde_json::from_str(r#"{"config":{"chainId":1},"alloc":{}}"#).unwrap();
+        refuse_listed_rules(&plain, LIST).expect("no hotstuff block");
+    }
+
+    /// `rotateOnTimeoutView` is implemented: any value loads and the parsed
+    /// config carries it (gov5's `*uint64`, absent or null = off).
+    #[test]
+    fn rotate_on_timeout_loads_and_is_carried() {
+        assert!(UNIMPLEMENTED_ACTIVATING_FIELDS.is_empty());
+        for (json, want) in [
+            (r#"{"leaderTenure":8}"#, None),
+            (r#"{"leaderTenure":8,"rotateOnTimeoutView":null}"#, None),
+            (r#"{"leaderTenure":8,"rotateOnTimeoutView":0}"#, Some(0)),
+            (r#"{"leaderTenure":8,"rotateOnTimeoutView":100}"#, Some(100)),
+            (r#"{"leaderTenure":8,"rotateOnTimeoutView":18446744073709551615}"#, Some(u64::MAX)),
+        ] {
+            let genesis = with_hotstuff(json);
+            refuse_unimplemented_rules(&genesis).expect(json);
+            let config = HotStuffGenesisConfig::from_genesis(&genesis).expect(json);
+            assert_eq!(config.rotate_on_timeout_view, want, "{json}");
+        }
     }
 }

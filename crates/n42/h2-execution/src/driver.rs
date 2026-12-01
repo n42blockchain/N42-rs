@@ -785,6 +785,10 @@ pub struct ExecutionDriver<E> {
     in_flight_cap: usize,
     /// `N42_VOTE_BEFORE_SLOT` ([`vote_before_slot`]).
     vote_before_slot: bool,
+    /// The profile-1 vote rules ([`n42_h2_consensus::VoteRules`]): under
+    /// profile 1 `vote_before_slot` stays off and the settlement tags stay
+    /// `split`.
+    vote_rules: n42_h2_consensus::VoteRules,
     /// `N42_CHECK_BEFORE_SLOT` ([`check_before_slot`]).
     check_before_slot: bool,
     /// Blocks the check-ahead may queue past the in-flight cap
@@ -896,6 +900,9 @@ pub struct ExecutionDriver<E> {
     /// What the forkchoice's safe and finalized hashes are (see
     /// [`crate::settlement`]).
     settlement: crate::settlement::Settlement,
+    /// Set by [`Self::halt`]: no forkchoice and no import leaves the driver
+    /// again.
+    halted: bool,
 }
 
 /// `N42_BODY_ONCE`, read once: opt-in, and read on the validator's side,
@@ -1091,6 +1098,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             queued_at: HashMap::new(),
             in_flight_cap: deferred_in_flight(),
             vote_before_slot: vote_before_slot(),
+            vote_rules: n42_h2_consensus::VoteRules::TODAY,
             check_before_slot: check_before_slot(),
             check_ahead_queue: check_ahead_queue(),
             released_checks: std::collections::VecDeque::new(),
@@ -1125,7 +1133,35 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             commit_reports: commit_tx,
             commit_reports_rx: Some(commit_rx),
             settlement: crate::settlement::Settlement::new(crate::settlement::settlement_tags()),
+            halted: false,
         }
+    }
+
+    /// Stops the driver for good on a safety halt (a conflicting commit,
+    /// sync standard 3.3): every commit forkchoice and every import asked of
+    /// it from now on is dropped, and the commits and imports it was holding
+    /// are forgotten, so nothing this node has not already committed reaches
+    /// the execution layer and nothing committed is reorged. A forkchoice or
+    /// an import already on a task finishes; its report changes nothing
+    /// more. Only a restart (after the operator's decision) undoes it.
+    pub fn halt(&mut self) {
+        if self.halted {
+            return;
+        }
+        self.halted = true;
+        self.pending_commits.clear();
+        self.commits_ahead.clear();
+        self.commits_ahead_order.clear();
+        self.commit_retry = None;
+        self.commit_pending = None;
+        self.import_retry_due.clear();
+        self.discard_prepared();
+        warn!(target: "n42.h2.el", "driver halted: no further forkchoice or import is sent to the execution layer");
+    }
+
+    /// Whether [`Self::halt`] stopped the driver.
+    pub const fn is_halted(&self) -> bool {
+        self.halted
     }
 
     /// Installs a [`PayloadNormalizer`] applied to every block this node builds.
@@ -1192,8 +1228,35 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// Picks the settlement tags mode; the default is
     /// [`crate::settlement::settlement_tags`] (`N42_SETTLEMENT_TAGS`). This is
     /// how a test picks it without the process environment.
+    ///
+    /// Under profile 1 ([`Self::set_vote_rules`]) `legacy` is refused: the
+    /// mode stays `split` (E14, AM19).
     pub fn set_settlement_tags(&mut self, mode: crate::settlement::SettlementTags) {
+        if mode == crate::settlement::SettlementTags::Legacy && !self.vote_rules.legacy_settlement_allowed() {
+            warn!(target: "n42.h2.el", "legacy settlement tags are not available on a profile-1 chain; keeping split");
+            return;
+        }
         self.settlement.set_mode(mode);
+    }
+
+    /// Sets the vote rules ([`n42_h2_consensus::VoteRules`]); once, before the
+    /// driver runs. Profile 1 turns `N42_VOTE_BEFORE_SLOT` off, puts the
+    /// settlement tags on `split` whatever the environment said, and holds
+    /// `finalized` until the execution layer reports a persisted height.
+    pub fn set_vote_rules(&mut self, rules: n42_h2_consensus::VoteRules) {
+        self.vote_rules = rules;
+        if !rules.vote_before_slot_allowed() {
+            self.vote_before_slot = false;
+        }
+        if !rules.legacy_settlement_allowed() {
+            self.settlement.set_mode(crate::settlement::SettlementTags::Split);
+        }
+        self.settlement.set_needs_reported_persistence(rules.finalized_needs_reported_persistence());
+    }
+
+    /// The vote rules in force; see [`Self::set_vote_rules`].
+    pub const fn vote_rules(&self) -> n42_h2_consensus::VoteRules {
+        self.vote_rules
     }
 
     /// The settlement tags mode in use.
@@ -1206,6 +1269,12 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// safe tag.
     pub fn set_persisted_height(&mut self, source: crate::settlement::PersistedSource) {
         self.settlement.set_persisted(source);
+    }
+
+    /// This node's last persisted block as the installed source reads it
+    /// ([`Self::set_persisted_height`]); not reported without one.
+    pub fn persisted_height(&self) -> crate::settlement::PersistedHeight {
+        self.settlement.persisted_height()
     }
 
     /// A node starting on a fresh chain: genesis is the floor of both tags.
@@ -2077,7 +2146,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// Runs the imports whose pause has passed (see
     /// [`Self::schedule_import_retry`]); the loop applies what they return.
     pub async fn retry_failed_imports(&mut self) -> Vec<DriverAction> {
-        if self.import_retry_due.is_empty() {
+        if self.halted || self.import_retry_due.is_empty() {
             return Vec::new();
         }
         let now = std::time::Instant::now();
@@ -2213,8 +2282,10 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// which the check reads, would not exist yet), and fewer than
     /// [`FOLLOWER_LAG_CAP`] imports are in flight or held. Otherwise the
     /// block waits for its slot, vote and all, as without the switch.
+    ///
+    /// Never on under profile 1 ([`Self::set_vote_rules`]).
     pub fn set_vote_before_slot(&mut self, on: bool) {
-        self.vote_before_slot = on;
+        self.vote_before_slot = on && self.vote_rules.vote_before_slot_allowed();
     }
 
     /// `N42_CHECK_BEFORE_SLOT` (see [`check_before_slot`], whose value is the
@@ -2976,28 +3047,49 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// catch-up that skips a block leaves every later one without a parent.
     pub async fn import_pulled(&mut self, payload: ExecutionData) -> Result<B256, ElError> {
         let block_hash = payload.block_hash();
-        let split = self.settlement.mode() == crate::settlement::SettlementTags::Split;
-        if split {
+        self.note_pulled(&payload);
+        Self::pulled_new_payload(&*self.el, payload).await?;
+        self.head_to_pulled(block_hash).await?;
+        Ok(block_hash)
+    }
+
+    /// The settlement bookkeeping of a pulled block (split mode), which the
+    /// forkchoice of [`Self::head_to_pulled`] reads its tags from. Every
+    /// pulled block below the head that forkchoice names must be noted
+    /// first, in height order.
+    pub fn note_pulled(&mut self, payload: &ExecutionData) {
+        if self.settlement.mode() == crate::settlement::SettlementTags::Split {
             self.settlement.note(
-                block_hash,
+                payload.block_hash(),
                 payload.payload.block_number(),
                 payload.payload.parent_hash(),
                 payload.payload.timestamp(),
             );
         }
-        let status = self
-            .el
-            .new_payload_for(ExecutionPath::HISTORICAL_SEQUENTIAL, payload)
-            .await?;
+    }
+
+    /// The `newPayload` of a pulled block alone, on the historical path:
+    /// any verdict but VALID is an error. Holds no driver state, so a task
+    /// off the consensus loop can run it on the shared execution layer
+    /// ([`Self::execution_layer_arc`]); the caller keeps pulled blocks in
+    /// height order and moves the head afterwards on the loop
+    /// ([`Self::head_to_pulled`]).
+    pub async fn pulled_new_payload(el: &E, payload: ExecutionData) -> Result<(), ElError> {
+        let block_hash = payload.block_hash();
+        let status = el.new_payload_for(ExecutionPath::HISTORICAL_SEQUENTIAL, payload).await?;
         match status.status {
-            PayloadStatusEnum::Valid => {}
+            PayloadStatusEnum::Valid => Ok(()),
             PayloadStatusEnum::Invalid { validation_error } => {
-                return Err(ElError::new(format!("execution layer rejected block {block_hash}: {validation_error}")));
+                Err(ElError::new(format!("execution layer rejected block {block_hash}: {validation_error}")))
             }
-            other => {
-                return Err(ElError::new(format!("execution layer did not accept block {block_hash}: {other:?}")));
-            }
+            other => Err(ElError::new(format!("execution layer did not accept block {block_hash}: {other:?}"))),
         }
+    }
+
+    /// Makes an executed pulled block the head (head only: see
+    /// [`Self::import_pulled`]). One call after a run of pulled blocks
+    /// covers all of them: the forkchoice names the highest.
+    pub async fn head_to_pulled(&mut self, block_hash: B256) -> Result<(), ElError> {
         // A pulled block is neither committed nor certified here, so it
         // moves neither tag in either mode: split carries the tags the
         // driver has, when they are on the pulled block's chain; legacy
@@ -3012,7 +3104,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             return Err(ElError::new(format!("forkchoice to {block_hash} refused: {validation_error}")));
         }
         self.head = block_hash;
-        Ok(block_hash)
+        Ok(())
     }
 
     /// Handles one consensus output.
@@ -3027,6 +3119,10 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// Follower path: executes a proposed block and, on acceptance, produces the
     /// event that releases the import-gated vote.
     async fn execute(&mut self, block_hash: B256) -> DriverAction {
+        if self.halted {
+            debug!(target: "n42.h2.el", block = ?block_hash, "driver halted; block not imported");
+            return DriverAction::Ignored;
+        }
         let timestamp = self
             .payloads
             .get(&block_hash)
@@ -3106,6 +3202,10 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     }
 
     async fn commit(&mut self, block_hash: B256) -> DriverAction {
+        if self.halted {
+            debug!(target: "n42.h2.el", block = ?block_hash, "driver halted; commit not sent");
+            return DriverAction::Ignored;
+        }
         self.drop_losers_of(block_hash);
         if self.is_importing(&block_hash) {
             // Still importing, or queued behind the imports in flight: the
@@ -3248,6 +3348,10 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// Sends the pending commit's forkchoice from a task, unless one is
     /// already in flight -- in which case its report sends this one.
     fn send_next_commit(&mut self) {
+        if self.halted {
+            self.commit_pending = None;
+            return;
+        }
         if self.commit_in_flight.is_some() {
             return;
         }
@@ -3438,6 +3542,9 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// `finish_commit`. Returns the actions to apply now (none so far: the
     /// answer arrives as a commit report).
     pub async fn retry_failed_commit(&mut self) -> Vec<DriverAction> {
+        if self.halted {
+            return Vec::new();
+        }
         let Some(retry) = &self.commit_retry else {
             return Vec::new();
         };

@@ -22,6 +22,11 @@
 //! enabled by default, because a QUIC dial to a node that only advertises TCP
 //! fails in a way that is easy to misread as a consensus problem.
 
+// rustc 1.100 reports `unreachable_code` inside libp2p's `NetworkBehaviour`
+// derive and on the `with_behaviour` error arm: both handle an error type that
+// has no values. The code is libp2p's shape, not something to rewrite here.
+#![allow(unreachable_code)]
+
 use std::collections::{HashMap, HashSet};
 
 use alloy_primitives::B256;
@@ -154,11 +159,30 @@ pub struct TransportConfig {
     pub bootstrap_peers: Vec<Multiaddr>,
     /// Idle connection timeout. gov5 keeps fleet connections long-lived.
     pub idle_connection_timeout: Duration,
+    /// How often a `bootstrap_peers` member that is not connected is dialled
+    /// again. A fleet is a static mesh: without this a member that was not up
+    /// at start, or whose connection closed, stays gone until a restart.
+    /// The default is gov5's: `ensurePeerConnections` runs every 10 s over
+    /// its static peers (`internal/p2p/watch_peers.go`).
+    pub redial_interval: Duration,
     /// Joins gov5's two mobile-verification topics,
     /// `/n42/<fork digest>/mobileverify_{packet,registration}/ssz_snappy`
     /// (raw payloads despite the suffix). Off by default: a node that serves
     /// no phones neither subscribes nor relays them.
     pub mobileverify: bool,
+    /// Whether this node asks peers over the sync v1.1 protocols
+    /// (`bodies_by_range/2`, `commit_qc/1`) when they list them; `None`
+    /// reads `N42_SYNC_V11` (on unless `off`).
+    pub sync_v11_client: Option<bool>,
+    /// Whether this node serves the sync v1.1 protocols (and lists them in
+    /// identify). On by default; off makes a v1-only peer, as gov5's main
+    /// line and n42-26 are.
+    pub sync_v11_serve: bool,
+    /// Profile 1: validate every gossip message before it is forwarded
+    /// (AM36, [`crate::validate`]). `None` keeps the earlier rule: a
+    /// consensus message is forwarded once it decodes, a body, a transaction
+    /// batch or a mobile message unread.
+    pub profile1: Option<crate::validate::Profile1Gossip>,
 }
 
 impl TransportConfig {
@@ -169,8 +193,32 @@ impl TransportConfig {
             listen_addrs: Vec::new(),
             bootstrap_peers: Vec::new(),
             idle_connection_timeout: Duration::from_secs(300),
+            redial_interval: Duration::from_secs(10),
             mobileverify: false,
+            sync_v11_client: None,
+            sync_v11_serve: true,
+            profile1: None,
         }
+    }
+
+    /// Validates gossip before forwarding it, under profile 1's rules
+    /// (see [`Self::profile1`]).
+    pub fn with_profile1(mut self, profile1: crate::validate::Profile1Gossip) -> Self {
+        self.profile1 = Some(profile1);
+        self
+    }
+
+    /// Sets whether this node asks peers over sync v1.1 (see
+    /// [`Self::sync_v11_client`]).
+    pub const fn with_sync_v11_client(mut self, on: bool) -> Self {
+        self.sync_v11_client = Some(on);
+        self
+    }
+
+    /// Sets whether this node serves sync v1.1 (see [`Self::sync_v11_serve`]).
+    pub const fn with_sync_v11_serve(mut self, on: bool) -> Self {
+        self.sync_v11_serve = on;
+        self
     }
 
     /// Joins the mobile-verification topics (see [`Self::mobileverify`]).
@@ -182,6 +230,12 @@ impl TransportConfig {
     /// Adds a peer to dial on startup.
     pub fn with_peer(mut self, addr: Multiaddr) -> Self {
         self.bootstrap_peers.push(addr);
+        self
+    }
+
+    /// Sets how often an unconnected fleet member is dialled again.
+    pub const fn with_redial_interval(mut self, interval: Duration) -> Self {
+        self.redial_interval = interval;
         self
     }
 
@@ -295,6 +349,40 @@ pub enum TransportEvent {
         hash: B256,
         /// Why.
         reason: String,
+    },
+    /// A peer asked for a range of blocks over `bodies_by_range/2` (sync
+    /// standard §5.1). Answer with [`H2V4Transport::respond_range_v2`]. A
+    /// request that does not decode, or from a peer without a status
+    /// exchange, was answered by the transport already.
+    RangeV2Request {
+        /// Who asked.
+        peer: PeerId,
+        /// What they want.
+        request: crate::sync_v11::bodies::RangeV2Request,
+        /// Where the answer goes.
+        channel: crate::sync_v11::peers::RangeV2Channel,
+    },
+    /// A peer asked for the commit QC anchoring a block over `commit_qc/1`
+    /// (sync standard §5.2). Answer with [`H2V4Transport::respond_commit_qc`].
+    CommitQcRequest {
+        /// Who asked.
+        peer: PeerId,
+        /// What they want.
+        request: crate::sync_v11::commit_qc::CommitQcRequest,
+        /// Where the answer goes.
+        channel: crate::sync_v11::peers::CommitQcChannel,
+    },
+    /// A commit QC this node asked for ([`H2V4Transport::request_commit_qc`])
+    /// came back: the SUCCESS payload, unchecked (see
+    /// [`crate::sync_v11::commit_qc::check_commit_qc`]), or why not -- a
+    /// refusal, a failure, or a peer that does not speak the protocol.
+    CommitQcFetched {
+        /// Who was asked.
+        peer: PeerId,
+        /// What was asked.
+        request: crate::sync_v11::commit_qc::CommitQcRequest,
+        /// The payload, or the reason there is none.
+        reply: Result<Vec<u8>, String>,
     },
     /// A peer asked for a range of blocks by number (gov5's range sync,
     /// how a member that starts behind catches up). Answer with
@@ -428,6 +516,13 @@ pub enum TransportEvent {
     },
 }
 
+/// The fork digest of a chain: its genesis hash's first four bytes.
+fn fork_digest_of(genesis_hash: B256) -> [u8; 4] {
+    let mut digest = [0u8; 4];
+    digest.copy_from_slice(&genesis_hash[..4]);
+    digest
+}
+
 /// What this node says it is, in the identify exchange. gov5 does not check
 /// the string; it checks the protocol list that comes with it.
 pub const IDENTIFY_PROTOCOL_VERSION: &str = "/n42/h2/1.0.0";
@@ -450,6 +545,10 @@ pub(crate) struct H2Behaviour {
     pushes: BlockPushBehaviour,
     /// gov5's range sync, served from the execution layer's chain.
     ranges: BodiesByRangeBehaviour,
+    /// Sync v1.1 `bodies_by_range/2` (committed blocks, byte budget, END).
+    ranges_v2: crate::sync_v11::bodies::RangeV2Behaviour,
+    /// Sync v1.1 `commit_qc/1`: the anchor of a pulled tail.
+    commit_qcs: crate::sync_v11::commit_qc::CommitQcBehaviour,
     /// N42's own: the transactions of a block a peer could not assemble from
     /// its queue. See [`crate::rpc::BLOCK_TXNS_PROTOCOL`].
     block_txns: BlockTxnsBehaviour,
@@ -478,6 +577,10 @@ pub(crate) struct H2Behaviour {
 /// inbound slot (audit 2026-10 round 3, R3-N1).
 pub const MAX_CONNECTIONS_PER_PEER: u32 = 4;
 
+/// How long one dial may take: gov5's `maxDialTimeout` (`internal/p2p/service.go`).
+/// It is libp2p's default as well; set explicitly so the two cannot drift apart.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Inbound connections this node accepts at most: `N42_H2_MAX_INBOUND`,
 /// default 128 (a seven-member fleet holds six, gov5 caps its peers near 50).
 pub fn max_inbound_connections() -> u32 {
@@ -486,6 +589,31 @@ pub fn max_inbound_connections() -> u32 {
 
 fn max_inbound_from(value: Option<&str>) -> u32 {
     value.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(128)
+}
+
+/// `N42_H2_IDENTIFY_PRIVATE=1`: identify neither announces this node's listen
+/// addresses nor remembers the ones peers announce. Off by default.
+///
+/// For fault-injection rounds behind a TCP proxy (`scripts/netfault`): with the
+/// default, every peer learns this node's real listen port from identify, and
+/// libp2p offers the learned address to any dial by peer id (a request-response
+/// send to a disconnected peer extends its addresses through the behaviours), so a
+/// reconnect can bypass the proxy. With the knob set on every rs member, the
+/// static `--peer` addresses are the only ones any member knows for it.
+pub fn identify_addrs_private() -> bool {
+    identify_private_from(std::env::var("N42_H2_IDENTIFY_PRIVATE").ok().as_deref())
+}
+
+fn identify_private_from(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
+}
+
+fn identify_config(config: libp2p::identify::Config, private: bool) -> libp2p::identify::Config {
+    if private {
+        config.with_hide_listen_addrs(true).with_cache_size(0)
+    } else {
+        config
+    }
 }
 
 /// The swarm and its bookkeeping: what [`H2V4Transport`] polls on the
@@ -504,6 +632,11 @@ pub(crate) struct TransportCore {
     mobile_topics: Option<(IdentTopic, IdentTopic)>,
     identity: H2V4ChainIdentity,
     mesh_peers: HashSet<PeerId>,
+    /// The configured fleet members, dialled again while not connected.
+    fleet: Vec<(PeerId, Multiaddr)>,
+    redial_interval: Duration,
+    /// Made on the first poll: a transport may be built outside a runtime.
+    redial: Option<tokio::time::Interval>,
     /// Events produced before the loop starts (dials that failed immediately).
     pending_events: Vec<TransportEvent>,
     /// Block requests this node sent, by request id, so the answer can be
@@ -525,6 +658,10 @@ pub(crate) struct TransportCore {
     block_guards: HashMap<request_response::InboundRequestId, ServeGuard>,
     /// The same for named-transactions replies (audit 2026-10 R2-I6).
     txns_guards: HashMap<request_response::InboundRequestId, ServeGuard>,
+    /// Sync v1.1: who speaks it, requests in flight, reply guards.
+    v11: crate::sync_v11::peers::V11State,
+    /// Profile 1's validate-then-forward rules, when the chain is profile 1.
+    profile1: Option<crate::validate::Profile1Gossip>,
 }
 
 impl TransportCore {
@@ -548,11 +685,17 @@ impl TransportCore {
             blocks: block_by_hash_behaviour(),
             pushes: block_push_behaviour(),
             ranges: bodies_by_range_behaviour(),
+            ranges_v2: crate::sync_v11::bodies::range_v2_behaviour(
+                fork_digest_of(config.identity.genesis_hash),
+                config.sync_v11_serve,
+            ),
+            commit_qcs: crate::sync_v11::commit_qc::commit_qc_behaviour(config.sync_v11_serve),
             block_txns: crate::rpc::block_txns_behaviour(),
-            identify: libp2p::identify::Behaviour::new(
+            identify: libp2p::identify::Behaviour::new(identify_config(
                 libp2p::identify::Config::new(IDENTIFY_PROTOCOL_VERSION.into(), keypair.public())
                     .with_agent_version(format!("n42-rs/h2-net/{}", env!("CARGO_PKG_VERSION"))),
-            ),
+                identify_addrs_private(),
+            )),
             votes: crate::rpc::vote_behaviour(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
@@ -572,6 +715,7 @@ impl TransportCore {
             .with_behaviour(|_| behaviour)
             .map_err(|e| TransportError::Behaviour(e.to_string()))?
             .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_connection_timeout))
+            .with_connection_timeout(DIAL_TIMEOUT)
             .build();
 
         let topic = h2_v4_topic();
@@ -664,6 +808,16 @@ impl TransportCore {
             mobile_topics,
             identity: config.identity,
             mesh_peers: HashSet::new(),
+            fleet: config
+                .bootstrap_peers
+                .iter()
+                .filter_map(|addr| match addr.iter().last() {
+                    Some(libp2p::multiaddr::Protocol::P2p(peer)) => Some((peer, addr.clone())),
+                    _ => None,
+                })
+                .collect(),
+            redial_interval: config.redial_interval,
+            redial: None,
             pending_events: dial_errors,
             block_requests: HashMap::new(),
             range_requests: HashMap::new(),
@@ -673,7 +827,38 @@ impl TransportCore {
             range_guards: HashMap::new(),
             block_guards: HashMap::new(),
             txns_guards: HashMap::new(),
+            v11: crate::sync_v11::peers::V11State::new(
+                config.sync_v11_client.unwrap_or_else(crate::sync_v11::peers::client_enabled),
+            ),
+            profile1: config.profile1,
         })
+    }
+
+    /// Dials every configured fleet member this node is neither connected to
+    /// nor already dialling, as gov5's `ensurePeerConnections` does for its
+    /// static peers. The condition is explicit because a bare multiaddr dial
+    /// has none: a second connection to a connected member would let gossip
+    /// arrive out of order across the two.
+    ///
+    /// A dial that fails later arrives as [`TransportEvent::DialFailed`] like
+    /// any other, so a member that stays unreachable is reported every tick
+    /// (gov5 logs "Failed to reconnect to peer" the same way).
+    fn redial_fleet(&mut self) {
+        use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+        use libp2p::swarm::DialError;
+        for (peer, addr) in &self.fleet {
+            let dial = DialOpts::peer_id(*peer)
+                .condition(PeerCondition::DisconnectedAndNotDialing)
+                .addresses(vec![addr.clone()])
+                .build();
+            match self.swarm.dial(dial) {
+                // Connected, or a dial is in flight: nothing to do.
+                Ok(()) | Err(DialError::DialPeerConditionFalse(_)) => {}
+                Err(error) => {
+                    tracing::warn!(target: "n42.h2.net", %peer, %addr, %error, "could not redial a fleet member");
+                }
+            }
+        }
     }
 
     /// This node's peer id — hand it to the fleet if it gates inbound peers.
@@ -775,10 +960,95 @@ impl TransportCore {
     }
 
     /// Asks `peer` for a range of blocks. The answer arrives as
-    /// [`TransportEvent::RangeFetched`].
+    /// [`TransportEvent::RangeFetched`]. The node asks through
+    /// [`Self::request_range_bounded`]; this form stays for tests and tools.
+    #[allow(dead_code)]
     pub fn request_range(&mut self, peer: PeerId, request: RangeRequest) {
+        self.request_range_bounded(peer, request, 0);
+    }
+
+    /// [`Self::request_range`] with a decoded-byte budget for the reply
+    /// (`0`: the server's default). Only `bodies_by_range/2` carries it; a
+    /// v1 server caps its replies by its own bound.
+    pub fn request_range_bounded(&mut self, peer: PeerId, request: RangeRequest, max_bytes: u64) {
+        // Sync v1.1 when the peer lists `bodies_by_range/2` (§3.4.2); the
+        // reply comes back as the same event, checked and converted.
+        if self.v11.speaks(&peer, crate::sync_v11::bodies::BODIES_BY_RANGE_V2_PROTOCOL)
+            && let Some(v2) = crate::sync_v11::peers::v2_for_bounded(&request, max_bytes)
+        {
+            let id = self.swarm.behaviour_mut().ranges_v2.send_request(&peer, Ok(v2));
+            self.v11.ranges.insert(id, (request, v2));
+            return;
+        }
+        self.request_range_v1(peer, request);
+    }
+
+    /// The sync v1.1 bookkeeping, for tests that stage what identify said.
+    #[cfg(test)]
+    pub(crate) const fn v11_mut(&mut self) -> &mut crate::sync_v11::peers::V11State {
+        &mut self.v11
+    }
+
+    fn request_range_v1(&mut self, peer: PeerId, request: RangeRequest) {
         let id = self.swarm.behaviour_mut().ranges.send_request(&peer, request);
         self.range_requests.insert(id, request);
+    }
+
+    /// Carries out a sync v1.1 command (inline, or from the pump).
+    pub(crate) fn apply_v11(&mut self, command: crate::sync_v11::peers::V11Command) {
+        use crate::sync_v11::peers::V11Command;
+        match command {
+            V11Command::RequestCommitQc(peer, request) => {
+                if !self.v11.speaks(&peer, crate::sync_v11::commit_qc::COMMIT_QC_PROTOCOL) {
+                    self.pending_events.push(TransportEvent::CommitQcFetched {
+                        peer,
+                        request,
+                        reply: Err("peer does not speak commit_qc/1".to_owned()),
+                    });
+                    return;
+                }
+                let id = self.swarm.behaviour_mut().commit_qcs.send_request(&peer, Ok(request));
+                self.v11.commit_qcs.insert(id, request);
+            }
+            V11Command::RespondRangeV2(channel, reply, guard) => {
+                let id = channel.1;
+                if self.swarm.behaviour_mut().ranges_v2.send_response(channel.0, reply).is_ok()
+                    && let Some(guard) = guard
+                {
+                    self.v11.range_guards.insert(id, guard);
+                }
+            }
+            V11Command::RespondCommitQc(channel, reply) => {
+                let _ = self.swarm.behaviour_mut().commit_qcs.send_response(channel.0, reply);
+            }
+        }
+    }
+
+    /// A `bodies_by_range/2` reply as the `/1` event the caller asked for:
+    /// checked against its request (§5.1 client MUSTs; a violation is the
+    /// peer's provable fault and fails the request), its blocks as chunks.
+    fn range_v2_fetched(
+        &self,
+        peer: PeerId,
+        request: RangeRequest,
+        v2: crate::sync_v11::bodies::RangeV2Request,
+        reply: crate::sync_v11::bodies::RangeV2Reply,
+    ) -> TransportEvent {
+        let fork_digest = self.our_status().fork_digest();
+        let reply = match crate::sync_v11::bodies::check_range_v2(&v2, reply) {
+            Err(fault) => {
+                tracing::warn!(target: "n42.h2.net", %peer, ?v2, %fault, "bodies_by_range/2 reply contradicts itself: a provable fault");
+                Err(format!("bodies_by_range/2 provable fault: {fault}"))
+            }
+            Ok(Err(refused)) => Err(refused.to_string()),
+            Ok(Ok(checked)) => {
+                if checked.end.is_none() {
+                    tracing::debug!(target: "n42.h2.net", %peer, ?v2, blocks = checked.payloads.len(), "bodies_by_range/2 reply without END: keeping the blocks");
+                }
+                Ok(checked.payloads.into_iter().map(|rlp| BlockChunk { fork_digest, rlp }).collect())
+            }
+        };
+        TransportEvent::RangeFetched { peer, request, reply }
     }
 
     /// Asks `peer` for named transactions of a block. The answer arrives as
@@ -981,6 +1251,70 @@ impl TransportCore {
         }
     }
 
+    /// Profile 1 (AM36): judges one gossip message, reports the verdict and
+    /// returns what the caller is handed. A rejected message surfaces as
+    /// [`TransportEvent::Rejected`]; an ignored one is dropped, except a
+    /// stale consensus message, which the engine still gets (AM34 item 6).
+    fn validate_profile1(
+        &mut self,
+        propagation_source: PeerId,
+        message_id: gossipsub::MessageId,
+        message: gossipsub::Message,
+    ) -> Option<TransportEvent> {
+        use crate::validate::{transactions_verdict, GossipVerdict};
+        let profile1 = self.profile1.as_ref().expect("checked by the caller");
+        let rejected = |reason: String| TransportEvent::Rejected { from: Some(propagation_source), reason };
+        let topic = &message.topic;
+        let (verdict, event) = if *topic == self.block_topic.hash() {
+            let verdict = profile1.block_verdict(&message.data);
+            (verdict, Some(TransportEvent::Block { from: message.source, data: message.data }))
+        } else if *topic == self.tx_topic.hash() {
+            let verdict = transactions_verdict(&message.data);
+            (verdict, Some(TransportEvent::Transactions { from: message.source, data: message.data }))
+        } else if let Some(kind) = self.mobile_topic_of(topic) {
+            let verdict = profile1.mobile_verdict(kind, &message.data);
+            let event = match kind {
+                MobileTopic::Packet => TransportEvent::MobilePacket { from: message.source, data: message.data },
+                MobileTopic::Registration => {
+                    TransportEvent::MobileRegistration { from: message.source, data: message.data }
+                }
+            };
+            (verdict, Some(event))
+        } else if *topic == self.native_topic.hash() {
+            match decode_gov5_gossip_message(&message.data) {
+                Ok(decoded) => (
+                    profile1.consensus_verdict(&decoded),
+                    Some(TransportEvent::Native { from: message.source, message: Box::new(decoded) }),
+                ),
+                Err(err) => (GossipVerdict::Reject(format!("native message: {err}")), None),
+            }
+        } else if *topic == self.topic.hash() {
+            match decode_gossip(&message.data, self.identity) {
+                Ok(envelope) => (
+                    profile1.consensus_verdict(&envelope.message),
+                    Some(TransportEvent::Envelope { from: message.source, envelope: Box::new(envelope) }),
+                ),
+                Err(err) => (crate::validate::envelope_error_verdict(&err), None),
+            }
+        } else {
+            (GossipVerdict::Ignore("not a topic this node follows"), None)
+        };
+        let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
+            &message_id,
+            &propagation_source,
+            verdict.acceptance(),
+        );
+        match verdict {
+            GossipVerdict::Accept => event,
+            GossipVerdict::Reject(reason) => Some(rejected(reason)),
+            // Not forwarded, but a stale vote or proposal still reaches the
+            // engine's late-message checks.
+            GossipVerdict::Ignore(_) => {
+                event.filter(|e| matches!(e, TransportEvent::Native { .. } | TransportEvent::Envelope { .. }))
+            }
+        }
+    }
+
     /// Drives the swarm until something worth reporting happens.
     ///
     /// Returns `None` only if the swarm stream ends, which it does not do in
@@ -989,9 +1323,35 @@ impl TransportCore {
         if !self.pending_events.is_empty() {
             return Some(self.pending_events.remove(0));
         }
+        if self.redial.is_none() {
+            // The first tick one interval from now: the start-up dials are
+            // already in flight.
+            let mut redial = tokio::time::interval_at(
+                tokio::time::Instant::now() + self.redial_interval,
+                self.redial_interval,
+            );
+            redial.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            self.redial = Some(redial);
+        }
         loop {
-            let event = self.swarm.select_next_some().await;
+            let event = tokio::select! {
+                event = self.swarm.select_next_some() => event,
+                _ = self.redial.as_mut().expect("made above").tick() => {
+                    self.redial_fleet();
+                    continue;
+                }
+            };
             match event {
+                SwarmEvent::Behaviour(H2BehaviourEvent::Gossipsub(gossipsub::Event::Message {
+                    propagation_source,
+                    message_id,
+                    message,
+                })) if self.profile1.is_some() => {
+                    match self.validate_profile1(propagation_source, message_id, message) {
+                        Some(event) => return Some(event),
+                        None => continue,
+                    }
+                }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                     propagation_source,
                     message_id,
@@ -1078,6 +1438,7 @@ impl TransportCore {
                         %peer_id, agent = %info.agent_version, protocols = info.protocols.len(),
                         "peer identified",
                     );
+                    self.v11.learn(peer_id, &info.protocols);
                 }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Identify(_)) => {}
                 SwarmEvent::Behaviour(H2BehaviourEvent::Blocks(
@@ -1211,6 +1572,16 @@ impl TransportCore {
                 }
                 #[allow(unreachable_patterns)] // event kinds are handled elsewhere; the arm documents them
                 SwarmEvent::Behaviour(H2BehaviourEvent::Ranges(_)) => {}
+                SwarmEvent::Behaviour(H2BehaviourEvent::RangesV2(event)) => {
+                    if let Some(event) = self.on_range_v2(event) {
+                        return Some(event);
+                    }
+                }
+                SwarmEvent::Behaviour(H2BehaviourEvent::CommitQcs(event)) => {
+                    if let Some(event) = self.on_commit_qc(event) {
+                        return Some(event);
+                    }
+                }
                 SwarmEvent::Behaviour(H2BehaviourEvent::BlockTxns(
                     request_response::Event::Message { peer, message, .. },
                 )) => match message {
@@ -1294,6 +1665,7 @@ impl TransportCore {
                     ..
                 } => {
                     self.statused.remove(&peer_id);
+                    self.v11.forget(&peer_id);
                     if self.mesh_peers.remove(&peer_id) {
                         return Some(TransportEvent::PeerDisconnected(peer_id));
                     }
@@ -1321,6 +1693,108 @@ impl TransportCore {
     /// at them.
     fn our_status(&self) -> Status {
         Status::new(self.identity.genesis_hash, self.advertised_height)
+    }
+
+    /// A `bodies_by_range/2` event: an inbound request goes up (or is
+    /// refused here), a reply goes up as the `/1` event, a peer that does
+    /// not speak `/2` is marked v1-only and asked again over `/1` (§5.0).
+    fn on_range_v2(
+        &mut self,
+        event: request_response::Event<
+            crate::sync_v11::bodies::InboundRangeV2,
+            crate::sync_v11::bodies::RangeV2Reply,
+        >,
+    ) -> Option<TransportEvent> {
+        use crate::sync_v11::bodies::{RangeV2Reply, BODIES_BY_RANGE_V2_PROTOCOL};
+        use crate::sync_v11::frame::{CodeError, CODE_INVALID_REQUEST, CODE_RESOURCE_UNAVAILABLE};
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request { request_id, request, channel } => {
+                    let refusal = match request {
+                        Err(message) => CodeError { code: CODE_INVALID_REQUEST, message },
+                        Ok(_) if !self.statused.contains(&peer) => CodeError {
+                            code: CODE_RESOURCE_UNAVAILABLE,
+                            message: "no status exchanged for this chain".to_owned(),
+                        },
+                        Ok(request) => {
+                            return Some(TransportEvent::RangeV2Request {
+                                peer,
+                                request,
+                                channel: crate::sync_v11::peers::RangeV2Channel(channel, request_id),
+                            });
+                        }
+                    };
+                    let _ = self.swarm.behaviour_mut().ranges_v2.send_response(channel, RangeV2Reply::Refused(refusal));
+                    None
+                }
+                request_response::Message::Response { request_id, response } => {
+                    let (request, v2) = self.v11.ranges.remove(&request_id)?;
+                    Some(self.range_v2_fetched(peer, request, v2, response))
+                }
+            },
+            request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
+                let (request, _) = self.v11.ranges.remove(&request_id)?;
+                if matches!(error, request_response::OutboundFailure::UnsupportedProtocols) {
+                    tracing::debug!(target: "n42.h2.net", %peer, "peer does not speak bodies_by_range/2: v1-only for an hour, asking over /1");
+                    self.v11.mark_refused(peer, BODIES_BY_RANGE_V2_PROTOCOL);
+                    self.request_range_v1(peer, request);
+                    return None;
+                }
+                Some(TransportEvent::RangeFetched { peer, request, reply: Err(error.to_string()) })
+            }
+            request_response::Event::ResponseSent { request_id, .. }
+            | request_response::Event::InboundFailure { request_id, .. } => {
+                self.v11.range_guards.remove(&request_id);
+                None
+            }
+        }
+    }
+
+    /// A `commit_qc/1` event: an inbound request goes up (or is refused
+    /// here), a reply goes up as [`TransportEvent::CommitQcFetched`].
+    fn on_commit_qc(
+        &mut self,
+        event: request_response::Event<
+            crate::sync_v11::commit_qc::InboundCommitQc,
+            crate::sync_v11::commit_qc::CommitQcReply,
+        >,
+    ) -> Option<TransportEvent> {
+        use crate::sync_v11::commit_qc::COMMIT_QC_PROTOCOL;
+        use crate::sync_v11::frame::{CodeError, CODE_INVALID_REQUEST, CODE_RESOURCE_UNAVAILABLE};
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request { request, channel, .. } => {
+                    let refusal = match request {
+                        Err(message) => CodeError { code: CODE_INVALID_REQUEST, message },
+                        Ok(_) if !self.statused.contains(&peer) => CodeError {
+                            code: CODE_RESOURCE_UNAVAILABLE,
+                            message: "no status exchanged for this chain".to_owned(),
+                        },
+                        Ok(request) => {
+                            return Some(TransportEvent::CommitQcRequest {
+                                peer,
+                                request,
+                                channel: crate::sync_v11::peers::CommitQcChannel(channel),
+                            });
+                        }
+                    };
+                    let _ = self.swarm.behaviour_mut().commit_qcs.send_response(channel, Err(refusal));
+                    None
+                }
+                request_response::Message::Response { request_id, response } => {
+                    let request = self.v11.commit_qcs.remove(&request_id)?;
+                    Some(TransportEvent::CommitQcFetched { peer, request, reply: response.map_err(|e| e.to_string()) })
+                }
+            },
+            request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
+                let request = self.v11.commit_qcs.remove(&request_id)?;
+                if matches!(error, request_response::OutboundFailure::UnsupportedProtocols) {
+                    self.v11.mark_refused(peer, COMMIT_QC_PROTOCOL);
+                }
+                Some(TransportEvent::CommitQcFetched { peer, request, reply: Err(error.to_string()) })
+            }
+            request_response::Event::ResponseSent { .. } | request_response::Event::InboundFailure { .. } => None,
+        }
     }
 
     /// Answers an inbound status request and reports what a peer told us.
@@ -1457,6 +1931,9 @@ pub struct H2V4Transport {
     inner: Inner,
     identity: H2V4ChainIdentity,
     local_peer_id: PeerId,
+    commit_qc_peers: crate::sync_v11::peers::CommitQcPeers,
+    /// Profile 1: the commit view the transport judges staleness by.
+    commit_view: Option<crate::validate::CommitViewHint>,
 }
 
 enum Inner {
@@ -1474,10 +1951,13 @@ impl H2V4Transport {
     /// the fleet gates inbound connections on a known peer id, which a
     /// validator's fleet generally does.
     pub fn with_keypair(config: TransportConfig, keypair: Keypair) -> Result<Self, TransportError> {
+        let commit_view = config.profile1.as_ref().map(|p| p.commit_view.clone());
         let core = TransportCore::with_keypair(config, keypair)?;
         Ok(Self {
             identity: core.identity(),
             local_peer_id: *core.local_peer_id(),
+            commit_qc_peers: core.v11.commit_qc_peers(),
+            commit_view,
             inner: Inner::Inline(Box::new(core)),
         })
     }
@@ -1491,12 +1971,22 @@ impl H2V4Transport {
     /// machine leave the thread that awaits [`Self::next_event`]. Events keep
     /// the order the swarm produced them in.
     pub fn with_keypair_off_loop(config: TransportConfig, keypair: Keypair) -> Result<Self, TransportError> {
+        let commit_view = config.profile1.as_ref().map(|p| p.commit_view.clone());
         let core = TransportCore::with_keypair(config, keypair)?;
         Ok(Self {
             identity: core.identity(),
             local_peer_id: *core.local_peer_id(),
+            commit_qc_peers: core.v11.commit_qc_peers(),
+            commit_view,
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
+    }
+
+    /// Profile 1: the hint the consensus loop raises to its latest commit
+    /// QC's view, so the transport can tell a stale message (AM36 item 6).
+    /// `None` when the transport does not validate under profile 1.
+    pub fn commit_view_hint(&self) -> Option<crate::validate::CommitViewHint> {
+        self.commit_view.clone()
     }
 
     /// Whether the swarm runs on its own task.
@@ -1615,9 +2105,15 @@ impl H2V4Transport {
     /// Asks `peer` for a range of blocks. The answer arrives as
     /// [`TransportEvent::RangeFetched`].
     pub fn request_range(&mut self, peer: PeerId, request: RangeRequest) {
+        self.request_range_bounded(peer, request, 0);
+    }
+
+    /// Asks `peer` for a range of blocks within a decoded-byte budget; see
+    /// [`TransportCore::request_range_bounded`].
+    pub fn request_range_bounded(&mut self, peer: PeerId, request: RangeRequest, max_bytes: u64) {
         match &mut self.inner {
-            Inner::Inline(core) => core.request_range(peer, request),
-            Inner::OffLoop(off) => off.command(crate::pump::Command::RequestRange(peer, request)),
+            Inner::Inline(core) => core.request_range_bounded(peer, request, max_bytes),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RequestRange(peer, request, max_bytes)),
         }
     }
 
@@ -1675,6 +2171,46 @@ impl H2V4Transport {
             Inner::Inline(core) => core.respond_range_error(channel, message),
             Inner::OffLoop(off) => off.command(crate::pump::Command::RespondRangeError(channel, message)),
         }
+    }
+
+    fn v11_command(&mut self, command: crate::sync_v11::peers::V11Command) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.apply_v11(command),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::SyncV11(command)),
+        }
+    }
+
+    /// Whether this node asks `peer` over `commit_qc/1`: the client is on,
+    /// the peer listed it in identify and has not refused it.
+    pub fn speaks_commit_qc(&self, peer: &PeerId) -> bool {
+        self.commit_qc_peers.read().is_ok_and(|peers| peers.contains(peer))
+    }
+
+    /// Asks `peer` for the commit QC anchoring `request` over `commit_qc/1`.
+    /// The answer arrives as [`TransportEvent::CommitQcFetched`] -- at once,
+    /// as an error, when the peer does not list the protocol in identify.
+    pub fn request_commit_qc(&mut self, peer: PeerId, request: crate::sync_v11::commit_qc::CommitQcRequest) {
+        self.v11_command(crate::sync_v11::peers::V11Command::RequestCommitQc(peer, request));
+    }
+
+    /// Answers a [`TransportEvent::RangeV2Request`], holding `guard` (when
+    /// given) until libp2p has sent the reply or given up on it.
+    pub fn respond_range_v2(
+        &mut self,
+        channel: crate::sync_v11::peers::RangeV2Channel,
+        reply: crate::sync_v11::bodies::RangeV2Reply,
+        guard: Option<ServeGuard>,
+    ) {
+        self.v11_command(crate::sync_v11::peers::V11Command::RespondRangeV2(channel, reply, guard));
+    }
+
+    /// Answers a [`TransportEvent::CommitQcRequest`].
+    pub fn respond_commit_qc(
+        &mut self,
+        channel: crate::sync_v11::peers::CommitQcChannel,
+        reply: crate::sync_v11::commit_qc::CommitQcReply,
+    ) {
+        self.v11_command(crate::sync_v11::peers::V11Command::RespondCommitQc(channel, reply));
     }
 
     /// Closes every connection to `peer`; see [`TransportCore::disconnect`].
@@ -1877,5 +2413,22 @@ mod tests {
         assert_eq!(super::max_inbound_from(Some("32")), 32);
         assert_eq!(super::max_inbound_from(Some("0")), 128);
         assert_eq!(super::max_inbound_from(Some("lots")), 128);
+    }
+
+    #[test]
+    fn identify_private_is_off_unless_asked_and_hides_and_forgets_addresses() {
+        assert!(!super::identify_private_from(None));
+        assert!(!super::identify_private_from(Some("0")));
+        assert!(!super::identify_private_from(Some("lots")));
+        assert!(super::identify_private_from(Some("1")));
+        assert!(super::identify_private_from(Some(" on ")));
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let base = || libp2p::identify::Config::new("/test/1".into(), key.public());
+        let open = super::identify_config(base(), false);
+        assert!(!open.hide_listen_addrs());
+        assert!(open.cache_size() > 0);
+        let private = super::identify_config(base(), true);
+        assert!(private.hide_listen_addrs());
+        assert_eq!(private.cache_size(), 0);
     }
 }

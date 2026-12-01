@@ -13,6 +13,43 @@ impl ConsensusEngine {
     /// follower can observe Decide first and Proposal second for the same view.
     /// Without this recovery path, the follower misses the leader's committed
     /// validator changes and diverges at the next epoch boundary.
+    /// A proposal of a closed view: checked against the proposer's other
+    /// proposal of that view, verified in the view or kept late (E15). Its
+    /// signature is checked only on a conflict, so a repeat of the proposal
+    /// the view took costs a hash and a lookup.
+    pub(super) fn note_late_proposal(&mut self, proposal: &Proposal) -> ConsensusResult<()> {
+        let view = self.round_state.current_view();
+        if !(proposal.view < view && view - proposal.view <= super::equivocation::LATE_WINDOW)
+            || proposal.proposer != self.leader_index_for_view(proposal.view)
+        {
+            return Ok(());
+        }
+        if self.signing_profile.is_gov5()
+            && proposal.validator_changes.as_ref().is_some_and(|changes| !changes.is_empty())
+        {
+            return Ok(());
+        }
+        let message = self
+            .signing_profile
+            .proposal_message(proposal.view, proposal.block_hash, &proposal.validator_changes);
+        let commitment = B256::from(*blake3::hash(&message).as_bytes());
+        let make = || super::equivocation::SignedValue::new(proposal.block_hash, message.clone(), &proposal.signature);
+        match self.late_proposals.check(proposal.view, proposal.proposer, commitment, false, make) {
+            super::equivocation::LateCheck::Conflict { first, verified } => {
+                let second = super::equivocation::SignedValue::new(proposal.block_hash, message, &proposal.signature);
+                self.settle_late_conflict(
+                    super::equivocation::EquivocationKind::Proposal,
+                    proposal.view,
+                    proposal.proposer,
+                    (first, verified),
+                    (second, false),
+                )?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn recover_late_committed_proposal(
         &mut self,
         proposal: &Proposal,
@@ -142,6 +179,22 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // AM38 item 6 on the leader's own block: a header view outside
+        // (justify view, view] would be refused by every voter. Not expected
+        // (the build stamps the view it proposes in); reported, not proposed.
+        // Checked against the justify this proposal sends, read here, in the
+        // same synchronous step that signs and emits it: the lock can rise
+        // between the build and this call (item 1 adopts a late Timeout's
+        // high QC without a view change), so a check made when the block was
+        // chosen would not be enough (item 6 as clarified 2026-11-29).
+        let justify_qc = self.round_state.locked_qc().clone();
+        if let Some(header_view) = self.header_view_out_of_range(&block_hash, justify_qc.view, view) {
+            tracing::error!(target: "n42::cl::proposal", view, %block_hash, header_view,
+                justify_view = justify_qc.view,
+                "own block's header view is outside (justify view, view]; not proposing it (AM38 item 6)");
+            return Err(ConsensusError::HeaderViewOutOfRange { view, header_view, justify_view: justify_qc.view });
+        }
+
         // Include any pending validator changes so all nodes apply the same
         // changes at CommitQC time (consensus-safe commit-then-activate).
         let validator_changes = self.epoch_manager.pending_changes_for_proposal();
@@ -156,6 +209,13 @@ impl ConsensusEngine {
         // so the leader must add its own vote directly to the collector. Record the
         // vote in last_voted_view *before* signing — same crash-safety invariant as
         // send_vote(): we err on the side of not voting rather than double-voting.
+        // AM43: no proposal while abstaining for want of a floor, nor (no self-vote being
+        // possible) in a view at or below the vote floor.
+        if !self.round_state.vote_floor().permits(view) {
+            tracing::info!(target: "n42::cl::proposal", view, floor = ?self.round_state.vote_floor().floor(),
+                "under the AM43 vote floor; not proposing");
+            return Ok(());
+        }
         if !self.round_state.may_vote_in(view) {
             tracing::warn!(
                 target: "n42::cl::proposal",
@@ -172,9 +232,10 @@ impl ConsensusEngine {
         // retry after the disk recovers would otherwise be refused. It comes
         // before any other change, so the view is still waiting for this
         // proposal, which the next event retries (audit 2026-10 R2-C7).
+        let lock = self.lock_for_log();
         let logged = self
             .vote_log
-            .record_vote(view, self.round_state.locked_qc())
+            .record_vote(view, &lock)
             .inspect_err(|_| self.round_state.rollback_vote(previous));
         if logged.is_err() {
             self.vote_log_retry = Some(super::state_machine::VoteLogRetry::OwnBlock {
@@ -185,7 +246,8 @@ impl ConsensusEngine {
         }
         self.note_vote_log(logged)?;
 
-        let justify_qc = self.round_state.locked_qc().clone();
+        // Nothing above moves the lock: `justify_qc` is still the lock.
+        debug_assert_eq!(justify_qc.view, self.round_state.locked_qc().view);
         let piggybacked_qc = self.previous_prepare_qc.take();
         let chained = piggybacked_qc.is_some();
 
@@ -340,34 +402,33 @@ impl ConsensusEngine {
         }
         // edition-2021: N42-26 writes this as a let-chain; filtering the
         // Option keeps the guard and the body identical.
-        if let Some((previous_commitment, previous_block_hash)) = self
+        let previous_commitment = self
             .proposal_equivocation_tracker
             .get(&proposal.proposer)
-            .copied()
-            .filter(|&(previous_commitment, _)| previous_commitment != proposal_commitment)
-        {
+            .map(|(commitment, _)| *commitment);
+        if let Some(pair) = super::equivocation::check_equivocation(
+            &mut self.proposal_equivocation_tracker,
+            proposal.proposer,
+            proposal_commitment,
+            || super::equivocation::SignedValue::new(proposal.block_hash, prop_msg.clone(), &proposal.signature),
+        ) {
             // Preserve the existing block-hash evidence shape for ordinary
             // double proposals. If only the signed changes differ, emit the
             // two distinct signed-message commitments instead.
-            let (hash1, hash2) = if previous_block_hash != proposal.block_hash {
-                (previous_block_hash, proposal.block_hash)
+            let hashes = if pair.0.block_hash != pair.1.block_hash {
+                (pair.0.block_hash, pair.1.block_hash)
             } else {
-                (previous_commitment, proposal_commitment)
+                (previous_commitment.unwrap_or_default(), proposal_commitment)
             };
-            tracing::warn!(target: "n42::cl::proposal", view,
-                proposer = proposal.proposer, %hash1, %hash2,
-                "proposal equivocation detected");
-            self.emit(EngineOutput::EquivocationDetected {
+            self.emit_equivocation(
+                super::equivocation::EquivocationKind::Proposal,
                 view,
-                validator: proposal.proposer,
-                hash1,
-                hash2,
-            })?;
+                proposal.proposer,
+                pair,
+                hashes,
+            )?;
             return Ok(());
         }
-        self.proposal_equivocation_tracker
-            .entry(proposal.proposer)
-            .or_insert((proposal_commitment, proposal.block_hash));
 
         // Verify the justify_qc's aggregate BLS signature to prevent a Byzantine leader
         // from injecting a forged QC that manipulates honest nodes' locked_qc.
@@ -385,11 +446,42 @@ impl ConsensusEngine {
                     );
                     e
                 })?;
+            self.note_certificate_signers(proposal.justify_qc.view, &proposal.justify_qc.signers);
         } else if !crate::wire_bridge::is_engine_genesis_qc(&proposal.justify_qc) {
             return Err(ConsensusError::InvalidQC {
                 view: 0,
                 reason: "a view-0 justify QC that is not the genesis QC".to_string(),
             });
+        }
+
+        // AM38 item 1 (v1.3.1 R4a): the justify verified above raises the lock
+        // even when item 6 refuses the proposal below. Raising first changes
+        // no outcome of the safe-to-vote check: the lock only moves up to the
+        // justify, and `justify >= max(lock, justify)` holds exactly when
+        // `justify >= lock` did.
+        self.round_state.update_locked_qc(&proposal.justify_qc);
+
+        // AM38 item 6: the header (when known here) was built after the
+        // justify QC's view and claims no future view.
+        if let Some(header_view) =
+            self.header_view_out_of_range(&proposal.block_hash, proposal.justify_qc.view, view)
+        {
+            tracing::warn!(target: "n42::cl::proposal", view, proposer = proposal.proposer, header_view,
+                justify_view = proposal.justify_qc.view, "proposal refused: header view out of range (AM38 item 6)");
+            return Err(ConsensusError::HeaderViewOutOfRange {
+                view,
+                header_view,
+                justify_view: proposal.justify_qc.view,
+            });
+        }
+        // AM38 item 6, proposer binding: the block is the proposer's own,
+        // built in a view of its tenure (an F6 re-proposal keeps its header).
+        if let Some((header_view, expected, block_leader)) =
+            self.header_view_foreign_leader(&proposal.block_hash, view)
+        {
+            tracing::warn!(target: "n42::cl::proposal", view, proposer = proposal.proposer, header_view, block_leader,
+                "proposal refused: not_proposer_block, the block's header view belongs to another leader (AM38 item 6)");
+            return Err(ConsensusError::NotProposerBlock { view, header_view, expected, block_leader });
         }
 
         if !self.round_state.is_safe_to_vote(&proposal.justify_qc) {
@@ -415,6 +507,7 @@ impl ConsensusEngine {
                         qc_view = piggybacked_qc.view,
                         "accepted piggybacked PrepareQC from proposal"
                     );
+                    self.note_certificate_signers(piggybacked_qc.view, &piggybacked_qc.signers);
                     self.round_state.update_locked_qc(piggybacked_qc);
                 }
                 Err(e) => {
@@ -470,13 +563,32 @@ impl ConsensusEngine {
         // Gov5's H2 profile is import-gated: an R1 vote attests that this node
         // has executed and validated the proposed payload, not merely seen its
         // hash. Keep the native profile's established optimistic path intact.
-        if self.signing_profile.is_gov5() && !self.vote_before_import
+        // Profile 1 (A13, AM19, E8) is always gated, whatever the signing
+        // profile or the bench flag: a vote waits for the execution layer's
+        // check (the deferred-execution proposal check on the imported
+        // parent) or the import.
+        if (self.signing_profile.is_gov5() && !self.vote_before_import)
+            || self.vote_rules.round1_needs_check()
         {
-            self.pending_proposal = Some(super::state_machine::PendingProposal {
-                view,
-                block_hash: proposal.block_hash,
-                justify_block: proposal.justify_qc.block_hash,
-            });
+            // v1.3.1 R4d: the proposer's signature does not cover the justify,
+            // so a relayed repeat of the same proposal may carry another
+            // (genuine) QC. The first justify taken for this view's block
+            // stays; a repeat never overwrites it (it would withhold the vote).
+            let same_pending = self
+                .pending_proposal
+                .as_ref()
+                .is_some_and(|pending| pending.view == view && pending.block_hash == proposal.block_hash);
+            if same_pending {
+                tracing::debug!(target: "n42::cl::proposal", view, block_hash = %proposal.block_hash,
+                    justify_view = proposal.justify_qc.view, "a repeat of the pending proposal; its first justify is kept");
+            } else {
+                self.pending_proposal = Some(super::state_machine::PendingProposal {
+                    view,
+                    block_hash: proposal.block_hash,
+                    justify_block: proposal.justify_qc.block_hash,
+                    justify_view: proposal.justify_qc.view,
+                });
+            }
             if self.imported_blocks.contains(&proposal.block_hash) {
                 if !self.extends_justify(proposal.block_hash) {
                     return Ok(());
@@ -513,8 +625,15 @@ impl ConsensusEngine {
     /// non-zero parent recorded -- and extends its justify QC's block. The
     /// commit vote stays the execution attestation (held until the import,
     /// [`Self::process_prepare_qc`]). Returns whether it voted.
+    ///
+    /// Never under profile 1 (AM23): there Round 1 needs the deferred check
+    /// and the parent's import, which a header alone does not show.
     pub(super) fn try_header_vote(&mut self) -> ConsensusResult<bool> {
-        if !self.two_phase_vote_gate || !self.signing_profile.is_gov5() || self.vote_before_import {
+        if !self.two_phase_vote_gate
+            || !self.signing_profile.is_gov5()
+            || self.vote_before_import
+            || self.vote_rules.round1_needs_check()
+        {
             return Ok(false);
         }
         let current = self.round_state.current_view();
@@ -564,6 +683,7 @@ impl ConsensusEngine {
 
         let qc_set = self.resolve_qc_validator_set(&pqc.qc)?;
         super::quorum::verify_qc_with_profile(&pqc.qc, qc_set, self.signing_profile)?;
+        self.note_certificate_signers(pqc.qc.view, &pqc.qc.signers);
         self.round_state.update_locked_qc(&pqc.qc);
         self.round_state.enter_pre_commit();
 
@@ -580,7 +700,9 @@ impl ConsensusEngine {
         tracing::debug!(target: "n42::cl::proposal", view, block_hash = %pqc.block_hash, "received valid PrepareQC, sending commit vote");
 
         if !self.round_state.may_commit_vote_in(view) {
-            tracing::warn!(target: "n42::cl::proposal", view,
+            // Expected: a PrepareQC can arrive more than once (topic and
+            // direct), and only the first copy yields a commit vote.
+            tracing::debug!(target: "n42::cl::proposal", view,
                 last_commit_voted = self.round_state.last_commit_voted_view(),
                 "suppressed duplicate commit vote (already commit-voted in this view)");
             return Ok(());
@@ -588,20 +710,59 @@ impl ConsensusEngine {
         // gov5's two-phase gate: the commit vote is the execution
         // attestation, held until the block is imported here (audit 2026-10
         // R2-C9). `on_block_imported` re-enters with the held PrepareQC.
-        if self.two_phase_vote_gate && !self.imported_blocks.contains(&pqc.block_hash) {
+        // Profile 1 (A13, AM19): held until this node's own import -- its
+        // execution of the block -- whatever the gate; a check is not one.
+        let held = if self.vote_rules.commit_vote_needs_own_import() {
+            !self.executed_blocks.contains(&pqc.block_hash)
+        } else {
+            self.two_phase_vote_gate && !self.imported_blocks.contains(&pqc.block_hash)
+        };
+        if held {
             tracing::info!(target: "n42::interop::h2v4", view, block_hash = %pqc.block_hash, "two-phase vote: holding the commit vote until the block imports");
+            // A proposal this node refused (its lock is on a sibling the set
+            // never committed, AM37) asked for no import, and the held vote
+            // would wait for one nobody starts. The PrepareQC certifies the
+            // block: ask for its import here.
+            let block_hash = pqc.block_hash;
+            let asked = self.pending_changes_hashes.get(&block_hash).is_some();
             self.held_prepare_qc = Some(pqc);
+            if !asked {
+                tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "certified block whose proposal was not taken: asking for its import");
+                self.emit(EngineOutput::ExecuteBlock(block_hash))?;
+            }
             return Ok(());
+        }
+        // AM35 (profile 1): and until the block's data is durable here, so
+        // the commit QC this vote helps form names a block the voters can
+        // serve after a crash. The lock is made durable below, with the vote.
+        if !self.block_durable_for_commit(&pqc.block_hash) {
+            let block_hash = pqc.block_hash;
+            tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "durable commit vote: holding the commit vote until the block is durable");
+            self.held_prepare_qc = Some(pqc);
+            return self.emit(EngineOutput::DurabilityWanted(block_hash));
         }
         // Persist before signing for the same crash-safety reason as R1.
         let previous = self.round_state.record_commit_vote(view);
         // A failed log write must not leave the watermark advanced: the
         // retry after the disk recovers would otherwise be refused.
+        let lock = self.lock_for_log();
         let logged = self
             .vote_log
-            .record_commit_vote(view, self.round_state.locked_qc())
+            .record_commit_vote(view, &lock)
             .inspect_err(|_| self.round_state.rollback_commit_vote(previous));
+        let wrote = logged.is_ok();
+        if !wrote {
+            // The hold that released this vote is gone; retried before the
+            // next event (v1.3.1).
+            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::CommitVote(pqc.clone()));
+        }
         self.note_vote_log(logged)?;
+        if wrote && self.vote_rules.commit_vote_needs_durable_block() {
+            // AM35 E9 trigger T2 (fixed text, matched by the cross-client
+            // timed-kill gate): the block is durable and the lock is written;
+            // the commit vote is signed next.
+            tracing::info!(target: "n42::am35", view, block_hash = %pqc.block_hash, role = "follower", "commit vote released after durable lock");
+        }
 
         // Bind this R2 commit-vote signature to the same changes_hash the
         // leader's proposal carried.
@@ -645,7 +806,9 @@ impl ConsensusEngine {
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
-                "suppressed duplicate vote (already voted in this view)"
+                vote_floor = ?self.round_state.vote_floor().floor(),
+                abstaining = self.round_state.vote_floor().is_abstaining(),
+                "suppressed vote (already voted in this view, or under the AM43 vote floor)"
             );
             return Ok(());
         }
@@ -656,10 +819,16 @@ impl ConsensusEngine {
         let previous = self.round_state.record_vote(view);
         // A failed log write must not leave the watermark advanced: the
         // retry after the disk recovers would otherwise be refused.
+        let lock = self.lock_for_log();
         let logged = self
             .vote_log
-            .record_vote(view, self.round_state.locked_qc())
+            .record_vote(view, &lock)
             .inspect_err(|_| self.round_state.rollback_vote(previous));
+        if logged.is_err() {
+            // A deferred vote's release event does not come again; retried
+            // before the next event (v1.3.1).
+            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::Round1Vote { view, block_hash });
+        }
         self.note_vote_log(logged)?;
 
         let leader = self.leader_index_for_view(view);
@@ -682,8 +851,51 @@ impl ConsensusEngine {
         ))
     }
 
+    /// Whether the AM35 gate lets a commit vote for `block_hash` go: off
+    /// profile 1 always, on it once the node reported the block durable.
+    pub(super) fn block_durable_for_commit(&self, block_hash: &B256) -> bool {
+        !self.vote_rules.commit_vote_needs_durable_block() || self.durable_blocks.contains(block_hash)
+    }
+
+    /// AM35: the node reports `block_hash` durable (with its ancestors).
+    /// Releases the follower's held commit vote (which still waits for the
+    /// own import, if that has not landed) or the leader's own one.
+    pub(super) fn on_block_durable(&mut self, block_hash: B256) -> ConsensusResult<()> {
+        /// Durable blocks remembered; far more than the blocks in flight.
+        const MAX_DURABLE_BLOCKS: usize = 256;
+        if self.durable_blocks.insert(block_hash) {
+            self.durable_fifo.push_back(block_hash);
+            while self.durable_fifo.len() > MAX_DURABLE_BLOCKS {
+                if let Some(oldest) = self.durable_fifo.pop_front() {
+                    self.durable_blocks.remove(&oldest);
+                }
+            }
+        }
+        // The lock on this block may reach disk from now on.
+        let _ = self.lock_for_log();
+        let current = self.round_state.current_view();
+        if self.held_prepare_qc.as_ref().is_some_and(|held| held.block_hash == block_hash)
+            && let Some(held) = self.held_prepare_qc.take()
+            && held.view == current
+        {
+            tracing::info!(target: "n42::interop::h2v4", view = held.view, %block_hash, "durable commit vote: block durable, casting the held commit vote");
+            return self.process_prepare_qc(held);
+        }
+        if self.held_leader_commit.is_some_and(|(_, held)| held == block_hash)
+            && let Some((view, _)) = self.held_leader_commit.take()
+            && view == current
+        {
+            tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "durable commit vote: own block durable, casting the leader's commit vote");
+            if self.cast_leader_commit_vote(view, block_hash)? {
+                return self.try_form_commit_qc();
+            }
+        }
+        Ok(())
+    }
+
     /// Withdraws a block's import evidence (see `ConsensusEvent::BlockRejected`).
     pub(super) fn on_block_rejected(&mut self, block_hash: B256) {
+        self.executed_blocks.remove(&block_hash);
         if self.imported_blocks.remove(&block_hash) {
             self.imported_block_fifo.retain(|h| *h != block_hash);
             self.imported_parents.remove(&block_hash);
@@ -691,20 +903,27 @@ impl ConsensusEngine {
         }
     }
 
-    /// Handles the BlockImported event from the orchestrator.
+    /// Handles the BlockImported event from the orchestrator (`executed`)
+    /// and the BlockChecked one (not `executed`: checked, still executing).
     ///
     /// Native optimistic voting uses this as execution diagnostics. Gov5 H2
     /// participant mode also releases the matching deferred R1 vote here.
-    pub(super) fn on_block_imported(&mut self, block_hash: B256) -> ConsensusResult<()> {
+    pub(super) fn on_block_imported(&mut self, block_hash: B256, executed: bool) -> ConsensusResult<()> {
         if self.imported_blocks.insert(block_hash) {
             if self.imported_block_fifo.len() >= MAX_IMPORTED_BLOCKS {
                 self.evict_oldest_imported_block();
             }
             self.imported_block_fifo.push_back(block_hash);
         }
+        if executed {
+            self.executed_blocks.insert(block_hash);
+        }
 
-        // The commit vote the two-phase gate held for this block.
-        if self.held_prepare_qc.as_ref().is_some_and(|held| held.block_hash == block_hash)
+        // The commit vote the two-phase gate held for this block. Under
+        // profile 1 only this node's own import releases it.
+        let releases_commit = executed || !self.vote_rules.commit_vote_needs_own_import();
+        if releases_commit
+            && self.held_prepare_qc.as_ref().is_some_and(|held| held.block_hash == block_hash)
             && let Some(held) = self.held_prepare_qc.take()
                 && held.view == self.round_state.current_view() {
                     tracing::info!(target: "n42::interop::h2v4", view = held.view, %block_hash, "two-phase vote: block imported, casting the held commit vote");
@@ -722,8 +941,8 @@ impl ConsensusEngine {
                     && self.round_state.may_vote_in(pending.view)
             })
             .map(|pending| pending.view);
-        let profile_is_h2_v4 = self.signing_profile.is_gov5();
-        if let Some(view) = pending_vote_view.filter(|_| profile_is_h2_v4) {
+        let gated = self.signing_profile.is_gov5() || self.vote_rules.round1_needs_check();
+        if let Some(view) = pending_vote_view.filter(|_| gated) {
             if !self.extends_justify(block_hash) {
                 return Ok(());
             }
@@ -764,18 +983,86 @@ impl ConsensusEngine {
     /// refuses exactly this (`extendsJustify`); it wedges instead when a
     /// Rust quorum does not.
     ///
-    /// A genesis justify (no block) passes. An unknown parent abstains: gov5's
+    /// A genesis justify (no block) certifies the genesis block: under
+    /// profile 1 the proposal has to be its child (E6; gov5 refuses "block
+    /// justified by the genesis QC does not extend genesis"), so a block on an
+    /// uncertified block 1 -- one the fleet refused -- is not voted for. Off
+    /// profile 1, or with the genesis block not named, it passes as before.
+    /// An unknown parent abstains: gov5's
     /// rule passes it too, but gov5 only reaches the rule with the parent
     /// known (`tryHeaderVote` needs its `importedParents` entry), so neither
     /// client votes on a parent it cannot judge (audit 2026-10 A-2). The
     /// service records the parent of every block it imports or checks with a
     /// header, before the event that releases the vote.
-    fn extends_justify(&self, block_hash: B256) -> bool {
+    /// AM44 item 3's extends clause: `block_hash` extends the lock's block
+    /// by hash links -- it is that block, its justify block is, or the lock's
+    /// block is a known ancestor (parents recorded by `remember_parent`).
+    /// Unknown ancestry is not an extension (the rank rule then decides);
+    /// heights are never used.
+    pub(super) fn extends_lock_block(&self, block_hash: B256, justify_block: B256) -> bool {
+        /// Bounds the walk; the parents map holds far fewer entries.
+        const MAX_ANCESTORS: usize = 1024;
+        let lock_block = self.round_state.locked_qc().block_hash;
+        if lock_block == B256::ZERO {
+            return false;
+        }
+        let mut cursor = block_hash;
+        for _ in 0..MAX_ANCESTORS {
+            if cursor == lock_block || (cursor == block_hash && justify_block == lock_block) {
+                return true;
+            }
+            match self.imported_parents.get(&cursor) {
+                Some(parent) if *parent != B256::ZERO => cursor = *parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };
-        if pending.justify_block == B256::ZERO {
+        // v1.3.1 R3 / AM44 item 3: the safe-to-vote rule is checked again
+        // when the deferred vote is cast, not only when the proposal arrived:
+        // the lock may have risen in between (a late QC adopted under AM38
+        // item 1). At cast time the vote stands if the justify still ranks
+        // (justify.view >= lock.view) or the block extends the lock's block
+        // by hash links (HotStuff's safeNode clause): the block's own
+        // PrepareQC arriving before its import moves the lock onto the very
+        // block being voted (gov5 vector v6_round2_gate). Every deferred
+        // Round-1 vote passes through here.
+        if pending.justify_view < self.round_state.locked_qc().view
+            && !self.extends_lock_block(block_hash, pending.justify_block)
+        {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, justify_view = pending.justify_view,
+                locked_view = self.round_state.locked_qc().view,
+                "deferred vote REFUSED: the justify QC is now below the lock (safe-to-vote re-check)"
+            );
+            return false;
+        }
+        let justify_block = if pending.justify_block != B256::ZERO {
+            pending.justify_block
+        } else if self.vote_rules.genesis_justify_extends_genesis() && self.genesis_block != B256::ZERO {
+            self.genesis_block
+        } else {
             return true;
+        };
+        // AM38 item 6, for a header learned after the proposal.
+        if let Some(header_view) = self.header_view_out_of_range(&block_hash, pending.justify_view, pending.view) {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, header_view, justify_view = pending.justify_view,
+                "import-gated vote REFUSED: header view out of (justify view, proposal view] (AM38 item 6)"
+            );
+            return false;
+        }
+        if let Some((header_view, _, block_leader)) = self.header_view_foreign_leader(&block_hash, pending.view) {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, header_view, block_leader,
+                "import-gated vote REFUSED: not_proposer_block, the header view belongs to another leader (AM38 item 6)"
+            );
+            return false;
         }
         let Some(parent) = self.imported_parents.get(&block_hash).copied() else {
             tracing::debug!(target: "n42::interop::h2v4",
@@ -789,9 +1076,9 @@ impl ConsensusEngine {
         if parent == B256::ZERO {
             return true;
         }
-        if parent != pending.justify_block {
+        if parent != justify_block {
             tracing::warn!(target: "n42::interop::h2v4",
-                view = pending.view, %block_hash, %parent, justify_block = %pending.justify_block,
+                view = pending.view, %block_hash, %parent, %justify_block,
                 "import-gated vote REFUSED: proposal does not extend its justify QC's block"
             );
             return false;
@@ -824,6 +1111,7 @@ impl ConsensusEngine {
                 continue;
             }
             self.imported_blocks.remove(&oldest);
+            self.executed_blocks.remove(&oldest);
             self.imported_parents.remove(&oldest);
             return;
         }

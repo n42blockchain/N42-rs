@@ -22,11 +22,13 @@
 pub mod error;
 pub mod h2_finality;
 pub mod header_profile;
+pub mod header_rules;
 pub mod protocol;
 pub mod rotor;
 pub mod validator;
 mod validator_info;
 pub mod vote_log;
+pub mod vote_rules;
 pub mod wire_bridge;
 
 pub mod block_body;
@@ -49,7 +51,7 @@ pub use error::{ConsensusError, ConsensusResult};
 pub use header_profile::{
     block_for_header, block_for_header_with_rewards, execution_data_for_block, gov5_receipts_root,
     gov5_h2_header_for_view, gov5_h2_header_for_view_with_qc, gov5_rewards_root, header_view,
-    is_empty_requests_hash, normalize_to_gov5_h2,
+    normalize_to_gov5_h2,
     normalize_to_gov5_h2_with_header, normalize_to_gov5_h2_with_header_with_qc,
     normalize_to_gov5_h2_from_header, normalize_to_gov5_h2_from_header_with_qc,
     execution_data_for_block_with_bal, execution_data_from_raw_parts,
@@ -57,20 +59,31 @@ pub use header_profile::{
     withdrawals_to_rewards,
     validate_gov5_h2_header, validate_gov5_header_tail, verify_seal, HeaderTailRules, HeaderExtra, HeaderProfileError, N42HeaderProfile,
     ReceiptView, N42Header,
-    EXTRA_SEAL_LEN, GOV5_EMPTY_REQUESTS_HASH, GOV5_HEADER_EXTRA_MAGIC, GOV5_NIL_HASH,
+    EXTRA_SEAL_LEN, GOV5_HEADER_EXTRA_MAGIC, GOV5_NIL_HASH,
     MAX_HEADER_EXTRA_LEN,
+};
+pub use header_rules::{
+    check_profile1_slot, check_profile1_vote_time, decode_profile1_extra, profile1_base_fee, profile1_timestamp,
+    validate_profile1_against_parent, validate_profile1_genesis_header, validate_profile1_header,
+    verify_profile1_seal, HeaderRules, Profile1Error, ProposerSchedule, SlotGrid, PROFILE1_FUTURE_SLACK_SECS,
+    PROFILE1_MAX_BLOCK_BYTES, PROFILE1_REQUESTS_HASH,
 };
 pub use protocol::quorum::{
     validator_changes_hash, verify_commit_qc, verify_commit_qc_with_profile, verify_qc, verify_tc,
 };
 pub use protocol::state_machine::{
-    AuthenticatedConsensusMessage, DEFAULT_VOTE_LOG_FATAL_AFTER, FUTURE_VIEW_WINDOW, VOTERS_SEEN_WINDOW,
+    AuthenticatedConsensusMessage, DEFAULT_VOTE_LOG_FATAL_AFTER, FUTURE_VIEW_WINDOW, SyncQcJob, SyncQcVerdict,
+    VOTERS_SEEN_WINDOW,
 };
+pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};
+#[cfg(feature = "test-hooks")]
+pub use protocol::test_equivocation::twin_block_hash;
 pub use protocol::{ConsensusEngine, ConsensusEvent, EngineOutput, Pacemaker, Phase, RoundState,
-    TimeoutCollector, ViewTiming, VoteCollector};
+    TimeoutCollector, ViewTiming, VoteCollector, VoteFloor};
 pub use validator::{
     EpochManager, LeaderSelector, ValidatorSet, DEFAULT_MAX_HISTORICAL_EPOCHS,
     MAX_HISTORICAL_EPOCHS_LIMIT,
 };
 pub use validator_info::ValidatorInfo;
 pub use vote_log::{NoopVoteLog, VoteLogWriter};
+pub use vote_rules::VoteRules;

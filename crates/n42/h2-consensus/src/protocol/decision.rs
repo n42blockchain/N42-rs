@@ -13,6 +13,8 @@ impl ConsensusEngine {
         let current_view = self.round_state.current_view();
 
         if decide.view < current_view {
+            // AM38 item 1 (v1.3.1 R4a): its CommitQC still raises the lock.
+            self.adopt_qc(&decide.commit_qc);
             tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
             return Ok(());
         }
@@ -60,6 +62,7 @@ impl ConsensusEngine {
             &decide.validator_changes_hash,
             self.signing_profile,
         )?;
+        self.note_certificate_signers(decide.commit_qc.view, &decide.commit_qc.signers);
 
         // Cache the committed block's changes hash so a late Proposal for the same
         // block can still recover validator_changes after this Decide advances the view.

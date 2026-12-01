@@ -62,6 +62,29 @@ pub enum ConsensusError {
         locked_view: ViewNumber,
     },
 
+    /// AM38 item 6: the proposed block's header view is not in
+    /// `(justify view, proposal view]`: built no later than its justify QC,
+    /// or claiming a future view. An invalid proposal, nothing more.
+    #[error("proposal for view {view}: header view {header_view} is outside ({justify_view}, {view}]")]
+    HeaderViewOutOfRange {
+        view: ViewNumber,
+        header_view: ViewNumber,
+        justify_view: ViewNumber,
+    },
+
+    /// AM38 item 6, proposer binding: the leader of `view` proposed a block
+    /// whose header view belongs to another leader's tenure, i.e. a block
+    /// that leader did not build. A re-proposal by the same leader of its own
+    /// block from an earlier view of its tenure passes. An invalid proposal,
+    /// nothing more.
+    #[error("not_proposer_block: proposal for view {view} by leader {expected} carries a block whose header view {header_view} belongs to leader {block_leader}")]
+    NotProposerBlock {
+        view: ViewNumber,
+        header_view: ViewNumber,
+        expected: u32,
+        block_leader: u32,
+    },
+
     /// Block hash in QC does not match expected block hash (e.g., in Decide message).
     #[error("block hash mismatch: expected {expected}, got {got}")]
     BlockHashMismatch {
@@ -138,6 +161,11 @@ pub enum ConsensusError {
         "epochs are disabled (epoch_length=0); dynamic validator changes require epoch_length > 0 in consensus config"
     )]
     EpochsDisabled,
+
+    /// The chain's validator set is its genesis set (mixed production
+    /// standard profile 1, AM5); reconfiguration is disabled.
+    #[error("the validator set is fixed to the genesis set on this chain (profile 1, AM5); validator changes are refused")]
+    ValidatorSetFixed,
 
     /// gov5 H2-v4 currently commits a static validator-set hash of zero.
     #[error("H2-v4 participant mode does not support dynamic validator changes")]

@@ -84,6 +84,31 @@ Effects are for N42's shapes:
 
 ## 3. Gaps and where they are fixed
 
+> **CORRECTION 2026-11-24 (supersedes this morning's note and G1's "the Rust node never ran them"):** n42-rs
+> has executed with evm2 (rev 66687c18) since the reth v2.9.0 port (merge `6703c576f`, 2026-11-06); `Cargo.lock`
+> holds no revm or alloy-evm package (the `Cargo.toml` comment saying otherwise is stale). evm2 gates the 8282
+> calls on the spec id (`block/ethereum/execution.rs:422`), and `N42EvmConfig` raises native chains past
+> `glamsterdamTime` (profile 1 from block 0) to `SpecId::AMSTERDAM`, so n42-rs MAKES the two calls today. They
+> are no-ops only while both addresses have no code; anyone can deploy the predeploys by Nick's method (native
+> chains accept pre-EIP-155 transactions), after which n42-rs's state would differ from gov5's, which gates
+> them off. Fix scheduled: `docs/EVM2_PORT_PLAN.md` S1-S2 (explicit gate on native chains + tests).
+>
+> **Update 2026-11-28 (branch `fix/eip8282-native-gate`):** S1-S2 landed there. evm2 is vendored with n42-26's
+> switch (`vendor/dependency-repairs/evm2-66687c18`), and `N42BlockExecutorFactory::create_executor`
+> (`crates/n42/engine-types/src/n42_evm.rs`) sets `set_eip8282_builder_requests(!is_n42_native(genesis))` on every
+> executor. Tests: `profile1_eip8282::*` (code at both predeploys from genesis and mid-chain; non-native control)
+> and `parallel_build::tests::the_native_amsterdam_paths_make_no_eip8282_calls` (serial, parallel build,
+> follower parallel import). Until that branch is on main, the paragraph above describes main.
+>
+> Spec selection on Profile 1 (n42-rs): reth's chain spec leaves its own Amsterdam hardfork unscheduled on a
+> profile-1 genesis (`crates/chainspec/src/spec.rs:1039`, `amsterdam_time` filtered out when `is_profile1`), so
+> reth sees Osaka (no block access list, no reth-side Amsterdam rules); `N42EvmConfig::spec_at`
+> (`crates/n42/engine-types/src/n42_evm.rs:469-478`) raises the evm2 spec to `SpecId::AMSTERDAM` from
+> `glamsterdam_execution_time` (`n42_evm.rs:719`, which reads `reth_chainspec::qmdb::glamsterdam_time`,
+> `crates/chainspec/src/qmdb.rs:157`: 0 on Profile 1). This is the same approach as n42-26 (reth's Amsterdam
+> removed from the chain spec, evm2 raised to `SpecId::AMSTERDAM`), and it is why evm2's spec-only gate needed
+> the explicit EIP-8282 switch in both Rust clients.
+
 **G1 — EIP-8282 end-of-block calls (blocking; gov5 finding).** gov5 runs the builder
 deposit and exit request calls at every Amsterdam block, native chains included, and
 declares the block invalid when either contract has no code. None of the bundled native
@@ -113,7 +138,10 @@ twin of `UsesEIP7928AccessList`), consulted by the system-contract registry that
 block start and end hooks resolve, so the miner and every import path skip the calls on
 native chains. `TestProcessPragueSystemCallsAmsterdamBuilderContractsOnlyOffNative`: a
 native Amsterdam block without the contracts is valid, a non-native one is still
-refused. No Rust change: the Rust node never ran them on a native chain.
+refused. No Rust change: the Rust node never ran them on a native chain. (True on 2026-11-03 under alloy-evm,
+which gated them on reth's chain-spec Amsterdam; false from 2026-11-06, when the evm2 port made n42-rs run them on
+every native Amsterdam block, until `docs/EVM2_PORT_PLAN.md` S1, branch `fix/eip8282-native-gate`. See the
+correction at the top of this section.)
 
 **G2 — chain-94 schedule (finding).** gov5 `7529e2e9` (2026-10-29, "unschedule
 Glamsterdam on the staggered chains") removed `glamsterdamTime` from

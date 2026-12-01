@@ -10,7 +10,7 @@
 //! cargo run -p n42-h2-node --example h2_validator -- \
 //!     --chain crates/chainspec/res/genesis/n42_devnet.json \
 //!     --index 0 \
-//!     --bls-key 0x<64 hex chars> \
+//!     --bls-key-file /path/to/bls.key \
 //!     --el http://127.0.0.1:8551 \
 //!     --jwt /path/to/jwt.hex \
 //!     --peer /ip4/127.0.0.1/tcp/32100/p2p/<peer id> \
@@ -38,7 +38,21 @@
 //! already signed, which is equivocation) and a checkpoint so the node rejoins
 //! near the head instead of proposing from genesis, which a live execution layer
 //! answers with `-38006 Too deep reorg`. Without it the node runs stateless and
-//! must not be restarted into a fleet it was already voting in.
+//! must not be restarted into a fleet it was already voting in. The datadir
+//! also keeps `safety-halt.json`, written when the node halts on proof of a
+//! conflicting commit: while it is there the node does not vote, propose or
+//! import (move it away and restart to resume, after deciding which chain
+//! is right).
+//!
+//! AM43: a `--datadir` with no consensus journal (or a key reused on a fresh
+//! one) does not know which views the key signed. Such a node votes and
+//! proposes only above `--consensus.vote-floor <view>` ("this key signed
+//! nothing above this view"; 0 for a key that never signed, e.g. a fresh
+//! fleet). Without the flag it abstains: Timeouts only, no vote, no proposal
+//! (W0 collection from the fleet waits for the status extension). The floor
+//! is persisted before anything is signed and never lowers one a journal
+//! already holds. A journal that is only partly there is refused, not
+//! treated as missing.
 //!
 //! `--mobileverify.http <addr>` serves gov5's `/mobileverify` phone surface
 //! (`docs/MOBILEVERIFY_V3_PARITY.md`): registration, packets relayed from the
@@ -82,11 +96,27 @@ fn reconcile_profile(frame_blocks: bool) {
     unsafe { n42_env::profile::reconcile_and_report("h2_validator", features) };
 }
 
+// The validator's whole service future is built on the main thread once; its
+// ~570 KB frame lives for the process and the main thread's stack holds it.
+#[allow(clippy::large_stack_frames)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Profile 1's allocator options (docs/P1_MEMORY.md): jemalloc reads them
+    // before `main`, so a validator started without them restarts itself once
+    // with them in MALLOC_CONF (same pid and arguments). First, before any
+    // thread exists.
+    let process_args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let p1_memory = n42_qmdb_reth::profile1_memory::MemoryDefaults::for_args(&process_args);
+    if let Some(defaults) = &p1_memory
+        && let Some(err) = n42_qmdb_reth::profile1_memory::reexec_with_malloc_conf(defaults)
+    {
+        eprintln!("h2_validator: profile 1: could not restart with the allocator's options ({err}); keeping its defaults");
+    }
     // `N42_PROFILE=x22`: the adopted knob set, for every knob the operator
     // left unset, before any knob is read or any thread exists.
-    // SAFETY: the first statement of `main`: no thread this program starts
-    // exists yet, so nothing reads or writes the environment concurrently.
+    // SAFETY: no thread this program starts exists yet (the profile-1 check
+    // above reads a file and the environment only; the allocator's background
+    // threads, on profile 1, only return pages), so nothing reads or writes
+    // the environment concurrently.
     unsafe { n42_env::profile::apply_or_exit("h2_validator") };
     // The vote knobs that give up a safety property start only when the
     // operator says this is a benchmark (audit 2026-10 round 2, R2-C3).
@@ -126,6 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut validators_path: Option<String> = None;
     let mut index: Option<u32> = None;
     let mut bls_key: Option<String> = None;
+    let mut bls_key_file: Option<String> = None;
     let mut el_url: Option<String> = None;
     let mut el_rpc: Option<String> = None;
     let mut el_ingest: Option<String> = None;
@@ -134,12 +165,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut listen: Vec<String> = Vec::new();
     let mut fault_tolerance: Option<u32> = None;
     let mut propose = false;
+    let mut observer = false;
     let mut mobile_http: Option<std::net::SocketAddr> = None;
+    let mut metrics_addr: Option<std::net::SocketAddr> = None;
+    let mut rpc_http: Option<std::net::SocketAddr> = None;
     let mut mobile_pow_bits: u32 = 0;
     let mut mobile_packet_window: u64 = 256;
     let mut mobile_collect_window_sec: u64 = 45;
     let mut mobile_cert_blocks: usize = 512;
     let mut datadir: Option<String> = None;
+    let mut operator_vote_floor: Option<u64> = None;
     let mut node_key: Option<String> = None;
     let mut worker_threads: Option<usize> = None;
     let mut block_interval_ms: Option<u64> = None;
@@ -149,6 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut base_timeout_ms: Option<u64> = None;
     let mut max_timeout_ms: Option<u64> = None;
     let mut period_secs: u64 = 1;
+    let mut test_equivocate_flag = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -164,6 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--index" => index = Some(args.next().ok_or("--index needs a value")?.parse()?),
             "--bls-key" => bls_key = Some(args.next().ok_or("--bls-key needs a value")?),
+            "--bls-key-file" => bls_key_file = Some(args.next().ok_or("--bls-key-file needs a path")?),
             "--el" => el_url = Some(args.next().ok_or("--el needs a URL")?),
             "--el-rpc" => el_rpc = Some(args.next().ok_or("--el-rpc needs a URL")?),
             "--el-ingest" => el_ingest = Some(args.next().ok_or("--el-ingest needs an address")?),
@@ -179,6 +216,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 base_timeout_ms = Some(args.next().ok_or("--timeout-ms needs a value")?.parse()?)
             }
             "--datadir" => datadir = Some(args.next().ok_or("--datadir needs a path")?),
+            "--consensus.vote-floor" => {
+                operator_vote_floor = Some(args.next().ok_or("--consensus.vote-floor needs a view")?.parse()?)
+            }
             "--node-key" => node_key = Some(args.next().ok_or("--node-key needs a hex secret")?),
             "--direct-block-push" => direct_push = true,
             "--block-interval-ms" => {
@@ -192,6 +232,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 worker_threads =
                     Some(args.next().ok_or("--worker-threads needs a value")?.parse()?)
             }
+            "--metrics" => metrics_addr = Some(args.next().ok_or("--metrics needs an address")?.parse()?),
+            "--rpc.http" => rpc_http = Some(args.next().ok_or("--rpc.http needs an address")?.parse()?),
             "--mobileverify.http" => {
                 mobile_http = Some(args.next().ok_or("--mobileverify.http needs an address")?.parse()?)
             }
@@ -209,11 +251,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mobile_cert_blocks = args.next().ok_or("--mobileverify.cert-blocks needs a number")?.parse()?
             }
             "--propose" => propose = true,
+            "--test-equivocate" => test_equivocate_flag = true,
+            "--observer" => observer = true,
             "--help" | "-h" => {
                 eprintln!("{USAGE}");
                 return Ok(());
             }
             other => return Err(format!("unknown argument {other}\n\n{USAGE}").into()),
+        }
+    }
+    // Profile 1 sizes rayon's pools and the QMDB prefault pools for
+    // 8-second blocks instead of the host's cores and the fleet's blocks
+    // (docs/P1_MEMORY.md), before anything uses them; an operator's
+    // RAYON_NUM_THREADS / N42_* value wins and N42_P1_MEMORY=0 turns it off.
+    if let Some(defaults) = &p1_memory {
+        // SAFETY: no thread of this program exists yet (the tracing
+        // subscriber spawns none) and no QMDB knob has been read.
+        let mut done = unsafe { n42_qmdb_reth::profile1_memory::set_env_defaults(defaults) };
+        done.extend(std::env::var("MALLOC_CONF").ok().map(|conf| format!("MALLOC_CONF={conf}")));
+        // blst's verification pool (quorum certificates, committee evidence)
+        // is one thread per CPU and has no setting: make it first, at this size.
+        if let Some(cores) = defaults.cores {
+            match n42_h2_primitives::bls::pool::size_verification_pool(cores) {
+                Ok(threads) => done.push(format!("blst pool {threads}")),
+                Err(err) => eprintln!("h2_validator: profile 1: blst's pool keeps its size ({err})"),
+            }
+        }
+        if !done.is_empty() {
+            eprintln!("h2_validator: profile 1 memory defaults: {} (N42_P1_MEMORY=0 turns them off)", done.join(", "));
         }
     }
 
@@ -223,6 +288,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut deferred_execution_time: Option<u64> = None;
     // The chain's `deferredExecutionDepth` (1 when absent).
     let mut deferred_execution_depth: u64 = 1;
+    // The chain's header validity rules (standard section 2): profile 1's on
+    // a profile-1 genesis, the default (nothing more) on every other.
+    let mut header_rules = n42_h2_consensus::HeaderRules::default();
     if chain_path.is_none() {
         // No genesis to read a feature from: the chain-gated knobs a profile
         // set are withdrawn.
@@ -244,6 +312,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(Result::ok)
                     .unwrap_or(false),
             );
+            // Profile 1 of the mixed production standard: the genesis is
+            // the only source of consensus-visible values; a variable or
+            // flag that could change one refuses the start, and the block
+            // size bound is the genesis's `maxBlockBytes`.
+            n42_qmdb_reth::profile1::refuse_process_overrides(&spec.genesis)?;
+            if let Some(bytes) = n42_qmdb_reth::profile1::max_block_bytes(&spec.genesis) {
+                n42_h2_net::set_max_block_bytes(bytes as u64).map_err(|cap| {
+                    format!("the block size bound was fixed at {cap} bytes before the genesis's maxBlockBytes {bytes}")
+                })?;
+            }
+            if n42_qmdb_reth::profile1::is_profile1(&spec.genesis) {
+                n42_h2_node::block_journal::require_datadir(true, observer, datadir.as_deref())?;
+                // `--block-interval-ms` is refused above; the pacing is the
+                // genesis's `blockIntervalMs` in milliseconds, not the
+                // whole-second period derived from it.
+                block_interval_ms = n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(&spec.genesis)?.block_interval_ms;
+            }
+            header_rules = n42_qmdb_reth::profile1::header_rules(&spec.genesis);
             deferred_execution_time = n42_qmdb_reth::deferred_execution_time(&spec.genesis);
             // `deferredExecutionDepth` (docs/DEFERRED_DEPTH_2_DESIGN.md):
             // refused when malformed or not run by this build, never read as 1.
@@ -274,11 +360,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let base_timeout_ms = base_timeout_ms.unwrap_or(4_000);
     let max_timeout_ms = max_timeout_ms.unwrap_or(base_timeout_ms * 4);
+    // TEST ONLY (docs/P1_EQUIVOCATION_INJECTOR.md): both switches, a test
+    // chain, or the validator does not start.
+    #[cfg(feature = "test-hooks")]
+    let test_equivocation = n42_h2_node::test_equivocate::TestEquivocation::configure(
+        std::env::var(n42_h2_node::test_equivocate::ENV).ok().as_deref(),
+        test_equivocate_flag,
+        identity.chain_id,
+    )?;
+    // A default build has no injector: the switches refuse the start
+    // rather than run an honest member a round counted on to equivocate.
+    #[cfg(not(feature = "test-hooks"))]
+    if test_equivocate_flag || std::env::var_os("N42_TEST_EQUIVOCATE").is_some() {
+        return Err("--test-equivocate / N42_TEST_EQUIVOCATE given, but this validator was built without the test-hooks feature".into());
+    }
+    #[cfg(feature = "test-hooks")]
+    if let Some(config) = &test_equivocation {
+        let line = format!(
+            "TEST EQUIVOCATION INJECTOR ON: {} on chain {}; this validator WILL sign conflicting messages",
+            config.describe(),
+            identity.chain_id
+        );
+        let rule = "!".repeat(line.len());
+        eprintln!("{rule}\n{line}\n{rule}");
+    }
     // A chain rule, read from the genesis with the rest of them; 1 without a
     // genesis, which is gov5's round-robin.
     let leader_tenure = hotstuff_config
         .as_ref()
         .map_or(1, |config| config.leader_tenure.max(1));
+    // Also a chain rule, and only ever from the genesis (no environment
+    // override): the first TC view rotate-on-timeout applies to, or none.
+    let rotate_on_timeout_view = hotstuff_config
+        .as_ref()
+        .and_then(|config| config.rotate_on_timeout_view);
     if validators.is_empty() {
         return Err("validator list is empty".into());
     }
@@ -287,11 +402,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(index as usize)
         .ok_or_else(|| format!("--index {index} is past the end of a {}-validator set", validators.len()))?;
 
-    let key_hex = bls_key.ok_or("--bls-key is required")?;
-    let key_bytes: [u8; 32] = hex::decode(key_hex.trim_start_matches("0x"))?
-        .try_into()
-        .map_err(|_| "--bls-key must be 32 bytes")?;
-    let secret_key = BlsSecretKey::from_bytes(&key_bytes)?;
+    // The secret comes from a private file (`--bls-key-file`); a literal on the
+    // command line is readable by every user on the host through
+    // /proc/<pid>/cmdline and is kept for tests and the matrix runners only.
+    let secret_key: BlsSecretKey = match (bls_key, bls_key_file) {
+        (Some(_), Some(_)) => return Err("give --bls-key-file or --bls-key, not both".into()),
+        // Display, not Debug: the message names the fix (chmod 600 / chown).
+        (None, Some(path)) => n42_h2_node::secret_file::read_bls_key_file(Path::new(&path)).map_err(|e| e.to_string())?,
+        (Some(mut key_hex), None) => {
+            eprintln!(
+                "h2_validator: WARN: --bls-key puts the secret on the command line, where other users on this host can read it; use --bls-key-file"
+            );
+            let key = n42_h2_node::secret_file::parse_bls_secret_hex(&key_hex).map_err(|reason| format!("--bls-key: {reason}"));
+            zeroize::Zeroize::zeroize(&mut key_hex);
+            key?
+        }
+        (None, None) => return Err("--bls-key-file is required".into()),
+    };
 
     // Checked here rather than left to fail silently: an engine that cannot find
     // its own key in the set runs as an observer, and nothing about a node in
@@ -301,9 +428,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // that votes signs the seal.
     let gov5_profile = chain_path.is_some();
     let seal_key = secret_key.clone();
-    if secret_key.public_key() != entry.bls_public_key {
+    // `--observer`: follow, import and verify every block without a key in the
+    // set, so the engine never votes, proposes or broadcasts a timeout.
+    if observer {
+        if secret_key.public_key() == entry.bls_public_key {
+            return Err("--observer needs a BLS key (--bls-key-file) that is NOT in the validator set".into());
+        }
+        propose = false;
+        println!("observer     : yes (key not in the set: no votes, no proposals, no timeouts)");
+    } else if secret_key.public_key() != entry.bls_public_key {
         return Err(format!(
-            "--bls-key does not match validator {index} in the set; this node would run as a \
+            "the BLS key does not match validator {index} in the set; this node would run as a \
              silent observer: connected, counted against quorum, never voting"
         )
         .into());
@@ -314,6 +449,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let validator_count = validators.len();
 
     let mut config = TransportConfig::new(identity).with_mobileverify(mobile_http.is_some());
+    // Profile 1 (AM36): every gossip message is validated before it is
+    // forwarded; the mobile packet check is installed once the surface runs.
+    let mobile_packet_gate = n42_h2_net::MobilePacketGate::new();
+    if header_rules.is_profile1() {
+        let header_profile =
+            if gov5_profile { n42_h2_net::HeaderProfile::Gov5H2 } else { n42_h2_net::HeaderProfile::Ethereum };
+        let mut gossip = n42_h2_net::Profile1Gossip::new(validator_count, header_profile);
+        gossip.mobile_packets = mobile_packet_gate.clone();
+        config = config.with_profile1(gossip);
+        println!("gossip       : validated before forwarding (profile 1, AM36)");
+    }
     config.idle_connection_timeout = Duration::from_secs(600);
     for addr in &peers {
         config = config.with_peer(addr.parse()?);
@@ -380,6 +526,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if leader_tenure > 1 {
             println!("leader tenure: {leader_tenure} views, so a leader builds its next block while the fleet imports this one");
         }
+        if let Some(from) = rotate_on_timeout_view {
+            println!("rotate on TO : from TC view {from} (a timeout hands the rest of the tenure to the next leader)");
+        }
 
         // gov5's phone surface, its epoch committer and its gossip relay.
         let (mobile, mobile_gossip) = if let Some(http) = mobile_http {
@@ -393,6 +542,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 self_reporter: entry.address.0.0,
             })
             .await?;
+            mobile_packet_gate.install(surface.packet_gossip_check());
             println!("mobileverify : http://{http}/mobileverify (epoch {mobile_collect_window_sec} s, packet window {mobile_packet_window})");
             (Some(Arc::new(surface)), Some(channels))
         } else {
@@ -411,6 +561,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // then tries to build. The last committed QC names the block that was
         // head when the checkpoint was written.
         let mut recovered_head = None;
+        // AM43: decided (and the floor, or its absence, persisted) before the
+        // engine exists, so before it can sign anything.
+        let mut floor_start = n42_h2_node::FloorStart::None;
         let mut engine = match &store {
             None => {
                 println!("state        : in memory only (do not restart into a live fleet)");
@@ -430,7 +583,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter> =
                     Arc::new(store.vote_log()?);
                 let epochs = n42_h2_consensus::EpochManager::new(validator_set);
-                match store.load()? {
+                let loaded = store.load()?;
+                floor_start = store.floor_start(loaded.as_ref(), operator_vote_floor)?;
+                match loaded {
                     None => {
                         println!("state        : {}, fresh", datadir.as_deref().unwrap_or("."));
                         ConsensusEngine::with_epoch_manager_and_vote_log(
@@ -474,6 +629,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         };
+        match (floor_start, operator_vote_floor) {
+            (n42_h2_node::FloorStart::Floor(floor), _) | (n42_h2_node::FloorStart::None, Some(floor)) => {
+                engine.set_vote_floor(floor)?;
+                println!("vote floor   : {floor} (no vote at or below it)");
+            }
+            (n42_h2_node::FloorStart::Abstain, _) => {
+                engine.abstain_without_floor();
+                println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
+            }
+            (n42_h2_node::FloorStart::None, None) => {}
+        }
         // Without this the node signs under the native profile and every fleet
         // member rejects its votes.
         if hotstuff_config.as_ref().is_some_and(|config| !config.interop_v4) {
@@ -484,6 +650,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("signing      : H2-v4");
         }
         engine.set_leader_tenure(leader_tenure);
+        // Profile 1 (AM5): the validator set is the genesis set; every
+        // reconfiguration entry point of the engine refuses.
+        if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
+            engine.epoch_manager_mut().set_fixed_validator_set(true);
+            println!("validators   : fixed to the genesis set (profile 1)");
+        }
+        engine.set_rotate_on_timeout(
+            rotate_on_timeout_view,
+            hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
+        );
         if hotstuff_config.as_ref().is_some_and(|config| config.two_phase_vote_gate) {
             engine.set_two_phase_vote_gate(true);
             println!("vote gate    : two-phase (commit vote waits for the import)");
@@ -563,6 +739,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut service = H2Service::new(transport, engine, driver, output_rx, validator_count);
+        // The chain's vote rules (profile 1: `VoteRules::PROFILE1`, from the
+        // genesis's `n42Profile`; today's otherwise).
+        let vote_rules = hotstuff_config
+            .as_ref()
+            .map_or(n42_h2_consensus::VoteRules::TODAY, n42_qmdb_reth::HotStuffGenesisConfig::vote_rules);
+        if vote_rules.profile1 {
+            service = service.with_vote_rules(vote_rules);
+            println!("vote rules   : profile 1 (Round 1 after the check, commit vote after the own import)");
+        }
         if let Some(store) = store {
             // Inside the service, not on the event it emits: the checkpoint has
             // to be durable before the commit reaches the execution layer, and
@@ -574,9 +759,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(|error| error.to_string())
             });
         }
+        if let Some(dir) = &datadir {
+            // The safety halt's evidence (n42_h2_node::safety_halt): a node
+            // that halted on a conflicting commit finds it here at start and
+            // stays halted until the operator moves the file away.
+            let path = n42_h2_node::safety_halt::evidence_path(std::path::Path::new(dir));
+            service = service.with_safety_halt_file(path.clone());
+            if service.safety_halt().is_some() {
+                println!("SAFETY HALT  : {} present; this node will not vote, propose or import (move it away to resume)", path.display());
+            }
+        }
+        // Observed equivocations (E15): the signed pairs, kept in the datadir.
+        if let Some(dir) = &datadir {
+            let log = n42_h2_node::equivocations::EquivocationLog::open(std::path::Path::new(dir))?;
+            if !log.is_empty() {
+                println!("equivocations: {} recorded in {}", log.len(), n42_h2_node::equivocations::evidence_path(std::path::Path::new(dir)).display());
+            }
+            service = service.with_equivocation_log(log);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(config) = test_equivocation {
+            service = service.with_test_equivocation(config)?;
+            println!("TEST INJECTOR: equivocating ({})", config.describe());
+        }
+        // The operations surface (J1/J2): Prometheus metrics and the
+        // validator's JSON-RPC, one server per address given.
+        {
+            let prometheus = metrics_addr.and_then(|_| n42_h2_node::ops::install_prometheus());
+            let state = n42_h2_node::ops::OpsState { equivocations: service.equivocation_log(), metrics: prometheus };
+            let mut addrs = Vec::new();
+            for addr in [metrics_addr, rpc_http].into_iter().flatten() {
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+            for addr in addrs {
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                println!("ops          : http://{addr}/metrics and JSON-RPC n42_equivocations at http://{addr}/");
+                tokio::spawn(n42_h2_node::ops::serve_on(listener, state.clone()));
+            }
+        }
         if gov5_profile {
             service = service.with_gov5_h2_profile(seal_key);
         }
+        let profile1 = header_rules.is_profile1();
+        if profile1 {
+            // The H2-v4 identity the embedded QC is signed under (B1, E13).
+            header_rules.chain = Some(identity);
+        }
+        service = service.with_header_rules(header_rules.clone());
         if let Some(channels) = mobile_gossip {
             service = service.with_mobile_gossip(channels.inbound, channels.outbound);
         }
@@ -664,6 +895,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The leader names its committed registry root; the builder stamps
             // it where the chain's schedule carries `mobileRegistryRoot`.
             let registry_root = mobile.clone();
+            // Without a service, profile 1 repeats the parent's root (AM21).
+            let vote_rules = service.vote_rules();
             service = service.with_payload_attributes(move |context| {
                 let parent_beacon_block_root = match (&committee, &context.head_header) {
                     (Some(pool), Some(parent)) => {
@@ -697,12 +930,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // count from, and a chain before Amsterdam must not carry
                     // one at all.
                     context.head_header.as_ref().map(|header| header.number + 1),
+                    profile1,
+                    context.slot_start_ms,
                 )
                 .map(|mut attributes| {
-                    attributes.mobile_registry_root = registry_root.as_ref().map(|mobile| mobile.registry_root());
+                    attributes.mobile_registry_root = n42_h2_node::mobile::registry_root_for_build(
+                        registry_root.as_ref().map(|mobile| mobile.registry_root()),
+                        context.head_header.as_ref(),
+                        vote_rules,
+                    );
                     attributes
                 })
             });
+        }
+
+        // AM35: on profile 1 a commit vote waits for its block's synced copy
+        // in the journal, and a restart re-imports every journalled block the
+        // execution layer lost before this node serves, votes or builds.
+        if vote_rules.profile1 {
+            match &datadir {
+                Some(dir) => {
+                    let path = std::path::Path::new(dir).join(n42_h2_node::block_journal::JOURNAL_DIR);
+                    let journal = n42_h2_node::block_journal::BlockJournal::open(&path)?;
+                    println!(
+                        "block journal: {} ({} block(s) held); a commit vote waits for its block's synced copy (AM35)",
+                        path.display(),
+                        journal.len()
+                    );
+                    service = service.with_block_journal(journal);
+                    let restored = service.restore_block_journal().await?;
+                    if restored > 0 {
+                        println!("block journal: {restored} block(s) the execution layer lost were imported again");
+                    }
+                }
+                None => println!("block journal: none (no --datadir); commit votes are not held for a durable write"),
+            }
         }
 
         println!("running…\n");
@@ -755,6 +1017,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("synced       : height {height}{}", if complete { "" } else { " (stopped short)" });
                     }
                     ServiceEvent::Published { .. } => {}
+                    ServiceEvent::EquivocationInjected { view, kind, first, second } => {
+                        eprintln!("TEST EQUIVOCATION kind={} view={view} first={first} second={second}", kind.label());
+                    }
                 }
             }
         }
@@ -794,6 +1059,8 @@ fn block_attributes(
     head_timestamp: Option<u64>,
     head_seen: Option<std::time::Instant>,
     slot_number: Option<u64>,
+    profile1: bool,
+    slot_start_ms: Option<u64>,
 ) -> Option<PayloadAttributes> {
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     let now_ms = SystemTime::now()
@@ -807,15 +1074,24 @@ fn block_attributes(
     // stamp. Those are different clocks: a Go leader stamps `parent + period`
     // however early it proposed, so waiting for the wall clock to reach that
     // stamp after a Go block lost every such view to the timeout.
-    match (head_timestamp, head_seen) {
-        (Some(_), Some(seen)) if (seen.elapsed().as_millis() as u64) < period_ms => return None,
-        (Some(_), _) => {}
+    //
+    // Profile 1 on a slot grid (A17 / AM27 / AM27a): the proposal waits for
+    // its slot's boundary, in milliseconds, and a prepared build (`period_ms`
+    // 0) does not.
+    match (slot_start_ms, head_timestamp, head_seen) {
+        (Some(slot_ms), _, _) if profile1 => {
+            if period_ms > 0 && now_ms < slot_ms {
+                return None;
+            }
+        }
+        (_, Some(_), Some(seen)) if (seen.elapsed().as_millis() as u64) < period_ms => return None,
+        (_, Some(_), _) => {}
         // No parent — a restart, or a head this node never saw the body of —
         // so pace against this node's own last proposal. In milliseconds,
         // because `period_ms` is: keeping this in seconds and adding a
         // millisecond period to it disables the guard by a factor of a
         // thousand rather than loosening it.
-        (None, _) => {
+        (_, None, _) => {
             if now_ms < LAST_MS.load(Ordering::Relaxed).saturating_add(period_ms) {
                 return None;
             }
@@ -848,6 +1124,14 @@ fn block_attributes(
     // `ErrFutureBlock` rule that made this look like an interop hazard lives in
     // their APoA engine, which is a different chain.
     let timestamp = match head_timestamp {
+        // Profile 1 (B4, O7): `max(parent.time, floor(now))`, which every
+        // member's vote bounds by its own clock plus two seconds; equal
+        // timestamps are valid there.
+        // Profile 1 on a slot grid (A17 / AM27 / AM27a): the slot's start in
+        // whole seconds, `floor(start / 1000)`, chosen before the wait for
+        // its boundary.
+        Some(_) if profile1 && slot_start_ms.is_some() => slot_start_ms.unwrap_or_default() / 1000,
+        Some(parent) if profile1 => n42_h2_consensus::profile1_timestamp(parent, now_ms / 1000),
         Some(parent) => parent.saturating_add(period_secs.max(1)),
         // Genesis is the only block with no parent to derive from.
         None => now_ms / 1000,
@@ -927,13 +1211,19 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --genesis <0x…>           fleet genesis hash (without --chain)
   --validators <path>       JSON array of {address, bls_public_key} (without --chain)
   --index <u32>             this node's position in that array
-  --bls-key <0x…>           this node's BLS secret key (32 bytes)
+  --bls-key-file <path>     this node's BLS secret key (32 bytes, hex), in a file of mode 0600
+                            (no group/other bits) owned by the user the validator runs as
+  --bls-key <0x…>           the same secret as a literal: tests only (other users can read
+                            the command line); not together with --bls-key-file
   --el <url>                Engine API auth endpoint (reth --authrpc.port, 8551)
   --jwt <path>              the execution layer's JWT secret file
   --peer <multiaddr>        fleet member to dial (repeatable)
   --body-port-offset <n>    plain TCP body channel on each member's libp2p port + n (default 1000; 0 = off)
   --listen <multiaddr>      address to listen on (repeatable)
   --propose                 build blocks when leader (default: vote only)
+  --observer                follow and verify only; --bls-key must not be in the set
+  --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)
+  --rpc.http <addr>         serve the validator's JSON-RPC (n42_equivocations) at http://<addr>/
   --mobileverify.http <addr>
                             serve gov5's /mobileverify phone surface here (e.g. 127.0.0.1:21010)
                             and relay the mobile-verification gossip topics
@@ -942,6 +1232,12 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --mobileverify.collect-window-sec <n>  registry epoch-commit interval (default 45)
   --mobileverify.cert-blocks <n>         blocks of certificates kept (default 512)
   --datadir <path>          persist consensus state here (required to restart safely)
+  --consensus.vote-floor <view>
+                            AM43: this key signed nothing above <view> (0: never
+                            signed); vote and propose only above it. Required for
+                            a validator without its consensus journal, which
+                            otherwise abstains (Timeouts only). Never lowers a
+                            floor the journal already holds
   --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key
   --direct-block-push       hand each block body straight to every member as
                             well as publishing it; the topic stays the fallback
@@ -954,4 +1250,7 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --worker-threads <n>      tokio worker threads (default: min(cores, 4))
   --fault-tolerance <u32>   override f; defaults to (n-1)/3
   --timeout-ms <u64>        base view timeout (default: genesis hotstuff.baseTimeout, else 4000)
+  --test-equivocate         TEST ONLY: with N42_TEST_EQUIVOCATE=<vote|commit_vote|proposal>:<view|every-n>,
+                            sign a conflicting twin of that message (chains 1143, 1337, 4242, 31337 only;
+                            a --features test-hooks build only; docs/P1_EQUIVOCATION_INJECTOR.md)
 ";

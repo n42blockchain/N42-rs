@@ -32,9 +32,9 @@ use n42_header::N42Header as Header;
 use alloy_primitives::{logs_bloom, Address, B256, U256};
 use n42_consensus_traits::{AposError, AposResult, SignerManager};
 use n42_h2_consensus::{
-    gov5_receipts_root, gov5_rewards_root, is_empty_requests_hash, validate_gov5_h2_header, validate_gov5_header_tail, HeaderTailRules,
-    withdrawals_to_rewards,
-    HeaderExtra, ReceiptView, SimulatedCommitteePool, GOV5_EMPTY_REQUESTS_HASH,
+    gov5_receipts_root, gov5_rewards_root, validate_gov5_h2_header, validate_gov5_header_tail, HeaderTailRules,
+    withdrawals_to_rewards, HeaderRules,
+    HeaderExtra, ReceiptView, SimulatedCommitteePool,
 };
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
@@ -72,6 +72,54 @@ pub struct HotStuffConsensus<ChainSpec> {
     /// header's parent beacon root must be the Blake3 of the parent's
     /// committee evidence, which the pool rebuilds from the parent header.
     committee: Option<SimulatedCommitteePool>,
+    /// The mixed production standard's profile-1 header rules, when the
+    /// chain runs profile 1 ([`chain_header_rules`]); the default checks
+    /// nothing more than before.
+    header_rules: Box<HeaderRules>,
+}
+
+/// The header rules of the chain `genesis` describes: profile 1's on a
+/// profile-1 genesis (`n42_qmdb_reth::profile1::header_rules`), the default
+/// -- today's behaviour, byte for byte -- on every other. The consensus
+/// engine and the engine validator read it from here.
+pub fn chain_header_rules<C: EthChainSpec>(chain_spec: &C) -> HeaderRules {
+    let mut rules = n42_qmdb_reth::profile1::header_rules(chain_spec.genesis());
+    if rules.is_profile1() {
+        // The H2-v4 identity the embedded QC is signed under (B1, E13).
+        rules.chain = Some(n42_h2_primitives::consensus::H2V4ChainIdentity {
+            chain_id: chain_spec.chain().id(),
+            genesis_hash: chain_spec.genesis_hash(),
+        });
+    }
+    rules
+}
+
+/// The committee links [`HotStuffConsensus::prefetch_committee_links`]
+/// computed ahead, by the parent's (number, hash, receipts root): the link is
+/// a pure function of the three, so a kept one is the one the check would
+/// compute. One chain per process; bounded (cleared when full).
+static COMMITTEE_LINKS: std::sync::LazyLock<std::sync::Mutex<CommitteeLinks>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Parent `(number, hash, receipts root)` -> the committee link its child carries.
+type CommitteeLinks = std::collections::HashMap<(u64, B256, B256), B256>;
+
+/// [`COMMITTEE_LINKS`]' bound.
+const COMMITTEE_LINKS_MAX: usize = 4096;
+
+/// The parent beacon root a child of the parent `(number, hash,
+/// receipts_root)` must carry: kept by a prefetch, or computed now.
+fn committee_link(
+    pool: &SimulatedCommitteePool,
+    number: u64,
+    hash: B256,
+    receipts_root: B256,
+) -> Result<B256, n42_h2_consensus::committee_pool::CommitteePoolError> {
+    let key = (number, hash, receipts_root);
+    if let Some(root) = COMMITTEE_LINKS.lock().unwrap_or_else(|p| p.into_inner()).remove(&key) {
+        return Ok(root);
+    }
+    pool.parent_beacon_root(number, &hash, &receipts_root)
 }
 
 /// A header whose parent beacon root is not the parent's committee evidence.
@@ -97,12 +145,63 @@ impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
             },
             Err(_) => None,
         };
+        let header_rules = chain_header_rules(chain_spec.as_ref());
         Self {
             ethereum: EthBeaconConsensus::new(chain_spec.clone()),
             chain_spec,
             signer: RwLock::new(None),
             committee,
+            header_rules: Box::new(header_rules),
         }
+    }
+
+    /// The same rules under the profile-1 header rules `rules`.
+    pub fn with_header_rules(mut self, rules: HeaderRules) -> Self {
+        self.header_rules = Box::new(rules);
+        self
+    }
+
+    /// The profile-1 header rules in force (the default when the chain is
+    /// not profile 1).
+    pub const fn header_rules(&self) -> &HeaderRules {
+        &self.header_rules
+    }
+
+    /// Computes the committee links ([`committee_link`]) of the given parents
+    /// on rayon's pool and keeps them for the header checks that follow. A
+    /// run of committed blocks is checked one after the other, and each check
+    /// otherwise spends ~0.5 ms signing its parent's simulated evidence.
+    /// Nothing on a chain without a committee pool.
+    pub fn prefetch_committee_links(&self, parents: &[(u64, B256, B256)]) {
+        use rayon::prelude::*;
+        let Some(pool) = &self.committee else {
+            return;
+        };
+        let links: Vec<_> = parents
+            .par_iter()
+            .filter_map(|&(number, hash, receipts_root)| {
+                pool.parent_beacon_root(number, &hash, &receipts_root)
+                    .ok()
+                    .map(|root| ((number, hash, receipts_root), root))
+            })
+            .collect();
+        let mut memo = COMMITTEE_LINKS.lock().unwrap_or_else(|p| p.into_inner());
+        if memo.len() + links.len() > COMMITTEE_LINKS_MAX {
+            memo.clear();
+        }
+        memo.extend(links);
+    }
+
+    /// The same rules without the profile-1 header's two signature checks
+    /// (the embedded QC and the proposer's seal, which the header rules make
+    /// only when they carry the proposer schedule). For a committed range the
+    /// caller has already authenticated by a verified commit QC
+    /// (`n42Engine_importRange`, `docs/P1_CATCHUP_PERF.md` step 6); every
+    /// other rule is the same.
+    pub fn without_header_signatures(&self) -> Self {
+        let mut rules = (*self.header_rules).clone();
+        rules.proposers = None;
+        Self::new(self.chain_spec.clone()).with_header_rules(rules)
     }
 
     /// The committee pool the chain runs, if any.
@@ -136,6 +235,27 @@ pub enum DeferredExecutionError {
         /// What this node executed.
         expected: Box<crate::executed_fields::ExecutedFields>,
     },
+}
+
+/// Whether the chain's `requestsHash` is a deferred field (AM25,
+/// `docs/MIXED_PRODUCTION_STANDARD.md`): on a profile-1 chain header N carries
+/// the EIP-7685 requests hash of block N-1's execution. On every other chain
+/// a header carries its own requests hash, checked after execution, and the
+/// deferred fields' requests hash is the neutral
+/// [`crate::executed_fields::NO_REQUESTS_HASH`].
+pub fn requests_hash_deferred(genesis: &alloy_genesis::Genesis) -> bool {
+    reth_chainspec::qmdb::is_profile1(genesis)
+}
+
+/// The requests hash a block's execution files among its deferred fields:
+/// EIP-7685's hash of `requests` on a profile-1 chain (AM25), the neutral
+/// [`crate::executed_fields::NO_REQUESTS_HASH`] on every other chain.
+pub fn executed_requests_hash(genesis: &alloy_genesis::Genesis, requests: &alloy_eips::eip7685::Requests) -> B256 {
+    if requests_hash_deferred(genesis) {
+        requests.requests_hash()
+    } else {
+        crate::executed_fields::NO_REQUESTS_HASH
+    }
 }
 
 /// The execution result a header past the fork must carry for `parent`:
@@ -184,7 +304,12 @@ pub fn ancestor_executed_fields(
     // The genesis header carries the genesis state by definition, whatever
     // the fork time says; so does every header before the fork.
     if parent.number == 0 || !reth_chainspec::qmdb::deferred_execution_active_at(genesis, parent.timestamp) {
-        return Some(crate::executed_fields::fields_from_child_header(parent.header()));
+        // On profile 1 the genesis header's requests hash (B8: sha256 of no
+        // requests) is what block 1 carries.
+        return Some(crate::executed_fields::fields_from_child_header_deferring_requests(
+            parent.header(),
+            requests_hash_deferred(genesis),
+        ));
     }
     crate::executed_fields::get(&parent.hash())
 }
@@ -361,6 +486,11 @@ where
             return Err(ConsensusError::RequestsHashUnexpected);
         }
 
+        // Profile 1 (B1-B3, B5, B6, B8-B12, A23): the strict layout, the
+        // constant fields, one requests-hash spelling, and the seal when the
+        // rules know the proposers. Nothing on another chain.
+        self.header_rules.check_header(header).map_err(|err| ConsensusError::Other(Arc::new(err)))?;
+
         Ok(())
     }
 
@@ -373,7 +503,20 @@ where
         // limit ramp, base fee, blob gas: gov5 checks the first two and
         // relies on every producer deriving the rest the same way, which is
         // what checking them here guarantees for blocks this node accepts.
-        self.ethereum.validate_header_against_parent(header, parent)?;
+        if self.header_rules.is_profile1() {
+            // Profile 1 replaces Ethereum's parent rules (B4, O7): a
+            // timestamp equal to the parent's is valid, where reth's
+            // `validate_against_parent_timestamp` wants it strictly greater.
+            // Everything else Ethereum checks is checked here at least as
+            // strictly: the link, the base fee (B14), the gas limit (A23:
+            // equal to the constant, so the ramp holds) and, through B9's
+            // zeros, the blob gas.
+            self.header_rules
+                .check_against_parent(header, parent, parent.hash())
+                .map_err(|err| ConsensusError::Other(Arc::new(err)))?;
+        } else {
+            self.ethereum.validate_header_against_parent(header, parent)?;
+        }
         // Deferred execution: the header's execution fields are the parent's
         // result, which this node executed (or, before the fork, which the
         // parent's own header carries). The first header past the fork
@@ -394,7 +537,11 @@ where
             let ancestor = ancestor_hash(parent, depth);
             let expected = ancestor_executed_fields(self.chain_spec.genesis(), parent, depth)
                 .ok_or_else(|| ConsensusError::Other(Arc::new(DeferredExecutionError::ParentUnknown(ancestor))))?;
-            let got = crate::executed_fields::fields_from_child_header(header);
+            // On profile 1 the requests hash is among them (AM25).
+            let got = crate::executed_fields::fields_from_child_header_deferring_requests(
+                header,
+                requests_hash_deferred(self.chain_spec.genesis()),
+            );
             if got != expected {
                 return Err(ConsensusError::Other(Arc::new(DeferredExecutionError::Mismatch {
                     parent: ancestor,
@@ -407,8 +554,7 @@ where
         // checks it: the parent beacon root is the Blake3 of the parent's
         // evidence, zero when the parent is genesis.
         if let Some(pool) = &self.committee {
-            let expected = pool
-                .parent_beacon_root(parent.number, &parent.hash(), &parent.receipts_root)
+            let expected = committee_link(pool, parent.number, parent.hash(), parent.receipts_root)
                 .map_err(|err| ConsensusError::Other(Arc::new(err)))?;
             let got = header.parent_beacon_block_root.unwrap_or_default();
             if got != expected {
@@ -486,7 +632,9 @@ where
             (Some(header_root), Some(withdrawals)) => {
                 let trie_root = body.calculate_withdrawals_root().unwrap_or_default();
                 let gov5_root = Some(gov5_rewards_root(withdrawals_to_rewards(withdrawals.as_slice())));
-                if header_root != trie_root && Some(header_root) != gov5_root {
+                // Profile 1 (B6): the rewards commitment only.
+                let trie_accepted = !self.header_rules.is_profile1() && header_root == trie_root;
+                if !trie_accepted && Some(header_root) != gov5_root {
                     return Err(ConsensusError::BodyWithdrawalsRootDiff(
                         GotExpected {
                             got: trie_root,
@@ -567,7 +715,10 @@ where
             // The header describes the parent; this block's own result is
             // what its child's header will be checked against. The requests
             // hash is not deferred (section 9 of the proposal): it is this
-            // block's own and is held to the EIP here as before the fork.
+            // block's own and is held to the EIP here as before the fork --
+            // except on a profile-1 chain, where it is deferred too (AM25):
+            // this block's requests hash is filed with its receipts and its
+            // child's header is checked against it.
             // An execution that did not cover the block has nothing to say
             // about it: recording its partial receipts (empty, gas 0) over the
             // build's put every header the leader made afterwards on the
@@ -589,7 +740,13 @@ where
                 return self.validate_requests_hash(header, result);
             }
             let (receipts_root, logs_bloom) = gov5_receipt_root_bloom(&result.receipts);
-            crate::executed_fields::remember_receipts(block.hash(), receipts_root, logs_bloom, result.gas_used);
+            crate::executed_fields::remember_receipts_with_requests(
+                block.hash(),
+                receipts_root,
+                logs_bloom,
+                result.gas_used,
+                executed_requests_hash(self.chain_spec.genesis(), &result.requests),
+            );
             return self.validate_requests_hash(header, result);
         }
         if header.gas_used != result.gas_used {
@@ -643,24 +800,25 @@ where
 {
     /// The block's EIP-7685 requests hash against the execution's requests.
     fn validate_requests_hash(&self, header: &Header, result: &BlockExecutionResult<Receipt>) -> Result<(), ConsensusError> {
-        // Requests: gov5 spells "none" as the empty trie root where EIP-7685
-        // says sha256 of nothing; both are accepted for a block that made no
-        // requests, and a block that did is held to the EIP.
+        // EIP-7685, as on Ethereum: a Prague header carries the hash of the
+        // requests its block produced, sha256 of nothing when there are none.
+        if self.header_rules.is_profile1() {
+            // Profile 1 (B8 as amended by AM25): the requests hash is a
+            // deferred field. A block that produces requests is valid; its
+            // requests hash is filed with its receipts and its child's header
+            // carries it (`validate_header_against_parent` checks the carried
+            // value). Here only the presence; the content is ignored, nothing
+            // is credited from a request on the native chain.
+            let _ = result;
+            header.requests_hash.ok_or(ConsensusError::RequestsHashMissing)?;
+            return Ok(());
+        }
         if self.chain_spec.is_prague_active_at_timestamp(header.timestamp) {
             let Some(header_hash) = header.requests_hash else {
                 return Err(ConsensusError::RequestsHashMissing);
             };
-            let matches = if result.requests.is_empty() {
-                is_empty_requests_hash(header_hash)
-            } else {
-                header_hash == result.requests.requests_hash()
-            };
-            if !matches {
-                let expected = if result.requests.is_empty() {
-                    GOV5_EMPTY_REQUESTS_HASH
-                } else {
-                    result.requests.requests_hash()
-                };
+            let expected = result.requests.requests_hash();
+            if header_hash != expected {
                 return Err(ConsensusError::BodyRequestsHashDiff(
                     GotExpected {
                         got: expected,
@@ -735,6 +893,7 @@ mod tests {
             receipts_root: B256::repeat_byte(byte + 1),
             logs_bloom: Default::default(),
             gas_used: 21_000,
+            requests_hash: crate::executed_fields::NO_REQUESTS_HASH,
         }
     }
 
@@ -1044,7 +1203,7 @@ mod tests {
             header.parent_beacon_block_root = Some(B256::ZERO);
         }
         if ts >= TS_PRAGUE {
-            header.requests_hash = Some(GOV5_EMPTY_REQUESTS_HASH);
+            header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
         }
         header
     }
@@ -1200,7 +1359,7 @@ mod tests {
         header.requests_hash = None;
         assert!(matches!(c.validate_header(&sealed(header)), Err(ConsensusError::RequestsHashMissing)));
         let mut header = good_header(5, TS_CANCUN);
-        header.requests_hash = Some(GOV5_EMPTY_REQUESTS_HASH);
+        header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
         assert!(matches!(c.validate_header(&sealed(header)), Err(ConsensusError::RequestsHashUnexpected)));
     }
 
@@ -1247,6 +1406,100 @@ mod tests {
             c.validate_header_against_parent(&sealed(bad), &parent),
             Err(ConsensusError::GasLimitInvalidIncrease { .. })
         ));
+    }
+
+    fn profile1_consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
+        consensus().with_header_rules(HeaderRules::profile1(30_000_000, n42_h2_consensus::PROFILE1_MAX_BLOCK_BYTES, None))
+    }
+
+    /// B4 / O7 on the execution layer: reth's `validate_against_parent_timestamp`
+    /// refuses a child with its parent's timestamp (`linkage_errors_are_the_ethereum_ones`);
+    /// a profile-1 chain accepts it and still refuses an earlier one.
+    #[test]
+    fn b4_profile1_accepts_equal_timestamps_and_refuses_earlier() {
+        let c = profile1_consensus();
+        let (parent, mut child) = parent_and_child();
+        child.timestamp = parent.timestamp;
+        child.base_fee_per_gas = Some(n42_h2_consensus::profile1_base_fee(parent.header()));
+        c.validate_header_against_parent(&sealed(child.clone()), &parent).expect("equal timestamps");
+        assert!(matches!(
+            consensus().validate_header_against_parent(&sealed(child.clone()), &parent),
+            Err(ConsensusError::TimestampIsInPast { .. })
+        ));
+        let mut early = child.clone();
+        early.timestamp = parent.timestamp - 1;
+        let err = c.validate_header_against_parent(&sealed(early), &parent).unwrap_err();
+        assert!(other_err::<n42_h2_consensus::Profile1Error>(&err).is_some(), "{err}");
+        // A23 on the parent rules: a limit step Ethereum would allow is not
+        // the constant (refused standalone by `validate_header`), and B14.
+        let mut fee = child;
+        fee.base_fee_per_gas = Some(1);
+        let err = c.validate_header_against_parent(&sealed(fee), &parent).unwrap_err();
+        assert!(err.to_string().contains("B14"), "{err}");
+    }
+
+    /// B3 and B8 on the execution layer: the empty-list ommers hash passes
+    /// today's rules and not profile 1's; the empty trie root as the requests
+    /// hash (AM3's value, superseded by AM24) is refused by profile 1 at
+    /// block 1, which carries the genesis's requests hash (AM25: a deferred
+    /// field; later headers are checked against the parent's execution).
+    #[test]
+    fn b3_b8_profile1_refuses_what_the_default_accepts() {
+        let mut ommers = good_header(5, TS_PRAGUE);
+        ommers.ommers_hash = EMPTY_OMMER_ROOT_HASH;
+        consensus().validate_header(&sealed(ommers.clone())).expect("today: either ommers spelling");
+        let err = profile1_consensus().validate_header(&sealed(ommers)).unwrap_err();
+        assert!(err.to_string().contains("B3"), "{err}");
+        let mut requests = good_header(1, TS_PRAGUE);
+        requests.requests_hash = Some(alloy_consensus::EMPTY_ROOT_HASH);
+        let err = profile1_consensus().validate_header(&sealed(requests)).unwrap_err();
+        assert!(err.to_string().starts_with("B8") || err.to_string().contains("B8"), "{err}");
+    }
+
+    /// gov5's V1 test genesis (`h2-consensus/testdata/profile1/genesis_8s.json`)
+    /// loads to gov5's genesis header, field by field and by hash, and its
+    /// header rules are profile 1's.
+    #[test]
+    fn v1_profile1_genesis_hash_is_gov5s() {
+        let genesis: alloy_genesis::Genesis =
+            serde_json::from_str(include_str!("../../h2-consensus/testdata/profile1/genesis_8s.json")).expect("parses");
+        let v1: serde_json::Value =
+            serde_json::from_str(include_str!("../../h2-consensus/testdata/profile1/header_profile_v1.json")).expect("parses");
+        let gov5_rlp = alloy_primitives::hex::decode(v1["genesis"]["rlp"].as_str().unwrap()).unwrap();
+        let gov5: n42_header::N42Header = alloy_rlp::Decodable::decode(&mut gov5_rlp.as_slice()).expect("gov5 genesis decodes");
+        let spec = n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis.clone())));
+        let ours = spec.sealed_genesis_header();
+        let mut differs = Vec::new();
+        for (name, a, b) in [
+            ("ommers", format!("{:?}", ours.ommers_hash), format!("{:?}", gov5.ommers_hash)),
+            ("state_root", format!("{:?}", ours.state_root), format!("{:?}", gov5.state_root)),
+            ("tx_root", format!("{:?}", ours.transactions_root), format!("{:?}", gov5.transactions_root)),
+            ("receipts_root", format!("{:?}", ours.receipts_root), format!("{:?}", gov5.receipts_root)),
+            ("withdrawals_root", format!("{:?}", ours.withdrawals_root), format!("{:?}", gov5.withdrawals_root)),
+            ("requests_hash", format!("{:?}", ours.requests_hash), format!("{:?}", gov5.requests_hash)),
+            ("bal_hash", format!("{:?}", ours.block_access_list_hash), format!("{:?}", gov5.block_access_list_hash)),
+            ("slot_number", format!("{:?}", ours.slot_number), format!("{:?}", gov5.slot_number)),
+            ("registry_root", format!("{:?}", ours.mobile_registry_root), format!("{:?}", gov5.mobile_registry_root)),
+            ("base_fee", format!("{:?}", ours.base_fee_per_gas), format!("{:?}", gov5.base_fee_per_gas)),
+            ("blob", format!("{:?}/{:?}", ours.blob_gas_used, ours.excess_blob_gas), format!("{:?}/{:?}", gov5.blob_gas_used, gov5.excess_blob_gas)),
+            ("beacon_root", format!("{:?}", ours.parent_beacon_block_root), format!("{:?}", gov5.parent_beacon_block_root)),
+            ("extra", format!("{:?}", ours.extra_data), format!("{:?}", gov5.extra_data)),
+        ] {
+            if a != b {
+                differs.push(format!("{name}: ours {a} gov5 {b}"));
+            }
+        }
+        assert!(differs.is_empty(), "genesis fields differ:\n{}", differs.join("\n"));
+        assert_eq!(alloy_rlp::encode(ours.header()), gov5_rlp, "genesis RLP");
+        let gov5_hash: B256 = "0x188e9d930cfd43317416b0f65e8f98240ae686407ba806b854e98428c3b490dc".parse().unwrap();
+        assert_eq!(ours.hash(), gov5_hash, "our genesis hash");
+        assert_eq!(spec.inner().genesis_hash(), gov5_hash, "the Ethereum view names the same hash");
+        let rules = chain_header_rules(&spec);
+        n42_h2_consensus::validate_profile1_genesis_header(ours.header(), &rules).expect("a profile-1 genesis");
+        assert!(rules.is_profile1());
+        assert_eq!(rules.chain.map(|c| (c.chain_id, c.genesis_hash)), Some((1144, gov5_hash)));
+        assert_eq!(rules.gas_limit, 480_000_000);
+        assert_eq!(rules.proposers.as_ref().map(|p| p.validators.len()), Some(4));
     }
 
     fn deferred_consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
@@ -1368,7 +1621,7 @@ mod tests {
         child.base_fee_per_gas = Some(875);
         child.blob_gas_used = Some(0);
         child.excess_blob_gas = Some(0);
-        child.requests_hash = Some(GOV5_EMPTY_REQUESTS_HASH);
+        child.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
         child.withdrawals_root = Some(EMPTY_ROOT_HASH);
         child.parent_beacon_block_root = Some(expected);
         c.validate_header_against_parent(&sealed(child.clone()), &parent).unwrap();
@@ -1381,8 +1634,20 @@ mod tests {
 
         // A missing root reads as zero, which is not the evidence either.
         child.parent_beacon_block_root = None;
-        let err = c.validate_header_against_parent(&sealed(child), &parent).unwrap_err();
+        let err = c.validate_header_against_parent(&sealed(child.clone()), &parent).unwrap_err();
         assert_eq!(other_err::<CommitteeLinkError>(&err).unwrap().got, B256::ZERO);
+
+        // A link computed ahead (a committed run's prefetch) gives the same
+        // verdicts: the right root passes, a wrong one is still refused with
+        // the same expected root.
+        let parents = [(parent.number, parent.hash(), parent.receipts_root)];
+        c.prefetch_committee_links(&parents);
+        child.parent_beacon_block_root = Some(expected);
+        c.validate_header_against_parent(&sealed(child.clone()), &parent).unwrap();
+        c.prefetch_committee_links(&parents);
+        child.parent_beacon_block_root = Some(B256::repeat_byte(0x66));
+        let err = c.validate_header_against_parent(&sealed(child), &parent).unwrap_err();
+        assert_eq!(other_err::<CommitteeLinkError>(&err).unwrap().expected, expected);
     }
 
     fn block_of(header: Header, body: EthBlockBody) -> SealedBlock<EthBlock> {
@@ -1691,7 +1956,7 @@ mod tests {
         with_requests.requests = requests.clone();
         header.requests_hash = Some(requests.requests_hash());
         assert!(c.validate_block_post_execution(&recovered(header.clone()), &with_requests, None, None).is_ok());
-        header.requests_hash = Some(GOV5_EMPTY_REQUESTS_HASH);
+        header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
         assert!(matches!(
             c.validate_block_post_execution(&recovered(header), &with_requests, None, None),
             Err(ConsensusError::BodyRequestsHashDiff(_))
@@ -1727,5 +1992,49 @@ mod tests {
             c.validate_block_post_execution(&recovered(header), &result_of(vec![], 0), None, None),
             Err(ConsensusError::BodyRequestsHashDiff(_))
         ));
+    }
+
+    /// gov5's profile-1 vector V2 (`h2-consensus/testdata/profile1/gov5/V2`):
+    /// the executed block's receipts -- a CREATE with LOG2 + LOG0, a reverted
+    /// CREATE, a transfer with the EIP-7708 log -- through the root block
+    /// validation compares (`gov5_receipt_root_bloom`).
+    #[test]
+    fn profile1_v2_receipts_root_through_the_validation_path() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../h2-consensus/testdata/profile1/gov5/V2/roots.json");
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).expect("V2")).expect("json");
+        let hex = |value: &serde_json::Value| alloy_primitives::hex::decode(value.as_str().expect("hex")).expect("hex");
+        let receipts: Vec<Receipt> = v["receipts"]
+            .as_array()
+            .expect("receipts")
+            .iter()
+            .map(|r| Receipt {
+                success: r["status"].as_u64() == Some(1),
+                cumulative_gas_used: r["cumulativeGasUsed"].as_u64().expect("gas"),
+                logs: r["logs"]
+                    .as_array()
+                    .expect("logs")
+                    .iter()
+                    .map(|log| {
+                        Log::new_unchecked(
+                            Address::from_slice(&hex(&log["address"])),
+                            log["topics"].as_array().expect("topics").iter().map(|t| B256::from_slice(&hex(t))).collect(),
+                            hex(&log["data"]).into(),
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        for row in v["receiptsRoots"].as_array().expect("roots") {
+            let picked: Vec<Receipt> = row["receiptIndexes"]
+                .as_array()
+                .expect("indexes")
+                .iter()
+                .map(|i| receipts[i.as_u64().expect("index") as usize].clone())
+                .collect();
+            let (root, _) = gov5_receipt_root_bloom(&picked);
+            assert_eq!(root, B256::from_slice(&hex(&row["receiptsRoot"])), "{}", row["name"]);
+        }
     }
 }

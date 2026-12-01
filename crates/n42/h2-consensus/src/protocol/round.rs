@@ -39,6 +39,10 @@ pub struct RoundState {
     /// Persisted independently from R1 because a validator may crash between
     /// the two phases and must not sign a conflicting CommitVote after restart.
     last_commit_voted_view: ViewNumber,
+    /// AM43: the vote floor of a node that started without its consensus
+    /// journal (or with an operator floor). Separate from the two watermarks
+    /// above and checked beside them: a vote needs both.
+    vote_floor: super::vote_floor::VoteFloor,
 }
 
 impl RoundState {
@@ -52,6 +56,7 @@ impl RoundState {
             consecutive_timeouts: 0,
             last_voted_view: 0,
             last_commit_voted_view: 0,
+            vote_floor: super::vote_floor::VoteFloor::Off,
         }
     }
 
@@ -75,6 +80,7 @@ impl RoundState {
             consecutive_timeouts,
             last_voted_view,
             last_commit_voted_view,
+            vote_floor: super::vote_floor::VoteFloor::Off,
         }
     }
 
@@ -110,7 +116,16 @@ impl RoundState {
     /// After returning `true`, the caller MUST call `record_vote(view)` before
     /// actually broadcasting the vote, to prevent double-voting after a crash.
     pub fn may_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_voted_view
+        view > self.last_voted_view && self.vote_floor.permits(view)
+    }
+
+    /// The AM43 vote floor; see [`super::vote_floor::VoteFloor`].
+    pub fn vote_floor(&self) -> &super::vote_floor::VoteFloor {
+        &self.vote_floor
+    }
+
+    pub(super) fn vote_floor_mut(&mut self) -> &mut super::vote_floor::VoteFloor {
+        &mut self.vote_floor
     }
 
     /// Records that this node has voted in `view`. Must be called immediately
@@ -131,7 +146,7 @@ impl RoundState {
 
     /// Returns `true` if this node has not cast an R2 commit vote in `view`.
     pub fn may_commit_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_commit_voted_view
+        view > self.last_commit_voted_view && self.vote_floor.permits(view)
     }
 
     /// Records an R2 commit vote before its signature is produced.
@@ -148,12 +163,41 @@ impl RoundState {
         self.last_commit_voted_view = previous;
     }
 
-    pub fn enter_voting(&mut self) {
-        self.phase = Phase::Voting;
+    /// E7a: after sending a Timeout for `view` this node casts no Round-1
+    /// vote and no commit vote in it. Raises both watermarks to `view` (never
+    /// lowers them) and returns the previous pair for
+    /// [`Self::rollback_timeout`].
+    pub fn record_timeout(&mut self, view: ViewNumber) -> (ViewNumber, ViewNumber) {
+        let previous = (self.last_voted_view, self.last_commit_voted_view);
+        self.last_voted_view = self.last_voted_view.max(view);
+        self.last_commit_voted_view = self.last_commit_voted_view.max(view);
+        previous
     }
 
+    /// Restores the watermarks [`Self::record_timeout`] returned, when the
+    /// vote log write failed and the timeout was not sent.
+    pub fn rollback_timeout(&mut self, previous: (ViewNumber, ViewNumber)) {
+        (self.last_voted_view, self.last_commit_voted_view) = previous;
+    }
+
+    /// A proposal taken in the current view. A timed-out view stays timed
+    /// out (v1.3.1 R1): a late first proposal used to put it back into
+    /// voting, so the next timer fire took the first-timeout branch, counted
+    /// the AM33 timeout group again and could re-fire the f+1 join. E7a
+    /// already stops the vote itself.
+    pub fn enter_voting(&mut self) {
+        if self.phase != Phase::TimedOut {
+            self.phase = Phase::Voting;
+        }
+    }
+
+    /// A PrepareQC seen in the current view. As [`Self::enter_voting`], a
+    /// timed-out view stays timed out; the caller still adopts the QC into
+    /// the lock (AM38 item 1), which does not depend on the phase.
     pub fn enter_pre_commit(&mut self) {
-        self.phase = Phase::PreCommit;
+        if self.phase != Phase::TimedOut {
+            self.phase = Phase::PreCommit;
+        }
     }
 
     /// Marks the current view as committed and updates QC state.
@@ -374,6 +418,23 @@ mod tests {
         // Higher view — updates
         state.update_locked_qc(&make_qc(15));
         assert_eq!(state.locked_qc().view, 15);
+    }
+
+    #[test]
+    fn a_timed_out_view_stays_timed_out_on_a_late_proposal_or_prepare_qc() {
+        let mut state = RoundState::new();
+        state.timeout();
+        assert_eq!(state.consecutive_timeouts(), 1);
+        state.enter_voting();
+        assert_eq!(state.phase(), Phase::TimedOut, "a late proposal does not un-time-out the view");
+        state.enter_pre_commit();
+        assert_eq!(state.phase(), Phase::TimedOut, "nor does a late PrepareQC");
+        state.update_locked_qc(&make_qc(7));
+        assert_eq!(state.locked_qc().view, 7, "the QC is still adopted into the lock");
+        assert_eq!(state.consecutive_timeouts(), 1);
+        state.advance_view(2);
+        state.enter_voting();
+        assert_eq!(state.phase(), Phase::Voting, "the next view votes as before");
     }
 
     #[test]

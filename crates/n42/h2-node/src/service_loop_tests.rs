@@ -367,6 +367,41 @@ async fn a_leader_builds_publishes_and_marks_the_view_proposed() {
     assert_eq!(builds(rig.el.calls()), before, "no second build for a proposed view");
 }
 
+/// The first mixed profile-1 round (p1mixed-2): view 2's block 1 was
+/// refused by every voter, yet the leaders' execution layers imported it;
+/// after the timeout certificate the next leader -- still on the genesis QC
+/// -- built view 3's block on that block 1 because the genesis QC left "the
+/// head" in charge, and the fleet refused it ("block justified by the genesis
+/// QC does not extend genesis"). Under the genesis QC the parent is the
+/// genesis block, whatever the execution layer imported since.
+#[tokio::test]
+async fn under_the_genesis_qc_a_leader_builds_on_genesis_not_on_an_uncertified_import() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig.svc.with_payload_attributes(|context| Some(attributes_for(&context)));
+    let uncertified = MockExecutionLayer::built_block_on(1, ID.genesis_hash);
+    within(svc.driver.import_own_block(&uncertified)).await.expect("block 1 imported");
+    assert_eq!(svc.driver.head(), uncertified.hash, "the execution layer's head is the uncertified block");
+    assert_eq!(svc.engine().locked_qc().view, 0, "no QC formed");
+    let view = svc.engine().current_view();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert_eq!(svc.proposed_view, Some(view));
+    let parents: Vec<B256> = rig
+        .el
+        .calls()
+        .iter()
+        .filter_map(|c| match c {
+            ElCall::ForkchoiceUpdatedWithAttrs(state) => Some(state.head_block_hash),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parents, vec![ID.genesis_hash], "built on genesis, not on block 1");
+    assert!(
+        svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(p) if p.view == view && p.justify_qc.view == 0)),
+        "the proposal carries the genesis QC it extends"
+    );
+}
+
 #[tokio::test]
 async fn a_failed_build_is_not_retried_inside_the_same_view() {
     let rig = node(1, 0, None).await;
@@ -377,10 +412,86 @@ async fn a_failed_build_is_not_retried_inside_the_same_view() {
     within(svc.propose_if_leader(&mut events)).await.expect("a failed build is not fatal");
     assert_eq!(svc.proposed_view, Some(view), "marked before the build so a broken layer is not pinned");
     assert!(svc.outbox.is_empty(), "nothing to propose");
-    let attempts = rig.el.calls().len();
-    assert!(attempts >= 1);
+    assert!(!rig.el.calls().is_empty());
+    // AM42 item 4: the leader gives the view up at once instead of waiting
+    // for its timer; alone in its set, its own Timeout is the TC.
+    assert!(svc.engine().current_view() > view, "the view was timed out at once");
+    assert_eq!(svc.engine().last_voted_view(), view, "and nothing is signed in it again");
+}
+
+/// F6: once the engine signed this view's proposal (its own vote in the view
+/// is recorded), a leader whose proposal guard was cleared -- a restart, or a
+/// rebuild on the same parent -- builds and signs nothing more in that view.
+#[tokio::test]
+async fn a_leader_signs_one_proposal_per_view_even_when_its_guard_is_cleared() {
+    let (keys, set) = keys(4);
+    let mut rig = None;
+    for index in 0..4 {
+        let candidate = node_in(&keys, &set, index, None).await;
+        if candidate.svc.engine().is_current_leader() {
+            rig = Some(candidate);
+            break;
+        }
+    }
+    let rig = rig.expect("a four-member set has a leader for view 1");
+    let mut svc = rig.svc.with_payload_attributes(|context| Some(attributes_for(&context)));
+    let view = svc.engine().current_view();
+    let mut events = Vec::new();
     within(svc.propose_if_leader(&mut events)).await.expect("ok");
-    assert_eq!(rig.el.calls().len(), attempts, "not tried again");
+    assert_eq!(svc.engine().current_view(), view, "four members: the view waits for votes");
+    assert_eq!(svc.engine().last_voted_view(), view, "the proposal recorded the leader's vote");
+    let builds = |calls: Vec<ElCall>| calls.iter().filter(|c| matches!(c, ElCall::ResolvePayload(_))).count();
+    let before = builds(rig.el.calls());
+
+    svc.proposed_view = None;
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert_eq!(builds(rig.el.calls()), before, "no second build for a view already proposed in");
+    assert_eq!(svc.proposed_view, Some(view));
+    let proposals = svc.outbox.iter().filter(|m| matches!(m, Msg::Proposal(p) if p.view == view)).count();
+    assert_eq!(proposals, 1, "one signed proposal per (view, proposer)");
+}
+
+/// E15: an equivocation the engine reports is kept in the datadir's log,
+/// once per offence, and survives a restart.
+#[tokio::test]
+async fn an_equivocation_is_persisted_once_with_its_signed_pair() {
+    let rig = node(1, 0, None).await;
+    let dir = std::env::temp_dir().join(format!("n42-svc-equivocations-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let log = crate::equivocations::EquivocationLog::open(&dir).expect("open");
+    let mut svc = rig.svc.with_equivocation_log(log);
+    let sk = BlsSecretKey::random().expect("bls keygen");
+    let profile = n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::Native;
+    let side = |hash: B256| {
+        let message = profile.vote_message(4, hash);
+        let signature = profile.sign(&sk, &message);
+        n42_h2_consensus::SignedValue::new(hash, message, &signature)
+    };
+    let output = || EngineOutput::EquivocationDetected {
+        view: 4,
+        validator: 0,
+        hash1: B256::repeat_byte(1),
+        hash2: B256::repeat_byte(2),
+        evidence: Box::new(n42_h2_consensus::EquivocationEvidence {
+            kind: n42_h2_consensus::EquivocationKind::Vote,
+            view: 4,
+            validator: 0,
+            public_key: alloy_primitives::Bytes::copy_from_slice(&sk.public_key().to_bytes()),
+            first: side(B256::repeat_byte(1)),
+            second: side(B256::repeat_byte(2)),
+        }),
+    };
+    let mut events = Vec::new();
+    within(svc.handle_output(output(), &mut events)).await.expect("handled");
+    within(svc.handle_output(output(), &mut events)).await.expect("handled");
+    assert_eq!(svc.equivocation_log().len(), 1, "one record per offence");
+    let reopened = crate::equivocations::EquivocationLog::open(&dir).expect("reopen");
+    let response = reopened.response();
+    assert_eq!(response.total, 1);
+    assert_eq!(response.evidence[0].first.block_hash, B256::repeat_byte(1));
+    assert_eq!(response.evidence[0].second.block_hash, B256::repeat_byte(2));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -454,6 +565,22 @@ async fn a_single_validator_leads_commits_and_announces_each_block() {
     // The leader's own blocks are remembered as imported.
     assert!(!svc.imported.is_empty());
     assert_ne!(svc.driver.head(), ID.genesis_hash);
+}
+
+/// AM36 item 6: the transport judges staleness by the latest commit QC's
+/// view, which the loop hands it every step.
+#[tokio::test]
+async fn the_step_hands_the_transport_its_latest_commit_view() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig.svc.with_payload_attributes(|context| Some(attributes_for(&context)));
+    let hint = n42_h2_net::CommitViewHint::new();
+    svc.commit_view_hint = Some(hint.clone());
+    step_until(&mut svc, |_, events| events.iter().filter(|e| matches!(e, ServiceEvent::Committed { .. })).count() >= 2)
+        .await;
+    svc.step().await.expect("a step");
+    let committed = svc.engine.last_committed_qc().view;
+    assert!(committed >= 2, "two commits: {committed}");
+    assert!(hint.get() >= 2 && hint.get() <= committed, "hint {} vs commit view {committed}", hint.get());
 }
 
 /// Section 6.9 of `docs/MATURITY_HARDENING_2026_10.md`: a leader under

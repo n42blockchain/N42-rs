@@ -1,56 +1,202 @@
-use alloy_primitives::B256;
-use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, PrepareQC, Vote};
-use std::collections::HashMap;
+use alloy_primitives::{Bytes, B256};
+use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, PrepareQC, Vote, ViewNumber};
 
+use super::equivocation::{check_equivocation, EquivocationEvidence, EquivocationKind, LateCheck, SignedValue};
 use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
 
-/// Checks an equivocation tracker for a validator voting for two different blocks.
-/// Returns `Some((hash1, hash2))` if equivocation detected, `None` otherwise.
-pub(super) fn check_equivocation(
-    tracker: &mut HashMap<u32, B256>,
-    voter: u32,
-    block_hash: B256,
-) -> Option<(B256, B256)> {
-    if let Some(&prev) = tracker.get(&voter) {
-        if prev != block_hash {
-            return Some((prev, block_hash));
-        }
-    } else {
-        tracker.insert(voter, block_hash);
-    }
-    None
-}
-
 impl ConsensusEngine {
+    /// Emits the evidence of two conflicting signed messages by `validator`
+    /// in `view` (E15). Both were authenticated before they were tracked.
+    pub(super) fn emit_equivocation(
+        &mut self,
+        kind: EquivocationKind,
+        view: ViewNumber,
+        validator: u32,
+        (first, second): (SignedValue, SignedValue),
+        (hash1, hash2): (B256, B256),
+    ) -> ConsensusResult<()> {
+        let public_key = self
+            .validator_set_for_view(view)
+            .get_public_key(validator)
+            .map(|key| Bytes::copy_from_slice(&key.to_bytes()))
+            .unwrap_or_default();
+        tracing::warn!(target: "n42::cl::voting", view, validator, kind = kind.label(),
+            %hash1, %hash2, "equivocation detected");
+        self.emit(EngineOutput::EquivocationDetected {
+            view,
+            validator,
+            hash1,
+            hash2,
+            evidence: Box::new(EquivocationEvidence { kind, view, validator, public_key, first, second }),
+        })
+    }
+
     /// A vote for a view this node led recently and has left: no longer part
     /// of the protocol, but a leader wants to know that the voter is keeping
     /// up (see `voters_seen`). A real vote that was merely slow or a progress
     /// vote (`progress_vote_message`) both say the voter has imported the
     /// block; verified before it is noted, so a peer cannot vouch for
-    /// another's progress. Anything else is ignored.
-    pub(super) fn note_late_vote(&mut self, vote: &Vote) {
+    /// another's progress. Anything else is ignored. A real vote (not a
+    /// progress vote) is also checked against the voter's other vote of that
+    /// view (E15), with the signature already verified here.
+    pub(super) fn note_late_vote(&mut self, vote: &Vote) -> ConsensusResult<()> {
         let view = self.round_state.current_view();
         if !(vote.view < view
             && view - vote.view <= super::state_machine::VOTERS_SEEN_WINDOW as u64
             && self.is_leader_for_view(vote.view))
         {
-            return;
+            return Ok(());
         }
         let view_set = self.validator_set_for_view(vote.view);
-        let Ok(pk) = view_set.get_public_key(vote.voter) else { return };
+        let Ok(pk) = view_set.get_public_key(vote.voter) else { return Ok(()) };
         let late = self.signing_profile.vote_message(vote.view, vote.block_hash);
         let progress = self.signing_profile.progress_vote_message(vote.view, vote.block_hash);
         let started = std::time::Instant::now();
-        let progress_ok = self.signing_profile.verify_single(pk, &progress, &vote.signature);
+        // Profile 1 has no progress votes: one is not read (E9).
+        let progress_ok = self.vote_rules.progress_votes_allowed()
+            && self.signing_profile.verify_single(pk, &progress, &vote.signature);
         let ok = progress_ok || self.signing_profile.verify_single(pk, &late, &vote.signature);
         self.view_timing
             .note_verify(started, if progress_ok { 1 } else { 2 }, false, false);
-        if ok {
-            self.note_voter(vote.view, vote.voter);
-        } else {
+        if !ok {
             self.unauthenticated = Some((vote.view, "late vote signature"));
+            return Ok(());
         }
+        self.note_voter(vote.view, vote.voter);
+        if progress_ok || vote.view + super::equivocation::LATE_WINDOW < view {
+            return Ok(());
+        }
+        let make = || SignedValue::new(vote.block_hash, late.clone(), &vote.signature);
+        if let LateCheck::Conflict { first, verified } =
+            self.late_votes.check(vote.view, vote.voter, vote.block_hash, true, make)
+        {
+            let second = SignedValue::new(vote.block_hash, late, &vote.signature);
+            self.settle_late_conflict(EquivocationKind::Vote, vote.view, vote.voter, (first, verified), (second, true))?;
+        }
+        Ok(())
+    }
+
+    /// A late Round-1 vote held for the batch verifier (unverified): checked
+    /// for a conflict first, by lookups; true when it was settled here as
+    /// the second of a proven pair and need not be parked (a vote that did
+    /// not prove one is parked as before: it may be a progress vote).
+    pub(super) fn late_vote_conflict(&mut self, vote: &Vote) -> ConsensusResult<bool> {
+        let view = self.round_state.current_view();
+        if !(vote.view < view
+            && view - vote.view <= super::equivocation::LATE_WINDOW
+            && self.is_leader_for_view(vote.view))
+        {
+            return Ok(false);
+        }
+        let profile = self.signing_profile;
+        let make = || SignedValue::new(vote.block_hash, profile.vote_message(vote.view, vote.block_hash), &vote.signature);
+        match self.late_votes.check(vote.view, vote.voter, vote.block_hash, false, make) {
+            LateCheck::Conflict { first, verified } => {
+                let second = make();
+                self.settle_late_conflict(EquivocationKind::Vote, vote.view, vote.voter, (first, verified), (second, false))
+            }
+            LateCheck::Repeat | LateCheck::Kept => Ok(false),
+        }
+    }
+
+    /// A vote or commit vote of the current view held for the batch
+    /// verifier (`N42_VOTE_AGGREGATE_VERIFY`, on by default on profile 1),
+    /// unverified: checked against the voter's verified message of the view,
+    /// or the first one queued (kept unverified in the late tracker, which
+    /// carries it on when the view closes). True when it proved a pair and
+    /// is not to be queued.
+    pub(super) fn queued_conflict(
+        &mut self,
+        kind: EquivocationKind,
+        view: ViewNumber,
+        voter: u32,
+        block_hash: B256,
+        make: impl Fn() -> SignedValue,
+    ) -> ConsensusResult<bool> {
+        let (verified, late) = match kind {
+            EquivocationKind::Vote => (&self.equivocation_tracker, &mut self.late_votes),
+            EquivocationKind::CommitVote => (&self.commit_equivocation_tracker, &mut self.late_commit_votes),
+            EquivocationKind::Proposal => return Ok(false),
+        };
+        let first = match verified.get(&voter) {
+            Some((hash, _)) if *hash == block_hash => return Ok(false),
+            Some((_, signed)) => (signed.clone(), true),
+            None => match late.check(view, voter, block_hash, false, &make) {
+                LateCheck::Conflict { first, verified } => (first, verified),
+                LateCheck::Repeat | LateCheck::Kept => return Ok(false),
+            },
+        };
+        self.settle_late_conflict(kind, view, voter, first, (make(), false))
+    }
+
+    /// A commit vote of a closed view this node led: checked against the
+    /// verified commit vote of the same voter kept from that view, or the
+    /// late one kept before it (E15). Signatures are verified only when two
+    /// conflict; an honest late commit vote is kept and nothing else.
+    pub(super) fn note_late_commit_vote(&mut self, cv: &CommitVote) -> ConsensusResult<()> {
+        let view = self.round_state.current_view();
+        if !(cv.view < view
+            && view - cv.view <= super::equivocation::LATE_WINDOW
+            && self.is_leader_for_view(cv.view))
+        {
+            return Ok(());
+        }
+        let profile = self.signing_profile;
+        let changes_hash = self.cached_changes_hash(&cv.block_hash);
+        let make = || SignedValue::new(cv.block_hash, profile.commit_message(cv.view, cv.block_hash, changes_hash), &cv.signature);
+        match self.late_commit_votes.check(cv.view, cv.voter, cv.block_hash, false, make) {
+            LateCheck::Conflict { first, verified } => {
+                let second = make();
+                self.settle_late_conflict(EquivocationKind::CommitVote, cv.view, cv.voter, (first, verified), (second, false))?;
+                Ok(())
+            }
+            LateCheck::Repeat | LateCheck::Kept => Ok(()),
+        }
+    }
+
+    /// A conflict found in a closed view: the signatures not yet checked are
+    /// checked now (a first that fails gives its slot to the second), then
+    /// the pair is emitted as evidence (E15). True when it was.
+    pub(super) fn settle_late_conflict(
+        &mut self,
+        kind: EquivocationKind,
+        view: ViewNumber,
+        validator: u32,
+        (first, first_verified): (SignedValue, bool),
+        (second, second_verified): (SignedValue, bool),
+    ) -> ConsensusResult<bool> {
+        let profile = self.signing_profile;
+        let Ok(pk) = self.validator_set_for_view(view).get_public_key(validator).cloned() else { return Ok(false) };
+        let commitment = |signed: &SignedValue| match kind {
+            EquivocationKind::Proposal => B256::from(*blake3::hash(&signed.message).as_bytes()),
+            EquivocationKind::Vote | EquivocationKind::CommitVote => signed.block_hash,
+        };
+        if !first_verified && !first.verify(profile, &pk) {
+            // A forged (or, before batching, a progress-vote) first: the
+            // slot goes to the second, as unverified as it is.
+            let tracker = match kind {
+                EquivocationKind::Vote => &mut self.late_votes,
+                EquivocationKind::CommitVote => &mut self.late_commit_votes,
+                EquivocationKind::Proposal => &mut self.late_proposals,
+            };
+            tracker.replace(view, validator, commitment(&second), second, second_verified);
+            return Ok(false);
+        }
+        if !second_verified && !second.verify(profile, &pk) {
+            tracing::debug!(target: "n42::cl::voting", view, validator, kind = kind.label(),
+                "late conflicting message does not verify; ignored");
+            return Ok(false);
+        }
+        // Two proposals of one block that differ only in signed validator
+        // changes name the two message commitments, as in the view.
+        let hashes = if first.block_hash == second.block_hash {
+            (commitment(&first), commitment(&second))
+        } else {
+            (first.block_hash, second.block_hash)
+        };
+        self.emit_equivocation(kind, view, validator, (first, second), hashes)?;
+        Ok(true)
     }
 
     /// Processes a Round 1 (Prepare) vote from a validator.
@@ -68,7 +214,7 @@ impl ConsensusEngine {
         let view = self.round_state.current_view();
 
         if vote.view != view {
-            self.note_late_vote(&vote);
+            self.note_late_vote(&vote)?;
             return Err(ConsensusError::ViewMismatch {
                 current: view,
                 received: vote.view,
@@ -103,17 +249,12 @@ impl ConsensusEngine {
 
         // Equivocation check is gated on a verified signature so that an unauthenticated
         // peer cannot poison the tracker against a real voter.
-        if let Some((h1, h2)) =
-            check_equivocation(&mut self.equivocation_tracker, vote.voter, vote.block_hash)
-        {
-            tracing::warn!(target: "n42::cl::voting", view, validator = vote.voter,
-                hash1 = %h1, hash2 = %h2, "vote equivocation detected");
-            self.emit(EngineOutput::EquivocationDetected {
-                view,
-                validator: vote.voter,
-                hash1: h1,
-                hash2: h2,
-            })?;
+        let profile = self.signing_profile;
+        if let Some(pair) = check_equivocation(&mut self.equivocation_tracker, vote.voter, vote.block_hash, || {
+            SignedValue::new(vote.block_hash, profile.vote_message(view, vote.block_hash), &vote.signature)
+        }) {
+            let hashes = (pair.0.block_hash, pair.1.block_hash);
+            self.emit_equivocation(EquivocationKind::Vote, view, vote.voter, pair, hashes)?;
             return Ok(());
         }
 
@@ -203,6 +344,7 @@ impl ConsensusEngine {
         self.prepare_qc = Some(qc.clone());
         self.round_state.enter_pre_commit();
         self.round_state.update_locked_qc(&qc);
+        self.note_certificate_signers(qc.view, &qc.signers);
 
         let block_hash = qc.block_hash;
         let prepare_qc_msg = PrepareQC {
@@ -214,6 +356,13 @@ impl ConsensusEngine {
             prepare_qc_msg,
         )))?;
 
+        // AM35 (profile 1): the leader's own commit vote waits for its
+        // block's durable write too.
+        if !self.block_durable_for_commit(&block_hash) {
+            tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "durable commit vote: holding the leader's commit vote until its block is durable");
+            self.held_leader_commit = Some((view, block_hash));
+            return self.emit(EngineOutput::DurabilityWanted(block_hash));
+        }
         if !self.cast_leader_commit_vote(view, block_hash)? {
             return Ok(());
         }
@@ -235,15 +384,23 @@ impl ConsensusEngine {
         let previous = self.round_state.record_commit_vote(view);
         // A failed log write must not leave the watermark advanced: the
         // retry after the disk recovers would otherwise be refused.
+        let lock = self.lock_for_log();
         let logged = self
             .vote_log
-            .record_commit_vote(view, self.round_state.locked_qc())
+            .record_commit_vote(view, &lock)
             .inspect_err(|_| self.round_state.rollback_commit_vote(previous));
         if logged.is_err() {
             self.vote_log_retry =
                 Some(super::state_machine::VoteLogRetry::LeaderCommitVote { view, block_hash });
         }
+        let wrote = logged.is_ok();
         self.note_vote_log(logged)?;
+        if wrote && self.vote_rules.commit_vote_needs_durable_block() {
+            // AM35 E9 trigger T2 (fixed text, matched by the cross-client
+            // timed-kill gate): the block is durable and the lock is written;
+            // the commit vote is signed next.
+            tracing::info!(target: "n42::am35", view, block_hash = %block_hash, role = "leader", "commit vote released after durable lock");
+        }
         let changes_hash = self.cached_changes_hash(&block_hash);
         let commit_msg = self
             .signing_profile
@@ -304,19 +461,13 @@ impl ConsensusEngine {
 
         // R2 equivocation check — gated on verified signature, leader-only by design
         // (CommitVotes are sent directly to the leader, not broadcast).
-        if let Some((h1, h2)) = check_equivocation(
-            &mut self.commit_equivocation_tracker,
-            cv.voter,
-            cv.block_hash,
-        ) {
-            tracing::warn!(target: "n42::cl::voting", view, validator = cv.voter,
-                hash1 = %h1, hash2 = %h2, "commit-vote equivocation detected");
-            self.emit(EngineOutput::EquivocationDetected {
-                view,
-                validator: cv.voter,
-                hash1: h1,
-                hash2: h2,
-            })?;
+        let profile = self.signing_profile;
+        let changes_hash = self.cached_changes_hash(&cv.block_hash);
+        if let Some(pair) = check_equivocation(&mut self.commit_equivocation_tracker, cv.voter, cv.block_hash, || {
+            SignedValue::new(cv.block_hash, profile.commit_message(view, cv.block_hash, changes_hash), &cv.signature)
+        }) {
+            let hashes = (pair.0.block_hash, pair.1.block_hash);
+            self.emit_equivocation(EquivocationKind::CommitVote, view, cv.voter, pair, hashes)?;
             return Ok(());
         }
 

@@ -1,0 +1,377 @@
+{
+ "name": "am38-hidden-lock",
+ "standard": "docs/MIXED_PRODUCTION_STANDARD.md, Amendment AM38, liveness risk D1 and its gate",
+ "set": {
+  "members": {
+   "0": "gov5",
+   "1": "rs",
+   "2": "rs",
+   "3": "n42-26",
+   "4": "n42-26"
+  },
+  "n": 5,
+  "f": 1,
+  "quorum": 4,
+  "genesis": "/data/blockchain/wr-logs/qs-scratch/profile1/gate6/genesis-mxa1.json",
+  "hotstuff": {
+   "blockIntervalMs": 8000,
+   "baseTimeoutMs": 24000,
+   "maxTimeoutMs": 96000,
+   "leaderTenure": 1
+  }
+ },
+ "notes": "See am38-hidden-lock.md. Times are seconds after the anchor. Link 'a->b' means bytes flowing from member a to member b on every connection between them.",
+ "legs": {
+  "R": {
+   "roles": {
+    "L (leader of v, forms the hidden lock)": "2 (rs)",
+    "X (only member that receives PrepareQC(v))": "1 (rs)",
+    "leader(v+1), the TC leader without QC(v)": "3 (n42-26)",
+    "leader(v+2), must propose on QC(v)": "4 (n42-26)",
+    "H (honest members that never see QC(v) before t=45)": "0 (gov5), 3 (n42-26), 4 (n42-26)"
+   },
+   "anchor": {
+    "what": "t=0 is the moment the runner sees the commit of view v-1, the view led by member 1",
+    "condition": "(v-1) mod 5 == 1  (leaderTenure 1: leader(v) = v mod 5)",
+    "start": "netfault.py ctl <ctl.sock> '{\"cmd\":\"timeline\",\"file\":\"scripts/netfault/rounds/am38-hidden-lock.json\",\"leg\":\"<name>\"}'"
+   },
+   "requires": [
+    "rs members: N42_H2_IDENTIFY_PRIVATE=1 (all rs members)",
+    "runnable today: L and X are rs, so no gov5 or n42-26 connection held past its keepalive can be redialled to a real port it learned"
+   ],
+   "events": [
+    {
+     "t": 0,
+     "link": "*",
+     "action": "note",
+     "note": "anchor: commit (Decide) of view v-1 seen; leader(v)=2 (rs) proposes view v at the next slot, about t=6-7"
+    },
+    {
+     "t": 4,
+     "link": "0->2,3->2,4->2",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "hold H->L: H's Round-1 votes for B(v) wait at the proxy (5 s, under gov5's 10 s yamux ping timeout)"
+    },
+    {
+     "t": 4,
+     "link": "0->1,3->1,4->1",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "hold H->X until t=37: X must not learn TC(v) or proposal(v+1) before it holds the lock, and H's gossip cannot reach L through X"
+    },
+    {
+     "t": 9.5,
+     "link": "2->0,2->3,2->4",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "L->H dropped: the proposal is already delivered, the PrepareQC(v) about to form must never reach H"
+    },
+    {
+     "t": 9.5,
+     "link": "2->1",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "L->X held: X gets the PrepareQC(v) only after its view-v timeout left with QC(v-1)"
+    },
+    {
+     "t": 10,
+     "link": "0->2,3->2,4->2",
+     "action": "heal",
+     "note": "release the held votes: L forms PrepareQC(v) and locks; its broadcast is dropped (H) or held (X)"
+    },
+    {
+     "t": 12,
+     "link": "2<->0,2<->3,2<->4",
+     "action": "partition",
+     "mode": "drop",
+     "note": "L silent towards H (both directions, new connections refused): the f=1 faulty member"
+    },
+    {
+     "t": 12,
+     "link": "1->2",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "X->L dropped: L hears nobody"
+    },
+    {
+     "t": 35.9,
+     "link": "1->0,1->3,1->4",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "X->H dropped until t=45: X must not relay L's PrepareQC(v) or L's Timeout(v) (QC(v)) to H by gossip"
+    },
+    {
+     "t": 36,
+     "link": "2->1",
+     "action": "heal",
+     "note": "release L->X: X verifies PrepareQC(v) and locks on B(v) after its view-v timeout (QC(v-1)) built TC(v) -> hidden lock"
+    },
+    {
+     "t": 37,
+     "link": "0->1,3->1,4->1",
+     "action": "heal",
+     "note": "release H->X: X gets TC(v) and proposal(v+1) on QC(v-1); X must refuse it (justify v-1 < lock v, block does not extend B(v))"
+    },
+    {
+     "t": 45,
+     "link": "1->0,1->3,1->4",
+     "action": "heal",
+     "note": "X->H back (connections that lost bytes are reset and redialled); X's Timeout(v+1) carrying QC(v) reaches H when X times out v+1"
+    },
+    {
+     "t": 80,
+     "link": "2<->*",
+     "action": "heal",
+     "note": "L rejoins: catch-up, its lock B(v) is now committed"
+    },
+    {
+     "t": 80,
+     "link": "*",
+     "action": "heal",
+     "note": "everything clean"
+    },
+    {
+     "t": 200,
+     "link": "*",
+     "action": "note",
+     "note": "end of the observation window"
+    }
+   ]
+  },
+  "A": {
+   "roles": {
+    "L (leader of v, forms the hidden lock)": "0 (gov5)",
+    "X (only member that receives PrepareQC(v))": "3 (n42-26)",
+    "leader(v+1), the TC leader without QC(v)": "1 (rs)",
+    "leader(v+2), must propose on QC(v)": "2 (rs)",
+    "H (honest members that never see QC(v) before t=45)": "1 (rs), 2 (rs), 4 (n42-26)"
+   },
+   "anchor": {
+    "what": "t=0 is the moment the runner sees the commit of view v-1, the view led by member 4",
+    "condition": "(v-1) mod 5 == 4  (leaderTenure 1: leader(v) = v mod 5)",
+    "start": "netfault.py ctl <ctl.sock> '{\"cmd\":\"timeline\",\"file\":\"scripts/netfault/rounds/am38-hidden-lock.json\",\"leg\":\"<name>\"}'"
+   },
+   "requires": [
+    "every member hides its listen addresses in identify (rs: N42_H2_IDENTIFY_PRIVATE=1; gov5 and n42-26: not available yet, see README 'Bypass')",
+    "otherwise a BYPASS line in events.tsv before t=80 voids the leg"
+   ],
+   "events": [
+    {
+     "t": 0,
+     "link": "*",
+     "action": "note",
+     "note": "anchor: commit (Decide) of view v-1 seen; leader(v)=0 (gov5) proposes view v at the next slot, about t=6-7"
+    },
+    {
+     "t": 4,
+     "link": "1->0,2->0,4->0",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "hold H->L: H's Round-1 votes for B(v) wait at the proxy (5 s, under gov5's 10 s yamux ping timeout)"
+    },
+    {
+     "t": 4,
+     "link": "1->3,2->3,4->3",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "hold H->X until t=37: X must not learn TC(v) or proposal(v+1) before it holds the lock, and H's gossip cannot reach L through X"
+    },
+    {
+     "t": 9.5,
+     "link": "0->1,0->2,0->4",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "L->H dropped: the proposal is already delivered, the PrepareQC(v) about to form must never reach H"
+    },
+    {
+     "t": 9.5,
+     "link": "0->3",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "L->X held: X gets the PrepareQC(v) only after its view-v timeout left with QC(v-1)"
+    },
+    {
+     "t": 10,
+     "link": "1->0,2->0,4->0",
+     "action": "heal",
+     "note": "release the held votes: L forms PrepareQC(v) and locks; its broadcast is dropped (H) or held (X)"
+    },
+    {
+     "t": 12,
+     "link": "0<->1,0<->2,0<->4",
+     "action": "partition",
+     "mode": "drop",
+     "note": "L silent towards H (both directions, new connections refused): the f=1 faulty member"
+    },
+    {
+     "t": 12,
+     "link": "3->0",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "X->L dropped: L hears nobody"
+    },
+    {
+     "t": 35.9,
+     "link": "3->1,3->2,3->4",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "X->H dropped until t=45: X must not relay L's PrepareQC(v) or L's Timeout(v) (QC(v)) to H by gossip"
+    },
+    {
+     "t": 36,
+     "link": "0->3",
+     "action": "heal",
+     "note": "release L->X: X verifies PrepareQC(v) and locks on B(v) after its view-v timeout (QC(v-1)) built TC(v) -> hidden lock"
+    },
+    {
+     "t": 37,
+     "link": "1->3,2->3,4->3",
+     "action": "heal",
+     "note": "release H->X: X gets TC(v) and proposal(v+1) on QC(v-1); X must refuse it (justify v-1 < lock v, block does not extend B(v))"
+    },
+    {
+     "t": 45,
+     "link": "3->1,3->2,3->4",
+     "action": "heal",
+     "note": "X->H back (connections that lost bytes are reset and redialled); X's Timeout(v+1) carrying QC(v) reaches H when X times out v+1"
+    },
+    {
+     "t": 80,
+     "link": "0<->*",
+     "action": "heal",
+     "note": "L rejoins: catch-up, its lock B(v) is now committed"
+    },
+    {
+     "t": 80,
+     "link": "*",
+     "action": "heal",
+     "note": "everything clean"
+    },
+    {
+     "t": 200,
+     "link": "*",
+     "action": "note",
+     "note": "end of the observation window"
+    }
+   ]
+  },
+  "C": {
+   "roles": {
+    "L (leader of v, forms the hidden lock)": "3 (n42-26)",
+    "X (only member that receives PrepareQC(v))": "1 (rs)",
+    "leader(v+1), the TC leader without QC(v)": "4 (n42-26)",
+    "leader(v+2), must propose on QC(v)": "0 (gov5)",
+    "H (honest members that never see QC(v) before t=45)": "0 (gov5), 2 (rs), 4 (n42-26)"
+   },
+   "anchor": {
+    "what": "t=0 is the moment the runner sees the commit of view v-1, the view led by member 2",
+    "condition": "(v-1) mod 5 == 2  (leaderTenure 1: leader(v) = v mod 5)",
+    "start": "netfault.py ctl <ctl.sock> '{\"cmd\":\"timeline\",\"file\":\"scripts/netfault/rounds/am38-hidden-lock.json\",\"leg\":\"<name>\"}'"
+   },
+   "requires": [
+    "every member hides its listen addresses in identify (as leg A)",
+    "otherwise a BYPASS line in events.tsv before t=80 voids the leg"
+   ],
+   "events": [
+    {
+     "t": 0,
+     "link": "*",
+     "action": "note",
+     "note": "anchor: commit (Decide) of view v-1 seen; leader(v)=3 (n42-26) proposes view v at the next slot, about t=6-7"
+    },
+    {
+     "t": 4,
+     "link": "0->3,2->3,4->3",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "hold H->L: H's Round-1 votes for B(v) wait at the proxy (5 s, under gov5's 10 s yamux ping timeout)"
+    },
+    {
+     "t": 4,
+     "link": "0->1,2->1,4->1",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "hold H->X until t=37: X must not learn TC(v) or proposal(v+1) before it holds the lock, and H's gossip cannot reach L through X"
+    },
+    {
+     "t": 9.5,
+     "link": "3->0,3->2,3->4",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "L->H dropped: the proposal is already delivered, the PrepareQC(v) about to form must never reach H"
+    },
+    {
+     "t": 9.5,
+     "link": "3->1",
+     "action": "blackhole",
+     "mode": "hold",
+     "note": "L->X held: X gets the PrepareQC(v) only after its view-v timeout left with QC(v-1)"
+    },
+    {
+     "t": 10,
+     "link": "0->3,2->3,4->3",
+     "action": "heal",
+     "note": "release the held votes: L forms PrepareQC(v) and locks; its broadcast is dropped (H) or held (X)"
+    },
+    {
+     "t": 12,
+     "link": "3<->0,3<->2,3<->4",
+     "action": "partition",
+     "mode": "drop",
+     "note": "L silent towards H (both directions, new connections refused): the f=1 faulty member"
+    },
+    {
+     "t": 12,
+     "link": "1->3",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "X->L dropped: L hears nobody"
+    },
+    {
+     "t": 35.9,
+     "link": "1->0,1->2,1->4",
+     "action": "blackhole",
+     "mode": "drop",
+     "note": "X->H dropped until t=45: X must not relay L's PrepareQC(v) or L's Timeout(v) (QC(v)) to H by gossip"
+    },
+    {
+     "t": 36,
+     "link": "3->1",
+     "action": "heal",
+     "note": "release L->X: X verifies PrepareQC(v) and locks on B(v) after its view-v timeout (QC(v-1)) built TC(v) -> hidden lock"
+    },
+    {
+     "t": 37,
+     "link": "0->1,2->1,4->1",
+     "action": "heal",
+     "note": "release H->X: X gets TC(v) and proposal(v+1) on QC(v-1); X must refuse it (justify v-1 < lock v, block does not extend B(v))"
+    },
+    {
+     "t": 45,
+     "link": "1->0,1->2,1->4",
+     "action": "heal",
+     "note": "X->H back (connections that lost bytes are reset and redialled); X's Timeout(v+1) carrying QC(v) reaches H when X times out v+1"
+    },
+    {
+     "t": 80,
+     "link": "3<->*",
+     "action": "heal",
+     "note": "L rejoins: catch-up, its lock B(v) is now committed"
+    },
+    {
+     "t": 80,
+     "link": "*",
+     "action": "heal",
+     "note": "everything clean"
+    },
+    {
+     "t": 200,
+     "link": "*",
+     "action": "note",
+     "note": "end of the observation window"
+    }
+   ]
+  }
+ }
+}

@@ -274,7 +274,18 @@ where
     where
         Self: 'a,
     {
-        N42BlockExecutor::new(EthBlockExecutor::new(evm, ctx, self.chain_spec.as_ref(), &self.receipt_builder))
+        let mut inner = EthBlockExecutor::new(evm, ctx, self.chain_spec.as_ref(), &self.receipt_builder);
+        // No EIP-8282 builder-request calls on an N42-native chain (standard
+        // B8 / D2, gov5 `UsesEIP8282BuilderRequests`); evm2 alone makes them
+        // whenever its spec is Amsterdam, which profile 1 runs from block 0.
+        // The switch lives in evm2's own executor (the vendored repair), so
+        // every finish honours it, through `N42BlockExecutor` or its `Deref`:
+        // the engine-tree import, the payload builder, the parallel build,
+        // the follower's imports and replays all create their executor here.
+        let native = *self.native.get_or_init(|| reth_chainspec::qmdb::is_n42_native(self.chain_spec.genesis()));
+        // `eip8282_builder_requests_active`, from the factory's cached nativeness.
+        inner.inner.set_eip8282_builder_requests(!native);
+        N42BlockExecutor::new(inner)
     }
 
     fn evm_factory(&self) -> &Self::EvmFactory {
@@ -719,6 +730,17 @@ pub fn glamsterdam_execution_version(chain_id: u64) -> evm2::Version {
     let mut version = evm2::Version::new(SpecId::AMSTERDAM);
     version.chain_id = chain_id;
     version
+}
+
+/// Whether blocks of the chain with `genesis` make the EIP-8282
+/// builder-request system calls at their end (from Amsterdam on, as evm2
+/// decides): only on a chain that is not N42-native. gov5's rule
+/// (`UsesEIP8282BuilderRequests` = Glamsterdam and not `IsN42Native`), the
+/// standard's B8 / D2, and n42-26's `eip8282_builder_requests_active`.
+/// [`N42BlockExecutorFactory::create_executor`] applies it to every executor
+/// (`docs/EVM2_PORT_PLAN.md` S1).
+pub fn eip8282_builder_requests_active(genesis: &alloy_genesis::Genesis) -> bool {
+    !reth_chainspec::qmdb::is_n42_native(genesis)
 }
 
 #[cfg(test)]

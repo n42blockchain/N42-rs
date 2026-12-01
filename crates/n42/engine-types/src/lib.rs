@@ -27,6 +27,7 @@ pub mod engine_types;
 pub mod n42_evm;
 pub mod pool;
 pub mod rpc;
+pub mod rpc_batch;
 pub mod built_executions;
 pub mod canon_lag;
 pub mod canonical_head;
@@ -105,3 +106,24 @@ mod tests;
 //
 //     handle.node_exit_future.await
 // }
+
+pub mod head_reexecution;
+
+#[cfg(test)]
+mod profile1_vectors;
+#[cfg(test)]
+mod profile1_requests;
+#[cfg(test)]
+mod profile1_v5;
+#[cfg(test)]
+mod profile1_v10;
+#[cfg(test)]
+mod profile1_v11;
+#[cfg(test)]
+mod profile1_status0;
+#[cfg(test)]
+mod profile1_node_paths;
+#[cfg(test)]
+mod profile1_eip8282;
+#[cfg(test)]
+mod profile1_eips;

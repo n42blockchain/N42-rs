@@ -56,9 +56,43 @@ pub fn execution_witness_refusal() -> jsonrpsee::RpcModule<()> {
     module
 }
 
+/// The head rewinds an RPC client could ask for: reth's `debug_setHead`
+/// (a no-op in reth 2.11 that answers success). On a profile-1 chain a
+/// default build refuses it rather than answer as if the chain had been
+/// rewound below its committed head (AM41); a `test-hooks` build keeps
+/// reth's handler.
+pub const REWIND_METHODS: &[&str] = &["debug_setHead"];
+
+/// The refusal of every [`REWIND_METHODS`] method.
+pub fn rewind_refusal() -> jsonrpsee::RpcModule<()> {
+    let mut module = jsonrpsee::RpcModule::new(());
+    for name in REWIND_METHODS {
+        module
+            .register_method(name, |_, _, _| -> Result<(), ErrorObjectOwned> {
+                Err(ErrorObjectOwned::owned(
+                    UNSUPPORTED_CODE,
+                    "head rewinds are refused on a profile-1 chain: a committed block is final; \
+                     only a test-hooks build serves them",
+                    None::<()>,
+                ))
+            })
+            .expect("distinct methods on a fresh module");
+    }
+    module
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_rewind_methods_are_refused() {
+        for method in REWIND_METHODS {
+            let (code, message) = error_of(&rewind_refusal(), method).await;
+            assert_eq!(code, UNSUPPORTED_CODE);
+            assert!(message.contains("rewinds are refused"), "{message}");
+        }
+    }
 
     async fn error_of(module: &jsonrpsee::RpcModule<()>, method: &str) -> (i32, String) {
         let request = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);

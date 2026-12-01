@@ -870,6 +870,12 @@ pub struct EngineApiClient<T> {
     /// until it says "method not found" once; a stock execution layer is asked
     /// exactly one extra question in its life.
     raw_payloads: std::sync::atomic::AtomicBool,
+    /// Whether the execution layer answers `n42Engine_blocksByRange`, assumed
+    /// until it says "method not found" once (as [`Self::raw_payloads`]).
+    raw_ranges: std::sync::atomic::AtomicBool,
+    /// Whether the execution layer answers `n42Engine_importRange`, assumed
+    /// until it says "method not found" or `null` once.
+    range_imports: std::sync::atomic::AtomicBool,
     /// The loopback channel this repo's execution layer serves built blocks
     /// on as bytes (`payload_serve`), once its address has been asked for.
     raw_channel: tokio::sync::Mutex<RawChannel>,
@@ -913,6 +919,8 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
             builds: Mutex::new((HashMap::new(), Vec::new())),
             fcu_rung: std::sync::atomic::AtomicUsize::new(0),
             raw_payloads: std::sync::atomic::AtomicBool::new(true),
+            raw_ranges: std::sync::atomic::AtomicBool::new(true),
+            range_imports: std::sync::atomic::AtomicBool::new(true),
             raw_channel: tokio::sync::Mutex::new(RawChannel::default()),
             raw_import: tokio::sync::Mutex::new(RawChannel::default()),
             raw_build: tokio::sync::Mutex::new(RawChannel::default()),
@@ -1474,6 +1482,58 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
             .await
             .map_err(|e| ElError::new(e.to_string()))?;
         Ok(block.map(block_parts))
+    }
+
+    async fn blocks_by_range(&self, start: u64, count: u64, max_bytes: usize) -> Result<Option<Vec<ChainBlock>>, ElError> {
+        // This repo's execution layer reads the range in one call and answers
+        // with each block's RLP: no transaction is turned into a JSON object
+        // and back, which per block was the range server's whole cost.
+        if !self.raw_ranges.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let params = vec![json!(start), json!(count), json!(max_bytes as u64)];
+        match self.transport.call("n42Engine_blocksByRange", params).await {
+            Ok(Value::Null) => Ok(None),
+            Ok(value) => {
+                let rlps: Vec<alloy_primitives::Bytes> = serde_json::from_value(value)
+                    .map_err(|e| ElError::new(format!("unusable blocksByRange answer: {e}")))?;
+                rlps.iter()
+                    .map(|rlp| {
+                        let (header, transactions, withdrawals) = split_block_rlp(rlp)?;
+                        Ok(ChainBlock { header, transactions, withdrawals: Some(withdrawals) })
+                    })
+                    .collect::<Result<Vec<_>, ElError>>()
+                    .map(Some)
+            }
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => {
+                debug!(target: "n42.h2.el", "execution layer has no n42Engine_blocksByRange; block by block");
+                self.raw_ranges.store(false, std::sync::atomic::Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(err) => Err(ElError::new(err)),
+        }
+    }
+
+    async fn import_range(&self, payloads: Vec<ExecutionData>) -> Result<Option<n42_h2_execution::RangeImport>, ElError> {
+        if !self.range_imports.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let params = vec![json!(payloads)];
+        match self.transport.call("n42Engine_importRange", params).await {
+            Ok(Value::Null) => {
+                // The method exists but the node withdrew it
+                // (`N42_CATCHUP_IMPORT=0`, or not a HotStuff QMDB chain).
+                self.range_imports.store(false, std::sync::atomic::Ordering::Relaxed);
+                Ok(None)
+            }
+            Ok(value) => range_import_from(&value).map(Some),
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => {
+                debug!(target: "n42.h2.el", "execution layer has no n42Engine_importRange; block by block");
+                self.range_imports.store(false, std::sync::atomic::Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(err) => Err(ElError::new(err)),
+        }
     }
 
     async fn send_raw_transaction(&self, raw: alloy_primitives::Bytes) -> Result<B256, ElError> {
@@ -2811,14 +2871,23 @@ fn built_block_from_header(
         None => ExecutionPayloadSidecar::none(),
         Some(_) => {
             let cancun = CancunPayloadFields { parent_beacon_block_root, versioned_hashes: Vec::new() };
-            match (header.requests_hash.is_some(), requests) {
-                (true, requests) => ExecutionPayloadSidecar::v4(
-                    cancun,
-                    PraguePayloadFields {
-                        requests: RequestsOrHash::Requests(Requests::new(requests.unwrap_or_default())),
-                    },
-                ),
-                (false, _) => ExecutionPayloadSidecar::v3(cancun),
+            match (header.requests_hash, requests) {
+                (Some(header_hash), requests) => {
+                    let requests = Requests::new(requests.unwrap_or_default());
+                    // AM25: on a profile-1 chain the header carries the
+                    // parent's requests hash, which the built list (this
+                    // block's own) need not reproduce; the header's hash then
+                    // goes as it is. Elsewhere the two always agree.
+                    let requests = if requests.requests_hash() == header_hash {
+                        RequestsOrHash::Requests(requests)
+                    } else if header_hash == alloy_eips::eip7685::EMPTY_REQUESTS_HASH {
+                        RequestsOrHash::Requests(Requests::default())
+                    } else {
+                        RequestsOrHash::Hash(header_hash)
+                    };
+                    ExecutionPayloadSidecar::v4(cancun, PraguePayloadFields { requests })
+                }
+                (None, _) => ExecutionPayloadSidecar::v3(cancun),
             }
         }
     };
@@ -3246,5 +3315,30 @@ mod ahead_gate_tests {
         assert!(state.deferred.is_none(), "a start deferred by the failed build cannot run");
         assert_eq!(state.slot.as_ref().map(|c| c.key()), Some(key(0, 5, 4)));
         assert_eq!(state.generation, 0);
+    }
+}
+
+/// An `n42Engine_importRange` answer (`{imported, head, refused,
+/// unavailable, timesUs}`), the fields the validator reads.
+pub fn range_import_from(value: &Value) -> Result<n42_h2_execution::RangeImport, ElError> {
+    let imported = value
+        .get("imported")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ElError::new(format!("unusable importRange answer: {value}")))?;
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    Ok(n42_h2_execution::RangeImport { imported, refused: text("refused"), unavailable: text("unavailable") })
+}
+
+#[cfg(test)]
+mod range_import_tests {
+    use super::*;
+
+    #[test]
+    fn an_import_range_answer_is_read() {
+        // The shape bin/n42's `RangeImport` serializes to (its test checks it).
+        let value = json!({"imported": 3, "head": B256::with_last_byte(3), "refused": "block 4: bad", "unavailable": null, "timesUs": [0, 0, 0, 0, 0, 0, 0]});
+        let read = range_import_from(&value).expect("read");
+        assert_eq!(read, n42_h2_execution::RangeImport { imported: 3, refused: Some("block 4: bad".into()), unavailable: None });
+        assert!(range_import_from(&json!({"head": null})).is_err(), "no count is not an answer");
     }
 }

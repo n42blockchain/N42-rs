@@ -115,6 +115,37 @@ fn a_portable_snapshot_started_node_continues_to_the_same_roots_in_both_storage_
     }
 }
 
+/// A heap-mode node's `0x03` export carries its dead slots as tombstones,
+/// which only the file mode holds: imported in file mode, the directory is
+/// then reopened by [`QmdbNodeState::new`] in file mode without
+/// `N42_QMDB_ENTRY_FILE` (the profile-1 snapshot join, whose members run with
+/// every `N42_*` unset), and extends to the source's root.
+#[test]
+fn a_tombstoned_snapshot_restored_in_file_mode_reopens_in_file_mode() {
+    use n42_twig_core::qmdb_compat::PortableFormat;
+    let (source, chain, _, head, root) = node_at("tomb-source", false, 3);
+    let bytes = source.portable_export_as(1143, chain.genesis_hash(), Some(PortableFormat::V2)).expect("export");
+    let target_dir = scratch("tomb-target");
+    let heap = QmdbNodeState::new_with_entry_file(chain.clone(), &target_dir, false);
+    assert!(heap.initialize_from_portable(&bytes, 1143, chain.genesis_hash(), (3, head), root).is_err(), "heap mode holds no tombstone");
+    let target = QmdbNodeState::new_with_entry_file(chain.clone(), &target_dir, true);
+    target.initialize_from_portable(&bytes, 1143, chain.genesis_hash(), (3, head), root).expect("import");
+    drop(target);
+    // Off profile 1 the environment alone decides, as before.
+    assert!(!QmdbNodeState::new(chain.clone(), &target_dir).uses_entry_file() || super::entry_file_enabled());
+    // The same chain marked profile 1 (`n42Profile` only feeds `is_profile1` here).
+    let mut spec = (*chain).clone();
+    spec.genesis.config.extra_fields.insert("n42Profile".to_owned(), serde_json::json!(1));
+    let p1 = Arc::new(spec);
+    let reopened = QmdbNodeState::new(p1, &target_dir);
+    assert!(reopened.uses_entry_file(), "on profile 1 a file-mode checkpoint keeps the file mode");
+    reopened.initialize((3, head)).expect("reopen");
+    assert_eq!(reopened.state_root(), root);
+    let (_, source_root) = advance(&source, 4, head);
+    let (_, target_root) = advance(&reopened, 4, head);
+    assert_eq!(source_root, target_root);
+}
+
 /// The cross-client kind-3 fixture (`n42-twig-core` `testdata/portable_v2/v2.bin`,
 /// its twig 0 a whole dead twig carried as its leaf root): a node with the
 /// entry file starts from it, reads its live keys, re-exports it byte for
@@ -2555,4 +2586,46 @@ fn a_stop_between_the_take_and_the_write_restarts_as_an_interrupted_flush() {
     let off = run(true);
     assert!(under.is_some(), "the entry file is named entries.log");
     assert!(under == off, "the same entry file at the stop");
+}
+
+/// The mxa3 block-75 shape planted by the TEST ONLY injector
+/// (`n42_qmdb_state::test_mislabel`): block 3's root is filed one bit off
+/// the tree's. Its persistence finds the mislabel, poisons the forest and
+/// fails the canonical move (fatal: the process exits) before the wrong root
+/// is recorded; the restart rebuilds block 2 from the checkpoint and the log,
+/// the injector does not fire again (its marker), and block 3 is re-filed,
+/// persisted and restored with its true root.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_mislabel_injector_stops_the_node_before_persisting_and_a_restart_rebuilds_the_true_root() {
+    use n42_qmdb_state::test_mislabel::MARKER_FILE;
+    for entry_file in [true, false] {
+        let (state, chain, dir, head, _) = node_at(&format!("test-mislabel-{entry_file}"), entry_file, 2);
+        state.arm_test_mislabel(3);
+        let prepared = state.compute(head, &changes_for(3)).expect("compute");
+        let true_root = prepared.root;
+        state.insert(hash_of(3), 3, prepared).expect("the insert files the flipped root");
+        assert!(dir.join(MARKER_FILE).exists(), "the injector fired");
+        let err = state.on_canonical(hash_of(3)).expect_err("the persistence check finds the mislabel");
+        assert!(state.is_fatal_canonical_error(&err, hash_of(3)), "{err}");
+        assert!(state.poisoned().is_some_and(|why| why.contains("mislabelled tree")), "{:?}", state.poisoned());
+        assert!(state.compute(hash_of(3), &changes_for(4)).is_err(), "no build on the poisoned forest");
+        assert_eq!(HeadRoots::read(&state.head_roots_path(), 3, hash_of(3)).ok().flatten(), None, "nothing recorded for 3");
+        drop(state);
+
+        let restarted = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, entry_file);
+        restarted.arm_test_mislabel(3);
+        restarted.initialize((2, hash_of(2))).expect("the restart rebuilds the persisted head");
+        let again = restarted.compute(hash_of(2), &changes_for(3)).expect("compute");
+        assert_eq!(again.root, true_root);
+        restarted.insert(hash_of(3), 3, again).expect("insert");
+        restarted.on_canonical(hash_of(3)).expect("persisted with its true root");
+        assert!(restarted.poisoned().is_none());
+        drop(restarted);
+
+        let reopened = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, entry_file);
+        reopened.initialize((3, hash_of(3))).expect("the recorded root matches the rebuilt tree");
+        assert_eq!(reopened.state_root(), true_root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

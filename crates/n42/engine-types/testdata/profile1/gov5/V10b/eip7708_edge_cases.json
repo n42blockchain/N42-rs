@@ -1,0 +1,604 @@
+{
+  "vector": "V10b",
+  "standard": "N42 mixed production standard profile 1; vector V10b (EIP-7708 edge cases: precompile, system address and coinbase recipients, reverted frames, SELFDESTRUCT to self)",
+  "rules": [
+    "EIP-7708 (Last Call): a LOG3 Transfer log from 0xff..fe is issued for any nonzero-value transfer by a transaction, CALL, SELFDESTRUCT or CREATE/CREATE2 to a different account, when the transfer executes. The EIP text has no exception for the recipient: precompiles, the system address and the coinbase are ordinary recipients (its Test Cases list names 'transfers to special-purpose addresses' as covered, with no special rule).",
+    "Excluded by the EIP: zero-value transfers, transfers to self, priority fees to the coinbase, the base fee burn, withdrawals. A reverted frame drops its logs with its state.",
+    "EIP-8246: SELFDESTRUCT to self moves nothing (no log, balance unchanged); an account created in the same transaction and marked for selfdestruction is, at transaction finalization, reset to nonce 0, no code, no storage, balance kept (deleted only if the balance is 0)."
+  ],
+  "genesis": "internal/testdata/profile1/standard_genesis.json",
+  "allocAdditions": {
+    "0x000000000000000000000000000000000000c001": {
+      "balance": "0x3e8",
+      "code": "X19fX2AgNV81WvEA",
+      "nonce": 1
+    },
+    "0x000000000000000000000000000000000000c005": {
+      "balance": "0x1f4",
+      "code": "XzX/",
+      "nonce": 1
+    },
+    "0x000000000000000000000000000000000000c010": {
+      "balance": "0x3e8",
+      "code": "X19fX2ACcwAAAAAAAAAAAAAAAAAAAAAAAADlWvFQX19fX2ADcwAAAAAAAAAAAAAAAAAAAAAAAMARWvFQX19fX2AEcwAAAAAAAAAAAAAAAAAAAAAAAADlWvFQAA==",
+      "nonce": 1
+    },
+    "0x000000000000000000000000000000000000c011": {
+      "balance": "0x3e8",
+      "code": "X19fX2AHcwAAAAAAAAAAAAAAAAAAAAAAAADmWvFQX1/9",
+      "nonce": 1
+    },
+    "0x000000000000000000000000000000000000c012": {
+      "balance": "0x3e8",
+      "code": "X19fX2ACcwAAAAAAAAAAAAAAAAAAAAAAAADlWvFQX19fX2ADcwAAAAAAAAAAAAAAAAAAAAAAAADmWvFQX1/9",
+      "nonce": 1
+    },
+    "0x000000000000000000000000000000000000c013": {
+      "balance": "0x3e8",
+      "code": "aWEw/19SYAJgHvNfUmAKYBZgBfBfX19fX4Va8QA=",
+      "nonce": 1
+    },
+    "0x000000000000000000000000000000000000c014": {
+      "balance": "0x3e8",
+      "code": "YTD/X1JgAmAeYAXwAA==",
+      "nonce": 1
+    },
+    "0xbbe8de86315808f7d16c5ae2650a17bbb22355f7": {
+      "balance": "0x56bc75e2d63100000"
+    }
+  },
+  "contracts": {
+    "caller: CALL(gas, calldata[0:32], value calldata[32:64])": "0x000000000000000000000000000000000000c001",
+    "facCode: CREATE(5 wei, child runtime = ADDRESS SELFDESTRUCT); CALL child 0 wei": "0x000000000000000000000000000000000000c013",
+    "facInit: CREATE(5 wei, child initcode = ADDRESS SELFDESTRUCT)": "0x000000000000000000000000000000000000c014",
+    "inner: CALL e6 7 wei; REVERT": "0x000000000000000000000000000000000000c011",
+    "nested: CALL e5 2 wei; CALL inner 3 wei; CALL e5 4 wei; STOP": "0x000000000000000000000000000000000000c010",
+    "sdSelf: SELFDESTRUCT(calldata[0:32]), balance 500": "0x000000000000000000000000000000000000c005",
+    "topRev: CALL e5 2 wei; CALL e6 3 wei; REVERT": "0x000000000000000000000000000000000000c012"
+  },
+  "genesisQmdbStateRoot": "0x213c7045441b6cee542d3c7d51b4f783d6b5efd1b1c5f450053941ce223af4b2",
+  "cases": [
+    {
+      "case": "1-precompile-recipients",
+      "description": "Nonzero value sent to precompiles 0x01 (ecrecover) and 0x05 (modexp), empty input: through the caller contract (CALL) and directly (transaction).",
+      "expect": [
+        "EIP-7708 has no precompile exception: each nonzero-value transfer to a different account, precompile or not, emits one Transfer log.",
+        "tx 0: 1 log caller -\u003e 0x01 (3 wei). tx 1: 1 log caller -\u003e 0x05 (4 wei). tx 2: 1 log sender -\u003e 0x01 (5 wei).",
+        "status 1 for all; 0x01 ends with 8 wei, 0x05 with 4 wei."
+      ],
+      "header": {
+        "number": 1,
+        "timestamp": 1795564801,
+        "parentHash": "0x5485c507c6bdc2d5a604d5aa88bc16a04a810ffdcac06654fafdc011e1a93220",
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2",
+        "gasLimit": 480000000,
+        "baseFeePerGas": 1000000000,
+        "parentBeaconBlockRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "prevRandao": "0x0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "transactions": [
+        {
+          "description": "caller CALLs 0x01 with 3 wei",
+          "raw": "0x02f8ae82047880843b9aca0084773594008398968094000000000000000000000000000000000000c00180b84000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000003c001a0635a7a5cc2cba4d4f13074b062532b9b9c85921010a2d0df7bb413be9203d882a0282a767d588c51d087dddcc79b0509b31ca5060d6902de92afff6787b22a0c92",
+          "status": 1,
+          "gasUsed": 211001,
+          "cumulativeGasUsed": 211001,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000000000000000000000000000000000000000c001",
+                "0x0000000000000000000000000000000000000000000000000000000000000001"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000003"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0x000000000000000000000000000000000000c001",
+              "to": "0x0000000000000000000000000000000000000001",
+              "amountWei": "3"
+            }
+          ]
+        },
+        {
+          "description": "caller CALLs 0x05 with 4 wei",
+          "raw": "0x02f8ae82047801843b9aca0084773594008398968094000000000000000000000000000000000000c00180b84000000000000000000000000000000000000000000000000000000000000000050000000000000000000000000000000000000000000000000000000000000004c001a08655d6a41e2305b95262de24acd15f796d315713d26db6513e95150547e089f8a03c872ccf12cfa61d9366fcd23889a4fb3253bdb90bb7a2afcc952499fdb9e6df",
+          "status": 1,
+          "gasUsed": 208501,
+          "cumulativeGasUsed": 419502,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000000000000000000000000000000000000000c001",
+                "0x0000000000000000000000000000000000000000000000000000000000000005"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000004"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0x000000000000000000000000000000000000c001",
+              "to": "0x0000000000000000000000000000000000000005",
+              "amountWei": "4"
+            }
+          ]
+        },
+        {
+          "description": "sender -\u003e 0x01 with 5 wei",
+          "raw": "0x02f86d82047802843b9aca008477359400839896809400000000000000000000000000000000000000010580c001a0e28f603a04312409721a74674d798126dfe33a5c3a77a4f5bdb030521b55fd29a021a81302898f0570aaecd47b8bcf6b17f6ae64f648474427ec2d8411bc83aff4",
+          "status": 1,
+          "gasUsed": 24000,
+          "cumulativeGasUsed": 443502,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000bbe8de86315808f7d16c5ae2650a17bbb22355f7",
+                "0x0000000000000000000000000000000000000000000000000000000000000001"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000005"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0xbbe8de86315808f7d16c5ae2650a17bbb22355f7",
+              "to": "0x0000000000000000000000000000000000000001",
+              "amountWei": "5"
+            }
+          ]
+        }
+      ],
+      "receiptsRoot": "0x76213418e027a8508016a7c3c949e2b9f6d2a13cb7d1e2949a5148a14b2c626d",
+      "qmdbStateRoot": "0xecd63458b015769c0f3d3276f3d3913f35130855628ae9eedb3b01f51536893d",
+      "postState": [
+        {
+          "address": "0x0000000000000000000000000000000000000001",
+          "exists": true,
+          "balanceWei": "8",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        },
+        {
+          "address": "0x0000000000000000000000000000000000000005",
+          "exists": true,
+          "balanceWei": "4",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        }
+      ]
+    },
+    {
+      "case": "2-system-address-recipient",
+      "description": "Nonzero value sent to the system address 0xff..fe, the address that emits the EIP-7708 logs: through the caller contract and directly.",
+      "expect": [
+        "The system address is a different account from the sender: each nonzero-value transfer to it emits a Transfer log whose topics[2] is 0xff..fe (the log's own emitter address).",
+        "tx 0: 1 log caller -\u003e 0xff..fe (6 wei). tx 1: 1 log sender -\u003e 0xff..fe (7 wei). status 1; 0xff..fe ends with 13 wei."
+      ],
+      "header": {
+        "number": 2,
+        "timestamp": 1795564802,
+        "parentHash": "0x043df1f4d0df776a18b5e8e646e1e6a9da9f3fdd7ae25d14df182ebc0bbc0549",
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2",
+        "gasLimit": 480000000,
+        "baseFeePerGas": 1000000000,
+        "parentBeaconBlockRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "prevRandao": "0x0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "transactions": [
+        {
+          "description": "caller CALLs 0xff..fe with 6 wei",
+          "raw": "0x02f8ae82047803843b9aca0084773594008398968094000000000000000000000000000000000000c00180b840000000000000000000000000fffffffffffffffffffffffffffffffffffffffe0000000000000000000000000000000000000000000000000000000000000006c001a011883c86601309f4fa9c08ef7a2b11f48e1cb8bf6047ab73ab12fe6a26c2b08aa03f9088ad7c46c25c1807f6d634ef45cf64659b2007f48d74d290d4de5d12dc6d",
+          "status": 1,
+          "gasUsed": 211129,
+          "cumulativeGasUsed": 211129,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000000000000000000000000000000000000000c001",
+                "0x000000000000000000000000fffffffffffffffffffffffffffffffffffffffe"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000006"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0x000000000000000000000000000000000000c001",
+              "to": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "amountWei": "6"
+            }
+          ]
+        },
+        {
+          "description": "sender -\u003e 0xff..fe with 7 wei",
+          "raw": "0x02f86d82047804843b9aca0084773594008398968094fffffffffffffffffffffffffffffffffffffffe0780c001a0439603f89e9064976072ccf6530bec5c1f40e796a9b3cc2e35976605d9ef0f42a0531823538ac56b53b919df4064fcaec0c0550cc7e40e655918c38f7047fd9df8",
+          "status": 1,
+          "gasUsed": 21000,
+          "cumulativeGasUsed": 232129,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000bbe8de86315808f7d16c5ae2650a17bbb22355f7",
+                "0x000000000000000000000000fffffffffffffffffffffffffffffffffffffffe"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000007"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0xbbe8de86315808f7d16c5ae2650a17bbb22355f7",
+              "to": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "amountWei": "7"
+            }
+          ]
+        }
+      ],
+      "receiptsRoot": "0x12b37390f06c3434c9bb67783ed80a66c811a31517cbd1e97fceb9a180b61a4e",
+      "qmdbStateRoot": "0x2590c2945e1153d626eb7e2506a8f6c794bda35c66d4744a56e8616ce84e6961",
+      "postState": [
+        {
+          "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+          "exists": true,
+          "balanceWei": "13",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        }
+      ]
+    },
+    {
+      "case": "3-coinbase-recipient-and-fees",
+      "description": "Value sent to the block coinbase (CALL and transaction), and a zero-value transaction whose only coinbase payment is the priority fee.",
+      "expect": [
+        "A value transfer to the coinbase is an ordinary transfer: tx 0 logs caller -\u003e coinbase (5 wei), tx 1 logs sender -\u003e coinbase (9 wei).",
+        "tx 2 moves no value: the 1 gwei priority fee it pays the coinbase is not a transfer and emits no log (EIP-7708 Rationale: fee payments are not logged), likewise the base fee burn. Expected logs: none.",
+        "The coinbase balance is recorded in postState (it also holds the A8 reward and all fees; not asserted)."
+      ],
+      "header": {
+        "number": 3,
+        "timestamp": 1795564803,
+        "parentHash": "0x1778c253a89b9110bb92514e84dd43faf07215c858b4a6d5a28b33e7e5089ec1",
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2",
+        "gasLimit": 480000000,
+        "baseFeePerGas": 1000000000,
+        "parentBeaconBlockRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "prevRandao": "0x0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "transactions": [
+        {
+          "description": "caller CALLs the coinbase with 5 wei",
+          "raw": "0x02f8ae82047805843b9aca0084773594008398968094000000000000000000000000000000000000c00180b8400000000000000000000000000af682426022f37276f3576c7560158a4070d8b20000000000000000000000000000000000000000000000000000000000000005c080a088baad5d47e299f863c5ab5ff3564567546b04a6ac3356a568d1927d107952e5a0473bc2b329a9dda3a758b325c2e73919ba9cb160f01eb0ff853753f8d601e044",
+          "status": 1,
+          "gasUsed": 24629,
+          "cumulativeGasUsed": 24629,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000000000000000000000000000000000000000c001",
+                "0x0000000000000000000000000af682426022f37276f3576c7560158a4070d8b2"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000005"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0x000000000000000000000000000000000000c001",
+              "to": "0x0af682426022f37276f3576c7560158a4070d8b2",
+              "amountWei": "5"
+            }
+          ]
+        },
+        {
+          "description": "sender -\u003e coinbase with 9 wei",
+          "raw": "0x02f86d82047806843b9aca00847735940083989680940af682426022f37276f3576c7560158a4070d8b20980c001a01a9f4bbff13ce343bdf1e5b1692b4dd3e451a5218368b5149452b2b9bc9db989a077376ca428955a859d00214c2fdf6e3bfb02172432395a7813065e917bb3ceb3",
+          "status": 1,
+          "gasUsed": 21000,
+          "cumulativeGasUsed": 45629,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000bbe8de86315808f7d16c5ae2650a17bbb22355f7",
+                "0x0000000000000000000000000af682426022f37276f3576c7560158a4070d8b2"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000009"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0xbbe8de86315808f7d16c5ae2650a17bbb22355f7",
+              "to": "0x0af682426022f37276f3576c7560158a4070d8b2",
+              "amountWei": "9"
+            }
+          ]
+        },
+        {
+          "description": "sender -\u003e 0x..e1 with 0 wei (priority fee only)",
+          "raw": "0x02f86d82047807843b9aca008477359400839896809400000000000000000000000000000000000000e18080c001a0fc2f170010c7d6d8192e9d27d4aa5518746e37cb3c0cfe453d74ead18ea4af35a03ff7002b8079af7503047481830b2ae580b28550d84672ab243da35414b09a06",
+          "status": 1,
+          "gasUsed": 15000,
+          "cumulativeGasUsed": 60629,
+          "logs": [],
+          "expectedTransferLogs": []
+        }
+      ],
+      "receiptsRoot": "0x1eddf94915292090a54e6e6057b90b164ae336c24ff5e4a3093d37ecff622f7b",
+      "qmdbStateRoot": "0xb0466be7388c630ad9eb2ae1eac41363564cb73863ac8b49ef280d6ee665c0d1",
+      "postState": [
+        {
+          "address": "0x0af682426022f37276f3576c7560158a4070d8b2",
+          "exists": true,
+          "balanceWei": "3000736260000000014",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        }
+      ]
+    },
+    {
+      "case": "4-reverted-frames",
+      "description": "Transfers inside frames that revert. nested: CALL e5 2 wei, CALL inner 3 wei (inner CALLs e6 7 wei then REVERTs, the caller ignores the failure), CALL e5 4 wei. topRev: CALL e5 2 wei, CALL e6 3 wei, then REVERT at the top level.",
+      "expect": [
+        "tx 0 (1 wei to nested): status 1. Logs, in order: sender -\u003e nested 1; nested -\u003e e5 2; nested -\u003e e5 4. The inner frame's 3-wei incoming log and its 7-wei log are rolled back with the frame.",
+        "tx 1 (1 wei to topRev): the transaction reverts, status 0, and every log is dropped, including the transaction's own sender -\u003e topRev 1 and both CALL logs. Expected logs: none.",
+        "postState: e5 6 wei, e6 0 wei (absent), nested 995 (1000 + 1 - 2 - 4), inner 1000, topRev 1000."
+      ],
+      "header": {
+        "number": 4,
+        "timestamp": 1795564804,
+        "parentHash": "0x77de05214323fddbf4290cbd209f3ba400eca9b367b4827814ffa67acc5da9b3",
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2",
+        "gasLimit": 480000000,
+        "baseFeePerGas": 1000000000,
+        "parentBeaconBlockRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "prevRandao": "0x0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "transactions": [
+        {
+          "description": "sender -\u003e nested with 1 wei",
+          "raw": "0x02f86d82047808843b9aca0084773594008398968094000000000000000000000000000000000000c0100180c080a0e3bbcac2db2db5e70507a805f9edbb571d3da103542791e4351b4d857d0625cca00b7a0719d9ea5c418943165443a5b5ff6d22f787d01529539acd068eb1a6ddb1",
+          "status": 1,
+          "gasUsed": 249776,
+          "cumulativeGasUsed": 249776,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000bbe8de86315808f7d16c5ae2650a17bbb22355f7",
+                "0x000000000000000000000000000000000000000000000000000000000000c010"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000001"
+            },
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000000000000000000000000000000000000000c010",
+                "0x00000000000000000000000000000000000000000000000000000000000000e5"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000002"
+            },
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000000000000000000000000000000000000000c010",
+                "0x00000000000000000000000000000000000000000000000000000000000000e5"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000004"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0xbbe8de86315808f7d16c5ae2650a17bbb22355f7",
+              "to": "0x000000000000000000000000000000000000c010",
+              "amountWei": "1"
+            },
+            {
+              "from": "0x000000000000000000000000000000000000c010",
+              "to": "0x00000000000000000000000000000000000000e5",
+              "amountWei": "2"
+            },
+            {
+              "from": "0x000000000000000000000000000000000000c010",
+              "to": "0x00000000000000000000000000000000000000e5",
+              "amountWei": "4"
+            }
+          ]
+        },
+        {
+          "description": "sender -\u003e topRev with 1 wei",
+          "raw": "0x02f86d82047809843b9aca0084773594008398968094000000000000000000000000000000000000c0120180c080a06395ae5e8b4068aa553c20f57a162bee7f91ff35fb5971d7d0d172c5be0dc31fa072fa56c2ca1a87914d1679d4522fbcac7734a7711822e1f31c84ba6817bd0b21",
+          "status": 0,
+          "gasUsed": 45040,
+          "cumulativeGasUsed": 294816,
+          "logs": [],
+          "expectedTransferLogs": []
+        }
+      ],
+      "receiptsRoot": "0xa71cd8fc4238ccdc6444bb9d9bf8bbfc864f1cee095e607bcb0f42e013089bef",
+      "qmdbStateRoot": "0x57dd5071707f81c7e194f1f02acd21f3440ceee52f1bc205a16d7f95b51d9032",
+      "postState": [
+        {
+          "address": "0x00000000000000000000000000000000000000e5",
+          "exists": true,
+          "balanceWei": "6",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        },
+        {
+          "address": "0x00000000000000000000000000000000000000e6",
+          "exists": false
+        },
+        {
+          "address": "0x000000000000000000000000000000000000c010",
+          "exists": true,
+          "balanceWei": "995",
+          "nonce": 1,
+          "code": "0x5f5f5f5f60027300000000000000000000000000000000000000e55af1505f5f5f5f600373000000000000000000000000000000000000c0115af1505f5f5f5f60047300000000000000000000000000000000000000e55af15000",
+          "codeHash": "0x05fbe28582f207aa6dcef26fc0c23de9017e9df413b4d7a595b13772c0a07015"
+        },
+        {
+          "address": "0x000000000000000000000000000000000000c011",
+          "exists": true,
+          "balanceWei": "1000",
+          "nonce": 1,
+          "code": "0x5f5f5f5f60077300000000000000000000000000000000000000e65af1505f5ffd",
+          "codeHash": "0x225d1dc5c5b3dbfc8f20f34da01ea40a132dfb3269841966b74edb9dd16a1913"
+        },
+        {
+          "address": "0x000000000000000000000000000000000000c012",
+          "exists": true,
+          "balanceWei": "1000",
+          "nonce": 1,
+          "code": "0x5f5f5f5f60027300000000000000000000000000000000000000e55af1505f5f5f5f60037300000000000000000000000000000000000000e65af1505f5ffd",
+          "codeHash": "0x6ad89893330346a32ca3f7b62d8d8e87aa569d8fe36422abe25460913997bf19"
+        }
+      ]
+    },
+    {
+      "case": "5-selfdestruct-to-self",
+      "description": "SELFDESTRUCT to self: a pre-existing contract (500 wei); a contract created in the same transaction with 5 wei whose deployed code selfdestructs to itself when called; one whose initcode selfdestructs to itself.",
+      "expect": [
+        "tx 0: pre-existing sdSelf to itself: EIP-6780/8246 no-op, no log, status 1; sdSelf keeps code and 500 wei.",
+        "tx 1: facCode CREATEs a child with 5 wei (R4 log facCode -\u003e child 5), then CALLs it with 0 wei; the child SELFDESTRUCTs to itself: EIP-8246 moves nothing, no further log. At finalization the child is reset: it stays with balance 5, nonce 0, no code.",
+        "tx 2: facInit CREATEs a child with 5 wei whose initcode SELFDESTRUCTs to itself: one log facInit -\u003e child 5; the child ends with balance 5, nonce 0, no code (EIP-8246 'balance is unchanged', nonce reset)."
+      ],
+      "header": {
+        "number": 5,
+        "timestamp": 1795564805,
+        "parentHash": "0x709d1880707a0bd49223c4250c3d3570f1366c425e90a91f1b1b0402a9591bda",
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2",
+        "gasLimit": 480000000,
+        "baseFeePerGas": 1000000000,
+        "parentBeaconBlockRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "prevRandao": "0x0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "transactions": [
+        {
+          "description": "sdSelf SELFDESTRUCT -\u003e itself",
+          "raw": "0x02f88d8204780a843b9aca0084773594008398968094000000000000000000000000000000000000c00580a0000000000000000000000000000000000000000000000000000000000000c005c080a07e6ba7b08f34e1344c8c85c5969595933101503b4467997a5f81b9daeab60ba5a0277c855dfcd9de1778ac620cfab095d32095923afca6242e1e8b571f28704e80",
+          "status": 1,
+          "gasUsed": 20157,
+          "cumulativeGasUsed": 20157,
+          "logs": [],
+          "expectedTransferLogs": []
+        },
+        {
+          "description": "facCode: CREATE child (5 wei), CALL child (runtime SELFDESTRUCT to self)",
+          "raw": "0x02f86d8204780b843b9aca0084773594008398968094000000000000000000000000000000000000c0138080c001a0f49f272bcb4305eca9df9b28144dff050457d062f438b03589a188066fa44711a00c07cccfb00b703a3b7027ed088bc4aea9bc7471616613187ad17058db2adaad",
+          "status": 1,
+          "gasUsed": 218822,
+          "cumulativeGasUsed": 238979,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000000000000000000000000000000000000000c013",
+                "0x000000000000000000000000cd33491ecfc1868e9223b7d757a21858672c0e48"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000005"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0x000000000000000000000000000000000000c013",
+              "to": "0xcd33491ecfc1868e9223b7d757a21858672c0e48",
+              "amountWei": "5"
+            }
+          ]
+        },
+        {
+          "description": "facInit: CREATE child (5 wei), initcode SELFDESTRUCT to self",
+          "raw": "0x02f86d8204780c843b9aca0084773594008398968094000000000000000000000000000000000000c0148080c080a0b05322896a23ae88cf40ce9d7bd8a5a730195c6ed066c3f31e5bb4589ad6c7efa0324a82941e5ba08946128617a840d22304dbc32b7d59aa51bc3231ea414426fa",
+          "status": 1,
+          "gasUsed": 215624,
+          "cumulativeGasUsed": 454603,
+          "logs": [
+            {
+              "address": "0xfffffffffffffffffffffffffffffffffffffffe",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000000000000000000000000000000000000000c014",
+                "0x000000000000000000000000bb138b93470c25a2fa1265f2b953f1a4ea5b8e7c"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000005"
+            }
+          ],
+          "expectedTransferLogs": [
+            {
+              "from": "0x000000000000000000000000000000000000c014",
+              "to": "0xbb138b93470c25a2fa1265f2b953f1a4ea5b8e7c",
+              "amountWei": "5"
+            }
+          ]
+        }
+      ],
+      "receiptsRoot": "0x9b8456fbbaf3da28fb31f9341c3089448e1cfae2b3ef8256c305fe9074ac46ea",
+      "qmdbStateRoot": "0xb14ad58bc0de7997d4269ede6a4f66cfae2953b39375e3355ff6d88171555135",
+      "postState": [
+        {
+          "address": "0x000000000000000000000000000000000000c005",
+          "exists": true,
+          "balanceWei": "500",
+          "nonce": 1,
+          "code": "0x5f35ff",
+          "codeHash": "0xe7196c2f5a3baa7dfd728bb2ea09024ddb2bfd3476a9604353cfe55e0d6f9d64"
+        },
+        {
+          "address": "0xcd33491ecfc1868e9223b7d757a21858672c0e48",
+          "exists": true,
+          "balanceWei": "5",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        },
+        {
+          "address": "0xbb138b93470c25a2fa1265f2b953f1a4ea5b8e7c",
+          "exists": true,
+          "balanceWei": "5",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        },
+        {
+          "address": "0x000000000000000000000000000000000000c013",
+          "exists": true,
+          "balanceWei": "995",
+          "nonce": 2,
+          "code": "0x696130ff5f526002601ef35f52600a60166005f05f5f5f5f5f855af100",
+          "codeHash": "0x2dded23925e043da858a77a7c50c69542ea82ccbe702332a0a75257a540908de"
+        },
+        {
+          "address": "0x000000000000000000000000000000000000c014",
+          "exists": true,
+          "balanceWei": "995",
+          "nonce": 2,
+          "code": "0x6130ff5f526002601e6005f000",
+          "codeHash": "0x998c0554ae835bcaccfe276a3b2994ae832ac9c59ac5e2bdd514a19312e76b61"
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "Generated by gov5 TestProfile1VectorV10b (internal/profile1_v10b_test.go) with the V3 runner, exactly as V10; cases run in order on one chain. The coinbase is the header coinbase (the first HotStuff validator).",
+    "expect lists what the EIPs require; the test asserts expectedTransferLogs (address, topics, data, order), status and postState. gasUsed and the receipts/state roots are recorded from gov5, not derived from the EIP.",
+    "Transactions: V3 test sender, dynamic fee, tip 1 gwei, fee cap 2 gwei, base fee 1 gwei, so every transaction pays a priority fee to the coinbase; no case shows a fee log."
+  ]
+}

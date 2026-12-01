@@ -37,6 +37,41 @@ struct N42Args {
     /// Needs a QMDB chain with the entry file (`docs/QMDB_HISTORY.md`).
     #[arg(long = "qmdb.history", value_name = "N|all|off", value_parser = parse_history_mode)]
     qmdb_history: Option<n42_qmdb_reth::history::HistoryMode>,
+    /// TEST ONLY: with `N42_TEST_QMDB_MISLABEL_AT=<block>`, file that
+    /// block's QMDB root with one bit flipped, once (a test chain only;
+    /// `n42_qmdb_reth::test_mislabel`). Exists only in a `test-hooks` build.
+    #[cfg(feature = "test-hooks")]
+    #[arg(long = "test-qmdb-mislabel", hide = true)]
+    test_qmdb_mislabel: bool,
+}
+
+/// The CLI's chain spec parser with the node's chain spec type
+/// ([`n42_header::N42ChainSpec`], whose genesis header is an `N42Header`).
+#[derive(Debug, Clone, Copy, Default)]
+struct N42HeaderChainSpecParser;
+
+impl reth_cli::chainspec::ChainSpecParser for N42HeaderChainSpecParser {
+    type ChainSpec = n42_header::N42ChainSpec;
+
+    const SUPPORTED_CHAINS: &'static [&'static str] = N42ChainSpecParser::SUPPORTED_CHAINS;
+
+    fn parse(s: &str) -> eyre::Result<Arc<Self::ChainSpec>> {
+        Ok(Arc::new(n42_header::N42ChainSpec::new(N42ChainSpecParser::parse(s)?)))
+    }
+}
+
+/// `n42 init` on the node's own types ([`N42Node`]: `N42Header` storage), so
+/// the genesis header written is the one the node serves and hashes.
+fn profile1_init() -> eyre::Result<()> {
+    n42::rpc_defaults::init_rpc_server_defaults();
+    let mut cli = Cli::<N42HeaderChainSpecParser, N42Args>::parse();
+    let runner = reth_cli_runner::CliRunner::try_default_runtime()?;
+    let _guards = cli.init_tracing(&runner, reth_tracing::Layers::new())?;
+    let n42::cli::Commands::Init(command) = cli.command else {
+        return Err(eyre::eyre!("profile1_init runs only the init command"));
+    };
+    let runtime = runner.runtime();
+    runner.run_blocking_until_ctrl_c(command.execute::<N42Node>(runtime))
 }
 
 fn parse_history_mode(raw: &str) -> Result<n42_qmdb_reth::history::HistoryMode, String> {
@@ -45,12 +80,27 @@ fn parse_history_mode(raw: &str) -> Result<n42_qmdb_reth::history::HistoryMode, 
 
 #[allow(clippy::iter_with_drain)] // the batch buffer is reused, so it is drained rather than consumed
 fn main() {
+    // Profile 1 sizes the allocator, its thread pools and caches for
+    // 8-second blocks (docs/P1_MEMORY.md). jemalloc reads its options before
+    // `main`, so a member started without them restarts itself once with
+    // them in MALLOC_CONF (same pid and arguments), before anything else
+    // runs. A flag or variable the operator set wins; `N42_P1_MEMORY=0`
+    // turns all of it off; a chain without `n42Profile` is untouched.
+    let process_args = n42::profile1_memory::process_args();
+    let p1_memory = n42_qmdb_reth::profile1_memory::MemoryDefaults::for_args(&process_args);
+    if let Some(defaults) = &p1_memory
+        && let Some(err) = n42_qmdb_reth::profile1_memory::reexec_with_malloc_conf(defaults)
+    {
+        eprintln!("n42: profile 1: could not restart with the allocator's options ({err}); keeping its defaults");
+    }
     // `N42_PROFILE=x22`: the adopted knob set, for every knob the operator
     // left unset. First, before any knob is read (they are cached in
     // `OnceLock`s at first use) and before any thread exists.
-    // SAFETY: the first statement of `main`: no thread this program starts
-    // exists yet, and nothing else reads or writes the environment
-    // concurrently (the allocator read its configuration before `main`).
+    // SAFETY: no thread this program starts exists yet (the profile-1 check
+    // above reads a file and the environment only), and nothing else reads
+    // or writes the environment concurrently (the allocator read its
+    // configuration before `main`; its background threads, on profile 1,
+    // only return pages).
     unsafe { n42_env::profile::apply_or_exit("n42") };
     // Enable backtraces unless a RUST_BACKTRACE value has already been
     // explicitly provided. First, before this process spawns any thread or
@@ -62,13 +112,62 @@ fn main() {
         // configuration once, at its own initialisation, before `main`).
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
+    // `--cpu-cores N` sizes reth's runtime (tokio workers and every reth
+    // pool); it sizes rayon's global pool too (QMDB roots, hashed state,
+    // the chain parser's genesis root), unless RAYON_NUM_THREADS is set. Read
+    // from the raw arguments: the parse below can already start that pool.
+    // On a many-core box a sync or profile-1 node that leaves every pool at
+    // the machine's size spends its time handing tiny tasks across all of
+    // them (`docs/P1_CATCHUP_PERF.md`, step 5).
+    if std::env::var_os("RAYON_NUM_THREADS").is_none()
+        && let Some(cores) = n42::cpu_cores_arg(std::env::args())
+    {
+        // SAFETY: as above, no thread of this program exists yet.
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", cores.to_string()) };
+    }
     // The command line, chain spec included (clap runs the chain parser
     // here), before any knob of the profile is read: the knobs a profile set
     // that need a genesis feature this chain lacks (`frameBlocks`) are
     // withdrawn again, so the profile never forces a chain feature. A
     // command without a chain withdraws them too. An operator's own
     // `N42_FRAME_BLOCKS=1` is left for `frame_blocks::init` to refuse.
-    let cli = Cli::<N42ChainSpecParser, N42Args>::parse();
+    // Before it, profile 1's pool sizes and QMDB prefault knobs go into the
+    // environment (rayon's pools follow RAYON_NUM_THREADS, and the chain
+    // parser starts the global one); reth's pools and caches are set on the
+    // parsed command.
+    let mut p1_memory_set: Vec<String> = Vec::new();
+    if let Some(defaults) = &p1_memory {
+        // SAFETY: before any thread this program starts and before any of
+        // the variables is read (the chain parser below is the first reader).
+        p1_memory_set.extend(unsafe { n42_qmdb_reth::profile1_memory::set_env_defaults(defaults) });
+        p1_memory_set.extend(std::env::var("MALLOC_CONF").ok().map(|conf| format!("MALLOC_CONF={conf}")));
+    }
+    // The node's RPC flag defaults (gzip/deflate request bodies), before
+    // clap reads them.
+    n42::rpc_defaults::init_rpc_server_defaults();
+    let mut cli = Cli::<N42ChainSpecParser, N42Args>::parse();
+    if let Some(defaults) = &p1_memory
+        && let Some(node) = cli.as_node_command_mut()
+    {
+        p1_memory_set.extend(n42::profile1_memory::apply_to_node_command(
+            defaults,
+            &process_args,
+            &mut node.engine,
+            &mut node.db,
+            &mut node.rpc.rpc_state_cache,
+        ));
+    }
+    if let Some(cores) = p1_memory.as_ref().and_then(|defaults| defaults.cores) {
+        // blst's verification pool (committee evidence in every header) is
+        // one thread per CPU and has no setting: make it first, at this size.
+        match n42_h2_primitives::bls::pool::size_verification_pool(cores) {
+            Ok(threads) => p1_memory_set.push(format!("blst pool {threads}")),
+            Err(err) => eprintln!("n42: profile 1: blst's pool keeps its size ({err})"),
+        }
+    }
+    if !p1_memory_set.is_empty() {
+        eprintln!("n42: profile 1 memory defaults: {} (N42_P1_MEMORY=0 turns them off)", p1_memory_set.join(", "));
+    }
     let features = n42_env::profile::ChainFeatures {
         frame_blocks: cli
             .command
@@ -83,6 +182,51 @@ fn main() {
     // accesses are serialised by std's lock, and no C library code on them
     // calls `getenv` (audit 2026-10 E-9).
     unsafe { n42_env::profile::reconcile_and_report("n42", features) };
+    // Profile 1 of the mixed production standard: the genesis is the only
+    // source of consensus-visible values, so a variable or flag that could
+    // change one refuses the start (every command with a chain: `node`,
+    // `init`, ...); the block size bound is the genesis's `maxBlockBytes`.
+    if let Some(spec) = cli.command.chain_spec() {
+        if let Err(err) = n42_qmdb_reth::profile1::refuse_process_overrides(&spec.genesis) {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+        if let Some(bytes) = n42_qmdb_reth::profile1::max_block_bytes(&spec.genesis)
+            && let Err(cap) = n42_engine_types::byte_budget::set_wire_cap(bytes)
+        {
+            eprintln!(
+                "error: the block size cap was fixed at {cap} bytes before the genesis's maxBlockBytes {bytes} was read"
+            );
+            std::process::exit(2);
+        }
+    }
+    // AM39: on a profile-1 chain the genesis extraData must be the
+    // configDigest of its config. `init`, `init-state` and every `node`
+    // start refuse anything else (an empty extraData included) here, before
+    // any datadir is opened; the parser above already refused a non-empty
+    // wrong one. A started node also checks the stored genesis header.
+    if matches!(
+        cli.command,
+        n42::cli::Commands::Init(_) | n42::cli::Commands::InitState(_) | n42::cli::Commands::Node(_)
+    ) && let Some(spec) = cli.command.chain_spec()
+        && let Err(err) = n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&spec.genesis)
+    {
+        eprintln!("error: profile-1 genesis refused: {err}");
+        std::process::exit(2);
+    }
+    // `init` on a profile-1 chain writes the genesis as the node stores it:
+    // reth's `init` runs on Ethereum's node types, whose header has no
+    // element 24, so the stored genesis would lack the zero
+    // `mobileRegistryRoot` its hash covers (gov5 vector V1).
+    if matches!(cli.command, n42::cli::Commands::Init(_))
+        && cli.command.chain_spec().is_some_and(|spec| reth_chainspec::qmdb::is_profile1(&spec.genesis))
+    {
+        if let Err(err) = profile1_init() {
+            eprintln!("Error: {err:?}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // `N42_INGEST_VERIFY=shard` without a well-formed `N42_INGEST_SHARD=<i>/<n>`
     // would silently verify everything (or nothing); refuse to start instead.
     let ingest_mode = match n42_tx_types::ingest_verify_mode() {
@@ -162,8 +306,20 @@ fn main() {
             // plus the build in flight and the one ahead means entries are
             // evicted while a later build may still look for them (the
             // fallback is a re-execution, not a fault, so this warns).
+            //
+            // On profile 1 the genesis fixes the leader schedule, and a build
+            // chains on an own block only within one leader's tenure: the
+            // layers that can be in flight are bounded by it (tenure 1: one),
+            // not by the knob's default of 2.
             {
-                let depth = n42_engine_types::direct_build::leader_layers::depth();
+                let mut depth = n42_engine_types::direct_build::leader_layers::depth();
+                if let Ok(Some(profile)) = n42_qmdb_reth::profile1::profile1(builder.config().chain.genesis()) {
+                    depth = n42_engine_types::built_executions::scheduled_layer_depth(
+                        depth,
+                        profile.leader_tenure,
+                        profile.validators.len(),
+                    );
+                }
                 let mut caps = n42_engine_types::built_executions::store_caps();
                 caps.extend(n42::follower_import::store_caps());
                 for line in n42_engine_types::built_executions::undersized_stores(depth, &caps) {
@@ -220,6 +376,26 @@ fn main() {
             // the payload builder and the engine validator, and persisted under
             // the datadir so a restart continues the same append history.
             let chain = builder.config().chain.clone();
+            // TEST ONLY: the mislabel injector needs a `test-hooks` build,
+            // the variable, the flag and a test chain; anything less refuses
+            // the start (the variable is never quietly ignored).
+            #[cfg(feature = "test-hooks")]
+            let test_mislabel = n42_qmdb_reth::test_mislabel::configure(
+                std::env::var(n42_qmdb_reth::test_mislabel::ENV).ok().as_deref(),
+                n42_args.test_qmdb_mislabel,
+                reth_chainspec::EthChainSpec::chain_id(&*chain),
+            )
+            .map_err(|err| eyre::eyre!(err))?;
+            #[cfg(not(feature = "test-hooks"))]
+            let test_mislabel: Option<u64> = match std::env::var_os(n42_qmdb_reth::test_mislabel::ENV) {
+                Some(_) => {
+                    return Err(eyre::eyre!(
+                        "{} is set, but this binary was built without the test-hooks feature and has no injector",
+                        n42_qmdb_reth::test_mislabel::ENV
+                    ))
+                }
+                None => None,
+            };
             let qmdb = match state_scheme(&chain.genesis) {
                 StateScheme::Qmdb => {
                     let dir = builder.config().datadir().data_dir().join("qmdb");
@@ -231,9 +407,20 @@ fn main() {
                         info!(target: "reth::cli", %mode, "QMDB history set on the command line");
                         state.set_history_mode(mode);
                     }
+                    #[cfg(feature = "test-hooks")]
+                    if let Some(block) = test_mislabel {
+                        warn!(
+                            target: "reth::cli", block, marker = n42_qmdb_reth::test_mislabel::MARKER_FILE,
+                            "TEST ONLY: the QMDB mislabel injector is armed: this block's root will be filed with one bit flipped",
+                        );
+                        state.arm_test_mislabel(block);
+                    }
                     Some(state)
                 }
                 StateScheme::Mpt => {
+                    if test_mislabel.is_some() {
+                        return Err(eyre::eyre!("the QMDB mislabel injector needs a QMDB chain"));
+                    }
                     if n42_args.qmdb_history.is_some_and(|mode| mode.is_on()) {
                         return Err(eyre::eyre!("--qmdb.history needs a QMDB chain; this chain's genesis declares the MPT state commitment"));
                     }
@@ -257,6 +444,30 @@ fn main() {
                 // must not be permanently marked invalid while it is loading.
                 .on_component_initialized(move |node| {
                     use reth_provider::ChainSpecProvider;
+                    // AM39: the stored header 0 is this config's profile-1
+                    // genesis (its hash) and its extraData is the config's
+                    // configDigest. This hook runs once the database is open
+                    // and before the engine and RPC launch, so an error here
+                    // aborts the launch.
+                    {
+                        use reth_chainspec::EthChainSpec as _;
+                        use reth_provider::HeaderProvider;
+                        let chain_spec = node.provider.chain_spec();
+                        let genesis = chain_spec.genesis().clone();
+                        if reth_chainspec::qmdb::is_profile1(&genesis) {
+                            let stored = node
+                                .provider
+                                .sealed_header(0)?
+                                .ok_or_else(|| eyre::eyre!("profile-1 genesis refused: no stored genesis header"))?;
+                            n42_qmdb_reth::profile1_digest::check_stored_genesis_header(
+                                &genesis,
+                                stored.hash(),
+                                &stored.extra_data,
+                                chain_spec.genesis_hash(),
+                            )
+                            .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
+                        }
+                    }
                     if let Some(qmdb) = &qmdb_before_launch {
                         let durable_provider = node.provider.clone();
                         qmdb.set_durable_head_reader(move || {
@@ -302,7 +513,7 @@ fn main() {
                             let gas_used = receipts.last().map_or(0, |receipt| receipt.cumulative_gas_used);
                             qmdb.remember_checkpoint_parent((head.number, head.hash()), parent.hash(), state_root)?;
                             n42_engine_types::executed_fields::remember(parent.hash(),
-                                n42_engine_types::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used });
+                                n42_engine_types::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used, requests_hash: n42_engine_types::executed_fields::NO_REQUESTS_HASH });
                             info!(target: "reth::cli", block = parent.number, hash = %parent.hash(), "restored deferred execution parent result");
                         }
                         // Without deferred execution the head's header carries
@@ -325,8 +536,9 @@ fn main() {
                             let ancestor = database.header(*hash).ok()??;
                             if ancestor.hash_slow() != *hash { return None; }
                             if database.block_hash(ancestor.number).ok()? != Some(*hash) { return None; }
+                            let requests_deferred = n42_engine_types::hotstuff_consensus::requests_hash_deferred(&historical_genesis);
                             if !reth_chainspec::qmdb::deferred_execution_active_at(&historical_genesis, ancestor.timestamp) {
-                                return Some(n42_engine_types::executed_fields::fields_from_child_header(&ancestor));
+                                return Some(n42_engine_types::executed_fields::fields_from_child_header_deferring_requests(&ancestor, requests_deferred));
                             }
                             let depth = u8::try_from(reth_chainspec::qmdb::deferred_execution_depth_at(&historical_genesis, ancestor.timestamp)).ok()?;
                             if !(1..=2).contains(&depth) { return None; }
@@ -336,7 +548,7 @@ fn main() {
                             }
                             let carrying = descendants.last()?;
                             if reth_chainspec::qmdb::deferred_execution_depth_at(&historical_genesis, carrying.timestamp) != u64::from(depth) { return None; }
-                            n42_engine_types::executed_fields::fields_from_descendants(&ancestor, &descendants, depth)
+                            n42_engine_types::executed_fields::fields_from_descendants_deferring_requests(&ancestor, &descendants, depth, requests_deferred)
                         });
                         // With HotStuff-2 finality the canonical head is the committed
                         // block, and a build on an ancestor of it is a stale request
@@ -392,20 +604,67 @@ fn main() {
                         // header carries it; past the fork the forest holds the root
                         // and the database the receipts.
                         {
-                            if reth_chainspec::qmdb::deferred_execution_active_at(genesis, head.timestamp) {
+                            // A head initialised from a state snapshot has no body, receipts
+                            // or parent state: its fields are those its child, the anchor
+                            // `n42-init-snapshot init --anchor` kept, carries.
+                            let snapshot_head = if reth_chainspec::qmdb::deferred_execution_active_at(genesis, head.timestamp) {
+                                let qmdb_dir = qmdb.snapshot_path().parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                                n42::snapshot_anchor::head_fields(
+                                    &qmdb_dir,
+                                    (head.number, head.hash()),
+                                    n42_engine_types::hotstuff_consensus::requests_hash_deferred(genesis),
+                                )?
+                            } else {
+                                None
+                            };
+                            if let Some(fields) = snapshot_head {
+                                let root = qmdb.root_of(&head.hash())
+                                    .ok_or_else(|| eyre::eyre!("missing QMDB root for snapshot head {}", head.number))?;
+                                if root != fields.state_root {
+                                    return Err(eyre::eyre!("snapshot head {}: the forest's root {root} is not the anchor's carried root {}", head.number, fields.state_root));
+                                }
+                                info!(target: "reth::cli", block = head.number, gas_used = fields.gas_used, "snapshot head: executed fields filed from the anchor");
+                                n42_engine_types::executed_fields::remember(head.hash(), fields);
+                            } else if reth_chainspec::qmdb::deferred_execution_active_at(genesis, head.timestamp) {
                                 let receipts = match node.provider.receipts_by_block(head.hash().into())? {
                                     Some(receipts) => receipts,
                                     None if head.transactions_root == alloy_consensus::EMPTY_ROOT_HASH => Vec::new(),
                                     None => return Err(eyre::eyre!("missing receipts for deferred recovery head {}", head.number)),
                                 };
                                 let (receipts_root, logs_bloom) = n42_engine_types::hotstuff_consensus::gov5_receipt_root_bloom(&receipts);
-                                let gas_used = receipts.last().map_or(0, |r| r.cumulative_gas_used);
+                                // The receipts' cumulative gas is what the transactions paid; the
+                                // block's gas used, the deferred field, can differ from it (on
+                                // Amsterdam EIP-8037's state gas makes an account-creating
+                                // transfer pay ~205k while the block counts less): the
+                                // re-execution below gives the block's own value where it runs.
+                                let receipts_gas_used = receipts.last().map_or(0, |r| r.cumulative_gas_used);
                                 {
                                     let state_root = qmdb.root_of(&head.hash())
                                         .ok_or_else(|| eyre::eyre!("missing QMDB root for recovery head {}", head.number))?;
+                                    // AM25: on a profile-1 chain the head's requests hash is a
+                                    // deferred field its child carries. No table keeps requests,
+                                    // so the head is executed once more on its parent's state.
+                                    let (requests_hash, gas_used) = if head.number > 0
+                                        && n42_engine_types::hotstuff_consensus::requests_hash_deferred(genesis)
+                                    {
+                                        match head_reexecution(&node.provider, node.evm_config(), head.hash()) {
+                                            Ok((hash, gas_used)) => {
+                                                if gas_used != receipts_gas_used {
+                                                    info!(target: "reth::cli", block = head.number, gas_used, receipts_gas_used, "recovery head: the block's gas used is not its receipts' cumulative gas; filing the block's");
+                                                }
+                                                (hash, gas_used)
+                                            }
+                                            Err(err) => {
+                                                error!(target: "reth::cli", %err, block = head.number, "could not re-execute the recovery head for its requests hash; filing the hash of no requests");
+                                                (n42_engine_types::executed_fields::NO_REQUESTS_HASH, receipts_gas_used)
+                                            }
+                                        }
+                                    } else {
+                                        (n42_engine_types::executed_fields::NO_REQUESTS_HASH, receipts_gas_used)
+                                    };
                                     n42_engine_types::executed_fields::remember(
                                         head.hash(),
-                                        n42_engine_types::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used },
+                                        n42_engine_types::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used, requests_hash },
                                     );
                                 }
                             } else {
@@ -508,11 +767,60 @@ fn main() {
                                 .saturating_sub(persisted_state.canonical_chain().count() as u64),
                         }
                     });
+                    // Canonical blocks by range, as RLP, for the validator's
+                    // range serving (in-memory and persisted alike: the
+                    // provider answers both). Stops at the first block not
+                    // held and once the byte bound is reached.
+                    let range_provider = ctx.provider().clone();
+                    let blocks_by_range: n42::engine_ext::BlocksByRange =
+                        std::sync::Arc::new(move |start, count, max_bytes| {
+                            let mut out = Vec::new();
+                            let mut bytes = 0usize;
+                            for number in start..start.saturating_add(count) {
+                                let Ok(Some(block)) = reth_provider::BlockReader::block_by_number(&range_provider, number) else {
+                                    break;
+                                };
+                                let rlp = alloy_rlp::encode(&block);
+                                bytes = bytes.saturating_add(rlp.len());
+                                out.push(rlp.into());
+                                if bytes >= max_bytes {
+                                    break;
+                                }
+                            }
+                            out
+                        });
+                    // A committed range in one call (`catchup_import`): on a
+                    // HotStuff chain with QMDB, unless `N42_CATCHUP_IMPORT=0`.
+                    let import_range = {
+                        use reth_provider::ChainSpecProvider;
+                        let chain_spec = ctx.provider().chain_spec();
+                        let lean = ctx.node().consensus().without_header_signatures();
+                        let offered = n42_env::flag(n42::catchup_import::CATCHUP_IMPORT_ENV, true);
+                        qmdb_for_rpc.clone().filter(|_| offered).zip(lean).map(|(qmdb, lean)| {
+                            let provider = ctx.provider().clone();
+                            let evm_config = ctx.node().evm_config().clone();
+                            let full: std::sync::Arc<dyn reth_consensus::FullConsensus<n42_tx_types::N42Primitives> + Send + Sync> =
+                                ctx.node().consensus().clone();
+                            let lean = std::sync::Arc::new(lean);
+                            let prefetch: std::sync::Arc<n42::catchup_import::PrefetchLinks> = {
+                                let lean = lean.clone();
+                                std::sync::Arc::new(move |parents| lean.prefetch_committee_links(parents))
+                            };
+                            let lean: std::sync::Arc<dyn reth_consensus::FullConsensus<n42_tx_types::N42Primitives> + Send + Sync> = lean;
+                            let profile = n42_engine_types::engine_validator::header_profile_for(&chain_spec);
+                            let validator = std::sync::Arc::new(
+                                n42_engine_types::engine_validator::N42EngineValidator::new(chain_spec.clone(), profile),
+                            );
+                            n42::catchup_import::serve(provider, evm_config, qmdb, lean, full, prefetch, chain_spec, validator)
+                        })
+                    };
                     let engine_ext = N42EngineExt {
                         payloads: ctx.node().payload_builder_handle().clone(),
                         raw_endpoint,
                         in_memory_blocks: Some(in_memory_blocks),
                         persisted_block: Some(persisted_block),
+                        blocks_by_range: Some(blocks_by_range),
+                        import_range,
                     };
 
                     // A QMDB chain proves state from the forest: `n42_getProof`
@@ -559,6 +867,21 @@ fn main() {
                         }
                     }
 
+                    // AM41: on a profile-1 chain a default build refuses head
+                    // rewinds (`debug_setHead`) on every transport that serves
+                    // the debug namespace; only a `test-hooks` build keeps
+                    // reth's handler.
+                    #[cfg(not(feature = "test-hooks"))]
+                    {
+                        use reth_provider::ChainSpecProvider;
+                        if reth_chainspec::qmdb::is_profile1(ctx.provider().chain_spec().genesis())
+                            && ctx.modules.module_config().contains_any(&reth_rpc_server_types::RethRpcModule::Debug)
+                        {
+                            ctx.modules.replace_configured(n42::native_rpc::rewind_refusal())?;
+                            info!(target: "reth::cli", methods = ?n42::native_rpc::REWIND_METHODS, "profile 1: head rewinds refused");
+                        }
+                    }
+
                     // EIP-7910 `eth_config`: reth's handler on an Ethereum
                     // chain (upstream's node merges it, ours did not); gov5's
                     // refusal on a native one, whose fork schedule the EIP
@@ -572,6 +895,56 @@ fn main() {
                             use reth_rpc_eth_api::helpers::config::{EthConfigApiServer, EthConfigHandler};
                             let handler = EthConfigHandler::new(ctx.provider().clone(), ctx.node().evm_config().clone());
                             ctx.modules.merge_if_module_configured(RethRpcModule::Eth, handler.into_rpc())?;
+                        }
+                    }
+
+                    // An explorer traces every transaction of a block with
+                    // `debug_traceTransaction`; reth replays the block's prefix for
+                    // each one (O(n^2) a block). Answer from one block trace
+                    // instead (`n42::trace_cache`, docs/EXPLORER_RPC_PERF.md).
+                    if ctx.modules.module_config().contains_any(&reth_rpc_server_types::RethRpcModule::Debug) {
+                        use n42::trace_cache::{BlockTraceCache, LocateFn, TraceBlockFn, TraceCacheConfig, TraceTxFn, TxLocation};
+                        let config = TraceCacheConfig::from_env();
+                        if config.max_txs > 0 {
+                            let debug = ctx.registry.debug_api();
+                            let locate_provider = ctx.provider().clone();
+                            let locate: LocateFn = std::sync::Arc::new(move |hash| {
+                                let provider = locate_provider.clone();
+                                Box::pin(async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        use reth_provider::{BlockBodyIndicesProvider, TransactionsProvider};
+                                        let (_, meta) = provider.transaction_by_hash_with_meta(hash).ok()??;
+                                        let indices = provider.block_body_indices(meta.block_number).ok()??;
+                                        Some(TxLocation {
+                                            block_hash: meta.block_hash,
+                                            index: meta.index as usize,
+                                            block_txs: indices.tx_count as usize,
+                                        })
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                })
+                            });
+                            let block_debug = debug.clone();
+                            let trace_block: TraceBlockFn = std::sync::Arc::new(move |hash, opts| {
+                                let debug = block_debug.clone();
+                                // The server trait's handlers: boxed `Send` futures, and
+                                // the same tracing permit reth's own methods take.
+                                Box::pin(async move {
+                                    reth_rpc_api::DebugApiServer::debug_trace_block_by_hash(&debug, hash, Some(opts)).await
+                                })
+                            });
+                            let trace_tx: TraceTxFn = std::sync::Arc::new(move |hash, opts| {
+                                let debug = debug.clone();
+                                Box::pin(async move {
+                                    reth_rpc_api::DebugApiServer::debug_trace_transaction(&debug, hash, Some(opts)).await
+                                })
+                            });
+                            let cache = std::sync::Arc::new(BlockTraceCache::new(config, locate, trace_block, trace_tx));
+                            ctx.modules.replace_configured(cache.into_rpc())?;
+                            info!(target: "reth::cli", max_txs = config.max_txs, min_block_txs = config.min_block_txs,
+                                "debug_traceTransaction answered from block traces (N42_TRACE_BLOCK_CACHE_TXS=0 turns it off)");
                         }
                     }
 
@@ -790,6 +1163,29 @@ fn main() {
                         }
                     }
                 });
+            }
+
+            // The head move `n42Engine_importRange` ends a run with
+            // (`catchup_import`): head only, the safe and finalized tags
+            // unchanged (zero); the validator's own forkchoice after the run
+            // sets them as it does for any pulled block.
+            {
+                let engine = node.add_ons_handle.beacon_engine_handle.clone();
+                n42::catchup_import::set_forkchoice(std::sync::Arc::new(move |head| {
+                    let engine = engine.clone();
+                    Box::pin(async move {
+                        let state = alloy_rpc_types_engine::ForkchoiceState {
+                            head_block_hash: head,
+                            safe_block_hash: alloy_primitives::B256::ZERO,
+                            finalized_block_hash: alloy_primitives::B256::ZERO,
+                        };
+                        match engine.fork_choice_updated(state, None).await {
+                            Ok(updated) if updated.payload_status.status.is_valid() => Ok(()),
+                            Ok(updated) => Err(format!("{:?}", updated.payload_status.status)),
+                            Err(err) => Err(err.to_string()),
+                        }
+                    })
+                }));
             }
 
             let consensus_signer_private_key = node_config_dev.dev.consensus_signer_private_key;
@@ -1288,6 +1684,20 @@ mod tests {
         n42: N42Args,
     }
 
+    /// A default build has no injector flag: clap refuses it.
+    #[cfg(not(feature = "test-hooks"))]
+    #[test]
+    fn a_default_build_does_not_know_the_injector_flag() {
+        assert!(Line::try_parse_from(["n42", "--test-qmdb-mislabel"]).is_err());
+    }
+
+    /// A `test-hooks` build takes it.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_test_hooks_build_knows_the_injector_flag() {
+        assert!(Line::try_parse_from(["n42", "--test-qmdb-mislabel"]).expect("parses").n42.test_qmdb_mislabel);
+    }
+
     #[test]
     fn the_qmdb_history_flag_parses_a_count_all_or_off_and_refuses_anything_else() {
         let parse = |args: &[&str]| Line::try_parse_from(std::iter::once("n42").chain(args.iter().copied())).map(|l| l.n42.qmdb_history);
@@ -1297,4 +1707,22 @@ mod tests {
         assert_eq!(parse(&["--qmdb.history=off"]).unwrap(), Some(HistoryMode::Off));
         assert!(parse(&["--qmdb.history", "lots"]).is_err());
     }
+}
+
+/// The EIP-7685 requests hash of block `hash`'s execution, by executing it
+/// once more on its parent's state: a profile-1 restart's head (AM25), whose
+/// requests hash its child carries and no table keeps.
+/// Re-executes a recovery head on its parent's state: its requests hash and
+/// the block's gas used (the deferred field, not the receipts' cumulative gas).
+fn head_reexecution<Provider, Evm>(provider: &Provider, evm_config: &Evm, hash: alloy_primitives::B256) -> eyre::Result<(alloy_primitives::B256, u64)>
+where
+    Provider: reth_provider::BlockReader<Block = n42_tx_types::Block> + reth_provider::StateProviderFactory,
+    Evm: reth_evm::ConfigureEvm<Primitives = n42_tx_types::N42Primitives>,
+{
+    let block = provider
+        .recovered_block(hash.into(), reth_provider::TransactionVariant::WithHash)?
+        .ok_or_else(|| eyre::eyre!("no block {hash}"))?;
+    let state = provider.state_by_block_hash(block.parent_hash)?;
+    let db = reth_evm::database::StateProviderDatabase::new(reth_provider::StateProvider::into_evm_state_provider(&state));
+    Ok(n42_engine_types::head_reexecution::reexecute_block(evm_config, db, &block)?)
 }

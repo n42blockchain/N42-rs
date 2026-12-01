@@ -13,7 +13,7 @@ use super::*;
 use n42_h2_net::RangeRequest;
 
 /// `count` blocks numbered from 1 as a chain, with their gov5 RLP.
-fn chain(count: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> {
+pub(super) fn chain(count: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> {
     let mut parent = B256::ZERO;
     let mut blocks = Vec::new();
     for number in 1..=count {
@@ -28,9 +28,38 @@ fn chunks(blocks: &[(B256, Header, alloy_primitives::Bytes)]) -> Vec<BlockChunk>
     blocks.iter().map(|(_, _, rlp)| chunk(rlp)).collect()
 }
 
+/// `count` blocks numbered from 1 as a leader under gov5's profile seals
+/// them: block `n` at view `n` embeds the commit QC of its parent (view
+/// `n - 1`), signed by every key of `rig`'s set; the first embeds none. Each
+/// block but the last is anchored by the header above it (depth 1).
+fn anchored_chain(rig: &Rig, count: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> {
+    anchored_chain_at(rig, count, 0)
+}
+
+/// [`anchored_chain`] with every view `views` later: another chain of the
+/// same heights (every hash differs).
+fn anchored_chain_at(rig: &Rig, count: u64, views: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> {
+    let signers: Vec<usize> = (0..rig.keys.len()).collect();
+    let mut parent = B256::ZERO;
+    let mut blocks = Vec::new();
+    for number in 1..=count {
+        let view = views + number;
+        let qc = if number == 1 { Vec::new() } else { header_qc(&rig.svc, &rig.keys, &signers, view - 1, parent, parent) };
+        let block = block_with_extra(number, parent, view, qc);
+        parent = block.0;
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// The blocks the execution layer was handed by `newPayload`, in order.
+fn executed(rig: &Rig) -> Vec<B256> {
+    rig.el.calls().iter().filter_map(|c| if let ElCall::NewPayload(h) = c { Some(*h) } else { None }).collect()
+}
+
 fn catching_up(rig: &mut Rig, peer: PeerId, next: u64, target: u64) {
     rig.svc.catch_up =
-        Some(CatchUp { peer, next, target, started_at: next - 1, probing: false, probe_height: 0, prev_hash: None });
+        Some(CatchUp::new(peer, next - 1, target));
 }
 
 async fn import(rig: &mut Rig) -> Vec<ServiceEvent> {
@@ -88,6 +117,34 @@ async fn a_peer_level_with_us_or_a_pause_after_a_failure_starts_nothing() {
     assert!(rig.svc.catch_up.is_some(), "the pause over, the pull starts");
 }
 
+/// Sync standard §3.4.1: the target is the (f+1)-th highest advertised
+/// height, never one peer's. In a set of four (f = 1) one peer claiming a
+/// million while the others are level starts no pull, so it cannot make
+/// the node wait or pull for ever; once a second peer is ahead the pull
+/// goes as far as that one, and a pipelined pull asks the liar for nothing
+/// past it either.
+#[tokio::test]
+async fn one_peer_alone_advertising_a_huge_height_neither_starts_nor_sizes_a_pull() {
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    let (liar, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+    rig.svc.note_peer_height(liar, 1_000_000);
+    rig.svc.note_peer_height(b, 0);
+    rig.svc.note_peer_height(c, 0);
+    let mut events = Vec::new();
+    within(rig.svc.consider_catch_up(&mut events)).await;
+    assert!(rig.svc.catch_up.is_none() && events.is_empty(), "no f+1 peers back the height");
+    assert_eq!(rig.svc.quorum_height(), Some(0));
+
+    rig.svc.note_peer_height(b, 5);
+    within(rig.svc.consider_catch_up(&mut events)).await;
+    let pull = rig.svc.catch_up.as_ref().expect("a second peer is ahead");
+    assert_eq!(pull.target, 5, "as far as f+1 peers advertise");
+    assert_eq!(events, vec![ServiceEvent::Syncing { from: 0, to: 5 }]);
+    let capped: std::collections::HashMap<_, _> = rig.svc.pipeline_peers().into_iter().collect();
+    assert_eq!(capped[&liar], 5, "a pipelined pull asks the liar nothing past it");
+}
+
 #[tokio::test]
 async fn the_peer_whose_pull_failed_last_is_passed_over_for_another() {
     let mut rig = node(1, 0, None).await;
@@ -114,48 +171,80 @@ async fn the_peer_whose_pull_failed_last_is_passed_over_for_another() {
 // Importing what came back
 // ---------------------------------------------------------------------------
 
+/// A range is executed in order as far as its headers anchor it: each
+/// header embeds the commit QC of its parent, so the top block waits for the
+/// header above it (sync standard §3.4.5-6) and is never executed by a pull
+/// that ends without one.
 #[tokio::test]
 async fn a_range_reply_is_imported_in_order_then_the_pull_probes_past_the_target() {
     let mut rig = node(1, 0, None).await;
     let peer = PeerId::random();
-    let blocks = chain(3);
+    let blocks = anchored_chain(&rig, 3);
     catching_up(&mut rig, peer, 1, 3);
     rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 3, step: 1 }, chunks(&blocks)));
     let events = import(&mut rig).await;
 
     assert!(events.is_empty(), "the target was reached but the peer may have more");
-    for (hash, header, _) in &blocks {
+    for (hash, header, _) in &blocks[..2] {
         assert!(rig.svc.imported.contains(hash));
         assert!(rig.svc.body_store.contains_key(hash), "pulled bodies are servable");
         assert_eq!(rig.svc.block_headers[hash].number, header.number);
     }
-    assert_eq!(rig.svc.imported_height, Some(3));
-    assert_eq!(rig.svc.driver.head(), blocks[2].0, "each import became the head");
-    let calls = rig.el.calls();
-    let imported: Vec<B256> = calls.iter().filter_map(|c| if let ElCall::NewPayload(h) = c { Some(*h) } else { None }).collect();
-    assert_eq!(imported, blocks.iter().map(|b| b.0).collect::<Vec<_>>(), "in block order");
+    assert!(!rig.svc.imported.contains(&blocks[2].0), "the top block has no anchor yet");
+    assert_eq!(rig.svc.imported_height, Some(2));
+    assert_eq!(rig.svc.driver.head(), blocks[1].0, "each import became the head");
+    assert_eq!(executed(&rig), vec![blocks[0].0, blocks[1].0], "in block order");
     let catch_up = rig.svc.catch_up.as_ref().expect("still pulling");
     assert!(catch_up.probing);
     assert_eq!((catch_up.next, catch_up.target), (4, 4 + MAX_RANGE_BLOCKS - 1));
 
-    // The probe comes back empty: that was the peer's head.
+    // The probe comes back empty: that was the peer's head. Its top block
+    // stays unexecuted: the live path or the next pull brings it.
     rig.svc.pending_imports.push((peer, RangeRequest { start: 4, count: MAX_RANGE_BLOCKS, step: 1 }, Vec::new()));
     let events = import(&mut rig).await;
-    assert_eq!(events, vec![ServiceEvent::Synced { height: 3, complete: true }]);
+    assert_eq!(events, vec![ServiceEvent::Synced { height: 2, complete: true }]);
     assert!(rig.svc.catch_up.is_none());
     assert!(rig.svc.catch_up_retry_after.is_some());
     assert_eq!(rig.svc.failed_peer, None, "a complete pull clears the blame");
+    assert_eq!(executed(&rig).len(), 2);
 }
 
-/// Audit 2026-10 round 2 (R2-I2): a peer's status height is not certified,
-/// and a peer that serves full windows of blocks it made up keeps a probe
-/// going for ever, moving the execution layer's head onto its chain. Past
-/// [`MAX_UNPROVEN_PAST_COMMITTED`] blocks above what consensus committed, a
-/// pulled block nothing proves ends the pull and the peer is refused for the
-/// gap; below it (or with nothing committed yet) the pull runs as before.
+/// Sync standard §3.4.6 (replaces audit 2026-10 R2-I2's cap past the
+/// committed height): a range no verified anchor covers is never executed.
+/// Past the unanchored-tail bound of 64 blocks the tail is dropped and the
+/// pull ends with a reason; the peer is not refused (§3.5), whether or not
+/// anything is committed.
 #[tokio::test]
-async fn a_pull_far_past_the_committed_height_stops_at_the_first_unproven_block() {
+async fn an_unanchored_tail_past_the_bound_ends_the_pull_with_nothing_executed() {
+    for committed in [None, Some(0)] {
+        let mut rig = node(1, 0, None).await;
+        let peer = PeerId::random();
+        let total = crate::sync_anchor::MAX_TAIL_BLOCKS as u64 + 6;
+        let blocks = chain(total);
+        rig.svc.committed_height = committed;
+        catching_up(&mut rig, peer, 1, total);
+        rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: total, step: 1 }, chunks(&blocks)));
+        let mut events = Vec::new();
+        for _ in 0..total.div_ceil(PULLED_BLOCKS_PER_STEP as u64) {
+            events.extend(import(&mut rig).await);
+        }
+        assert!(executed(&rig).is_empty(), "nothing anchored, nothing executed");
+        assert!(rig.svc.imported.is_empty());
+        assert!(rig.svc.catch_up.is_none(), "the pull ended at the bound");
+        assert!(rig.svc.pending_imports.is_empty(), "the rest of the reply is dropped");
+        assert!(!rig.svc.refused_range_peers.contains_key(&peer), "an unanchored tail is not a fault");
+        assert_eq!(rig.svc.failed_peer, Some(peer), "the next pull asks another peer first");
+        assert_eq!(events, vec![ServiceEvent::Synced { height: 0, complete: false }]);
+    }
+}
+
+/// `N42_SYNC_ANCHOR=observe` imports as before the anchor rule -- the
+/// unproven cap past the committed height of audit 2026-10 R2-I2 included --
+/// and counts what `enforce` would have refused.
+#[tokio::test]
+async fn under_observe_a_pull_far_past_the_committed_height_stops_at_the_first_unproven_block() {
     let mut rig = node(1, 0, None).await;
+    rig.svc.sync_anchor_mode = SyncAnchorMode::Observe;
     let peer = PeerId::random();
     let total = MAX_UNPROVEN_PAST_COMMITTED + 6;
     let blocks = chain(total);
@@ -170,6 +259,7 @@ async fn a_pull_far_past_the_committed_height_stops_at_the_first_unproven_block(
     assert!(rig.svc.catch_up.is_none(), "the pull ended");
     assert!(rig.svc.refused_range_peers.contains_key(&peer), "and the peer is not asked for the gap again");
     assert!(events.contains(&ServiceEvent::Synced { height: MAX_UNPROVEN_PAST_COMMITTED, complete: false }), "{events:?}");
+    assert_eq!(rig.svc.sync_anchor_would_refuse, MAX_UNPROVEN_PAST_COMMITTED, "every executed block was unanchored");
 }
 
 #[tokio::test]
@@ -189,14 +279,16 @@ async fn a_short_reply_before_the_target_asks_for_the_rest() {
 async fn a_reply_over_the_per_step_budget_is_finished_on_the_next_call() {
     let mut rig = node(1, 0, None).await;
     let peer = PeerId::random();
-    let blocks = chain(PULLED_BLOCKS_PER_STEP as u64 + 8);
+    let blocks = anchored_chain(&rig, PULLED_BLOCKS_PER_STEP as u64 + 8);
     let total = blocks.len() as u64;
     catching_up(&mut rig, peer, 1, total);
     rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: total, step: 1 }, chunks(&blocks)));
 
     let events = import(&mut rig).await;
     assert!(events.is_empty());
-    assert_eq!(rig.svc.imported.len(), PULLED_BLOCKS_PER_STEP, "one step's budget");
+    // One step's budget of blocks screened; the last waits for the header
+    // above it, which is in the rest.
+    assert_eq!(rig.svc.imported.len(), PULLED_BLOCKS_PER_STEP - 1, "one step's budget");
     assert_eq!(rig.svc.pending_imports.len(), 1, "the rest waits");
     let (_, rest, remaining) = &rig.svc.pending_imports[0];
     assert_eq!((rest.start, rest.count), (PULLED_BLOCKS_PER_STEP as u64 + 1, 8));
@@ -204,7 +296,7 @@ async fn a_reply_over_the_per_step_budget_is_finished_on_the_next_call() {
 
     let events = import(&mut rig).await;
     assert!(events.is_empty());
-    assert_eq!(rig.svc.imported.len() as u64, total);
+    assert_eq!(rig.svc.imported.len() as u64, total - 1);
     assert!(rig.svc.pending_imports.is_empty());
     assert!(rig.svc.catch_up.as_ref().is_some_and(|c| c.probing), "now probing past the target");
 }
@@ -213,15 +305,13 @@ async fn a_reply_over_the_per_step_budget_is_finished_on_the_next_call() {
 async fn blocks_gossip_already_imported_are_skipped_not_imported_twice() {
     let mut rig = node(1, 0, None).await;
     let peer = PeerId::random();
-    let blocks = chain(2);
+    let blocks = anchored_chain(&rig, 3);
     rig.svc.remember_imported(blocks[0].0);
-    catching_up(&mut rig, peer, 1, 2);
-    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 2, step: 1 }, chunks(&blocks)));
+    catching_up(&mut rig, peer, 1, 3);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 3, step: 1 }, chunks(&blocks)));
     import(&mut rig).await;
-    let imported: Vec<B256> =
-        rig.el.calls().iter().filter_map(|c| if let ElCall::NewPayload(h) = c { Some(*h) } else { None }).collect();
-    assert_eq!(imported, vec![blocks[1].0], "only the second block went to the execution layer");
-    assert!(rig.svc.catch_up.as_ref().is_some_and(|c| c.next == 3), "but the pull moved past both");
+    assert_eq!(executed(&rig), vec![blocks[1].0], "only the second block went to the execution layer");
+    assert!(rig.svc.catch_up.as_ref().is_some_and(|c| c.next == 4 && c.executed == 2), "but the pull moved past both");
 }
 
 #[tokio::test]
@@ -275,6 +365,7 @@ async fn a_pull_stops_and_blames_the_peer_when_its_reply_is_unusable() {
 
     // The execution layer refuses a block part-way: what was imported counts.
     let mut rig = node(1, 0, None).await;
+    let blocks = anchored_chain(&rig, 3);
     catching_up(&mut rig, peer, 1, 3);
     rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 3, step: 1 }, chunks(&blocks)));
     rig.el.set_behaviour(MockBehaviour { new_payload_error: Some("db closed".to_owned()), ..Default::default() });
@@ -285,7 +376,7 @@ async fn a_pull_stops_and_blames_the_peer_when_its_reply_is_unusable() {
 /// The committed QC a gov5 leader embeds in a header: `signers` of `keys`
 /// sign `signed` under the rig engine's profile, and the certificate names
 /// `(view, named)`. A `signed` other than `named` is a forged certificate.
-fn header_qc(
+pub(super) fn header_qc(
     svc: &H2Service<MockExecutionLayer>,
     keys: &[BlsSecretKey],
     signers: &[usize],
@@ -293,9 +384,28 @@ fn header_qc(
     named: B256,
     signed: B256,
 ) -> Vec<u8> {
+    let message = svc.engine.signing_profile().commit_message(view, signed, B256::ZERO);
+    qc_signed_over(svc, keys, signers, view, named, &message)
+}
+
+/// The same certificate signed in the prepare (vote) domain: what a
+/// proposal's justify QC is, and not a sync anchor.
+pub(super) fn prepare_qc(svc: &H2Service<MockExecutionLayer>, keys: &[BlsSecretKey], signers: &[usize], view: u64, named: B256) -> Vec<u8> {
+    let message = svc.engine.signing_profile().vote_message(view, named);
+    qc_signed_over(svc, keys, signers, view, named, &message)
+}
+
+/// gov5's `HotStuffQC` bytes naming `(view, named)`, signed over `message`.
+pub(super) fn qc_signed_over(
+    svc: &H2Service<MockExecutionLayer>,
+    keys: &[BlsSecretKey],
+    signers: &[usize],
+    view: u64,
+    named: B256,
+    message: &[u8],
+) -> Vec<u8> {
     let profile = svc.engine.signing_profile();
-    let message = profile.vote_message(view, signed);
-    let signatures: Vec<_> = signers.iter().map(|&i| profile.sign(&keys[i], &message)).collect();
+    let signatures: Vec<_> = signers.iter().map(|&i| profile.sign(&keys[i], message)).collect();
     let refs: Vec<_> = signatures.iter().collect();
     let aggregate = n42_h2_primitives::bls::AggregateSignature::aggregate(&refs).expect("aggregate");
     let mut bitmap = (keys.len() as u16).to_le_bytes().to_vec();
@@ -326,14 +436,16 @@ fn block_with_extra(number: u64, parent: B256, view: u64, qc: Vec<u8>) -> (B256,
 }
 
 /// Section 6.6 of `docs/MATURITY_HARDENING_2026_10.md`: a pulled range
-/// whose third block carries a forged parent QC. The two blocks before it
-/// are imported; it and the one after are not; the peer is refused for the
-/// gap and not asked again even when it is the only peer, and another peer
-/// is asked instead.
+/// whose third block carries a forged parent QC. The block the second
+/// header anchors is executed; the second, whose anchor would be the forged
+/// QC, and everything after are not; the peer is refused for the gap and not
+/// asked again even when it is the only peer, and another peer is asked
+/// instead.
 #[tokio::test]
 async fn a_pulled_block_with_a_forged_parent_qc_ends_the_batch_and_its_peer_is_not_asked_again() {
     let (keys, set) = keys(4);
     let mut rig = node_in(&keys, &set, 0, None).await;
+    rig.svc.sync_lazy_verify = false;
     let peer = PeerId::random();
     let quorum = [0, 1, 2];
     let mut blocks: Vec<(B256, Header, alloy_primitives::Bytes)> = Vec::new();
@@ -353,11 +465,9 @@ async fn a_pulled_block_with_a_forged_parent_qc_ends_the_batch_and_its_peer_is_n
     rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 4, step: 1 }, chunks(&blocks)));
     let events = import(&mut rig).await;
 
-    assert_eq!(events, vec![ServiceEvent::Synced { height: 2, complete: false }]);
-    let imported: Vec<B256> =
-        rig.el.calls().iter().filter_map(|c| if let ElCall::NewPayload(h) = c { Some(*h) } else { None }).collect();
-    assert_eq!(imported, vec![blocks[0].0, blocks[1].0], "the blocks before the forged QC, and only those");
-    assert!(!rig.svc.imported.contains(&blocks[2].0) && !rig.svc.imported.contains(&blocks[3].0));
+    assert_eq!(events, vec![ServiceEvent::Synced { height: 1, complete: false }]);
+    assert_eq!(executed(&rig), vec![blocks[0].0], "the block an honest header anchored, and only that");
+    assert!(blocks[1..].iter().all(|(hash, ..)| !rig.svc.imported.contains(hash)));
     assert_eq!(rig.svc.refused_range_peers.get(&peer), Some(&3));
     assert!(rig.svc.catch_up.is_none());
 
@@ -369,13 +479,11 @@ async fn a_pulled_block_with_a_forged_parent_qc_ends_the_batch_and_its_peer_is_n
     assert!(rig.svc.catch_up.is_none(), "the refused peer is not re-asked for the gap");
     assert!(rig.el.calls().iter().all(|c| !matches!(c, ElCall::NewPayload(h) if *h == blocks[2].0)));
 
-    // Another peer is.
+    // Another peer is, from above what was executed.
     let other = PeerId::random();
     rig.svc.note_peer_height(other, 10);
     within(rig.svc.consider_catch_up(&mut events)).await;
     let catch_up = rig.svc.catch_up.as_ref().expect("a pull from the other peer");
-    // From block 2: its QC proves block 1, not block 2 itself (audit 2026-10
-    // A-7). Block 2 comes back as held and is skipped.
     assert_eq!((catch_up.peer, catch_up.next), (other, 2));
 }
 
@@ -551,13 +659,7 @@ async fn a_body_sealed_by_its_views_leader_is_imported_after_a_peers_made_up_one
 async fn a_step_on_the_fast_path_still_stops_on_a_local_fault() {
     let mut rig = node(1, 0, None).await;
     let peer = PeerId::random();
-    let mut blocks: Vec<(B256, Header, alloy_primitives::Bytes)> = Vec::new();
-    let mut parent = B256::ZERO;
-    for number in 1..=(PULLED_BLOCKS_PER_STEP as u64 * 6) {
-        let block = block_with_extra(number, parent, number, Vec::new());
-        parent = block.0;
-        blocks.push(block);
-    }
+    let blocks = anchored_chain(&rig, PULLED_BLOCKS_PER_STEP as u64 * 6);
     let count = blocks.len() as u64;
     catching_up(&mut rig, peer, 1, count);
     rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count, step: 1 }, chunks(&blocks)));
@@ -567,12 +669,12 @@ async fn a_step_on_the_fast_path_still_stops_on_a_local_fault() {
     assert!(!rig.svc.pending_imports.is_empty(), "the step took the fast path");
 }
 
-/// Audit 2026-10 A-7: a header QC proves the block it names and the chain
-/// below it, not the block that carries it. A range server that copies one
-/// real QC into blocks it made up above the certified one gets them past the
-/// header check (gov5 accepts them too); they stay unproven for catch-up, and
-/// a pulled block is never committed, safe or finalized -- the one defence
-/// against such a chain is that only a commit settles a block.
+/// Audit 2026-10 A-7 and sync standard §3.3: a header QC proves the block it
+/// names and the chain below it, not the block that carries it. A range
+/// server that copies one real QC into blocks it made up above the certified
+/// one gets nothing of them executed: they are never anchored. Only the
+/// certified chain reaches the execution layer, and it is never committed,
+/// safe or finalized by the pull.
 #[tokio::test]
 async fn a_header_qc_proves_the_chain_up_to_the_block_it_names_not_the_block_carrying_it() {
     let (keys, set) = keys(4);
@@ -601,8 +703,9 @@ async fn a_header_qc_proves_the_chain_up_to_the_block_it_names_not_the_block_car
     rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 4, step: 1 }, chunks(&blocks)));
     import(&mut rig).await;
 
-    assert!(blocks.iter().all(|(hash, ..)| rig.svc.imported.contains(hash)), "every block passes the header check");
-    assert_eq!(rig.svc.unproven_from, Some(3), "only blocks 1 and 2 are certified");
+    assert_eq!(executed(&rig), vec![blocks[0].0, blocks[1].0], "only blocks 1 and 2 are certified");
+    assert!(!rig.svc.imported.contains(&blocks[2].0) && !rig.svc.imported.contains(&blocks[3].0));
+    assert_eq!(rig.svc.unproven_from, None, "nothing unproven was executed");
     assert_eq!(rig.svc.engine.last_committed_qc().view, 0, "a pulled block is not committed");
     for call in rig.el.calls() {
         if let ElCall::ForkchoiceUpdated(state) = call {
@@ -640,24 +743,16 @@ async fn a_pulled_block_whose_qc_names_an_unknown_epoch_is_checked_by_its_parent
     // The parent link is checked either way.
     let unknown = header_qc(&rig.svc, &keys, &quorum, 25, parent, parent);
     let (_, header, _) = block_with_extra(2, B256::repeat_byte(0x09), 30, unknown);
-    rig.svc.catch_up = Some(CatchUp {
-        peer: PeerId::random(),
-        next: 2,
-        target: 4,
-        started_at: 0,
-        probing: false,
-        probe_height: 0,
-        prev_hash: Some(B256::repeat_byte(0x01)),
-    });
+    rig.svc.catch_up =
+        Some(CatchUp { next: 2, prev_hash: Some(B256::repeat_byte(0x01)), ..CatchUp::new(PeerId::random(), 0, 4) });
     assert!(rig.svc.check_pulled_block(&header).is_err(), "a block that does not extend the last one");
 }
 
-/// Audit 2026-10 B-1: a range server that answers a node behind it with a
-/// chain whose headers carry no certificate it can check (here none at all)
-/// gets that chain imported on its parent links alone, and the execution
-/// layer's head moves to it. That head must not then stand for "caught up":
-/// an honest peer at the same height still has to be pulled from, or the
-/// node never leaves the forged chain -- a restart reads the same head.
+/// Audit 2026-10 B-1 and sync standard §3.4.6: a range server whose chain
+/// carries no certificate at all (a forged chain, or a stretch of a producer
+/// that embeds none) gets none of it executed under `enforce`: the pull ends
+/// at its head with the blocks held and dropped, no blame. An honest peer at
+/// the same height is still pulled from.
 #[tokio::test]
 async fn an_uncertified_pulled_chain_does_not_stop_a_pull_from_an_honest_peer() {
     let mut rig = node(1, 0, None).await;
@@ -666,20 +761,45 @@ async fn an_uncertified_pulled_chain_does_not_stop_a_pull_from_an_honest_peer() 
     catching_up(&mut rig, forger, 1, 4);
     rig.svc.pending_imports.push((forger, RangeRequest { start: 1, count: 4, step: 1 }, chunks(&forged)));
     import(&mut rig).await;
-    assert!(
-        rig.el.calls().iter().any(|c| matches!(c, ElCall::NewPayload(h) if *h == forged[3].0)),
-        "the uncertified chain reached the execution layer"
-    );
+    rig.svc.pending_imports.push((forger, RangeRequest { start: 5, count: MAX_RANGE_BLOCKS, step: 1 }, Vec::new()));
+    assert_eq!(import(&mut rig).await, vec![ServiceEvent::Synced { height: 0, complete: true }]);
+    assert!(executed(&rig).is_empty(), "the uncertified chain did not reach the execution layer");
+    assert!(!rig.svc.refused_range_peers.contains_key(&forger), "not blamed: it may be an honest legacy server");
 
     let honest = PeerId::random();
-    rig.svc.catch_up = None;
     rig.svc.catch_up_retry_after = None;
     rig.svc.peer_heights.remove(&forger);
     rig.svc.note_peer_height(honest, 4);
     let mut events = Vec::new();
     within(rig.svc.consider_catch_up(&mut events)).await;
     let catch_up = rig.svc.catch_up.as_ref().expect("the honest peer is pulled from");
-    assert_eq!(catch_up.peer, honest);
+    assert_eq!((catch_up.peer, catch_up.next), (honest, 1));
+}
+
+/// The same chain under `N42_SYNC_ANCHOR=observe`: imported as before the
+/// rule, and every block `enforce` would have held is counted and logged.
+#[tokio::test]
+async fn under_observe_an_uncertified_chain_is_imported_and_logged() {
+    let mut rig = node(1, 0, None).await;
+    rig.svc.sync_anchor_mode = SyncAnchorMode::Observe;
+    let peer = PeerId::random();
+    let blocks = chain(4);
+    catching_up(&mut rig, peer, 1, 4);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 4, step: 1 }, chunks(&blocks)));
+    import(&mut rig).await;
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 5, count: MAX_RANGE_BLOCKS, step: 1 }, Vec::new()));
+    assert_eq!(import(&mut rig).await, vec![ServiceEvent::Synced { height: 4, complete: true }]);
+    assert_eq!(executed(&rig), blocks.iter().map(|b| b.0).collect::<Vec<_>>(), "imported as before");
+    assert_eq!(rig.svc.sync_anchor_would_refuse, 4, "enforce would have executed none of them");
+
+    // `off`: the same import, nothing counted.
+    let mut rig = node(1, 0, None).await;
+    rig.svc.sync_anchor_mode = SyncAnchorMode::Off;
+    catching_up(&mut rig, peer, 1, 4);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 4, step: 1 }, chunks(&blocks)));
+    import(&mut rig).await;
+    assert_eq!(executed(&rig).len(), 4);
+    assert_eq!(rig.svc.sync_anchor_would_refuse, 0);
 }
 
 /// A block that does not extend the one pulled before it is refused before
@@ -687,15 +807,213 @@ async fn an_uncertified_pulled_chain_does_not_stop_a_pull_from_an_honest_peer() 
 #[tokio::test]
 async fn a_pulled_block_that_does_not_extend_the_previous_one_is_refused() {
     let mut rig = node(1, 0, None).await;
+    rig.svc.sync_lazy_verify = false;
     let peer = PeerId::random();
-    let first = block(1, B256::ZERO);
-    let stray = block(2, B256::repeat_byte(0x09));
-    catching_up(&mut rig, peer, 1, 2);
-    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 2, step: 1 }, chunks(&[first.clone(), stray])));
+    let mut blocks = anchored_chain(&rig, 2);
+    blocks.push(block(3, B256::repeat_byte(0x09)));
+    catching_up(&mut rig, peer, 1, 3);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 3, step: 1 }, chunks(&blocks)));
     assert_eq!(import(&mut rig).await, vec![ServiceEvent::Synced { height: 1, complete: false }]);
-    assert!(rig.svc.imported.contains(&first.0));
-    assert_eq!(rig.svc.imported.len(), 1);
-    assert_eq!(rig.svc.refused_range_peers.get(&peer), Some(&2));
+    assert_eq!(executed(&rig), vec![blocks[0].0]);
+    assert_eq!(rig.svc.refused_range_peers.get(&peer), Some(&3));
+}
+
+/// Sync standard §3.4: a peer that serves a made-up block in the middle of
+/// an honest range, followed by a block that carries a real commit QC copied
+/// from the honest chain. The QCs name honest blocks, so the made-up ones are
+/// never anchored: nothing from the forged block up reaches the execution
+/// layer, while the honest prefix below it does.
+#[tokio::test]
+async fn a_forged_block_mid_range_never_reaches_the_execution_layer() {
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    rig.svc.sync_lazy_verify = false;
+    let peer = PeerId::random();
+    let real = anchored_chain(&rig, 6);
+    let qc_of = |header: &Header| n42_h2_consensus::HeaderExtra::decode(&header.extra_data).expect("extra").qc;
+    // Block 4 made up on the real block 3 (another view, so another hash),
+    // carrying real block 4's QC; block 5 on top of it with real block 5's.
+    let forged4 = block_with_extra(4, real[2].0, 9, qc_of(&real[3].1));
+    let forged5 = block_with_extra(5, forged4.0, 10, qc_of(&real[4].1));
+    assert_ne!(forged4.0, real[3].0);
+    let served = vec![real[0].clone(), real[1].clone(), real[2].clone(), forged4.clone(), forged5.clone()];
+    catching_up(&mut rig, peer, 1, 5);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 5, step: 1 }, chunks(&served)));
+    assert!(import(&mut rig).await.is_empty());
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 6, count: MAX_RANGE_BLOCKS, step: 1 }, Vec::new()));
+    assert_eq!(import(&mut rig).await, vec![ServiceEvent::Synced { height: 3, complete: true }]);
+    assert_eq!(executed(&rig), vec![real[0].0, real[1].0, real[2].0], "the honest prefix, and only that");
+    assert!(!rig.svc.imported.contains(&forged4.0) && !rig.svc.imported.contains(&forged5.0));
+}
+
+/// An anchor that arrives in a later range authenticates a block buffered
+/// from an earlier one: the top of the first reply is executed once the
+/// header above it comes in the next.
+#[tokio::test]
+async fn an_anchor_in_a_later_range_releases_a_block_buffered_from_an_earlier_one() {
+    let mut rig = node(1, 0, None).await;
+    let peer = PeerId::random();
+    let blocks = anchored_chain(&rig, 5);
+    catching_up(&mut rig, peer, 1, 5);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 5, step: 1 }, chunks(&blocks[..3])));
+    assert!(import(&mut rig).await.is_empty());
+    assert_eq!(executed(&rig), vec![blocks[0].0, blocks[1].0]);
+    assert_eq!(rig.svc.catch_up.as_ref().map(|c| c.next), Some(4), "asks on");
+
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 4, count: 2, step: 1 }, chunks(&blocks[3..])));
+    import(&mut rig).await;
+    assert_eq!(executed(&rig), blocks[..4].iter().map(|b| b.0).collect::<Vec<_>>(), "block 3 released by block 4's QC");
+}
+
+/// gov5's 2026-11-24 finding, pinned for this node: under `enforce` a pulled
+/// chain whose header QCs name views in many later epochs of the genesis
+/// `epochLength` (20, the devnet's), with every step jumping over a boundary
+/// so no view lands on one, is anchored all the way up. The engine is built
+/// as `h2_validator` builds it (`EpochManager::new`: the static set answers
+/// every view), so no epoch boundary has to be crossed for a set to be known.
+#[tokio::test]
+async fn a_pulled_chain_many_epochs_on_is_anchored_with_the_static_set() {
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    rig.svc.engine.set_rotate_on_timeout(Some(1), 20);
+    assert!(!rig.svc.engine.epoch_manager().epochs_enabled(), "the node's engine runs one static set");
+    let quorum = [0, 1, 3];
+    // Epochs (length 20) 2, 3, 5, 8, 21, 60: no view is a boundary's first.
+    let views = [45u64, 63, 107, 168, 433, 1203];
+    let peer = PeerId::random();
+    let mut blocks: Vec<(B256, Header, alloy_primitives::Bytes)> = Vec::new();
+    let mut parent = B256::ZERO;
+    for (i, view) in views.iter().copied().enumerate() {
+        let qc = if i == 0 { Vec::new() } else { header_qc(&rig.svc, &keys, &quorum, views[i - 1], parent, parent) };
+        let block = block_with_extra(i as u64 + 1, parent, view, qc);
+        parent = block.0;
+        blocks.push(block);
+    }
+    catching_up(&mut rig, peer, 1, views.len() as u64);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: views.len() as u64, step: 1 }, chunks(&blocks)));
+    import(&mut rig).await;
+    let anchored: Vec<_> = blocks[..views.len() - 1].iter().map(|b| b.0).collect();
+    assert_eq!(executed(&rig), anchored, "every block a later QC names is anchored; only the top is tail");
+    assert!(!rig.svc.refused_range_peers.contains_key(&peer));
+}
+
+/// Sync standard §3.3: a header QC is an anchor only in the commit domain
+/// and only under the set of its exact view. A prepare-domain QC, or a
+/// commit QC whose set this node does not know (fails closed), anchors
+/// nothing -- and neither is the peer's fault.
+#[tokio::test]
+async fn a_prepare_qc_or_a_qc_of_an_unknown_set_anchors_nothing_and_blames_no_one() {
+    let (keys, set) = keys(4);
+    let quorum = [0, 1, 2];
+    for case in ["prepare", "unknown set"] {
+        let mut rig = node_in(&keys, &set, 0, None).await;
+        *rig.svc.engine.epoch_manager_mut() = n42_h2_consensus::EpochManager::with_epoch_length(set.clone(), 10);
+        // Views 21..=30 are epoch 2, for which no set is known.
+        let base = if case == "prepare" { 0 } else { 20 };
+        let peer = PeerId::random();
+        let mut blocks: Vec<(B256, Header, alloy_primitives::Bytes)> = Vec::new();
+        let mut parent = B256::ZERO;
+        for number in 1..=4u64 {
+            let view = base + number;
+            let qc = match (number, case) {
+                (1, _) => Vec::new(),
+                (_, "prepare") => prepare_qc(&rig.svc, &keys, &quorum, view - 1, parent),
+                _ => header_qc(&rig.svc, &keys, &quorum, view - 1, parent, parent),
+            };
+            let block = block_with_extra(number, parent, view, qc);
+            parent = block.0;
+            blocks.push(block);
+        }
+        catching_up(&mut rig, peer, 1, 4);
+        rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 4, step: 1 }, chunks(&blocks)));
+        import(&mut rig).await;
+        assert!(executed(&rig).is_empty(), "{case}: nothing anchored, nothing executed");
+        assert!(!rig.svc.refused_range_peers.contains_key(&peer), "{case}: not a fault");
+        assert!(rig.svc.catch_up.is_some(), "{case}: the pull goes on");
+    }
+}
+
+/// A commit QC of this node's own, naming `hash` at `view`.
+fn own_commit_qc(view: u64, hash: B256) -> n42_h2_primitives::consensus::QuorumCertificate {
+    let mut qc = n42_h2_primitives::consensus::QuorumCertificate::genesis();
+    qc.view = view;
+    qc.block_hash = hash;
+    qc
+}
+
+/// Sync standard §3.3, conflict: this node committed block X at height 2;
+/// a peer serves an anchored chain whose block 3 names another block at
+/// height 2. The importer halts with both blocks and both QCs' views on
+/// record, executes nothing of that chain, and starts no later pull;
+/// nothing is reorged and the peer is not refused for it.
+#[tokio::test]
+async fn an_anchored_chain_that_does_not_join_the_committed_head_halts_the_importer() {
+    let mut rig = node(1, 0, None).await;
+    rig.svc.sync_lazy_verify = false;
+    let peer = PeerId::random();
+    let ours = B256::repeat_byte(0x42);
+    let mut events = Vec::new();
+    rig.svc.sync_note_commit(Some(2), &own_commit_qc(50, ours), &mut events);
+    assert!(rig.svc.sync_halt().is_none());
+    let theirs = anchored_chain(&rig, 5);
+    catching_up(&mut rig, peer, 3, 5);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 3, count: 3, step: 1 }, chunks(&theirs[2..])));
+    let events = import(&mut rig).await;
+
+    assert_eq!(events, vec![ServiceEvent::Synced { height: 2, complete: false }]);
+    assert!(executed(&rig).is_empty(), "nothing of the conflicting chain is executed");
+    assert!(rig.el.calls().iter().all(|c| !matches!(c, ElCall::ForkchoiceUpdated(_))), "no reorg");
+    let halt = rig.svc.sync_halt().expect("halted");
+    assert_eq!(halt.kind, crate::sync_safety::HaltKind::Conflict);
+    assert_eq!((halt.first.hash, halt.first.number, halt.first.qc.view), (ours, Some(2), 50));
+    assert_eq!((halt.second.hash, halt.second.number), (theirs[1].0, Some(2)));
+    assert_eq!(halt.second.qc.view, 3, "the QC that authenticated block 3, from block 4's header");
+    assert!(!rig.svc.refused_range_peers.contains_key(&peer), "a verified certificate is not the relay's fault");
+    // And the whole node halts (crate::safety_halt), not the importer alone.
+    assert_eq!(rig.svc.safety_halt().and_then(|h| h.evidence()).map(|e| e.source.as_str()), Some("sync"));
+    assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"));
+
+    // No pull starts again, however far ahead a peer says it is.
+    rig.svc.catch_up_retry_after = None;
+    rig.svc.note_peer_height(PeerId::random(), 100);
+    let mut events = Vec::new();
+    within(rig.svc.consider_catch_up(&mut events)).await;
+    assert!(rig.svc.catch_up.is_none() && events.is_empty(), "the importer stays halted");
+}
+
+/// Sync standard §3.3, equivocation: one peer's anchored chain is executed
+/// up to block 3; a later pull from another peer brings a chain whose
+/// authenticated block 4 names another block 3. Two verified certificates
+/// for different blocks at height 3: halted as a conflict is, both kept as
+/// evidence, the relaying peer not refused.
+#[tokio::test]
+async fn two_verified_anchors_for_different_blocks_at_one_height_halt_and_keep_the_evidence() {
+    let mut rig = node(1, 0, None).await;
+    rig.svc.sync_lazy_verify = false;
+    let (first, second) = (PeerId::random(), PeerId::random());
+    let a = anchored_chain(&rig, 4);
+    catching_up(&mut rig, first, 1, 4);
+    rig.svc.pending_imports.push((first, RangeRequest { start: 1, count: 4, step: 1 }, chunks(&a)));
+    import(&mut rig).await;
+    rig.svc.pending_imports.push((first, RangeRequest { start: 5, count: 1, step: 1 }, Vec::new()));
+    assert_eq!(import(&mut rig).await, vec![ServiceEvent::Synced { height: 3, complete: true }]);
+    assert_eq!(rig.svc.certified_head(), Some((3, a[2].0)), "the next pull starts on block 3");
+
+    let b = anchored_chain_at(&rig, 6, 100);
+    catching_up(&mut rig, second, 4, 6);
+    rig.svc.pending_imports.push((second, RangeRequest { start: 4, count: 3, step: 1 }, chunks(&b[3..])));
+    import(&mut rig).await;
+
+    let ran = executed(&rig);
+    assert_eq!(ran, a[..3].iter().map(|x| x.0).collect::<Vec<_>>(), "nothing of the second chain executed");
+    let halt = rig.svc.sync_halt().expect("halted");
+    assert_eq!(halt.kind, crate::sync_safety::HaltKind::Equivocation);
+    assert_eq!((halt.first.hash, halt.second.hash), (a[2].0, b[2].0));
+    assert_eq!((halt.first.qc.view, halt.second.qc.view), (3, 104));
+    let evidence: Vec<_> = rig.svc.sync_equivocation_evidence().cloned().collect();
+    assert_eq!(evidence, vec![halt.clone()], "both certificates kept");
+    assert_eq!(rig.svc.safety_halt().map(|h| h.reason()), Some("equivocation"), "the node halts");
+    assert!(!rig.svc.refused_range_peers.contains_key(&second));
 }
 
 #[tokio::test]
@@ -703,13 +1021,13 @@ async fn a_short_probe_reply_ends_the_pull_only_at_the_height_the_probe_began_at
     for (probe_height, ends) in [(2u64, true), (5, false)] {
         let mut rig = node(1, 0, None).await;
         let peer = PeerId::random();
-        let blocks = chain(2);
-        rig.svc.catch_up =
-            Some(CatchUp { peer, next: 1, target: 1024, started_at: 0, probing: true, probe_height, prev_hash: None });
+        let blocks = anchored_chain(&rig, 2);
+        rig.svc.catch_up = Some(CatchUp { probing: true, probe_height, ..CatchUp::new(peer, 0, 1024) });
         rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 1024, step: 1 }, chunks(&blocks)));
         let events = import(&mut rig).await;
         if ends {
-            assert_eq!(events, vec![ServiceEvent::Synced { height: 2, complete: true }]);
+            // Block 2's anchor is not served: it stays unexecuted.
+            assert_eq!(events, vec![ServiceEvent::Synced { height: 1, complete: true }]);
             assert!(rig.svc.catch_up.is_none());
         } else {
             // Short of the window but below the probe's height: a server's
@@ -724,9 +1042,185 @@ async fn a_short_probe_reply_ends_the_pull_only_at_the_height_the_probe_began_at
 async fn an_empty_probe_ends_a_pull_that_already_made_progress() {
     let mut rig = node(1, 0, None).await;
     let peer = PeerId::random();
-    rig.svc.catch_up = Some(CatchUp { peer, next: 11, target: 1034, started_at: 4, probing: true, probe_height: 0, prev_hash: None });
+    rig.svc.catch_up = Some(CatchUp { next: 11, executed: 10, probing: true, ..CatchUp::new(peer, 4, 1034) });
     rig.svc.pending_imports.push((peer, RangeRequest { start: 11, count: 1024, step: 1 }, Vec::new()));
     assert_eq!(import(&mut rig).await, vec![ServiceEvent::Synced { height: 10, complete: true }]);
+}
+
+/// Sync standard B2: a server that stops at its head -- cleanly, or (gov5
+/// main, n42-26) with an error chunk the codec turns into a short reply --
+/// leaves a prefix. The pull imports what of it is anchored and asks on from
+/// after it; the refusal that answers that is where the peer's chain ends,
+/// and the pull finishes without blaming the peer.
+#[tokio::test]
+async fn a_pull_asks_on_after_a_prefix_and_ends_without_blame_where_the_peer_stops() {
+    let mut rig = node(1, 0, None).await;
+    let peer = PeerId::random();
+    let blocks = anchored_chain(&rig, 3);
+    catching_up(&mut rig, peer, 1, 8);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 8, step: 1 }, chunks(&blocks)));
+    assert!(import(&mut rig).await.is_empty());
+    let catch_up = rig.svc.catch_up.as_ref().expect("still pulling");
+    assert_eq!((catch_up.next, catch_up.probing), (4, false), "asks on from after the prefix");
+    assert_eq!(rig.svc.imported_height, Some(2));
+
+    let request = RangeRequest { start: 4, count: 5, step: 1 };
+    rig.svc
+        .handle_transport_event(TransportEvent::RangeFetched { peer, request, reply: Err("code 2: invalid block number".into()) })
+        .expect("handled");
+    assert_eq!(import(&mut rig).await, vec![ServiceEvent::Synced { height: 2, complete: true }]);
+    assert!(rig.svc.catch_up.is_none());
+    assert_eq!(rig.svc.failed_peer, None, "not blamed");
+    assert!(!rig.svc.refused_range_peers.contains_key(&peer), "nor refused");
+}
+
+/// Replaces `rig`'s engine with one restored from a persisted commit of
+/// `block_hash` at `view`, as a restart does: nothing committed live yet.
+fn restore_commit(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, block_hash: B256, view: u64) {
+    let mut qc = n42_h2_primitives::consensus::QuorumCertificate::genesis();
+    qc.view = view;
+    qc.block_hash = block_hash;
+    let (tx, rx) = mpsc::channel::<EngineOutput>(256);
+    let mut engine = ConsensusEngine::with_recovered_state(
+        0,
+        keys[0].clone(),
+        n42_h2_consensus::EpochManager::new(set.clone()),
+        1_000,
+        4_000,
+        tx,
+        view + 1,
+        qc.clone(),
+        qc,
+        0,
+        view,
+    );
+    engine.enable_h2_v4_signing(ID);
+    rig.svc.engine = engine;
+    rig.svc.outputs = rx;
+}
+
+/// Blocks 1..=`count` in `rig`'s execution layer.
+async fn hold_chain(rig: &Rig, count: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> {
+    use n42_h2_execution::ExecutionLayer;
+    let blocks = chain(count);
+    for (_, _, body) in &blocks {
+        let payload = n42_h2_net::decode_block_rlp_raw(body, HeaderProfile::Ethereum).unwrap().execution_data();
+        within(rig.el.new_payload(payload)).await.expect("accepted");
+    }
+    blocks
+}
+
+/// What a range may carry (sync standard Q-S5): the last live commit; before
+/// one, after a restart, the restored commit's block, numbered by the
+/// execution layer once and then known; with nothing committed, genesis.
+#[tokio::test]
+async fn the_range_ceiling_is_the_committed_height_or_after_a_restart_the_restored_commit() {
+    let mut rig = node(1, 0, None).await;
+    assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Height(0), "nothing committed");
+    rig.svc.committed_height = Some(7);
+    assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Height(7));
+
+    let (keys, set) = keys(1);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    let blocks = hold_chain(&rig, 4).await;
+    restore_commit(&mut rig, &keys, &set, blocks[1].0, 5);
+    assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Block(blocks[1].0), "the layer is asked for its number");
+    assert_eq!(within(rig.svc.unproven_after_restart()).await, Some(3), "blocks 3 and 4 are not committed");
+    assert_eq!(rig.svc.restored_committed, Some((blocks[1].0, 2)));
+    assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Height(2));
+    rig.svc.committed_height = Some(4);
+    assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Height(4), "a live commit takes over");
+}
+
+/// A restarted server, before its first live commit: a range is served up
+/// to the restored commit and ends cleanly; one past it is refused with
+/// gov5's server-error answer; and the status it advertises once it knows
+/// the commit's number is that height, not its execution layer's head.
+#[tokio::test]
+async fn a_restarted_server_serves_and_advertises_up_to_its_restored_commit() {
+    let (keys, set) = keys(1);
+    let mut b = node_in(&keys, &set, 0, None).await;
+    let blocks = hold_chain(&b, 4).await;
+    restore_commit(&mut b, &keys, &set, blocks[1].0, 5);
+    let mut a = node(1, 0, Some(b.addr.clone())).await;
+    let target = peer_of(&b);
+    let mut a_events = Vec::new();
+    pump(&mut a, &mut b, (false, false), &mut a_events, |a, b, _| {
+        !a.svc.transport.connected_peer_ids().is_empty() && !b.svc.transport.connected_peer_ids().is_empty()
+    })
+    .await;
+    a.svc.catch_up =
+        Some(CatchUp::new(target, 0, 10));
+
+    a.svc.transport.request_range(target, RangeRequest { start: 1, count: 10, step: 1 });
+    pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| !a.svc.pending_imports.is_empty()).await;
+    let served: Vec<B256> = a.svc.pending_imports[0]
+        .2
+        .iter()
+        .map(|chunk| n42_h2_net::decode_block_rlp_raw(&chunk.rlp, HeaderProfile::Ethereum).unwrap().block_hash)
+        .collect();
+    assert_eq!(served, vec![blocks[0].0, blocks[1].0], "up to the restored commit, of the four held");
+    assert_eq!(b.svc.restored_committed, Some((blocks[1].0, 2)), "the number is kept");
+
+    a.svc.pending_imports.clear();
+    a.svc.transport.request_range(target, RangeRequest { start: 3, count: 2, step: 1 });
+    pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| !a.svc.pending_imports.is_empty()).await;
+    assert!(a.svc.pending_imports[0].2.is_empty(), "past the commit: refused");
+
+    // A node connecting now reads the restored commit's height.
+    let mut c = node(1, 0, Some(b.addr.clone())).await;
+    let mut c_events = Vec::new();
+    pump(&mut c, &mut b, (false, false), &mut c_events, |c, _, _| {
+        c.svc.pending_status.iter().any(|(peer, _)| *peer == target)
+    })
+    .await;
+    assert!(c.svc.pending_status.contains(&(target, 2)), "{:?}", c.svc.pending_status);
+}
+
+/// A restart with no live commit yet: the commit restored from the store
+/// is the committed height at start-up -- before any range is asked of
+/// the node, a peer connecting reads it as the status height and a range
+/// is served up to it -- and the node's own catch-up starts on it and
+/// checks the chain it pulls against it: an anchored chain whose block 3
+/// names another block 2 than the restored commit halts the importer.
+#[tokio::test]
+async fn a_restarted_node_takes_its_restored_commit_as_the_committed_height_at_once() {
+    let (keys, set) = keys(1);
+    let mut b = node_in(&keys, &set, 0, None).await;
+    let held = hold_chain(&b, 4).await;
+    restore_commit(&mut b, &keys, &set, held[1].0, 5);
+    let mut ignored = Vec::new();
+    within(b.svc.drain_outputs(&mut ignored)).await.expect("drains");
+    assert_eq!(b.svc.committed_height, Some(2), "at start-up, not on the first range request");
+    assert_eq!(b.svc.serve_ceiling(), ServeCeiling::Height(2));
+    assert_eq!(b.svc.unproven_from, Some(3), "blocks 3 and 4 are not committed");
+    assert_eq!(b.svc.certified_head(), Some((2, held[1].0)));
+
+    let target = peer_of(&b);
+    let mut c = node(1, 0, Some(b.addr.clone())).await;
+    let mut c_events = Vec::new();
+    pump(&mut c, &mut b, (false, false), &mut c_events, |c, _, _| {
+        c.svc.pending_status.iter().any(|(peer, _)| *peer == target)
+    })
+    .await;
+    assert!(c.svc.pending_status.contains(&(target, 2)), "advertised at once: {:?}", c.svc.pending_status);
+
+    // Its own catch-up: from the restored commit, against it.
+    let peer = PeerId::random();
+    let theirs = anchored_chain(&b, 6);
+    b.svc.sync_lazy_verify = false;
+    b.svc.note_peer_height(peer, 6);
+    let mut events = Vec::new();
+    within(b.svc.consider_catch_up(&mut events)).await;
+    let pull = b.svc.catch_up.as_ref().expect("a pull");
+    assert_eq!((pull.started_at, pull.next), (2, 3), "the restored commit is the base");
+    b.svc.pending_imports.push((peer, RangeRequest { start: 3, count: 4, step: 1 }, chunks(&theirs[2..])));
+    import(&mut b).await;
+    let halt = b.svc.sync_halt().expect("the pulled chain does not join the restored commit");
+    assert_eq!(halt.kind, crate::sync_safety::HaltKind::Conflict);
+    assert_eq!((halt.first.hash, halt.first.qc.view), (held[1].0, 5));
+    assert_eq!(halt.second.hash, theirs[1].0);
+    assert!(executed(&b).iter().all(|h| theirs.iter().all(|t| t.0 != *h)), "none of it executed");
 }
 
 // ---------------------------------------------------------------------------
@@ -917,12 +1411,15 @@ async fn a_peer_whose_status_names_another_chain_is_disconnected() {
 
 #[tokio::test]
 async fn a_named_direct_body_pulls_a_parent_missed_before_the_peer_connected() {
-    let (mut a, b) = pair(0).await;
+    let (mut a, mut b) = pair(0).await;
     let blocks = chain(2);
     for (_, _, body) in &blocks {
         let payload = n42_h2_net::decode_block_rlp_raw(body, HeaderProfile::Ethereum).unwrap().execution_data();
         b.el.new_payload(payload).await.unwrap();
     }
+    // The fleet committed both before this node connected: a range serves
+    // committed blocks only.
+    b.svc.committed_height = Some(2);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
@@ -938,7 +1435,6 @@ async fn a_named_direct_body_pulls_a_parent_missed_before_the_peer_connected() {
     within(a.svc.consider_catch_up(&mut events)).await;
     let pull = a.svc.catch_up.as_ref().unwrap();
     assert_eq!((pull.next, pull.target), (1, 2), "pull includes the absent parent");
-    let mut b = b;
     pump(&mut a, &mut b, (true, true), &mut events, |a, _, _| a.svc.driver.head() == blocks[1].0 && a.svc.catch_up.is_none()).await;
     assert!(a.el.block_by_hash(blocks[0].0).await.unwrap().is_some());
 }
@@ -950,6 +1446,7 @@ async fn a_fetched_certified_child_pulls_its_missing_ancestry() {
     for (_, _, body) in &blocks {
         b.el.new_payload(n42_h2_net::decode_block_rlp_raw(body, HeaderProfile::Ethereum).unwrap().execution_data()).await.unwrap();
     }
+    b.svc.committed_height = Some(2);
     a.svc.handle_transport_event(TransportEvent::BlockFetched {
         peer: peer_of(&b), hash: blocks[1].0, reply: Ok(chunk(&blocks[1].2)),
     }).unwrap();
@@ -979,6 +1476,37 @@ async fn an_unnamed_held_child_fetches_its_parent_without_a_peer_height_hint() {
     assert!(events.iter().any(|event| matches!(event, ServiceEvent::PayloadMissing { block_hash } if *block_hash == blocks[0].0)));
     pump(&mut a, &mut b, (true, true), &mut events, |a, _, _| a.svc.driver.head() == blocks[1].0).await;
     assert!(a.el.block_by_hash(blocks[0].0).await.unwrap().is_some());
+}
+
+/// am35-am37rs6 kill 1: this node's tip is a block on another branch (it
+/// never had the lock the set extended), and a child arrives whose parent it
+/// has never seen -- here at the tip's own height (the layer read ahead of
+/// this branch), not only above it. The child is kept, its parent fetched by
+/// hash, and both import.
+#[tokio::test]
+async fn a_held_child_whose_parent_was_never_seen_fetches_it_and_both_import() {
+    let (mut a, mut b) = pair(0).await;
+    let (one, _, body_one) = block(1, ID.genesis_hash);
+    // The lock B at 2 (on `a`'s side), and the set's branch S (2) and C (3).
+    let (s, _, body_s) = block(2, one);
+    let (c, _, body_c) = block(3, s);
+    for body in [&body_one, &body_s, &body_c] {
+        b.el.new_payload(n42_h2_net::decode_block_rlp_raw(body, HeaderProfile::Ethereum).unwrap().execution_data()).await.unwrap();
+    }
+    a.svc.handle_direct_body(body_one.clone().into());
+    let mut events = Vec::new();
+    within(a.svc.drain_outputs(&mut events)).await.unwrap();
+    assert!(a.svc.imported.contains(&one));
+    a.svc.note_imported(3);
+    a.svc.handle_direct_body(body_c.clone().into());
+    a.svc.held_bodies.push(c);
+    a.svc.peer_heights.clear();
+    within(a.svc.consider_catch_up(&mut events)).await;
+    assert!(a.svc.awaiting_bodies.contains(&s), "the unseen parent is requested whatever the child's height");
+    assert!(events.iter().any(|event| matches!(event, ServiceEvent::PayloadMissing { block_hash } if *block_hash == s)));
+    pump(&mut a, &mut b, (true, true), &mut events, |a, _, _| a.svc.imported.contains(&s) && a.svc.imported.contains(&c)).await;
+    let calls = a.el.calls();
+    assert!(calls.iter().any(|call| matches!(call, n42_h2_execution::ElCall::NewPayload(h) | n42_h2_execution::ElCall::NewPayloadBody(h) if *h == c)));
 }
 
 #[tokio::test]
@@ -1075,6 +1603,7 @@ async fn a_range_is_served_off_the_loop_and_its_slots_are_held_until_the_answer_
         use n42_h2_execution::ExecutionLayer;
         within(b.el.new_payload(built.execution_data)).await.expect("accepted");
     }
+    b.svc.committed_height = Some(3);
     let target = peer_of(&b);
     a.svc.transport.request_range(target, RangeRequest { start: 2, count: 10, step: 1 });
     let mut a_events = Vec::new();
@@ -1088,7 +1617,11 @@ async fn a_range_is_served_off_the_loop_and_its_slots_are_held_until_the_answer_
     // work runs off its loop, and each slot -- with its reply's bytes -- is
     // held until libp2p has sent the answer, not only until the work is done
     // (audit 2026-10 B-4).
+    // `a` pulls from `b`, so the refusals of these requests past `b`'s
+    // committed height reach its import queue (as empty replies).
     a.svc.pending_imports.clear();
+    a.svc.catch_up =
+        Some(CatchUp::new(target, 99, 103));
     let before = b.seen.len();
     for start in 100..104 {
         a.svc.transport.request_range(target, RangeRequest { start, count: 1, step: 1 });
@@ -1115,11 +1648,12 @@ async fn a_fifth_range_request_from_one_peer_is_refused_with_the_server_error_co
         use n42_h2_execution::ExecutionLayer;
         within(b.el.new_payload(built.execution_data)).await.expect("accepted");
     }
+    b.svc.committed_height = Some(3);
     let target = peer_of(&b);
     // `a` pulls from `b`, so a refusal reaches its import queue (as an empty
     // reply) rather than only a log line.
     a.svc.catch_up =
-        Some(CatchUp { peer: target, next: 2, target: 2, started_at: 1, probing: false, probe_height: 0, prev_hash: None });
+        Some(CatchUp::new(target, 1, 2));
 
     // Four of `a`'s requests are in flight at `b` (held here, so the timing
     // of the mock execution layer cannot free them): `a`'s share is full.
@@ -1142,10 +1676,15 @@ async fn a_fifth_range_request_from_one_peer_is_refused_with_the_server_error_co
     assert_eq!(a.svc.pending_imports[0].2.len(), 1, "block 2");
 }
 
+/// Two real services over loopback, one validator set: the member behind
+/// pulls the honest peer's anchored chain and executes all of it but the
+/// top block, whose anchor no header carries yet.
 #[tokio::test]
 async fn a_member_behind_its_peer_pulls_the_gap_and_finishes_level() {
-    let (b_height, blocks) = (3u64, chain(3));
-    let mut b = node(1, 0, None).await;
+    let (keys, set) = keys(1);
+    let mut b = node_in(&keys, &set, 0, None).await;
+    let b_height = 4u64;
+    let blocks = anchored_chain(&b, b_height);
     b.svc.transport.set_advertised_height(b_height);
     {
         use n42_h2_execution::ExecutionLayer;
@@ -1155,20 +1694,123 @@ async fn a_member_behind_its_peer_pulls_the_gap_and_finishes_level() {
             within(b.el.new_payload(decoded.execution_data())).await.expect("accepted");
         }
     }
-    let mut a = node(1, 0, Some(b.addr.clone())).await;
+    b.svc.committed_height = Some(b_height);
+    let mut a = node_in(&keys, &set, 0, Some(b.addr.clone())).await;
     let mut a_events = Vec::new();
     pump(&mut a, &mut b, (true, true), &mut a_events, |_, _, events| {
         events.iter().any(|e| matches!(e, ServiceEvent::Synced { .. }))
     })
     .await;
-    assert!(a_events.contains(&ServiceEvent::Syncing { from: 0, to: 3 }), "{a_events:?}");
+    assert!(a_events.contains(&ServiceEvent::Syncing { from: 0, to: 4 }), "{a_events:?}");
     assert!(a_events.contains(&ServiceEvent::Synced { height: 3, complete: true }), "{a_events:?}");
-    for (hash, _, _) in &blocks {
+    for (hash, _, _) in &blocks[..3] {
         assert!(a.svc.imported.contains(hash), "block {hash} was pulled");
     }
+    assert!(!a.svc.imported.contains(&blocks[3].0), "the top block waits for its anchor");
     assert_eq!(a.svc.driver.head(), blocks[2].0);
     assert!(a.svc.catch_up.is_none());
     assert_eq!(a.svc.failed_peer, None);
+}
+
+/// A server holding an anchored chain of `held` blocks, `committed` of them
+/// committed and advertised, serving sync v1.1 or not; and a member behind
+/// it, asking over v1.1.
+async fn behind_a_server(held: u64, committed: u64, serve_v11: bool) -> (Rig, Rig, Vec<(B256, Header, alloy_primitives::Bytes)>) {
+    let (keys, set) = keys(1);
+    set_sync_v11(true, serve_v11);
+    let mut b = node_in(&keys, &set, 0, None).await;
+    let blocks = anchored_chain(&b, held);
+    {
+        use n42_h2_execution::ExecutionLayer;
+        for (hash, _, rlp) in &blocks {
+            let decoded = n42_h2_net::decode_block_rlp_raw(rlp, HeaderProfile::Ethereum).expect("decodes");
+            assert_eq!(decoded.block_hash, *hash);
+            within(b.el.new_payload(decoded.execution_data())).await.expect("accepted");
+        }
+    }
+    b.svc.transport.set_advertised_height(committed);
+    b.svc.committed_height = Some(committed);
+    set_sync_v11(true, true);
+    let a = node_in(&keys, &set, 0, Some(b.addr.clone())).await;
+    (a, b, blocks)
+}
+
+/// Sync v1.1 end to end between two n42-rs services: the member behind
+/// pulls the gap over `bodies_by_range/2`, and before the pull ends asks
+/// `commit_qc/1` for the block no pulled header anchors (the server's
+/// committed head). The server finds the commit QC in its next canonical
+/// header, the member verifies it, and the whole gap is executed -- where
+/// over `/1` the top block waits for a live commit.
+#[tokio::test]
+async fn over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc() {
+    let (mut a, mut b, blocks) = behind_a_server(5, 4, true).await;
+    let mut a_events = Vec::new();
+    pump(&mut a, &mut b, (true, true), &mut a_events, |_, _, events| {
+        events.iter().any(|e| matches!(e, ServiceEvent::Synced { .. }))
+    })
+    .await;
+    assert!(a_events.contains(&ServiceEvent::Syncing { from: 0, to: 4 }), "{a_events:?}");
+    assert!(a_events.contains(&ServiceEvent::Synced { height: 4, complete: true }), "{a_events:?}");
+    for (hash, _, _) in &blocks[..4] {
+        assert!(a.svc.imported.contains(hash), "block {hash} was pulled");
+    }
+    assert!(!a.svc.imported.contains(&blocks[4].0), "nothing above the committed head is served");
+    assert_eq!(a.svc.driver.head(), blocks[3].0);
+    assert_eq!(a.svc.sync_v11_anchors, 1);
+    assert!(b.seen.contains(&"range_v2_request"), "{:?}", b.seen);
+    assert!(b.seen.contains(&"commit_qc_request"), "{:?}", b.seen);
+    assert!(!b.seen.contains(&"range_request"), "{:?}", b.seen);
+    assert!(a.svc.catch_up.is_none());
+    assert_eq!(a.svc.failed_peer, None);
+}
+
+/// The same gap from a server that speaks only `/1` (gov5's main line,
+/// n42-26): the pull falls back to `bodies_by_range/1`, no commit QC is
+/// asked, and the top block waits for its anchor as before.
+#[tokio::test]
+async fn from_a_v1_only_server_the_pull_falls_back_to_bodies_by_range_1() {
+    let (mut a, mut b, blocks) = behind_a_server(5, 4, false).await;
+    let mut a_events = Vec::new();
+    pump(&mut a, &mut b, (true, true), &mut a_events, |_, _, events| {
+        events.iter().any(|e| matches!(e, ServiceEvent::Synced { .. }))
+    })
+    .await;
+    assert!(a_events.contains(&ServiceEvent::Synced { height: 3, complete: true }), "{a_events:?}");
+    for (hash, _, _) in &blocks[..3] {
+        assert!(a.svc.imported.contains(hash), "block {hash} was pulled");
+    }
+    assert!(!a.svc.imported.contains(&blocks[3].0), "the top block waits for its anchor");
+    assert_eq!(a.svc.sync_v11_anchors, 0);
+    assert!(b.seen.contains(&"range_request"), "{:?}", b.seen);
+    assert!(!b.seen.contains(&"range_v2_request"), "{:?}", b.seen);
+    assert!(!b.seen.contains(&"commit_qc_request"), "{:?}", b.seen);
+}
+
+/// Mixed 4b-R: the pull's top block has no header after it to anchor it
+/// and the server cannot answer `commit_qc/1`, but this node's engine
+/// committed that block live before the pull reached it -- heard while the
+/// block was not imported, the path that used to return before telling the
+/// pull, so the joiner re-pulled the block every retry and left it
+/// unexecuted until the next block came (~28 s). That commit anchors the
+/// tail, and the whole gap is executed.
+#[tokio::test]
+async fn a_live_commit_heard_before_the_pull_anchors_its_tail() {
+    let (mut a, mut b, blocks) = behind_a_server(5, 4, false).await;
+    let mut a_events = Vec::new();
+    let tail = blocks[3].0;
+    let committed = EngineOutput::BlockCommitted { view: 50, block_hash: tail, commit_qc: own_commit_qc(50, tail), validator_changes: None };
+    a.svc.handle_output(committed, &mut a_events).await.expect("handled");
+    assert!(!a.svc.imported.contains(&tail), "not imported yet: the early path");
+    pump(&mut a, &mut b, (true, true), &mut a_events, |_, _, events| {
+        events.iter().any(|e| matches!(e, ServiceEvent::Synced { .. }))
+    })
+    .await;
+    assert!(a_events.contains(&ServiceEvent::Synced { height: 4, complete: true }), "{a_events:?}");
+    for (hash, _, _) in &blocks[..4] {
+        assert!(a.svc.imported.contains(hash), "block {hash} was pulled and executed");
+    }
+    assert!(!a.svc.imported.contains(&blocks[4].0), "nothing above the committed head is served");
+    assert_eq!(a.svc.sync_v11_anchors, 0, "anchored by the live commit, not commit_qc/1");
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,4 +1911,84 @@ async fn layout_claims_per_block_are_one_per_peer_distinct_and_bounded() {
     // Bounded with the compact bodies: the claims go with the frame.
     rig.svc.forget_compact_body(hash);
     assert!(!rig.svc.compact_claims.contains_key(&hash));
+}
+
+#[path = "service_sync_tests.rs"]
+mod sync_tests;
+
+/// AM42 item 3 (rsM1): the current view's proposal arrives while catch-up is
+/// still pulling its block's parent; the block is held and its body falls out
+/// of the bounded store, so nothing asks for it again. Once the pull ends the
+/// standing proposal's block is fetched by hash (its parent with it), imported,
+/// and the vote goes out -- no view timeout in between. While the pull runs it
+/// is left alone.
+#[tokio::test]
+async fn a_proposal_taken_during_catch_up_is_voted_for_once_the_pull_ends() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
+    let (keys, set) = keys(4);
+    let mut b = node_in(&keys, &set, 0, None).await;
+    let leader = b.svc.engine.current_leader_index() as usize;
+    let me = (1..4).find(|i| *i != leader).expect("a follower");
+    let mut a = node_in(&keys, &set, me, Some(b.addr.clone())).await;
+    let mut events = Vec::new();
+    pump(&mut a, &mut b, (false, false), &mut events, |a, b, _| {
+        !a.svc.transport.connected_peer_ids().is_empty() && !b.svc.transport.connected_peer_ids().is_empty()
+    })
+    .await;
+    let (one, _, body_one) = block(1, ID.genesis_hash);
+    let (two, _, body_two) = block(2, one);
+    for body in [&body_one, &body_two] {
+        b.el.new_payload(n42_h2_net::decode_block_rlp_raw(body, HeaderProfile::Ethereum).unwrap().execution_data()).await.unwrap();
+    }
+    b.svc.committed_height = Some(2);
+
+    // The proposal for view 1, taken by the engine while a pull runs; the
+    // execution request it caused is lost with the evicted body.
+    let signature = keys[leader].sign_h2_v4(&h2_v4_proposal_signing_message(ID, 1, two, B256::ZERO));
+    let proposal = Proposal {
+        view: 1,
+        block_hash: two,
+        justify_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+        proposer: leader as u32,
+        signature,
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    };
+    a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+    while a.svc.next_output().is_some() {}
+    assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
+    catching_up(&mut a, peer_of(&b), 1, 2);
+    a.svc.redrive_standing_proposal(&mut events);
+    assert!(!a.svc.awaiting_bodies.contains(&two), "left alone while the pull runs");
+
+    a.svc.catch_up = None;
+    pump(&mut a, &mut b, (true, true), &mut events, |a, _, _| a.svc.engine.last_voted_view() == 1).await;
+    assert!(a.svc.imported.contains(&two), "voted on the import");
+    assert_eq!(a.svc.engine.consecutive_timeouts(), 0, "no view timeout");
+    assert_eq!(a.svc.engine.current_view(), 1);
+}
+
+/// AM42 item 4: a leader that reaches its view but cannot build there -- the
+/// block its highest QC certifies is not here -- times the view out at once
+/// (still asking for the block) instead of skipping it until its timer.
+#[tokio::test]
+async fn a_leader_that_cannot_build_times_its_view_out_at_once() {
+    let (keys, set) = keys(4);
+    let probe = node_in(&keys, &set, 0, None).await;
+    let leader = probe.svc.engine.current_leader_index() as usize;
+    drop(probe);
+    let mut rig = node_in(&keys, &set, leader, None).await;
+    rig.svc = rig.svc.with_payload_attributes(|_| None);
+    let unknown = B256::repeat_byte(0x4e);
+    let wire = prepare_qc(&rig.svc, &keys, &[0, 1, 2], 1, unknown);
+    let qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+    assert!(rig.svc.engine.adopt_qc(&qc), "the lock names a block this node does not have");
+    let mut events = Vec::new();
+    within(rig.svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert_eq!(rig.svc.engine.current_phase(), n42_h2_consensus::Phase::TimedOut, "Timeout(1) at once");
+    assert_eq!(rig.svc.engine.last_voted_view(), 1, "and no vote in the view after it (E7a)");
+    assert_eq!(rig.svc.proposed_view, Some(1), "not tried again in the view");
+    assert!(!rig.svc.proposal_deferred);
+    assert!(rig.svc.awaiting_bodies.contains(&unknown), "the block is still asked for");
 }

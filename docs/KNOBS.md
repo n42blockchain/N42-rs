@@ -312,6 +312,7 @@ Status caveat: `adopted` follows the stage sets named above plus the X22 base se
 | `N42_QMDB_READER_KEEP_CAP` | 64 blocks (1024 when hashed tables are off) | integer | Blocks of per-block records the forest keeps for the read view. | `qmdb-reth:node_state.rs:331` | default |
 | `N42_QMDB_READS` | off (unset or off; any other non-empty value on) | see Default | Build the QMDB read view (on/verify). Bench-only: `on` is the bench's storage mode; a product node decides it separately. | `qmdb-reth:node_state.rs:310` | bench-only |
 | `N42_QMDB_RETAIN_DEPTH` | unset: none (values >=2 only) | see Default | N42_QMDB_RETAIN_DEPTH: how many blocks below the head the forest keeps its records for (the sorted operations to re-apply a block after a move, a... X22 base set: `16`. | `qmdb-reth:node_state.rs:161` | adopted |
+| `N42_QMDB_SMALL_APPLY_OPS` | 256 | integer (operations; 0 = off) | A block of at most this many leaf operations is applied on the calling thread, each twig rehashed only above the leaves it took and the upper tree refreshed from the dirty twigs; larger blocks take the worker pool as before. Same tree, undo record and root (`a_small_apply_equals_the_pooled_one`); `docs/P1_RUN_ROOT_DESIGN.md`. | `twig-core:qmdb_compat.rs` (`small_apply_ops`) | default |
 | `N42_QMDB_SETTLE_WAIT_MS` | 30000 | integer (ms; 0 = one try) | How long the persistence hook (`settle_through`, before the MDBX commit) waits for the QMDB delta log to reach the batch's last block; past it the batch is refused (`PersistUnsettled`) and persistence stops. | `qmdb-reth:node_state.rs` (`settle_wait`) | default |
 | `N42_QMDB_TRIM_TWIGS` | on (0 disables) | on unless `0` | N42_QMDB_TRIM_TWIGS=0 keeps every twig's leaf nodes; by default a full twig below the retention window keeps only its root and bits, and a proof ... | `qmdb-reth:node_state.rs:174` | default |
 | `N42_QMDB_UNDO_POOL` | 64 | integer | Undo list sets the pool keeps at most (N42_QMDB_UNDO_POOL), 0 when off. | `twig-core:prefault.rs:85` | default |
@@ -348,6 +349,7 @@ Status caveat: `adopted` follows the stage sets named above plus the X22 base se
 | `N42_GOSSIP_HANDLER_QUEUE` | 5000 | integer | Gossipsub handler queue length. X22 base set: `64` (compiled default differs). | `h2-net:config.rs:130` | adopted |
 | `N42_GOSSIP_MAX_IHAVE` | 5000 | integer | Gossipsub max IHAVE messages. X22 base set: `500` (compiled default differs). | `h2-net:config.rs:131` | adopted |
 | `N42_HALT_ON_COMMIT_INVALID` | on (0 disables) | on unless `0` | Stop voting and proposing (keep following) when the execution layer answers `Invalid` to a commit forkchoice; see docs/OPERATOR_FAULTS.md. | `h2-node:service.rs` (startup) | default |
+| `N42_H2_IDENTIFY_PRIVATE` | off | `1` / `true` / `on` / `yes` | Identify neither announces this node's listen addresses nor caches the ones peers announce, so a member behind the `scripts/netfault` proxy is reachable only through its static `--peer` addresses (a reconnect cannot bypass the proxy). Fault-injection rounds only. | `h2-net:transport.rs` (`identify_addrs_private`) | bench-only |
 | `N42_H2_MAX_INBOUND` | 128 | integer (0 or unparsable: the default) | Inbound libp2p connections accepted at most (audit 2026-10 B-3). A fleet of seven holds six. | `h2-net:transport.rs` (`max_inbound_connections`) | default |
 | `N42_H2_REMEMBERED_BODIES` | REMEMBERED_BODIES | integer | How many bodies the store keeps: N42_H2_REMEMBERED_BODIES, else REMEMBERED_BODIES. An environment knob so a round can bookend the old 4,096 again... | `h2-node:service.rs:751` | default |
 | `N42_H2_TRACE_MSGS` | off | `1` (or the knob's own value; see code) | N42_H2_TRACE_MSGS=1: one info line per consensus message sent or received, with its kind and view, so a round's hops can be timed across the flee... | `h2-node:service.rs:4795` | bench-only |
@@ -377,7 +379,8 @@ Status caveat: `adopted` follows the stage sets named above plus the X22 base se
 | `N42_ROCKSDB_DIRECT_IO` | off | `1` (or the knob's own value; see code) | N42_ROCKSDB_DIRECT_IO=1: flushes and compactions bypass the page cache (direct I/O with a 1 MiB writable buffer), so the SST files RocksDB writ... | `storage/provider:providers/rocksdb/provider.rs:67` | unknown |
 | `N42_ROCKSDB_MAX_WAL_MB` | 256 MiB | integer | RocksDB max total WAL size. | `storage/provider:providers/rocksdb/provider.rs:202` | default |
 | `N42_ROCKSDB_NOSYNC` | off | `1` (or the knob's own value; see code) | Leave the RocksDB WAL write unsynced (bench knob). | `storage/provider:providers/rocksdb/provider.rs:56` | unsafe-bench |
-| `N42_ROCKSDB_WRITE_BUFFER_MB` | 4096 MiB | integer | RocksDB shared memtable budget. | `storage/provider:providers/rocksdb/provider.rs:181` | default |
+| `N42_ROCKSDB_WRITE_BUFFER_MB` | 4096 MiB | integer | RocksDB shared memtable budget. With the write stall on, 128 MiB stopped a heavy catch-up for good (docs/P1_MEMORY.md); pair a small budget with `N42_ROCKSDB_WRITE_BUFFER_STALL=0`. | `storage/provider:providers/rocksdb/provider.rs:181` | default |
+| `N42_ROCKSDB_WRITE_BUFFER_STALL` | on | `0`/`false`/`off`/`no` | Off: the memtable budget only triggers flushes and never makes a write wait. On (upstream): a write waits until memtable memory falls under the budget, which a flushed memtable pinned by a provider's history snapshot never does. | `storage/provider:providers/rocksdb/provider.rs` | experimental |
 | `N42_SF_BULK_APPEND` | off (1/on/true) | `1`/`on`/`true` | Append static-file rows in bulk. | `storage/provider:providers/static_file/n42_sf.rs:166` | adopted |
 | `N42_SF_DROP_CACHE` | off (1/on/true) | `1`/`on`/`true` | Ranged lagged DONTNEED of static-file pages after commit. | `storage/provider:providers/static_file/n42_sf.rs:72` | adopted |
 | `N42_SF_DROP_CACHE_KEEP_MB` | 256 | integer | N42_SF_DROP_CACHE_KEEP_MB (default 256), read once: the tail of a data file, in bytes, whose pages drop_cache_after_commit leaves cached. | `storage/provider:providers/static_file/n42_sf.rs:83` | default |
@@ -404,6 +407,29 @@ Status caveat: `adopted` follows the stage sets named above plus the X22 base se
 | `N42_CORE_LAYOUT_CRITICAL` | off (background enables) | see Default | Move the critical set to background priority. | `core-layout:lib.rs:127` | experimental |
 | `N42_CORE_LAYOUT_CRITICAL_CORES` | 4 | integer | Cores in the critical set. | `core-layout:lib.rs:119` | adopted |
 | `N42_CORE_LAYOUT_SIBLINGS` | off (background enables) | see Default | Put SMT siblings of the build cores in the background set. | `core-layout:lib.rs:121` | adopted |
+
+## Profile-1 memory (qmdb-reth profile1_memory, bin/n42, h2_validator)
+
+Read only on a genesis that declares `"n42Profile": 1` (`docs/P1_MEMORY.md`); a chain without it
+never reads them. Each sets a default the operator can still override with the flag or variable named.
+
+| Knob | Default | Values | Meaning | Where read | Status |
+|---|---|---|---|---|---|
+| `N42_P1_MEMORY` | on (profile 1 only) | `0` turns it off | Every profile-1 memory default: jemalloc `narenas`/`background_thread` (one `exec` of the process with `MALLOC_CONF`), `RAYON_NUM_THREADS`, `--cpu-cores`, blst's verification pool (`N42_P1_CORES` workers), the cross-block, RocksDB and RPC state caches, the QMDB prefault knobs `N42_TWIG_POOL_FLOOR=16`, `N42_QMDB_APPEND_AHEAD_MB=8`, `N42_QMDB_OFFSET_SEGMENTS_AHEAD=1`, and `N42_QMDB_ENTRY_FILE=1` (a migrated datadir stays in file mode). A value the operator set always wins. | `qmdb-reth:profile1_memory.rs` | default |
+| `N42_P1_CORES` | 8 | integer (`0` = the host's count) | Cores a profile-1 member sizes its pools and jemalloc arenas by (capped at the host's). `0` also leaves the allocator alone. | `qmdb-reth:profile1_memory.rs` | default |
+| `N42_P1_CROSS_BLOCK_CACHE_MB` | 256 | integer (MiB) | `--engine.cross-block-cache-size` of a profile-1 member when the flag is not given (reth: 4096). | `qmdb-reth:profile1_memory.rs` | default |
+| `N42_P1_ROCKSDB_CACHE_MB` | 32 | integer (MiB) | `--db.rocksdb-block-cache-size` of a profile-1 member when the flag is not given (reth: 128 MiB). | `qmdb-reth:profile1_memory.rs` | default |
+| `N42_P1_RPC_CACHE_MB` | 64 | integer (MiB) | Each of `--rpc-cache.max-blocks-bytes`, `--rpc-cache.max-receipts-bytes`, `--rpc-cache.max-bals-bytes` of a profile-1 member when its flag is not given (reth: 2 GiB, 1 GiB, 500 MiB). | `qmdb-reth:profile1_memory.rs` | default |
+
+## Explorer RPC (bin/n42, engine-types)
+
+What a node serving a block explorer's indexer sets (`docs/EXPLORER_RPC_PERF.md`). Read once at start-up.
+
+| Knob | Default | Values | Meaning | Where read | Status |
+|---|---|---|---|---|---|
+| `N42_RPC_BATCH_CONCURRENCY` | 1 (jsonrpsee's sequential batches) | integer | Calls of one JSON-RPC batch run at a time on the HTTP/WS server (`ConcurrentBatchLayer`); answers keep request order and the `--rpc.max-response-size` bound. An explorer node sets 16. | `engine-types:rpc_batch.rs` | default |
+| `N42_TRACE_BLOCK_CACHE_TXS` | 200000 | integer, `0` = off | `debug_traceTransaction` (callTracer, flatCallTracer, prestateTracer) answered from a once-per-block trace; bounds the cached per-transaction results (LRU by block). Off: reth's handler, which replays the block's prefix for every transaction. | `bin/n42:trace_cache.rs` | default |
+| `N42_TRACE_BLOCK_CACHE_MIN_TXS` | 4 | integer | Blocks with fewer transactions take reth's per-transaction path. | `bin/n42:trace_cache.rs` | default |
 
 ## Test and bench helpers
 

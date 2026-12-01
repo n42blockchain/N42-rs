@@ -1,0 +1,30 @@
+{
+  "genesis-mxa1.json": {
+    "encodingBytes": 779,
+    "configDigest": "0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358"
+  },
+  "genesis-mxa1dep.json": {
+    "encodingBytes": 779,
+    "configDigest": "0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358"
+  },
+  "genesis-mxa2.json": {
+    "encodingBytes": 779,
+    "configDigest": "0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358"
+  },
+  "genesis-mxa3.json": {
+    "encodingBytes": 779,
+    "configDigest": "0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358"
+  },
+  "genesis-mxa3r.json": {
+    "encodingBytes": 779,
+    "configDigest": "0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358"
+  },
+  "genesis-mxd1.json": {
+    "encodingBytes": 779,
+    "configDigest": "0x133acd14036c095908ef898daae688cb3e47e8054ee5dfc1c2f40b50cd51fb8e"
+  },
+  "genesis-mxd2.json": {
+    "encodingBytes": 779,
+    "configDigest": "0x9d4cddff7852cdbdeeaa8fbe8e9fa88c8fd46b2d454382ef32cdb45b2d97f8d3"
+  }
+}

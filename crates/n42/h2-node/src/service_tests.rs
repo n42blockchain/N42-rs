@@ -26,6 +26,8 @@ struct Rig {
     addr: libp2p::Multiaddr,
     /// The kind of every transport event a pump handed to the service.
     seen: Vec<&'static str>,
+    /// The validator keys of the rig's set, to sign certificates with.
+    keys: Vec<BlsSecretKey>,
 }
 
 fn keys(count: usize) -> (Vec<BlsSecretKey>, ValidatorSet) {
@@ -59,6 +61,17 @@ async fn node_with_vote_log(count: usize, index: usize, vote_log: Arc<dyn n42_h2
     node_in_with_vote_log(&keys, &set, index, None, vote_log).await
 }
 
+thread_local! {
+    /// Whether the next rig built on this thread asks (client) and serves
+    /// sync v1.1; both on, as a node runs, unless a test says otherwise.
+    static SYNC_V11: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) };
+}
+
+/// Sets whether the rigs built next on this thread ask and serve sync v1.1.
+fn set_sync_v11(client: bool, serve: bool) {
+    SYNC_V11.with(|c| c.set((client, serve)));
+}
+
 async fn node_in_with_vote_log(
     keys: &[BlsSecretKey],
     set: &ValidatorSet,
@@ -66,7 +79,11 @@ async fn node_in_with_vote_log(
     dial: Option<libp2p::Multiaddr>,
     vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter>,
 ) -> Rig {
-    let mut config = TransportConfig::new(ID).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().expect("addr"));
+    let (v11_client, v11_serve) = SYNC_V11.with(std::cell::Cell::get);
+    let mut config = TransportConfig::new(ID)
+        .with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().expect("addr"))
+        .with_sync_v11_client(v11_client)
+        .with_sync_v11_serve(v11_serve);
     if let Some(addr) = dial {
         config = config.with_peer(addr);
     }
@@ -97,7 +114,7 @@ async fn node_in_with_vote_log(
     let el = MockExecutionLayer::new();
     let driver = ExecutionDriver::new(el.clone(), ID.genesis_hash);
     let svc = H2Service::new(transport, engine, driver, rx, keys.len());
-    Rig { svc, el, addr, seen: Vec::new() }
+    Rig { svc, el, addr, seen: Vec::new(), keys: keys.to_vec() }
 }
 
 /// A block of the mock's shape and the gov5 RLP it travels as.
@@ -190,15 +207,15 @@ async fn a_range_is_served_from_the_start_until_the_first_missing_block() {
         within(el.new_payload(built.execution_data)).await.expect("accepted");
     }
     let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(1 << 20));
-    let served = within(serve_range(&el, n42_h2_net::RangeRequest { start: 2, count: 10, step: 1 }, &budget)).await.rlps;
+    let served = within(serve_range(&el, n42_h2_net::RangeRequest { start: 2, count: 10, step: 1 }, &budget, ServeCeiling::Height(u64::MAX))).await.rlps;
     assert_eq!(served.len(), 2, "blocks 2 and 3, then block 4 is missing");
     for (rlp, number) in served.iter().zip([2u64, 3]) {
         let (_, header) = n42_h2_consensus::decode_block_body_header(rlp, HeaderProfile::Ethereum).expect("a body");
         assert_eq!(header.number, number);
     }
-    let none = within(serve_range(&el, n42_h2_net::RangeRequest { start: 50, count: 5, step: 1 }, &budget)).await;
+    let none = within(serve_range(&el, n42_h2_net::RangeRequest { start: 50, count: 5, step: 1 }, &budget, ServeCeiling::Height(u64::MAX))).await;
     assert!(none.rlps.is_empty() && !none.short_of_budget, "nothing past the head");
-    let capped = within(serve_range(&el, n42_h2_net::RangeRequest { start: 1, count: 1, step: 1 }, &budget)).await;
+    let capped = within(serve_range(&el, n42_h2_net::RangeRequest { start: 1, count: 1, step: 1 }, &budget, ServeCeiling::Height(u64::MAX))).await;
     assert_eq!(capped.rlps.len(), 1, "count bounds the answer");
 }
 
@@ -219,13 +236,100 @@ async fn range_replies_draw_on_one_byte_budget_held_until_dropped() {
     // One KiB: one small block's worth.
     let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let request = n42_h2_net::RangeRequest { start: 1, count: 3, step: 1 };
-    let first = within(serve_range(&el, request, &budget)).await;
+    let first = within(serve_range(&el, request, &budget, ServeCeiling::Height(u64::MAX))).await;
     assert_eq!((first.rlps.len(), first.short_of_budget), (1, true), "cut short where the budget ends");
     assert_eq!(budget.available_permits(), 0, "held while the reply is");
-    let second = within(serve_range(&el, request, &budget)).await;
+    let second = within(serve_range(&el, request, &budget, ServeCeiling::Height(u64::MAX))).await;
     assert!(second.rlps.is_empty() && second.short_of_budget, "nothing left to start another");
     drop(first);
     assert_eq!(budget.available_permits(), 1, "given back with the reply");
+}
+
+/// Sync standard Q-S5 (B4): v1 serves committed blocks only. The execution
+/// layer holds blocks 1..=5, three of them committed: a request inside the
+/// committed height is served whole, one straddling it the committed prefix,
+/// one beyond it nothing.
+#[tokio::test]
+async fn a_range_is_served_up_to_the_committed_height_only() {
+    use n42_h2_execution::ExecutionLayer;
+    let el = MockExecutionLayer::new();
+    let mut hashes = vec![B256::ZERO];
+    for number in 1..=5 {
+        let built = MockExecutionLayer::built_block_on(number, hashes[number as usize - 1]);
+        hashes.push(built.hash);
+        within(el.new_payload(built.execution_data)).await.expect("accepted");
+    }
+    let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(1 << 20));
+    let serve = |start, count, ceiling| {
+        let (el, budget) = (&el, &budget);
+        async move { within(serve_range(el, n42_h2_net::RangeRequest { start, count, step: 1 }, budget, ceiling)).await }
+    };
+    let numbers = |served: &ServedRange| -> Vec<u64> {
+        served
+            .rlps
+            .iter()
+            .map(|rlp| n42_h2_consensus::decode_block_body_header(rlp, HeaderProfile::Ethereum).expect("a body").1.number)
+            .collect()
+    };
+    let committed = ServeCeiling::Height(3);
+    assert_eq!(numbers(&serve(2, 2, committed).await), vec![2, 3], "inside");
+    let straddling = serve(2, 10, committed).await;
+    assert_eq!(numbers(&straddling), vec![2, 3], "straddling: the committed prefix");
+    assert!(!straddling.short_of_budget);
+    assert_eq!(straddling.ceiling, 3);
+    assert!(serve(4, 10, committed).await.rlps.is_empty(), "beyond: nothing, though the layer holds 4 and 5");
+    assert!(serve(1, 3, ServeCeiling::Height(0)).await.rlps.is_empty(), "nothing committed: nothing served");
+
+    // After a restart, before a live commit: the restored commit's block,
+    // numbered by the execution layer, and the number comes back to be kept.
+    let restored = serve(1, 10, ServeCeiling::Block(hashes[2])).await;
+    assert_eq!(numbers(&restored), vec![1, 2]);
+    assert_eq!(restored.restored, Some((hashes[2], 2)));
+    // A restored block the layer does not hold: fail closed.
+    let unknown = serve(1, 10, ServeCeiling::Block(B256::repeat_byte(9))).await;
+    assert!(unknown.rlps.is_empty() && unknown.restored.is_none());
+}
+
+/// `docs/P1_CATCHUP_PERF.md`: an execution layer that reads a range in one
+/// call serves byte for byte what the block-by-block road serves, under the
+/// same committed ceiling and up to the same first missing block.
+#[tokio::test]
+async fn a_bulk_range_read_serves_what_the_block_by_block_read_does() {
+    use n42_h2_execution::ExecutionLayer;
+    let el = MockExecutionLayer::new();
+    let mut parent = B256::ZERO;
+    for number in 1..=6 {
+        let built = MockExecutionLayer::built_block_on(number, parent);
+        parent = built.hash;
+        within(el.new_payload(built.execution_data)).await.expect("accepted");
+    }
+    let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(1 << 20));
+    let cases = [(1, 10, 6), (2, 3, 6), (3, 10, 4), (7, 5, 6), (1, 10, 0)];
+    let v2 = |start, count, flags| n42_h2_net::sync_v11::bodies::RangeV2Request { start, count, max_bytes: 0, flags };
+    let v2_bytes = |reply: &n42_h2_net::sync_v11::bodies::RangeV2Reply| {
+        n42_h2_net::sync_v11::bodies::encode_range_v2_reply(reply, &[0; 4])
+    };
+    let mut by_block = Vec::new();
+    for (start, count, ceiling) in cases {
+        let served = within(serve_range(&el, n42_h2_net::RangeRequest { start, count, step: 1 }, &budget, ServeCeiling::Height(ceiling))).await;
+        let mut replies = Vec::new();
+        for flags in [0, 1] {
+            let (reply, _) =
+                within(serve_range_v2_metered(&el, v2(start, count, flags), &budget, ServeCeiling::Height(ceiling), None)).await;
+            replies.push(v2_bytes(&reply));
+        }
+        by_block.push((served.rlps.clone(), replies));
+    }
+    el.set_behaviour(n42_h2_execution::MockBehaviour { bulk_ranges: true, ..Default::default() });
+    for ((start, count, ceiling), (want, want_v2)) in cases.into_iter().zip(by_block) {
+        let served = within(serve_range(&el, n42_h2_net::RangeRequest { start, count, step: 1 }, &budget, ServeCeiling::Height(ceiling))).await;
+        assert_eq!(served.rlps, want, "start {start} count {count} ceiling {ceiling}");
+        for (flags, want) in [0, 1].into_iter().zip(want_v2) {
+            let (reply, _) =
+                within(serve_range_v2_metered(&el, v2(start, count, flags), &budget, ServeCeiling::Height(ceiling), None)).await;
+            assert_eq!(v2_bytes(&reply), want, "/2 start {start} count {count} ceiling {ceiling} flags {flags}");
+        }
+    }
 }
 
 #[test]
@@ -302,12 +406,73 @@ async fn a_service_describes_itself_for_logs() {
 async fn the_pacing_tick_is_the_head_seen_plus_the_pacing() {
     let mut rig = node(1, 0, None).await;
     let head = B256::repeat_byte(9);
-    assert_eq!(rig.svc.pacing_tick(&head), None, "no pacing is configured");
+    assert_eq!(rig.svc.pacing_tick(&head, 1), None, "no pacing is configured");
     rig.svc = rig.svc.with_block_pacing(Duration::from_millis(400));
-    assert_eq!(rig.svc.pacing_tick(&head), None, "the head has not been seen");
+    assert_eq!(rig.svc.pacing_tick(&head, 1), None, "the head has not been seen");
     let seen = std::time::Instant::now();
     rig.svc.block_seen.insert(head, seen);
-    assert_eq!(rig.svc.pacing_tick(&head), Some(seen + Duration::from_millis(400)));
+    assert_eq!(rig.svc.pacing_tick(&head, 1), Some(seen + Duration::from_millis(400)));
+}
+
+#[tokio::test]
+async fn on_a_slot_grid_the_tick_is_the_remembered_slot_boundary() {
+    // A17 / AM27: the slot is chosen once per (parent, view) and kept, so a
+    // build prepared ahead and the proposal at the boundary stamp the same
+    // slot; the pacing tick is that slot's start.
+    let mut rig = node(1, 0, None).await;
+    let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let grid = n42_h2_consensus::SlotGrid { genesis_time: now_secs - 800, interval_ms: 8_000 };
+    rig.svc.header_rules = n42_h2_consensus::HeaderRules::profile1(1, 1, None).with_slot_grid(Some(grid));
+    rig.svc = rig.svc.with_block_pacing(Duration::from_millis(8_000));
+    let head = B256::repeat_byte(9);
+    assert_eq!(rig.svc.pacing_tick(&head, 7), None, "no slot chosen yet");
+    // A parent of the slot just begun or ending: the slot after it.
+    let parent_time = grid.slot_start((now_secs - grid.genesis_time) / 8);
+    let slots = rig.svc.proposal_slots.clone();
+    let start = slots.slot_start_ms(Some(grid), head, 7, Some(parent_time), None).expect("a slot");
+    assert_eq!(start, (parent_time + 8) * 1000);
+    assert_eq!(slots.slot_start_ms(Some(grid), head, 7, Some(parent_time), None), Some(start), "kept");
+    let tick = rig.svc.pacing_tick(&head, 7).expect("the boundary");
+    let ahead = tick.saturating_duration_since(std::time::Instant::now());
+    assert!(ahead <= Duration::from_secs(8), "{ahead:?}");
+    // Another view on the same parent chooses afresh.
+    assert_eq!(slots.slot_start_ms(None, head, 8, Some(parent_time), None), None, "no grid, no slot");
+    assert_eq!(rig.svc.pacing_tick(&head, 8), None);
+}
+
+#[tokio::test]
+async fn on_a_sub_second_grid_the_parent_slot_is_tracked_in_milliseconds() {
+    // AM27a: at 30 ms a second holds ~33 slots, so a block this node built
+    // names its slot only locally. A chained build sealed before its own
+    // slot began must still take the slot after it, not one read from the
+    // parent's seconds.
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let grid = n42_h2_consensus::SlotGrid { genesis_time: now_ms / 1000 - 100, interval_ms: 30 };
+    let slots = ProposalSlots::default();
+    let (grandparent, parent) = (B256::repeat_byte(1), B256::repeat_byte(2));
+    // The slot this node proposes the parent in, chosen as usual: the first
+    // slot not in the past, on the millisecond grid.
+    let first = slots.slot_start_ms(Some(grid), grandparent, 4, Some(now_ms / 1000), None).expect("a slot");
+    assert!(first >= now_ms && first < now_ms + 30 + 1_000, "{first} vs {now_ms}");
+    assert_eq!((first - grid.genesis_time * 1000) % 30, 0, "on the ms grid");
+    // A parent the chain sealed for a slot 2 s ahead (a pipelined build),
+    // in the middle of its second: the child is the very next slot, 30 ms
+    // later, not one derived from the parent's seconds or from now.
+    let genesis_ms = grid.genesis_time * 1000;
+    let slot = (now_ms + 2_000 - genesis_ms) / 30;
+    let slot = if (genesis_ms + slot * 30) % 1000 < 30 { slot + 2 } else { slot };
+    let parent_start = genesis_ms + slot * 30;
+    slots.0.lock().unwrap().insert((grandparent, 5), parent_start);
+    let parent_stamp = parent_start / 1000;
+    let child = slots.slot_start_ms(Some(grid), parent, 6, Some(parent_stamp), Some(grandparent)).expect("a slot");
+    assert_eq!(child, parent_start + 30);
+    assert!(child / 1000 >= parent_stamp, "B4: non-decreasing seconds");
+    // Without the local slot only the seconds bound it: still never before
+    // the parent's second.
+    let blind = ProposalSlots::default()
+        .slot_start_ms(Some(grid), parent, 6, Some(parent_stamp), None)
+        .expect("a slot");
+    assert!(blind / 1000 >= parent_stamp);
 }
 
 #[tokio::test]
@@ -814,7 +979,7 @@ async fn a_range_reply_is_queued_and_a_refusal_is_handed_on_only_to_the_running_
     assert!(rig.svc.pending_imports.is_empty());
 
     // With this peer's catch-up running it becomes an empty reply for the import loop.
-    rig.svc.catch_up = Some(CatchUp { peer, next: 4, target: 20, started_at: 3, probing: false, probe_height: 0, prev_hash: None });
+    rig.svc.catch_up = Some(CatchUp::new(peer, 3, 20));
     rig.svc
         .handle_transport_event(TransportEvent::RangeFetched { peer, request, reply: Err("nope".into()) })
         .expect("ok");
@@ -1062,6 +1227,12 @@ mod net_tests;
 #[path = "service_mesh_tests.rs"]
 mod mesh_tests;
 
+#[path = "service_halt_tests.rs"]
+mod halt_tests;
+
+#[path = "service_restore_tests.rs"]
+mod restore_tests;
+
 // ---------------------------------------------------------------------------
 // Blocks taken without their transactions (N42_TAKE_COMPACT)
 // ---------------------------------------------------------------------------
@@ -1269,6 +1440,37 @@ async fn both_sends_by_both_paths_and_gossip_by_one() {
     rig.svc.send_to_validator(1, test_vote(&keys, 2), &mut events);
     assert_eq!(rig.svc.direct_votes.sent, 1);
     assert_eq!(rig.svc.outbox.len(), 2, "and by gossip");
+}
+
+/// E16 under profile 1: every vote is published on the consensus topic and
+/// none goes by `/n42/vote/1`, whether direct votes were asked for before the
+/// rules or after them; the engine and the driver take the rules too.
+#[tokio::test]
+async fn profile1_publishes_every_vote_on_the_consensus_topic() {
+    let (keys, set) = keys(4);
+    for rules_first in [false, true] {
+        let mut rig = node_in(&keys, &set, 0, None).await;
+        rig.svc = if rules_first {
+            rig.svc
+                .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1)
+                .with_vote_transport(crate::direct_votes::VoteTransport::Direct)
+        } else {
+            rig.svc
+                .with_vote_transport(crate::direct_votes::VoteTransport::Direct)
+                .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1)
+        };
+        assert_eq!(rig.svc.engine.vote_rules(), n42_h2_consensus::VoteRules::PROFILE1);
+        assert_eq!(rig.svc.driver.vote_rules(), n42_h2_consensus::VoteRules::PROFILE1);
+        assert_eq!(rig.svc.direct_votes.mode(), crate::direct_votes::VoteTransport::Gossip);
+        if std::env::var_os("N42_VOTE_AGGREGATE_VERIFY").is_none() {
+            assert!(rig.svc.engine.vote_aggregate(), "gate 5: batched vote verification is profile 1's default");
+        }
+        rig.svc.direct_votes.learn(1, some_peer());
+        let mut events = Vec::new();
+        rig.svc.send_to_validator(1, test_vote(&keys, 0), &mut events);
+        assert_eq!(rig.svc.direct_votes.sent, 0, "rules first {rules_first}: nothing direct");
+        assert_eq!(rig.svc.outbox.len(), 1, "rules first {rules_first}: published");
+    }
 }
 
 /// One vote arriving directly and then by gossip reaches the engine once.
@@ -1497,4 +1699,185 @@ fn a_fill_request_cannot_name_more_than_a_reply_may_carry() {
     let err = ask((0..40).collect()).expect_err("40 MiB is past the reply limit");
     assert!(err.contains("exceed"), "{err}");
     assert_eq!(ask((0..20).collect()).expect("20 MiB fits"), 20);
+}
+
+/// A profile-1 genesis (`n42Profile: 1`) maps onto the profile-1 vote rules
+/// as `h2_validator` maps it, and a service given them behaves as profile 1:
+/// the engine's and driver's gates, gossip-only votes, `split` tags that a
+/// later `legacy` does not undo, no progress votes, and gov5's two-phase
+/// header vote left off so the two gates cannot disagree.
+#[tokio::test]
+async fn a_profile1_genesis_yields_the_profile1_vote_rules() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../chainspec/res/genesis");
+    let genesis = serde_json::from_str(&std::fs::read_to_string(dir.join("n42_profile1_draft.json")).expect("draft"))
+        .expect("a genesis");
+    let hotstuff = n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(&genesis).expect("a hotstuff block");
+    assert!(hotstuff.profile1().is_some());
+    assert!(!hotstuff.two_phase_vote_gate, "VoteRules, not twoPhaseVoteGate, gates profile 1");
+    let rules = hotstuff.vote_rules();
+    assert_eq!(rules, n42_h2_consensus::VoteRules::PROFILE1);
+
+    let rig = node(4, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_vote_transport(crate::direct_votes::VoteTransport::Direct)
+        .with_vote_rules(rules)
+        .with_vote_transport(crate::direct_votes::VoteTransport::Direct);
+    assert_eq!(svc.vote_rules(), rules);
+    assert_eq!(svc.engine().vote_rules(), rules);
+    assert!(!svc.engine().two_phase_vote_gate());
+    assert_eq!(svc.driver.vote_rules(), rules);
+    assert_eq!(svc.direct_votes.mode(), crate::direct_votes::VoteTransport::Gossip);
+    svc.driver.set_settlement_tags(n42_h2_execution::SettlementTags::Legacy);
+    assert_eq!(svc.driver.settlement_tags(), n42_h2_execution::SettlementTags::Split);
+    svc.driver.set_vote_before_slot(true);
+    svc = svc.with_straggler_grace(Duration::from_millis(600));
+    assert!(!svc.engine().vote_rules().progress_votes_allowed());
+
+    // A pre-profile genesis keeps today's rules.
+    let devnet = serde_json::from_str(&std::fs::read_to_string(dir.join("n42_devnet.json")).expect("devnet"))
+        .expect("a genesis");
+    let today = n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(&devnet).expect("a hotstuff block");
+    assert_eq!(today.vote_rules(), n42_h2_consensus::VoteRules::TODAY);
+}
+
+fn journal_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("n42-am35-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// AM35: a durability request journals the block and every ancestor above
+/// the persisted height that is not journalled yet, ancestors first, synced,
+/// before the engine is told; a block whose ancestor's body is not here
+/// stays pending (and is tried again) instead of being reported durable.
+#[tokio::test]
+async fn a_durability_request_journals_the_block_and_its_unjournalled_ancestors() {
+    let dir = journal_dir("walk");
+    let rig = node(4, 0, None).await;
+    let rig_el = rig.el.clone();
+    let mut svc = rig
+        .svc
+        .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1)
+        .with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    let (a, header_a, body_a) = block(1, ID.genesis_hash);
+    let (b, header_b, body_b) = block(2, a);
+    svc.remember_block(a, &header_a);
+    svc.remember_block(b, &header_b);
+    svc.remember_body(b, body_b.clone());
+
+    // A's body is not here: B is not durable, and is kept to try again.
+    svc.make_durable(b).await;
+    assert!(!svc.block_journal().expect("journal").contains(&b));
+    assert_eq!(svc.durability_pending, vec![b]);
+
+    // With A's body the retry journals both.
+    svc.remember_body(a, body_a.clone());
+    svc.make_durable(b).await;
+    let journal = svc.block_journal().expect("journal");
+    assert_eq!(journal.get(&a), Some((1, ID.genesis_hash)));
+    assert_eq!(journal.get(&b), Some((2, a)));
+    let entries = journal.entries().expect("entries");
+    assert_eq!(entries.iter().map(|e| e.hash).collect::<Vec<_>>(), vec![a, b]);
+    assert_eq!(entries[1].body, body_b);
+
+    // A block on a persisted parent journals only itself.
+    svc.driver.set_persisted_height(Arc::new(|| n42_h2_execution::PersistedHeight::Known(2)));
+    let el = rig_el.clone();
+    let (c, header_c, body_c) = block(3, b);
+    svc.remember_block(c, &header_c);
+    svc.remember_body(c, body_c);
+    // A sibling of B (same height, another hash): journalled while it was
+    // proposed, dropped by hash once B is committed.
+    let (side, header_side, body_side) = block(2, ID.genesis_hash);
+    svc.remember_block(side, &header_side);
+    svc.remember_body(side, body_side);
+    svc.make_durable(side).await;
+    assert!(svc.block_journal().expect("journal").contains(&side));
+    svc.prune_block_journal(b);
+    assert!(svc.block_journal().expect("journal").is_empty(), "the committed chain at the persisted height and its sibling pruned");
+    // Persisted by hash: the layer's canonical a, b end the walk at b.
+    for data in [MockExecutionLayer::built_block_on(1, ID.genesis_hash).execution_data, MockExecutionLayer::built_block_on(2, a).execution_data] {
+        n42_h2_execution::ExecutionDriver::pulled_new_payload(&el, data).await.expect("a, b");
+    }
+    svc.make_durable(c).await;
+    assert_eq!(svc.block_journal().expect("journal").len(), 1);
+    // A height alone ends nothing: a child of the pruned sibling walks on
+    // past height 2, whose canonical block there is b, not the sibling.
+    let (side2, header_side2, body_side2) = block(3, side);
+    svc.remember_block(side2, &header_side2);
+    svc.remember_body(side2, body_side2);
+    svc.make_durable(side2).await;
+    let journal = svc.block_journal().expect("journal");
+    assert!(journal.contains(&side2) && journal.contains(&side), "the sibling is journalled again, by hash");
+    assert_eq!(journal.len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AM35 at restart: a journalled block the execution layer does not hold is
+/// imported again and kept to serve; one it holds is only kept. A block
+/// the restored commit does not reach is executed back in without a
+/// forkchoice (AM37: an uncommitted lock is not made the head); the
+/// committed case is `restore_tests`.
+#[tokio::test]
+async fn a_restart_reimports_the_journalled_blocks_the_execution_layer_lost() {
+    let dir = journal_dir("restore");
+    let (a, header_a, body_a) = block(1, ID.genesis_hash);
+    {
+        let mut journal = crate::block_journal::BlockJournal::open(&dir).expect("journal");
+        journal.append(1, a, ID.genesis_hash, &body_a).expect("append");
+    }
+    let rig = node(4, 0, None).await;
+    let el = rig.el.clone();
+    let mut svc = rig
+        .svc
+        .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1)
+        .with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    assert_eq!(svc.restore_block_journal().await.expect("restore"), 1);
+    let calls = el.calls();
+    assert!(calls.iter().any(|c| matches!(c, ElCall::NewPayload(h) if *h == a)), "{calls:?}");
+    assert!(
+        !calls.iter().any(|c| matches!(c, ElCall::ForkchoiceUpdated(state) if state.head_block_hash == a)),
+        "nothing committed it: not made the head: {calls:?}"
+    );
+    assert!(svc.imported.contains(&a));
+    assert_eq!(svc.block_headers.get(&a), Some(&header_a));
+    assert!(svc.body_store.contains_key(&a), "served from the store");
+    assert!(svc.engine.has_imported_block(&a), "the engine's vote gates see the restored block as imported");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AM35 pitfall (b): replay is keyed by hash, not height. The execution
+/// layer holds a different block at the journalled block's height (its
+/// canonical one): the journalled block is still executed back in (served
+/// and voted on by hash), but no forkchoice names it -- that would move the
+/// layer's head back.
+#[tokio::test]
+async fn a_restart_replays_a_journalled_block_by_hash_when_the_layer_has_another_at_its_height() {
+    let dir = journal_dir("restore-by-hash");
+    let (a, _header_a, body_a) = block(1, ID.genesis_hash);
+    let other = MockExecutionLayer::built_block_on(1, B256::repeat_byte(0x99));
+    assert_ne!(other.execution_data.block_hash(), a);
+    {
+        let mut journal = crate::block_journal::BlockJournal::open(&dir).expect("journal");
+        journal.append(1, a, ID.genesis_hash, &body_a).expect("append");
+    }
+    let rig = node(4, 0, None).await;
+    let el = rig.el.clone();
+    n42_h2_execution::ExecutionDriver::pulled_new_payload(&el, other.execution_data.clone()).await.expect("the layer's own block 1");
+    assert_eq!(el.latest_block_number().await.expect("head"), Some(1));
+    let before = el.calls().len();
+    let mut svc = rig
+        .svc
+        .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1)
+        .with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    assert_eq!(svc.restore_block_journal().await.expect("restore"), 1);
+    let calls = el.calls()[before..].to_vec();
+    assert!(calls.iter().any(|c| matches!(c, ElCall::NewPayload(h) if *h == a)), "re-executed by hash: {calls:?}");
+    assert!(
+        !calls.iter().any(|c| matches!(c, ElCall::ForkchoiceUpdated(state) if state.head_block_hash == a)),
+        "no forkchoice to a block below the layer's head: {calls:?}"
+    );
+    assert!(svc.body_store.contains_key(&a), "served from the store by hash");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -23,6 +23,8 @@ n42-engine-types.workspace = true
 n42-header = { workspace = true, features = ["chainspec", "engine"] }
 n42-core-layout.workspace = true
 n42-h2-consensus.workspace = true
+n42-h2-primitives.workspace = true
+n42-h2-wire.workspace = true
 n42-qmdb-reth.workspace = true
 n42-twig-core.workspace = true
 n42-tx-ingest.workspace = true
@@ -56,14 +58,17 @@ reth-network-api.workspace = true
 reth-tasks.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, features = ["std"] }
 alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 alloy-genesis.workspace = true
 reth-db-api.workspace = true
 reth-static-file-types.workspace = true
+reth-stages-types.workspace = true
 reth-db-common.workspace = true
 reth-cli-commands.workspace = true
 reth-cli.workspace = true
+reth-tracing.workspace = true
 reth-payload-builder.workspace = true
 reth-payload-primitives.workspace = true
 reth-ethereum-engine-primitives.workspace = true
@@ -89,6 +94,7 @@ consensus-client.workspace = true
 # alloy
 alloy-rpc-types = { workspace = true, features = ["engine"] }
 alloy-primitives = { workspace = true }
+alloy-rpc-types-trace.workspace = true
 alloy-signer-local.workspace = true
 
 # tracing
@@ -105,12 +111,18 @@ eyre.workspace = true
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 
 [dev-dependencies]
+flate2 = "1"
+reqwest.workspace = true
 backon.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 similar-asserts.workspace = true
 tempfile.workspace = true
 
 [features]
+# TEST ONLY: the fault injectors (`--test-qmdb-mislabel` with
+# N42_TEST_QMDB_MISLABEL_AT). Never in a release, maxperf or profiling build:
+# `cargo build --release -p n42 --features test-hooks` builds the test binary.
+test-hooks = ["n42-qmdb-reth/test-hooks"]
 # asm-keccak: the assembly Keccak backend (keccak-asm) for every keccak256 in
 # the graph -- the same function as the software backend, bit for bit; the
 # loop314 profile put the software Keccak at ~11.5% of all on-CPU samples

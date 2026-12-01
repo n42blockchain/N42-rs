@@ -47,7 +47,7 @@ reports the values for parents 9, 10 and 11.
 |---|---|---|---|---|---|
 | 0 | gov5 | 30700 | 20140 | gov5 | `FB_GOV5_0` = `GODEBUG=cpu.avx512f=off,cpu.avx2=off` |
 | 1 | rs | 30701 (body 31701) | 20141 (auth 20341, devp2p 20441) | rs | none |
-| 2 | rs | 30702 (body 31702) | 20142 (auth 20342, devp2p 20442) | rs | `FB_RS` (rs's fallback env, pending n42-58's audit; empty = none) on `FB_RS_MEMBER` = 2 |
+| 2 | rs | 30702 (body 31702) | 20142 (auth 20342, devp2p 20442) | rs | `FB_RS` = `TWIG_NO_SIMD=1` on `FB_RS_MEMBER` = 2 (twig-core's scalar kernels, simd.rs:68; blake3, blst and sha2 have no run-time switch) |
 | 3 | n42-26 | 30703 (EL p2p as in mxv131) | 20143 | n42-26 | none |
 | 4 | n42-26 | 30704 | 20144 | n42-26 | `FB_N26_4` = `TWIG_NO_SIMD=1` |
 | follower | gov5 (non-voting) | tcp/udp 30709 | 20149 (ws 20159, mobileverify 20169) | gov5 | `FB_GOV5_FOLLOWER` = `GODEBUG=cpu.avx512f=off` |
@@ -186,5 +186,5 @@ Outputs: `devnet/mxevm.out`, `devnet/mxevm/legC-check.out`, `evm-load.out`, `evm
 7. Report: genesis hashes, committee-link lines (0), refusal/panic lines (0), the AM33(b) f+1 join lines and restored
    views in leg B, exit codes.
 
-**rs** runs members 1, 2 (fallback env `FB_RS` on member 2 if n42-58's audit names one), the arm, every check, the
+**rs** runs members 1, 2 (member 2 with `TWIG_NO_SIMD=1` in legs C and A, without it from TA+14m), the arm, every check, the
 leg B kills of rs 1 (S1+0, restart S1+70) and rs 2 (S2+150, restart S2+160), and posts the verdict lines.

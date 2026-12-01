@@ -430,7 +430,13 @@ That record carries the vote-log watermarks it was written against, so after a r
 on, it reads as stale (downgrade, upgrade and stale-record tests come with its V14-1 implementation). Each v1.4 decoder also ignores unknown bytes after the
 entry certificate, so a later field does not break a rollback to v1.4. **A re-upgrade to v1.4 counts as a first
 upgrade:** a view entered while on v1.3 (by a weak join) has no certificate with `enter ≥ w` in the journal, so the
-rollout condition above applies again.
+rollout condition above applies again. **Consistency test at start (common to all three clients, n42-90 2026-12-01).** Let E be the
+maximal `enter()` over the certificates the node holds (its high QC and its journalled entry TC/JC) and S the highest
+view its vote record says it signed in (votes, CommitVotes, Timeouts). If E ≥ S the journal is consistent (this is the
+durability invariant read back); otherwise the node is in the first-upgrade state and follows the rollout rule (the
+operator floor until the rollout condition holds). The test needs no stored watermark: in normal v1.4 running the vote
+record moves ahead of any earlier entry record, and E ≥ S still holds because the invariant is kept before each
+signature.
 
 ### Join certificate (kind 4; amendment 2026-12-01, n42-58)
 

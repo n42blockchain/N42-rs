@@ -638,6 +638,15 @@ least the bound above; a cap one client applies below a block another accepts sp
 | decoded-size re-measure | none beyond intake | none (gov5's claim 6, confirmed at the pin) | none found |
 | transaction count | gasLimit / 12,000 (`block_body.rs:61`, `:304`; F6 fixed at `2f09bd496`, was gasLimit / 21,000) | none | none |
 
+Measure (ruled 2026-12-01): `block_size` is measured on the canonical gov5 wire encoding of the whole block
+(`blockBytes`), at vote and at import, in all three clients, never on an internal normalised form. rs roads: every
+validator intake road (gossip, by-hash, pushed, range, header-only intake) measures the received wire bytes; the EL
+`newPayload` road measures `gov5_wire_len(header, txs, rewards)`, the exact length of the four-item wire form. The EL
+raw-body road (`convert_body_to_block` via `payload_serve`) is a bench channel refused on P1 (`p1_args`); it applies the
+body-shape check but not B15 itself, and its bytes reach it only through the validator's intake, which has applied B15
+to the received wire bytes. The compact and by-description roads refuse every body on a P1 genesis
+(`Profile1Compact`).
+
 All three clients' caps are at least 64 MiB on every block path, and the bound (7.5 MB; ~15 MB as Engine API hex)
 sits far below every one of them: **no rs cap is below the bound** (the generator asserts it against 64 MiB and
 against 128 MiB for twice the bytes). The one cap that split honest blocks was rs's transaction count (F6, fixed at `2f09bd496`). One

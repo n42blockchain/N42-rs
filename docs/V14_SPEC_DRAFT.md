@@ -6,7 +6,8 @@ owner's delegation) at `20dc9b60f`, with the vectors confirmed by all three clie
 `63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20`) was merged into n42-rs main on 2026-12-01 under
 n42-90's approval (the coordinator formerly n42-58). Re-checks: gov5 passes schema 4 by outcome (`feat/v14-view-report`
 `d9cfaa7b`) and schema 5 by outcome and check id (`de289c69`); n42-26 passes schema 4 by outcome (`feat/v14-items`
-`334665b`), schema 5 by check id pending; n42-rs passes schema 5 by outcome and check id (`crates/n42/h2-wire/tests/
+`334665b`) and schema 5 by outcome and check id (`a480b3d`; its certificate refusal split into QcAggregate,
+TcHighQc and TcAggregate); n42-rs passes schema 5 by outcome and check id (`crates/n42/h2-wire/tests/
 v14_vectors.rs`). Proposed by n42-rs as amendments to
 `docs/MIXED_PRODUCTION_STANDARD.md`. Implementation: V14-1 and V14-3 now (Profile 1); V14-2 with Profile 2. v1.4 is
 not part of the testnet cutover: it follows as an upgrade after its own mixed round.**
@@ -414,6 +415,42 @@ the TC it entered by and reports by highest view; on a genesis with tenure > 1 i
 view it signed in (up to a tenure window), which is the same reason it does not count toward the 2f+1. The v1.3
 operator floors become tenure-aware now ("Hand floors"): `F + 2` and `q + 2` are wrong at tenure > 1 (n42-26 agrees
 for its `cert.view + 2`); the testnet genesis has tenure 1, so its runbook numbers are unchanged.
+
+**Rollback v1.4 → v1.3 (n42-90, 2026-12-01, from gov5's and n42-rs's journal checks).** A rollback needs **no journal
+action**, and the journal **must not be cleared**: clearing it loses the last voted view, the highest timeout and the
+vote floor, forces abstention, and risks a double signature. Each client keeps its v1.3 journal readable by its v1.3
+pin. gov5 and n42-rs append the entry certificate ("entered by TC/JC") to the v1.3 record, so the pin loads it with
+every v1.3 field intact and drops the certificate at its first rewrite (gov5: `9d2c521a` loads the 827-byte v1.4 record and rewrites it as 427 bytes,
+tests `TestJournalDowngradeV14RecordIsPinPrefixed` / `TestJournalUpgradeLoadsPinRecord`; n42-rs: `persistence.rs`
+ignores every byte past the record, identical on `cc2b119c3` and main, and rs's v1.4 record must be a trailing
+magic-tagged extension with a downgrade and an upgrade test). n42-26 does not ignore trailing bytes at its pin `1e35881`
+(`vote_log.bin` must be 8/16/24/32 bytes, `blocks.journal` truncates at the first frame it cannot decode), so it keeps
+the certificate it entered its current view by (QC, TC or JC) in a separate two-slot file, `view_entry.bin`, fsynced
+before the vote-log watermark and before any signature in that view; the v1.3 binary neither reads nor writes it, and
+its v1.3 journal files (`vote_log.bin`, `blocks.journal`) are unchanged. A damaged or missing `view_entry.bin` never
+refuses the start (it is the first-upgrade state). Its tests (downgrade, upgrade, the v1.3 interlude, crash order in
+both directions with the wrong order failing, damaged slots) come with its V14-1 implementation. Each v1.4 decoder also ignores unknown bytes after the
+entry certificate, so a later field does not break a rollback to v1.4. **A re-upgrade to v1.4 counts as a first
+upgrade:** a view entered while on v1.3 (by a weak join) has no certificate with `enter ≥ w` in the journal, so the
+rollout condition above applies again. **Consistency test at start (common to all three clients, n42-90 2026-12-01).** Let E be the
+maximal `enter()` over the certificates the node holds in its journal (QC, TC or JC) and S the highest view its vote
+record says it signed in (votes, CommitVotes, Timeouts). Three cases (n42-90 ruling 2026-12-01, after gov5 found two
+QC-entry paths whose journal held no certificate entering the signed view):
+- **E ≥ S:** consistent.
+- **E < S with a vote record** (first upgrade from v1.3, a v1.3 interlude, a damaged or missing entry record): the node
+  does **not** abstain; it keeps signing by its vote record, as v1.3 does. It **MUST NOT answer V14-1 view requests**
+  (it sends **no reply at all**, not a refusal message, exactly as a v1.3 member; the requester counts only valid
+  replies, so the node is never counted in any 2f+1) until it has entered a view by a
+  journalled certificate with `enter ≥ S`, that is until E ≥ S holds again. This makes the rollout condition
+  self-enforcing.
+- **No journal:** unchanged (abstain; the floor comes from the view reports or the operator floor).
+
+Required test in every client (named, no wire vector needed): a node started with E < S sends no reply to a
+view request, then answers after its next entry by a journalled certificate with `enter ≥ S`. The test needs no stored watermark: in normal v1.4 running the vote
+record moves ahead of any earlier entry record, and E ≥ S still holds because the invariant is kept before each
+signature. The invariant therefore covers views entered by a **QC** too: before the first signature in a view
+w, a certificate (QC, TC or JC) with `enter ≥ w` is durable in the journal, whatever kind entered w; a high QC that is
+saved lazily does not count. A fresh datadir is a fresh start, not the first-upgrade state.
 
 ### Join certificate (kind 4; amendment 2026-12-01, n42-58)
 

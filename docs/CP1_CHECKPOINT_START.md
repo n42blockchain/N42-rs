@@ -209,6 +209,14 @@ H+1 (SYNC §5.3.8). **[new]** Proposed common behaviour for all three clients (r
   keeps them working, while an explicit old number still fails loudly instead of silently returning a
   truncated range. Block 0 itself is the one exception: genesis is stored for real, so `0x0` returns the genesis
   header and block. **Never** a dummy header, for any tag or number.
+- **Logs by block hash.** `eth_getLogs` with the `blockHash` of a block below H+1 returns `[]` (the block has no
+  receipts), never an error from its missing body; rs points an `eth_newFilter` with such a hash at H, whose
+  receipts are stored empty, so its polls return `[]` too.
+- **Transactions by hash.** A transaction or receipt below H+1 is not held, so `eth_getTransactionByHash` and
+  `eth_getTransactionReceipt` return `null` and `debug_traceTransaction` returns the unknown-transaction error
+  (rs: reth's -32000 "transaction not found"), as for any unknown hash.
+- **Snapshot height.** `init` refuses a snapshot head below block 2: rs tells a snapshot start from a genesis sync
+  by its stored bodies (genesis and H only), which at H = 1 look like a synced node's first block.
 - **P2p.** `bodies_by_range` and `block_by_hash` below H+1 answer as for an unknown block (an empty response),
   as today (SYNC §5.3.8).
 - **Never** serve reth's zero-hash dummy header (blocks 1..headersFrom-1, `setup_with_ancestors`). Today a

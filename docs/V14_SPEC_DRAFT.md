@@ -1,8 +1,9 @@
-# v1.4 cross-client spec draft: signed view reports, signed justify, failed-aggregate cache
+# v1.4 cross-client spec: signed view reports, signed justify, failed-aggregate cache
 
-**Status: DRAFT (2026-11-30). Proposed by n42-rs, for n42-58 to adopt as amendments to
-`docs/MIXED_PRODUCTION_STANDARD.md`. Rulings of n42-58 applied, 2026-11-30; open for cross-client review.
-Nothing here is normative until adopted. No client implements it.**
+**Status: ADOPTED 2026-11-30 by n42-58 (under the owner's delegation), at `20dc9b60f`; the vectors are confirmed
+by all three clients (n42-26 `24774b6`, gov5 main `afa3357e`). Proposed by n42-rs as amendments to
+`docs/MIXED_PRODUCTION_STANDARD.md`. Implementation: V14-1 and V14-3 now (Profile 1); V14-2 with Profile 2. v1.4 is
+not part of the testnet cutover: it follows as an upgrade after its own mixed round.**
 Base: main `a328a0100`. Clients: gov5 (Go), n42-26 and n42-rs (Rust).
 
 Review log:
@@ -22,8 +23,10 @@ Review log:
   applies to Profile 1 only; legacy (non-Profile-1) geneses keep their current behaviour and are out of scope,
   including n42-26's fresh legacy datadir voting at floor 0. That risk is a v1.5 item (see "v1.5 items").
 - n42-26 re-check of `f9a59cc6e`: no mismatch (its branch `test/v14-draft-vectors` `24774b6`; vectors file sha256
-  `b18640d9...dff7`; 20 V14-1 entries, 5 accept and 15 refuse, plus V14-2 and V14-3). gov5's re-check is pending; it
-  runs after the box window.
+  `b18640d9...dff7`; 20 V14-1 entries, 5 accept and 15 refuse, plus V14-2 and V14-3).
+- gov5 re-check of `20dc9b60f` (gov5 main `afa3357e`, codec + blst): no mismatch. Caps 662 / 1,292 / 1,438; all 20
+  V14-1 entries with refusals at the same checks; V14-2 kind 8, the 296-byte preimage and identical signatures; V14-3
+  keys and sequence. gov5's review points are all closed. With it the adoption condition is met.
 
 **The vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
 acceptance rule changed, and ProposalV2 gained a field. The V14-3 vectors and the justify QCs of V14-2 are
@@ -58,6 +61,9 @@ Conventions (from the code as it is today, checked in gov5 and n42-rs):
   and re-encoded with the codec and byte-compared; a non-canonical one (trailing bytes, a set padding bit, a
   bitmap whose count differs from the set size, the in-memory `[0, 0]` genesis bitmap) is refused. Every digest in
   this draft (`keccak256(cert)`, the V14-3 key) relies on it.
+- **Strict decode (MUST, all clients, n42-58 at adoption).** Beyond the re-encode compare, a QC/TC decoder itself
+  refuses a set padding bit in the bitmap and any trailing byte. gov5's DecodeQC was lenient on both (the re-encode
+  compare still refused them, so outcomes matched); it becomes strict in gov5's v1.4 implementation.
 
 ## Test vectors and how to regenerate them
 

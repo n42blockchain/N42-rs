@@ -71,7 +71,21 @@ Review log:
   `refuse_jc_signer_not_a_member`, `item1_view_report_tenure8` (tenure 8, epoch 200: rotated TC, unrotated QC,
   epoch clamp, mid-window JC, three responder cases) and `view_after_timeout` (the 16 sync-standard tuples and two
   tables). All three clients re-check V14-1 against schema 4 and add the VAT sweep.
+- **Check ids (n42-90, 2026-12-01, ruled).** The reason text is informative, but a refusal must be for the right
+  cause: every refuse entry carries a stable `check` id from the table in "Test vectors" (also given inline at each
+  check), each client maps its own errors to the ids in its vector test, and an entry that fails several checks lists
+  the set (four entries; table there). Vectors schema 5 (`n42-v14-draft-vectors-5`), file sha256
+  `63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20`: with `result.check` removed and the schema
+  string ignored, the file is equal to schema 4 as JSON, entry by entry (87 of 87 second-level entries; every byte
+  field, outcome, reason and derived value unchanged) apart from one new entry; 29 schema-4 refuse entries gained
+  `check` (25 tenure-1, 4 tenure-8), 25 with one id and 4 with a set. New entry (n42-90): `refuse_tc_view_0`, a TC of
+  view 0 with the genesis HighQC, check `tc_high_qc` (one id: the rs reference, gov5 and n42-26's
+  `high_qc.view >= tc.view` all fire it, and its aggregate and bound pass), with the TC-of-view-0 refusal now stated
+  at check 4. The first schema-5 file (`16a3c62d3`, without the new entry, sha256 `f6a42ad9...819b`) matched gov5 by
+  check id. n42-rs asserts the id per entry (`crates/n42/h2-wire/tests/v14_vectors.rs`); gov5 and n42-26 add the
+  mapping to theirs.
 
+**Schema 5 (`n42-v14-draft-vectors-5`, check ids)** adds `result.check` to every refuse entry and the entry `refuse_tc_view_0`; nothing else changes.
 **Schema 4 (`n42-v14-draft-vectors-4`, the tenure amendment)** adds the tenure-8 entries, the VAT tables and two JC
 refusals; schema-3 entries are unchanged. **Schema 3 (`n42-v14-draft-vectors-3`, the JC amendment as ruled; schema 2
 was its first draft with two JC forms)**
@@ -127,10 +141,61 @@ cargo run -p n42-h2-wire --example v14_vectors > crates/n42/h2-wire/testdata/v14
 Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-wire/testdata/v14_draft_vectors.json`
 (deterministic: BLS signing is deterministic and the keys come from a fixed seed).
 
-**What must match (proposed, for n42-58's ruling).** For each entry a client must produce the same outcome (accept or
-refuse) and, for an accept, the same re-encoded bytes and derived values (floor, v_m, enter). The `reason` text is
-the generator's and is informative: a client may name the cause in its own words (n42-26 maps `JC: view 0` and `JC:
-signer not a member` to `view zero` and `signer out of range`; gov5 uses the generator's texts).
+**What must match (n42-90, 2026-12-01; ruled).** The `reason` text is informative only, but a refusal must be for the
+right cause. Per entry:
+- the outcome (accept or refuse) must match;
+- for a refusal, the `check` id must match: each client maps its own error to an id of the table below in its vector
+  test and asserts it (n42-26's `view zero` and `signer out of range` map to `jc_view_zero` and `jc_non_member`);
+- for an accept, the re-encoded bytes and the derived values (floor, v_m, enter) must match.
+
+`result.check` (schema 5) is on every refuse entry and nowhere else. It is a **string** when the input fails exactly
+one check, and an **array** of ids, sorted, when it fails several; a client's id must equal the string, or be one of
+the array. The generator derives it from the reference checker's error variant (`Refusal::check` in
+`crates/n42/h2-wire/examples/v14_reference/mod.rs`), not from the entry name, and computes the array by evaluating
+every check on its own, wherever the bytes allow it, with no order assumed (`failing_checks`). Two orders are part of
+the rules and so are assumed: the size cap is checked before anything is decompressed or read (`over_cap` alone), and
+a body that does not fill its layout exposes no field to check (`body_length` alone). Adding the field changed no
+vector bytes (review log, schema 5).
+
+Check ids (one per refusal path; each is also given where its check is defined):
+
+| Check id | Spec check | Refused when |
+|---|---|---|
+| `over_cap` | Wire, size caps | the response body is longer than the cap (16,636 bytes); checked before decompression |
+| `body_length` | check 1 | the body does not fill its layout, or bytes follow the signature |
+| `version` | check 1 | version ≠ 1 |
+| `non_member` | check 2 | m is not a member of the set, or is this node |
+| `signature` | check 3 | m's signature (or its encoding) does not verify over the preimage with this round's nonce |
+| `unknown_kind` | check 4 | cert_kind is not 1-4 |
+| `changes_hash` | check 4 (kinds 1 and 4) | kind 1 or kind 4 carries a non-zero changes_hash |
+| `cert_encoding` | check 4, canonical encoding and strict decode (kinds 1-3) | the QC or TC does not decode strictly or does not re-encode to the same bytes (padding bit, trailing byte, wrong lengths) |
+| `qc_aggregate` | check 4 (kinds 1-2) | kind 1: not the genesis QC and the aggregate fails in the Vote domain; kind 2: the aggregate fails in the Commit domain with the carried changes_hash, or view 0 |
+| `tc_aggregate` | check 4 (kind 3) | the TC aggregate fails over `base(4, tc.view)` |
+| `tc_high_qc` | check 4 (kind 3) | `high_qc.view ≥ tc.view`, which includes every TC of view 0 (its HighQC cannot be below 0), or the HighQC is not admissible as an embedded QC |
+| `jc_length` | JC encoding | the JC ends inside its layout, or bytes follow the aggregate |
+| `jc_no_group` | JC encoding | g = 0 |
+| `jc_empty_group` | JC encoding | a group with count 0 |
+| `jc_view_order` | JC encoding | group views not strictly ascending |
+| `jc_signer_order` | JC encoding | signers not strictly ascending within a group |
+| `jc_duplicate` | JC encoding | a signer appears twice (in two groups, or repeated in one, which is also `jc_signer_order`) |
+| `jc_count` | JC encoding | not exactly f + 1 entries |
+| `jc_non_member` | JC encoding | a signer index ≥ n |
+| `jc_view_zero` | JC encoding | a group at view 0 |
+| `jc_aggregate` | JC verification | AggregateVerify over `(pk_signer_i, base(4, view_i))` fails |
+| `bound` | check 5 | `enter(cert) < v_m` |
+
+Refuse entries that carry an id set (schema 5), all others carry one id:
+
+| Entry | `check` | Why |
+|---|---|---|
+| `refuse_swapped_cert` | `["bound", "signature"]` | the swapped-in QC(39) is genuine but enters 40 < 41 |
+| `refuse_tc_relabelled_as_qc` | `["cert_encoding", "signature"]` | the TC bytes do not decode as a QC |
+| `refuse_jc_view_0` | `["bound", "jc_aggregate", "jc_view_zero"]` | the reused aggregate is over view 41, and min(view_i) = 0 enters 0 |
+| `refuse_unknown_kind` | `["jc_duplicate", "jc_empty_group", "jc_length", "jc_non_member", "jc_signer_order"]` | a QC's bytes read as a JC break several JC rules; a decoder that stops at the first meets `jc_empty_group` |
+
+V14-2 and V14-3 have no refuse entries: V14-2's vectors are booleans over signatures and QC domains, and a V14-3
+cache hit refuses with the id of the aggregate check it memoizes. V14-2's own refusal paths have ids under "Wire and
+semantics" of V14-2.
 
 | Field | Value |
 |---|---|
@@ -174,7 +239,7 @@ Protocol id: `/rpc/view_report/1/ssz_snappy`. Framing exactly as the status RPC:
 response per stream. **The body is not SSZ** despite the protocol suffix (kept for gov5's RPC stack); it is the
 fixed little-endian layout below, which a client may wrap in an SSZ-shaped type.
 
-Size caps, checked on the varint **before** decompressing, and again on the decompressed length (it must equal the
+Size caps (`over_cap`), checked on the varint **before** decompressing, and again on the decompressed length (it must equal the
 varint): request exactly 32; response at most **16,636** (`REPORT_FIXED` 146 + the largest certificate, a JC at
 4,096 validators with f + 1 = 1,366 distinct views, 16,490; computed by the generator; the TC cap is 1,292, the QC cap 662). Before
 the JC amendment the response cap was 1,438.
@@ -189,12 +254,12 @@ Response body (integers LE, as in the H2 codec):
 | 1 | 4 | member index m (u32) |
 | 5 | 8 | v_m (u64) |
 | 13 | 1 | cert_kind: 1 = QC, Vote domain (also the genesis QC); 2 = QC, Commit domain; 3 = TC; 4 = JC (join certificate, amendment 2026-12-01) |
-| 14 | 32 | changes_hash: kind 2, the Commit-domain changes_hash of the QC; kind 3, the changes_hash for a Commit-domain HighQC (zero when the HighQC is Vote-domain or genesis, and on Profile 1); kinds 1 and 4, MUST be zero |
+| 14 | 32 | changes_hash: kind 2, the Commit-domain changes_hash of the QC; kind 3, the changes_hash for a Commit-domain HighQC (zero when the HighQC is Vote-domain or genesis, and on Profile 1); kinds 1 and 4, MUST be zero (`changes_hash`) |
 | 46 | 4 | cert_len (u32) |
 | 50 | cert_len | cert: `qc_ssz` for kinds 1-2, `tc_ssz` for kind 3, `jc_ssz` for kind 4, canonical |
 | 50+cert_len | 96 | signature of m |
 
-The body is exactly that long. Signed preimage (130 bytes), with m's consensus key:
+The body is exactly that long (`body_length`). Signed preimage (130 bytes), with m's consensus key:
 
 ```
 base(7, v_m) ‖ "N42VIEWRPT" ‖ nonce ‖ keccak256(cert_kind ‖ changes_hash ‖ cert)
@@ -222,17 +287,24 @@ refused by the checks below. A no-reply never counts toward W0.
 
 **Requester** (a node with no AM35 vote/lock record, no E7a timeout view and no operator floor). A reply counts only
 if all hold:
-1. it decodes under the caps and layout above, version 1, no trailing bytes;
-2. m is a member of the validator set (Profile 1: the genesis set, AM40 rule 1) and not this node;
-3. m's signature verifies over the preimage built with **this round's nonce**;
-4. the certificate is canonical and verifies:
-   - kind 1: changes_hash is zero; the QC is the genesis QC, or its aggregate verifies in the Vote domain;
-   - kind 2: the aggregate verifies in the Commit domain with the carried changes_hash (view > 0);
-   - kind 3: the TC aggregate verifies over `base(4, tc.view)`; its HighQC has `high_qc.view < tc.view` and is
-     admissible as an embedded QC (genesis, Vote, or Commit with the carried changes_hash);
-   - kind 4: changes_hash is zero; the JC decodes canonically against the set (see "Join certificate") and its
-     aggregate verifies; its view is `min(view_i) − 1`;
-5. `enter(cert) >= v_m`, under the genesis's `leaderTenure` and `epochLength`. At tenure 1 this is the schema-3
+1. it decodes under the caps and layout above (`over_cap`, `body_length`), version 1 (`version`), no trailing bytes
+   (`body_length`);
+2. m is a member of the validator set (Profile 1: the genesis set, AM40 rule 1) and not this node (`non_member`);
+3. m's signature verifies over the preimage built with **this round's nonce** (`signature`);
+4. the certificate kind is 1-4 (`unknown_kind`), and the certificate is canonical (`cert_encoding` for kinds 1-3; the
+   `jc_*` decode ids for kind 4) and verifies:
+   - kind 1: changes_hash is zero (`changes_hash`); the QC is the genesis QC, or its aggregate verifies in the Vote
+     domain (`qc_aggregate`);
+   - kind 2: the aggregate verifies in the Commit domain with the carried changes_hash (view > 0) (`qc_aggregate`);
+   - kind 3: the TC aggregate verifies over `base(4, tc.view)` (`tc_aggregate`); its HighQC has
+     `high_qc.view < tc.view` and is admissible as an embedded QC (genesis, Vote, or Commit with the carried
+     changes_hash) (`tc_high_qc`). **A TC of view 0 is refused** by this rule (`tc_high_qc`): no HighQC is below
+     view 0, so no separate view-0 check is needed (gov5 dropped its own), and `enter()` is never evaluated at t = 0
+     (vector `refuse_tc_view_0`);
+   - kind 4: changes_hash is zero (`changes_hash`); the JC decodes canonically against the set (see "Join
+     certificate", ids `jc_length` to `jc_view_zero`) and its aggregate verifies (`jc_aggregate`); its view is
+     `min(view_i) − 1`;
+5. `enter(cert) >= v_m` (`bound`), under the genesis's `leaderTenure` and `epochLength`. At tenure 1 this is the schema-3
    check `cert.view + 1 >= v_m` for every kind (a QC and a TC of view c both enter c + 1); at tenure > 1 a TC of
    view t enters `VAT(t)`, which can be up to t + tenure. For a JC it reads `min(view_i) >= v_m`, unchanged.
 
@@ -243,7 +315,7 @@ the next tenure window, not to t + 1. So the view a certificate lets its holder 
 | Certificate | `enter(cert)` |
 |---|---|
 | QC of view c (Vote or Commit domain) | c + 1; the genesis QC gives 1 |
-| TC of view t (t ≥ 1; a TC of view 0 is refused) | `VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength)` |
+| TC of view t (t ≥ 1; a TC of view 0 is refused at check 4, `tc_high_qc`) | `VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength)` |
 | JC | `min(view_i)` (= JC.view + 1) |
 
 **`ViewAfterTimeout` (VAT)** is the sync standard's section 10.4 rule (N42-SYNC-SPEC "Leader rotation on timeout";
@@ -380,7 +452,7 @@ The member that joins w forms it from the f + 1 Timeouts it joined on (the top f
 and `JC.view = w − 1`). It counts toward W0 like any certificate, `enter(JC) = min(view_i)`, and check 5 applies to
 it unchanged.
 
-**Verification.** The aggregate is a canonical compressed G2 point in the subgroup. It is checked with BLS
+**Verification** (`jc_aggregate`). The aggregate is a canonical compressed G2 point in the subgroup. It is checked with BLS
 **AggregateVerify** (POP ciphersuite, the H2-v4 DST) over the pairs `(pk_signer_i, base(4, view_i))`; an
 implementation sums the keys of the signers that share a view and pairs once per **distinct** view message (plus
 one), which is the same predicate. Repeated messages are sound here because every key is a proof-of-possession key,
@@ -397,9 +469,11 @@ this grouped layout.
 | per group | 10 + 2·count | view u64 ‖ u16 count ≥ 1 ‖ count × signer u16 |
 | aggregate | 96 | the aggregate signature, no length prefix; nothing follows it |
 
-Rules: group views strictly ascending; signers strictly ascending within a group; no signer in two groups, so each
-(signer, view) pair appears once; exactly f + 1 entries in total, where f = ⌊(n − 1)/3⌋ of the set (f + 1 = 2 at
-n = 4 and 5; 1,366 at 4,096); every signer < n; every view ≥ 1; no trailing bytes. The layout follows from the
+Rules, each with its check id: g ≥ 1 (`jc_no_group`); every count ≥ 1 (`jc_empty_group`); group views strictly
+ascending (`jc_view_order`); signers strictly ascending within a group (`jc_signer_order`); no signer in two groups,
+so each (signer, view) pair appears once (`jc_duplicate`); exactly f + 1 entries in total, where f = ⌊(n − 1)/3⌋ of
+the set (f + 1 = 2 at n = 4 and 5; 1,366 at 4,096) (`jc_count`); every signer < n (`jc_non_member`); every view ≥ 1
+(`jc_view_zero`); the layout complete and no trailing bytes (`jc_length`). The layout follows from the
 entries alone, so one JC has one encoding. Size: 2 + 10·g + 2·(f+1) + 96 bytes. At n = 4 a one-view JC is 112 bytes
 and a two-view JC 122; at 4,096 a one-view JC is 2,842 bytes and the largest, with 1,366 distinct views, is
 2 + 1,366 × 12 + 96 = **16,490** bytes, which sets the response cap.
@@ -523,29 +597,31 @@ change for tenure > 1.
 
 ### Vectors (`item1_view_report` in the JSON; nonce `keccak256("n42-v14-vector-nonce")`)
 
-Each entry carries the reply body, the preimage, the signature and the computed result with its reason.
+Each entry carries the reply body, the preimage, the signature and the computed result with its reason and, for a
+refusal, its check id (`result.check`, schema 5; "What must match").
 
 | Entry | Content | Result |
 |---|---|---|
 | `accept_qc` | m = 2, v_m 41, kind 1, QC view 40 on `keccak256("n42-v14-vector-block-40")`, signers {0,1,2}; body 297 bytes | accept, W0 candidate 40 |
-| `refuse_wrong_nonce` | `accept_qc` checked against `keccak256("n42-v14-vector-other-nonce")` | refuse: signature |
-| `refuse_other_member` | `accept_qc`'s preimage signed by sk_1, sent as m = 2 | refuse: signature |
-| `refuse_swapped_cert` | `accept_qc` with its cert replaced by a genuine QC at view 39 ({0,1,3}), m's original signature | refuse: signature |
-| `refuse_low_qc` | m = 2 signs a reply carrying the view-39 QC, v_m 41 | refuse: bound 39 + 1 < 41 |
+| `refuse_wrong_nonce` | `accept_qc` checked against `keccak256("n42-v14-vector-other-nonce")` | refuse: signature (check `signature`) |
+| `refuse_other_member` | `accept_qc`'s preimage signed by sk_1, sent as m = 2 | refuse: signature (check `signature`) |
+| `refuse_swapped_cert` | `accept_qc` with its cert replaced by a genuine QC at view 39 ({0,1,3}), m's original signature | refuse: signature (check `["bound", "signature"]`) |
+| `refuse_low_qc` | m = 2 signs a reply carrying the view-39 QC, v_m 41 | refuse: bound 39 + 1 < 41 (check `bound`) |
 | `accept_tc` | m = 1, v_m 41, kind 3, TC view 40 ({0,2,3}) with HighQC = the view-39 QC; body 416 bytes | accept, 40 |
-| `refuse_tc_relabelled_as_qc` | `accept_tc` with cert_kind changed to 1 | refuse: signature (kind is signed) |
-| `refuse_low_tc` | genuine TC view 39 (HighQC 38) under v_m 41 | refuse: bound |
+| `refuse_tc_relabelled_as_qc` | `accept_tc` with cert_kind changed to 1 | refuse: signature (kind is signed) (check `["cert_encoding", "signature"]`) |
+| `refuse_low_tc` | genuine TC view 39 (HighQC 38) under v_m 41 | refuse: bound (check `bound`) |
+| `refuse_tc_view_0` | m = 3, v_m 1, kind 3, a genuine TC of view 0 ({1,2,3} over `base(4, 0)`) whose HighQC is the genesis QC (n42-90, 2026-12-01) | refuse: `TC HighQC` (check `tc_high_qc`; gov5, n42-26 and n42-rs all fire this check) |
 | `accept_genesis_qc` | m = 0, v_m 0, kind 1, the genesis QC (52 bytes); body 198 bytes | accept, 0 |
-| `refuse_genesis_qc_v_m_2` | the same with v_m 2 | refuse: bound 0 + 1 < 2 |
+| `refuse_genesis_qc_v_m_2` | the same with v_m 2 | refuse: bound 0 + 1 < 2 (check `bound`) |
 | `accept_tc_with_genesis_high_qc` | m = 3, v_m 4, TC view 3 ({1,2,3}) whose HighQC is the genesis QC | accept, 3 |
 | `accept_commit_qc_with_changes_hash` | m = 3, kind 2, Commit-domain QC view 40, changes_hash `keccak256("n42-v14-vector-changes-40")` | accept, 40 |
-| `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse: certificate |
-| `refuse_kind1_nonzero_changes_hash` | kind 1 with a non-zero changes_hash | refuse |
-| `refuse_unknown_kind` | cert_kind 4 carrying `accept_qc`'s QC (bytes unchanged since schema 1) | refuse; since the JC amendment at the JC decode (schema 3: `JC: empty group`), before it as an unknown kind |
-| `refuse_unknown_kind_5` | cert_kind 5 | refuse: unknown kind |
-| `refuse_version_2`, `refuse_truncated`, `refuse_trailing_byte` | `accept_qc`'s body with version 2, one byte short, one byte extra | refuse at decode |
-| `refuse_over_cap` | a 16,637-byte body (schema 3; 1,439 bytes under schema 1) | refuse before decompression |
-| `refuse_bitmap_padding_bit` | a signed reply whose QC bitmap has padding bit 7 set | refuse: non-canonical bitmap |
+| `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse: certificate (check `qc_aggregate`) |
+| `refuse_kind1_nonzero_changes_hash` | kind 1 with a non-zero changes_hash | refuse (check `changes_hash`) |
+| `refuse_unknown_kind` | cert_kind 4 carrying `accept_qc`'s QC (bytes unchanged since schema 1) | refuse; since the JC amendment at the JC decode (schema 3: `JC: empty group`), before it as an unknown kind (check `["jc_duplicate", "jc_empty_group", "jc_length", "jc_non_member", "jc_signer_order"]`) |
+| `refuse_unknown_kind_5` | cert_kind 5 | refuse: unknown kind (check `unknown_kind`) |
+| `refuse_version_2`, `refuse_truncated`, `refuse_trailing_byte` | `accept_qc`'s body with version 2, one byte short, one byte extra | refuse at decode (check `version`, `body_length`, `body_length`) |
+| `refuse_over_cap` | a 16,637-byte body (schema 3; 1,439 bytes under schema 1) | refuse before decompression (check `over_cap`) |
+| `refuse_bitmap_padding_bit` | a signed reply whose QC bitmap has padding bit 7 set | refuse: non-canonical bitmap (check `cert_encoding`) |
 
 JC entries (schema 3): m = 2, v_m 41, kind 4, changes_hash zero; f + 1 = 2 at n = 4; each entry's signature is
 sk_signer over `base(4, view)`.
@@ -554,15 +630,15 @@ sk_signer over `base(4, view)`.
 |---|---|---|
 | `accept_jc_mixed_views` | groups (41: {1}), (43: {3}) (122 bytes); body 268 bytes | accept, 40 |
 | `accept_jc_one_view` | group (41: {0, 3}) (112 bytes; the exact-view case) | accept, 40 |
-| `refuse_jc_f_signers` | group (41: {1}): f entries | refuse: `JC: 1 entries, needs f+1 = 2` |
-| `refuse_jc_duplicate_signer` | groups (41: {1}), (43: {1}), valid aggregate | refuse: `JC: duplicate signer` |
-| `refuse_jc_non_ascending_signers` | group (41: {3, 1}), valid aggregate | refuse: `JC: signers not ascending` |
-| `refuse_jc_views_not_ascending` | groups (43: {3}), (41: {1}), valid aggregate | refuse: `JC: views not ascending` |
-| `refuse_jc_empty_group` | groups (41: {1, 3}), (43: {}) | refuse: `JC: empty group` |
-| `refuse_jc_bound` | groups (40: {1}), (42: {3}): JC.view 39 under v_m 41 | refuse: bound 39 + 1 < 41 |
-| `refuse_jc_bad_aggregate` | groups (41: {1}), (43: {3}) with sk_3's part signed at 42 | refuse: `JC aggregate` |
-| `refuse_jc_view_0` | group (0: {0, 3}) with `accept_jc_one_view`'s aggregate (gov5 `TestJCCodec`) | refuse: `JC: view 0` |
-| `refuse_jc_signer_not_a_member` | group (41: {0, 4}) at n = 4, the same aggregate (gov5 `TestJCCodec`) | refuse: `JC: signer not a member` |
+| `refuse_jc_f_signers` | group (41: {1}): f entries | refuse: `JC: 1 entries, needs f+1 = 2` (check `jc_count`) |
+| `refuse_jc_duplicate_signer` | groups (41: {1}), (43: {1}), valid aggregate | refuse: `JC: duplicate signer` (check `jc_duplicate`) |
+| `refuse_jc_non_ascending_signers` | group (41: {3, 1}), valid aggregate | refuse: `JC: signers not ascending` (check `jc_signer_order`) |
+| `refuse_jc_views_not_ascending` | groups (43: {3}), (41: {1}), valid aggregate | refuse: `JC: views not ascending` (check `jc_view_order`) |
+| `refuse_jc_empty_group` | groups (41: {1, 3}), (43: {}) | refuse: `JC: empty group` (check `jc_empty_group`) |
+| `refuse_jc_bound` | groups (40: {1}), (42: {3}): JC.view 39 under v_m 41 | refuse: bound 39 + 1 < 41 (check `bound`) |
+| `refuse_jc_bad_aggregate` | groups (41: {1}), (43: {3}) with sk_3's part signed at 42 | refuse: `JC aggregate` (check `jc_aggregate`) |
+| `refuse_jc_view_0` | group (0: {0, 3}) with `accept_jc_one_view`'s aggregate (gov5 `TestJCCodec`) | refuse: `JC: view 0` (check `["bound", "jc_aggregate", "jc_view_zero"]`) |
+| `refuse_jc_signer_not_a_member` | group (41: {0, 4}) at n = 4, the same aggregate (gov5 `TestJCCodec`) | refuse: `JC: signer not a member` (check `jc_non_member`) |
 
 Tenure-8 entries (schema 4, `item1_view_report_tenure8`: `leader_tenure` 8, `epoch_length` 200, rotation from view
 0; nonce as above; accepted results carry `enter`). A client that ignores the tenure, the epoch clamp, or reports by
@@ -571,12 +647,12 @@ view fails at least one of them:
 | Entry | Content | Result |
 |---|---|---|
 | `accept_tc_rotated` | m = 1, `accept_tc`'s TC(40) under v_m 48 | accept, cert_view 40, enter VAT(40) = 48 (refused at tenure 1) |
-| `refuse_tc_rotated_bound` | the same TC under v_m 49 | refuse: `bound: enter 48 < 49` |
-| `refuse_qc_not_rotated` | m = 2, `accept_qc`'s QC(40) under v_m 48 | refuse: `bound: 40 + 1 < 48` (a QC is never rotated) |
+| `refuse_tc_rotated_bound` | the same TC under v_m 49 | refuse: `bound: enter 48 < 49` (check `bound`) |
+| `refuse_qc_not_rotated` | m = 2, `accept_qc`'s QC(40) under v_m 48 | refuse: `bound: 40 + 1 < 48` (a QC is never rotated) (check `bound`) |
 | `accept_tc_epoch_clamp` | m = 3, TC(200) ({0,2,3}, HighQC a view-199 QC) under v_m 201 | accept, enter 201 (the boundary, not the window start 208) |
-| `refuse_tc_epoch_clamp_bound` | the same under v_m 202 | refuse: `bound: 200 + 1 < 202` |
+| `refuse_tc_epoch_clamp_bound` | the same under v_m 202 | refuse: `bound: 200 + 1 < 202` (check `bound`) |
 | `accept_jc_mid_window` | m = 2, JC groups (43: {1}), (45: {3}) under v_m 43 | accept, cert_view 42, enter 43 (mid-window, not rounded) |
-| `refuse_jc_mid_window_bound` | the same under v_m 44 | refuse: `bound: 42 + 1 < 44` |
+| `refuse_jc_mid_window_bound` | the same under v_m 44 | refuse: `bound: 42 + 1 < 44` (check `bound`) |
 | `responder` | three cases, each with the held certificates, the current view (48), the expected choice, v_m, `floor_if_highest` = VAT(enter), the highest-view choice for contrast, and the signed report: `max_enter_is_not_max_view` (TC(40) enter 48 vs QC(41) enter 42: report TC(40)), `same_view_qc_and_tc` (QC(40) enter 41 vs TC(40) enter 48: report TC(40)), `enter_tie_goes_to_the_higher_view` (TC(40) and QC(47), both enter 48: report QC(47)) | each report accepted |
 
 The bound reason keeps the schema-3 text `bound: <cert.view> + 1 < <v_m>` whenever `enter(cert) = cert.view + 1`,
@@ -647,9 +723,18 @@ ProposalV2 preimage (296 bytes):
 | 232 | 32 | keccak256(qc_ssz(prepare_qc)), or 32 zero bytes when absent |
 | 264 | 32 | tx_root_hash |
 
-Follower order: decode (canonical); leader check; the proposer signature over the V2 preimage built from the
-**received** fields (one pairing); then the QC checks (justify: genesis, Vote, or Commit with `justify_changes_hash`;
-prepare_qc: Vote). A copy with any field replaced fails the signature and is refused as forged: it is not leader
+Follower order: decode (canonical; `pv2_decode`, also a kind 8 on a non-Profile-2 chain or a kind 1 on a Profile-2
+chain); leader check (`pv2_leader`); the proposer signature over the V2 preimage built from the **received** fields
+(one pairing; `pv2_signature`); then the QC checks (justify: genesis, Vote, or Commit with `justify_changes_hash`,
+`pv2_justify`; prepare_qc: Vote, `pv2_prepare_qc`).
+
+| Check id | Refused when |
+|---|---|
+| `pv2_decode` | the kind-8 message does not decode canonically, or the kind does not match the chain's profile |
+| `pv2_leader` | the proposer is not the view's leader |
+| `pv2_signature` | the proposer's signature fails over the V2 preimage built from the received fields |
+| `pv2_justify` | the justify is not the genesis QC and verifies in neither the Vote domain nor the Commit domain with `justify_changes_hash` |
+| `pv2_prepare_qc` | a present prepare_qc fails in the Vote domain | A copy with any field replaced fails the signature and is refused as forged: it is not leader
 equivocation, does not occupy the view's proposal slot and carries no adoption duty (its QC was never verified). Two
 copies that pass are equal in every signed field, so AM44 item 3's repeat rule holds trivially.
 

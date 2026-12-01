@@ -20,11 +20,15 @@ hand-assembled contracts from ONE derived EOA through ONE RPC, in nonce order, g
       a creation that runs out of gas in its constructor (210,000 gas under EIP-8037, status 0)
   G8  (one block) transfer to an existing account, a creating transfer, a zero-value transfer to a new address,
       value into MAIN, a creation (MAIN2), a MAIN SSTORE
---ladder sends the deployment size ladder instead (its own EOA from its own tag, after the three sets): creations of
-1, 5, 10, 11, 16, 24 KB, 24 KB+1 and 48 KB+1 (the EIP-170 / EIP-7907 limits + 1, both below Amsterdam's), 64 KB (the
-EIP-7954 limit) and 64 KB+1, plus 10 KB and 11 KB at exactly 2^24 gas and 11 KB at exactly its requirement and one
-less; each with the gas the EIP-8037 rules require (+5%) or the stated figure, a designed status and the exact gasUsed
-the rules give (checked offline against evm2 rev 66687c18). --ladder-plan prints that table offline.
+--ladder sends instead (after the three sets), each tx from its own fresh EOA (nonce 0, funded first from this run's
+EOA) through the --send-rpc list in turn (rs 1, gov5 0, n42-26 3, ...): the deployment size ladder in gov5's
+TestProfile1DeploySizeBoundary form (initcode PUSH3 n PUSH0 RETURN, runtime n zero bytes, max fee 2 gwei, tip 1 gwei):
+LC 1 KB, 5 KB, 10,827 and 10,828 bytes at 2^24 and 16 KB, 24 KB, 64 KB and 64 KB+1 at 200M; LX 11 KB at exactly its
+requirement and one less, 24 KB+1 and 48 KB+1 at 200M; then LT, a plain transfer with gas limit 1,000,000,000 through
+every RPC (each RPC's admission answer recorded, never included); then LP, five 64 KB creates at 200M from five fresh
+EOAs pending together, repeated (--pack-reps) until every client (--genesis/--client) led a block meanwhile; at most
+floor(block gas limit / 200M) of a group per block. Status, gasUsed, execution and state gas of every rung come from
+the EIP-8037 rules (the cost model asserts gov5's rows; checked against evm2 rev 66687c18). --ladder-plan prints them.
 The EOA is derived from --tag (keccak("n42-mxevm-eoa-<tag>")) and funded once from the genesis dev faucet
 (load_core's default key, the published qs test key). Nothing touches the testnet faucet key.
 
@@ -36,7 +40,8 @@ contract and child address, every touched slot, the expected storage/code/precom
 verdict. Prints one line "mx-evm-load: DESIGN OK|DESIGN FAIL ..." at the end; exit 0 only on DESIGN OK.
 
 usage: python3 -I mx-evm-load.py --rpc http://127.0.0.1:20141 --tag mxevm --manifest <dir>/evm-manifest.json
-       python3 -I mx-evm-load.py --ladder --rpc http://127.0.0.1:20141 --tag mxevm-ladder --manifest <dir>/evm-manifest-ladder.json
+       python3 -I mx-evm-load.py --ladder --rpc http://127.0.0.1:20141 --send-rpc http://127.0.0.1:20141 --send-rpc ... \
+           --genesis <genesis-ab.json> --tag mxevm-ladder --manifest <dir>/evm-manifest-ladder.json
        python3 -I mx-evm-load.py --ladder-plan --rpc - --tag - --manifest -
 """
 import argparse, hashlib, json, os, sys, time, urllib.request
@@ -349,112 +354,114 @@ CREATE_STATE = 120 * CPSB
 MAX_CODE_P1, MAX_INITCODE_P1 = 0x10000, 0x20000
 POOL_MAX_TX_BYTES = 128 * 1024      # reth DEFAULT_MAX_TX_INPUT_BYTES (encoded length), gov5 txMaxSize (wire size)
 RPC_TX_FEE_CAP = 10 ** 18           # reth / gov5 default rpc tx fee cap, 1 ETH
-LADDER_PREFIX = 11                  # PUSH3 n, DUP1, PUSH1 11, PUSH0, CODECOPY, PUSH0, RETURN
-# (label, runtime bytes, gas: "req" = the requirement plus 5% / >= 50,000, "exact" = the requirement, "exact-1" = one
-#  less, "cap" = 2^24, "as:<label>" = that rung's gas, group). Groups keep each block's sum of gas limits far under the 480M block gas limit in both EIP-8037 dimensions.
-LADDER = [("1KB", 1024, "req", "L1"), ("5KB", 5120, "req", "L1"), ("10KB", 10240, "req", "L1"),
-          ("10KB@2^24", 10240, "cap", "L1"), ("11KB", 11264, "req", "L1"), ("11KB@2^24", 11264, "cap", "L1"),
-          ("11KB exact", 11264, "exact", "L1"), ("11KB exact-1", 11264, "exact-1", "L1"), ("16KB", 16384, "req", "L1"),
-          ("24KB", 24576, "req", "L2"), ("24KB+1 (EIP-170 limit+1)", 24577, "req", "L2"),
-          ("48KB+1 (EIP-7907 limit+1)", 49153, "req", "L2"),
-          ("64KB (EIP-7954 limit)", MAX_CODE_P1, "req", "L3"),
-          ("64KB+1 (EIP-7954 limit+1)", MAX_CODE_P1 + 1, "as:64KB (EIP-7954 limit)", "L3")]
+BIG = 200_000_000
+GOV5_MAX_FEE, GOV5_TIP = 2 * 10 ** 9, 10 ** 9      # gov5 TestProfile1DeploySizeBoundary's transaction
+NEVER_GAS = 1_000_000_000           # LT: a plain transfer whose gas limit is over the 480M block: never includable
+# (label, runtime bytes, gas: a number, "exact" = the requirement, "exact-1" = one less; group)
+#   LC  the coordinator's rungs, first: gov5's TestProfile1DeploySizeBoundary rows plus 1 KB / 5 KB at 2^24
+#   LX  extra rungs: exact requirement and one less over 2^24, the EIP-170 / EIP-7907 limits + 1 (below Amsterdam's)
+LADDER = [("1KB@2^24", 1024, CAP_7825, "LC"), ("5KB@2^24", 5120, CAP_7825, "LC"),
+          ("10827@2^24", 10_827, CAP_7825, "LC"), ("10828@2^24", 10_828, CAP_7825, "LC"),
+          ("16KB@200M", 16_384, BIG, "LC"), ("24KB@200M", 24_576, BIG, "LC"),
+          ("64KB@200M (EIP-7954 limit)", MAX_CODE_P1, BIG, "LC"), ("64KB+1@200M (EIP-7954 limit+1)", MAX_CODE_P1 + 1, BIG, "LC"),
+          ("11KB exact", 11_264, "exact", "LX"), ("11KB exact-1", 11_264, "exact-1", "LX"),
+          ("24KB+1@200M (EIP-170 limit+1)", 24_577, BIG, "LX"), ("48KB+1@200M (EIP-7907 limit+1)", 49_153, BIG, "LX")]
+PACK_N, PACK_SIZE, PACK_GAS = 5, MAX_CODE_P1, BIG   # LP: five 64 KiB creates at 200M, pending together
+# gov5's rows (n, gas) -> (status, receipt gasUsed, execution gas, state gas); the cost model must give them exactly
+GOV5_ROWS = {(1, BIG): (1, 209_218, 24_384, 185_130),
+             (10_827, CAP_7825): (1, 16_776_276, 27_366, 16_748_910), (10_828, CAP_7825): (0, CAP_7825, CAP_7825, 0),
+             (16_384, BIG): (1, 25_280_319, 29_199, 25_251_120), (24_576, BIG): (1, 37_817_023, 32_143, 37_784_880),
+             (65_536, BIG): (1, 100_504_383, 50_703, 100_453_680), (65_537, BIG): (0, CAP_7825, CAP_7825, 0)}
 
 
-def ladder_runtime(n, label):
-    """n deterministic bytes, distinct per rung: STOP, then a keccak stream (never starts with 0xEF)."""
-    out, ctr = bytearray(b"\x00"), 0
-    while len(out) < n:
-        out += keccak(b"mxevm-ladder-%s-%d-%d" % (label.encode(), n, ctr)); ctr += 1
-    return bytes(out[:n])
+def ladder_initcode(n):
+    """gov5's initcode: PUSH3 n, PUSH0, RETURN -- the runtime is n zero bytes of fresh memory."""
+    return b"\x62" + n.to_bytes(3, "big") + b"\x5f\xf3"
 
 
-def ladder_initcode(rt):
-    pre = asm([b"\x62" + len(rt).to_bytes(3, "big"), "DUP1", b"\x60" + bytes([LADDER_PREFIX]), 0, "CODECOPY", 0, "RETURN"])
-    assert len(pre) == LADDER_PREFIX
-    return pre + rt
-
-
-def ladder_cost(init, n):
-    """Gas of a creation tx deploying n bytes with ladder_initcode (Amsterdam, EIP-8037/2780/7976/7954)."""
+def ladder_cost(n):
+    """Gas of gov5's creation tx deploying n zero bytes (Amsterdam: EIP-8037/2780/7976/7954)."""
+    init = ladder_initcode(n)
     words = lambda x: (x + 31) // 32
     zero = init.count(0); nz = len(init) - zero
     intrinsic = 12_000 + 12_000 + 4 * zero + 16 * nz + 2 * words(len(init))
     floor = 24_000 + 64 * len(init)
     W = words(n)
-    # PUSH3 3, DUP1 3, PUSH1 3, PUSH0 2, CODECOPY 3 + 3/word + memory 3W + W^2/512, PUSH0 2, RETURN 0; keccak 6/word
-    run = 3 + 3 + 3 + 2 + 3 + 3 * W + 3 * W + W * W // 512 + 2
-    regular = intrinsic + run + (6 * W if n <= MAX_CODE_P1 else 0)
+    run = 3 + 2 + 3 * W + W * W // 512           # PUSH3, PUSH0, RETURN's memory expansion
+    regular = intrinsic + run + (6 * W if n <= MAX_CODE_P1 else 0)   # + the code deposit's keccak
     state = CREATE_STATE + (CPSB * n if n <= MAX_CODE_P1 else 0)
     return {"intrinsic": intrinsic, "floor": floor, "regular": regular, "state": state,
             "total": max(regular + state, floor)}
 
 
+def ladder_outcome(n, gas):
+    """(status, receipt gasUsed, execution gas, state gas, why) under the reservoir model: the regular budget is
+    min(gas, 2^24) - intrinsic, the rest of gas is the reservoir; state gas is paid from the reservoir first and
+    spills into the regular budget. A failed creation burns the regular budget and rolls the state gas back."""
+    c = ladder_cost(n)
+    reservoir = max(gas - CAP_7825, 0)
+    spill = max(c["state"] - reservoir, 0)
+    fail = (f"{n} > {MAX_CODE_P1} (EIP-7954): CreateContractSizeLimit" if n > MAX_CODE_P1
+            else f"regular {c['regular']} + spilled state {spill} > {min(gas, CAP_7825)}"
+            if c["regular"] + spill > min(gas, CAP_7825) else None)
+    if fail:
+        u = min(gas, CAP_7825)
+        return 0, u, u, 0, fail + "; the regular budget is burned, the state gas rolled back"
+    why = (f"reservoir {reservoir} pays state gas first, {spill} spills" if gas > CAP_7825
+           else f"state {c['state']} spills into the regular budget, margin {gas - c['regular'] - c['state']}")
+    return 1, c["total"], max(c["regular"], c["floor"]), c["state"], why
+
+
 def ladder_plan():
-    """Every rung with its initcode, gas limit, designed outcome and the gasUsed the rules give."""
-    rungs, by = [], {}
+    """Every rung with its initcode, gas limit, designed outcome and the gas figures the rules give."""
+    rungs = []
     for label, n, gmode, group in LADDER:
-        rt = ladder_runtime(n, label); init = ladder_initcode(rt); c = ladder_cost(init, n)
-        if gmode == "req":
-            gas = -(-(c["total"] + max(c["total"] // 20, 50_000)) // 1000) * 1000
-        elif gmode == "exact":
+        c = ladder_cost(n)
+        if gmode == "exact":
             gas = c["total"]
         elif gmode == "exact-1":
             gas = c["total"] - 1
-        elif gmode == "cap":
-            gas = CAP_7825
         else:
-            gas = by[gmode[3:]]["gas"]
-        if n > MAX_CODE_P1:
-            st, why, used = 0, f"{n} > {MAX_CODE_P1} (EIP-7954): CreateContractSizeLimit, regular budget burned", min(gas, CAP_7825)
-        elif c["regular"] > CAP_7825:
-            st, why, used = 0, "regular gas over 2^24", min(gas, CAP_7825)
-        elif c["total"] > gas:
-            st, why, used = 0, (f"state gas {c['state']} + regular {c['regular']} > tx gas {gas}: code deposit out of gas "
-                                f"(state rolled back)"), min(gas, CAP_7825)
-        else:
-            st, used = 1, c["total"]
-            why = (f"tx gas over 2^24: reservoir {gas - CAP_7825} pays state gas first, the rest of {c['state']} spills"
-                   if gas > CAP_7825
-                   else f"fits under 2^24 whole ({c['total']}, margin {CAP_7825 - c['total']})" if gmode == "cap"
-                   else f"under 2^24, state {c['state']} spills into the regular budget")
-        r = {"label": label, "size": n, "group": group, "gas": gas, "gas_mode": gmode, "initcode_len": len(init),
-             "expect_status": st, "expect_refused": None, "why": why, "expect_gasUsed": used, "cost": c,
-             "runtime_keccak": "0x" + keccak(rt).hex(), "_rt": rt, "_init": init}
-        rungs.append(r); by[label] = r
+            gas = gmode
+        st, used, ex, sg, why = ladder_outcome(n, gas)
+        rungs.append({"label": label, "size": n, "group": group, "gas": gas, "gas_mode": str(gmode),
+                      "initcode_len": 6, "expect_status": st, "expect_refused": None, "why": why,
+                      "expect_gasUsed": used, "expect_exec": ex, "expect_state": sg, "cost": c,
+                      "runtime_keccak": "0x" + keccak(bytes(n)).hex() if st == 1 else None, "_init": ladder_initcode(n)})
     return rungs
 
 
 def ladder_selftest():
+    for (n, gas), want in GOV5_ROWS.items():
+        got = ladder_outcome(n, gas)[:4]
+        assert got == want, f"cost model {n} B at {gas}: {got}, gov5 {want}"
+    assert ladder_outcome(2, BIG)[3] - ladder_outcome(1, BIG)[3] == 1530 and ladder_outcome(1, BIG)[3] - 1530 == 183_600
     rungs = ladder_plan()
     for r in rungs:
-        rt, init = r["_rt"], r["_init"]
-        assert len(rt) == r["size"] and rt[0] == 0x00 and init[LADDER_PREFIX:] == rt
-        assert init[0] == 0x62 and int.from_bytes(init[1:4], "big") == len(rt) and init[4] == 0x80
-        assert init[5:7] == bytes([0x60, LADDER_PREFIX]) and init[7:11] == bytes([0x5f, 0x39, 0x5f, 0xf3])
-        assert len(init) <= MAX_INITCODE_P1 and r["gas"] <= TX_TOTAL_CAP and r["expect_refused"] is None
-        assert len(init) + 200 < POOL_MAX_TX_BYTES, f"{r['label']}: tx over the pool's 128 KiB"
+        init = r["_init"]
+        assert init[0] == 0x62 and int.from_bytes(init[1:4], "big") == r["size"] and init[4:] == b"\x5f\xf3"
+        assert r["gas"] <= TX_TOTAL_CAP and r["gas"] * GOV5_MAX_FEE <= RPC_TX_FEE_CAP
     by = {r["label"]: r for r in rungs}
-    # The boundary the 2^24 rungs pin: 10 KiB fits under the EIP-7825 cap as a whole, 11 KiB cannot (state alone).
-    assert by["10KB@2^24"]["cost"]["total"] + 100_000 < CAP_7825 and by["10KB@2^24"]["expect_status"] == 1
-    assert by["11KB@2^24"]["cost"]["state"] > CAP_7825 and by["11KB@2^24"]["expect_status"] == 0
-    assert by["11KB"]["gas"] > CAP_7825 and by["11KB"]["expect_status"] == 1
+    assert [r["group"] for r in rungs[:8]] == ["LC"] * 8, "the coordinator's rungs come first"
+    assert by["10827@2^24"]["expect_status"] == 1 and by["10828@2^24"]["expect_status"] == 0
     assert by["11KB exact"]["expect_status"] == 1 and by["11KB exact-1"]["expect_status"] == 0
-    assert by["64KB+1 (EIP-7954 limit+1)"]["expect_status"] == 0 and by["64KB (EIP-7954 limit)"]["expect_status"] == 1
-    for g in ("L1", "L2", "L3"):
-        assert sum(r["gas"] for r in rungs if r["group"] == g) < 250_000_000, g
-    # the documented figure: a 1,692-byte deposit is 2.59M of state gas
+    assert by["24KB+1@200M (EIP-170 limit+1)"]["expect_status"] == 1 and by["48KB+1@200M (EIP-7907 limit+1)"]["expect_status"] == 1
+    assert ladder_outcome(PACK_SIZE, PACK_GAS)[:4] == GOV5_ROWS[(65_536, BIG)]
     assert CPSB * 1692 == 2_588_760
-    assert len({r["runtime_keccak"] for r in rungs}) == len(rungs)
     return rungs
 
 
 def ladder_table(rungs):
-    yield f"{'rung':28} {'bytes':>6} {'gas limit':>11} {'regular':>9} {'state':>11} {'gasUsed(rules)':>14}  designed"
+    yield f"{'rung':32} {'bytes':>6} {'gas limit':>11} {'exec':>9} {'state':>11} {'gasUsed':>11}  designed"
     for r in rungs:
-        c = r["cost"]
-        yield (f"{r['label']:28} {r['size']:6d} {r['gas']:11d} {c['regular']:9d} {c['state']:11d} "
-               f"{r['expect_gasUsed']:14d}  status {r['expect_status']}: {r['why']}")
+        yield (f"{r['group']} {r['label']:29} {r['size']:6d} {r['gas']:11d} {r['expect_exec']:9d} {r['expect_state']:11d} "
+               f"{r['expect_gasUsed']:11d}  status {r['expect_status']}: {r['why']}")
+    st, used, ex, sg, _ = ladder_outcome(PACK_SIZE, PACK_GAS)
+    yield (f"LP {PACK_N} x {PACK_SIZE} B at {PACK_GAS} from {PACK_N} fresh EOAs, pending together: each status {st}, "
+           f"gasUsed {used}, exec {ex}, state {sg}; at most floor(block gas limit / {PACK_GAS}) per block (the deferred-"
+           f"execution includability rule: the block's gas limits summed), so two on a 480M block, the fifth later")
+    yield (f"LT a plain transfer with gas limit {NEVER_GAS} through every RPC in turn (one fresh EOA each): over the "
+           f"block gas limit, never includable; each RPC's admission answer recorded")
 
 
 def selftest():
@@ -503,70 +510,167 @@ def sign_tx(priv, cid, nonce, tip, max_fee, gas, to, value, data):
 
 
 def run_ladder(a, ch, M, plan, eoa_k, eoa, nonce):
-    """Groups L1-L3 of the deployment size ladder, each from one block's head, in nonce order through ONE RPC."""
+    """The ladder (LC, then LX), the packing group LP (repeated until every client led a block while one was
+    pending) and the never-includable transfer LT. Every tx comes from its own fresh EOA at nonce 0 (funded first
+    from this run's EOA), so pool admission and packing do not depend on another tx's nonce, and goes through the
+    --send-rpc list in turn (rs 1, gov5 0, n42-26 3, ...) so every client's pool admission is exercised."""
     hx = lc.hexa
-    bgl = int(ch.call("eth_getBlockByNumber", ["latest", False])["gasLimit"], 16)
-    M["ladder"] = []
-    for g in ("L1", "L2", "L3"):
+    sends = a.send_rpc or [a.rpc]
+    chs = {u: (ch if u == a.rpc else Chain(u, a.gas)) for u in sends}
+    latest = ch.call("eth_getBlockByNumber", ["latest", False])
+    bgl, base = int(latest["gasLimit"], 16), int(latest.get("baseFeePerGas", "0x0"), 16)
+    clients, vals = {}, []
+    if a.genesis:
+        vals = [v["address"].lower() for v in json.load(open(a.genesis))["config"]["hotstuff"]["validators"]]
+        clients = {int(k): v for k, v in (x.split(":") for x in a.client.split(","))}
+
+    def fee_for(gas):
+        """gov5's fees (2 gwei / 1 gwei) unless the base fee needs more; never over 0.9 ETH upfront."""
+        fee = max(GOV5_MAX_FEE, 2 * base + GOV5_TIP)
+        return min(fee, RPC_TX_FEE_CAP * 9 // 10 // gas), GOV5_TIP
+
+    kid = iter(range(10 ** 6))
+    def fresh():
+        k = lc.derived_key(f"n42-mxevm-ladder-{a.tag}-", next(kid)); return k, lc.address_of(k)
+
+    rungs = [dict(r, _k=fresh()) for r in plan]
+    reps = [[fresh() for _ in range(PACK_N)] for _ in range(a.pack_reps)]
+    never = [fresh() for _ in sends]
+    # ---- fund every fresh EOA from this run's EOA (nonce order, one RPC), upfront gas x fee twice over
+    need = [(r["_k"][1], 2 * r["gas"] * fee_for(r["gas"])[0]) for r in rungs]
+    need += [(e[1], 2 * PACK_GAS * fee_for(PACK_GAS)[0]) for rep in reps for e in rep]
+    need += [(e[1], 3 * 10 ** 18) for e in never]
+    for to, v in need:
+        raw, h = sign_tx(eoa_k, ch.cid, nonce, a.tip, ch.max_fee(a.tip), 250_000, to, v, b"")
+        ch.call("eth_sendRawTransaction", [hx(raw)])
+        M["txs"].append({"group": "LF", "name": f"fund {hx(to)}", "hash": hx(h), "nonce": nonce, "kind": "call",
+                         "to": hx(to), "value": v, "gas": 250_000, "expect_status": 1})
+        nonce += 1
+    settle_txs(ch, M, "LF", a.wait)
+    M.update(ladder=[], pack=[], never=[], send_rpcs=sends, block_gas_limit=bgl, base_fee_at_start=base)
+
+    def submit(group, name, k_eoa, gas, to, data, expect, i, extra):
+        k, ad = k_eoa
+        u = sends[i % len(sends)]
+        fee, tip = fee_for(gas)
+        raw, h = sign_tx(k, ch.cid, 0, tip, fee, gas, to, 0, data)
+        e = dict(extra, eoa=hx(ad), rpc=u, max_fee=fee, tx_bytes=len(raw), hash=hx(h), refused=None)
+        try:
+            chs[u].call("eth_sendRawTransaction", [hx(raw)])
+        except lc.RPCError as ex:
+            e["refused"] = str(ex)[:300]
+        if e["refused"] is None and expect is not None:
+            M["txs"].append(dict({"group": group, "name": name, "hash": hx(h), "nonce": 0, "kind": "create" if to is None
+                                  else "call", "to": hx(to) if to else None, "value": 0, "gas": gas, "expect_status": expect},
+                                 **{k_: extra[k_] for k_ in ("expect_exec", "expect_state", "expect_gasUsed") if k_ in extra}))
+        return e
+
+    # ---- LC then LX: each rung through the next RPC in turn
+    i = 0
+    for g in ("LC", "LX"):
         ch.wait_new_head()
-        for r in [x for x in plan if x["group"] == g]:
+        for r in [x for x in rungs if x["group"] == g]:
             e = {k: v for k, v in r.items() if not k.startswith("_")}
-            e.update(address=hx(create_addr(eoa, nonce)), nonce=nonce, runtime=hx(r["_rt"]), refused=None, hash=None)
-            fee = ch.max_fee(a.tip)
-            if fee * r["gas"] > RPC_TX_FEE_CAP * 9 // 10:      # stay under the 1 ETH rpc tx fee cap of every client
-                fee = RPC_TX_FEE_CAP * 9 // 10 // r["gas"]
-            e["max_fee"] = fee
-            pre = [] if r["gas"] <= bgl else [f"gas {r['gas']} > block gas limit {bgl}"]
-            if pre:
-                e["refused"] = "not sent: " + "; ".join(pre)
-            else:
-                raw, h = sign_tx(eoa_k, ch.cid, nonce, min(a.tip, fee), fee, r["gas"], None, 0, r["_init"])
-                e["tx_bytes"] = len(raw)
-                try:
-                    ch.call("eth_sendRawTransaction", [hx(raw)])
-                except lc.RPCError as ex:
-                    e["refused"] = str(ex)[:300]
+            e["address"] = hx(create_addr(r["_k"][1], 0))
+            e = submit(g, f"ladder {r['label']}", r["_k"], r["gas"], None, r["_init"], r["expect_status"], i, e); i += 1
             if e["refused"] is None:
-                e["hash"] = hx(h)
-                M["txs"].append({"group": g, "name": f"ladder {r['label']}", "hash": hx(h), "nonce": nonce, "kind": "create",
-                                 "to": None, "value": 0, "gas": r["gas"], "expect_status": r["expect_status"]})
                 M["contracts"][f"ladder {r['label']}"] = e["address"]
-                nonce += 1                                   # a refused tx takes no nonce
             M["ladder"].append(e)
         settle_txs(ch, M, g, a.wait)
+
+    # ---- LT: the never-includable transfer, one per RPC (admission answers compared, never included)
+    for j, (k_eoa, u) in enumerate(zip(never, sends)):
+        to = lc.derived_addr(f"n42-mxevm-never-{a.tag}-", j)
+        e = submit("LT", f"never {j}", k_eoa, NEVER_GAS, to, b"", None, j, {"gas": NEVER_GAS, "to": hx(to)})
+        e["admitted"] = e["refused"] is None
+        M["never"].append(e)
+        M["addresses"][f"never-eoa {j}"] = e["eoa"]
+
+    # ---- LP: five 64 KiB creates at 200M pending together, repeated until every client led a block meanwhile
+    per_block = bgl // PACK_GAS
+    covered = {}
+    st, used, ex, sg, _ = ladder_outcome(PACK_SIZE, PACK_GAS)
+    init = ladder_initcode(PACK_SIZE)
+    for rep, eoas in enumerate(reps):
+        ch.wait_new_head()
+        h0, grp = ch.head(), f"LP{rep}"
+        group = {"rep": rep, "head_at_submit": h0, "txs": [], "time_submit": time.time()}
+        for j, k_eoa in enumerate(eoas):
+            e = submit(grp, f"pack {rep}.{j}", k_eoa, PACK_GAS, None, init, st, rep + j,
+                       {"expect_exec": ex, "expect_state": sg, "expect_gasUsed": used, "gas": PACK_GAS,
+                        "address": hx(create_addr(k_eoa[1], 0))})
+            group["txs"].append(e)
+            if e["refused"] is None:
+                M["contracts"][f"pack {rep}.{j}"] = e["address"]
+        bl = settle_txs(ch, M, grp, a.wait)
+        by_hash = {t["hash"]: t for t in M["txs"] if t["group"] == grp}
+        blocks = [by_hash[e["hash"]]["block"] if e["hash"] in by_hash else None for e in group["txs"]]
+        group.update(blocks=blocks, time_settled=time.time(), first_block=min(bl), last_block=max(bl))
+        leaders = {}
+        for bn in range(h0 + 1, max(bl) + 1):
+            mn = ch.call("eth_getBlockByNumber", [hex(bn), False])["miner"].lower()
+            m_ = vals.index(mn) if mn in vals else -1
+            leaders[bn] = [m_, clients.get(m_, "?")]
+            covered.setdefault(clients.get(m_, "?"), set()).add(bn)
+        group["leaders"] = leaders
+        counts = {b_: blocks.count(b_) for b_ in set(blocks) if b_ is not None}
+        group["per_block"] = counts
+        M["pack"].append(group)
+        ok = (all(e["refused"] is None for e in group["txs"]) and None not in blocks and max(counts.values()) <= per_block
+              and len(counts) >= -(-PACK_N // per_block)
+              and all(by_hash[e["hash"]]["status"] == st and by_hash[e["hash"]]["gasUsed"] == used for e in group["txs"]))
+        M["design"].append([f"pack {rep}: {PACK_N} x {PACK_SIZE} B at {PACK_GAS} submitted at head {h0}: per block "
+                            f"{dict(sorted(counts.items()))} (at most {per_block}), every status {st} gasUsed {used}; "
+                            f"leaders {sorted(set(c for _, c in leaders.values()))}", ok, sorted(counts)])
+        print(f"  pack {rep}: blocks {blocks} leaders {leaders}", flush=True)
+        if clients and set(clients.values()) <= set(covered):
+            break
+    miss = sorted(set(clients.values()) - set(covered))
+    M["pack_coverage"] = {c: sorted(b_) for c, b_ in covered.items()}
+    M["design"].append([f"pack coverage: blocks led while a group was pending, by client {M['pack_coverage']}"
+                        + (f"; MISSING {miss}" if miss else ""), not miss, None])
+
+    # ---- verdicts
     by_hash = {t["hash"]: t for t in M["txs"]}
     for e in M["ladder"]:
         t = by_hash.get(e["hash"]) or {}
         e.update(status=t.get("status"), gasUsed=t.get("gasUsed"), block=t.get("block"))
         if e["refused"] is not None:
-            M["design"].append([f"ladder {e['label']}: refused at the RPC ({e['refused']}), designed "
-                                f"{'refusal' if e['expect_refused'] else 'status %d' % e['expect_status']}",
-                                bool(e["expect_refused"]), None])
+            M["design"].append([f"ladder {e['label']}: refused at {e['rpc']} ({e['refused']}), designed status "
+                                f"{e['expect_status']}", False, None])
             continue
         code = ch.call("eth_getCode", [e["address"], "latest"]).lower()
-        want = e["runtime"].lower() if e["expect_status"] == 1 else "0x"
+        want = "0x" + "00" * e["size"] if e["expect_status"] == 1 else "0x"
         e["code_present"] = code != "0x"
-        e["code_keccak"] = hx(keccak(bytes.fromhex(code[2:]))) if code != "0x" else None
-        M["design"].append([f"ladder {e['label']}: {e['size']} B, gas {e['gas']}: status {e['status']} (designed "
-                            f"{e['expect_status']}), gasUsed {e['gasUsed']} (rules {e['expect_gasUsed']}), code "
-                            f"{'present' if e['code_present'] else 'empty'} (designed {'present' if want != '0x' else 'empty'}"
-                            f"{', keccak ' + ('matches' if e['code_keccak'] == e['runtime_keccak'] else 'DIFFERS') if e['code_present'] else ''})",
+        M["design"].append([f"ladder {e['label']}: {e['size']} B, gas {e['gas']} via {e['rpc']}: status {e['status']} "
+                            f"(designed {e['expect_status']}), gasUsed {e['gasUsed']} (rules {e['expect_gasUsed']}), code "
+                            f"{'present' if e['code_present'] else 'empty'} (designed {'present' if want != '0x' else 'empty'})",
                             e["status"] == e["expect_status"] and e["gasUsed"] == e["expect_gasUsed"] and code == want,
                             e["block"]])
+    for e in M["never"]:
+        r_ = ch.call("eth_getTransactionReceipt", [e["hash"]])
+        n_ = int(ch.call("eth_getTransactionCount", [e["eoa"], "latest"]), 16)
+        e.update(included=r_ is not None, nonce_after=n_)
+        M["design"].append([f"never {e['to']} via {e['rpc']}: {'admitted' if e['admitted'] else 'refused: ' + e['refused']}; "
+                            f"{'INCLUDED' if r_ else 'not included'}, nonce {n_}", r_ is None and n_ == 0, None])
+    answers = sorted({("admitted" if e["admitted"] else e["refused"][:80]) for e in M["never"]})
+    if len(answers) > 1:
+        print(f"  FINDING: the RPCs answer the {NEVER_GAS}-gas transfer differently: "
+              + "; ".join(f"{e['rpc']} {'admitted' if e['admitted'] else e['refused'][:80]}" for e in M["never"]), flush=True)
     for t in M["txs"]:
-        M["design"].append([f"{t['group']} {t['name']}: status {t['status']} (designed {t['expect_status']})",
-                            t["status"] == t["expect_status"], t["block"]])
+        if t["group"] == "LF":
+            M["design"].append([f"LF {t['name']}: status {t['status']}", t["status"] == 1, t["block"]])
     M["addresses"]["EOA"] = hx(eoa)
     blocks = [t["block"] for t in M["txs"]] or [ch.head()]
     M["first_block"], M["last_block"] = min(blocks), max(blocks)
     bad = [d for d in M["design"] if not d[1]]
     json.dump(M, open(a.manifest + ".tmp", "w"), indent=1); os.replace(a.manifest + ".tmp", a.manifest)
     for d in M["design"]:
-        if d[0].startswith("ladder "):
+        if not d[0].startswith("LF "):
             print(f"  {'ok  ' if d[1] else 'BAD '}{d[0]} block {d[2]}")
-    print(f"mx-evm-load: {'DESIGN OK' if not bad else 'DESIGN FAIL'} ladder {len(M['ladder'])} rungs "
-          f"({len(M['txs'])} sent), blocks {M['first_block']}..{M['last_block']}, {len(M['design']) - len(bad)}/"
-          f"{len(M['design'])} design checks; manifest {a.manifest}")
+    print(f"mx-evm-load: {'DESIGN OK' if not bad else 'DESIGN FAIL'} ladder {len(M['ladder'])} rungs, "
+          f"{len(M['pack'])} packing groups, {len(M['never'])} never-includable; blocks {M['first_block']}..{M['last_block']}, "
+          f"{len(M['design']) - len(bad)}/{len(M['design'])} design checks; manifest {a.manifest}")
     sys.exit(0 if not bad else 1)
 
 
@@ -599,7 +703,12 @@ def main():
     ap.add_argument("--fund-wei", type=int, default=50 * 10 ** 18)
     ap.add_argument("--wait", type=float, default=180, help="seconds to wait for a group's receipts")
     ap.add_argument("--ladder", action="store_true",
-                    help="send the deployment size ladder (groups L1-L3) instead of the 47-tx set (G1-G8)")
+                    help="send the deployment size ladder (LC, LX), the packing group (LP) and the never-includable "
+                         "transfer (LT) instead of the 47-tx set (G1-G8)")
+    ap.add_argument("--send-rpc", action="append", help="--ladder: the RPCs the txs go through in turn (default --rpc)")
+    ap.add_argument("--genesis", help="--ladder: maps each block's miner to its member (packing coverage)")
+    ap.add_argument("--client", default="0:gov5,1:rs,2:rs,3:n42-26,4:n42-26")
+    ap.add_argument("--pack-reps", type=int, default=6, help="--ladder: at most this many packing groups")
     ap.add_argument("--ladder-plan", action="store_true", help="print the ladder's design offline and exit")
     a = ap.parse_args()
     selftest()
@@ -625,8 +734,10 @@ def main():
         M["expect_storage"].setdefault(hx(a_), {})[hex(s)] = hex(v); slots(a_, s)
 
     if plan:
-        # the funding covers every rung's upfront gas at three times today's fee (unused gas is refunded)
-        a.fund_wei = max(a.fund_wei, 3 * sum(r["gas"] for r in plan) * ch.max_fee(a.tip))
+        # every fresh EOA's funding (twice its upfront gas at up to 5 gwei, 3 ETH for each never-includable one)
+        n_send = len(a.send_rpc or [a.rpc])
+        a.fund_wei = max(a.fund_wei, 2 * (sum(r["gas"] for r in plan) + PACK_N * PACK_GAS * a.pack_reps) * 5 * 10 ** 9
+                         + 3 * 10 ** 18 * n_send + 10 ** 18)
     # ---- funding (one tx from the dev faucet, its pending nonce)
     if int(ch.call("eth_getBalance", [hx(eoa), "latest"]), 16) < a.fund_wei // 2:
         for attempt in range(5):

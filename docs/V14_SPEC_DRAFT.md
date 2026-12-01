@@ -5,38 +5,63 @@
 Nothing here is normative until adopted. No client implements it.**
 Base: main `a328a0100`. Clients: gov5 (Go), n42-26 and n42-rs (Rust).
 
+Review log:
+- n42-58 rulings, round 1: AM43 erratum; Profile-2 refusal proven by test per client; ProposalV2's epoch slot tied
+  to AM40; NewView TC and Timeout HighQC are non-issues; gossip outcome for failed QCs; TC accepted in V14-1.
+- n42-26 review (its branch `test/v14-draft-vectors` `8e4f285`, against schema 0 of the vectors): vectors matched its
+  codec and BLS; full bytes for the refusals; MUST/SHOULD gossip wording; vote-floor knob name.
+- gov5 review of `504b3eb96` (gov5 branch `review/v14-spec-draft`, `c3c9c71d..7657f717`): vectors matched byte for
+  byte; 14 points, each resolved below or listed under "Open for n42-58".
+- n42-58 rulings, round 2 (on gov5 points 1-4): genesis QC is a valid certificate; canonical encoding is a MUST;
+  changes_hash is always explicit; gossip MUST never act, SHOULD Reject, Ignore plus out-of-band penalty allowed.
+
+**The vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
+acceptance rule changed, and ProposalV2 gained a field. The V14-3 vectors and the justify QCs of V14-2 are
+byte-identical to schema 0. gov5 and n42-26 need to re-check V14-1 and V14-2.
+
 Scope: three of the items under "DEFERRED to v1.4" in `docs/MIXED_PRODUCTION_STATUS.md` (lines 850-866):
 
 | # | Item | Source | Wire change | Activation |
 |---|---|---|---|---|
-| V14-1 | Signed view report for a journal-less validator (AM43's "nonce-signed status extension", vector V14) | STATUS 853, 863-866; STANDARD AM43 rule 1 | new req/resp protocol, new signing phase 7 | per peer (no fork) |
-| V14-2 | The proposer signs the justify (AM44 item 3's residual) | STATUS 860-862; STANDARD AM44 item 3 | none in the codec; new signing phase 6 | Profile 2 only |
+| V14-1 | Signed view report for a journal-less validator (AM43's "nonce-signed status extension", vector V14) | STATUS 853, 863-866; STANDARD AM43 rule 1 | new req/resp protocol, signing phase 7 | per peer (no fork) |
+| V14-2 | The proposer signs the justify (AM44 item 3's residual) | STATUS 860-862; STANDARD AM44 item 3 | message kind 8, signing phase 6 | Profile 2 only |
 | V14-3 | Cache failed aggregate checks (junk QCs above the lock) | STATUS 860-862; STANDARD AM44 item 2 | none | local rule |
 
-Conventions (all from the code as it is today, checked on both sides):
+Conventions (from the code as it is today, checked in gov5 and n42-rs):
 - `base(phase, view)` is the 56-byte H2-v4 domain: `"N42H2V4"` ‖ phase (u8) ‖ chain_id (u64 LE) ‖
   genesis_hash (32) ‖ view (u64 LE). n42-rs `crates/n42/h2-primitives/src/consensus/h2_v4.rs`, gov5
   `internal/consensus/hotstuff/interop_v4.go` (`h2V4Base`). Phases in use: 1 Proposal, 2 Vote, 3 Commit,
   4 Timeout, 5 NewView. This draft takes **6 = ProposalV2** and **7 = ViewReport**.
 - Signatures are BLS12-381 min-pk, gov5's POP ciphersuite (`BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`).
 - `qc_ssz(q)` is gov5's QC encoding (`encode_h2_qc`: view u64 LE ‖ u32-LE-prefixed block hash ‖ u32-LE-prefixed
-  aggregate ‖ u32-LE-prefixed bitmap; bitmap = u16 LE count ‖ LSB-first bits). `keccak256` as in AM39.
+  aggregate ‖ u32-LE-prefixed bitmap; bitmap = u16 LE count ‖ LSB-first bits, padding bits zero). `tc_ssz(t)` is
+  the TC codec of `NewView.timeout_certificate`: view u64 LE ‖ u32-LE-prefixed aggregate, bitmap and `qc_ssz`
+  of the HighQC. `keccak256` as in AM39.
+- **QC domains.** A QC's aggregate is over `base(2, view) ‖ block_hash` (Vote domain, a Round-1 / Prepare QC) or
+  `base(3, view) ‖ block_hash ‖ changes_hash` (Commit domain). The **genesis QC** is the canonical constant
+  view 0, zero block hash, empty aggregate, empty bitmap (n42-rs `wire_bridge::is_genesis_qc`); it has no
+  aggregate and is valid by definition wherever an embedded QC may be genesis. An **embedded QC** (a TC's HighQC,
+  a proposal's justify) is admissible in the Vote domain or in the Commit domain with an explicitly carried
+  changes_hash (zero on Profile 1), as gov5 does today; it is refused only after **every** admissible domain
+  failed. `prepare_qc` is a Prepare QC: Vote domain only.
+- **Canonical encoding (MUST, n42-58 round 2).** Every certificate a node hashes, caches or signs over is decoded
+  and re-encoded with the codec and byte-compared; a non-canonical one (trailing bytes, a set padding bit, a
+  bitmap whose count differs from the set size, the in-memory `[0, 0]` genesis bitmap) is refused. Every digest in
+  this draft (`keccak256(cert)`, the V14-3 key) relies on it.
 
 ## Test vectors and how to regenerate them
 
-All bytes below come from running code: the real codec (`n42-h2-wire`) and blst (`n42-h2-primitives`). Nothing
-was written by hand.
+All bytes below come from running code: the real codec (`n42-h2-wire`: `encode_h2_qc`, `decode_h2_qc`,
+`encode_message`) and blst (`n42-h2-primitives`). The generator also contains reference code for the draft's new
+encoders, the view-report decoder and the requester's acceptance check, so every accept/refuse result in the JSON
+is computed by running that check, with the reason it gives.
 
 ```bash
 cargo run -p n42-h2-wire --example v14_vectors > crates/n42/h2-wire/testdata/v14_draft_vectors.json
 ```
 
-Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Full output (every preimage, signature, QC encoding and
-accept/refuse flag): `crates/n42/h2-wire/testdata/v14_draft_vectors.json`. The output is deterministic (BLS
-signing is deterministic; keys come from a fixed seed). The tables quote the values a second implementation
-checks first; the JSON holds the rest.
-
-Common inputs:
+Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-wire/testdata/v14_draft_vectors.json`
+(deterministic: BLS signing is deterministic and the keys come from a fixed seed).
 
 | Field | Value |
 |---|---|
@@ -48,8 +73,7 @@ Common inputs:
 | pk_2 | `0xa47239a60761d412b8460f9d89844c13d6f7d2f82b8c0cb7d1b88f5d9cea2b54f3632c161e02a72724d33c6cbba750d9` |
 | pk_3 | `0xa5c6ff24692dca568678e9cb085db94e48e9a5675e90fbd6ca1ce4c512e382b71d3f0587cc5f42233465d43842bde72f` |
 | set_id | `keccak256(pk_0 ‖ pk_1 ‖ pk_2 ‖ pk_3)` = `0xf0eb63ab4c4bf69bece3681c0cded421a967409676fbd4d8bfd66d818587e787` |
-
-All QCs in the vectors are Round-1 QCs (aggregate over `vote_signing_message` = `base(2, view) ‖ block_hash`).
+| size caps (4096 validators, computed) | QC 662 bytes, TC 1,292 bytes, view-report body 1,438 bytes (`size_caps_4096_validators`) |
 
 ---
 
@@ -59,158 +83,158 @@ All QCs in the vectors are Round-1 QCs (aggregate over `vote_signing_message` = 
 
 AM43 (STANDARD "## Amendment AM43", rule 1) has a validator that starts without its consensus journal take a vote
 floor `W0 + 2`, where W0 is the highest certificate view reported by at least 2f+1 other members, but only from
-replies that are signed over a fresh nonce: a gossiped or pushed message cannot tell "m says this now" from "m
-forwarded its own old message" (AM43, "Why a nonce"). The extension was deferred (STATUS 853), so v1.3 runs the
-interim: the operator passes `--consensus.vote-floor` (rule 7), otherwise the node only sends Timeouts and logs
-`journal missing, no floor source, abstaining`. That needs an operator at every wiped restart, and a fresh fleet
-needs `--consensus.vote-floor 0`. V14-1 gives the node the floor from its peers instead.
+replies signed over a fresh nonce: a gossiped or pushed message cannot tell "m says this now" from "m forwarded its
+own old message" (AM43, "Why a nonce"). The extension was deferred (STATUS 853), so v1.3 runs the interim: the
+operator passes `--consensus.vote-floor` (rule 7), otherwise the node only sends Timeouts and logs
+`journal missing, no floor source, abstaining`. V14-1 gives the node its floor from its peers instead of an
+operator.
 
 ### Why not an optional field on `/rpc/status/1/ssz_snappy`
 
-AM43 rule 1 describes the extension as "an added optional field" on the status message. The code says that would
-break the handshake with every v1.3 peer:
-- n42-rs `crates/n42/h2-net/src/status.rs` `Status::from_ssz` refuses any length other than 72 bytes;
-- gov5 `proto/sync_pb/generated.ssz.go` `Status.UnmarshalSSZ` hands `buf[o1:]` (everything after the second
-  offset) to the fixed-size `H256.UnmarshalSSZ`, so trailing bytes fail the decode;
-- gov5 drops a peer whose status exchange fails (`reValidatePeer` / goodbye, see the module doc of `status.rs`).
-
-So V14-1 is a **separate request/response protocol**. A v1.3 peer does not negotiate it, the stream open fails,
-and that peer simply does not count toward W0. The status handshake is unchanged.
+AM43 rule 1 describes the extension as "an added optional field" on the status message. That would break the
+handshake with every v1.3 peer: n42-rs `crates/n42/h2-net/src/status.rs` `Status::from_ssz` refuses any length other
+than 72 bytes; gov5 `proto/sync_pb/generated.ssz.go` `Status.UnmarshalSSZ` hands everything after the second offset
+to the fixed-size `H256.UnmarshalSSZ`; gov5 drops a peer whose status exchange fails. So V14-1 is a **separate
+request/response protocol**; a v1.3 peer does not negotiate it and simply does not count toward W0.
 
 ### Wire
 
-Protocol id: `/rpc/view_report/1/ssz_snappy`. Framing exactly as the status RPC (status.rs module doc): request
-`varint(len) ‖ snappy-framed(body)`, response `0x00 ‖ varint(len) ‖ snappy-framed(body)`; any other response code
-is "no reply". One request, one response per stream.
+Protocol id: `/rpc/view_report/1/ssz_snappy`. Framing exactly as the status RPC: request
+`varint(len) ‖ snappy-framed(body)`, response `0x00 ‖ varint(len) ‖ snappy-framed(body)`, one request and one
+response per stream. **The body is not SSZ** despite the protocol suffix (kept for gov5's RPC stack); it is the
+fixed little-endian layout below, which a client may wrap in an SSZ-shaped type.
 
-Request body: `nonce` (32 bytes). The requester draws it from a CSPRNG after it started, one per collection round
-(the same nonce may go to all peers of that round).
+Size caps, checked on the varint **before** decompressing, and again on the decompressed length (it must equal the
+varint): request exactly 32; response at most **1,438** (`REPORT_FIXED` 146 + the largest certificate, a TC at
+4,096 validators, 1,292; computed by the generator; the QC cap is 662).
 
-Response body (all integers LE, as in the H2 codec):
+Request body: `nonce` (32 bytes), drawn from a CSPRNG for each round (see "Rounds").
+
+Response body (integers LE, as in the H2 codec):
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 1 | version = 1 (anything else: no reply) |
+| 0 | 1 | version = 1 |
 | 1 | 4 | member index m (u32) |
-| 5 | 8 | v_m (u64): the responder's current view, capped at `cert.view + 1` |
-| 13 | 1 | cert_kind: 1 = Round-1 QC (Vote domain), 2 = CommitQC (Commit domain), 3 = TC |
-| 14 | 4 | cert_len (u32), at most 4096 |
-| 18 | cert_len | cert: `qc_ssz` for kinds 1-2, the TC codec of `NewView.timeout_certificate` for kind 3 |
-| 18+cert_len | 96 | signature of m |
+| 5 | 8 | v_m (u64) |
+| 13 | 1 | cert_kind: 1 = QC, Vote domain (also the genesis QC); 2 = QC, Commit domain; 3 = TC |
+| 14 | 32 | changes_hash: kind 2, the Commit-domain changes_hash of the QC; kind 3, the changes_hash for a Commit-domain HighQC (zero when the HighQC is Vote-domain or genesis, and on Profile 1); kind 1, MUST be zero |
+| 46 | 4 | cert_len (u32) |
+| 50 | cert_len | cert: `qc_ssz` for kinds 1-2, `tc_ssz` for kind 3, canonical |
+| 50+cert_len | 96 | signature of m |
 
-Exactly that length; trailing bytes refuse the reply.
-
-Signed preimage (129 bytes), signed with m's consensus key:
+The body is exactly that long. Signed preimage (130 bytes), with m's consensus key:
 
 ```
-base(7, v_m) ‖ "N42P1VIEW" ‖ nonce ‖ keccak256(cert_kind ‖ cert)
+base(7, v_m) ‖ "N42VIEWRPT" ‖ nonce ‖ keccak256(cert_kind ‖ changes_hash ‖ cert)
 ```
+
+"No reply" on the wire is any of: the protocol not negotiated, the stream reset or closed without a response
+chunk, a response code other than 0, no complete response within the reply timeout (proposal: 5 s), or a body
+refused by the checks below. A no-reply never counts toward W0.
 
 ### Semantics
 
-Responder (any validator running a v1.4 binary; it needs no journal of its own to answer):
-- answers with its current view and its highest certificate. If that certificate is below `view − 1` (a node can
-  enter a view on f+1 Timeouts, AM33(b)), it reports `v_m = cert.view + 1`. It never reports a certificate it has
-  not verified.
-- rate-limits per peer (proposal: one reply per peer per second; excess requests get no reply). Signing a view
-  report has no safety meaning: phase 7 cannot verify as a vote, commit, timeout or proposal.
+**Responder** (any validator running a v1.4 binary, journal or not):
+- sends its highest-view certificate that it has verified, QC or TC (on a tie, the QC: one aggregate check fewer).
+  A node that holds only the genesis QC sends it (kind 1, n42-58 round 2).
+- sets `v_m = min(current view, cert.view + 1)`. `v_m < cert.view` is allowed (a node that adopted a late QC above
+  the view it is in); the requester uses only `cert.view` for W0.
+- answers a peer at most once per second (proposal); excess requests get no reply. Phase 7 cannot verify as a vote,
+  commit, timeout or proposal, so a report has no safety meaning for the responder.
 
-Requester (a node in the AM43 situation: no AM35 vote/lock record and no E7a timeout view, and no operator floor):
-a reply counts toward W0 only if all of these hold:
-1. m is a member of the current validator set and m is not this node;
-2. the signature verifies over the preimage with **this node's nonce of this round**;
-3. the certificate verifies and is recent enough for v_m:
-   - a QC (kind 1 or 2): its aggregate verifies in its domain (Vote or Commit) and `qc.view >= v_m − 1`;
-   - a TC (kind 3, accepted by n42-58's ruling): its aggregate verifies over `base(4, tc.view)`, its HighQC
-     verifies with `high_qc.view < tc.view`, and `tc.view >= v_m − 1`. The bound is the same as for a QC because
-     the evidence is the same: a QC for view c and a TC for view c each let any holder enter c + 1, so either
-     shows the fleet reached `cert.view + 1 >= v_m`. The HighQC inside the TC is not a second certificate for
-     W0; only `tc.view` counts.
+**Requester** (a node with no AM35 vote/lock record, no E7a timeout view and no operator floor). A reply counts only
+if all hold:
+1. it decodes under the caps and layout above, version 1, no trailing bytes;
+2. m is a member of the validator set and not this node;
+3. m's signature verifies over the preimage built with **this round's nonce**;
+4. the certificate is canonical and verifies:
+   - kind 1: changes_hash is zero; the QC is the genesis QC, or its aggregate verifies in the Vote domain;
+   - kind 2: the aggregate verifies in the Commit domain with the carried changes_hash (view > 0);
+   - kind 3: the TC aggregate verifies over `base(4, tc.view)`; its HighQC has `high_qc.view < tc.view` and is
+     admissible as an embedded QC (genesis, Vote, or Commit with the carried changes_hash);
+5. `cert.view + 1 >= v_m` (written so it cannot underflow at v_m = 0). A QC for view c and a TC for view c are the
+   same evidence: each lets any holder enter c + 1.
 
-W0 is the highest `cert.view` (a QC's view or a TC's view) over counted replies from at least 2f+1 distinct other members (AM43 rule 1). AM43
-rules 2-7 apply unchanged: floor W0 + 2, Timeouts allowed, floor persisted with the first journal write,
-damaged journals refused, operator floor wins when given and never lowers an existing journal floor. A requester
-that cannot collect 2f+1 counted replies keeps retrying (proposal: every 2 s with a fresh nonce) and keeps the
-v1.3 behaviour meanwhile (Timeouts only, the abstaining log line).
+**Rounds.** A round is one nonce sent to every member. A reply is valid only for the nonce of the round it answers,
+and W0 needs counted replies from at least 2f+1 distinct other members **of one round**; replies never combine
+across rounds. A round that does not reach 2f+1 is discarded and a new round starts with a fresh nonce (proposal:
+every 2 s). W0 is the highest `cert.view` among the counted replies of the completed round.
 
-Activation: none needed. A v1.4 binary serves the protocol on every profile and uses it when it has no journal.
-Fleets of mixed v1.3/v1.4 members collect from the v1.4 ones only; with fewer than 2f+1 of those the operator floor
-stays necessary.
+**Floor.** As AM43 rules 2-7: floor `W0 + 2`, Timeouts allowed, the floor persisted with the first journal write
+(rule 4), damaged journals refused, the operator floor wins when given and never lowers a journal floor. The floor is
+**final** once persisted: no later round raises or lowers it (the node has a journal from then on, and AM38 item 9
+applies). While no round has completed the node keeps the v1.3 behaviour (Timeouts only, the abstaining log line).
+n42-58's round-2 ruling 1 says W0 = 0 from 2f+1 genesis replies is "a true first start at floor 0"; n42-rs found a
+counterexample to floor 0 and recommends floor 2 there (see "Open for n42-58", item A). This draft writes floor
+`W0 + 2` in every case until n42-58 rules.
+
+**Certificates in a report are verified certificates** for AM44 item 2: a QC from a counted report that is above the
+lock is adopted like an AM38 item-1 HighQC; a TC's HighQC likewise.
+
+**Peer scoring.** A reply that fails checks 1, 3 or 4 counts against the responding peer with the weight of a
+gossip `Reject` (it is a provably bad message signed or sent by that peer); a reply that fails only check 5 or 2 is
+dropped without a penalty (stale or misaddressed, not forged). A no-reply costs nothing (a v1.3 peer).
+
+Activation: none. A v1.4 binary serves the protocol on every profile and uses it when it has no journal. With
+fewer than 2f+1 v1.4 members reachable the operator floor stays necessary.
 
 ### Safety and liveness
 
-AM43 rule 2 already carries the proof: any 2f+1 responders among the other n−1 members share a correct member with
-the n−f signers of the fleet's highest certificate C_max, and that member is at view ≥ C_max with a certificate
-≥ C_max − 1, so W0 + 2 ≥ C_max + 1 ≥ V (the wiped key's last voted view). What V14-1 adds is that the correct
-member's report is **current**: its signature covers a nonce drawn after the requester started, so it cannot be a
-replay of an older report, and it covers the certificate's digest, so a relaying peer cannot swap in a lower
-certificate (AM43's text signed only the nonce and v_m; see "AM43 erratum" below). Faulty members can only raise W0
-(a higher genuine certificate), which costs views, never safety. Liveness: as AM43 (needs 2f+1 other members
-reachable; at n = 3f+1 that is all of them).
+AM43 rule 2 carries the proof: any 2f+1 responders among the other n−1 members share a correct member with the n−f
+signers of the fleet's highest certificate C_max, and that member holds a certificate ≥ C_max − 1, so
+W0 + 2 ≥ C_max + 1 ≥ V (the wiped key's last voted view). V14-1 makes that member's report **current** (its
+signature covers a nonce drawn after the requester started, so it is not a replay) and **intact** (it covers the
+kind, changes_hash and certificate digest, so a relaying peer cannot swap in a lower certificate). Faulty members can
+only raise W0 with a genuine higher certificate, which costs views, never safety. Liveness: as AM43 (2f+1 other
+members reachable; at n = 3f+1 that is all of them).
 
-### AM43 erratum (ruled by n42-58, 2026-11-30: all three points agreed)
+### AM43 erratum (n42-58 round 1, all three points agreed; tag renamed after gov5's review)
 
-AM43 rule 1 writes the preimage as `"N42H2V4" ‖ "N42P1VIEW" ‖ nonce ‖ v_m (8 bytes BE)`. The erratum replaces it
-with the preimage above, `base(7, v_m) ‖ "N42P1VIEW" ‖ nonce ‖ keccak256(cert_kind ‖ cert)`, which changes three
-things:
-1. it uses `base(7, v_m)`, which adds the chain identity (chain id and genesis hash) that every other H2-v4
-   signature carries, and gives the report its own phase byte;
-2. the view is **little-endian**, as everywhere else in the H2-v4 domains (AM43's BE is the only BE integer in a
-   consensus preimage);
-3. the certificate is bound by its digest, so a relay cannot replace it.
+AM43 rule 1 writes the preimage as `"N42H2V4" ‖ "N42P1VIEW" ‖ nonce ‖ v_m (8 bytes BE)`. The erratum replaces it with
+the preimage above, which:
+1. uses `base(7, v_m)`: the chain identity every other H2-v4 signature carries, and its own phase byte;
+2. writes the view **little-endian**, as every other H2-v4 domain;
+3. binds the certificate (with its kind and changes_hash) by digest, so a relay cannot replace it;
+4. uses the tag `"N42VIEWRPT"` instead of `"N42P1VIEW"`, because the protocol runs on every profile (gov5 point 14).
 
-AM43 rule 1's "an added optional field" on `/rpc/status/1/ssz_snappy` is replaced by the separate protocol above
-(see "Why not an optional field"). AM43's acceptance check also gains the TC case of rule 3 above.
+AM43 rule 1's "an added optional field" on the status message is replaced by the separate protocol, and its
+acceptance check by checks 1-5 above (TC and genesis certificates included).
 
-### Vector V14 (replaces AM43's V14 outline)
+### Vectors (`item1_view_report` in the JSON; nonce `keccak256("n42-v14-vector-nonce")`)
 
-Member m = 2 replies to `nonce = keccak256("n42-v14-vector-nonce")`
-= `0x9c7d51d341025e206fe20afb83670a05c007c601da958fb41a334a4a2fb30775` with v_m = 41 and a Round-1 QC at view
-40 on `keccak256("n42-v14-vector-block-40")`, signers {0,1,2}.
+Each entry carries the reply body, the preimage, the signature and the computed result with its reason.
 
-| Item | Value |
-|---|---|
-| cert (151 bytes) | `json: item1_view_report.cert_ssz` |
-| preimage (129 bytes) | `0x4e343248325634 07 7704000000000000 2b4229290acbac5180ee92ef71213de8535057a3053d14f7291c3440931e3a32 2900000000000000 4e3432503156494557 9c7d51d341025e206fe20afb83670a05c007c601da958fb41a334a4a2fb30775 d113bb032665dc6fe05b47a56f178b0fbb7c65a08fd50060dc283aa6e528d1fe` (spaces added between fields) |
-| signature | `0xa74f7a4a7d117f624d7b9cd41b9dbd673f516ca68bc5eba3c87aefb752677eda4ba73daa30a61db14bd17267f63592850eb287c6cbd64f691c68d06d4101ee470e610d5320d8d9303b70994faba9d8bb2e9ef9ac0dc58e6955c0f821054c3a12` |
-| response body (265 bytes) | `json: item1_view_report.response_body` (begins `0x01 02000000 2900000000000000 01 97000000 ...`) |
+| Entry | Content | Result |
+|---|---|---|
+| `accept_qc` | m = 2, v_m 41, kind 1, QC view 40 on `keccak256("n42-v14-vector-block-40")`, signers {0,1,2}; body 297 bytes | accept, W0 candidate 40 |
+| `refuse_wrong_nonce` | `accept_qc` checked against `keccak256("n42-v14-vector-other-nonce")` | refuse: signature |
+| `refuse_other_member` | `accept_qc`'s preimage signed by sk_1, sent as m = 2 | refuse: signature |
+| `refuse_swapped_cert` | `accept_qc` with its cert replaced by a genuine QC at view 39 ({0,1,3}), m's original signature | refuse: signature |
+| `refuse_low_qc` | m = 2 signs a reply carrying the view-39 QC, v_m 41 | refuse: bound 39 + 1 < 41 |
+| `accept_tc` | m = 1, v_m 41, kind 3, TC view 40 ({0,2,3}) with HighQC = the view-39 QC; body 416 bytes | accept, 40 |
+| `refuse_tc_relabelled_as_qc` | `accept_tc` with cert_kind changed to 1 | refuse: signature (kind is signed) |
+| `refuse_low_tc` | genuine TC view 39 (HighQC 38) under v_m 41 | refuse: bound |
+| `accept_genesis_qc` | m = 0, v_m 0, kind 1, the genesis QC (52 bytes); body 198 bytes | accept, 0 |
+| `refuse_genesis_qc_v_m_2` | the same with v_m 2 | refuse: bound 0 + 1 < 2 |
+| `accept_tc_with_genesis_high_qc` | m = 3, v_m 4, TC view 3 ({1,2,3}) whose HighQC is the genesis QC | accept, 3 |
+| `accept_commit_qc_with_changes_hash` | m = 3, kind 2, Commit-domain QC view 40, changes_hash `keccak256("n42-v14-vector-changes-40")` | accept, 40 |
+| `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse: certificate |
+| `refuse_kind1_nonzero_changes_hash` | kind 1 with a non-zero changes_hash | refuse |
+| `refuse_unknown_kind` | cert_kind 4 | refuse |
+| `refuse_version_2`, `refuse_truncated`, `refuse_trailing_byte` | `accept_qc`'s body with version 2, one byte short, one byte extra | refuse at decode |
+| `refuse_over_cap` | a 1,439-byte body | refuse before decompression |
+| `refuse_bitmap_padding_bit` | a signed reply whose QC bitmap has padding bit 7 set | refuse: non-canonical bitmap |
 
-Expected results (all produced by the generator):
-- accept: signature verifies for pk_2, nonce is ours, cert verifies and 40 ≥ 41 − 1;
-- refuse, wrong nonce: the same reply checked against `keccak256("n42-v14-vector-other-nonce")`;
-- refuse, another member's signature: the preimage signed by sk_1, presented as m = 2;
-- refuse, swapped certificate: the reply with its cert replaced by a genuine QC at view 39 (signers {0,1,3}) under
-  m's original signature (the digest no longer matches). Full bytes: `item1_view_report.swapped_cert` (the reply as
-  received, the preimage a verifier builds from it, and m's original signature);
-- refuse, low certificate: m = 2 itself signs a report with the view-39 QC; the signature verifies but
-  39 < 41 − 1. Full bytes: `item1_view_report.low_cert` (reply, signed preimage, signature).
-
-TC case (`item1_view_report.tc` in the JSON): member m = 1, same nonce, v_m = 41, cert_kind 3, a TC at view 40
-(signers {0,2,3}, bitmap `0x04000d`) whose HighQC is the view-39 QC above. The generator checks its 270 TC bytes
-against the real codec by finding them inside an encoded NewView.
+Quoted for a first check:
 
 | Item | Value |
 |---|---|
-| cert (270 bytes) | `json: item1_view_report.tc.cert` |
-| preimage (129 bytes) | `json: item1_view_report.tc.preimage` (phase 7, v_m 41, same nonce, digest over `0x03 ‖ cert`) |
-| signature (sk_1) | `0x973dfa340c3214f9d6bcba7b00eb0c78bf6d44d87efc742bdec0c826dc416e7957f10410658b13d00c8e6e1159b0c1ee027053b2f2ad3fb31e2eb2aedf27bb54d40b5fa08be2e2aca19f20450692ea00a2650f739a9c119a08d52052b3335df1` |
-| response body (384 bytes) | `json: item1_view_report.tc.response_body` |
-
-- accept: m's signature verifies, the TC aggregate and its HighQC verify, 40 ≥ 41 − 1; it counts W0 ≥ 40;
-- refuse, the same TC bytes relabelled as cert_kind 1: m's signature no longer verifies (the kind is in the digest);
-- refuse, low TC: m signs a report carrying a genuine TC at view 39 (HighQC at 38); signature and aggregate verify
-  but 39 < 41 − 1.
-
-### Open questions
-
-1. Legacy (non-Profile-1) mode: STATUS 863-866 notes that rs and gov5 abstain on a fresh datadir in every mode,
-   n42-26 only under Profile 1 (a fresh legacy datadir votes at floor 0). V14-1 proposes: every mode abstains
-   without a journal and uses V14-1 or the operator floor. The knob name is SETTLED: `--consensus.vote-floor` in
-   all three clients (n42-26 adds it as an alias of its `N42_CONSENSUS_VOTE_FLOOR`, review 2026-11-30).
-2. RESOLVED (n42-58, 2026-11-30): a TC is accepted as the certificate, with the bound in rule 3.
-3. Should a member that is itself journal-less (still collecting) answer? Proposal: yes; it reports only
-   certificates it verified, and it is one of the at most f faulty-equivalent replies at worst.
-4. Rate limit and retry interval values.
+| `accept_qc` preimage | `0x4e3432483256340777040000000000002b4229290acbac5180ee92ef71213de8535057a3053d14f7291c3440931e3a3229000000000000004e3432564945575250549c7d51d341025e206fe20afb83670a05c007c601da958fb41a334a4a2fb30775a70044d70347cde7a8b075a5967843a955710a23ea0387512a8d5e068285925f` |
+| `accept_qc` signature (sk_2) | `0x95a693f797818a9b080a65f672751d7615d9b7385611ea61b7d4b572754a89819b869e1ec46e619a757186e06d2daece0e6873ded61574a4b8a2501a12177fa9109e66e25d7977e2c69be8332474f70ddce15fbfbdf03dc182c6332346af5e21` |
+| `accept_genesis_qc` signature (sk_0) | `0x8496e9191e404f0b04164b1eda5469351adecabf59def1c02b565a759fa9e1f7eb9cd9775784010ac257982a2596b0d211745c2079fed18733e3fcd9b2598f39e197aa7123f4adcbaf4f31da8e19b2221930193e1ae8a93dc7c8d72172a28e59` |
+| `accept_tc` signature (sk_1) | `0xa5470c71ca6d80ede2c43594317392837fbbe29ee67a31ca0f9b842c091c1facb91d6d6106ae99afec5583480107541608140e211038a9f97f26a85f5ff1f370ad7d74a9142d190feb03a34381e5ad48bed60b3191bf81e013b073446b04f941` |
+| `accept_commit_qc_with_changes_hash` signature (sk_3) | `0x81e2845f09d2ea4a6db9cb24a90e547df963a435846dedefb1972bf91902436b0823d6b31129db77e6308b8bb79ecc8e18dc9344e434be7f1f47e540a7238b4502738fcf3cc116f1f266bc639f01a665099154dd93278256df24272039d0a87f` |
 
 ---
 
@@ -218,119 +242,119 @@ against the real codec by finding them inside an encoded NewView.
 
 ### Motivation
 
-AM44 item 3 (STANDARD "## Amendment AM44"): "the proposer's signature does not cover the justify, so a relay could
-otherwise substitute another genuine QC and withhold the vote". AM44 fixes the repeat case (a relayed repeat never
-replaces the stored justify), but the residual is listed in STATUS 860-862: a relayer that races the leader's copy
-and arrives **first** attaches another valid QC and costs the view. A wire change, so v1.4 / Profile 2.
+AM44 item 3: "the proposer's signature does not cover the justify, so a relay could otherwise substitute another
+genuine QC and withhold the vote". AM44 fixes the repeat case, but the residual is in STATUS 860-862: a relay that
+races the leader's copy and arrives **first** attaches another valid QC and costs the view.
 
-What is signed today (n42-rs `h2_v4.rs` `proposal_signing_message`, gov5 `H2V4ProposalSigningMessage`, byte-equal):
-`base(1, view) ‖ block_hash ‖ changes_hash` (120 bytes). The proposal payload (n42-rs
-`crates/n42/h2-wire/src/h2_wire.rs` `H2Proposal`, kind 1) is `view ‖ block_hash ‖ justify_qc ‖ proposer ‖
-signature ‖ prepare_qc (optional) ‖ tx_root_hash`. `justify_qc`, `prepare_qc` and `tx_root_hash` are unsigned.
-
-The concrete attack: the block hash binds the parent, but not the view of the certificate on it. A parent that was
-re-certified (AM38's re-proposal edge, a block certified in two views) has two genuine QCs. A relay that attaches
-the older one makes honest followers see `justify.view < lock.view` (rank rule fails; the extends clause of AM44
-item 3 covers only the cast-time re-check) or fail AM38 item 6's range `justify.view < header.view <= view`, so
-they do not vote. A QC on the same (view, block) with another bitmap is harmless in meaning but still unbound.
+What is signed today (n42-rs `proposal_signing_message`, gov5 `H2V4ProposalSigningMessage`, byte-equal):
+`base(1, view) ‖ block_hash ‖ changes_hash` (120 bytes). The kind-1 payload (`H2Proposal`) is `view ‖ block_hash ‖
+justify_qc ‖ proposer ‖ signature ‖ prepare_qc (optional) ‖ tx_root_hash`; `justify_qc`, `prepare_qc` and
+`tx_root_hash` are unsigned. The block hash binds the parent but not the view of the certificate on it: a parent
+certified in two views (AM38's re-proposal edge) has two genuine QCs, and a relay that attaches the older one makes
+followers fail the rank rule or AM38 item 6's range `justify.view < header.view <= view`, so they do not vote.
 
 ### Wire and semantics
 
-Payload: **unchanged**: kind 1, same codec, same fields. Only the preimage of `signature` changes.
+Message **kind 8, ProposalV2** (Profile 2 only): the kind-1 payload, unchanged field by field, followed by one more
+field, `justify_changes_hash` (u32-LE-prefixed, 32 bytes, like the other hashes of the codec): the changes_hash of
+the justify's Commit domain, zero when the justify is Vote-domain or genesis (n42-58 round 2: no implicit fields).
+The envelope is the H2 one (kind u8 ‖ u32 LE payload length ‖ payload). A v1.3 decoder refuses kind 8
+(`UnknownMessageKind`), and on a Profile-2 chain kind 1 is refused, so no proposal is ever read under the wrong rule.
 
-ProposalV2 preimage (264 bytes):
+ProposalV2 preimage (296 bytes):
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 56 | `base(6, view)` |
 | 56 | 8 | epoch (u64 LE): AM40's set epoch, Profile 2 only (ruling 3); 0 until the set-change amendment defines it |
 | 64 | 32 | block_hash |
-| 96 | 32 | changes_hash (as today, AM40: keccak256 of the full next set, or zero) |
+| 96 | 32 | changes_hash (the proposal's own, carried in the H2-v4 envelope as today; AM40) |
 | 128 | 8 | justify_qc.view (u64 LE) |
 | 136 | 32 | justify_qc.block_hash |
-| 168 | 32 | keccak256(qc_ssz(justify_qc)) |
-| 200 | 32 | keccak256(qc_ssz(prepare_qc)), or 32 zero bytes when absent |
-| 232 | 32 | tx_root_hash |
+| 168 | 32 | justify_changes_hash |
+| 200 | 32 | keccak256(qc_ssz(justify_qc)) |
+| 232 | 32 | keccak256(qc_ssz(prepare_qc)), or 32 zero bytes when absent |
+| 264 | 32 | tx_root_hash |
 
-The view and block of the justify are also written out in clear so a reader of the preimage need not decode the
-QC; the digest binds the aggregate and bitmap too.
+Follower order: decode (canonical); leader check; the proposer signature over the V2 preimage built from the
+**received** fields (one pairing); then the QC checks (justify: genesis, Vote, or Commit with `justify_changes_hash`;
+prepare_qc: Vote). A copy with any field replaced fails the signature and is refused as forged: it is not leader
+equivocation, does not occupy the view's proposal slot and carries no adoption duty (its QC was never verified). Two
+copies that pass are equal in every signed field, so AM44 item 3's repeat rule holds trivially.
 
-Follower order: (1) decode; (2) leader check; (3) the proposer signature over the V2 preimage built from the
-**received** fields (one pairing); (4) the QC aggregate checks. A copy whose justify, prepare_qc or tx_root was
-replaced fails step 3 and is refused as a forged message. It is **not** leader equivocation (the leader signed
-nothing new), it does not occupy the view's proposal slot, and it carries no adoption duty (AM44 item 2: its QC was
-never verified). Two copies that pass step 3 are equal in every signed field, so AM44 item 3's repeat rule holds
-trivially.
+Leader: signs after its justify, prepare_qc and tx_root are final (AM38 item 6 already requires the justify to be
+the one it sends). gov5 (review point 12) never mutates them after signing but signs before reading
+`previousPrepareQC`; it reorders that (easy). A rebuild (AM38 item 6) is a new block and a new signature.
 
-Leader: signs after its justify is final, which AM38 item 6 already requires (the range check is done against the
-justify it actually sends). Re-signing on a rebuild (AM38 item 6 "rebuild once per view") is a new signature over
-the new justify; the old one was never sent.
+**Equivocation** (gov5 point 12): two valid V2 proposals of one leader in one view with different `block_hash` are
+equivocation, as today (gov5 keys it on blockHash). Two valid V2 proposals with the same `block_hash` and a different
+justify, prepare_qc or tx_root are a judgement call for n42-58 (item D below); this draft treats them as **not**
+equivocation: votes are on the block hash, so they cannot split a quorum; a follower keeps the first and ignores the
+second.
 
-Activation: **Profile 2 only.** V14-2 activates only with Profile 2; legacy (non-Profile-1) geneses are out of
-scope and keep the v1.3 proposal signature. The phase byte differs (6 instead of 1), so a v1.3 signature never verifies as V2
-and back. A v1.3 binary must refuse a Profile-2 genesis, so no chain mixes the two rules; a Profile-1 chain keeps
-phase 1 forever. n42-58 ruled that each client proves the refusal with a test:
+Activation: **Profile 2 only.** V14-2 activates only with Profile 2; legacy (non-Profile-1) geneses are out of scope
+and keep the v1.3 proposal. A v1.3 binary must refuse a Profile-2 genesis so no chain mixes the rules; n42-58 ruled
+that each client proves that with a test:
 
 | Client | Test | Commit | Result |
 |---|---|---|---|
 | n42-rs | `n42-qmdb-reth` `profile1_digest::tests::a_profile_2_genesis_is_refused` | `6a3967dd1` on branch `test/am39-refuse-profile2` (from main `a328a0100`) | PASS (`cargo test -p n42-qmdb-reth --lib a_profile_2_genesis_is_refused`) |
-| gov5 | open (review pending) | | |
-| n42-26 | proven by test; its codec and BLS also reproduce every vector of this draft | `8e4f285` on branch `test/v14-draft-vectors` | PASS (n42-26 review, 2026-11-30) |
+| gov5 | tests on gov5 branch `review/v14-spec-draft` | `c3c9c71d..7657f717` | PASS: refused at parse (`n42Profile 2 is not implemented`) and at start; a Profile-1 config under a version-2 digest refused as `not the configDigest 0x062330ca...` |
+| n42-26 | proven by test | `8e4f285` on branch `test/v14-draft-vectors` | PASS (n42-26 review, 2026-11-30) |
 
-What the rs test shows: mxa1-am39 with `n42Profile` = 2 and `extraData` = the digest of its config under encoding
-version 2 is refused by the chain-spec parser and by the strict start-up check
-(`genesis config n42Profile = 2: this node implements profile 1 only`); the profile-1 original loads; a profile-1
-config whose `extraData` is a version-2 digest is refused as a digest mismatch (`is not the configDigest`).
-Note: the refusal comes from the `n42Profile` value (`profile1::profile1`, `UnsupportedProfile`), not from reading
-the digest's version byte. The version byte exists only inside the hashed preimage, so no client can read it back
-from a genesis; a node recomputes the digest under the one version it implements and compares. The other clients'
-tests should assert both refusals the same way. A v1.3 peer that somehow sees a V2 proposal reads a bad proposer
-signature and drops it (AM44 item 2 lists that as a rejection before QC verification).
+What the tests show, in all three clients: the refusal comes from the `n42Profile` value, not from reading the
+digest's version byte. The version byte exists only inside the hashed preimage, so no client can read it from a
+genesis; a node recomputes the digest under the one version it implements and compares. gov5 states the caveat
+explicitly: its digest checks are gated on `IsProfile1`, so only the profile number blocks Profile 2, and its tests
+pin that. n42-rs is the same (`check_genesis_config_digest` runs only on a Profile-1 genesis; `profile1::profile1`
+refuses any other `n42Profile`).
 
 ### Safety and liveness
 
-Safety is unchanged: the vote rule, lock and commit rules are the same; V2 only removes inputs a relay could
-choose. Liveness improves: a follower's vote depends only on what the leader chose, so a correct leader's view can
-no longer be lost to a racing relay. The leader cost is one hash of its QC (~150-4,200 bytes) per proposal.
+Safety is unchanged: vote, lock and commit rules are the same; V2 only removes inputs a relay could choose. Liveness
+improves: a follower's vote depends only on what the leader chose. The leader's extra cost is two keccak256 over its
+QCs, each at most 662 bytes at 4,096 validators.
 
-### Vectors
+### Vectors (`item2_proposal_v2`)
 
-Leader 3, view 12, block `keccak256("n42-v14-vector-block-12")`, epoch 0, changes_hash 0, tx_root
-`keccak256("n42-v14-vector-txroot-12")`, no prepare_qc. Parent `keccak256("n42-v14-vector-block-11")` has two
-genuine view-11 QCs: A (signers {0,1,2}, bitmap `0x040007`) and B (signers {1,2,3}, bitmap `0x04000e`).
+Leader 3, view 12, block `keccak256("n42-v14-vector-block-12")`, tx_root `keccak256("n42-v14-vector-txroot-12")`,
+no prepare_qc. Parent `keccak256("n42-v14-vector-block-11")` has two genuine view-11 Vote-domain QCs: A ({0,1,2},
+bitmap `0x040007`) and B ({1,2,3}, `0x04000e`), unchanged from schema 0.
 
 | Item | Value |
 |---|---|
 | keccak256(qc_ssz(A)) | `0xe3034fcb8d2c16d2171e1c3b967fad88245672c85149cc61d17c869d6d893d64` |
 | keccak256(qc_ssz(B)) | `0xcb0ed31d987fd0ef1d82ac83459fad58947821285e301cee28e2c87c6481c6f8` |
-| V2 preimage with A | `json: item2_proposal_v2.v2_preimage` (begins `0x4e34324832563406`) |
-| V2 signature (sk_3) | `0x85e1aacd7de1fa83fc907ec28f959607de51a985233bd6c877d04644616956bb12d91ed08827ec915788380295d6eafb12640323acc26257535daa27b7e6fd9bd43efaf07a8c743e3c7a30a971a1fd7ec9b3812321dd4af1e3a011ee58f5a92d` |
-| full kind-1 message with A | `json: item2_proposal_v2.proposal_wire_kind1` |
-| v1.3 preimage (phase 1) | `json: item2_proposal_v2.v13_preimage` |
+| V2 preimage with A (epoch 0, changes 0, justify_changes 0) | `json: v2_preimage` (296 bytes) |
+| V2 signature (sk_3) | `0xb06f222ead749c4139b51d3fb5be11981994f667c86aad13a5343305a1b714f198751b4693e2f9c2abd1e9376befb8be0968e82f532f641e2cf8313456056aa1d686307db54b8cb9feeeb77f3449ebd544f31b553ced1e92f668e5ff3a53381d` |
+| kind-8 message | `json: proposal_v2_wire_kind8` (begins `0x08 7b010000`) |
 
-Expected: both A and B verify as QCs; the V2 signature verifies with A; the same message with B in place of A is
-refused (the preimage now carries B's digest); the v1.3 signature does not cover the justify, so it survives the
-same swap (the residual, reproduced); and a v1.3 signature does not verify under V2.
+Expected (computed): A and B both verify; the V2 signature verifies with A and is refused with B; a v1.3 signature
+over the original, checked against the v1.3 preimage **rebuilt from the swapped proposal's own fields**
+(`v13_preimage_rebuilt_from_swapped_proposal`), still verifies (the residual, reproduced as v1.3 defines it); a v1.3
+signature does not verify under V2.
 
-### Open questions
-
-1. RESOLVED (n42-58, 2026-11-30): the epoch slot is tied to AM40 and exists on Profile 2 only; its value is the
-   set epoch the Profile-2 set-change amendment defines (0 until then).
-2. Should tx_root_hash and prepare_qc be bound? This draft binds them: they are proposal fields a relay can edit
-   today, and binding costs 64 bytes of preimage. gov5 and n42-26 to confirm neither client mutates them after
-   the leader signs.
-3. Alternative activation: a fork time (`proposalV2Time`) on Profile 1. n42-rs prefers Profile 2 only, since
-   AM40 already makes Profile 2 the wire-change profile.
+Profile-2 case (`profile2_commit_justify`): epoch 1, changes_hash `keccak256("n42-v14-vector-changes-12")`, justify a
+Commit-domain QC ({0,2,3}) with `justify_changes_hash = keccak256("n42-v14-vector-changes-11")`. The justify fails
+the Vote domain, verifies in the Commit domain with the carried hash and fails with a zero hash; the V2 signature
+(`0xa624f6f399380e335ebe0fc30eb95a6821b7e6635ad604a67741c20945ffb29d5e1ebc7f3cb187d8aec15074826a974b15b40714b5d6be6d3e75e7de51c46e947a05a1ec1fa13984271c7394659cb67ee812587782255602a4921c22dac71abb`)
+verifies, and is refused when the message carries another `justify_changes_hash`.
 
 ### Non-issues (ruled by n42-58, 2026-11-30; do not "fix")
 
 The TC carried in a NewView and the HighQC carried in a Timeout are not covered by their sender's signature
 (NewView signs `base(5, view)`, Timeout `base(4, view)`). This is not a gap. Per the HotStuff-2 paper both are
-self-certifying: each is an aggregate of 2f+1 signatures and is verified on its own (AM38 item 1), so whoever
-relays it, it proves what it says, and the sender's signature would add no safety. A relay that swaps in another
-genuine TC or HighQC only changes which valid evidence a node sees. The one exception is the proposal's justify
-(V14-2): there the signature binds the proposer to the content it chose, and a follower's vote depends on that
-choice (rank rule, AM38 item 6 range), so the binding matters for liveness.
+self-certifying: each is an aggregate of 2f+1 signatures and is verified on its own (AM38 item 1), so whoever relays
+it, it proves what it says, and the sender's signature would add no safety. The one exception is the proposal's
+justify (V14-2): there the signature binds the proposer to the content it chose, and a follower's vote depends on that
+choice.
+
+### Resolved
+
+- Epoch slot: tied to AM40, Profile 2 only (n42-58 round 1).
+- tx_root_hash and prepare_qc are bound; gov5 confirmed it never mutates them after signing (point 12, with the
+  `previousPrepareQC` reorder above).
+- Activation: Profile 2 only; no fork time on Profile 1.
 
 ---
 
@@ -338,112 +362,126 @@ choice (rank rule, AM38 item 6 range), so the binding matters for liveness.
 
 ### Motivation
 
-AM44 item 2 makes it a MUST to verify and adopt every QC above the lock, on every path, including late and refused
-messages; the cost bound is "verify only above the lock". A QC above the lock is cheap to forge (any view number,
-a valid bitmap, any G2 point), and one forged QC can be embedded in many messages: a proposal's justify or
-prepare_qc, a Timeout's HighQC, a Vote's or Timeout's high_tc, a NewView's TC, a Decide. GossipSub's message-id
-de-duplication does not help, because the enclosing messages differ. Each copy costs an aggregate pairing check
-(plus the public-key aggregation over the bitmap). STATUS 860-862 asks for a cache of failed checks.
+AM44 item 2 makes it a MUST to verify and adopt every QC above the lock on every path. A QC above the lock is cheap to
+forge (any view, a valid bitmap, any G2 point) and one forged QC can be embedded in many messages (a justify or
+prepare_qc, a Timeout's HighQC, a high_tc, a NewView's TC, a Decide). GossipSub's message-id de-duplication does not
+help, because the enclosing messages differ, and each copy costs an aggregate pairing check plus the public-key
+aggregation over the bitmap. STATUS 860-862 asks for a cache of failed checks.
 
 ### Rule (SHOULD; local)
 
-A node keeps an in-memory cache of aggregate checks that **failed**:
+A node keeps an in-memory cache of aggregate checks that **failed**, each entry `(key, view)`:
 
 ```
 key = keccak256("N42V14QCFAIL" ‖ set_id ‖ u32 LE len(msg) ‖ msg ‖ aggregate_signature ‖ signers_bitmap)
 ```
 
-- `msg` is the exact signing message the aggregate was checked against (`base(phase, view) ‖ ...`), so the domain
-  (Vote, Commit, Timeout), chain identity, view and block are all in the key;
-- `aggregate_signature` and `signers_bitmap` are the raw bytes from the wire;
-- `set_id` identifies the validator set the bitmap was resolved against: Profile 1, keccak256 of the genesis set's
-  48-byte public keys in index order; Profile 2, the epoch's set (AM40), so a failure in epoch e never blocks
-  epoch e+1.
+- `msg` is the exact signing message the aggregate was checked against, so the domain (Vote, Commit with its
+  changes_hash, Timeout), chain identity, view and block are in the key. An embedded QC tried in two domains gives
+  two entries; it is refused only when every admissible domain failed (cached or computed);
+- `aggregate_signature` and `signers_bitmap` are the canonical wire bytes (canonical encoding is a MUST);
+- `set_id` = keccak256 of the 48-byte public keys, in index order, of the set the bitmap was resolved against. That
+  one definition covers every mode: Profile 1 and legacy HotStuff chains resolve against their configured (genesis)
+  set; Profile 2 against the set of the certificate's epoch (AM40), so a failure in epoch e never blocks epoch e+1;
+- `view` is stored with the key so entries at or below the lock can be dropped.
 
-Before an aggregate check the node looks the key up: a hit means "invalid", with no BLS work. After a check that
-fails, it inserts the key.
+A hit means "invalid" with no BLS work; a computed failure is inserted. The key format is informative: another
+client may key differently if it keys on at least the signing message, the aggregate, the bitmap and the set.
 
-The key format is informative: it is local, and another client may key differently, provided it keys on at least
-the signing message, the aggregate bytes, the bitmap bytes and the set.
-
-What is cached: only a `fast_aggregate_verify` that returned false on a well-formed input whose bitmap resolved
-completely against a known, final set.
+What is cached: only an aggregate check that returned false on canonical input whose bitmap resolved completely
+against a known, final set. TC aggregates are cached the same way (message `base(4, tc.view)`), proposal, item F.
 
 What must NOT be cached:
-1. a failure that depends on a set not yet known or not final: a QC for an epoch the node has not switched to
-   (Profile 2: before the epoch-change proof arrives), or any check done against a provisional set;
-2. a failure from a local fault: a public-key cache miss, a worker pool error, a timeout, an out-of-memory guard;
-3. a QC as a whole when the **enclosing** message failed (bad sender signature, wrong leader, equivocation): the key
-   is the QC's own check, inserted only when that check ran and failed;
-4. successes: a positive cache, if a client has one (n42-rs memoizes verified header QCs in the sync prescreen),
-   is a separate structure; a hit in the failure cache never means "valid".
+1. a failure that depends on a set not yet known or not final (Profile 2: before the epoch-change proof);
+2. a failure from a local fault (a public-key cache miss, a worker pool error, a timeout, a memory guard);
+3. a QC when only the **enclosing** message failed (bad sender signature, wrong leader, equivocation);
+4. successes: a positive cache, if any (n42-rs memoizes verified header QCs in the sync prescreen), is separate; a
+   hit here never means "valid".
 
-Cheap refusals (decode errors, a bitmap whose count differs from the set size, fewer than quorum signers, a point
-that fails subgroup or deserialization checks) need no cache and are not inserted (proposal; caching them is
-harmless but pointless).
+Cheap refusals (decode, non-canonical bytes, bitmap count, fewer than quorum signers, a point off the subgroup) are
+not inserted. Bound and eviction: at most 4,096 entries (~160 KiB with views), FIFO or LRU, plus dropping entries at
+or below the lock. In memory only, cleared on restart.
 
-Bound and eviction (proposal): at most 4,096 entries (32-byte keys, ~128 KiB), FIFO or LRU; entries whose view is
-at or below the node's lock may be dropped early, since AM44 item 2 never verifies such a QC again. In memory only:
-never persisted, cleared on restart.
+**What a node does with a failed QC** (n42-58 round 2, covering gov5 point 10 and n42-26's review):
+- it MUST never act on it (no adoption, no vote, no view entry, no commit, no W0);
+- against a known, final set it SHOULD `Reject` the carrying message at gossip (GossipSub P4 penalty). `Ignore` plus an
+  out-of-band penalty on the source peer is explicitly allowed: gov5's gossip validator is decode-only with no BLS
+  before forwarding (AM36 item 2) and checks aggregates after Accept, in batches; n42-26 checks aggregates in the
+  engine only today and moves the check to gossip in v1.5. A req/resp reply carrying one counts against the peer;
+- against an unknown set (a future epoch) it is `Ignore` without penalty: the peer may be ahead, not faulty.
 
-What the cache does not do: it removes the cost of **replays** of one junk QC, not of fresh junk (each new random
-aggregate is a new key). Fresh junk is bounded by the peer, not the cache. Rule
-(ruled by n42-58, 2026-11-30, amended by n42-26's review):
-- a node MUST never act on a QC whose aggregate check failed (no adoption, no vote, no view entry, no commit);
-- against a **known, final** set, the message carrying it SHOULD be `Reject` at gossip (GossipSub P4 penalty on
-  the peer that sent it); a req/resp reply with one counts against the peer the same way. n42-26 checks
-  aggregates only in the engine today (so it acts on nothing but does not penalise at gossip) and moves the
-  check to gossip validation in v1.5;
-- a QC that cannot be checked because its set is **unknown** (a future epoch, Profile 2) is `Ignore`, not
-  `Reject`: the peer may be ahead, not faulty. This is the same line as rule 1 of "must NOT be cached".
+The cache removes the cost of **replays** of one junk QC; fresh junk (a new random aggregate per message) is bounded
+by the peer penalty, not the cache.
 
 ### Wire and semantic contract
 
-No wire change, no activation. The one semantic contract: the cache is a memo of a deterministic predicate
-(`fast_aggregate_verify` on fixed inputs against a fixed set), so it must never change an accept/refuse outcome. A
-cache hit counts as "not verified" for AM44 item 2: nothing to adopt.
+No wire change, no activation. The cache is a memo of a deterministic predicate over canonical inputs against a
+fixed set, so it never changes an accept/refuse outcome; a hit counts as "not verified" for AM44 item 2.
 
 ### Safety and liveness
 
-Safety: the cached predicate is deterministic and the key holds every input of it (message, aggregate, bitmap,
-set), so a hit returns exactly what a recomputation would. A valid QC can only be refused if it collides with a
-failed one under keccak256. Liveness: a valid QC that shares view, block, or even bitmap with a junk one has a
-different aggregate, hence a different key (vectors below), so it is checked normally. Excluding set-dependent
-failures (rule 1) keeps an early arrival from being refused for good after the set becomes known.
+The key holds every input of the predicate, so a hit returns what a recomputation would; a valid QC is refused only on
+a keccak256 collision with a failed one. A valid QC that shares view, block or even bitmap with a junk one has a
+different aggregate, hence a different key (vectors), and is checked normally. Excluding set-dependent failures keeps
+an early arrival from being refused for good.
 
-### Vector
+### Vector (`item3_failed_aggregate_cache`, unchanged from schema 0)
 
 View 20, block `keccak256("n42-v14-vector-block-20")`, set_id as above, Vote domain.
 
 | QC | Bitmap | Aggregate over | aggregate_ok | cache key |
 |---|---|---|---|---|
-| bad | `0x040007` {0,1,2} | `keccak256("n42-v14-vector-junk")`, not the block | false | `0x1eb155adf42f9724e5ece290ae81d727e4106fc887cafaafe4a2d0398616d27e` |
+| bad | `0x040007` {0,1,2} | `keccak256("n42-v14-vector-junk")` | false | `0x1eb155adf42f9724e5ece290ae81d727e4106fc887cafaafe4a2d0398616d27e` |
 | good_other_bitmap | `0x04000e` {1,2,3} | the block | true | `0x3b01a4e2c78594f287f335755e7dad88b538e3724f010b7f7829f96a778f4124` |
 | good_same_bitmap | `0x040007` {0,1,2} | the block | true | `0x547350945a16b71c97d8b1a6766e744da51f028ee33c275e17d3ad971efbc707` |
 
-The QCs' full bytes are under `item3_failed_aggregate_cache` in the JSON. Expected sequence for a unit test in each
-client (count BLS calls):
-1. check `bad` (e.g. as a Timeout's HighQC): miss, one aggregate check, false, insert;
-2. check `bad` again inside another message (e.g. a proposal's justify): hit, refused, **zero** aggregate checks;
-3. check `good_other_bitmap` (same view and block, another bitmap): miss, one check, true, not inserted;
-4. check `good_same_bitmap` (same view, block **and** bitmap as `bad`): miss, one check, true;
-5. a restart (new cache) and `bad` again: one aggregate check.
+Unit test per client (count BLS calls): (1) `bad` as a HighQC: miss, one check, false, insert; (2) `bad` inside another
+message: hit, zero checks; (3) `good_other_bitmap`: miss, one check, true, not inserted; (4) `good_same_bitmap`: miss,
+one check, true; (5) after a restart, `bad`: one check.
 
-### Open questions
+---
 
-1. RESOLVED (n42-58, 2026-11-30; n42-26 review): never act on a failed QC (MUST); `Reject` against a known final
-   set (SHOULD), `Ignore` against an unknown set (above).
-2. Capacity: 4,096 is a guess sized for n ≤ 64 and a few views of junk; no measurement backs it.
-3. Should a TC's failure be cached under the same rule? Its aggregate is over the single message `base(4, tc.view)`,
-   so the same key applies with that message; proposal: yes. Its embedded HighQC is a separate entry.
+## Open for n42-58 (judgement calls, with n42-rs's recommendation)
+
+**A. Floor when W0 = 0 (round-2 ruling 1). Safety concern; recommend floor 2, not 0.** Counterexample at n = 5, f = 1:
+the wiped key voted in view 1 for the leader's block X (it entered view 1 on the genesis QC). Its 2f+1 = 3 responders
+are three members other than the view-1 leader, all still holding only the genesis QC, so W0 = 0. At floor 0 the key
+may vote again in view 1; a faulty view-1 leader (within f) proposes Y and gets a second vote from a correct key in one
+view. AM43's bound is V ≤ C_max + 1, and with C_max = 0 that still allows V = 1. Recommendation: keep floor
+`W0 + 2` = 2 in that case (two views at a fleet's birth); floor 0 only via the operator knob for keys that have never
+signed. Genesis as a valid certificate (the rest of ruling 1) is unaffected and is in the vectors.
+
+**B. Legacy (non-Profile-1) mode** (STATUS 863-866; gov5 point 9). Recommend: V14-1 applies with m and the set taken
+from the chain's configured HotStuff validator set; every mode abstains without a journal, as rs and gov5 already do
+(n42-26 votes at floor 0 on a fresh legacy datadir today). The knob name is settled: `--consensus.vote-floor` in all
+three clients (n42-26 adds it as an alias of `N42_CONSENSUS_VOTE_FLOOR`).
+
+**C. Timing values.** Recommend: reply timeout 5 s, a new round every 2 s while incomplete, one reply per peer per
+second. No measurement backs them.
+
+**D. V14-2 same-block re-signing.** Recommend: two valid V2 proposals for one block with a different justify,
+prepare_qc or tx_root are not equivocation (no quorum split is possible); keep the first, no evidence, no penalty.
+Alternative: treat as equivocation evidence, which needs gov5 to key equivocation on the whole V2 preimage.
+
+**E. Commit-domain QCs embedded in v1.3 messages on Profile 2.** Ruling 3 makes changes_hash explicit in V14-1 and
+V14-2. Timeouts, Votes (high_tc) and NewViews still carry embedded QCs with no changes_hash. Recommend: the Profile-2
+set-change amendment either requires embedded QCs to be Vote-domain or adds the field there too.
+
+**F. V14-3 parameters.** Recommend: cache TC aggregate failures under the same rule; capacity 4,096 (a guess sized for
+n ≤ 64 and a few views of junk).
+
+**G. Journal-less responders.** Recommend: they answer (they report only certificates they verified).
+
+**H. Peer-scoring weights.** Recommend: a forged or invalid reply weighs as one gossip `Reject`; a stale one (bound)
+weighs nothing.
 
 ---
 
 ## Gate (proposal, after adoption)
 
-Per client: the unit tests named under each vector (V14-1 accept and four refusals, also round-tripping the
-response body; V14-2 accept, swapped-justify refusal, and a relay-first test showing the follower still votes on the
-leader's copy; V14-3 the five-step sequence). Then one mixed round: V14-1 as an AM37 leg with one member's journal
-deleted between kill and restart and **no** operator floor (the fleet resumes within the stall bound, the member
-logs `journal missing, vote floor <W0+2> (W0 from <k> members)`), and V14-2 on the first Profile-2 genesis, with a
-relay proxy (Matrix group C) that re-sends proposals with the other genuine justify ahead of the leader's copy.
+Per client: every V14-1 entry (accept, refusals and decode cases, round-tripping the body); V14-2 accept, swap refusal,
+the Profile-2 commit-justify case, and a relay-first test where the follower still votes on the leader's copy; V14-3
+the five-step sequence. Then one mixed round: V14-1 as an AM37 leg with one member's journal deleted between kill and
+restart and **no** operator floor (the fleet resumes within the stall bound; the member logs
+`journal missing, vote floor <W0+2> (W0 from <k> members)`), and V14-2 on the first Profile-2 genesis with a relay
+proxy (Matrix group C) that re-sends proposals with the other genuine justify ahead of the leader's copy.

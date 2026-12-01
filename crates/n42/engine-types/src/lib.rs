@@ -113,6 +113,8 @@ mod profile1_vectors;
 #[cfg(test)]
 mod profile1_requests;
 #[cfg(test)]
+mod p1_vectors_import;
+#[cfg(test)]
 mod profile1_v5;
 #[cfg(test)]
 mod profile1_v10;

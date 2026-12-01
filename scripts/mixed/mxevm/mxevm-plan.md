@@ -153,6 +153,25 @@ call; G7 nested calls depth 8, top-level out of gas, inner out of gas, a creatio
 non-creating transfers, a creation and a call in one block. Designed status 0: 3 per set; the rest status 1. Each
 set's manifest (`mxevm/evm-manifest-s<k>.json`) lists every tx, contract, child, touched slot and designed outcome.
 
+**Design correction after mxevmd3 (2026-12-01).** The all-rs dry run stopped at leg A with every set at DESIGN FAIL
+138/141, the same three misses in each: G6 `FAIL_bn254_add_off_curve` status 0 (designed 1), MAIN slot 0x300 = 3
+(designed 2) and slot 0x1120 = 0 (designed 0x100). All three are loader design bugs, not client behaviour:
+- *Agreement*: in each set the G6 block (19, 24, 29; all three led by member 0) and its child (20, 25, 30, which carries
+  the block's stateRoot and receiptsRoot under deferred execution, depth 1) were committed with the same hash by all
+  five members, which then ran on to height 31 with no root mismatch or refusal in any log. (The six-RPC check never
+  ran: the loader failed first. The RPCs were down when this was diagnosed.)
+- *evm2 offline* (the harness on evm2 rev 66687c18, Amsterdam, the same MAIN and txs): the failing probe at 3M gas is
+  status 0, OutOfGas, gasUsed 3,000,000; slot 0x300 = 3 and slot 0x1120 = 0 -- the chain's values.
+- *Gas*: op 0a forwarded `GAS`, so the STATICCALL got 63/64 of what was left (~2.94M of a 3M tx). A failing precompile
+  consumes all the gas forwarded to it, leaving the outer frame ~46k. Its next step is an SSTORE to a new slot: the
+  EIP-8037 state gas, 64 x 1530 = 97,920, has no reservoir to draw on below 2^24, so it spills into the regular budget,
+  which ~46k cannot cover; the tx runs out of gas and reverts, so slot 0x1120 stays 0. (At 20M gas the reservoir pays
+  the state gas and the same probe succeeds: status 1, state 195,840.) Slot 0x300 counts every CREATE2 attempt, the
+  collision included (op 08 writes n+1 after each), so three CREATE2s leave 3.
+- *Fix*: op 0a now forwards at most `PC_CALL_GAS` = 1,000,000 (over every vector's cost), and slot 0x300 is designed
+  3. Re-checked offline through evm2: MAIN, the three CREATE2s and all 19 G6 probes at 3M gas give status 1, and all 53
+  designed slots match (0x300 = 3, 0x302 = 0, 0x1120 = 0x100; the failing probe uses 1,239,264 gas).
+
 **Proposer coverage**: the check maps each tx's block miner to its member and client and prints it. Each of gov5, rs
 and n42-26 must have proposed at least one block holding a G1 or G2 tx; if one is missing after three sets, a fourth
 and then a fifth set are sent before judging. In the all-rs dry run the labels are the mixed slots (0 gov5, 1-2 rs,

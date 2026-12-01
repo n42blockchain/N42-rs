@@ -109,7 +109,7 @@ Every start and restart below is followed by the environment check (section 3).
 | TA | gov5, n42-26 | start 0, 3, 4 and a fresh follower on genesis-ab (fallback env) |
 | TA+10s | rs | rs 1, 2 up on genesis-ab (`TWIG_NO_SIMD=1` on 2) |
 | TA+1m | rs | background plain transfers `MXE_BG_RATE` = 10 tx/s over the five RPCs (mx-load.sh) to TA+30m |
-| TA+2m | rs | **leg A**: the 47-tx set three times from three EOAs, started 5 blocks apart (section 5); up to two more sets until every client proposed a block holding a G1/G2 creation; then the **deployment size ladder** (LC 8 coordinator rungs, LX 4 extra, through the RPCs in turn), **LT** (a 1,000,000,000-gas transfer through every RPC) and **LP** (five 64 KiB creates at 200M pending together, repeated until every client led meanwhile) (section 5); then `mx-evm-check.py` on six RPCs (snapshot 1); FAIL = stop trigger |
+| TA+2m | rs | **leg A**: the 47-tx set three times from three EOAs, started 5 blocks apart (section 5); up to two more sets until every client proposed a block holding a G1/G2 creation; then the **deployment size ladder** (LC 8 coordinator rungs, LX 4 extra, through the RPCs in turn), **LT** (a 1,000,000,000-gas transfer through every RPC) and **LP** (five 64 KiB creates at 200M pending together, repeated until every client led meanwhile); then the **sender groups** LS (fund then spend), LH (1.5x worst case), L7 (EIP-7702 senders, probe first) with `mxevm-votes.py` (section 5); then `mx-evm-check.py` on six RPCs (snapshot 1); FAIL = stop trigger |
 | TA+13m | all | stop every member (SIGTERM, datadirs kept); the follower keeps running |
 | TA+14m | all | restart every member **without fallback env** |
 | TA+16m | all | **leg B case S1**: X1 = rs 1, X2 = gov5 0, X3 = n42-26 3 |
@@ -250,6 +250,42 @@ when the background load shares it. Profile 1 runs deferred execution, so a bloc
 `deferredExecutionDepth` blocks later (from the genesis); the check reads that one.
 `python3 -I mx-evm-load.py --ladder-plan --rpc - --tag - --manifest -` prints the table.
 
+**Sender groups** (`mx-evm-load.py --senders`, tag `<round>-senders`, manifest `evm-manifest-senders.json`, after the
+ladder). Fresh EOAs, funded from the run's EOA, every tx through the RPCs in turn (rs 1, gov5 0, n42-26 3, ...), max fee
+2 gwei, tip 1 gwei, transfers with gas limit 250,000 to an existing account. Deferred execution checks each sender's
+block transactions before the vote against the **parent** state: nonces run on from the parent's, the summed worst case
+(gas limit x max fee + value) within the parent's balance (rs `bin/n42/src/follower_import.rs` `check_senders`; gov5
+`internal/deferred_includable.go`; n42-26 `n42-consensus-service/src/deferred_check.rs`).
+
+- **LS, fund then spend** (3 reps): fresh A (1 ETH) sends 3 x the worst case of one transfer to a fresh B, and B's
+  transfer is submitted right after A's through the same RPC. B has no balance at A's block's parent, so **B's tx is
+  never in A's block and lands in a later one**. A pool that refuses B at admission (no balance yet) is recorded as B's
+  first answer, and B is resubmitted once A's funding is in. Pass: B later than A, both status 1, no refusal of a
+  proposal, six RPCs agree. (The rule counts only the parent balance, pending the three clients' answers; if the
+  coordinator rules otherwise, this expectation flips.)
+- **LH, 1.5x the worst case**: a fresh sender funded with 1.5 W (W = 250,000 x fee + value) submits two transfers
+  (nonces 0, 1) together. Two cost 2 W > 1.5 W, so **never both in one block**. LH-small (value 1 gwei): after the first
+  the balance (1.5 W less ~21k gas and the value) still covers W, so the second lands later, and the check reads the
+  balance at the second's parent (>= W). LH-large (value 2 x 250,000 x fee, W = 3 x 250,000 x fee): after the first the
+  balance is under W, so the second can **never** be included: held, judged after `--held-blocks` (12) blocks; the
+  check wants no receipt and nonce 1 on every RPC.
+- **L7, EIP-7702 senders** (last, up to `--sender-reps` 3 rounds of five): the run EOA sponsors one type-4 tx
+  delegating five fresh EOAs to a small contract (CHILD_RT); each EOA's code becomes `0xef0100 || target`, and its
+  nonce 1. Then each sends a plain transfer, one per new head, so consecutive leaders see a sender with code; rounds
+  repeat until every client led a block holding such a transfer. Pass: every transfer included, status 1; every member
+  votes for those blocks and no proposal is refused; six RPCs agree (code, nonce, balance of every delegated EOA).
+  Votes: no client exposes per-block vote counts over RPC; `mxevm-votes.py` reads every rs member's log for its
+  Round-1 ("sending vote to leader") and commit vote on each such block, and an rs leader's `votes=R1+R2` line (the
+  leader proceeds at quorum, so a fifth vote is not in that figure); gov5 and n42-26 report their members' votes
+  (handoff). **Predicted finding**: gov5 9d2c521a refuses any sender with code in its pre-vote includability check
+  (`internal/deferred_includable.go:357-361`, EIP-3607 without the EIP-7702 delegation exemption), and n42-26 ports it
+  (`deferred_check.rs:359` and `:495`); rs checks nonce and balance only. A block holding a delegated sender's
+  transfer would then get only the rs votes (2 of 5, quorum 4) in the mixed layout: no QC, the view times out. To keep
+  that from poisoning the rest of the round, the first transfer is a probe: if it is not included within
+  `--l7-probe-wait` (120 s), the loader records the finding (with the leaders meanwhile), clears the five delegations
+  (a type-4 tx authorising the zero address at nonce 1, which makes the stuck transfer's nonce stale so every pool drops
+  it) and ends L7; the check then wants the probe never included and the EOA's nonce 2 on every RPC.
+
 ## 6. Checks and pass rule
 
 Leg C (`mxevm-legc-check.py`, six RPCs, at T0+12m):
@@ -279,6 +315,11 @@ Leg A (`mx-evm-check.py`, six RPCs, every value against the first RPC and agains
   deferred execution), on every RPC; exact for blocks of designed txs only, a lower bound otherwise;
 - LP: at most two of a group per block, all included as designed, every client led a block while a group was pending;
 - LT: no receipt and nonce 0 on every RPC (admission answers printed; a difference is a FINDING, not a failure);
+- sender groups: LS B in a later block than A; LH never both in one block, LH-small's second later with its parent
+  balance >= W, LH-large's second held (no receipt, nonce 1 on every RPC); L7 every delegated EOA's code
+  `0xef0100 || target` on every RPC, every transfer included, every client led such a block, every rs member voted on
+  each (`mxevm-votes.py`; gov5 and n42-26 report theirs), or, if the probe stuck, the recorded finding and the probe
+  never included (nonce 2) on every RPC;
 - **re-org-free**: receipts and logs fetched twice, >= 100 blocks apart (after leg B), identical.
 
 Leg B (`mxevm-legb.py`): **J bound (n42-58): the first new commit comes at most 3 base timeouts after the last
@@ -296,6 +337,7 @@ written and the round stops.** All five heads within 2 of the fleet head within 
 
 Outputs: `devnet/mxevm.out`, `devnet/mxevm/legC-check.out`, `evm-load-s<k>.out`, `evm-manifest-s<k>.json`,
 `evm-load-ladder.out` (LC/LX/LT/LP lines, the packing leaders, any admission FINDING), `evm-manifest-ladder.json`,
+`evm-load-senders.out`, `evm-manifest-senders.json`, `evm-votes.out`,
 `evm-check{1,2}.out`, `evm-coverage.out`, `ab/legs.log`, `ab/leg-S{1,2}.json`, `{c,ab}/heights.tsv`.
 
 ## 7. Handoff (draft; n42-58 posts it)
@@ -324,6 +366,17 @@ appears in a block you build. The check reads status, gasUsed, header gasUsed (=
 split and fails the leg. **Grep your logs for refused proposals, includability refusals and builder skips in the
 packing window** (the runner posts it as UTC times and block ranges in `mxevm.out`, "A packing window") and report the
 count; it must be 0 (a builder skip of the fifth create or of the LT transfer is expected and is not a refusal).
+
+**Then the sender groups** (section 5; the runner posts the window as "A sender window" in `mxevm.out` with the
+blocks). LS: a freshly funded account spends right after its funding: when you lead, do not put the spend in the
+funding's block (its parent balance is zero); include it later. LH: a sender holding 1.5x one transfer's worst case
+sends two: never both in one block; the large-value one never. L7: five EOAs get an EIP-7702 delegation, then each
+sends a plain transfer. **For every block in the window, report your members' votes (Round 1 and commit) and any
+includability refusal or withheld vote; in particular for each block holding a delegated sender's transfer.** Your
+pre-vote check refuses any sender with code (gov5 `internal/deferred_includable.go:357-361`, n42-26
+`deferred_check.rs:359/495`), and a delegated EOA has code, so we expect you to withhold those votes; the loader
+then defuses the probe after 120 s. Report what your check did, and whether your pool admitted the delegated EOAs'
+transfers and B's spend before its funding (the loader records each RPC's answer).
 
 **gov5** (binary `GOV5_BIN`, commit `GOV5_COMMIT`):
 1. Before T0: check the sha256 of genesis-mxevm-c.json and -ab.json and their hashes against `handoff-peers.txt`.

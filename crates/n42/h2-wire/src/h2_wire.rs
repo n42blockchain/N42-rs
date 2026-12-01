@@ -705,6 +705,58 @@ mod tests {
     use super::*;
     use serde::Deserialize;
 
+
+    /// v1.4 adoption rule: the QC and TC decoders are strict on their own,
+    /// before any re-encode compare: a set padding bit in a bitmap (the
+    /// certificate's or its HighQC's) and a trailing byte are refused.
+    #[test]
+    fn qc_and_tc_decoders_refuse_padding_bits_and_trailing_bytes() {
+        let qc = H2QuorumCertificate {
+            view: 40,
+            block_hash: B256::repeat_byte(0x40),
+            aggregate_signature: vec![0xaa; 96],
+            signers_bitmap: vec![4, 0, 0x07],
+        };
+        let good = encode_h2_qc(&qc).expect("qc");
+        assert_eq!(decode_h2_qc(&good).expect("canonical"), qc);
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(decode_h2_qc(&trailing), Err(H2WireError::TrailingBytes));
+        let mut padding = good.clone();
+        let last = padding.len() - 1;
+        padding[last] |= 0x80;
+        assert_eq!(decode_h2_qc(&padding), Err(H2WireError::InvalidBitmap));
+
+        let tc = H2TimeoutCertificate {
+            view: 41,
+            aggregate_signature: vec![0xbb; 96],
+            signers_bitmap: vec![4, 0, 0x0d],
+            high_qc: qc,
+        };
+        let good = encode_tc(&tc).expect("tc");
+        assert_eq!(decode_tc(&good).expect("canonical"), tc);
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(decode_tc(&trailing), Err(H2WireError::TrailingBytes));
+        // The TC's own bitmap: view 8, then u32 len + 96-byte aggregate, then
+        // u32 len + 3-byte bitmap; its last byte is at 8 + 100 + 4 + 2.
+        let mut padding = good.clone();
+        padding[8 + 100 + 4 + 2] |= 0x80;
+        assert_eq!(decode_tc(&padding), Err(H2WireError::InvalidBitmap));
+        // The HighQC's bitmap is the TC's last byte.
+        let mut padding = good.clone();
+        let last = padding.len() - 1;
+        padding[last] |= 0x80;
+        assert_eq!(decode_tc(&padding), Err(H2WireError::InvalidBitmap));
+        // A trailing byte inside the HighQC field (its length prefix grown by one).
+        let mut inner = good[..8 + 100 + 7].to_vec();
+        let high_qc = encode_h2_qc(&tc.high_qc).expect("qc");
+        inner.extend_from_slice(&((high_qc.len() + 1) as u32).to_le_bytes());
+        inner.extend_from_slice(&high_qc);
+        inner.push(0);
+        assert_eq!(decode_tc(&inner), Err(H2WireError::TrailingBytes));
+    }
+
     #[derive(Deserialize)]
     struct Fixture {
         schema: String,

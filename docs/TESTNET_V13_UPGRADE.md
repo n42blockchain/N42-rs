@@ -469,15 +469,18 @@ Steady-state RSS of a P1 validator: TBD (gov5 measures it in the next round, `Vm
 
 ## 6. Open items
 
-For the owner:
+For the owner. On 2026-11-30 the owner delegated the open owner decisions to n42-58 ("等我决定的你来仔细评估决定");
+the decisions below are n42-58's under that delegation.
 
-| # | Item | Default if not decided |
+| # | Item | Decision / default |
 |---|---|---|
 | O-1 | Hosts: which host and operator runs each index of 1.2, and the follower. The old chain's inventory for C1: its genesis, its members, and which node stays as the archive | none; needed before phase K |
-| O-2 | T0 | none; needed before G3 |
-| O-3 | Chain id and layout | 1144, the layout of 1.2 |
+| O-2 | T0 | **Rule (n42-58, 2026-11-30):** a working day at least 3 days after O-1 is delivered (phase K needs the keys >= 2 days before T0), not overlapping any performance window; n42-rs proposes the exact T0 when O-1 lands, n42-58 confirms |
+| O-3 | Chain id and layout | **DECIDED 2026-11-30:** chain id 1144 and the layout of 1.2 (gov5 0, rs 1-2, n42-26 3-4); public RPC and the explorer on a non-validator gov5 follower. The only cross-client-tested shape |
 | O-4 | Faucet address (the owner holds its key) | **DONE 2026-11-30: `0x8383C37A00b81614090c595d9E7E45801178d4b8`** (K5) |
-| O-5 | How long the old chain's archive (node + explorer) stays up | kept until the owner says otherwise |
+| O-5 | How long the old chain's archive (node + explorer) stays up | **DECIDED 2026-11-30:** at least 90 days after the cutover, then reviewed; deleting it needs a separate explicit decision |
+| O-7 | Cutover go | **Conditional GO (2026-11-30).** Proceeds when O-1 is delivered, this runbook's cleanup is merged, every operator has finished phase K, and every pre-T0 check passes; a failed check stops it and goes back to n42-58 |
+| O-8 | v1.4 | **Not part of this cutover.** The testnet launches on the v1.3.1 trio (1.1). v1.4 (adopted 2026-11-30 at `docs/v14-spec-draft` `20dc9b60f`, conditional on gov5's vector re-check) comes later as an upgrade, after its own mixed round |
 
 For the clients:
 

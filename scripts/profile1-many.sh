@@ -200,7 +200,7 @@ cmd_up() {
     local floor; floor=$(vote_floor_args "$d")
     # shellcheck disable=SC2086
     RUST_LOG=$P1M_RUST_LOG setsid taskset -c "$P1M_CPUS" "$VAL" --datadir "$d/consensus" \
-      --chain "$G" --index "$i" --bls-key "$(cat "$d/bls.key")" --node-key "$d/node.key" \
+      --chain "$G" --index "$i" --bls-key-file "$d/bls.key" --node-key "$d/node.key" \
       --el "http://127.0.0.1:$(auth_port "$e")" --el-rpc "http://127.0.0.1:$(http_port "$e")" --jwt "$P1M_DIR/jwt.hex" \
       --listen "/ip4/127.0.0.1/tcp/$(p2p_port "$i")" --worker-threads "$P1M_VAL_THREADS" --propose "${peers[@]}" $floor \
       > "$d/v.log" 2>&1 < /dev/null &

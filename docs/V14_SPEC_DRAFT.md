@@ -11,9 +11,13 @@ Review log:
 - n42-26 review (its branch `test/v14-draft-vectors` `8e4f285`, against schema 0 of the vectors): vectors matched its
   codec and BLS; full bytes for the refusals; MUST/SHOULD gossip wording; vote-floor knob name.
 - gov5 review of `504b3eb96` (gov5 branch `review/v14-spec-draft`, `c3c9c71d..7657f717`): vectors matched byte for
-  byte; 14 points, each resolved below or listed under "Open for n42-58".
+  byte; 14 points, each resolved below (the judgement calls among them by n42-58 round 3).
 - n42-58 rulings, round 2 (on gov5 points 1-4): genesis QC is a valid certificate; canonical encoding is a MUST;
   changes_hash is always explicit; gossip MUST never act, SHOULD Reject, Ignore plus out-of-band penalty allowed.
+- n42-58 rulings, round 3 (2026-11-30; "item A-H" below names the entry of the former "Open for n42-58" list): round 2's "W0 = 0 means floor 0" withdrawn on n42-rs's counterexample (the
+  floor is W0 + 2 always); legacy mode, timing defaults, same-block re-signing, the AM40 list, cache capacity,
+  journal-less responders and peer scoring decided; wire changes accepted (kind 8, `N42VIEWRPT`, the size caps at
+  4,096 validators). No item of this draft is left open for n42-58.
 
 **The vectors changed after both reviews** (schema `n42-v14-draft-vectors-1`): the view report's tag, layout and
 acceptance rule changed, and ProposalV2 gained a field. The V14-3 vectors and the justify QCs of V14-2 are
@@ -130,23 +134,26 @@ base(7, v_m) ‖ "N42VIEWRPT" ‖ nonce ‖ keccak256(cert_kind ‖ changes_hash
 ```
 
 "No reply" on the wire is any of: the protocol not negotiated, the stream reset or closed without a response
-chunk, a response code other than 0, no complete response within the reply timeout (proposal: 5 s), or a body
+chunk, a response code other than 0, no complete response within the reply timeout (default 5 s), or a body
 refused by the checks below. A no-reply never counts toward W0.
 
 ### Semantics
 
 **Responder** (any validator running a v1.4 binary, journal or not):
 - sends its highest-view certificate that it has verified, QC or TC (on a tie, the QC: one aggregate check fewer).
-  A node that holds only the genesis QC sends it (kind 1, n42-58 round 2).
+  A node that holds only the genesis QC sends it (kind 1, n42-58 round 2). A journal-less node that is itself
+  still collecting answers too (round 3): it reports only certificates it verified.
 - sets `v_m = min(current view, cert.view + 1)`. `v_m < cert.view` is allowed (a node that adopted a late QC above
   the view it is in); the requester uses only `cert.view` for W0.
-- answers a peer at most once per second (proposal); excess requests get no reply. Phase 7 cannot verify as a vote,
+- answers a peer at most once per second (default); excess requests get no reply. Phase 7 cannot verify as a vote,
   commit, timeout or proposal, so a report has no safety meaning for the responder.
 
 **Requester** (a node with no AM35 vote/lock record, no E7a timeout view and no operator floor). A reply counts only
 if all hold:
 1. it decodes under the caps and layout above, version 1, no trailing bytes;
-2. m is a member of the validator set and not this node;
+2. m is a member of the validator set and not this node. The set is the chain's validator set in every mode: on
+   Profile 1 and on a legacy (non-Profile-1) HotStuff chain the configured (genesis) set, on Profile 2 the current
+   epoch's set (n42-58 round 3, item B: V14-1 applies in legacy mode too);
 3. m's signature verifies over the preimage built with **this round's nonce**;
 4. the certificate is canonical and verifies:
    - kind 1: changes_hash is zero; the QC is the genesis QC, or its aggregate verifies in the Vote domain;
@@ -158,23 +165,37 @@ if all hold:
 
 **Rounds.** A round is one nonce sent to every member. A reply is valid only for the nonce of the round it answers,
 and W0 needs counted replies from at least 2f+1 distinct other members **of one round**; replies never combine
-across rounds. A round that does not reach 2f+1 is discarded and a new round starts with a fresh nonce (proposal:
+across rounds. A round that does not reach 2f+1 is discarded and a new round starts with a fresh nonce (default
 every 2 s). W0 is the highest `cert.view` among the counted replies of the completed round.
 
 **Floor.** As AM43 rules 2-7: floor `W0 + 2`, Timeouts allowed, the floor persisted with the first journal write
 (rule 4), damaged journals refused, the operator floor wins when given and never lowers a journal floor. The floor is
 **final** once persisted: no later round raises or lowers it (the node has a journal from then on, and AM38 item 9
 applies). While no round has completed the node keeps the v1.3 behaviour (Timeouts only, the abstaining log line).
-n42-58's round-2 ruling 1 says W0 = 0 from 2f+1 genesis replies is "a true first start at floor 0"; n42-rs found a
-counterexample to floor 0 and recommends floor 2 there (see "Open for n42-58", item A). This draft writes floor
-`W0 + 2` in every case until n42-58 rules.
+Every mode abstains without a journal (round 3, item B; n42-26 must change its fresh legacy datadir, which votes at
+floor 0 today). The knob is `--consensus.vote-floor` in all three clients (n42-26 adds it as an alias of
+`N42_CONSENSUS_VOTE_FLOOR`).
+
+**The floor is W0 + 2 always, including a genesis-only W0, where it is 2** (n42-58 round 3, withdrawing round 2's
+"W0 = 0 means floor 0"). W0 is only a lower bound on the fleet's progress: a key may have voted at W0 + 1 without any
+responder holding that QC. The counterexample that decided it, at n = 5, f = 1: the wiped key voted in view 1 for the
+leader's block X (it entered view 1 on the genesis QC). Its 2f+1 = 3 responders are three members other than the
+view-1 leader, all still holding only the genesis QC, so W0 = 0. At floor 0 the key may vote again in view 1; a faulty
+view-1 leader (within f) proposes Y and gets a second vote from a correct key in one view. AM43's bound is
+V ≤ C_max + 1, and with C_max = 0 that still allows V = 1. Floor 0 comes only from the operator knob, for keys known
+never to have signed (runbook S3). An all-fresh fleet without the knob loses views 1-2 (about 48 s), which is
+accepted. What survives of round-2 ruling 1: the genesis QC is a valid certificate, so a fresh fleet's collection
+completes and the protocol does not deadlock.
+
+Timing defaults (round 3, item C; **unmeasured**, to be measured in the first v1.4 mixed round): reply timeout 5 s, a
+new round every 2 s while incomplete, one reply per peer per second.
 
 **Certificates in a report are verified certificates** for AM44 item 2: a QC from a counted report that is above the
 lock is adopted like an AM38 item-1 HighQC; a TC's HighQC likewise.
 
-**Peer scoring.** A reply that fails checks 1, 3 or 4 counts against the responding peer with the weight of a
-gossip `Reject` (it is a provably bad message signed or sent by that peer); a reply that fails only check 5 or 2 is
-dropped without a penalty (stale or misaddressed, not forged). A no-reply costs nothing (a v1.3 peer).
+**Peer scoring** (n42-58 round 3, item H). A reply that fails checks 1, 3 or 4 counts against the responding peer
+with the weight of one gossip `Reject` (a provably bad message signed or sent by that peer); a reply that fails only
+check 5 or 2 is dropped without a penalty (stale or misaddressed, not forged). A no-reply costs nothing (a v1.3 peer).
 
 Activation: none. A v1.4 binary serves the protocol on every profile and uses it when it has no journal. With
 fewer than 2f+1 v1.4 members reachable the operator floor stays necessary.
@@ -288,9 +309,8 @@ the one it sends). gov5 (review point 12) never mutates them after signing but s
 
 **Equivocation** (gov5 point 12): two valid V2 proposals of one leader in one view with different `block_hash` are
 equivocation, as today (gov5 keys it on blockHash). Two valid V2 proposals with the same `block_hash` and a different
-justify, prepare_qc or tx_root are a judgement call for n42-58 (item D below); this draft treats them as **not**
-equivocation: votes are on the block hash, so they cannot split a quorum; a follower keeps the first and ignores the
-second.
+justify, prepare_qc or tx_root are **not** equivocation (n42-58 round 3, item D): votes bind the block hash, so they
+cannot split a quorum. A follower keeps the first copy, with no evidence and no penalty, as in AM44 item 3.
 
 Activation: **Profile 2 only.** V14-2 activates only with Profile 2; legacy (non-Profile-1) geneses are out of scope
 and keep the v1.3 proposal. A v1.3 binary must refuse a Profile-2 genesis so no chain mixes the rules; n42-58 ruled
@@ -389,7 +409,7 @@ A hit means "invalid" with no BLS work; a computed failure is inserted. The key 
 client may key differently if it keys on at least the signing message, the aggregate, the bitmap and the set.
 
 What is cached: only an aggregate check that returned false on canonical input whose bitmap resolved completely
-against a known, final set. TC aggregates are cached the same way (message `base(4, tc.view)`), proposal, item F.
+against a known, final set. TC aggregates are cached the same way (message `base(4, tc.view)`; n42-58 round 3, item F).
 
 What must NOT be cached:
 1. a failure that depends on a set not yet known or not final (Profile 2: before the epoch-change proof);
@@ -399,8 +419,8 @@ What must NOT be cached:
    hit here never means "valid".
 
 Cheap refusals (decode, non-canonical bytes, bitmap count, fewer than quorum signers, a point off the subgroup) are
-not inserted. Bound and eviction: at most 4,096 entries (~160 KiB with views), FIFO or LRU, plus dropping entries at
-or below the lock. In memory only, cleared on restart.
+not inserted. Bound and eviction: capacity is a configuration constant, default 4,096 entries (~160 KiB with views;
+round 3, item F), FIFO or LRU, plus dropping entries at or below the lock. In memory only, cleared on restart.
 
 **What a node does with a failed QC** (n42-58 round 2, covering gov5 point 10 and n42-26's review):
 - it MUST never act on it (no adoption, no vote, no view entry, no commit, no W0);
@@ -441,39 +461,16 @@ one check, true; (5) after a restart, `bad`: one check.
 
 ---
 
-## Open for n42-58 (judgement calls, with n42-rs's recommendation)
+## AM40 list (for the Profile-2 set-change amendment)
 
-**A. Floor when W0 = 0 (round-2 ruling 1). Safety concern; recommend floor 2, not 0.** Counterexample at n = 5, f = 1:
-the wiped key voted in view 1 for the leader's block X (it entered view 1 on the genesis QC). Its 2f+1 = 3 responders
-are three members other than the view-1 leader, all still holding only the genesis QC, so W0 = 0. At floor 0 the key
-may vote again in view 1; a faulty view-1 leader (within f) proposes Y and gets a second vote from a correct key in one
-view. AM43's bound is V ≤ C_max + 1, and with C_max = 0 that still allows V = 1. Recommendation: keep floor
-`W0 + 2` = 2 in that case (two views at a fleet's birth); floor 0 only via the operator knob for keys that have never
-signed. Genesis as a valid certificate (the rest of ruling 1) is unaffected and is in the vectors.
-
-**B. Legacy (non-Profile-1) mode** (STATUS 863-866; gov5 point 9). Recommend: V14-1 applies with m and the set taken
-from the chain's configured HotStuff validator set; every mode abstains without a journal, as rs and gov5 already do
-(n42-26 votes at floor 0 on a fresh legacy datadir today). The knob name is settled: `--consensus.vote-floor` in all
-three clients (n42-26 adds it as an alias of `N42_CONSENSUS_VOTE_FLOOR`).
-
-**C. Timing values.** Recommend: reply timeout 5 s, a new round every 2 s while incomplete, one reply per peer per
-second. No measurement backs them.
-
-**D. V14-2 same-block re-signing.** Recommend: two valid V2 proposals for one block with a different justify,
-prepare_qc or tx_root are not equivocation (no quorum split is possible); keep the first, no evidence, no penalty.
-Alternative: treat as equivocation evidence, which needs gov5 to key equivocation on the whole V2 preimage.
-
-**E. Commit-domain QCs embedded in v1.3 messages on Profile 2.** Ruling 3 makes changes_hash explicit in V14-1 and
-V14-2. Timeouts, Votes (high_tc) and NewViews still carry embedded QCs with no changes_hash. Recommend: the Profile-2
-set-change amendment either requires embedded QCs to be Vote-domain or adds the field there too.
-
-**F. V14-3 parameters.** Recommend: cache TC aggregate failures under the same rule; capacity 4,096 (a guess sized for
-n ≤ 64 and a few views of junk).
-
-**G. Journal-less responders.** Recommend: they answer (they report only certificates they verified).
-
-**H. Peer-scoring weights.** Recommend: a forged or invalid reply weighs as one gossip `Reject`; a stale one (bound)
-weighs nothing.
+Items the AM40 amendment must carry, collected from this draft:
+1. **changes_hash travels with every Commit-domain QC on Profile 2** (n42-58 round 3, item E, consistent with round-2
+   ruling 3): wherever a Commit-domain QC is embedded (a Timeout's HighQC, a Vote's or Timeout's high_tc HighQC, a
+   NewView's TC HighQC, a Decide, a header), the message carries its changes_hash explicitly, as V14-1 and V14-2 already
+   do. No implicit field and no domain switching: a receiver verifies in the domain the message names, with the hash it
+   carries.
+2. The epoch number for ProposalV2's epoch slot (V14-2) and for set_id (V14-3).
+3. The Profile-2 validator set that V14-1's membership check and V14-3's set_id resolve against.
 
 ---
 

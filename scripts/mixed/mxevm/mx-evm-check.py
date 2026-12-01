@@ -14,7 +14,10 @@ Compared on every RPC against the first one (and against the loader's design whe
 --save writes the receipts and logs it fetched; --against compares them with an earlier --save (the re-org-free
 check: the two fetches must be identical). Balances, nonces, code and storage are read at --at (default latest:
 nothing the loader touched changes after it, the faucet excepted, which is skipped for balance/nonce).
-Several manifests (leg A's sets, one EOA each) are merged. With --genesis, the miner of every tx's block is mapped
+Several manifests (leg A's sets, one EOA each) are merged. A manifest with a "ladder" (mx-evm-load.py --ladder, the
+deployment size ladder) is checked rung by rung on EVERY RPC against its design: receipt status, gasUsed (the EIP-8037
+rules' figure) and the code (eth_getCode equal to the runtime, so its keccak too, or empty); a rung designed to be
+refused must have been refused. One line per rung follows the verdict line. With --genesis, the miner of every tx's block is mapped
 to its member and client (--client, default 0:gov5,1:rs,2:rs,3:n42-26,4:n42-26) and printed; the check requires that
 every client proposed at least one block holding a creation tx of G1 or G2 (--coverage-only: just that, exit 0 when
 covered, 4 when a client is missing).
@@ -170,6 +173,34 @@ def main():
         if v[0] is None:
             design.append(f"receipt {t['hash']} ({t['name']}) missing on {ref}")
 
+    # deployment size ladder: the design on every RPC (receipts and code are also compared across RPCs above)
+    ladder_lines = []
+    for m in Ms:
+        for e in m.get("ladder", []):
+            lab = f"ladder {m.get('tag')}: {e['label']} ({e['size']} B, gas {e['gas']})"
+            if e.get("refused") is not None or not e.get("hash"):
+                ok = bool(e.get("expect_refused"))
+                if not ok:
+                    design.append(f"{lab} refused at the RPC ({e.get('refused')}), designed status {e['expect_status']}")
+                ladder_lines.append(f"{lab}: refused ({str(e.get('refused'))[:80]}) designed "
+                                    f"{'refusal' if e.get('expect_refused') else 'status %d' % e['expect_status']} {'ok' if ok else 'BAD'}")
+                continue
+            rs_ = each("eth_getTransactionReceipt", [e["hash"]], norm_receipt)
+            want = e["runtime"].lower() if e["expect_status"] == 1 else "0x"
+            codes = each("eth_getCode", [e["address"], at], b)
+            st = [r_["status"] if isinstance(r_, dict) else r_ for r_ in rs_]
+            gu = [r_["gasUsed"] if isinstance(r_, dict) else r_ for r_ in rs_]
+            cp = ["present" if c == want and c != "0x" else "empty" if c == "0x" else "WRONG" for c in codes]
+            bad_u = [u for u, s_, g_, c in zip(urls, st, gu, codes)
+                     if s_ != e["expect_status"] or g_ != e["expect_gasUsed"] or c != want]
+            for u in bad_u:
+                design.append(f"{lab} on {u}: status/gasUsed/code differ from the design "
+                              f"(status {e['expect_status']}, gasUsed {e['expect_gasUsed']}, code {'runtime' if want != '0x' else 'empty'})")
+            same = lambda xs: str(xs[0]) if len(set(map(str, xs))) == 1 else "/".join(map(str, xs))
+            ladder_lines.append(f"{lab}: status {same(st)} gasUsed {same(gu)} code {same(cp)} on {len(urls)} RPCs; designed "
+                                f"{e['expect_status']} / {e['expect_gasUsed']} / {'present' if want != '0x' else 'empty'} "
+                                f"{'ok' if not bad_u else 'BAD'}")
+
     # logs over the round's range
     lo, hi = M["first_block"], M["last_block"]
     v = each("eth_getLogs", [{"fromBlock": hex(lo), "toBlock": hex(hi)}],
@@ -207,6 +238,8 @@ def main():
     print(f"mx-evm-check: {'PASS' if ok else 'FAIL'} on {len(urls)} RPCs: {len(M['txs'])} receipts, {nlogs} logs in "
           f"{lo}..{hi}, headers 0..{H}, {sum(len(s) for s in M['slots'].values())} slots, {len(addrs)} addresses; "
           f"{len(diffs)} cross-RPC diffs, {len(design)} design diffs" + (f"; re-org check against {a.against}" if a.against else ""))
+    for d in ladder_lines:
+        print("  " + d)
     for d in diffs[:40] + design[:40]:
         print("  " + d)
     sys.exit(0 if ok else 1)

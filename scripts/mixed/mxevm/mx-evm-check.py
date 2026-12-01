@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mxevm: compare leg A's contract results on every RPC (run with `python3 -I`).
 
-usage: mx-evm-check.py <manifest.json> --rpc <url> [--rpc <url> ...] [--headers-to H] [--save snap.json]
+usage: mx-evm-check.py <manifest.json> [<manifest.json> ...] --rpc <url> [--rpc <url> ...] [--headers-to H] [--save snap.json]
                        [--against snap.json] [--at latest|<n>]
 
 Compared on every RPC against the first one (and against the loader's design where it set one):
@@ -14,6 +14,10 @@ Compared on every RPC against the first one (and against the loader's design whe
 --save writes the receipts and logs it fetched; --against compares them with an earlier --save (the re-org-free
 check: the two fetches must be identical). Balances, nonces, code and storage are read at --at (default latest:
 nothing the loader touched changes after it, the faucet excepted, which is skipped for balance/nonce).
+Several manifests (leg A's sets, one EOA each) are merged. With --genesis, the miner of every tx's block is mapped
+to its member and client (--client, default 0:gov5,1:rs,2:rs,3:n42-26,4:n42-26) and printed; the check requires that
+every client proposed at least one block holding a creation tx of G1 or G2 (--coverage-only: just that, exit 0 when
+covered, 4 when a client is missing).
 Prints one line "mx-evm-check: PASS ..." or "mx-evm-check: FAIL ..." and then the diffs; exit 0 on PASS.
 """
 import argparse, json, sys, urllib.request
@@ -65,17 +69,59 @@ def norm_header(h):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("manifest")
+    ap.add_argument("manifest", nargs="+")
+    ap.add_argument("--genesis"); ap.add_argument("--client", default="0:gov5,1:rs,2:rs,3:n42-26,4:n42-26")
+    ap.add_argument("--coverage-only", action="store_true")
     ap.add_argument("--rpc", action="append", required=True)
     ap.add_argument("--headers-to", type=int, default=None)
     ap.add_argument("--no-headers", action="store_true")
     ap.add_argument("--save"); ap.add_argument("--against")
     ap.add_argument("--at", default="latest")
     a = ap.parse_args()
-    M = json.load(open(a.manifest))
+    Ms = [json.load(open(m)) for m in a.manifest]
+    M = {"faucet": Ms[0]["faucet"], "addresses": {}, "contracts": {}, "slots": {}, "expect_storage": {}, "expect_code": {}, "txs": []}
+    for k, m in enumerate(Ms):
+        tag = m.get("tag", str(k))
+        for f in ("addresses", "contracts"):
+            M[f].update({f"{tag}:{n}": ad for n, ad in m[f].items()})
+        for ad, ss in m["slots"].items():
+            M["slots"].setdefault(ad, []); M["slots"][ad] += [x for x in ss if x not in M["slots"][ad]]
+        for ad, ss in m["expect_storage"].items():
+            M["expect_storage"].setdefault(ad, {}).update(ss)
+        M["expect_code"].update(m.get("expect_code", {}))
+        M["txs"] += [dict(t, name=f"{tag}: {t['name']}") for t in m["txs"]]
+    M["first_block"] = min(m["first_block"] for m in Ms); M["last_block"] = max(m["last_block"] for m in Ms)
     urls = a.rpc; ref = urls[0]
     at = a.at if a.at == "latest" else hex(int(a.at))
     diffs, design, counts = [], [], {}
+    cover_line, cover_ok = "", True
+    if a.genesis:
+        vals = [v["address"].lower() for v in json.load(open(a.genesis))["config"]["hotstuff"]["validators"]]
+        client = {int(k): v for k, v in (x.split(":") for x in a.client.split(","))}
+        miner, covered = {}, {}
+        for t in M["txs"]:
+            r_ = rpc(ref, "eth_getTransactionReceipt", [t["hash"]])
+            if not r_:
+                continue
+            bn = int(r_["blockNumber"], 16)
+            if bn not in miner:
+                mn = rpc(ref, "eth_getBlockByNumber", [hex(bn), False])["miner"].lower()
+                miner[bn] = vals.index(mn) if mn in vals else -1
+            t["_miner"] = miner[bn]
+            if t["group"] in ("G1", "G2"):
+                covered.setdefault(client.get(miner[bn], "?"), set()).add(bn)
+        for t in M["txs"]:
+            print(f"  tx {t['hash'][:12]} block {t.get('block', '?')} miner member {t.get('_miner')} "
+                  f"({client.get(t.get('_miner'), '?')}) status {t.get('status')} designed {t['expect_status']}  {t['name']}")
+        missing = sorted(set(client.values()) - set(covered))
+        cover_ok = not missing
+        cover_line = ("creation blocks (G1/G2) by proposer: " + ", ".join(f"{c} {sorted(b)}" for c, b in sorted(covered.items()))
+                      + (f"; MISSING {missing}" if missing else "; every client covered"))
+        print("mx-evm-check: " + cover_line)
+        if a.coverage_only:
+            sys.exit(0 if cover_ok else 4)
+        if missing:
+            design.append(cover_line)
 
     def cmp(what, vals):
         counts[what.split(" ")[0]] = counts.get(what.split(" ")[0], 0) + 1

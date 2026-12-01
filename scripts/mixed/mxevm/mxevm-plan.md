@@ -32,7 +32,7 @@ configDigest.
 | File (`/data/blockchain/wr-logs/qs-scratch/profile1/gate6/`) | Leg | Timestamp | committeePool |
 |---|---|---|---|
 | `genesis-mxevm-c.json` | C | T0 | **rampBlocks = 10** (`MXE_RAMP_C`), poolSize 200,000, committeeSize 512 |
-| `genesis-mxevm-ab.json` | A, B | TA = T0 + 14 min | as e9i (rampBlocks 1,000,000) |
+| `genesis-mxevm-ab.json` | A, B | TA = T0 + 16 min | as e9i (rampBlocks 1,000,000) |
 
 Copies: `devnet/mxevm/genesis-{c,ab}.json`; sha256 and the rs `n42 init` hash of each are in
 `devnet/mxevm/handoff-peers.txt` at arm time. Every client checks its own genesis hash against those before T0.
@@ -67,32 +67,46 @@ datadir for genesis-c, a fresh one for genesis-ab), no BLS key, no `--engine.min
 **Fallbacks**: legs C and A run with the per-member env above. At TA+13m every client stops its members
 (SIGTERM, datadirs kept) and at TA+14m restarts them **without** any fallback env; leg B runs with none.
 
-## 4. Timeline (T0 = genesis-c timestamp; TA = T0 + 14 min = genesis-ab timestamp)
+**Environment check** (`mxevm-envcheck.sh <client> <pid>...`): after every start and every restart of each of the six
+node processes (rs: both `n42` and `h2_validator`), the process's `/proc/<pid>/environ` is read; any `N42_*` name
+outside that client's allowed set stops the round (stop trigger). Allowed sets (mxevm.conf): gov5
+`ENV_ALLOWED_GOV5` = `N42_SYNC_ANCHOR=enforce N42_MDBX_SYNC=durable` (devnet/gov5-pin-9d2c521a-forbidden-modes.md);
+rs `ENV_ALLOWED_RS` = empty, pending devnet/rs-pin-cc2b119c3-forbidden-modes.md; n42-26 `ENV_ALLOWED_N26` = the
+runbook's start set, pending its audit. `TWIG_NO_SIMD` and `GODEBUG` are not `N42_*` and are not checked. rs runs
+the helper on its own processes; gov5 and n42-26 run it on theirs (`NAME=VALUE` tokens allow one value, bare
+`NAME` any value) and report its output.
+
+## 4. Timeline (T0 = genesis-c timestamp; TA = T0 + 16 min = genesis-ab timestamp)
+
+Every start and restart below is followed by the environment check (section 3).
 
 | Time | Who | What |
 |---|---|---|
 | T0-12m | rs | arm (cut both geneses, init rs, peers); post `handoff-peers.txt` |
 | T0-60s | rs | port check |
 | T0 | gov5, n42-26 | start members 0, 3, 4 and the follower on genesis-c (fallback env) |
-| T0+10s | rs | rs 1, 2 up on genesis-c (fallback env on 2) |
+| T0+10s | rs | rs 1, 2 up on genesis-c (`TWIG_NO_SIMD=1` on 2) |
 | T0+4m00 | rs | **restart rs 1** (SIGTERM, same datadir, up) |
 | T0+5m00 | gov5 | **restart gov5 0** (SIGTERM, same datadir) |
 | T0+6m00 | n42-26 | **restart n42-26 3** (SIGTERM, same datadir) |
-| T0+10m | rs | **leg C check** (below); FAIL = trigger `am35-trigger/mxevm-stop` |
-| T0+11m | all | stop leg-C members and the follower (SIGTERM) |
+| T0+12m | rs | **leg C check** (section 6); FAIL = stop trigger `am35-trigger/mxevm-stop` |
+| T0+13m | all | stop leg-C members and the follower (SIGTERM) |
 | TA | gov5, n42-26 | start 0, 3, 4 and a fresh follower on genesis-ab (fallback env) |
-| TA+10s | rs | rs 1, 2 up on genesis-ab (fallback env on 2) |
-| TA+1m | rs | background plain transfers `MXE_BG_RATE` = 10 tx/s over the five RPCs (mx-load.sh) to TA+28m |
-| TA+2m | rs | **leg A** loader `mx-evm-load.py` through rs 1's RPC; then `mx-evm-check.py` on six RPCs (snapshot 1); FAIL = stop trigger |
+| TA+10s | rs | rs 1, 2 up on genesis-ab (`TWIG_NO_SIMD=1` on 2) |
+| TA+1m | rs | background plain transfers `MXE_BG_RATE` = 10 tx/s over the five RPCs (mx-load.sh) to TA+30m |
+| TA+2m | rs | **leg A**: the 47-tx set three times from three EOAs, started 5 blocks apart (section 5); up to two more sets until every client proposed a block holding a G1/G2 creation; then `mx-evm-check.py` on six RPCs (snapshot 1); FAIL = stop trigger |
 | TA+13m | all | stop every member (SIGTERM, datadirs kept); the follower keeps running |
 | TA+14m | all | restart every member **without fallback env** |
-| TA+16m | all | **leg B case S1**: X1 = rs 1, X2 = gov5 0, X3 = n42-26 3 (schedule below) |
-| TA+22m | all | **leg B case S2**: X1 = n42-26 3, X2 = n42-26 4, X3 = rs 2 (both n42-26 members + one other) |
-| TA+28m | rs | background load stopped; wait for head >= snapshot-1 head + 100 (cap TA+34m) |
+| TA+16m | all | **leg B case S1**: X1 = rs 1, X2 = gov5 0, X3 = n42-26 3 |
+| TA+23m | all | **leg B case S2**: X1 = n42-26 3, X2 = n42-26 4, X3 = rs 2 (both n42-26 members + one other) |
+| TA+30m | rs | background load stopped; wait for head >= snapshot-1 head + 100 (cap TA+36m) |
 | then | rs | `mx-evm-check.py --against snapshot 1` on six RPCs (re-org-free + full compare, headers 0..H) |
-| TA+35m | all | stop every member and the follower (SIGTERM); **gov5 runs its plain-vs-QMDB scan on member 0's stopped datadir** |
+| TA+37m | all | stop every member and the follower (SIGTERM); **gov5 runs its plain-vs-QMDB scan on member 0's stopped datadir** |
 
-Expected duration: **~50 min** from T0 (49 min to the last stop) plus gov5's scan; arm 12 min before T0.
+Expected duration: **~53 min** from T0 to the last stop, plus gov5's scan; arm 12 min before T0.
+
+On a stop trigger or any failed round, every client stops its processes and **keeps every datadir and log** for
+analysis (no cleanup). Only a PASS lets rs delete its datadirs.
 
 **Leg B schedule** (from the case start S; each client acts on its own members, SIGKILL, datadirs and journals kept,
 no vote floor):
@@ -101,26 +115,37 @@ no vote floor):
 |---|---|---|---|
 | 0 | SIGKILL X1 | 4 | the fleet commits; X1 keeps v1 |
 | 60 | SIGKILL X2 | 3 | no quorum (q = n - f = 4): stall; X2 at v2 |
-| 70 | restart X1 (stored v1) | 4 | **R1**: X1 must join for commits to resume |
-| 150 | SIGKILL X3 | 3 | stall again; X3 at v3 > v2 |
-| 160 | restart X2 (v2) and X3 (v3) | 5 | **R2**: X2 restores quorum; three members came back at three different views |
+| 110 | restart X1 (stored v1) | 4 | a 50 s stall (about two timeouts); **R1**: X1 must join for commits to resume |
+| 200 | SIGKILL X3 | 3 | stall again; X3 at v3 > v2 |
+| 250 | restart X2 (v2) and X3 (v3) | 5 | **R2**: X2 restores quorum; the three came back at three different views |
 
-## 5. Leg A workload (`mx-evm-load.py`, one derived EOA, one RPC, nonce order)
+For each restarted member, each client reports **the stored view at restart and the fleet view at that moment**
+(rs records the head block's header view and a running rs member's latest logged view in `leg-S{1,2}.json`).
 
-EOA `keccak("n42-mxevm-eoa-<round>-0")`, funded once (50 ETH) from the genesis dev faucet (the published qs test
-key, load_core.py's default). Gas 3,000,000 per tx (creation >= 210,000 under EIP-8037: the chain is Amsterdam),
-except the designed out-of-gas cases. Groups: G1 creation + same-block storage edits (rewrite 1, add 4, clear 2,
-set-then-clear 6); G2 CREATE2 child A, the colliding CREATE2, CREATE2 child B with a storage constructor, a top-level
-creation that SELFDESTRUCTs in its initcode, MAIN CREATE2s child C and SELFDESTRUCTs it in the same tx (EIP-6780);
-G3 value in; G4 child B SELFDESTRUCT in a later tx, child A SELFDESTRUCT to itself (EIP-8246); G5 LOG0-LOG4, a log in
-a reverted sub-call, a top-level LOG + REVERT; G6 every precompile 0x01-0x11 and 0x100 (P256VERIFY, Osaka) with
-known outputs + one failing call; G7 nested calls depth 8, top-level out of gas, inner out of gas, a creation out of
-gas; G8 creating and non-creating transfers, a creation and a call in one block. 47 txs; the manifest
-(`mxevm/ab/../evm-manifest.json`) lists every tx, contract, child, touched slot and the designed outcome.
+## 5. Leg A workload (`mx-evm-load.py`, one derived EOA per set, one RPC, nonce order)
+
+Three sets (tags `mxevm-s1`..`s3`; a fourth and fifth only if a client is still missing as a creation-block
+proposer), each from its own EOA `keccak("n42-mxevm-eoa-<tag>-0")`, funded once (50 ETH) from the genesis dev faucet
+(the published qs test key, load_core.py's default), started 5 blocks apart, all through rs 1's RPC. Gas 3,000,000 per
+tx (creation >= 210,000 under EIP-8037: the chain is Amsterdam), except the designed out-of-gas cases.
+
+One set = 47 txs: G1 creation + same-block storage edits (rewrite 1, add 4, clear 2, set-then-clear 6); G2 CREATE2
+child A, the colliding CREATE2, CREATE2 child B with a storage constructor, a top-level creation that SELFDESTRUCTs in
+its initcode, MAIN CREATE2s child C and SELFDESTRUCTs it in the same tx (EIP-6780); G3 value in; G4 child B
+SELFDESTRUCT in a later tx, child A SELFDESTRUCT to itself (EIP-8246); G5 LOG0-LOG4, a log in a reverted sub-call, a
+top-level LOG + REVERT; G6 every precompile 0x01-0x11 and 0x100 (P256VERIFY, Osaka) with known outputs + one failing
+call; G7 nested calls depth 8, top-level out of gas, inner out of gas, a creation out of gas; G8 creating and
+non-creating transfers, a creation and a call in one block. Designed status 0: 3 per set; the rest status 1. Each
+set's manifest (`mxevm/evm-manifest-s<k>.json`) lists every tx, contract, child, touched slot and designed outcome.
+
+**Proposer coverage**: the check maps each tx's block miner to its member and client and prints it. Each of gov5, rs
+and n42-26 must have proposed at least one block holding a G1 or G2 tx; if one is missing after three sets, a fourth
+and then a fifth set are sent before judging. In the all-rs dry run the labels are the mixed slots (0 gov5, 1-2 rs,
+3-4 n42-26), which exercises the miner-to-member logic on rs indices.
 
 ## 6. Checks and pass rule
 
-Leg C (`mxevm-legc-check.py`, six RPCs, at T0+10m):
+Leg C (`mxevm-legc-check.py`, six RPCs, at T0+12m):
 - lowest head >= 60;
 - hash, parentBeaconRoot, stateRoot, receiptsRoot equal at every height 0..H on six RPCs; block 1's
   parentBeaconRoot zero, every later one non-zero;
@@ -130,7 +155,7 @@ Leg C (`mxevm-legc-check.py`, six RPCs, at T0+10m):
   "committee pool in the genesis could not be built"; gov5 "committee-evidence link broken"; n42-26
   "committee-evidence link broken" (`REJECTING gov5 header`) and "cannot stamp the committee-evidence root"
   (each client greps its own logs and reports the count);
-- active slots 180,051 at parent 9 and 200,000 from parent 10, where a client exposes them.
+- active slots 180,051 at parent 9 and 200,000 from parent 10, where a client exposes them (rs does not).
 
 Leg A (`mx-evm-check.py`, six RPCs, every value against the first RPC and against the design):
 - eth_getStorageAt of every touched slot, zeroed ones included (quantities normalised: gov5's unpadded hex);
@@ -140,51 +165,61 @@ Leg A (`mx-evm-check.py`, six RPCs, every value against the first RPC and agains
 - eth_getLogs over the leg's block range (the background load's EIP-7708 logs included);
 - headers 0..H: hash, stateRoot, receiptsRoot, logsBloom, gasUsed, parentBeaconRoot;
 - every tx's status, every designed slot, code presence/absence and precompile output as designed;
+- the miner of every tx's block; every client proposed a block holding a creation (section 5);
 - **re-org-free**: receipts and logs fetched twice, >= 100 blocks apart (after leg B), identical.
 
 Leg B (`mxevm-legb.py`): **J bound (n42-58): the first new commit comes at most 3 base timeouts after the last
-restarted member is up (72 s at baseTimeoutMs 24000; scaled from the genesis)**, applied at R1 and at R2; "up" = its
-RPC answers. **No commit within 10 minutes = STALL = launch blocker; the round stops.** All five heads within 2 of
-the fleet head within 120 s after R2. Each client reports its members' restored views (rs: "restored view=N").
+restarted member is up (72 s at baseTimeoutMs 24000; scaled from the genesis)**, applied after S+110 (R1) and after
+S+250 (R2); "up" = its RPC answers. **No commit within 10 minutes = STALL = launch blocker: the stop trigger is
+written and the round stops.** All five heads within 2 of the fleet head within 120 s after R2.
 
 **PASS** = all of:
-- leg C as above; leg A check 1 and the final check **all equal on six RPCs** and as designed; re-org-free check
-  identical;
+- leg C as above; leg A check 1 and the final check **all equal on six RPCs** and as designed, with every client
+  covered as a creation-block proposer; re-org-free check identical;
 - **0 refusals and 0 panics** on every member (rs greps its own; gov5 and n42-26 report theirs);
+- every environment check clean (all six processes, every start and restart);
 - both leg B cases recover within J (no stall);
 - gov5's plain-vs-QMDB scan on member 0's stopped datadir: **0 mismatches**.
 
-Outputs: `devnet/mxevm.out`, `devnet/mxevm/legC-check.out`, `evm-load.out`, `evm-manifest.json`, `evm-check{1,2}.out`,
-`ab/legs.log`, `ab/leg-S{1,2}.json`, `{c,ab}/heights.tsv`.
+Outputs: `devnet/mxevm.out`, `devnet/mxevm/legC-check.out`, `evm-load-s<k>.out`, `evm-manifest-s<k>.json`,
+`evm-check{1,2}.out`, `evm-coverage.out`, `ab/legs.log`, `ab/leg-S{1,2}.json`, `{c,ab}/heights.tsv`.
 
 ## 7. Handoff (draft; n42-58 posts it)
+
+Common to gov5 and n42-26: after **every** start and restart of each of your processes, run
+`bash /data/n42-build/audit-notes/devnet/mxevm-envcheck.sh <gov5|n42-26> <pid>...` (it reads `/proc/<pid>/environ`
+against your allowed set in mxevm.conf) and post its output; a violation means you write the stop trigger
+`am35-trigger/mxevm-stop` (one line `<ms> <your log dir> <reason>`, atomic rename). Watch that trigger throughout; if
+it appears, stop your processes and **keep every datadir and log**. In leg B, for every member you restart, report
+its stored view at restart and the fleet view at that moment.
 
 **gov5** (binary `GOV5_BIN`, commit `GOV5_COMMIT`):
 1. Before T0: check the sha256 of genesis-mxevm-c.json and -ab.json and their hashes against `handoff-peers.txt`.
 2. Member 0 on genesis-c at T0, as in mxv131 (`--chain private --profile n42 --engine.miner`, test key 0, vote floor
    0, `--p2p.no-discovery`, `--p2p.peer` = members 1-4 from `handoff-peers.txt`, p2p 30700, RPC 20140) with
    `GODEBUG=cpu.avx512f=off,cpu.avx2=off`; the follower (section 3) with `GODEBUG=cpu.avx512f=off`.
-3. T0+5m00: restart member 0 (SIGTERM, same datadir, same env). T0+11m: stop member 0 and the follower.
+3. T0+5m00: restart member 0 (SIGTERM, same datadir, same env). T0+13m: stop member 0 and the follower.
 4. TA: member 0 and a fresh follower on genesis-ab, same env. TA+13m: stop member 0 (SIGTERM); TA+14m: start it
    again with **no GODEBUG**. The follower keeps running.
-5. Leg B, S1 = TA+16m: SIGKILL member 0 at **S1+60 s**, restart it at **S1+160 s** (same datadir, no GODEBUG).
-6. Watch `am35-trigger/mxevm-stop`: if it appears, stop everything and report.
-7. TA+35m: stop member 0 and the follower; run the plain-vs-QMDB scan on member 0's datadir (0 mismatches).
-8. Report: genesis hashes, committee-link lines (0), refusal/panic lines (0), the active slot counts if logged,
-   member 0's restored views in leg B, the scan result, exit codes of every stop.
+5. Leg B, S1 = TA+16m: SIGKILL member 0 at **S1+60 s**, restart it at **S1+250 s** (same datadir, no GODEBUG).
+6. TA+37m: stop member 0 and the follower; run the plain-vs-QMDB scan on member 0's datadir (0 mismatches).
+7. Report: genesis hashes, every envcheck output, committee-link lines (0), refusal/panic lines (0), the active slot
+   counts if logged, member 0's stored view and the fleet view at its leg B restart, the scan result, exit codes.
 
 **n42-26** (binary `N26_BIN`, commit `N26_COMMIT`), with its `arm-mxc.sh` on our genesis and peers:
 1. Before T0: genesis checks as gov5.
 2. Members 3, 4 on genesis-c at T0 (as mxv131: `N42_CONSENSUS_PORT` 30703/30704, RPC 20143/20144, keys `@file`
    mode 0600, `N42_TRUSTED_PEERS` = the other four from `handoff-peers.txt`, vote floor 0); member 4 with
    `TWIG_NO_SIMD=1`.
-3. T0+6m00: restart member 3 (SIGTERM, same datadir). T0+11m: stop both.
+3. T0+6m00: restart member 3 (SIGTERM, same datadir). T0+13m: stop both.
 4. TA: both on genesis-ab, member 4 with `TWIG_NO_SIMD=1`. TA+13m stop both; TA+14m start both **without** it.
-5. Leg B: S1 = TA+16m: SIGKILL member 3 at **S1+150 s**, restart it at **S1+160 s**. S2 = TA+22m: SIGKILL member 3
-   at **S2+0**, restart at **S2+70 s**; SIGKILL member 4 at **S2+60 s**, restart at **S2+160 s**.
-6. Watch `am35-trigger/mxevm-stop`. TA+35m: stop both.
-7. Report: genesis hashes, committee-link lines (0), refusal/panic lines (0), the AM33(b) f+1 join lines and restored
-   views in leg B, exit codes.
+5. Leg B, S1 = TA+16m: SIGKILL member 3 at **S1+200 s**, restart it at **S1+250 s**.
+   S2 = TA+23m: SIGKILL member 3 at **S2+0**, restart it at **S2+110 s**; SIGKILL member 4 at **S2+60 s**, restart
+   it at **S2+250 s**.
+6. TA+37m: stop both.
+7. Report: genesis hashes, every envcheck output, committee-link lines (0), refusal/panic lines (0), the AM33(b) f+1
+   join lines, each restarted member's stored view and the fleet view at that moment, exit codes.
 
-**rs** runs members 1, 2 (member 2 with `TWIG_NO_SIMD=1` in legs C and A, without it from TA+14m), the arm, every check, the
-leg B kills of rs 1 (S1+0, restart S1+70) and rs 2 (S2+150, restart S2+160), and posts the verdict lines.
+**rs** runs the arm, members 1 and 2 (member 2 with `TWIG_NO_SIMD=1` in legs C and A, without it from TA+14m), the
+envcheck after each of its starts and restarts, every check, the leg B actions on rs 1 (S1: SIGKILL S1+0, restart
+S1+110) and rs 2 (S2: SIGKILL S2+200, restart S2+250), and posts the verdict lines.

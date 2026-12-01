@@ -7,7 +7,7 @@
 #    test accounts sha256("mxevm-alloc-account-<i>")[0:20], balance only; chainId MXE_CHAIN_ID; extraData = the AM39
 #    configDigest, then --check):
 #      genesis-<round>-c.json   leg C, timestamp T0,           committeePool.rampBlocks = MXE_RAMP_C (10)
-#      genesis-<round>-ab.json  legs A and B, timestamp TA = T0 + 840 (T0+14m), rampBlocks as e9i (1,000,000)
+#      genesis-<round>-ab.json  legs A and B, timestamp TA = T0 + 960 (T0+16m), rampBlocks as e9i (1,000,000)
 # 3. the tool copy of profile1-round.sh (mxv131's, plus P1_EXTRA_ENV exported after the N42_* clean-out: the
 #    per-member fallback env), rs members initialised in <round>/c and <round>/ab, peers-m<i>.txt (the other
 #    clients' members, direct: no proxy in this round);
@@ -26,7 +26,7 @@ RD=$D/$R; [ ! -e $RD/RUN ] || { echo "REFUSED: $RD has run: pick a new round nam
 [ "$MXE_CHAIN_ID" != 1144 ] || { echo "REFUSED: chain id 1144 is the testnet's"; exit 1; }
 GD=/data/blockchain/wr-logs/qs-scratch/profile1/gate6; DIG=/data/n42-build/wt-mxevm/scripts/p1-config-digest.py
 [ -f $DIG ] || DIG=/data/n42-build/wt-docs/scripts/p1-config-digest.py
-TA=$((T0 + 840)); [ "${MXE_SKIP_C:-0}" = 1 ] && TA=$T0
+TA=$((T0 + 960)); [ "${MXE_SKIP_C:-0}" = 1 ] && TA=$T0
 cut() { # cut <out> <timestamp> <ramp or ->
   local G=$1; [ ! -e $G ] || { echo "REFUSED: $G exists"; exit 1; }
   python3 $D/mx-genesis.py $G.tmp $2 > /dev/null

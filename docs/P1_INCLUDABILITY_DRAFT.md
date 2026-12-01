@@ -844,10 +844,10 @@ not call today). 103 agree, 28 disagree, listed and asserted exactly:
 | `refuse_sender_with_code`, `refuse_delegated_sender`, `refuse_delegated_sender_second` | `sender_code` | accept |
 | `refuse_rewards_body_amount`, `refuse_rewards_body_dropped`, `refuse_rewards_body_added` | `rewards_body` | `rewards_root` (rs compares body and root, cannot tell the side) |
 | `refuse_rewards_root_minted`, `refuse_rewards_root_order`, `refuse_rewards_root_none_paid` | `rewards_root` / `rewards_body` | **accept (F5)** |
-| `accept_more_transactions_than_gas_limit_over_21000` | accept | **refused by the count cap (F6)** |
+| `accept_more_transactions_than_gas_limit_over_21000` | accept | accept (F6 fixed: the cap is gasLimit / 12,000) |
 | `refuse_body_verifiers` | `body_verifiers` | accept |
 | `refuse_body_zkproof` | `body_zkproof` (open) | accept (read as an access list) |
-| `refuse_balance_value_overflow`, `refuse_balance_sum_overflow` | `balance` | accept (F4) |
+| `refuse_balance_value_overflow`, `refuse_balance_sum_overflow` | `balance` | `balance` (F4 fixed: overflow refused) |
 
 The round-1 order disagreements are gone: the outcome binds, and rs's ids are in their vectors' sets.
 

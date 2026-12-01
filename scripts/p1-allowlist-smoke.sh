@@ -183,7 +183,7 @@ def h(p):
 print(min(h(p) for p in sys.argv[1:])-1)
 PY
 )
-say "headers 0..$H (members 0-2 from 0; member 3, snapshot-joined, from 0 and from pivot $(cat $P1_DIR/snap-3/height)):"
+say "headers 0..$H (members 0-2 from 0; member 3, snapshot-joined, from 0 and from pivot+1 $(cat $P1_DIR/snap-3/height)):"
 python3 -I - "$H" "$(cat $P1_DIR/snap-3/height)" $(http 0) $(http 1) $(http 2) $(http 3) <<'PY' 2>&1 | tee -a "$OUT"
 import json, sys, urllib.request
 to, pivot, ports = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
@@ -193,8 +193,8 @@ def get(p, n):
     return (b["hash"], b["stateRoot"], b["miner"], len(b["transactions"])) if b else None
 bad = 0
 for n in range(to + 1):
-    # the joined member holds nothing between genesis and its pivot
-    rows = [get(p, n) for p in (ports[:3] if 0 < n < pivot else ports)]
+    # the joined member serves nothing from block 1 up to its pivot (the head it was initialised at)
+    rows = [get(p, n) for p in (ports[:3] if 0 < n <= pivot else ports)]
     if len(set(rows)) != 1 or rows[0] is None:
         bad += 1; print(f"DIFF {n} {rows}")
 print(f"headers checked 0..{to}: {bad} differing")

@@ -291,7 +291,7 @@ operator floor (`--consensus.vote-floor`, AM43 rule 7) is at least the maximum o
   q + 1, and the key may have signed up to VAT of that); this is also the **minimum the node enforces** on a CP1
   start (CP1's "floor ≥ q + 2" is the tenure-1 case);
 - **`VAT(L) + 1`** when the key's last signed view L is known (from its stopped process's log or journal);
-- **`VAT(F) + 1`** for the highest current view F read from at least 2f+1 members (their RPCs, v1.3's transitional
+- **`VAT(F) + 1`** for the highest current view F read from at least 2f+1 members (the runbook reads n − f = 4 at n = 5 as a margin) (their RPCs, v1.3's transitional
   source).
 At tenure 1 these are q + 2, L + 2 and F + 2, the v1.3 runbook's numbers. Worked numbers: with a highest counted
 QC at view 41,000 (N0 = 41,001) the V14-1 floor is 41,002 on the testnet genesis (T = 1) and 41,008 on the replay
@@ -469,8 +469,13 @@ still in 9 holding QC(8): N0 = 9 and the floor must be VAT(9) = 16, where N0 + 1
 V14-1 makes the intersecting member's report **current** (its signature covers a nonce drawn after the requester
 started, so it is not a replay) and **intact** (it covers the kind, changes_hash and certificate digest, so a
 relaying peer cannot swap in a lower certificate). Faulty members can only raise W0 with a genuine higher
-certificate, which costs views, never safety. Liveness: as AM43 (2f+1 other members reachable; at n = 3f+1 that is
-all of them), and the rollout condition above.
+certificate, which costs views, never safety. Liveness: as AM43 (2f+1 other members reachable; at n = 4 that is all
+three others, at the testnet's n = 5 three of the four), and the rollout condition above.
+
+**Counting (n42-58, 2026-12-01).** f = ⌊(n − 1)/3⌋. A quorum certificate (QC, TC) carries **n − f** signatures (4 at
+n = 5). The V14-1 floor counts replies from at least **2f + 1** distinct other members (3 at n = 5): that is what proof
+step 2 needs for any n, since (n − f − 1) + (2f + 1) − (n − 1) = f + 1. A client may wait for more (the runbook's hand
+rule reads n − f = 4 as a margin), never fewer. The JC carries exactly f + 1 entries.
 
 *Embedded TC.* gov5's Timeouts may carry a TC (`processEmbeddedTC`; STANDARD AM33(b'), "a TC (also one embedded in a
 Timeout)"), and n42-rs adopts an inbound `high_tc` (`adopt_embedded_tc`, `timeout.rs` 718-746). When a joiner
@@ -698,7 +703,7 @@ verifies, and is refused when the message carries another `justify_changes_hash`
 
 The TC carried in a NewView and the HighQC carried in a Timeout are not covered by their sender's signature
 (NewView signs `base(5, view)`, Timeout `base(4, view)`). This is not a gap. Per the HotStuff-2 paper both are
-self-certifying: each is an aggregate of 2f+1 signatures and is verified on its own (AM38 item 1), so whoever relays
+self-certifying: each is an aggregate of a quorum, n − f signatures (2f+1 at n = 3f+1) and is verified on its own (AM38 item 1), so whoever relays
 it, it proves what it says, and the sender's signature would add no safety. The one exception is the proposal's
 justify (V14-2): there the signature binds the proposer to the content it chose, and a follower's vote depends on that
 choice.

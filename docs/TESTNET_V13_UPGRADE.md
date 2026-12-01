@@ -376,6 +376,7 @@ C4. **T0 to T0 + 30 min: gate.** The closing-matrix checks:
   - every member has led (miner == leader(header.view)), 0 leader-match refusals;
   - under a light load from the faucet (a few tx/s), txhash and receipts equal on all five;
   - no AM36/AM39/AM41 refusal lines.
+  - no execution-divergence line (C8).
   On a failure: stop the five new members, keep their datadirs for analysis, and go back to phase G or S. The
   old chain is untouched.
 C5. **After the gate: open the new chain.** Start the follower (S, gov5 non-validator), point the public RPC at it,
@@ -397,6 +398,22 @@ C7. Remove the vote-floor setting from every new member's start command (rs `--c
     no floor line;
   - n42-26: `recovered consensus state from snapshot view=163 locked_qc_view=162 ...`, then
     `AM43: effective vote floor 0 (journal vote clocks only) journal=Present(VoteLogRecord { last_voted_view: 162, ... })`.
+C8. **Watch item, from T0 on: execution divergence (n42-90, 2026-12-01).** A member that executed block N with a
+    different result from the one header N+1 carries (state root, receipts root, logs bloom, gas used, requests
+    hash) refuses N+1. The pinned binaries name the field and the values but not the proposer, so until the pins
+    carry the common line of the includability draft (`docs/P1_INCLUDABILITY_DRAFT.md`, backstop section), grep
+    every member's log, at least every 10 minutes and at once on a stall:
+  - gov5: `deferred execution: header` and `deferred check FAILED`;
+  - n42-26: `REJECTING block: its deferred execution fields`;
+  - rs: `execution layer rejected a block` (h2_validator) whose `reason` contains `deferred execution: header carries`
+    (the reason is the EL's text; the same line with another reason is a different refusal and is triaged
+    separately); the EL logs the same text.
+
+  Join the hits on the block hash. Read the block's `miner` (the coinbase) from any RPC and map it to a member and its
+  client through the K2 reward-address table. Any hit is an incident: report it to the coordinator at once with
+  the block number and hash, the field, both values, the proposer's member and client, and which members refused,
+  and keep every member's datadir and logs. Do not restart or wipe a member to clear it (section 4; a split where
+  both sides have voted is an operational incident, not something a restart repairs).
 
 **Downtime:** none for users. The old chain runs until C6, the new one is open from C5.
 

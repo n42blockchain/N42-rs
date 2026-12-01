@@ -5898,6 +5898,59 @@ mod includability_tests {
         follower_verdict(&block, &accounts).expect("the follower accepts the block");
     }
 
+    /// A native chain under gov5's Amsterdam execution (EIP-8037) from
+    /// genesis and deferred execution from `TIMESTAMP`, chain id 1.
+    fn glamsterdam_deferred_chain() -> Arc<ChainSpec> {
+        let mut genesis = alloy_genesis::Genesis::default();
+        let fields = &mut genesis.config.extra_fields;
+        fields.insert(reth_chainspec::qmdb::GLAMSTERDAM_TIME_KEY.to_owned(), serde_json::json!(0));
+        fields.insert(reth_chainspec::qmdb::DEFERRED_EXECUTION_TIME_KEY.to_owned(), serde_json::json!(TIMESTAMP));
+        fields.insert("consensus".to_owned(), serde_json::json!("hotstuff"));
+        Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).osaka_activated().build())
+    }
+
+    /// CURRENT BEHAVIOUR, pinned (block gas, declared vs used; not a rule):
+    /// three plain transfers declaring 170M each on a 480M block under
+    /// Amsterdam execution and deferred execution. The serial loop (the path
+    /// Profile 1 runs) budgets by the declared limits and builds two. The
+    /// parallel step (`N42_PARALLEL_BUILD=1`, refused on Profile 1) takes
+    /// plain transfers of any gas limit under Amsterdam
+    /// (`plain_transfer_key`) and admits them by EIP-8037's executor check on
+    /// gas used (`AmsterdamRules::take`), and the serial loop then counts
+    /// them at their gas used (`gas_budget.admit(cumulative_gas_used)`).
+    /// What it builds is asserted below.
+    #[test]
+    fn current_rule_parallel_step_under_amsterdam_declared_gas() {
+        const BLOCK: u64 = 480_000_000;
+        GAS_LIMIT_FOR_TEST.with(|limit| limit.set(BLOCK));
+        let mut accounts: Vec<_> = (1..=3).map(|s| (address(s), 0, U256::from(10u128.pow(24)))).collect();
+        // The recipients exist, so no transfer pays new-account state gas.
+        accounts.extend((1..=3).map(|s| (address(1_000_000 + s * 1_000), 0, U256::from(1))));
+        let txs: Vec<_> = (1..=3).map(|s| transfer(s, 0, 170_000_000)).collect();
+        let build_path = |parallel: bool| {
+            PARALLEL_BUILD_FOR_TEST.with(|on| on.set(Some(parallel)));
+            let block = build_on(glamsterdam_deferred_chain(), None, None, &accounts, txs.clone());
+            PARALLEL_BUILD_FOR_TEST.with(|on| on.set(None));
+            block
+        };
+        let serial = build_path(false);
+        let parallel = build_path(true);
+        GAS_LIMIT_FOR_TEST.with(|limit| limit.set(GAS_LIMIT));
+        let declared = |block: &RecoveredBlock<n42_tx_types::Block>| block.body().transactions.iter().map(|tx| tx.gas_limit()).sum::<u64>();
+        eprintln!("serial {} txs ({} declared), parallel {} txs ({} declared): {:?}",
+            serial.body().transactions.len(), declared(&serial), parallel.body().transactions.len(), declared(&parallel), follower_verdict(&parallel, &accounts));
+
+        assert_eq!(serial.body().transactions.len(), 2, "the serial loop builds two");
+        assert_eq!(declared(&serial), 340_000_000);
+        follower_verdict(&serial, &accounts).expect("the follower accepts the serial block");
+        assert_eq!(parallel.body().transactions.len(), 3, "the parallel step builds all three");
+        assert_eq!(
+            follower_verdict(&parallel, &accounts),
+            Err("gas limits sum to 510000000, over the block's 480000000".to_owned()),
+            "the follower's rule refuses the parallel step's block"
+        );
+    }
+
     #[test]
     fn a_build_before_the_fork_admits_what_executes() {
         let (accounts, txs) = balance_case();

@@ -30,6 +30,11 @@
 //! Two processes sharing a key race its nonce and most of what they send is
 //! rejected.
 //!
+//! `--create` deploys `--data` as init code (a contract-creation transaction,
+//! no `--to`; secp256k1 only). `--derived <i>` (instead of `--key`) signs as
+//! the i-th derived account below (with `--offset`), so a genesis that funds
+//! the derived set also funds a single-key sender.
+//!
 //! `--senders <n>` (instead of `--key`) sends from n accounts derived the way
 //! `tx_flood` and gov5's `cmd/txflood` derive them (`--offset <k>` shifts the
 //! set), round robin at `--rate`, so a steady modest load stays a few
@@ -58,6 +63,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut value = U256::from(1_000_000_000_000_000u64);
     let mut gas_limit = 21_000u64;
     let mut fresh_to = false;
+    let mut create = false;
+    let mut derived: Option<usize> = None;
     let mut senders = 0usize;
     let mut offset = 0u64;
     let mut print_addresses = false;
@@ -79,6 +86,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--value" => value = args.next().ok_or("--value needs a number of wei")?.parse()?,
             "--gas" => gas_limit = args.next().ok_or("--gas needs a number")?.parse()?,
             "--fresh-to" => fresh_to = true,
+            "--create" => create = true,
+            "--derived" => derived = Some(args.next().ok_or("--derived needs an index")?.parse()?),
             "--senders" => senders = args.next().ok_or("--senders needs a number")?.parse()?,
             "--offset" => offset = args.next().ok_or("--offset needs a number")?.parse()?,
             "--print-addresses" => print_addresses = true,
@@ -98,7 +107,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let to: Address = to.ok_or("--to is required")?.parse()?;
         return run_derived(&rpc, &keys, to, chain_id, rate, seconds.ok_or("--senders needs --seconds")?, tip, value, gas_limit, fresh_to);
     }
-    let key = key.ok_or("--key (or --senders) is required")?;
+    let key = match (key, derived) {
+        (Some(key), None) => key,
+        (None, Some(index)) => alloy_primitives::hex::encode_prefixed(derive(offset, index).to_bytes()),
+        _ => return Err("one of --key, --derived or --senders is required".into()),
+    };
+    if create && alg != "secp256k1" {
+        return Err("--create signs with secp256k1 only".into());
+    }
     // `--alg ed25519`: the 32-byte hex key is an Ed25519 seed, the account is
     // keccak256(0x01 || pubkey)[12..], and the transfers are 0x50 transactions.
     let ed25519 = match alg.as_str() {
@@ -121,7 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(pk) => n42_tx_types::alt_sig::sender_of(n42_tx_types::ALG_ED25519, pk),
         None => signer.address(),
     };
-    let to: Address = to.ok_or("--to is required")?.parse()?;
+    let to: Address = if create { Address::ZERO } else { to.ok_or("--to is required")?.parse()? };
     let client = reqwest::blocking::Client::new();
     let call = |method: &str, params: Vec<Value>| -> Result<Value, Box<dyn std::error::Error>> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
@@ -168,7 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             gas_limit,
             max_fee_per_gas: 5_000_000_000,
             max_priority_fee_per_gas: tip,
-            to: TxKind::Call(to),
+            to: if create { TxKind::Create } else { TxKind::Call(to) },
             value,
             input: data.clone(),
             ..Default::default()

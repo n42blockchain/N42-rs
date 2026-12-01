@@ -259,21 +259,17 @@ fn off_profile_1_the_requests_hash_is_not_a_deferred_field() {
     );
 }
 
-/// CURRENT behaviour, a split risk at the pins (`docs/P1_INCLUDABILITY_DRAFT.md`
-/// F5): a profile-1 block whose rewards are arbitrary -- here 1,000 ETH to the
+/// A profile-1 block whose rewards are arbitrary -- here 1,000 ETH to the
 /// coinbase and nothing to the faucet -- but consistent with the header's
-/// withdrawalsRoot passes `validate_block_pre_execution` and executes. rs's
-/// import never compares the body's rewards with the rewards the block pays
-/// (`HotStuffGenesisConfig::block_rewards`, `qmdb-reth` `hotstuff.rs:216`);
-/// gov5 refuses this block (`profile1_rewards.go:27-42`). The rule makes both
-/// `rewards_root` and `rewards_body` import rules: this test flips (and is to be
-/// inverted) when rs's import derives the rewards (branch
-/// `fix/p1-import-rewards`).
+/// withdrawalsRoot is refused at import (`docs/P1_INCLUDABILITY_DRAFT.md` F5):
+/// the body must pay exactly the rewards the header implies
+/// (`HotStuffGenesisConfig::block_rewards` of the coinbase), as gov5 requires
+/// (`profile1_rewards.go:27-42`). Before `fix/p1-import-rewards` this block
+/// passed and executed (`current_rule_import_accepts_wrong_rewards`).
 #[test]
-fn current_rule_import_accepts_wrong_rewards() {
+fn import_refuses_wrong_rewards() {
     let spec = chain();
     let c = HotStuffConsensus::new(Arc::clone(&spec)).expect("the genesis committee pool builds");
-    let config = N42EvmConfig::new(Arc::clone(&spec));
     let genesis = SealedHeader::seal_slow(spec.genesis_header().clone());
     let carried = crate::hotstuff_consensus::parent_executed_fields(spec.genesis(), &genesis).expect("the genesis result");
     let mut header = child(&c, &spec, &genesis, carried);
@@ -292,9 +288,10 @@ fn current_rule_import_accepts_wrong_rewards() {
         withdrawals: Some(n42_h2_consensus::rewards_to_withdrawals(&minted).expect("whole gwei").into()),
     };
     let block = reth_primitives_traits::SealedBlock::from_sealed_parts(sealed, body);
-    c.validate_block_pre_execution(&block).expect("today: the minted rewards pass the pre-execution checks");
-    let block = RecoveredBlock::new_sealed(block, Vec::new());
-    let output = config.executor(genesis_state(&spec)).execute(&block).expect("today: the block executes");
-    let credited = output.state.account(&header.beneficiary).and_then(|account| account.info.as_ref()).map(|info| info.balance);
-    assert_eq!(credited, Some(minted[0].1), "today: the coinbase is credited the minted 1,000 ETH");
+    let err = c.validate_block_pre_execution(&block).expect_err("the minted rewards are refused");
+    let mismatch = err
+        .downcast_other_ref::<crate::hotstuff_consensus::Profile1RewardsMismatch>()
+        .unwrap_or_else(|| panic!("a rewards mismatch: {err}"));
+    assert_eq!(mismatch.got, minted);
+    assert_eq!(mismatch.expected, paid);
 }

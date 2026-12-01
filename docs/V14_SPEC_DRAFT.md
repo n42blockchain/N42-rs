@@ -416,6 +416,18 @@ view it signed in (up to a tenure window), which is the same reason it does not 
 operator floors become tenure-aware now ("Hand floors"): `F + 2` and `q + 2` are wrong at tenure > 1 (n42-26 agrees
 for its `cert.view + 2`); the testnet genesis has tenure 1, so its runbook numbers are unchanged.
 
+**Rollback v1.4 → v1.3 (n42-90, 2026-12-01, from gov5's and n42-rs's journal checks).** A rollback needs **no journal
+action**, and the journal **must not be cleared**: clearing it loses the last voted view, the highest timeout and the
+vote floor, forces abstention, and risks a double signature. Each client's v1.4 journal record is a v1.3 record with
+the entry certificate ("entered by TC/JC") appended, so the v1.3 pin loads it with every v1.3 field intact and drops
+the certificate at its first rewrite (gov5: `9d2c521a` loads the 827-byte v1.4 record and rewrites it as 427 bytes,
+tests `TestJournalDowngradeV14RecordIsPinPrefixed` / `TestJournalUpgradeLoadsPinRecord`; n42-rs: `persistence.rs`
+ignores every byte past the record, identical on `cc2b119c3` and main, and rs's v1.4 record must be a trailing
+magic-tagged extension with a downgrade and an upgrade test). Each v1.4 decoder also ignores unknown bytes after the
+entry certificate, so a later field does not break a rollback to v1.4. **A re-upgrade to v1.4 counts as a first
+upgrade:** a view entered while on v1.3 (by a weak join) has no certificate with `enter ≥ w` in the journal, so the
+rollout condition above applies again.
+
 ### Join certificate (kind 4; amendment 2026-12-01, n42-58)
 
 **The gap.** The proof below needs every correct signer of the fleet's highest certificate C_max to hold a

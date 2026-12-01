@@ -184,14 +184,14 @@ fn a_fill_is_the_named_transactions_of_a_body_and_names_a_missing_index() {
     let hash = header.hash_slow();
 
     let request = n42_h2_net::BlockTxnsRequest { hash, indices: vec![0, 2] };
-    let fill = fill_from_body(&body, HeaderProfile::Ethereum, &request).expect("both positions exist");
+    let fill = fill_from_body(&body, HeaderProfile::Ethereum, false, &request).expect("both positions exist");
     assert_eq!(fill, vec![txs[0].clone(), txs[2].clone()], "answered in the order asked");
 
     let request = n42_h2_net::BlockTxnsRequest { hash, indices: vec![1, 3] };
-    let err = fill_from_body(&body, HeaderProfile::Ethereum, &request).expect_err("index 3 is past the end");
+    let err = fill_from_body(&body, HeaderProfile::Ethereum, false, &request).expect_err("index 3 is past the end");
     assert_eq!(err, format!("block {hash} has no index 3"));
 
-    let err = fill_from_body(&[0xde, 0xad], HeaderProfile::Ethereum, &request).expect_err("not a body");
+    let err = fill_from_body(&[0xde, 0xad], HeaderProfile::Ethereum, false, &request).expect_err("not a body");
     assert!(!err.is_empty(), "an unreadable body is refused with the decoder's reason");
 }
 
@@ -1320,7 +1320,7 @@ fn whole_and_elided() -> (alloy_rpc_types_engine::ExecutionData, alloy_rpc_types
 fn an_elided_blocks_compact_body_is_byte_for_byte_the_whole_blocks() {
     let (whole, elided, header, hashes) = whole_and_elided();
     // What `publish_body` makes of the whole block.
-    let full = encode_own_body(&whole, &header);
+    let full = encode_own_body(&whole, &header, false);
     let from_whole = n42_h2_consensus::encode_compact_body(&full, &hashes, HeaderProfile::Ethereum).expect("compact");
     // What the elided road makes without a single transaction byte.
     let from_elided = elided_compact_body(&elided, &header, hashes.len(), &hashes, &[], HeaderProfile::Ethereum).expect("compact");
@@ -1378,7 +1378,7 @@ async fn a_block_taken_elided_is_served_from_the_execution_layer_on_demand() {
     assert!(!rig.svc.elided_own.contains_key(&hash));
     // A fill is served from it like any stored body.
     let request = n42_h2_net::BlockTxnsRequest { hash, indices: Vec::new() };
-    assert_eq!(fill_from_body(&body, HeaderProfile::Ethereum, &request).expect("served"), Vec::<alloy_primitives::Bytes>::new());
+    assert_eq!(fill_from_body(&body, HeaderProfile::Ethereum, false, &request).expect("served"), Vec::<alloy_primitives::Bytes>::new());
 }
 
 /// Audit 2026-10 B-2: a queued request for a block taken elided is answered
@@ -1740,7 +1740,7 @@ fn a_fill_request_cannot_name_more_than_a_reply_may_carry() {
     let hash = header.hash_slow();
     // Lengths only: a failure must not print megabytes of reply.
     let ask = |indices: Vec<u32>| {
-        fill_from_body(&body, HeaderProfile::Ethereum, &n42_h2_net::BlockTxnsRequest { hash, indices }).map(|txs| txs.len())
+        fill_from_body(&body, HeaderProfile::Ethereum, false, &n42_h2_net::BlockTxnsRequest { hash, indices }).map(|txs| txs.len())
     };
 
     let err = ask(vec![1; 10_000]).expect_err("a repeated position");

@@ -110,7 +110,7 @@ impl From<n42_h2_consensus::BlockBodyError> for BlockGossipError {
             E::HeaderProfile(profile, reason) => Self::HeaderProfile(profile, reason),
             E::InvalidRewards(reason) => Self::InvalidRewards(reason),
             E::RewardsRootMismatch => Self::RewardsRootMismatch,
-            error @ (E::Profile1Verifiers(_) | E::Profile1SlotFive) => Self::Profile1Body(error.to_string()),
+            error @ (E::Profile1Verifiers(_) | E::Profile1SlotFive | E::Profile1Compact) => Self::Profile1Body(error.to_string()),
         }
     }
 }

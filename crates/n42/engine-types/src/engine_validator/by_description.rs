@@ -229,7 +229,8 @@ where
             )));
         }
         let started = std::time::Instant::now();
-        let body = n42_h2_consensus::decode_compact_body(compact, profile).map_err(|err| other(err.to_string()))?;
+        let body = n42_h2_consensus::decode_compact_body_with(compact, profile, self.profile1_body())
+            .map_err(|err| other(err.to_string()))?;
         if body.block_hash != announced {
             return Err(other(format!("body is block {} and not the announced {announced}", body.block_hash)));
         }
@@ -432,10 +433,14 @@ where
         if profile != self.profile {
             return Err(format!("claim read under the {profile:?} header profile, this chain is {:?}", self.profile));
         }
+        if self.profile1_body() {
+            return Err(n42_h2_consensus::BlockBodyError::Profile1Compact.to_string());
+        }
         if !crate::frame_blocks::active() {
             return Err("a layout claim on a node without N42_FRAME_BLOCKS=1".to_owned());
         }
-        let body = n42_h2_consensus::decode_compact_body(compact, profile).map_err(|err| err.to_string())?;
+        let body = n42_h2_consensus::decode_compact_body_with(compact, profile, self.profile1_body())
+            .map_err(|err| err.to_string())?;
         if body.block_hash != announced {
             return Err(format!("claim is block {} and not the announced {announced}", body.block_hash));
         }

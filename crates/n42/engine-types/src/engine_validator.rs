@@ -73,6 +73,14 @@ impl<ChainSpec> N42EngineValidator<ChainSpec> {
         }
     }
 
+    /// Whether profile 1's body rules hold here: this validator's header
+    /// rules are profile 1's (built from the genesis), or the process was
+    /// told so ([`n42_h2_consensus::set_profile1_body_rules`]). Under them
+    /// the compact and by-description roads refuse every body.
+    pub fn profile1_body(&self) -> bool {
+        self.header_rules.is_profile1() || n42_h2_consensus::profile1_body_rules()
+    }
+
     /// The same validator under the profile-1 header rules `rules`.
     pub fn with_header_rules(mut self, rules: n42_h2_consensus::HeaderRules) -> Self {
         self.header_rules = rules;
@@ -149,7 +157,7 @@ where
         // it, the rewards as withdrawals, the access list.
         // Profile 1's body shape (stage H) on this chain's rules, whatever
         // the process-wide switch says.
-        let profile1 = self.header_rules.is_profile1() || n42_h2_consensus::profile1_body_rules();
+        let profile1 = self.profile1_body();
         let body = n42_h2_consensus::decode_raw_block_body_ref_with(rlp, profile, profile1)
             .map_err(|err| other(err.to_string()))?;
         if body.block_hash != announced {
@@ -420,7 +428,7 @@ where
             )));
         }
         let started = std::time::Instant::now();
-        let body = n42_h2_consensus::decode_compact_body(compact, profile)
+        let body = n42_h2_consensus::decode_compact_body_with(compact, profile, self.profile1_body())
             .map_err(|err| other(err.to_string()))?;
         if body.block_hash != announced {
             return Err(other(format!(
@@ -1417,6 +1425,35 @@ mod tests {
     /// foreign-body road decodes from the same block's bytes -- same hash,
     /// same header, same transactions -- for every transaction type this
     /// chain carries, and its senders are the queue's.
+    /// On profile 1 (rules built from the genesis, whatever the process
+    /// flag says) the compact and by-description roads refuse every body.
+    #[test]
+    fn profile1_rules_refuse_the_compact_roads() {
+        let (_, hash, body, _, transactions) = mixed_block();
+        let senders = senders_for(&transactions);
+        let queue = queue_holding(&transactions, &senders);
+        let compact = n42_h2_consensus::encode_compact_body(&body, &hashes_of(&transactions), N42HeaderProfile::Gov5H2)
+            .expect("encodes");
+        validator(N42HeaderProfile::Gov5H2)
+            .convert_compact_body_to_block(hash, N42HeaderProfile::Gov5H2, &compact, &queue, SHORT_WAIT)
+            .expect("off profile 1 it assembles");
+        let p1 = validator(N42HeaderProfile::Gov5H2).with_header_rules(n42_h2_consensus::HeaderRules::profile1(
+            30_000_000,
+            n42_h2_consensus::PROFILE1_MAX_BLOCK_BYTES,
+            None,
+        ));
+        let expect_refused = |message: String| assert!(message.contains("compact body on a profile-1 chain"), "{message}");
+        match p1.convert_compact_body_to_block(hash, N42HeaderProfile::Gov5H2, &compact, &queue, SHORT_WAIT) {
+            Err(CompactBodyError::Invalid(err)) => expect_refused(err.to_string()),
+            other => panic!("compact road on profile 1: {:?}", other.map(|_| ()).err()),
+        }
+        match p1.describe_compact_body(hash, N42HeaderProfile::Gov5H2, &compact, &queue, SHORT_WAIT) {
+            Err(CompactBodyError::Invalid(err)) => expect_refused(err.to_string()),
+            other => panic!("description road on profile 1: {:?}", other.map(|_| ()).err()),
+        }
+        expect_refused(p1.claim_compact_body(hash, N42HeaderProfile::Gov5H2, &compact, None).expect_err("claim"));
+    }
+
     #[test]
     fn a_compact_body_assembles_the_block_the_body_road_decodes() {
         let (_, hash, body, payload, transactions) = mixed_block();

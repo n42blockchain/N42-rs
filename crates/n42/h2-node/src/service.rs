@@ -1290,6 +1290,7 @@ impl HeaderQc {
 fn encode_own_body(
     execution: &alloy_rpc_types_engine::ExecutionData,
     header: &Header,
+    profile1: bool,
 ) -> Vec<u8> {
     let rewards = n42_h2_consensus::withdrawals_to_rewards(
         execution.payload.as_v2().map_or(&[][..], |v2| v2.withdrawals.as_slice()),
@@ -1299,7 +1300,7 @@ fn encode_own_body(
     // chain a block without one is executed serially.
     // Never on profile 1, whose wire list has four items (`body_zkproof`).
     let bal = match &execution.payload {
-        alloy_rpc_types_engine::ExecutionPayload::V4(v4) if !n42_h2_consensus::profile1_body_rules() => {
+        alloy_rpc_types_engine::ExecutionPayload::V4(v4) if !profile1 => {
             Some(v4.block_access_list.clone())
         }
         _ => None,
@@ -1345,7 +1346,8 @@ fn elided_compact_body_with(
     frame_layout: &[(B256, u32)],
     profile: HeaderProfile,
 ) -> Result<Vec<u8>, n42_h2_consensus::BlockBodyError> {
-    let skeleton = encode_own_body(execution, header);
+    // A compact body never exists on profile 1 (`Profile1Compact`).
+    let skeleton = encode_own_body(execution, header, n42_h2_consensus::profile1_body_rules());
     if frame_blocks && !frame_layout.is_empty() {
         n42_h2_consensus::encode_compact_frame_body(&skeleton, frame_layout, profile)
     } else if tx_hashes.len() != tx_count {
@@ -1604,9 +1606,10 @@ fn fill_rounds_max() -> u32 {
 fn fill_from_body(
     body: &[u8],
     profile: HeaderProfile,
+    profile1: bool,
     request: &n42_h2_net::BlockTxnsRequest,
 ) -> n42_h2_net::BlockTxnsReply {
-    let decoded = n42_h2_consensus::decode_raw_block_body_ref(body, profile)
+    let decoded = n42_h2_consensus::decode_raw_block_body_ref_with(body, profile, profile1)
         .map_err(|err| err.to_string())?;
     named_txns(&decoded.transactions, request)
 }
@@ -2606,7 +2609,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The body of a block sealed ahead is encoded ahead too, with the
         // very function `publish_body` uses for an own block.
         self.driver.set_own_body_encoder(|execution, header| {
-            Some(alloy_primitives::Bytes::from(encode_own_body(execution, header)))
+            // The process's rules: h2_validator refuses to start where they
+            // differ from the header rules (set after this).
+            Some(alloy_primitives::Bytes::from(encode_own_body(execution, header, n42_h2_consensus::profile1_body_rules())))
         });
         self
     }
@@ -8598,8 +8603,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         bytes: alloy_primitives::Bytes,
         from: Option<PeerId>,
     ) -> Result<(B256, Header, bool), n42_h2_consensus::BlockBodyError> {
+        // Never on profile 1 (`Profile1Compact`), whatever the flags say.
         let (block_hash, header) =
-            n42_h2_consensus::decode_compact_body_header(&bytes, self.header_profile)?;
+            n42_h2_consensus::decode_compact_body_header_with(&bytes, self.header_profile, self.profile1_body())?;
         if let Some(reason) = self.profile1_import_refusal(&header, None) {
             self.note_block_refused(block_hash, &reason);
             return Err(n42_h2_consensus::BlockBodyError::HeaderProfile(self.header_profile, reason));
@@ -8848,10 +8854,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         slot: Option<ServeSlot>,
     ) {
         let profile = self.header_profile;
+        let profile1 = self.profile1_body();
         let back = self.served_txns.0.clone();
         let asked_at = std::time::Instant::now();
         tokio::task::spawn_blocking(move || {
-            let reply = fill_from_body(&body, profile, &request);
+            let reply = fill_from_body(&body, profile, profile1, &request);
             debug!(
                 target: "n42.h2.node",
                 %peer,
@@ -8934,7 +8941,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // Encoded ahead when the block was sealed ahead (the driver's build
         // task, with this same function), else here.
         let own = encoded.or_else(|| {
-            sealed.map(|header| alloy_primitives::Bytes::from(encode_own_body(execution, header)))
+            sealed.map(|header| alloy_primitives::Bytes::from(encode_own_body(execution, header, self.profile1_body())))
         });
         let mut pushed_to_all = false;
         let rlp = match own.map(Ok).unwrap_or_else(|| {

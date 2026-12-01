@@ -60,6 +60,11 @@ pub enum BlockBodyError {
     /// items; a fifth one, an explicit empty string included, is refused.
     #[error("body_zkproof: a profile-1 block carries a fifth wire item; slot 5 must be absent")]
     Profile1SlotFive,
+    /// A compact body on profile 1: the compact and by-description roads
+    /// carry no gov5 wire block, so neither stage H's body shape nor B15 can
+    /// be checked on them; they do not exist on a profile-1 chain.
+    #[error("body_zkproof: a compact body on a profile-1 chain; profile 1 takes the four-item gov5 block only")]
+    Profile1Compact,
 }
 
 /// Whether this process runs profile 1's body rules (stage H's
@@ -579,6 +584,24 @@ mod profile1_body_tests {
         let rewards = vec![(Address::repeat_byte(1), U256::from(10u64).pow(U256::from(18u64))), (Address::repeat_byte(2), U256::from(1u64))];
         for (txs, rewards) in [(&txs[..], &rewards[..]), (&[][..], &[][..]), (&txs[..1], &rewards[..1])] {
             assert_eq!(gov5_wire_len(&header, txs, rewards), encode_block_rlp_raw(&header, txs, rewards, None).len());
+        }
+    }
+
+    #[test]
+    fn a_compact_body_is_refused_on_profile_1_before_it_is_read() {
+        for bytes in [&b""[..], b"N42C\x01junk"] {
+            assert_eq!(
+                crate::decode_compact_body_header_with(bytes, N42HeaderProfile::Gov5H2, true).map(|_| ()),
+                Err(BlockBodyError::Profile1Compact)
+            );
+            assert!(matches!(
+                crate::decode_compact_body_with(bytes, N42HeaderProfile::Gov5H2, true),
+                Err(BlockBodyError::Profile1Compact)
+            ));
+            assert_ne!(
+                crate::decode_compact_body_header_with(bytes, N42HeaderProfile::Gov5H2, false).map(|_| ()),
+                Err(BlockBodyError::Profile1Compact)
+            );
         }
     }
 

@@ -835,6 +835,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The H2-v4 identity the embedded QC is signed under (B1, E13).
             header_rules.chain = Some(identity);
         }
+        // The process-wide body rules (read by the gossip validation, the
+        // fill server and the own-body encoder, which have no header rules
+        // of their own) are profile 1's exactly when the rules are.
+        if profile1 != n42_h2_consensus::profile1_body_rules() {
+            return Err(format!(
+                "profile 1's body rules are {} where the header rules say profile 1 is {profile1}",
+                n42_h2_consensus::profile1_body_rules()
+            )
+            .into());
+        }
         service = service.with_header_rules(header_rules.clone());
         if let Some(channels) = mobile_gossip {
             service = service.with_mobile_gossip(channels.inbound, channels.outbound);

@@ -34,6 +34,7 @@ pub mod sync_safety;
 #[cfg(feature = "test-hooks")]
 pub mod test_equivocate;
 pub mod tx_source;
+pub mod view_reports;
 
 pub mod block_journal;
 pub mod body_channel;

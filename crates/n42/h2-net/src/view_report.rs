@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use libp2p::request_response::{self, InboundRequestId, OutboundRequestId, ResponseChannel};
+use libp2p::request_response::{self, OutboundRequestId, ResponseChannel};
 use libp2p::{PeerId, StreamProtocol};
 use n42_h2_wire::view_report::{VIEW_REPORT_MAX_BODY, VIEW_REPORT_REQUEST_LEN};
 
@@ -121,7 +121,6 @@ pub fn view_report_behaviour() -> ViewReportBehaviour {
 pub(crate) struct ViewReportState {
     pub(crate) requests: HashMap<OutboundRequestId, B256>,
     answered: HashMap<PeerId, Instant>,
-    pub(crate) inbound: HashMap<InboundRequestId, PeerId>,
 }
 
 impl ViewReportState {

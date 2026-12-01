@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mxevm: votes on the blocks that hold an EIP-7702 sender's transfer (run with `python3 -I`).
+"""mxevm: votes on the blocks led while EIP-7702 senders' transfers were pending (run with `python3 -I`).
 
 usage: mxevm-votes.py <evm-manifest-senders.json> <ab dir> --rs 1,2
 
@@ -35,7 +35,8 @@ def main():
     rs = [int(x) for x in a.rs.split(",") if x != ""]
     logs = {i: lines(f"{a.ab}/m{i}/v.log") for i in rs}
     blocks = {}
-    for e in M.get("senders", {}).get("l7", []):
+    sd = M.get("senders", {})
+    for e in sd.get("l7_window", []) + sd.get("l7", []):
         if e.get("block_hash"):
             blocks[e["block"]] = (e["block_hash"].lower(), e.get("leader"), e.get("client"))
     bad, out = [], []
@@ -56,8 +57,8 @@ def main():
             if not (r1 and r2):
                 bad.append(f"block {bn}: rs member {i} R1 {r1} R2 {r2}")
         out.append(f"  block {bn} {h[:14]} leader member {ldr} ({cl}): " + "; ".join(parts))
-    print(f"mxevm-votes: {'PASS' if not bad and blocks else 'FAIL'} {len(blocks)} blocks holding a 7702 sender's "
-          f"transfer, rs members {rs}{'' if blocks else ' (no blocks in the manifest)'}")
+    print(f"mxevm-votes: {'PASS' if not bad and blocks else 'FAIL'} {len(blocks)} blocks led while 7702 senders' "
+          f"transfers were pending, rs members {rs}{'' if blocks else ' (no blocks in the manifest)'}")
     for l in out + ["  BAD " + b for b in bad]:
         print(l)
     sys.exit(0 if not bad and blocks else 1)

@@ -122,7 +122,8 @@ def main():
         for t in M["txs"]:
             print(f"  tx {t['hash'][:12]} block {t.get('block', '?')} miner member {t.get('_miner')} "
                   f"({client.get(t.get('_miner'), '?')}) status {t.get('status')} designed {t['expect_status']}  {t['name']}")
-        missing = sorted(set(client.values()) - set(covered))
+        # creation coverage applies to manifests that hold the ladder's G1/G2 groups (a --senders one has none)
+        missing = sorted(set(client.values()) - set(covered)) if any(t["group"] in ("G1", "G2") for t in M["txs"]) else []
         cover_ok = not missing
         cover_line = ("creation blocks (G1/G2) by proposer: " + ", ".join(f"{c} {sorted(b)}" for c, b in sorted(covered.items()))
                       + (f"; MISSING {missing}" if missing else "; every client covered"))
@@ -288,7 +289,9 @@ def main():
             gas_lines.append(f"held {e['hash'][:12]} ({e['why']}): {'not included, nonce ' + str(e['nonce']) + ' on every RPC' if not bad_u else 'BAD'}")
         sd = m.get("senders")
         if sd:
-            gas_lines.append(f"senders {m.get('tag')}: L7 coverage {sd.get('l7_coverage')}; LS blocks "
+            gas_lines.append(f"senders {m.get('tag')}: L7 window {[(w['block'], w['client']) for w in sd.get('l7_window', [])]}, "
+                             f"included {[e['j'] for e in sd.get('l7', []) if e.get('included')]}; LA "
+                             f"{[(e['block_b'], e['block_a'], e['authorization']) for e in sd.get('la', [])]}; LS blocks "
                              f"{[(e['block_a'], e['block_b'], e['first_answer_b'][:30]) for e in sd.get('ls', [])]}; LH "
                              f"{[(e['kind'], e.get('block_1'), e.get('block_2', 'held')) for e in sd.get('lh', [])]}")
 

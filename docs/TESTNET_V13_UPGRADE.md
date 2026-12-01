@@ -175,6 +175,19 @@ S7. **Stop a node by its own pid.** Take the pid of the node process itself (`re
     the client binary), not `$!` of a `setsid`, `nohup`, `taskset` or shell wrapper: a signal to the wrapper can
     leave the node running. After the stop, confirm the pid is gone and the ports are free.
 
+S8. **Clock check on every host (PROPOSAL: bound 200 ms; T0 - 30 min).** Run `chronyc tracking` (or
+    `timedatectl timesync-status`) on every host that carries a member and record `System time` and the sync
+    state. Each host must be synchronised to NTP with an offset of at most 200 ms. The chain's timestamp rules
+    (8 s slots, 24 s base timeout) and the first block's header time are judged against the local clock, so a
+    skewed host refuses or is refused. A host over the bound is fixed (or its member moved) before C2; if it
+    cannot be fixed by T0 - 10 min, do not start (C3b).
+S9. **Pairwise dial check (T0 - 25 min).** Every host must reach every other host's member p2p port, in both
+    directions, so n x (n - 1) = 20 probes for five members. Per target, start a throwaway listener on the
+    member's p2p port (`nc -l <p2p>`), probe it from each other host (`nc -zv -w 3 <host> <p2p>`), then stop the
+    listener by its own pid (S7) and confirm the port is free again (S6) before C2. The multiaddrs in the start
+    commands must be exactly the ones probed (host, port). Record the 20 results. A failed pair is a firewall,
+    routing or address mistake: fix it before C2 (R2's rehearsal ran the same pairs with live members).
+
 Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; bind validator RPCs to localhost):
 
 - **n42-rs** (two processes per member; start the execution layer first):
@@ -269,6 +282,23 @@ C2. **T0 to T0 + 20 s: start the five new members, in index order 0, 1, 2, 3, 4.
   - at least one peer connected.
   The order does not matter for safety. It is fixed so a failing member is found at once.
 C3. **T0 + 1 min: first blocks.** Every member leads in turn (`leaderTenure` 1). If no block by T0 + 2 min, check C2's lines on every member before anything else.
+C3b. **Abort rule (PROPOSAL: N = 5 min).** If the five members have not committed a block by T0 + 5 min, or a
+    pre-T0 check (S8, S9) is still failing at T0 - 10 min, stop: stop all five new members by their own pids (S7),
+    keep their datadirs and logs for analysis, confirm the pids are gone and the ports free. The old chain is
+    untouched (it ran throughout), so nothing is rolled back. Do not repair a single member and keep waiting: a
+    start that missed its first views is exactly the case S6 and section 4 cover. Report to n42-58, then relaunch
+    by C3c.
+C3c. **Relaunch rule.** Choose one of two ways, and say which in the report:
+  - **New genesis timestamp (preferred).** Cut a new file with a new T0 (G2-G5, repeating G4). The timestamp
+    gives a new genesis hash, and every H2-v4 signature binds `chainId ‖ genesisHash` (E10), so nothing signed
+    in the aborted attempt is valid on the new chain. Keys therefore need **no floor beyond 0** (S3). Start
+    from fresh execution-layer and consensus datadirs (S2): delete the aborted attempt's datadirs after the
+    analysis copy, never reuse them, and repeat S1-S9 for the new file.
+  - **Same genesis file.** Only if the file is not changed. The aborted members may have signed on this very
+    genesis hash, so section 4 applies: a member that keeps its consensus datadir restarts from its journal with
+    no floor setting; a member whose datadir is lost or may have been copied gets floor = fleet view + 2, read
+    from a live member (floor 0 is wrong here). With nothing committed and no view known, take the highest
+    view in any member's log and add 2.
 C4. **T0 to T0 + 30 min: gate.** The closing-matrix checks:
   - headers and block hashes equal on all five RPCs;
   - every member has led (miner == leader(header.view)), 0 leader-match refusals;

@@ -4,7 +4,8 @@
 # Config: mxevm.conf (builds, chain id, layout, fallbacks, allowed N42_* env). Order C, A, B; a failure in C or A, a
 # leg B stall, or an N42_* env violation stops the round (trigger file am35-trigger/<round>-stop, which every client
 # watches). A failed round keeps every datadir and log (no cleanup); only a PASS deletes the rs datadirs.
-# After every rs start and restart, mxevm-envcheck.sh reads both processes' /proc/<pid>/environ.
+# rs members run in the runbook forms (mxevm-rs.sh); after every rs start and restart mxevm-envcheck.sh and
+# mxevm-cmdcheck.sh read both processes' /proc/<pid>/environ and cmdline; a violation stops the round.
 # Times from T0 (leg C chain, genesis timestamp T0) and TA = T0 + 16m (legs A/B chain, genesis timestamp TA):
 #   T0+10s     rs members up on genesis-c (fallback env FB_RS on member FB_RS_MEMBER); others start at T0
 #   T0+4m/5m/6m  restart one member per client: rs 1 (SIGTERM + up), gov5 0, n42-26 3
@@ -43,12 +44,15 @@ hall() { for p in $PORTS; do echo -n ":$p=$(hgt $p) "; done; }
 minh() { for p in $PORTS; do hgt $p; done | /usr/bin/grep -v -- - | sort -n | head -1; }
 busy() { local p b=""; for p in "$@"; do ss -Hltn "sport = :$p" 2>/dev/null | /usr/bin/grep -q . && b="$b $p"; done; echo "${b# }"; }
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$@"; }
-# up_rs <leg dir> <member> <fallback 0|1>
-up_rs() { local env=""; [ "$3" = 1 ] && [ "$2" = "$FB_RS_MEMBER" ] && env="$FB_RS"
-  P1_DIR=$1 P1_GENESIS=$1/genesis.json P1_MEMBERS=$2 P1_EXTRA_ENV="$env" P1_EXTRA_PEERS="$(tr '\n' ' ' < $1/peers-m$2.txt)" \
-    bash $TOOL up 2>&1 | /usr/bin/tail -n 1 | cut -c1-160; [ -n "$env" ] && echo "  (fallback env: $env)"; }
-stop_rs() { P1_DIR=$1 P1_MEMBERS="$2" bash $TOOL stop 2>&1 | tr '\n' ' '; }
-down_rs() { P1_DIR=$1 P1_MEMBERS="$RSM" bash $TOOL down 2>&1 | /usr/bin/tail -n 1; }
+# rs members are launched in the runbook forms by mxevm-rs.sh (env -i, --bls-key-file, --http.api eth,net,web3,txpool);
+# profile1-round.sh is used by the arm for `init` only. Every start is followed by the env and cmdline checks.
+export MXE_RS_ALL="$RSM"
+RSL=$D/mxevm-rs.sh
+# up_rs <leg dir> <member> <first start 0|1> <fallback 0|1>: start, checks; a violation stops the round
+up_rs() { local out rc; out=$(bash $RSL start $1 $2 $3 $4 2>&1); rc=$?; echo "$out" | sed 's/^/  /' | cut -c1-200
+  [ $rc = 0 ] || stop_round "rs member $2 ($1): start failed or env/cmdline check violated (rc $rc)"; }
+stop_rs() { bash $RSL stop $1 $2 2>&1 | tr '\n' ' '; }
+down_rs() { bash $RSL stop $1 $RSM 2>&1 | tr '\n' ' '; }
 ERR_RE='CommitteeLinkError|is not the parent.s committee evidence|committee-evidence link broken|cannot stamp the committee-evidence root|committee pool in the genesis could not be built|panicked'
 REF_RE='refus|profile 1:|profile-1|BAD BLOCK|bad block|conflicting commit|safety halt|SAFETY HALT|invalid block|InvalidBlock'
 BEN_RE='batched (commit )?vote refused.*view mismatch|Connection refused|connection refused|failed to dial|Failed to dial|OutgoingConnectionError|eth_getProof refused'
@@ -58,11 +62,6 @@ end() { log "down ($1)"; [ -n "$HPID" ] && kill $HPID 2>/dev/null; [ -n "$LPID" 
   down_rs $CUR; log "rs members of $CUR down; datadirs and logs kept"; exit ${2:-0}; }
 stop_round() { log "ROUND STOPPED: $1"; t=${EPOCHREALTIME/./}; printf '%s %s %s\n' "${t:0:13}" "$RD" "$1" > $STOPF.tmp.$$ && mv -f $STOPF.tmp.$$ $STOPF
   log "trigger $STOPF written: every client stops its members and keeps its datadirs and logs"; end "stopped" 2; }
-# the N42_* env check after every rs start/restart: both processes of member <i> in <leg dir>
-rs_pids() { pgrep -f "^[${RS_BIN:0:1}]${RS_BIN:1}/(n42 node|examples/h2_validator) --datadir $1/m$2/"; }
-envchk() { local p out rc; p=$(rs_pids $1 $2 | tr '\n' ' '); out=$(bash $D/mxevm-envcheck.sh rs $p 2>&1); rc=$?
-  [ $(echo $p | wc -w) = 2 ] || { log "envcheck rs $2: expected 2 processes, found '$p'"; rc=1; }
-  echo "$out" | sed "s/^/  /" | cut -c1-200; [ $rc = 0 ] || stop_round "N42_* env check failed on rs member $2 ($1)"; }
 heights() { while :; do l="$(date +%s)"; for p in $PORTS; do l="$l $(hgt $p)"; done; echo "$l"; sleep 2; done; }
 
 touch $RD/RUN
@@ -78,12 +77,12 @@ w $((T0 - 60)) || exit 0
 B=$(busy $(for i in 0 1 2 3 4; do echo $((30700 + OFF + i)) $((31700 + OFF + i)) $((20140 + OFF + i)) $((20340 + OFF + i)) $((20440 + OFF + i)); done))
 [ -z "$B" ] || { log "ABORT: ports busy before T0: $B"; exit 1; }
 w $((T0 + 10)) || end C
-for i in $RSM; do log "C up rs $i: $(up_rs $RD/c $i 1)"; envchk $RD/c $i; done
+for i in $RSM; do log "C up rs $i (first start, floor 0, fallback on $FB_RS_MEMBER)"; up_rs $RD/c $i 1 1; done
 echo "# t $PORTS" > $RD/c/heights.tsv; heights >> $RD/c/heights.tsv 2>/dev/null & HPID=$!
 RS_ARGS=""; MR=""
 if [ "$MXE_ALLRS" = 1 ]; then RSTEPS="240:1 300:0 360:3"; else RSTEPS="240:1"; fi
 for x in $RSTEPS; do t=${x%:*}; i=${x#*:}; w $((T0 + t)) || end C
-  log "C restart rs $i (SIGTERM, same datadir): $(stop_rs $RD/c $i)"; RT=$(date +%s); log "C up rs $i: $(up_rs $RD/c $i 1)"; envchk $RD/c $i
+  log "C restart rs $i (SIGTERM, same datadir): $(stop_rs $RD/c $i)"; RT=$(date +%s); log "C up rs $i (restart, no floor)"; up_rs $RD/c $i 0 1
   RS_ARGS="$RS_ARGS --restart $i:$RT"; MR="$MR$i:http://127.0.0.1:$((20140 + OFF + i)),"
 done
 [ "$MXE_ALLRS" = 1 ] || RS_ARGS="$RS_ARGS --restart 0:$((T0 + 300)) --restart 3:$((T0 + 360))"
@@ -106,7 +105,7 @@ w $((TA - 60)) || end A
 B=$(busy $(for i in $RSM; do echo $((30700 + OFF + i)) $((20140 + OFF + i)) $((20340 + OFF + i)); done))
 [ -z "$B" ] || stop_round "ports still busy before TA: $B"
 w $((TA + 10)) || end A
-for i in $RSM; do log "A up rs $i: $(up_rs $RD/ab $i 1)"; envchk $RD/ab $i; done
+for i in $RSM; do log "A up rs $i (first start, floor 0, fallback on $FB_RS_MEMBER)"; up_rs $RD/ab $i 1 1; done
 echo "# t $PORTS" > $RD/ab/heights.tsv; heights >> $RD/ab/heights.tsv 2>/dev/null & HPID=$!
 w $((TA + 60)) || end A
 LPID=$(bash $D/mx-load.sh $RD/ab $ROUND $MY $((TA + 30 * 60)) $MXE_BG_RATE $PORTS); log "background load $MXE_BG_RATE tx/s, pids $LPID"
@@ -140,7 +139,7 @@ log "== leg A: PASS (check 1, $(echo $MANS | wc -w) sets)"
 w $((TA + 780)) || end B
 log "A->B: stop rs $RSM (SIGTERM): $(stop_rs $RD/ab "$RSM")"
 w $((TA + 840)) || end B
-for i in $RSM; do log "B up rs $i (no fallback): $(up_rs $RD/ab $i 0)"; envchk $RD/ab $i; done
+for i in $RSM; do log "B up rs $i (restart, no floor, no fallback)"; up_rs $RD/ab $i 0 0; done
 
 # ================================================================ leg B: scattered views
 BASE=$(python3 -c "import json;print(json.load(open('$RD/genesis-ab.json'))['config']['hotstuff']['baseTimeoutMs'])")
@@ -171,6 +170,6 @@ w $((TA + 37 * 60)) || end B
 kill $HPID 2>/dev/null; HPID=""
 log "down: $(down_rs $RD/ab)"
 if [ "$V" != PASS ]; then log "rs side not PASS: every datadir and log kept for analysis"
-elif pgrep -f "^[${RS_BIN:0:1}]${RS_BIN:1}/(n42 node|examples/h2_validator) --datadir $RD/(c|ab)/m[0-9]/" >/dev/null; then log "members still running: datadirs kept"
+elif pgrep -f "/(n42 node|examples/h2_validator) --datadir $RD/(c|ab)/m[0-9]/" >/dev/null; then log "members still running: datadirs kept"
 else for l in c ab; do for i in $RSM; do rm -rf -- "${RD:?}/${l:?}/m${i:?}/el" "${RD:?}/${l:?}/m${i:?}/consensus"; done; done; log "PASS: rs datadirs deleted (logs, manifests, checks kept)"; fi
 log "done"

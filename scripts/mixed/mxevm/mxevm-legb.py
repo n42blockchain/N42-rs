@@ -21,7 +21,8 @@ up (72 s at baseTimeoutMs 24000; scaled by the genesis). "Up" = its RPC answers 
 restart. A new commit = the highest head over the five RPCs grows past its value at that moment. Applied at R1 and
 at R2. No new commit within 600 s of a restart = STALL (fails the round). Also: all five heads within 2 of the
 fleet head within 120 s after R2's last member is up.
-Every rs restart is followed by mxevm-envcheck.sh on both processes.
+rs members are killed and restarted through mxevm-rs.sh (runbook forms, pid files); every rs restart is followed by
+mxevm-envcheck.sh and mxevm-cmdcheck.sh on both processes.
 Appends to <round dir>/legs.log, writes leg-<case>.json; exit 0 PASS, 1 FAIL, 3 STALL, 5 N42_* env violation.
 """
 import argparse, glob, json, os, re, signal, subprocess, sys, time, urllib.request
@@ -65,6 +66,7 @@ def main():
         return hs, max([h for h in hs if h is not None] or [-1])
 
     bin_dir = os.environ["P1_BIN"]
+    RSL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mxevm-rs.sh")
 
     def procs(i):
         pat = f"^{bin_dir}/(n42 node|examples/h2_validator) --datadir {RD}/m{i}/"
@@ -74,32 +76,17 @@ def main():
     def kill(i):
         if i not in own:
             log(f"member {i}: SIGKILL by its own client at S+{now() - S:.0f}"); return
-        ps = procs(i)
-        for p in ps:
-            try:
-                os.kill(p, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for _ in range(100):
-            if not procs(i):
-                break
-            time.sleep(0.1)
-        log(f"member {i}: SIGKILLed pids {ps} at S+{now() - S:.1f}, heights {fleet()[0]}")
+        r = subprocess.run(["bash", RSL, "kill9", RD, str(i)], capture_output=True, text=True)
+        log(f"member {i}: {' | '.join(r.stdout.strip().splitlines())} at S+{now() - S:.1f}, heights {fleet()[0]}")
 
     def restart(i):
         if i not in own:
             log(f"member {i}: restarted by its own client at S+{now() - S:.0f}"); return
-        peers = open(os.path.join(RD, f"peers-m{i}.txt")).read().split() if os.path.exists(os.path.join(RD, f"peers-m{i}.txt")) else []
-        env = dict(os.environ, P1_MEMBERS=str(i), P1_MEMBERS_ALL=os.environ.get("MXE_RS_ALL", os.environ.get("P1_MEMBERS_ALL", "")),
-                   P1_EXTRA_PEERS=" ".join(peers), P1_EXTRA_ENV="")
-        r = subprocess.run(["bash", a.tool, "up"], env=env, capture_output=True, text=True)
-        log(f"member {i}: restarted at S+{now() - S:.1f}: {(r.stdout + r.stderr).strip().splitlines()[-1:]}")
-        ps = procs(i)
-        e = subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "mxevm-envcheck.sh"), "rs"]
-                           + [str(p) for p in ps], capture_output=True, text=True)
-        log(f"member {i}: {e.stdout.strip().splitlines()[-1:] if e.stdout else e.stderr.strip()[:200]}")
-        if e.returncode != 0 or len(ps) != 2:
-            log(f"member {i}: N42_* env check failed (rc {e.returncode}, {len(ps)} processes): stop"); env_bad.append(i)
+        # the runbook form, no floor, no fallback; mxevm-rs.sh runs the env and cmdline checks (exit 5 on a violation)
+        r = subprocess.run(["bash", RSL, "start", RD, str(i), "0", "0"], capture_output=True, text=True)
+        log(f"member {i}: restarted at S+{now() - S:.1f}: {' | '.join((r.stdout + r.stderr).strip().splitlines())[:400]}")
+        if r.returncode != 0:
+            log(f"member {i}: start failed or env/cmdline check violated (rc {r.returncode}): stop"); env_bad.append(i)
 
     def at(t):
         while now() < S + t:

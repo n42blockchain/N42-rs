@@ -67,6 +67,21 @@ datadir for genesis-c, a fresh one for genesis-ab), no BLS key, no `--engine.min
 **Fallbacks**: legs C and A run with the per-member env above. At TA+13m every client stops its members
 (SIGTERM, datadirs kept) and at TA+14m restarts them **without** any fallback env; leg B runs with none.
 
+**rs launch forms**: rs runs its members in the runbook forms (`docs/TESTNET_V13_UPGRADE.md` section 2, as
+`tr1b-run.sh`), through `mxevm-rs.sh`: `n42 node --chain <genesis> ... --http.addr 127.0.0.1 --http.api
+eth,net,web3,txpool`, then `h2_validator --chain <genesis> --index i --bls-key-file <0600 file> --node-key <0600 file>
+--el ... --el-rpc ... --jwt ... --listen ... --propose --peer ...`, with `--consensus.vote-floor 0` on each chain's
+first start only; environment `env -i` plus PATH, HOME, RUST_LOG and, for member 2 in legs C and A,
+`TWIG_NO_SIMD=1`. Leg C's restart, the fallback-off restart at TA+14m and leg B's restarts use the same forms.
+profile1-round.sh is used only for `init` (n42 init, test keys in 0600 files).
+
+**Command-line check** (`mxevm-cmdcheck.sh <client> <pid>...`, next to the env check, after every rs start and
+restart): each h2_validator's cmdline contains `--chain` and none of `--chain-id`, `--genesis`, `--validators`, a
+literal `--bls-key`, a literal `--node-key` (the value must be a file), `--el-ingest`, `--direct-block-push`; each
+`n42 node` has none of `--debug.*`, `--dev*`, `--engine.allow-unwind-canonical-header`,
+`--engine.state-root-fallback`, and no `debug` or `admin` in `--http.api` / `--ws.api`. For gov5 and n42-26 the helper
+applies the API rule; they check their own forbidden-flag tables. A violation writes the stop trigger.
+
 **Environment check** (`mxevm-envcheck.sh <client> <pid>...`): after every start and every restart of each of the six
 node processes (rs: both `n42` and `h2_validator`), the process's `/proc/<pid>/environ` is read; any `N42_*` name
 outside that client's allowed set stops the round (stop trigger). Allowed sets (mxevm.conf): gov5
@@ -188,7 +203,8 @@ Outputs: `devnet/mxevm.out`, `devnet/mxevm/legC-check.out`, `evm-load-s<k>.out`,
 
 Common to gov5 and n42-26: after **every** start and restart of each of your processes, run
 `bash /data/n42-build/audit-notes/devnet/mxevm-envcheck.sh <gov5|n42-26> <pid>...` (it reads `/proc/<pid>/environ`
-against your allowed set in mxevm.conf) and post its output; a violation means you write the stop trigger
+against your allowed set in mxevm.conf) and `mxevm-cmdcheck.sh <gov5|n42-26> <pid>...` plus your own forbidden-flag
+table on the cmdline, and post the output; a violation means you write the stop trigger
 `am35-trigger/mxevm-stop` (one line `<ms> <your log dir> <reason>`, atomic rename). Watch that trigger throughout; if
 it appears, stop your processes and **keep every datadir and log**. In leg B, for every member you restart, report
 its stored view at restart and the fleet view at that moment.
@@ -220,6 +236,6 @@ its stored view at restart and the fleet view at that moment.
 7. Report: genesis hashes, every envcheck output, committee-link lines (0), refusal/panic lines (0), the AM33(b) f+1
    join lines, each restarted member's stored view and the fleet view at that moment, exit codes.
 
-**rs** runs the arm, members 1 and 2 (member 2 with `TWIG_NO_SIMD=1` in legs C and A, without it from TA+14m), the
-envcheck after each of its starts and restarts, every check, the leg B actions on rs 1 (S1: SIGKILL S1+0, restart
+**rs** runs the arm, members 1 and 2 in the runbook forms (member 2 with `TWIG_NO_SIMD=1` in legs C and A, without it from TA+14m), the
+env and cmdline checks after each of its starts and restarts, every check, the leg B actions on rs 1 (S1: SIGKILL S1+0, restart
 S1+110) and rs 2 (S2: SIGKILL S2+200, restart S2+250), and posts the verdict lines.

@@ -1,7 +1,8 @@
 # v1.4 cross-client spec draft: signed view reports, signed justify, failed-aggregate cache
 
 **Status: DRAFT (2026-11-30). Proposed by n42-rs, for n42-58 to adopt as amendments to
-`docs/MIXED_PRODUCTION_STANDARD.md`. Nothing here is normative until adopted. No client implements it.**
+`docs/MIXED_PRODUCTION_STANDARD.md`. Rulings of n42-58 applied, 2026-11-30; open for cross-client review.
+Nothing here is normative until adopted. No client implements it.**
 Base: main `a328a0100`. Clients: gov5 (Go), n42-26 and n42-rs (Rust).
 
 Scope: three of the items under "DEFERRED to v1.4" in `docs/MIXED_PRODUCTION_STATUS.md` (lines 850-866):
@@ -118,9 +119,15 @@ Requester (a node in the AM43 situation: no AM35 vote/lock record and no E7a tim
 a reply counts toward W0 only if all of these hold:
 1. m is a member of the current validator set and m is not this node;
 2. the signature verifies over the preimage with **this node's nonce of this round**;
-3. the certificate verifies (aggregate check in its domain; for a TC also its HighQC) and `cert.view >= v_m − 1`.
+3. the certificate verifies and is recent enough for v_m:
+   - a QC (kind 1 or 2): its aggregate verifies in its domain (Vote or Commit) and `qc.view >= v_m − 1`;
+   - a TC (kind 3, accepted by n42-58's ruling): its aggregate verifies over `base(4, tc.view)`, its HighQC
+     verifies with `high_qc.view < tc.view`, and `tc.view >= v_m − 1`. The bound is the same as for a QC because
+     the evidence is the same: a QC for view c and a TC for view c each let any holder enter c + 1, so either
+     shows the fleet reached `cert.view + 1 >= v_m`. The HighQC inside the TC is not a second certificate for
+     W0; only `tc.view` counts.
 
-W0 is the highest `cert.view` over counted replies from at least 2f+1 distinct other members (AM43 rule 1). AM43
+W0 is the highest `cert.view` (a QC's view or a TC's view) over counted replies from at least 2f+1 distinct other members (AM43 rule 1). AM43
 rules 2-7 apply unchanged: floor W0 + 2, Timeouts allowed, floor persisted with the first journal write,
 damaged journals refused, operator floor wins when given and never lowers an existing journal floor. A requester
 that cannot collect 2f+1 counted replies keeps retrying (proposal: every 2 s with a fresh nonce) and keeps the
@@ -137,18 +144,23 @@ the n−f signers of the fleet's highest certificate C_max, and that member is a
 ≥ C_max − 1, so W0 + 2 ≥ C_max + 1 ≥ V (the wiped key's last voted view). What V14-1 adds is that the correct
 member's report is **current**: its signature covers a nonce drawn after the requester started, so it cannot be a
 replay of an older report, and it covers the certificate's digest, so a relaying peer cannot swap in a lower
-certificate (AM43's text signed only the nonce and v_m; see "Differences" below). Faulty members can only raise W0
+certificate (AM43's text signed only the nonce and v_m; see "AM43 erratum" below). Faulty members can only raise W0
 (a higher genuine certificate), which costs views, never safety. Liveness: as AM43 (needs 2f+1 other members
 reachable; at n = 3f+1 that is all of them).
 
-### Differences from the AM43 text (n42-58 to decide)
+### AM43 erratum (ruled by n42-58, 2026-11-30: all three points agreed)
 
-AM43 rule 1 writes the preimage as `"N42H2V4" ‖ "N42P1VIEW" ‖ nonce ‖ v_m (8 bytes BE)`. This draft changes it:
+AM43 rule 1 writes the preimage as `"N42H2V4" ‖ "N42P1VIEW" ‖ nonce ‖ v_m (8 bytes BE)`. The erratum replaces it
+with the preimage above, `base(7, v_m) ‖ "N42P1VIEW" ‖ nonce ‖ keccak256(cert_kind ‖ cert)`, which changes three
+things:
 1. it uses `base(7, v_m)`, which adds the chain identity (chain id and genesis hash) that every other H2-v4
    signature carries, and gives the report its own phase byte;
 2. the view is **little-endian**, as everywhere else in the H2-v4 domains (AM43's BE is the only BE integer in a
    consensus preimage);
 3. the certificate is bound by its digest, so a relay cannot replace it.
+
+AM43 rule 1's "an added optional field" on `/rpc/status/1/ssz_snappy` is replaced by the separate protocol above
+(see "Why not an optional field"). AM43's acceptance check also gains the TC case of rule 3 above.
 
 ### Vector V14 (replaces AM43's V14 outline)
 
@@ -172,15 +184,29 @@ Expected results (all produced by the generator):
 - refuse, low certificate: m = 2 itself signs a report with the view-39 QC; the signature verifies but
   39 < 41 − 1.
 
+TC case (`item1_view_report.tc` in the JSON): member m = 1, same nonce, v_m = 41, cert_kind 3, a TC at view 40
+(signers {0,2,3}, bitmap `0x04000d`) whose HighQC is the view-39 QC above. The generator checks its 270 TC bytes
+against the real codec by finding them inside an encoded NewView.
+
+| Item | Value |
+|---|---|
+| cert (270 bytes) | `json: item1_view_report.tc.cert` |
+| preimage (129 bytes) | `json: item1_view_report.tc.preimage` (phase 7, v_m 41, same nonce, digest over `0x03 ‖ cert`) |
+| signature (sk_1) | `0x973dfa340c3214f9d6bcba7b00eb0c78bf6d44d87efc742bdec0c826dc416e7957f10410658b13d00c8e6e1159b0c1ee027053b2f2ad3fb31e2eb2aedf27bb54d40b5fa08be2e2aca19f20450692ea00a2650f739a9c119a08d52052b3335df1` |
+| response body (384 bytes) | `json: item1_view_report.tc.response_body` |
+
+- accept: m's signature verifies, the TC aggregate and its HighQC verify, 40 ≥ 41 − 1; it counts W0 ≥ 40;
+- refuse, the same TC bytes relabelled as cert_kind 1: m's signature no longer verifies (the kind is in the digest);
+- refuse, low TC: m signs a report carrying a genuine TC at view 39 (HighQC at 38); signature and aggregate verify
+  but 39 < 41 − 1.
+
 ### Open questions
 
 1. Legacy (non-Profile-1) mode: STATUS 863-866 notes that rs and gov5 abstain on a fresh datadir in every mode,
    n42-26 only under Profile 1 (a fresh legacy datadir votes at floor 0). V14-1 proposes: every mode abstains
    without a journal and uses V14-1 or the operator floor. Also unify the operator knob name (rs/gov5
    `--consensus.vote-floor`, n42-26 `N42_CONSENSUS_VOTE_FLOOR`); proposal: the flag, with the variable as an alias.
-2. Should cert_kind 3 (TC) be allowed at all? It costs two aggregate checks; dropping it means a member whose
-   highest certificate is a TC reports its HighQC instead, which only lowers W0 by the TC's distance, and AM43's
-   bound uses QCs and TCs alike. n42-rs has no preference; gov5's persisted highest certificate decides it.
+2. RESOLVED (n42-58, 2026-11-30): a TC is accepted as the certificate, with the bound in rule 3.
 3. Should a member that is itself journal-less (still collecting) answer? Proposal: yes; it reports only
    certificates it verified, and it is one of the at most f faulty-equivalent replies at worst.
 4. Rate limit and retry interval values.

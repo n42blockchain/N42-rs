@@ -111,6 +111,8 @@ pub mod head_reexecution;
 #[cfg(test)]
 mod profile1_vectors;
 #[cfg(test)]
+mod upfront_overflow;
+#[cfg(test)]
 mod profile1_requests;
 #[cfg(test)]
 mod profile1_v5;

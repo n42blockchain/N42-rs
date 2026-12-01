@@ -37,7 +37,7 @@ use n42_tx_types::N42TxEnvelope;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-const SCHEMA: &str = "n42-p1-includability-vectors-2";
+const SCHEMA: &str = "n42-p1-includability-vectors-3";
 /// Profile 1's chain id (`crates/n42/qmdb-reth/testdata/profile1`).
 const CHAIN_ID: u64 = 1144;
 /// Profile 1's fixed block gas limit (AM22).
@@ -79,6 +79,7 @@ const CHECK_ORDER: &[&str] = &[
     "rewards_root",
     "rewards_body",
     "body_verifiers",
+    // The body's fifth slot, present at all (round 3: absent-only).
     "body_zkproof",
     // Stage 0: the envelope, per transaction in block order.
     "tx_decode",
@@ -173,6 +174,136 @@ fn tx1559(from: &str, t: T1559) -> Bytes {
     };
     let signature = key(from).sign_hash_sync(&tx.signature_hash()).expect("signs");
     TxEnvelope::from(tx.into_signed(signature)).encoded_2718().into()
+}
+
+/// The RLP encoding of the byte string `bytes`.
+fn rlp_string(bytes: &[u8]) -> Vec<u8> {
+    use alloy_rlp::Encodable as _;
+    let mut out = Vec::new();
+    bytes.encode(&mut out);
+    out
+}
+
+/// The RLP list of already-encoded `items`.
+fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let payload = items.concat();
+    let mut out = Vec::new();
+    alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// The RLP encoding of `value`.
+fn rlp_of<T: alloy_rlp::Encodable>(value: T) -> Vec<u8> {
+    let mut out = Vec::new();
+    value.encode(&mut out);
+    out
+}
+
+/// The largest scalar `bits` wide (2^bits - 1), as an RLP item.
+fn scalar_max(bits: usize) -> Vec<u8> {
+    rlp_string(&vec![0xff; bits / 8])
+}
+
+/// 2^bits, one more than [`scalar_max`], as an RLP item (minimal bytes).
+fn scalar_over(bits: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; bits / 8 + 1];
+    bytes[0] = 1;
+    rlp_string(&bytes)
+}
+
+/// The compressed BLS12-381 G1 generator: a valid 48-byte public key.
+const BLS_G1_GENERATOR: [u8; 48] = alloy_primitives::hex!(
+    "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+);
+
+/// A typed transaction of `from` with its payload fields given as raw RLP
+/// items, signed over exactly those items (the integer-width vectors).
+fn raw_typed(from: &str, ty: u8, items: &[Vec<u8>]) -> Bytes {
+    let mut payload = items.concat();
+    let signing = {
+        let mut out = vec![ty];
+        out.extend_from_slice(&rlp_list(&[payload.clone()]));
+        out
+    };
+    let signature = key(from).sign_hash_sync(&keccak256(&signing)).expect("signs");
+    payload.extend(rlp_of(u8::from(signature.v())));
+    payload.extend(rlp_of(signature.r()));
+    payload.extend(rlp_of(signature.s()));
+    let mut out = vec![ty];
+    out.extend_from_slice(&rlp_list(&[payload]));
+    out.into()
+}
+
+/// Type-2 payload items of a 1 wei transfer to `dave` (chainId, nonce, tip,
+/// fee cap, gas, to, value, data, access list).
+fn items_1559(gas: u64) -> Vec<Vec<u8>> {
+    vec![
+        rlp_of(CHAIN_ID),
+        rlp_of(0u64),
+        rlp_of(GWEI),
+        rlp_of(2 * GWEI),
+        rlp_of(gas),
+        rlp_of(addr("dave")),
+        rlp_of(U256::from(1)),
+        rlp_of(Bytes::new()),
+        rlp_list(&[]),
+    ]
+}
+
+/// One access-list entry from raw address and storage-key bytes.
+fn access_item(address: &[u8], key: &[u8]) -> Vec<u8> {
+    rlp_list(&[rlp_string(address), rlp_list(&[rlp_string(key)])])
+}
+
+/// bob's authorization at nonce 0 delegating to `delegate`, as its six raw
+/// items (chainId, address, nonce, yParity, r, s).
+fn auth_items() -> Vec<Vec<u8>> {
+    let signed = auth("bob", 0);
+    vec![
+        rlp_of(signed.chain_id),
+        rlp_of(signed.address),
+        rlp_of(signed.nonce),
+        rlp_of(signed.y_parity()),
+        rlp_of(signed.r()),
+        rlp_of(signed.s()),
+    ]
+}
+
+/// A type-4 transaction of `from` to `dave` carrying one authorization given
+/// as raw items.
+fn raw_7702(from: &str, auth: &[Vec<u8>]) -> Bytes {
+    let mut items = items_1559(100_000);
+    items.push(rlp_list(&[rlp_list(auth)]));
+    raw_typed(from, 0x04, &items)
+}
+
+/// `count` EIP-1559 transactions from `from`, transaction `i` being `t` with
+/// nonce `t.nonce + i`, and the template that describes them in the vector
+/// file (`body.transactionTemplate`; the harness expands it, the header's
+/// transactions root binds the expansion).
+fn templated(from: &str, count: u64, t: T1559) -> (Vec<Bytes>, Value) {
+    assert!(t.big_value.is_none() && t.access_list.0.is_empty(), "the template carries none of these");
+    let txs: Vec<Bytes> =
+        (0..count).map(|i| tx1559(from, T1559 { nonce: t.nonce + i, ..t.clone() })).collect();
+    let template = json!({
+        "rule": "transaction i, for i = 0 .. count - 1 in this order, is the EIP-1559 (type 2) transaction with these fields and nonce = nonceStart + i, signed by keys[from].secret over its EIP-1559 signing hash with RFC 6979 deterministic ECDSA, s low (EIP-2); the header's transactionsRoot binds the expansion, and first / last are transactions 0 and count - 1",
+        "from": from,
+        "count": count,
+        "type": "0x2",
+        "chainId": format!("{:#x}", t.chain_id),
+        "nonceStart": format!("{:#x}", t.nonce),
+        "to": t.to.map(|to| to.to_checksum(None)),
+        "value": format!("{:#x}", t.value),
+        "gas": format!("{:#x}", t.gas),
+        "maxFeePerGas": format!("{:#x}", t.max_fee),
+        "maxPriorityFeePerGas": format!("{:#x}", t.tip),
+        "input": hex(&t.input),
+        "accessList": [],
+        "first": hex(&txs[0]),
+        "last": hex(&txs[txs.len() - 1]),
+    });
+    (txs, template)
 }
 
 fn tx_legacy(from: &str, nonce: u64, gas: u64, gas_price: u128) -> Bytes {
@@ -449,10 +580,14 @@ struct Block {
     parent: Parent,
     txs: Vec<Bytes>,
     rewards: Vec<(Address, U256)>,
-    /// gov5's `Verifiers` body element: MUST be empty on profile 1.
+    /// gov5's `Verifiers` body element, each entry as its raw RLP item (a
+    /// gov5 `Verify` is the list `[address (20 bytes), publicKey (48 bytes)]`):
+    /// MUST be empty on profile 1.
     verifiers: Vec<Bytes>,
-    /// gov5's free-form `zkproof` body element: MUST be empty on profile 1.
-    zkproof: Bytes,
+    /// The body's fifth element (gov5's optional `zkproof`, rs's BAL slot):
+    /// `None` is absent, `Some(bytes)` is an RLP string, `Some(empty)` the
+    /// explicit empty encoding 0x80. MUST be absent on profile 1.
+    slot5: Option<Bytes>,
     /// The block hash the proposal names (the votes sign it); the header's
     /// own hash unless a vector says otherwise.
     voted_hash: Option<B256>,
@@ -542,11 +677,11 @@ fn block_of(txs: Vec<Bytes>) -> Block {
         slot_number: Some(NUMBER),
     };
     let header = N42Header::new(inner, Some(label_hash("mobile-registry-root")));
-    Block { header, parent, txs, rewards, verifiers: Vec::new(), zkproof: Bytes::new(), voted_hash: None, max_block_bytes: MAX_BLOCK_BYTES }
+    Block { header, parent, txs, rewards, verifiers: Vec::new(), slot5: None, voted_hash: None, max_block_bytes: MAX_BLOCK_BYTES }
 }
 
 /// The block on the wire: the RLP list `[header, txs, verifiers, rewards]`,
-/// with the zkproof as a fifth element when it is not empty (section
+/// with the fifth element when the block has one, even an empty one (section
 /// "Stage H"). An empty verifiers list and no fifth element is exactly what
 /// `n42_h2_consensus::encode_block_rlp_raw` writes.
 fn wire_block(block: &Block) -> Vec<u8> {
@@ -566,7 +701,7 @@ fn wire_block(block: &Block) -> Vec<u8> {
     let mut header = Vec::new();
     block.header.encode(&mut header);
     let txs: Vec<Vec<u8>> = block.txs.iter().map(|tx| string(tx)).collect();
-    let verifiers: Vec<Vec<u8>> = block.verifiers.iter().map(|v| string(v)).collect();
+    let verifiers: Vec<Vec<u8>> = block.verifiers.iter().map(|item| item.to_vec()).collect();
     let rewards: Vec<Vec<u8>> = block
         .rewards
         .iter()
@@ -579,8 +714,8 @@ fn wire_block(block: &Block) -> Vec<u8> {
         })
         .collect();
     let mut items = vec![header, list(&txs), list(&verifiers), list(&rewards)];
-    if !block.zkproof.is_empty() {
-        items.push(string(&block.zkproof));
+    if let Some(slot5) = &block.slot5 {
+        items.push(string(slot5));
     }
     list(&items)
 }
@@ -588,7 +723,7 @@ fn wire_block(block: &Block) -> Vec<u8> {
 /// The block's size: its wire bytes (B15).
 fn block_bytes(block: &Block) -> usize {
     let wire = wire_block(block);
-    if block.verifiers.is_empty() && block.zkproof.is_empty() {
+    if block.verifiers.is_empty() && block.slot5.is_none() {
         debug_assert_eq!(
             wire,
             n42_h2_consensus::encode_block_rlp_raw(&block.header, &block.txs, &block.rewards, None),
@@ -607,6 +742,66 @@ fn binding_check(block: &Block) -> Result<(), Refusal> {
         Some(id) => refuse(id, None),
         None => Ok(()),
     }
+}
+
+/// The payloads of the items of the RLP list at the start of `buf`.
+fn list_items(mut buf: &[u8]) -> Option<Vec<&[u8]>> {
+    let header = alloy_rlp::Header::decode(&mut buf).ok()?;
+    if !header.list || header.payload_length > buf.len() {
+        return None;
+    }
+    let mut payload = &buf[..header.payload_length];
+    let mut out = Vec::new();
+    while !payload.is_empty() {
+        let item = alloy_rlp::Header::decode(&mut payload).ok()?;
+        if item.payload_length > payload.len() {
+            return None;
+        }
+        out.push(&payload[..item.payload_length]);
+        payload = &payload[item.payload_length..];
+    }
+    Some(out)
+}
+
+/// The payload items of a typed transaction (after its type byte).
+fn typed_items(raw: &[u8]) -> Option<Vec<&[u8]>> {
+    raw.first().filter(|ty| **ty < 0x7f).and_then(|_| list_items(&raw[1..]))
+}
+
+/// Whether the transaction's chain id is one alloy cannot hold: a typed
+/// chainId wider than 64 bits, or a legacy v that is not 27, 28 or
+/// 35 + 2 * chainId + parity with chainId below 2^64.
+fn chain_id_unreadable(raw: &[u8]) -> bool {
+    if raw.first().is_some_and(|byte| *byte >= 0xc0) {
+        let Some(items) = list_items(raw) else { return false };
+        let Some(v) = items.get(6) else { return false };
+        return v.len() > 16
+            || alloy_consensus::transaction::from_eip155_value(
+                v.iter().fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte)),
+            )
+            .is_none();
+    }
+    typed_items(raw).is_some_and(|items| items.first().is_some_and(|chain_id| chain_id.len() > 8))
+}
+
+/// Whether `item` is a gov5 `Verify`: an RLP list of exactly a 20-byte and a
+/// 48-byte string.
+fn is_gov5_verify(item: &[u8]) -> bool {
+    let mut buf = item;
+    let Ok(header) = alloy_rlp::Header::decode(&mut buf) else { return false };
+    if !header.list || header.payload_length != buf.len() {
+        return false;
+    }
+    let mut take = |len: usize| {
+        alloy_rlp::Header::decode(&mut buf).is_ok_and(|h| {
+            let ok = !h.list && h.payload_length == len && buf.len() >= len;
+            if ok {
+                buf = &buf[len..];
+            }
+            ok
+        })
+    };
+    take(20) && take(48) && buf.is_empty()
 }
 
 /// Every stage-H condition `block` violates.
@@ -683,7 +878,12 @@ fn binding_violations(block: &Block) -> BTreeSet<&'static str> {
     if !block.verifiers.is_empty() {
         out.insert("body_verifiers");
     }
-    if !block.zkproof.is_empty() {
+    // An entry that is not a gov5 `Verify` fails gov5's block decode, which
+    // reports it as tx_decode (round 3).
+    if block.verifiers.iter().any(|item| !is_gov5_verify(item)) {
+        out.insert("tx_decode");
+    }
+    if block.slot5.is_some() {
         out.insert("body_zkproof");
     }
     out
@@ -865,6 +1065,17 @@ fn violations(block: &Block, state: &BTreeMap<Address, Account>) -> BTreeSet<&'s
             if parity_out_of_range(raw) {
                 out.insert("signature");
             }
+            // Id-only width differences (round 3 ruling): a chain id of 2^64
+            // or more, or a legacy v alloy cannot read, may be reported as
+            // tx_decode, chain_id or signature; a blob fee of 2^128 or more as
+            // tx_decode or tx_type.
+            if chain_id_unreadable(raw) {
+                out.insert("chain_id");
+                out.insert("signature");
+            }
+            if raw.first() == Some(&0x03) && typed_items(raw).is_some_and(|items| items.get(9).is_some_and(|fee| fee.len() > 16)) {
+                out.insert("tx_type");
+            }
             // An unknown type byte may be reported as either (ruling 2).
             if raw.first().is_some_and(|byte| *byte < 0x7f && ![0, 1, 2, 3, 4].contains(byte)) {
                 out.insert("tx_type");
@@ -974,6 +1185,9 @@ struct Vector {
     block: Block,
     /// The expected result, written by hand: `None` accept, else the check id.
     expect: Option<&'static str>,
+    /// A body too large to commit, written as a template the harness expands
+    /// (`body.transactionTemplate`); `block.txs` holds the expansion.
+    template: Option<Value>,
 }
 
 /// A parent state: `(label, nonce, balance)`; every account has no code.
@@ -994,7 +1208,7 @@ fn cost(gas: u64, value: u128) -> U256 {
 }
 
 fn v(name: &'static str, description: &'static str, state: BTreeMap<Address, Account>, txs: Vec<Bytes>, expect: Option<&'static str>) -> Vector {
-    Vector { name, description, state, block: block_of(txs), expect }
+    Vector { name, description, state, block: block_of(txs), expect, template: None }
 }
 
 /// [`v`] with the consistent block changed by `mutate`.
@@ -1008,7 +1222,7 @@ fn vm(
 ) -> Vector {
     let mut block = block_of(txs);
     mutate(&mut block);
-    Vector { name, description, state, block, expect }
+    Vector { name, description, state, block, expect, template: None }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1627,31 +1841,51 @@ fn vectors() -> Vec<Vector> {
         out.push(vm(name, description, ab(), one(), mutate, Some(id)));
     }
     // No transaction-count bound: gas and bytes bound a block (B16).
-    out.push(v(
-        "accept_more_transactions_than_gas_limit_over_21000",
-        "22,858 self-transfers of 12,000 gas (EIP-2780): 274,296,000 gas, one more transaction than 480,000,000 / 21,000; no count bound applies (B16)",
-        state(&[("alice", 0, eth(100))]),
-        (0..22_858u64)
-            .map(|nonce| tx1559("alice", T1559 { nonce, to: Some(addr("alice")), gas: 12_000, value: 0, ..Default::default() }))
-            .collect(),
-        None,
-    ));
+    {
+        let (txs, template) = templated("alice", 22_858, T1559 { to: Some(addr("alice")), gas: 12_000, value: 0, ..Default::default() });
+        let mut vector = v(
+            "accept_more_transactions_than_gas_limit_over_21000",
+            "22,858 self-transfers of 12,000 gas (EIP-2780): 274,296,000 gas, one more transaction than 480,000,000 / 21,000; no count bound applies (B16); the body is body.transactionTemplate, expanded by the harness",
+            state(&[("alice", 0, eth(100))]),
+            txs,
+            None,
+        );
+        vector.template = Some(template);
+        out.push(vector);
+    }
 
-    // body_verifiers, body_zkproof: both MUST be empty on profile 1.
+    // body_verifiers MUST be empty and the fifth slot (body_zkproof) MUST be
+    // absent on profile 1, an explicit empty encoding included.
     out.push(vm(
         "refuse_body_verifiers",
-        "the body's verifiers list carries one 48-byte entry (a BLS public key's length); no header field binds it",
+        "the body's verifiers list carries one 48-byte string (a BLS public key's length, not a gov5 Verify, so gov5's decode fails: tx_decode is in the set); no header field binds it",
         ab(),
         one(),
-        |b| b.verifiers = vec![Bytes::from(vec![0x11u8; 48])],
+        |b| b.verifiers = vec![rlp_string(&[0x11u8; 48]).into()],
+        Some("body_verifiers"),
+    ));
+    out.push(vm(
+        "refuse_body_verifiers_well_formed",
+        "the body's verifiers list carries one well-formed gov5 Verify, [erin's address, the BLS12-381 G1 generator (a valid public key)]: decodable, but non-empty",
+        ab(),
+        one(),
+        |b| b.verifiers = vec![rlp_list(&[rlp_string(addr("erin").as_slice()), rlp_string(&BLS_G1_GENERATOR)]).into()],
         Some("body_verifiers"),
     ));
     out.push(vm(
         "refuse_body_zkproof",
-        "the body carries a 4-byte zkproof; no header field binds it",
+        "the body carries a fifth element, a 4-byte string (gov5's zkproof slot); no header field binds it",
         ab(),
         one(),
-        |b| b.zkproof = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+        |b| b.slot5 = Some(Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef])),
+        Some("body_zkproof"),
+    ));
+    out.push(vm(
+        "refuse_body_zkproof_explicit_empty",
+        "the body carries a fifth element encoded as the empty string 0x80; the slot must be absent, so the body bytes are unique",
+        ab(),
+        one(),
+        |b| b.slot5 = Some(Bytes::new()),
         Some("body_zkproof"),
     ));
 
@@ -1743,6 +1977,171 @@ fn vectors() -> Vec<Vector> {
         "fee cap floor((2^256 - 1) / 21,000), hand-encoded as the 2^256 / gasLimit case: refused as tx_decode (fee wider than 128 bits) before any product is formed",
         state(&[("alice", 0, U256::MAX)]),
         vec![tx1559_wide_fee("alice", U256::MAX / U256::from(21_000u64))],
+        Some("tx_decode"),
+    ));
+
+    // --- integer widths (round 3): every field's maximum decodes, one more
+    // is refused as tx_decode; section 3.2, "Integer widths" ---
+    let wide = |field: usize, item: Vec<u8>| {
+        let mut items = items_1559(21_000);
+        items[field] = item;
+        raw_typed("alice", 0x02, &items)
+    };
+    let tx_widths: [(&str, &str, usize, usize, Option<&str>); 6] = [
+        ("nonce", "nonce", 1, 64, Some("nonce_max")),
+        ("gas", "gasLimit", 4, 64, Some("block_gas")),
+        ("chain_id", "chainId", 0, 64, Some("chain_id")),
+        ("value", "value", 6, 256, Some("balance")),
+        ("tip", "maxPriorityFeePerGas", 2, 128, Some("balance")),
+        ("fee", "maxFeePerGas", 3, 128, Some("balance")),
+    ];
+    for (name, field, index, bits, at_max) in tx_widths {
+        let max_name: &'static str = Box::leak(format!("width_{name}_max").into_boxed_str());
+        let max_desc: &'static str = Box::leak(
+            format!("type 2, {field} = 2^{bits} - 1 (hand-encoded): the widest value the field holds decodes; the check that refuses it, if any, is not tx_decode").into_boxed_str(),
+        );
+        let over_name: &'static str = Box::leak(format!("width_{name}_over").into_boxed_str());
+        let over_desc: &'static str =
+            Box::leak(format!("type 2, {field} = 2^{bits} (hand-encoded): one bit wider than the field, refused as tx_decode").into_boxed_str());
+        // A tip at its maximum needs a fee cap at least as large.
+        let max_tx = if name == "tip" {
+            let mut items = items_1559(21_000);
+            items[2] = scalar_max(bits);
+            items[3] = scalar_max(bits);
+            raw_typed("alice", 0x02, &items)
+        } else {
+            wide(index, scalar_max(bits))
+        };
+        out.push(v(max_name, max_desc, state(&[("alice", 0, eth(100))]), vec![max_tx], at_max));
+        out.push(v(over_name, over_desc, state(&[("alice", 0, eth(100))]), vec![wide(index, scalar_over(bits))], Some("tx_decode")));
+    }
+    let price = |item: Vec<u8>| {
+        let items = vec![
+            rlp_of(CHAIN_ID),
+            rlp_of(0u64),
+            item,
+            rlp_of(21_000u64),
+            rlp_of(addr("dave")),
+            rlp_of(U256::from(1)),
+            rlp_of(Bytes::new()),
+            rlp_list(&[]),
+        ];
+        raw_typed("alice", 0x01, &items)
+    };
+    out.push(v(
+        "width_gas_price_max",
+        "type 1, gasPrice = 2^128 - 1 (hand-encoded): decodes; refused for the balance",
+        state(&[("alice", 0, eth(100))]),
+        vec![price(scalar_max(128))],
+        Some("balance"),
+    ));
+    out.push(v(
+        "width_gas_price_over",
+        "type 1, gasPrice = 2^128 (hand-encoded): one bit wider than the field, refused as tx_decode",
+        state(&[("alice", 0, eth(100))]),
+        vec![price(scalar_over(128))],
+        Some("tx_decode"),
+    ));
+    out.push(v(
+        "width_legacy_v_chain_id_over",
+        "a legacy transaction whose v is 35 + 2 * 2^64 (chain id 2^64, hand-encoded): alloy cannot hold the chain id; tx_decode, chain_id or signature (round 3 ruling)",
+        state(&[("alice", 0, eth(100))]),
+        vec![{
+            let mut v_bytes = vec![0u8; 9];
+            v_bytes[0] = 2;
+            v_bytes[8] = 35;
+            let items = vec![
+                rlp_of(0u64),
+                rlp_of(2 * GWEI),
+                rlp_of(21_000u64),
+                rlp_of(addr("dave")),
+                rlp_of(U256::from(1)),
+                rlp_of(Bytes::new()),
+                rlp_string(&v_bytes),
+                rlp_of(U256::from(1)),
+                rlp_of(U256::from(1)),
+            ];
+            rlp_list(&items).into()
+        }],
+        Some("tx_decode"),
+    ));
+    out.push(v(
+        "width_blob_fee_over",
+        "a type-3 transaction whose maxFeePerBlobGas is 2^128 (hand-encoded): one bit wider than the field; tx_decode or tx_type (round 3 ruling)",
+        state(&[("alice", 0, eth(100))]),
+        vec![{
+            let mut items = items_1559(21_000);
+            items.push(scalar_over(128));
+            items.push(rlp_list(&[rlp_of(B256::with_last_byte(1))]));
+            raw_typed("alice", 0x03, &items)
+        }],
+        Some("tx_decode"),
+    ));
+    let listed = |entry: Vec<u8>| {
+        let mut items = items_1559(100_000);
+        items[8] = rlp_list(&[entry]);
+        raw_typed("alice", 0x02, &items)
+    };
+    out.push(v(
+        "width_access_list_exact",
+        "type 2 with one access-list entry, a 20-byte address 0xff..ff and a 32-byte storage key 0xff..ff: the exact widths decode",
+        state(&[("alice", 0, eth(100))]),
+        vec![listed(access_item(&[0xff; 20], &[0xff; 32]))],
+        None,
+    ));
+    out.push(v(
+        "width_access_list_address_over",
+        "type 2 with an access-list address of 21 bytes: refused as tx_decode (an address is exactly 20 bytes)",
+        state(&[("alice", 0, eth(100))]),
+        vec![listed(access_item(&[0xff; 21], &[0xff; 32]))],
+        Some("tx_decode"),
+    ));
+    out.push(v(
+        "width_access_list_key_over",
+        "type 2 with a storage key of 33 bytes: refused as tx_decode (a storage key is exactly 32 bytes)",
+        state(&[("alice", 0, eth(100))]),
+        vec![listed(access_item(&[0xff; 20], &[0xff; 33]))],
+        Some("tx_decode"),
+    ));
+    let auth_widths: [(&str, &str, usize, usize, Option<&str>); 5] = [
+        ("chain_id", "chainId", 0, 256, None),
+        ("nonce", "nonce", 2, 64, None),
+        ("y_parity", "yParity", 3, 8, None),
+        ("r", "r", 4, 256, None),
+        ("s", "s", 5, 256, None),
+    ];
+    for (name, field, index, bits, at_max) in auth_widths {
+        let with = |item: Vec<u8>| {
+            let mut auth = auth_items();
+            auth[index] = item;
+            raw_7702("alice", &auth)
+        };
+        let max_name: &'static str = Box::leak(format!("width_auth_{name}_max").into_boxed_str());
+        let max_desc: &'static str = Box::leak(
+            format!("type 4 from alice with bob's authorization, its {field} = 2^{bits} - 1 (hand-encoded): decodes; the tuple is not valid, so execution skips it").into_boxed_str(),
+        );
+        let over_name: &'static str = Box::leak(format!("width_auth_{name}_over").into_boxed_str());
+        let over_desc: &'static str = Box::leak(
+            format!("type 4 from alice with bob's authorization, its {field} = 2^{bits} (hand-encoded): one bit wider than the field, refused as tx_decode").into_boxed_str(),
+        );
+        out.push(v(max_name, max_desc, state(&[("alice", 0, eth(100)), ("bob", 0, eth(100))]), vec![with(scalar_max(bits))], at_max));
+        out.push(v(
+            over_name,
+            over_desc,
+            state(&[("alice", 0, eth(100)), ("bob", 0, eth(100))]),
+            vec![with(scalar_over(bits))],
+            Some("tx_decode"),
+        ));
+    }
+    out.push(v(
+        "width_auth_address_over",
+        "type 4 from alice with bob's authorization, its address 21 bytes (hand-encoded): refused as tx_decode (an address is exactly 20 bytes)",
+        state(&[("alice", 0, eth(100)), ("bob", 0, eth(100))]),
+        vec![{
+            let mut auth = auth_items();
+            auth[1] = rlp_string(&[0xff; 21]);
+            raw_7702("alice", &auth)
+        }],
         Some("tx_decode"),
     ));
 
@@ -2083,13 +2482,14 @@ fn main() {
             "votedBlockHash": format!("{:#x}", block.voted_hash.unwrap_or_else(|| block.header.hash_slow())),
             "header": header_json(&block.header),
             "body": {
-                "transactions": block.txs.iter().map(|raw| hex(raw)).collect::<Vec<_>>(),
+                "transactions": if vector.template.is_some() { Value::Null } else { json!(block.txs.iter().map(|raw| hex(raw)).collect::<Vec<_>>()) },
+                "transactionTemplate": vector.template,
                 "rewards": block.rewards.iter().map(|(address, amount)| json!({
                     "address": address.to_checksum(None),
                     "amount": quantity(*amount),
                 })).collect::<Vec<_>>(),
-                "verifiers": block.verifiers.iter().map(|raw| hex(raw)).collect::<Vec<_>>(),
-                "zkproof": hex(&block.zkproof),
+                "verifiers": block.verifiers.iter().map(|item| hex(item)).collect::<Vec<_>>(),
+                "zkproof": block.slot5.as_ref().map(|slot5| hex(slot5)),
             },
             "maxBlockBytes": block.max_block_bytes,
             "blockBytes": block_bytes(block),
@@ -2104,7 +2504,7 @@ fn main() {
     let version = version();
     let file = json!({
         "schema": SCHEMA,
-        "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings",
+        "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings; schema 3 (round 3): body.zkproof null = absent, body.verifiers as raw RLP items, body.transactionTemplate, integer widths",
         "generator": "cargo run -p n42-engine-types --example p1_includability_vectors",
         "chain": {
             "chainId": CHAIN_ID,

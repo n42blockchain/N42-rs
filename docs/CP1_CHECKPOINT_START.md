@@ -254,7 +254,22 @@ exception to ruling 6.
    the evidence. V14-1 replaces it (section 6).
 5. One common below-snapshot error, **-32010**, with `data.lowestAvailableBlock`, the method
    `n42_lowestAvailableBlock`, and the `earliest` mapping of section 7.
-6. Manifest `n42-cp1-bundle/1`. The old name is accepted only by non-P1 tooling (section 2).
+6. Manifest `n42-cp1-bundle/1`. The old name is accepted only by non-P1 tooling (section 2). A P1 reader
+   MUST require `n42-cp1-bundle/1` and MUST refuse `n42-profile1-snapshot-bundle/1` with an error that says it is
+   a pre-CP1 bundle name and the bundle must be re-exported. Writers write only the new name.
+7. **Bundle-shape MUSTs** (n42-58, 2026-11-30, from n42-26 `feat/cp1-fmt03` ceccf1c), for all three clients:
+   1. The bundle's header chain (`commit-qc.bin`) runs from the CommitQC's block P+k down to **exactly**
+      max(P-255, 1), the 256 headers `BLOCKHASH` needs. A chain that stops short of it or goes below it MUST be
+      refused, and so must one that holds headers above the QC's block.
+   2. The CommitQC MUST name a block in P+1..=P+256, and the header chain MUST link that block to P+1. A QC
+      beyond P+256 (or on P or below) MUST be refused.
+   3. Headers (`state.jsonl.header.rlp`, `next-header.rlp` and every header inside `commit-qc.bin`) are raw
+      canonical RLP only. Hex, trailing bytes and any encoding the header does not re-encode to MUST be refused.
+   4. `init` MUST refuse a non-empty datadir: any stored block above 0, including a datadir already at P.
+
+   n42-rs: `check_bundle_window`, `read_raw_header`, `snapshot_bundle::check_canonical` and the empty-datadir
+   check in `init` (`feat/cp1-streaming-import` 289edf28a), with one test per rule and mutation checks of 1 and 4;
+   the manifest rule in `snapshot_bundle::check_format` (016e79ad4).
 
 Open for cross-client review: the field names inside `n42_lowestAvailableBlock` and the error `data`, and the
 exact text of the start-log line.

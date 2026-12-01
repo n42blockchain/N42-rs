@@ -8,6 +8,7 @@ pub use n42_h2_primitives::consensus::{
     h2_v4_proposal_signing_message as proposal_signing_message,
     h2_v4_timeout_signing_message as timeout_signing_message,
     h2_v4_vote_signing_message as vote_signing_message,
+    h2_v4_view_report_signing_message as view_report_signing_message,
 };
 
 const PREFIX: &[u8; 7] = b"N42H2V4";

@@ -539,7 +539,8 @@ mod tests {
         assert_eq!(w.count(a, &counted(1, 41)), None, "a member counts once");
         assert_eq!(w.count(a, &counted(2, 39)), None);
         w.start_round(b);
-        assert_eq!(w.count(a, &counted(3, 40)), None, "a reply to the old round is not counted");
+        assert_eq!(w.count(a, &counted(3, 99)), None, "a reply to the old round is not counted");
+        assert_eq!(w.counted(), 0, "the old round's nonce counts nothing in the new one");
         assert_eq!(w.count(b, &counted(3, 40)), None, "replies never combine across rounds");
         assert_eq!(w.count(b, &counted(1, 7)), None);
         assert_eq!(

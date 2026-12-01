@@ -481,6 +481,9 @@ pub struct H2Service<E> {
     /// What this loop did between a commit and the next proposal. See
     /// [`LoopSpend`].
     loop_spend: LoopSpend,
+    /// When the V14-3 failed-aggregate cache's counters were last logged,
+    /// and what they read.
+    cache_logged: Option<(std::time::Instant, n42_h2_consensus::protocol::failed_aggregate::FailedAggregateStats)>,
     /// Fills prepared on a worker thread, waiting to be handed to the peer
     /// that asked. Only the swarm can answer, and only this loop drives the
     /// swarm, so the *work* goes off the loop and the answer comes back.
@@ -2091,6 +2094,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             fill_rounds: std::collections::HashMap::new(),
             pending_txns_requests: Vec::new(),
             loop_spend: LoopSpend::default(),
+            cache_logged: None,
             served_txns: tokio::sync::mpsc::channel(SERVED_REPLY_CAPACITY),
             body_wait: std::collections::HashMap::new(),
             body_grace: body_request_grace(),
@@ -3388,8 +3392,25 @@ impl<E: ExecutionLayer> H2Service<E> {
             _ => "transport_other",
         };
         let answer = self.handle_transport_event_inner(event);
+        self.log_failed_aggregate_stats(at);
         self.loop_spend.note(kind, at);
         answer
+    }
+
+    /// Logs the V14-3 failed-aggregate cache's counters every 30 s when they
+    /// moved: what the checks decided (valid / invalid), how many of the
+    /// invalid ones a hit decided, and the BLS checks actually run. Two runs,
+    /// one with `N42_FAILED_AGGREGATE_CACHE=off`, compare on these.
+    fn log_failed_aggregate_stats(&mut self, now: std::time::Instant) {
+        if self.cache_logged.is_some_and(|(at, _)| now.duration_since(at) < Duration::from_secs(30)) {
+            return;
+        }
+        let stats = n42_h2_consensus::protocol::failed_aggregate::stats();
+        if self.cache_logged.is_none_or(|(_, last)| last != stats) {
+            info!(target: "n42.h2.node", valid = stats.valid, invalid = stats.invalid, hits = stats.hits,
+                bls_checks = stats.bls_checks, enabled = stats.enabled, "failed-aggregate cache (V14-3)");
+        }
+        self.cache_logged = Some((now, stats));
     }
 
     fn handle_transport_event_inner(&mut self, event: TransportEvent) -> Result<(), ServiceError> {

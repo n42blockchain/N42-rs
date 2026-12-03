@@ -121,7 +121,7 @@ async fn build_node(
     propose: bool,
     gov5_profile: bool,
 ) -> (Node, libp2p::Multiaddr) {
-    build_node_with_store(index, key, validator_set, identity, peer, propose, gov5_profile, None).await
+    build_node_with_store(index, key, validator_set, identity, peer, propose, gov5_profile, None, false).await
 }
 
 /// A vote log that forwards to the real file and remembers every R1 view the
@@ -157,6 +157,21 @@ impl n42_h2_consensus::VoteLogWriter for TapLog {
     fn record_vote_floor(&self, floor: u64) -> n42_h2_consensus::ConsensusResult<()> {
         self.inner.record_vote_floor(floor)
     }
+
+    // The entry certificate a view is entered by (V14-1): without these the
+    // file never holds one and the member stays under the E < S silence.
+    fn record_view_entry(&self, view: u64, entry: &n42_h2_primitives::consensus::EntryCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_view_entry(view, entry)
+    }
+
+    fn record_view_entry_with_domain(
+        &self,
+        view: u64,
+        entry: &n42_h2_primitives::consensus::EntryCertificate,
+        domain: n42_h2_primitives::consensus::QcDomain,
+    ) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_view_entry_with_domain(view, entry, domain)
+    }
 }
 
 /// `build_node`, optionally backed by a `ConsensusStore` wired the way
@@ -173,6 +188,7 @@ async fn build_node_with_store(
     propose: bool,
     gov5_profile: bool,
     store: Option<(&std::path::Path, Arc<TapLog>)>,
+    journal_less: bool,
 ) -> (Node, libp2p::Multiaddr) {
     let mut config = TransportConfig::new(identity)
         .with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().unwrap());
@@ -233,9 +249,21 @@ async fn build_node_with_store(
         (None, _) => ConsensusEngine::new(index as u32, key, validator_set.clone(), 1_000, 4_000, output_tx),
     };
     engine.enable_h2_v4_signing(identity);
+    if journal_less {
+        // AM43: started without its journal and without an operator floor.
+        engine.abstain_without_floor();
+    }
 
     let driver = ExecutionDriver::new(MockExecutionLayer::new(), identity.genesis_hash);
     let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS);
+    if store.is_some() {
+        // v1.4 V14-1: every member with a store serves view reports to the
+        // members whose vote hello verified (votes go both ways so the hello
+        // is sent); a journal-less one collects W0 from them.
+        service = service
+            .with_vote_transport(n42_h2_node::direct_votes::VoteTransport::Both)
+            .with_view_reports(true, journal_less);
+    }
     if gov5_profile {
         service = service.with_gov5_h2_profile(seal_key);
     }
@@ -564,7 +592,7 @@ async fn a_member_restarted_from_its_store_rejoins_and_never_revotes_a_logged_vi
         let dir = root.join(format!("node{index}"));
         let store = ConsensusStore::open(&dir).expect("store");
         let tap = tap_for(&store);
-        let (node, addr) = build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap))).await;
+        let (node, addr) = build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false).await;
         if first_addr.is_none() {
             first_addr = Some(addr);
         }
@@ -592,7 +620,7 @@ async fn a_member_restarted_from_its_store_rejoins_and_never_revotes_a_logged_vi
     let persisted = stores[3].load().expect("load").expect("member 3 persisted state before stopping");
     assert!(persisted.last_voted_view >= 1, "member 3 had voted before the restart");
     let tap = tap_for(&stores[3]);
-    let (node, _) = build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((&root.join("node3"), tap.clone()))).await;
+    let (node, _) = build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((&root.join("node3"), tap.clone())), false).await;
     assert!(node.service.engine().last_voted_view() >= persisted.last_voted_view, "the engine starts at or above the persisted vote watermark");
     assert!(node.service.engine().locked_qc().view >= persisted.locked_qc.view, "the engine keeps the persisted lock");
     handles.push(spawn_node(3, node, tx.clone()));
@@ -617,4 +645,114 @@ async fn a_member_restarted_from_its_store_rejoins_and_never_revotes_a_logged_vi
     assert!(revotes.is_empty(), "the restarted engine tried to sign R1 in already-voted views {revotes:?} (persisted {})", persisted.last_voted_view);
     let later = later.expect("the restarted member commits a later block");
     assert!(later > first_view);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_whose_journal_was_wiped_takes_w0_plus_two_from_signed_view_reports() {
+    // v1.4 V14-1. Four members with stores. After a commit member 3 is
+    // stopped, its consensus datadir wiped, and it restarts journal-less with
+    // no operator floor: it abstains, asks its peers for signed view reports
+    // until 2f + 1 of one round count, and persists the floor W0 + 2. W0 is at
+    // least the view the fleet had committed when it stopped, and the
+    // rejoined member never signs a Round-1 vote at or below its floor.
+    use n42_h2_node::persistence::{ConsensusStore, VoteFloorRecord};
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let identity = identity();
+    let (keys, validator_set) = validator_keys();
+    let root = std::env::temp_dir().join(format!("h2-fleet-v14-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let tap_for = |store: &ConsensusStore| {
+        Arc::new(TapLog { inner: store.vote_log().expect("vote log"), r1_views: Default::default() })
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut handles = Vec::new();
+    let mut first_addr = None;
+    let mut addrs = Vec::new();
+    for (index, key) in keys.iter().cloned().enumerate() {
+        let dir = root.join(format!("node{index}"));
+        let store = ConsensusStore::open(&dir).expect("store");
+        let tap = tap_for(&store);
+        let (node, addr) =
+            build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false)
+                .await;
+        if first_addr.is_none() {
+            first_addr = Some(addr.clone());
+        }
+        addrs.push(addr);
+        handles.push(spawn_node(index, node, tx.clone()));
+    }
+
+    let committed = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut highest = 0;
+        while let Some((_, event)) = rx.recv().await {
+            if let ServiceEvent::Committed { view, .. } = event {
+                highest = highest.max(view);
+                if highest >= 3 {
+                    return highest;
+                }
+            }
+        }
+        panic!("event channel closed");
+    })
+    .await
+    .expect("the fleet commits before the wipe");
+
+    let victim = handles.remove(3);
+    victim.abort();
+    let _ = victim.await;
+    let dir3 = root.join("node3");
+    std::fs::remove_dir_all(&dir3).expect("wipe member 3's consensus datadir");
+    let store3 = ConsensusStore::open(&dir3).expect("a fresh store");
+    assert!(store3.load().expect("load").is_none(), "no journal");
+    let tap = tap_for(&store3);
+    let (node, _) =
+        build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((&dir3, tap.clone())), true)
+            .await;
+    // A fleet is a static full mesh: the rejoining member asks every member
+    // it is connected to, so it dials the other two as well.
+    let mut node = node;
+    for addr in &addrs[1..3] {
+        node.service.transport_mut().dial(addr.clone()).expect("dial");
+    }
+    assert!(node.service.engine().vote_floor().is_abstaining(), "abstains until W0");
+    assert!(node.service.view_reports().is_collecting());
+    handles.push(spawn_node(3, node, tx.clone()));
+
+    let floor = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(VoteFloorRecord::Set(floor)) = store3.vote_floor() {
+                return floor;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the journal-less member persists a floor from its peers' reports");
+    // The peers held a certificate of at least the committed view: W0 >= it.
+    assert!(floor >= committed + 2, "floor {floor} = W0 + 2 with W0 >= {committed}");
+
+    let later = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some((index, event)) = rx.recv().await {
+            if index == 3
+                && let ServiceEvent::Committed { view, .. } = event
+                && view > floor
+            {
+                return view;
+            }
+        }
+        panic!("event channel closed");
+    })
+    .await;
+    for handle in handles {
+        handle.abort();
+    }
+    let below: Vec<u64> = tap.r1_views.lock().expect("tap").iter().copied().filter(|v| *v <= floor).collect();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(below.is_empty(), "R1 votes at or below the floor {floor}: {below:?}");
+    let later = later.expect("the rejoined member commits above its floor");
+    assert!(later > floor);
 }

@@ -540,7 +540,7 @@ impl ConsensusEngine {
             .commit_message(view, block_hash, changes_hash);
         let commit_qc =
             collector.build_qc_with_profile_message(view_set, &commit_msg, self.signing_profile)?;
-        self.note_qc_domain(&commit_qc, n42_h2_primitives::consensus::QcDomain::Commit(changes_hash));
+        self.note_qc_domain(&commit_qc, self.signing_profile.commit_domain(changes_hash));
 
         self.view_timing.commit_qc_formed = Some(std::time::Instant::now());
         self.view_timing.commit_vote_count = collector.vote_count() as u32;

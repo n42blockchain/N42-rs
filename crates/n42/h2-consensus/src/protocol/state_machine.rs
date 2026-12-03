@@ -2223,7 +2223,7 @@ impl ConsensusEngine {
                             self.signing_profile,
                         )
                     })
-                    .inspect(|()| self.note_qc_domain(qc, QcDomain::Commit(decide.validator_changes_hash)))
+                    .inspect(|()| self.note_qc_domain(qc, self.signing_profile.commit_domain(decide.validator_changes_hash)))
                 }
                 ConsensusMessage::PrepareQC(_) => {
                     self.resolve_qc_validator_set(qc).and_then(|set| {

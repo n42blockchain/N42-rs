@@ -96,6 +96,16 @@ impl ConsensusSigningProfile {
         }
     }
 
+    /// The domain a Commit QC formed or verified under this profile is in:
+    /// H2-v4 signs the zero changes_hash (see [`Self::commit_message`]), the
+    /// native profile the given one.
+    pub const fn commit_domain(self, changes_hash: B256) -> QcDomain {
+        match self {
+            Self::H2V4(_) => QcDomain::Commit(B256::ZERO),
+            Self::Native | Self::Gov5Legacy => QcDomain::Commit(changes_hash),
+        }
+    }
+
     pub fn timeout_message(self, view: ViewNumber) -> Vec<u8> {
         match self {
             Self::Native | Self::Gov5Legacy => timeout_signing_message(view).to_vec(),
@@ -748,13 +758,30 @@ pub fn verify_qc_domain_with_profile(
     let commit_msg = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
     signing_profile
         .verify_aggregate(&commit_msg, &qc.aggregate_signature, &signer_pks)
-        .then_some(QcDomain::Commit(*changes_hash))
+        .then_some(signing_profile.commit_domain(*changes_hash))
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
             reason:
                 "aggregated signature verification failed (tried both prepare and commit domains)"
                     .to_string(),
         })
+}
+
+/// v1.4 V14-1: a QC's aggregate over an explicit `message` (a view report's
+/// Commit-domain QC under the changes_hash it carries, which
+/// [`ConsensusSigningProfile::commit_message`] does not take under H2-v4).
+/// The bitmap and quorum checks are the others'.
+pub fn verify_qc_over_with_profile(
+    qc: &QuorumCertificate,
+    validator_set: &ValidatorSet,
+    message: &[u8],
+    signing_profile: ConsensusSigningProfile,
+) -> ConsensusResult<()> {
+    let signer_pks =
+        collect_signer_keys(&qc.signers, validator_set, validator_set.quorum_size(), qc.view, CertKind::QC)?;
+    signing_profile.verify_aggregate(message, &qc.aggregate_signature, &signer_pks).then_some(()).ok_or_else(|| {
+        ConsensusError::InvalidQC { view: qc.view, reason: "aggregated signature verification failed".to_string() }
+    })
 }
 
 /// Verifies a TimeoutCertificate against the validator set.

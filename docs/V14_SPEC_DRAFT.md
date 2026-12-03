@@ -288,7 +288,11 @@ refused by the checks below. A no-reply never counts toward W0.
   still collecting answers too (round 3): it reports only certificates it verified.
 - sets `v_m = min(current view, enter(cert))`. `v_m < cert.view` is allowed (a node that adopted a late QC above
   the view it is in); the requester uses only `enter(cert)` for N0.
-- answers a peer at most once per second (default); excess requests get no reply. Phase 7 cannot verify as a vote,
+- answers a peer at most once per second (default); excess requests get no reply. **Any peer** is answered
+  (n42-90 ruling 2026-12-03, replacing "members only"): the per-peer map is bounded, stale entries are pruned, and
+  when it is full the oldest entry is evicted rather than the request refused; peers known to be members
+  (configured, or from `ValidatorInfo.p2p_peer_id`) are always answered and never evicted for strangers. The
+  membership proof stays v1.5 item 2. Phase 7 cannot verify as a vote,
   commit, timeout or proposal, so a report has no safety meaning for the responder.
 - **Serve load (n42-90, 2026-12-01).** The per-peer limit bounds a server's work to (connected peers) x 1 report per
   second, one BLS signature each. A server **MUST NOT** add a global limit that can starve committee members: a
@@ -445,9 +449,10 @@ QC-entry paths whose journal held no certificate entering the signed view):
 - **E < S with a vote record** (first upgrade from v1.3, a v1.3 interlude, a damaged or missing entry record): the node
   does **not** abstain; it keeps signing by its vote record, as v1.3 does. It **MUST NOT answer V14-1 view requests**
   (it sends **no reply at all**, not a refusal message, exactly as a v1.3 member; the requester counts only valid
-  replies, so the node is never counted in any 2f+1) until it has entered a view by a
-  journalled certificate with `enter ≥ S`, that is until E ≥ S holds again. This makes the rollout condition
-  self-enforcing.
+  replies, so the node is never counted in any 2f+1) until it **holds a verified certificate** with `enter ≥ S`
+  (n42-90 ruling 2026-12-03: the reply carries that certificate and the requester verifies it, so held is safe).
+  A node MAY be stricter and wait until such a certificate is journalled, that is until E ≥ S (rs does; gov5
+  answers on the held certificate). This makes the rollout condition self-enforcing.
 - **No journal:** unchanged (abstain; the floor comes from the view reports or the operator floor).
 
 Required test in every client (named, no wire vector needed): a node started with E < S sends no reply to a

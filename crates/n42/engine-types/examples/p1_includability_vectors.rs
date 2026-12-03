@@ -37,7 +37,7 @@ use n42_tx_types::N42TxEnvelope;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-const SCHEMA: &str = "n42-p1-includability-vectors-4";
+const SCHEMA: &str = "n42-p1-includability-vectors-5";
 /// Profile 1's chain id (`crates/n42/qmdb-reth/testdata/profile1`).
 const CHAIN_ID: u64 = 1144;
 /// Profile 1's fixed block gas limit (AM22).
@@ -1370,13 +1370,14 @@ fn vm(
     Vector { name, description, state, block, expect, template: None }
 }
 
-/// Accept-shaped vectors whose import outcome is open (draft section "Open: balance credits past 2^256 - 1"): a
-/// balance credit past 2^256 - 1. evm2 saturates the credited balance
-/// (`State::transfer`, `create_account`; upstream #1096, closed unmerged);
-/// geth's `uint256.Add`, which gov5 uses, wraps. The parent states are
-/// synthetic: the balances sum past 2^256 - 1, which no real issuance reaches,
-/// so the vectors test the arithmetic, not a reachable history.
-fn open_vectors() -> Vec<Vector> {
+/// Accept vectors whose credit saturates (draft section 2.2, normative): a
+/// balance credit past 2^256 - 1 leaves 2^256 - 1. Each carries the QMDB root
+/// of the whole post-state (a fresh forest of the allocation), which a harness
+/// compares. The parent states are synthetic: the balances sum past 2^256 - 1,
+/// which no real issuance reaches, so the vectors test the arithmetic, not a
+/// reachable history. The roots are the saturated post-states, measured on
+/// rs (evm2 saturates) and ruled by the coordinator.
+fn saturation_vectors() -> Vec<Vector> {
     let max = U256::MAX;
     let mut transfer_state = state(&[("alice", 0, eth(100))]);
     transfer_state.insert(addr("bob"), Account { nonce: 0, balance: max, code: Bytes::new() });
@@ -1384,15 +1385,15 @@ fn open_vectors() -> Vec<Vector> {
     reward_state.insert(proposer(), Account { nonce: 0, balance: max, code: Bytes::new() });
     vec![
         v(
-            "open_transfer_to_max_balance",
-            "OPEN: alice (100 ETH) sends bob 1 wei; bob holds 2^256 - 1 (a synthetic parent state: the balances sum past 2^256 - 1). evm2 saturates bob at 2^256 - 1, geth's uint256 add wraps him to 0",
+            "accept_transfer_to_max_balance",
+            "alice (100 ETH) sends bob 1 wei; bob holds 2^256 - 1 (a synthetic parent state: the balances sum past 2^256 - 1). The credit saturates: bob stays at 2^256 - 1",
             transfer_state,
             vec![tx1559("alice", T1559 { to: Some(addr("bob")), value: 1, ..Default::default() })],
             None,
         ),
         v(
-            "open_reward_to_max_balance",
-            "OPEN: an empty block whose coinbase (the proposer) holds 2^256 - 1 receives its devBlockReward as a P1 withdrawal (a synthetic parent state). evm2 saturates, geth's uint256 add wraps",
+            "accept_reward_to_max_balance",
+            "an empty block whose coinbase (the proposer) holds 2^256 - 1 receives its devBlockReward as a P1 withdrawal (a synthetic parent state). The credit saturates: the coinbase stays at 2^256 - 1",
             reward_state,
             vec![],
             None,
@@ -2657,8 +2658,11 @@ fn main() {
     let mut names = HashSet::new();
     let mut entries = Vec::new();
     let mut ids_seen: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    let all = vectors().into_iter().map(|vector| (vector, false)).chain(open_vectors().into_iter().map(|vector| (vector, true)));
-    for (vector, open) in all {
+    let saturating_roots = [
+        ("accept_transfer_to_max_balance", "0xa41e7cb6d488de49532860192ed1d2b1591a8ce7155c3b10eac871ade592f3d7"),
+        ("accept_reward_to_max_balance", "0xee358ccc911bd456207300929bb105d5bbfe9d528bf12121e45820255d10cc4f"),
+    ];
+    for vector in vectors().into_iter().chain(saturation_vectors()) {
         assert!(names.insert(vector.name), "duplicate vector {}", vector.name);
         let computed = reference_check(&vector.block, &vector.state);
         let computed_id = computed.as_ref().err().map(|refusal| refusal.check);
@@ -2677,21 +2681,15 @@ fn main() {
         }
         let acceptable: Vec<&str> = CHECK_ORDER.iter().copied().filter(|id| found.contains(id)).collect();
         let check = if acceptable.len() == 1 { json!(acceptable[0]) } else { json!(acceptable) };
-        // An open vector passes the vote rule; its outcome is the open
-        // question, so a harness reports it and asserts nothing.
-        assert!(!open || computed.is_ok(), "{}: an open vector must pass the vote rule", vector.name);
         let import_reason = import_refusal(&vector.block, &vector.state);
         // A block the vote accepts is a block the import accepts.
-        assert!(computed.is_err() || import_reason.is_none() || open, "{}: the vote accepts, the import refuses", vector.name);
-        let import = if open {
-            json!({"result": "open"})
-        } else if import_reason.is_some() {
+        assert!(computed.is_err() || import_reason.is_none(), "{}: the vote accepts, the import refuses", vector.name);
+        let import = if import_reason.is_some() {
             json!({"result": "refuse"})
         } else {
             json!({"result": "accept"})
         };
         let expected = match &computed {
-            Ok(()) if open => json!({"result": "open"}),
             Ok(()) => json!({"result": "accept"}),
             Err(refusal) => json!({"result": "refuse", "check": check, "orderedCheck": refusal.check, "index": refusal.index}),
         };
@@ -2735,8 +2733,8 @@ fn main() {
             "expected": expected,
             "import": import,
         });
-        if open {
-            entry["open"] = json!("the outcome is not ruled (draft section \"Open: balance credits past 2^256 - 1\"): a harness reports its client's import outcome, the credited account's post-state balance and the state root, and asserts nothing");
+        if let Some((_, root)) = saturating_roots.iter().find(|(name, _)| *name == vector.name) {
+            entry["expectedPostStateRoot"] = json!(root);
         }
         entries.push(entry);
     }
@@ -2747,7 +2745,7 @@ fn main() {
     let version = version();
     let file = json!({
         "schema": SCHEMA,
-        "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings; schema 3 (round 3): body.zkproof null = absent, body.verifiers as raw RLP items, body.transactionTemplate, integer widths; schema 4 (round 4): every vector carries `import`, the expected IMPORT outcome (accept / refuse only, no id), beside the vote `expected`; two vectors are OPEN (`expected` and `import` are `open`, with an `open` note)",
+        "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings; schema 3 (round 3): body.zkproof null = absent, body.verifiers as raw RLP items, body.transactionTemplate, integer widths; schema 4 (round 4): every vector carries `import`, the expected IMPORT outcome (accept / refuse only, no id), beside the vote `expected`; schema 5 (round 5): the two balance-saturation vectors are accept / accept and carry `expectedPostStateRoot` (the QMDB root of the whole post-state, a fresh forest of the allocation)",
         "generator": "cargo run -p n42-engine-types --example p1_includability_vectors",
         "chain": {
             "chainId": CHAIN_ID,
@@ -2767,7 +2765,7 @@ fn main() {
         "keys": keys,
         "keyDerivation": "secret = keccak256(\"n42-p1-includability-key\" ‖ utf8(label))",
         "checkOrder": CHECK_ORDER,
-        "compare": "per vector: the IMPORT outcome `import.result` (accept / refuse, no id) binds for every certified block; the vote `expected` as follows. An `open` vector binds nothing: report. For the vote: the result (accept / refuse) and, for a refusal, the check id: `check` is the id, or the array of every id the block violates (the outcome binds: a conforming check reports one of them); `orderedCheck` (the id section 3.3 order gives) and `index` (where the reference found it, null for a block-level check) are informative",
+        "compare": "per vector: the IMPORT outcome `import.result` (accept / refuse, no id) binds for every certified block; the vote `expected` as follows. For the vote: the result (accept / refuse) and, for a refusal, the check id: `check` is the id, or the array of every id the block violates (the outcome binds: a conforming check reports one of them); `orderedCheck` (the id section 3.3 order gives) and `index` (where the reference found it, null for a block-level check) are informative",
         "vectors": entries,
     });
     println!("{}", serde_json::to_string_pretty(&file).expect("json"));

@@ -1,20 +1,18 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! rs's import outcome on the OPEN Profile-1 vectors (the vectors whose `expected` is
-//! `open` in `testdata/p1_includability_vectors.json`,
-//! `docs/P1_INCLUDABILITY_DRAFT.md` "Open: balance credits past 2^256 - 1"): a balance credit past 2^256 - 1, by a transfer and by a
-//! reward withdrawal. evm2 saturates the credited balance; geth's `uint256`
-//! add, which gov5 uses, wraps. This test records what rs does and asserts
-//! only that (the outcome is open, no rule is proposed): the block runs
-//! through `HotStuffConsensus` (`validate_header`,
+//! rs's import of the balance-saturation vectors (the vectors carrying
+//! `expectedPostStateRoot` in `testdata/p1_includability_vectors.json`,
+//! `docs/P1_INCLUDABILITY_DRAFT.md` section 2.2): a balance credit past
+//! 2^256 - 1, by a transfer and by a reward withdrawal, saturates. The block
+//! runs through `HotStuffConsensus` (`validate_header`,
 //! `validate_block_pre_execution`), `N42EvmConfig`'s executor on the vector's
 //! parent state over the profile-1 test genesis, and
-//! `validate_block_post_execution`; it prints the credited account's balance
-//! and the QMDB root of the post-state, built as a fresh forest of the whole
-//! post-state (`qmdb_genesis_root`: comparable between clients that build it
-//! the same way, not the incremental root a live chain carries), next to the
-//! root the wrapped balance would give.
+//! `validate_block_post_execution`; the test asserts that it imports, that the
+//! credited account stays at 2^256 - 1, and that the QMDB root of the
+//! post-state, built as a fresh forest of the whole post-state
+//! (`qmdb_genesis_root`), equals the vector's `expectedPostStateRoot`. The
+//! root with the credit wrapped instead is printed for comparison.
 
 use crate::{hotstuff_consensus::HotStuffConsensus, n42_evm::N42EvmConfig};
 use alloy_eips::eip2718::Decodable2718 as _;
@@ -95,7 +93,7 @@ fn root_of(alloc: &BTreeMap<Address, GenesisAccount>) -> B256 {
     reth_chainspec::qmdb::qmdb_genesis_root(&genesis).expect("a QMDB root")
 }
 
-/// What rs's import does with one open vector.
+/// What rs's import does with one saturation vector.
 #[derive(Debug)]
 struct Outcome {
     import: Result<(), String>,
@@ -190,16 +188,21 @@ fn run(vector: &Value, spec: &Arc<n42_header::N42ChainSpec>, consensus: &HotStuf
 }
 
 #[test]
-fn rs_import_outcome_on_the_open_p1_vectors() {
+fn rs_import_of_the_saturation_p1_vectors() {
     let file: Value = serde_json::from_str(VECTORS).expect("the vector file");
     let spec = chain(&file);
     let consensus = HotStuffConsensus::new(Arc::clone(&spec)).expect("the committee pool").without_header_signatures();
-    let open: Vec<&Value> =
-        file["vectors"].as_array().expect("vectors").iter().filter(|vector| vector["expected"]["result"] == "open").collect();
-    assert_eq!(open.len(), 2);
-    for vector in open {
+    let saturating: Vec<&Value> = file["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .filter(|vector| !vector["expectedPostStateRoot"].is_null())
+        .collect();
+    assert_eq!(saturating.len(), 2);
+    for vector in saturating {
         let name = vector["name"].as_str().expect("name");
-        assert_eq!(vector["import"]["result"], "open", "{name}");
+        assert_eq!(vector["expected"]["result"], "accept", "{name}");
+        assert_eq!(vector["import"]["result"], "accept", "{name}");
         let outcome = run(vector, &spec, &consensus);
         println!(
             "{name}: import {:?}; {} before {:#x}, after {:?}; post-state root {:?}; root with the credit wrapped {:?}",
@@ -210,11 +213,11 @@ fn rs_import_outcome_on_the_open_p1_vectors() {
             outcome.root,
             outcome.wrapped_root,
         );
-        // What rs does today (recorded, not a rule): the block imports and
-        // the credit saturates at 2^256 - 1.
         assert_eq!(outcome.import, Ok(()), "{name}");
         assert_eq!(outcome.before, U256::MAX, "{name}");
-        assert_eq!(outcome.after, Some(U256::MAX), "{name}: evm2 saturates");
-        assert_ne!(outcome.root, outcome.wrapped_root, "{name}: the two arithmetics give different roots");
+        assert_eq!(outcome.after, Some(U256::MAX), "{name}: the credit saturates");
+        let expected: B256 = vector["expectedPostStateRoot"].as_str().expect("root").parse().expect("a root");
+        assert_eq!(outcome.root, Some(expected), "{name}: the post-state root");
+        assert_ne!(outcome.root, outcome.wrapped_root, "{name}: the wrapped credit gives another root");
     }
 }

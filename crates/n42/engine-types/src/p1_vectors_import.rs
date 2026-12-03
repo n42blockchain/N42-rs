@@ -17,8 +17,7 @@
 //! execution by `N42EvmConfig` on the vector's parent state over the
 //! profile-1 test genesis (its system contracts), then
 //! `validate_block_post_execution`. It asserts rs's verdict against each vector's `import`
-//! column (accept / refuse, no id: the vote/import split of the draft); a vector
-//! whose `import` is `open` is reported, not asserted.
+//! column (accept / refuse, no id: the vote/import split of the draft).
 
 use crate::{hotstuff_consensus::HotStuffConsensus, n42_evm::N42EvmConfig};
 use alloy_eips::eip2718::Decodable2718 as _;
@@ -279,7 +278,7 @@ fn rs_import_verdict_on_every_p1_includability_vector() {
     let consensus = HotStuffConsensus::new(Arc::clone(&spec)).expect("the committee pool").without_header_signatures();
     let mut lines = Vec::new();
     let mut mismatches = Vec::new();
-    let (mut checked, mut open) = (0, 0);
+    let mut checked = 0;
     for vector in file["vectors"].as_array().expect("vectors") {
         let vector = &expanded(vector, &file["keys"]);
         let name = vector["name"].as_str().expect("name");
@@ -291,7 +290,6 @@ fn rs_import_verdict_on_every_p1_includability_vector() {
             verdict.as_ref().map_or_else(|err| format!("REFUSE {err}"), |()| "ACCEPT".into())
         ));
         match want {
-            "open" => open += 1,
             "accept" | "refuse" => {
                 checked += 1;
                 if verdict.is_ok() != (want == "accept") {
@@ -302,6 +300,6 @@ fn rs_import_verdict_on_every_p1_includability_vector() {
         }
     }
     println!("{}", lines.join("\n"));
-    println!("import column: {checked} asserted, {open} open (reported)");
+    println!("import column: {checked} asserted");
     assert!(mismatches.is_empty(), "vectors whose import outcome rs does not match: {mismatches:?}");
 }

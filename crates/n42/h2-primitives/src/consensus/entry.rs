@@ -1,0 +1,211 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! v1.4 V14-1 (`docs/V14_SPEC_DRAFT.md`, "Entering a view", "Join
+//! certificate", "Durability"): the certificate a member entered a view by.
+//!
+//! A member holds, for every view it signs in, a QC, TC or JC whose
+//! `enter()` reaches that view, and keeps it across a restart. `enter()`:
+//!
+//! | Certificate | `enter(cert)` |
+//! |---|---|
+//! | QC of view c (the genesis QC included) | c + 1 |
+//! | TC of view t >= 1 | `VAT(t)` (`ViewAfterTimeout`, under the chain's tenure) |
+//! | JC | `min(view_i)` (= JC.view + 1) |
+//!
+//! VAT depends on the chain (tenure, epoch length, rotation), so `enter()`
+//! takes it as a function; the consensus engine passes its own
+//! `view_after_tc`.
+
+use serde::{Deserialize, Serialize};
+
+use super::messages::{QuorumCertificate, TimeoutCertificate, ValidatorIndex, ViewNumber};
+use crate::bls::BlsSignature;
+
+/// A join certificate (kind 4): f + 1 Timeouts `(signer_i, view_i)`, every
+/// `view_i >= w`, combined into one aggregate. The member that joins w by the
+/// weak-sync join forms it from the Timeouts it joined on; no member signs
+/// anything new for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinCertificate {
+    /// `(signer, view)` entries, sorted by signer, each signer once.
+    pub entries: Vec<(ValidatorIndex, ViewNumber)>,
+    /// The aggregate of the entries' Timeout signatures, each over the
+    /// Timeout message of its own view.
+    pub aggregate_signature: BlsSignature,
+}
+
+impl JoinCertificate {
+    /// Builds a JC from its entries (sorted here) and their aggregate.
+    pub fn new(mut entries: Vec<(ValidatorIndex, ViewNumber)>, aggregate_signature: BlsSignature) -> Self {
+        entries.sort_unstable();
+        Self { entries, aggregate_signature }
+    }
+
+    /// `min(view_i)`, the view the JC enters; 0 for an empty one.
+    pub fn min_view(&self) -> ViewNumber {
+        self.entries.iter().map(|&(_, view)| view).min().unwrap_or(0)
+    }
+
+    /// `JC.view = min(view_i) - 1`.
+    pub fn view(&self) -> ViewNumber {
+        self.min_view().saturating_sub(1)
+    }
+}
+
+/// The certificate a member holds for the view it is in: a QC, TC or JC.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum EntryCertificate {
+    /// A QC (Vote or Commit domain, or the genesis QC).
+    Qc(QuorumCertificate),
+    /// A TC.
+    Tc(TimeoutCertificate),
+    /// A JC.
+    Jc(JoinCertificate),
+}
+
+impl EntryCertificate {
+    /// The certificate's view (a JC's is `min(view_i) - 1`).
+    pub fn view(&self) -> ViewNumber {
+        match self {
+            Self::Qc(qc) => qc.view,
+            Self::Tc(tc) => tc.view,
+            Self::Jc(jc) => jc.view(),
+        }
+    }
+
+    /// The tie order after `enter()` and the view: QC (0) before TC (1)
+    /// before JC (2), fewest pairings first.
+    pub const fn kind_rank(&self) -> u8 {
+        match self {
+            Self::Qc(_) => 0,
+            Self::Tc(_) => 1,
+            Self::Jc(_) => 2,
+        }
+    }
+
+    /// A short name for logs.
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Qc(_) => "QC",
+            Self::Tc(_) => "TC",
+            Self::Jc(_) => "JC",
+        }
+    }
+
+    /// `enter(cert)` under `vat`, the chain's `ViewAfterTimeout`. A QC
+    /// saturates at the last view; a TC of view 0 (refused everywhere it
+    /// could come from) enters 1.
+    pub fn enter(&self, vat: impl Fn(ViewNumber) -> ViewNumber) -> ViewNumber {
+        match self {
+            Self::Qc(qc) => qc.view.saturating_add(1),
+            Self::Tc(tc) if tc.view == 0 => 1,
+            Self::Tc(tc) => vat(tc.view),
+            Self::Jc(jc) => jc.min_view(),
+        }
+    }
+
+    /// Whether `self` ranks above `other` in the responder's and the
+    /// journal's order: the higher `enter()`, then the higher view, then QC
+    /// over TC over JC. Equal ranks are not above each other.
+    pub fn ranks_above(&self, other: &Self, vat: impl Fn(ViewNumber) -> ViewNumber + Copy) -> bool {
+        (self.enter(vat), self.view(), std::cmp::Reverse(self.kind_rank()))
+            > (other.enter(vat), other.view(), std::cmp::Reverse(other.kind_rank()))
+    }
+
+    /// The maximal certificate of `certs` in [`Self::ranks_above`]'s order.
+    pub fn maximal<'a>(
+        certs: impl IntoIterator<Item = &'a Self>,
+        vat: impl Fn(ViewNumber) -> ViewNumber + Copy,
+    ) -> Option<&'a Self> {
+        certs.into_iter().fold(None, |best: Option<&Self>, cert| match best {
+            Some(best) if !cert.ranks_above(best, vat) => Some(best),
+            _ => Some(cert),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bls::BlsSecretKey;
+    use bitvec::prelude::*;
+
+    fn sig() -> BlsSignature {
+        BlsSecretKey::key_gen(&[7u8; 32]).expect("key").sign(b"x")
+    }
+
+    fn qc(view: u64) -> EntryCertificate {
+        EntryCertificate::Qc(QuorumCertificate {
+            view,
+            block_hash: Default::default(),
+            aggregate_signature: sig(),
+            signers: BitVec::new(),
+        })
+    }
+
+    fn tc(view: u64) -> EntryCertificate {
+        EntryCertificate::Tc(TimeoutCertificate {
+            view,
+            aggregate_signature: sig(),
+            signers: BitVec::new(),
+            high_qc: QuorumCertificate::genesis(),
+        })
+    }
+
+    fn jc(views: &[u64]) -> EntryCertificate {
+        EntryCertificate::Jc(JoinCertificate::new(
+            views.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect(),
+            sig(),
+        ))
+    }
+
+    /// Tenure 8 without epoch clamp: the next window start.
+    fn vat8(t: u64) -> u64 {
+        (t / 8 + 1) * 8
+    }
+
+    fn vat1(t: u64) -> u64 {
+        t + 1
+    }
+
+    #[test]
+    fn enter_by_kind() {
+        assert_eq!(qc(0).enter(vat8), 1, "the genesis QC enters 1");
+        assert_eq!(qc(9).enter(vat8), 10);
+        assert_eq!(tc(9).enter(vat8), 16, "a TC enters VAT(t)");
+        assert_eq!(tc(9).enter(vat1), 10);
+        assert_eq!(jc(&[12, 11]).enter(vat8), 11, "a JC enters min(view_i)");
+        assert_eq!(jc(&[12, 11]).view(), 10);
+        assert_eq!(qc(u64::MAX).enter(vat1), u64::MAX);
+    }
+
+    /// The tenure counterexample: TC(9) and QC(9) tie on the view; the TC
+    /// enters 16 and must be reported, not the QC (which enters 10).
+    #[test]
+    fn the_maximal_enter_wins_over_the_highest_view() {
+        let held = [qc(9), tc(9), qc(12)];
+        let best = EntryCertificate::maximal(&held, vat8).expect("one");
+        assert!(matches!(best, EntryCertificate::Tc(t) if t.view == 9));
+        // At tenure 1 QC(12) enters 13 and wins.
+        let best = EntryCertificate::maximal(&held, vat1).expect("one");
+        assert!(matches!(best, EntryCertificate::Qc(q) if q.view == 12));
+    }
+
+    /// Ties: the higher view, then QC over TC over JC.
+    #[test]
+    fn ties_go_to_the_higher_view_then_qc_tc_jc() {
+        // enter 10 for all three at tenure 1, views 9 / 9 / 9.
+        let held = [jc(&[10, 10]), tc(9), qc(9)];
+        assert!(matches!(EntryCertificate::maximal(&held, vat1), Some(EntryCertificate::Qc(_))));
+        let held = [jc(&[10, 10]), tc(9)];
+        assert!(matches!(EntryCertificate::maximal(&held, vat1), Some(EntryCertificate::Tc(_))));
+        // At tenure 8, TC(10) and TC(12) both enter 16: the higher view.
+        let held = [tc(10), tc(12), tc(11)];
+        assert!(matches!(EntryCertificate::maximal(&held, vat8), Some(EntryCertificate::Tc(t)) if t.view == 12));
+        // Order of the input does not matter.
+        let held = [qc(9), jc(&[10, 10]), tc(9)];
+        assert!(matches!(EntryCertificate::maximal(&held, vat1), Some(EntryCertificate::Qc(_))));
+        assert!(!qc(9).ranks_above(&qc(9), vat1), "equal is not above");
+    }
+}

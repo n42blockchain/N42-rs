@@ -1,5 +1,8 @@
+mod entry;
 mod h2_v4;
 mod messages;
+
+pub use entry::{EntryCertificate, JoinCertificate};
 
 pub use h2_v4::{
     H2V4ChainIdentity, commit_signing_message as h2_v4_commit_signing_message,

@@ -72,6 +72,50 @@ impl AggregateSignature {
         }
         Ok(())
     }
+
+    /// BLS AggregateVerify over groups of keys that each signed one message
+    /// (v1.4's join certificate: one group per distinct Timeout view). The
+    /// keys of a group are summed, then one pairing per group; sound for
+    /// proof-of-possession keys, as the same-message aggregates are. The
+    /// messages must be distinct (a caller groups by message).
+    pub fn verify_grouped(
+        signature: &BlsSignature,
+        groups: &[(&[u8], Vec<&BlsPublicKey>)],
+    ) -> Result<(), BlsError> {
+        Self::verify_grouped_with_dst(signature, groups, DST)
+    }
+
+    /// [`Self::verify_grouped`] under the H2-v4 (POP) ciphersuite.
+    pub fn verify_grouped_h2_v4(
+        signature: &BlsSignature,
+        groups: &[(&[u8], Vec<&BlsPublicKey>)],
+    ) -> Result<(), BlsError> {
+        Self::verify_grouped_with_dst(signature, groups, H2_V4_DST)
+    }
+
+    fn verify_grouped_with_dst(
+        signature: &BlsSignature,
+        groups: &[(&[u8], Vec<&BlsPublicKey>)],
+        dst: &[u8],
+    ) -> Result<(), BlsError> {
+        if groups.is_empty() || groups.iter().any(|(_, keys)| keys.is_empty()) {
+            return Err(BlsError::VerificationFailed(BLST_ERROR::BLST_AGGR_TYPE_MISMATCH));
+        }
+        let mut summed = Vec::with_capacity(groups.len());
+        for (_, keys) in groups {
+            let pks: Vec<&blst::min_pk::PublicKey> = keys.iter().map(|pk| pk.inner()).collect();
+            let apk = blst::min_pk::AggregatePublicKey::aggregate(&pks, true)
+                .map_err(BlsError::VerificationFailed)?;
+            summed.push(apk.to_public_key());
+        }
+        let messages: Vec<&[u8]> = groups.iter().map(|(message, _)| *message).collect();
+        let pk_refs: Vec<&blst::min_pk::PublicKey> = summed.iter().collect();
+        let result = signature.inner().aggregate_verify(true, &messages, dst, &pk_refs, false);
+        if result != BLST_ERROR::BLST_SUCCESS {
+            return Err(BlsError::VerificationFailed(result));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -158,5 +202,31 @@ mod tests {
             AggregateSignature::verify_aggregate(message, &aggregate, &public_keys).is_err(),
             "native NUL and H2-v4 POP ciphersuites must remain separated"
         );
+    }
+}
+
+/// v1.4 JC aggregate: one group per distinct message.
+#[cfg(test)]
+mod grouped_tests {
+    use super::super::keys::BlsSecretKey;
+    use super::*;
+
+    #[test]
+    fn grouped_aggregate_verifies_per_message_and_refuses_a_swap() {
+        let keys: Vec<BlsSecretKey> = (0..3u8).map(|i| BlsSecretKey::key_gen(&[40 + i; 32]).expect("key")).collect();
+        let pks: Vec<BlsPublicKey> = keys.iter().map(BlsSecretKey::public_key).collect();
+        // Keys 0 and 1 sign "view 5", key 2 signs "view 6".
+        let sigs = [keys[0].sign_h2_v4(b"view 5"), keys[1].sign_h2_v4(b"view 5"), keys[2].sign_h2_v4(b"view 6")];
+        let agg = AggregateSignature::aggregate(&sigs.iter().collect::<Vec<_>>()).expect("aggregate");
+        let groups: [(&[u8], Vec<&BlsPublicKey>); 2] =
+            [(b"view 5", vec![&pks[0], &pks[1]]), (b"view 6", vec![&pks[2]])];
+        AggregateSignature::verify_grouped_h2_v4(&agg, &groups).expect("verifies");
+        assert!(AggregateSignature::verify_grouped(&agg, &groups).is_err(), "the native DST refuses");
+        let swapped: [(&[u8], Vec<&BlsPublicKey>); 2] =
+            [(b"view 5", vec![&pks[0], &pks[2]]), (b"view 6", vec![&pks[1]])];
+        assert!(AggregateSignature::verify_grouped_h2_v4(&agg, &swapped).is_err());
+        let one_message: [(&[u8], Vec<&BlsPublicKey>); 1] = [(b"view 5", vec![&pks[0], &pks[1], &pks[2]])];
+        assert!(AggregateSignature::verify_grouped_h2_v4(&agg, &one_message).is_err());
+        assert!(AggregateSignature::verify_grouped_h2_v4(&agg, &[]).is_err());
     }
 }

@@ -381,3 +381,22 @@ fn a_qc_jump_journals_the_qc() {
     assert!(log.ops().contains(&Op::Entry(5, "QC", 4)), "{:?}", log.ops());
     assert_eq!(e.journalled_enter(), 5);
 }
+
+/// A signature the JC needs is gone (its collector pruned): the join still
+/// happens, as on v1.3, without a journalled JC; E does not rise, so after
+/// the Timeout of the joined view the node is silent (E < S).
+#[test]
+fn the_join_survives_a_pruned_signature_without_a_jc() {
+    let (mut e, sks, _vs, _rx, log) = engine_with_log(0);
+    let _ = e.process_event(timeout(&e, &sks, 4, 1, QuorumCertificate::genesis()));
+    // The prune: sender 1's view-4 collector is dropped, its view kept.
+    e.future_timeout_collectors.remove(&4);
+    let _ = e.process_event(timeout(&e, &sks, 3, 2, QuorumCertificate::genesis()));
+    assert_eq!(e.current_view(), 3, "joined without the JC");
+    let ops = log.ops();
+    assert!(ops.contains(&Op::View(3)), "the view alone: {ops:?}");
+    assert!(!ops.iter().any(|op| matches!(op, Op::Entry(..))));
+    assert!(ops.contains(&Op::Timeout(3)), "it still times the joined view out");
+    assert_eq!(e.journalled_enter(), 1);
+    assert!(e.view_report_silenced(), "E = 1 < S = 3");
+}

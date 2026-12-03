@@ -147,14 +147,19 @@ impl ConsensusEngine {
             };
             // v1.4 V14-1: the join is entered by the JC of the f + 1
             // Timeouts it joined on, journalled with the view before the
-            // E7a Timeout record of the view. Without the JC (a signature
-            // no longer held) the node does not join: it would sign in a
-            // view no journalled certificate enters.
-            let Some(jc) = self.join_certificate(target, threshold) else {
-                tracing::warn!(target: "n42::cl::timeout", target, "weak-sync join without its f+1 Timeout signatures; not joining");
-                return Ok(false);
-            };
-            self.advance_to_view_by(target, EntryCertificate::Jc(jc))?;
+            // E7a Timeout record of the view. When a signature is no longer
+            // held (pruned with its collector) the node joins as v1.3 does,
+            // with the view alone: E does not rise, so once it signs in the
+            // joined view it answers no view request (E < S) until a later
+            // journalled entry. Liveness as before, never a false E.
+            match self.join_certificate(target, threshold) {
+                Some(jc) => self.advance_to_view_by(target, EntryCertificate::Jc(jc))?,
+                None => {
+                    tracing::warn!(target: "n42::cl::timeout", target,
+                        "weak-sync join without its f+1 Timeout signatures; joining without a journalled JC");
+                    self.advance_to_view(target)?;
+                }
+            }
             // Buffered certificates may already have advanced beyond the
             // target. Do not time out that newer view on this older report.
             if self.current_view() != target {

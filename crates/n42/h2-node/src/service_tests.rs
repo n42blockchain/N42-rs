@@ -1284,6 +1284,9 @@ mod halt_tests;
 #[path = "service_restore_tests.rs"]
 mod restore_tests;
 
+#[path = "service_view_report_tests.rs"]
+mod view_report_tests;
+
 // ---------------------------------------------------------------------------
 // Blocks taken without their transactions (N42_TAKE_COMPACT)
 // ---------------------------------------------------------------------------

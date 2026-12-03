@@ -7528,6 +7528,7 @@ dependencies = [
  "n42-qmdb-reth",
  "n42-tx-types",
  "parking_lot 0.12.5",
+ "rand 0.9.5",
  "rayon",
  "reqwest",
  "reth-cli",

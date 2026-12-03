@@ -693,7 +693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // signing by its vote record and answers no view request until an
         // entry reaches S; a fresh store restores nothing.
         if let Some(store) = &store {
-            engine.restore_entry_certificates(store.entry_certificates()?);
+            engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains()?);
             println!(
                 "entry cert   : journal enters {}, highest signed {}{}",
                 engine.journalled_enter(),

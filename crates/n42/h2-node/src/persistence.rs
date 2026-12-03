@@ -69,7 +69,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use n42_h2_consensus::{ConsensusError, ConsensusResult, VoteLogWriter};
-use n42_h2_primitives::consensus::{EntryCertificate, QuorumCertificate};
+use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -127,6 +127,9 @@ const ENTRY_SLOT_BASE: usize = SECTOR_BYTES;
 const ENTRY_SLOT_SIZE: usize = 64 * 1024;
 /// magic, index, seq, len.
 const ENTRY_SLOT_HEAD: usize = 8 + 1 + 8 + 4;
+/// v1.4 V14-1 (Q4): the tag before a slot certificate's QC signing domain,
+/// after the bincode certificate and inside the slot's length.
+const ENTRY_DOMAIN_MAGIC: &[u8; 8] = b"N42QDOM1";
 /// The largest certificate a slot holds.
 const ENTRY_SLOT_MAX: usize = ENTRY_SLOT_SIZE - ENTRY_SLOT_HEAD - 4;
 
@@ -311,6 +314,12 @@ impl ConsensusStore {
         Ok(self.vote_log()?.read_record()?.entry_certificates())
     }
 
+    /// [`Self::entry_certificates`] with each one's journalled QC domain, for
+    /// `ConsensusEngine::restore_entry_certificates_with_domains`.
+    pub fn entry_certificates_with_domains(&self) -> Result<Vec<(EntryCertificate, QcDomain)>, StoreError> {
+        Ok(self.vote_log()?.read_record()?.entry_certificates_with_domains())
+    }
+
     /// The vote log, to hand to the consensus engine.
     ///
     /// Cheap to clone; the engine keeps one and calls it on the signing path.
@@ -458,10 +467,40 @@ pub struct EntrySlot {
 }
 
 impl EntrySlot {
-    /// The certificate, if it decodes.
+    /// The certificate, if it decodes. Bytes after it (the domain trailer,
+    /// or a later field) are ignored, as a v1.4 reader must.
     pub fn certificate(&self) -> Option<EntryCertificate> {
         bincode::deserialize(&self.cert).ok()
     }
+
+    /// The signing domain of the certificate's QC (a TC's HighQC) from the
+    /// trailer after it; [`QcDomain::Unknown`] when there is none (a slot
+    /// written before the tag, a JC) or it does not decode: the safe
+    /// reading, the domain is then found by verification.
+    pub fn domain(&self) -> QcDomain {
+        let Some(len) = self.certificate().and_then(|cert| bincode::serialize(&cert).ok()).map(|bytes| bytes.len())
+        else {
+            return QcDomain::Unknown;
+        };
+        match self.cert.get(len..) {
+            Some(rest) if rest.starts_with(ENTRY_DOMAIN_MAGIC) => {
+                bincode::deserialize(&rest[ENTRY_DOMAIN_MAGIC.len()..]).unwrap_or_default()
+            }
+            _ => QcDomain::Unknown,
+        }
+    }
+}
+
+/// The bytes of a slot's certificate: the bincode certificate, then, for a
+/// known domain, [`ENTRY_DOMAIN_MAGIC`] and the bincode domain. A reader
+/// that predates the tag decodes the certificate and ignores the rest.
+fn encode_entry_cert(cert: &EntryCertificate, domain: QcDomain) -> Result<Vec<u8>, bincode::Error> {
+    let mut out = bincode::serialize(cert)?;
+    if domain.is_known() {
+        out.extend_from_slice(ENTRY_DOMAIN_MAGIC);
+        out.extend_from_slice(&bincode::serialize(&domain)?);
+    }
+    Ok(out)
 }
 
 /// What the vote log holds.
@@ -495,6 +534,16 @@ impl VoteRecord {
     /// engine keeps the maximal one (`restore_entry_certificates`).
     pub fn entry_certificates(&self) -> Vec<EntryCertificate> {
         self.entry_slots.iter().flatten().filter_map(EntrySlot::certificate).collect()
+    }
+
+    /// [`Self::entry_certificates`] with each one's journalled QC domain
+    /// ([`QcDomain::Unknown`] when the slot has none).
+    pub fn entry_certificates_with_domains(&self) -> Vec<(EntryCertificate, QcDomain)> {
+        self.entry_slots
+            .iter()
+            .flatten()
+            .filter_map(|slot| slot.certificate().map(|cert| (cert, slot.domain())))
+            .collect()
     }
 
     fn lock_view(&self) -> Option<u64> {
@@ -711,7 +760,7 @@ impl FileVoteLog {
         commit: u64,
         view: u64,
         locked_qc: Option<&QuorumCertificate>,
-        entry: Option<&EntryCertificate>,
+        entry: Option<(&EntryCertificate, QcDomain)>,
     ) -> ConsensusResult<()> {
         let mut last = self
             .last
@@ -720,8 +769,8 @@ impl FileVoteLog {
         let lock_rises = locked_qc
             .is_some_and(|qc| last.lock_view().is_none_or(|held| qc.view > held));
         let (entry_slots, slot) = match entry {
-            Some(cert) => {
-                let encoded = bincode::serialize(cert)
+            Some((cert, domain)) => {
+                let encoded = encode_entry_cert(cert, domain)
                     .map_err(|e| ConsensusError::VoteLogFsync(format!("encoding the entry certificate: {e}")))?;
                 if encoded.len() > ENTRY_SLOT_MAX {
                     // Not journalled: E does not rise (the node answers no
@@ -931,9 +980,19 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_view_entry(&self, view: u64, entry: &EntryCertificate) -> ConsensusResult<()> {
-        // v1.4 V14-1: the view and the certificate it was entered by, in one
-        // record and one sync, before anything signed in the view is sent.
-        self.advance(0, 0, view, None, Some(entry))
+        self.record_view_entry_with_domain(view, entry, QcDomain::Unknown)
+    }
+
+    fn record_view_entry_with_domain(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        domain: QcDomain,
+    ) -> ConsensusResult<()> {
+        // v1.4 V14-1: the view and the certificate it was entered by (with
+        // its QC's signing domain), in one record and one sync, before
+        // anything signed in the view is sent.
+        self.advance(0, 0, view, None, Some((entry, domain)))
             .inspect(|()| {
                 debug!(target: "n42.h2.store", view, kind = entry.kind_name(), cert_view = entry.view(),
                     "view entry persisted with its certificate view={view}")
@@ -1058,6 +1117,131 @@ mod timeout_record_tests {
         }
         let reopened = FileVoteLog::open(&path).expect("reopen");
         assert_eq!(reopened.read().expect("read"), (5, 5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// v1.4 V14-1 (Q4): the QC signing domain rides in the entry slot as a
+/// trailer after the certificate; the largest certificates at the
+/// 4,096-validator cap fit a slot with it.
+#[cfg(test)]
+mod entry_domain_tests {
+    use super::*;
+    use alloy_primitives::B256;
+    use n42_h2_primitives::consensus::{JoinCertificate, TimeoutCertificate};
+    use n42_h2_primitives::BlsSecretKey;
+
+    /// The codec's validator-set bound.
+    const CAP: usize = 4096;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("n42-entry-domain-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn full_qc(view: u64) -> QuorumCertificate {
+        QuorumCertificate {
+            view,
+            block_hash: B256::repeat_byte(0x42),
+            aggregate_signature: BlsSecretKey::key_gen(&[3u8; 32]).expect("key").sign(b"qc"),
+            signers: std::iter::repeat_n(true, CAP).collect(),
+        }
+    }
+
+    fn largest() -> [(EntryCertificate, QcDomain); 3] {
+        let sig = BlsSecretKey::key_gen(&[4u8; 32]).expect("key").sign(b"cert");
+        let worst_domain = QcDomain::Commit(B256::repeat_byte(0xff));
+        let qc = full_qc(u64::MAX - 1);
+        let tc = TimeoutCertificate {
+            view: u64::MAX - 1,
+            aggregate_signature: sig.clone(),
+            signers: std::iter::repeat_n(true, CAP).collect(),
+            high_qc: full_qc(u64::MAX - 2),
+        };
+        // f + 1 = 1,366 entries, each at a view of its own.
+        let f_plus_1 = (CAP - 1) / 3 + 1;
+        let jc = JoinCertificate::new((0..f_plus_1 as u32).map(|i| (i, u64::MAX - 1 - u64::from(i))).collect(), sig);
+        [
+            (EntryCertificate::Qc(qc), worst_domain),
+            (EntryCertificate::Tc(tc), worst_domain),
+            (EntryCertificate::Jc(jc), QcDomain::Unknown),
+        ]
+    }
+
+    /// The coordinator's bound, kept as a test: at 4,096 validators the
+    /// largest QC, TC and JC (with the largest domain trailer) fit the 64 KiB
+    /// slot. Measured once: QC 678, TC 1,312, JC 16,508 bytes of bincode.
+    #[test]
+    fn the_largest_certificates_at_the_validator_cap_fit_an_entry_slot() {
+        let mut sizes = Vec::new();
+        for (cert, domain) in largest() {
+            let bare = bincode::serialize(&cert).expect("encode").len();
+            let slot = encode_entry_cert(&cert, domain).expect("encode").len();
+            assert!(slot <= ENTRY_SLOT_MAX, "{}: {slot} bytes > slot {ENTRY_SLOT_MAX}", cert.kind_name());
+            sizes.push((cert.kind_name(), bare, slot));
+        }
+        assert_eq!(
+            sizes.iter().map(|&(kind, bare, _)| (kind, bare)).collect::<Vec<_>>(),
+            vec![("QC", 678), ("TC", 1312), ("JC", 16_508)],
+            "the measured sizes"
+        );
+        let jc = sizes[2].2;
+        assert!(ENTRY_SLOT_MAX >= 3 * jc, "the JC uses under a third of the slot: {jc} of {ENTRY_SLOT_MAX}");
+    }
+
+    /// Each of them goes through the file and comes back with its domain.
+    #[test]
+    fn the_largest_certificates_round_trip_through_the_slots() {
+        let dir = scratch("largest");
+        let path = dir.join("votes");
+        for (view, (cert, domain)) in (1u64..).zip(largest()) {
+            {
+                let log = FileVoteLog::open(&path).expect("open");
+                log.record_view_entry_with_domain(view, &cert, domain).expect("written");
+            }
+            let record = FileVoteLog::open(&path).expect("reopen").read_record().expect("read");
+            let back = record.entry_certificates_with_domains();
+            let found = back.iter().find(|(c, _)| c.kind_name() == cert.kind_name() && c.view() == cert.view());
+            assert_eq!(found.map(|(_, d)| *d), Some(domain), "{}", cert.kind_name());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The trailer is additive both ways: a slot without it (a v1.4 journal
+    /// from before the tag) reads Unknown, and a reader that predates it
+    /// decodes the certificate and ignores the trailer.
+    #[test]
+    fn the_domain_trailer_is_additive_both_ways() {
+        let cert = EntryCertificate::Qc(full_qc(9));
+        let domain = QcDomain::Commit(B256::repeat_byte(7));
+        let tagged = EntrySlot { seq: 1, cert: encode_entry_cert(&cert, domain).expect("encode") };
+        assert_eq!(tagged.domain(), domain);
+        let old_reader: EntryCertificate = bincode::deserialize(&tagged.cert).expect("an older reader decodes it");
+        assert_eq!(bincode::serialize(&old_reader).expect("encode"), bincode::serialize(&cert).expect("encode"));
+
+        let untagged = EntrySlot { seq: 1, cert: bincode::serialize(&cert).expect("encode") };
+        assert_eq!(untagged.domain(), QcDomain::Unknown, "a missing tag is the safe reading");
+        assert_eq!(
+            encode_entry_cert(&cert, QcDomain::Unknown).expect("encode"),
+            untagged.cert,
+            "an unknown domain writes no trailer"
+        );
+        let mut garbled = tagged.cert.clone();
+        garbled.truncate(garbled.len() - 3);
+        assert_eq!(EntrySlot { seq: 1, cert: garbled }.domain(), QcDomain::Unknown, "a torn trailer reads Unknown");
+
+        // Through the file: record_view_entry (no domain) writes no trailer.
+        let dir = scratch("additive");
+        let path = dir.join("votes");
+        {
+            let log = FileVoteLog::open(&path).expect("open");
+            log.record_view_entry(10, &cert).expect("written");
+        }
+        let record = FileVoteLog::open(&path).expect("reopen").read_record().expect("read");
+        assert_eq!(record.entry_certificates_with_domains().len(), 1);
+        assert_eq!(record.entry_certificates_with_domains()[0].1, QcDomain::Unknown);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

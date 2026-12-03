@@ -69,7 +69,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use n42_h2_consensus::{ConsensusError, ConsensusResult, VoteLogWriter};
-use n42_h2_primitives::consensus::QuorumCertificate;
+use n42_h2_primitives::consensus::{EntryCertificate, QuorumCertificate};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -93,6 +93,32 @@ const SECTOR_BYTES: usize = 4096;
 /// cannot pass the checksum, which covers the record in front of them.
 const VIEW_EXT_MAGIC: &[u8; 8] = b"N42VIEW1";
 const VIEW_EXT_LEN: usize = 8 + 8 + 4;
+
+/// v1.4 V14-1: the entry-certificate extension, written right after the view
+/// extension: `[magic 8][slot A][slot B]`, a slot being
+/// `[seq u64 LE][len u32 LE][bincode certificate, len bytes][crc32 u32 LE
+/// over the slot's seq, len and bytes]`; an empty slot has seq 0 and len 0.
+///
+/// A new certificate goes into the slot holding the older one (the A/B
+/// flip), so the previous certificate stays beside it. Each slot is checked
+/// on its own, and the read is fail-closed: a torn or invalid slot is
+/// skipped, the other one still counts, and with neither the node reads as
+/// having no entry record (E falls to 1 and it answers no view request
+/// until its next journalled entry; it never refuses to start). A slot does
+/// not depend on the record in front of it: every valid slot holds a
+/// certificate this node really held, whose `enter()` is at most the
+/// journalled maximum, so a stale one can only make E lower.
+///
+/// A v1.3 binary reads the record and the view extension and ignores these
+/// bytes (bytes past the record are ignored, identical on `cc2b119c3`); its
+/// first rewrite leaves them unread behind its record (a re-upgrade then
+/// reads them only if the record is the same length, and only as a lower E).
+const ENTRY_EXT_MAGIC: &[u8; 8] = b"N42ENTC1";
+/// `seq` and `len` of a slot.
+const ENTRY_SLOT_HEAD: usize = 8 + 4;
+/// The largest certificate a slot accepts: a JC at 4,096 validators is
+/// 16,490 bytes on the wire; bincode is within a small factor of it.
+const ENTRY_SLOT_MAX: usize = 64 * 1024;
 
 const VOTE_LOG_FILE: &str = "vote-log.bin";
 const CHECKPOINT_FILE: &str = "consensus-checkpoint.json";
@@ -267,6 +293,14 @@ impl ConsensusStore {
         Ok(decided)
     }
 
+    /// v1.4 V14-1: the certificates of the entry record's valid slots (none
+    /// for a fresh store, a v1.3 journal or a damaged record), for
+    /// `ConsensusEngine::restore_entry_certificates`. Fail-closed: a damaged
+    /// slot is skipped, never an error.
+    pub fn entry_certificates(&self) -> Result<Vec<EntryCertificate>, StoreError> {
+        Ok(self.vote_log()?.read_record()?.entry_certificates())
+    }
+
     /// The vote log, to hand to the consensus engine.
     ///
     /// Cheap to clone; the engine keeps one and calls it on the signing path.
@@ -404,6 +438,22 @@ impl ConsensusStore {
     }
 }
 
+/// One slot of the entry-certificate extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntrySlot {
+    /// Written order: the higher slot is the newer.
+    pub seq: u64,
+    /// The bincode certificate.
+    pub cert: Vec<u8>,
+}
+
+impl EntrySlot {
+    /// The certificate, if it decodes.
+    pub fn certificate(&self) -> Option<EntryCertificate> {
+        bincode::deserialize(&self.cert).ok()
+    }
+}
+
 /// What the vote log holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoteRecord {
@@ -417,6 +467,9 @@ pub struct VoteRecord {
     /// AM38 item 9: the highest view this node entered, recorded on entry.
     /// 0 for a log written before the view was recorded.
     pub current_view: u64,
+    /// v1.4 V14-1: the two entry-certificate slots (A, B) that passed their
+    /// checks; `None` for an empty, missing, torn or invalid slot.
+    pub entry_slots: [Option<EntrySlot>; 2],
 }
 
 impl VoteRecord {
@@ -425,7 +478,14 @@ impl VoteRecord {
         last_commit_vote_view: 0,
         locked_qc: None,
         current_view: 0,
+        entry_slots: [None, None],
     };
+
+    /// The certificates of the valid slots that decode (0 to 2). The
+    /// engine keeps the maximal one (`restore_entry_certificates`).
+    pub fn entry_certificates(&self) -> Vec<EntryCertificate> {
+        self.entry_slots.iter().flatten().filter_map(EntrySlot::certificate).collect()
+    }
 
     fn lock_view(&self) -> Option<u64> {
         self.locked_qc.as_ref().map(|qc| qc.view)
@@ -517,6 +577,7 @@ impl FileVoteLog {
                         last_commit_vote_view: commit,
                         locked_qc: None,
                         current_view: 0,
+                        entry_slots: [None, None],
                     })
                 }
                 _ => Err(self.corrupt()),
@@ -536,11 +597,20 @@ impl FileVoteLog {
         }
         let locked_qc: QuorumCertificate =
             bincode::deserialize(&buf[20..qc_end]).map_err(|_| self.corrupt())?;
+        let current_view = decode_view_ext(buf, qc_end + 4);
+        // The entry extension follows a valid view extension only (an entry
+        // is always written with a view > 0).
+        let entry_slots = if current_view > 0 {
+            decode_entry_ext(buf, qc_end + 4 + VIEW_EXT_LEN)
+        } else {
+            [None, None]
+        };
         Ok(VoteRecord {
             last_vote_view: vote,
             last_commit_vote_view: commit,
             locked_qc: Some(locked_qc),
-            current_view: decode_view_ext(buf, qc_end + 4),
+            current_view,
+            entry_slots,
         })
     }
 
@@ -568,6 +638,9 @@ impl FileVoteLog {
             buf.extend_from_slice(&record.current_view.to_le_bytes());
             let crc = crc32(&buf);
             buf.extend_from_slice(&crc.to_le_bytes());
+            if record.entry_slots.iter().any(Option::is_some) {
+                encode_entry_ext(&mut buf, &record.entry_slots);
+            }
         }
         if buf.len() > SECTOR_BYTES
             && !self
@@ -614,6 +687,7 @@ impl FileVoteLog {
         commit: u64,
         view: u64,
         locked_qc: Option<&QuorumCertificate>,
+        entry: Option<&EntryCertificate>,
     ) -> ConsensusResult<()> {
         let mut last = self
             .last
@@ -621,6 +695,14 @@ impl FileVoteLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let lock_rises = locked_qc
             .is_some_and(|qc| last.lock_view().is_none_or(|held| qc.view > held));
+        let entry_slots = match entry {
+            Some(cert) => {
+                let encoded = bincode::serialize(cert)
+                    .map_err(|e| ConsensusError::VoteLogFsync(format!("encoding the entry certificate: {e}")))?;
+                flip_entry_slot(&last.entry_slots, encoded)
+            }
+            None => last.entry_slots.clone(),
+        };
         let next = VoteRecord {
             last_vote_view: last.last_vote_view.max(vote),
             last_commit_vote_view: last.last_commit_vote_view.max(commit),
@@ -629,11 +711,13 @@ impl FileVoteLog {
                 _ => last.locked_qc.clone(),
             },
             current_view: last.current_view.max(view),
+            entry_slots,
         };
         if next.last_vote_view == last.last_vote_view
             && next.last_commit_vote_view == last.last_commit_vote_view
             && next.current_view == last.current_view
             && !lock_rises
+            && entry.is_none()
         {
             // Already durable at this view or beyond. Rewriting the same value
             // would only cost an fsync on the signing path.
@@ -659,6 +743,64 @@ fn decode_view_ext(buf: &[u8], at: usize) -> u64 {
         return 0;
     }
     u64::from_le_bytes(ext[8..16].try_into().expect("8 bytes"))
+}
+
+/// Writes the entry extension (both slots; an empty one as seq 0, len 0).
+fn encode_entry_ext(buf: &mut Vec<u8>, slots: &[Option<EntrySlot>; 2]) {
+    buf.extend_from_slice(ENTRY_EXT_MAGIC);
+    for slot in slots {
+        let start = buf.len();
+        let (seq, cert): (u64, &[u8]) = slot.as_ref().map_or((0, &[]), |slot| (slot.seq, &slot.cert));
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.extend_from_slice(&(cert.len() as u32).to_le_bytes());
+        buf.extend_from_slice(cert);
+        let crc = crc32(&buf[start..]);
+        buf.extend_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// Reads the entry extension at `at`, fail-closed per slot: a slot that is
+/// torn, fails its checksum, is empty or does not decode is `None`; a slot
+/// whose length cannot be trusted leaves the one after it unlocated, so
+/// that one is `None` too. Never an error: a damaged entry record is the
+/// first-upgrade state, not a refusal to start.
+fn decode_entry_ext(buf: &[u8], at: usize) -> [Option<EntrySlot>; 2] {
+    let mut slots = [None, None];
+    if buf.get(at..at + 8) != Some(ENTRY_EXT_MAGIC.as_slice()) {
+        return slots;
+    }
+    let mut pos = at + 8;
+    for slot in &mut slots {
+        let Some(head) = buf.get(pos..pos + ENTRY_SLOT_HEAD) else { break };
+        let seq = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
+        let len = u32::from_le_bytes(head[8..12].try_into().expect("4 bytes")) as usize;
+        if len > ENTRY_SLOT_MAX {
+            break;
+        }
+        let end = pos + ENTRY_SLOT_HEAD + len;
+        let Some(stored) = buf.get(end..end + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))) else {
+            break;
+        };
+        if stored == crc32(&buf[pos..end]) && len > 0 && seq > 0 {
+            let candidate = EntrySlot { seq, cert: buf[pos + ENTRY_SLOT_HEAD..end].to_vec() };
+            if candidate.certificate().is_some() {
+                *slot = Some(candidate);
+            }
+        }
+        pos = end + 4;
+    }
+    slots
+}
+
+/// The slots after writing `cert`: it replaces the empty slot, else the one
+/// with the older sequence number (the A/B flip), with the next sequence.
+fn flip_entry_slot(slots: &[Option<EntrySlot>; 2], cert: Vec<u8>) -> [Option<EntrySlot>; 2] {
+    let seq_of = |slot: &Option<EntrySlot>| slot.as_ref().map_or(0, |slot| slot.seq);
+    let next_seq = seq_of(&slots[0]).max(seq_of(&slots[1])) + 1;
+    let target = usize::from(seq_of(&slots[1]) < seq_of(&slots[0]));
+    let mut next = slots.clone();
+    next[target] = Some(EntrySlot { seq: next_seq, cert });
+    next
 }
 
 /// Reads the vote-floor file at `path`.
@@ -732,7 +874,7 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        self.advance(view, 0, 0, Some(locked_qc)).inspect_err(|error| {
+        self.advance(view, 0, 0, Some(locked_qc), None).inspect_err(|error| {
             // The engine aborts the vote on this, which is correct and worth
             // seeing: a node that cannot log is a node that must not sign.
             warn!(target: "n42.h2.store", %error, view, "could not record an R1 vote; the vote is aborted");
@@ -740,14 +882,14 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_commit_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        self.advance(0, view, 0, Some(locked_qc)).inspect_err(|error| {
+        self.advance(0, view, 0, Some(locked_qc), None).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record an R2 vote; the vote is aborted");
         })
     }
 
     fn record_timeout(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
         // Both watermarks in one record and one sync (E7a).
-        self.advance(view, view, 0, Some(locked_qc)).inspect_err(|error| {
+        self.advance(view, view, 0, Some(locked_qc), None).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record a timeout; the timeout is not sent");
         })
     }
@@ -755,10 +897,23 @@ impl VoteLogWriter for FileVoteLog {
     fn record_view(&self, view: u64) -> ConsensusResult<()> {
         // AM38 item 9: one record (and one sync) per view entered; the lock
         // and the watermarks are kept as they are.
-        self.advance(0, 0, view, None)
+        self.advance(0, 0, view, None, None)
             .inspect(|()| debug!(target: "n42.h2.store", view, "view entry persisted view={view}"))
             .inspect_err(|error| {
                 warn!(target: "n42.h2.store", %error, view, "could not record the view entered; the view is not entered");
+            })
+    }
+
+    fn record_view_entry(&self, view: u64, entry: &EntryCertificate) -> ConsensusResult<()> {
+        // v1.4 V14-1: the view and the certificate it was entered by, in one
+        // record and one sync, before anything signed in the view is sent.
+        self.advance(0, 0, view, None, Some(entry))
+            .inspect(|()| {
+                debug!(target: "n42.h2.store", view, kind = entry.kind_name(), cert_view = entry.view(),
+                    "view entry persisted with its certificate view={view}")
+            })
+            .inspect_err(|error| {
+                warn!(target: "n42.h2.store", %error, view, "could not record the view entered and its certificate; the view is not entered");
             })
     }
 }

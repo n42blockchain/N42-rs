@@ -428,7 +428,7 @@ pin. gov5 and n42-rs append the entry certificate ("entered by TC/JC") to the v1
 every v1.3 field intact and drops the certificate at its first rewrite (gov5: `9d2c521a` loads the 827-byte v1.4 record and rewrites it as 427 bytes,
 tests `TestJournalDowngradeV14RecordIsPinPrefixed` / `TestJournalUpgradeLoadsPinRecord`; n42-rs: `persistence.rs`
 ignores every byte past the record, identical on `cc2b119c3` and main, and rs's v1.4 record must be a trailing
-magic-tagged extension with a downgrade and an upgrade test). n42-26 does not ignore trailing bytes at its pin `1e35881`
+magic-tagged extension with a downgrade and an upgrade test). *rs implementation note (`feat/v14-1-entry-cert`):* the v1.3 vote record stays byte for byte at offset 0, and the entry certificate goes into two magic-tagged slots at fixed offsets past the record's sector, each written alone; a certificate read from disk is checked by its CRC only, which suffices because a damaged or stale one can only lower E. n42-26 does not ignore trailing bytes at its pin `1e35881`
 (`vote_log.bin` must be 8/16/24/32 bytes, `blocks.journal` truncates at the first frame it cannot decode), so it keeps
 the certificate it entered its current view by (QC, TC or JC) in a separate two-slot file, `view_entry.bin`, fsynced
 before the vote-log watermark and before any signature in that view; the v1.3 binary neither reads nor writes it, and

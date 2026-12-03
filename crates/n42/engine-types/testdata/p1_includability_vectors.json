@@ -42,7 +42,7 @@
     "nonce",
     "balance"
   ],
-  "compare": "per vector: the result (accept / refuse) and, for a refusal, the check id: `check` is the id, or the array of every id the block violates (the outcome binds: a conforming check reports one of them); `orderedCheck` (the id section 3.3 order gives) and `index` (where the reference found it, null for a block-level check) are informative",
+  "compare": "per vector: the IMPORT outcome `import.result` (accept / refuse, no id) binds for every certified block; the vote `expected` as follows. For the vote: the result (accept / refuse) and, for a refusal, the check id: `check` is the id, or the array of every id the block violates (the outcome binds: a conforming check reports one of them); `orderedCheck` (the id section 3.3 order gives) and `index` (where the reference found it, null for a block-level check) are informative",
   "derivedBlockBound": {
     "blockBytes": 7498899,
     "blockGas": 480000000,
@@ -106,8 +106,8 @@
       "secret": "0x6f2d2513ce0ef1585f546f3027aa287279491c73f661d7708bb05f17d85f3066"
     }
   },
-  "schema": "n42-p1-includability-vectors-3",
-  "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings; schema 3 (round 3): body.zkproof null = absent, body.verifiers as raw RLP items, body.transactionTemplate, integer widths",
+  "schema": "n42-p1-includability-vectors-5",
+  "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings; schema 3 (round 3): body.zkproof null = absent, body.verifiers as raw RLP items, body.transactionTemplate, integer widths; schema 4 (round 4): every vector carries `import`, the expected IMPORT outcome (accept / refuse only, no id), beside the vote `expected`; schema 5 (round 5): the two balance-saturation vectors are accept / accept and carry `expectedPostStateRoot` (the QMDB root of the whole post-state, a fresh forest of the allocation)",
   "vectors": [
     {
       "blockBytes": 825,
@@ -157,6 +157,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_empty_block",
@@ -229,6 +232,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_one_transfer",
@@ -307,6 +313,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xfe1eba4d3463f9570018a25ffe745ba53225697ef97f4990679510d76b37241a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_legacy_eip155",
@@ -389,6 +398,9 @@
         "transactionsRoot": "0x8907bc17c6a0854990b43d9949e6288d78df286967e71499f41874ffd3376e2e",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_decode",
       "parent": {
@@ -469,6 +481,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x18e512b79acfad64144aa0a1a14e6017976faf63ac0e32a667110c204ac9d8f8",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_type_blob",
@@ -555,6 +570,9 @@
         "transactionsRoot": "0x04a527d06b2981495d833db51231df64791cb78973b34a9402326614d13c1922",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_type_altsig",
       "parent": {
@@ -638,6 +656,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xe55dd5eb92fac4c4882280a9b7baf7a818e8e1fadc353230edc63e03f75c72fd",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_signature_y_parity_2",
@@ -723,6 +744,9 @@
         "transactionsRoot": "0xe01a1e305bd306635a22b9af5123f5eedec33b5650ee42114ac9731760b1247f",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_unknown_type_byte",
       "parent": {
@@ -803,6 +827,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xd076e9842e1a6d50c8a95666f9beb93d65b4645d7ff43b400f142caecdaed746",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_chain_id",
@@ -885,6 +912,9 @@
         "transactionsRoot": "0x599044bcc8a7e4ad54705f6d9532d2e25634e9fb72d1273e2d04d020843052b6",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_legacy_without_chain_id",
       "parent": {
@@ -966,6 +996,9 @@
         "transactionsRoot": "0x257f2a702f45af69b17f46e67c885183ad06448536244343ffb6b7e924257312",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_signature_high_s",
       "parent": {
@@ -1043,6 +1076,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x52dcebac8b2b0d7390cc90657f86414822255eb26ac03f13a99642d8d0495064",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_priority_fee_equal_fee_cap",
@@ -1125,6 +1161,9 @@
         "transactionsRoot": "0xda5478d040c4cb8c606176ac0e4987bd10d0b80d70213cd8f3582275fa96a4d9",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_priority_fee_above_fee_cap",
       "parent": {
@@ -1202,6 +1241,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xe10dc1fcb592be09409d543df8a11d82475033adfc29ae864d2ffcc81044076f",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_fee_cap_equal_base_fee",
@@ -1284,6 +1326,9 @@
         "transactionsRoot": "0xf3ba67329ef344be3dc28ea99db4b72ad279bc967ed4a35ca7c3623a22d5f7c0",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_fee_cap_below_base_fee",
       "parent": {
@@ -1365,6 +1410,9 @@
         "transactionsRoot": "0xec56472dd47b932ed95ad2f42e1afceba3c6da1cd4c28e96df67f30445b5a949",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_empty_authorization_list",
       "parent": {
@@ -1442,6 +1490,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xedb8d69b875c6669ddb7808a7222122ad04534120fbb4e463f9aef95adc810c4",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_initcode_at_cap",
@@ -1524,6 +1575,9 @@
         "transactionsRoot": "0x31b3ddc6971539224eb6e3408b1b12fe78740d268f3c7c53f54a80c3a592ea94",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_initcode_over_cap",
       "parent": {
@@ -1605,6 +1659,9 @@
         "transactionsRoot": "0x840976017ee631598c9b0b592e3e747301042bd3a41bddd7bf05633f631b9abf",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_nonce_max",
       "parent": {
@@ -1682,6 +1739,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_intrinsic_transfer_exact",
@@ -1767,6 +1827,9 @@
         "transactionsRoot": "0xe0d38f9fcab80973c222d79fd0ba6accce6c7ed2770d0428c1448f90eb5f2471",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_intrinsic_transfer_short",
       "parent": {
@@ -1844,6 +1907,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x2520e6f05338756dfb700c678cd46c2da5c7a53253cf56c40133ee60e8913c49",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_intrinsic_self_transfer_exact",
@@ -1929,6 +1995,9 @@
         "transactionsRoot": "0x6d0088ff5fcbf7a49469af9bf99c29de4c0ee0a075d31cde58e506649a157aec",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_intrinsic_self_transfer_short",
       "parent": {
@@ -2006,6 +2075,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x7f22462bcf0c15ec88addcbf72f3ebf3c79ecc2a302bb0414be28d50bf4fb9a2",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_floor_gas_exact",
@@ -2088,6 +2160,9 @@
         "transactionsRoot": "0x85962990940a7372c79e1177c945f501746a4b62658ba5bd5cda576dcee8bbc8",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_floor_gas_short",
       "parent": {
@@ -2165,6 +2240,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xce8e3a1e38a3d5b2e60abc78fcc8db8294206c35cf9752c380202b17b4915ff0",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_intrinsic_access_list_exact",
@@ -2247,6 +2325,9 @@
         "transactionsRoot": "0x2bca9ad023588b3760ce594e6cf7c746fe063a26fc72828f2d7c6b31773fb74c",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_intrinsic_access_list_short",
       "parent": {
@@ -2324,6 +2405,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x3e34a6ad962cfaf7d5273200756fa6ca4bf91c90b4965695fdb9a9e59c734273",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_intrinsic_authorization_exact",
@@ -2411,6 +2495,9 @@
         "transactionsRoot": "0x8cdb9cf90679ecbca895ce7ca303d39909198a6dc8ceaed7aa7846843bfcbfa0",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_intrinsic_authorization_short",
       "parent": {
@@ -2494,6 +2581,9 @@
         "transactionsRoot": "0xe90a2113948956d0ea1daa6b1e0c9e4b477c3d2e26ed78dde0eb07b2fdd382c3",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "accept_execution_gas_at_cap",
       "parent": {
@@ -2575,6 +2665,9 @@
         "transactionsRoot": "0x419264c83116510bf55094f9be59a21e537d48d890b879a1265867ac6c3868b2",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_execution_gas_over_cap",
       "parent": {
@@ -2654,6 +2747,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xd3a190a371fc7cc3ba1baf922e111068c4b3efcf0b48057469758efcbba93439",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_block_gas_at_limit",
@@ -2738,6 +2834,9 @@
         "transactionsRoot": "0x4402524992c79666677ffee2891ba9336dec3e567fbd0d162a03f51be38d0211",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_block_gas_over_by_one",
       "parent": {
@@ -2821,6 +2920,9 @@
         "transactionsRoot": "0x34ecc674132f94fc81d279ab0e08a9193fc4ef8993a7954a2b096847e2128892",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_three_170m_transfers",
       "parent": {
@@ -2901,6 +3003,9 @@
         "transactionsRoot": "0x1c9e1ea71c1602868e08923585e77bf6e36911ffbd1343637c57442a5010bf11",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "accept_two_170m_one_140m",
       "parent": {
@@ -2978,6 +3083,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x1e89ebd5427f60f2bd1961496826178a2cc384ea7957b9a57da104c3b560239a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_relayed_authorization",
@@ -3066,6 +3174,9 @@
         "transactionsRoot": "0x9d1e7104d0516a2be0817f5ee92bf5f731f4a2b4313a4810d3afd9fb4d172496",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_authority_then_sender",
       "parent": {
@@ -3152,6 +3263,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xc2d88f30f9780753bbad0d353c395f0169eaadf7a1b5691dc8f4ee78b5ca9423",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_sender_then_authority",
@@ -3240,6 +3354,9 @@
         "transactionsRoot": "0x0d1d848854add1ad03d1800a228bd46ce0422bf214c6e2778f91ca5e5abbb64e",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_sender_then_authority_next_nonce",
       "parent": {
@@ -3327,6 +3444,9 @@
         "transactionsRoot": "0x6eedde8da2badfc3b85d5bfac6f96435b5cca028adbb8371e9cafbd0f197234f",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_self_sponsored_authorization",
       "parent": {
@@ -3408,6 +3528,9 @@
         "transactionsRoot": "0x5925852c178820edb56c24acc733df36c653d09b8c24a82ae859d9c76af65f86",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_self_sponsored_authorization_alone",
       "parent": {
@@ -3486,6 +3609,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xdb89f4f63adf5db957d9477e131e3908b1242efe6fa6203accd8647e1495368e",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_unrecoverable_authorization_ignored",
@@ -3573,6 +3699,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_sender_with_code",
       "parent": {
@@ -3658,6 +3787,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_delegated_sender",
@@ -3746,6 +3878,9 @@
         "transactionsRoot": "0x62b5e855eaccde49c292c5a29c70178eb58b3ff462285c6d07337f477b99d688",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_delegated_sender_second",
       "parent": {
@@ -3831,6 +3966,9 @@
         "transactionsRoot": "0x1420ad45478a11a0e96c93f9b7f970a48dfd816cf0d1fcb69a9e570983c7cdd2",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "accept_nonces_contiguous",
       "parent": {
@@ -3915,6 +4053,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xd70e277942520250e74e83ec192f9a01edf4dd11e5b39b08d39c83133a29ac66",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_nonces_interleaved",
@@ -4002,6 +4143,9 @@
         "transactionsRoot": "0x71dadcf5f6bf443c90f1225f137cfe82bf8340e001e2a98be8dd7f8d6fedcefd",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_nonce_gap_first",
       "parent": {
@@ -4087,6 +4231,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x4a33ab76760c902276b9f50a01bf85a1e0221c51d972ae83b3c342a04bf4d382",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_nonce_too_low",
@@ -4175,6 +4322,9 @@
         "transactionsRoot": "0x342585f80e7ae245e2002eed5b62cb6356f5a1234b15865f47c340b7155137d8",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_nonce_duplicate",
       "parent": {
@@ -4262,6 +4412,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xb5cc7c1fce304c5e8c7fc87cbf3ac656668d86a1b16e22ea7b5d1a5bc084c159",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_nonce_gap_later",
@@ -4352,6 +4505,9 @@
         "transactionsRoot": "0x649e6a8cd8fb9411cdaf79df78395324287100edb614d7f64e5d669bb0f2f954",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_nonce_unknown_sender",
       "parent": {
@@ -4435,6 +4591,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "accept_balance_exact",
       "parent": {
@@ -4516,6 +4675,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_balance_one_wei_short",
       "parent": {
@@ -4594,6 +4756,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x90564bbbb22fff96f65bb797bf5bd3ef91a3e1323c594551054a81bde1c3d2be",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_balance_two_transactions_exact",
@@ -4677,6 +4842,9 @@
         "transactionsRoot": "0x90564bbbb22fff96f65bb797bf5bd3ef91a3e1323c594551054a81bde1c3d2be",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_balance_two_transactions_one_wei_short",
       "parent": {
@@ -4754,6 +4922,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x0cece459bb4ad97a8e6be845340f892fd6be5916e1b474c0b81e272de90f737c",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_balance_worst_case_at_fee_cap",
@@ -4836,6 +5007,9 @@
         "transactionsRoot": "0x0cece459bb4ad97a8e6be845340f892fd6be5916e1b474c0b81e272de90f737c",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_balance_worst_case_at_fee_cap",
       "parent": {
@@ -4917,6 +5091,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xf6d095add033bad3cc528dfc33480d9b1c181a8f5579eeb3dc3a77dc467429f8",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_fund_then_spend",
@@ -5005,6 +5182,9 @@
         "transactionsRoot": "0xd441b70a5245ea1abe01b82513c53f58515bc63466066f75ade05ef77fd7bccf",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_fund_then_spend_partial",
       "parent": {
@@ -5088,6 +5268,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x8d320c019aae73b520e0808dd4e072d1744b60e32ff414d4bc4e45c126944a7a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_spend_then_receive",
@@ -5173,6 +5356,9 @@
         "transactionsRoot": "0xe4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "accept_binding_consistent",
       "parent": {
@@ -5253,6 +5439,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_binding_empty_block",
@@ -5337,6 +5526,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xe4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 1052,
       "name": "accept_block_size_at_cap",
@@ -5425,6 +5617,9 @@
         "transactionsRoot": "0xe4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 1051,
       "name": "refuse_block_size_one_over",
       "parent": {
@@ -5510,6 +5705,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_ommers_hash_empty_list",
@@ -5597,6 +5795,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_difficulty",
       "parent": {
@@ -5682,6 +5883,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_gas_limit",
@@ -5769,6 +5973,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_blob_gas_used",
       "parent": {
@@ -5854,6 +6061,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_excess_blob_gas",
@@ -5942,6 +6152,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_access_list_hash",
       "parent": {
@@ -6028,6 +6241,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_slot_number",
       "parent": {
@@ -6112,6 +6328,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_no_registry_root",
@@ -6201,6 +6420,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_no_requests_hash",
       "parent": {
@@ -6289,6 +6511,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_no_withdrawals_root",
       "parent": {
@@ -6374,6 +6599,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_form_legacy_extra",
@@ -6461,6 +6689,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_link_parent_hash",
       "parent": {
@@ -6546,6 +6777,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_link_number",
@@ -6633,6 +6867,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_link_timestamp_same_slot",
       "parent": {
@@ -6718,6 +6955,9 @@
         "timestamp": "0x69240011",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_link_timestamp_off_grid",
@@ -6805,6 +7045,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_header_link_base_fee",
       "parent": {
@@ -6890,6 +7133,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_payload_header",
@@ -6977,6 +7223,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_committee_evidence",
       "parent": {
@@ -7062,6 +7311,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_deferred_state_root",
@@ -7149,6 +7401,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_deferred_receipts_root",
       "parent": {
@@ -7234,6 +7489,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_deferred_logs_bloom",
@@ -7321,6 +7579,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_deferred_gas_used",
       "parent": {
@@ -7407,6 +7668,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_deferred_requests_hash",
       "parent": {
@@ -7492,6 +7756,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xe4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_root_dropped_tx",
@@ -7586,6 +7853,9 @@
         "transactionsRoot": "0xe4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_root_added_tx",
       "parent": {
@@ -7678,6 +7948,9 @@
         "transactionsRoot": "0xe4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_root_reordered",
       "parent": {
@@ -7768,6 +8041,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xe4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_root_swapped_body",
@@ -7860,6 +8136,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0x84c4df92219df22cab976156a23c8d34b48f46d1f691660af83b85921c71529e"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_root_header_only",
       "parent": {
@@ -7946,6 +8225,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_body_amount",
       "parent": {
@@ -8022,6 +8304,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_body_dropped",
@@ -8113,6 +8398,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_body_added",
       "parent": {
@@ -8201,6 +8489,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xdba1555a323736f26d0a62a4813039aedda35b361f196408dbfcf2211bd48096"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_root_minted",
@@ -8291,6 +8582,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0x93d270761158683c53333b1257d9d6f4462b39aabfd5d1a00ad37c2dd1d6cefb"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_root_order",
       "parent": {
@@ -8371,6 +8665,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_root_none_paid",
       "parent": {
@@ -8450,6 +8747,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_root_empty_trie_spelling",
@@ -8540,6 +8840,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0x13f5571b1f46452664ae81d09f656d9d18be0789b9fc5e24f3e172d38f6cbcd7"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_root_not_whole_gwei",
       "parent": {
@@ -8628,6 +8931,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0x30ce1168867bf4629ec0be2e47a627a9d842d0e82752a543b4cf6c765896c6f6"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_rewards_root_over_u64_gwei",
@@ -8726,6 +9032,9 @@
         "transactionsRoot": "0x226ec30d0b2b4b383f88eaf62fd5379978a8c41821943cec15d26fab22595947",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "accept_more_transactions_than_gas_limit_over_21000",
       "parent": {
@@ -8811,6 +9120,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_body_verifiers",
@@ -8900,6 +9212,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_body_verifiers_well_formed",
       "parent": {
@@ -8986,6 +9301,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_body_zkproof",
       "parent": {
@@ -9071,6 +9389,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_body_zkproof_explicit_empty",
@@ -9161,6 +9482,9 @@
         "transactionsRoot": "0xbb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "order_binding_before_envelope",
       "parent": {
@@ -9250,6 +9574,9 @@
         "transactionsRoot": "0xe4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "order_header_before_body",
       "parent": {
@@ -9333,6 +9660,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x24bcef97d283de8fa238a016914e46e90012e9d52b0a17af3b33ef6aa3e9111d",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_high_s_authorization_of_a_sender",
@@ -9418,6 +9748,9 @@
         "transactionsRoot": "0xd01890920a8c9c151e6948663946a384e705e49fab30f19219f4e8a326990206",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "accept_parity_2_authorization_of_a_sender",
       "parent": {
@@ -9501,6 +9834,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xdb89f4f63adf5db957d9477e131e3908b1242efe6fa6203accd8647e1495368e",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_r_zero_authorization",
@@ -9588,6 +9924,9 @@
         "transactionsRoot": "0x841bbcf058eace0b2380cd0ec9e7533f9a8dfbe38a0c2613a780a8252b11e059",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_balance_value_overflow",
       "parent": {
@@ -9670,6 +10009,9 @@
         "transactionsRoot": "0xc218e6a7be3b2c879abf07278c001174ce826ca36e54962e86588f7b60726d52",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "accept"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_balance_sum_overflow",
       "parent": {
@@ -9747,6 +10089,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x83b44d0644cab21514945e1fef0c59e14bba64644f622691a3cc6ec0f7dc4751",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "accept_balance_max_fee_u128_max",
@@ -9829,6 +10174,9 @@
         "transactionsRoot": "0x83b44d0644cab21514945e1fef0c59e14bba64644f622691a3cc6ec0f7dc4751",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_balance_max_fee_u128_max",
       "parent": {
@@ -9910,6 +10258,9 @@
         "transactionsRoot": "0xb96c34d64af77ec973b730a2cab7bb745b8ed875a5c005def2852f395e7ea11a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_decode_fee_wider_than_128_bits",
       "parent": {
@@ -9990,6 +10341,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x1092c0d7d7131ea7398ff8e70869a9a427c6f8b551d179951b1d6e034abab1dc",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "refuse_tx_decode_fee_near_2_256_over_gas",
@@ -10075,6 +10429,9 @@
         "transactionsRoot": "0x840976017ee631598c9b0b592e3e747301042bd3a41bddd7bf05633f631b9abf",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_nonce_max",
       "parent": {
@@ -10155,6 +10512,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x0d9fab26ed315af19509ff450027b5c4720887a9cf5200db5f27e158424ef541",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_nonce_over",
@@ -10240,6 +10600,9 @@
         "transactionsRoot": "0x0694d015762a48faffbf8cc37ae994be97a01bcadb5fe335888b0b335296e133",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_gas_max",
       "parent": {
@@ -10321,6 +10684,9 @@
         "transactionsRoot": "0x9de3854b60326654e146741d6f8fa76632c3371f8e278e79216d5148ba3e6a9d",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_gas_over",
       "parent": {
@@ -10401,6 +10767,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xe3d70af198a01d4be0fd7d0a63e5039692fd963032ed035e920b9b5885b842e0",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_chain_id_max",
@@ -10487,6 +10856,9 @@
         "transactionsRoot": "0x7495e9ee945cd95cd2f1d677847daba1551956d40bc79f01e0551f04d2052057",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_chain_id_over",
       "parent": {
@@ -10567,6 +10939,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x841bbcf058eace0b2380cd0ec9e7533f9a8dfbe38a0c2613a780a8252b11e059",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_value_max",
@@ -10649,6 +11024,9 @@
         "transactionsRoot": "0xd0874abddbb1ada99b6d876ab4850ebd579c75d9b2c86bb026c75f6eec8af945",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_value_over",
       "parent": {
@@ -10729,6 +11107,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x05d51a5771a5d961cf6b1e6a334108a8f9f6f1cef4605be811111872f77bd5c2",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_tip_max",
@@ -10811,6 +11192,9 @@
         "transactionsRoot": "0x85509aa40c73a6896a5b27456391cc7e90a1e7c95f2853a7b099f56f611802a2",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_tip_over",
       "parent": {
@@ -10891,6 +11275,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x83b44d0644cab21514945e1fef0c59e14bba64644f622691a3cc6ec0f7dc4751",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_fee_max",
@@ -10973,6 +11360,9 @@
         "transactionsRoot": "0xb96c34d64af77ec973b730a2cab7bb745b8ed875a5c005def2852f395e7ea11a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_fee_over",
       "parent": {
@@ -11053,6 +11443,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x71d1ceee4d9832187e2ff3db74bafabb83b14c4290d21146f6a2a504f48c2dbb",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_gas_price_max",
@@ -11135,6 +11528,9 @@
         "transactionsRoot": "0xff4f0bfedc2c1d47c5e691dc16339209e043ef4928aa74f0c9f2a8148fc44dc4",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_gas_price_over",
       "parent": {
@@ -11215,6 +11611,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x6a8afed383a9e74aabced2ca52ffbee0fa06adc77740caba9c0fd637faf230c8",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_tx_r_max",
@@ -11297,6 +11696,9 @@
         "transactionsRoot": "0xa5a825a32af42c7b03cdb8cf82076719d14b0eb7de86a0c6f8515bc797f1ae1e",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_tx_r_over",
       "parent": {
@@ -11377,6 +11779,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x7cc8b289047c4da7c8e0ad7e747986f6bed4db7e52652daecd3039407517d6e1",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_tx_s_max",
@@ -11459,6 +11864,9 @@
         "transactionsRoot": "0xaa434e4fa6578984705375026e0efd767c53ed5e45e0be1e4b9dc3ab6de66845",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_tx_s_over",
       "parent": {
@@ -11540,6 +11948,9 @@
         "transactionsRoot": "0x69ae6760f4ace3f8851ce19d18e99d6761e201a5da36eee85f88597d1cbdf848",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_legacy_v_chain_id_max",
       "parent": {
@@ -11620,6 +12031,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x441225dc4c08f4fa63015e7c2f154916d83fb2eac93be9304a3b00a71d828a6d",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_blob_fee_max",
@@ -11706,6 +12120,9 @@
         "transactionsRoot": "0x0a9adef6a11dd93bbe4ed78b620e35c0dc318a170fb12057cb29ba05a3b5b0d9",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_legacy_v_chain_id_over",
       "parent": {
@@ -11790,6 +12207,9 @@
         "transactionsRoot": "0x14070996c157a77dc70989e995b62192578e99a22dd7888fdbe5965eaa3954b0",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_blob_fee_over",
       "parent": {
@@ -11867,6 +12287,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x3665c02103befa2a059ebe6c0c7aeb8f1b1fda7cf6db4b25e2826089f04d6547",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "width_access_list_exact",
@@ -11949,6 +12372,9 @@
         "transactionsRoot": "0xe7f472c06233c7d050dbcf11efa00188e02c9a08f0991714d772b11856b99965",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_access_list_address_over",
       "parent": {
@@ -12030,6 +12456,9 @@
         "transactionsRoot": "0xf31def8312b58e718fccc9d8b888ce6192000442cb8eafec25eeefc044b18eb6",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_access_list_key_over",
       "parent": {
@@ -12107,6 +12536,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x11a4810c44da0b11f9906b8ccaf842922c607624fae4862bcdf3c818910e8322",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "width_auth_chain_id_max",
@@ -12194,6 +12626,9 @@
         "transactionsRoot": "0x39df1679996aab52385f0e0f7ff3fe17f5fe729a395914076136742535e3caee",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_auth_chain_id_over",
       "parent": {
@@ -12276,6 +12711,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x61d067e993ee35ff65f7adc9835b6562db1f54d58058b18c8015e1bf3b956a28",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "width_auth_nonce_max",
@@ -12363,6 +12801,9 @@
         "transactionsRoot": "0x02f0f8c62d4fc03a009fbcf9ac616d57f083c464725997b210a81ef61dc16b93",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_auth_nonce_over",
       "parent": {
@@ -12445,6 +12886,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xab801447e682eba48daf71423bbc1b2f559b1c7ecd35cd62345a0b8a1f054a8b",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "width_auth_y_parity_max",
@@ -12532,6 +12976,9 @@
         "transactionsRoot": "0xc151c066efe3b214a9ecc459d2606181ab764d81328ce18034e980efd079955a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_auth_y_parity_over",
       "parent": {
@@ -12614,6 +13061,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x9c20c85b72ec8060ec6069c632af9cbe23fd7c0bf8df5f7f48758c643c5cca0c",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "width_auth_r_max",
@@ -12701,6 +13151,9 @@
         "transactionsRoot": "0x40e8ce20eaf73a32f9de36649bb477c8657cacc77e018008d8be93310387a4ab",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_auth_r_over",
       "parent": {
@@ -12783,6 +13236,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x1ac0f8edcf96910f960d30843275b63c1b6bd840d55022e23fca775ebafa178a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
       },
       "maxBlockBytes": 67108864,
       "name": "width_auth_s_max",
@@ -12870,6 +13326,9 @@
         "transactionsRoot": "0x0b701572ba81ba036b55b03414366bb585c6eff058660f884b5be2ed53897fe7",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "width_auth_s_over",
       "parent": {
@@ -12955,6 +13414,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x9fb4bc19832aa7aa1cd41ffbdbfa4d66d6cc92d61112dbf07ade5f727c8ea34e",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "width_auth_address_over",
@@ -13043,6 +13505,9 @@
         "transactionsRoot": "0xf6d095add033bad3cc528dfc33480d9b1c181a8f5579eeb3dc3a77dc467429f8",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "gov5_shape1_credit_to_fresh_account",
       "parent": {
@@ -13124,6 +13589,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x5adc457a6c2d54d9a30f0e290af8f9feb0580d844783c88a31a284f0dfb2958a",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "gov5_shape2_credit_from_underfunded_type4",
@@ -13215,6 +13683,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xfb07cf878ae92d0b5a8889e845515e2467e6713469ed6eb4a456c2331865412c",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "gov5_shape3_credit_to_payee_delegated_in_block",
@@ -13308,6 +13779,9 @@
         "transactionsRoot": "0x9d1e7104d0516a2be0817f5ee92bf5f731f4a2b4313a4810d3afd9fb4d172496",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "gov5_shape4_authority_then_sender",
       "parent": {
@@ -13395,6 +13869,9 @@
         "transactionsRoot": "0x6eedde8da2badfc3b85d5bfac6f96435b5cca028adbb8371e9cafbd0f197234f",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "gov5_shape4_self_sponsored",
       "parent": {
@@ -13476,6 +13953,9 @@
         "transactionsRoot": "0xbb4639ec1653c97985d1f6176004233c05be01eb9057760cde2dc9dd1c6710a6",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "gov5_shape5_gas_between_intrinsic_and_floor",
       "parent": {
@@ -13556,6 +14036,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x11fc40cc31ff3545060eab4190446b953fc545f60efcb089acbb74f6bae3a031",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "gov5_shape5_floor_over_cap",
@@ -13641,6 +14124,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0x38854928dd2ccd4d8107032fc78027ddf042055f0adb40fdcb76a0e4cfa528dc",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "order_envelope_before_transaction",
@@ -13733,6 +14219,9 @@
         "transactionsRoot": "0xc544abdad3068a05375f1c67325dcdd2d7802af7ae5a2b4d9bbefc7ab263aad4",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "order_transaction_lowest_index",
       "parent": {
@@ -13822,6 +14311,9 @@
         "transactionsRoot": "0x3d896570c13b9c4c5eeb02f047e1016a06e92175da3e8fe030aeec8ffc07e25c",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "order_within_transaction",
       "parent": {
@@ -13907,6 +14399,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xa224b44c50f01f3d6be3f0fd5221d94d6bd1c042c8ecfe7874b7d14eef7330c7",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "order_transaction_before_block_gas",
@@ -13994,6 +14489,9 @@
         "transactionsRoot": "0xbda28413a45c0e1f23ae9068de18484b833d608d7ca30a30189f221031c23b1f",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "order_block_gas_before_state",
       "parent": {
@@ -14079,6 +14577,9 @@
         "timestamp": "0x69240010",
         "transactionsRoot": "0xf6ca50f6c517851ed1abc554f3aaa403e7375cad9b64356cfca395379e22ac20",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "refuse"
       },
       "maxBlockBytes": 67108864,
       "name": "order_authority_before_state",
@@ -14174,6 +14675,9 @@
         "transactionsRoot": "0xf6ead23ff217f3a68ac2d785852149e4749d9ee9347a8834baca801e2f1a26ad",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "order_code_before_nonce",
       "parent": {
@@ -14264,6 +14768,9 @@
         "transactionsRoot": "0xbf90d85920c258039847670804727e9d1f2beeefe53f4afbfcd1690022706be0",
         "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
       },
+      "import": {
+        "result": "refuse"
+      },
       "maxBlockBytes": 67108864,
       "name": "order_state_before_balance",
       "parent": {
@@ -14295,6 +14802,173 @@
         }
       },
       "votedBlockHash": "0xcee6ecbb928184b838221ca0c08aa70374388df5b3f90ed754b9f4d7416467fd"
+    },
+    {
+      "blockBytes": 939,
+      "body": {
+        "rewards": [
+          {
+            "address": "0x12DF3eBeB22b47409534175aAD0D46ca3daFd1D6",
+            "amount": "0xde0b6b3a7640000"
+          },
+          {
+            "address": "0x42e9819036f61bF665D5f727E8C03121f12f586e",
+            "amount": "0xde0b6b3a7640000"
+          }
+        ],
+        "transactionTemplate": null,
+        "transactions": [
+          "0x02f86c82047880843b9aca00847735940082520894b27b1eca1bc23aee38c2c33593d0c905af26e52e0180c080a04366fab949433147bc584a7b4f9f6fc4a102af6d7a2f54b30326fa773bcdef15a0158dee51ecf9bbc55025f8e1c536c1d6acb7de560e4d021ea80cf45f1f828837"
+        ],
+        "verifiers": [],
+        "zkproof": null
+      },
+      "description": "alice (100 ETH) sends bob 1 wei; bob holds 2^256 - 1 (a synthetic parent state: the balances sum past 2^256 - 1). The credit saturates: bob stays at 2^256 - 1",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedPostStateRoot": "0xa41e7cb6d488de49532860192ed1d2b1591a8ce7155c3b10eac871ade592f3d7",
+      "header": {
+        "baseFeePerGas": "0x3b9aca00",
+        "blobGasUsed": "0x0",
+        "difficulty": "0x0",
+        "excessBlobGas": "0x0",
+        "extraData": "0x4e3432480200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "gasLimit": "0x1c9c3800",
+        "gasUsed": "0x5208",
+        "hash": "0x86dcd68da8dcd00f6a9d95a0bf23c4c7f284d96a3385b57bebbfe3a08009355b",
+        "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "miner": "0x12df3ebeb22b47409534175aad0d46ca3dafd1d6",
+        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "mobileRegistryRoot": "0x08b27bc1804f7219467f82e82f8baeee5d7bf10afa43ab37a1c4e05d999f91b4",
+        "nonce": "0x0000000000000000",
+        "number": "0x2",
+        "parentBeaconBlockRoot": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
+        "parentHash": "0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "receiptsRoot": "0x43344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94",
+        "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "rlp": "0xf902f1a078ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7a000000000000000000000000000000000000000000000000000000000000000009412df3ebeb22b47409534175aad0d46ca3dafd1d6a06730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794aa05c96234d49af928627c3f0d5083b38e11d6e82c2b4c9feb29aab3b001ccc6570a043344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94b90100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008002841c9c38008252088469240010b86c4e3432480200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000880000000000000000843b9aca00a0d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f408080a0af84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8558002a008b27bc1804f7219467f82e82f8baeee5d7bf10afa43ab37a1c4e05d999f91b4",
+        "sha3Uncles": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "slotNumber": "0x2",
+        "stateRoot": "0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a",
+        "timestamp": "0x69240010",
+        "transactionsRoot": "0x5c96234d49af928627c3f0d5083b38e11d6e82c2b4c9feb29aab3b001ccc6570",
+        "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
+      },
+      "maxBlockBytes": 67108864,
+      "name": "accept_transfer_to_max_balance",
+      "parent": {
+        "baseFeePerGas": 1000000000,
+        "committeeLink": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
+        "executed": {
+          "gasUsed": 21000,
+          "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "receiptsRoot": "0x43344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94",
+          "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stateRoot": "0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a"
+        },
+        "gasLimit": 480000000,
+        "gasUsed": 240000000,
+        "hash": "0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "number": 1,
+        "timestamp": 1763966984
+      },
+      "parentState": {
+        "0xb27b1ecA1Bc23aEE38C2c33593d0c905AF26e52e": {
+          "balance": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "code": "0x",
+          "nonce": "0x0"
+        },
+        "0xdECbF93e39B95f6131966E2E930E7eCAE5002876": {
+          "balance": "0x56bc75e2d63100000",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "votedBlockHash": "0x86dcd68da8dcd00f6a9d95a0bf23c4c7f284d96a3385b57bebbfe3a08009355b"
+    },
+    {
+      "blockBytes": 825,
+      "body": {
+        "rewards": [
+          {
+            "address": "0x12DF3eBeB22b47409534175aAD0D46ca3daFd1D6",
+            "amount": "0xde0b6b3a7640000"
+          },
+          {
+            "address": "0x42e9819036f61bF665D5f727E8C03121f12f586e",
+            "amount": "0xde0b6b3a7640000"
+          }
+        ],
+        "transactionTemplate": null,
+        "transactions": [],
+        "verifiers": [],
+        "zkproof": null
+      },
+      "description": "an empty block whose coinbase (the proposer) holds 2^256 - 1 receives its devBlockReward as a P1 withdrawal (a synthetic parent state). The credit saturates: the coinbase stays at 2^256 - 1",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedPostStateRoot": "0xee358ccc911bd456207300929bb105d5bbfe9d528bf12121e45820255d10cc4f",
+      "header": {
+        "baseFeePerGas": "0x3b9aca00",
+        "blobGasUsed": "0x0",
+        "difficulty": "0x0",
+        "excessBlobGas": "0x0",
+        "extraData": "0x4e3432480200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "gasLimit": "0x1c9c3800",
+        "gasUsed": "0x5208",
+        "hash": "0x626f9fd5846c9bc453600f614d569b2ab1a36e85f1702fc977660b37eb8708a2",
+        "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "miner": "0x12df3ebeb22b47409534175aad0d46ca3dafd1d6",
+        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "mobileRegistryRoot": "0x08b27bc1804f7219467f82e82f8baeee5d7bf10afa43ab37a1c4e05d999f91b4",
+        "nonce": "0x0000000000000000",
+        "number": "0x2",
+        "parentBeaconBlockRoot": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
+        "parentHash": "0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "receiptsRoot": "0x43344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94",
+        "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "rlp": "0xf902f1a078ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7a000000000000000000000000000000000000000000000000000000000000000009412df3ebeb22b47409534175aad0d46ca3dafd1d6a06730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794aa056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421a043344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94b90100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008002841c9c38008252088469240010b86c4e3432480200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000880000000000000000843b9aca00a0d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f408080a0af84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8558002a008b27bc1804f7219467f82e82f8baeee5d7bf10afa43ab37a1c4e05d999f91b4",
+        "sha3Uncles": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "slotNumber": "0x2",
+        "stateRoot": "0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a",
+        "timestamp": "0x69240010",
+        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+        "withdrawalsRoot": "0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "import": {
+        "result": "accept"
+      },
+      "maxBlockBytes": 67108864,
+      "name": "accept_reward_to_max_balance",
+      "parent": {
+        "baseFeePerGas": 1000000000,
+        "committeeLink": "0xaf84487129eb427289629a9878cbaeeb6b2c9926e786f862b8fec2e74e575c79",
+        "executed": {
+          "gasUsed": 21000,
+          "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "receiptsRoot": "0x43344e948c742afffb3fa7f30da04992b5653f8bf408606a08da1c1dc28d8a94",
+          "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stateRoot": "0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a"
+        },
+        "gasLimit": 480000000,
+        "gasUsed": 240000000,
+        "hash": "0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "number": 1,
+        "timestamp": 1763966984
+      },
+      "parentState": {
+        "0x12DF3eBeB22b47409534175aAD0D46ca3daFd1D6": {
+          "balance": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "code": "0x",
+          "nonce": "0x0"
+        }
+      },
+      "votedBlockHash": "0x626f9fd5846c9bc453600f614d569b2ab1a36e85f1702fc977660b37eb8708a2"
     }
   ]
 }

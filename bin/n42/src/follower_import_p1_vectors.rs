@@ -326,7 +326,7 @@ fn expanded(vector: &Value, keys: &Value) -> Value {
 #[test]
 fn p1_includability_vectors_against_the_direct_path_check() {
     let file: Value = serde_json::from_str(VECTORS).expect("the vector file");
-    assert_eq!(file["schema"], "n42-p1-includability-vectors-3");
+    assert_eq!(file["schema"], "n42-p1-includability-vectors-5");
     let chain = &file["chain"];
     let mut disagreements = Vec::new();
     let mut lines = Vec::new();

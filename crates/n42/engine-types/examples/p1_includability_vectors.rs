@@ -37,7 +37,7 @@ use n42_tx_types::N42TxEnvelope;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-const SCHEMA: &str = "n42-p1-includability-vectors-3";
+const SCHEMA: &str = "n42-p1-includability-vectors-5";
 /// Profile 1's chain id (`crates/n42/qmdb-reth/testdata/profile1`).
 const CHAIN_ID: u64 = 1144;
 /// Profile 1's fixed block gas limit (AM22).
@@ -1181,6 +1181,145 @@ fn violations(block: &Block, state: &BTreeMap<Address, Account>) -> BTreeSet<&'s
 }
 
 // ---------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------
+
+/// The IMPORT outcome of a block, derived from the draft's import rule (the
+/// vote/import split), not from the vote rule's ids. Import is decided by
+/// exactly: the binding stage, decode and width rules, the transaction type,
+/// slot 5 / verifiers, the rewards rule, the deferred-field comparison, and
+/// execution validity under P1 semantics. The includability rules proper
+/// (unprotected legacy under `chain_id`, `block_gas` by declared limits,
+/// `authority_is_sender`, `sender_code`, and parent-balance solvency) are vote
+/// rules and take no part here. Returns the reason for a refusal.
+///
+/// Execution validity is modelled on the parent state, in block order, for
+/// what the vectors exercise: a transaction's chain id (when it carries one),
+/// signature and its own fields, the sender's nonce and code (empty or an
+/// EIP-7702 delegation) as the block has left them, the running balance
+/// against the transaction's worst case, the authorizations as EIP-7702
+/// applies them, value credits (a transfer to a dead account halts without the
+/// EIP-8037 new-account state gas), and the block's actual gas against its
+/// limit. A transaction's actual gas is its intrinsic or floor gas, or all its
+/// gas when it halts (no vector's execution consumes more).
+fn import_refusal(block: &Block, state: &BTreeMap<Address, Account>) -> Option<String> {
+    // The binding stage (it holds the rewards rule, slot 5, verifiers and
+    // the deferred fields).
+    if let Some(id) = binding_violations(block).into_iter().next() {
+        return Some(format!("binding: {id}"));
+    }
+    let header = &block.header;
+    let version = version();
+    let mut txs = Vec::new();
+    let mut senders = Vec::new();
+    for raw in &block.txs {
+        let Ok(tx) = N42TxEnvelope::decode_2718_exact(raw) else { return Some("decode".into()) };
+        if tx.is_eip4844() || matches!(tx, N42TxEnvelope::AltSig(_)) {
+            return Some("tx type".into());
+        }
+        // Execution refuses a chain id that is not the chain's; a transaction
+        // without one (unprotected legacy) is a vote rule only.
+        if tx.chain_id().is_some_and(|id| id != CHAIN_ID) {
+            return Some("execution: chain id".into());
+        }
+        let Ok(sender) = tx.recover_signer() else { return Some("execution: signature".into()) };
+        txs.push(tx);
+        senders.push(sender);
+    }
+    let base_fee = u128::from(header.base_fee_per_gas.unwrap_or_default());
+    // The parent state as a running state: (nonce, balance, code).
+    let mut run: HashMap<Address, (u64, U256, Bytes)> =
+        state.iter().map(|(who, account)| (*who, (account.nonce, account.balance, account.code.clone()))).collect();
+    let delegation = |code: &Bytes| code.is_empty() || (code.len() == 23 && code[..3] == DELEGATION_PREFIX);
+    let mut block_gas: u64 = 0;
+    for (tx, sender) in txs.iter().zip(&senders) {
+        let cap = tx.max_fee_per_gas();
+        if tx.max_priority_fee_per_gas().is_some_and(|tip| tip > cap) || cap < base_fee {
+            return Some("execution: fee".into());
+        }
+        if tx.authorization_list().is_some_and(<[SignedAuthorization]>::is_empty)
+            || (tx.kind().is_create() && tx.input().len() > version.max_initcode_size)
+            || tx.nonce() == u64::MAX
+        {
+            return Some("execution: transaction".into());
+        }
+        let (intrinsic, floor) = intrinsic_and_floor(tx, *sender);
+        if tx.gas_limit() < intrinsic || tx.gas_limit() < floor || intrinsic.max(floor) > EXECUTION_GAS_CAP {
+            return Some("execution: gas".into());
+        }
+        let (nonce, balance, code) = run.get(sender).cloned().unwrap_or_default();
+        if !delegation(&code) {
+            return Some("execution: sender has code".into());
+        }
+        if tx.nonce() != nonce {
+            return Some("execution: nonce".into());
+        }
+        let Some(worst) = worst_case(tx) else { return Some("execution: cost overflow".into()) };
+        if worst > balance {
+            return Some("execution: balance".into());
+        }
+        // EIP-8037: a value transfer to a dead account, and an authorization
+        // whose authority is dead, each cost new-account state gas beyond the
+        // intrinsic gas. A transaction that cannot pay it halts: it uses all
+        // its gas and delivers nothing (gov5's shapes 1 and 2).
+        let dead = |run: &HashMap<Address, (u64, U256, Bytes)>, who: &Address| {
+            run.get(who).is_none_or(|account| account.0 == 0 && account.1.is_zero() && account.2.is_empty())
+        };
+        let applies = |run: &HashMap<Address, (u64, U256, Bytes)>, authorization: &SignedAuthorization| {
+            let authority = recovers(authorization)?;
+            let chain_ok = authorization.chain_id == U256::ZERO || authorization.chain_id == U256::from(CHAIN_ID);
+            let account = run.get(&authority).cloned().unwrap_or_default();
+            (chain_ok && authorization.nonce != u64::MAX && delegation(&account.2) && account.0 == authorization.nonce)
+                .then_some(authority)
+        };
+        let new_account = version.gas_params.new_account_state_gas();
+        let mut extra = 0;
+        if !tx.value().is_zero() && tx.to().is_some_and(|to| dead(&run, &to)) {
+            extra += new_account;
+        }
+        for authorization in tx.authorization_list().unwrap_or_default() {
+            if applies(&run, authorization).is_some_and(|authority| dead(&run, &authority)) {
+                extra += new_account;
+            }
+        }
+        let halted = tx.gas_limit() < intrinsic.max(floor) + extra;
+        let used = if halted { tx.gas_limit() } else { intrinsic.max(floor) };
+        block_gas = block_gas.saturating_add(used);
+        if block_gas > header.gas_limit {
+            return Some("execution: block gas used".into());
+        }
+        let price = cap.min(base_fee + tx.max_priority_fee_per_gas().unwrap_or(cap));
+        let value = if halted { U256::ZERO } else { tx.value() };
+        let spent = U256::from(used) * U256::from(price) + value;
+        let entry = run.entry(*sender).or_default();
+        entry.0 = nonce + 1;
+        entry.1 = balance - spent;
+        if halted {
+            continue;
+        }
+        if let Some(to) = tx.to() {
+            let credit = run.entry(to).or_default();
+            credit.1 = credit.1.saturating_add(value);
+        }
+        // EIP-7702: each authorization applies when valid for the account as
+        // the block has left it, and is skipped otherwise.
+        for authorization in tx.authorization_list().unwrap_or_default() {
+            let Some(authority) = applies(&run, authorization) else { continue };
+            let account = run.entry(authority).or_default();
+            account.0 += 1;
+            account.2 = if authorization.address.is_zero() {
+                Bytes::new()
+            } else {
+                let mut code = DELEGATION_PREFIX.to_vec();
+                code.extend_from_slice(authorization.address.as_slice());
+                code.into()
+            };
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Vectors
 // ---------------------------------------------------------------------------
 
@@ -1229,6 +1368,37 @@ fn vm(
     let mut block = block_of(txs);
     mutate(&mut block);
     Vector { name, description, state, block, expect, template: None }
+}
+
+/// Accept vectors whose credit saturates (draft section 2.2, normative): a
+/// balance credit past 2^256 - 1 leaves 2^256 - 1. Each carries the QMDB root
+/// of the whole post-state (a fresh forest of the allocation), which a harness
+/// compares. The parent states are synthetic: the balances sum past 2^256 - 1,
+/// which no real issuance reaches, so the vectors test the arithmetic, not a
+/// reachable history. The roots are the saturated post-states, measured on
+/// rs (evm2 saturates) and ruled by the coordinator.
+fn saturation_vectors() -> Vec<Vector> {
+    let max = U256::MAX;
+    let mut transfer_state = state(&[("alice", 0, eth(100))]);
+    transfer_state.insert(addr("bob"), Account { nonce: 0, balance: max, code: Bytes::new() });
+    let mut reward_state = state(&[]);
+    reward_state.insert(proposer(), Account { nonce: 0, balance: max, code: Bytes::new() });
+    vec![
+        v(
+            "accept_transfer_to_max_balance",
+            "alice (100 ETH) sends bob 1 wei; bob holds 2^256 - 1 (a synthetic parent state: the balances sum past 2^256 - 1). The credit saturates: bob stays at 2^256 - 1",
+            transfer_state,
+            vec![tx1559("alice", T1559 { to: Some(addr("bob")), value: 1, ..Default::default() })],
+            None,
+        ),
+        v(
+            "accept_reward_to_max_balance",
+            "an empty block whose coinbase (the proposer) holds 2^256 - 1 receives its devBlockReward as a P1 withdrawal (a synthetic parent state). The credit saturates: the coinbase stays at 2^256 - 1",
+            reward_state,
+            vec![],
+            None,
+        ),
+    ]
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2488,7 +2658,11 @@ fn main() {
     let mut names = HashSet::new();
     let mut entries = Vec::new();
     let mut ids_seen: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    for vector in vectors() {
+    let saturating_roots = [
+        ("accept_transfer_to_max_balance", "0xa41e7cb6d488de49532860192ed1d2b1591a8ce7155c3b10eac871ade592f3d7"),
+        ("accept_reward_to_max_balance", "0xee358ccc911bd456207300929bb105d5bbfe9d528bf12121e45820255d10cc4f"),
+    ];
+    for vector in vectors().into_iter().chain(saturation_vectors()) {
         assert!(names.insert(vector.name), "duplicate vector {}", vector.name);
         let computed = reference_check(&vector.block, &vector.state);
         let computed_id = computed.as_ref().err().map(|refusal| refusal.check);
@@ -2507,6 +2681,14 @@ fn main() {
         }
         let acceptable: Vec<&str> = CHECK_ORDER.iter().copied().filter(|id| found.contains(id)).collect();
         let check = if acceptable.len() == 1 { json!(acceptable[0]) } else { json!(acceptable) };
+        let import_reason = import_refusal(&vector.block, &vector.state);
+        // A block the vote accepts is a block the import accepts.
+        assert!(computed.is_err() || import_reason.is_none(), "{}: the vote accepts, the import refuses", vector.name);
+        let import = if import_reason.is_some() {
+            json!({"result": "refuse"})
+        } else {
+            json!({"result": "accept"})
+        };
         let expected = match &computed {
             Ok(()) => json!({"result": "accept"}),
             Err(refusal) => json!({"result": "refuse", "check": check, "orderedCheck": refusal.check, "index": refusal.index}),
@@ -2529,7 +2711,7 @@ fn main() {
             })
             .collect();
         let block = &vector.block;
-        entries.push(json!({
+        let mut entry = json!({
             "name": vector.name,
             "description": vector.description,
             "parent": parent_json(&block.parent),
@@ -2549,7 +2731,12 @@ fn main() {
             "blockBytes": block_bytes(block),
             "parentState": state,
             "expected": expected,
-        }));
+            "import": import,
+        });
+        if let Some((_, root)) = saturating_roots.iter().find(|(name, _)| *name == vector.name) {
+            entry["expectedPostStateRoot"] = json!(root);
+        }
+        entries.push(entry);
     }
     // Every check id has a refuse vector.
     for id in CHECK_ORDER {
@@ -2558,7 +2745,7 @@ fn main() {
     let version = version();
     let file = json!({
         "schema": SCHEMA,
-        "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings; schema 3 (round 3): body.zkproof null = absent, body.verifiers as raw RLP items, body.transactionTemplate, integer widths",
+        "status": "docs/P1_INCLUDABILITY_DRAFT.md; rule content FINAL (n42-90), schema 2 adds the O1, F3 and arithmetic rulings; schema 3 (round 3): body.zkproof null = absent, body.verifiers as raw RLP items, body.transactionTemplate, integer widths; schema 4 (round 4): every vector carries `import`, the expected IMPORT outcome (accept / refuse only, no id), beside the vote `expected`; schema 5 (round 5): the two balance-saturation vectors are accept / accept and carry `expectedPostStateRoot` (the QMDB root of the whole post-state, a fresh forest of the allocation)",
         "generator": "cargo run -p n42-engine-types --example p1_includability_vectors",
         "chain": {
             "chainId": CHAIN_ID,
@@ -2578,7 +2765,7 @@ fn main() {
         "keys": keys,
         "keyDerivation": "secret = keccak256(\"n42-p1-includability-key\" ‖ utf8(label))",
         "checkOrder": CHECK_ORDER,
-        "compare": "per vector: the result (accept / refuse) and, for a refusal, the check id: `check` is the id, or the array of every id the block violates (the outcome binds: a conforming check reports one of them); `orderedCheck` (the id section 3.3 order gives) and `index` (where the reference found it, null for a block-level check) are informative",
+        "compare": "per vector: the IMPORT outcome `import.result` (accept / refuse, no id) binds for every certified block; the vote `expected` as follows. For the vote: the result (accept / refuse) and, for a refusal, the check id: `check` is the id, or the array of every id the block violates (the outcome binds: a conforming check reports one of them); `orderedCheck` (the id section 3.3 order gives) and `index` (where the reference found it, null for a block-level check) are informative",
         "vectors": entries,
     });
     println!("{}", serde_json::to_string_pretty(&file).expect("json"));

@@ -273,6 +273,8 @@ fn the_responder_reports_the_maximal_enter() {
     let (cert, v_m) = e.view_report_certificate().expect("a report");
     assert!(matches!(cert, EntryCertificate::Tc(ref t) if t.view == 9), "TC(9) enters 16, QC(9) only 10");
     assert_eq!(v_m, 16);
+    // Sending it notes it as reported.
+    assert!(e.view_report(B256::repeat_byte(1)).is_some(), "sent");
     // Whatever leaves the held set later, the report does not go down.
     e.forget_journalled_entry();
     let (cert, _) = e.view_report_certificate().expect("a report");

@@ -192,15 +192,19 @@ impl ConsensusEngine {
     }
 
     /// The V14-1 responder's report: the maximal-`enter()` certificate this
-    /// node holds (journalled, formed or verified), and
-    /// `v_m = min(current view, enter(cert))`. `None` under the E < S
-    /// silence. The reported certificate never goes down.
-    pub fn view_report_certificate(&mut self) -> Option<(EntryCertificate, ViewNumber)> {
+    /// node holds (journalled, formed, verified or reported before) that can
+    /// be reported, and `v_m = min(current view, enter(cert))`. `None` under
+    /// the E < S silence. A certificate that cannot be reported (a QC, or a
+    /// TC's HighQC, verifying in no domain) is passed over for the next
+    /// best; the genesis QC always can. Choosing records nothing: only a
+    /// reply actually built is noted (`note_view_reported`), and the
+    /// reported certificate never goes down.
+    pub fn view_report_certificate(&self) -> Option<(EntryCertificate, ViewNumber)> {
         if self.view_report_silenced() {
             return None;
         }
         let genesis = EntryCertificate::Qc(n42_h2_primitives::consensus::QuorumCertificate::genesis());
-        let held: Vec<EntryCertificate> = [
+        let mut held: Vec<EntryCertificate> = [
             self.entry.journalled.clone(),
             self.entry.reported.clone(),
             self.high_tc.clone().map(EntryCertificate::Tc),
@@ -213,9 +217,27 @@ impl ConsensusEngine {
         .into_iter()
         .flatten()
         .collect();
-        let best = EntryCertificate::maximal(&held, self.vat())?.clone();
-        let v_m = self.current_view().min(best.enter(self.vat()));
-        self.entry.reported = Some(best.clone());
-        Some((best, v_m))
+        while !held.is_empty() {
+            let index = held
+                .iter()
+                .enumerate()
+                .fold(None, |best: Option<usize>, (i, cert)| match best {
+                    Some(b) if !cert.ranks_above(&held[b], self.vat()) => Some(b),
+                    _ => Some(i),
+                })?;
+            let best = held.swap_remove(index);
+            if self.report_wire_cert(&best).is_some() {
+                let v_m = self.current_view().min(best.enter(self.vat()));
+                return Some((best, v_m));
+            }
+            tracing::warn!(target: "n42::cl::view_report", kind = best.kind_name(), view = best.view(),
+                "a held certificate embeds a QC of no known domain; reporting the next best");
+        }
+        None
+    }
+
+    /// Records the certificate of a reply actually built.
+    pub(super) fn note_view_reported(&mut self, cert: EntryCertificate) {
+        self.entry.reported = Some(cert);
     }
 }

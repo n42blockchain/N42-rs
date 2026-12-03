@@ -325,7 +325,7 @@ impl W0Collector {
 
 impl ConsensusEngine {
     /// The H2-v4 identity this engine signs under, if any.
-    fn h2_v4_identity(&self) -> Option<H2V4ChainIdentity> {
+    pub(crate) fn h2_v4_identity(&self) -> Option<H2V4ChainIdentity> {
         match self.signing_profile {
             ConsensusSigningProfile::H2V4(identity) => Some(identity),
             _ => None,
@@ -334,10 +334,13 @@ impl ConsensusEngine {
 
     /// The wire form of a reported certificate and the changes_hash it
     /// carries: a QC's kind from its signing domain (resolved by
-    /// verification when unrecorded; `None` when it verifies in neither), a
-    /// TC with its HighQC's changes_hash (zero for a Vote-domain or genesis
-    /// HighQC, and when the HighQC's domain cannot be told), a JC as is.
-    fn report_wire_cert(&self, cert: &EntryCertificate) -> Option<(ViewReportCert, B256)> {
+    /// verification when unrecorded), a TC with its HighQC's changes_hash
+    /// (zero for a Vote-domain or genesis HighQC), a JC as is. `None` when a
+    /// QC, or a TC's HighQC, verifies in no domain: such a report would fail
+    /// check 4 at every requester and cost this node a forged-report penalty,
+    /// so it is not served (the responder falls back to the next-best
+    /// certificate) rather than the requester being made lenient.
+    pub(super) fn report_wire_cert(&self, cert: &EntryCertificate) -> Option<(ViewReportCert, B256)> {
         match cert {
             EntryCertificate::Qc(qc) => {
                 let wire = wire_bridge::qc_to_wire(qc).ok()?;
@@ -350,7 +353,8 @@ impl ConsensusEngine {
             EntryCertificate::Tc(tc) => {
                 let changes_hash = match self.resolve_qc_domain(&tc.high_qc) {
                     QcDomain::Commit(changes_hash) => changes_hash,
-                    QcDomain::Vote | QcDomain::Unknown => B256::ZERO,
+                    QcDomain::Vote => B256::ZERO,
+                    QcDomain::Unknown => return None,
                 };
                 Some((ViewReportCert::Tc(wire_bridge::tc_to_wire(tc).ok()?), changes_hash))
             }
@@ -359,19 +363,17 @@ impl ConsensusEngine {
     }
 
     /// V14-1 responder: the body answering `nonce`, signed with this node's
-    /// key. `None` (no reply at all) off H2-v4, under the E < S silence, or
-    /// when the certificate cannot be encoded (a QC whose domain cannot be
-    /// told: the report would be refused as forged).
+    /// key. `None` (no reply at all) off H2-v4 or under the E < S silence.
+    /// The certificate is the best one that can be reported (see
+    /// [`Self::view_report_certificate`]); only a reply actually built
+    /// counts as reported (the "never goes down" floor).
     pub fn view_report(&mut self, nonce: B256) -> Option<Vec<u8>> {
         let identity = self.h2_v4_identity()?;
         let (cert, v_m) = self.view_report_certificate()?;
-        let Some((wire, changes_hash)) = self.report_wire_cert(&cert) else {
-            tracing::warn!(target: "n42::cl::view_report", kind = cert.kind_name(), view = cert.view(),
-                "the certificate to report cannot be encoded; no reply");
-            return None;
-        };
+        let (wire, changes_hash) = self.report_wire_cert(&cert)?;
         let mut report = ViewReport::unsigned(self.my_index, v_m, &wire, changes_hash).ok()?;
         report.signature = self.secret_key.sign_h2_v4(&report.signing_message(identity, nonce)).to_bytes();
+        self.note_view_reported(cert);
         Some(report.encode())
     }
 

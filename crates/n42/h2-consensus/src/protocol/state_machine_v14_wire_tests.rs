@@ -370,3 +370,70 @@ fn v14_1_view_report_qc_above_the_view_jumps_and_locks() {
     let _ = me.process_event(ConsensusEvent::BlockChecked(next));
     assert_eq!(votes_for(&outputs(&mut rx), next), 0, "no vote before the floor is set");
 }
+
+// ---------------------------------------------------------------------------
+// Follow-up: certificates that embed a QC of no known domain
+// ---------------------------------------------------------------------------
+
+/// A Commit QC signed over a non-zero changes_hash under H2-v4 (a QC an old
+/// journal could hold untagged): it verifies in neither the Vote domain nor
+/// the H2-v4 Commit domain (zero changes_hash), so its domain stays Unknown.
+fn no_domain_qc(e: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, view: u64, block: B256) -> QuorumCertificate {
+    let identity = e.h2_v4_identity().expect("h2-v4");
+    let message =
+        n42_h2_primitives::consensus::h2_v4_commit_signing_message(identity, view, block, B256::repeat_byte(0x77)).to_vec();
+    let mut collector = VoteCollector::new(view, block, vs.len());
+    for i in 0..3u32 {
+        collector.add_vote(i, e.signing_profile.sign(&sks[i as usize], &message)).expect("a vote");
+    }
+    let qc = collector.build_qc_with_profile_message(vs, &message, e.signing_profile).expect("a QC");
+    assert_eq!(e.resolve_qc_domain(&qc), QcDomain::Unknown, "no known domain");
+    qc
+}
+
+/// A TC whose HighQC has no known domain is not served (it would fail check
+/// 4 at every requester and cost this honest node a forged-report penalty):
+/// the responder reports the next best certificate, which counts.
+#[test]
+fn a_tc_embedding_a_qc_of_no_known_domain_is_not_served() {
+    let (mut es, sks, vs, _rxs) = engines();
+    let qc = prepare_qc(&es[2], &sks, &vs, 5, B256::repeat_byte(0x55));
+    es[2].verify_qc_any_domain_or_known(&qc).expect("verifies");
+    assert!(es[2].adopt_verified_qc(&qc));
+    let high = no_domain_qc(&es[2], &sks, &vs, 6, B256::repeat_byte(0x56));
+    es[2].high_tc = Some(tc(&es[2], &sks, 8, high));
+    es[2].advance_to_view(9).expect("view 9");
+    let nonce = B256::repeat_byte(0x61);
+    let body = es[2].view_report(nonce).expect("a report");
+    assert_eq!(kind_and_v_m(&body), (CERT_KIND_VOTE_QC, 6), "QC(5), not TC(8)");
+    let counted = es[0].check_view_report(&body, nonce).expect("an honest node's report counts");
+    assert_eq!(counted.cert_view, 5);
+}
+
+/// The best certificate a QC of no known domain: the responder falls back
+/// to the next best instead of not replying, and only a reply actually
+/// built is recorded as reported.
+#[test]
+fn the_responder_falls_back_and_records_only_what_it_sent() {
+    let (mut es, sks, vs, _rxs) = engines();
+    let qc = prepare_qc(&es[2], &sks, &vs, 5, B256::repeat_byte(0x55));
+    es[2].verify_qc_any_domain_or_known(&qc).expect("verifies");
+    assert!(es[2].adopt_verified_qc(&qc));
+    es[2].advance_to_view(9).expect("view 9");
+    es[2].prepare_qc = Some(no_domain_qc(&es[2], &sks, &vs, 7, B256::repeat_byte(0x57)));
+    let nonce = B256::repeat_byte(0x62);
+    let body = es[2].view_report(nonce).expect("falls back, still replies");
+    assert_eq!(kind_and_v_m(&body), (CERT_KIND_VOTE_QC, 6));
+    assert_eq!(es[0].check_view_report(&body, nonce).expect("counts").cert_view, 5);
+
+    // A better certificate chosen but never sent is not recorded: once it
+    // is gone, the report is what was really sent before, QC(5).
+    let higher = prepare_qc(&es[2], &sks, &vs, 8, B256::repeat_byte(0x58));
+    es[2].verify_qc_any_domain_or_known(&higher).expect("verifies");
+    es[2].prepare_qc = Some(higher);
+    let (chosen, _) = es[2].view_report_certificate().expect("a choice");
+    assert_eq!(chosen.view(), 8);
+    es[2].prepare_qc = None;
+    let body = es[2].view_report(B256::repeat_byte(0x63)).expect("a report");
+    assert_eq!(ViewReport::decode(&body).expect("decode").v_m, 6, "QC(5): the unsent QC(8) was not recorded");
+}

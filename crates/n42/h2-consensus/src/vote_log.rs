@@ -15,7 +15,7 @@
 //! See `Plan #1` in `~/.claude/plans/atomic-dreaming-hare.md`.
 
 use crate::error::{ConsensusError, ConsensusResult};
-use n42_h2_primitives::consensus::QuorumCertificate;
+use n42_h2_primitives::consensus::{EntryCertificate, QuorumCertificate};
 
 /// A sink that durably records the highest R1 and R2 views this validator has
 /// signed. Implementations must `fsync` (or equivalent) before returning
@@ -48,6 +48,19 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// writer whose node keeps no journal at all.
     fn record_view(&self, _view: u64) -> ConsensusResult<()> {
         Ok(())
+    }
+
+    /// v1.4 V14-1 durability: record `view` as entered (as
+    /// [`Self::record_view`]) together with `entry`, the certificate it was
+    /// entered by (`enter(entry) >= view`), in one durable write, before
+    /// anything signed in `view` is sent. The engine passes a certificate only
+    /// when it ranks above the one already journalled, so the journalled
+    /// value never goes down. MUST `fsync` before returning. The default
+    /// records the view alone, which is right only for a writer whose node
+    /// keeps no journal at all (such a node answers no view request with a
+    /// journalled certificate, see `ConsensusEngine::view_report_silenced`).
+    fn record_view_entry(&self, view: u64, _entry: &EntryCertificate) -> ConsensusResult<()> {
+        self.record_view(view)
     }
 
     /// Record that this node sent a Timeout for `view` (E7a): from then on

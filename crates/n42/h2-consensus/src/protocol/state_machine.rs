@@ -1,7 +1,7 @@
 use alloy_primitives::B256;
 use n42_h2_primitives::{
     BlsSecretKey,
-    consensus::{ConsensusMessage, H2V4ChainIdentity, PrepareQC, QuorumCertificate, ViewNumber},
+    consensus::{ConsensusMessage, EntryCertificate, H2V4ChainIdentity, PrepareQC, QuorumCertificate, ViewNumber},
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -655,6 +655,8 @@ pub struct ConsensusEngine {
     /// answered for: one answer per pair. Views below the current one are
     /// pruned on every answer, so it holds at most one entry per validator.
     pub(super) stale_timeout_answered: std::collections::HashSet<(u32, ViewNumber)>,
+    /// v1.4 V14-1: the entry-certificate journal state (see `entry_cert`).
+    pub(super) entry: super::entry_cert::EntryState,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -782,6 +784,7 @@ impl ConsensusEngine {
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
+            entry: Default::default(),
         }
     }
 
@@ -931,6 +934,7 @@ impl ConsensusEngine {
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
+            entry: Default::default(),
         }
     }
 
@@ -2272,7 +2276,7 @@ impl ConsensusEngine {
             local_view: current_view,
             target_view,
         })?;
-        self.advance_to_view(target_view)?;
+        self.advance_to_view_by(target_view, EntryCertificate::Qc(qc.clone()))?;
 
         // Use actual view after advance: buffered-message replay may push view beyond target_view.
         let actual_view = self.round_state.current_view();
@@ -2286,6 +2290,10 @@ impl ConsensusEngine {
     // ── Internal helpers ──
 
     pub(super) fn advance_to_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {
+        // v1.4 V14-1: the certificate this entry was reached by, if the
+        // caller came through `advance_to_view_by`. Taken first, so it never
+        // outlives this call (nor attaches to a nested replayed entry).
+        let entry = self.take_pending_entry();
         // Monotonicity guard: never regress the view. This can happen when buffered-message
         // replay triggers a nested advance_to_view (e.g., a replayed Decide).
         if new_view <= self.round_state.current_view() {
@@ -2296,8 +2304,9 @@ impl ConsensusEngine {
         // AM38 item 9: the view entered is durable before anything is done in
         // it (TC, QC jump, NewView, the f+1 join all come through here). A
         // failed write changes nothing: the node stays in the view it is in,
-        // and the next certificate tries again.
-        let logged = self.vote_log.record_view(new_view);
+        // and the next certificate tries again. v1.4 V14-1: with the
+        // certificate it was entered by, in the same write.
+        let logged = self.journal_view_entry(new_view, entry);
         self.note_vote_log(logged)?;
 
         // Save current PrepareQC for piggybacking into the next Proposal (chained mode).

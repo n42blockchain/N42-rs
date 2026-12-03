@@ -1,4 +1,6 @@
-use n42_h2_primitives::consensus::{ConsensusMessage, NewView, TimeoutCertificate, TimeoutMessage};
+use n42_h2_primitives::consensus::{
+    ConsensusMessage, EntryCertificate, JoinCertificate, NewView, TimeoutCertificate, TimeoutMessage,
+};
 
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
@@ -143,7 +145,16 @@ impl ConsensusEngine {
             let Some(target) = self.weak_sync_target(current_view, threshold) else {
                 return Ok(false);
             };
-            self.advance_to_view(target)?;
+            // v1.4 V14-1: the join is entered by the JC of the f + 1
+            // Timeouts it joined on, journalled with the view before the
+            // E7a Timeout record of the view. Without the JC (a signature
+            // no longer held) the node does not join: it would sign in a
+            // view no journalled certificate enters.
+            let Some(jc) = self.join_certificate(target, threshold) else {
+                tracing::warn!(target: "n42::cl::timeout", target, "weak-sync join without its f+1 Timeout signatures; not joining");
+                return Ok(false);
+            };
+            self.advance_to_view_by(target, EntryCertificate::Jc(jc))?;
             // Buffered certificates may already have advanced beyond the
             // target. Do not time out that newer view on this older report.
             if self.current_view() != target {
@@ -183,6 +194,31 @@ impl ConsensusEngine {
         let mut views: Vec<u64> = self.future_timeout_views.values().copied().collect();
         views.sort_unstable_by(|a, b| b.cmp(a));
         Some(views[threshold - 1])
+    }
+
+    /// v1.4 V14-1: the join certificate of a weak-sync join to `target`:
+    /// the top `threshold` (f + 1) senders by their highest future view,
+    /// each with its Timeout signature at that view, aggregated. Their
+    /// minimum view is `target` (the (f+1)-th highest), so the JC enters it.
+    /// `None` when a signature is no longer held.
+    pub(super) fn join_certificate(&self, target: u64, threshold: usize) -> Option<JoinCertificate> {
+        let mut senders: Vec<(u64, u32)> = self
+            .future_timeout_views
+            .iter()
+            .filter(|(_, view)| **view >= target)
+            .map(|(sender, view)| (*view, *sender))
+            .collect();
+        senders.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        senders.truncate(threshold);
+        if threshold == 0 || senders.len() < threshold || senders.iter().map(|entry| entry.0).min() != Some(target) {
+            return None;
+        }
+        let mut signatures = Vec::with_capacity(senders.len());
+        for &(view, sender) in &senders {
+            signatures.push(self.future_timeout_collectors.get(&view)?.timeout_signature(sender)?);
+        }
+        let aggregate = n42_h2_primitives::bls::AggregateSignature::aggregate(&signatures).ok()?;
+        Some(JoinCertificate::new(senders.into_iter().map(|(view, sender)| (sender, view)).collect(), aggregate))
     }
 
     /// Whether the future buffer holds a timeout from `sender` for `view`.
@@ -699,7 +735,7 @@ impl ConsensusEngine {
 
         tracing::info!(target: "n42::cl::timeout", old_view = view, new_view = nv.view, "received NewView, advancing");
 
-        self.advance_to_view(nv.view)?;
+        self.advance_to_view_by(nv.view, EntryCertificate::Tc(nv.timeout_cert.clone()))?;
         // Use actual view after advance: buffered-message replay may push view beyond nv.view.
         let actual_view = self.round_state.current_view();
         self.emit(EngineOutput::ViewChanged {
@@ -739,7 +775,7 @@ impl ConsensusEngine {
         self.note_high_tc(tc);
         // AM33: a TC never resets the consecutive-timeout count, one adopted
         // from a piggyback included (gov5 dropped its SyncInfo reset).
-        self.advance_to_view(target_view)?;
+        self.advance_to_view_by(target_view, EntryCertificate::Tc(tc.clone()))?;
         let actual_view = self.round_state.current_view();
         self.emit(EngineOutput::ViewChanged { new_view: actual_view })?;
         Ok(true)
@@ -785,6 +821,7 @@ impl ConsensusEngine {
         // goes out only after the view is journalled (advance_to_view writes
         // it first and returns an error, changing nothing, if the write
         // fails). It is signed before, since signing changes no state.
+        let entry = EntryCertificate::Tc(tc.clone());
         let new_view = if self.is_leader_for_view(next_view) {
             let nv_message = self.signing_profile.new_view_message(next_view);
             let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
@@ -805,7 +842,9 @@ impl ConsensusEngine {
             None
         };
 
-        self.advance_to_view(next_view)?;
+        // v1.4 V14-1: the TC is journalled with the view, and the NewView
+        // goes out only after that write.
+        self.advance_to_view_by(next_view, entry)?;
         if let Some(new_view) = new_view {
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
                 new_view,

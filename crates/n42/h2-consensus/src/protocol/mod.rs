@@ -1,5 +1,6 @@
 mod bounded_fifo;
 mod decision;
+mod entry_cert;
 pub mod equivocation;
 mod pacemaker;
 mod proposal;
@@ -11,6 +12,7 @@ pub mod test_equivocation;
 mod timeout;
 mod vote_batch;
 pub mod vote_floor;
+pub mod view_report_limit;
 pub mod vote_hello;
 mod voting;
 

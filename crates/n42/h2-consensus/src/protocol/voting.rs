@@ -600,7 +600,9 @@ impl ConsensusEngine {
         })?;
 
         let next_view = view.saturating_add(1);
-        self.advance_to_view(next_view)?;
+        // v1.4 V14-1: entered by the commit QC, journalled with the view.
+        let entry = n42_h2_primitives::consensus::EntryCertificate::Qc(self.round_state.last_committed_qc().clone());
+        self.advance_to_view_by(next_view, entry)?;
 
         // Notify the orchestrator that the view has advanced so the next leader
         // can start building immediately instead of waiting for a pacemaker timeout.

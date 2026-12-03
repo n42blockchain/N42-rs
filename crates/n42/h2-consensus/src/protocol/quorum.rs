@@ -427,6 +427,12 @@ impl TimeoutCollector {
         Ok(())
     }
 
+    /// This validator's collected timeout signature, if any (v1.4: the join
+    /// certificate aggregates the Timeouts a member joined on).
+    pub fn timeout_signature(&self, validator_index: u32) -> Option<&BlsSignature> {
+        self.timeouts.get(&validator_index).map(|(signature, _)| signature)
+    }
+
     /// Whether this validator's timeout is already collected.
     pub fn has_timeout_from(&self, validator_index: u32) -> bool {
         self.timeouts.contains_key(&validator_index)
@@ -765,6 +771,50 @@ pub fn verify_tc_with_profile(
             view: tc.view,
             reason: "aggregated signature verification failed".to_string(),
         })
+}
+
+/// v1.4 V14-1: verifies a join certificate against `validator_set`: exactly
+/// f + 1 distinct member signers, every view >= 1, and the aggregate over
+/// each signer's Timeout message of its own view (AggregateVerify, keys of
+/// one view summed, one pairing per distinct view).
+pub fn verify_jc_with_profile(
+    jc: &n42_h2_primitives::consensus::JoinCertificate,
+    validator_set: &ValidatorSet,
+    signing_profile: ConsensusSigningProfile,
+) -> ConsensusResult<()> {
+    let invalid = |reason: &str| ConsensusError::InvalidTC { view: jc.view(), reason: format!("JC: {reason}") };
+    let need = validator_set.fault_tolerance() as usize + 1;
+    if jc.entries.len() != need {
+        return Err(invalid("not f + 1 entries"));
+    }
+    let mut signers: Vec<u32> = jc.entries.iter().map(|&(signer, _)| signer).collect();
+    signers.sort_unstable();
+    signers.dedup();
+    if signers.len() != jc.entries.len() {
+        return Err(invalid("a signer twice"));
+    }
+    if jc.entries.iter().any(|&(_, view)| view == 0) {
+        return Err(invalid("view 0"));
+    }
+    let mut views: Vec<ViewNumber> = jc.entries.iter().map(|&(_, view)| view).collect();
+    views.sort_unstable();
+    views.dedup();
+    let messages: Vec<Vec<u8>> = views.iter().map(|&view| signing_profile.timeout_message(view)).collect();
+    let mut groups: Vec<(&[u8], Vec<&BlsPublicKey>)> = Vec::with_capacity(views.len());
+    for (view, message) in views.iter().zip(&messages) {
+        let mut keys = Vec::new();
+        for &(signer, _) in jc.entries.iter().filter(|entry| entry.1 == *view) {
+            keys.push(validator_set.get_public_key(signer).map_err(|_| invalid("signer not a member"))?);
+        }
+        groups.push((message.as_slice(), keys));
+    }
+    let verified = match signing_profile {
+        ConsensusSigningProfile::Native => AggregateSignature::verify_grouped(&jc.aggregate_signature, &groups),
+        ConsensusSigningProfile::H2V4(_) | ConsensusSigningProfile::Gov5Legacy => {
+            AggregateSignature::verify_grouped_h2_v4(&jc.aggregate_signature, &groups)
+        }
+    };
+    verified.map_err(|_| invalid("aggregate verification failed"))
 }
 
 /// Computes the `changes_hash` for a set of validator changes.

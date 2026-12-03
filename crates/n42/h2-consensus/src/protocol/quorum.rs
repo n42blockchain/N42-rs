@@ -8,7 +8,7 @@ use n42_h2_primitives::{
         verify_same_message_h2_v4_with_fallback, verify_same_message_with_fallback,
     },
     consensus::{
-        H2V4ChainIdentity, QuorumCertificate, TimeoutCertificate, ViewNumber,
+        H2V4ChainIdentity, QcDomain, QuorumCertificate, TimeoutCertificate, ViewNumber,
         h2_v4_commit_signing_message, h2_v4_new_view_signing_message,
         h2_v4_proposal_signing_message, h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
     },
@@ -717,6 +717,18 @@ pub fn verify_qc_any_domain_with_profile(
     changes_hash: &B256,
     signing_profile: ConsensusSigningProfile,
 ) -> ConsensusResult<()> {
+    verify_qc_domain_with_profile(qc, validator_set, changes_hash, signing_profile).map(|_| ())
+}
+
+/// [`verify_qc_any_domain_with_profile`], returning the domain the QC
+/// verified in: [`QcDomain::Vote`] (tried first) or
+/// [`QcDomain::Commit`] under `changes_hash`. Never [`QcDomain::Unknown`].
+pub fn verify_qc_domain_with_profile(
+    qc: &QuorumCertificate,
+    validator_set: &ValidatorSet,
+    changes_hash: &B256,
+    signing_profile: ConsensusSigningProfile,
+) -> ConsensusResult<QcDomain> {
     let quorum_size = validator_set.quorum_size();
     let signer_pks = collect_signer_keys(
         &qc.signers,
@@ -729,14 +741,14 @@ pub fn verify_qc_any_domain_with_profile(
     // Try prepare (Round 1) message format first (most common path).
     let prepare_msg = signing_profile.vote_message(qc.view, qc.block_hash);
     if signing_profile.verify_aggregate(&prepare_msg, &qc.aggregate_signature, &signer_pks) {
-        return Ok(());
+        return Ok(QcDomain::Vote);
     }
 
     // Fall back to commit (Round 2) message format.
     let commit_msg = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
     signing_profile
         .verify_aggregate(&commit_msg, &qc.aggregate_signature, &signer_pks)
-        .then_some(())
+        .then_some(QcDomain::Commit(*changes_hash))
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
             reason:

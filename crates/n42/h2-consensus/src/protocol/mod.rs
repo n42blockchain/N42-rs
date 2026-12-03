@@ -4,6 +4,7 @@ mod entry_cert;
 pub mod equivocation;
 mod pacemaker;
 mod proposal;
+pub mod qc_domain;
 pub mod quorum;
 mod round;
 pub mod state_machine;

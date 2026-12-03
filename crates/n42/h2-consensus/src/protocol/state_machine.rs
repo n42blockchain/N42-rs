@@ -1,7 +1,7 @@
 use alloy_primitives::B256;
 use n42_h2_primitives::{
     BlsSecretKey,
-    consensus::{ConsensusMessage, EntryCertificate, H2V4ChainIdentity, PrepareQC, QuorumCertificate, ViewNumber},
+    consensus::{ConsensusMessage, EntryCertificate, H2V4ChainIdentity, PrepareQC, QcDomain, QuorumCertificate, ViewNumber},
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -2223,11 +2223,13 @@ impl ConsensusEngine {
                             self.signing_profile,
                         )
                     })
+                    .inspect(|()| self.note_qc_domain(qc, QcDomain::Commit(decide.validator_changes_hash)))
                 }
                 ConsensusMessage::PrepareQC(_) => {
                     self.resolve_qc_validator_set(qc).and_then(|set| {
                         super::quorum::verify_qc_with_profile(qc, set, self.signing_profile)
                     })
+                    .inspect(|()| self.note_qc_domain(qc, QcDomain::Vote))
                 }
                 ConsensusMessage::Proposal(_)
                 | ConsensusMessage::Timeout(_)
@@ -2556,12 +2558,14 @@ impl ConsensusEngine {
         }
 
         let changes_hash = self.cached_changes_hash(&qc.block_hash);
-        super::quorum::verify_qc_any_domain_with_profile(
+        let domain = super::quorum::verify_qc_domain_with_profile(
             qc,
             self.resolve_qc_validator_set(qc)?,
             &changes_hash,
             self.signing_profile,
-        )
+        )?;
+        self.note_qc_domain(qc, domain);
+        Ok(())
     }
 
     /// Verifies a quorum certificate carried outside a consensus message: the
@@ -8107,3 +8111,7 @@ mod am42_tests;
 #[cfg(test)]
 #[path = "state_machine_v14_1_tests.rs"]
 mod v14_1_tests;
+
+#[cfg(test)]
+#[path = "state_machine_v14_wire_tests.rs"]
+mod v14_wire_tests;

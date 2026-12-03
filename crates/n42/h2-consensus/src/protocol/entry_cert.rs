@@ -33,7 +33,7 @@
 //! verified), `v_m = min(current view, enter(cert))`, and never reports a
 //! lower one later.
 
-use n42_h2_primitives::consensus::{EntryCertificate, ViewNumber};
+use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, ViewNumber};
 
 use super::state_machine::ConsensusEngine;
 
@@ -48,6 +48,10 @@ pub struct EntryState {
     pending: Option<EntryCertificate>,
     /// The maximal certificate reported so far: reports never go down.
     reported: Option<EntryCertificate>,
+    /// The signing domains of the QCs this engine formed, verified or
+    /// restored ([`super::qc_domain`]). Behind a lock so the `&self`
+    /// verification paths can record what they found.
+    pub(super) domains: std::sync::Mutex<super::qc_domain::QcDomains>,
 }
 
 impl ConsensusEngine {
@@ -95,12 +99,44 @@ impl ConsensusEngine {
         };
         match entry.filter(raises) {
             Some(cert) => {
-                self.vote_log.record_view_entry(new_view, &cert)?;
+                let domain = self.entry_qc_domain(&cert);
+                self.vote_log.record_view_entry_with_domain(new_view, &cert, domain)?;
                 self.entry.journalled = Some(cert);
                 Ok(())
             }
             None => self.vote_log.record_view(new_view),
         }
+    }
+
+    /// The signing domain journalled with `cert`: its QC's (a TC's
+    /// HighQC's) recorded domain; [`QcDomain::Unknown`] for a JC or when
+    /// none is recorded.
+    pub(super) fn entry_qc_domain(&self, cert: &EntryCertificate) -> QcDomain {
+        match cert {
+            EntryCertificate::Qc(qc) => self.qc_domain(qc),
+            EntryCertificate::Tc(tc) => self.qc_domain(&tc.high_qc),
+            EntryCertificate::Jc(_) => QcDomain::Unknown,
+        }
+    }
+
+    /// [`Self::restore_entry_certificates`] with the journalled domain of
+    /// each certificate's QC (a TC's HighQC), recorded before the
+    /// certificates are seeded. A missing domain reads
+    /// [`QcDomain::Unknown`] and is found by verification when needed.
+    pub fn restore_entry_certificates_with_domains(
+        &mut self,
+        certs: impl IntoIterator<Item = (EntryCertificate, QcDomain)>,
+    ) {
+        let mut plain = Vec::new();
+        for (cert, domain) in certs {
+            match &cert {
+                EntryCertificate::Qc(qc) => self.note_qc_domain(qc, domain),
+                EntryCertificate::Tc(tc) => self.note_qc_domain(&tc.high_qc, domain),
+                EntryCertificate::Jc(_) => {}
+            }
+            plain.push(cert);
+        }
+        self.restore_entry_certificates(plain);
     }
 
     /// Seeds the journalled certificate from the journal at start (the valid

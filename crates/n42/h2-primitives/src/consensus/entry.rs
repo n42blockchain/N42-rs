@@ -54,6 +54,9 @@ impl JoinCertificate {
 }
 
 /// The certificate a member holds for the view it is in: a QC, TC or JC.
+/// One per view entry and per report, so the TC variant's size is not
+/// worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum EntryCertificate {
     /// A QC (Vote or Commit domain, or the genesis QC).

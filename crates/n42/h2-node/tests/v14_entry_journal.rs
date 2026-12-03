@@ -12,7 +12,7 @@
 //! |---|---|---|
 //! | 0 | entry(5, JC) | weak-sync join on Timeouts of 0 and 1 at view 5 |
 //! | 1 | Timeout(5) | E7a: it times the joined view out at once |
-//! | 2 | entry(6, TC(5)) | its own Timeout completes TC(5); it leads 6, NewView after the write |
+//! | 2 | entry(6, TC(5)) | its own Timeout completes TC(5); it leads 6, `NewView` after the write |
 //! | 3 | Vote(6) | votes for view 6's proposal |
 //! | 4 | Timeout(6) | times view 6 out |
 //! | 5 | entry(7, TC(6)) | TC(6) adopted: the third entry flips back to slot A |
@@ -81,8 +81,6 @@ fn set(keys: &[BlsSecretKey]) -> ValidatorSet {
 /// Where the process dies.
 #[derive(Clone, Copy, Debug)]
 enum Crash {
-    /// Never.
-    None,
     /// Op `n` and every later op fail.
     Before(usize),
     /// Op `n` is durable; every later op fails.
@@ -324,7 +322,7 @@ fn crash_after_the_timeout_record_before_the_tc_write() {
     assert!(!r.engine.view_report_silenced());
 }
 
-/// 4. The TC write itself fails: the view is not entered and no NewView
+/// 4. The TC write itself fails: the view is not entered and no `NewView`
 ///    goes out; the restart is the state of point 3.
 #[test]
 fn crash_at_the_tc_write_sends_no_new_view() {
@@ -336,8 +334,8 @@ fn crash_at_the_tc_write_sends_no_new_view() {
     assert_eq!(r.engine.current_view(), 5);
 }
 
-/// 5. After the TC write, around the NewView send (the NewView is the next
-///    thing the process does): E = 6, S = 5, and the NewView went out only
+/// 5. After the TC write, around the `NewView` send (the `NewView` is the next
+///    thing the process does): E = 6, S = 5, and the `NewView` went out only
 ///    after the write.
 #[test]
 fn crash_after_the_tc_write_around_the_new_view() {

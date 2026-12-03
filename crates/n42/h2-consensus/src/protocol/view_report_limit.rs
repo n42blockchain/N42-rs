@@ -42,10 +42,8 @@ impl<P: Eq + Hash + Clone> PerPeerReplyLimit<P> {
     /// may. Only `peer`'s own earlier replies count: no other peer's
     /// requests, however many, can refuse it.
     pub fn admit(&mut self, peer: &P, now: Instant) -> bool {
-        if let Some(last) = self.last_reply.get(peer) {
-            if now.saturating_duration_since(*last) < self.interval {
-                return false;
-            }
+        if self.last_reply.get(peer).is_some_and(|last| now.saturating_duration_since(*last) < self.interval) {
+            return false;
         }
         // Entries older than the interval admit anyway; drop them so the
         // map holds only peers answered within the last interval.

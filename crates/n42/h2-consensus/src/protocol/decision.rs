@@ -62,6 +62,7 @@ impl ConsensusEngine {
             &decide.validator_changes_hash,
             self.signing_profile,
         )?;
+        self.note_qc_domain(&decide.commit_qc, self.signing_profile.commit_domain(decide.validator_changes_hash));
         self.note_certificate_signers(decide.commit_qc.view, &decide.commit_qc.signers);
 
         // Cache the committed block's changes hash so a late Proposal for the same

@@ -17,10 +17,54 @@
 //! takes it as a function; the consensus engine passes its own
 //! `view_after_tc`.
 
+use alloy_primitives::B256;
 use serde::{Deserialize, Serialize};
 
 use super::messages::{QuorumCertificate, TimeoutCertificate, ValidatorIndex, ViewNumber};
 use crate::bls::BlsSignature;
+
+/// The signing domain of a QC: what its aggregate is over. A view report
+/// names it (kind 1, Vote domain, also the genesis QC; kind 2, Commit domain
+/// with the changes_hash), so a responder must know it for every QC it may
+/// report, and a TC's HighQC's domain gives kind 3's changes_hash.
+///
+/// The engine's `QuorumCertificate` does not carry it (its encodings are
+/// wire and journal formats), so the domain travels beside it: recorded
+/// where a QC is formed or verified, and journalled with an entry
+/// certificate as a trailer an older reader ignores.
+///
+/// [`QcDomain::Unknown`] is the default and the **safe reading** of a
+/// missing tag: the domain is not assumed but found by verifying the QC
+/// (Vote domain, then Commit domain) before it is reported; a QC that
+/// verifies in neither is not reported. Assuming the Vote domain instead
+/// would send a Commit-domain QC as kind 1, which every requester refuses as
+/// forged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QcDomain {
+    /// Not recorded: find it by verification before use.
+    #[default]
+    Unknown,
+    /// `base(2, view) ‖ block_hash`: a Round-1 (Prepare) QC, and the
+    /// genesis QC.
+    Vote,
+    /// `base(3, view) ‖ block_hash ‖ changes_hash`: a Round-2 (Commit) QC.
+    Commit(B256),
+}
+
+impl QcDomain {
+    /// Whether the domain is recorded.
+    pub const fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    /// The known one of `self` and `other`, `self` first.
+    pub const fn or(self, other: Self) -> Self {
+        match self {
+            Self::Unknown => other,
+            known => known,
+        }
+    }
+}
 
 /// A join certificate (kind 4): f + 1 Timeouts `(signer_i, view_i)`, every
 /// `view_i >= w`, combined into one aggregate. The member that joins w by the
@@ -170,6 +214,16 @@ mod tests {
 
     fn vat1(t: u64) -> u64 {
         t + 1
+    }
+
+    #[test]
+    fn a_missing_domain_reads_unknown() {
+        assert_eq!(QcDomain::default(), QcDomain::Unknown);
+        assert!(!QcDomain::Unknown.is_known());
+        assert!(QcDomain::Vote.is_known());
+        let commit = QcDomain::Commit(B256::repeat_byte(3));
+        assert_eq!(QcDomain::Unknown.or(commit), commit);
+        assert_eq!(QcDomain::Vote.or(commit), QcDomain::Vote);
     }
 
     #[test]

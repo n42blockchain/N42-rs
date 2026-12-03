@@ -507,6 +507,7 @@ impl ConsensusEngine {
                         qc_view = piggybacked_qc.view,
                         "accepted piggybacked PrepareQC from proposal"
                     );
+                    self.note_qc_domain(piggybacked_qc, n42_h2_primitives::consensus::QcDomain::Vote);
                     self.note_certificate_signers(piggybacked_qc.view, &piggybacked_qc.signers);
                     self.round_state.update_locked_qc(piggybacked_qc);
                 }
@@ -683,6 +684,7 @@ impl ConsensusEngine {
 
         let qc_set = self.resolve_qc_validator_set(&pqc.qc)?;
         super::quorum::verify_qc_with_profile(&pqc.qc, qc_set, self.signing_profile)?;
+        self.note_qc_domain(&pqc.qc, n42_h2_primitives::consensus::QcDomain::Vote);
         self.note_certificate_signers(pqc.qc.view, &pqc.qc.signers);
         self.round_state.update_locked_qc(&pqc.qc);
         self.round_state.enter_pre_commit();

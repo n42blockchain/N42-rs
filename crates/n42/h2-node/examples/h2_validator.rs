@@ -664,7 +664,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             (n42_h2_node::FloorStart::Abstain, _) => {
                 engine.abstain_without_floor();
-                println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
+                if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
+                    println!("vote floor   : journal missing, no floor source, abstaining until 2f+1 signed view reports give N0 (V14-1; or pass --consensus.vote-floor)");
+                } else {
+                    println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
+                }
             }
             (n42_h2_node::FloorStart::None, None) => {}
         }
@@ -693,7 +697,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // signing by its vote record and answers no view request until an
         // entry reaches S; a fresh store restores nothing.
         if let Some(store) = &store {
-            engine.restore_entry_certificates(store.entry_certificates()?);
+            engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains()?);
             println!(
                 "entry cert   : journal enters {}, highest signed {}{}",
                 engine.journalled_enter(),
@@ -785,6 +789,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let vote_rules = hotstuff_config
             .as_ref()
             .map_or(n42_h2_consensus::VoteRules::TODAY, n42_qmdb_reth::HotStuffGenesisConfig::vote_rules);
+        // v1.4 V14-1 (Profile 1 only): every member serves signed view
+        // reports to the fleet's members; one that starts with no journal and
+        // no operator floor collects them and takes the floor VAT(N0). An
+        // operator floor (`--consensus.vote-floor`) or a persisted one means
+        // no collection.
+        let profile1 = hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some());
+        let collect_w0 = profile1 && floor_start == n42_h2_node::FloorStart::Abstain;
+        service = service.with_view_reports(profile1, collect_w0);
+        if profile1 {
+            println!("view reports : served (V14-1){}", if collect_w0 { "; collecting N0 for the vote floor" } else { "" });
+        }
         if vote_rules.profile1 {
             service = service.with_vote_rules(vote_rules);
             println!("vote rules   : profile 1 (Round 1 after the check, commit vote after the own import)");

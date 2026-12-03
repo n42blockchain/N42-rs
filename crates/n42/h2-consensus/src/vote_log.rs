@@ -15,7 +15,7 @@
 //! See `Plan #1` in `~/.claude/plans/atomic-dreaming-hare.md`.
 
 use crate::error::{ConsensusError, ConsensusResult};
-use n42_h2_primitives::consensus::{EntryCertificate, QuorumCertificate};
+use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
 
 /// A sink that durably records the highest R1 and R2 views this validator has
 /// signed. Implementations must `fsync` (or equivalent) before returning
@@ -61,6 +61,22 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// journalled certificate, see `ConsensusEngine::view_report_silenced`).
     fn record_view_entry(&self, view: u64, _entry: &EntryCertificate) -> ConsensusResult<()> {
         self.record_view(view)
+    }
+
+    /// [`Self::record_view_entry`] with the signing domain of the entry's
+    /// QC (the QC itself, or a TC's HighQC; [`QcDomain::Unknown`] for a JC
+    /// or when not recorded), which a view report names. A writer that keeps
+    /// it stores it where an older reader ignores it, and reads a missing one
+    /// as [`QcDomain::Unknown`] (the safe reading: the domain is found by
+    /// verification before the QC is reported). The default drops the domain
+    /// and records the entry, so every existing writer keeps working.
+    fn record_view_entry_with_domain(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        _domain: QcDomain,
+    ) -> ConsensusResult<()> {
+        self.record_view_entry(view, entry)
     }
 
     /// Record that this node sent a Timeout for `view` (E7a): from then on

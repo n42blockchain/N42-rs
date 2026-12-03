@@ -791,6 +791,9 @@ pub struct H2Service<E> {
     /// Whether the engine's voting halt has been reported (gauge, and the
     /// fatal fault for a vote-log halt).
     halt_reported: bool,
+    /// v1.4 V14-1: serving signed view reports, and collecting W0 on a
+    /// Profile-1 start without journal or floor.
+    view_reports: crate::view_reports::ViewReports,
 }
 
 /// How long a leader whose builder declined waits before asking it again.
@@ -2102,6 +2105,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             body_grace: body_request_grace(),
             direct_push: false,
             build_on_seal: n42_env::flag("N42_BUILD_ON_SEAL", false),
+            view_reports: crate::view_reports::ViewReports::default(),
             first_on_output_view: None,
             last_proposal_sent_at: None,
             build_start_counts: [0; 4],
@@ -2819,6 +2823,42 @@ impl<E: ExecutionLayer> H2Service<E> {
         self
     }
 
+    /// v1.4 V14-1 (Profile 1 only): `serve` answers view-report requests
+    /// from members (the configured fleet's peers, plus any a verified vote
+    /// hello maps to a validator, or [`Self::add_view_report_member`]), at
+    /// most once a second each, never under the E < S silence; `collect` (a
+    /// start with no journal and no operator floor) asks the peers in rounds
+    /// until 2f + 1 counted replies of one round give N0, then sets the vote
+    /// floor `VAT(N0)`. Until then the engine abstains (Timeouts only).
+    pub fn with_view_reports(mut self, serve: bool, collect: bool) -> Self {
+        if serve {
+            self.view_reports.serve(self.transport.fleet_peer_ids().iter().copied());
+        }
+        if collect {
+            self.view_reports.collect(&self.engine);
+        }
+        self
+    }
+
+    /// Answers view reports to `peer` as to a member (a static mesh whose
+    /// peer ids are known out of band).
+    pub fn add_view_report_member(&mut self, peer: PeerId) -> bool {
+        self.view_reports.add_member(peer)
+    }
+
+    /// The V14-1 state (tests, diagnostics).
+    pub const fn view_reports(&self) -> &crate::view_reports::ViewReports {
+        &self.view_reports
+    }
+
+    /// Starts a V14-1 round when one is due.
+    fn view_report_round(&mut self) {
+        let peers = self.transport.connected_peer_ids();
+        for (peer, nonce) in self.view_reports.due_round(std::time::Instant::now(), &peers) {
+            self.transport.request_view_report(peer, nonce);
+        }
+    }
+
     /// The vote rules in force; see [`Self::with_vote_rules`].
     pub const fn vote_rules(&self) -> n42_h2_consensus::VoteRules {
         self.vote_rules
@@ -3008,6 +3048,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         let commit_reports = self.commit_reports.as_mut();
         let pulled_reports = self.pulled_reports.as_mut();
         let pull_ticks = !self.in_import.is_empty() || self.catch_up.as_ref().is_some_and(|c| c.sched.is_some());
+        let view_report_due = self.view_reports.is_collecting();
+        let view_report_at = self
+            .view_reports
+            .next_round_at()
+            .map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
 
         tokio::select! {
             batch = async {
@@ -3023,6 +3068,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.drain_pulled_imports(&mut events, Some(batch)).await;
                     self.loop_spend.note("pulled_report", at);
                 }
+            }
+            () = tokio::time::sleep_until(view_report_at), if view_report_due => {
+                self.view_report_round();
             }
             () = tokio::time::sleep(PULL_TICK), if pull_ticks => {
                 // A pipelined pull's deadlines and stall watchdog are looked
@@ -3952,6 +4000,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if verified {
                     debug!(target: "n42.h2.node", %peer, index, "validator announced for direct votes");
                     self.direct_votes.learn(index, peer);
+                    // A verified hello proves the peer holds a validator's
+                    // key: a member for V14-1 serving.
+                    self.view_reports.add_member(peer);
                 } else {
                     debug!(target: "n42.h2.node", %peer, index, "vote hello did not verify; ignored");
                 }
@@ -3972,6 +4023,16 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             TransportEvent::DialFailed { reason, .. } => {
                 warn!(target: "n42.h2.node", reason, "dial failed");
+            }
+            TransportEvent::ViewReportRequest { peer, nonce, channel } => {
+                // No report: the channel drops and the peer sees a no-reply.
+                match self.view_reports.answer(&mut self.engine, &peer, nonce, std::time::Instant::now()) {
+                    Ok(body) => self.transport.respond_view_report(channel, body),
+                    Err(why) => debug!(target: "n42.h2.node", %peer, ?why, "view report request: no reply"),
+                }
+            }
+            TransportEvent::ViewReportFetched { peer, nonce, reply } => {
+                let _ = self.view_reports.on_reply(&mut self.engine, peer, nonce, reply);
             }
             _ => {}
         }

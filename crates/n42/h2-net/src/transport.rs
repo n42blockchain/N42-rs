@@ -505,6 +505,27 @@ pub enum TransportEvent {
         /// The decoded vote.
         inner: Box<TransportEvent>,
     },
+    /// A peer asked for this node's signed view report (v1.4 V14-1). Answer
+    /// with [`H2V4Transport::respond_view_report`], or drop the channel for
+    /// no reply (a non-member, a peer over its rate, the E < S silence).
+    ViewReportRequest {
+        /// Who asked.
+        peer: PeerId,
+        /// The round's nonce.
+        nonce: B256,
+        /// Where the answer goes.
+        channel: crate::view_report::ViewReportChannel,
+    },
+    /// A view report this node asked for: the body, unchecked, or why there
+    /// is none (a no-reply: not negotiated, reset, timed out, non-zero code).
+    ViewReportFetched {
+        /// Who was asked.
+        peer: PeerId,
+        /// The nonce asked with.
+        nonce: B256,
+        /// The body or the reason.
+        reply: Result<Vec<u8>, String>,
+    },
     /// An outbound dial failed. Surfaced rather than swallowed: when a node
     /// sits there reporting nothing, the operator needs to know whether it is
     /// connected and idle or never connected at all.
@@ -565,6 +586,8 @@ pub(crate) struct H2Behaviour {
     /// [`crate::rpc::VOTE_PROTOCOL`]. Used only when a node sends on it
     /// (`N42_VOTE_TRANSPORT`); a peer without it fails the request.
     votes: crate::rpc::VoteBehaviour,
+    /// v1.4 V14-1: signed view reports for a journal-less member's floor.
+    view_reports: crate::view_report::ViewReportBehaviour,
     /// A cap on inbound connections ([`max_inbound_connections`]): peers are
     /// free to make, and each one may hold serve slots and gossip bodies
     /// (audit 2026-10 B-3).
@@ -662,6 +685,8 @@ pub(crate) struct TransportCore {
     v11: crate::sync_v11::peers::V11State,
     /// Profile 1's validate-then-forward rules, when the chain is profile 1.
     profile1: Option<crate::validate::Profile1Gossip>,
+    /// v1.4 V14-1: the view-report nonces in flight.
+    view_reports: crate::view_report::ViewReportState,
 }
 
 impl TransportCore {
@@ -697,6 +722,7 @@ impl TransportCore {
                 identify_addrs_private(),
             )),
             votes: crate::rpc::vote_behaviour(),
+            view_reports: crate::view_report::view_report_behaviour(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(max_inbound_connections()))
@@ -831,6 +857,7 @@ impl TransportCore {
                 config.sync_v11_client.unwrap_or_else(crate::sync_v11::peers::client_enabled),
             ),
             profile1: config.profile1,
+            view_reports: crate::view_report::ViewReportState::default(),
         })
     }
 
@@ -1216,6 +1243,46 @@ impl TransportCore {
     /// Sends a direct vote (or hello) to `peer`; fire and forget.
     pub fn send_vote(&mut self, peer: PeerId, request: crate::rpc::VoteRequest) {
         let _ = self.swarm.behaviour_mut().votes.send_request(&peer, request);
+    }
+
+    /// Asks `peer` for its signed view report over `nonce` (v1.4 V14-1).
+    pub fn request_view_report(&mut self, peer: PeerId, nonce: B256) {
+        let id = self.swarm.behaviour_mut().view_reports.send_request(&peer, nonce);
+        self.view_reports.requests.insert(id, nonce);
+    }
+
+    /// Answers a [`TransportEvent::ViewReportRequest`].
+    pub fn respond_view_report(&mut self, channel: crate::view_report::ViewReportChannel, body: Vec<u8>) {
+        let _ = self.swarm.behaviour_mut().view_reports.send_response(channel.0, body);
+    }
+
+    /// The configured fleet members' peer ids.
+    pub fn fleet_peer_ids(&self) -> Vec<PeerId> {
+        self.fleet.iter().map(|(peer, _)| *peer).collect()
+    }
+
+    /// A view-report event: every request goes up (whom to answer is the
+    /// node's), a reply or a failure goes up as
+    /// [`TransportEvent::ViewReportFetched`].
+    fn on_view_report(&mut self, event: request_response::Event<B256, Vec<u8>>) -> Option<TransportEvent> {
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request { request, channel, .. } => Some(TransportEvent::ViewReportRequest {
+                    peer,
+                    nonce: request,
+                    channel: crate::view_report::ViewReportChannel(channel),
+                }),
+                request_response::Message::Response { request_id, response } => {
+                    let nonce = self.view_reports.requests.remove(&request_id)?;
+                    Some(TransportEvent::ViewReportFetched { peer, nonce, reply: Ok(response) })
+                }
+            },
+            request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
+                let nonce = self.view_reports.requests.remove(&request_id)?;
+                Some(TransportEvent::ViewReportFetched { peer, nonce, reply: Err(error.to_string()) })
+            }
+            request_response::Event::ResponseSent { .. } | request_response::Event::InboundFailure { .. } => None,
+        }
     }
 
     /// What a request on the vote protocol is, as a transport event.
@@ -1639,6 +1706,11 @@ impl TransportCore {
                     tracing::debug!(target: "n42.h2.net", %peer, %error, "direct vote not delivered");
                 }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Votes(_)) => {}
+                SwarmEvent::Behaviour(H2BehaviourEvent::ViewReports(event)) => {
+                    if let Some(event) = self.on_view_report(event) {
+                        return Some(event);
+                    }
+                }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Status(
                     request_response::Event::Message { peer, message, .. },
                 )) => {
@@ -1934,6 +2006,8 @@ pub struct H2V4Transport {
     commit_qc_peers: crate::sync_v11::peers::CommitQcPeers,
     /// Profile 1: the commit view the transport judges staleness by.
     commit_view: Option<crate::validate::CommitViewHint>,
+    /// The configured fleet members' peer ids (static).
+    fleet_peers: Vec<PeerId>,
 }
 
 enum Inner {
@@ -1958,6 +2032,7 @@ impl H2V4Transport {
             local_peer_id: *core.local_peer_id(),
             commit_qc_peers: core.v11.commit_qc_peers(),
             commit_view,
+            fleet_peers: core.fleet_peer_ids(),
             inner: Inner::Inline(Box::new(core)),
         })
     }
@@ -1978,6 +2053,7 @@ impl H2V4Transport {
             local_peer_id: *core.local_peer_id(),
             commit_qc_peers: core.v11.commit_qc_peers(),
             commit_view,
+            fleet_peers: core.fleet_peer_ids(),
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
     }
@@ -2090,6 +2166,29 @@ impl H2V4Transport {
         match &self.inner {
             Inner::Inline(core) => core.connected_peer_ids(),
             Inner::OffLoop(off) => off.shared().connected_peer_ids(),
+        }
+    }
+
+    /// The configured fleet members' peer ids (`bootstrap_peers` with a
+    /// `/p2p/` part): the peers a validator answers view reports for.
+    pub fn fleet_peer_ids(&self) -> &[PeerId] {
+        &self.fleet_peers
+    }
+
+    /// Asks `peer` for its signed view report over `nonce` (v1.4 V14-1);
+    /// the answer arrives as [`TransportEvent::ViewReportFetched`].
+    pub fn request_view_report(&mut self, peer: PeerId, nonce: B256) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.request_view_report(peer, nonce),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RequestViewReport(peer, nonce)),
+        }
+    }
+
+    /// Answers a [`TransportEvent::ViewReportRequest`] with a report body.
+    pub fn respond_view_report(&mut self, channel: crate::view_report::ViewReportChannel, body: Vec<u8>) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.respond_view_report(channel, body),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RespondViewReport(channel, body)),
         }
     }
 

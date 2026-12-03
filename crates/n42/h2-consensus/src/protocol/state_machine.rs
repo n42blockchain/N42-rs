@@ -8103,3 +8103,7 @@ mod am43_tests;
 #[cfg(test)]
 #[path = "state_machine_am42_tests.rs"]
 mod am42_tests;
+
+#[cfg(test)]
+#[path = "state_machine_v14_1_tests.rs"]
+mod v14_1_tests;

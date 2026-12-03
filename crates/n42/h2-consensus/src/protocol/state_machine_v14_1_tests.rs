@@ -1,0 +1,384 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! v1.4 V14-1 (`docs/V14_SPEC_DRAFT.md`): the entry-certificate journal,
+//! the start rule (E against S, the E < S silence), the weak-sync join's JC,
+//! the maximal-enter responder and enter()/VAT on the engine's own rules.
+
+use std::sync::{Arc, Mutex};
+
+use super::profile1_tests::{engine, key, outputs, timeout, Keys};
+use super::*;
+use crate::protocol::quorum::{verify_jc_with_profile, TimeoutCollector};
+use crate::{ValidatorInfo, VoteRules};
+use alloy_primitives::Address;
+use n42_h2_primitives::consensus::{EntryCertificate, JoinCertificate, TimeoutCertificate};
+use serde_json::Value;
+
+/// One journal operation, in the order the engine asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Op {
+    /// A view entry without a certificate.
+    View(u64),
+    /// A view entry with its certificate: (view, kind, cert view).
+    Entry(u64, &'static str, u64),
+    Vote(u64),
+    CommitVote(u64),
+    Timeout(u64),
+}
+
+/// A vote log that records every operation, and can fail entry writes.
+#[derive(Debug, Default)]
+struct EntryLog {
+    ops: Mutex<Vec<Op>>,
+    fail_entries: std::sync::atomic::AtomicBool,
+}
+
+impl EntryLog {
+    fn ops(&self) -> Vec<Op> {
+        self.ops.lock().expect("ops").clone()
+    }
+}
+
+impl VoteLogWriter for EntryLog {
+    fn record_vote(&self, view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.ops.lock().expect("ops").push(Op::Vote(view));
+        Ok(())
+    }
+
+    fn record_commit_vote(&self, view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.ops.lock().expect("ops").push(Op::CommitVote(view));
+        Ok(())
+    }
+
+    fn record_timeout(&self, view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.ops.lock().expect("ops").push(Op::Timeout(view));
+        Ok(())
+    }
+
+    fn record_view(&self, view: u64) -> ConsensusResult<()> {
+        self.ops.lock().expect("ops").push(Op::View(view));
+        Ok(())
+    }
+
+    fn record_view_entry(&self, view: u64, entry: &EntryCertificate) -> ConsensusResult<()> {
+        if self.fail_entries.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ConsensusError::VoteLogFsync("disk full".into()));
+        }
+        self.ops.lock().expect("ops").push(Op::Entry(view, entry.kind_name(), entry.view()));
+        Ok(())
+    }
+}
+
+/// [`engine`] (four validators, H2-v4, Profile-1 rules) with an [`EntryLog`].
+fn engine_with_log(me: u32) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>, Arc<EntryLog>) {
+    let (mut e, sks, vs, rx) = engine(me, true, VoteRules::PROFILE1);
+    let log = Arc::new(EntryLog::default());
+    e.vote_log = log.clone();
+    (e, sks, vs, rx, log)
+}
+
+/// A TC of `view` signed by `signers`, HighQC genesis.
+fn tc_by(e: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, view: u64, signers: &[u32]) -> TimeoutCertificate {
+    let message = e.signing_profile.timeout_message(view);
+    let mut collector = TimeoutCollector::new(view, vs.len());
+    for &i in signers {
+        collector
+            .add_timeout(i, e.signing_profile.sign(&sks[i as usize], &message), QuorumCertificate::genesis())
+            .expect("a timeout");
+    }
+    collector.build_tc_with_profile(vs, e.signing_profile).expect("a TC")
+}
+
+fn new_views(out: &[EngineOutput]) -> usize {
+    out.iter().filter(|o| matches!(o, EngineOutput::BroadcastMessage(ConsensusMessage::NewView(_)))).count()
+}
+
+/// A recovered engine that signed up to `signed` (vote record), resuming
+/// at `view`, with an [`EntryLog`].
+fn recovered(me: u32, view: u64, signed: u64) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>, Arc<EntryLog>) {
+    let sks: Keys = (0..4).map(|i| key(0x90 + i as u8)).collect();
+    let infos: Vec<_> = sks
+        .iter()
+        .enumerate()
+        .map(|(i, sk)| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: sk.public_key(), p2p_peer_id: None })
+        .collect();
+    let vs = ValidatorSet::new(&infos, 1);
+    let (tx, rx) = mpsc::channel(1024);
+    let log = Arc::new(EntryLog::default());
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        me,
+        sks[me as usize].clone(),
+        EpochManager::new(vs.clone()),
+        60_000,
+        120_000,
+        tx,
+        view,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        signed,
+        signed,
+        log.clone(),
+    );
+    e.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) });
+    e.set_vote_rules(VoteRules::PROFILE1);
+    (e, sks, vs, rx, log)
+}
+
+/// A TC formed from a timeout quorum is journalled with the view it enters,
+/// and the leader's NewView goes out only after that write.
+#[test]
+fn a_formed_tc_is_journalled_before_the_new_view() {
+    // Leader of view 6 at tenure 1 (four validators).
+    let (probe, ..) = engine(0, true, VoteRules::TODAY);
+    let me = probe.leader_index_for_view(6);
+    let (mut e, sks, _vs, mut rx, log) = engine_with_log(me);
+    for sender in (0..4u32).filter(|s| *s != me).take(3) {
+        let _ = e.process_event(timeout(&e, &sks, 5, sender, QuorumCertificate::genesis()));
+    }
+    assert_eq!(e.current_view(), 6);
+    assert!(log.ops().contains(&Op::Entry(6, "TC", 5)), "{:?}", log.ops());
+    assert_eq!(new_views(&outputs(&mut rx)), 1);
+    assert_eq!(e.journalled_enter(), 6);
+    assert!(!e.view_report_silenced());
+}
+
+/// Gate 1, write before NewView: the entry write fails, so the view is not
+/// entered and no NewView is sent; once it succeeds the NewView goes out.
+#[test]
+fn no_new_view_without_the_entry_write() {
+    let (probe, ..) = engine(0, true, VoteRules::TODAY);
+    let me = probe.leader_index_for_view(6);
+    let (mut e, sks, vs, mut rx, log) = engine_with_log(me);
+    log.fail_entries.store(true, std::sync::atomic::Ordering::Relaxed);
+    let tc = tc_by(&e, &sks, &vs, 5, &(0..4u32).filter(|s| *s != me).collect::<Vec<_>>());
+    let _ = e.adopt_embedded_tc(&tc);
+    assert_eq!(e.current_view(), 1, "not entered without the write");
+    assert_eq!(new_views(&outputs(&mut rx)), 0);
+    // A TC adopted from a piggyback is a follower path: no NewView. Form one
+    // locally instead, with the write now succeeding.
+    log.fail_entries.store(false, std::sync::atomic::Ordering::Relaxed);
+    for sender in (0..4u32).filter(|s| *s != me).take(3) {
+        let _ = e.process_event(timeout(&e, &sks, 5, sender, QuorumCertificate::genesis()));
+    }
+    assert_eq!(e.current_view(), 6);
+    assert_eq!(new_views(&outputs(&mut rx)), 1, "the NewView once the TC is journalled");
+}
+
+/// The weak-sync join forms the JC of the f + 1 Timeouts it joined on,
+/// journals it with the view before the E7a Timeout record, and the JC
+/// verifies and enters the joined view.
+#[test]
+fn the_weak_sync_join_journals_its_jc_before_the_timeout() {
+    let (mut e, sks, vs, _rx, log) = engine_with_log(0);
+    let _ = e.process_event(timeout(&e, &sks, 4, 1, QuorumCertificate::genesis()));
+    assert_eq!(e.current_view(), 1, "f reports move nothing");
+    let _ = e.process_event(timeout(&e, &sks, 3, 2, QuorumCertificate::genesis()));
+    assert_eq!(e.current_view(), 3, "joined the (f+1)-th highest view");
+    let ops = log.ops();
+    let entry = ops.iter().position(|op| *op == Op::Entry(3, "JC", 2)).expect("the JC journalled");
+    let timeout_at = ops.iter().position(|op| *op == Op::Timeout(3)).expect("the Timeout of view 3");
+    assert!(entry < timeout_at, "JC before the Timeout record: {ops:?}");
+    let Some(EntryCertificate::Jc(jc)) = e.journalled_entry().cloned() else { panic!("a JC") };
+    assert_eq!(jc.entries, vec![(1, 4), (2, 3)]);
+    assert_eq!(jc.min_view(), 3);
+    verify_jc_with_profile(&jc, &vs, e.signing_profile).expect("the JC verifies");
+    assert_eq!(e.journalled_enter(), 3);
+    assert!(!e.view_report_silenced(), "E = 3 >= S = 3");
+}
+
+/// A JC with a swapped view (one signer's Timeout claimed at another view)
+/// does not verify.
+#[test]
+fn a_jc_with_a_wrong_view_does_not_verify() {
+    let (mut e, sks, vs, _rx, _log) = engine_with_log(0);
+    let _ = e.process_event(timeout(&e, &sks, 4, 1, QuorumCertificate::genesis()));
+    let _ = e.process_event(timeout(&e, &sks, 3, 2, QuorumCertificate::genesis()));
+    let Some(EntryCertificate::Jc(jc)) = e.journalled_entry().cloned() else { panic!("a JC") };
+    let forged = JoinCertificate::new(vec![(1, 3), (2, 3)], jc.aggregate_signature.clone());
+    assert!(verify_jc_with_profile(&forged, &vs, e.signing_profile).is_err());
+    let short = JoinCertificate::new(vec![(1, 4)], jc.aggregate_signature);
+    assert!(verify_jc_with_profile(&short, &vs, e.signing_profile).is_err(), "f entries");
+}
+
+/// The named start-rule test: a node started with E < S (a v1.3 journal:
+/// signed up to 10, no entry record) keeps signing but sends no reply to a
+/// view request; after its next entry by a journalled certificate with
+/// enter >= S it answers.
+#[test]
+fn e_below_s_is_silent_until_an_entry_reaches_s() {
+    let (mut e, sks, vs, _rx, log) = recovered(0, 10, 10);
+    e.restore_entry_certificates(Vec::new());
+    assert_eq!((e.journalled_enter(), e.highest_signed_view()), (1, 10));
+    assert!(e.view_report_silenced());
+    assert!(e.view_report_certificate().is_none(), "no reply at all");
+    // Still signing by the vote record: it times out view 10.
+    e.on_timeout().expect("the timer");
+    assert!(log.ops().contains(&Op::Timeout(10)), "{:?}", log.ops());
+    assert!(e.view_report_certificate().is_none());
+    // Entered 11 by TC(10): E = 11 >= S = 10.
+    let tc = tc_by(&e, &sks, &vs, 10, &[1, 2, 3]);
+    assert!(e.adopt_embedded_tc(&tc).expect("adopted"));
+    assert!(log.ops().contains(&Op::Entry(11, "TC", 10)));
+    assert!(!e.view_report_silenced());
+    let (cert, v_m) = e.view_report_certificate().expect("answers now");
+    assert!(matches!(cert, EntryCertificate::Tc(ref t) if t.view == 10));
+    assert_eq!(v_m, 11);
+}
+
+/// A journalled certificate restored at start that enters the highest
+/// signed view: consistent, answers at once.
+#[test]
+fn e_at_or_above_s_answers_at_start() {
+    let (mut e, sks, vs, _rx, _log) = recovered(0, 11, 10);
+    let tc = tc_by(&e, &sks, &vs, 10, &[1, 2, 3]);
+    e.restore_entry_certificates(vec![EntryCertificate::Tc(tc)]);
+    assert_eq!(e.journalled_enter(), 11);
+    assert!(!e.view_report_silenced());
+    assert!(e.view_report_certificate().is_some());
+}
+
+/// The journalled value never goes down: a certificate ranking below the
+/// journalled one is not written (the view alone is).
+#[test]
+fn the_journal_keeps_the_maximal_enter() {
+    let (mut e, sks, vs, _rx, log) = recovered(0, 16, 15);
+    e.set_leader_tenure(8);
+    e.set_rotate_on_timeout(Some(0), 200);
+    let tc9 = tc_by(&e, &sks, &vs, 9, &[1, 2, 3]);
+    e.restore_entry_certificates(vec![EntryCertificate::Tc(tc9)]);
+    assert_eq!(e.journalled_enter(), 16);
+    // QC(9) enters 10 < 16: not journalled over TC(9).
+    let qc9 = super::profile1_tests::prepare_qc(&e, &sks, &vs, 9, B256::repeat_byte(9));
+    e.journal_view_entry(17, Some(EntryCertificate::Qc(qc9))).expect("written");
+    assert_eq!(log.ops().last(), Some(&Op::View(17)));
+    assert!(matches!(e.journalled_entry(), Some(EntryCertificate::Tc(t)) if t.view == 9));
+    // Restoring a lower one never lowers it either.
+    let qc12 = super::profile1_tests::prepare_qc(&e, &sks, &vs, 12, B256::repeat_byte(12));
+    e.restore_entry_certificates(vec![EntryCertificate::Qc(qc12)]);
+    assert_eq!(e.journalled_enter(), 16);
+}
+
+/// The responder reports the maximal enter(), not the highest view (the
+/// tenure counterexample), and never reports lower later.
+#[test]
+fn the_responder_reports_the_maximal_enter() {
+    let (mut e, sks, vs, _rx, _log) = recovered(0, 16, 0);
+    e.set_leader_tenure(8);
+    e.set_rotate_on_timeout(Some(0), 200);
+    let tc9 = tc_by(&e, &sks, &vs, 9, &[1, 2, 3]);
+    let qc9 = super::profile1_tests::prepare_qc(&e, &sks, &vs, 9, B256::repeat_byte(9));
+    e.round_state.update_locked_qc(&qc9);
+    e.restore_entry_certificates(vec![EntryCertificate::Tc(tc9)]);
+    let (cert, v_m) = e.view_report_certificate().expect("a report");
+    assert!(matches!(cert, EntryCertificate::Tc(ref t) if t.view == 9), "TC(9) enters 16, QC(9) only 10");
+    assert_eq!(v_m, 16);
+    // Whatever leaves the held set later, the report does not go down.
+    e.forget_journalled_entry();
+    let (cert, _) = e.view_report_certificate().expect("a report");
+    assert!(matches!(cert, EntryCertificate::Tc(ref t) if t.view == 9), "not the lock QC(9)");
+}
+
+const VECTORS: &str = include_str!("../../../h2-wire/testdata/v14_draft_vectors.json");
+
+fn dummy_cert(e: &ConsensusEngine, kind: u64, view: u64) -> EntryCertificate {
+    let sig = key(1).sign(b"x");
+    match kind {
+        1 | 2 => EntryCertificate::Qc(QuorumCertificate { view, block_hash: B256::ZERO, aggregate_signature: sig, signers: Default::default() }),
+        3 => EntryCertificate::Tc(TimeoutCertificate { view, aggregate_signature: sig, signers: Default::default(), high_qc: QuorumCertificate::genesis() }),
+        _ => {
+            let _ = e;
+            EntryCertificate::Jc(JoinCertificate::new(vec![(0, view + 1), (1, view + 1)], sig))
+        }
+    }
+}
+
+/// The three responder cases of the tenure-8 vectors through the engine's
+/// own VAT: the chosen certificate, its enter() and v_m.
+#[test]
+fn responder_cases_of_the_vectors() {
+    let doc: Value = serde_json::from_str(VECTORS).expect("vectors");
+    let t8 = &doc["item1_view_report_tenure8"];
+    let (mut e, ..) = engine(0, true, VoteRules::PROFILE1);
+    e.set_leader_tenure(t8["leader_tenure"].as_u64().expect("tenure"));
+    e.set_rotate_on_timeout(t8["rotate_on_timeout_view"].as_u64(), t8["epoch_length"].as_u64().expect("epoch"));
+    let cases = t8["responder"].as_array().expect("cases");
+    assert_eq!(cases.len(), 3);
+    for case in cases {
+        let name = case["case"].as_str().expect("name");
+        let held: Vec<EntryCertificate> = case["held"]
+            .as_array()
+            .expect("held")
+            .iter()
+            .map(|h| {
+                let cert = dummy_cert(&e, h["cert_kind"].as_u64().expect("kind"), h["view"].as_u64().expect("view"));
+                assert_eq!(Some(cert.enter(|t| e.view_after_tc(t))), h["enter"].as_u64(), "{name}: enter");
+                cert
+            })
+            .collect();
+        let best = EntryCertificate::maximal(&held, |t| e.view_after_tc(t)).expect("one");
+        let chosen = &case["chosen"];
+        let kind = chosen["cert_kind"].as_u64().expect("kind");
+        assert_eq!(best.view(), chosen["view"].as_u64().expect("view"), "{name}");
+        assert_eq!(best.kind_rank(), match kind { 1 | 2 => 0, 3 => 1, _ => 2 }, "{name}");
+        let current = case["current_view"].as_u64().expect("current");
+        let v_m = current.min(best.enter(|t| e.view_after_tc(t)));
+        if let Some(expected) = case["report"]["result"]["enter"].as_u64() {
+            assert_eq!(best.enter(|t| e.view_after_tc(t)), expected, "{name}");
+        }
+        assert!(v_m <= best.enter(|t| e.view_after_tc(t)), "{name}: check 5 holds for the own report");
+    }
+}
+
+/// enter() of a TC follows the engine's VAT over the vectors' tables:
+/// the sync standard's tuples (rotation on) and the tenure-8 epoch-200 table.
+#[test]
+fn tc_enter_is_the_engines_vat_over_the_vector_tables() {
+    let doc: Value = serde_json::from_str(VECTORS).expect("vectors");
+    let vat = &doc["view_after_timeout"];
+    let (mut e, ..) = engine(0, true, VoteRules::PROFILE1);
+    let mut checked = 0;
+    for row in vat["standard_10_4"].as_array().expect("rows") {
+        let r: Vec<u64> = row.as_array().expect("row").iter().map(|v| v.as_u64().unwrap_or(u64::from(v.as_bool() == Some(true)))).collect();
+        let (t, tenure, epoch, rotate, expected) = (r[0], r[1], r[2], r[3] == 1, r[4]);
+        if t == 0 {
+            continue; // a TC of view 0 is refused; enter() is never evaluated there
+        }
+        e.set_leader_tenure(tenure);
+        e.set_rotate_on_timeout(rotate.then_some(0), epoch);
+        let tc = dummy_cert(&e, 3, t);
+        assert_eq!(tc.enter(|v| e.view_after_tc(v)), expected, "VAT({t}, T={tenure}, E={epoch}, rotate={rotate})");
+        checked += 1;
+    }
+    e.set_leader_tenure(8);
+    e.set_rotate_on_timeout(Some(0), 200);
+    for row in vat["tenure8_epoch200"].as_array().expect("rows") {
+        let (t, expected) = (row[0].as_u64().expect("t"), row[1].as_u64().expect("vat"));
+        assert_eq!(dummy_cert(&e, 3, t).enter(|v| e.view_after_tc(v)), expected, "VAT({t})");
+        checked += 1;
+    }
+    e.set_leader_tenure(1);
+    for row in vat["tenure1"].as_array().expect("rows") {
+        let (t, expected) = (row[0].as_u64().expect("t"), row[1].as_u64().expect("vat"));
+        assert_eq!(dummy_cert(&e, 3, t).enter(|v| e.view_after_tc(v)), expected);
+        checked += 1;
+    }
+    assert!(checked >= 70, "{checked}");
+    // QC and JC enter c + 1 and min(view_i) whatever the tenure.
+    e.set_leader_tenure(8);
+    assert_eq!(dummy_cert(&e, 1, 41).enter(|v| e.view_after_tc(v)), 42);
+    assert_eq!(dummy_cert(&e, 4, 42).enter(|v| e.view_after_tc(v)), 43);
+}
+
+/// A view entered by a QC jump journals the QC with the view (the lock may
+/// lag it under AM35, so the lock alone does not cover the entry).
+#[test]
+fn a_qc_jump_journals_the_qc() {
+    let (mut e, sks, vs, _rx, log) = engine_with_log(0);
+    let qc4 = super::profile1_tests::prepare_qc(&e, &sks, &vs, 4, B256::repeat_byte(4));
+    let _ = super::profile1_tests::propose(&mut e, &sks, 5, B256::repeat_byte(5), qc4);
+    assert_eq!(e.current_view(), 5);
+    assert!(log.ops().contains(&Op::Entry(5, "QC", 4)), "{:?}", log.ops());
+    assert_eq!(e.journalled_enter(), 5);
+}

@@ -126,6 +126,12 @@ impl ConsensusEngine {
         }
     }
 
+    /// Test hook: drops the journalled certificate from memory.
+    #[cfg(test)]
+    pub(super) fn forget_journalled_entry(&mut self) {
+        self.entry.journalled = None;
+    }
+
     /// The maximal journalled certificate.
     pub const fn journalled_entry(&self) -> Option<&EntryCertificate> {
         self.entry.journalled.as_ref()

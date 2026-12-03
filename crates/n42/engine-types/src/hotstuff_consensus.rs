@@ -332,6 +332,50 @@ impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
 }
 
 /// gov5's receipts root and the logs bloom, from what execution produced.
+/// The `N42_DEFERRED_MISMATCH` log lines for a block whose carried deferred
+/// execution fields differ from this node's own: one line per differing
+/// field, `carried` being the header's value and `own` this node's.
+#[allow(clippy::too_many_arguments)]
+pub fn deferred_mismatch_lines(
+    number: u64,
+    hash: B256,
+    parent_number: u64,
+    parent_hash: B256,
+    carried: &crate::executed_fields::ExecutedFields,
+    own: &crate::executed_fields::ExecutedFields,
+    coinbase: Address,
+    leader_index: Option<u64>,
+    view: Option<u64>,
+) -> Vec<String> {
+    let opt = |v: Option<u64>| v.map_or_else(|| "unknown".to_string(), |v| v.to_string());
+    let mut fields: Vec<(&str, String, String)> = Vec::new();
+    if carried.state_root != own.state_root {
+        fields.push(("state_root", format!("{:?}", carried.state_root), format!("{:?}", own.state_root)));
+    }
+    if carried.receipts_root != own.receipts_root {
+        fields.push(("receipts_root", format!("{:?}", carried.receipts_root), format!("{:?}", own.receipts_root)));
+    }
+    if carried.logs_bloom != own.logs_bloom {
+        fields.push(("logs_bloom", format!("{:?}", carried.logs_bloom), format!("{:?}", own.logs_bloom)));
+    }
+    if carried.gas_used != own.gas_used {
+        fields.push(("gas_used", carried.gas_used.to_string(), own.gas_used.to_string()));
+    }
+    if carried.requests_hash != own.requests_hash {
+        fields.push(("requests_hash", format!("{:?}", carried.requests_hash), format!("{:?}", own.requests_hash)));
+    }
+    fields
+        .into_iter()
+        .map(|(field, c, o)| {
+            format!(
+                "N42_DEFERRED_MISMATCH number={number} hash={hash:?} parent_number={parent_number} parent_hash={parent_hash:?} field={field} carried={c} own={o} coinbase={coinbase:?} leader_index={} view={}",
+                opt(leader_index),
+                opt(view)
+            )
+        })
+        .collect()
+}
+
 /// Why a header failed the deferred-execution check.
 #[derive(Debug, thiserror::Error)]
 pub enum DeferredExecutionError {
@@ -659,6 +703,21 @@ where
                 requests_hash_deferred(self.chain_spec.genesis()),
             );
             if got != expected {
+                // Cross-client divergence log: one ERROR line per differing
+                // field. Leader index and view are not known at this point.
+                for line in deferred_mismatch_lines(
+                    header.number,
+                    header.hash(),
+                    parent.number,
+                    parent.hash(),
+                    &got,
+                    &expected,
+                    header.beneficiary,
+                    None,
+                    None,
+                ) {
+                    tracing::error!("{}", line);
+                }
                 return Err(ConsensusError::Other(Arc::new(DeferredExecutionError::Mismatch {
                     parent: ancestor,
                     got: Box::new(got),
@@ -978,6 +1037,42 @@ impl<ChainSpec: Send + Sync> SignerManager for HotStuffConsensus<ChainSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_mismatch_line_per_differing_field() {
+        use crate::executed_fields::ExecutedFields;
+        use alloy_primitives::Bloom;
+        let own = ExecutedFields {
+            state_root: B256::repeat_byte(1),
+            receipts_root: B256::repeat_byte(2),
+            logs_bloom: Bloom::repeat_byte(3),
+            gas_used: 7,
+            requests_hash: B256::repeat_byte(4),
+        };
+        let (h, ph, cb) = (B256::repeat_byte(0xaa), B256::repeat_byte(0xbb), Address::repeat_byte(0xcc));
+        let lines = |c: &ExecutedFields, l, v| deferred_mismatch_lines(10, h, 9, ph, c, &own, cb, l, v);
+        assert!(lines(&own, None, None).is_empty());
+        let prefix = format!(
+            "N42_DEFERRED_MISMATCH number=10 hash={h:?} parent_number=9 parent_hash={ph:?} field="
+        );
+        let suffix = format!(" coinbase={cb:?} leader_index=unknown view=unknown");
+        let cases: [(&str, ExecutedFields, String, String); 5] = [
+            ("state_root", ExecutedFields { state_root: B256::repeat_byte(9), ..own }, format!("{:?}", B256::repeat_byte(9)), format!("{:?}", own.state_root)),
+            ("receipts_root", ExecutedFields { receipts_root: B256::repeat_byte(9), ..own }, format!("{:?}", B256::repeat_byte(9)), format!("{:?}", own.receipts_root)),
+            ("logs_bloom", ExecutedFields { logs_bloom: Bloom::repeat_byte(9), ..own }, format!("{:?}", Bloom::repeat_byte(9)), format!("{:?}", own.logs_bloom)),
+            ("gas_used", ExecutedFields { gas_used: 8, ..own }, "8".into(), "7".into()),
+            ("requests_hash", ExecutedFields { requests_hash: B256::repeat_byte(9), ..own }, format!("{:?}", B256::repeat_byte(9)), format!("{:?}", own.requests_hash)),
+        ];
+        for (name, carried, c, o) in cases {
+            let got = lines(&carried, None, None);
+            assert_eq!(got, vec![format!("{prefix}{name} carried={c} own={o}{suffix}")]);
+        }
+        // Two differing fields give two lines; known leader and view print.
+        let both = ExecutedFields { gas_used: 8, state_root: B256::ZERO, ..own };
+        let got = lines(&both, Some(2), Some(31));
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|l| l.ends_with(" leader_index=2 view=31")));
+    }
     // The tests write Ethereum headers; the node's header wraps them.
     use alloy_consensus::Header;
     type N42Sealed = SealedHeader<n42_header::N42Header>;

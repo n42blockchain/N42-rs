@@ -46,6 +46,25 @@ impl<P: Eq + Hash + Clone> PerPeerReplyLimit<P> {
         Self::new(VIEW_REPORT_REPLY_INTERVAL, members)
     }
 
+    /// Adds a member learned after start (a peer a verified vote hello
+    /// mapped to a validator), within [`MAX_TRACKED_PEERS`]. Returns whether
+    /// it is a member now.
+    pub fn add_member(&mut self, peer: P) -> bool {
+        if self.members.contains(&peer) {
+            return true;
+        }
+        if self.members.len() >= MAX_TRACKED_PEERS {
+            return false;
+        }
+        self.members.insert(peer);
+        true
+    }
+
+    /// Whether `peer` is a member.
+    pub fn is_member(&self, peer: &P) -> bool {
+        self.members.contains(peer)
+    }
+
     /// Whether `peer` may be answered at `now`; records the reply when it
     /// may. A non-member never is, and leaves no trace. Only `peer`'s own
     /// earlier replies count: no other peer's requests can refuse it.
@@ -101,7 +120,13 @@ mod tests {
 
     #[test]
     fn the_member_set_is_capped() {
-        let limit: PerPeerReplyLimit<usize> = PerPeerReplyLimit::for_members(0..10_000);
+        let mut limit: PerPeerReplyLimit<usize> = PerPeerReplyLimit::for_members(0..10_000);
         assert_eq!(limit.members.len(), MAX_TRACKED_PEERS);
+        assert!(!limit.add_member(20_000), "full: not added");
+        assert!(limit.add_member(1), "already a member");
+        let mut small = PerPeerReplyLimit::for_members([1usize]);
+        assert!(!small.admit(&2, Instant::now()));
+        assert!(small.add_member(2));
+        assert!(small.admit(&2, Instant::now()), "a member learned later is answered");
     }
 }

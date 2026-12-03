@@ -144,26 +144,25 @@ fn a_formed_tc_is_journalled_before_the_new_view() {
     assert!(!e.view_report_silenced());
 }
 
-/// Gate 1, write before NewView: the entry write fails, so the view is not
-/// entered and no NewView is sent; once it succeeds the NewView goes out.
+/// Gate 1, write before NewView: the leader forms TC(5) while its entry
+/// writes fail; the view is not entered and no NewView is sent. (With the
+/// write succeeding, `a_formed_tc_is_journalled_before_the_new_view`.)
 #[test]
 fn no_new_view_without_the_entry_write() {
     let (probe, ..) = engine(0, true, VoteRules::TODAY);
     let me = probe.leader_index_for_view(6);
     let (mut e, sks, vs, mut rx, log) = engine_with_log(me);
     log.fail_entries.store(true, std::sync::atomic::Ordering::Relaxed);
-    let tc = tc_by(&e, &sks, &vs, 5, &(0..4u32).filter(|s| *s != me).collect::<Vec<_>>());
-    let _ = e.adopt_embedded_tc(&tc);
-    assert_eq!(e.current_view(), 1, "not entered without the write");
-    assert_eq!(new_views(&outputs(&mut rx)), 0);
-    // A TC adopted from a piggyback is a follower path: no NewView. Form one
-    // locally instead, with the write now succeeding.
-    log.fail_entries.store(false, std::sync::atomic::Ordering::Relaxed);
     for sender in (0..4u32).filter(|s| *s != me).take(3) {
         let _ = e.process_event(timeout(&e, &sks, 5, sender, QuorumCertificate::genesis()));
     }
-    assert_eq!(e.current_view(), 6);
-    assert_eq!(new_views(&outputs(&mut rx)), 1, "the NewView once the TC is journalled");
+    assert_eq!(e.current_view(), 1, "not entered without the write");
+    assert_eq!(new_views(&outputs(&mut rx)), 0, "no NewView without the write");
+    assert!(!log.ops().iter().any(|op| matches!(op, Op::Entry(..))));
+    // A piggybacked TC is refused the same way.
+    let tc = tc_by(&e, &sks, &vs, 5, &(0..4u32).filter(|s| *s != me).collect::<Vec<_>>());
+    let _ = e.adopt_embedded_tc(&tc);
+    assert_eq!(e.current_view(), 1);
 }
 
 /// The weak-sync join forms the JC of the f + 1 Timeouts it joined on,

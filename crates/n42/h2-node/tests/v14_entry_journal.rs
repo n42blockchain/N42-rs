@@ -584,7 +584,7 @@ fn v13_pin_starts_on_a_v14_journal_and_a_reupgrade_is_a_first_upgrade() {
 }
 
 /// Upgrade v1.3 -> v1.4: a record written by the pin's writer (no entry
-/// extension) loads in v1.4 with every field and no entry certificate; a
+/// entry slots) loads in v1.4 with every field and no entry certificate; a
 /// node that signed is at E < S and silent, one that never signed is
 /// consistent; the first v1.4 entry write keeps the pin-readable prefix.
 #[test]
@@ -599,7 +599,7 @@ fn v14_starts_on_a_v13_pin_journal() {
     assert!(r.engine.journalled_entry().is_none());
     assert_eq!(r.e_s(), (1, 12));
     assert!(r.engine.view_report_silenced(), "first upgrade: no reply");
-    // Its first entry: v1.4 writes the extension; the pin still reads the
+    // Its first entry: v1.4 writes slot A; the pin still reads the
     // record in front of it unchanged.
     let tc13 = tc(&r.engine, &r.sks, &r.vs, 13, &[0, 1, 3]);
     assert!(r.engine.adopt_embedded_tc(&tc13).expect("adopt"));

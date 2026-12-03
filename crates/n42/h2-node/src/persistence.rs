@@ -473,7 +473,7 @@ impl EntrySlot {
         bincode::deserialize(&self.cert).ok()
     }
 
-    /// The signing domain of the certificate's QC (a TC's HighQC) from the
+    /// The signing domain of the certificate's QC (a TC's `HighQC`) from the
     /// trailer after it; [`QcDomain::Unknown`] when there is none (a slot
     /// written before the tag, a JC) or it does not decode: the safe
     /// reading, the domain is then found by verification.
@@ -1228,7 +1228,7 @@ mod entry_domain_tests {
             untagged.cert,
             "an unknown domain writes no trailer"
         );
-        let mut garbled = tagged.cert.clone();
+        let mut garbled = tagged.cert;
         garbled.truncate(garbled.len() - 3);
         assert_eq!(EntrySlot { seq: 1, cert: garbled }.domain(), QcDomain::Unknown, "a torn trailer reads Unknown");
 

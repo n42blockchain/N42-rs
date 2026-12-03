@@ -21,7 +21,7 @@
 //! datadir (no later round runs). A reply that fails a forged check (1, 3,
 //! 4) counts against the peer with the weight of one gossip Reject; this
 //! build keeps that as a per-peer penalty count (logged,
-//! [`ViewReports::penalty`]), since its GossipSub runs without peer scoring.
+//! [`ViewReports::penalty`]), since its `GossipSub` runs without peer scoring.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;

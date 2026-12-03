@@ -16,8 +16,9 @@
 //! result for the parent, `validate_block_pre_execution`), and the block's
 //! execution by `N42EvmConfig` on the vector's parent state over the
 //! profile-1 test genesis (its system contracts), then
-//! `validate_block_post_execution`. It asserts the verdicts recorded in
-//! [`IMPORT_ACCEPTS`] (the refuse vectors rs's import accepts).
+//! `validate_block_post_execution`. It asserts rs's verdict against each vector's `import`
+//! column (accept / refuse, no id: the vote/import split of the draft); a vector
+//! whose `import` is `open` is reported, not asserted.
 
 use crate::{hotstuff_consensus::HotStuffConsensus, n42_evm::N42EvmConfig};
 use alloy_eips::eip2718::Decodable2718 as _;
@@ -35,28 +36,6 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const VECTORS: &str = include_str!("../testdata/p1_includability_vectors.json");
-
-/// Refuse vectors (by the vote rule) that rs's import accepts, at this
-/// commit. Every other refuse vector is refused at import, and every accept
-/// vector imports.
-const IMPORT_ACCEPTS: &[&str] = &[
-    // Vote-only rules (the coordinator's ruling: import is the binding stage,
-    // decode and widths, tx type, slot 5 / verifiers, the rewards rule, the
-    // deferred fields and execution validity); gov5 accepts each at import.
-    "refuse_legacy_without_chain_id",
-    "refuse_block_gas_over_by_one",
-    "refuse_three_170m_transfers",
-    "refuse_sender_then_authority",
-    "refuse_sender_then_authority_next_nonce",
-    "refuse_self_sponsored_authorization_alone",
-    "refuse_delegated_sender",
-    "refuse_delegated_sender_second",
-    "refuse_balance_two_transactions_one_wei_short",
-    "refuse_fund_then_spend_partial",
-    "refuse_balance_sum_overflow",
-    // `refuse_balance_value_overflow` is refused since the evm2 up-front
-    // cost repair (an overflowing cost is an invalid transaction).
-];
 
 fn hex_bytes(value: &Value) -> Bytes {
     alloy_primitives::hex::decode(value.as_str().expect("a hex string")).expect("hex").into()
@@ -299,28 +278,30 @@ fn rs_import_verdict_on_every_p1_includability_vector() {
     // draft's "Seal and coinbase": not exercised); every other rule stands.
     let consensus = HotStuffConsensus::new(Arc::clone(&spec)).expect("the committee pool").without_header_signatures();
     let mut lines = Vec::new();
-    let mut accepted_refusals = Vec::new();
-    let mut refused_accepts = Vec::new();
+    let mut mismatches = Vec::new();
+    let (mut checked, mut open) = (0, 0);
     for vector in file["vectors"].as_array().expect("vectors") {
         let vector = &expanded(vector, &file["keys"]);
         let name = vector["name"].as_str().expect("name");
-        let vote_refuses = vector["expected"]["result"] == "refuse";
+        let vote = &vector["expected"]["result"];
+        let want = vector["import"]["result"].as_str().expect("every vector carries an import outcome");
         let verdict = import_verdict(vector, &spec, &consensus);
         lines.push(format!(
-            "{name}: vote {} | import {}",
-            if vote_refuses { format!("refuse {}", vector["expected"]["check"]) } else { "accept".into() },
+            "{name}: vote {vote} | import expected {want}, rs {}",
             verdict.as_ref().map_or_else(|err| format!("REFUSE {err}"), |()| "ACCEPT".into())
         ));
-        match (vote_refuses, verdict.is_ok()) {
-            (true, true) => accepted_refusals.push(name.to_owned()),
-            (false, false) => refused_accepts.push(name.to_owned()),
-            _ => {}
+        match want {
+            "open" => open += 1,
+            "accept" | "refuse" => {
+                checked += 1;
+                if verdict.is_ok() != (want == "accept") {
+                    mismatches.push(name.to_owned());
+                }
+            }
+            other => panic!("{name}: unknown import outcome {other}"),
         }
     }
     println!("{}", lines.join("\n"));
-    assert!(refused_accepts.is_empty(), "accept vectors rs's import refuses: {refused_accepts:?}");
-    let mut listed: Vec<&str> = IMPORT_ACCEPTS.to_vec();
-    listed.sort_unstable();
-    accepted_refusals.sort();
-    assert_eq!(accepted_refusals, listed, "refuse vectors rs's import accepts");
+    println!("import column: {checked} asserted, {open} open (reported)");
+    assert!(mismatches.is_empty(), "vectors whose import outcome rs does not match: {mismatches:?}");
 }

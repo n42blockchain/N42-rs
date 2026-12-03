@@ -411,6 +411,13 @@ Activation: none beyond the profile. A v1.4 binary serves and uses the protocol 
 it has no journal). Whether Profile 2 adopts it, with the epoch's set for check 2, is for the AM40 amendment. With
 fewer than 2f+1 v1.4 members reachable the operator floor stays necessary.
 
+**Runbook fact (n42-90, 2026-12-03; same in rs and gov5).** The requester never counts its own report (gov5
+`VerifyViewReport` refuses `r.Member == self`, `internal/consensus/hotstuff/view_report.go:348`, quorum at :442-444,
+gov5 main 84fb5baf; rs counts only other members). It needs 2f+1 distinct **other** members. At n = 4 (f = 1) that
+is 3 of the 3 others: a single silent or unreachable peer leaves the wiped node abstaining (Timeouts only) until an
+operator sets `--consensus.vote-floor`. At n = 7 (f = 2) it is 5 of the 6 others, so one silent peer is tolerated.
+A wiped restart on a four-member network therefore keeps the operator floor in its runbook step.
+
 **Rollout (amendment 2026-12-01).** V14-1 works only once at least 2f+1 **other** members run v1.4 (with the JC
 rules and their journal records): a v1.3 member does not answer, and a v1.4 member without the JC record can report
 a certificate whose `enter()` is below the view it signed in. On the 5-member testnet layout that is at least 4 of the 5 members upgraded before

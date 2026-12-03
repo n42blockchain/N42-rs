@@ -85,11 +85,11 @@ fn shared_keys() -> (Vec<BlsSecretKey>, ValidatorSet) {
     keys(4)
 }
 
-/// Members only, once a second: the asker is answered with a body its own
-/// check counts, not again inside the second, and again after it; a peer
-/// that is not a member gets no reply at all.
+/// Any peer, once a second: a member is answered with a body its own check
+/// counts, not again inside the second, and again after it; a stranger
+/// (not a member) is answered the same way.
 #[tokio::test]
-async fn a_member_is_answered_once_a_second_and_a_stranger_never() {
+async fn any_peer_is_answered_once_a_second() {
     let (keys, set) = shared_keys();
     let mut server = node_in(&keys, &set, 1, None).await;
     let mut asker = node_in(&keys, &set, 0, None).await;
@@ -105,16 +105,20 @@ async fn a_member_is_answered_once_a_second_and_a_stranger_never() {
     assert_eq!((counted.member, counted.cert_view, counted.enter), (1, 0, 1), "the genesis QC, enter 1");
     assert_eq!(ViewReport::decode(&body).expect("decode").cert_kind, CERT_KIND_VOTE_QC);
 
+    let nonce = B256::repeat_byte(0x34);
+    let body = ask(&mut stranger, &mut server, nonce).await.expect("a stranger is answered");
+    assert!(stranger.svc.engine.check_view_report(&body, nonce).is_ok());
+    assert!(!server.svc.view_reports().is_member(stranger.svc.transport.local_peer_id()));
+
     let again = ask(&mut asker, &mut server, B256::repeat_byte(0x32)).await;
-    assert!(again.is_err(), "inside the second: no reply ({again:?})");
+    assert!(again.is_err(), "member inside the second: no reply ({again:?})");
+    let again = ask(&mut stranger, &mut server, B256::repeat_byte(0x35)).await;
+    assert!(again.is_err(), "stranger inside the second: no reply ({again:?})");
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     let nonce = B256::repeat_byte(0x33);
     let body = ask(&mut asker, &mut server, nonce).await.expect("answered after the interval");
     assert!(asker.svc.engine.check_view_report(&body, nonce).is_ok());
-
-    let refused = ask(&mut stranger, &mut server, B256::repeat_byte(0x34)).await;
-    assert!(refused.is_err(), "a non-member gets no reply ({refused:?})");
-    assert!(!server.svc.view_reports().is_member(stranger.svc.transport.local_peer_id()));
+    assert!(ask(&mut stranger, &mut server, B256::repeat_byte(0x36)).await.is_ok(), "the stranger too");
 }
 
 /// The E < S silence on the wire: a member recovered with signatures up to

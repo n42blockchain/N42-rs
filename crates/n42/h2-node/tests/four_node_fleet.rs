@@ -257,12 +257,9 @@ async fn build_node_with_store(
     let driver = ExecutionDriver::new(MockExecutionLayer::new(), identity.genesis_hash);
     let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS);
     if store.is_some() {
-        // v1.4 V14-1: every member with a store serves view reports to the
-        // members whose vote hello verified (votes go both ways so the hello
-        // is sent); a journal-less one collects W0 from them.
-        service = service
-            .with_vote_transport(n42_h2_node::direct_votes::VoteTransport::Both)
-            .with_view_reports(true, journal_less);
+        // v1.4 V14-1: every member with a store serves view reports (to any
+        // peer, once a second each); a journal-less one collects W0 from them.
+        service = service.with_view_reports(true, journal_less);
     }
     if gov5_profile {
         service = service.with_gov5_h2_profile(seal_key);

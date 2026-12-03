@@ -8,11 +8,13 @@
 //!
 //! **Serving.** A request gets no reply at all (the channel is dropped, as
 //! a v1.3 member's would be) unless: this node serves (Profile 1), it is not
-//! under the E < S silence, and the asking peer is a member answered at most
-//! once a second (`PerPeerReplyLimit`: the configured fleet's peers plus any
-//! a verified vote hello mapped to a validator; no global limit, "Serve
-//! load"). The silence is looked at before the limiter, so a silenced node
-//! spends no member's turn.
+//! under the E < S silence, and the asking peer was not answered within the
+//! last second (`PerPeerReplyLimit`). Any peer is answered; members (the
+//! configured fleet's peers, the validator set's `p2p_peer_id`s and peers a
+//! verified vote hello maps to a validator) are always tracked, strangers in
+//! a bounded map that evicts its oldest entry, so a flood can neither evict
+//! nor starve a member. No global limit ("Serve load"). The silence is
+//! looked at before the limiter, so a silenced node spends no peer's turn.
 //!
 //! **Collecting.** Until a round completes the node keeps the v1.3
 //! behaviour (Timeouts only). The floor goes through
@@ -41,7 +43,7 @@ pub enum NoReply {
     /// The E < S silence: no journalled certificate enters the highest
     /// signed view.
     Silenced,
-    /// Not a member, or a member inside its one-second interval.
+    /// Answered within the last second.
     Limited,
     /// Nothing the engine can report (off H2-v4, or a certificate it cannot
     /// encode).
@@ -53,7 +55,7 @@ pub enum NoReply {
 pub struct ViewReports {
     /// Answer requests (a Profile-1 chain).
     serve: bool,
-    /// Members only, one reply per member per interval.
+    /// One reply per peer per interval; members never evicted.
     limit: PerPeerReplyLimit<PeerId>,
     /// Collecting W0 (a Profile-1 start without journal or floor).
     collecting: Option<Collecting>,
@@ -84,8 +86,9 @@ struct Collecting {
 }
 
 impl ViewReports {
-    /// Serves reports (Profile 1) to `members`, the peers of the configured
-    /// fleet; more are added by [`Self::add_member`].
+    /// Serves reports (Profile 1) to any peer; `members` (the configured
+    /// fleet's peers, the set's `p2p_peer_id`s) are never evicted from the
+    /// limiter; more are added by [`Self::add_member`].
     pub fn serve(&mut self, members: impl IntoIterator<Item = PeerId>) {
         self.serve = true;
         self.limit = PerPeerReplyLimit::for_members(members);
@@ -97,7 +100,7 @@ impl ViewReports {
         self.limit.add_member(peer)
     }
 
-    /// Whether `peer` is answered at all.
+    /// Whether `peer` is tracked as a member.
     pub fn is_member(&self, peer: &PeerId) -> bool {
         self.limit.is_member(peer)
     }

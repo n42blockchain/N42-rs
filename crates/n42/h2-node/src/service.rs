@@ -2824,15 +2824,26 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// v1.4 V14-1 (Profile 1 only): `serve` answers view-report requests
-    /// from members (the configured fleet's peers, plus any a verified vote
-    /// hello maps to a validator, or [`Self::add_view_report_member`]), at
-    /// most once a second each, never under the E < S silence; `collect` (a
+    /// from any peer at most once a second each, never under the E < S
+    /// silence; members (the configured fleet's peers, the set's
+    /// `p2p_peer_id`s, peers a verified vote hello maps to a validator, or
+    /// [`Self::add_view_report_member`]) are never evicted from the limiter; `collect` (a
     /// start with no journal and no operator floor) asks the peers in rounds
     /// until 2f + 1 counted replies of one round give N0, then sets the vote
     /// floor `VAT(N0)`. Until then the engine abstains (Timeouts only).
     pub fn with_view_reports(mut self, serve: bool, collect: bool) -> Self {
         if serve {
-            self.view_reports.serve(self.transport.fleet_peer_ids().iter().copied());
+            // Members: the configured fleet's peers and any peer id the
+            // validator set names (`p2p_peer_id`); hellos add more later.
+            let named: Vec<PeerId> = self
+                .engine
+                .epoch_manager()
+                .current_validator_set()
+                .validator_infos()
+                .iter()
+                .filter_map(|info| info.p2p_peer_id.as_deref()?.parse().ok())
+                .collect();
+            self.view_reports.serve(self.transport.fleet_peer_ids().iter().copied().chain(named));
         }
         if collect {
             self.view_reports.collect(&self.engine);
@@ -2840,8 +2851,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         self
     }
 
-    /// Answers view reports to `peer` as to a member (a static mesh whose
-    /// peer ids are known out of band).
+    /// Tracks `peer` as a member for view-report serving (a static mesh
+    /// whose peer ids are known out of band).
     pub fn add_view_report_member(&mut self, peer: PeerId) -> bool {
         self.view_reports.add_member(peer)
     }

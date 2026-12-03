@@ -798,7 +798,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let collect_w0 = profile1 && floor_start == n42_h2_node::FloorStart::Abstain;
         service = service.with_view_reports(profile1, collect_w0);
         if profile1 {
-            println!("view reports : served (V14-1){}", if collect_w0 { "; collecting N0 for the vote floor" } else { "" });
+            println!("view reports : served to any peer once a second (V14-1){}", if collect_w0 { "; collecting N0 for the vote floor" } else { "" });
         }
         if vote_rules.profile1 {
             service = service.with_vote_rules(vote_rules);

@@ -326,7 +326,7 @@ fn expanded(vector: &Value, keys: &Value) -> Value {
 #[test]
 fn p1_includability_vectors_against_the_direct_path_check() {
     let file: Value = serde_json::from_str(VECTORS).expect("the vector file");
-    assert_eq!(file["schema"], "n42-p1-includability-vectors-3");
+    assert_eq!(file["schema"], "n42-p1-includability-vectors-4");
     let chain = &file["chain"];
     let mut disagreements = Vec::new();
     let mut lines = Vec::new();
@@ -334,6 +334,12 @@ fn p1_includability_vectors_against_the_direct_path_check() {
         let vector = &expanded(vector, &file["keys"]);
         let name = vector["name"].as_str().expect("name");
         let expected = &vector["expected"];
+        // An open vector binds nothing: report it (`p1_open_vectors` in
+        // `n42-engine-types` runs it through rs's import).
+        if expected["result"] == "open" {
+            lines.push(format!("open  {name}: not asserted"));
+            continue;
+        }
         let acceptable: Option<Vec<&str>> = (expected["result"] == "refuse").then(|| match &expected["check"] {
             Value::Array(ids) => ids.iter().map(|id| id.as_str().expect("an id")).collect(),
             id => vec![id.as_str().expect("check")],

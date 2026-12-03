@@ -1,6 +1,6 @@
 # Profile-1 includability (pre-vote block check)
 
-**Status: DRAFT, rule content FINAL (n42-90, 2026-12-01); round 2 and round 3 rulings folded in.** The criterion, the
+**Status: DRAFT r4, rule content FINAL (n42-90, 2026-12-01); round 2, round 3 and round 4 rulings folded in.** The criterion, the
 parent-only balance, the sender-code rule, the authority rule, the calldata floor and the executed-vote gate
 (`vote_gate_executed`) are ruled by n42-90 after gov5's soundness analysis and n42-26's reproduction of gov5's five
 shapes. Round 2 (n42-90): O1 refuse; F3 pinned to EIP-7702's bounds; no-wrap arithmetic; the outcome binds and the
@@ -14,15 +14,18 @@ this blocks the testnet launch until all three move together.
 
 Base: n42-rs main `62b7df3b3` (round 1, branch `docs/p1-includability-draft`, merged as `7bc2caf0c`); round 2 on
 branch `docs/p1-includability-r2` (merged as main `8dc6fa2d4`); round 3 on the same branch (merged as main
-`fb9b7d70e`); round 3.1 on `docs/p1-includability-r3-1`. Pins (rounds 2 and 3): gov5 `9d2c521a` for today's
+`fb9b7d70e`); round 3.1 on `docs/p1-includability-r3-1`; round 4 on `docs/p1-includability-r4b`. Pins (rounds 2 and 3): gov5 `9d2c521a` for today's
 behaviour, n42-26 `1e35881`; gov5's fixes are cited at their branch heads (review log; the final rule at
 `a3e8882a`). All read with `git show <sha>:<path>`, never the checkout's HEAD; rs at the branch's base. Clients: gov5 (Go), n42-26 and n42-rs
 (Rust). Supersedes, for Profile 1, the includability list of `docs/PHASE_D_DEFERRED_EXECUTION.md` sections 2
 and 4 and the rule list in `crates/n42/engine-types/src/includability.rs`'s module docs.
 
+Round 4 (owner rulings): the vote/import split (section 2.1, normative); at import only the outcome binds, no id;
+every vector carries its expected import outcome; two recipient-balance saturation vectors are OPEN (section 9.7).
+
 Vectors: `crates/n42/engine-types/testdata/p1_includability_vectors.json`, schema
-`n42-p1-includability-vectors-3`, 169 vectors (36 accept, 133 refuse), sha256
-`d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac`, 3,216,780 bytes (section 16).
+`n42-p1-includability-vectors-4`, 171 vectors (36 accept, 133 refuse, 2 open), sha256
+`e8f60b12b54a06c5e65dbfb99de5b2ec95b4d6a31a9948c48a9f6ed4c9e972fa`, 3,239,587 bytes (section 16).
 
 Review log:
 - n42-90 rulings 2026-12-01, in three steps: provisional (criterion, parent-only balance, code, authorities,
@@ -85,6 +88,39 @@ transaction alone. AM19 (`docs/MIXED_PRODUCTION_STANDARD.md:855-863`) states the
   authorization tuple's signature recovers to.
 - **Parent state:** the post-state of the block's parent, as this node executed it (deferred execution: the
   header carries the parent's execution fields, which the vote gate also checks, AM19).
+
+### 2.1 Vote and import (normative)
+
+The includability rules proper are **vote rules only**: they decide whether a member sends its Round-1 vote, and
+nothing else. They are exactly these five:
+
+1. an unprotected legacy transaction (no chain id) under `chain_id`;
+2. `block_gas`, by the transactions' declared gas limits;
+3. `authority_is_sender`;
+4. `sender_code`;
+5. parent-balance solvency (`balance`, section 4).
+
+**Import** is decided by exactly the following, and nothing else may be added to it:
+
+- the binding stage (stage H, section 3.2);
+- the decode and width rules (`tx_decode`, section 3.2 "Integer widths");
+- the transaction type (`tx_type`);
+- slot 5 absent and verifiers empty (`body_zkproof`, `body_verifiers`);
+- the rewards rule (`rewards_root`, `rewards_body`);
+- the deferred-field comparison (`deferred_fields`);
+- execution validity under P1 semantics (the block executes on its parent's post-state under the EVM's own rules:
+  a wrong chain id, a bad signature, the transaction's own fields, the nonce and code of the sender as the block
+  has left them, the running balance, the block's actual gas).
+
+A block the vote refuses under one of the five rules may therefore import, and every honest client MUST give a
+certified block the same import verdict. At import **only the outcome binds** (accept or refuse); there is no import
+id, and a refusal at import is reported however the client reports it. The vote keeps its ids and id sets
+(section 3.3). The vectors carry both: `expected` is the vote outcome, `import` the import outcome (section 16).
+Eleven vectors are refused by the vote and imported: `refuse_legacy_without_chain_id`,
+`refuse_block_gas_over_by_one`, `refuse_three_170m_transfers`, `refuse_sender_then_authority`,
+`refuse_sender_then_authority_next_nonce`, `refuse_self_sponsored_authorization_alone`, `refuse_delegated_sender`,
+`refuse_delegated_sender_second`, `refuse_balance_two_transactions_one_wei_short`, `refuse_fund_then_spend_partial`,
+`refuse_balance_sum_overflow`. The other 122 refuse vectors are refused at import too; every accept vector imports.
 
 ## 3. The rule (normative)
 
@@ -572,6 +608,9 @@ table (n42-26's column, corrected by n42-26 and re-read here at the pin).
 - F9 (gov5, fixed): fee fields decoded at 256 bits (`*uint256.Int`), so a fee of 2^128 or more decoded in gov5 and
   not in alloy: an accept/refuse split. Ruled round 3: at most 128 bits, `tx_decode`. gov5 fixed it on
   `fix/p1-includability-final-rule` `a3e8882a` (vote, import, builder, pool); its r2 run at that head is 131/131.
+- F11 (evm2, fixed in rs on main `62c709cff` and in n42-26 at `2d323a1f`): evm2's up-front cost wrapped on an
+  overflowing `gasLimit · maxFeePerGas + value`; it is an invalid transaction now (`refuse_balance_value_overflow`
+  is refused at import). With it rs's import equals gov5's on all 169 vectors (section 16).
 - F10 (gov5, id-only, ruled): chainId and legacy v decoded at 256 bits; a blob fee at 256. Both clients refuse; the
   ids differ, and the round-3 sets accept either (section 3.2, "Integer widths").
 
@@ -680,6 +719,26 @@ root (`engine_validator.rs:190-205`) and the block hash (`:226-228`).
 Bloom, receipts root and state root are the parent's on P1 (deferred, depth 1) and are checked by
 `deferred_fields` against this node's own execution of the parent; this block's own are checked when its child
 arrives. gasUsed likewise.
+
+### 9.7 Open: balance credits past 2^256 − 1 (round 4, no rule proposed)
+
+evm2's `State::transfer` and `create_account` saturate a credited balance at 2^256 − 1 (upstream #1096, closed
+unmerged); geth's `uint256.Add`, which gov5 uses, wraps. Two vectors, with a synthetic parent state (the balances
+sum past 2^256 − 1, which no real issuance reaches), have `expected` and `import` both `open`: a harness reports
+its client's outcome and asserts nothing.
+
+- `open_transfer_to_max_balance`: a transfer of 1 wei to a recipient holding 2^256 − 1.
+- `open_reward_to_max_balance`: the P1 reward credit (a withdrawal) to a coinbase holding 2^256 − 1.
+
+rs (`crates/n42/engine-types/src/p1_open_vectors.rs`, evm2 `66687c18`): both import (`Ok`), as the vectors' header and body checks pass and execution succeeds, and the credit
+saturates. Recipient and coinbase balance after: 2^256 − 1 in both (unchanged, evm2 saturates; a wrapping
+arithmetic gives 0 for the transfer's recipient and 2^256 − 1 + reward mod 2^256 for the coinbase). QMDB root of the whole post-state (a fresh forest of
+the allocation, the test's `qmdb_genesis_root`, comparable between clients that build it the same way, not the incremental
+root a live chain carries): transfer `0xa41e7cb6d488de49532860192ed1d2b1591a8ce7155c3b10eac871ade592f3d7`
+(the wrapped credit would give `0x0ab2c4afd0ea9fdf81a1c6ca33f3d7fb29caadce3681a1decd1c460e1b89a905`), reward
+`0xee358ccc911bd456207300929bb105d5bbfe9d528bf12121e45820255d10cc4f` (wrapped: `0x40a319ec1961474d1a7dd06c23736e19a326ea8886cd10cfbbaa66b356774833`).
+The two arithmetics give different roots, so a client that wraps and one that saturates would split on
+these blocks. No rule is proposed here; the outcome is the owners' to rule.
 
 ## 10. The three pins today
 
@@ -908,8 +967,8 @@ cargo run -p n42-engine-types --example p1_includability_vectors \
 ```
 
 Generator: `crates/n42/engine-types/examples/p1_includability_vectors.rs`. Schema
-`n42-p1-includability-vectors-3`, 169 vectors (36 accept, 133 refuse), sha256
-`d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac`, 3,216,780 bytes (byte-reproducible: keys
+`n42-p1-includability-vectors-4`, 171 vectors (36 accept, 133 refuse, 2 open), sha256
+`e8f60b12b54a06c5e65dbfb99de5b2ec95b4d6a31a9948c48a9f6ed4c9e972fa`, 3,239,587 bytes (byte-reproducible, two runs give identical bytes: keys
 `secret = keccak256("n42-p1-includability-key" ‖ utf8(label))`, RFC 6979 signing; the fixed hashes of the
 parent and header are `keccak256("n42-p1-includability-" ‖ label)`, listed in the file's `fixedHashes`).
 
@@ -919,8 +978,10 @@ unless the vector mutates it), `votedBlockHash` (the hash the proposal names), `
 EIP-2718 hex, `rewards` as `{address, amount}`, `verifiers` as each entry's raw RLP item (schema 2 gave byte
 strings), `zkproof`: the fifth slot, null when absent, else its hex, `"0x"` being the explicit empty encoding;
 schema 2 round 2 wrote `"0x"` for absent), or, for a body too large to commit, `transactions` null and `transactionTemplate` (below),
-`maxBlockBytes`, `blockBytes` (informative), `parentState`, and `expected`: `accept`, or `refuse` with `check`
-(an id, or the array of every id the block violates), `orderedCheck` and `index` (informative). The file also
+`maxBlockBytes`, `blockBytes` (informative), `parentState`, `expected`: the VOTE outcome, `accept`, or `refuse` with `check`
+(an id, or the array of every id the block violates), `orderedCheck` and `index` (informative), or `open`; and
+`import` (schema 4): the expected IMPORT outcome, `{"result": "accept"}` or `{"result": "refuse"}` (no id, section 2.1),
+or `open`. A vector whose `expected` is `open` carries an `open` note; a harness reports it and asserts nothing. The file also
 carries `derivedBlockBound` (section 9.6).
 
 **Templated bodies (round 3).** `accept_more_transactions_than_gas_limit_over_21000` (22,858 transactions, ~2.7 MB
@@ -930,6 +991,13 @@ expanded) is not committed expanded. Its `body.transactionTemplate` gives the EI
 nonce = nonceStart + i, signed with `keys[from].secret` by RFC 6979 ECDSA, low s. Each client's harness expands it
 before checking; the header's `transactionsRoot` binds the expansion, and `first` / `last` give transactions 0 and
 count − 1 as raw hex for a quick check. rs's harness: `expanded` in `bin/n42/src/follower_import_p1_vectors.rs`.
+
+The generator derives `import` from the import rule list of section 2.1 (`import_refusal`: the binding stage, decode,
+type, then execution validity modelled in block order on the parent state, with EIP-8037's new-account state gas), not from
+the vote ids. It equals gov5's import result on all 169 vectors (gov5's per-vector results,
+`docs/P1_INCLUDABILITY_R3_RESULTS.json` field `gov5Import.result` at gov5 `1f3a5bac`) and rs's import on all 169
+(`crates/n42/engine-types/src/p1_vectors_import.rs`, which asserts rs's import against the file's `import` column; no
+hardcoded list). Exactly 11 refuse vectors are import-accept (section 2.1).
 
 The generator computes each vector's result with a reference transcription of section 3 in the recommended order,
 checks it against a hand-written expectation, derives the acceptable set by evaluating every condition on its own,
@@ -949,20 +1017,17 @@ integer-width pairs (`width_*`, section 3.2 "Integer widths"; round 3.1 adds `wi
 
 rs against the vectors (`bin/n42/src/follower_import_p1_vectors.rs`): rs's import header and binding checks
 (stage H, the code that runs before rs's vote on P1) followed by the direct path's `check_includable` (which P1 does
-not call today). 145 agree, 24 disagree, listed and asserted exactly:
+not call today), on the vote column: 166 agree, 3 disagree (an id only, both refused), 2 open (reported, not asserted),
+listed and asserted exactly:
 
 | Vector | rule | rs today |
 |---|---|---|
-| `refuse_legacy_without_chain_id` | `chain_id` | accept |
-| `refuse_initcode_over_cap` | `initcode_size` | accept |
-| `refuse_nonce_max` | `nonce_max` | accept |
-| `refuse_floor_gas_short`, `gov5_shape5_gas_between_intrinsic_and_floor` | `floor_gas` | `intrinsic_gas` |
-| `refuse_execution_gas_over_cap`, `gov5_shape5_floor_over_cap` | `execution_gas_cap` | accept |
-| `refuse_authority_then_sender`, `refuse_sender_then_authority`, `refuse_sender_then_authority_next_nonce`, `refuse_self_sponsored_authorization`, `refuse_self_sponsored_authorization_alone`, `gov5_shape4_authority_then_sender`, `gov5_shape4_self_sponsored` | `authority_is_sender` | accept |
-| `refuse_sender_with_code`, `refuse_delegated_sender`, `refuse_delegated_sender_second` | `sender_code` | accept |
 | `refuse_rewards_body_amount`, `refuse_rewards_body_dropped`, `refuse_rewards_body_added` | `rewards_body` | `rewards_root` (rs compares body and root, cannot tell the side) |
-| `refuse_body_verifiers`, `refuse_body_verifiers_well_formed` | `body_verifiers` | accept |
-| `refuse_body_zkproof`, `refuse_body_zkproof_explicit_empty` | `body_zkproof` | accept (rs reads any fifth element, the empty one too, as the access list) |
+
+rs's IMPORT against the `import` column: all 169 asserted vectors agree (`p1_vectors_import.rs`), equal to gov5's on
+the same 169; the two open vectors are reported (section 9.7). The 21 earlier vote disagreements (`chain_id` without a
+chain id, `initcode_size`, `nonce_max`, `floor_gas`, `execution_gas_cap`, `authority_is_sender`, `sender_code`,
+`body_verifiers`, `body_zkproof`) are closed on main.
 
 The round-1 order disagreements are gone: the outcome binds, and rs's ids are in their vectors' sets.
 

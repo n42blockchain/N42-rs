@@ -94,31 +94,41 @@ const SECTOR_BYTES: usize = 4096;
 const VIEW_EXT_MAGIC: &[u8; 8] = b"N42VIEW1";
 const VIEW_EXT_LEN: usize = 8 + 8 + 4;
 
-/// v1.4 V14-1: the entry-certificate extension, written right after the view
-/// extension: `[magic 8][slot A][slot B]`, a slot being
-/// `[seq u64 LE][len u32 LE][bincode certificate, len bytes][crc32 u32 LE
-/// over the slot's seq, len and bytes]`; an empty slot has seq 0 and len 0.
+/// v1.4 V14-1: the entry-certificate slots, A and B, each in a region of
+/// its own at a fixed offset of the vote-log file, beyond the record's
+/// sector: slot `i` at `ENTRY_SLOT_BASE + i * ENTRY_SLOT_SIZE`. A slot is
+/// `[magic 8][index u8][seq u64 LE][len u32 LE][bincode certificate, len
+/// bytes][crc32 u32 LE over everything before it]`.
 ///
-/// A new certificate goes into the slot holding the older one (the A/B
-/// flip), so the previous certificate stays beside it. Each slot is checked
-/// on its own, and the read is fail-closed: a torn or invalid slot is
-/// skipped, the other one still counts, and with neither the node reads as
-/// having no entry record (E falls to 1 and it answers no view request
-/// until its next journalled entry; it never refuses to start). A slot does
-/// not depend on the record in front of it: every valid slot holds a
-/// certificate this node really held, whose `enter()` is at most the
-/// journalled maximum, so a stale one can only make E lower.
+/// The vote record keeps the v1.3 bytes and position exactly (offset 0,
+/// one sector, rewritten in place as before), so its torn-write exposure is
+/// v1.3's. A new certificate is written alone into the slot holding the
+/// older one (the A/B flip) at that slot's fixed offset; the other slot's
+/// bytes are not touched, so one torn write damages at most the slot being
+/// written. The record and the slot reach the disk under one `sync_data`
+/// before anything signed in the view is sent; any subset of the two being
+/// durable is safe (a slot alone only adds a certificate this node held; a
+/// record alone is v1.3's state).
 ///
-/// A v1.3 binary reads the record and the view extension and ignores these
-/// bytes (bytes past the record are ignored, identical on `cc2b119c3`); its
-/// first rewrite leaves them unread behind its record (a re-upgrade then
-/// reads them only if the record is the same length, and only as a lower E).
-const ENTRY_EXT_MAGIC: &[u8; 8] = b"N42ENTC1";
-/// `seq` and `len` of a slot.
-const ENTRY_SLOT_HEAD: usize = 8 + 4;
-/// The largest certificate a slot accepts: a JC at 4,096 validators is
-/// 16,490 bytes on the wire; bincode is within a small factor of it.
-const ENTRY_SLOT_MAX: usize = 64 * 1024;
+/// The read is fail-closed per slot: a torn or invalid slot is skipped, the
+/// other one still counts, and with neither the node reads as having no
+/// entry record (E falls to 1 and it answers no view request until its next
+/// journalled entry; it never refuses to start). Slots do not depend on the
+/// record: every valid slot holds a certificate this node really held, so
+/// a stale one can only make E lower. Certificates from disk are checked by
+/// their CRC only, for the same reason. A v1.3 binary reads the record and
+/// ignores everything past it (identical on `cc2b119c3`), and its in-place
+/// rewrites never reach the slots.
+const ENTRY_SLOT_MAGIC: &[u8; 8] = b"N42ENTS1";
+/// Where slot A starts: the record's sector ends here.
+const ENTRY_SLOT_BASE: usize = SECTOR_BYTES;
+/// Each slot's region (16 sectors): a JC at 4,096 validators is 16,490
+/// bytes on the wire and about as much in bincode.
+const ENTRY_SLOT_SIZE: usize = 64 * 1024;
+/// magic, index, seq, len.
+const ENTRY_SLOT_HEAD: usize = 8 + 1 + 8 + 4;
+/// The largest certificate a slot holds.
+const ENTRY_SLOT_MAX: usize = ENTRY_SLOT_SIZE - ENTRY_SLOT_HEAD - 4;
 
 const VOTE_LOG_FILE: &str = "vote-log.bin";
 const CHECKPOINT_FILE: &str = "consensus-checkpoint.json";
@@ -597,25 +607,18 @@ impl FileVoteLog {
         }
         let locked_qc: QuorumCertificate =
             bincode::deserialize(&buf[20..qc_end]).map_err(|_| self.corrupt())?;
-        let current_view = decode_view_ext(buf, qc_end + 4);
-        // The entry extension follows a valid view extension only (an entry
-        // is always written with a view > 0).
-        let entry_slots = if current_view > 0 {
-            decode_entry_ext(buf, qc_end + 4 + VIEW_EXT_LEN)
-        } else {
-            [None, None]
-        };
         Ok(VoteRecord {
             last_vote_view: vote,
             last_commit_vote_view: commit,
             locked_qc: Some(locked_qc),
-            current_view,
-            entry_slots,
+            current_view: decode_view_ext(buf, qc_end + 4),
+            entry_slots: decode_entry_slots(buf),
         })
     }
 
-    /// Writes the record and waits for it to reach the disk.
-    fn write(&self, record: &VoteRecord) -> ConsensusResult<()> {
+    /// Writes the record (and `slot`, the entry slot that changed, at its
+    /// fixed offset) and waits for both to reach the disk.
+    fn write(&self, record: &VoteRecord, slot: Option<usize>) -> ConsensusResult<()> {
         let genesis;
         let qc = match &record.locked_qc {
             Some(qc) => qc,
@@ -638,10 +641,24 @@ impl FileVoteLog {
             buf.extend_from_slice(&record.current_view.to_le_bytes());
             let crc = crc32(&buf);
             buf.extend_from_slice(&crc.to_le_bytes());
-            if record.entry_slots.iter().any(Option::is_some) {
-                encode_entry_ext(&mut buf, &record.entry_slots);
-            }
         }
+        if buf.len() > ENTRY_SLOT_BASE {
+            // Unreachable within the codec's 4,096-validator cap; a record
+            // this long would overwrite slot A.
+            return Err(ConsensusError::VoteLogFsync(format!(
+                "vote log record of {} bytes would reach the entry slots",
+                buf.len()
+            )));
+        }
+        let slot = match slot {
+            Some(index) => {
+                let Some(entry) = record.entry_slots[index].as_ref() else {
+                    return Err(ConsensusError::VoteLogFsync("entry slot to write is empty".into()));
+                };
+                Some((ENTRY_SLOT_BASE + index * ENTRY_SLOT_SIZE, encode_entry_slot(index, entry)))
+            }
+            None => None,
+        };
         if buf.len() > SECTOR_BYTES
             && !self
                 .warned_size
@@ -665,6 +682,13 @@ impl FileVoteLog {
         let written = file
             .seek(SeekFrom::Start(0))
             .and_then(|_| file.write_all(&buf))
+            // v1.4 V14-1: the changed slot alone, at its own offset.
+            .and_then(|()| match &slot {
+                Some((offset, bytes)) => {
+                    file.seek(SeekFrom::Start(*offset as u64)).and_then(|_| file.write_all(bytes))
+                }
+                None => Ok(()),
+            })
             // sync_data rather than sync_all: file times are not needed, and
             // sync_data still flushes a size change when the record grows.
             // `N42_VOTE_LOG_NOSYNC=1` skips the sync: a bench knob that gives
@@ -695,13 +719,21 @@ impl FileVoteLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let lock_rises = locked_qc
             .is_some_and(|qc| last.lock_view().is_none_or(|held| qc.view > held));
-        let entry_slots = match entry {
+        let (entry_slots, slot) = match entry {
             Some(cert) => {
                 let encoded = bincode::serialize(cert)
                     .map_err(|e| ConsensusError::VoteLogFsync(format!("encoding the entry certificate: {e}")))?;
-                flip_entry_slot(&last.entry_slots, encoded)
+                if encoded.len() > ENTRY_SLOT_MAX {
+                    // Not journalled: E does not rise (the node answers no
+                    // view request once it signs here), never a false E.
+                    warn!(target: "n42.h2.store", len = encoded.len(), "entry certificate larger than its slot; view recorded without it");
+                    (last.entry_slots.clone(), None)
+                } else {
+                    let (slots, index) = flip_entry_slot(&last.entry_slots, encoded);
+                    (slots, Some(index))
+                }
             }
-            None => last.entry_slots.clone(),
+            None => (last.entry_slots.clone(), None),
         };
         let next = VoteRecord {
             last_vote_view: last.last_vote_view.max(vote),
@@ -717,13 +749,13 @@ impl FileVoteLog {
             && next.last_commit_vote_view == last.last_commit_vote_view
             && next.current_view == last.current_view
             && !lock_rises
-            && entry.is_none()
+            && slot.is_none()
         {
             // Already durable at this view or beyond. Rewriting the same value
             // would only cost an fsync on the signing path.
             return Ok(());
         }
-        self.write(&next)?;
+        self.write(&next, slot)?;
         *last = next;
         Ok(())
     }
@@ -745,62 +777,56 @@ fn decode_view_ext(buf: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(ext[8..16].try_into().expect("8 bytes"))
 }
 
-/// Writes the entry extension (both slots; an empty one as seq 0, len 0).
-fn encode_entry_ext(buf: &mut Vec<u8>, slots: &[Option<EntrySlot>; 2]) {
-    buf.extend_from_slice(ENTRY_EXT_MAGIC);
-    for slot in slots {
-        let start = buf.len();
-        let (seq, cert): (u64, &[u8]) = slot.as_ref().map_or((0, &[]), |slot| (slot.seq, &slot.cert));
-        buf.extend_from_slice(&seq.to_le_bytes());
-        buf.extend_from_slice(&(cert.len() as u32).to_le_bytes());
-        buf.extend_from_slice(cert);
-        let crc = crc32(&buf[start..]);
-        buf.extend_from_slice(&crc.to_le_bytes());
-    }
+/// One slot's bytes: magic, index, seq, len, certificate, crc32.
+fn encode_entry_slot(index: usize, slot: &EntrySlot) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ENTRY_SLOT_HEAD + slot.cert.len() + 4);
+    out.extend_from_slice(ENTRY_SLOT_MAGIC);
+    out.push(index as u8);
+    out.extend_from_slice(&slot.seq.to_le_bytes());
+    out.extend_from_slice(&(slot.cert.len() as u32).to_le_bytes());
+    out.extend_from_slice(&slot.cert);
+    let crc = crc32(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
 }
 
-/// Reads the entry extension at `at`, fail-closed per slot: a slot that is
-/// torn, fails its checksum, is empty or does not decode is `None`; a slot
-/// whose length cannot be trusted leaves the one after it unlocated, so
-/// that one is `None` too. Never an error: a damaged entry record is the
+/// Reads both slots at their fixed offsets, fail-closed per slot: a slot
+/// that is missing, torn, fails its checksum, sits at the wrong index or
+/// does not decode is `None`. Never an error: a damaged entry record is the
 /// first-upgrade state, not a refusal to start.
-fn decode_entry_ext(buf: &[u8], at: usize) -> [Option<EntrySlot>; 2] {
-    let mut slots = [None, None];
-    if buf.get(at..at + 8) != Some(ENTRY_EXT_MAGIC.as_slice()) {
-        return slots;
-    }
-    let mut pos = at + 8;
-    for slot in &mut slots {
-        let Some(head) = buf.get(pos..pos + ENTRY_SLOT_HEAD) else { break };
-        let seq = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
-        let len = u32::from_le_bytes(head[8..12].try_into().expect("4 bytes")) as usize;
-        if len > ENTRY_SLOT_MAX {
-            break;
+fn decode_entry_slots(buf: &[u8]) -> [Option<EntrySlot>; 2] {
+    let read = |index: usize| -> Option<EntrySlot> {
+        let at = ENTRY_SLOT_BASE + index * ENTRY_SLOT_SIZE;
+        let head = buf.get(at..at + ENTRY_SLOT_HEAD)?;
+        if &head[..8] != ENTRY_SLOT_MAGIC || usize::from(head[8]) != index {
+            return None;
         }
-        let end = pos + ENTRY_SLOT_HEAD + len;
-        let Some(stored) = buf.get(end..end + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))) else {
-            break;
-        };
-        if stored == crc32(&buf[pos..end]) && len > 0 && seq > 0 {
-            let candidate = EntrySlot { seq, cert: buf[pos + ENTRY_SLOT_HEAD..end].to_vec() };
-            if candidate.certificate().is_some() {
-                *slot = Some(candidate);
-            }
+        let seq = u64::from_le_bytes(head[9..17].try_into().ok()?);
+        let len = u32::from_le_bytes(head[17..21].try_into().ok()?) as usize;
+        if len == 0 || len > ENTRY_SLOT_MAX || seq == 0 {
+            return None;
         }
-        pos = end + 4;
-    }
-    slots
+        let end = at + ENTRY_SLOT_HEAD + len;
+        let stored = u32::from_le_bytes(buf.get(end..end + 4)?.try_into().ok()?);
+        if stored != crc32(&buf[at..end]) {
+            return None;
+        }
+        let slot = EntrySlot { seq, cert: buf[at + ENTRY_SLOT_HEAD..end].to_vec() };
+        slot.certificate().is_some().then_some(slot)
+    };
+    [read(0), read(1)]
 }
 
-/// The slots after writing `cert`: it replaces the empty slot, else the one
-/// with the older sequence number (the A/B flip), with the next sequence.
-fn flip_entry_slot(slots: &[Option<EntrySlot>; 2], cert: Vec<u8>) -> [Option<EntrySlot>; 2] {
+/// The slots after writing `cert`, and the slot it went to: the empty one,
+/// else the one with the older sequence number (the A/B flip), with the
+/// next sequence number.
+fn flip_entry_slot(slots: &[Option<EntrySlot>; 2], cert: Vec<u8>) -> ([Option<EntrySlot>; 2], usize) {
     let seq_of = |slot: &Option<EntrySlot>| slot.as_ref().map_or(0, |slot| slot.seq);
     let next_seq = seq_of(&slots[0]).max(seq_of(&slots[1])) + 1;
     let target = usize::from(seq_of(&slots[1]) < seq_of(&slots[0]));
     let mut next = slots.clone();
     next[target] = Some(EntrySlot { seq: next_seq, cert });
-    next
+    (next, target)
 }
 
 /// Reads the vote-floor file at `path`.

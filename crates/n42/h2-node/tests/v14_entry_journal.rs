@@ -272,14 +272,16 @@ fn vote_log_path(dir: &Path) -> PathBuf {
     dir.join("vote-log.bin")
 }
 
-/// Byte offsets of the entry extension's two slots in the vote log.
+/// Slot A's and slot B's fixed offsets in the vote log (after the
+/// record's 4096-byte sector, 64 KiB each), and the end of slot B's bytes.
+const SLOT_A: usize = 4096;
+const SLOT_B: usize = 4096 + 64 * 1024;
+
 fn slots(dir: &Path) -> (usize, usize, usize) {
     let buf = std::fs::read(vote_log_path(dir)).expect("read");
-    let ext = buf.windows(8).position(|w| w == b"N42ENTC1").expect("the extension") + 8;
-    let len_a = u32::from_le_bytes(buf[ext + 8..ext + 12].try_into().expect("4")) as usize;
-    let b = ext + 12 + len_a + 4;
-    let len_b = u32::from_le_bytes(buf[b + 8..b + 12].try_into().expect("4")) as usize;
-    (ext, b, b + 12 + len_b + 4)
+    assert_eq!(&buf[SLOT_B..SLOT_B + 8], b"N42ENTS1", "slot B written");
+    let len_b = u32::from_le_bytes(buf[SLOT_B + 17..SLOT_B + 21].try_into().expect("4")) as usize;
+    (SLOT_A, SLOT_B, SLOT_B + 21 + len_b + 4)
 }
 
 fn flip_byte(dir: &Path, at: usize) {
@@ -605,5 +607,44 @@ fn v14_starts_on_a_v13_pin_journal() {
     drop(r);
     let v14 = std::fs::read(&path).expect("read");
     assert_eq!(v13_pin::decode(&v14).expect("the pin reads it"), (12, 11, Some(0), 14));
-    assert!(v14.windows(8).any(|w| w == b"N42ENTC1"));
+    assert_eq!(&v14[SLOT_A..SLOT_A + 8], b"N42ENTS1");
+}
+
+/// 13. A torn slot write leaves the vote record intact: half of slot B's
+///     new bytes reach the disk (the rest is garbage). The record reads the
+///     same in v1.4 and in the v1.3 pin, slot A is untouched, and E falls
+///     back to slot A's certificate.
+#[test]
+fn a_torn_slot_write_leaves_the_vote_record_intact() {
+    let dir = TempDir::new("c13");
+    run(&dir.0, Crash::After(3));
+    let path = vote_log_path(&dir.0);
+    let before = std::fs::read(&path).expect("read");
+    let (a, b, end) = slots(&dir.0);
+    let mut torn = before.clone();
+    for byte in &mut torn[b + (end - b) / 2..end] {
+        *byte = 0xA5;
+    }
+    std::fs::write(&path, &torn).expect("write");
+    assert_eq!(&torn[..a], &before[..a], "the record's sector untouched");
+    assert_eq!(&torn[a..b], &before[a..b], "slot A untouched");
+    assert_eq!(v13_pin::decode(&torn).expect("the pin reads the record"), (6, 5, Some(0), 6));
+    let r = restart(&dir.0).expect("starts");
+    assert_eq!((r.engine.last_voted_view(), r.engine.current_view()), (6, 6));
+    assert_eq!(r.e_s(), (5, 6), "slot A's JC; slot B's TC(5) lost");
+    assert!(r.engine.view_report_silenced());
+}
+
+/// The v1.4 vote record is the v1.3 record byte for byte, at offset 0; the
+/// entry slots live only in their own regions past the record's sector.
+#[test]
+fn the_vote_record_bytes_are_the_v13_bytes() {
+    let dir = TempDir::new("bytes");
+    run(&dir.0, Crash::After(5));
+    let v14 = std::fs::read(vote_log_path(&dir.0)).expect("read");
+    let (vote, commit, _, view) = v13_pin::decode(&v14).expect("the pin reads it");
+    let pin = v13_pin::write_in_place(&[], vote, commit, &QuorumCertificate::genesis(), view);
+    assert_eq!(&v14[..pin.len()], pin.as_slice(), "the record is the pin's");
+    assert!(v14[pin.len()..SLOT_A].iter().all(|b| *b == 0), "nothing between the record and slot A");
+    assert!(pin.len() <= SLOT_A, "the record keeps one sector");
 }

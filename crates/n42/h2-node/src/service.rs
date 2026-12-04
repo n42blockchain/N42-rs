@@ -65,7 +65,7 @@ use n42_h2_net::{
     TransportEvent, MAX_RANGE_BLOCKS,
 };
 use n42_h2_consensus::withdrawals_to_rewards;
-use n42_h2_primitives::consensus::{H2V4ChainIdentity, QuorumCertificate};
+use n42_h2_primitives::consensus::{H2V4ChainIdentity, QcDomain, QuorumCertificate};
 use n42_h2_wire::{H2Message, H2V4Envelope};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -940,6 +940,10 @@ impl ByteBucket {
 
 /// Anchor QCs a pull keeps for blocks it has not buffered yet.
 const MAX_PENDING_ANCHOR_QCS: usize = 256;
+
+/// The domain a sync anchor verifies in (sync standard §3.3): the commit
+/// domain over the zero changes hash, on every profile.
+const SYNC_ANCHOR_DOMAIN: QcDomain = QcDomain::Commit(B256::ZERO);
 
 /// Live commits remembered for the next pull: a commit heard between two
 /// pulls anchors the next one's tail.
@@ -6199,7 +6203,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // AM38 item 1: a verified QC delivered with a fetched block raises
         // the lock (never lowers it; not persisted until durable, AM35).
         if let Some(qc) = anchor.as_ref() {
-            self.adopt_fetched_qc(qc, "range reply");
+            self.adopt_pulled_qc(qc);
         }
         let breaks_link =
             self.catch_up.as_ref().and_then(|c| c.prev_hash).is_some_and(|prev| block.header.parent_hash != prev);
@@ -7157,14 +7161,50 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         if let Ok(Some(qc)) = self.check_header_qc(header) {
-            self.adopt_fetched_qc(&qc, "block by hash");
+            self.adopt_fetched_qc(&qc, "block by hash", None);
         }
     }
 
-    /// Raises the lock to a QC this node verified with its engine.
-    fn adopt_fetched_qc(&mut self, qc: &QuorumCertificate, road: &'static str) {
+    /// Raises the lock to a QC this node verified with its engine and, when
+    /// the view is at or below the QC's, enters the view after it (the QC
+    /// jump, journalled with the QC): a fleet started fresh on a snapshot
+    /// otherwise waits at view 1 for TCs. A single QC: a `commit_qc/1`
+    /// answer or a block fetched by hash. A range reply's QCs only raise the
+    /// lock ([`Self::adopt_pulled_qc`]); the pull enters by it once, when it
+    /// ends. `domain` is the domain the QC was verified in when the engine
+    /// did not record it (a sync anchor).
+    fn adopt_fetched_qc(&mut self, qc: &QuorumCertificate, road: &'static str, domain: Option<QcDomain>) {
+        match self.engine.adopt_verified_qc_and_enter(qc, domain) {
+            Ok((lock_raised, entered)) => {
+                if lock_raised {
+                    debug!(target: "n42.h2.node", qc_view = qc.view, block = ?qc.block_hash, road, "a fetched block's QC raised the lock (AM38)");
+                }
+                if entered {
+                    info!(target: "n42.h2.node", qc_view = qc.view, view = self.engine.current_view(), road,
+                        "a fetched QC is at or above the view: QC jump");
+                }
+            }
+            Err(err) => warn!(target: "n42.h2.node", qc_view = qc.view, road, %err, "a fetched QC's view jump failed"),
+        }
+    }
+
+    /// A range reply's verified anchor raises the lock (AM38 item 1), in the
+    /// domain it verified in; the view follows when the pull ends
+    /// ([`Self::enter_after_pull`]).
+    fn adopt_pulled_qc(&mut self, qc: &QuorumCertificate) {
+        self.engine.note_verified_qc_domain(qc, SYNC_ANCHOR_DOMAIN);
         if self.engine.adopt_verified_qc(qc) {
-            debug!(target: "n42.h2.node", qc_view = qc.view, block = ?qc.block_hash, road, "a fetched block's QC raised the lock (AM38)");
+            debug!(target: "n42.h2.node", qc_view = qc.view, block = ?qc.block_hash, "a pulled block's QC raised the lock (AM38)");
+        }
+    }
+
+    /// The end of a pull: the QC jump by the lock its QCs raised, once.
+    fn enter_after_pull(&mut self) {
+        match self.engine.enter_after_lock() {
+            Ok(true) => info!(target: "n42.h2.node", qc_view = self.engine.locked_qc().view,
+                view = self.engine.current_view(), "the pull's lock is at or above the view: QC jump"),
+            Ok(false) => {}
+            Err(err) => warn!(target: "n42.h2.node", %err, "the pull's QC jump failed"),
         }
     }
 
@@ -7450,6 +7490,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let Some(catch_up) = self.catch_up.take() else {
             return;
         };
+        self.enter_after_pull();
         if catch_up.sched.is_some() {
             // Replies still in flight are dropped as not part of a pull;
             // queued ones go with the pull.
@@ -8527,10 +8568,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         match std::mem::replace(&mut c.commit_qc, CommitQcAsk::Answered) {
             CommitQcAsk::Verified { hash, number, qc } => {
-                // AM38 item 1, as for a range reply's header QC.
-                if self.engine.adopt_verified_qc(&qc) {
-                    debug!(target: "n42.h2.node", qc_view = qc.view, "commit_qc/1 QC raised the lock (AM38)");
-                }
+                // AM38 item 1, as for a range reply's header QC, and the QC
+                // jump when the view is at or below it.
+                self.adopt_fetched_qc(&qc, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
                 let Some(c) = self.catch_up.as_mut() else {
                     return false;
                 };

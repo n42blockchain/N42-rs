@@ -275,6 +275,30 @@ async fn a_short_reply_before_the_target_asks_for_the_rest() {
     assert_eq!((catch_up.next, catch_up.target, catch_up.probing), (3, 5, false));
 }
 
+/// CP1 cold start: a pull's header QCs raise the lock block by block and
+/// leave the view where it is (no journal write per pulled block); when the
+/// pull ends the node enters `lock.view + 1`, journalled with the lock, as
+/// a QC carried by a future-view message would take it.
+#[tokio::test]
+async fn a_finished_pull_enters_the_view_after_its_lock() {
+    let mut rig = node(1, 0, None).await;
+    let peer = PeerId::random();
+    // Views 41-43; the headers carry the QCs of views 41 and 42.
+    let blocks = anchored_chain_at(&rig, 3, 40);
+    catching_up(&mut rig, peer, 1, 3);
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 3, step: 1 }, chunks(&blocks)));
+    import(&mut rig).await;
+    assert_eq!(rig.svc.engine.locked_qc().view, 42, "the pulled QCs raised the lock");
+    assert_eq!(rig.svc.engine.current_view(), 1, "the view waits for the end of the pull");
+
+    // The probe past the target finds nothing more: the pull ends.
+    rig.svc.pending_imports.push((peer, RangeRequest { start: 4, count: 1, step: 1 }, Vec::new()));
+    import(&mut rig).await;
+    assert!(rig.svc.catch_up.is_none(), "the pull ended");
+    assert_eq!(rig.svc.engine.current_view(), 43, "lock.view + 1");
+    assert_eq!(rig.svc.engine.journalled_enter(), 43, "the entry is journalled with the lock");
+}
+
 #[tokio::test]
 async fn a_reply_over_the_per_step_budget_is_finished_on_the_next_call() {
     let mut rig = node(1, 0, None).await;

@@ -322,16 +322,30 @@ impl ConsensusEngine {
         true
     }
 
-    /// [`Self::adopt_verified_qc`] for a QC fetched or pulled by catch-up,
-    /// then the QC view jump: with the view at or below `qc.view` the engine
-    /// enters `qc.view + 1`, exactly as for a QC carried by a future-view
-    /// message (journalled with the QC before anything is done in the view;
-    /// the vote floor still decides every vote and proposal). Without it a
-    /// fleet whose members all start fresh on a snapshot sits at view 1 with
-    /// the chain's lock, and only TCs move it. `domain` is the domain the
-    /// caller verified the QC in, when its own verification did not record
-    /// one (a sync anchor: the commit domain over the zero changes hash).
-    /// Returns whether the lock moved and whether the view moved.
+    /// Records `domain` as the domain `qc` verified in, when the caller's
+    /// verification did not record one (a sync anchor, checked off the
+    /// engine: the commit domain over the zero changes hash). A domain
+    /// already recorded is kept. The V14-1 entry journal names it.
+    pub fn note_verified_qc_domain(
+        &self,
+        qc: &n42_h2_primitives::consensus::QuorumCertificate,
+        domain: n42_h2_primitives::consensus::QcDomain,
+    ) {
+        if !self.qc_domain(qc).is_known() {
+            self.note_qc_domain(qc, domain);
+        }
+    }
+
+    /// [`Self::adopt_verified_qc`] for a single QC fetched by catch-up (a
+    /// `commit_qc/1` answer, a block fetched by hash), then the QC view
+    /// jump: with the view at or below `qc.view` the engine enters
+    /// `qc.view + 1`, exactly as for a QC carried by a future-view message
+    /// (journalled with the QC before anything is done in the view; the vote
+    /// floor still decides every vote and proposal). Without it a fleet
+    /// whose members all start fresh on a snapshot sits at view 1 with the
+    /// chain's lock, and only TCs move it. `domain`: see
+    /// [`Self::note_verified_qc_domain`]. Returns whether the lock moved and
+    /// whether the view moved.
     pub fn adopt_verified_qc_and_enter(
         &mut self,
         qc: &n42_h2_primitives::consensus::QuorumCertificate,
@@ -340,14 +354,25 @@ impl ConsensusEngine {
         if qc.view == 0 {
             return Ok((false, false));
         }
-        if let Some(domain) = domain
-            && !self.qc_domain(qc).is_known()
-        {
-            self.note_qc_domain(qc, domain);
+        if let Some(domain) = domain {
+            self.note_verified_qc_domain(qc, domain);
         }
         let lock_raised = self.adopt_verified_qc(qc);
         let entered = self.enter_after_verified_qc(qc)?;
         Ok((lock_raised, entered))
+    }
+
+    /// The QC view jump by the lock, for a pull that raised it block by
+    /// block ([`Self::adopt_verified_qc`] on each pulled header's QC): enters
+    /// `locked_qc.view + 1` when that is above the view, journalled with the
+    /// lock. Every lock is a QC this engine verified or formed. Once per
+    /// pull rather than once per pulled block: a journal write per block
+    /// would slow the pull, and a view that moves every block keeps the
+    /// service's step from yielding between batches. Returns whether the
+    /// view moved.
+    pub fn enter_after_lock(&mut self) -> ConsensusResult<bool> {
+        let lock = self.round_state.locked_qc().clone();
+        self.enter_after_verified_qc(&lock)
     }
 
     /// Handles a view timeout triggered by the pacemaker.

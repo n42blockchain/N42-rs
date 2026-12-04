@@ -1099,6 +1099,55 @@ impl n42_h2_consensus::VoteLogWriter for VoteLogDown {
     }
 }
 
+/// A vote log whose view-entry write fails (the V14-1 entry of a QC jump).
+#[derive(Debug)]
+struct EntryLogDown;
+
+impl n42_h2_consensus::VoteLogWriter for EntryLogDown {
+    fn record_vote(&self, _view: u64, _lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_commit_vote(&self, _view: u64, _lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_view(&self, _view: u64) -> n42_h2_consensus::ConsensusResult<()> {
+        Err(n42_h2_consensus::ConsensusError::VoteLogFsync("injected: disk gone".into()))
+    }
+    fn record_view_entry_with_domain(
+        &self,
+        view: u64,
+        _entry: &n42_h2_primitives::consensus::EntryCertificate,
+        _domain: n42_h2_primitives::consensus::QcDomain,
+    ) -> n42_h2_consensus::ConsensusResult<()> {
+        self.record_view(view)
+    }
+}
+
+/// The QC jump of catch-up (a fetched QC, the end of a pull) writes the
+/// entry journal; a Fatal from it (the vote log kept failing) is the
+/// engine's own fatal fault, carried to the step's end with its detail, not
+/// a warning (review of e0e426bd0).
+#[tokio::test]
+async fn a_fatal_entry_write_on_a_catch_up_qc_jump_stops_the_validator() {
+    for road in ["fetched", "pull"] {
+        let rig = node_with_vote_log(4, 0, Arc::new(EntryLogDown)).await;
+        let qc = super::halt_tests::commit_qc_for(&rig, &[0, 1, 2], 5, B256::repeat_byte(0x71));
+        let mut svc = rig.svc;
+        svc.engine.set_vote_log_fatal_after(1);
+        if road == "fetched" {
+            svc.adopt_fetched_qc(&qc, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
+        } else {
+            assert!(svc.engine.adopt_verified_qc(&qc));
+            svc.enter_after_pull();
+        }
+        assert_eq!(svc.engine.current_view(), 1, "{road}: the view does not move without its entry");
+        let err = svc.check_local_faults().expect_err("the step ends on the fatal fault");
+        let ServiceError::Fatal { reason, detail } = err else { panic!("{road}: {err:?}") };
+        assert_eq!(reason, "vote_log", "{road}");
+        assert!(detail.contains("in a row"), "{road}: the engine's own fault is carried, not the halt summary: {detail}");
+    }
+}
+
 /// Whether the engine has queued a proposal or a vote of this node's.
 fn drained_votes_or_proposals(svc: &mut H2Service<MockExecutionLayer>) -> usize {
     let mut n = 0;

@@ -7184,7 +7184,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                         "a fetched QC is at or above the view: QC jump");
                 }
             }
-            Err(err) => warn!(target: "n42.h2.node", qc_view = qc.view, road, %err, "a fetched QC's view jump failed"),
+            // A Fatal (the vote log kept failing on the entry write) ends
+            // the loop as on every other road.
+            Err(err) => report_engine_error(&err, "fetched QC jump", &mut self.fatal),
         }
     }
 
@@ -7204,7 +7206,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             Ok(true) => info!(target: "n42.h2.node", qc_view = self.engine.locked_qc().view,
                 view = self.engine.current_view(), "the pull's lock is at or above the view: QC jump"),
             Ok(false) => {}
-            Err(err) => warn!(target: "n42.h2.node", %err, "the pull's QC jump failed"),
+            Err(err) => report_engine_error(&err, "pull QC jump", &mut self.fatal),
         }
     }
 

@@ -225,7 +225,7 @@ fn a_bad_anchor_is_refused_and_changes_nothing() {
         ("foreign keys", with(&qc_over(&probe, &strangers, &their_set, &[0, 1, 2], V, hash, &commit), rlps.clone())),
         ("prepare domain", with(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &vote), rlps.clone())),
         ("another block's header", {
-            let mut other = rlps.clone();
+            let mut other = rlps;
             other[0] = header(PIVOT + 1, p_hash, 9).1;
             with(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &commit), other)
         }),

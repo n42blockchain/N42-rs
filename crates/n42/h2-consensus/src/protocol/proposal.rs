@@ -395,6 +395,7 @@ impl ConsensusEngine {
         self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(
             proposal,
         )))?;
+        self.own_proposal = Some((view, block_hash));
 
         // Check if quorum already reached (single-validator scenario).
         self.try_form_prepare_qc()

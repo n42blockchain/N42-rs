@@ -648,6 +648,9 @@ pub struct ConsensusEngine {
     /// proposes in it without recording it again.
     /// With the view of the lock recorded beside it.
     pub(super) reserved_proposal: Option<(ViewNumber, ViewNumber)>,
+    /// The view and block of the last proposal this leader emitted
+    /// ([`Self::own_block_taken`]).
+    pub(super) own_proposal: Option<(ViewNumber, B256)>,
     /// The highest timeout certificate this node formed or verified (its own
     /// TC, a NewView's, a piggybacked one). The service attaches it to this
     /// node's outgoing Timeouts (gov5's SyncInfo), so a peer behind it jumps
@@ -787,6 +790,7 @@ impl ConsensusEngine {
             tcs_formed_total: 0,
             voting_halted: None,
             reserved_proposal: None,
+            own_proposal: None,
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
@@ -938,6 +942,7 @@ impl ConsensusEngine {
             tcs_formed_total: 0,
             voting_halted: None,
             reserved_proposal: None,
+            own_proposal: None,
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
@@ -1420,6 +1425,21 @@ impl ConsensusEngine {
     /// must not exist.
     pub fn may_propose_in(&self, view: ViewNumber) -> bool {
         self.voting_halted.is_none() && self.round_state.may_vote_in(view)
+    }
+
+    /// Whether the engine took this leader's own `block_hash` as its proposal
+    /// in `view`: it emitted the proposal, or holds it for a vote-log retry
+    /// that will emit that same block. The service publishes an own block's
+    /// body, imports it and builds on it only then: a block the engine did
+    /// not take (refused, or AM38 item 6) never leaves the node, so a fresh
+    /// block sealed in its place is the only seal of the view on the wire.
+    pub fn own_block_taken(&self, view: ViewNumber, block_hash: B256) -> bool {
+        self.own_proposal == Some((view, block_hash))
+            || matches!(
+                self.vote_log_retry,
+                Some(VoteLogRetry::OwnBlock { view: retry_view, block_hash: retry_hash, .. })
+                    if retry_view == view && retry_hash == block_hash
+            )
     }
 
     /// Returns the validator index of the current leader.

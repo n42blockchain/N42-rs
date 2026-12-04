@@ -1552,7 +1552,7 @@ async fn test_qmdb_chain__read_view_verifies_against_the_hashed_tables() -> eyre
 async fn test_qmdb_chain__a_persisted_head_reorged_out_leaves_the_state_of_a_node_that_never_saw_it() -> eyre::Result<()> {
     use n42_qmdb_reth::{n42_state, register_state_reader, with_declared_state_scheme, QmdbNodeState};
     use reth_db::{cursor::DbCursorRO, tables, transaction::DbTx};
-    use reth_provider::{BlockNumReader, DBProvider, DatabaseProviderFactory};
+    use reth_provider::{BlockNumReader, DatabaseProviderFactory};
 
     reth_tracing::init_test_tracing();
     const T0: u64 = 1_750_000_000;

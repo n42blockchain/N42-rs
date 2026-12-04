@@ -22,7 +22,7 @@ use reth_db_api::{
 };
 use reth_primitives_traits::{Account, StorageEntry};
 use reth_provider::{
-    test_utils::create_test_provider_factory, BlockWriter, DBProvider, StageCheckpointWriter,
+    test_utils::create_test_provider_factory, BlockWriter, StageCheckpointWriter,
 };
 use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
 use reth_storage_api::n42_state::{self, N42StateReader};

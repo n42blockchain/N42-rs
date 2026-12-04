@@ -274,9 +274,13 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     if number < 2 {
         bail!("a snapshot at block {number} is refused: the snapshot head must be block 2 or later; sync from genesis instead");
     }
+    // The bundle's `commit-qc.bin` exactly as `bundle_anchor` checked it:
+    // what the validator's copy is written from.
+    let mut checked_commit_qc = None;
     let (anchor, ancestors) = match &args.bundle {
         Some(dir) => {
-            let (anchor, ancestors) = bundle_anchor(&chain, dir, &header)?;
+            let (anchor, ancestors, commit_qc) = bundle_anchor(&chain, dir, &header)?;
+            checked_commit_qc = Some(commit_qc);
             (Some(anchor), ancestors)
         }
         None => (
@@ -397,8 +401,8 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         fs::write(&path, &rlp).wrap_err("anchor file")?;
         println!("anchor: block {} {} -> {}", anchor.number, anchor.hash_slow(), path.display());
     }
-    if let (Some(bundle_dir), Some(consensus)) = (&args.bundle, &args.consensus_datadir) {
-        write_consensus_anchor(bundle_dir, consensus)?;
+    if let (Some(bytes), Some(consensus)) = (&checked_commit_qc, &args.consensus_datadir) {
+        write_consensus_anchor(bytes, consensus)?;
     }
     println!("QMDB forest restored at block {number}; the node can start");
     Ok(())
@@ -409,20 +413,21 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
 /// reads.
 const CONSENSUS_ANCHOR_FILE: &str = "cp1-anchor-qc.bin";
 
-/// Copies a bundle's `commit-qc.bin` into the validator's consensus datadir
-/// as [`CONSENSUS_ANCHOR_FILE`], written whole before it is named.
-fn write_consensus_anchor(bundle_dir: &std::path::Path, consensus: &std::path::Path) -> eyre::Result<()> {
-    let bytes = fs::read(bundle_dir.join(bundle::COMMIT_QC)).wrap_err("commit-qc.bin")?;
+/// Writes the checked `commit-qc.bin` bytes into the validator's consensus
+/// datadir as [`CONSENSUS_ANCHOR_FILE`]: whole and fsynced before it is
+/// named, and the rename made durable by an fsync of the directory.
+fn write_consensus_anchor(bytes: &[u8], consensus: &std::path::Path) -> eyre::Result<()> {
     fs::create_dir_all(consensus).wrap_err("consensus datadir")?;
     let path = consensus.join(CONSENSUS_ANCHOR_FILE);
     let tmp = consensus.join(format!("{CONSENSUS_ANCHOR_FILE}.tmp"));
     {
         use std::io::Write as _;
         let mut file = fs::File::create(&tmp).wrap_err("anchor QC file")?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
     }
     fs::rename(&tmp, &path).wrap_err("anchor QC file")?;
+    fs::File::open(consensus).and_then(|dir| dir.sync_all()).wrap_err("consensus datadir fsync")?;
     println!("consensus anchor: {} ({} bytes)", path.display(), bytes.len());
     Ok(())
 }
@@ -577,12 +582,14 @@ fn read_bytes_or_hex(path: &std::path::Path) -> eyre::Result<Vec<u8>> {
 /// genesis, sha256 of every file, pivot), `commit-qc.bin`'s headers linking
 /// from the QC's block down (to genesis when they reach block 1) and holding
 /// header P and `next-header.rlp` as P+1, and [`check_anchor_chain`] on
-/// P+1.. with the payload's QC. Returns header P+1.
+/// P+1.. with the payload's QC. Returns header P+1, the ancestors, and the
+/// `commit-qc.bin` bytes these checks read (the validator's copy is written
+/// from them, never from a second read).
 fn bundle_anchor(
     chain: &n42_header::N42ChainSpec,
     dir: &std::path::Path,
     header: &n42_header::N42Header,
-) -> eyre::Result<(n42_header::N42Header, Vec<n42_header::N42Header>)> {
+) -> eyre::Result<(n42_header::N42Header, Vec<n42_header::N42Header>, Vec<u8>)> {
     let genesis = chain.genesis();
     if !reth_chainspec::qmdb::deferred_execution_active_at(genesis, header.timestamp)
         || reth_chainspec::qmdb::deferred_execution_depth_at(genesis, header.timestamp) != 1
@@ -596,7 +603,8 @@ fn bundle_anchor(
         bail!("bundle manifest pivot {} {} is not header {} {hash}", manifest.pivot_number, manifest.pivot_hash, header.number);
     }
     let next = read_raw_header(&dir.join(bundle::NEXT_HEADER))?;
-    let (qc, descending) = bundle::decode_commit_qc_payload(&fs::read(dir.join(bundle::COMMIT_QC))?)?;
+    let commit_qc_bytes = fs::read(dir.join(bundle::COMMIT_QC))?;
+    let (qc, descending) = bundle::decode_commit_qc_payload(&commit_qc_bytes)?;
     bundle::check_descending_links(&descending, chain.genesis_hash())?;
     let (top, bottom) = (descending.first().map(|h| h.number), descending.last().map(|h| h.number));
     if descending.iter().find(|h| h.number == header.number + 1) != Some(&next) {
@@ -621,7 +629,7 @@ fn bundle_anchor(
         );
     }
     println!("bundle: pivot {} certified by a CommitQC on block {named}", header.number);
-    Ok((next, ancestors))
+    Ok((next, ancestors, commit_qc_bytes))
 }
 
 /// The headers below and at a bundle's pivot that `BLOCKHASH` can read.

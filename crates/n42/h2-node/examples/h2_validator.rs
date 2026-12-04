@@ -592,6 +592,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // AM43: decided (and the floor, or its absence, persisted) before the
         // engine exists, so before it can sign anything.
         let mut floor_start = n42_h2_node::FloorStart::None;
+        // CP1: whether a consensus journal decides this start (then the
+        // snapshot anchor is not read).
+        let mut journal_present = false;
         let mut engine = match &store {
             None => {
                 println!("state        : in memory only (do not restart into a live fleet)");
@@ -612,6 +615,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Arc::new(store.vote_log()?);
                 let epochs = n42_h2_consensus::EpochManager::new(validator_set);
                 let loaded = store.load()?;
+                journal_present = loaded.is_some();
                 floor_start = store.floor_start(loaded.as_ref(), operator_vote_floor)?;
                 match loaded {
                     None => {
@@ -704,6 +708,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 engine.highest_signed_view(),
                 if engine.view_report_silenced() { " (E < S: no view-report replies until an entry reaches S)" } else { "" },
             );
+        }
+        // CP1: a validator whose datadir was initialised from a snapshot
+        // bundle (`n42-init-snapshot init --bundle ... --consensus-datadir`)
+        // and that has no journal takes the bundle's anchor CommitQC, after
+        // re-verifying it, as its lock and enters its view + 1, journalled
+        // before anything is signed. A journal present wins; an anchor that
+        // does not verify is refused and the node starts as without one. The
+        // floor rules above are unchanged.
+        if let Some(dir) = &datadir {
+            let journal_present = journal_present
+                || engine.journalled_entry().is_some()
+                || engine.highest_signed_view() > 0;
+            let anchor = n42_h2_node::cp1_anchor::read_anchor(std::path::Path::new(dir))?;
+            match n42_h2_node::cp1_anchor::seed_from_anchor(&mut engine, anchor.as_deref(), journal_present) {
+                n42_h2_node::cp1_anchor::AnchorSeed::NoAnchor => {}
+                n42_h2_node::cp1_anchor::AnchorSeed::JournalPresent if anchor.is_some() => {
+                    println!("cp1 anchor   : present, not used (the consensus journal decides the start)");
+                }
+                n42_h2_node::cp1_anchor::AnchorSeed::JournalPresent => {}
+                n42_h2_node::cp1_anchor::AnchorSeed::Seeded { qc_view, view } => {
+                    println!("cp1 anchor   : locked on the anchor CommitQC of view {qc_view}; entered view {view} (journalled)");
+                }
+                n42_h2_node::cp1_anchor::AnchorSeed::Refused(reason) => {
+                    eprintln!("cp1 anchor   : REFUSED ({reason}); starting without it");
+                    tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused; starting without it");
+                }
+            }
         }
         if hotstuff_config.as_ref().is_some_and(|config| config.two_phase_vote_gate) {
             engine.set_two_phase_vote_gate(true);

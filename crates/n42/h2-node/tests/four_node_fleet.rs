@@ -190,6 +190,24 @@ async fn build_node_with_store(
     store: Option<(&std::path::Path, Arc<TapLog>)>,
     journal_less: bool,
 ) -> (Node, libp2p::Multiaddr) {
+    build_node_prepared(index, key, validator_set, identity, peer, propose, gov5_profile, store, journal_less, &|_| {}).await
+}
+
+/// [`build_node_with_store`] with `prepare` run on the configured engine
+/// before the service takes it, where `h2_validator` seeds the CP1 anchor.
+#[allow(clippy::too_many_arguments)]
+async fn build_node_prepared(
+    index: usize,
+    key: BlsSecretKey,
+    validator_set: &ValidatorSet,
+    identity: H2V4ChainIdentity,
+    peer: Option<libp2p::Multiaddr>,
+    propose: bool,
+    gov5_profile: bool,
+    store: Option<(&std::path::Path, Arc<TapLog>)>,
+    journal_less: bool,
+    prepare: &dyn Fn(&mut ConsensusEngine),
+) -> (Node, libp2p::Multiaddr) {
     let mut config = TransportConfig::new(identity)
         .with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().unwrap());
     if let Some(addr) = peer {
@@ -253,6 +271,7 @@ async fn build_node_with_store(
         // AM43: started without its journal and without an operator floor.
         engine.abstain_without_floor();
     }
+    prepare(&mut engine);
 
     let driver = ExecutionDriver::new(MockExecutionLayer::new(), identity.genesis_hash);
     let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS);
@@ -752,4 +771,93 @@ async fn a_member_whose_journal_was_wiped_takes_w0_plus_two_from_signed_view_rep
     assert!(below.is_empty(), "R1 votes at or below the floor {floor}: {below:?}");
     let later = later.expect("the rejoined member commits above its floor");
     assert!(later > floor);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_started_from_one_bundle_with_nobody_ahead_commits_above_its_floor() {
+    // CP1 cold start: four members with fresh journals, every one started
+    // from the same bundle (its anchor CommitQC at a far view on the block
+    // every member holds), an operator floor eight views above the anchor,
+    // and no peer ahead to pull a QC from. Each seeds its lock and view
+    // from the anchor at start (h2_validator's order: after the engine is
+    // configured, before the service runs), so the fleet leaves the
+    // anchor's view by timeouts and commits above the floor; nobody signs a
+    // Round-1 vote at or below it.
+    use n42_h2_node::cp1_anchor::{encode_anchor_payload, seed_from_anchor, AnchorSeed};
+    use n42_h2_node::persistence::ConsensusStore;
+    const V: u64 = 14_701_376;
+    let floor = V + 8;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let identity = identity();
+    let (keys, validator_set) = validator_keys();
+    let root = std::env::temp_dir().join(format!("h2-fleet-cp1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // The bundle: a CommitQC at V on the head (genesis here), zero changes
+    // hash under H2-v4, signed by three of the four.
+    let mut probe = ConsensusEngine::new(0, keys[0].clone(), validator_set.clone(), 1_000, 4_000, mpsc::channel(1).0);
+    probe.enable_h2_v4_signing(identity);
+    let profile = probe.signing_profile();
+    let message = profile.commit_message(V, identity.genesis_hash, B256::ZERO);
+    let mut collector = n42_h2_consensus::VoteCollector::new(V, identity.genesis_hash, validator_set.len());
+    for (i, key) in keys.iter().enumerate().take(3) {
+        collector.add_vote(i as u32, profile.sign(key, &message)).expect("a vote");
+    }
+    let qc = collector.build_qc_with_profile_message(&validator_set, &message, profile).expect("a QC");
+    let payload = encode_anchor_payload(&qc, Vec::new()).expect("payload");
+
+    let seeded = std::sync::Mutex::new(Vec::new());
+    let prepare = |engine: &mut ConsensusEngine| {
+        engine.set_vote_floor(floor).expect("operator floor");
+        seeded.lock().expect("seeded").push(seed_from_anchor(engine, Some(&payload), false));
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut handles = Vec::new();
+    let mut taps = Vec::new();
+    let mut first_addr = None;
+    for (index, key) in keys.iter().cloned().enumerate() {
+        let dir = root.join(format!("node{index}"));
+        let store = ConsensusStore::open(&dir).expect("store");
+        assert!(store.load().expect("load").is_none(), "a fresh journal");
+        let tap = Arc::new(TapLog { inner: store.vote_log().expect("vote log"), r1_views: Default::default() });
+        taps.push(tap.clone());
+        let (node, addr) = build_node_prepared(
+            index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false, &prepare,
+        )
+        .await;
+        assert_eq!(node.service.engine().current_view(), V + 1, "member {index} starts at the anchor's view + 1");
+        assert_eq!(node.service.engine().journalled_enter(), V + 1, "member {index}: the entry is journalled");
+        if first_addr.is_none() {
+            first_addr = Some(addr);
+        }
+        handles.push(spawn_node(index, node, tx.clone()));
+    }
+    assert!(
+        seeded.lock().expect("seeded").iter().all(|s| *s == AnchorSeed::Seeded { qc_view: V, view: V + 1 }),
+        "every member seeded"
+    );
+
+    let committed = tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some((_, event)) = rx.recv().await {
+            if let ServiceEvent::Committed { view, .. } = event
+                && view > floor
+            {
+                return view;
+            }
+        }
+        panic!("event channel closed");
+    })
+    .await;
+    for handle in handles {
+        handle.abort();
+    }
+    let below: Vec<u64> =
+        taps.iter().flat_map(|tap| tap.r1_views.lock().expect("tap").clone()).filter(|v| *v <= floor).collect();
+    let _ = std::fs::remove_dir_all(&root);
+    let committed = committed.expect("the fleet commits a block above its floor");
+    assert!(committed > floor);
+    assert!(below.is_empty(), "R1 votes at or below the floor {floor}: {below:?}");
 }

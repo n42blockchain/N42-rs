@@ -1532,6 +1532,252 @@ async fn test_qmdb_chain__read_view_verifies_against_the_hashed_tables() -> eyre
     Ok(())
 }
 
+/// P2 (mxcp1-s): a depth-1 reorg of a PERSISTED head on a QMDB chain. The
+/// old head is read back from the database and unwound with no Merkle-Patricia
+/// trie work (`n42_state::qmdb_owns_state`: no trie-revert computation, no trie
+/// rows written), and the node ends where a node that never saw the orphan
+/// stands: the same head, the same QMDB root, and the same `HashedAccounts` /
+/// `HashedStorages` / plain state.
+///
+/// Two nodes, one after the other: R builds 1, 2, 3f; O builds 1, 2, 3 (a
+/// transfer), persists 3, then takes 3f on 2 and the forkchoice to it. Every
+/// block is persisted at once (`persistence_threshold` 0 and no in-memory
+/// buffer), so O's old head 3 is only in the database when the reorg comes.
+///
+/// Ignored by default: the QMDB reader registry is process-wide (O registers
+/// its reader). Run it alone:
+/// `cargo test -p n42-testing --lib test_qmdb_chain__a_persisted_head_reorged_out -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "the state reader registry is process-wide; run alone"]
+async fn test_qmdb_chain__a_persisted_head_reorged_out_leaves_the_state_of_a_node_that_never_saw_it() -> eyre::Result<()> {
+    use n42_qmdb_reth::{n42_state, register_state_reader, with_declared_state_scheme, QmdbNodeState};
+    use reth_db::{cursor::DbCursorRO, tables, transaction::DbTx};
+    use reth_provider::{BlockNumReader, DBProvider, DatabaseProviderFactory};
+
+    reth_tracing::init_test_tracing();
+    const T0: u64 = 1_750_000_000;
+    let mut accounts = TesterAccountPool::new();
+    let base = CliqueTest { signers: vec!["A".to_string()], ..Default::default() };
+    let mut chainspec = base.gen_chainspec(&mut accounts);
+    let sender = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x42))?;
+    chainspec.genesis.alloc.insert(
+        sender.address(),
+        alloy_genesis::GenesisAccount { balance: U256::from(10u128.pow(18)), ..Default::default() },
+    );
+    chainspec.genesis.config.extra_fields.insert_value("stateScheme".to_string(), "qmdb")?;
+    let chainspec = Arc::new(with_declared_state_scheme(chainspec)?);
+    let key = hex::encode(accounts.secret_key("A").to_secret_bytes());
+    let transfer = |nonce: u64| -> eyre::Result<n42_engine_types::N42PooledTransaction> {
+        let tx = alloy_consensus::TxEip1559 {
+            chain_id: chainspec.chain().id(),
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: 10_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: alloy_primitives::TxKind::Call(Address::with_last_byte(0x70 + nonce as u8)),
+            value: U256::from(1_000u64 * (nonce + 1)),
+            ..Default::default()
+        };
+        let signature =
+            alloy_signer::SignerSync::sign_hash_sync(&sender, &alloy_consensus::SignableTransaction::signature_hash(&tx))?;
+        let signed = n42_tx_types::N42TxEnvelope::from(reth_ethereum_primitives::TransactionSigned::new_unhashed(
+            tx.into(),
+            signature,
+        ));
+        let encoded_len = alloy_eips::eip2718::Encodable2718::encode_2718_len(&signed);
+        let recovered = reth_primitives_traits::Recovered::new_unchecked(signed, sender.address());
+        Ok(n42_engine_types::N42PooledTransaction::new(recovered, encoded_len))
+    };
+
+    // The QMDB root, the head, and every hashed and plain state row.
+    type Rows = (B256, B256, Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+    // What a node's database and forest hold once block 3 is persisted.
+    macro_rules! state_of {
+        ($node:expr, $qmdb:expr) => {{
+            let provider = $node.provider.database_provider_ro()?;
+            let tx = provider.tx_ref();
+            let mut accounts = Vec::new();
+            for row in tx.cursor_read::<tables::HashedAccounts>()?.walk(None)? {
+                accounts.push(format!("{:?}", row?));
+            }
+            let mut storages = Vec::new();
+            for row in tx.cursor_dup_read::<tables::HashedStorages>()?.walk(None)? {
+                storages.push(format!("{:?}", row?));
+            }
+            let mut plain_accounts = Vec::new();
+            for row in tx.cursor_read::<tables::PlainAccountState>()?.walk(None)? {
+                plain_accounts.push(format!("{:?}", row?));
+            }
+            let mut plain_storages = Vec::new();
+            for row in tx.cursor_dup_read::<tables::PlainStorageState>()?.walk(None)? {
+                plain_storages.push(format!("{:?}", row?));
+            }
+            let head = provider.block_hash(3)?.expect("block 3 persisted");
+            let root = $qmdb.root_of(&head).expect("the forest holds the head's root");
+            let rows: Rows = (root, head, accounts, storages, plain_accounts, plain_storages);
+            rows
+        }};
+    }
+    macro_rules! launch {
+        ($tag:expr) => {{
+            let dir = std::env::temp_dir().join(format!("n42-qmdb-reorg-{}-{}", $tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let qmdb = QmdbNodeState::new_with_entry_file(chainspec.clone(), &dir, true);
+            let mut node_config = NodeConfig::new(chainspec.clone())
+                .with_network(NetworkArgs {
+                    discovery: DiscoveryArgs { disable_discovery: true, ..DiscoveryArgs::default() },
+                    ..NetworkArgs::default()
+                })
+                .with_unused_ports()
+                .with_rpc(RpcServerArgs::default().with_unused_ports().with_http())
+                .with_dev(DevArgs {
+                    dev: false,
+                    consensus_signer_private_key: Some(B256::random().to_string()),
+                    ..Default::default()
+                });
+            // Profile 1's persistence: every canonical block at once, none kept in memory.
+            node_config.engine.persistence_threshold = 0;
+            node_config.engine.memory_block_buffer_target = Some(0);
+            node_config.engine.cross_block_cache_size = TEST_CROSS_BLOCK_CACHE_MB;
+            let consensus = CapturingConsensusBuilder::default();
+            let types = N42Node::with_qmdb(Some(qmdb.clone()));
+            let NodeHandle { node, .. } = {
+                let _alt_sig_guard = ALT_SIG_FLAG_LOCK.lock().await;
+                NodeBuilder::new(node_config)
+                    .map_chainspec(n42_header::N42ChainSpec::from)
+                    .testing_node(Runtime::test())
+                    .with_types::<N42Node>()
+                    .with_components(
+                        types
+                            .components_builder()
+                            .consensus(consensus.clone())
+                            .payload(
+                                n42_engine_types::N42PayloadServiceBuilder::new(consensus.clone())
+                                    .with_qmdb(Some(qmdb.clone())),
+                            ),
+                    )
+                    .with_add_ons(types.add_ons())
+                    .launch()
+                    .await?
+            };
+            let genesis_hash = node.provider.block_hash(0)?.expect("genesis is stored");
+            qmdb.initialize((0, genesis_hash))?;
+            (node, qmdb, consensus, dir, genesis_hash)
+        }};
+    }
+    // Blocks 1 and 2, the same on both nodes (fixed timestamps, the same transfers).
+    macro_rules! common_prefix {
+        ($node:expr, $qmdb:expr, $consensus:expr) => {{
+            let mut hashes = Vec::new();
+            for number in 1..=2u64 {
+                reth_transaction_pool::TransactionPool::add_transaction(
+                    &$node.pool,
+                    reth_transaction_pool::TransactionOrigin::Local,
+                    transfer(number - 1)?,
+                )
+                .await?;
+                new_block_at(&$node, key.clone(), None, &$consensus, Some(T0 + number)).await?;
+                let header = $node.provider.latest_header()?.expect("a head");
+                eyre::ensure!(header.number == number, "block {number} was not accepted");
+                $qmdb.on_canonical(header.hash())?;
+                hashes.push(header.hash());
+            }
+            hashes
+        }};
+    }
+    macro_rules! wait_persisted {
+        ($node:expr, $hash:expr) => {{
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let provider = $node.provider.database_provider_ro()?;
+                if provider.last_block_number()? >= 3 && provider.block_hash(3)? == Some($hash) {
+                    break;
+                }
+                eyre::ensure!(std::time::Instant::now() < deadline, "block 3 ({}) was not persisted", $hash);
+                drop(provider);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }};
+    }
+    macro_rules! forkchoice {
+        ($node:expr, $head:expr, $genesis:expr) => {{
+            let client = $node.engine_http_client();
+            let updated = EngineApiClient::fork_choice_updated_v1(
+                &client,
+                reth::rpc::types::engine::ForkchoiceState {
+                    head_block_hash: $head,
+                    safe_block_hash: $genesis,
+                    finalized_block_hash: $genesis,
+                },
+                None,
+            )
+            .await?;
+            eyre::ensure!(updated.payload_status.is_valid(), "forkchoice to {}: {updated:?}", $head);
+        }};
+    }
+
+    // R: never sees the orphan.
+    let (reference, reference_state) = {
+        let (node, qmdb, consensus, dir, genesis) = launch!("ref");
+        let prefix = common_prefix!(node, qmdb, consensus);
+        let three_f = build_and_submit_on(&node, &key, &consensus, prefix[1], T0 + 103).await?;
+        eyre::ensure!(three_f.body().transactions.is_empty(), "3f is empty");
+        forkchoice!(node, three_f.hash(), genesis);
+        qmdb.on_canonical(three_f.hash())?;
+        wait_persisted!(node, three_f.hash());
+        let rows = state_of!(node, qmdb);
+        let _ = std::fs::remove_dir_all(&dir);
+        ((prefix, three_f.hash()), rows)
+    };
+
+    // O: persists 3, then is reorged onto 3f with its QMDB reader registered.
+    let (node, qmdb, consensus, dir, genesis) = launch!("orphan");
+    register_state_reader(&qmdb);
+    assert!(n42_state::qmdb_owns_state(), "an initialised QMDB node registers its reader");
+    let prefix = common_prefix!(node, qmdb, consensus);
+    assert_eq!(prefix, reference.0, "both nodes built the same blocks 1 and 2");
+    reth_transaction_pool::TransactionPool::add_transaction(
+        &node.pool,
+        reth_transaction_pool::TransactionOrigin::Local,
+        transfer(2)?,
+    )
+    .await?;
+    new_block_at(&node, key.clone(), None, &consensus, Some(T0 + 3)).await?;
+    let three = node.provider.latest_header()?.expect("a head");
+    eyre::ensure!(three.number == 3, "block 3 was not accepted");
+    qmdb.on_canonical(three.hash())?;
+    wait_persisted!(node, three.hash());
+    let orphan_root = qmdb.root_of(&three.hash()).expect("the forest holds block 3's root");
+
+    let computes = n42_state::trie_revert_computes();
+    let three_f = build_and_submit_on(&node, &key, &consensus, prefix[1], T0 + 103).await?;
+    eyre::ensure!(three_f.hash() == reference.1, "the same 3f as the reference built");
+    let started = std::time::Instant::now();
+    forkchoice!(node, three_f.hash(), genesis);
+    let reorg = started.elapsed();
+    qmdb.on_canonical(three_f.hash())?;
+    wait_persisted!(node, three_f.hash());
+    println!("the reorg's forkchoice took {reorg:?}");
+    assert_eq!(qmdb.head(), Some((3, three_f.hash())), "the forest's canonical head moved to 3f");
+
+    let rows = state_of!(node, qmdb);
+    assert_eq!(n42_state::trie_revert_computes(), computes, "no trie reverts were computed from the database");
+    {
+        let provider = node.provider.database_provider_ro()?;
+        assert_eq!(provider.tx_ref().entries::<tables::AccountsTrie>()?, 0, "no account trie rows written");
+        assert_eq!(provider.tx_ref().entries::<tables::StoragesTrie>()?, 0, "no storage trie rows written");
+    }
+    assert_ne!(orphan_root, rows.0, "the orphan moved the root (the test is not vacuous)");
+    assert_eq!(rows.0, reference_state.0, "the QMDB root of a node that never saw the orphan");
+    assert_eq!(rows.1, reference_state.1, "the same head");
+    assert_eq!(rows.2, reference_state.2, "the same HashedAccounts");
+    assert_eq!(rows.3, reference_state.3, "the same HashedStorages");
+    assert_eq!(rows.4, reference_state.4, "the same PlainAccountState");
+    assert_eq!(rows.5, reference_state.5, "the same PlainStorageState");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// On a QMDB chain every header this node produces carries the forest root, its
 /// own engine validates each block against the same forest, and a restart picks
 /// the forest up where the chain is.

@@ -190,6 +190,8 @@ S6. **One validator key, one process, at every moment.** Never run a second proc
     the execution layer's devp2p port (`--port <p2p-el>`, TCP and UDP), n42-26's reth p2p port and
     `N42_STARHUB_PORT`, gov5's `--p2p.udp-port`, and a follower's RPC/WS/auth ports. The 2026-12-03 rehearsal
     mxcut1 aborted at T0-60 on exactly this: a foreign devnet held the rs body ports 31700-31703;
+  - for an **n42-26** member, its datadir holds no `epoch_schedule.json` (`ls <datadir>/epoch_schedule.json` fails):
+    from candidate `0fd38f6` on a Profile 1 node refuses to start with one, so check before upgrading a host;
   - no other process holds the key file or the datadir (`fuser -v <key file> <datadir>/*` or
     `lsof +D <datadir>` prints nothing; and no process anywhere on the host or fleet was started with that key);
   - if a key may have signed from anywhere else (a copy, a rehearsal with the real key, a host that was not

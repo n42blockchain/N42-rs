@@ -185,7 +185,11 @@ S5. The old chain keeps running throughout phase S.
 S6. **One validator key, one process, at every moment.** Never run a second process with a member's validator
     key: no copy of its datadir, no rehearsal datadir started with the real key, no "quick check" beside the live
     member. Before every start (C2, a restart, a move):
-  - the member's RPC, auth and p2p ports are free (`ss -ltnp | grep -E ':<port> '` prints nothing);
+  - **every** port the member binds is free (`ss -ltnup | grep -E ':<port> '` prints nothing for each), not only
+    RPC, auth and p2p: rs's body port (the consensus p2p port's block-body listener, `31700+i` in the rehearsals),
+    the execution layer's devp2p port (`--port <p2p-el>`, TCP and UDP), n42-26's reth p2p port and
+    `N42_STARHUB_PORT`, gov5's `--p2p.udp-port`, and a follower's RPC/WS/auth ports. The 2026-12-03 rehearsal
+    mxcut1 aborted at T0-60 on exactly this: a foreign devnet held the rs body ports 31700-31703;
   - no other process holds the key file or the datadir (`fuser -v <key file> <datadir>/*` or
     `lsof +D <datadir>` prints nothing; and no process anywhere on the host or fleet was started with that key);
   - if a key may have signed from anywhere else (a copy, a rehearsal with the real key, a host that was not
@@ -237,7 +241,8 @@ S10. **Process environment check (after every start: C2, C5's follower, every re
     `N42_VALIDATOR_KEY` (`@file` form) or `N42_FOLLOWER_MODE=1`, `N42_P2P_KEY` (`@file`), `N42_TRUSTED_PEERS`,
     `N42_DATA_DIR`, `N42_CONSENSUS_PORT`, `N42_STARHUB_PORT`, `N42_LISTEN_IP`, `N42_ENABLE_MDNS=0`,
     `N42_ENABLE_DHT=0`, `N42_MEM_LOG_SECS`, `N42_CONSENSUS_VOTE_FLOOR` (C2 and a wiped restart only),
-    `N42_NO_AUTO_CONNECT=1`. Not `N42_H2_IDENTIFY_PRIVATE` (proxy rounds only) and not `TWIG_NO_SIMD`
+    `N42_NO_AUTO_CONNECT=1`. Not `N42_H2_IDENTIFY_PRIVATE` (proxy rounds only; the localhost rehearsals set it,
+the testnet start set must not) and not `TWIG_NO_SIMD`
     (cross-CPU test rounds only).
 
         tr '\0' '\n' < /proc/<pid>/environ | grep -E '^(N42_|TWIG_)' | grep -vE '^N42_(VALIDATOR_KEY=@|P2P_KEY=@|TRUSTED_PEERS=|DATA_DIR=|CONSENSUS_PORT=|STARHUB_PORT=|LISTEN_IP=|MEM_LOG_SECS=|CONSENSUS_VOTE_FLOOR=)|^N42_(FOLLOWER_MODE=1|ENABLE_MDNS=0|ENABLE_DHT=0|NO_AUTO_CONNECT=1)$'
@@ -282,6 +287,7 @@ Start commands, as the v1.3 matrix ran them (ports and paths are placeholders; b
         --authrpc.addr 127.0.0.1 --authrpc.port <auth> --authrpc.jwtsecret <jwt.hex> \
         --http --http.addr 127.0.0.1 --http.port <rpc> --http.api eth,net,web3,txpool \
         --port <p2p-el> --disable-discovery --max-inbound-peers 0 --max-outbound-peers 0 --disable-tx-gossip \
+        --txpool.pending-max-count 50000 --txpool.queued-max-count 50000 --txpool.max-account-slots 64 \
         --ipcdisable
       h2_validator --datadir <consensus> --chain genesis-testnet-1144.json --index <i> \
         --bls-key-file <validator-0.key> --node-key <node.key> \
@@ -349,6 +355,14 @@ n42-26 the operator's shell may carry them, and gov5 Profile 1 refuses only a fi
 denylist at the pin), so S10 checks the rest. A WARN
 "Failed to auto-unlock etherbase in dev mode" at every start is harmless.
 The faucet service's key goes in by `--dev.txgen.key-file <path>`, not on the command line.
+
+**Transaction pool caps (rehearsal mxcut2, 2026-12-03).** Under a 23,904-transaction burst the rs execution layer
+answered `txpool is full` (JSON-RPC `-32003`) 416 times: reth's default is 10,000 transactions per subpool
+(pending, queued) and 16 per sender, and each rs member also takes the other clients' transactions through the
+validator's gossip hand-off. The rs start command above therefore sets the pending and queued counts to 50,000 and
+16 → 64 slots per sender (the round-2 mixed round runs with these). The faucet service and any public RPC client
+must treat `-32003` as retry-later, not as a refused transaction; a rejected nonce leaves that sender's later
+nonces queued until it is resent.
 
 ### Phase C: cutover (needs the owner's go)
 

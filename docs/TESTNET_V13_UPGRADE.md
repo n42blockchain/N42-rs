@@ -15,7 +15,32 @@ document into main needs the same go.
 
 ### 1.1 The binaries (deploy these files, do not rebuild)
 
-**Pins moved 2026-12-01 (n42-90, owner decision delegated): the P1 includability final rule.** The trio is now
+**Pins moved 2026-12-04 (n42-b2, owner decision delegated): baseline after round 2.** The trio is now gov5
+`5e73544161cea2e0aedfcbd13f69264d0e201752`, rs main `afc3f1723588b9833e5c1587673a1c09e792bb40`, n42-26
+`0fd38f60bfbbd3227e66bcdc016b6eca98e1c97b`, replacing `b7bce74f` / `9f1928175` / `2d323a1f` (whose gov5 pin stalls
+a follower on big blocks). This is the baseline only: the chain-94 cutover pins are the versions that pass mxcp1,
+a separate ruling. New since the previous trio: V14-1 view reports on the wire in all three clients, gov5's follower
+stall fix (`d204a752`), n42-26's P1 header gate on reth intake and isolated devp2p.
+Evidence, mixed round **mxr2** (2026-12-04 01:45-02:12, gov5 0 + follower, rs 1-2, n42-26 3-4): full port check
+(59 ports) clean; every member led (32/34/34/34/34); headers 0..168 equal on all six RPCs; block 38 with 20,935
+transactions (45,000 sent, 0 rejected, backlog drained in 34 s), the gov5 follower 0 blocks behind with a 125 ms
+import; one restart per client resumed from its journal; one journal wipe per client recovered through V14-1 view
+reports drawn from both other clients (rs 2 floor 108, first vote 23 s; gov5 0 floor 131, 37 s, whole datadir
+re-initialised; n42-26 4 floor 150, 31.9 s), 0 Round-1 votes at or below any floor; zero bad lines on all three.
+Pre-round **mxpre2b**: block 35 with 27,044 transactions, 0 rejected, follower lag 0, headers 0..93 equal.
+
+| Client | Binary | sha256 |
+|---|---|---|
+| n42-rs `afc3f1723` | `n42` (`/data/n42-build/bin-rs-afc3f17`) | `b0bf9ceabd9b668850f8f174867490d6b0249f23139b96f2fc050570daa29322` |
+| | `n42-init-snapshot` | `a61892d78a8bf9529f6ae5b492298292a53a6be1151866a630ec61e2ec83c4c9` |
+| | `examples/h2_validator` | `bdc1e3d4fbb0bcc96a958572fc49464e91943bc1299801396db1c36e9ce91ce8` |
+| | `examples/h2_keygen` | `442e4a60c5cda415f4e742fcb4e34f3b4bcf5e3316c3bf5bd6a1a576487872d0` |
+| gov5 `5e735441` | `n42` (`gov5-work/p1mixed/bin/n42-5e735441`) | `b0085032a290376a2f318e091bc9b756b0279b9dfba50790abb1fff3be4c5cb2` |
+| n42-26 `0fd38f6` | `n42-node` (`bin-v13-n42-26/n42-node-pin-0fd38f6`) | `0fb92350a060880ab2d4534d837a7a78845223bf02bbf8d3c9bdfb983a8fcc7e` |
+
+The table below is the previous (2026-12-01) trio, kept for history.
+
+**Previous pins, 2026-12-01 (n42-90, owner decision delegated): the P1 includability final rule.** The trio is now
 gov5 `b7bce74f5bed2f83682262c9418035a5dbc8526a`, n42-26 `2d323a1fcf9ec5afc7f5a03be13490d27e3e6aba`, rs main
 `9f1928175`, replacing `9d2c521a` / `1e35881` / `cc2b119c3`. This is the pin, not the live cutover (no testnet action).
 Evidence, mixed round mxpin2 (8 s P1 genesis, gov5 0 + follower, rs 1-2, n42-26 3-4): every client led (gov5 35,

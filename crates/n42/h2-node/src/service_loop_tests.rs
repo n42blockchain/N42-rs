@@ -1412,3 +1412,148 @@ async fn the_seal_is_journalled_before_the_block_is_built() {
     assert_eq!(records.iter().filter(|(v, _)| *v == view).count(), 1, "recorded once: {records:?}");
     assert!(svc.engine().highest_signed_view() >= view);
 }
+
+/// Every hash an own-block effect named outside the service's memory: the
+/// execution layer's imports and forkchoices (heads and parents of builds).
+fn el_named(el: &MockExecutionLayer) -> Vec<B256> {
+    el.calls()
+        .iter()
+        .filter_map(|c| match c {
+            ElCall::NewPayload(h) | ElCall::NewPayloadBody(h) => Some(*h),
+            ElCall::ForkchoiceUpdated(s) | ElCall::ForkchoiceUpdatedWithAttrs(s) => Some(s.head_block_hash),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Review of 01ef018f4, AM38 item 6: the leader's first block for a view is
+/// refused for its header view, and a fresh block is sealed for the same
+/// view. The first must never have left the node: a body published before
+/// the engine took the block put two seals by one key in one view on the
+/// wire. At most one sealed header of the view is published, gossiped,
+/// stored for peers or imported, and it is the proposed one.
+#[tokio::test]
+async fn an_item6_rebuild_leaves_one_sealed_header_of_the_view_on_the_wire() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    // The gov5 normalizer, except that the first block is stamped with a
+    // header view above the proposal's: the engine refuses it (item 6).
+    let header_qc = Arc::clone(&svc.header_qc);
+    let key = rig.keys[0].clone();
+    let sealed = Arc::new(std::sync::Mutex::new(Vec::<B256>::new()));
+    let seen = Arc::clone(&sealed);
+    svc.driver.set_payload_normalizer(move |payload, header, view| {
+        let mut seen = seen.lock().expect("sealed");
+        let stamp = if seen.is_empty() { view + 5 } else { view };
+        let number = header.map_or(payload.payload.as_v1().block_number, |h| h.number);
+        let qc = HeaderQc::for_block(&header_qc, number, stamp);
+        let finished = match header {
+            Some(header) => {
+                n42_h2_consensus::normalize_to_gov5_h2_from_header_with_qc(header.clone(), payload, stamp, &qc, Some(&key))
+            }
+            None => n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, stamp, &qc, Some(&key)),
+        }
+        .map(|(data, header)| (data, Some(header)))
+        .map_err(|e| e.to_string())?;
+        seen.push(finished.0.block_hash());
+        Ok(finished)
+    });
+    let view = svc.engine().current_view();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    let first = *sealed.lock().expect("sealed").first().expect("the first block was sealed");
+    assert_eq!(svc.item6_rebuilt_view, Some(view), "the item 6 rebuild was taken");
+    assert_eq!(svc.proposed_view, None, "the view is asked for again");
+    assert!(svc.body_outbox.is_empty(), "the refused block's body was not gossiped");
+    assert!(!svc.body_store.contains_key(&first), "nor stored for peers");
+    assert!(!svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))), "nor proposed");
+    assert!(!svc.imported.contains(&first), "nor counted as imported");
+
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    let sealed_now = sealed.lock().expect("sealed").clone();
+    assert_eq!(sealed_now.len(), 2, "a fresh block was sealed: {sealed_now:?}");
+    let second = sealed_now[1];
+    assert_ne!(first, second);
+    let proposed: Vec<B256> =
+        svc.outbox.iter().filter_map(|m| match m { Msg::Proposal(p) if p.view == view => Some(p.block_hash), _ => None }).collect();
+    assert_eq!(proposed, vec![second], "the fresh block is the view's proposal");
+    assert_eq!(svc.body_outbox.len(), 1, "one body of the view gossiped");
+    assert!(svc.body_store.contains_key(&second) && !svc.body_store.contains_key(&first));
+    // The own import runs on a spawned task.
+    for _ in 0..50 {
+        if rig.el.calls().iter().any(|c| matches!(c, ElCall::NewPayload(h) | ElCall::NewPayloadBody(h) if *h == second)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let named = el_named(&rig.el);
+    assert!(named.contains(&second), "the proposed block was imported: {named:?}");
+    assert!(!named.contains(&first), "the refused block reached the execution layer: {named:?}");
+}
+
+/// Review of 01ef018f4, item 2: the "QC moved during the build" rebuild is
+/// memory only. The discarded block is sealed but never published, gossiped,
+/// stored for peers, imported, named in a forkchoice or proposed.
+#[tokio::test]
+async fn a_build_the_moved_qc_discards_never_leaves_the_node() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    let moved_to = B256::repeat_byte(0x99);
+    svc.after_build_hook = Some(Box::new(move |engine: &mut ConsensusEngine| {
+        let qc = QuorumCertificate { view: 1, block_hash: moved_to, ..QuorumCertificate::genesis() };
+        assert!(engine.adopt_verified_qc(&qc), "the lock moves during the build");
+    }));
+    let calls_before_build = rig.el.calls().len();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert_eq!(svc.defer_reason, Some("the QC moved during the build"));
+    assert_eq!(svc.proposed_view, None, "built again on the new QC");
+    assert!(svc.block_headers.values().all(|h| h.number != 1), "the discarded block's header is not even remembered");
+    assert!(svc.body_outbox.is_empty(), "nothing gossiped");
+    assert!(svc.body_store.is_empty(), "nothing stored for peers");
+    assert!(svc.outbox.is_empty(), "nothing queued for the wire");
+    assert!(svc.imported.is_empty() && svc.ready_bodies.is_empty(), "nothing imported");
+    assert_eq!(drained_votes_or_proposals(&mut svc), 0, "the engine emitted no proposal");
+    assert!(events.iter().all(|e| !matches!(e, ServiceEvent::Published { .. })), "nothing published: {events:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after: Vec<ElCall> = rig.el.calls().into_iter().skip(calls_before_build).collect();
+    assert!(
+        after.iter().all(|c| matches!(c, ElCall::ForkchoiceUpdatedWithAttrs(s) if s.head_block_hash == ID.genesis_hash)
+            || matches!(c, ElCall::ResolvePayload(_))),
+        "the only execution-layer calls are the build's own, on the genesis parent: {after:?}"
+    );
+}
+
+/// Review of 01ef018f4, item 3: a view the engine refuses is logged at info
+/// once, however many steps ask about it.
+#[tokio::test]
+async fn a_refused_view_is_logged_once_per_view() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    let view = svc.engine().current_view();
+    svc.engine.set_vote_floor(view + 3).expect("floor");
+    svc.block_headers.insert(ID.genesis_hash, Header::default());
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        svc.proposed_view = None;
+        within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    }
+    assert_eq!(svc.refusal_logs, 1, "view {view}: one line");
+    for _ in 0..3 {
+        svc.prepare_next_build(ID.genesis_hash, false).await;
+    }
+    assert_eq!(svc.refusal_logs, 2, "view {}: one line more", view + 1);
+    svc.proposed_view = None;
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert_eq!(svc.refusal_logs, 2, "view {view} asked again after view {}: still logged once", view + 1);
+    assert_eq!(own_block_effects(&svc, &rig.el), (0, 0, 0), "nothing built, published or proposed");
+}

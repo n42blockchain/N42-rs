@@ -360,6 +360,16 @@ pub struct H2Service<E> {
     /// The view whose own block the engine refused under AM38 item 6 and
     /// was rebuilt once (see `propose_if_leader`).
     item6_rebuilt_view: Option<u64>,
+    /// The last two views a refused proposal or build ahead was logged for
+    /// at info ([`Self::note_proposal_refused`]): once per view, not once
+    /// per step.
+    refusal_logged_views: [Option<u64>; 2],
+    /// How many refusal lines were logged at info.
+    refusal_logs: u64,
+    /// Runs on the engine right after a leader's build returns, before the
+    /// block is looked at: a test moves the QC there.
+    #[cfg(test)]
+    after_build_hook: Option<AfterBuildHook>,
     /// Whether the gossip mesh has ever had a peer. Until it does, the view
     /// clock is held off — see the module docs.
     meshed: bool,
@@ -1796,6 +1806,10 @@ fn instant_of_unix_ms(target_ms: u64) -> std::time::Instant {
 /// Persists the engine's state. Called before a commit reaches the execution
 /// layer; an `Err` aborts the commit rather than finalising something this node
 /// could not record.
+/// A test's hook on the engine after a leader's build (`after_build_hook`).
+#[cfg(test)]
+type AfterBuildHook = Box<dyn FnMut(&mut ConsensusEngine) + Send>;
+
 type CheckpointWriter = dyn Fn(&ConsensusEngine) -> Result<(), String> + Send + Sync;
 
 /// The head's timestamp for a proposal: what this node remembers of the block,
@@ -2083,6 +2097,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             last_drain: (0, 0, 0, ""),
             proposed_view: None,
             item6_rebuilt_view: None,
+            refusal_logged_views: [None; 2],
+            refusal_logs: 0,
+            #[cfg(test)]
+            after_build_hook: None,
             meshed: false,
             checkpoint: None,
             proposal_deferred: false,
@@ -4603,7 +4621,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // floor, a halt): even an unsealed build ahead is a forkchoice with
         // attributes for a block that must not exist.
         if !self.engine.may_propose_in(next) {
-            info!(target: "n42.h2.node", next, floor = ?self.engine.vote_floor().floor(), "no build ahead: the engine will not propose in that view");
+            self.note_proposal_refused(next, "no build ahead");
             return;
         }
         // The chain runs only where consensus says the height after the one
@@ -4905,6 +4923,21 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// A view this leader's engine will not propose in (the AM43 vote floor,
+    /// a halt, a vote already cast): logged at info once per view, at debug
+    /// on every later ask in it. `what` names the asker.
+    fn note_proposal_refused(&mut self, view: u64, what: &'static str) {
+        let floor = self.engine.vote_floor().floor();
+        if self.refusal_logged_views.contains(&Some(view)) {
+            debug!(target: "n42.h2.node", view, ?floor, what, "the engine will not propose in this view; building nothing");
+            return;
+        }
+        self.refusal_logged_views = [Some(view), self.refusal_logged_views[0]];
+        self.refusal_logs = self.refusal_logs.saturating_add(1);
+        info!(target: "n42.h2.node", view, ?floor, halted = ?self.engine.voting_halted(), what,
+            "the engine will not propose in this view (vote floor, halt or a vote already cast); building nothing");
+    }
+
     /// AM42 item 4: a leader that reached its view but cannot build there
     /// broadcasts Timeout(v) at once instead of skipping the view silently
     /// until its timer. Not for a parent still importing here, which lands
@@ -4951,8 +4984,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // would not propose in (the AM43 vote floor, a halt, a vote already
         // cast). The same predicate the engine applies when it signs.
         if !self.engine.may_propose_in(view) && !self.engine.proposal_reserved(view) {
-            info!(target: "n42.h2.node", view, floor = ?self.engine.vote_floor().floor(),
-                "leader of a view the engine will not propose in (vote floor, halt or a vote already cast); building nothing");
+            self.note_proposal_refused(view, "no proposal");
             self.proposed_view = Some(view);
             self.proposal_deferred = false;
             self.defer_reason = None;
@@ -5122,7 +5154,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         match self.engine.reserve_proposal() {
             Ok(true) => {}
             Ok(false) => {
-                info!(target: "n42.h2.node", view, "the engine will not propose in this view; building nothing");
+                self.note_proposal_refused(view, "no reservation");
                 return Ok(());
             }
             Err(err) => {
@@ -5180,6 +5212,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
             }
         }
+        #[cfg(test)]
+        if built.is_ok()
+            && let Some(hook) = self.after_build_hook.as_mut()
+        {
+            hook(&mut self.engine);
+        }
         match built {
             Ok(built) => {
                 // The QC may have moved while the block was being built -- a
@@ -5196,6 +5234,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                         view, built_on = ?head, certified = ?certified_now,
                         "the QC moved during the build; the block would not extend it, building again"
                     );
+                    // Memory only: the block was sealed but nothing of it was
+                    // published, imported or named in a forkchoice, so the
+                    // block built again is the view's only seal on the wire.
                     self.driver.discard_prepared();
                     self.proposed_view = None;
                     self.proposal_deferred = true;
@@ -5203,11 +5244,6 @@ impl<E: ExecutionLayer> H2Service<E> {
                     return Ok(());
                 }
                 debug!(target: "n42.h2.node", view, block = ?built.hash, txs = built.tx_count, "built a block to propose");
-                self.remember_imported(built.hash);
-                // The proposal names the hash; the body has to get there by
-                // itself, and before the proposal if the followers are to vote
-                // in the first round. Publishing it first is the best order
-                // gossip can offer.
                 // The header the seal already built, not a second decode of
                 // the block to find it again. That decode was a clone and a
                 // full RLP walk of the whole payload: 648 ms between finishing
@@ -5225,6 +5261,54 @@ impl<E: ExecutionLayer> H2Service<E> {
                         Err(err) => debug!(target: "n42.h2.node", %err, "built payload has no header to remember"),
                     }
                 }
+                // The engine takes the block before anything of it leaves the
+                // node. The sealed header is this key's signature at `view`:
+                // a block the engine refuses, or one AM38 item 6 rebuilds,
+                // must not be on the wire beside the block that replaces it
+                // (two seals by one key in one view). The engine's proposal
+                // waits in its output channel until `send_own_proposal`
+                // below, so the body still goes out first.
+                let publish_at = std::time::Instant::now();
+                let ready = self.engine.process_event(ConsensusEvent::BlockReady(built.hash, None));
+                let taken = self.engine.own_block_taken(view, built.hash);
+                if let Err(err) = ready {
+                    warn!(target: "n42.h2.node", %err, view, taken, "engine refused our own block");
+                    report_engine_error(&err, "own block", &mut self.fatal);
+                    // AM38 item 6: the lock rose after the block was chosen
+                    // (a late Timeout's high QC, item 1, moves it without a
+                    // view change) and the block's header view is no longer
+                    // above the justify the proposal would send. Liveness
+                    // only: a fresh block for this view, once per view, while
+                    // a fresh header view can still lie above the lock. Safe
+                    // because the refused block never left the node.
+                    if !taken
+                        && matches!(err, n42_h2_consensus::ConsensusError::HeaderViewOutOfRange { .. })
+                        && self.engine.current_view() == view
+                        && self.engine.locked_qc().view < view
+                        && self.item6_rebuilt_view != Some(view)
+                    {
+                        info!(target: "n42.h2.node", view, block = ?built.hash, "own block's header view is outside the justify range; building a fresh block (AM38 item 6)");
+                        self.item6_rebuilt_view = Some(view);
+                        self.driver.discard_prepared();
+                        self.proposed_view = None;
+                        self.proposal_deferred = true;
+                        self.defer_reason = Some("the header view fell out of the justify range");
+                        return Ok(());
+                    }
+                }
+                if !taken {
+                    // Not proposed: not published, not imported, not built
+                    // on. The view stays marked, so nothing is sealed in it
+                    // again.
+                    info!(target: "n42.h2.node", view, block = ?built.hash, "the engine did not take our own block; nothing of it leaves the node");
+                    return Ok(());
+                }
+                let ready_us = publish_at.elapsed().as_micros() as u64;
+                self.remember_imported(built.hash);
+                // The proposal names the hash; the body has to get there by
+                // itself, and before the proposal if the followers are to vote
+                // in the first round. Publishing it first is the best order
+                // gossip can offer.
                 let describe_at = std::time::Instant::now();
                 if built.elided {
                     // Taken without its transactions (`N42_TAKE_COMPACT`):
@@ -5241,33 +5325,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     );
                 }
                 let describe_us = describe_at.elapsed().as_micros() as u64;
-                let publish_at = std::time::Instant::now();
-                if let Err(err) = self
-                    .engine
-                    .process_event(ConsensusEvent::BlockReady(built.hash, None))
-                {
-                    warn!(target: "n42.h2.node", %err, view, "engine refused our own block");
-                    report_engine_error(&err, "own block", &mut self.fatal);
-                    // AM38 item 6: the lock rose after the block was chosen
-                    // (a late Timeout's high QC, item 1, moves it without a
-                    // view change) and the block's header view is no longer
-                    // above the justify the proposal would send. Liveness
-                    // only: a fresh block for this view, once per view, while
-                    // a fresh header view can still lie above the lock.
-                    if matches!(err, n42_h2_consensus::ConsensusError::HeaderViewOutOfRange { .. })
-                        && self.engine.current_view() == view
-                        && self.engine.locked_qc().view < view
-                        && self.item6_rebuilt_view != Some(view)
-                    {
-                        info!(target: "n42.h2.node", view, block = ?built.hash, "own block's header view is outside the justify range; building a fresh block (AM38 item 6)");
-                        self.item6_rebuilt_view = Some(view);
-                        self.driver.discard_prepared();
-                        self.proposed_view = None;
-                        self.proposal_deferred = true;
-                        self.defer_reason = Some("the header view fell out of the justify range");
-                        return Ok(());
-                    }
-                }
+                let send_at = std::time::Instant::now();
                 // The proposal is in the engine's output channel now; it used
                 // to wait there for the step's drain, behind the next build's
                 // request and the own import's spawn below. Handled here, in
@@ -5339,7 +5397,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     cache_us = timing.cache_us,
                     presealed = timing.presealed,
                     describe_us,
-                    publish_us = publish_at.elapsed().as_micros() as u64,
+                    publish_us = ready_us + send_at.elapsed().as_micros() as u64,
                     tick_to_send_us = timeline_from.elapsed().as_micros() as u64,
                     build_start_after_prev_send_us,
                     build_start_trigger,

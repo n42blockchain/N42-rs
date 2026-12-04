@@ -267,6 +267,8 @@ struct Sim {
     silent_from: HashMap<usize, u64>,
     /// When each node entered each view.
     entered: HashMap<(usize, u64), u64>,
+    /// Every proposal, vote and commit vote sent: (sender, kind, view).
+    signed: Vec<(usize, &'static str, u64)>,
     /// The timer each node started on entering each view.
     timers: HashMap<(usize, u64), u64>,
 }
@@ -296,6 +298,7 @@ impl Sim {
             silent_from: HashMap::new(),
             entered: HashMap::new(),
             timers: HashMap::new(),
+            signed: Vec::new(),
         };
         for i in 0..n {
             let (e, rx) = engine_with(i, &sim.sks, &sim.vs, tenure, rotate, epoch_length, base_ms, max_ms);
@@ -321,6 +324,16 @@ impl Sim {
             while let Ok(output) = self.rxs[from].try_recv() {
                 if !self.alive[from] {
                     continue;
+                }
+                match &output {
+                    EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(p)) => self.signed.push((from, "proposal", p.view)),
+                    EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v))
+                    | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(v)) => self.signed.push((from, "vote", v.view)),
+                    EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(v))
+                    | EngineOutput::BroadcastMessage(ConsensusMessage::CommitVote(v)) => {
+                        self.signed.push((from, "commit vote", v.view));
+                    }
+                    _ => {}
                 }
                 match output {
                     EngineOutput::BroadcastMessage(message) => {
@@ -632,4 +645,55 @@ fn am33_runs_on_engines() {
         ran += 1;
     }
     assert_eq!(ran, 17, "the n = 4 and 7 runs");
+}
+
+// ---------------------------------------------------------------------------
+// Cold start on a snapshot: every member adopts the chain's QC by catch-up
+// ---------------------------------------------------------------------------
+
+/// The CP1 cold start: four members started on a snapshot with fresh
+/// journals sit at view 1, each having adopted the chain's QC at a far view
+/// by catch-up, with an operator floor eight views above it. Adoption enters
+/// `qc.view + 1`, so the fleet reaches a common view and commits a first new
+/// block with nobody pre-positioned at a high view; nobody proposes or votes
+/// at or below the floor. Without the jump only TCs move the view (one
+/// window at a time) and the fleet never reaches the chain's view.
+#[test]
+fn a_fleet_started_on_a_snapshot_adopts_the_qc_and_commits() {
+    const V: u64 = 14_701_376;
+    let floor = V + 8;
+    let mut sim = Sim::new(4, 8, Some(0));
+    let profile = ConsensusSigningProfile::Native;
+    let block = B256::repeat_byte(0xC1);
+    let message = profile.vote_message(V, block);
+    let mut collector = VoteCollector::new(V, block, sim.vs.len());
+    for i in 0..3u32 {
+        collector.add_vote(i, profile.sign(&sim.sks[i as usize], &message)).expect("a vote");
+    }
+    let qc = collector.build_qc_with_profile_message(&sim.vs, &message, profile).expect("a QC");
+    for e in &mut sim.engines {
+        assert_eq!(e.current_view(), 1, "a fresh journal starts at view 1");
+        e.set_vote_floor(floor).expect("operator floor");
+        let (locked, entered) = e
+            .adopt_verified_qc_and_enter(&qc, Some(n42_h2_primitives::consensus::QcDomain::Vote))
+            .expect("adopted");
+        assert!(locked, "the lock moved");
+        assert!(entered, "the view moved");
+        assert_eq!(e.current_view(), V + 1);
+    }
+    let committed_past_floor =
+        |s: &Sim| s.engines.iter().all(|e| e.last_committed_qc().view > floor);
+    assert!(
+        sim.run_until(600_000, committed_past_floor),
+        "no commit above the floor: views {:?}, commits {:?}",
+        sim.engines.iter().map(|e| e.current_view()).collect::<Vec<_>>(),
+        sim.commits.keys().collect::<Vec<_>>()
+    );
+    let views: Vec<u64> = sim.engines.iter().map(|e| e.current_view()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]), "a common view: {views:?}");
+    let first = *sim.commits.keys().next().expect("a commit");
+    assert!(first > floor, "the first new block is above the floor: {first}");
+    let below: Vec<_> = sim.signed.iter().filter(|(_, _, view)| *view <= floor).collect();
+    assert!(below.is_empty(), "signed at or below the floor: {below:?}");
+    assert!(sim.signed.iter().any(|(_, kind, _)| *kind == "proposal"));
 }

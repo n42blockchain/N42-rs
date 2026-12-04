@@ -437,3 +437,92 @@ fn the_responder_falls_back_and_records_only_what_it_sent() {
     let body = es[2].view_report(B256::repeat_byte(0x63)).expect("a report");
     assert_eq!(ViewReport::decode(&body).expect("decode").v_m, 6, "QC(5): the unsent QC(8) was not recorded");
 }
+
+// ---------------------------------------------------------------------------
+// A QC adopted by catch-up enters the view after it, journalled first
+// ---------------------------------------------------------------------------
+
+/// A vote log that keeps every write in order: journal entries (with the
+/// view, the certificate's kind and domain) and the signatures.
+#[derive(Debug, Default)]
+struct OrderLog {
+    writes: Mutex<Vec<(&'static str, u64)>>,
+    entries: Mutex<Vec<(u64, &'static str, QcDomain)>>,
+}
+
+impl VoteLogWriter for OrderLog {
+    fn record_vote(&self, view: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+        self.writes.lock().expect("writes").push(("vote", view));
+        Ok(())
+    }
+    fn record_commit_vote(&self, view: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+        self.writes.lock().expect("writes").push(("commit vote", view));
+        Ok(())
+    }
+    fn record_view(&self, view: u64) -> ConsensusResult<()> {
+        self.writes.lock().expect("writes").push(("view", view));
+        Ok(())
+    }
+    fn record_view_entry_with_domain(&self, view: u64, entry: &EntryCertificate, domain: QcDomain) -> ConsensusResult<()> {
+        self.writes.lock().expect("writes").push(("entry", view));
+        self.entries.lock().expect("entries").push((view, entry.kind_name(), domain));
+        Ok(())
+    }
+    fn record_timeout(&self, view: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+        self.writes.lock().expect("writes").push(("timeout", view));
+        Ok(())
+    }
+}
+
+/// A sync anchor (a Commit QC over the zero changes_hash, fetched by
+/// `commit_qc/1` or with a range reply) adopted at view 1: the lock moves,
+/// the engine enters `qc.view + 1` journalled with the QC in its domain
+/// before anything is signed there (E >= S), sync is asked for, and the
+/// floor still refuses a vote at or below it. A QC at or below the view
+/// does not move it again.
+#[test]
+fn an_adopted_catch_up_qc_enters_the_next_view_journalled() {
+    use super::profile1_tests::{outputs, propose, votes_for};
+    const V: u64 = 14_701_376;
+    let floor = V + 8;
+    let (mut e, sks, vs, mut rx) = engine(0, true, VoteRules::PROFILE1);
+    let log = Arc::new(OrderLog::default());
+    e.vote_log = log.clone();
+    e.set_vote_floor(floor).expect("operator floor");
+    let _ = outputs(&mut rx);
+    assert_eq!(e.current_view(), 1);
+
+    let block = B256::repeat_byte(0xA1);
+    let anchor = commit_qc(&e, &sks, &vs, V, block, B256::ZERO);
+    let anchor_domain = QcDomain::Commit(B256::ZERO);
+    assert_eq!(e.adopt_verified_qc_and_enter(&anchor, Some(anchor_domain)).expect("adopted"), (true, true));
+    assert_eq!(e.locked_qc().view, V);
+    assert_eq!(e.current_view(), V + 1, "qc.view + 1");
+    assert_eq!(e.journalled_enter(), V + 1, "the entry is journalled with the QC");
+    assert!(matches!(e.journalled_entry(), Some(EntryCertificate::Qc(qc)) if *qc == anchor));
+    assert_eq!(*log.entries.lock().expect("entries"), vec![(V + 1, "QC", anchor_domain)], "in its domain");
+    let out = outputs(&mut rx);
+    assert!(out.iter().any(|o| matches!(o, EngineOutput::SyncRequired { local_view: 1, target_view } if *target_view == V + 1)));
+    assert!(out.iter().any(|o| matches!(o, EngineOutput::ViewChanged { new_view } if *new_view == V + 1)));
+
+    // Entering is not signing: a proposal in the entered view gets no vote
+    // under the floor; a Timeout goes out, after the entry write.
+    let next = B256::repeat_byte(0xA2);
+    let _ = propose(&mut e, &sks, V + 1, next, anchor.clone());
+    e.remember_parent(next, block);
+    let _ = e.process_event(ConsensusEvent::BlockChecked(next));
+    assert_eq!(votes_for(&outputs(&mut rx), next), 0, "no vote at or below the floor");
+    e.on_timeout().expect("a timeout");
+    let writes = log.writes.lock().expect("writes").clone();
+    let entry_at = writes.iter().position(|w| *w == ("entry", V + 1)).expect("an entry write");
+    let timeout_at = writes.iter().position(|w| *w == ("timeout", V + 1)).expect("a timeout write");
+    assert!(entry_at < timeout_at, "the entry is durable before the signature: {writes:?}");
+    assert!(e.journalled_enter() >= e.highest_signed_view(), "E >= S");
+    assert!(!e.view_report_silenced());
+
+    // A QC at or below the view (the same one, an older one) moves nothing.
+    assert_eq!(e.adopt_verified_qc_and_enter(&anchor, Some(anchor_domain)).expect("no-op"), (false, false));
+    let older = prepare_qc(&e, &sks, &vs, V - 5, B256::repeat_byte(0xA3));
+    assert_eq!(e.adopt_verified_qc_and_enter(&older, None).expect("no-op"), (false, false));
+    assert_eq!(e.current_view(), V + 1);
+}

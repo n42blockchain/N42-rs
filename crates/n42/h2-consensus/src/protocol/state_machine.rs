@@ -2270,6 +2270,24 @@ impl ConsensusEngine {
             "QC-based view jump: recovering node catching up to network"
         );
 
+        self.enter_after_verified_qc(qc)
+    }
+
+    /// The QC view jump shared by every road that holds a QC this engine
+    /// verified (a carried QC, a counted view report, a QC fetched or pulled
+    /// by catch-up): enters exactly `qc.view + 1` when that is above the
+    /// current view. The lock is raised, the entry is journalled with the
+    /// QC (V14-1, through [`Self::advance_to_view_by`]) before anything is
+    /// done in the view, and sync is asked for. Entering is not signing:
+    /// the vote floor and the watermarks still decide every vote and
+    /// proposal. Returns whether the view moved.
+    pub(super) fn enter_after_verified_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<bool> {
+        let current_view = self.round_state.current_view();
+        let target_view = qc.view.saturating_add(1);
+        if qc.view == 0 || target_view <= current_view {
+            return Ok(false);
+        }
+
         self.note_certificate_signers(qc.view, &qc.signers);
         self.round_state.update_locked_qc(qc);
         self.round_state.reset_consecutive_timeouts();

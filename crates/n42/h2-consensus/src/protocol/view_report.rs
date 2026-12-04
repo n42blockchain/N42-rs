@@ -429,12 +429,7 @@ impl ConsensusEngine {
         }
         tracing::info!(target: "n42::cl::view_report", current_view, target_view, qc_view = qc.view,
             member = report.member, "a view report's QC is above the view: QC jump");
-        self.round_state.reset_consecutive_timeouts();
-        self.emit(super::EngineOutput::SyncRequired { local_view: current_view, target_view })?;
-        self.advance_to_view_by(target_view, EntryCertificate::Qc(qc))?;
-        let new_view = self.round_state.current_view();
-        self.emit(super::EngineOutput::ViewChanged { new_view })?;
-        Ok(true)
+        self.enter_after_verified_qc(&qc)
     }
 }
 

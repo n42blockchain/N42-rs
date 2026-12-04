@@ -264,7 +264,7 @@ fn an_oversized_anchor_file_is_refused_unread() {
     std::fs::create_dir_all(&dir).expect("dir");
     let file = std::fs::File::create(dir.join(ANCHOR_QC_FILE)).expect("file");
     file.set_len(MAX_ANCHOR_BYTES + 1).expect("sparse");
-    let err = read_anchor(&dir).expect_err("over the bound");
+    let err = read_anchor(&dir).map(|bytes| bytes.map(|b| b.len())).expect_err("over the bound");
     assert!(err.contains("bound"), "{err}");
     file.set_len(MAX_ANCHOR_BYTES).expect("sparse");
     assert_eq!(read_anchor(&dir).expect("at the bound").map(|b| b.len() as u64), Some(MAX_ANCHOR_BYTES));

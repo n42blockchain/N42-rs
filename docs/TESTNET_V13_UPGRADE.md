@@ -8,8 +8,8 @@ document into main needs the same go.
 
 - Run the latest genesis: a **fresh Profile-1 regenesis** (option (a1), Appendix B) on the v1.3 finals.
 - **No state is carried**: no carry was requested. Users re-fund from the faucet and redeploy.
-- The **old chain stays as a frozen archive with its explorer** (option (c2)). The owner has not set how long; keep
-  it until the owner says otherwise.
+- The **old chain stays as a frozen archive with its explorer** (option (c2)). Keep
+  it **at least 90 days** after the cutover, then reviewed; deleting it needs a separate explicit decision (O-5).
 - Option (b) (v1.3 binaries in legacy mode on the old genesis) is not taken. Its analysis stays in Appendix A for
   the record.
 
@@ -31,7 +31,10 @@ one restart per client rejoined, zero refusal / mismatch / deferred-check lines.
 | gov5 `b7bce74f` | `n42` (`gov5-work/p1mixed/bin/n42-b7bce74f`) | `4e69a894ec430869403c26a7c64fee7f6886af39390e2adec6ff46decf17d044` |
 | n42-26 `2d323a1` | `n42-node` (`bin-v13-n42-26/n42-node-pin-2d323a1`) | `64ea1b86fc9d5143210cad5c5591b3028c57a5c6ccbf7d1ac56fdcd4e9af1b7f` |
 
-Open, deferred: 88 S6 submissions were rejected by the rs RPCs (not analysed). The table below is the previous
+The 88 S6 submissions the rs RPCs rejected in mxpin2: a transaction-pool cap, not a defect. The error text was
+not recorded there; the mxcut2 rehearsal recorded it (`txpool is full`, -32003, reth's 10,000-per-subpool
+default) at 8 transactions per sender, and mxpin2 sent exactly 16 per sender (reth's per-sender cap). The rs start
+command now sets the caps (Phase S, "Transaction pool caps"). The table below is the previous
 (v1.3.1) trio, kept for history; the start flags and key rules in section 2 were written against it.
 
 The tested binary is what deploys, as with every v1.3 merge. Record the sha256 on every host before start.
@@ -112,7 +115,10 @@ K3. Each operator creates the libp2p node key and posts its peer id.
   - n42-26: a raw 32-byte hex file made like its BLS key, passed as `N42_P2P_KEY=@<file>`.
   Every key file is mode 0600 and owned by the member's user.
 K4. Each operator posts, for its member: index, `address`, `blsKey` (48-byte public key), peer id, and the
-    host:port others dial. Nothing secret.
+    host:port others dial. Nothing secret. **This list is the only way peers find each other at cutover**: every
+    start command names every other member by exactly these multiaddrs (rs `--peer`, gov5 `--p2p.peer`, n42-26
+    `N42_TRUSTED_PEERS`); there is no DNS name, no bootnode, no discovery (mDNS, DHT and devp2p discovery are off)
+    and no auto-connect. A changed host:port is a new K4 post and a new S9 dial check.
 K5. The owner chooses the **faucet address**, whose key the owner holds. The standard's faucet
     `0x42e9…586e` is a test account: gov5's test load generator funds its senders from it, so its key is not
     secret. The genesis script refuses it unless told otherwise.

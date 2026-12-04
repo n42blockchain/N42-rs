@@ -978,3 +978,24 @@ fn init_refuses_a_datadir_already_at_the_head() {
     let err = run_init(&scratch).unwrap_err();
     assert!(format!("{err:#}").contains("init needs an empty datadir"), "{err:#}");
 }
+
+/// CP1 start: the validator's copy of the bundle's `commit-qc.bin`, byte
+/// for byte, under the name the validator reads
+/// (`n42_h2_node::cp1_anchor::ANCHOR_QC_FILE`).
+#[test]
+fn the_consensus_anchor_is_the_bundles_commit_qc_byte_for_byte() {
+    let root = std::env::temp_dir().join(format!("cp1-consensus-anchor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let bundle_dir = root.join("bundle");
+    std::fs::create_dir_all(&bundle_dir).expect("bundle dir");
+    std::fs::write(bundle_dir.join(bundle::COMMIT_QC), b"\x05\0\0\0qcqcq\0\0").expect("commit-qc.bin");
+    let consensus = root.join("consensus");
+    write_consensus_anchor(&bundle_dir, &consensus).expect("written");
+    assert_eq!(CONSENSUS_ANCHOR_FILE, "cp1-anchor-qc.bin");
+    assert_eq!(
+        std::fs::read(consensus.join(CONSENSUS_ANCHOR_FILE)).expect("read"),
+        std::fs::read(bundle_dir.join(bundle::COMMIT_QC)).expect("read")
+    );
+    assert!(!consensus.join("cp1-anchor-qc.bin.tmp").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

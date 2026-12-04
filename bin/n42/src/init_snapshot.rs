@@ -147,6 +147,13 @@ struct InitArgs {
     /// header of `--anchor`, when no anchor header embeds one.
     #[arg(long, value_name = "QC")]
     commit_qc: Option<PathBuf>,
+    /// With `--bundle`: the validator's consensus datadir (`h2_validator
+    /// --datadir`). The bundle's checked `commit-qc.bin` is copied there as
+    /// `cp1-anchor-qc.bin`; a validator with no consensus journal re-verifies
+    /// it at start, locks on its CommitQC and enters its view + 1
+    /// (`crates/n42/h2-node/src/cp1_anchor.rs`).
+    #[arg(long, value_name = "DIR", requires = "bundle")]
+    consensus_datadir: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -390,7 +397,33 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         fs::write(&path, &rlp).wrap_err("anchor file")?;
         println!("anchor: block {} {} -> {}", anchor.number, anchor.hash_slow(), path.display());
     }
+    if let (Some(bundle_dir), Some(consensus)) = (&args.bundle, &args.consensus_datadir) {
+        write_consensus_anchor(bundle_dir, consensus)?;
+    }
     println!("QMDB forest restored at block {number}; the node can start");
+    Ok(())
+}
+
+/// The validator's copy of the bundle's anchor (`commit-qc.bin`, checked by
+/// [`bundle_anchor`]); the name `n42_h2_node::cp1_anchor::ANCHOR_QC_FILE`
+/// reads.
+const CONSENSUS_ANCHOR_FILE: &str = "cp1-anchor-qc.bin";
+
+/// Copies a bundle's `commit-qc.bin` into the validator's consensus datadir
+/// as [`CONSENSUS_ANCHOR_FILE`], written whole before it is named.
+fn write_consensus_anchor(bundle_dir: &std::path::Path, consensus: &std::path::Path) -> eyre::Result<()> {
+    let bytes = fs::read(bundle_dir.join(bundle::COMMIT_QC)).wrap_err("commit-qc.bin")?;
+    fs::create_dir_all(consensus).wrap_err("consensus datadir")?;
+    let path = consensus.join(CONSENSUS_ANCHOR_FILE);
+    let tmp = consensus.join(format!("{CONSENSUS_ANCHOR_FILE}.tmp"));
+    {
+        use std::io::Write as _;
+        let mut file = fs::File::create(&tmp).wrap_err("anchor QC file")?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, &path).wrap_err("anchor QC file")?;
+    println!("consensus anchor: {} ({} bytes)", path.display(), bytes.len());
     Ok(())
 }
 

@@ -109,10 +109,17 @@ pub struct CommitQcResponse {
 impl CommitQcResponse {
     /// The payload bytes (gov5's `CommitQCResponse.Encode`).
     pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.encode_capped(MAX_COMMIT_QC_HEADERS)
+    }
+
+    /// The payload bytes with at most `max_headers` headers (at most
+    /// `u16::MAX`). Wire replies use [`Self::encode`]; a larger cap is for an
+    /// offline file of this layout (a snapshot bundle's `commit-qc.bin`).
+    pub fn encode_capped(&self, max_headers: usize) -> Result<Vec<u8>, String> {
         if self.qc.is_empty() || self.qc.len() > MAX_QC_BYTES {
             return Err(format!("syncwire: QC of {} bytes", self.qc.len()));
         }
-        if self.headers.len() > MAX_COMMIT_QC_HEADERS {
+        if self.headers.len() > max_headers.min(u16::MAX as usize) {
             return Err(format!("syncwire: {} headers", self.headers.len()));
         }
         let mut out = Vec::with_capacity(6 + self.qc.len() + self.headers.iter().map(|h| h.len() + 4).sum::<usize>());
@@ -129,8 +136,16 @@ impl CommitQcResponse {
         Ok(out)
     }
 
-    /// Decodes a payload, shape only (gov5's `DecodeCommitQCResponse`).
+    /// Decodes a payload, shape only (gov5's `DecodeCommitQCResponse`),
+    /// with the wire bound of [`MAX_COMMIT_QC_HEADERS`] headers.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode_capped(bytes, MAX_COMMIT_QC_HEADERS)
+    }
+
+    /// Decodes a payload of the same layout carrying at most `max_headers`
+    /// headers. Wire replies use [`Self::decode`]; a larger cap is for an
+    /// offline file of this layout (a snapshot bundle's `commit-qc.bin`).
+    pub fn decode_capped(bytes: &[u8], max_headers: usize) -> Result<Self, String> {
         let mut rest = bytes;
         let mut take = |n: usize| -> Result<&[u8], String> {
             if rest.len() < n {
@@ -146,8 +161,8 @@ impl CommitQcResponse {
         }
         let qc = take(qc_len)?.to_vec();
         let count = u16::from_le_bytes(take(2)?.try_into().unwrap_or_default()) as usize;
-        if count > MAX_COMMIT_QC_HEADERS {
-            return Err(format!("syncwire: {count} headers > {MAX_COMMIT_QC_HEADERS}"));
+        if count > max_headers {
+            return Err(format!("syncwire: {count} headers > {max_headers}"));
         }
         let mut headers = Vec::with_capacity(count);
         for i in 0..count {
@@ -306,7 +321,19 @@ impl CheckedCommitQc {
 /// before, and (with headers) the lowest is the requested block. `Err` is a
 /// provable fault of the server.
 pub fn check_commit_qc(request: &CommitQcRequest, payload: &[u8]) -> Result<CheckedCommitQc, String> {
-    let response = CommitQcResponse::decode(payload)?;
+    check_commit_qc_capped(request, payload, MAX_COMMIT_QC_HEADERS)
+}
+
+/// [`check_commit_qc`] with at most `max_headers` headers instead of the
+/// wire bound: the same checks on an offline payload of this layout (a
+/// snapshot bundle's `commit-qc.bin`). Wire replies go through
+/// [`check_commit_qc`].
+pub fn check_commit_qc_capped(
+    request: &CommitQcRequest,
+    payload: &[u8],
+    max_headers: usize,
+) -> Result<CheckedCommitQc, String> {
+    let response = CommitQcResponse::decode_capped(payload, max_headers)?;
     let qc = decode_h2_qc(&response.qc).map_err(|e| format!("QC: {e}"))?;
     let mut headers: Vec<(B256, N42Header)> = Vec::with_capacity(response.headers.len());
     for (i, raw) in response.headers.iter().enumerate() {

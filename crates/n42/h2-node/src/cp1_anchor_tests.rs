@@ -98,16 +98,44 @@ fn qc_over(e: &ConsensusEngine, keys: &[BlsSecretKey], set: &ValidatorSet, signe
     collector.build_qc_with_profile_message(set, message, profile).expect("a QC")
 }
 
+/// The headers `low..=top` of one chain (`salt` tells chains apart), each
+/// on its predecessor: `(hash, RLP)`, the top first.
+fn chain(low: u64, top: u64, salt: u8) -> Vec<(B256, Bytes)> {
+    let mut parent = B256::repeat_byte(0x11);
+    let mut up = Vec::new();
+    for number in low..=top {
+        let (hash, rlp) = header(number, parent, salt);
+        parent = hash;
+        up.push((hash, rlp));
+    }
+    up.reverse();
+    up
+}
+
+/// A `commit-qc.bin` over `headers` (the top first): a `CommitQC` at `V` on
+/// the top header (zero changes hash, H2-v4) signed by three of four, with
+/// at most `cap` headers encoded.
+fn signed_over(e: &ConsensusEngine, keys: &[BlsSecretKey], set: &ValidatorSet, headers: &[(B256, Bytes)], cap: usize) -> Vec<u8> {
+    let top = headers[0].0;
+    let message = e.signing_profile().commit_message(V, top, B256::ZERO);
+    let rlps = headers.iter().map(|(_, rlp)| rlp.clone()).collect();
+    encode_anchor_payload_capped(&qc_over(e, keys, set, &[0, 1, 2], V, top, &message), rlps, cap).expect("payload")
+}
+
+/// A bundle's `commit-qc.bin` at pivot `pivot` with its QC on block `top`
+/// and gov5's shape: the headers `top` down to exactly max(P-255, 1).
+/// Returns it with the pivot `(number, hash)`, the execution layer's head
+/// after `init`.
+fn anchor_at(e: &ConsensusEngine, keys: &[BlsSecretKey], set: &ValidatorSet, pivot: u64, top: u64, salt: u8) -> (Vec<u8>, (u64, B256)) {
+    let headers = chain(anchor_low(pivot), top, salt);
+    let head = (pivot, headers[(top - pivot) as usize].0);
+    (signed_over(e, keys, set, &headers, MAX_BUNDLE_ANCHOR_HEADERS), head)
+}
+
 /// A bundle's `commit-qc.bin` at pivot `pivot` (`salt` tells bundles
-/// apart): a `CommitQC` at `V` on block P+1 (zero changes hash, H2-v4),
-/// and the headers P+1 and P. Returns it with the pivot `(number, hash)`,
-/// the execution layer's head after `init`.
+/// apart) with its QC on block P+1: 257 headers, P+1 down to P-255.
 fn anchor_of(e: &ConsensusEngine, keys: &[BlsSecretKey], set: &ValidatorSet, pivot: u64, salt: u8) -> (Vec<u8>, (u64, B256)) {
-    let (p_hash, p_rlp) = header(pivot, B256::repeat_byte(0x11), salt);
-    let (next, next_rlp) = header(pivot + 1, p_hash, salt);
-    let message = e.signing_profile().commit_message(V, next, B256::ZERO);
-    let payload = encode_anchor_payload(&qc_over(e, keys, set, &[0, 1, 2], V, next, &message), vec![next_rlp, p_rlp]).expect("payload");
-    (payload, (pivot, p_hash))
+    anchor_at(e, keys, set, pivot, pivot + 1, salt)
 }
 
 /// This node's bundle and its snapshot head.
@@ -180,9 +208,10 @@ fn a_bad_anchor_is_refused_and_changes_nothing() {
     let (strangers, their_set) = keys_from(0x70);
     let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     let (good, head) = anchor(&probe, &keys, &set);
-    let (p_hash, p_rlp) = header(PIVOT, B256::repeat_byte(0x11), 1);
-    let (hash, rlp) = header(PIVOT + 1, p_hash, 1);
+    let headers = chain(anchor_low(PIVOT), PIVOT + 1, 1);
+    let (hash, p_hash) = (headers[0].0, headers[1].0);
     assert_eq!(head, (PIVOT, p_hash));
+    let rlps: Vec<Bytes> = headers.iter().map(|(_, rlp)| rlp.clone()).collect();
     let commit = probe.signing_profile().commit_message(V, hash, B256::ZERO);
     let vote = probe.signing_profile().vote_message(V, hash);
     let with = |qc: &QuorumCertificate, headers: Vec<Bytes>| encode_anchor_payload(qc, headers).expect("payload");
@@ -191,13 +220,14 @@ fn a_bad_anchor_is_refused_and_changes_nothing() {
         ("short of a quorum", {
             let mut qc = qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &commit);
             qc.signers.set(2, false);
-            with(&qc, vec![rlp.clone(), p_rlp.clone()])
+            with(&qc, rlps.clone())
         }),
-        ("foreign keys", with(&qc_over(&probe, &strangers, &their_set, &[0, 1, 2], V, hash, &commit), vec![rlp.clone(), p_rlp.clone()])),
-        ("prepare domain", with(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &vote), vec![rlp, p_rlp.clone()])),
+        ("foreign keys", with(&qc_over(&probe, &strangers, &their_set, &[0, 1, 2], V, hash, &commit), rlps.clone())),
+        ("prepare domain", with(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &vote), rlps.clone())),
         ("another block's header", {
-            let (_, other) = header(PIVOT + 1, p_hash, 9);
-            with(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &commit), vec![other, p_rlp])
+            let mut other = rlps;
+            other[0] = header(PIVOT + 1, p_hash, 9).1;
+            with(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &commit), other)
         }),
     ];
     for (name, payload) in cases {
@@ -303,4 +333,118 @@ fn a_failed_entry_write_is_reported_as_locked_not_entered() {
     let outcome = seed_from_anchor(&mut e, Some(&payload), false, Some(head));
     assert!(matches!(outcome, AnchorSeed::LockedNotEntered { qc_view: V, ref reason } if reason.contains("entry write failed")), "{outcome:?}");
     assert_eq!((e.current_view(), e.locked_qc().view), (1, V), "lock raised in memory, view not entered");
+}
+
+/// Seeds a fresh engine from `payload` bound to `head` and returns the
+/// outcome; a refusal leaves the engine as it started with nothing written,
+/// a seed leaves it locked on the anchor in view V+1.
+fn seed_fresh(keys: &[BlsSecretKey], set: &ValidatorSet, payload: &[u8], head: (u64, B256)) -> AnchorSeed {
+    let log = Arc::new(OrderLog::default());
+    let (mut e, _rx) = engine(keys, set, log.clone());
+    let outcome = seed_from_anchor(&mut e, Some(payload), false, Some(head));
+    if matches!(outcome, AnchorSeed::Refused(_)) {
+        assert_eq!((e.current_view(), e.locked_qc().view), (1, 0), "started as today: {outcome:?}");
+        assert!(log.writes.lock().expect("writes").is_empty(), "nothing written: {outcome:?}");
+    } else {
+        assert_eq!((e.current_view(), e.locked_qc().view), (V + 1, V), "seeded: {outcome:?}");
+    }
+    outcome
+}
+
+fn refused_with(outcome: &AnchorSeed, needle: &str) -> bool {
+    matches!(outcome, AnchorSeed::Refused(reason) if reason.contains(needle))
+}
+
+/// gov5's bundle anchor at A = P+1 carries 257 headers (P+1 down to
+/// P-255): the file path takes it and seeds the view, while the wire
+/// `commit_qc/1` decoder still refuses 257 headers.
+#[test]
+fn a_257_header_bundle_anchor_at_p_plus_1_seeds_the_view() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor_at(&probe, &keys, &set, PIVOT, PIVOT + 1, 1);
+    let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, &payload, MAX_BUNDLE_ANCHOR_HEADERS).expect("decodes");
+    assert_eq!(checked.headers.len(), 257);
+    assert_eq!(checked.lowest().map(|(n, _)| n), Some(PIVOT - 255));
+    assert_eq!(seed_fresh(&keys, &set, &payload, head), AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+
+    let wire = n42_h2_net::sync_v11::commit_qc::check_commit_qc(&CommitQcRequest::HIGHEST, &payload).expect_err("wire bound");
+    assert!(wire.contains("257 headers > 256"), "{wire}");
+    let wire = n42_h2_net::sync_v11::commit_qc::CommitQcResponse::decode(&payload).expect_err("wire bound");
+    assert!(wire.contains("257 headers > 256"), "{wire}");
+}
+
+/// The largest bundle anchor, A = P+256: 512 headers, accepted.
+#[test]
+fn a_512_header_bundle_anchor_at_p_plus_256_is_accepted() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor_at(&probe, &keys, &set, PIVOT, PIVOT + 256, 1);
+    assert!(payload.len() as u64 <= MAX_ANCHOR_BYTES);
+    let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, &payload, MAX_BUNDLE_ANCHOR_HEADERS).expect("decodes");
+    assert_eq!(checked.headers.len(), 512);
+    assert_eq!(seed_fresh(&keys, &set, &payload, head), AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+}
+
+/// 513 headers are over the file's bound, whatever they hold: the QC on
+/// P+257 with the right low header, or on P+256 one header too deep.
+#[test]
+fn a_513_header_anchor_is_refused() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    for (low, top) in [(anchor_low(PIVOT), PIVOT + 257), (anchor_low(PIVOT) - 1, PIVOT + 256)] {
+        let headers = chain(low, top, 1);
+        assert_eq!(headers.len(), 513);
+        let head = (PIVOT, headers[(top - PIVOT) as usize].0);
+        let payload = signed_over(&probe, &keys, &set, &headers, 1024);
+        let outcome = seed_fresh(&keys, &set, &payload, head);
+        assert!(refused_with(&outcome, "513 headers > 512"), "{low}..={top}: {outcome:?}");
+    }
+}
+
+/// gov5's shape around the pivot: the lowest header is exactly
+/// max(P-255, 1), and the QC names a block in P+1..=P+256. A chain that
+/// stops short or runs deeper, or a QC on the pivot itself, is refused.
+#[test]
+fn a_bundle_anchor_off_gov5_shape_is_refused() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let cases = [
+        ("low one too high", anchor_low(PIVOT) + 1, PIVOT + 1, "must run to exactly"),
+        ("low one too deep", anchor_low(PIVOT) - 1, PIVOT + 1, "must run to exactly"),
+        ("only P+1 and P", PIVOT, PIVOT + 1, "must run to exactly"),
+        ("QC on the pivot", anchor_low(PIVOT), PIVOT, "must name a block in"),
+    ];
+    for (name, low, top, needle) in cases {
+        let headers = chain(low, top, 1);
+        let head = (PIVOT, headers[(top - PIVOT) as usize].0);
+        let outcome = seed_fresh(&keys, &set, &signed_over(&probe, &keys, &set, &headers, MAX_BUNDLE_ANCHOR_HEADERS), head);
+        assert!(refused_with(&outcome, needle), "{name}: {outcome:?}");
+    }
+    // Near genesis the low header is block 1: pivot 100 carries 101 down to 1.
+    assert_eq!(anchor_low(100), 1);
+    let (payload, head) = anchor_at(&probe, &keys, &set, 100, 101, 1);
+    assert_eq!(seed_fresh(&keys, &set, &payload, head), AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+}
+
+/// A gap in the header chain is refused before the QC is used: one header
+/// missing, or one whose parent hash does not link (a header of another
+/// chain at its height), at the pivot, mid-chain or next to the low end.
+#[test]
+fn a_bundle_anchor_with_a_gap_is_refused() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let headers = chain(anchor_low(PIVOT), PIVOT + 1, 1);
+    let head = (PIVOT, headers[1].0);
+    for at in [1usize, 100, 255] {
+        let mut missing = headers.clone();
+        missing.remove(at);
+        let outcome = seed_fresh(&keys, &set, &signed_over(&probe, &keys, &set, &missing, MAX_BUNDLE_ANCHOR_HEADERS), head);
+        assert!(refused_with(&outcome, "does not link"), "header {at} missing: {outcome:?}");
+
+        let mut unlinked = headers.clone();
+        unlinked[at] = header(PIVOT + 1 - at as u64, B256::repeat_byte(0x11), 7);
+        let outcome = seed_fresh(&keys, &set, &signed_over(&probe, &keys, &set, &unlinked, MAX_BUNDLE_ANCHOR_HEADERS), head);
+        assert!(refused_with(&outcome, "does not link"), "header {at} unlinked: {outcome:?}");
+    }
 }

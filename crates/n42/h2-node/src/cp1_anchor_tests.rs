@@ -73,8 +73,7 @@ fn engine(keys: &[BlsSecretKey], set: &ValidatorSet, log: Arc<OrderLog>) -> (Con
 
 /// A header of block `number` and its RLP.
 fn header(number: u64) -> (B256, Bytes) {
-    let mut h = n42_h2_consensus::N42Header::default();
-    h.number = number;
+    let h = n42_h2_consensus::N42Header::from(alloy_consensus::Header { number, ..Default::default() });
     let mut rlp = Vec::new();
     alloy_rlp::Encodable::encode(&h, &mut rlp);
     (alloy_primitives::keccak256(&rlp), Bytes::from(rlp))
@@ -90,7 +89,7 @@ fn qc_over(e: &ConsensusEngine, keys: &[BlsSecretKey], set: &ValidatorSet, signe
     collector.build_qc_with_profile_message(set, message, profile).expect("a QC")
 }
 
-/// The bundle's `commit-qc.bin`: a CommitQC at `V` on block P+1 (zero
+/// The bundle's `commit-qc.bin`: a `CommitQC` at `V` on block P+1 (zero
 /// changes hash, H2-v4) and that block's header.
 fn anchor(e: &ConsensusEngine, keys: &[BlsSecretKey], set: &ValidatorSet) -> Vec<u8> {
     let (hash, rlp) = header(1_000_001);
@@ -135,7 +134,7 @@ fn a_journal_present_means_no_seeding() {
     let mut recovered = ConsensusEngine::with_recovered_state_and_vote_log(
         0,
         keys[0].clone(),
-        EpochManager::new(set.clone()),
+        EpochManager::new(set),
         1_000,
         4_000,
         tx,
@@ -174,7 +173,7 @@ fn a_bad_anchor_is_refused_and_changes_nothing() {
             encode_anchor_payload(&qc, vec![rlp.clone()]).expect("p")
         }),
         ("foreign keys", encode_anchor_payload(&qc_over(&probe, &strangers, &their_set, &[0, 1, 2], V, hash, &commit), vec![rlp.clone()]).expect("p")),
-        ("prepare domain", encode_anchor_payload(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &vote), vec![rlp.clone()]).expect("p")),
+        ("prepare domain", encode_anchor_payload(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &vote), vec![rlp]).expect("p")),
         ("another block's header", {
             let (_, other) = header(1_000_002);
             encode_anchor_payload(&qc_over(&probe, &keys, &set, &[0, 1, 2], V, hash, &commit), vec![other]).expect("p")

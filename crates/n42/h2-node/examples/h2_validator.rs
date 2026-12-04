@@ -722,11 +722,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || engine.highest_signed_view() > 0;
             let anchor = n42_h2_node::cp1_anchor::read_anchor(std::path::Path::new(dir))?;
             match n42_h2_node::cp1_anchor::seed_from_anchor(&mut engine, anchor.as_deref(), journal_present) {
-                n42_h2_node::cp1_anchor::AnchorSeed::NoAnchor => {}
                 n42_h2_node::cp1_anchor::AnchorSeed::JournalPresent if anchor.is_some() => {
                     println!("cp1 anchor   : present, not used (the consensus journal decides the start)");
                 }
-                n42_h2_node::cp1_anchor::AnchorSeed::JournalPresent => {}
+                n42_h2_node::cp1_anchor::AnchorSeed::NoAnchor | n42_h2_node::cp1_anchor::AnchorSeed::JournalPresent => {}
                 n42_h2_node::cp1_anchor::AnchorSeed::Seeded { qc_view, view } => {
                     println!("cp1 anchor   : locked on the anchor CommitQC of view {qc_view}; entered view {view} (journalled)");
                 }

@@ -959,7 +959,8 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
     /// state root.
     pub fn unwind_trie_state_from(&self, from: BlockNumber) -> ProviderResult<()> {
         // N42: a registered QMDB reader stops answering above the unwind.
-        if let Some(reader) = reth_storage_api::n42_state::registered() {
+        let qmdb = reth_storage_api::n42_state::registered();
+        if let Some(reader) = qmdb {
             reader.on_state_unwound(from.saturating_sub(1));
         }
         let finish =
@@ -968,9 +969,19 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             })?;
 
         // Calculate changesets before modifying hashed state used to reconstruct historical tries.
-        let trie_revert = self
-            .overlay_manager
-            .get_or_compute_cached_changesets_range(self, from..=finish.block_number)?;
+        // N42: not on a QMDB chain (`n42_state::qmdb_owns_state`): the trie tables are not
+        // maintained there, so there is nothing to revert, and computing the reverts recomputed a
+        // Merkle-Patricia root over the whole hashed state (15 s on chain 94, mxcp1-s) whose
+        // nodes were then written into the empty tables. The QMDB state unwinds through the
+        // reader above and the forest's move to the new canonical head.
+        let trie_revert = if qmdb.is_some() {
+            None
+        } else {
+            Some(
+                self.overlay_manager
+                    .get_or_compute_cached_changesets_range(self, from..=finish.block_number)?,
+            )
+        };
 
         let changed_accounts = self.account_changesets_range(from..)?;
 
@@ -988,7 +999,9 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         // Unwind storage history indices.
         self.unwind_storage_history_indices(changed_storages.iter().copied())?;
 
-        self.write_trie_updates_sorted(&trie_revert)?;
+        if let Some(trie_revert) = trie_revert {
+            self.write_trie_updates_sorted(&trie_revert)?;
+        }
 
         Ok(())
     }

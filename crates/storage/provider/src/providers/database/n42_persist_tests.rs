@@ -397,3 +397,55 @@ fn unwind_with_the_index_off_restores_state() {
         account_history_rows(&middle.factory).into_iter().flat_map(|(_, _, blocks)| blocks).collect();
     assert!(indexed.iter().all(|b| *b <= 3), "{indexed:?}");
 }
+
+/// N42: without a QMDB reader (no reader is registered in this test binary) an unwind computes
+/// its trie reverts from the database and writes them, as upstream does: the
+/// `n42_state::qmdb_owns_state` skip (`tests/n42_qmdb_unwind.rs`) leaves this path alone. The
+/// fixture is `unwind_restores_trie_nodes_masked_above_the_frontier`'s.
+#[test]
+fn without_a_qmdb_reader_an_unwind_computes_and_writes_trie_reverts() {
+    use reth_chain_state::test_utils::TestBlockBuilder;
+    use reth_db_api::models::{AccountBeforeTx, BlockNumberAddress};
+    use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
+
+    assert!(!reth_storage_api::n42_state::qmdb_owns_state());
+    let factory = create_test_provider_factory();
+    let blocks = TestBlockBuilder::eth().get_executed_blocks(0..11).collect::<Vec<_>>();
+    let provider = factory.provider_rw().unwrap();
+    for block in &blocks {
+        provider.insert_block(block.recovered_block()).unwrap();
+    }
+    for block in &blocks[6..] {
+        factory.overlay_manager().insert_block(block.clone());
+    }
+    provider
+        .save_stage_checkpoint(
+            StageId::Finish,
+            StageCheckpoint::new(10)
+                .with_finish_stage_checkpoint(FinishCheckpoint { partial_state_trie: Some(5) }),
+        )
+        .unwrap();
+    let address = Address::with_last_byte(1);
+    provider
+        .tx_ref()
+        .put::<tables::AccountChangeSets>(
+            9,
+            AccountBeforeTx { address, info: Some(Account { nonce: 1, ..Default::default() }) },
+        )
+        .unwrap();
+    for slot in 0..257 {
+        provider
+            .tx_ref()
+            .put::<tables::StorageChangeSets>(
+                BlockNumberAddress((9, address)),
+                StorageEntry { key: B256::from(U256::from(slot)), value: U256::from(1) },
+            )
+            .unwrap();
+    }
+    provider.commit().unwrap();
+    let computes = reth_storage_api::n42_state::trie_revert_computes();
+    let provider = factory.provider_rw().unwrap();
+    provider.unwind_trie_state_from(9).unwrap();
+    assert!(reth_storage_api::n42_state::trie_revert_computes() > computes, "trie reverts computed");
+    assert!(provider.tx_ref().entries::<tables::StoragesTrie>().unwrap() > 0, "and written");
+}

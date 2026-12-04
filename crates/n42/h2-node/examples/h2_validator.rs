@@ -709,32 +709,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if engine.view_report_silenced() { " (E < S: no view-report replies until an entry reaches S)" } else { "" },
             );
         }
-        // CP1: a validator whose datadir was initialised from a snapshot
-        // bundle (`n42-init-snapshot init --bundle ... --consensus-datadir`)
-        // and that has no journal takes the bundle's anchor CommitQC, after
-        // re-verifying it, as its lock and enters its view + 1, journalled
-        // before anything is signed. A journal present wins; an anchor that
-        // does not verify is refused and the node starts as without one. The
-        // floor rules above are unchanged.
-        if let Some(dir) = &datadir {
-            let journal_present = journal_present
-                || engine.journalled_entry().is_some()
-                || engine.highest_signed_view() > 0;
-            let anchor = n42_h2_node::cp1_anchor::read_anchor(std::path::Path::new(dir))?;
-            match n42_h2_node::cp1_anchor::seed_from_anchor(&mut engine, anchor.as_deref(), journal_present) {
-                n42_h2_node::cp1_anchor::AnchorSeed::JournalPresent if anchor.is_some() => {
-                    println!("cp1 anchor   : present, not used (the consensus journal decides the start)");
-                }
-                n42_h2_node::cp1_anchor::AnchorSeed::NoAnchor | n42_h2_node::cp1_anchor::AnchorSeed::JournalPresent => {}
-                n42_h2_node::cp1_anchor::AnchorSeed::Seeded { qc_view, view } => {
-                    println!("cp1 anchor   : locked on the anchor CommitQC of view {qc_view}; entered view {view} (journalled)");
-                }
-                n42_h2_node::cp1_anchor::AnchorSeed::Refused(reason) => {
-                    eprintln!("cp1 anchor   : REFUSED ({reason}); starting without it");
-                    tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused; starting without it");
-                }
-            }
-        }
+        // CP1: decided here, with the journal as restored; the anchor is
+        // read and bound once the execution layer's head is known (below).
+        let journal_present =
+            journal_present || engine.journalled_entry().is_some() || engine.highest_signed_view() > 0;
         if hotstuff_config.as_ref().is_some_and(|config| config.two_phase_vote_gate) {
             engine.set_two_phase_vote_gate(true);
             println!("vote gate    : two-phase (commit vote waits for the import)");
@@ -766,6 +744,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             None => identity.genesis_hash,
         };
+        // CP1: a validator whose datadir was initialised from a snapshot
+        // bundle (`n42-init-snapshot init --bundle ... --consensus-datadir`)
+        // and that has no journal takes the bundle's anchor CommitQC as its
+        // lock and enters its view + 1, journalled before anything is
+        // signed -- once the anchor is re-verified and bound to this node's
+        // snapshot (its QC or headers reach the execution layer's head). A
+        // journal present wins; any failure (unreadable or oversized file,
+        // another snapshot's anchor, a QC that does not verify, no head)
+        // is logged and the node starts as without it. The floor rules
+        // above are unchanged.
+        if let Some(dir) = &datadir {
+            use n42_h2_node::cp1_anchor::{read_anchor, seed_from_anchor, AnchorSeed};
+            let anchor = match read_anchor(std::path::Path::new(dir)) {
+                Ok(anchor) => anchor,
+                Err(err) => {
+                    eprintln!("cp1 anchor   : NOT READ ({err}); starting without it");
+                    tracing::warn!(target: "n42.h2.node", %err, "the CP1 anchor file could not be read; starting without it");
+                    None
+                }
+            };
+            let snapshot_head = if anchor.is_some() && !journal_present {
+                match el.latest_block_number().await {
+                    Ok(Some(number)) => match el.block_by_number(number).await {
+                        Ok(Some(block)) => Some((number, block.header.hash_slow())),
+                        Ok(None) => None,
+                        Err(err) => {
+                            tracing::warn!(target: "n42.h2.node", %err, "the execution layer's head block could not be read");
+                            None
+                        }
+                    },
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::warn!(target: "n42.h2.node", %err, "the execution layer's head could not be read");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            match seed_from_anchor(&mut engine, anchor.as_deref(), journal_present, snapshot_head) {
+                AnchorSeed::JournalPresent if anchor.is_some() => {
+                    println!("cp1 anchor   : present, not used (the consensus journal decides the start)");
+                }
+                AnchorSeed::NoAnchor | AnchorSeed::JournalPresent => {}
+                AnchorSeed::Seeded { qc_view, view } => {
+                    println!("cp1 anchor   : locked on the anchor CommitQC of view {qc_view}; entered view {view} (journalled)");
+                }
+                AnchorSeed::Refused(reason) => {
+                    eprintln!("cp1 anchor   : REFUSED ({reason}); starting without it");
+                    tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused; starting without it");
+                }
+                AnchorSeed::LockedNotEntered { qc_view, reason } => {
+                    eprintln!(
+                        "cp1 anchor   : NOT SEEDED: the lock was raised to the anchor CommitQC of view {qc_view} in memory, \
+                         but the view was not entered ({reason}); starting at view {} with that lock",
+                        engine.current_view()
+                    );
+                    tracing::warn!(target: "n42.h2.node", qc_view, %reason, view = engine.current_view(),
+                        "CP1 anchor: lock raised in memory, view entry not journalled; not seeded");
+                }
+            }
+        }
         let mut driver = ExecutionDriver::new(el, start_head);
         // The execution layer's persistence readings, polled beside the loop
         // on a connection of their own: the unpersisted-block count for the

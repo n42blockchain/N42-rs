@@ -812,7 +812,7 @@ async fn a_fleet_started_from_one_bundle_with_nobody_ahead_commits_above_its_flo
     let seeded = std::sync::Mutex::new(Vec::new());
     let prepare = |engine: &mut ConsensusEngine| {
         engine.set_vote_floor(floor).expect("operator floor");
-        seeded.lock().expect("seeded").push(seed_from_anchor(engine, Some(&payload), false));
+        seeded.lock().expect("seeded").push(seed_from_anchor(engine, Some(&payload), false, Some((0, identity.genesis_hash))));
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut handles = Vec::new();

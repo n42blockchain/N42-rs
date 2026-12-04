@@ -263,6 +263,13 @@ impl<N: NodePrimitives> OverlayManager<N> {
             + BlockNumReader
             + StorageSettingsCache,
     {
+        // N42: on a QMDB chain the trie tables are not maintained and blocks carry no trie
+        // updates (`n42_state::qmdb_owns_state`); a block read back from the database for a
+        // reorg carries none either, instead of a whole-state Merkle-Patricia root computed
+        // against empty tables on the engine's thread (15 s, mxcp1-s).
+        if reth_storage_api::n42_state::qmdb_owns_state() {
+            return Ok(TrieUpdatesSorted::default())
+        }
         compute_block_trie_updates(self, provider, block_number)
     }
 

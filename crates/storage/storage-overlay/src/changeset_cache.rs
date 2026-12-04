@@ -406,6 +406,8 @@ impl ChangesetCache {
             end_block,
             "Changeset cache MISS in range, falling back to aggregate DB-based computation"
         );
+        // N42: a probe for tests (`n42_state::trie_revert_computes`); changes nothing.
+        reth_storage_api::n42_state::note_trie_revert_compute();
 
         let overlay = overlay_manager
             .overlay_builder(finish.hash)

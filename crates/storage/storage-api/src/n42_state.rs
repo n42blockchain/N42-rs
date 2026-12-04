@@ -139,6 +139,32 @@ pub fn registered() -> Option<&'static dyn N42StateReader> {
     READER.get().map(|reader| reader.as_ref())
 }
 
+/// Whether the state is QMDB's: a reader is registered, as it is on every initialised QMDB
+/// node (`n42_qmdb_reth::register_state_reader`). The Merkle-Patricia trie tables
+/// (`AccountsTrie` / `StoragesTrie`) are then not maintained -- the state root is the forest's,
+/// blocks carry no trie updates, `eth_getProof` is refused -- so nothing reverts or rebuilds
+/// them: an unwind skips the trie reverts, and a block read back from the database for a reorg
+/// carries no trie updates, as an in-memory block on the same chain does. Without this, both
+/// recomputed a Merkle-Patricia root over the whole hashed state against empty trie tables
+/// (15 s on chain 94's 6.7M accounts, mxcp1-s) and the unwind wrote that trie into the tables.
+pub fn qmdb_owns_state() -> bool {
+    registered().is_some()
+}
+
+static TRIE_REVERT_COMPUTES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one trie-revert computation from the database (the changeset cache's fallback,
+/// `compute_range_trie_changesets`): a probe for tests, no behaviour hangs on it.
+pub fn note_trie_revert_compute() {
+    TRIE_REVERT_COMPUTES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many trie-revert computations from the database this process has run
+/// ([`note_trie_revert_compute`]).
+pub fn trie_revert_computes() -> u64 {
+    TRIE_REVERT_COMPUTES.load(Ordering::Relaxed)
+}
+
 /// The registered reader and the mode, when reads should consult it.
 #[inline]
 pub fn reader() -> Option<(&'static dyn N42StateReader, ReadsMode)> {

@@ -46,6 +46,18 @@
   `crates/storage/storage-overlay/src/provider.rs`（上游删除了 `HistoricalStateProvider`，
   该 crate 为此新增 vendored，见 `docs/RETH_2_7_0_UPGRADE.md`）
 - `crates/storage/provider/src/providers/database/provider.rs`：`N42_HASHED_TABLES=off` 时不写 hashed 表
+- QMDB 链上不再回滚/重建 MPT trie 表（`reth_storage_api::n42_state::qmdb_owns_state()`：注册了 QMDB
+  读取器即为真，每个已初始化的 QMDB 节点都会注册）：`provider.rs` 的 `unwind_trie_state_from` 不计算、不写
+  trie reverts（hashed 状态、历史索引与读取器的 `on_state_unwound` 照旧）；`storage-overlay/src/manager.rs` 的
+  `OverlayManager::compute_block_trie_updates` 返回空的 trie 更新（与同链内存块一致）。没有读取器时与上游
+  逐字节相同。起因：mxcp1-s 中 rs 1 在 14,700,663 的深度 1 重组——旧头已持久化（profile 1 每个规范块立即
+  持久化），引擎经 `canonical_block_by_hash` 读回它时 changeset 缓存未命中，回退到
+  `compute_range_trie_changesets`，对 chain 94 的 670 万 hashed 账户在空 trie 表上算整棵 MPT 根，
+  forkchoice 应答 15.2 s；随后的 unwind 把这棵树写进了 `AccountsTrie` / `StoragesTrie`（该 datadir 上
+  728,717 + 2,251 行）。`changeset_cache.rs` 的数据库回退处加了计数探针
+  （`n42_state::trie_revert_computes`，不改变行为）。测试：`crates/storage/provider/tests/n42_qmdb_unwind.rs`
+  （独立进程，注册读取器）与 `n42_persist_tests.rs` 的
+  `without_a_qmdb_reader_an_unwind_computes_and_writes_trie_reverts`
 - reth v2.7.0 删除的 `MemoryOverlayStateProvider` 保留在 vendored 的
   `crates/storage/provider/src/providers/state/memory_overlay.rs`（N42 新增文件，
   `n42_engine_types::memory_overlay` 重新导出）；`BlockchainProvider::state_provider_for_state`

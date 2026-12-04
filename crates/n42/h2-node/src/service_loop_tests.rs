@@ -1296,3 +1296,119 @@ async fn a_commit_forkchoice_answered_syncing_is_not_a_fault() {
     assert_eq!(rig.svc.voting_halted(), None, "Syncing does not halt");
     rig.svc.check_local_faults().expect("not fatal");
 }
+
+// ---------------------------------------------------------------------------
+// P1 (mxcp1-s): no own block for a view the engine will not propose in, and
+// the seal journalled before it is made
+// ---------------------------------------------------------------------------
+
+/// A vote log that notes, at each R1 record, how many calls the execution
+/// layer had seen: a record made before the build (and so before the seal,
+/// which follows the payload's resolution) sees none of the build's calls.
+#[derive(Debug, Default)]
+struct BuildOrderLog {
+    el: std::sync::OnceLock<MockExecutionLayer>,
+    records: std::sync::Mutex<Vec<(u64, usize)>>,
+}
+
+impl n42_h2_consensus::VoteLogWriter for BuildOrderLog {
+    fn record_vote(&self, view: u64, _lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        let builds = self.el.get().map_or(0, |el| {
+            el.calls()
+                .iter()
+                .filter(|c| matches!(c, ElCall::ForkchoiceUpdatedWithAttrs(_) | ElCall::ResolvePayload(_)))
+                .count()
+        });
+        self.records.lock().expect("records").push((view, builds));
+        Ok(())
+    }
+    fn record_commit_vote(&self, _view: u64, _lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+}
+
+/// Whether any own-block effect reached the outside: an execution-layer
+/// call (a build's forkchoice, a resolve, an import, any forkchoice), a
+/// published body, or a proposal.
+fn own_block_effects(svc: &H2Service<MockExecutionLayer>, el: &MockExecutionLayer) -> (usize, usize, usize) {
+    let proposals = svc.outbox.iter().filter(|m| matches!(m, Msg::Proposal(_))).count();
+    (el.calls().len(), svc.body_outbox.len(), proposals)
+}
+
+/// The mxcp1-s blocker: a leader at a view at (or below) its AM43 vote floor
+/// built, sealed, published and imported its block before the engine
+/// refused to propose it. Now nothing leaves: no build, no seal, no body,
+/// no import, no forkchoice, no proposal, no vote recorded; above the floor
+/// the same leader proposes as before.
+#[tokio::test]
+async fn a_leader_at_or_below_its_floor_builds_seals_publishes_and_imports_nothing() {
+    for floor_above in [0u64, 3] {
+        let rig = node(1, 0, None).await;
+        let mut svc = rig
+            .svc
+            .with_gov5_h2_profile(rig.keys[0].clone())
+            .with_payload_attributes(|context| Some(attributes_for(&context)));
+        let view = svc.engine().current_view();
+        svc.engine.set_vote_floor(view + floor_above).expect("floor");
+        assert!(svc.engine().is_current_leader());
+        let mut events = Vec::new();
+        within(svc.propose_if_leader(&mut events)).await.expect("ok");
+        assert_eq!(own_block_effects(&svc, &rig.el), (0, 0, 0), "floor {}: nothing built, published or proposed", view + floor_above);
+        assert!(svc.ready_bodies.is_empty() && svc.imported.is_empty(), "nothing imported");
+        assert_eq!(svc.engine().last_voted_view(), 0, "nothing signed");
+        assert_eq!(drained_votes_or_proposals(&mut svc), 0, "the engine emitted no proposal");
+        // The build ahead for the next view: refused while that view is at
+        // or below the floor too.
+        svc.block_headers.insert(ID.genesis_hash, Header::default());
+        let before = rig.el.calls().len();
+        svc.prepare_next_build(ID.genesis_hash, false).await;
+        // The build ahead's forkchoice runs on a spawned task.
+        for _ in 0..50 {
+            if rig.el.calls().len() > before {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let ahead = rig.el.calls().len() - before;
+        if view + 1 <= view + floor_above {
+            assert_eq!(ahead, 0, "no build ahead for view {} under the floor {}", view + 1, view + floor_above);
+        } else {
+            assert!(ahead > 0, "a build ahead for view {} above the floor (control)", view + 1);
+        }
+    }
+
+    // Above the floor: as before.
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    let view = svc.engine().current_view();
+    svc.engine.set_vote_floor(view - 1).expect("floor");
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert!(svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(p) if p.view == view)), "proposes above the floor");
+    assert!(!svc.body_outbox.is_empty(), "and publishes its body");
+}
+
+/// The seal is this key's signature at its view: the self-vote is durable
+/// before the block is built and sealed (no build call precedes the
+/// record), so the highest signed view covers the seal before it leaves.
+#[tokio::test]
+async fn the_seal_is_journalled_before_the_block_is_built() {
+    let log = Arc::new(BuildOrderLog::default());
+    let rig = node_with_vote_log(1, 0, log.clone()).await;
+    log.el.set(rig.el.clone()).expect("el");
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    let view = svc.engine().current_view();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert!(svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(p) if p.view == view)), "proposed");
+    let records = log.records.lock().expect("records").clone();
+    assert_eq!(records.first(), Some(&(view, 0)), "the self-vote is recorded before any build call: {records:?}");
+    assert_eq!(records.iter().filter(|(v, _)| *v == view).count(), 1, "recorded once: {records:?}");
+    assert!(svc.engine().highest_signed_view() >= view);
+}

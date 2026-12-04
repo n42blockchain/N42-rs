@@ -643,6 +643,11 @@ pub struct ConsensusEngine {
     /// Why this node no longer votes, proposes or times out, if it does not
     /// (see [`Self::halt_voting`]). It keeps following.
     voting_halted: Option<&'static str>,
+    /// The view this leader's self-vote was recorded in ahead of its own
+    /// block's seal ([`Self::reserve_proposal`]); `on_block_ready` then
+    /// proposes in it without recording it again.
+    /// With the view of the lock recorded beside it.
+    pub(super) reserved_proposal: Option<(ViewNumber, ViewNumber)>,
     /// The highest timeout certificate this node formed or verified (its own
     /// TC, a NewView's, a piggybacked one). The service attaches it to this
     /// node's outgoing Timeouts (gov5's SyncInfo), so a peer behind it jumps
@@ -781,6 +786,7 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            reserved_proposal: None,
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
@@ -931,6 +937,7 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            reserved_proposal: None,
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
@@ -1401,6 +1408,18 @@ impl ConsensusEngine {
 
     pub fn is_current_leader(&self) -> bool {
         self.is_leader_for_view(self.round_state.current_view())
+    }
+
+    /// Whether this engine may sign a proposal in `view` as far as the view
+    /// alone decides: voting not halted, the AM43 vote floor permits it, and
+    /// no vote of this node's in it yet (a proposal carries the leader's
+    /// self-vote). The same rules `on_block_ready` applies before it signs.
+    /// The service asks it before it builds, seals, publishes or imports a
+    /// block of its own for `view`: a sealed header is the validator key's
+    /// signature at that view, and one the engine then refuses to propose
+    /// must not exist.
+    pub fn may_propose_in(&self, view: ViewNumber) -> bool {
+        self.voting_halted.is_none() && self.round_state.may_vote_in(view)
     }
 
     /// Returns the validator index of the current leader.

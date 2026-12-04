@@ -1820,6 +1820,15 @@ type CheckpointWriter = dyn Fn(&ConsensusEngine) -> Result<(), String> + Send + 
 /// Off by default, read once: with the flag off the request carries no hint,
 /// the execution layer sends no header, and every byte on the channel is what
 /// it was.
+/// Whether a block may be sealed for a view this node has not entered yet:
+/// the build ahead's early seal (`N42_BUILD_ON_SEAL`) and the build chain's
+/// sealer (`N42_BUILD_CHAIN`). It may not. A seal is this key's signature at
+/// its view, and a signature follows a journalled entry into that view and
+/// a durable record of the vote (E >= S); a view not yet entered has
+/// neither. The builds ahead still run; the block is sealed when it is
+/// taken, in its view, after `ConsensusEngine::reserve_proposal`.
+const SEAL_AHEAD: bool = false;
+
 fn build_chain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| n42_env::flag("N42_BUILD_CHAIN", false))
@@ -4590,10 +4599,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.engine.is_leader_for_view(next) {
             return;
         }
+        // Not for a view the engine would not propose in (the AM43 vote
+        // floor, a halt): even an unsealed build ahead is a forkchoice with
+        // attributes for a block that must not exist.
+        if !self.engine.may_propose_in(next) {
+            info!(target: "n42.h2.node", next, floor = ?self.engine.vote_floor().floor(), "no build ahead: the engine will not propose in that view");
+            return;
+        }
         // The chain runs only where consensus says the height after the one
         // being built is ours as well -- the tenure. The execution layer is
         // never told to guess: no hint, no chain.
-        let chain = (on_seal
+        let chain = (SEAL_AHEAD
+            && on_seal
             && self.build_on_seal
             && build_chain()
             && self.engine.is_leader_for_view(next.saturating_add(1))
@@ -4649,7 +4666,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let on_seal = on_seal && self.build_on_seal;
         info!(target: "n42.h2.node", ?parent, next, on_seal, chain = chain.is_some(), "build ahead requested");
         let started = if on_seal {
-            self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, Some(next)).await
+            self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, Some(next).filter(|_| SEAL_AHEAD)).await
         } else {
             self.driver.prepare_build_on(parent, attrs).await
         };
@@ -4922,8 +4939,20 @@ impl<E: ExecutionLayer> H2Service<E> {
         // the view, persisted in the vote log, is the watermark. A leader that
         // already voted in this view (it proposed before a restart) builds
         // nothing: a second sealed block for the view would never be proposed.
-        if self.engine.last_voted_view() >= view {
+        if self.engine.last_voted_view() >= view && !self.engine.proposal_reserved(view) {
             debug!(target: "n42.h2.node", view, "already voted in this view; no second proposal");
+            self.proposed_view = Some(view);
+            self.proposal_deferred = false;
+            self.defer_reason = None;
+            return Ok(());
+        }
+        // A block of this node's for `view` is sealed with its key: nothing
+        // is built, sealed, published or imported for a view the engine
+        // would not propose in (the AM43 vote floor, a halt, a vote already
+        // cast). The same predicate the engine applies when it signs.
+        if !self.engine.may_propose_in(view) && !self.engine.proposal_reserved(view) {
+            info!(target: "n42.h2.node", view, floor = ?self.engine.vote_floor().floor(),
+                "leader of a view the engine will not propose in (vote floor, halt or a vote already cast); building nothing");
             self.proposed_view = Some(view);
             self.proposal_deferred = false;
             self.defer_reason = None;
@@ -5087,6 +5116,23 @@ impl<E: ExecutionLayer> H2Service<E> {
                 "leader loop between commit and preamble"
             );
         }
+        // The self-vote is recorded before the block is sealed: the seal is
+        // this key's signature at `view`, and no signature leaves a record
+        // behind (E >= S covers seals). Refused or failed: nothing is built.
+        match self.engine.reserve_proposal() {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(target: "n42.h2.node", view, "the engine will not propose in this view; building nothing");
+                return Ok(());
+            }
+            Err(err) => {
+                report_engine_error(&err, "own block reservation", &mut self.fatal);
+                // Not marked proposed: the next step asks again, as a failed
+                // self-vote write is retried.
+                self.proposed_view = None;
+                return Ok(());
+            }
+        }
         // The first build of a tenure: the parent is the previous leader's
         // last block, which this node executed as a follower but whose import
         // into the engine's tree may still be behind. Asked for on that
@@ -5101,7 +5147,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let first_on_output = match first_header {
             Some(header) => {
                 self.first_on_output_view = Some(view);
-                let chain = (build_chain()
+                let chain = (SEAL_AHEAD
+                    && build_chain()
                     && self.engine.is_leader_for_view(view.saturating_add(1))
                     && self.install_chain_sealer())
                 .then_some(n42_h2_execution::ChainAhead { view });

@@ -161,6 +161,45 @@ impl ConsensusEngine {
         Ok(true)
     }
 
+    /// Records this leader's self-vote in the current view before its own
+    /// block is built and sealed: the BLS seal on the header is this key's
+    /// signature at the view, and like every signature it follows a durable
+    /// record (AM38 item 9 for the watermark; with the view's entry already
+    /// journalled when it was entered, E >= S holds for the seal too). The
+    /// same gates as the proposal: leader of the view, voting not halted,
+    /// the AM43 floor, and no vote in the view yet -- `Ok(false)` and
+    /// nothing recorded when any refuses, so no block is sealed. Recorded
+    /// once per view; `on_block_ready` then proposes without recording it
+    /// again. A failed write changes nothing and is reported as the
+    /// proposal's own write would be.
+    pub fn reserve_proposal(&mut self) -> ConsensusResult<bool> {
+        let view = self.round_state.current_view();
+        if self.proposal_reserved(view) {
+            return Ok(true);
+        }
+        if !self.is_current_leader() || !self.may_propose_in(view) {
+            return Ok(false);
+        }
+        let previous = self.round_state.record_vote(view);
+        let lock = self.lock_for_log();
+        let logged = self
+            .vote_log
+            .record_vote(view, &lock)
+            .inspect_err(|_| self.round_state.rollback_vote(previous));
+        let ok = logged.is_ok();
+        self.note_vote_log(logged)?;
+        if ok {
+            self.reserved_proposal = Some((view, lock.view));
+        }
+        Ok(ok)
+    }
+
+    /// Whether this leader's self-vote in `view` was recorded ahead of its
+    /// block's seal ([`Self::reserve_proposal`]) and not yet proposed.
+    pub const fn proposal_reserved(&self, view: ViewNumber) -> bool {
+        matches!(self.reserved_proposal, Some((reserved, _)) if reserved == view)
+    }
+
     /// Called when this node (as leader) has a block ready to propose.
     pub(super) fn on_block_ready(
         &mut self,
@@ -216,35 +255,58 @@ impl ConsensusEngine {
                 "under the AM43 vote floor; not proposing");
             return Ok(());
         }
-        if !self.round_state.may_vote_in(view) {
-            tracing::warn!(
-                target: "n42::cl::proposal",
-                view,
-                last_voted = self.round_state.last_voted_view(),
-                "leader already voted in this view; aborting proposal"
-            );
-            return Ok(());
+        // The self-vote may already be durable: recorded by
+        // `reserve_proposal` before the block was sealed (the seal is this
+        // key's signature at `view`, so it is journalled first, as every
+        // signature is). Then it is not recorded twice.
+        if let Some((_, recorded_lock)) = self.reserved_proposal.filter(|(reserved, _)| *reserved == view) {
+            self.reserved_proposal = None;
+            // The lock may have risen since (a late Timeout's high QC): the
+            // record pairs the vote with the lock it is cast under.
+            let lock = self.lock_for_log();
+            if lock.view > recorded_lock {
+                let logged = self.vote_log.record_vote(view, &lock);
+                if logged.is_err() {
+                    self.reserved_proposal = Some((view, recorded_lock));
+                    self.vote_log_retry = Some(super::state_machine::VoteLogRetry::OwnBlock {
+                        view,
+                        block_hash,
+                        tx_root_hash,
+                    });
+                }
+                self.note_vote_log(logged)?;
+            }
+        } else {
+            if !self.round_state.may_vote_in(view) {
+                tracing::warn!(
+                    target: "n42::cl::proposal",
+                    view,
+                    last_voted = self.round_state.last_voted_view(),
+                    "leader already voted in this view; aborting proposal"
+                );
+                return Ok(());
+            }
+            let previous = self.round_state.record_vote(view);
+            // Persist the leader self-vote with the same crash-safety contract as
+            // send_vote(); a fsync failure aborts the proposal.
+            // A failed log write must not leave the watermark advanced: the
+            // retry after the disk recovers would otherwise be refused. It comes
+            // before any other change, so the view is still waiting for this
+            // proposal, which the next event retries (audit 2026-10 R2-C7).
+            let lock = self.lock_for_log();
+            let logged = self
+                .vote_log
+                .record_vote(view, &lock)
+                .inspect_err(|_| self.round_state.rollback_vote(previous));
+            if logged.is_err() {
+                self.vote_log_retry = Some(super::state_machine::VoteLogRetry::OwnBlock {
+                    view,
+                    block_hash,
+                    tx_root_hash,
+                });
+            }
+            self.note_vote_log(logged)?;
         }
-        let previous = self.round_state.record_vote(view);
-        // Persist the leader self-vote with the same crash-safety contract as
-        // send_vote(); a fsync failure aborts the proposal.
-        // A failed log write must not leave the watermark advanced: the
-        // retry after the disk recovers would otherwise be refused. It comes
-        // before any other change, so the view is still waiting for this
-        // proposal, which the next event retries (audit 2026-10 R2-C7).
-        let lock = self.lock_for_log();
-        let logged = self
-            .vote_log
-            .record_vote(view, &lock)
-            .inspect_err(|_| self.round_state.rollback_vote(previous));
-        if logged.is_err() {
-            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::OwnBlock {
-                view,
-                block_hash,
-                tx_root_hash,
-            });
-        }
-        self.note_vote_log(logged)?;
 
         // Nothing above moves the lock: `justify_qc` is still the lock.
         debug_assert_eq!(justify_qc.view, self.round_state.locked_qc().view);

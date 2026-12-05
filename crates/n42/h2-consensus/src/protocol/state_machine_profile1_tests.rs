@@ -768,8 +768,8 @@ fn a_deferred_vote_stands_when_the_block_extends_the_raised_lock() {
 
 /// A vote log whose vote writes can be made to fail.
 #[derive(Debug, Default)]
-struct FlakyLog {
-    fail: std::sync::atomic::AtomicBool,
+pub(super) struct FlakyLog {
+    pub(super) fail: std::sync::atomic::AtomicBool,
 }
 
 impl crate::vote_log::VoteLogWriter for FlakyLog {

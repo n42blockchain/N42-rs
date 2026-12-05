@@ -937,8 +937,10 @@ async fn a_build_ahead_asks_the_builder_to_prepare_and_starts_the_execution_laye
         "no build on an uncommitted parent: {:?}",
         el.calls()
     );
-    // Its commit starts it; the forkchoice that starts the build runs on a
-    // task.
+    // Its import, then its commit, start it; the forkchoice that starts the
+    // build runs on a task.
+    svc.driver.cache_payload(parent, MockExecutionLayer::payload_for(parent, 4));
+    within(svc.driver.handle_output(&EngineOutput::ExecuteBlock(parent))).await;
     within(svc.driver.handle_output(&committed(4, parent))).await;
     wait_for_build_on(&el, parent).await;
 }

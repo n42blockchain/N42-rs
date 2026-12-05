@@ -114,11 +114,29 @@ async fn own_tenure_case(commit_async: bool) {
     assert_eq!(builds_on(&el, OWN), 0, "no build forkchoice on an uncommitted block");
 
     // The CommitQC: the commit's forkchoice, then the held build's, both on
-    // the block just committed.
+    // the block just committed. Off the loop, the build starts when the
+    // commit's report lands.
+    let mut reports = commit_async.then(|| driver.take_commit_reports().expect("the commit report channel"));
     driver.handle_output(&committed(200, OWN)).await;
+    if let Some(reports) = reports.as_mut() {
+        let report = tokio::time::timeout(Duration::from_secs(10), reports.recv()).await.expect("in time").expect("open");
+        driver.finish_commit(report).await;
+    }
     eventually("the held build's forkchoice", || builds_on(&el, OWN) == 1).await;
     eventually("the held build resolved", || resolves(&el) == 1).await;
     assert!(heads(&el).iter().all(|head| *head == OWN), "every head named is the committed block: {:?}", heads(&el));
+    // In this order at the execution layer, and started by the commit itself
+    // -- before the proposal below, which would otherwise build now.
+    let forkchoices: Vec<_> = el
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, ElCall::ForkchoiceUpdated(_) | ElCall::ForkchoiceUpdatedWithAttrs(_)))
+        .collect();
+    assert!(
+        matches!(forkchoices.as_slice(), [ElCall::ForkchoiceUpdated(commit), ElCall::ForkchoiceUpdatedWithAttrs(build)]
+            if commit.head_block_hash == OWN && build.head_block_hash == OWN),
+        "the commit's forkchoice, then the held build's: {forkchoices:?}"
+    );
 
     // The next view's proposal takes the build ahead: no second build.
     let built = driver.build_block_on(OWN, attrs(2), 201).await.expect("built");
@@ -237,4 +255,72 @@ async fn a_pulled_head_counts_as_committed_only_once_vouched_for() {
     assert!(driver.is_committed(&OWN));
     driver.prepare_build_on(OWN, attrs(2)).await.expect("asked");
     eventually("the build on the proven head", || builds_on(&el, OWN) == 1).await;
+}
+
+/// This node's own block, built on `GENESIS`, its import on the way into an
+/// execution layer whose `newPayload` waits at `gate`.
+async fn own_block_importing(
+    el: &MockExecutionLayer,
+    driver: &mut ExecutionDriver<MockExecutionLayer>,
+) -> (B256, std::sync::Arc<tokio::sync::Semaphore>) {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    el.set_behaviour(n42_h2_execution::MockBehaviour {
+        new_payload_gate: Some(std::sync::Arc::clone(&gate)),
+        ..Default::default()
+    });
+    // Both channels taken: a loop that hears every own import's end, so a
+    // commit to a block still importing is held for it.
+    let _imports = driver.take_own_imports();
+    let _ends = driver.take_own_import_ends();
+    let built = driver.build_block_on(GENESIS, attrs(1), 200).await.expect("built");
+    driver.spawn_import_own_block(&built);
+    assert!(driver.is_importing_own_block(&built.hash));
+    (built.hash, gate)
+}
+
+/// A commit held for this node's own import (the Decide before the import's
+/// answer) sends no forkchoice, and so starts no held build (review R5).
+#[tokio::test]
+async fn a_commit_held_for_an_own_import_starts_no_held_build() {
+    let el = MockExecutionLayer::new();
+    let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
+    driver.set_commit_fcu_async(false);
+    let (own, gate) = own_block_importing(&el, &mut driver).await;
+    driver.prepare_build_on(own, attrs(2)).await.expect("asked, held");
+    driver.handle_output(&committed(200, own)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(builds_on(&el, own), 0, "the commit is held for the import: no build starts");
+    assert!(!heads(&el).contains(&own), "nor any forkchoice to it: {:?}", heads(&el));
+    gate.add_permits(64);
+}
+
+/// A commit replayed after its own import ended without a verdict sends the
+/// commit's forkchoice, but the block was never seen imported here: the held
+/// build stays held (review R5).
+#[tokio::test]
+async fn a_commit_replayed_after_a_failed_own_import_starts_no_held_build() {
+    let el = MockExecutionLayer::new();
+    let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
+    driver.set_commit_fcu_async(false);
+    driver.set_own_import_backoff(Vec::new());
+    let (own, gate) = own_block_importing(&el, &mut driver).await;
+    // Asked for before the Decide (held: not committed), then the Decide,
+    // held for the import.
+    driver.prepare_build_on(own, attrs(2)).await.expect("asked");
+    driver.handle_output(&committed(200, own)).await;
+    assert!(!heads(&el).contains(&own), "the commit is held for the import");
+    // The import ends without a verdict (the layer errs, no retries left);
+    // the held commit is sent now.
+    el.set_behaviour(n42_h2_execution::MockBehaviour { new_payload_error: Some("down".into()), ..Default::default() });
+    gate.add_permits(64);
+    eventually("the own import's end", || !driver.is_importing_own_block(&own)).await;
+    driver.own_import_ended(own).await;
+    assert!(heads(&el).contains(&own), "the replayed commit's forkchoice went out: {:?}", heads(&el));
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(builds_on(&el, own), 0, "the block is not imported here: the held build stays held");
+    gate.add_permits(64);
 }

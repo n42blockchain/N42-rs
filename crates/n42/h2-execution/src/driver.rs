@@ -1474,6 +1474,16 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         if self.halted || !self.deferred_ahead.as_ref().is_some_and(|deferred| deferred.parent == block_hash) {
             return;
         }
+        // The block must be in the execution layer: imported, and no own
+        // import of it still on the way (a commit held for that import, or
+        // replayed after it failed, starts nothing).
+        if !self.imported.contains(&block_hash)
+            || self.is_importing(&block_hash)
+            || self.is_importing_own_block(&block_hash)
+        {
+            debug!(target: "n42.h2.el", block = ?block_hash, "the held build ahead's parent is not imported here yet; it stays held");
+            return;
+        }
         let Some(DeferredAhead { parent, attrs, asked_at }) = self.deferred_ahead.take() else { return };
         info!(
             target: "n42.h2.el",
@@ -3347,24 +3357,29 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             return DriverAction::Ignored;
         }
         self.note_committed(block_hash);
-        let action = self.send_commit(block_hash).await;
-        // After the commit's forkchoice, so the build's names the same head:
-        // the block just committed.
-        if !self.is_importing(&block_hash) {
+        let (action, landed) = self.send_commit(block_hash).await;
+        // Only after the commit's forkchoice has landed, so the execution
+        // layer takes the two in order -- the commit's, then the build's, on
+        // the same head. Awaited here because nothing else orders them: the
+        // build's forkchoice goes out on a task of its own. A commit queued
+        // off the loop starts it when its report lands (`finish_commit`); one
+        // held for an import, or not sent, does not start it at all.
+        if landed {
             self.start_deferred_ahead(block_hash).await;
         }
         action
     }
 
     /// [`Self::commit`] past its bookkeeping: the commit's forkchoice, sent,
-    /// queued, or kept for the block's import.
-    async fn send_commit(&mut self, block_hash: B256) -> DriverAction {
+    /// queued, or kept for the block's import. `true` with the action when
+    /// the forkchoice was sent here and the engine answered VALID.
+    async fn send_commit(&mut self, block_hash: B256) -> (DriverAction, bool) {
         self.drop_losers_of(block_hash);
         if self.is_importing(&block_hash) {
             // Still importing, or queued behind the imports in flight: the
             // forkchoice follows the import's success.
             self.pending_commits.insert(block_hash);
-            return DriverAction::Ignored;
+            return (DriverAction::Ignored, false);
         }
         if self.own_import_ends_heard()
             && !self.imported.contains(&block_hash)
@@ -3393,7 +3408,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             self.held_for_own_import.insert(block_hash);
             self.commits_held_for_own_import = self.commits_held_for_own_import.saturating_add(1);
             debug!(target: "n42.h2.el", block = ?block_hash, "commit to an own block whose import is in flight; it runs when the import lands");
-            return DriverAction::Ignored;
+            return (DriverAction::Ignored, false);
         }
         // `finalized` moves only on the engine's Valid answer (`apply_commit`):
         // a forkchoice that failed or was refused did not make the block
@@ -3411,7 +3426,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             // forkchoice (a retry) is out, so the two can never cross on the
             // wire.
             self.queue_commit(block_hash, Vec::new());
-            return DriverAction::Ignored;
+            return (DriverAction::Ignored, false);
         }
         let state = self.commit_forkchoice(block_hash);
         let started = std::time::Instant::now();
@@ -3421,10 +3436,9 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             .fork_choice_updated_for(ExecutionPath::LIVE_SEQUENTIAL, state)
             .await;
         say_slow_commit(block_hash, started.elapsed(), ahead, &answer);
-        self.apply_commit(block_hash, Vec::new(), answer)
-            .into_iter()
-            .next()
-            .unwrap_or(DriverAction::Ignored)
+        let landed = matches!(&answer, Ok(updated) if matches!(updated.payload_status.status, PayloadStatusEnum::Valid));
+        let action = self.apply_commit(block_hash, Vec::new(), answer).into_iter().next().unwrap_or(DriverAction::Ignored);
+        (action, landed)
     }
 
     /// The commit order of `block_hash`: the position, in the order this
@@ -3560,6 +3574,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             );
         }
         let landed = matches!(&answer, Ok(updated) if !matches!(updated.payload_status.status, PayloadStatusEnum::Invalid { .. } | PayloadStatusEnum::Syncing));
+        let valid = matches!(&answer, Ok(updated) if matches!(updated.payload_status.status, PayloadStatusEnum::Valid));
         let actions = if landed {
             self.commit_landed = self.commit_landed.max(order);
             self.apply_commit(block_hash, skipped, answer)
@@ -3573,6 +3588,12 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             }
             actions
         };
+        // A held build ahead on this block starts now that its commit has
+        // landed -- unless a later commit is waiting to go, which makes it
+        // stale and would race it on the wire.
+        if valid && self.commit_pending.is_none() {
+            self.start_deferred_ahead(block_hash).await;
+        }
         self.send_next_commit();
         actions
     }

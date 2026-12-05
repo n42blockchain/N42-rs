@@ -1187,9 +1187,15 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1");
         let on_disk = std::fs::read_dir(&dir)
             .expect("the fixture directory")
-            .filter(|entry| entry.as_ref().expect("an entry").path().extension().is_some_and(|e| e == "json"))
+            .filter(|entry| {
+                // Only the refusal fixtures: the directory also holds valid genesis files
+                // (genesis_8s_am39.json, used by scripts/profile1-round.sh).
+                let path = entry.as_ref().expect("an entry").path();
+                path.extension().is_some_and(|e| e == "json") &&
+                    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("refused_"))
+            })
             .count();
-        assert_eq!(on_disk, CASES.len(), "every fixture has a case and every case a fixture");
+        assert_eq!(on_disk, CASES.len(), "every refusal fixture has a case and every case a fixture");
         for (name, cause) in CASES {
             let err = parse(&dir.join(format!("{name}.json"))).expect_err(name);
             let message = format!("{err:#}");

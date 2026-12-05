@@ -49,7 +49,10 @@
 - QMDB 链上不再回滚/重建 MPT trie 表（`reth_storage_api::n42_state::qmdb_owns_state()`：注册了 QMDB
   读取器即为真，每个已初始化的 QMDB 节点都会注册）：`provider.rs` 的 `unwind_trie_state_from` 不计算、不写
   trie reverts（hashed 状态、历史索引与读取器的 `on_state_unwound` 照旧）；`storage-overlay/src/manager.rs` 的
-  `OverlayManager::compute_block_trie_updates` 返回空的 trie 更新（与同链内存块一致）。没有读取器时与上游
+  `OverlayManager::compute_block_trie_updates` 返回空的 trie 更新（与同链内存块一致）；`storage-overlay/src/builder.rs`
+  的 `build_state_trie_overlay_at_frontiers` 在需要回滚（锚点低于 `Finish`，如重组新分支执行所在的状态）且
+  `trie_changesets` 时不再走 changeset 缓存的数据库回退，trie 节点为空，hashed 状态回滚照旧
+  （测试 `a_qmdb_overlay_below_the_persisted_head_computes_no_trie_reverts`）。没有读取器时与上游
   逐字节相同。起因：mxcp1-s 中 rs 1 在 14,700,663 的深度 1 重组——旧头已持久化（profile 1 每个规范块立即
   持久化），引擎经 `canonical_block_by_hash` 读回它时 changeset 缓存未命中，回退到
   `compute_range_trie_changesets`，对 chain 94 的 670 万 hashed 账户在空 trie 表上算整棵 MPT 根，
@@ -58,6 +61,13 @@
   （`n42_state::trie_revert_computes`，不改变行为）。测试：`crates/storage/provider/tests/n42_qmdb_unwind.rs`
   （独立进程，注册读取器）与 `n42_persist_tests.rs` 的
   `without_a_qmdb_reader_an_unwind_computes_and_writes_trie_reverts`
+- 读取器的 `on_state_unwound`（QMDB 读视图沿日志后退）在 unwind 的数据库事务提交之后才调用：
+  `unwind_trie_state_from` / `remove_state_above` 只把目标块记在 provider 上
+  （`n42_persist::N42PendingUnwind`，取本事务内最低的块），`DatabaseProvider::commit` 在 MDBX 提交后
+  （unwind 顺序下在等待提交前的读者之后）通知读取器；事务出错或未提交即丢弃时读视图不动。以前在 unwind
+  开始时就通知，之后出错则数据库回滚而读视图停在回退后的位置，下一批持久化遇到断档即作废读视图。
+  `on_state_persisted` 仍在提交前调用（读视图超前时由保留的日志应答旧版本读者，回滚的批次会再次持久化）。
+  测试 `a_qmdb_view_is_not_stepped_back_by_an_unwind_that_does_not_commit`
 - reth v2.7.0 删除的 `MemoryOverlayStateProvider` 保留在 vendored 的
   `crates/storage/provider/src/providers/state/memory_overlay.rs`（N42 新增文件，
   `n42_engine_types::memory_overlay` 重新导出）；`BlockchainProvider::state_provider_for_state`

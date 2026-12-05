@@ -326,8 +326,9 @@ fn v6_round1_gate() {
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     let ConsensusMessage::Proposal(p) = &proposal else { panic!("a proposal") };
-    let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+    let (block, parent, view) = (p.block_hash, p.justify_qc.block_hash, p.view);
     engine.process_event(ConsensusEvent::Message(proposal)).expect("proposal_v2 accepted");
+    engine.remember_header_view(block, view); // the header view (AM38 item 6)
     engine.header_known(block, parent).expect("the header");
     assert_eq!(votes(&outputs(&mut rx)).len(), 0, "no Round 1 on the header");
     engine.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
@@ -368,8 +369,9 @@ fn v6_round1_refused_block() {
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     let ConsensusMessage::Proposal(p) = &proposal else { panic!("a proposal") };
-    let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+    let (block, parent, view) = (p.block_hash, p.justify_qc.block_hash, p.view);
     engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
+    engine.remember_header_view(block, view); // the header view (AM38 item 6)
     engine.header_known(block, parent).expect("the header");
     engine.process_event(ConsensusEvent::BlockRejected(block)).expect("the rejection");
     assert!(votes(&outputs(&mut rx)).is_empty(), "no Round 1 on a refused block");
@@ -384,8 +386,9 @@ fn v6_round2_gate() {
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     let ConsensusMessage::Proposal(p) = &proposal else { panic!("a proposal") };
-    let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+    let (block, parent, view) = (p.block_hash, p.justify_qc.block_hash, p.view);
     engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
+    engine.remember_header_view(block, view); // the header view (AM38 item 6)
     engine.header_known(block, parent).expect("the header");
     engine.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
     let _ = outputs(&mut rx);
@@ -469,6 +472,7 @@ fn v6_lock_rules() {
         let (mut engine, rx) = v6.engine(0);
         let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
         engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
+        engine.remember_header_view(p2.block_hash, p2.view); // the header view (AM38 item 6)
         engine.header_known(p2.block_hash, view1_qc.block_hash).expect("the header");
         engine.process_event(ConsensusEvent::BlockImported(p2.block_hash)).expect("executed, check passed");
         let pqc = v6.engine_message(H2Message::PrepareQc(pqc2.clone())).expect("bridged");
@@ -495,6 +499,7 @@ fn v6_lock_rules() {
     assert_eq!(engine.locked_qc().view, 1);
     engine.process_event(ConsensusEvent::Message(proposal3(pqc2.qc.clone()))).expect("accepted");
     assert_eq!(engine.locked_qc().view, 2, "the lock moved to view 2");
+    engine.remember_header_view(block3, 3); // the header view (AM38 item 6)
     engine.header_known(block3, p2.block_hash).expect("the header");
     engine.process_event(ConsensusEvent::BlockImported(block3)).expect("executed, check passed");
     assert!(votes(&outputs(&mut rx)).iter().any(|v| v.view == 3 && v.block_hash == block3), "the prepare vote for view 3");
@@ -524,6 +529,7 @@ fn v6_prepare_qc_refusals() {
         let (mut engine, mut rx) = v6.engine(0);
         let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
         engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
+        engine.remember_header_view(pqc.block_hash, pqc.view); // the header view (AM38 item 6)
         engine.header_known(pqc.block_hash, B256::ZERO).ok();
         engine.process_event(ConsensusEvent::BlockChecked(pqc.block_hash)).expect("the check");
         engine.process_event(ConsensusEvent::BlockImported(pqc.block_hash)).expect("the import");

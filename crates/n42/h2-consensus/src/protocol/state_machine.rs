@@ -1537,6 +1537,15 @@ impl ConsensusEngine {
         self.header_views.insert(block_hash, view);
     }
 
+    /// Test harness: records a block's header view and its parent together,
+    /// as the service does once it holds the block's header
+    /// (`remember_block`, then `remember_parent` on the import).
+    #[cfg(test)]
+    pub(crate) fn remember_test_block(&mut self, block_hash: B256, parent_hash: B256, header_view: ViewNumber) {
+        self.remember_header_view(block_hash, header_view);
+        self.remember_parent(block_hash, parent_hash);
+    }
+
     /// The header view of `block_hash` when it is known and outside
     /// `(justify_view, proposal_view]` (AM38 item 6).
     pub(super) fn header_view_out_of_range(

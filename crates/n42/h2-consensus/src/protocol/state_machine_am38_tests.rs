@@ -65,7 +65,7 @@ fn a_hidden_lock_reported_after_the_tc_justifies_the_next_proposal() {
     assert_eq!(a.locked_qc().view, 1, "A keeps its lock");
     let _ = outputs(&mut arx);
     a.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("A takes the proposal");
-    a.remember_parent(y, x);
+    a.remember_test_block(y, x, next);
     a.process_event(ConsensusEvent::BlockImported(y)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut arx), y), 1, "A votes: the hidden lock is released");
 }
@@ -296,4 +296,42 @@ fn the_leader_checks_the_header_range_against_the_justify_it_sends() {
     a.remember_parent(y, x);
     a.process_event(ConsensusEvent::BlockImported(y)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut arx), y), 1, "A votes for the fresh proposal");
+}
+
+/// AM38 item 6 fails closed on profile 1, as in gov5
+/// (`profile1HeaderViewInRange`) and n42-26 (`check_vote_view`): a block
+/// whose parent is known but whose header view is not gets no Round-1 vote.
+/// The proposal itself is taken (the header may still come); once the header
+/// view is known, in range, the block's next import event casts the vote.
+/// Out of range, it stays withheld. Off profile 1 an unknown header view
+/// still passes, as before.
+#[test]
+fn an_unknown_header_view_withholds_the_profile1_vote() {
+    let me = follower_of(&[2]);
+    let (x, y) = (B256::repeat_byte(0xF7), B256::repeat_byte(0xF8));
+    let run = |rules: VoteRules, learned: Option<u64>| {
+        let (mut e, sks, vs, mut rx) = engine(me, true, rules);
+        let qc1 = prepare_qc(&e, &sks, &vs, 1, x);
+        e.advance_to_view(2).expect("view 2");
+        propose(&mut e, &sks, 2, y, qc1).expect("the proposal is taken without its header view");
+        e.remember_parent(y, x);
+        e.process_event(ConsensusEvent::BlockImported(y)).expect("the import");
+        let before = votes_for(&outputs(&mut rx), y);
+        if let Some(header_view) = learned {
+            e.remember_header_view(y, header_view);
+        }
+        // The service re-drives the import of a block it already holds.
+        e.process_event(ConsensusEvent::BlockImported(y)).expect("the import again");
+        (before, votes_for(&outputs(&mut rx), y), e.standing_proposal_block())
+    };
+
+    let (before, after, standing) = run(VoteRules::PROFILE1, None);
+    assert_eq!((before, after), (0, 0), "profile 1: no vote without the header view");
+    assert_eq!(standing, Some(y), "the proposal still stands, waiting for the header");
+    let (before, after, _) = run(VoteRules::PROFILE1, Some(2));
+    assert_eq!((before, after), (0, 1), "profile 1: the vote once the header view is known and in range");
+    let (before, after, _) = run(VoteRules::PROFILE1, Some(3));
+    assert_eq!((before, after), (0, 0), "profile 1: a header view learned out of range keeps it withheld");
+    let (before, _, _) = run(VoteRules::TODAY, None);
+    assert_eq!(before, 1, "off profile 1 an unknown header view passes, as before");
 }

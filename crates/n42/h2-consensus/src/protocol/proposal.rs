@@ -1124,6 +1124,12 @@ impl ConsensusEngine {
             );
             return false;
         }
+        // AM38 item 6. On profile 1 it is applied before the genesis-justify
+        // shortcut, so no profile-1 vote skips it; elsewhere where it was.
+        let profile1 = self.vote_rules.round1_needs_check();
+        if profile1 && !self.header_view_admits_vote(block_hash, pending, true) {
+            return false;
+        }
         let justify_block = if pending.justify_block != B256::ZERO {
             pending.justify_block
         } else if self.vote_rules.genesis_justify_extends_genesis() && self.genesis_block != B256::ZERO {
@@ -1131,19 +1137,7 @@ impl ConsensusEngine {
         } else {
             return true;
         };
-        // AM38 item 6, for a header learned after the proposal.
-        if let Some(header_view) = self.header_view_out_of_range(&block_hash, pending.justify_view, pending.view) {
-            tracing::warn!(target: "n42::interop::h2v4",
-                view = pending.view, %block_hash, header_view, justify_view = pending.justify_view,
-                "import-gated vote REFUSED: header view out of (justify view, proposal view] (AM38 item 6)"
-            );
-            return false;
-        }
-        if let Some((header_view, _, block_leader)) = self.header_view_foreign_leader(&block_hash, pending.view) {
-            tracing::warn!(target: "n42::interop::h2v4",
-                view = pending.view, %block_hash, header_view, block_leader,
-                "import-gated vote REFUSED: not_proposer_block, the header view belongs to another leader (AM38 item 6)"
-            );
+        if !profile1 && !self.header_view_admits_vote(block_hash, pending, false) {
             return false;
         }
         let Some(parent) = self.imported_parents.get(&block_hash).copied() else {
@@ -1162,6 +1156,44 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::interop::h2v4",
                 view = pending.view, %block_hash, %parent, %justify_block,
                 "import-gated vote REFUSED: proposal does not extend its justify QC's block"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// AM38 item 6 at the vote: `justify.view < header.view <= view` and
+    /// `leader(header.view) == leader(view)` for the pending proposal's
+    /// block. With `fail_closed` (profile 1) a block whose header view is not
+    /// recorded here gets no vote, as in gov5 (`profile1HeaderViewInRange`)
+    /// and n42-26 (`check_vote_view`): the header may still arrive, and the
+    /// vote is evaluated again on the block's next import event, the AM42
+    /// entry or a vote-log retry. Without it (other profiles) an unknown
+    /// header view passes, as before.
+    fn header_view_admits_vote(
+        &self,
+        block_hash: B256,
+        pending: &super::state_machine::PendingProposal,
+        fail_closed: bool,
+    ) -> bool {
+        if fail_closed && self.header_views.get(&block_hash).is_none() {
+            tracing::info!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, justify_view = pending.justify_view,
+                "import-gated vote withheld: the block's header view is not known here (AM38 item 6, profile 1)"
+            );
+            return false;
+        }
+        if let Some(header_view) = self.header_view_out_of_range(&block_hash, pending.justify_view, pending.view) {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, header_view, justify_view = pending.justify_view,
+                "import-gated vote REFUSED: header view out of (justify view, proposal view] (AM38 item 6)"
+            );
+            return false;
+        }
+        if let Some((header_view, _, block_leader)) = self.header_view_foreign_leader(&block_hash, pending.view) {
+            tracing::warn!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash, header_view, block_leader,
+                "import-gated vote REFUSED: not_proposer_block, the header view belongs to another leader (AM38 item 6)"
             );
             return false;
         }

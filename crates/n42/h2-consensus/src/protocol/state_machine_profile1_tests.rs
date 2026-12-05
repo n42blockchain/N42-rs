@@ -109,6 +109,7 @@ fn profile1_round1_waits_for_the_check_never_the_header() {
     let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
     e.set_two_phase_vote_gate(true);
     propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+    e.remember_header_view(block, 1);
     e.header_known(block, parent).expect("the header");
     assert_eq!(votes_for(&outputs(&mut rx), block), 0, "no Round 1 on the header alone");
     e.process_event(ConsensusEvent::BlockRejected(block)).expect("the rejection");
@@ -120,6 +121,7 @@ fn profile1_round1_waits_for_the_check_never_the_header() {
     let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
     e.set_two_phase_vote_gate(true);
     propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+    e.remember_header_view(block, 1);
     e.header_known(block, parent).expect("the header");
     e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), block), 0, "no Round 1 on the check alone");
@@ -130,6 +132,7 @@ fn profile1_round1_waits_for_the_check_never_the_header() {
     let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
     e.set_two_phase_vote_gate(true);
     propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+    e.remember_header_view(block, 1);
     e.header_known(block, parent).expect("the header");
     e.process_event(ConsensusEvent::BlockNotIncludable(block)).expect("refused by the check");
     assert_eq!(votes_for(&outputs(&mut rx), block), 0, "no Round 1 on a block the check refused");
@@ -160,7 +163,7 @@ fn profile1_closes_the_optimistic_vote() {
         e.set_vote_before_import(before_import);
         propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
         assert_eq!(votes_for(&outputs(&mut rx), block), 0, "profile 1 (h2 {h2}): no vote before the check");
-        e.remember_parent(block, B256::repeat_byte(0x01));
+        e.remember_test_block(block, B256::repeat_byte(0x01), 1);
         e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
         assert_eq!(votes_for(&outputs(&mut rx), block), 0, "profile 1 (h2 {h2}): the check alone does not vote");
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
@@ -236,7 +239,7 @@ fn profile1_emits_no_progress_vote() {
         propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
         e.advance_to_view(2).expect("the view passes unvoted");
         let _ = outputs(&mut rx);
-        e.remember_parent(block, B256::repeat_byte(0x01));
+        e.remember_test_block(block, B256::repeat_byte(0x01), 1);
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the late import");
         let sent = outputs(&mut rx);
         let progress = sent.iter().any(|o| {
@@ -298,11 +301,11 @@ fn the_lock_refuses_a_lower_justification_and_follows_a_higher_one() {
     propose(&mut e, &sks, 4, c, qc3).expect("a higher justification is taken");
     assert_eq!((e.locked_qc().view, e.locked_qc().block_hash), (3, b), "the lock moved to it");
     // Checked, but not a child of the justification's block: no vote.
-    e.remember_parent(c, B256::repeat_byte(0xEE));
+    e.remember_test_block(c, B256::repeat_byte(0xEE), 4);
     e.process_event(ConsensusEvent::BlockImported(c)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), c), 0, "the extends rule");
     // A child of it: the vote.
-    e.remember_parent(c, b);
+    e.remember_test_block(c, b, 4);
     e.process_event(ConsensusEvent::BlockImported(c)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), c), 1);
 }
@@ -378,7 +381,7 @@ fn profile1_refuses_a_genesis_justified_block_that_does_not_extend_genesis() {
         e.set_genesis_block(genesis);
         e.advance_to_view(3).expect("view 3");
         propose(&mut e, &sks, 3, block, QuorumCertificate::genesis()).expect("the proposal");
-        e.remember_parent(block, if on_block_1 { uncertified } else { genesis });
+        e.remember_test_block(block, if on_block_1 { uncertified } else { genesis }, 3);
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
         assert_eq!(votes_for(&outputs(&mut rx), block), votes, "parent block 1: {on_block_1}");
@@ -573,7 +576,7 @@ fn profile1_the_vote_log_never_carries_a_lock_on_a_block_not_durable_here() {
         .expect("the PrepareQC");
     e.advance_to_view(2).expect("view 2");
     propose(&mut e, &sks, 2, y, qc1).expect("the proposal");
-    e.remember_parent(y, x);
+    e.remember_test_block(y, x, 2);
     e.process_event(ConsensusEvent::BlockImported(y)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), y), 1, "the R1 vote");
     assert_eq!(*log.0.lock().unwrap(), vec![(2, 0)], "the R1 vote logged the durable lock (genesis), not view 1's");
@@ -647,7 +650,7 @@ fn a_deferred_vote_rechecks_the_lock_when_it_is_cast() {
             e.round_state.update_locked_qc(&higher);
             assert_eq!(e.round_state.locked_qc().view, 1);
         }
-        e.remember_parent(block, B256::repeat_byte(0x01));
+        e.remember_test_block(block, B256::repeat_byte(0x01), 1);
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
         let want = usize::from(!raise);
         assert_eq!(votes_for(&outputs(&mut rx), block), want, "lock raised {raise}");
@@ -729,7 +732,7 @@ fn a_relayed_repeat_does_not_overwrite_the_pending_justify() {
     propose(&mut e, &sks, 3, block, other).expect("the repeat");
     let pending = e.pending_proposal.as_ref().expect("still pending");
     assert_eq!(pending.justify_block, parent, "the first justify is kept");
-    e.remember_parent(block, parent);
+    e.remember_test_block(block, parent, 3);
     e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), block), 1, "the deferred vote goes out");
 }
@@ -756,7 +759,7 @@ fn a_deferred_vote_stands_when_the_block_extends_the_raised_lock() {
             _ => prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0xEF)),
         };
         e.round_state.update_locked_qc(&lock);
-        e.remember_parent(block, parent);
+        e.remember_test_block(block, parent, 3);
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
         let want = usize::from(case != "unrelated lock");
         assert_eq!(votes_for(&outputs(&mut rx), block), want, "{case}");
@@ -799,7 +802,7 @@ fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
     };
     // Round 1.
     propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
-    e.remember_parent(block, B256::repeat_byte(0x01));
+    e.remember_test_block(block, B256::repeat_byte(0x01), 1);
     log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = e.process_event(ConsensusEvent::BlockImported(block));
     assert_eq!(votes_for(&outputs(&mut rx), block), 0, "the write failed: no vote yet");

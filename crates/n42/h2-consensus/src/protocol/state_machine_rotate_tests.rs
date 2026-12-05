@@ -260,7 +260,9 @@ struct Sim {
     seen_view: Vec<u64>,
     proposed: HashSet<u64>,
     commits: BTreeMap<u64, Commit>,
-    parents: HashMap<B256, B256>,
+    /// A proposed block's parent and the view its header carries (the
+    /// view it was first proposed in).
+    parents: HashMap<B256, (B256, u64)>,
     queue: VecDeque<(usize, ConsensusEvent)>,
     /// Leaders that stay in the network (vote, time out) but propose
     /// nothing from the given view on.
@@ -338,7 +340,7 @@ impl Sim {
                 match output {
                     EngineOutput::BroadcastMessage(message) => {
                         if let ConsensusMessage::Proposal(p) = &message {
-                            self.parents.insert(p.block_hash, p.justify_qc.block_hash);
+                            self.parents.entry(p.block_hash).or_insert((p.justify_qc.block_hash, p.view));
                         }
                         for to in (0..self.engines.len()).filter(|to| *to != from) {
                             self.deliver(to, message.clone());
@@ -346,8 +348,10 @@ impl Sim {
                     }
                     EngineOutput::SendToValidator(to, message) => self.deliver(to as usize, message),
                     EngineOutput::ExecuteBlock(hash) => {
-                        let parent = self.parents.get(&hash).copied().unwrap_or_default();
-                        self.engines[from].remember_parent(hash, parent);
+                        match self.parents.get(&hash).copied() {
+                            Some((parent, view)) => self.engines[from].remember_test_block(hash, parent, view),
+                            None => self.engines[from].remember_parent(hash, B256::ZERO),
+                        }
                         self.queue.push_back((from, ConsensusEvent::BlockImported(hash)));
                     }
                     EngineOutput::BlockCommitted { view, .. } => {

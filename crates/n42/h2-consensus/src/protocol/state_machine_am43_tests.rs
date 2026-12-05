@@ -93,7 +93,7 @@ fn sent_timeout(out: &[EngineOutput]) -> Option<n42_h2_primitives::consensus::Ti
 fn vote_count(e: &mut ConsensusEngine, rx: &mut mpsc::Receiver<EngineOutput>, sks: &Keys, view: u64, block: B256, parent: B256, justify: QuorumCertificate) -> usize {
     let _ = outputs(rx);
     let _ = propose(e, sks, view, block, justify);
-    e.remember_parent(block, parent);
+    e.remember_test_block(block, parent, view);
     let _ = e.process_event(ConsensusEvent::BlockImported(block));
     votes_for(&outputs(rx), block)
 }

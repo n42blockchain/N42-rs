@@ -366,7 +366,7 @@ fn v14_1_view_report_qc_above_the_view_jumps_and_locks() {
 
     let next = B256::repeat_byte(0x9a);
     let _ = propose(&mut me, &sks, 13, next, qc);
-    me.remember_parent(next, block);
+    me.remember_test_block(next, block, 13);
     let _ = me.process_event(ConsensusEvent::BlockChecked(next));
     assert_eq!(votes_for(&outputs(&mut rx), next), 0, "no vote before the floor is set");
 }
@@ -509,7 +509,7 @@ fn an_adopted_catch_up_qc_enters_the_next_view_journalled() {
     // under the floor; a Timeout goes out, after the entry write.
     let next = B256::repeat_byte(0xA2);
     let _ = propose(&mut e, &sks, V + 1, next, anchor.clone());
-    e.remember_parent(next, block);
+    e.remember_test_block(next, block, V + 1);
     let _ = e.process_event(ConsensusEvent::BlockChecked(next));
     assert_eq!(votes_for(&outputs(&mut rx), next), 0, "no vote at or below the floor");
     e.on_timeout().expect("a timeout");

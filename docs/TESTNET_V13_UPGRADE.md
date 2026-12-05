@@ -1,5 +1,10 @@
 # Testnet regenesis on Profile 1 with the v1.3 builds: runbook
 
+> **Superseded for chain 94 (2026-12-05).** The chain-94 cutover does not use this regenesis runbook:
+> the live chain continues from gov5's checkpoint bundle, and its steps for every client are in the
+> operators' manual `OPERATORS_CHAIN94_CUTOVER.md` (kept outside this repository, beside the client
+> checkouts). This document is kept as the record of the 2026-11-30 regenesis plan only.
+
 Status: RUNBOOK, 2026-11-30. The owner chose the path (below). Nothing here has run on the testnet.
 **The live cutover (section 2, phase C) needs the owner's go, given in the n42-rs session.** Merging this
 document into main needs the same go.

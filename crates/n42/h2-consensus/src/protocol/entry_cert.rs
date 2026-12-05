@@ -97,14 +97,19 @@ impl ConsensusEngine {
         let raises = |cert: &EntryCertificate| {
             self.entry.journalled.as_ref().is_none_or(|held| cert.ranks_above(held, vat))
         };
+        // AM33: the counter `new_view`'s timer arms with. Every caller has
+        // already applied what entering changes (a Timeout's increment, a
+        // QC jump's or a commit's reset), and nothing between this write
+        // and `arm_view_timer(new_view)` touches it.
+        let timeouts = self.round_state.consecutive_timeouts();
         match entry.filter(raises) {
             Some(cert) => {
                 let domain = self.entry_qc_domain(&cert);
-                self.vote_log.record_view_entry_with_domain(new_view, &cert, domain)?;
+                self.vote_log.record_view_entry_with_timeouts(new_view, &cert, domain, timeouts)?;
                 self.entry.journalled = Some(cert);
                 Ok(())
             }
-            None => self.vote_log.record_view(new_view),
+            None => self.vote_log.record_view_with_timeouts(new_view, timeouts),
         }
     }
 

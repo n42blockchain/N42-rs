@@ -160,6 +160,12 @@ impl ViewTiming {
 /// expensive BLS aggregate verification per message).
 pub const FUTURE_VIEW_WINDOW: u64 = 50;
 
+/// Maximum consecutive timeouts preserved across a restart (from the
+/// checkpoint or the view-entry journal), so a damaged or hostile journal
+/// cannot arm an absurdly long backoff. gov5 caps its journalled
+/// `ConsecutiveTimeouts` at the same value.
+pub const MAX_RECOVERED_CONSECUTIVE_TIMEOUTS: u32 = 128;
+
 /// Maximum number of buffered future-view messages.
 /// When exceeded, the highest-view message is evicted: the lowest views are
 /// the ones the node is about to enter and needs most.
@@ -854,10 +860,6 @@ impl ConsensusEngine {
         last_commit_voted_view: ViewNumber,
         vote_log: Arc<dyn VoteLogWriter>,
     ) -> Self {
-        /// Maximum consecutive timeouts preserved from a snapshot to prevent
-        /// absurdly long backoff durations on recovery.
-        const MAX_RECOVERED_CONSECUTIVE_TIMEOUTS: u32 = 128;
-
         let safe_consecutive_timeouts =
             consecutive_timeouts.min(MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
         if safe_consecutive_timeouts != consecutive_timeouts {

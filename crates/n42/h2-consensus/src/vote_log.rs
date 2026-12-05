@@ -79,6 +79,30 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         self.record_view_entry(view, entry)
     }
 
+    /// AM33 restart backoff: [`Self::record_view`] together with
+    /// `consecutive_timeouts`, the counter `view`'s timer arms with, in the
+    /// same durable write, so a restart that resumes at `view` backs off as
+    /// it would have without the restart. Only a view above the one already
+    /// recorded carries its counter. The default drops the counter and
+    /// records the view, so every existing writer keeps working (its node
+    /// restarts with the checkpoint's counter, as before).
+    fn record_view_with_timeouts(&self, view: u64, _consecutive_timeouts: u32) -> ConsensusResult<()> {
+        self.record_view(view)
+    }
+
+    /// [`Self::record_view_entry_with_domain`] together with
+    /// `consecutive_timeouts`, as [`Self::record_view_with_timeouts`]. The
+    /// default drops the counter.
+    fn record_view_entry_with_timeouts(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        domain: QcDomain,
+        _consecutive_timeouts: u32,
+    ) -> ConsensusResult<()> {
+        self.record_view_entry_with_domain(view, entry, domain)
+    }
+
     /// Record that this node sent a Timeout for `view` (E7a): from then on
     /// it casts no R1 vote and no R2 commit vote in that view, so both
     /// watermarks rise to `view`. MUST `fsync` before returning. The default

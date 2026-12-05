@@ -182,3 +182,55 @@ fn a_qmdb_view_is_not_stepped_back_by_an_unwind_that_does_not_commit() {
     provider.commit().unwrap();
     assert_eq!(*reader.0 .0.lock().unwrap(), vec![6], "stepped back to block 6 at the commit");
 }
+
+/// An overlay anchored below the database's `Finish` (the state a reorg's new branch executes on,
+/// once the old head is persisted) computes no trie reverts from the database on a QMDB chain,
+/// and still reverts the hashed state to the anchor. Its trie cursors are what asked for them.
+#[test]
+fn a_qmdb_overlay_below_the_persisted_head_computes_no_trie_reverts() {
+    use reth_storage_overlay::OverlayStateProvider;
+    use reth_trie::{
+        hashed_cursor::{HashedCursor, HashedCursorFactory},
+        trie_cursor::TrieCursorFactory,
+    };
+
+    let (_reader, _serial) = reader();
+    let factory = create_test_provider_factory();
+    let blocks = TestBlockBuilder::eth().get_executed_blocks(0..11).collect::<Vec<_>>();
+    let provider = factory.provider_rw().unwrap();
+    for block in &blocks {
+        provider.insert_block(block.recovered_block()).unwrap();
+    }
+    provider
+        .save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(10))
+        .unwrap();
+    let address = Address::with_last_byte(1);
+    let hashed = keccak256(address);
+    provider
+        .tx_ref()
+        .put::<tables::AccountChangeSets>(
+            9,
+            AccountBeforeTx { address, info: Some(Account { nonce: 1, ..Default::default() }) },
+        )
+        .unwrap();
+    provider
+        .tx_ref()
+        .put::<tables::HashedAccounts>(hashed, Account { nonce: 2, ..Default::default() })
+        .unwrap();
+    provider.commit().unwrap();
+
+    let computes = n42_state::trie_revert_computes();
+    let provider = factory.provider().unwrap();
+    let overlay = OverlayStateProvider::new_ref(
+        &provider,
+        factory.overlay_manager().overlay_builder(blocks[8].recovered_block().hash()),
+    );
+    overlay.account_trie_cursor().unwrap();
+    assert_eq!(n42_state::trie_revert_computes(), computes, "no trie reverts computed");
+    let mut accounts = overlay.hashed_account_cursor().unwrap();
+    assert_eq!(
+        accounts.seek(hashed).unwrap(),
+        Some((hashed, Account { nonce: 1, ..Default::default() })),
+        "the hashed state is still reverted to block 8"
+    );
+}

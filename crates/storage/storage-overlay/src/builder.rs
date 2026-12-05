@@ -570,7 +570,19 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                 // are exact reverts down to the anchor's trie; without them they are the in-memory
                 // nodes up to Finish (or nothing when the trie is already at Finish), and the
                 // prefix sets cover every key that differs from the anchor.
-                let base_trie_updates = if trie_changesets {
+                let base_trie_updates = if trie_changesets &&
+                    reth_storage_api::n42_state::qmdb_owns_state()
+                {
+                    // N42: no trie reverts on a QMDB chain (`n42_state::qmdb_owns_state`): the
+                    // trie tables are not maintained there and blocks carry no trie updates, so
+                    // the overlay holds no trie nodes, as it holds none when no reverts are
+                    // required. The changeset cache's database fallback would otherwise compute
+                    // a Merkle-Patricia root over the whole hashed state against empty tables
+                    // (the 15 s of mxcp1-s, here for the state a reorg's new branch executes
+                    // on). The hashed-state reverts below are unchanged.
+                    retrieve_trie_reverts_duration = Duration::ZERO;
+                    Arc::default()
+                } else if trie_changesets {
                     let _guard = debug_span!(target: "storage::overlay", "retrieving_trie_reverts")
                         .entered();
                     let start = Instant::now();

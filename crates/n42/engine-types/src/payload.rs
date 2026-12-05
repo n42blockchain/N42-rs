@@ -5994,6 +5994,59 @@ mod includability_tests {
         assert_eq!(block.body().transactions.len(), 4, "reth's rule: both of sender 1's transfers execute");
     }
 
+    /// A transaction whose up-front cost (gas limit times fee cap plus value)
+    /// overflows 256 bits makes a block invalid on import
+    /// (`HandlerError::OverflowPaymentInTransaction`, `upfront_overflow.rs`),
+    /// so the builder skips it and builds the block from the rest: a cost of
+    /// exactly 2^256 - 1 from a balance of 2^256 - 1 still executes, as do
+    /// other senders' transfers, before and after it. Serial and parallel,
+    /// before the fork (execution refuses it) and under deferred execution
+    /// (the worst-case ledger refuses it first).
+    #[test]
+    fn the_builder_skips_a_transaction_whose_upfront_cost_overflows() {
+        let with_value = |sender: u64, value: U256| {
+            let inner = TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 21_000,
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(address(500 + sender)),
+                value,
+                input: Bytes::new(),
+                ..Default::default()
+            };
+            let signed = Signed::new_unchecked(inner, Signature::test_signature(), B256::random());
+            candidate(address(sender), 0, TransactionSigned::from(reth_ethereum_primitives::TransactionSigned::from(signed)))
+        };
+        let gas_cost = U256::from(21_000u64) * U256::from(10_000_000_000u64);
+        let overflowing = with_value(12, U256::MAX - gas_cost + U256::from(1));
+        let exact = with_value(14, U256::MAX - gas_cost);
+        for deferred in [false, true] {
+            // The deferred ledger refuses a worst case of 2^256 - 1 too
+            // (`frame_scan::cost_over`), so the exact one runs only before the fork.
+            let accounts = vec![(address(11), 0, RICH), (address(12), 0, U256::MAX), (address(13), 0, RICH), (address(14), 0, U256::MAX)];
+            let mut txs = vec![transfer(11, 0, 21_000), overflowing.clone(), transfer(13, 0, 21_000)];
+            if !deferred {
+                txs.push(exact.clone());
+            }
+            for parallel in [false, true] {
+                let block = build_with(parallel, false, deferred, &accounts, &txs);
+                let what = format!("deferred {deferred} parallel {parallel}");
+                assert!(!block.senders().contains(&address(12)), "{what}: the overflowing transaction is skipped");
+                assert!(
+                    !block.body().transactions.iter().any(|tx| tx.tx_hash() == overflowing.hash()),
+                    "{what}: not in the body"
+                );
+                let want: &[Address] = if deferred { &[address(11), address(13)] } else { &[address(11), address(13), address(14)] };
+                assert_eq!(block.senders(), want, "{what}: the other transactions are in");
+                if deferred {
+                    follower_verdict(&block, &accounts).expect("the follower accepts the block");
+                }
+            }
+        }
+    }
+
     // ---- protocol conformance (docs/PROTOCOL_CONFORMANCE_2026_11.md) ----
 
     fn osaka_chain() -> Arc<ChainSpec> {

@@ -61,6 +61,9 @@ fn attributes(context: ProposalContext) -> Option<PayloadAttributes> {
 
 struct Node {
     service: H2Service<MockExecutionLayer>,
+    /// The member's execution layer: a handle on the record of every Engine
+    /// API call its driver made.
+    el: MockExecutionLayer,
 }
 
 /// Builds `VALIDATORS` services sharing one validator set, all listening on
@@ -273,7 +276,8 @@ async fn build_node_prepared(
     }
     prepare(&mut engine);
 
-    let driver = ExecutionDriver::new(MockExecutionLayer::new(), identity.genesis_hash);
+    let el = MockExecutionLayer::new();
+    let driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
     let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS);
     if store.is_some() {
         // v1.4 V14-1: every member with a store serves view reports (to any
@@ -294,7 +298,7 @@ async fn build_node_prepared(
     if propose {
         service = service.with_payload_attributes(attributes);
     }
-    (Node { service }, addr)
+    (Node { service, el }, addr)
 }
 
 /// The dev validator set: keys and the set built from them.
@@ -860,4 +864,75 @@ async fn a_fleet_started_from_one_bundle_with_nobody_ahead_commits_above_its_flo
     let committed = committed.expect("the fleet commits a block above its floor");
     assert!(committed > floor);
     assert!(below.is_empty(), "R1 votes at or below the floor {floor}: {below:?}");
+}
+
+/// Coordinator ruling F1: `latest` is the committed head. Under leader
+/// tenures with the build ahead on, a leader asks for the next build when its
+/// own block's import lands, which is before that block's CommitQC; the
+/// build's forkchoice names its parent the head, and the execution layer
+/// serves the head as `latest`. So no forkchoice that starts a build may name
+/// a block this member's driver has not sent a commit forkchoice for first
+/// (round mxb2: an uncertifiable own block was `latest` for 38 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn under_leader_tenures_a_build_ahead_never_names_an_uncommitted_head() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let identity = identity();
+    let (keys, validator_set) = validator_keys();
+    let tenure = |engine: &mut ConsensusEngine| engine.set_leader_tenure(4);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut handles = Vec::new();
+    let mut els = Vec::new();
+    let mut first_addr = None;
+    for (index, key) in keys.into_iter().enumerate() {
+        let (node, addr) =
+            build_node_prepared(index, key, &validator_set, identity, first_addr.clone(), true, false, None, false, &tenure)
+                .await;
+        let Node { service, el } = node;
+        els.push(el.clone());
+        if first_addr.is_none() {
+            first_addr = Some(addr);
+        }
+        handles.push(spawn_node(index, Node { service: service.with_build_ahead(true), el }, tx.clone()));
+    }
+    // Past a tenure handover and well into the second tenure.
+    let reached = tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some((_, event)) = rx.recv().await {
+            if let ServiceEvent::Committed { view, .. } = event
+                && view >= 10
+            {
+                return view;
+            }
+        }
+        panic!("event channel closed");
+    })
+    .await;
+    for handle in handles {
+        handle.abort();
+    }
+    reached.expect("the fleet commits through two tenures");
+
+    let mut builds = 0;
+    for (index, el) in els.iter().enumerate() {
+        let mut committed = std::collections::HashSet::from([identity.genesis_hash]);
+        for call in el.calls() {
+            match call {
+                n42_h2_execution::ElCall::ForkchoiceUpdated(state) => {
+                    committed.insert(state.head_block_hash);
+                }
+                n42_h2_execution::ElCall::ForkchoiceUpdatedWithAttrs(state) => {
+                    builds += 1;
+                    assert!(
+                        committed.contains(&state.head_block_hash),
+                        "member {index}: a build forkchoice named {} the head before any commit of it",
+                        state.head_block_hash
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(builds >= 8, "the leaders built ({builds} build forkchoices)");
 }

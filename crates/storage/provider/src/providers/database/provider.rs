@@ -227,6 +227,8 @@ pub struct DatabaseProvider<TX, N: NodeTypes> {
     metrics: Arc<DatabaseProviderMetrics>,
     /// Database handle used to inspect active MDBX readers during unwind commits.
     reader_txn_tracker: Option<Arc<dyn ReaderTxnTracker>>,
+    /// N42: the QMDB read view's step back, run once this transaction commits.
+    n42_qmdb_unwound: crate::providers::n42_persist::N42PendingUnwind,
 }
 
 impl<TX: Debug, N: NodeTypes> Debug for DatabaseProvider<TX, N> {
@@ -245,6 +247,7 @@ impl<TX: Debug, N: NodeTypes> Debug for DatabaseProvider<TX, N> {
             .field("commit_order", &self.commit_order)
             .field("minimum_pruning_distance", &self.minimum_pruning_distance)
             .field("reader_txn_tracker", &"<reader txn tracker>")
+            .field("n42_qmdb_unwound", &self.n42_qmdb_unwound)
             .finish()
     }
 }
@@ -285,11 +288,15 @@ impl<TX: DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
     fn commit_unwind(self) -> ProviderResult<()> {
         let storage_v2 = self.cached_storage_settings().storage_v2;
         let reader_txn_tracker = self.reader_txn_tracker.clone();
+        let n42_unwound = self.n42_qmdb_unwound.take();
         self.tx.commit()?;
 
         if let Some(reader_txn_tracker) = reader_txn_tracker.as_ref() {
             reader_txn_tracker.wait_for_pre_commit_readers();
         }
+        // N42: the unwound hashed state is durable (MDBX, committed first) and the readers that
+        // stood at the old version are gone: the QMDB read view steps back now.
+        crate::providers::n42_persist::notify_state_unwound(n42_unwound);
 
         if storage_v2 {
             let batches = std::mem::take(&mut *self.pending_rocksdb_batches.lock());
@@ -393,6 +400,7 @@ impl<TX: DbTxMut, N: NodeTypes> DatabaseProvider<TX, N> {
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
             metrics,
             reader_txn_tracker: None,
+            n42_qmdb_unwound: Default::default(),
         }
     }
 
@@ -958,11 +966,11 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
     /// This includes calculating the resulted state root and comparing it with the parent block
     /// state root.
     pub fn unwind_trie_state_from(&self, from: BlockNumber) -> ProviderResult<()> {
-        // N42: a registered QMDB reader stops answering above the unwind.
+        // N42: a registered QMDB reader steps back once this transaction commits
+        // (`n42_persist::N42PendingUnwind`), not here: an error later in the unwind rolls the
+        // database back, and the view must not stay stepped back without it.
         let qmdb = reth_storage_api::n42_state::registered();
-        if let Some(reader) = qmdb {
-            reader.on_state_unwound(from.saturating_sub(1));
-        }
+        self.n42_qmdb_unwound.note(from.saturating_sub(1));
         let finish =
             self.get_stage_checkpoint(reth_stages_types::StageId::Finish)?.ok_or_else(|| {
                 ProviderError::InsufficientChangesets { requested: from, available: 0..=0 }
@@ -1140,6 +1148,7 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
             metrics,
             reader_txn_tracker: None,
+            n42_qmdb_unwound: Default::default(),
         }
     }
 
@@ -3009,10 +3018,9 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
         if range.is_empty() {
             return Ok(());
         }
-        // N42: a registered QMDB reader stops answering above the unwind.
-        if let Some(reader) = reth_storage_api::n42_state::registered() {
-            reader.on_state_unwound(block);
-        }
+        // N42: a registered QMDB reader steps back once this transaction commits
+        // (`n42_persist::N42PendingUnwind`).
+        self.n42_qmdb_unwound.note(block);
 
         // get transaction receipts
         let from_transaction_num = self.next_tx_num_after_block(block)?;
@@ -4236,8 +4244,11 @@ impl<TX: DbTx + 'static, N: NodeTypes> DBProvider for DatabaseProvider<TX, N> {
             timings.rocksdb = start.elapsed();
 
             let start = Instant::now();
+            let n42_unwound = self.n42_qmdb_unwound.take();
             self.tx.commit()?;
             timings.mdbx = start.elapsed();
+            // N42: an unwind committed in the normal order steps the QMDB read view back here.
+            crate::providers::n42_persist::notify_state_unwound(n42_unwound);
 
             self.metrics.record_commit(&timings);
         }

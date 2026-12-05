@@ -26,7 +26,7 @@ use reth_provider::{
 };
 use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
 use reth_storage_api::n42_state::{self, N42StateReader};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Default)]
 struct Unwinds(Mutex<Vec<BlockNumber>>);
@@ -47,14 +47,30 @@ impl N42StateReader for Reader {
     }
 }
 
+/// The process's reader, registered once, and a lock that runs this binary's tests one at a time
+/// on it with its record cleared.
+fn reader() -> (Reader, MutexGuard<'static, ()>) {
+    static READER: OnceLock<Reader> = OnceLock::new();
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let reader = READER
+        .get_or_init(|| {
+            let reader = Reader::default();
+            assert!(n42_state::register(Arc::new(reader.clone())), "first registration");
+            reader
+        })
+        .clone();
+    reader.0 .0.lock().expect("unwinds").clear();
+    (reader, serial)
+}
+
 /// The provider's own masked-frontier fixture (`unwind_restores_trie_nodes_masked_above_the_
 /// frontier`): eleven blocks, the last five in the overlay, a `Finish` checkpoint at 10 whose
 /// trie frontier is 5, and block 9 changing an account and 257 of its slots. Without a QMDB
 /// reader that unwind computes trie reverts from the database and writes `StoragesTrie` rows.
 #[test]
 fn a_qmdb_unwind_computes_and_writes_no_trie_reverts_and_still_unwinds_the_hashed_state() {
-    let reader = Reader::default();
-    assert!(n42_state::register(Arc::new(reader.clone())), "first registration in this process");
+    let (reader, _serial) = reader();
     assert!(n42_state::qmdb_owns_state());
 
     let factory = create_test_provider_factory();
@@ -104,8 +120,8 @@ fn a_qmdb_unwind_computes_and_writes_no_trie_reverts_and_still_unwinds_the_hashe
     assert_eq!(n42_state::trie_revert_computes(), computes, "no trie reverts computed");
     assert_eq!(provider.tx_ref().entries::<tables::StoragesTrie>().unwrap(), 0, "none written");
     assert_eq!(provider.tx_ref().entries::<tables::AccountsTrie>().unwrap(), 0, "none written");
-    // The rest of the unwind ran: the reader was told, and the hashed state is block 8's.
-    assert_eq!(*reader.0 .0.lock().unwrap(), vec![8]);
+    // The rest of the unwind ran: the hashed state is block 8's (the reader is told at the
+    // commit, below).
     assert_eq!(
         provider.tx_ref().get::<tables::HashedAccounts>(hashed).unwrap(),
         Some(Account { nonce: 1, ..Default::default() }),
@@ -120,4 +136,49 @@ fn a_qmdb_unwind_computes_and_writes_no_trie_reverts_and_still_unwinds_the_hashe
     let updates = factory.overlay_manager().compute_block_trie_updates(&*provider, 9).unwrap();
     assert!(updates.account_nodes_ref().is_empty() && updates.storage_tries_ref().is_empty());
     assert_eq!(n42_state::trie_revert_computes(), computes, "no trie reverts computed for it");
+
+    assert!(reader.0 .0.lock().unwrap().is_empty(), "the reader is not told before the commit");
+    provider.commit().unwrap();
+    assert_eq!(*reader.0 .0.lock().unwrap(), vec![8], "and is told once it commits");
+}
+
+/// The QMDB read view steps back only once the unwind has committed: an unwind that fails part
+/// way, or one whose transaction is dropped uncommitted, rolls the database back and leaves the
+/// view where it was. The view used to be told as the unwind started, so a failure after that
+/// left it stepped back below a database that never moved, and the next persistence batch found
+/// a gap and invalidated it.
+#[test]
+fn a_qmdb_view_is_not_stepped_back_by_an_unwind_that_does_not_commit() {
+    let (reader, _serial) = reader();
+    let factory = create_test_provider_factory();
+    let blocks = TestBlockBuilder::eth().get_executed_blocks(0..11).collect::<Vec<_>>();
+    let provider = factory.provider_rw().unwrap();
+    for block in &blocks {
+        provider.insert_block(block.recovered_block()).unwrap();
+    }
+    provider.commit().unwrap();
+
+    // The error is injected after the hook point: without a `Finish` checkpoint the unwind fails
+    // right after it, and the transaction is dropped.
+    let provider = factory.provider_rw().unwrap();
+    provider.tx_ref().delete::<tables::StageCheckpoints>(StageId::Finish.to_string(), None).unwrap();
+    assert!(provider.unwind_trie_state_from(9).is_err(), "no Finish checkpoint: the unwind fails");
+    drop(provider);
+    assert!(reader.0 .0.lock().unwrap().is_empty(), "a failed unwind does not step the view back");
+
+    // An unwind that succeeds but whose transaction is rolled back (dropped) does not either.
+    let provider = factory.provider_rw().unwrap();
+    provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(10)).unwrap();
+    provider.unwind_trie_state_from(9).unwrap();
+    drop(provider);
+    assert!(reader.0 .0.lock().unwrap().is_empty(), "a rolled-back unwind does not step it back");
+
+    // The same unwind committed does, once, to the lowest block it unwound to.
+    let provider = factory.provider_rw().unwrap();
+    provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(10)).unwrap();
+    provider.unwind_trie_state_from(9).unwrap();
+    provider.unwind_trie_state_from(7).unwrap();
+    assert!(reader.0 .0.lock().unwrap().is_empty());
+    provider.commit().unwrap();
+    assert_eq!(*reader.0 .0.lock().unwrap(), vec![6], "stepped back to block 6 at the commit");
 }

@@ -64,6 +64,11 @@ impl ConsensusEngine {
             return Ok(());
         }
         self.note_voter(vote.view, vote.voter);
+        // A vote for a view this node led, arriving after the view moved on
+        // (typically the 4th vote after the QC): recorded as seen, never
+        // tallied. Logged so a slow voter is not mistaken for a silent one.
+        tracing::debug!(target: "n42::cl::voting", view = vote.view, current = view,
+            voter = vote.voter, progress = progress_ok, "late vote (after the view moved on); seen, not tallied");
         if progress_ok || vote.view + super::equivocation::LATE_WINDOW < view {
             return Ok(());
         }

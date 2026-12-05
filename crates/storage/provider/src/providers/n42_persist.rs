@@ -278,12 +278,42 @@ impl N42PendingUnwind {
         }
     }
 
+    /// The pending step back, if any, left in place.
+    pub(crate) fn pending(&self) -> Option<BlockNumber> {
+        let block = self.0.load(Ordering::Relaxed);
+        (block != u64::MAX).then_some(block)
+    }
+
     /// Takes the pending step back, if any.
     pub(crate) fn take(&self) -> Option<BlockNumber> {
         let block = self.0.swap(u64::MAX, Ordering::Relaxed);
         (block != u64::MAX).then_some(block)
     }
 }
+
+/// N42: a persistence batch with state in the transaction of a QMDB unwind ([`N42PendingUnwind`]),
+/// refused: its `on_state_persisted` would run before the unwind's deferred step back.
+#[derive(Debug)]
+pub(crate) struct UnwindThenPersist {
+    /// The block the unwind stepped back to.
+    pub(crate) unwound: BlockNumber,
+    /// The first block of the refused batch.
+    pub(crate) first: BlockNumber,
+}
+
+impl std::fmt::Display for UnwindThenPersist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to persist state from block {} in the transaction that unwound the state above \
+             block {}: the QMDB read view steps back only when the unwind commits; commit the \
+             unwind first",
+            self.first, self.unwound
+        )
+    }
+}
+
+impl std::error::Error for UnwindThenPersist {}
 
 /// N42: tells the registered QMDB reader the state above `block` was unwound, once the database
 /// transaction that unwound it has committed ([`N42PendingUnwind`]).

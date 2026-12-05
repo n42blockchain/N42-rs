@@ -22,7 +22,7 @@ use reth_db_api::{
 };
 use reth_primitives_traits::{Account, StorageEntry};
 use reth_provider::{
-    test_utils::create_test_provider_factory, BlockWriter, StageCheckpointWriter,
+    test_utils::create_test_provider_factory, BlockWriter, SaveBlocksInput, StageCheckpointWriter,
 };
 use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
 use reth_storage_api::n42_state::{self, N42StateReader};
@@ -233,4 +233,36 @@ fn a_qmdb_overlay_below_the_persisted_head_computes_no_trie_reverts() {
         Some((hashed, Account { nonce: 1, ..Default::default() })),
         "the hashed state is still reverted to block 8"
     );
+}
+
+/// Persisting state in the transaction of an unwind is refused on a QMDB chain: the view's step
+/// back waits for the commit, and `on_state_persisted` (run before it) would advance the view
+/// from the old head, which the step back would then undo below the persisted blocks. No caller
+/// does both; the guard is an error, not a debug assertion, because release builds run.
+#[test]
+fn a_qmdb_unwind_and_a_state_persist_in_one_transaction_are_refused() {
+    let (reader, _serial) = reader();
+    let factory = create_test_provider_factory();
+    let blocks = TestBlockBuilder::eth().get_executed_blocks(0..11).collect::<Vec<_>>();
+    let provider = factory.provider_rw().unwrap();
+    for block in &blocks[..=8] {
+        provider.insert_block(block.recovered_block()).unwrap();
+    }
+    provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(8)).unwrap();
+    provider.commit().unwrap();
+
+    let provider = factory.provider_rw().unwrap();
+    provider.unwind_trie_state_from(8).unwrap();
+    let input = SaveBlocksInput::new(blocks[9..=10].to_vec(), 8, 8, 10, 10);
+    let error = provider.save_blocks(&input).expect_err("refused");
+    assert!(error.to_string().contains("commit the unwind first"), "{error}");
+    drop(provider);
+    assert!(reader.0 .0.lock().unwrap().is_empty(), "the rolled-back unwind told nothing");
+
+    // Without the unwind the guard does not refuse the batch (this fixture has no receipts in
+    // static files, so the batch fails later, on that).
+    let provider = factory.provider_rw().unwrap();
+    if let Err(error) = provider.save_blocks(&input) {
+        assert!(!error.to_string().contains("commit the unwind first"), "{error}");
+    }
 }

@@ -592,6 +592,20 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             .recovered_block()
             .number();
         let first_number = blocks.first().map(|block| block.recovered_block().number());
+        // N42: the QMDB read view steps back for an unwind only once its transaction commits
+        // (`N42PendingUnwind`), but `on_state_persisted` runs before the commit: persisting state
+        // in the transaction of an unwind would advance the view from the old head and then step
+        // it back below the persisted blocks. No caller does both in one transaction; refuse it
+        // rather than leave the view behind the database.
+        if save_mode.with_state() &&
+            !state_trie_blocks.is_empty() &&
+            let Some(unwound) = self.n42_qmdb_unwound.pending()
+        {
+            return Err(ProviderError::other(crate::providers::n42_persist::UnwindThenPersist {
+                unwound,
+                first: state_trie_blocks[0].recovered_block().number(),
+            }))
+        }
 
         debug!(target: "providers::db", block_count, "Writing blocks and execution data to storage");
 

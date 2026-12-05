@@ -868,7 +868,7 @@ async fn a_fleet_started_from_one_bundle_with_nobody_ahead_commits_above_its_flo
 
 /// Coordinator ruling F1: `latest` is the committed head. Under leader
 /// tenures with the build ahead on, a leader asks for the next build when its
-/// own block's import lands, which is before that block's CommitQC; the
+/// own block's import lands, which is before that block's `CommitQC`; the
 /// build's forkchoice names its parent the head, and the execution layer
 /// serves the head as `latest`. So no forkchoice that starts a build may name
 /// a block this member's driver has not sent a commit forkchoice for first

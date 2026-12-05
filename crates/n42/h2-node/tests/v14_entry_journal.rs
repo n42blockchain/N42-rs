@@ -35,8 +35,8 @@ use n42_h2_consensus::{
 };
 use n42_h2_node::{ConsensusStore, FileVoteLog};
 use n42_h2_primitives::consensus::{
-    ConsensusMessage, EntryCertificate, H2V4ChainIdentity, Proposal, QuorumCertificate, TimeoutCertificate,
-    TimeoutMessage,
+    ConsensusMessage, EntryCertificate, H2V4ChainIdentity, Proposal, QcDomain, QuorumCertificate,
+    TimeoutCertificate, TimeoutMessage,
 };
 use n42_h2_primitives::BlsSecretKey;
 use tokio::sync::mpsc;
@@ -132,6 +132,18 @@ impl VoteLogWriter for CrashLog {
     }
     fn record_view_entry(&self, view: u64, entry: &EntryCertificate) -> ConsensusResult<()> {
         self.op(|| self.inner.record_view_entry(view, entry))
+    }
+    fn record_view_with_timeouts(&self, view: u64, timeouts: u32) -> ConsensusResult<()> {
+        self.op(|| self.inner.record_view_with_timeouts(view, timeouts))
+    }
+    fn record_view_entry_with_timeouts(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        domain: QcDomain,
+        timeouts: u32,
+    ) -> ConsensusResult<()> {
+        self.op(|| self.inner.record_view_entry_with_timeouts(view, entry, domain, timeouts))
     }
     fn record_vote_floor(&self, floor: u64) -> ConsensusResult<()> {
         self.op(|| self.inner.record_vote_floor(floor))
@@ -237,6 +249,11 @@ struct Restart {
 }
 
 fn restart(dir: &Path) -> Option<Restart> {
+    restart_with_base(dir, 60_000)
+}
+
+/// [`restart`] with the base view timeout `base_ms`.
+fn restart_with_base(dir: &Path, base_ms: u64) -> Option<Restart> {
     let sks = keys();
     let vs = set(&sks);
     let store = ConsensusStore::open(dir).expect("reopen");
@@ -246,7 +263,7 @@ fn restart(dir: &Path) -> Option<Restart> {
         ME,
         sks[ME as usize].clone(),
         EpochManager::new(vs.clone()),
-        60_000,
+        base_ms,
         120_000,
         tx,
         loaded.view,
@@ -637,6 +654,9 @@ fn a_torn_slot_write_leaves_the_vote_record_intact() {
 
 /// The v1.4 vote record is the v1.3 record byte for byte, at offset 0; the
 /// entry slots live only in their own regions past the record's sector.
+/// AM33: the only bytes after the pin's record are the timeout-counter
+/// extension (here the scenario entered view 7 after two Timeouts), which
+/// the pin ignores.
 #[test]
 fn the_vote_record_bytes_are_the_v13_bytes() {
     let dir = TempDir::new("bytes");
@@ -645,6 +665,141 @@ fn the_vote_record_bytes_are_the_v13_bytes() {
     let (vote, commit, _, view) = v13_pin::decode(&v14).expect("the pin reads it");
     let pin = v13_pin::write_in_place(&[], vote, commit, &QuorumCertificate::genesis(), view);
     assert_eq!(&v14[..pin.len()], pin.as_slice(), "the record is the pin's");
-    assert!(v14[pin.len()..SLOT_A].iter().all(|b| *b == 0), "nothing between the record and slot A");
-    assert!(pin.len() <= SLOT_A, "the record keeps one sector");
+    let ext = &v14[pin.len()..pin.len() + TIMEOUTS_EXT_LEN];
+    assert_eq!(&ext[..8], TIMEOUTS_EXT_MAGIC, "the timeout counter follows the view");
+    assert_eq!(u32::from_le_bytes(ext[8..12].try_into().expect("4")), 2, "entered 7 after Timeouts in 5 and 6");
+    assert_eq!(u32::from_le_bytes(ext[12..16].try_into().expect("4")), v13_pin::crc32(&v14[..pin.len() + 12]));
+    let end = pin.len() + TIMEOUTS_EXT_LEN;
+    assert!(v14[end..SLOT_A].iter().all(|b| *b == 0), "nothing else between the record and slot A");
+    assert!(end <= SLOT_A, "the record keeps one sector");
+}
+
+// ------------------------------------------- AM33 timeout counter journal --
+
+/// The AM33 timeout-counter extension (`persistence.rs`): magic, count u32
+/// LE, crc32 over everything before it.
+const TIMEOUTS_EXT_MAGIC: &[u8; 8] = b"N42TOUT1";
+const TIMEOUTS_EXT_LEN: usize = 8 + 4 + 4;
+
+/// Times the current view out and adopts its TC from the other three: the
+/// next view is entered after this node's own Timeout, so with one more
+/// consecutive timeout.
+fn time_out_and_advance(e: &mut ConsensusEngine, sks: &[BlsSecretKey], vs: &ValidatorSet) {
+    let view = e.current_view();
+    e.on_timeout().expect("timeout");
+    let certificate = tc(e, sks, vs, view, &[0, 1, 3]);
+    assert!(e.adopt_embedded_tc(&certificate).expect("adopt"), "the TC moves the view");
+    assert_eq!(e.current_view(), view + 1);
+}
+
+/// A member restarted after consecutive timeouts arms the view it resumes
+/// with the backoff it had before the restart, not the base timeout (the
+/// counter rides in the view-entry record; the checkpoint is written only
+/// at a commit, where the count is 0). Its next Timeout backs off from the
+/// restored count, as its peers' do.
+#[test]
+fn a_restart_keeps_the_timeout_backoff_of_the_view_it_resumes() {
+    let dir = TempDir::new("am33");
+    let sks = keys();
+    let vs = set(&sks);
+    let base = 1_000;
+    let (armed_before, next_before, view_before, count_before) = {
+        let store = ConsensusStore::open(&dir.0).expect("open");
+        let (tx, _rx) = mpsc::channel(4096);
+        let mut e = ConsensusEngine::with_epoch_manager_and_vote_log(
+            ME,
+            sks[ME as usize].clone(),
+            EpochManager::new(vs.clone()),
+            base,
+            120_000,
+            tx,
+            Arc::new(store.vote_log().expect("log")),
+        );
+        configure(&mut e);
+        for _ in 0..3 {
+            time_out_and_advance(&mut e, &sks, &vs);
+        }
+        let count = e.consecutive_timeouts();
+        assert_eq!(count, 3);
+        let armed = e.pacemaker().timeout_duration(count);
+        // What the view timer armed with on entry: 2^floor(3/2) x base.
+        assert_eq!(armed, std::time::Duration::from_millis(2 * base));
+        assert!(e.pacemaker().remaining() > armed / 2 && e.pacemaker().remaining() <= armed);
+        (armed, e.pacemaker().timeout_duration(count + 1), e.current_view(), count)
+    };
+    // No checkpoint was ever written: the journal alone carries the count.
+    let mut r = restart_with_base(&dir.0, base).expect("restarts");
+    assert_eq!(r.engine.current_view(), view_before);
+    assert_eq!(r.engine.consecutive_timeouts(), count_before);
+    assert_eq!(r.engine.pacemaker().timeout_duration(r.engine.consecutive_timeouts()), armed_before);
+    // Its next Timeout arms what the pre-restart engine's would have.
+    r.engine.on_timeout().expect("timeout");
+    assert_eq!(r.engine.consecutive_timeouts(), count_before + 1);
+    let next_after = r.engine.pacemaker().timeout_duration(r.engine.consecutive_timeouts());
+    assert_eq!(next_after, next_before);
+    assert!(r.engine.pacemaker().remaining() > next_before / 2 && r.engine.pacemaker().remaining() <= next_before);
+}
+
+/// The count comes back capped, whichever record holds it.
+#[test]
+fn a_restored_timeout_count_is_capped() {
+    let dir = TempDir::new("am33cap");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let log = store.vote_log().expect("log");
+    let cert = EntryCertificate::Tc(tc_for_cap());
+    log.record_view_entry_with_timeouts(9, &cert, QcDomain::Unknown, 10_000).expect("written");
+    let loaded = store.load().expect("load").expect("a journal");
+    assert_eq!(loaded.view, 9);
+    assert_eq!(loaded.consecutive_timeouts, n42_h2_consensus::MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
+}
+
+fn tc_for_cap() -> TimeoutCertificate {
+    let sks = keys();
+    let vs = set(&sks);
+    let (tx, _rx) = mpsc::channel(16);
+    let mut e = ConsensusEngine::with_epoch_manager_and_vote_log(
+        ME,
+        sks[ME as usize].clone(),
+        EpochManager::new(vs.clone()),
+        60_000,
+        120_000,
+        tx,
+        Arc::new(n42_h2_consensus::NoopVoteLog),
+    );
+    configure(&mut e);
+    tc(&e, &sks, &vs, 8, &[0, 1, 3])
+}
+
+/// A record written before the counter (the v1.3 pin's, with a view
+/// extension and nothing after it) reads as a count of 0, and so does one
+/// whose counter extension fails its checksum.
+#[test]
+fn an_old_format_record_reads_as_no_timeouts() {
+    let dir = TempDir::new("am33old");
+    let path = vote_log_path(&dir.0);
+    let lock = QuorumCertificate::genesis();
+    let old = v13_pin::write_in_place(&[], 12, 11, &lock, 13);
+    std::fs::write(&path, &old).expect("a v1.3 record");
+    let loaded = ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a journal");
+    assert_eq!((loaded.view, loaded.consecutive_timeouts), (13, 0));
+
+    // A counter extension whose checksum does not cover this record (stale
+    // bytes past a rewritten record) is not read.
+    let mut stale = old;
+    stale.extend_from_slice(TIMEOUTS_EXT_MAGIC);
+    stale.extend_from_slice(&5u32.to_le_bytes());
+    stale.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+    std::fs::write(&path, &stale).expect("write");
+    let loaded = ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a journal");
+    assert_eq!(loaded.consecutive_timeouts, 0);
+
+    // The same bytes with the right checksum are read; the pin still reads
+    // the record in front of them unchanged.
+    let at = stale.len() - 4;
+    let crc = v13_pin::crc32(&stale[..at]);
+    stale[at..].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, &stale).expect("write");
+    let loaded = ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a journal");
+    assert_eq!(loaded.consecutive_timeouts, 5);
+    assert_eq!(v13_pin::decode(&stale).expect("the pin reads it"), (12, 11, Some(0), 13));
 }

@@ -280,6 +280,7 @@ const TREE_FREE_LABELS: &[&str] = &[
     "head",
     "is_initialized",
     "on_unwound",
+    "on_unwinding",
     "release_reader_records",
     "on_persisted_parts",
     "lease_return",
@@ -1790,6 +1791,30 @@ impl QmdbNodeState {
         } else {
             self.release_reader_records();
         }
+    }
+
+    /// The database is unwinding the state above `number` in a transaction
+    /// that has not committed ([`Self::on_unwound`] follows if it does): the
+    /// forest keeps the records of the blocks after the lower of `number` and
+    /// the view's head from now on. The view's next advances are the new
+    /// branch's blocks after `number`, and until this the keep still stood
+    /// past the old head, so only the retention depth held them: a commit
+    /// that waits for readers while the canonical head moves on could lose
+    /// them, and the view would be invalidated at the next persistence. The
+    /// keep is also lowered when the tree's revert already stepped the view
+    /// back (then [`Self::on_unwound`] finds nothing to do). Harmless if the
+    /// transaction rolls back: the next persistence batch moves the keep to
+    /// its own blocks.
+    pub fn on_unwinding(&self, number: u64) {
+        let Some(view) = self.inner.read_view.get() else { return };
+        if !view.is_valid() {
+            return;
+        }
+        let keep = view.head().0.min(number) + 1;
+        let _ = self.with_forest("on_unwinding", |forest| {
+            forest.set_keep_from(Some(keep));
+            Ok(())
+        });
     }
 
     /// The reader's lag -- the canonical head minus the read view's head, which
@@ -6251,6 +6276,62 @@ mod tests {
         assert!(view.is_valid(), "the cut took only the records of the block not advanced yet");
         view.advance(12, old_twelve, &changes, raised);
         assert!(!view.is_valid(), "a cut between the floor and the advance invalidates the view");
+    }
+
+    /// An unwind whose commit waits (for the database's readers) while the
+    /// canonical head runs more than the retention depth (16) ahead on the new
+    /// branch: the forest keeps the new branch's records from the unwound
+    /// block on only once it is told the unwind is under way
+    /// (`on_unwinding`, called before the commit). Without it the keep stood
+    /// past the old head until the commit, the records of the view's next
+    /// blocks were cut, and the next persistence invalidated the view.
+    #[test]
+    fn an_unwind_keeps_the_new_branch_records_before_it_commits() {
+        use alloy_primitives::{keccak256, Address, KECCAK256_EMPTY, U256};
+        use n42_qmdb_state::AccountState;
+
+        let leg = |name: &str, told_early: bool| -> bool {
+            let chain = qmdb_chain();
+            let state = QmdbNodeState::new_with_entry_file(chain.clone(), scratch(name), true);
+            state.set_read_view_wanted(true);
+            state.initialize((0, chain.genesis_hash())).unwrap();
+            let view = state.read_view().expect("the view is built at initialisation");
+            let block = |hashes: &mut Vec<B256>, n: usize, branch: u64| {
+                let mut changes = BlockChanges::new();
+                changes.set_account(
+                    Address::with_last_byte((n % 4) as u8 + 1),
+                    AccountState { nonce: n as u64, balance: U256::from(branch * 1000 + n as u64), code_hash: KECCAK256_EMPTY },
+                );
+                let parent = hashes[n - 1];
+                let hash = keccak256([(n as u64).to_be_bytes(), branch.to_be_bytes()].concat());
+                let root = state.compute(parent, &changes).unwrap().root;
+                state.validate_block(parent, hash, n as u64, &changes, root).unwrap();
+                state.on_canonical(hash).unwrap();
+                hashes.truncate(n);
+                hashes.push(hash);
+            };
+            let mut hashes = vec![chain.genesis_hash()];
+            for n in 1..=10 {
+                block(&mut hashes, n, 0);
+            }
+            state.on_persisted(&(1..=10).map(|n| (n as u64, hashes[n])).collect::<Vec<_>>());
+            assert_eq!(view.head(), (10, hashes[10]));
+
+            // The database unwinds to 7; its commit waits while the new branch
+            // runs to 30, 22 blocks past 8.
+            if told_early {
+                state.on_unwinding(7);
+            }
+            for n in 8..=30 {
+                block(&mut hashes, n, 1);
+            }
+            // The commit, then the new branch's first persistence batch.
+            state.on_unwound(7);
+            state.on_persisted(&(8..=12).map(|n| (n as u64, hashes[n])).collect::<Vec<_>>());
+            view.is_valid() && view.head() == (12, hashes[12])
+        };
+        assert!(!leg("unwind-keep-late", false), "kept only from the commit, the records were cut");
+        assert!(leg("unwind-keep-early", true), "kept from the unwind's start, the view follows the new branch");
     }
 
     /// A delta log appended from its start (just created) and a rotated

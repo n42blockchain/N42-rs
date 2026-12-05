@@ -75,6 +75,10 @@ impl N42StateReader for QmdbStateReader {
     fn on_state_unwound(&self, block: BlockNumber) {
         self.state.on_unwound(block);
     }
+
+    fn on_state_unwinding(&self, block: BlockNumber) {
+        self.state.on_unwinding(block);
+    }
 }
 
 /// Set once a reader with a read view was registered while `N42_QMDB_READS`

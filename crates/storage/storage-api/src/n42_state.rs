@@ -69,8 +69,15 @@ pub trait N42StateReader: Send + Sync + 'static {
         Ok(())
     }
 
-    /// The hashed state above `block` is being unwound.
+    /// The hashed state above `block` was unwound (called once the unwind's transaction has
+    /// committed).
     fn on_state_unwound(&self, block: BlockNumber);
+
+    /// The hashed state above `block` is being unwound in a transaction that has not committed
+    /// yet; [`Self::on_state_unwound`] follows if it commits. Only what stays harmless when the
+    /// transaction rolls back belongs here (keeping what the step back will need). The default
+    /// does nothing.
+    fn on_state_unwinding(&self, _block: BlockNumber) {}
 }
 
 static READER: OnceLock<Arc<dyn N42StateReader>> = OnceLock::new();

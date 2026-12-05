@@ -273,8 +273,11 @@ impl Default for N42PendingUnwind {
 impl N42PendingUnwind {
     /// The state above `block` is being unwound in this transaction.
     pub(crate) fn note(&self, block: BlockNumber) {
-        if reth_storage_api::n42_state::registered().is_some() {
+        if let Some(reader) = reth_storage_api::n42_state::registered() {
             self.0.fetch_min(block, Ordering::Relaxed);
+            // What the step back will need is kept from now on, not from the commit: the
+            // commit may wait for readers while the canonical head moves on.
+            reader.on_state_unwinding(block);
         }
     }
 

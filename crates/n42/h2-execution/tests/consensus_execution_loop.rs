@@ -526,7 +526,10 @@ async fn a_build_ahead_given_up_still_resolves_its_payload_job() {
     let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
     let count = |call: fn(&ElCall) -> bool| el.calls().iter().filter(|c| call(c)).count();
 
-    // The build ahead sends its forkchoice and waits at its resolve.
+    // The build ahead sends its forkchoice and waits at its resolve. Its
+    // parent is committed: a build ahead on an uncommitted one sends no
+    // forkchoice until the commit (`prepare_build_on`).
+    driver.commit_when_imported(B256::repeat_byte(0x61));
     driver.prepare_build_on(B256::repeat_byte(0x61), attrs()).await.expect("build ahead started");
     for _ in 0..8 {
         tokio::task::yield_now().await;

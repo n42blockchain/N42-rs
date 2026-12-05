@@ -927,7 +927,19 @@ async fn a_build_ahead_asks_the_builder_to_prepare_and_starts_the_execution_laye
         assert_eq!(contexts[0].head_timestamp, Some(header.timestamp));
         assert!(contexts[0].head_seen.is_some());
     }
-    // The forkchoice that starts the build runs on a task.
+    // The parent is not committed yet: its build waits, so the execution
+    // layer is never told it is the head (`latest` is the committed head).
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !el.calls().iter().any(|c| matches!(c, ElCall::ForkchoiceUpdatedWithAttrs(s) if s.head_block_hash == parent)),
+        "no build on an uncommitted parent: {:?}",
+        el.calls()
+    );
+    // Its commit starts it; the forkchoice that starts the build runs on a
+    // task.
+    within(svc.driver.handle_output(&committed(4, parent))).await;
     wait_for_build_on(&el, parent).await;
 }
 
@@ -984,6 +996,8 @@ async fn the_import_flush_builds_ahead_only_when_enabled_and_always_consumes_the
 
     svc.prepare_ahead = true;
     svc.prepare_on = Some(parent);
+    // A committed parent: the build starts at once.
+    svc.driver.commit_when_imported(parent);
     within(svc.flush_prepare()).await;
     wait_for_build_on(&el, parent).await;
 

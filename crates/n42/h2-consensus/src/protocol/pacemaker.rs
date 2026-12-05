@@ -105,6 +105,13 @@ impl Pacemaker {
         self.latency_cursor += 1;
     }
 
+    /// How many commit latencies the adaptive window holds. Test-only: the
+    /// Profile 1 regression test asserts the engine never feeds it.
+    #[cfg(test)]
+    pub(crate) fn latency_samples(&self) -> usize {
+        self.recent_latencies.len()
+    }
+
     /// Returns the effective base timeout, considering adaptive measurements.
     fn effective_base_timeout(&self) -> Duration {
         if self.recent_latencies.len() < 5 {

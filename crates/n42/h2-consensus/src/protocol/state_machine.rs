@@ -8174,3 +8174,7 @@ mod v14_1_tests;
 #[cfg(test)]
 #[path = "state_machine_v14_wire_tests.rs"]
 mod v14_wire_tests;
+
+#[cfg(test)]
+#[path = "state_machine_p1_base_timeout_tests.rs"]
+mod p1_base_timeout_tests;

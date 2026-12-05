@@ -37,6 +37,8 @@ thiserror.workspace = true
 test-hooks = []
 
 [dev-dependencies]
+# A paused clock for the Profile 1 timeout regression test.
+tokio = { workspace = true, features = ["rt", "test-util"] }
 serde_json.workspace = true
 hex.workspace = true
 sha2.workspace = true

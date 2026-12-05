@@ -753,6 +753,31 @@ fn a_restored_timeout_count_is_capped() {
     assert_eq!(loaded.consecutive_timeouts, n42_h2_consensus::MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
 }
 
+/// A checkpoint at or above the journalled entry view was written after
+/// that entry (a commit there resets the count), so its count wins over the
+/// entry record's stale one; a checkpoint below the entry view does not.
+#[test]
+fn a_newer_checkpoint_overrides_a_stale_journalled_count() {
+    let dir = TempDir::new("am33stale");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let log = store.vote_log().expect("log");
+    log.record_view_with_timeouts(9, 3).expect("entry of view 9 with c=3");
+    let mut checkpoint = store.load().expect("load").expect("a journal");
+    assert_eq!((checkpoint.view, checkpoint.consecutive_timeouts), (9, 3), "the journal alone");
+    for view in [9, 10] {
+        checkpoint.view = view;
+        checkpoint.consecutive_timeouts = 0;
+        store.save(&checkpoint).expect("checkpoint");
+        let loaded = ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a journal");
+        assert_eq!(loaded.consecutive_timeouts, 0, "checkpoint at view {view} >= entry 9");
+    }
+    checkpoint.view = 8;
+    checkpoint.consecutive_timeouts = 1;
+    store.save(&checkpoint).expect("checkpoint");
+    let loaded = ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a journal");
+    assert_eq!((loaded.view, loaded.consecutive_timeouts), (9, 3), "an older checkpoint: the entry's count");
+}
+
 fn tc_for_cap() -> TimeoutCertificate {
     let sks = keys();
     let vs = set(&sks);

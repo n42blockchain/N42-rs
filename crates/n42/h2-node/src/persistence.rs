@@ -398,6 +398,8 @@ impl ConsensusStore {
             return Err(self.partial("a checkpoint recording votes over an empty vote log"));
         }
 
+        // The checkpoint's own view, before it is reconciled with the log.
+        let checkpoint_view = checkpoint.view;
         let (logged_vote, logged_commit) = (logged.last_vote_view, logged.last_commit_vote_view);
         if logged_vote > checkpoint.last_voted_view
             || logged_commit > checkpoint.last_commit_voted_view
@@ -434,14 +436,25 @@ impl ConsensusStore {
             .max(checkpoint.last_voted_view)
             .max(checkpoint.last_commit_voted_view)
             .max(logged.current_view);
-        // AM33: the backoff of the view resumed. The checkpoint is written
-        // only at a commit (where the count is 0); the entry record carries
-        // the count the last view entered armed with. Capped, as the engine
-        // caps it, so a damaged record cannot arm an absurd backoff.
-        checkpoint.consecutive_timeouts = checkpoint
-            .consecutive_timeouts
-            .max(logged.consecutive_timeouts)
-            .min(n42_h2_consensus::MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
+        // AM33: the backoff of the view resumed, from the newer of the two
+        // records. A view's entry record is written before anything is done
+        // in it, so a checkpoint at or above the journalled entry view was
+        // written after it and holds the newer count (a commit in that view
+        // resets it); below it, the entry record's count is the one the
+        // last view entered armed with. Capped, as the engine caps it, so a
+        // damaged record cannot arm an absurd backoff.
+        //
+        // The restored count drives the next Timeout and every later view.
+        // The resumed view's first timer still starts at the base timeout
+        // (AM42 item 1 (a): `ConsensusEngine::announce_view`, and the
+        // service's mesh wait), which is unchanged on purpose.
+        let restored_timeouts = if checkpoint_view >= logged.current_view {
+            checkpoint.consecutive_timeouts
+        } else {
+            logged.consecutive_timeouts
+        };
+        checkpoint.consecutive_timeouts =
+            restored_timeouts.min(n42_h2_consensus::MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
         if logged.current_view > 0 {
             tracing::info!(target: "n42.h2.store", persisted_entry = logged.current_view,
                 consecutive_timeouts = checkpoint.consecutive_timeouts,

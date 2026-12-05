@@ -94,6 +94,20 @@ const SECTOR_BYTES: usize = 4096;
 const VIEW_EXT_MAGIC: &[u8; 8] = b"N42VIEW1";
 const VIEW_EXT_LEN: usize = 8 + 8 + 4;
 
+/// AM33 restart backoff: the timeout-counter extension written right after
+/// the current-view extension, when the view entered carries a non-zero
+/// counter: `[magic 8][consecutive timeouts u32 LE][crc32 u32 LE over
+/// everything before it]`. It records the counter the entered view's timer
+/// arms with, at the same durability point as the view (gov5 journals its
+/// `ConsecutiveTimeouts` the same way). A reader that predates it ignores it
+/// (bytes past the record are ignored); this build reads a log without it,
+/// or one whose view extension is missing, as 0. A counter of 0 writes no
+/// extension, so such a record is byte for byte the older one; stale bytes
+/// left by an earlier record cannot pass the checksum, because the view,
+/// the watermarks and the lock in front of them only ever rise.
+const TIMEOUTS_EXT_MAGIC: &[u8; 8] = b"N42TOUT1";
+const TIMEOUTS_EXT_LEN: usize = 8 + 4 + 4;
+
 /// v1.4 V14-1: the entry-certificate slots, A and B, each in a region of
 /// its own at a fixed offset of the vote-log file, beyond the record's
 /// sector: slot `i` at `ENTRY_SLOT_BASE + i * ENTRY_SLOT_SIZE`. A slot is
@@ -420,8 +434,17 @@ impl ConsensusStore {
             .max(checkpoint.last_voted_view)
             .max(checkpoint.last_commit_voted_view)
             .max(logged.current_view);
+        // AM33: the backoff of the view resumed. The checkpoint is written
+        // only at a commit (where the count is 0); the entry record carries
+        // the count the last view entered armed with. Capped, as the engine
+        // caps it, so a damaged record cannot arm an absurd backoff.
+        checkpoint.consecutive_timeouts = checkpoint
+            .consecutive_timeouts
+            .max(logged.consecutive_timeouts)
+            .min(n42_h2_consensus::MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
         if logged.current_view > 0 {
             tracing::info!(target: "n42.h2.store", persisted_entry = logged.current_view,
+                consecutive_timeouts = checkpoint.consecutive_timeouts,
                 "restored view={} (persisted entry)", checkpoint.view);
         }
         Ok(Some(checkpoint))
@@ -516,6 +539,10 @@ pub struct VoteRecord {
     /// AM38 item 9: the highest view this node entered, recorded on entry.
     /// 0 for a log written before the view was recorded.
     pub current_view: u64,
+    /// AM33: the consecutive-timeout count `current_view`'s timer armed
+    /// with, recorded with the view. 0 for a log written before the count
+    /// was recorded.
+    pub consecutive_timeouts: u32,
     /// v1.4 V14-1: the two entry-certificate slots (A, B) that passed their
     /// checks; `None` for an empty, missing, torn or invalid slot.
     pub entry_slots: [Option<EntrySlot>; 2],
@@ -527,6 +554,7 @@ impl VoteRecord {
         last_commit_vote_view: 0,
         locked_qc: None,
         current_view: 0,
+        consecutive_timeouts: 0,
         entry_slots: [None, None],
     };
 
@@ -636,6 +664,7 @@ impl FileVoteLog {
                         last_commit_vote_view: commit,
                         locked_qc: None,
                         current_view: 0,
+                        consecutive_timeouts: 0,
                         entry_slots: [None, None],
                     })
                 }
@@ -656,11 +685,18 @@ impl FileVoteLog {
         }
         let locked_qc: QuorumCertificate =
             bincode::deserialize(&buf[20..qc_end]).map_err(|_| self.corrupt())?;
+        let current_view = decode_view_ext(buf, qc_end + 4);
+        let consecutive_timeouts = if current_view > 0 {
+            decode_timeouts_ext(buf, qc_end + 4 + VIEW_EXT_LEN)
+        } else {
+            0
+        };
         Ok(VoteRecord {
             last_vote_view: vote,
             last_commit_vote_view: commit,
             locked_qc: Some(locked_qc),
-            current_view: decode_view_ext(buf, qc_end + 4),
+            current_view,
+            consecutive_timeouts,
             entry_slots: decode_entry_slots(buf),
         })
     }
@@ -690,6 +726,12 @@ impl FileVoteLog {
             buf.extend_from_slice(&record.current_view.to_le_bytes());
             let crc = crc32(&buf);
             buf.extend_from_slice(&crc.to_le_bytes());
+            if record.consecutive_timeouts > 0 {
+                buf.extend_from_slice(TIMEOUTS_EXT_MAGIC);
+                buf.extend_from_slice(&record.consecutive_timeouts.to_le_bytes());
+                let crc = crc32(&buf);
+                buf.extend_from_slice(&crc.to_le_bytes());
+            }
         }
         if buf.len() > ENTRY_SLOT_BASE {
             // Unreachable within the codec's 4,096-validator cap; a record
@@ -753,12 +795,16 @@ impl FileVoteLog {
     }
 
     /// Raises a watermark, the current view or the lock, if the new value is
-    /// higher. `locked_qc` `None` leaves the lock as it is.
+    /// higher. `locked_qc` `None` leaves the lock as it is. `timeouts` is the
+    /// consecutive-timeout count of `view`; it is recorded only with a view
+    /// that rises, and the count already held stays with the view it came
+    /// with otherwise.
     fn advance(
         &self,
         vote: u64,
         commit: u64,
         view: u64,
+        timeouts: u32,
         locked_qc: Option<&QuorumCertificate>,
         entry: Option<(&EntryCertificate, QcDomain)>,
     ) -> ConsensusResult<()> {
@@ -792,6 +838,7 @@ impl FileVoteLog {
                 _ => last.locked_qc.clone(),
             },
             current_view: last.current_view.max(view),
+            consecutive_timeouts: if view > last.current_view { timeouts } else { last.consecutive_timeouts },
             entry_slots,
         };
         if next.last_vote_view == last.last_vote_view
@@ -824,6 +871,25 @@ fn decode_view_ext(buf: &[u8], at: usize) -> u64 {
         return 0;
     }
     u64::from_le_bytes(ext[8..16].try_into().expect("8 bytes"))
+}
+
+/// The consecutive-timeout count in the extension at `at` (right after a
+/// valid current-view extension), or 0 when there is none (a log from an
+/// older build, a count of 0, or stale bytes past a shorter record).
+fn decode_timeouts_ext(buf: &[u8], at: usize) -> u32 {
+    let Some(ext) = buf.get(at..at + TIMEOUTS_EXT_LEN) else {
+        return 0;
+    };
+    if &ext[..8] != TIMEOUTS_EXT_MAGIC {
+        return 0;
+    }
+    let (Ok(count), Ok(stored)) = (<[u8; 4]>::try_from(&ext[8..12]), <[u8; 4]>::try_from(&ext[12..16])) else {
+        return 0;
+    };
+    if u32::from_le_bytes(stored) != crc32(&buf[..at + 12]) {
+        return 0;
+    }
+    u32::from_le_bytes(count)
 }
 
 /// One slot's bytes: magic, index, seq, len, certificate, crc32.
@@ -949,7 +1015,7 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        self.advance(view, 0, 0, Some(locked_qc), None).inspect_err(|error| {
+        self.advance(view, 0, 0, 0, Some(locked_qc), None).inspect_err(|error| {
             // The engine aborts the vote on this, which is correct and worth
             // seeing: a node that cannot log is a node that must not sign.
             warn!(target: "n42.h2.store", %error, view, "could not record an R1 vote; the vote is aborted");
@@ -957,23 +1023,28 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_commit_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        self.advance(0, view, 0, Some(locked_qc), None).inspect_err(|error| {
+        self.advance(0, view, 0, 0, Some(locked_qc), None).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record an R2 vote; the vote is aborted");
         })
     }
 
     fn record_timeout(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
         // Both watermarks in one record and one sync (E7a).
-        self.advance(view, view, 0, Some(locked_qc), None).inspect_err(|error| {
+        self.advance(view, view, 0, 0, Some(locked_qc), None).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record a timeout; the timeout is not sent");
         })
     }
 
     fn record_view(&self, view: u64) -> ConsensusResult<()> {
+        self.record_view_with_timeouts(view, 0)
+    }
+
+    fn record_view_with_timeouts(&self, view: u64, consecutive_timeouts: u32) -> ConsensusResult<()> {
         // AM38 item 9: one record (and one sync) per view entered; the lock
-        // and the watermarks are kept as they are.
-        self.advance(0, 0, view, None, None)
-            .inspect(|()| debug!(target: "n42.h2.store", view, "view entry persisted view={view}"))
+        // and the watermarks are kept as they are. AM33: with the count the
+        // view's timer arms with.
+        self.advance(0, 0, view, consecutive_timeouts, None, None)
+            .inspect(|()| debug!(target: "n42.h2.store", view, consecutive_timeouts, "view entry persisted view={view}"))
             .inspect_err(|error| {
                 warn!(target: "n42.h2.store", %error, view, "could not record the view entered; the view is not entered");
             })
@@ -989,10 +1060,21 @@ impl VoteLogWriter for FileVoteLog {
         entry: &EntryCertificate,
         domain: QcDomain,
     ) -> ConsensusResult<()> {
+        self.record_view_entry_with_timeouts(view, entry, domain, 0)
+    }
+
+    fn record_view_entry_with_timeouts(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        domain: QcDomain,
+        consecutive_timeouts: u32,
+    ) -> ConsensusResult<()> {
         // v1.4 V14-1: the view and the certificate it was entered by (with
         // its QC's signing domain), in one record and one sync, before
-        // anything signed in the view is sent.
-        self.advance(0, 0, view, None, Some((entry, domain)))
+        // anything signed in the view is sent. AM33: with the count the
+        // view's timer arms with.
+        self.advance(0, 0, view, consecutive_timeouts, None, Some((entry, domain)))
             .inspect(|()| {
                 debug!(target: "n42.h2.store", view, kind = entry.kind_name(), cert_view = entry.view(),
                     "view entry persisted with its certificate view={view}")

@@ -1448,13 +1448,17 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
 
     /// Whether consensus has committed `block_hash`, as far as this driver
     /// has heard: the last commit that landed, a commit heard (sent, queued,
-    /// or waiting for the block's import), or a pulled head.
+    /// or waiting for the block's import), or a block a caller vouched for
+    /// ([`Self::note_committed`]: a pulled head a commit QC proves).
     pub fn is_committed(&self, block_hash: &B256) -> bool {
         *block_hash == self.finalized || self.committed_heard.contains(block_hash)
     }
 
-    /// Records a block consensus committed, bounded to the last 256.
-    fn note_committed(&mut self, block_hash: B256) {
+    /// Records a block consensus committed, bounded to the last 256. Called
+    /// for every commit heard; a caller outside the driver calls it only for
+    /// a block a verified commit QC proves (a pulled head below the unproven
+    /// tail), since a build ahead on a noted block names it the head.
+    pub fn note_committed(&mut self, block_hash: B256) {
         if self.committed_heard.back() == Some(&block_hash) {
             return;
         }
@@ -1815,7 +1819,8 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         if !self.is_committed(&parent) {
             // The proposal extends its justify QC: a certified block whose
             // commit this node has not heard (a view that ended between the
-            // PrepareQC and the CommitQC). The Engine API builds only on the
+            // PrepareQC and the CommitQC), or a pulled head no certificate
+            // proves yet. The Engine API builds only on the
             // head, so the execution layer serves it as `latest` until the
             // next commit.
             info!(target: "n42.h2.el", ?parent, "building on a certified block not committed yet; it becomes the execution layer's head");
@@ -3236,9 +3241,9 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             return Err(ElError::new(format!("forkchoice to {block_hash} refused: {validation_error}")));
         }
         self.head = block_hash;
-        // This forkchoice has just made the pulled block the head, so a build
-        // ahead on it names the head the execution layer already serves.
-        self.note_committed(block_hash);
+        // Not noted as committed: a pull can run above the height a
+        // certificate proves (the service's unproven tail). The caller notes
+        // what is proven ([`Self::note_committed`]).
         Ok(())
     }
 

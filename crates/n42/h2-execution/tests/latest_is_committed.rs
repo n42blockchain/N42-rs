@@ -211,3 +211,30 @@ async fn a_held_build_ahead_follows_the_newest_request() {
     assert_eq!(driver.last_build_path(), (true, None));
     assert_eq!(built.execution_data.payload.parent_hash(), NEXT);
 }
+
+/// A pulled head is made the head by the pull's own forkchoice, but that does
+/// not make it committed: a pull can run above the height a certificate
+/// proves (review R2). A build ahead on it is held until a commit, or until
+/// the caller vouches for it with a proof.
+#[tokio::test]
+async fn a_pulled_head_counts_as_committed_only_once_vouched_for() {
+    let el = MockExecutionLayer::new();
+    let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
+    driver.set_commit_fcu_async(false);
+    let payload = MockExecutionLayer::payload_for(OWN, 1);
+    driver.note_pulled(&payload);
+    driver.head_to_pulled(OWN).await.expect("headed");
+    assert!(!driver.is_committed(&OWN), "a pulled head in the unproven tail is not committed");
+
+    driver.prepare_build_on(OWN, attrs(2)).await.expect("asked");
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(builds_on(&el, OWN), 0, "held: the pulled head is not proven");
+
+    // The service vouches for a head a commit QC proves.
+    driver.note_committed(OWN);
+    assert!(driver.is_committed(&OWN));
+    driver.prepare_build_on(OWN, attrs(2)).await.expect("asked");
+    eventually("the build on the proven head", || builds_on(&el, OWN) == 1).await;
+}

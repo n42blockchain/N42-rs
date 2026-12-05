@@ -1824,6 +1824,12 @@ type CheckpointWriter = dyn Fn(&ConsensusEngine) -> Result<(), String> + Send + 
 /// as long as it took another member to produce a block this node could see.
 /// N42-26 met the same failure from the other side and fixed it the same way
 /// (its devlog-144: a restart whose leader never resumed).
+/// Whether a pulled head at `number` is proven committed: below the lowest
+/// height no certificate has proven yet (`unproven_from`), or no such height.
+pub(crate) fn pulled_head_proven(unproven_from: Option<u64>, number: u64) -> bool {
+    unproven_from.is_none_or(|from| number < from)
+}
+
 /// `N42_BUILD_CHAIN=1`: the execution layer hands a block's header back the
 /// moment it seals it early, and the build after that block starts on it --
 /// the chain -- instead of waiting for the block to be encoded, to travel,
@@ -6861,9 +6867,15 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The head moves forward only: a live import or commit that got
         // past the batch meanwhile keeps its head.
         let current = self.block_numbers.get(&self.driver.head()).copied();
-        if let Some((_, head)) = head.filter(|(number, _)| current.is_none_or(|current| *number > current)) {
+        if let Some((head_number, head)) = head.filter(|(number, _)| current.is_none_or(|current| *number > current)) {
             let at = std::time::Instant::now();
             let headed = self.driver.head_to_pulled(head).await;
+            // A head a certificate proves is committed: a build ahead may name
+            // it the head. One in the unproven tail is not, and a build ahead
+            // on it waits for the next commit.
+            if headed.is_ok() && pulled_head_proven(self.unproven_from, head_number) {
+                self.driver.note_committed(head);
+            }
             if let Some(c) = self.catch_up.as_mut() {
                 c.times.forkchoice += at.elapsed();
                 c.times.forkchoices += 1;
@@ -9982,6 +9994,14 @@ fn stale_build_parent(parent_number: u64, committed: Option<u64>) -> Option<u64>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pulled_head_in_the_unproven_tail_is_not_committed() {
+        assert!(super::pulled_head_proven(None, 40), "nothing unproven");
+        assert!(super::pulled_head_proven(Some(41), 40), "below the unproven tail");
+        assert!(!super::pulled_head_proven(Some(41), 41), "the tail's first block");
+        assert!(!super::pulled_head_proven(Some(30), 40), "above the proven height");
+    }
+
     #[test]
     fn a_build_ahead_below_the_committed_height_is_stale() {
         use super::stale_build_parent;

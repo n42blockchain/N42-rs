@@ -397,6 +397,9 @@ impl SnapshotGate {
                     // logs are none. `eth_getLogs` answers `[]`; a filter is
                     // pointed at H, whose receipts init stores empty, so its
                     // polls answer `[]` too. An unknown hash goes on as sent.
+                    // When H's own hash is not held (none, or a dummy's zero)
+                    // there is no block to point the filter at: it is refused
+                    // (-32010), since `[]` is no filter id.
                     let BlockRef::Hash(hash) = parse_ref(value, true) else { return Decision::Forward };
                     match self.lookup.block_number(hash) {
                         Some(n) if n != 0 && n < bounds.number() => {
@@ -405,7 +408,7 @@ impl SnapshotGate {
                             }
                             match self.lookup.block_hash(bounds.head) {
                                 Some(head) if head != B256::ZERO => *value = json!(head),
-                                _ => return Decision::Empty,
+                                _ => return Decision::Refuse(Self::refusal(bounds, n)),
                             }
                         }
                         _ => {}

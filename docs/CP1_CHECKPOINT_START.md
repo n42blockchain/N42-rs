@@ -211,7 +211,8 @@ H+1 (SYNC §5.3.8). **[new]** Proposed common behaviour for all three clients (r
   header and block. **Never** a dummy header, for any tag or number.
 - **Logs by block hash.** `eth_getLogs` with the `blockHash` of a block below H+1 returns `[]` (the block has no
   receipts), never an error from its missing body; rs points an `eth_newFilter` with such a hash at H, whose
-  receipts are stored empty, so its polls return `[]` too.
+  receipts are stored empty, so its polls return `[]` too (and refuses it with -32010 if H's own hash is not
+  held, since a filter needs a block).
 - **Transactions by hash.** A transaction or receipt below H+1 is not held, so `eth_getTransactionByHash` and
   `eth_getTransactionReceipt` return `null` and `debug_traceTransaction` returns the unknown-transaction error
   (rs: reth's -32000 "transaction not found"), as for any unknown hash.

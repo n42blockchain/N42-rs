@@ -497,6 +497,54 @@ async fn logs_by_hash_below_the_snapshot_are_empty() {
     assert_eq!((logs, calls.load(Ordering::Relaxed)), (json!([]), 0));
 }
 
+/// [`FakeChain::snapshot`] whose hash of H is `head_hash` (`None`: not held).
+struct HeadUnknown(FakeChain, Option<B256>);
+
+impl ChainLookup for HeadUnknown {
+    fn block_hash(&self, number: u64) -> Option<B256> {
+        if number == H {
+            self.1
+        } else {
+            self.0.block_hash(number)
+        }
+    }
+
+    fn block_number(&self, hash: B256) -> Option<u64> {
+        self.0.block_number(hash).filter(|n| *n != H)
+    }
+
+    fn best_number(&self) -> Option<u64> {
+        self.0.best_number()
+    }
+
+    fn first_body_above_genesis(&self) -> Option<u64> {
+        self.0.first_body_above_genesis()
+    }
+}
+
+/// `eth_newFilter` by the hash of a block below H+1 when H's hash cannot be
+/// resolved (not held, or a zero hash): there is no block to point the filter
+/// at, so it is refused (-32010) before reth's handler, never answered `[]`
+/// (a filter id is expected). `eth_getLogs` still answers `[]`.
+#[tokio::test]
+async fn a_filter_below_the_snapshot_without_h_is_refused() {
+    for head_hash in [None, Some(B256::ZERO)] {
+        let lookup = Arc::new(HeadUnknown(FakeChain::snapshot(), head_hash));
+        let gate = SnapshotGate::with_bounds(lookup, Some(SnapshotBounds { head: H, headers_from: HEADERS_FROM }), None);
+        let filter = json!({"blockHash": real_hash(H - 1)});
+        let (decision, params) = check(&gate, "eth_newFilter", vec![filter.clone()]);
+        assert_refused(&decision, H - 1);
+        assert_eq!(params[0], filter, "{head_hash:?}: the filter is left as sent");
+        assert_eq!(check(&gate, "eth_getLogs", vec![filter.clone()]).0, Decision::Empty, "{head_hash:?}");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let module = gated_module(Arc::new(gate), &inner_methods(calls.clone()));
+        let err = module.call::<_, Value>("eth_newFilter", [filter]).await.unwrap_err();
+        assert!(matches!(err, MethodsError::JsonRpc(ref e) if e.code() == BELOW_SNAPSHOT_CODE), "{head_hash:?}: {err:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{head_hash:?}: reth's handler not called");
+    }
+}
+
 /// Section 7, named parameters: a gated method called with a JSON object
 /// would carry its block past the gate. On a snapshot node it is refused
 /// (-32602) before reth's handler runs; a genesis-synced node forwards it.

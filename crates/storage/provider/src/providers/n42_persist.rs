@@ -259,7 +259,8 @@ pub(crate) fn run_with_qmdb_persisted<R>(
 /// database's readers from its held journals and a rolled-back batch is persisted again
 /// (`Position::Held`), while a view behind it can do neither. Until the commit the view still
 /// stands at the old head, which answers the readers at the database's old version, and once
-/// the database's version is the unwound block its readers are answered from the journals.
+/// the database's version is the unwound block its readers are answered from the journals
+/// (`n42_qmdb_reth::read_view` test `a_reader_at_the_unwound_block_is_answered_before_the_view_steps_back`).
 #[derive(Debug)]
 pub(crate) struct N42PendingUnwind(AtomicU64);
 

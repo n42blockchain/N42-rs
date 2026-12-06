@@ -1,7 +1,10 @@
 # VIEW_CERT_V1: view certificate by direct req/resp (the TC gap)
 
 Cross-client rule, approved by n42-b2 on 2026-12-05 from draft 3 (rs; acked by gov5 and n42-26),
-with draft 4's amendments (R3 ask spacing, R4 drop instead of buffering).
+with draft 4's amendments (R3 ask spacing, R4 drop instead of buffering) and draft 5's (n42-b2
+ruling (i) on the mxv1 findings: R2 serves any connected peer within a per-peer and a global limit,
+R3 asks unmapped connected peers too; acked by gov5 and n42-26, awaiting n42-b2's approval; draft
+text sha256 a3b2ead6…43ca).
 Byte-exact vectors: `crates/n42/h2-wire/testdata/view_cert_vectors.json`
 (generator `crates/n42/h2-wire/examples/view_cert_vectors.rs`).
 
@@ -60,21 +63,37 @@ On a request for view `v`, the server answers with its highest-ranked certificat
 
 - On a tie in `enter`, the server returns the QC, because it carries the block.
 - A kind-2 Commit QC is returned with the changes_hash the server holds for it.
-- It answers members only.
-- It sends at most one reply per member per second (the same limit as view_report).
+- It answers any connected peer. It MUST NOT refuse a peer only because it has not yet seen a
+  consensus message from it, nor because it cannot yet map the peer to a member. (Amendment, draft 5:
+  in mxv1 a server that had just started refused askers it had not yet heard from, which is exactly
+  when R3(a) asks.) The reply is an unsigned certificate that verifies on its own, so serving a
+  non-member reveals nothing a gossip subscriber does not see.
+- Per-peer limit: at most one reply per peer per second, keyed by transport (libp2p) peer id.
+- Global limit: at most G = 2 * (n - 1) + 8 replies per second in total, where n is the validator
+  count of the set of the server's current view (14 at n = 4, 20 at n = 7). This covers every other
+  member asking at once with a margin, so many connected non-members cannot multiply the work.
+- The per-peer limiter is a bounded map with at least G entries. An entry older than 1 s limits
+  nothing and may be evicted at any time, so a full map never forces a refusal that the two limits
+  above would not make.
+- A request over either limit is refused: the stream is closed or reset without a reply. Every
+  refusal (limit, or anything else) is logged at debug level or above, rate-limited.
+- Size caps are unchanged.
 - It answers even under the E < S silence: the reply carries no new signature.
 - It may reuse the persisted highest-QC/TC lookup that its view_report server already does.
 
 ### R3. Client triggers
 
-A Profile-1 validator in view `v` asks members for view `v` as follows.
+A Profile-1 validator in view `v` asks for view `v` as follows. "Ask" in (a) and (b) means: ask
+every member it can map to a connected peer, AND every connected peer it cannot yet map to a member
+(amendment, draft 5), at most n such unmapped peers per ask step, rotating through them across steps.
+A member whose mapping is not yet learned is therefore still asked.
 
-- (a) At start: while it is still in its start view, it asks each member as soon as that member's
-  connection is up. This is per member, not at a fixed instant: restarts dial for 1-3 s, and in
+- (a) At start: while it is still in its start view, it asks each peer (in the sense above) as soon as
+  that peer's connection is up. This is per peer, not at a fixed instant: restarts dial for 1-3 s, and in
   mxb1 and mxb2 gov5's m0 ran alone for 37 s. It applies once AM42 has announced its Timeout for
   `v`. This covers case B.
 - (b) After its own Timeout(v): whenever it has sent its own Timeout(v) and is still in `v`, it
-  asks every connected member at 1 s, 3 s and 7 s after that Timeout, then every 8 s while still
+  asks (in the sense above) at 1 s, 3 s and 7 s after that Timeout, then every 8 s while still
   in `v`, bounded by the armed timeout of `v`.
   - "Its own Timeout(v)" includes one sent by the local timer, by the AM33(b) f + 1 join, or by
     AM42.
@@ -83,13 +102,14 @@ A Profile-1 validator in view `v` asks members for view `v` as follows.
 
 Limits:
 
-- The client sends at most one request per member per scheduled ask. Over a 60 s view that is at
-  most 10 requests per member, well under the server's 1/s/member.
+- The client sends at most one request per peer per scheduled ask. Over a 60 s view that is at
+  most 10 requests per peer, well under the server's 1/s/peer.
+- A client never sends two requests to the same peer less than 1.05 s apart. An ask that would
+  fall earlier is delayed to that spacing, not skipped. It is cancelled with the other pending asks
+  when the view advances. (Amendment, draft 4: without it, the server's 1/s limit could drop the
+  1 s R3(b) ask after an R3(a) ask, adding about 2 s of stall.)
 - When the view advances by any path (a gossiped TC or QC, or a view_cert reply), every pending ask
   is cancelled, including any scheduled retry.
-- A client never sends two requests to the same member less than 1.05 s apart; an ask that would
-  fall earlier is delayed to that spacing, not skipped, and is cancelled with the other pending asks
-  when the view advances.
 
 In normal operation a TC forms within milliseconds of the f + 1-th Timeout, so (b) costs nothing.
 It only spends messages in views that are already lost.
@@ -100,14 +120,18 @@ A certificate received by view_cert is verified exactly like the same certificat
 same domain, the set of its own epoch, quorum, and canonical encoding. It is then processed through
 the same path: highQC and lock update, view advance, and AM38 rules.
 
-- A reply that cannot be verified yet (e.g. its validator set is unknown) is dropped, not buffered;
-  the next ask retries; it is never a penalty.
+- A reply that cannot be verified yet (for example, its validator set is unknown) is dropped, not
+  buffered, and the next ask retries. It is never a penalty. (Amendment, draft 4: it replaces "the
+  same buffering as gossip"; gov5 and rs drop it, like gossip's piggybacked-TC path. On Profile 1,
+  gov5 resolves every view to the genesis set.)
 - A verified reply may only advance the view and raise highQC and the lock. It never makes the
   asker sign anything beyond what the same certificate received by gossip would make it sign.
 - A reply with `enter(cert) ≤ v` is ignored without penalty: the server may have moved on only to
   `v`, or the reply may arrive late.
 - A certificate that fails verification counts as one misbehaviour of the peer that sent it, as for
-  gossip.
+  gossip, at the transport-peer level when the sender is not mapped to a member.
+- All of R4 applies whatever the sender: a reply from an unmapped peer is verified exactly as gossip,
+  and an unverifiable or low reply from it is dropped without penalty, like any other.
 
 ### Profile-1 (H2-v4) rule for changes_hash (n42-b2, option A, 2026-12-05)
 
@@ -141,6 +165,14 @@ replaying old Timeouts. "Serve on a stale Timeout" becomes "serve on request" (R
   jump, the kind fixing the domain: kind 1 as a PrepareQC, kind 2 as a Decide). A low reply still
   offers its QC to the lock (AM38 item 1), as a stale gossip message does. A reply whose set (or
   whose TC's HighQC's set) is unknown is `UnknownSet`: dropped, no penalty.
-- Node: `n42_h2_node::view_certs`; `h2_validator` enables it on Profile 1. R3(b) restarts on every
+- Node: `n42_h2_node::view_certs`; `h2_validator` enables it on Profile 1. The R2 limiter is
+  `n42_h2_consensus::protocol::view_cert_limit::ViewCertReplyLimit`: one map keyed by libp2p peer
+  id, an entry per allowed reply; entries a second old are evicted before every decision, so the
+  entries left are exactly the last second's replies, their count is the global count, and a full
+  map holds only fresh entries. Its capacity is `G` of the largest set (4,096: 8,198 entries).
+  A refusal is logged at debug at most once a second, with the count suppressed. R3's unmapped
+  peers rotate least-recently-asked first (`UnmappedRotation`); under R3(a) every peer whose
+  connection comes up is asked once, mapped or not. A forged reply is counted against the
+  transport peer id, so an unmapped peer is penalised the same way. R3(b) restarts on every
   own Timeout of the view (a repeat included), bounded by the timer that Timeout armed. R3(a) is
   bound to the view AM42 announces in. The 1.05 s spacing is `VIEW_CERT_MIN_GAP`.

@@ -447,7 +447,7 @@ async fn cert_aggregate_and_routes() {
     }
     // Close's own order (largest cohort first, ties by the smaller root) is
     // the window manager's; it is compared as returned, never re-sorted.
-    let buckets = col.close(WINDOW_CLOSED_AT).expect("close");
+    let buckets = col.close(WINDOW_CLOSED_AT).expect("close").certs;
     assert_eq!(buckets.len(), 2);
     assert_eq!(buckets[0], cert);
     let mb = &fx["minority_bucket"];

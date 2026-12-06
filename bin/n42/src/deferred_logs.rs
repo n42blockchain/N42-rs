@@ -10,37 +10,39 @@
 //! `get_logs_in_block_range_inner` for ranges and polled filters,
 //! `logs_utils::matching_block_logs_with_tx_hashes` for `eth_subscribe`), so
 //! a query with an address or topic set skipped exactly the block whose logs
-//! it asked for. The receipts themselves are block `N`'s own (the execution
-//! layer executes `N` when it imports it), and a receipt's `logsBloom` is
-//! computed from its own logs; only the header prefilter is off by `d`.
+//! it asked for. The receipts themselves are block `N`'s own, and a receipt's
+//! `logsBloom` is computed from its own logs; only the header gate is off by
+//! `d`. The header field and the stored bloom stay as they are.
 //!
-//! This module wraps reth's handlers at the JSON-RPC layer (no reth code
-//! changed):
+//! Queries whose filter has an address or a topic are answered here instead
+//! (a filter without either matches every bloom and stays with reth):
 //!
-//! - `eth_getLogs`: a filter without addresses or topics is forwarded as is
-//!   (it matches every bloom). Otherwise the range is planned on the headers:
-//!   block `N` is a candidate when the bloom of header `N + d` (which carries
-//!   `N`'s) matches the filter, or when header `N + d` is not canonical yet
+//! - `eth_getLogs` over a range: block `N` is read when the bloom of header
+//!   `N + d` matches the filter, or when header `N + d` is not canonical yet
 //!   (no gate: `N`'s receipts exist once `N` is executed, before the header
-//!   carrying their bloom is sealed). The header field and the stored bloom
-//!   are unchanged. The candidates are asked of reth with the address and
-//!   topics removed (so reth's own prefilter passes) and the answer is
-//!   filtered here by the original filter. A `blockHash` query (one block, no
-//!   gate), or a range this module cannot plan (a `pending` bound, an
-//!   inverted range, one past the head or wider than
-//!   `--rpc.max-blocks-per-filter`), is forwarded with the address and topics
-//!   removed and filtered here: the answer, or reth's error, is
-//!   the one reth would give without its prefilter.
-//! - `eth_newFilter` installs the filter in reth without addresses and topics
-//!   and keeps the original; `eth_getFilterChanges` filters reth's answer;
-//!   `eth_getFilterLogs` is answered as `eth_getLogs` of the original;
-//!   `eth_uninstallFilter` forgets it.
-//! - `eth_subscribe("logs", filter)`: subscribed in reth without addresses and
-//!   topics, each notification filtered here. Every other subscription is
-//!   relayed unchanged.
+//!   carrying their bloom is sealed). Its receipts are matched against the
+//!   filter as reth matches them ([`LogSource::block_logs`]), and reth's
+//!   limits apply to the matches: `--rpc.max-blocks-per-filter` to the range,
+//!   `--rpc.max-logs-per-response` to the logs found, with reth's errors.
+//!   The work is the headers of the range plus the receipts of the blocks
+//!   whose carrier bloom matches.
+//! - `eth_getLogs` by `blockHash`: the same gate on header `N + d` when `N`
+//!   is canonical and `N + d` exists, otherwise no gate.
+//! - `eth_newFilter`: the filter is kept here, with its own id (reth's id
+//!   format) and its own cursor; `eth_getFilterChanges` answers the range
+//!   path over the blocks since the last poll as reth computes them;
+//!   `eth_getFilterLogs` is `eth_getLogs` of the filter; a filter not polled
+//!   for [`FILTER_TTL`] is gone, as in reth. Nothing is installed in reth.
+//!   Ids this module did not issue (block and transaction filters, filters
+//!   without address or topic) go to reth.
+//! - `eth_subscribe("logs", filter)`: driven by canonical-state
+//!   notifications, each block's receipts matched against the filter with no
+//!   bloom, reverted blocks' logs sent with `removed: true` first, as reth
+//!   does. Every other subscription is relayed to reth unchanged.
 
-use alloy_primitives::Bloom;
-use alloy_rpc_types::{BlockNumberOrTag, Filter, FilterBlockOption, Log};
+use alloy_primitives::{Bloom, B256};
+use alloy_rpc_types::{BlockNumberOrTag, Filter, FilterBlockOption};
+use futures::stream::BoxStream;
 use jsonrpsee::{
     core::{server::MethodsError, traits::ToRpcParams, SubscriptionResult},
     types::{ErrorObjectOwned, Params},
@@ -57,50 +59,114 @@ use std::{
 pub const METHODS: [&str; 5] =
     ["eth_getLogs", "eth_newFilter", "eth_getFilterChanges", "eth_getFilterLogs", "eth_uninstallFilter"];
 
-/// How long a kept filter outlives its last poll (reth evicts its own after
-/// five minutes without one; a filter reth no longer knows answers its error).
-const FILTER_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long a filter outlives its last poll (reth's `DEFAULT_STALE_FILTER_TTL`).
+pub const FILTER_TTL: Duration = Duration::from_secs(5 * 60);
 
-/// What the planner reads of the chain.
-pub trait ChainBlooms: Send + Sync {
+/// Headers read at once (reth's `MAX_HEADERS_RANGE`).
+const HEADER_WINDOW: u64 = 1_000;
+
+/// A canonical-state notification: matches a filter against the reverted
+/// blocks (`removed: true`) and then the committed ones.
+pub trait CanonUpdate: Send + Sync {
+    /// The RPC logs of the update that `filter` matches, in order.
+    fn matching_logs(&self, filter: &Filter) -> Vec<Value>;
+}
+
+/// What this module reads of the node. Every method but
+/// [`Self::canon_updates`] may block on the database.
+pub trait LogSource: Send + Sync + 'static {
     /// The canonical head.
-    fn best_number(&self) -> Option<u64>;
-    /// A block tag (`latest`, `safe`, `finalized`, `earliest`, a number)
-    /// resolved to a number; `None` when unknown.
-    fn resolve(&self, tag: BlockNumberOrTag) -> Option<u64>;
-    /// The `logsBloom` of each canonical header in `from ..= to`, in order.
-    fn blooms(&self, from: u64, to: u64) -> Option<Vec<(u64, Bloom)>>;
+    fn best_number(&self) -> Result<u64, ErrorObjectOwned>;
+    /// A tag (`safe`, `finalized`, `earliest`) as a number; `None` when the
+    /// node has none.
+    fn resolve(&self, tag: BlockNumberOrTag) -> Result<Option<u64>, ErrorObjectOwned>;
+    /// reth's refusal of a block below the earliest one it holds
+    /// (`PrunedHistoryUnavailable`), if `number` is below it.
+    fn check_available(&self, number: u64) -> Result<(), ErrorObjectOwned>;
+    /// The number of a known block.
+    fn block_number(&self, hash: B256) -> Result<Option<u64>, ErrorObjectOwned>;
+    /// The canonical headers of `from ..= to` (fewer when the chain is
+    /// shorter): number, hash, `logsBloom`.
+    fn headers(&self, from: u64, to: u64) -> Result<Vec<(u64, B256, Bloom)>, ErrorObjectOwned>;
+    /// The logs of block `hash` that `filter` matches, as reth renders them
+    /// (`removed: false`), with no bloom gate; reth's error when the block
+    /// or its receipts are unknown.
+    fn block_logs(&self, hash: B256, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned>;
+    /// The node's canonical-state notifications.
+    fn canon_updates(&self) -> BoxStream<'static, Arc<dyn CanonUpdate>>;
+}
+
+/// reth's limits on a log query.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits {
+    /// `--rpc.max-blocks-per-filter` (none when 0).
+    pub max_blocks_per_filter: Option<u64>,
+    /// `--rpc.max-logs-per-response` (none when 0).
+    pub max_logs_per_response: Option<usize>,
+}
+
+struct KeptFilter {
+    filter: Filter,
+    /// The first block the next poll reads (reth's `ActiveFilter::block`).
+    next_block: u64,
+    polled: Instant,
 }
 
 /// The log query wrapper.
 pub struct DeferredLogs {
-    chain: Arc<dyn ChainBlooms>,
+    source: Arc<dyn LogSource>,
     /// The deferred-execution depth `d` (header `N + d` carries `N`'s bloom).
     depth: u64,
     /// Whether header `N`'s own bloom may also cover `N` (deferred execution
     /// switched on at a gate rather than from block 1, as on profile 1).
     own_too: bool,
-    /// `--rpc.max-blocks-per-filter`; a wider range is left to reth.
-    max_blocks: u64,
-    filters: Mutex<HashMap<String, (Filter, Instant)>>,
+    limits: Limits,
+    filters: Mutex<HashMap<String, KeptFilter>>,
 }
 
 impl std::fmt::Debug for DeferredLogs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeferredLogs").field("depth", &self.depth).field("max_blocks", &self.max_blocks).finish()
+        f.debug_struct("DeferredLogs").field("depth", &self.depth).field("limits", &self.limits).finish()
     }
 }
 
+fn error(code: i32, message: impl Into<String>) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(code, message.into(), None::<()>)
+}
+
 fn internal(err: impl std::fmt::Display) -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(jsonrpsee::types::error::INTERNAL_ERROR_CODE, err.to_string(), None::<()>)
+    error(jsonrpsee::types::error::INTERNAL_ERROR_CODE, err.to_string())
 }
 
 fn invalid_params(err: impl std::fmt::Display) -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(jsonrpsee::types::error::INVALID_PARAMS_CODE, err.to_string(), None::<()>)
+    error(jsonrpsee::types::error::INVALID_PARAMS_CODE, err.to_string())
+}
+
+// reth's `EthFilterError` messages, with its codes.
+
+fn invalid_range() -> ErrorObjectOwned {
+    invalid_params("invalid block range params")
+}
+
+fn exceeds_head(requested: u64, head: u64) -> ErrorObjectOwned {
+    invalid_params(format!("block range extends beyond current head block: requested {requested}, head {head}"))
+}
+
+fn exceeds_max_blocks(max: u64) -> ErrorObjectOwned {
+    invalid_params(format!("query exceeds max block range {max}"))
+}
+
+fn exceeds_max_results(max: usize, from: u64, to: u64) -> ErrorObjectOwned {
+    invalid_params(format!("query exceeds max results {max}, retry with the range {from}-{to}"))
+}
+
+fn filter_not_found() -> ErrorObjectOwned {
+    error(jsonrpsee::types::error::CALL_EXECUTION_FAILED_CODE, "filter not found")
 }
 
 /// Parameters forwarded as parsed (or absent).
-struct Forwarded(Option<Value>);
+#[derive(Debug)]
+pub struct Forwarded(pub Option<Value>);
 
 impl ToRpcParams for Forwarded {
     fn to_rpc_params(self) -> Result<Option<Box<RawValue>>, serde_json::Error> {
@@ -108,8 +174,8 @@ impl ToRpcParams for Forwarded {
     }
 }
 
-async fn call(inner: &Methods, method: &str, params: Option<Value>) -> Result<Value, ErrorObjectOwned> {
-    match inner.call::<_, Value>(method, Forwarded(params)).await {
+async fn call(inner: &Methods, method: &str, params: Vec<Value>) -> Result<Value, ErrorObjectOwned> {
+    match inner.call::<_, Value>(method, Forwarded(Some(Value::Array(params)))).await {
         Ok(result) => Ok(result),
         Err(MethodsError::JsonRpc(err)) => Err(err),
         Err(err) => Err(internal(err)),
@@ -127,202 +193,272 @@ fn parse_params(params: &Params<'_>) -> Result<Vec<Value>, ErrorObjectOwned> {
     }
 }
 
-/// Whether `filter` can be refused by a header bloom at all.
-fn uses_bloom(filter: &Filter) -> bool {
+/// Whether a header bloom can refuse `filter` at all.
+pub fn uses_bloom(filter: &Filter) -> bool {
     !filter.address.is_empty() || filter.has_topics()
 }
 
-/// `filter` without addresses and topics: it matches every bloom.
-fn stripped(filter: &Filter) -> Filter {
-    Filter { block_option: filter.block_option, ..Default::default() }
+fn filter_id(id: &Value) -> String {
+    id.as_str().map(str::to_ascii_lowercase).unwrap_or_else(|| id.to_string())
 }
 
-/// The logs of `answer` (a JSON array of logs) that `filter` matches.
-fn retain_matching(filter: &Filter, answer: Value) -> Result<Value, ErrorObjectOwned> {
-    let Value::Array(logs) = answer else { return Ok(answer) };
-    let mut kept = Vec::with_capacity(logs.len());
-    for value in logs {
-        match serde_json::from_value::<Log>(value.clone()) {
-            Ok(log) if filter.matches(&log.inner) => kept.push(value),
-            Ok(_) => {}
-            // Not a log (a block or transaction filter's hash): keep.
-            Err(_) => kept.push(value),
-        }
-    }
-    Ok(Value::Array(kept))
-}
-
-/// The blocks of `from ..= to` whose logs may match `filter`: block `n` when
-/// the bloom of header `n + depth` (which carries `n`'s) matches, or that
-/// header is not canonical yet (no gate); with `own_too`, also when header
-/// `n`'s own bloom matches (a chain whose deferred execution starts at a
-/// gate, before which a header carries its own bloom). Returned as inclusive
-/// runs of consecutive blocks.
-pub fn candidate_runs(
-    filter: &Filter,
-    from: u64,
-    to: u64,
-    depth: u64,
-    own_too: bool,
-    blooms: &[(u64, Bloom)],
-) -> Vec<(u64, u64)> {
-    let matching: HashMap<u64, bool> = blooms.iter().map(|(n, bloom)| (*n, filter.matches_bloom(*bloom))).collect();
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for n in from..=to {
-        let carrier = matching.get(&n.saturating_add(depth)).copied().unwrap_or(true);
-        let own = own_too && matching.get(&n).copied().unwrap_or(true);
-        let candidate = carrier || own;
-        if !candidate {
-            continue;
-        }
-        match runs.last_mut() {
-            Some((_, end)) if *end + 1 == n => *end = n,
-            _ => runs.push((n, n)),
-        }
-    }
-    runs
+fn header_map(headers: Vec<(u64, B256, Bloom)>) -> HashMap<u64, (B256, Bloom)> {
+    headers.into_iter().map(|(n, hash, bloom)| (n, (hash, bloom))).collect()
 }
 
 impl DeferredLogs {
-    /// A wrapper over `chain` for a chain of deferred-execution depth `depth`;
-    /// `own_too` when deferred execution starts at a gate (not profile 1).
-    pub fn new(chain: Arc<dyn ChainBlooms>, depth: u64, own_too: bool, max_blocks: u64) -> Self {
-        Self { chain, depth: depth.max(1), own_too, max_blocks, filters: Mutex::default() }
+    /// A wrapper over `source` for a chain of deferred-execution depth
+    /// `depth`; `own_too` when deferred execution starts at a gate.
+    pub fn new(source: Arc<dyn LogSource>, depth: u64, own_too: bool, limits: Limits) -> Self {
+        Self { source, depth: depth.max(1), own_too, limits, filters: Mutex::default() }
     }
 
-    fn resolve_bound(&self, bound: Option<BlockNumberOrTag>, best: u64) -> Option<u64> {
-        match bound {
-            None | Some(BlockNumberOrTag::Latest) => Some(best),
-            Some(BlockNumberOrTag::Pending) => None,
-            Some(tag) => self.chain.resolve(tag),
+    /// Whether block `n` may hold logs `filter` matches: the bloom of header
+    /// `n + d` matches, or that header is not canonical (no gate).
+    fn candidate(&self, filter: &Filter, n: u64, headers: &HashMap<u64, (B256, Bloom)>) -> bool {
+        let carrier = headers.get(&(n + self.depth)).is_none_or(|(_, bloom)| filter.matches_bloom(*bloom));
+        let own = self.own_too && headers.get(&n).is_some_and(|(_, bloom)| filter.matches_bloom(*bloom));
+        carrier || own
+    }
+
+    /// The logs of `from ..= to` that `filter` matches (reth's
+    /// `get_logs_in_block_range`, gated on the carrier header).
+    pub fn range_logs(&self, filter: &Filter, from: u64, to: u64) -> Result<Vec<Value>, ErrorObjectOwned> {
+        if to < from {
+            return Err(invalid_range());
         }
-    }
-
-    /// The planned range `(from, to)` of `filter`, or `None` when it is left
-    /// to reth (unplannable, or an error reth reports).
-    fn plan(&self, filter: &Filter) -> Option<(u64, u64)> {
-        let FilterBlockOption::Range { from_block, to_block } = filter.block_option else { return None };
-        let best = self.chain.best_number()?;
-        let from = self.resolve_bound(from_block, best)?;
-        let to = self.resolve_bound(to_block, best)?;
-        (from <= to && to <= best && to - from < self.max_blocks).then_some((from, to))
-    }
-
-    /// `eth_getLogs` of `filter`, reth's handler being `inner`.
-    pub async fn get_logs(&self, filter: &Filter, inner: &Methods) -> Result<Value, ErrorObjectOwned> {
-        if !uses_bloom(filter) {
-            return call(inner, "eth_getLogs", Some(json!([filter]))).await;
+        if let Some(max) = self.limits.max_blocks_per_filter.filter(|max| to - from > *max) {
+            return Err(exceeds_max_blocks(max));
         }
-        let Some((from, to)) = self.plan(filter) else {
-            let answer = call(inner, "eth_getLogs", Some(json!([stripped(filter)]))).await?;
-            return retain_matching(filter, answer);
-        };
-        let best = self.chain.best_number().unwrap_or(to);
-        let blooms = self.chain.blooms(from, to.saturating_add(self.depth).min(best)).unwrap_or_default();
+        let best = self.source.best_number()?;
         let mut logs = Vec::new();
-        for (start, end) in candidate_runs(filter, from, to, self.depth, self.own_too, &blooms) {
-            let run = Filter::default().from_block(start).to_block(end);
-            let answer = call(inner, "eth_getLogs", Some(json!([run]))).await?;
-            if let Value::Array(found) = retain_matching(filter, answer)? {
-                logs.extend(found);
-            }
-        }
-        Ok(Value::Array(logs))
-    }
-
-    fn forget_stale(&self) {
-        if let Ok(mut filters) = self.filters.lock() {
-            filters.retain(|_, (_, touched)| touched.elapsed() < FILTER_TTL);
-        }
-    }
-
-    fn kept(&self, id: &Value) -> Option<Filter> {
-        let mut filters = self.filters.lock().ok()?;
-        let entry = filters.get_mut(&id.to_string())?;
-        entry.1 = Instant::now();
-        Some(entry.0.clone())
-    }
-
-    fn forget(&self, id: &Value) {
-        if let Ok(mut filters) = self.filters.lock() {
-            filters.remove(&id.to_string());
-        }
-    }
-
-    /// Serves one of [`METHODS`], forwarding to `inner` (reth's handlers).
-    pub async fn serve(&self, method: &str, params: Params<'_>, inner: &Methods) -> Result<Value, ErrorObjectOwned> {
-        let list = parse_params(&params)?;
-        match method {
-            "eth_getLogs" => {
-                let Some(first) = list.first() else { return call(inner, method, Some(Value::Array(list))).await };
-                let filter: Filter = serde_json::from_value(first.clone()).map_err(invalid_params)?;
-                self.get_logs(&filter, inner).await
-            }
-            "eth_newFilter" => {
-                let Some(first) = list.first() else { return call(inner, method, Some(Value::Array(list))).await };
-                let filter: Filter = serde_json::from_value(first.clone()).map_err(invalid_params)?;
-                if !uses_bloom(&filter) {
-                    return call(inner, method, Some(json!([filter]))).await;
+        let mut start = from;
+        loop {
+            let end = to.min(start.saturating_add(HEADER_WINDOW - 1));
+            let read_to = end.saturating_add(self.depth).min(best).max(end);
+            let headers = header_map(self.source.headers(start, read_to)?);
+            for n in start..=end {
+                let Some((hash, _)) = headers.get(&n) else { continue };
+                if !self.candidate(filter, n, &headers) {
+                    continue;
                 }
-                self.forget_stale();
-                let id = call(inner, method, Some(json!([stripped(&filter)]))).await?;
-                if let Ok(mut filters) = self.filters.lock() {
-                    filters.insert(id.to_string(), (filter, Instant::now()));
+                logs.extend(self.source.block_logs(*hash, filter)?);
+                if let Some(max) = self.limits.max_logs_per_response
+                    && from != to
+                    && logs.len() > max
+                {
+                    return Err(exceeds_max_results(max, from, if n == from { from } else { n - 1 }));
                 }
-                Ok(id)
             }
-            "eth_getFilterChanges" => {
-                let kept = list.first().and_then(|id| self.kept(id));
-                let answer = call(inner, method, Some(Value::Array(list.clone()))).await;
-                match (answer, kept) {
-                    (Ok(answer), Some(filter)) => retain_matching(&filter, answer),
-                    (Ok(answer), None) => Ok(answer),
-                    (Err(err), _) => {
-                        if let Some(id) = list.first() {
-                            self.forget(id);
-                        }
-                        Err(err)
+            if end == to {
+                break;
+            }
+            start = end + 1;
+        }
+        Ok(logs)
+    }
+
+    fn resolve(&self, bound: Option<BlockNumberOrTag>) -> Result<Option<u64>, ErrorObjectOwned> {
+        match bound {
+            // Without a pending block to serve, reth resolves `pending` to
+            // the head; a deferred-execution node builds none.
+            None | Some(BlockNumberOrTag::Pending) => Ok(None),
+            Some(BlockNumberOrTag::Number(n)) => Ok(Some(n)),
+            Some(tag) => self.source.resolve(tag),
+        }
+    }
+
+    /// The range of a `Range` filter given its default start (reth's
+    /// `get_filter_block_range`).
+    fn bounds(
+        &self,
+        from_block: Option<BlockNumberOrTag>,
+        to_block: Option<BlockNumberOrTag>,
+        start: u64,
+        best: u64,
+    ) -> Result<(u64, u64), ErrorObjectOwned> {
+        let from = self.resolve(from_block)?.unwrap_or(start);
+        let to = self.resolve(to_block)?.unwrap_or(best);
+        if from > to {
+            return Err(invalid_range());
+        }
+        if to > best {
+            return Err(exceeds_head(to, best));
+        }
+        Ok((from, to))
+    }
+
+    /// `eth_getLogs` of a filter with an address or topic (blocking).
+    pub fn logs(&self, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned> {
+        match filter.block_option {
+            FilterBlockOption::AtBlockHash(hash) => {
+                if let Some(n) = self.source.block_number(hash)? {
+                    let headers = header_map(self.source.headers(n, n + self.depth)?);
+                    let canonical = headers.get(&n).is_some_and(|(h, _)| *h == hash);
+                    if canonical && !self.candidate(filter, n, &headers) {
+                        self.source.check_available(n)?;
+                        return Ok(Vec::new());
                     }
                 }
+                self.source.block_logs(hash, filter)
             }
-            "eth_getFilterLogs" => match list.first().and_then(|id| self.kept(id)) {
-                Some(filter) => self.get_logs(&filter, inner).await,
-                None => call(inner, method, Some(Value::Array(list))).await,
-            },
-            "eth_uninstallFilter" => {
-                if let Some(id) = list.first() {
-                    self.forget(id);
-                }
-                call(inner, method, Some(Value::Array(list))).await
+            FilterBlockOption::Range { from_block, to_block } => {
+                let best = self.source.best_number()?;
+                let (from, to) = self.bounds(from_block, to_block, best, best)?;
+                self.source.check_available(from)?;
+                self.range_logs(filter, from, to)
             }
-            _ => call(inner, method, Some(Value::Array(list))).await,
         }
     }
 
-    /// `eth_subscribe`: a `logs` subscription with addresses or topics is
-    /// taken out in reth without them and filtered here; anything else is
-    /// relayed unchanged.
+    fn new_filter(&self, filter: Filter) -> Result<Value, ErrorObjectOwned> {
+        let next_block = self.source.best_number()?;
+        let id = match jsonrpsee::core::traits::IdProvider::next_id(
+            &reth_rpc_eth_types::EthSubscriptionIdProvider::default(),
+        ) {
+            jsonrpsee::types::SubscriptionId::Num(n) => json!(n),
+            jsonrpsee::types::SubscriptionId::Str(s) => json!(s.into_owned()),
+        };
+        let mut filters = self.filters.lock().map_err(internal)?;
+        filters.retain(|_, kept| kept.polled.elapsed() < FILTER_TTL);
+        filters.insert(filter_id(&id), KeptFilter { filter, next_block, polled: Instant::now() });
+        Ok(id)
+    }
+
+    /// The kept filter `id` (its poll time renewed): `None` when this module
+    /// did not issue it, `Some(Err)` when it expired.
+    fn kept_filter(&self, id: &Value) -> Option<Result<Filter, ErrorObjectOwned>> {
+        let mut filters = self.filters.lock().ok()?;
+        let key = filter_id(id);
+        let kept = filters.get_mut(&key)?;
+        if kept.polled.elapsed() >= FILTER_TTL {
+            filters.remove(&key);
+            return Some(Err(filter_not_found()));
+        }
+        kept.polled = Instant::now();
+        Some(Ok(kept.filter.clone()))
+    }
+
+    /// `eth_getFilterChanges` of a kept filter (reth's `filter_changes`).
+    fn filter_changes(&self, id: &Value) -> Result<Value, ErrorObjectOwned> {
+        let best = self.source.best_number()?;
+        let (filter, start) = {
+            let mut filters = self.filters.lock().map_err(internal)?;
+            let kept = filters.get_mut(&filter_id(id)).ok_or_else(filter_not_found)?;
+            kept.polled = Instant::now();
+            if kept.next_block > best {
+                return Ok(json!([]));
+            }
+            let start = std::mem::replace(&mut kept.next_block, best + 1);
+            (kept.filter.clone(), start)
+        };
+        let (from, to) = match filter.block_option {
+            FilterBlockOption::Range { from_block, to_block } => self.bounds(from_block, to_block, start, best)?,
+            FilterBlockOption::AtBlockHash(hash) => {
+                let n = self
+                    .source
+                    .block_number(hash)?
+                    .ok_or_else(|| internal(format!("block not found: hash {hash}")))?;
+                (n, n)
+            }
+        };
+        Ok(Value::Array(self.range_logs(&filter, from, to)?))
+    }
+
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, ErrorObjectOwned> + Send + 'static,
+    ) -> Result<T, ErrorObjectOwned> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || work(&this)).await.map_err(internal)?
+    }
+
+    /// Serves one of [`METHODS`], forwarding to `inner` (reth's handlers)
+    /// what this module does not answer.
+    pub async fn serve(
+        self: &Arc<Self>,
+        method: &str,
+        params: Params<'_>,
+        inner: &Methods,
+    ) -> Result<Value, ErrorObjectOwned> {
+        let list = parse_params(&params)?;
+        let own_filter = |list: &[Value]| -> Result<Option<Filter>, ErrorObjectOwned> {
+            let Some(first) = list.first() else { return Ok(None) };
+            let filter: Filter = serde_json::from_value(first.clone()).map_err(invalid_params)?;
+            Ok(uses_bloom(&filter).then_some(filter))
+        };
+        match method {
+            "eth_getLogs" => match own_filter(&list)? {
+                Some(filter) => Ok(Value::Array(self.blocking(move |this| this.logs(&filter)).await?)),
+                None => call(inner, method, list).await,
+            },
+            "eth_newFilter" => match own_filter(&list)? {
+                Some(filter) => self.blocking(move |this| this.new_filter(filter)).await,
+                None => call(inner, method, list).await,
+            },
+            "eth_getFilterChanges" => match list.first().and_then(|id| self.kept_filter(id)) {
+                Some(Err(err)) => Err(err),
+                Some(Ok(_)) => {
+                    let id = list[0].clone();
+                    self.blocking(move |this| this.filter_changes(&id)).await
+                }
+                None => call(inner, method, list).await,
+            },
+            "eth_getFilterLogs" => match list.first().and_then(|id| self.kept_filter(id)) {
+                Some(Err(err)) => Err(err),
+                Some(Ok(filter)) => Ok(Value::Array(self.blocking(move |this| this.logs(&filter)).await?)),
+                None => call(inner, method, list).await,
+            },
+            "eth_uninstallFilter" => {
+                let removed = list
+                    .first()
+                    .and_then(|id| self.filters.lock().ok().and_then(|mut filters| filters.remove(&filter_id(id))));
+                match removed {
+                    Some(_) => Ok(json!(true)),
+                    None => call(inner, method, list).await,
+                }
+            }
+            _ => call(inner, method, list).await,
+        }
+    }
+
+    /// `eth_subscribe`: `logs` with an address or topic is served from the
+    /// canonical-state notifications; anything else is relayed to reth.
     async fn subscribe(
         &self,
         params: Params<'static>,
         pending: PendingSubscriptionSink,
         inner: Methods,
     ) -> SubscriptionResult {
-        let mut list = match parse_params(&params) {
+        let list = match parse_params(&params) {
             Ok(list) => list,
             Err(err) => {
                 pending.reject(err).await;
                 return Ok(());
             }
         };
-        let mut keep: Option<Filter> = None;
         if list.first().and_then(Value::as_str) == Some("logs")
             && let Some(raw) = list.get(1)
         {
             match serde_json::from_value::<Filter>(raw.clone()) {
                 Ok(filter) if uses_bloom(&filter) => {
-                    list[1] = json!(stripped(&filter));
-                    keep = Some(filter);
+                    let mut updates = self.source.canon_updates();
+                    let sink = pending.accept().await?;
+                    loop {
+                        tokio::select! {
+                            _ = sink.closed() => break,
+                            update = futures::StreamExt::next(&mut updates) => {
+                                let Some(update) = update else { break };
+                                for log in update.matching_logs(&filter) {
+                                    let message = SubscriptionMessage::from(serde_json::value::to_raw_value(&log)?);
+                                    if sink.send(message).await.is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -348,12 +484,6 @@ impl DeferredLogs {
                 _ = sink.closed() => break,
                 item = upstream.next::<Value>() => {
                     let Some(Ok((value, _))) = item else { break };
-                    if let Some(filter) = &keep
-                        && let Ok(log) = serde_json::from_value::<Log>(value.clone())
-                        && !filter.matches(&log.inner)
-                    {
-                        continue;
-                    }
                     let message = SubscriptionMessage::from(serde_json::value::to_raw_value(&value)?);
                     if sink.send(message).await.is_err() {
                         break;
@@ -366,8 +496,9 @@ impl DeferredLogs {
 }
 
 /// The wrapped versions of the [`METHODS`] `inner` serves (and of
-/// `eth_subscribe` / `eth_unsubscribe` when it serves them), each forwarding
-/// to `inner`'s handler. Replace a transport's methods with it.
+/// `eth_subscribe` / `eth_unsubscribe` when it serves them), forwarding to
+/// `inner`'s handlers what they do not answer. Replace a transport's
+/// methods with it.
 pub fn wrapped_module(logs: Arc<DeferredLogs>, inner: &Methods) -> RpcModule<()> {
     let mut module = RpcModule::new(());
     for name in METHODS {
@@ -403,7 +534,7 @@ pub fn wraps(name: &str) -> bool {
 }
 
 /// Installs the wrapper on the node's public transports (a transport gains
-/// no method it did not serve).
+/// no method it did not serve). The transports share one filter store.
 pub fn install(
     modules: &mut reth_rpc_builder::TransportRpcModules,
     logs: Arc<DeferredLogs>,
@@ -420,28 +551,9 @@ pub fn install(
     Ok(())
 }
 
-/// [`ChainBlooms`] over a reth provider.
-#[derive(Debug, Clone)]
-pub struct ProviderBlooms<P>(pub P);
-
-impl<P> ChainBlooms for ProviderBlooms<P>
-where
-    P: reth_provider::HeaderProvider + reth_provider::BlockIdReader + Send + Sync,
-{
-    fn best_number(&self) -> Option<u64> {
-        self.0.best_block_number().ok()
-    }
-
-    fn resolve(&self, tag: BlockNumberOrTag) -> Option<u64> {
-        self.0.convert_block_number(tag).ok().flatten()
-    }
-
-    fn blooms(&self, from: u64, to: u64) -> Option<Vec<(u64, Bloom)>> {
-        use alloy_consensus::BlockHeader;
-        let headers = self.0.headers_range(from..=to).ok()?;
-        Some(headers.iter().map(|h| (h.number(), h.logs_bloom())).collect())
-    }
-}
+#[path = "deferred_logs_reth.rs"]
+mod reth_source;
+pub use reth_source::RethLogSource;
 
 #[cfg(test)]
 #[path = "deferred_logs_tests.rs"]

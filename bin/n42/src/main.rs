@@ -1045,8 +1045,10 @@ fn main() {
                     }
 
                     // Deferred execution: header N+d carries block N's logsBloom,
-                    // while reth's log paths gate block N on header N's. Gate on
-                    // header N+d instead (none when it is not canonical yet);
+                    // while reth's log paths gate block N on header N's. Log
+                    // queries with an address or topic are answered by
+                    // `n42::deferred_logs` (gate on header N+d, none when it is
+                    // not canonical yet; filters and subscriptions kept there);
                     // installed before the snapshot gate, which wraps it.
                     {
                         use reth_provider::ChainSpecProvider;
@@ -1054,10 +1056,14 @@ fn main() {
                         let profile1 = reth_chainspec::qmdb::is_profile1(&genesis);
                         if profile1 || reth_chainspec::qmdb::deferred_execution_time(&genesis).is_some() {
                             let depth = reth_chainspec::qmdb::deferred_execution_depth(&genesis).unwrap_or(1);
-                            let max_blocks = ctx.config().rpc.rpc_max_blocks_per_filter.unwrap_or_max();
-                            let chain: std::sync::Arc<dyn n42::deferred_logs::ChainBlooms> =
-                                std::sync::Arc::new(n42::deferred_logs::ProviderBlooms(ctx.provider().clone()));
-                            let logs = std::sync::Arc::new(n42::deferred_logs::DeferredLogs::new(chain, depth, !profile1, max_blocks));
+                            let limits = n42::deferred_logs::Limits {
+                                max_blocks_per_filter: ctx.config().rpc.rpc_max_blocks_per_filter.0,
+                                max_logs_per_response: ctx.config().rpc.rpc_max_logs_per_response.0.map(|max| max as usize),
+                            };
+                            let source: std::sync::Arc<dyn n42::deferred_logs::LogSource> = std::sync::Arc::new(
+                                n42::deferred_logs::RethLogSource(ctx.registry.eth_api().clone()),
+                            );
+                            let logs = std::sync::Arc::new(n42::deferred_logs::DeferredLogs::new(source, depth, !profile1, limits));
                             n42::deferred_logs::install(ctx.modules, logs)?;
                             info!(target: "reth::cli", depth, "deferred execution: log filters gate block N on header N+depth's bloom");
                         }

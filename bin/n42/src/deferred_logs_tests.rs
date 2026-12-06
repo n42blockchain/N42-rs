@@ -1,36 +1,47 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Tests of the deferred-execution log wrapper over a fake profile-1 chain
-//! whose "reth" handlers gate every block on its own header's bloom, as
-//! reth's `EthFilter` and `logs_utils` do: header `N` carries block `N - 1`'s
-//! bloom, so the bare handlers miss the logs of block `N`.
+//! Tests of the deferred-execution log queries over a fake chain whose
+//! header `N` carries block `N - d`'s bloom, against an ungated scan of every
+//! block's receipts.
 
 use super::*;
-use alloy_primitives::{Address, LogData, B256};
+use alloy_primitives::{Address, LogData};
+use alloy_rpc_types::Log;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const A: Address = Address::repeat_byte(0xaa);
 const B: Address = Address::repeat_byte(0xbb);
+/// EIP-7708's transfer-log emitter on a busy block.
+const F: Address = Address::repeat_byte(0xfe);
 const T1: B256 = B256::repeat_byte(0x11);
 const T2: B256 = B256::repeat_byte(0x22);
+const TRANSFER: B256 = B256::repeat_byte(0x77);
 
 fn block_hash(n: u64) -> B256 {
     B256::from(alloy_primitives::U256::from(0x1000 + n))
 }
 
-/// A profile-1 chain: the logs of each block, the canonical head (blocks
-/// above it are executed but their bloom carrier may not be canonical).
+fn log(address: Address, topics: &[B256]) -> alloy_primitives::Log {
+    alloy_primitives::Log { address, data: LogData::new_unchecked(topics.to_vec(), Default::default()) }
+}
+
+type UpdateSender = futures::channel::mpsc::UnboundedSender<Arc<dyn CanonUpdate>>;
+
+/// A deferred-execution chain: each block's logs (one transaction a log),
+/// the canonical head, the blocks whose receipts were read.
 struct Chain {
     logs: Vec<Vec<alloy_primitives::Log>>,
     head: AtomicU64,
     depth: u64,
+    reads: Mutex<Vec<u64>>,
+    updates: Mutex<Option<UpdateSender>>,
 }
 
 impl Chain {
     fn new(logs: Vec<Vec<alloy_primitives::Log>>, depth: u64) -> Arc<Self> {
         let head = AtomicU64::new(logs.len() as u64 - 1);
-        Arc::new(Self { logs, head, depth })
+        Arc::new(Self { logs, head, depth, reads: Mutex::default(), updates: Mutex::default() })
     }
 
     fn head(&self) -> u64 {
@@ -47,14 +58,11 @@ impl Chain {
 
     /// Header `n`'s `logsBloom`: block `n - depth`'s.
     fn header_bloom(&self, n: u64) -> Bloom {
-        if n < self.depth {
-            Bloom::default()
-        } else {
-            self.own_bloom(n - self.depth)
-        }
+        if n < self.depth { Bloom::default() } else { self.own_bloom(n - self.depth) }
     }
 
-    fn rpc_logs(&self, n: u64, filter: &Filter) -> Vec<Value> {
+    /// Block `n`'s logs as reth renders them.
+    fn rpc_logs(&self, n: u64, filter: &Filter, removed: bool) -> Vec<Value> {
         self.logs[n as usize]
             .iter()
             .enumerate()
@@ -64,200 +72,183 @@ impl Chain {
                     inner: log.clone(),
                     block_hash: Some(block_hash(n)),
                     block_number: Some(n),
-                    transaction_hash: Some(B256::repeat_byte(n as u8)),
-                    transaction_index: Some(0),
+                    block_timestamp: Some(1_000 + n),
+                    transaction_hash: Some(B256::from(alloy_primitives::U256::from((n << 32) + i as u64))),
+                    transaction_index: Some(i as u64),
                     log_index: Some(i as u64),
-                    ..Default::default()
+                    removed,
                 })
                 .unwrap()
             })
             .collect()
     }
 
-    /// reth's per-block path: the header-bloom gate, then the receipts.
-    fn gated_logs(&self, n: u64, filter: &Filter) -> Vec<Value> {
-        if !filter.matches_bloom(self.header_bloom(n)) {
-            return Vec::new();
-        }
-        self.rpc_logs(n, filter)
-    }
-
     /// No gate at all: every block's receipts scanned.
     fn scan(&self, from: u64, to: u64, filter: &Filter) -> Vec<Value> {
-        (from..=to).flat_map(|n| self.rpc_logs(n, filter)).collect()
+        (from..=to).flat_map(|n| self.rpc_logs(n, filter, false)).collect()
     }
 
-    fn resolve(&self, tag: Option<BlockNumberOrTag>) -> u64 {
-        match tag {
-            Some(BlockNumberOrTag::Number(n)) => n,
-            Some(BlockNumberOrTag::Earliest) => 0,
-            _ => self.head(),
-        }
+    /// reth's range path: each block gated on its own header's bloom.
+    fn reth_gated(&self, from: u64, to: u64, filter: &Filter) -> Vec<Value> {
+        (from..=to)
+            .filter(|n| filter.matches_bloom(self.header_bloom(*n)))
+            .flat_map(|n| self.rpc_logs(n, filter, false))
+            .collect()
     }
 
-    fn reth_get_logs(&self, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned> {
-        match filter.block_option {
-            FilterBlockOption::AtBlockHash(hash) => {
-                let n = (0..=self.head()).find(|n| block_hash(*n) == hash).ok_or_else(|| internal("unknown block"))?;
-                Ok(self.gated_logs(n, filter))
-            }
-            FilterBlockOption::Range { from_block, to_block } => {
-                let (from, to) = (self.resolve(from_block), self.resolve(to_block));
-                if to > self.head() {
-                    return Err(internal("block range extends beyond current head block"));
-                }
-                Ok((from..=to).flat_map(|n| self.gated_logs(n, filter)).collect())
-            }
-        }
+    fn take_reads(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
+    fn send(self: &Arc<Self>, reverted: Vec<u64>, committed: Vec<u64>) {
+        let tx = self.updates.lock().unwrap().clone().unwrap();
+        tx.unbounded_send(Arc::new(Update { chain: self.clone(), reverted, committed }) as Arc<dyn CanonUpdate>)
+            .unwrap();
     }
 }
 
-impl ChainBlooms for Chain {
-    fn best_number(&self) -> Option<u64> {
-        Some(self.head())
+impl LogSource for Chain {
+    fn best_number(&self) -> Result<u64, ErrorObjectOwned> {
+        Ok(self.head())
     }
 
-    fn resolve(&self, tag: BlockNumberOrTag) -> Option<u64> {
-        Some(Self::resolve(self, Some(tag)))
+    fn resolve(&self, tag: BlockNumberOrTag) -> Result<Option<u64>, ErrorObjectOwned> {
+        Ok(match tag {
+            BlockNumberOrTag::Earliest => Some(0),
+            BlockNumberOrTag::Number(n) => Some(n),
+            _ => Some(self.head()),
+        })
     }
 
-    fn blooms(&self, from: u64, to: u64) -> Option<Vec<(u64, Bloom)>> {
-        Some((from..=to.min(self.head())).map(|n| (n, self.header_bloom(n))).collect())
+    fn check_available(&self, _number: u64) -> Result<(), ErrorObjectOwned> {
+        Ok(())
+    }
+
+    fn block_number(&self, hash: B256) -> Result<Option<u64>, ErrorObjectOwned> {
+        Ok((0..=self.head()).find(|n| block_hash(*n) == hash))
+    }
+
+    fn headers(&self, from: u64, to: u64) -> Result<Vec<(u64, B256, Bloom)>, ErrorObjectOwned> {
+        Ok((from..=to.min(self.head())).map(|n| (n, block_hash(n), self.header_bloom(n))).collect())
+    }
+
+    fn block_logs(&self, hash: B256, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned> {
+        let n = (0..=self.head()).find(|n| block_hash(*n) == hash).ok_or_else(|| internal("header not found"))?;
+        self.reads.lock().unwrap().push(n);
+        Ok(self.rpc_logs(n, filter, false))
+    }
+
+    fn canon_updates(&self) -> BoxStream<'static, Arc<dyn CanonUpdate>> {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        *self.updates.lock().unwrap() = Some(tx);
+        futures::StreamExt::boxed(rx)
     }
 }
 
-fn param_filter(params: &Params<'_>) -> Filter {
-    let list: Vec<Value> = params.parse().unwrap();
-    serde_json::from_value(list[0].clone()).unwrap()
+/// A notification: reverted blocks, then committed ones.
+struct Update {
+    chain: Arc<Chain>,
+    reverted: Vec<u64>,
+    committed: Vec<u64>,
 }
 
-/// reth's log handlers over `chain`, header-bloom gate included.
-fn reth_module(chain: Arc<Chain>) -> RpcModule<()> {
-    let filters: Arc<Mutex<HashMap<u64, (Filter, u64)>>> = Arc::default();
-    let next = Arc::new(AtomicU64::new(1));
-    let mut module = RpcModule::new(());
-    let c = chain.clone();
-    module
-        .register_method("eth_getLogs", move |params, _, _| -> Result<Value, ErrorObjectOwned> {
-            Ok(Value::Array(c.reth_get_logs(&param_filter(&params))?))
-        })
-        .unwrap();
-    let (c, f) = (chain.clone(), filters.clone());
-    module
-        .register_method("eth_newFilter", move |params, _, _| -> Result<Value, ErrorObjectOwned> {
-            let id = next.fetch_add(1, Ordering::SeqCst);
-            f.lock().unwrap().insert(id, (param_filter(&params), c.head()));
-            Ok(json!(format!("0x{id:x}")))
-        })
-        .unwrap();
-    let id_of = |params: &Params<'_>| -> u64 {
-        let list: Vec<String> = params.parse().unwrap();
-        u64::from_str_radix(list[0].trim_start_matches("0x"), 16).unwrap()
-    };
-    let (c, f) = (chain.clone(), filters.clone());
-    module
-        .register_method("eth_getFilterChanges", move |params, _, _| -> Result<Value, ErrorObjectOwned> {
-            let id = id_of(&params);
-            let mut filters = f.lock().unwrap();
-            let (filter, last) = filters.get_mut(&id).ok_or_else(|| internal("filter not found"))?;
-            let head = c.head();
-            let logs: Vec<Value> = (*last + 1..=head).flat_map(|n| c.gated_logs(n, filter)).collect();
-            *last = head;
-            Ok(Value::Array(logs))
-        })
-        .unwrap();
-    let (c, f) = (chain.clone(), filters.clone());
-    module
-        .register_method("eth_getFilterLogs", move |params, _, _| -> Result<Value, ErrorObjectOwned> {
-            let id = id_of(&params);
-            let filter = f.lock().unwrap().get(&id).ok_or_else(|| internal("filter not found"))?.0.clone();
-            Ok(Value::Array(c.reth_get_logs(&filter)?))
-        })
-        .unwrap();
-    let f = filters;
-    module
-        .register_method("eth_uninstallFilter", move |params, _, _| -> Result<Value, ErrorObjectOwned> {
-            Ok(json!(f.lock().unwrap().remove(&id_of(&params)).is_some()))
-        })
-        .unwrap();
-    // `logs_utils::matching_block_logs_with_tx_hashes`: every canonical block
-    // in order, gated on its own header.
-    let c = chain;
-    module
-        .register_subscription("eth_subscribe", "eth_subscription", "eth_unsubscribe", move |params, pending, _, _| {
-            let c = c.clone();
-            async move {
-                let list: Vec<Value> = params.parse()?;
-                let filter: Filter =
-                    list.get(1).map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
-                let sink = pending.accept().await?;
-                for n in 0..=c.head() {
-                    for log in c.gated_logs(n, &filter) {
-                        sink.send(SubscriptionMessage::from(serde_json::value::to_raw_value(&log)?)).await?;
-                    }
-                }
-                Ok(())
-            }
-        })
-        .unwrap();
-    module
+impl CanonUpdate for Update {
+    fn matching_logs(&self, filter: &Filter) -> Vec<Value> {
+        let reverted = self.reverted.iter().map(|n| (*n, true));
+        let committed = self.committed.iter().map(|n| (*n, false));
+        reverted.chain(committed).flat_map(|(n, removed)| self.chain.rpc_logs(n, filter, removed)).collect()
+    }
 }
 
-fn log(address: Address, topics: &[B256]) -> alloy_primitives::Log {
-    alloy_primitives::Log { address, data: LogData::new_unchecked(topics.to_vec(), Default::default()) }
-}
-
-/// Blocks 0..=8: the 4350 shape (one log in block K = 3, none around it),
-/// then logs in 5, 6 (two kinds), and in the head block 8.
-fn chain() -> Arc<Chain> {
-    Chain::new(
-        vec![
-            vec![],
-            vec![],
-            vec![],
-            vec![log(A, &[T1])],
-            vec![],
-            vec![log(B, &[T2])],
-            vec![log(A, &[T2]), log(B, &[T1])],
-            vec![],
-            vec![log(A, &[T1, T2])],
-        ],
-        1,
-    )
+/// Blocks 0..=8: one log in block K = 3 with nothing around it (chain
+/// 4350's block 787), logs in 5, 6 (two kinds), and in the head block 8.
+fn chain_logs() -> Vec<Vec<alloy_primitives::Log>> {
+    vec![
+        vec![],
+        vec![],
+        vec![],
+        vec![log(A, &[T1])],
+        vec![],
+        vec![log(B, &[T2])],
+        vec![log(A, &[T2]), log(B, &[T1])],
+        vec![],
+        vec![log(A, &[T1, T2])],
+    ]
 }
 
 const K: u64 = 3;
 
+/// "reth": what the wrapper forwards (unfiltered queries, its own ids,
+/// other subscriptions), each answer marked.
+fn reth_module() -> RpcModule<()> {
+    let mut module = RpcModule::new(());
+    module.register_method("eth_getLogs", |_, _, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("reth")) }).unwrap();
+    module.register_method("eth_newFilter", |_, _, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("0x1")) }).unwrap();
+    module
+        .register_method("eth_getFilterChanges", |params, _, _| -> Result<Value, ErrorObjectOwned> {
+            let list: Vec<String> = params.parse()?;
+            if list[0] == "0x1" { Ok(json!("reth changes")) } else { Err(filter_not_found()) }
+        })
+        .unwrap();
+    module
+        .register_method("eth_getFilterLogs", |_, _, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("reth logs")) })
+        .unwrap();
+    module
+        .register_method("eth_uninstallFilter", |params, _, _| -> Result<Value, ErrorObjectOwned> {
+            let list: Vec<String> = params.parse()?;
+            Ok(json!(list[0] == "0x1"))
+        })
+        .unwrap();
+    module
+        .register_subscription("eth_subscribe", "eth_subscription", "eth_unsubscribe", |_, pending, _, _| async move {
+            let sink = pending.accept().await?;
+            sink.send(SubscriptionMessage::from(serde_json::value::to_raw_value(&json!("reth head"))?)).await?;
+            Ok(())
+        })
+        .unwrap();
+    module
+}
+
 struct Rig {
     chain: Arc<Chain>,
-    reth: Methods,
+    logs: Arc<DeferredLogs>,
     wrapped: Methods,
 }
 
-fn rig(chain: Arc<Chain>) -> Rig {
-    let reth: Methods = reth_module(chain.clone()).into();
-    let logs = Arc::new(DeferredLogs::new(chain.clone(), chain.depth, false, 100_000));
-    let wrapped = wrapped_module(logs, &reth).into();
-    Rig { chain, reth, wrapped }
+fn rig_with(chain: Arc<Chain>, limits: Limits) -> Rig {
+    let reth: Methods = reth_module().into();
+    let logs = Arc::new(DeferredLogs::new(chain.clone(), chain.depth, false, limits));
+    let wrapped = wrapped_module(logs.clone(), &reth).into();
+    Rig { chain, logs, wrapped }
 }
 
-async fn get_logs(methods: &Methods, filter: Value) -> Vec<Value> {
-    let answer: Value = methods.call("eth_getLogs", [filter]).await.unwrap();
-    answer.as_array().unwrap().clone()
+fn rig(chain: Arc<Chain>) -> Rig {
+    rig_with(chain, Limits { max_blocks_per_filter: Some(100_000), max_logs_per_response: Some(20_000) })
+}
+
+async fn get_logs(methods: &Methods, filter: Value) -> Result<Vec<Value>, ErrorObjectOwned> {
+    match methods.call::<_, Value>("eth_getLogs", [filter]).await {
+        Ok(answer) => Ok(answer.as_array().unwrap().clone()),
+        Err(MethodsError::JsonRpc(err)) => Err(err),
+        Err(err) => panic!("{err}"),
+    }
 }
 
 fn numbers(logs: &[Value]) -> Vec<u64> {
     logs.iter().map(|l| serde_json::from_value::<Log>(l.clone()).unwrap().block_number.unwrap()).collect()
 }
 
-fn hex(n: u64) -> String {
-    format!("0x{n:x}")
-}
-
-fn range(from: u64, to: u64, extra: Value) -> Value {
-    let mut filter = json!({ "fromBlock": hex(from), "toBlock": hex(to) });
+fn with(mut filter: Value, extra: &Value) -> Value {
     filter.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     filter
+}
+
+fn range(from: u64, to: u64, extra: &Value) -> Value {
+    with(json!({ "fromBlock": format!("0x{from:x}"), "toBlock": format!("0x{to:x}") }), extra)
+}
+
+fn by_hash(n: u64, extra: &Value) -> Value {
+    with(json!({ "blockHash": block_hash(n) }), extra)
 }
 
 fn by_address() -> Value {
@@ -268,61 +259,68 @@ fn by_topic() -> Value {
     json!({ "topics": [T1] })
 }
 
-#[tokio::test]
-async fn reth_alone_misses_block_k() {
-    // The defect this module exists for: header K's bloom is block K-1's.
-    let rig = rig(chain());
-    assert_eq!(rig.chain.header_bloom(K), Bloom::default());
-    assert_eq!(rig.chain.header_bloom(K + 1), rig.chain.own_bloom(K));
+fn parsed(filter: &Value) -> Filter {
+    serde_json::from_value(filter.clone()).unwrap()
+}
+
+#[test]
+fn the_header_gate_misses_block_k() {
+    // The defect: header K's bloom is block K-1's, so reth's gate skips K.
+    let chain = Chain::new(chain_logs(), 1);
+    assert_eq!(chain.header_bloom(K), Bloom::default());
+    assert_eq!(chain.header_bloom(K + 1), chain.own_bloom(K));
     for extra in [by_address(), by_topic()] {
-        assert!(get_logs(&rig.reth, range(K, K, extra.clone())).await.is_empty());
-        assert!(get_logs(&rig.reth, range(K - 1, K + 1, extra.clone())).await.is_empty());
-        let hash = json!({ "blockHash": block_hash(K) });
-        let mut filter = extra.clone();
-        filter.as_object_mut().unwrap().extend(hash.as_object().unwrap().clone());
-        assert!(get_logs(&rig.reth, filter).await.is_empty());
+        let filter = parsed(&extra);
+        assert!(chain.reth_gated(K, K, &filter).is_empty());
+        assert!(chain.reth_gated(K - 1, K + 1, &filter).is_empty());
+        assert_eq!(numbers(&chain.scan(K, K, &filter)), vec![K]);
     }
-    // Unfiltered queries never consulted the bloom.
-    assert_eq!(numbers(&get_logs(&rig.reth, range(K, K, json!({}))).await), vec![K]);
 }
 
 #[tokio::test]
 async fn get_logs_finds_block_k() {
-    let rig = rig(chain());
+    let rig = rig(Chain::new(chain_logs(), 1));
     for extra in [by_address(), by_topic()] {
-        assert_eq!(numbers(&get_logs(&rig.wrapped, range(K, K, extra.clone())).await), vec![K]);
-        assert_eq!(numbers(&get_logs(&rig.wrapped, range(K, K + 1, extra.clone())).await), vec![K]);
-        assert_eq!(numbers(&get_logs(&rig.wrapped, range(K - 1, K + 1, extra.clone())).await), vec![K]);
-        // Negative: header K+1 carries K's bloom; block K+1 has no log.
-        assert!(get_logs(&rig.wrapped, range(K + 1, K + 1, extra.clone())).await.is_empty());
-        // A log in K must not be reported for K-1 either.
-        assert!(get_logs(&rig.wrapped, range(K - 1, K - 1, extra.clone())).await.is_empty());
-        let mut filter = extra.clone();
-        filter.as_object_mut().unwrap().insert("blockHash".into(), json!(block_hash(K)));
-        assert_eq!(numbers(&get_logs(&rig.wrapped, filter).await), vec![K]);
-        let mut filter = extra.clone();
-        filter.as_object_mut().unwrap().insert("blockHash".into(), json!(block_hash(K + 1)));
-        assert!(get_logs(&rig.wrapped, filter).await.is_empty());
+        assert_eq!(numbers(&get_logs(&rig.wrapped, range(K, K, &extra)).await.unwrap()), vec![K]);
+        assert_eq!(numbers(&get_logs(&rig.wrapped, range(K, K + 1, &extra)).await.unwrap()), vec![K]);
+        assert_eq!(numbers(&get_logs(&rig.wrapped, range(K - 1, K + 1, &extra)).await.unwrap()), vec![K]);
+        // Negative: header K+1 carries K's bloom, block K+1 has no log; a
+        // log in K is not reported for K-1 either.
+        assert!(get_logs(&rig.wrapped, range(K + 1, K + 1, &extra)).await.unwrap().is_empty());
+        assert!(get_logs(&rig.wrapped, range(K - 1, K - 1, &extra)).await.unwrap().is_empty());
+        assert_eq!(numbers(&get_logs(&rig.wrapped, by_hash(K, &extra)).await.unwrap()), vec![K]);
+        assert!(get_logs(&rig.wrapped, by_hash(K + 1, &extra)).await.unwrap().is_empty());
     }
+    // A filter without address or topic matches every bloom: reth's.
+    assert_eq!(rig.wrapped.call::<_, Value>("eth_getLogs", [range(K, K, &json!({}))]).await.unwrap(), json!("reth"));
 }
 
 #[tokio::test]
 async fn head_block_without_its_carrier_is_read() {
     // Block 8 is the head: header 9, which would carry its bloom, is absent.
-    let rig = rig(chain());
+    let rig = rig(Chain::new(chain_logs(), 1));
     let head = rig.chain.head();
-    assert_eq!(numbers(&get_logs(&rig.wrapped, range(head, head, by_address())).await), vec![head]);
-    assert_eq!(numbers(&get_logs(&rig.wrapped, json!({ "address": A })).await), vec![head]);
-    assert_eq!(numbers(&get_logs(&rig.wrapped, json!({ "fromBlock": "earliest", "address": A })).await), vec![
-        K, 6, head
-    ]);
+    assert_eq!(numbers(&get_logs(&rig.wrapped, range(head, head, &by_address())).await.unwrap()), vec![head]);
+    assert_eq!(numbers(&get_logs(&rig.wrapped, by_address()).await.unwrap()), vec![head]);
+    assert_eq!(numbers(&get_logs(&rig.wrapped, by_hash(head, &by_address())).await.unwrap()), vec![head]);
+    let all = get_logs(&rig.wrapped, with(json!({ "fromBlock": "earliest" }), &by_address())).await.unwrap();
+    assert_eq!(numbers(&all), vec![K, 6, head]);
 }
 
 #[tokio::test]
-async fn matches_an_ungated_scan_everywhere() {
-    let rig = rig(chain());
+async fn reads_only_the_blocks_the_carrier_names() {
+    let rig = rig(Chain::new(chain_logs(), 1));
     let head = rig.chain.head();
-    let filters = [
+    rig.chain.take_reads();
+    get_logs(&rig.wrapped, range(0, head, &by_address())).await.unwrap();
+    // A's logs are in 3, 6 and the head 8 (no carrier): nothing else read.
+    assert_eq!(rig.chain.take_reads(), vec![K, 6, head]);
+    get_logs(&rig.wrapped, range(0, head - 1, &json!({ "address": Address::repeat_byte(0xcc) }))).await.unwrap();
+    assert!(rig.chain.take_reads().is_empty());
+}
+
+fn filters() -> Vec<Value> {
+    vec![
         json!({ "address": A }),
         json!({ "address": B }),
         json!({ "address": [A, B] }),
@@ -333,111 +331,175 @@ async fn matches_an_ungated_scan_everywhere() {
         json!({ "address": A, "topics": [T2] }),
         json!({ "address": B, "topics": [T1] }),
         json!({ "address": Address::repeat_byte(0xcc) }),
-        json!({}),
-    ];
-    let mut reth_missed = 0;
-    for extra in &filters {
-        let filter: Filter = serde_json::from_value(extra.clone()).unwrap();
+    ]
+}
+
+async fn agrees_with_the_scan(depth: u64) {
+    let rig = rig(Chain::new(chain_logs(), depth));
+    let head = rig.chain.head();
+    let mut gate_missed = 0;
+    for extra in filters() {
+        let filter = parsed(&extra);
         for from in 0..=head {
             for to in from..=head {
                 let expected = rig.chain.scan(from, to, &filter);
-                let got = get_logs(&rig.wrapped, range(from, to, extra.clone())).await;
-                assert_eq!(got, expected, "filter {extra} over [{from}, {to}]");
-                if get_logs(&rig.reth, range(from, to, extra.clone())).await != expected {
-                    reth_missed += 1;
+                let got = get_logs(&rig.wrapped, range(from, to, &extra)).await.unwrap();
+                assert_eq!(got, expected, "depth {depth}, filter {extra} over [{from}, {to}]");
+                if rig.chain.reth_gated(from, to, &filter) != expected {
+                    gate_missed += 1;
                 }
             }
-            let mut by_hash = extra.clone();
-            by_hash.as_object_mut().unwrap().insert("blockHash".into(), json!(block_hash(from)));
-            assert_eq!(get_logs(&rig.wrapped, by_hash).await, rig.chain.scan(from, from, &filter));
+            let got = get_logs(&rig.wrapped, by_hash(from, &extra)).await.unwrap();
+            assert_eq!(got, rig.chain.scan(from, from, &filter), "depth {depth}, filter {extra} at {from}");
         }
     }
-    assert!(reth_missed > 0, "the bare handlers must disagree with the scan");
+    assert!(gate_missed > 0, "the header gate must disagree with the scan");
+}
+
+#[tokio::test]
+async fn matches_an_ungated_scan_everywhere() {
+    agrees_with_the_scan(1).await;
 }
 
 #[tokio::test]
 async fn depth_two_gates_on_header_n_plus_two() {
-    let chain = Chain::new(chain().logs.clone(), 2);
-    let rig = rig(chain);
-    let head = rig.chain.head();
-    for extra in [by_address(), by_topic()] {
-        let filter: Filter = serde_json::from_value(extra.clone()).unwrap();
-        for from in 0..=head {
-            for to in from..=head {
-                assert_eq!(
-                    get_logs(&rig.wrapped, range(from, to, extra.clone())).await,
-                    rig.chain.scan(from, to, &filter)
-                );
-            }
-        }
+    agrees_with_the_scan(2).await;
+}
+
+/// Blocks 0..=4 with 25,000 transfer logs (EIP-7708) in block 2, one A
+/// log in 2 and one in 3.
+fn busy_chain() -> Arc<Chain> {
+    let mut busy: Vec<_> = (0..25_000).map(|_| log(F, &[TRANSFER])).collect();
+    busy.push(log(A, &[T1]));
+    Chain::new(vec![vec![], vec![], busy, vec![log(A, &[T2])], vec![]], 1)
+}
+
+#[tokio::test]
+async fn a_busy_block_does_not_trip_the_log_limit() {
+    let rig = rig(busy_chain());
+    // More non-matching logs in block 2 than max_logs_per_response.
+    for extra in [by_address(), json!({ "topics": [T1] })] {
+        let filter = parsed(&extra);
+        let got = get_logs(&rig.wrapped, range(0, 4, &extra)).await.unwrap();
+        assert_eq!(got, rig.chain.scan(0, 4, &filter), "{extra}");
+        assert!(!got.is_empty());
+        assert_eq!(get_logs(&rig.wrapped, by_hash(2, &extra)).await.unwrap(), rig.chain.scan(2, 2, &filter));
     }
+    // The matches themselves are limited as reth limits them.
+    let err = get_logs(&rig.wrapped, range(0, 4, &json!({ "address": F }))).await.unwrap_err();
+    assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+    assert_eq!(err.message(), "query exceeds max results 20000, retry with the range 0-1");
+    // A single block is never limited.
+    assert_eq!(get_logs(&rig.wrapped, range(2, 2, &json!({ "address": F }))).await.unwrap().len(), 25_000);
 }
 
 #[test]
-fn candidates_follow_the_carrier() {
-    let chain = chain();
-    let filter: Filter = serde_json::from_value(by_address()).unwrap();
-    let blooms = chain.blooms(0, chain.head()).unwrap();
-    // A's logs: 3, 6, 8 (the head, no carrier).
-    assert_eq!(candidate_runs(&filter, 0, chain.head(), 1, false, &blooms), vec![(3, 3), (6, 6), (8, 8)]);
-    // Gated chain: header N's own bloom counts too.
-    assert_eq!(candidate_runs(&filter, 0, chain.head(), 1, true, &blooms), vec![(3, 4), (6, 8)]);
+fn a_busy_block_is_not_read_when_its_carrier_says_no() {
+    let chain = busy_chain();
+    let logs = DeferredLogs::new(chain.clone(), 1, false, Limits::default());
+    assert!(logs.range_logs(&parsed(&json!({ "address": B })), 0, 3).unwrap().is_empty());
+    assert!(chain.take_reads().is_empty());
+}
+
+#[tokio::test]
+async fn range_errors_are_reths() {
+    let rig = rig_with(
+        Chain::new(chain_logs(), 1),
+        Limits { max_blocks_per_filter: Some(3), max_logs_per_response: Some(20_000) },
+    );
+    let err = get_logs(&rig.wrapped, range(0, 4, &by_address())).await.unwrap_err();
+    assert_eq!((err.code(), err.message()), (-32602, "query exceeds max block range 3"));
+    let err = get_logs(&rig.wrapped, range(5, 4, &by_address())).await.unwrap_err();
+    assert_eq!((err.code(), err.message()), (-32602, "invalid block range params"));
+    let err = get_logs(&rig.wrapped, range(5, 9, &by_address())).await.unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (-32602, "block range extends beyond current head block: requested 9, head 8")
+    );
 }
 
 #[tokio::test]
 async fn polled_filters_see_block_k() {
-    // Install before K is canonical, poll across it.
-    let rig = rig(chain());
+    let rig = rig(Chain::new(chain_logs(), 1));
+    // Install with K-1 at the head; reth's first poll reads from that block.
     rig.chain.head.store(K - 1, Ordering::SeqCst);
-    let mut ids = Vec::new();
-    for extra in [by_address(), by_topic()] {
-        let reth_id: Value = rig.reth.call("eth_newFilter", [extra.clone()]).await.unwrap();
-        let id: Value = rig.wrapped.call("eth_newFilter", [extra.clone()]).await.unwrap();
-        ids.push((extra, reth_id, id));
-    }
+    let address: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
+    let topic: Value = rig.wrapped.call("eth_newFilter", [by_topic()]).await.unwrap();
+    assert!(address.as_str().unwrap().starts_with("0x"));
+    let empty: Value = rig.wrapped.call("eth_getFilterChanges", [&address]).await.unwrap();
+    assert_eq!(empty, json!([]), "K-1 has no log");
+    let none_new: Value = rig.wrapped.call("eth_getFilterChanges", [&address]).await.unwrap();
+    assert_eq!(none_new, json!([]));
     rig.chain.head.store(K + 1, Ordering::SeqCst);
-    for (extra, reth_id, id) in &ids {
-        let reth: Value = rig.reth.call("eth_getFilterChanges", [reth_id]).await.unwrap();
-        assert_eq!(reth, json!([]), "the bare handler misses K ({extra})");
+    rig.chain.take_reads();
+    for id in [&address, &topic] {
         let changes: Value = rig.wrapped.call("eth_getFilterChanges", [id]).await.unwrap();
-        assert_eq!(numbers(changes.as_array().unwrap()), vec![K], "{extra}");
+        assert_eq!(numbers(changes.as_array().unwrap()), vec![K]);
         let again: Value = rig.wrapped.call("eth_getFilterChanges", [id]).await.unwrap();
         assert_eq!(again, json!([]));
     }
-    // Later blocks: 5 (B, T2), 6 (A T2, B T1); filter logs over the filter's range.
+    // Each poll read K (its carrier K+1 matches) and the head K+1, whose
+    // carrier is not canonical yet; nothing else.
+    assert_eq!(rig.chain.take_reads(), vec![K, K + 1, K, K + 1]);
     rig.chain.head.store(6, Ordering::SeqCst);
-    let (_, _, address_id) = &ids[0];
-    let changes: Value = rig.wrapped.call("eth_getFilterChanges", [address_id]).await.unwrap();
+    let changes: Value = rig.wrapped.call("eth_getFilterChanges", [&address]).await.unwrap();
     assert_eq!(numbers(changes.as_array().unwrap()), vec![6]);
-    let all: Value = rig.wrapped.call("eth_getFilterLogs", [address_id]).await.unwrap();
-    assert_eq!(numbers(all.as_array().unwrap()), vec![6], "latest..latest, head 6 without its carrier");
-    let ranged: Value = rig.wrapped.call("eth_newFilter", [range(0, 6, by_address())]).await.unwrap();
+    let latest: Value = rig.wrapped.call("eth_getFilterLogs", [&address]).await.unwrap();
+    assert_eq!(numbers(latest.as_array().unwrap()), vec![6], "latest..latest; head 6 without its carrier");
+    let ranged: Value = rig.wrapped.call("eth_newFilter", [range(0, 6, &by_address())]).await.unwrap();
     let all: Value = rig.wrapped.call("eth_getFilterLogs", [&ranged]).await.unwrap();
     assert_eq!(numbers(all.as_array().unwrap()), vec![K, 6]);
     let removed: Value = rig.wrapped.call("eth_uninstallFilter", [&ranged]).await.unwrap();
     assert_eq!(removed, json!(true));
-    assert!(rig.wrapped.call::<_, Value>("eth_getFilterLogs", [&ranged]).await.is_err());
+    let Err(MethodsError::JsonRpc(err)) = rig.wrapped.call::<_, Value>("eth_getFilterChanges", [&ranged]).await else {
+        panic!("an uninstalled filter must be gone")
+    };
+    assert_eq!((err.code(), err.message()), (-32000, "filter not found"));
+    // Filters without address or topic, and their ids, are reth's.
+    let reth_id: Value = rig.wrapped.call("eth_newFilter", [json!({})]).await.unwrap();
+    assert_eq!(reth_id, json!("0x1"));
+    let reth_changes: Value = rig.wrapped.call("eth_getFilterChanges", [&reth_id]).await.unwrap();
+    assert_eq!(reth_changes, json!("reth changes"));
+    let reth_removed: Value = rig.wrapped.call("eth_uninstallFilter", [&reth_id]).await.unwrap();
+    assert_eq!(reth_removed, json!(true));
 }
 
-async fn subscribed(methods: &Methods, filter: Value) -> Vec<u64> {
-    let mut sub = methods.subscribe_unbounded("eth_subscribe", Forwarded(Some(json!(["logs", filter])))).await.unwrap();
+#[tokio::test]
+async fn polled_filters_expire() {
+    let rig = rig(Chain::new(chain_logs(), 1));
+    let id: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
+    rig.logs.filters.lock().unwrap().values_mut().for_each(|kept| kept.polled -= FILTER_TTL);
+    assert!(rig.wrapped.call::<_, Value>("eth_getFilterChanges", [&id]).await.is_err());
+    assert!(rig.logs.filters.lock().unwrap().is_empty());
+}
+
+async fn next_logs(sub: &mut jsonrpsee::core::server::Subscription) -> Vec<(u64, bool)> {
     let mut seen = Vec::new();
-    while let Ok(Some(Ok((log, _)))) =
-        tokio::time::timeout(Duration::from_millis(200), sub.next::<Log>()).await
-    {
-        seen.push(log.block_number.unwrap());
+    while let Ok(Some(Ok((log, _)))) = tokio::time::timeout(Duration::from_millis(100), sub.next::<Log>()).await {
+        seen.push((log.block_number.unwrap(), log.removed));
     }
     seen
 }
 
 #[tokio::test]
-async fn subscriptions_see_block_k() {
-    let rig = rig(chain());
+async fn subscriptions_see_block_k_and_reorgs() {
+    let rig = rig(Chain::new(chain_logs(), 1));
     for extra in [by_address(), by_topic()] {
-        let filter: Filter = serde_json::from_value(extra.clone()).unwrap();
-        let expected = numbers(&rig.chain.scan(0, rig.chain.head(), &filter));
-        assert!(expected.contains(&K));
-        assert!(!subscribed(&rig.reth, extra.clone()).await.contains(&K), "the bare handler misses K");
-        assert_eq!(subscribed(&rig.wrapped, extra).await, expected);
+        let mut sub =
+            rig.wrapped.subscribe_unbounded("eth_subscribe", Forwarded(Some(json!(["logs", extra])))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        rig.chain.send(vec![], vec![K - 1]);
+        rig.chain.send(vec![], vec![K]);
+        // Block 5's only log is (B, T2): neither filter's.
+        rig.chain.send(vec![], vec![5]);
+        assert_eq!(next_logs(&mut sub).await, vec![(K, false)]);
+        // A reorg replaces K: its logs come back removed.
+        rig.chain.send(vec![K], vec![K + 1]);
+        assert_eq!(next_logs(&mut sub).await, vec![(K, true)]);
     }
+    // Other subscriptions are reth's.
+    let mut heads =
+        rig.wrapped.subscribe_unbounded("eth_subscribe", Forwarded(Some(json!(["newHeads"])))).await.unwrap();
+    let (head, _) = tokio::time::timeout(Duration::from_secs(1), heads.next::<Value>()).await.unwrap().unwrap().unwrap();
+    assert_eq!(head, json!("reth head"));
 }

@@ -994,3 +994,45 @@ fn the_consensus_anchor_is_the_bundles_commit_qc_byte_for_byte() {
     assert!(!consensus.join("cp1-anchor-qc.bin.tmp").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A bundle-started node serves its pivot as `safe` and `finalized` from the
+/// first start (mixed round mxb3: they read genesis for minutes). A snapshot
+/// init without a bundle stores neither tag, as before; with the pivot
+/// stored, reth restores both at start.
+#[test]
+fn a_bundle_pivot_is_restored_as_safe_and_finalized() {
+    use reth_provider::{providers::BlockchainProvider, ChainStateBlockReader};
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    let dump = format!(
+        "{}{}\n{}\n",
+        root_line(header.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    run_init(&scratch).expect("init");
+    let pivot = (header.number, n42_header::N42Header::from(header).hash_slow());
+
+    let args = init_args(&scratch, Some("qmdb"));
+    let Environment { provider_factory, .. } =
+        args.env.init::<N42Node>(AccessRights::RW, reth_tasks::Runtime::test()).unwrap();
+    {
+        let provider = provider_factory.provider().unwrap();
+        assert_eq!(provider.last_finalized_block_number().unwrap(), None, "a non-bundle init stores no finalized block");
+        assert_eq!(provider.last_safe_block_number().unwrap(), None, "a non-bundle init stores no safe block");
+    }
+
+    // What `init --bundle` writes beside the head.
+    let provider_rw = provider_factory.database_provider_rw().unwrap();
+    save_certified_pivot(&provider_rw, pivot.0).unwrap();
+    provider_rw.commit().unwrap();
+
+    let blockchain = BlockchainProvider::new(provider_factory.clone()).unwrap();
+    let state = blockchain.canonical_in_memory_state();
+    let safe = state.get_safe_header().map(|h| (h.number, h.hash()));
+    let finalized = state.get_finalized_header().map(|h| (h.number, h.hash()));
+    assert_eq!((safe, finalized), (Some(pivot), Some(pivot)), "safe = finalized = the pivot at start");
+}

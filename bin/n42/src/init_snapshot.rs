@@ -50,7 +50,7 @@ use reth_db_api::{
 };
 use reth_primitives_traits::{Account, Bytecode, SealedHeader, StorageEntry};
 use reth_provider::{
-    providers::StaticFileWriter as _, BlockHashReader, BlockNumReader, DBProvider,
+    providers::StaticFileWriter as _, BlockHashReader, BlockNumReader, ChainStateBlockWriter, DBProvider,
     DatabaseProviderFactory, HeaderProvider, RocksDBProviderFactory, StaticFileProviderFactory,
     StorageSettingsCache,
 };
@@ -341,6 +341,12 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
                 setup_with_ancestors(&provider_rw, SealedHeader::new(header, hash), &ancestors)?;
             }
             provider_factory.static_file_provider().commit()?;
+            // CP1: a bundle's pivot is committed and its execution certified
+            // by the anchor CommitQC on a successor; it is this datadir's
+            // whole chain, so it is safe and finalized from the first start.
+            if args.bundle.is_some() {
+                save_certified_pivot(&provider_rw, number)?;
+            }
         }
         provider_rw.commit()?;
     }
@@ -405,6 +411,18 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         write_consensus_anchor(bytes, consensus)?;
     }
     println!("QMDB forest restored at block {number}; the node can start");
+    Ok(())
+}
+
+/// Stores `pivot` as the execution layer's safe and finalized block, which
+/// reth restores at start (`BlockchainProvider::with_latest`): without it a
+/// bundle-started node serves the `safe` and `finalized` tags as genesis
+/// until the first block certified after the start. Later forkchoices only
+/// move them up: every block the driver certifies or finalizes after the
+/// start is above the pivot, and a forkchoice with zero tags leaves them.
+fn save_certified_pivot<P: ChainStateBlockWriter>(provider_rw: &P, pivot: u64) -> eyre::Result<()> {
+    provider_rw.save_safe_block_number(pivot)?;
+    provider_rw.save_finalized_block_number(pivot)?;
     Ok(())
 }
 

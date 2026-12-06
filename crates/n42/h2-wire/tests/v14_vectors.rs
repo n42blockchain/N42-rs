@@ -29,7 +29,7 @@ fn check_id(refusal: &Refusal) -> &'static str {
         Refusal::NotAMember => "non_member",
         Refusal::SignatureEncoding | Refusal::Signature => "signature",
         Refusal::UnknownKind(_) => "unknown_kind",
-        Refusal::Kind1ChangesHash | Refusal::Kind4ChangesHash => "changes_hash",
+        Refusal::Kind1ChangesHash | Refusal::Kind4ChangesHash | Refusal::V4ChangesHash(_) => "changes_hash",
         Refusal::CertEncoding(_) => "cert_encoding",
         Refusal::QcAggregate => "qc_aggregate",
         Refusal::TcAggregate => "tc_aggregate",
@@ -79,6 +79,7 @@ fn every_refusal() -> Vec<Refusal> {
         Refusal::UnknownKind(5),
         Refusal::Kind1ChangesHash,
         Refusal::Kind4ChangesHash,
+        Refusal::V4ChangesHash(2),
         Refusal::CertEncoding(String::new()),
         Refusal::QcAggregate,
         Refusal::TcAggregate,
@@ -245,7 +246,7 @@ fn every_view_report_entry_matches_outcome_and_check() {
         refusals += 1;
         sets += usize::from(allowed.len() > 1);
     }
-    assert_eq!((accepts, refusals, sets), (12, 31, 4), "entry counts");
+    assert_eq!((accepts, refusals, sets), (12, 32, 4), "entry counts");
 }
 
 /// Every refuse entry anywhere in the file has a `check`, every id used is
@@ -295,5 +296,5 @@ fn every_check_id_is_in_the_spec_table() {
             _ => {}
         }
     }
-    assert_eq!(refusals, 31, "refuse entries in the file");
+    assert_eq!(refusals, 32, "refuse entries in the file");
 }

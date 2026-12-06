@@ -306,9 +306,14 @@ fn main() {
     );
 
     // Kind 2: a CommitQC with a non-zero changes_hash. H2-v4 signs the
-    // Commit domain over zero only, so it is refused (`qc_aggregate`; n42-b2's
-    // ruling, option A, 2026-12-05).
+    // Commit domain over zero only, so it is refused before any pairing
+    // (`changes_hash`; n42-b2's ruling, option A, 2026-12-05).
     let changes = keccak256(b"n42-v14-vector-changes-40");
+    // Kind 3: accept_tc's TC (a Vote-domain HighQC, which would verify)
+    // carried with a non-zero changes_hash. H2-v4 refuses a non-zero
+    // changes_hash on kind 3 whatever the HighQC's domain, before any
+    // pairing (`changes_hash`; gov5's input, 2026-12-05).
+    let tc_vote_high_changes = Report::signed(&keys, 1, nonce, 1, v_m, KIND_TC, changes, tc40_ssz.clone());
     let commit40 = encode_h2_qc(&qc_in(
         &keys,
         Domain::Commit(changes),
@@ -651,6 +656,7 @@ fn main() {
             "refuse_swapped_cert": report_json(&keys, &swapped, nonce, body_cap),
             "refuse_low_qc": report_json(&keys, &low_qc, nonce, body_cap),
             "accept_tc": report_json(&keys, &accept_tc, nonce, body_cap),
+            "refuse_tc_vote_high_qc_nonzero_changes_hash_v4": report_json(&keys, &tc_vote_high_changes, nonce, body_cap),
             "refuse_tc_relabelled_as_qc": report_json(&keys, &tc_relabelled, nonce, body_cap),
             "refuse_low_tc": report_json(&keys, &low_tc, nonce, body_cap),
             "accept_genesis_qc": report_json(&keys, &genesis_reply, nonce, body_cap),

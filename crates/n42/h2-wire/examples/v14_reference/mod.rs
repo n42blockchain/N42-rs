@@ -672,6 +672,10 @@ pub enum Refusal {
     Kind1ChangesHash,
     /// Kind 4 with a non-zero changes_hash (`changes_hash`).
     Kind4ChangesHash,
+    /// H2-v4: kind 2 or 3 with a non-zero changes_hash (`changes_hash`;
+    /// n42-b2's ruling, option A, 2026-12-05): v4 signs the Commit domain
+    /// over zero only. Refused before any pairing.
+    V4ChangesHash(u8),
     /// A QC or TC that fails the strict decode or the re-encode compare
     /// (`cert_encoding`); the text is the codec's.
     CertEncoding(String),
@@ -704,7 +708,7 @@ impl Refusal {
             Self::NotAMember => "non_member",
             Self::SignatureEncoding | Self::Signature => "signature",
             Self::UnknownKind(_) => "unknown_kind",
-            Self::Kind1ChangesHash | Self::Kind4ChangesHash => "changes_hash",
+            Self::Kind1ChangesHash | Self::Kind4ChangesHash | Self::V4ChangesHash(_) => "changes_hash",
             Self::CertEncoding(_) => "cert_encoding",
             Self::QcAggregate => "qc_aggregate",
             Self::TcAggregate => "tc_aggregate",
@@ -729,6 +733,7 @@ impl std::fmt::Display for Refusal {
             Self::UnknownKind(k) => write!(f, "cert_kind {k}"),
             Self::Kind1ChangesHash => f.write_str("changes_hash must be zero for kind 1"),
             Self::Kind4ChangesHash => f.write_str("changes_hash must be zero for kind 4"),
+            Self::V4ChangesHash(kind) => write!(f, "changes_hash must be zero for kind {kind} on H2-v4"),
             Self::CertEncoding(text) => f.write_str(text),
             Self::QcAggregate => f.write_str("certificate does not verify"),
             Self::TcAggregate => f.write_str("TC aggregate"),
@@ -863,10 +868,7 @@ fn decode_qc_cert(cert: &[u8]) -> Result<H2QuorumCertificate, Refusal> {
 }
 
 /// Kinds 1-2: the genesis QC (kind 1 only), else the aggregate in the kind's
-/// domain. H2-v4 signs the Commit domain over the zero changes_hash only
-/// (gov5 interop_v4.go), so a kind 2 carrying any other is refused here
-/// (`qc_aggregate`), as on every path that verifies a Commit-domain
-/// certificate (n42-b2's ruling, option A, 2026-12-05).
+/// domain.
 fn qc_cert_verifies(
     keys: &[BlsSecretKey],
     kind: u8,
@@ -878,8 +880,7 @@ fn qc_cert_verifies(
     } else if kind == KIND_QC_VOTE {
         verify_qc(keys, q)
     } else {
-        changes_hash == B256::ZERO
-            && aggregate_ok(
+        aggregate_ok(
             keys,
             &qc_message(Domain::Commit(changes_hash), q.view, q.block_hash),
             &q.aggregate_signature,
@@ -897,11 +898,8 @@ fn tc_aggregate_ok(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> bool {
     )
 }
 
-/// A kind-3 HighQC: below the TC and admissible in some domain. On H2-v4 a
-/// non-zero changes_hash is refused (`tc_high_qc`), whatever the HighQC's
-/// domain: see [`qc_cert_verifies`].
 fn tc_high_qc_ok(keys: &[BlsSecretKey], t: &H2TimeoutCertificate, changes_hash: B256) -> bool {
-    changes_hash == B256::ZERO && t.high_qc.view < t.view && verify_embedded_qc(keys, &t.high_qc, changes_hash)
+    t.high_qc.view < t.view && verify_embedded_qc(keys, &t.high_qc, changes_hash)
 }
 
 fn signature_ok(keys: &[BlsSecretKey], r: &Report, nonce: B256) -> Result<(), Refusal> {
@@ -938,6 +936,9 @@ pub fn check_report(
             if r.kind == KIND_QC_VOTE && r.changes_hash != B256::ZERO {
                 return Err(Refusal::Kind1ChangesHash);
             }
+            if r.kind == KIND_QC_COMMIT && r.changes_hash != B256::ZERO {
+                return Err(Refusal::V4ChangesHash(KIND_QC_COMMIT));
+            }
             if !qc_cert_verifies(keys, r.kind, r.changes_hash, &q) {
                 return Err(Refusal::QcAggregate);
             }
@@ -945,6 +946,9 @@ pub fn check_report(
         }
         KIND_TC => {
             let t = decode_tc(keys, &r.cert).map_err(Refusal::CertEncoding)?;
+            if r.changes_hash != B256::ZERO {
+                return Err(Refusal::V4ChangesHash(KIND_TC));
+            }
             if !tc_aggregate_ok(keys, &t) {
                 return Err(Refusal::TcAggregate);
             }
@@ -1089,9 +1093,15 @@ pub fn failing_checks(
             if r.kind == KIND_QC_VOTE && r.changes_hash != B256::ZERO {
                 ids.insert("changes_hash");
             }
+            // H2-v4: a kind 2 with a non-zero changes_hash is refused before
+            // any pairing, so its aggregate is never checked.
+            let v4_refused = r.kind == KIND_QC_COMMIT && r.changes_hash != B256::ZERO;
+            if v4_refused {
+                ids.insert("changes_hash");
+            }
             match decode_qc_cert(&r.cert) {
                 Ok(q) => {
-                    if !qc_cert_verifies(keys, r.kind, r.changes_hash, &q) {
+                    if !v4_refused && !qc_cert_verifies(keys, r.kind, r.changes_hash, &q) {
                         ids.insert("qc_aggregate");
                     }
                     Some(enter(r.kind, q.view, rules))
@@ -1104,11 +1114,16 @@ pub fn failing_checks(
         }
         KIND_TC => match decode_tc(keys, &r.cert) {
             Ok(t) => {
-                if !tc_aggregate_ok(keys, &t) {
-                    ids.insert("tc_aggregate");
-                }
-                if !tc_high_qc_ok(keys, &t, r.changes_hash) {
-                    ids.insert("tc_high_qc");
+                // H2-v4: a non-zero changes_hash is refused before any pairing.
+                if r.changes_hash != B256::ZERO {
+                    ids.insert("changes_hash");
+                } else {
+                    if !tc_aggregate_ok(keys, &t) {
+                        ids.insert("tc_aggregate");
+                    }
+                    if !tc_high_qc_ok(keys, &t, r.changes_hash) {
+                        ids.insert("tc_high_qc");
+                    }
                 }
                 Some(enter(KIND_TC, t.view, rules))
             }

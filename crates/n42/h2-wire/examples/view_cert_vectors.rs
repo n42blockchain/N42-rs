@@ -116,12 +116,13 @@ fn response(keys: &[BlsSecretKey], note: &str, cert: &ViewReportCert, changes_ha
     })
 }
 
-/// [`response`] with the v4 profile's verification: a Commit domain over a
-/// non-zero changes hash never verifies.
+/// [`response`] under the H2-v4 rule (n42-b2's ruling, option A): a kind 2
+/// or 3 carrying a non-zero changes_hash is refused with `changes_hash`
+/// before any pairing.
 fn response_v4(keys: &[BlsSecretKey], note: &str, cert: &ViewReportCert, changes_hash: B256) -> Value {
     let mut out = response(keys, note, cert, changes_hash);
     if changes_hash != B256::ZERO {
-        out["result"] = json!({"decode": true, "verify": false, "check": "cert_signature"});
+        out["result"] = json!({"decode": true, "verify": false, "check": "changes_hash"});
     }
     out
 }
@@ -214,11 +215,15 @@ fn main() {
     );
     responses.insert(
         "verify_fail_commit_qc_wrong_changes_hash".into(),
-        response(&keys, "Commit QC(40) signed over zero, carried with a changes_hash it was not signed over", &ViewReportCert::CommitQc(commit40.clone()), changes),
+        response_v4(&keys, "Commit QC(40) signed over zero, carried with a non-zero changes_hash: refused before any pairing", &ViewReportCert::CommitQc(commit40.clone()), changes),
     );
     responses.insert(
         "verify_fail_commit_qc_nonzero_changes_hash".into(),
-        response_v4(&keys, "Commit QC(40) signed over a non-zero changes_hash and carried with it: the v4 profile signs the Commit domain over zero only, so it is refused, as by gossip", &ViewReportCert::CommitQc(commit40_changes), changes),
+        response_v4(&keys, "Commit QC(40) signed over a non-zero changes_hash and carried with it: the v4 profile signs the Commit domain over zero only, so it is refused before any pairing, as on every v4 Commit-domain path", &ViewReportCert::CommitQc(commit40_changes), changes),
+    );
+    responses.insert(
+        "verify_fail_tc_vote_high_qc_nonzero_changes_hash".into(),
+        response_v4(&keys, "TC(200) whose HighQC(199) is Vote-domain (it would verify), carried with a non-zero changes_hash: H2-v4 refuses a non-zero changes_hash on kind 3 whatever the HighQC's domain, before any pairing", &ViewReportCert::Tc(tc200.clone()), changes),
     );
     responses.insert(
         "verify_fail_commit_qc_as_kind1".into(),
@@ -323,7 +328,7 @@ fn main() {
             "tc_bytes_4096": VIEW_REPORT_MAX_TC,
         },
         "framing": "request: varint(8) ‖ snappy-framed(body). response: 0x00 ‖ varint(len) ‖ snappy-framed(body), or 0x03 RESOURCE_UNAVAILABLE. The declared length is capped before decompression and the decoded length must equal it. `body` is the byte-exact contract; a response `wire` is this encoder's framing and informative (snappy compression is not canonical across implementations); a request `wire` is one uncompressed chunk and the same everywhere.",
-        "result_fields": "decode: the body passes the layout and certificate-encoding checks (check ids as the V14-1 vectors: over_cap, body_length, unknown_kind, changes_hash, cert_encoding); verify: the certificate's signatures verify as the same certificate received by gossip (cert_signature: one misbehaviour of the sender); enter: the view the certificate lets the asker enter under `rules`",
+        "result_fields": "decode: the body passes the layout and certificate-encoding checks (check ids as the V14-1 vectors: over_cap, body_length, unknown_kind, changes_hash, cert_encoding); verify: the certificate verifies as the same certificate received by gossip (changes_hash: kind 2 or 3 with a non-zero changes_hash on H2-v4, refused before any pairing; cert_signature: a signature fails; either is one misbehaviour of the sender); enter: the view the certificate lets the asker enter under `rules`",
         "commit_domain": "the H2-v4 profile signs the Commit domain over the zero changes_hash (gov5 interop_v4.go); a kind-2 QC, or a kind-3 Commit-domain HighQC, verifies over zero, as the same certificate does by gossip",
         "requests": requests,
         "responses": responses,

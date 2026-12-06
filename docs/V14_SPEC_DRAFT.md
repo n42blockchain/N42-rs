@@ -173,11 +173,11 @@ Check ids (one per refusal path; each is also given where its check is defined):
 | `non_member` | check 2 | m is not a member of the set, or is this node |
 | `signature` | check 3 | m's signature (or its encoding) does not verify over the preimage with this round's nonce |
 | `unknown_kind` | check 4 | cert_kind is not 1-4 |
-| `changes_hash` | check 4 (kinds 1 and 4) | kind 1 or kind 4 carries a non-zero changes_hash |
+| `changes_hash` | check 4 (kinds 1-4) | kind 1 or kind 4 carries a non-zero changes_hash; on H2-v4 also kind 2 or 3 (n42-b2 option A), checked before any pairing |
 | `cert_encoding` | check 4, canonical encoding and strict decode (kinds 1-3) | the QC or TC does not decode strictly or does not re-encode to the same bytes (padding bit, trailing byte, wrong lengths) |
-| `qc_aggregate` | check 4 (kinds 1-2) | kind 1: not the genesis QC and the aggregate fails in the Vote domain; kind 2: the aggregate fails in the Commit domain with the carried changes_hash, or view 0, or (H2-v4) the carried changes_hash is non-zero |
+| `qc_aggregate` | check 4 (kinds 1-2) | kind 1: not the genesis QC and the aggregate fails in the Vote domain; kind 2: the aggregate fails in the Commit domain with the carried changes_hash, or view 0 |
 | `tc_aggregate` | check 4 (kind 3) | the TC aggregate fails over `base(4, tc.view)` |
-| `tc_high_qc` | check 4 (kind 3) | `high_qc.view ≥ tc.view`, which includes every TC of view 0 (its HighQC cannot be below 0), or the HighQC is not admissible as an embedded QC, or (H2-v4) the carried changes_hash is non-zero |
+| `tc_high_qc` | check 4 (kind 3) | `high_qc.view ≥ tc.view`, which includes every TC of view 0 (its HighQC cannot be below 0), or the HighQC is not admissible as an embedded QC |
 | `jc_length` | JC encoding | the JC ends inside its layout, or bytes follow the aggregate |
 | `jc_no_group` | JC encoding | g = 0 |
 | `jc_empty_group` | JC encoding | a group with count 0 |
@@ -321,10 +321,13 @@ if all hold:
      `min(view_i) − 1`;
    - **on H2-v4 (Profile 1), a non-zero changes_hash is refused for kinds 2 and 3** (n42-b2's ruling, option A,
      2026-12-05): H2-v4 signs the Commit domain over the zero changes_hash only (gov5 `interop_v4.go`), so a
-     carried non-zero hash names a domain no v4 certificate is signed in, and the certificate fails in its kind's
-     domain: `qc_aggregate` for kind 2, `tc_high_qc` for kind 3. It is the same rule, through the same
-     verification, as for every other path that verifies a Commit-domain certificate (gossip, headers, the
-     Decide envelope, `/rpc/view_cert/1`);
+     carried non-zero hash names a domain no v4 certificate is signed in. It is refused with `changes_hash`, after
+     the certificate decodes and before any pairing, the id kinds 1 and 4 use for a non-zero hash. For kind 3 this
+     holds whatever the HighQC's domain: a Vote-domain HighQC never reads the hash, and is refused with a non-zero
+     one all the same (vector `refuse_tc_vote_high_qc_nonzero_changes_hash_v4`). The rule is H2-v4's (gov5's
+     profiles); a profile that signs validator changes keeps the carried hash. It is the same
+     rule, through the same verification, as on every other path that verifies a Commit-domain certificate
+     (gossip, headers, the Decide envelope, `/rpc/view_cert/1`);
 5. `enter(cert) >= v_m` (`bound`), under the genesis's `leaderTenure` and `epochLength`. At tenure 1 this is the schema-3
    check `cert.view + 1 >= v_m` for every kind (a QC and a TC of view c both enter c + 1); at tenure > 1 a TC of
    view t enters `VAT(t)`, which can be up to t + tenure. For a JC it reads `min(view_i) >= v_m`, unchanged.
@@ -679,14 +682,15 @@ refusal, its check id (`result.check`, schema 5; "What must match").
 | `refuse_swapped_cert` | `accept_qc` with its cert replaced by a genuine QC at view 39 ({0,1,3}), m's original signature | refuse: signature (check `["bound", "signature"]`) |
 | `refuse_low_qc` | m = 2 signs a reply carrying the view-39 QC, v_m 41 | refuse: bound 39 + 1 < 41 (check `bound`) |
 | `accept_tc` | m = 1, v_m 41, kind 3, TC view 40 ({0,2,3}) with HighQC = the view-39 QC; body 416 bytes | accept, 40 |
+| `refuse_tc_vote_high_qc_nonzero_changes_hash_v4` | `accept_tc`'s TC (Vote-domain HighQC, which would verify) carried with changes_hash `keccak256("n42-v14-vector-changes-40")` (signed by m) | refuse: H2-v4 refuses a non-zero changes_hash on kind 3 whatever the HighQC's domain, before any pairing (check `changes_hash`; added on gov5's input, 2026-12-05) |
 | `refuse_tc_relabelled_as_qc` | `accept_tc` with cert_kind changed to 1 | refuse: signature (kind is signed) (check `["cert_encoding", "signature"]`) |
 | `refuse_low_tc` | genuine TC view 39 (HighQC 38) under v_m 41 | refuse: bound (check `bound`) |
 | `refuse_tc_view_0` | m = 3, v_m 1, kind 3, a genuine TC of view 0 ({1,2,3} over `base(4, 0)`) whose HighQC is the genesis QC (n42-90, 2026-12-01) | refuse: `TC HighQC` (check `tc_high_qc`; gov5, n42-26 and n42-rs all fire this check) |
 | `accept_genesis_qc` | m = 0, v_m 0, kind 1, the genesis QC (52 bytes); body 198 bytes | accept, 0 |
 | `refuse_genesis_qc_v_m_2` | the same with v_m 2 | refuse: bound 0 + 1 < 2 (check `bound`) |
 | `accept_tc_with_genesis_high_qc` | m = 3, v_m 4, TC view 3 ({1,2,3}) whose HighQC is the genesis QC | accept, 3 |
-| `refuse_commit_qc_nonzero_changes_hash_v4` | m = 3, kind 2, Commit-domain QC view 40 signed and carried with changes_hash `keccak256("n42-v14-vector-changes-40")` (bytes unchanged; was `accept_commit_qc_with_changes_hash`, accept 40, until n42-b2's ruling of 2026-12-05) | refuse: H2-v4 signs the Commit domain over zero only (check `qc_aggregate`) |
-| `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse: certificate (check `qc_aggregate`) |
+| `refuse_commit_qc_nonzero_changes_hash_v4` | m = 3, kind 2, Commit-domain QC view 40 signed and carried with changes_hash `keccak256("n42-v14-vector-changes-40")` (bytes unchanged; was `accept_commit_qc_with_changes_hash`, accept 40, until n42-b2's ruling of 2026-12-05) | refuse: H2-v4 signs the Commit domain over zero only (check `changes_hash`) |
+| `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse (check `changes_hash`; `qc_aggregate` until n42-b2's ruling of 2026-12-05: the carried hash is non-zero, which H2-v4 refuses before any pairing) |
 | `refuse_kind1_nonzero_changes_hash` | kind 1 with a non-zero changes_hash | refuse (check `changes_hash`) |
 | `refuse_unknown_kind` | cert_kind 4 carrying `accept_qc`'s QC (bytes unchanged since schema 1) | refuse; since the JC amendment at the JC decode (schema 3: `JC: empty group`), before it as an unknown kind (check `["jc_duplicate", "jc_empty_group", "jc_length", "jc_non_member", "jc_signer_order"]`) |
 | `refuse_unknown_kind_5` | cert_kind 5 | refuse: unknown kind (check `unknown_kind`) |

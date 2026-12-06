@@ -403,9 +403,9 @@
       "cert_kind": 2,
       "cert_view": 40,
       "changes_hash": "0x005709d1301535474e5fe347eae5c91e1a93d7dfc0cb5dc1156b2551157d1593",
-      "note": "Commit QC(40) signed over a non-zero changes_hash and carried with it: the v4 profile signs the Commit domain over zero only, so it is refused, as by gossip",
+      "note": "Commit QC(40) signed over a non-zero changes_hash and carried with it: the v4 profile signs the Commit domain over zero only, so it is refused before any pairing, as on every v4 Commit-domain path",
       "result": {
-        "check": "cert_signature",
+        "check": "changes_hash",
         "decode": true,
         "verify": false
       },
@@ -417,9 +417,9 @@
       "cert_kind": 2,
       "cert_view": 40,
       "changes_hash": "0x005709d1301535474e5fe347eae5c91e1a93d7dfc0cb5dc1156b2551157d1593",
-      "note": "Commit QC(40) signed over zero, carried with a changes_hash it was not signed over",
+      "note": "Commit QC(40) signed over zero, carried with a non-zero changes_hash: refused before any pairing",
       "result": {
-        "check": "cert_signature",
+        "check": "changes_hash",
         "decode": true,
         "verify": false
       },
@@ -439,6 +439,20 @@
       },
       "wire": "0x00b302ff060000734e61507059013701007c23d87e0300000000000000000000000000000000000000000000000000000000000000000e010000c80000000000000060000000b0e71afa395b4dc2326336a821f5d5da54edb08bb2dfa0350c35365ef14ae11c2522eeb5d3d0f0ce06df3a6ede7342d708a2564655dc695736dc396fe394ca228b100f748b50c215a89393f56f55b04ee08b690862b73e4e3c6c1b09123c058c0300000004000b97000000c700000000000000200000002baf450081e06666eb33f5072b82b045eb48b7bf4bb3e35fcc649afc1116c52e6000000099d4eeaf60d3b604a1843912b7489952c18e6763f8c789b4ac2f9a651316354d055f85d0f58e3404dbe07a95482b0d6705ef6007dca6fa5d254b1c7847c183daf3865a4a82c10a60f3118c2bb93ae8e54ca1059dc6327664c58292f77d4d367e0300000004000e"
     },
+    "verify_fail_tc_vote_high_qc_nonzero_changes_hash": {
+      "body": "0x03005709d1301535474e5fe347eae5c91e1a93d7dfc0cb5dc1156b2551157d15930e010000c800000000000000600000008f4c085d05bea7794533fa0cea8dbb2a6703835124522079cdca24532d8c090ea6a3671c52dbf12488ae23026a89d4540af3ca7c9c5809c8e28b0d7544f39a4dcdfb0b187edd7e8de54aba09caf0b819d8a2a72dc3d36daad9839c632c48bc530300000004000b97000000c700000000000000200000002baf450081e06666eb33f5072b82b045eb48b7bf4bb3e35fcc649afc1116c52e6000000099d4eeaf60d3b604a1843912b7489952c18e6763f8c789b4ac2f9a651316354d055f85d0f58e3404dbe07a95482b0d6705ef6007dca6fa5d254b1c7847c183daf3865a4a82c10a60f3118c2bb93ae8e54ca1059dc6327664c58292f77d4d367e0300000004000e",
+      "cert": "0xc800000000000000600000008f4c085d05bea7794533fa0cea8dbb2a6703835124522079cdca24532d8c090ea6a3671c52dbf12488ae23026a89d4540af3ca7c9c5809c8e28b0d7544f39a4dcdfb0b187edd7e8de54aba09caf0b819d8a2a72dc3d36daad9839c632c48bc530300000004000b97000000c700000000000000200000002baf450081e06666eb33f5072b82b045eb48b7bf4bb3e35fcc649afc1116c52e6000000099d4eeaf60d3b604a1843912b7489952c18e6763f8c789b4ac2f9a651316354d055f85d0f58e3404dbe07a95482b0d6705ef6007dca6fa5d254b1c7847c183daf3865a4a82c10a60f3118c2bb93ae8e54ca1059dc6327664c58292f77d4d367e0300000004000e",
+      "cert_kind": 3,
+      "cert_view": 200,
+      "changes_hash": "0x005709d1301535474e5fe347eae5c91e1a93d7dfc0cb5dc1156b2551157d1593",
+      "note": "TC(200) whose HighQC(199) is Vote-domain (it would verify), carried with a non-zero changes_hash: H2-v4 refuses a non-zero changes_hash on kind 3 whatever the HighQC's domain, before any pairing",
+      "result": {
+        "check": "changes_hash",
+        "decode": true,
+        "verify": false
+      },
+      "wire": "0x00b302ff060000734e6150705901370100268e19b303005709d1301535474e5fe347eae5c91e1a93d7dfc0cb5dc1156b2551157d15930e010000c800000000000000600000008f4c085d05bea7794533fa0cea8dbb2a6703835124522079cdca24532d8c090ea6a3671c52dbf12488ae23026a89d4540af3ca7c9c5809c8e28b0d7544f39a4dcdfb0b187edd7e8de54aba09caf0b819d8a2a72dc3d36daad9839c632c48bc530300000004000b97000000c700000000000000200000002baf450081e06666eb33f5072b82b045eb48b7bf4bb3e35fcc649afc1116c52e6000000099d4eeaf60d3b604a1843912b7489952c18e6763f8c789b4ac2f9a651316354d055f85d0f58e3404dbe07a95482b0d6705ef6007dca6fa5d254b1c7847c183daf3865a4a82c10a60f3118c2bb93ae8e54ca1059dc6327664c58292f77d4d367e0300000004000e"
+    },
     "wire_over_cap_declaration": {
       "note": "SUCCESS with a declared length of 1,330: refused on the varint, before anything is decompressed",
       "result": {
@@ -448,7 +462,7 @@
       "wire": "0x00b20a"
     }
   },
-  "result_fields": "decode: the body passes the layout and certificate-encoding checks (check ids as the V14-1 vectors: over_cap, body_length, unknown_kind, changes_hash, cert_encoding); verify: the certificate's signatures verify as the same certificate received by gossip (cert_signature: one misbehaviour of the sender); enter: the view the certificate lets the asker enter under `rules`",
+  "result_fields": "decode: the body passes the layout and certificate-encoding checks (check ids as the V14-1 vectors: over_cap, body_length, unknown_kind, changes_hash, cert_encoding); verify: the certificate verifies as the same certificate received by gossip (changes_hash: kind 2 or 3 with a non-zero changes_hash on H2-v4, refused before any pairing; cert_signature: a signature fails; either is one misbehaviour of the sender); enter: the view the certificate lets the asker enter under `rules`",
   "rule": "docs/spec/VIEW_CERT_V1.md (draft 3, sha256 b7efd0e39c7532a05dd6a91bee5e76fb6d332f41b34ef857bad2cbf59aa81989)",
   "rules": {
     "epoch_length": 200,

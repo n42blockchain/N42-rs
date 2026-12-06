@@ -25,6 +25,35 @@ use tokio::time::{Instant, Sleep};
 ///
 /// Ensures liveness: if the current leader is faulty or the network is slow,
 /// validators will eventually time out and trigger a view change.
+/// AM45: Profile 1's effective pacemaker timers from the genesis's
+/// `baseTimeoutMs`, `maxTimeoutMs` and `blockIntervalMs`, all in ms:
+/// `base_eff = max(base, ceil(3 * I / 2))` and
+/// `max_eff = max(max, 5 * base_eff)`. Both products are exact in u128 and
+/// saturate to `u64::MAX`; `I = 0` keeps `base`. The genesis, its AM39
+/// digest and its hash keep the raw values; only the timers read these
+/// (vectors: `testdata/profile1/AM45`, gov5's
+/// `params.Profile1EffectiveTimeoutsMs`).
+pub const fn profile1_effective_timeouts_ms(base_ms: u64, max_ms: u64, interval_ms: u64) -> (u64, u64) {
+    const fn saturate(x: u128) -> u64 {
+        if x > u64::MAX as u128 { u64::MAX } else { x as u64 }
+    }
+    let slot_floor = saturate((3 * interval_ms as u128).div_ceil(2));
+    let base_eff = if base_ms > slot_floor { base_ms } else { slot_floor };
+    let max_floor = saturate(5 * base_eff as u128);
+    let max_eff = if max_ms > max_floor { max_ms } else { max_floor };
+    (base_eff, max_eff)
+}
+
+/// AM45 item 5: the one start line every client logs on a Profile-1 chain,
+/// byte for byte: the genesis values, then the effective ones.
+pub fn profile1_timer_line(interval_ms: u64, base_ms: u64, max_ms: u64) -> String {
+    let (base_eff, max_eff) = profile1_effective_timeouts_ms(base_ms, max_ms, interval_ms);
+    format!(
+        "profile-1 pacemaker timers: interval_ms={interval_ms} base_ms={base_ms} max_ms={max_ms} \
+         effective_base_ms={base_eff} effective_max_ms={max_eff}"
+    )
+}
+
 #[derive(Debug)]
 pub struct Pacemaker {
     base_timeout: Duration,

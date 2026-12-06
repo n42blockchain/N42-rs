@@ -766,7 +766,7 @@ mod tests {
         assert_eq!(spec.genesis_hash().to_string(), CHAIN94_TIMERS_GENESIS_HASH);
         // A digest over the effective values would be another digest, which
         // the check above would refuse.
-        let mut effective = raw.clone();
+        let mut effective = raw;
         effective["hotstuff"]["baseTimeoutMs"] = serde_json::json!(12_000);
         effective["hotstuff"]["maxTimeoutMs"] = serde_json::json!(60_000);
         assert_ne!(config_digest(&effective).expect("a digest").0, digest);

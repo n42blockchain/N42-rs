@@ -1488,6 +1488,13 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
         Ok(block.map(block_parts))
     }
 
+    async fn held_settlement_tags(&self) -> Result<n42_h2_execution::HeldTags, ElError> {
+        Ok(n42_h2_execution::HeldTags {
+            safe: self.held_tag("safe").await?,
+            finalized: self.held_tag("finalized").await?,
+        })
+    }
+
     async fn lowest_available_block(&self) -> Result<u64, ElError> {
         if let Some(number) = self.lowest_available.get() {
             return Ok(*number);
@@ -3018,6 +3025,36 @@ async fn request_own_body_unbounded(
             }))
         }
         other => Err(invalid(format!("status {other}"))),
+    }
+}
+
+impl<T: JsonRpcTransport> EngineApiClient<T> {
+    /// The block the execution layer holds under `tag` ("safe" or
+    /// "finalized"), by number and hash: `None` when it holds none (a null
+    /// answer, or an RPC error such as reth's "unknown block" for a tag never
+    /// set). A transport failure is an error: holding none and not knowing
+    /// are different answers.
+    async fn held_tag(&self, tag: &str) -> Result<Option<n42_h2_execution::Tag>, ElError> {
+        let block = match self.transport.call("eth_getBlockByNumber", vec![json!(tag), json!(false)]).await {
+            Ok(block) => block,
+            Err(TransportError::Rpc(err)) => {
+                debug!(target: "n42.h2.el", tag, %err, "the execution layer holds no such block");
+                return Ok(None);
+            }
+            Err(err) => return Err(ElError::new(err.to_string())),
+        };
+        if block.is_null() {
+            return Ok(None);
+        }
+        let number = block.get("number").and_then(Value::as_str);
+        let hash = block.get("hash").and_then(Value::as_str);
+        let (Some(number), Some(hash)) = (number, hash) else {
+            return Err(ElError::new(format!("eth_getBlockByNumber({tag}) answered no number and hash")));
+        };
+        let number = u64::from_str_radix(number.trim_start_matches("0x"), 16)
+            .map_err(|e| ElError::new(format!("eth_getBlockByNumber({tag}) number {number}: {e}")))?;
+        let hash: B256 = hash.parse().map_err(|e| ElError::new(format!("eth_getBlockByNumber({tag}) hash {hash}: {e}")))?;
+        Ok(Some(n42_h2_execution::Tag { number, hash }))
     }
 }
 

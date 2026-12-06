@@ -29,6 +29,7 @@ pub mod sync_v11;
 pub mod topic;
 pub mod transport;
 pub mod validate;
+pub mod view_cert;
 pub mod view_report;
 
 pub use block_gossip::{
@@ -54,6 +55,7 @@ pub use transport::{
     TransportError, TransportEvent, MAX_CONNECTIONS_PER_PEER, MobileTopic, MOBILEVERIFY_PACKET_KIND,
     MOBILEVERIFY_REGISTRATION_KIND,
 };
+pub use view_cert::{ViewCertChannel, ViewCertResponse, VIEW_CERT_PROTOCOL};
 pub use view_report::{ViewReportChannel, VIEW_REPORT_PROTOCOL};
 pub use validate::{CommitViewHint, GossipVerdict, MobilePacketCheck, MobilePacketGate, Profile1Gossip};
 pub use pump::{INBOUND_CAPACITY, PUBLISH_CAPACITY, RETRY_CAPACITY};

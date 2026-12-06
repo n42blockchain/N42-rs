@@ -526,6 +526,27 @@ pub enum TransportEvent {
         /// The body or the reason.
         reply: Result<Vec<u8>, String>,
     },
+    /// A peer asked for a certificate that takes it out of `view` (the
+    /// TC-gap rule). Answer with [`H2V4Transport::respond_view_cert`], or
+    /// drop the channel for no reply (a non-member, a peer over its rate).
+    ViewCertRequest {
+        /// Who asked.
+        peer: PeerId,
+        /// The view the asker is in.
+        view: u64,
+        /// Where the answer goes.
+        channel: crate::view_cert::ViewCertChannel,
+    },
+    /// A view certificate this node asked for: the answer, unchecked, or why
+    /// there is none (not negotiated, reset, timed out, another code).
+    ViewCertFetched {
+        /// Who was asked.
+        peer: PeerId,
+        /// The view asked for.
+        view: u64,
+        /// The answer or the reason.
+        reply: Result<crate::view_cert::ViewCertResponse, String>,
+    },
     /// An outbound dial failed. Surfaced rather than swallowed: when a node
     /// sits there reporting nothing, the operator needs to know whether it is
     /// connected and idle or never connected at all.
@@ -588,6 +609,8 @@ pub(crate) struct H2Behaviour {
     votes: crate::rpc::VoteBehaviour,
     /// v1.4 V14-1: signed view reports for a journal-less member's floor.
     view_reports: crate::view_report::ViewReportBehaviour,
+    /// The TC-gap rule: a member's highest QC or TC on request.
+    view_certs: crate::view_cert::ViewCertBehaviour,
     /// A cap on inbound connections ([`max_inbound_connections`]): peers are
     /// free to make, and each one may hold serve slots and gossip bodies
     /// (audit 2026-10 B-3).
@@ -687,6 +710,8 @@ pub(crate) struct TransportCore {
     profile1: Option<crate::validate::Profile1Gossip>,
     /// v1.4 V14-1: the view-report nonces in flight.
     view_reports: crate::view_report::ViewReportState,
+    /// The TC-gap rule: the views asked in flight.
+    view_certs: crate::view_cert::ViewCertState,
 }
 
 impl TransportCore {
@@ -723,6 +748,7 @@ impl TransportCore {
             )),
             votes: crate::rpc::vote_behaviour(),
             view_reports: crate::view_report::view_report_behaviour(),
+            view_certs: crate::view_cert::view_cert_behaviour(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(max_inbound_connections()))
@@ -858,6 +884,7 @@ impl TransportCore {
             ),
             profile1: config.profile1,
             view_reports: crate::view_report::ViewReportState::default(),
+            view_certs: crate::view_cert::ViewCertState::default(),
         })
     }
 
@@ -1254,6 +1281,45 @@ impl TransportCore {
     /// Answers a [`TransportEvent::ViewReportRequest`].
     pub fn respond_view_report(&mut self, channel: crate::view_report::ViewReportChannel, body: Vec<u8>) {
         let _ = self.swarm.behaviour_mut().view_reports.send_response(channel.0, body);
+    }
+
+    /// Asks `peer` for a certificate that takes this node out of `view`
+    /// (the TC-gap rule).
+    pub fn request_view_cert(&mut self, peer: PeerId, view: u64) {
+        let id = self.swarm.behaviour_mut().view_certs.send_request(&peer, view);
+        self.view_certs.requests.insert(id, view);
+    }
+
+    /// Answers a [`TransportEvent::ViewCertRequest`].
+    pub fn respond_view_cert(&mut self, channel: crate::view_cert::ViewCertChannel, reply: crate::view_cert::ViewCertResponse) {
+        let _ = self.swarm.behaviour_mut().view_certs.send_response(channel.0, reply);
+    }
+
+    /// A view-cert event: every request goes up (whom to answer is the
+    /// node's), a reply or a failure goes up as
+    /// [`TransportEvent::ViewCertFetched`].
+    fn on_view_cert(
+        &mut self,
+        event: request_response::Event<u64, crate::view_cert::ViewCertResponse>,
+    ) -> Option<TransportEvent> {
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request { request, channel, .. } => Some(TransportEvent::ViewCertRequest {
+                    peer,
+                    view: request,
+                    channel: crate::view_cert::ViewCertChannel(channel),
+                }),
+                request_response::Message::Response { request_id, response } => {
+                    let view = self.view_certs.requests.remove(&request_id)?;
+                    Some(TransportEvent::ViewCertFetched { peer, view, reply: Ok(response) })
+                }
+            },
+            request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
+                let view = self.view_certs.requests.remove(&request_id)?;
+                Some(TransportEvent::ViewCertFetched { peer, view, reply: Err(error.to_string()) })
+            }
+            request_response::Event::ResponseSent { .. } | request_response::Event::InboundFailure { .. } => None,
+        }
     }
 
     /// The configured fleet members' peer ids.
@@ -1708,6 +1774,11 @@ impl TransportCore {
                 SwarmEvent::Behaviour(H2BehaviourEvent::Votes(_)) => {}
                 SwarmEvent::Behaviour(H2BehaviourEvent::ViewReports(event)) => {
                     if let Some(event) = self.on_view_report(event) {
+                        return Some(event);
+                    }
+                }
+                SwarmEvent::Behaviour(H2BehaviourEvent::ViewCerts(event)) => {
+                    if let Some(event) = self.on_view_cert(event) {
                         return Some(event);
                     }
                 }
@@ -2189,6 +2260,24 @@ impl H2V4Transport {
         match &mut self.inner {
             Inner::Inline(core) => core.respond_view_report(channel, body),
             Inner::OffLoop(off) => off.command(crate::pump::Command::RespondViewReport(channel, body)),
+        }
+    }
+
+    /// Asks `peer` for a certificate that takes this node out of `view`
+    /// (the TC-gap rule); the answer arrives as
+    /// [`TransportEvent::ViewCertFetched`].
+    pub fn request_view_cert(&mut self, peer: PeerId, view: u64) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.request_view_cert(peer, view),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RequestViewCert(peer, view)),
+        }
+    }
+
+    /// Answers a [`TransportEvent::ViewCertRequest`].
+    pub fn respond_view_cert(&mut self, channel: crate::view_cert::ViewCertChannel, reply: crate::view_cert::ViewCertResponse) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.respond_view_cert(channel, reply),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RespondViewCert(channel, reply)),
         }
     }
 

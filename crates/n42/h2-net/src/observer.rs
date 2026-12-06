@@ -227,6 +227,8 @@ impl H2V4Observer {
             // An observer has no key: a view-report request gets no reply.
             | TransportEvent::ViewReportRequest { peer, .. }
             | TransportEvent::ViewReportFetched { peer, .. }
+            | TransportEvent::ViewCertRequest { peer, .. }
+            | TransportEvent::ViewCertFetched { peer, .. }
             // Direct votes and their hellos are for leaders, not observers.
             | TransportEvent::VoteHello { peer, .. }
             | TransportEvent::DirectVote { peer, .. } => {

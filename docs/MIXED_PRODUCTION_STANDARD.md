@@ -1838,6 +1838,11 @@ clients read it.
    the next replay genesis (8000, 12000, 60000) gives (12000, 60000). When `base` is already large enough but `max`
    is below `5 * base`, `max` changes: (I, base, max) = (8000, 20000, 30000) gives (20000, 100000), and the
    standard 8 s genesis (8000, 24000, 96000) gives (24000, 120000).
+   This changes gov5's shared V7 vector: its `profiles` entry for V1's `genesis_8s.json` reports `maxTimeoutMs`
+   120000 (was 96000), base 24000 unchanged; the standard-genesis entry (I = 500, 6000 / 30000) is unchanged
+   (gov5 `fix/p1-timer-floor` e5f2115c, `leader_schedule.json` SHA-256
+   `74b20675866c3a2697b7518a6d68bd83577b9d8b50de1c75039d8a9df7c16757`). AM33's vector is unaffected (it states
+   base and max directly).
 5. **One start line (MUST).** Each client logs once at start, on a Profile-1 chain, exactly this line (the values
    in decimal, no separators; a client may put it inside its own log prefix, the text from `profile-1` on is fixed):
 

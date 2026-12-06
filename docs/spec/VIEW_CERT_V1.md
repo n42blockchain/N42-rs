@@ -4,8 +4,9 @@ Cross-client rule, approved by n42-b2 on 2026-12-05 from draft 3 (rs; acked by g
 with draft 4's amendments (R3 ask spacing, R4 drop instead of buffering) and draft 5's (n42-b2
 ruling (i) on the mxv1 findings: R2 serves any connected peer within a per-peer and a global limit,
 R3 asks unmapped connected peers too; approved by n42-b2) and draft 6's (R2: the global limit
-applies only to replies to peers not mapped to a member; n42-26 agreed, gov5 and n42-b2 pending;
-draft text sha256 e6e5cf88…205a).
+applies only to replies to peers not mapped to a member; approved; draft text sha256 e6e5cf88…205a)
+and draft 7's (R3(a) also arms when the start view is set on a start without an AM42 announce;
+approved in direction by n42-b2, acked by gov5 and n42-26; draft text sha256 74635034…bc38).
 Byte-exact vectors: `crates/n42/h2-wire/testdata/view_cert_vectors.json`
 (generator `crates/n42/h2-wire/examples/view_cert_vectors.rs`).
 
@@ -98,7 +99,9 @@ A member whose mapping is not yet learned is therefore still asked.
 - (a) At start: while it is still in its start view, it asks each peer (in the sense above) as soon as
   that peer's connection is up. This is per peer, not at a fixed instant: restarts dial for 1-3 s, and in
   mxb1 and mxb2 gov5's m0 ran alone for 37 s. It applies once AM42 has announced its Timeout for
-  `v`. This covers case B.
+  `v`, or, on a start without an AM42 announce (journal-less or CP1), when the start view is set.
+  This covers case B. (Amendment, draft 7: in mxv2 Q5 a cold-started member below its vote floor
+  announced no AM42 Timeout, so (a) never armed and it asked nobody.)
 - (b) After its own Timeout(v): whenever it has sent its own Timeout(v) and is still in `v`, it
   asks (in the sense above) at 1 s, 3 s and 7 s after that Timeout, then every 8 s while still
   in `v`, bounded by the armed timeout of `v`.

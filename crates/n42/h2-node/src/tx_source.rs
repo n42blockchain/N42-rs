@@ -105,39 +105,67 @@ pub async fn forward_transactions(
 /// its `eth_sendRawTransaction` calls says the pool refused.
 ///
 /// An element with an `error` is a refusal, matched to the transaction by its
-/// `id` (the index in `chunk`); an element with a `result` was admitted. A
-/// reply that is one error object instead of an array refused the whole
-/// batch. A reply that cannot be read says nothing, and nothing is returned:
-/// the hashes stay marked, which is the behaviour before replies were read.
+/// `id` (the index in `chunk`); an element with a `result` was admitted. Two
+/// errors are not refusals, because the transaction is in the pool or the
+/// chain already: "already known" and "nonce too low" (reth answers both with
+/// -32000, so the message decides; the binary ingest counts the same two as
+/// accepted). Counting "already known" as a refusal would unmark a
+/// transaction this pool admitted from a local submission when the fleet's
+/// copy of it arrived before the pending filter reported it, and the pool's
+/// echo would then be gossiped back. A reply that is one error object
+/// instead of an array refused the whole batch, unless its error is one of
+/// those two. A reply that cannot be read says nothing, and nothing is
+/// returned: the hashes stay marked, which is the behaviour before replies
+/// were read.
 ///
-/// One parse of the body, with the results skipped unread; a transaction is
-/// hashed only when it was refused.
+/// One parse of the body, straight into the array or the object (chosen by
+/// its first byte, no intermediate buffering), with the results skipped
+/// unread and the messages borrowed where they need no unescaping; a
+/// transaction is hashed only when it was refused.
 pub(crate) fn refused_in_reply(reply: &[u8], chunk: &[Bytes]) -> Vec<B256> {
     #[derive(serde::Deserialize)]
-    struct Element {
-        #[serde(default)]
-        id: Option<usize>,
-        #[serde(default)]
-        error: Option<serde::de::IgnoredAny>,
+    struct Error<'a> {
+        #[serde(default, borrow)]
+        message: std::borrow::Cow<'a, str>,
     }
     #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Reply {
-        Batch(Vec<Element>),
-        One(Element),
+    struct Element<'a> {
+        #[serde(default)]
+        id: Option<usize>,
+        #[serde(default, borrow)]
+        error: Option<Error<'a>>,
     }
-    match serde_json::from_slice::<Reply>(reply) {
-        Ok(Reply::Batch(elements)) => elements
-            .into_iter()
-            .filter(|element| element.error.is_some())
-            .filter_map(|element| element.id.and_then(|id| chunk.get(id)))
-            .map(alloy_primitives::keccak256)
-            .collect(),
-        Ok(Reply::One(element)) if element.error.is_some() => {
-            chunk.iter().map(alloy_primitives::keccak256).collect()
+    impl Element<'_> {
+        fn refused(&self) -> bool {
+            self.error.as_ref().is_some_and(|error| !pool_has_it(&error.message))
         }
+    }
+    match reply.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        Some(b'[') => match serde_json::from_slice::<Vec<Element<'_>>>(reply) {
+            Ok(elements) => elements
+                .iter()
+                .filter(|element| element.refused())
+                .filter_map(|element| element.id.and_then(|id| chunk.get(id)))
+                .map(alloy_primitives::keccak256)
+                .collect(),
+            Err(_) => Vec::new(),
+        },
+        Some(b'{') => match serde_json::from_slice::<Element<'_>>(reply) {
+            Ok(element) if element.refused() => chunk.iter().map(alloy_primitives::keccak256).collect(),
+            _ => Vec::new(),
+        },
         _ => Vec::new(),
     }
+}
+
+/// Whether an `eth_sendRawTransaction` error says the transaction is already
+/// in the pool ("already known") or already mined ("nonce too low"), in
+/// reth's and geth's wording.
+fn pool_has_it(message: &str) -> bool {
+    let message = message.trim_start().as_bytes();
+    [b"already known".as_slice(), b"nonce too low".as_slice()]
+        .iter()
+        .any(|prefix| message.len() >= prefix.len() && message[..prefix.len()].eq_ignore_ascii_case(prefix))
 }
 
 /// Hands refused hashes to the service without waiting: the channel is read

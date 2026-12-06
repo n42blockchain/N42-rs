@@ -3511,10 +3511,15 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// A hash is remembered when its transaction is heard, before the pool
     /// has said anything, and a refused one must not stay remembered: the
     /// pool may admit the same transaction later from a local submission,
-    /// and the source then reports it as this pool's own, to be gossiped. One
-    /// occurrence per refusal, not every one, because the same transaction
-    /// heard twice is admitted once and refused as already known once: the
-    /// admitted copy's occurrence stays, so it is still not echoed.
+    /// and the source then reports it as this pool's own, to be gossiped.
+    /// ("Already known" and "nonce too low" are not refusals and never get
+    /// here; see [`crate::tx_source::refused_in_reply`].)
+    ///
+    /// One occurrence per refusal, not every one, for a transaction heard
+    /// twice whose hearings got different verdicts: refused the first time
+    /// (its sender not yet funded, a full pool) and admitted the second. The
+    /// second hearing's occurrence stays, so the admitted copy is still not
+    /// echoed; a transaction refused at both hearings loses both.
     ///
     /// Called every step and before every publish, so a refusal the
     /// forwarder reported before the pool's echo reached this loop is applied

@@ -417,10 +417,24 @@ fn a_batch_reply_names_the_refused_transactions_by_id() {
     let reply = json!([
         {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "insufficient funds"}},
         {"jsonrpc": "2.0", "id": 0, "result": B256::repeat_byte(1)},
-        {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "already known"}},
+        {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "replacement transaction underpriced"}},
     ])
     .to_string();
     assert_eq!(refused_in_reply(reply.as_bytes(), &chunk), vec![hash(&chunk[2]), hash(&chunk[1])]);
+
+    // Already in the pool, or already mined: not refusals, in either shape.
+    let held = json!([
+        {"jsonrpc": "2.0", "id": 0, "error": {"code": -32000, "message": "already known"}},
+        {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "nonce too low: next nonce 5, tx nonce 4"}},
+        {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Already Known"}},
+    ])
+    .to_string();
+    assert!(refused_in_reply(held.as_bytes(), &chunk).is_empty());
+    let one_held = json!({"jsonrpc": "2.0", "id": 0, "error": {"code": -32000, "message": "already known"}}).to_string();
+    assert!(refused_in_reply(one_held.as_bytes(), &chunk).is_empty());
+    // An escaped message is read too (it cannot be borrowed).
+    let escaped = r#"  [{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"already\u0020known"}}]"#;
+    assert!(refused_in_reply(escaped.as_bytes(), &chunk).is_empty());
 
     let all_admitted = json!([
         {"jsonrpc": "2.0", "id": 0, "result": B256::repeat_byte(1)},

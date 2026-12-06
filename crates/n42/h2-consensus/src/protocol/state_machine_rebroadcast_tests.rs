@@ -196,3 +196,48 @@ fn after_a_restart_the_cadence_is_base_from_the_first_send() {
         });
     }
 }
+
+/// A restart into a view this node already timed out (both vote watermarks
+/// at it): the announce on start sends its Timeout at once, the count becomes
+/// the restored one + 1, and the re-sends follow every `base_eff` from that
+/// send (gov5 `TimedOutInView`).
+#[test]
+fn a_restart_into_a_timed_out_view_sends_at_once() {
+    let v = vector();
+    let offsets = list(&v["restart"]["timeoutSendOffsetsFromFirstSendMs"]);
+    for restored_c in [0, 2, 5] {
+        paused(async {
+            let (live, sks, _) = engine(4);
+            let (tx, mut rx) = mpsc::channel(4096);
+            let (base, max) = profile1_effective_timeouts_ms(6_000, 30_000, 8_000);
+            let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+                0,
+                sks[0].clone(),
+                EpochManager::new(live.validator_set().clone()),
+                base,
+                max,
+                tx,
+                5,
+                QuorumCertificate::genesis(),
+                QuorumCertificate::genesis(),
+                restored_c,
+                5,
+                5,
+                Arc::new(crate::NoopVoteLog),
+            );
+            e.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: 94, genesis_hash: B256::repeat_byte(0x94) });
+            e.set_vote_rules(VoteRules::PROFILE1);
+            let start = tokio::time::Instant::now();
+            assert!(e.announce_view().expect("the announce"), "a Timeout on start");
+            assert_eq!(own_timeouts(&mut rx, 5), 1, "c = {restored_c}: sent at restart + 0");
+            assert_eq!(e.consecutive_timeouts(), restored_c + 1, "c = {restored_c}: the entry count + 1");
+            let mut got = vec![0];
+            for _ in 1..offsets.len() {
+                got.push(fire(&mut e, start).await);
+            }
+            assert_eq!(got, offsets, "c = {restored_c}: every base_eff from the send at restart");
+            assert_eq!(own_timeouts(&mut rx, 5), offsets.len() - 1);
+            assert_eq!(e.consecutive_timeouts(), restored_c + 1, "re-sends do not count");
+        });
+    }
+}

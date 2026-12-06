@@ -569,6 +569,17 @@ impl ConsensusEngine {
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(timeout)))?;
             return Ok(true);
         }
+        // A restart into a view this node already timed out: E7a put both
+        // vote watermarks at it before the Timeout went out, and the restart
+        // does not restore the phase. Its Timeout goes out again at once,
+        // through the timeout path (the count becomes the entry count + 1,
+        // and the re-sends run every base from this send; AM42 item 2, gov5
+        // `TimedOutInView`).
+        if self.round_state.last_voted_view() >= view && self.round_state.last_commit_voted_view() >= view {
+            tracing::info!(target: "n42::cl::timeout", view, "AM42: on entry, this view was timed out before the restart; sending its Timeout");
+            self.on_timeout()?;
+            return Ok(true);
+        }
         // (b)
         if let Some(block_hash) = self.standing_proposal_block() {
             if self.imported_blocks.contains(&block_hash) && self.extends_justify(block_hash) {

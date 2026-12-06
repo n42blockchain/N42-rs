@@ -491,7 +491,13 @@ admission refusals, with the same paths, gossip handling and recorded exception 
 
 Vectors (round 7, added to the same file by rs): `refuse_legacy_without_chain_id` (raw transaction, expected
 error) and `refuse_sender_with_delegation` (a parent-state account with a delegation designator, the raw
-transaction, expected error); the file's new sha256 is recorded here when it lands.
+transaction, expected error). The four-case file has sha256
+`4763cfa6b55227b186f73233d816302c6bab83e9f085606a0b5169ace1892191` (rs main `5b36b05cb`).
+
+Known residual windows of the item-8 eviction (accepted by n42-b2, 2026-12-06): a transaction validated against
+the state before the delegation and inserted after the eviction ran, and a canonical update that a lagging pool
+maintenance subscriber skips, both leave the transaction pooled until the sender's next eviction or a restart.
+The builder's `sender_code` screen still refuses it, so no block carries it.
 
 **Open design item (not scheduled; owner decision).** Letting delegated accounts send, and allowing
 self-sponsoring, would need a reserve-balance style rule in the includability check (a delegated sender keeps a

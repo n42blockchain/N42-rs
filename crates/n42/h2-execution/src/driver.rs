@@ -1314,6 +1314,21 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         self.settlement.set_floor_at(crate::settlement::Tag { number, hash });
     }
 
+    /// The safe and finalized blocks the execution layer held at the start
+    /// ([`ExecutionLayer::held_settlement_tags`]): no forkchoice names a tag
+    /// below either (it sends zero, "unchanged", instead), so nothing this
+    /// node derives can move a tag the execution layer already persisted
+    /// back. Split mode only; legacy sends what it always sent.
+    pub fn set_settlement_held(&mut self, held: crate::settlement::HeldTags) {
+        self.settlement.set_held(held.safe.map(|tag| tag.number), held.finalized.map(|tag| tag.number));
+    }
+
+    /// The floor of the settlement tags this node set, if any
+    /// ([`Self::set_settlement_floor`], [`Self::set_settlement_pivot`]).
+    pub fn settlement_floor(&self) -> Option<crate::settlement::Tag> {
+        self.settlement.floor()
+    }
+
     /// The newest block whose execution is certified, as the forkchoice
     /// carries it under the split tags; `None` until known.
     pub fn safe_tag(&self) -> Option<crate::settlement::Tag> {

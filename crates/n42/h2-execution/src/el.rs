@@ -388,6 +388,14 @@ pub trait ExecutionLayer: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The safe and finalized blocks the execution layer holds now, read once
+    /// at start-up: the driver never sends a tag below them
+    /// ([`crate::ExecutionDriver::set_settlement_held`]). The default holds
+    /// none.
+    async fn held_settlement_tags(&self) -> Result<crate::settlement::HeldTags, ElError> {
+        Ok(crate::settlement::HeldTags::default())
+    }
+
     /// The first block with a body and receipts (CP1 section 7,
     /// `n42_lowestAvailableBlock`): H+1 on an execution layer initialised from
     /// a state snapshot at H, 0 on one synced from genesis. A peer asking for

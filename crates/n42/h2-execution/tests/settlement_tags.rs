@@ -491,3 +491,117 @@ async fn a_bundle_start_holds_the_pivot_until_the_chain_passes_its_child() {
     // Every forkchoice sent carried both tags, never zero.
     assert!(all_forkchoices(&el).iter().all(|fc| fc.safe_block_hash != B256::ZERO && fc.finalized_block_hash != B256::ZERO));
 }
+
+/// mxv1, rs member 2: a validator cold-started from a CP1 bundle at pivot P
+/// caught up by range (`import_pulled`, whose forkchoice carries the
+/// driver's tags) and its first forkchoice sent safe = finalized = genesis,
+/// which the engine accepted and persisted. Started at P with the pivot as
+/// its floor and the execution layer's held tags as a bound, every
+/// forkchoice carries P or zero ("unchanged") until the chain passes P+1,
+/// never genesis, and the tags only move forward afterwards. The second
+/// start is mxv1's own (head and floor at genesis): the execution layer's
+/// held tags alone keep genesis out of every forkchoice.
+#[tokio::test]
+async fn a_bundle_start_catching_up_by_range_never_sends_genesis() {
+    for genesis_start in [false, true] {
+        bundle_start_catching_up(genesis_start).await;
+    }
+}
+
+async fn bundle_start_catching_up(genesis_start: bool) {
+    let blocks = chain_on(GENESIS, 1, 12);
+    let (p, pivot) = (5u64, blocks[4].0);
+    let el = MockExecutionLayer::new();
+    // The execution layer after the init: its head and both tags at P.
+    for (_, payload) in &blocks[..5] {
+        let block = payload.clone().into_block_raw().expect("a block");
+        el.hold_block(n42_h2_execution::ChainBlock {
+            header: block.header.into(),
+            transactions: Vec::new(),
+            withdrawals: None,
+        });
+    }
+    let pivot_tag = Tag { number: p, hash: pivot };
+    el.hold_tags(n42_h2_execution::HeldTags { safe: Some(pivot_tag), finalized: Some(pivot_tag) });
+
+    let mut driver = ExecutionDriver::new(el.clone(), if genesis_start { GENESIS } else { pivot });
+    driver.set_commit_fcu_async(false);
+    driver.set_settlement_tags(SettlementTags::Split);
+    driver.set_deferred_execution_time(Some(0));
+    let persisted = Arc::new(AtomicU64::new(p));
+    let read = Arc::clone(&persisted);
+    driver.set_persisted_height(Arc::new(move || PersistedHeight::Known(read.load(Ordering::Relaxed))));
+    driver.set_settlement_held(el.held_tags());
+    if genesis_start {
+        driver.set_settlement_floor(GENESIS);
+    } else {
+        driver.set_settlement_pivot(p, pivot);
+    }
+
+    // The range catch-up: P+1 and P+2 pulled, head only.
+    for (_, payload) in &blocks[5..7] {
+        driver.import_pulled(payload.clone()).await.expect("pulled");
+    }
+    // Then commits, persistence following.
+    for (i, (hash, payload)) in blocks.iter().enumerate().skip(7) {
+        persisted.store(i as u64 - 1, Ordering::Relaxed);
+        driver.cache_payload(*hash, payload.clone());
+        driver.handle_output(&committed(*hash)).await;
+    }
+
+    let sent = all_forkchoices(&el);
+    assert!(sent.len() >= 7, "two pulls and five commits: {sent:?}");
+    let mut last = (p, p);
+    for fc in &sent {
+        let head = number_of(&blocks, fc.head_block_hash);
+        for (what, tag) in [("safe", fc.safe_block_hash), ("finalized", fc.finalized_block_hash)] {
+            assert_ne!(tag, GENESIS, "genesis start {genesis_start}, head {head}: {what} = genesis");
+            if tag == B256::ZERO {
+                continue;
+            }
+            let number = number_of(&blocks, tag);
+            assert!(number >= p, "head {head}: {what} {number} below the pivot");
+            if head <= p + 2 {
+                assert_eq!(tag, pivot, "head {head}: {what} is the pivot until the chain passes P+1");
+            }
+        }
+        let numbers = (
+            if fc.safe_block_hash == B256::ZERO { last.0 } else { number_of(&blocks, fc.safe_block_hash) },
+            if fc.finalized_block_hash == B256::ZERO { last.1 } else { number_of(&blocks, fc.finalized_block_hash) },
+        );
+        assert!(numbers.0 >= last.0 && numbers.1 >= last.1, "a tag moved back: {last:?} -> {numbers:?}");
+        last = numbers;
+    }
+    assert_eq!(last.0, 11, "safe follows the last commit");
+    // What the execution layer holds never went below P.
+    let held = el.held_tags();
+    assert!(held.safe.is_some_and(|t| t.number >= p) && held.finalized.is_some_and(|t| t.number >= p), "{held:?}");
+}
+
+/// A restart (no floor) whose execution layer holds safe = finalized = P:
+/// a forkchoice that would carry anything below P carries zero instead.
+#[tokio::test]
+async fn a_tag_below_what_the_execution_layer_holds_goes_out_as_zero() {
+    let blocks = chain_on(GENESIS, 1, 8);
+    let (p, pivot) = (5u64, blocks[4].0);
+    let el = MockExecutionLayer::new();
+    let mut driver = ExecutionDriver::new(el.clone(), blocks[1].0);
+    driver.set_commit_fcu_async(false);
+    driver.set_settlement_tags(SettlementTags::Split);
+    driver.set_deferred_execution_time(Some(0));
+    driver.set_persisted_height(Arc::new(|| PersistedHeight::Known(100)));
+    let pivot_tag = Tag { number: p, hash: pivot };
+    driver.set_settlement_held(n42_h2_execution::HeldTags { safe: Some(pivot_tag), finalized: Some(pivot_tag) });
+    for (i, (hash, payload)) in blocks.iter().enumerate().skip(2) {
+        driver.cache_payload(*hash, payload.clone());
+        driver.handle_output(&committed(*hash)).await;
+        let fc = *forkchoices(&el).last().expect("a forkchoice");
+        let certified = i as u64; // block i+1 certifies block i
+        if certified < p {
+            assert_eq!((fc.safe_block_hash, fc.finalized_block_hash), (B256::ZERO, B256::ZERO), "certified {certified} < P");
+        } else {
+            assert_eq!(number_of(&blocks, fc.safe_block_hash), certified);
+            assert_eq!(number_of(&blocks, fc.finalized_block_hash), certified);
+        }
+    }
+}

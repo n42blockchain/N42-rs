@@ -140,3 +140,5 @@ mod p1_saturation_vectors;
 mod p1_precompile_suites;
 #[cfg(test)]
 mod p1_shared_vectors;
+#[cfg(test)]
+mod profile1_no_0302;

@@ -1,0 +1,115 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The committed marker on the commit path: the driver tells the pusher each
+//! landed commit and never waits for the execution layer's marker endpoint,
+//! whether it is slow or refuses.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use alloy_primitives::B256;
+use n42_h2_consensus::EngineOutput;
+use n42_h2_el_rpc::committed_marker::{CommittedPusher, COMMITTED_METHOD};
+use n42_h2_el_rpc::{JsonRpcTransport, RpcError, TransportError};
+use n42_h2_execution::{DriverAction, ElCall, ExecutionDriver, MockExecutionLayer, SettlementTags};
+use serde_json::Value;
+
+const GENESIS: B256 = B256::repeat_byte(0x01);
+
+/// A marker endpoint that answers after `delay`, refusing when `fail`.
+struct Endpoint {
+    calls: Arc<Mutex<Vec<u64>>>,
+    delay: Duration,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl JsonRpcTransport for Endpoint {
+    async fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, TransportError> {
+        assert_eq!(method, COMMITTED_METHOD);
+        self.calls.lock().unwrap().push(params[1].as_u64().unwrap());
+        tokio::time::sleep(self.delay).await;
+        if self.fail {
+            return Err(TransportError::Rpc(RpcError { code: -32603, message: "marker store down".into() }));
+        }
+        Ok(params[1].clone())
+    }
+}
+
+fn committed(hash: B256) -> EngineOutput {
+    EngineOutput::BlockCommitted {
+        view: 1,
+        block_hash: hash,
+        commit_qc: n42_h2_primitives::QuorumCertificate::genesis(),
+        validator_changes: None,
+    }
+}
+
+/// Commits blocks 1..=3 on a driver whose observer pushes through `endpoint`;
+/// returns the pusher, the forkchoices sent and the longest commit.
+async fn commit_three(endpoint: Endpoint, timeout: Duration, async_fcu: bool) -> (CommittedPusher, usize, Duration) {
+    let el = MockExecutionLayer::new();
+    let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
+    driver.set_commit_fcu_async(async_fcu);
+    driver.set_settlement_tags(SettlementTags::Split);
+    let pusher = CommittedPusher::spawn(endpoint, timeout);
+    let observer = pusher.clone();
+    driver.set_commit_observer(Arc::new(move |number, hash| observer.push(number, hash)));
+    let mut reports = driver.take_commit_reports();
+    let mut parent = GENESIS;
+    let mut longest = Duration::ZERO;
+    for number in 1..=3 {
+        let block = MockExecutionLayer::built_block_on(number, parent);
+        parent = block.hash;
+        driver.cache_payload(block.hash, block.execution_data);
+        let started = Instant::now();
+        let mut actions = vec![driver.handle_output(&committed(block.hash)).await];
+        if async_fcu {
+            let report = tokio::time::timeout(Duration::from_secs(1), reports.as_mut().unwrap().recv())
+                .await
+                .expect("the spawned forkchoice reports")
+                .expect("a report");
+            actions = driver.finish_commit(report).await;
+        }
+        longest = longest.max(started.elapsed());
+        assert!(
+            actions.iter().any(|action| matches!(action, DriverAction::Finalized { block_hash } if *block_hash == block.hash)),
+            "block {number}: the commit completes ({actions:?})"
+        );
+    }
+    let forkchoices = el.calls().iter().filter(|call| matches!(call, ElCall::ForkchoiceUpdated(_))).count();
+    (pusher, forkchoices, longest)
+}
+
+#[tokio::test]
+async fn a_slow_marker_endpoint_never_holds_a_commit() {
+    let calls = Arc::default();
+    for async_fcu in [false, true] {
+        let endpoint = Endpoint { calls: Arc::clone(&calls), delay: Duration::from_secs(30), fail: false };
+        let (pusher, forkchoices, longest) = commit_three(endpoint, Duration::from_millis(150), async_fcu).await;
+        assert_eq!(forkchoices, 3, "every commit sent its forkchoice");
+        assert!(longest < Duration::from_millis(100), "a commit took {longest:?}: it waited on the marker");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Every push timed out and is counted; the commits outran the
+        // pusher, so the values coalesced, ascending and ending at 3.
+        let sent = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(pusher.counters().failed.load(Ordering::Relaxed) as usize, sent.len(), "async {async_fcu}");
+        assert_eq!(pusher.counters().offered.load(Ordering::Relaxed), 3);
+        assert!(!sent.is_empty() && sent.windows(2).all(|w| w[0] < w[1]) && sent.last() == Some(&3), "{sent:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failing_marker_endpoint_is_counted_and_the_commits_complete() {
+    let calls = Arc::default();
+    let endpoint = Endpoint { calls: Arc::clone(&calls), delay: Duration::ZERO, fail: true };
+    let (pusher, forkchoices, _) = commit_three(endpoint, Duration::from_secs(1), false).await;
+    assert_eq!(forkchoices, 3);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let failed = pusher.counters().failed.load(Ordering::Relaxed);
+    assert!(failed >= 1, "every refusal is counted");
+    assert_eq!(failed as usize, calls.lock().unwrap().len());
+    assert_eq!(pusher.counters().sent.load(Ordering::Relaxed), 0);
+}

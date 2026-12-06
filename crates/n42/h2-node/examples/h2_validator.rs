@@ -795,6 +795,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+        // The committed marker (`n42Engine_committed`): each commit whose
+        // forkchoice landed is told to the execution layer, whose log queries
+        // answer committed blocks only. Best effort, on a connection and a
+        // task of its own; the commit path never waits for it.
+        {
+            let push = HttpTransport::new(el_url.clone(), jwt, n42_h2_el_rpc::committed_marker::PUSH_TIMEOUT)?;
+            let pusher = n42_h2_el_rpc::committed_marker::CommittedPusher::spawn(
+                push,
+                n42_h2_el_rpc::committed_marker::PUSH_TIMEOUT,
+            );
+            driver.set_commit_observer(std::sync::Arc::new(move |number, hash| pusher.push(number, hash)));
+        }
         // Settlement tags (docs/PHASE_D_DEFERRED_EXECUTION.md section 17):
         // safe = certified, finalized = certified and persisted here. A node
         // starting on a fresh chain floors both at genesis, a first start

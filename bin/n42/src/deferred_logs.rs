@@ -230,6 +230,9 @@ pub struct DeferredLogs {
     marker: Arc<CommittedMarker>,
     /// Safety faults seen: a block at or below one already emitted changed.
     reorg_faults: AtomicU64,
+    /// The (expected, observed) hash pairs already counted: a fault is
+    /// counted and logged once per pair, not on every poll or tick.
+    faults_seen: Mutex<std::collections::HashSet<(B256, B256)>>,
 }
 
 impl std::fmt::Debug for DeferredLogs {
@@ -343,6 +346,7 @@ impl DeferredLogs {
             filters: Mutex::default(),
             marker: Arc::default(),
             reorg_faults: AtomicU64::new(0),
+            faults_seen: Mutex::default(),
         }
     }
 
@@ -409,9 +413,10 @@ impl DeferredLogs {
         if let Some(expected) = expected
             && expected != header.hash
         {
-            let faults = self.reorg_faults.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::error!(target: "rpc::n42::logs", number, marker = %expected, canonical = %header.hash, faults,
-                "the committed block is not canonical: the execution layer reorged below the committed marker");
+            if let Some(faults) = self.fault(expected, header.hash) {
+                tracing::error!(target: "rpc::n42::logs", number, marker = %expected, canonical = %header.hash, faults,
+                    "the committed block is not canonical: the execution layer reorged below the committed marker");
+            }
             return Ok(None);
         }
         Ok(Some((number, header.hash)))
@@ -425,11 +430,23 @@ impl DeferredLogs {
         if let Some(header) = self.source.headers(number, number)?.into_iter().find(|h| h.number == number)
             && header.hash != hash
         {
-            let faults = self.reorg_faults.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::error!(target: "rpc::n42::logs", number, emitted = %hash, canonical = %header.hash, faults,
-                "a block already emitted to log clients was reorged out; no removed logs are sent");
+            if let Some(faults) = self.fault(hash, header.hash) {
+                tracing::error!(target: "rpc::n42::logs", number, emitted = %hash, canonical = %header.hash, faults,
+                    "a block already emitted to log clients was reorged out; no removed logs are sent");
+            }
         }
         Ok(())
+    }
+
+    /// Counts a safety fault for the pair (expected, observed) the first
+    /// time it is seen; the new count then, `None` for a pair already
+    /// counted.
+    fn fault(&self, expected: B256, observed: B256) -> Option<u64> {
+        let mut seen = self.faults_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.len() >= 4096 {
+            seen.clear();
+        }
+        seen.insert((expected, observed)).then(|| self.reorg_faults.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
     /// A subscription's next batch: the logs `filter` matches in the
@@ -594,7 +611,21 @@ impl DeferredLogs {
                     return Err(exceeds_head(to, best));
                 }
                 let (committed, _) = self.committed()?;
-                let (from, to) = self.bounds(from_block, to_block, committed, committed, best)?;
+                // Only committed blocks through the range path: a range
+                // starting past the committed head is empty, and one ending
+                // past it ends there.
+                let from = self.resolve(from_block)?.unwrap_or(committed);
+                if from > committed {
+                    return Ok(Vec::new());
+                }
+                let to = self.resolve(to_block)?.unwrap_or(committed).min(committed);
+                let (from, to) = self.bounds(
+                    Some(BlockNumberOrTag::Number(from)),
+                    Some(BlockNumberOrTag::Number(to)),
+                    committed,
+                    committed,
+                    best,
+                )?;
                 self.source.check_available(from)?;
                 self.range_logs(filter, from, to, cancelled)
             }

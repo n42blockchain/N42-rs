@@ -846,8 +846,8 @@ async fn a_head_built_on_a_certified_block_waits_for_its_marker() {
     assert_eq!(numbers(filter_logs.as_array().unwrap()), vec![N]);
     assert!(next_logs(&mut sub).await.is_empty());
     assert!(filter_changes(&rig, &poll).await.is_empty(), "nothing from N+1");
-    // An explicit number is answered as before.
-    assert_eq!(numbers(&get_logs(&rig.wrapped, range(N + 1, N + 1, &by_address())).await.unwrap()), vec![N + 1]);
+    // An explicit range is capped at the committed head.
+    assert!(get_logs(&rig.wrapped, range(N + 1, N + 1, &by_address())).await.unwrap().is_empty());
     assert!(rig.mark(N + 1));
     assert_eq!(next_logs(&mut sub).await, vec![(N + 1, false)]);
     assert_eq!(numbers(&filter_changes(&rig, &poll).await), vec![N + 1]);
@@ -955,7 +955,7 @@ async fn a_reorg_below_what_was_emitted_is_a_counted_fault_and_never_removed() {
     let after = next_hashed(&mut sub).await;
     assert_eq!(after, vec![(7, block_hash(7), false)], "no removed logs, and on");
     assert_eq!(numbers(&filter_changes(&rig, &poll).await), vec![7]);
-    assert_eq!(rig.logs.reorg_faults(), 2, "one per subscription and poll");
+    assert_eq!(rig.logs.reorg_faults(), 1, "once for the pair, however many clients saw it");
 }
 
 #[tokio::test]
@@ -970,4 +970,32 @@ async fn a_marked_block_that_is_no_longer_canonical_is_not_emitted() {
     rig.chain.reorg(6, vec![log(A, &[T2])]);
     assert!(filter_changes(&rig, &poll).await.is_empty(), "the top is confirmed by the marker's hash");
     assert_eq!(rig.logs.reorg_faults(), 1);
+    // Polled again, the same pair is not counted again.
+    for _ in 0..3 {
+        assert!(filter_changes(&rig, &poll).await.is_empty());
+        get_logs(&rig.wrapped, by_address()).await.unwrap();
+    }
+    assert_eq!(rig.logs.reorg_faults(), 1, "once per (marker, observed) pair");
+}
+
+#[tokio::test]
+async fn an_explicit_range_past_the_committed_head_ends_there() {
+    // The head is at N+1, the marker at N.
+    const N: u64 = 6;
+    let chain = Chain::new(every_block_logs(), 1);
+    chain.head.store(N, Ordering::SeqCst);
+    let rig = rig(chain);
+    rig.chain.head.store(N + 1, Ordering::SeqCst);
+    assert_eq!(numbers(&get_logs(&rig.wrapped, range(4, N + 1, &by_address())).await.unwrap()), vec![4, 5, N]);
+    assert!(get_logs(&rig.wrapped, range(N + 1, N + 1, &by_address())).await.unwrap().is_empty(), "no error");
+    let from_head = with(json!({ "fromBlock": format!("0x{:x}", N + 1) }), &by_address());
+    assert!(get_logs(&rig.wrapped, from_head).await.unwrap().is_empty(), "from past committed: [] with no error");
+    let filter: Value = rig.wrapped.call("eth_newFilter", [range(4, N + 1, &by_address())]).await.unwrap();
+    let logs: Value = rig.wrapped.call("eth_getFilterLogs", [&filter]).await.unwrap();
+    assert_eq!(numbers(logs.as_array().unwrap()), vec![4, 5, N]);
+    // Past the canonical head is still reth's error.
+    let err = get_logs(&rig.wrapped, range(4, N + 2, &by_address())).await.unwrap_err();
+    assert_eq!(err.message(), format!("block range extends beyond current head block: requested {}, head {}", N + 2, N + 1));
+    // blockHash is unchanged.
+    assert_eq!(numbers(&get_logs(&rig.wrapped, by_hash(N + 1, &by_address())).await.unwrap()), vec![N + 1]);
 }

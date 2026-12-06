@@ -1306,6 +1306,14 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         self.settlement.set_floor(genesis);
     }
 
+    /// A node on its first start from a CP1 snapshot bundle: the bundle's
+    /// pivot (committed, its execution certified by the anchor CommitQC,
+    /// persisted by the init) is the floor of both tags, held until a commit
+    /// certifies a block above it. Leave it out on any other start.
+    pub fn set_settlement_pivot(&mut self, number: u64, hash: B256) {
+        self.settlement.set_floor_at(crate::settlement::Tag { number, hash });
+    }
+
     /// The newest block whose execution is certified, as the forkchoice
     /// carries it under the split tags; `None` until known.
     pub fn safe_tag(&self) -> Option<crate::settlement::Tag> {

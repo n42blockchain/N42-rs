@@ -215,7 +215,16 @@ impl Settlement {
     /// tags, which the engine reads as "unchanged", so the tags it restored
     /// from disk stay as they are rather than being sent back to genesis.
     pub(crate) fn set_floor(&mut self, genesis: B256) {
-        let floor = Tag { number: 0, hash: genesis };
+        self.set_floor_at(Tag { number: 0, hash: genesis });
+    }
+
+    /// Both tags start at `floor`, a block that is committed, certified and
+    /// persisted here: genesis on a fresh chain, or the pivot of a CP1
+    /// snapshot bundle on the node's first start from it. They hold it as a
+    /// high-water mark: a commit only moves them above it (a commit of the
+    /// pivot's child certifies the pivot itself and keeps it). A tag already
+    /// set is left as it is.
+    pub(crate) fn set_floor_at(&mut self, floor: Tag) {
         if self.safe.is_none() {
             self.safe = Some(floor);
         }
@@ -492,38 +501,51 @@ mod tests {
         assert_eq!(fresh.tags_for(h(0xee)), (h(0), h(0)));
     }
 
-    /// A node cold-started from a CP1 bundle at pivot P: its execution layer
-    /// restored safe = finalized = P from the datadir (`n42-init-snapshot`
-    /// stores them), and the driver sets no floor. Until a commit moves the
-    /// tags its forkchoices carry zero ("unchanged"), so the layer keeps P;
-    /// after that every tag it sends is at or above P, never below.
+    /// The cross-client rule after a CP1 bundle start at pivot P: from the
+    /// start safe = finalized = P; a commit of P+1 (certifying P) keeps P;
+    /// from P+2 on, safe = committed - 1 and finalized = min(safe,
+    /// persisted), never below P; no tag ever moves back.
     #[test]
-    fn a_bundle_start_never_sends_a_tag_below_the_pivot() {
+    fn a_bundle_start_holds_the_pivot_until_the_chain_passes_its_child() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         const P: u8 = 40;
+        let pivot = Tag { number: u64::from(P), hash: h(P) };
         let mut s = Settlement::new(SettlementTags::Split);
-        let disk = Arc::new(std::sync::atomic::AtomicU64::new(u64::from(P)));
+        let disk = Arc::new(AtomicU64::new(u64::from(P)));
         let reading = Arc::clone(&disk);
-        s.set_persisted(Arc::new(move || PersistedHeight::Known(reading.load(std::sync::atomic::Ordering::Relaxed))));
-        assert_eq!(s.tags_for(h(P)), (B256::ZERO, B256::ZERO), "the restored pivot stays");
-        // Blocks P+1.. on the pivot, the only links the driver knows.
+        s.set_persisted(Arc::new(move || PersistedHeight::Known(reading.load(Relaxed))));
+        s.set_floor_at(pivot);
+        assert_eq!((s.safe(), s.finalized()), (Some(pivot), Some(pivot)));
+        assert_eq!(s.tags_for(h(P)), (h(P), h(P)), "the first forkchoice carries the pivot");
         for i in P + 1..=P + 8 {
             s.note(h(i), u64::from(i), h(i - 1), u64::from(i));
         }
+        let number = |tag: Option<Tag>| tag.map(|t| t.number).unwrap();
         let mut sent = vec![(u64::from(P), u64::from(P))];
-        for (head, persisted) in [(P + 1, P), (P + 2, P), (P + 3, P + 1), (P + 5, P + 4), (P + 8, P + 6)] {
-            disk.store(u64::from(persisted), std::sync::atomic::Ordering::Relaxed);
+        s.advance(h(P + 1), |_| true);
+        assert_eq!((s.safe(), s.finalized()), (Some(pivot), Some(pivot)), "P+1 keeps P");
+        assert_eq!(s.tags_for(h(P + 1)), (h(P), h(P)));
+        sent.push((number(s.safe()), number(s.finalized())));
+        // Persisted still at P: safe moves to P+1, finalized holds P.
+        s.advance(h(P + 2), |_| true);
+        assert_eq!((number(s.safe()), number(s.finalized())), (u64::from(P) + 1, u64::from(P)));
+        assert_eq!(s.tags_for(h(P + 2)), (h(P + 1), h(P)));
+        sent.push((number(s.safe()), number(s.finalized())));
+        // A persisted reading below P (or a drop) never takes finalized under it.
+        disk.store(3, Relaxed);
+        s.advance(h(P + 3), |_| true);
+        assert_eq!((number(s.safe()), number(s.finalized())), (u64::from(P) + 2, u64::from(P)));
+        sent.push((number(s.safe()), number(s.finalized())));
+        for (head, persisted) in [(P + 5, P + 4), (P + 6, P + 1), (P + 8, P + 6)] {
+            disk.store(u64::from(persisted), Relaxed);
             s.advance(h(head), |_| true);
-            let (safe, finalized) = s.tags_for(h(head));
-            let (safe_tag, finalized_tag) = (s.safe().unwrap(), s.finalized().unwrap());
-            assert_eq!((safe, finalized), (safe_tag.hash, finalized_tag.hash), "both on the head's chain");
-            sent.push((safe_tag.number, finalized_tag.number));
+            let (safe, finalized) = (s.safe().unwrap(), s.finalized().unwrap());
+            assert_eq!(safe.number, u64::from(head) - 1, "safe = committed - 1");
+            assert_eq!(s.tags_for(h(head)), (safe.hash, finalized.hash), "both on the head's chain");
+            sent.push((safe.number, finalized.number));
         }
-        assert_eq!(sent[1], (u64::from(P), u64::from(P)), "the first commit certifies the pivot itself");
         assert!(sent.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].1 >= w[0].1), "monotone from the pivot: {sent:?}");
+        assert!(sent.iter().all(|&(safe, finalized)| safe >= u64::from(P) && finalized >= u64::from(P)));
         assert_eq!(sent.last(), Some(&(u64::from(P) + 7, u64::from(P) + 6)));
-        // A persisted reading that drops (or goes unknown) moves nothing back.
-        disk.store(0, std::sync::atomic::Ordering::Relaxed);
-        s.advance(h(P + 8), |_| true);
-        assert_eq!(s.finalized().map(|t| t.number), Some(u64::from(P) + 6));
     }
 }

@@ -439,3 +439,55 @@ async fn at_depth_two_safe_is_two_behind_the_tip() {
     }
     assert_eq!(driver.safe_tag(), Some(Tag { number: 14, hash: blocks[13].0 }));
 }
+
+/// The cross-client rule after a CP1 bundle start at pivot P: safe =
+/// finalized = P from the start; a commit of P+1 keeps P; after P+2, safe =
+/// committed - 1 and finalized follows persistence, never below P; no
+/// forkchoice moves a tag back.
+#[tokio::test]
+async fn a_bundle_start_holds_the_pivot_until_the_chain_passes_its_child() {
+    let blocks = chain_on(GENESIS, 1, 12);
+    let (p, pivot) = (5u64, blocks[4].0);
+    let el = MockExecutionLayer::new();
+    let mut driver = ExecutionDriver::new(el.clone(), pivot);
+    driver.set_commit_fcu_async(false);
+    driver.set_settlement_tags(SettlementTags::Split);
+    driver.set_deferred_execution_time(Some(0));
+    let persisted = Arc::new(AtomicU64::new(p));
+    let read = Arc::clone(&persisted);
+    driver.set_persisted_height(Arc::new(move || PersistedHeight::Known(read.load(Ordering::Relaxed))));
+    driver.set_settlement_pivot(p, pivot);
+    let pivot_tag = Tag { number: p, hash: pivot };
+    assert_eq!((driver.safe_tag(), driver.finalized_tag()), (Some(pivot_tag), Some(pivot_tag)), "from the start");
+
+    let mut seen = vec![(p, p)];
+    let mut next = p + 1;
+    let mut commit_through = async |driver: &mut ExecutionDriver<MockExecutionLayer>, last: u64| {
+        while next <= last {
+            let (hash, payload) = &blocks[next as usize - 1];
+            driver.cache_payload(*hash, payload.clone());
+            driver.handle_output(&committed(*hash)).await;
+            next += 1;
+        }
+        let sent = *forkchoices(&el).last().expect("a forkchoice");
+        (sent.head_block_hash, sent.safe_block_hash, sent.finalized_block_hash)
+    };
+    // P+1 alone (committed - 1 = P) keeps P.
+    assert_eq!(commit_through(&mut driver, p + 1).await, (blocks[5].0, pivot, pivot));
+    // P+2: safe moves to P+1, finalized stays at P (persisted at P).
+    assert_eq!(commit_through(&mut driver, p + 2).await, (blocks[6].0, blocks[5].0, pivot));
+    seen.push((p + 1, p));
+    // Then persistence leads finalized; a reading below P never takes it under P.
+    for (number, on_disk) in [(p + 3, 2), (p + 4, p + 2), (p + 5, p + 1), (p + 7, p + 6)] {
+        persisted.store(on_disk, Ordering::Relaxed);
+        let (_, safe, finalized) = commit_through(&mut driver, number).await;
+        let (safe, finalized) = (number_of(&blocks, safe), number_of(&blocks, finalized));
+        assert_eq!(safe, number - 1, "safe = committed - 1");
+        assert!(finalized >= p, "finalized {finalized} below the pivot");
+        seen.push((safe, finalized));
+    }
+    assert!(seen.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].1 >= w[0].1), "a tag moved back: {seen:?}");
+    assert_eq!(seen.last(), Some(&(p + 6, p + 6)));
+    // Every forkchoice sent carried both tags, never zero.
+    assert!(all_forkchoices(&el).iter().all(|fc| fc.safe_block_hash != B256::ZERO && fc.finalized_block_hash != B256::ZERO));
+}

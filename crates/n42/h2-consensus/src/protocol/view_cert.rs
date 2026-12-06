@@ -548,7 +548,7 @@ mod tests {
         let mut r = UnmappedRotation::<u32>::default();
         let unmapped: Vec<u32> = (0..10).collect();
         let mut seen = HashSet::new();
-        for step in 0..3 {
+        for _ in 0..3 {
             let pick = r.pick(&unmapped, 4);
             assert_eq!(pick.len(), 4);
             r.asked(&pick);

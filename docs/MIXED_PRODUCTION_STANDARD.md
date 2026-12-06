@@ -1846,8 +1846,9 @@ clients read it.
    `interval_ms`, `base_ms`, `max_ms` are the genesis values; `effective_*` the values of item 1.
 
 Rationale: an 8 s slot against a 6 s timer armed at view entry costs one timeout and one TC per tenure. With
-`base_eff >= 1.5 I` the timer outlasts the wait for the slot plus a commit latency of up to `I / 2`, so a healthy
-leader commits every view of its tenure without a timeout; `max_eff = 5 * base_eff` keeps chain 94's ratio of
+`base_eff >= 1.5 I` the timer outlasts the view: a member enters view v+1 when v commits, latency `d` after v's
+slot; v+1's proposal comes at the next slot, `I - d` after entry, and commits about `I` after entry, leaving `I / 2`
+of margin, so a healthy leader commits every view of its tenure without a timeout; `max_eff = 5 * base_eff` keeps chain 94's ratio of
 max to base, so the back-off still has room to double twice.
 
 Vectors: `crates/n42/h2-consensus/testdata/profile1/AM45/vectors.json` (SHA-256

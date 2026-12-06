@@ -1010,6 +1010,7 @@ fn spawn_stats_reporter() {
                     altsig_batches_failed = STATS.altsig_batches_failed.load(Ordering::Relaxed),
                     dropped_altsig_disabled = STATS.dropped_altsig_disabled.load(Ordering::Relaxed),
                     dropped_blob_native = STATS.dropped_blob_native.load(Ordering::Relaxed),
+                    dropped_self_sponsored = STATS.dropped_self_sponsored.load(Ordering::Relaxed),
                     dropped_altsig_claim = STATS.dropped_altsig_claim.load(Ordering::Relaxed),
                     // Cumulative: frames noted in the queue's frame index,
                     // and frames with a dropped transaction (never whole).
@@ -1705,6 +1706,9 @@ struct IngestStats {
     dropped_altsig_disabled: AtomicU64,
     /// Blob (type-3) transactions refused on an N42-native chain.
     dropped_blob_native: AtomicU64,
+    /// Profile 1: type-4 transactions whose authority list recovers to
+    /// their own sender (never includable there).
+    dropped_self_sponsored: AtomicU64,
     /// 0x50 transactions in a claiming frame whose claim was not the sender
     /// their key derives.
     dropped_altsig_claim: AtomicU64,
@@ -1744,6 +1748,7 @@ static STATS: IngestStats = IngestStats {
     altsig_batches_failed: AtomicU64::new(0),
     dropped_altsig_disabled: AtomicU64::new(0),
     dropped_blob_native: AtomicU64::new(0),
+    dropped_self_sponsored: AtomicU64::new(0),
     dropped_altsig_claim: AtomicU64::new(0),
     frames_admitted: AtomicU64::new(0),
     frames_unaligned: AtomicU64::new(0),
@@ -2047,12 +2052,35 @@ where
     }
     let attestations = if duplicate { &[][..] } else { attestations };
     let (attested, root) = frame_attested(sent, &hashes, attestations, attest);
-    let recovered = recover_decoded_in::<P>(pooled, claims, cache, shard, attested);
+    let mut recovered = recover_decoded_in::<P>(pooled, claims, cache, shard, attested);
+    drop_self_sponsored(&mut recovered);
     let frame = if duplicate { None } else { frame_of(sent, hashes, root, &recovered) };
     if frame.is_none() {
         STATS.frames_unaligned.fetch_add(1, Ordering::Relaxed);
     }
     (recovered, frame)
+}
+
+/// Profile 1: drops a type-4 transaction whose recovered authority list
+/// contains its own sender (`n42_tx_types::p1_admission`), before either
+/// door -- the pool would refuse it, and the direct door
+/// (`N42_TX_INGEST_DIRECT=1`) has no pool to refuse it. A frame that loses
+/// one is unaligned ([`frame_of`]), as for any other drop. Nothing on
+/// another chain, and nothing but a length check for a transaction without
+/// an authorization list.
+fn drop_self_sponsored<T: PoolTransaction>(recovered: &mut Vec<T>) {
+    if !n42_tx_types::p1_admission::profile1() {
+        return;
+    }
+    let before = recovered.len();
+    recovered.retain(|tx| !n42_tx_types::p1_admission::self_sponsored(tx, tx.sender()));
+    let dropped = before - recovered.len();
+    if dropped > 0 {
+        let total = STATS.dropped_self_sponsored.fetch_add(dropped as u64, Ordering::Relaxed) + dropped as u64;
+        if drop_warn_allowed() {
+            warn!(target: "n42.tx_ingest", dropped = total, "{}", n42_tx_types::p1_admission::SELF_SPONSORED_AUTHORIZATION);
+        }
+    }
 }
 
 /// Whether a frame is admitted on its attestations, and its root when this

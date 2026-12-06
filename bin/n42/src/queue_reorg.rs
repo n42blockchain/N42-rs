@@ -28,7 +28,9 @@ pub fn reverted_transactions(old: &Chain<N42Primitives>, new: &Chain<N42Primitiv
     let mut back = Vec::new();
     for block in old.blocks_iter() {
         for (sender, tx) in block.transactions_with_sender() {
-            if carried.contains(tx.tx_hash()) {
+            // Profile 1: a self-sponsored authorization is never includable
+            // (`n42_tx_types::p1_admission`); not offered again.
+            if carried.contains(tx.tx_hash()) || n42_tx_types::p1_admission::refused(tx, *sender) {
                 continue;
             }
             if let Ok(pooled) = N42PooledTransaction::try_from_consensus(Recovered::new_unchecked(tx.clone(), *sender)) {

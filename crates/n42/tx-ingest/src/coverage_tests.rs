@@ -1228,3 +1228,64 @@ mod wire {
         let _ = AtomicBool::new(false);
     }
 }
+
+// ------------------------------------------------- profile 1, self-sponsored
+
+/// `key_index`'s recoverable signature over `hash`.
+fn secp_sign(key_index: u8, hash: B256) -> Signature {
+    let message = secp256k1::Message::from_digest(hash.0);
+    let (recovery_id, compact) =
+        secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(message, &secp_key(key_index)).serialize_compact();
+    Signature::new(U256::from_be_slice(&compact[..32]), U256::from_be_slice(&compact[32..]), recovery_id.to_u8() != 0)
+}
+
+/// A type-4 transaction from `sender` carrying `authority`'s authorization.
+fn delegation_tx(sender: u8, authority: u8, nonce: u64) -> N42PooledTxEnvelope {
+    let auth = alloy_eips::eip7702::Authorization {
+        chain_id: U256::from(94u64),
+        address: Address::repeat_byte(0x55),
+        nonce: 0,
+    };
+    let signed_auth = {
+        let signature = secp_sign(authority, auth.signature_hash());
+        alloy_eips::eip7702::SignedAuthorization::new_unchecked(auth, u8::from(signature.v()), signature.r(), signature.s())
+    };
+    let tx = alloy_consensus::TxEip7702 {
+        chain_id: 94,
+        nonce,
+        gas_limit: 100_000,
+        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        to: Address::repeat_byte(0x77),
+        authorization_list: vec![signed_auth],
+        ..Default::default()
+    };
+    let signature = secp_sign(sender, tx.signature_hash());
+    N42PooledTxEnvelope::Eth(PooledTransactionVariant::Eip7702(tx.into_signed(signature)))
+}
+
+/// Profile 1: a self-sponsored type-4 transaction is dropped by the ingest
+/// before either door (the pool, or the queue under
+/// `N42_TX_INGEST_DIRECT=1`, which both take the recovery's output), and
+/// its frame is unaligned; a sponsored one and a transfer are kept. Off
+/// Profile 1 all three are kept.
+#[test]
+fn profile1_drops_a_self_sponsored_authorization_at_the_ingest() {
+    let _lock = counter_lock();
+    let frame = vec![eth_tx(31, 6_000), delegation_tx(31, 31, 6_001), delegation_tx(32, 31, 6_000)];
+    let own = *frame[1].hash();
+
+    n42_tx_types::p1_admission::set_profile1(true);
+    let before = load(&STATS.dropped_self_sponsored);
+    let (recovered, indexed) = recover_frame::<Pool>(3, frame.clone(), Vec::new(), &[], None);
+    let dropped = load(&STATS.dropped_self_sponsored) - before;
+    n42_tx_types::p1_admission::set_profile1(false);
+    assert_eq!(recovered.len(), 2);
+    assert!(recovered.iter().all(|tx| *tx.hash() != own));
+    assert_eq!(dropped, 1);
+    assert!(indexed.is_none(), "a frame that lost one is unaligned");
+
+    let (recovered, indexed) = recover_frame::<Pool>(3, frame, Vec::new(), &[], None);
+    assert_eq!(recovered.len(), 3, "off Profile 1 nothing is dropped");
+    assert!(indexed.is_some());
+}

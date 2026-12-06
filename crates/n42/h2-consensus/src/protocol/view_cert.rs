@@ -27,7 +27,10 @@
 //!   [`CertAdoption::Forged`], one misbehaviour of its sender.
 //! - **Asking** ([`ViewCertSchedule`], R3): (a) while still in its start
 //!   view, once AM42 has announced its Timeout there, each peer as soon as
-//!   its connection is up, once; (b) after each own Timeout(v), every
+//!   its connection is up, once; when AM42 announces nothing there (a CP1
+//!   anchor start below its floor, a restart that already voted), every
+//!   peer already connected at once and each later one as it comes up
+//!   ([`ViewCertSchedule::on_start_without_timeout`]); (b) after each own Timeout(v), every
 //!   connected peer offered at 1 s, 3 s and 7 s, then every 8 s, while
 //!   still in `v` and before the armed timeout of `v`. Any view advance
 //!   cancels every pending ask. The peers offered are every connected
@@ -331,13 +334,35 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
         self.deadline = Some(deadline);
         self.step = 0;
         if self.start_view == Some(view) {
-            self.start_open = true;
-            self.start_ran = true;
-            let fresh: Vec<P> =
-                connected.iter().filter(|peer| self.start_asked.insert((*peer).clone())).cloned().collect();
-            return fresh.into_iter().filter(|peer| self.ask_or_delay(peer, now)).collect();
+            return self.open_start(now, connected);
         }
         Vec::new()
+    }
+
+    /// R3(a) without an own Timeout: the node settled in its start `view`
+    /// and AM42 announced nothing there (a CP1 anchor start below the vote
+    /// floor, or a restart that already voted in the view: "already voted
+    /// in this view; no Timeout"). Peers whose connection came up before
+    /// this were not asked ([`Self::on_member_up`] waits for R3(a) to
+    /// open), so every peer of `connected` is asked now, each once, and
+    /// R3(a) stays open for peers that come up later. Does nothing unless
+    /// the node is still in its start view and R3(a) never opened (an own
+    /// Timeout in the start view opens it through [`Self::on_own_timeout`]).
+    pub fn on_start_without_timeout(&mut self, view: ViewNumber, now: Instant, connected: &[P]) -> Vec<P> {
+        if self.start_ran || self.view != view || self.start_view != Some(view) {
+            return Vec::new();
+        }
+        self.prune(now);
+        self.open_start(now, connected)
+    }
+
+    /// Opens R3(a) and asks every peer of `connected` not yet asked under it.
+    fn open_start(&mut self, now: Instant, connected: &[P]) -> Vec<P> {
+        self.start_open = true;
+        self.start_ran = true;
+        let fresh: Vec<P> =
+            connected.iter().filter(|peer| self.start_asked.insert((*peer).clone())).cloned().collect();
+        fresh.into_iter().filter(|peer| self.ask_or_delay(peer, now)).collect()
     }
 
     /// R3(a): a member's connection came up (or it became known as a
@@ -681,5 +706,43 @@ mod tests {
         s.on_view(10);
         s.on_announce(10);
         assert!(s.on_own_timeout(10, t0 + secs(2), t0 + secs(30), &[3]).is_empty(), "(a) runs once");
+    }
+
+    /// mxv2 Q3/Q6: a CP1 cold start whose AM42 announces no Timeout (below
+    /// its floor). Its peers came up before R3(a) opened, so none was asked
+    /// on connection; the start ask takes every one of them, once, and
+    /// later connections are still asked under (a). A Timeout later in the
+    /// start view asks nobody twice.
+    #[test]
+    fn a_start_without_an_own_timeout_asks_the_peers_already_connected_once() {
+        let mut s = ViewCertSchedule::<u32>::new(281);
+        let t0 = Instant::now();
+        assert!(!s.on_member_up(&1, t0), "connection up before the start view settled");
+        assert!(!s.on_member_up(&2, t0));
+        s.on_announce(281);
+        assert_eq!(s.on_start_without_timeout(281, t0 + ms(5), &[1, 2]), vec![1, 2]);
+        assert!(!s.on_member_up(&1, t0 + ms(6)), "already asked at start");
+        assert!(s.on_member_up(&3, t0 + ms(7)), "a later connection is asked under (a)");
+        assert!(s.on_start_without_timeout(281, t0 + secs(2), &[1, 2, 3, 4]).is_empty(), "it runs once");
+        // The timer's own Timeout later in the start view: (b) only.
+        assert!(s.on_own_timeout(281, t0 + secs(12), t0 + secs(60), &[1, 2, 3]).is_empty());
+        assert_eq!(s.next_due(), Some(t0 + secs(13)));
+    }
+
+    /// The start ask does nothing outside the start view, or once R3(a)
+    /// opened on an own Timeout (an AM42 announcement that sent one).
+    #[test]
+    fn the_start_ask_runs_only_in_the_start_view_and_never_after_an_announced_timeout() {
+        let t0 = Instant::now();
+        let mut moved = ViewCertSchedule::<u32>::new(281);
+        moved.on_view(282);
+        assert!(moved.on_start_without_timeout(282, t0, &[1]).is_empty(), "left the start view");
+        let mut stale = ViewCertSchedule::<u32>::new(281);
+        assert!(stale.on_start_without_timeout(280, t0, &[1]).is_empty(), "not the view the node is in");
+        let mut announced = ViewCertSchedule::<u32>::new(112);
+        announced.on_announce(112);
+        assert_eq!(announced.on_own_timeout(112, t0, t0 + secs(60), &[1, 2]), vec![1, 2]);
+        assert!(announced.on_start_without_timeout(112, t0, &[1, 2, 3]).is_empty(), "AM42 already asked");
+        assert!(announced.on_member_up(&3, t0), "3 is still asked once on its connection");
     }
 }

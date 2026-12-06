@@ -951,10 +951,28 @@ async fn build_gap_node(
     view_certs: bool,
     members: &[libp2p::PeerId],
 ) -> (Node, libp2p::Multiaddr) {
+    build_gap_node_prepared(index, key, validator_set, peer.as_slice(), keypair, base_ms, view_certs, members, &|_| {}).await
+}
+
+/// [`build_gap_node`] dialling every one of `peers`, with `prepare` run on
+/// the configured engine before the service takes it (where `h2_validator`
+/// seeds the CP1 anchor and sets the operator floor).
+#[allow(clippy::too_many_arguments)]
+async fn build_gap_node_prepared(
+    index: usize,
+    key: BlsSecretKey,
+    validator_set: &ValidatorSet,
+    peers: &[libp2p::Multiaddr],
+    keypair: libp2p::identity::Keypair,
+    base_ms: u64,
+    view_certs: bool,
+    members: &[libp2p::PeerId],
+    prepare: &dyn Fn(&mut ConsensusEngine),
+) -> (Node, libp2p::Multiaddr) {
     let identity = identity();
     let mut config = TransportConfig::new(identity).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().unwrap());
-    if let Some(addr) = peer {
-        config = config.with_peer(addr);
+    for addr in peers {
+        config = config.with_peer(addr.clone());
     }
     let mut transport = H2V4Transport::with_keypair(config, keypair).expect("transport");
     let listen_addr = loop {
@@ -969,6 +987,7 @@ async fn build_gap_node(
     let mut engine =
         ConsensusEngine::new(index as u32, key, validator_set.clone(), base_ms, base_ms * 4, output_tx);
     engine.enable_h2_v4_signing(identity);
+    prepare(&mut engine);
     let el = MockExecutionLayer::new();
     let driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
     // Gossip-only votes: no vote hello, so no mapping is learned beyond
@@ -1118,4 +1137,141 @@ async fn without_view_cert_a_restarted_member_stays_in_the_view_its_timeout_comp
     // The contrast: without the rule nothing brings TC(1) to member 3 before
     // the others time out view 2 (a full base timeout or more).
     assert_eq!(tc_gap(false, Duration::from_secs(2)).await, None, "left without view_cert");
+}
+
+/// A CP1 anchor payload: a `CommitQC` at `view` on the genesis block (every
+/// member's execution-layer head here), zero changes hash, signed by three
+/// of the four.
+fn genesis_anchor(view: u64, keys: &[BlsSecretKey], validator_set: &ValidatorSet) -> Vec<u8> {
+    let identity = identity();
+    let mut probe = ConsensusEngine::new(0, keys[0].clone(), validator_set.clone(), 1_000, 4_000, mpsc::channel(1).0);
+    probe.enable_h2_v4_signing(identity);
+    let profile = probe.signing_profile();
+    let message = profile.commit_message(view, identity.genesis_hash, B256::ZERO);
+    let mut collector = n42_h2_consensus::VoteCollector::new(view, identity.genesis_hash, validator_set.len());
+    for (i, key) in keys.iter().enumerate().take(3) {
+        collector.add_vote(i as u32, profile.sign(key, &message)).expect("a vote");
+    }
+    let qc = collector.build_qc_with_profile_message(validator_set, &message, profile).expect("a QC");
+    n42_h2_node::cp1_anchor::encode_anchor_payload(&qc, Vec::new()).expect("payload")
+}
+
+/// What the cold-start tests saw of member 3.
+#[derive(Debug)]
+struct ColdStart {
+    /// How long after member 3's service started it left its start view
+    /// (`None`: not within the budget).
+    left: Option<Duration>,
+    /// The view it left for.
+    entered_view: Option<u64>,
+    /// Its `view_cert` counters at the end.
+    stats: n42_h2_node::view_certs::ViewCertStats,
+}
+
+/// mxv2 Q3/Q6: members 0 and 1 run from a CP1 anchor at `HIGH` (view
+/// `HIGH + 1`, locked on its `CommitQC`), with a 30 s base timeout so they
+/// stay silent after their one AM42 Timeout. Six seconds later member 3
+/// cold-starts from an older anchor at `LOW`, with its own 30 s timer,
+/// dialling both; `floor` is its operator vote floor (`None`: none). With a
+/// floor above its start view AM42 sends no Timeout ("already voted in this
+/// view; no Timeout") and its peers' connections came up before R3(a)
+/// opened, so only the start ask can bring it the `CommitQC` of `HIGH`.
+async fn cold_start(floor: Option<u64>, budget: Duration) -> ColdStart {
+    use n42_h2_node::cp1_anchor::{seed_from_anchor, AnchorSeed};
+    const HIGH: u64 = 10;
+    const LOW: u64 = 5;
+    const BASE_MS: u64 = 30_000;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let genesis = identity().genesis_hash;
+    let (keys, validator_set) = validator_keys();
+    let keypairs: Vec<_> = (0..3).map(|_| libp2p::identity::Keypair::generate_ed25519()).collect();
+    let ids: Vec<libp2p::PeerId> = keypairs.iter().map(|k| k.public().to_peer_id()).collect();
+    let high = genesis_anchor(HIGH, &keys, &validator_set);
+    let low = genesis_anchor(LOW, &keys, &validator_set);
+    let seed_high = |engine: &mut ConsensusEngine| {
+        let seeded = seed_from_anchor(engine, Some(&high), false, Some((0, genesis)));
+        assert_eq!(seeded, AnchorSeed::Seeded { qc_view: HIGH, view: HIGH + 1 });
+    };
+    let seed_low = |engine: &mut ConsensusEngine| {
+        if let Some(floor) = floor {
+            engine.set_vote_floor(floor).expect("operator floor");
+        }
+        let seeded = seed_from_anchor(engine, Some(&low), false, Some((0, genesis)));
+        assert_eq!(seeded, AnchorSeed::Seeded { qc_view: LOW, view: LOW + 1 });
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (n0, addr0) =
+        build_gap_node_prepared(0, keys[0].clone(), &validator_set, &[], keypairs[0].clone(), BASE_MS, true, &ids, &seed_high)
+            .await;
+    let (n1, addr1) = build_gap_node_prepared(
+        1, keys[1].clone(), &validator_set, std::slice::from_ref(&addr0), keypairs[1].clone(), BASE_MS, true, &ids, &seed_high,
+    )
+    .await;
+    let mut handles =
+        vec![spawn_stoppable(0, n0, tx.clone(), stop_rx.clone()), spawn_stoppable(1, n1, tx.clone(), stop_rx.clone())];
+    // 0 and 1 mesh and announce view HIGH + 1 once; then they are silent,
+    // and their Timeouts leave the gossip caches.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (n3, _) = build_gap_node_prepared(
+        3, keys[3].clone(), &validator_set, &[addr0, addr1], keypairs[2].clone(), BASE_MS, true, &ids, &seed_low,
+    )
+    .await;
+    assert_eq!(n3.service.engine().current_view(), LOW + 1, "member 3 starts at its anchor's view + 1");
+    let started = tokio::time::Instant::now();
+    handles.push(spawn_stoppable(3, n3, tx.clone(), stop_rx));
+    drop(tx);
+    let left = tokio::time::timeout(budget, async {
+        while let Some((index, event)) = rx.recv().await {
+            if index == 3
+                && let ServiceEvent::ViewChanged { new_view } = event
+                && new_view > LOW + 1
+            {
+                return Some((started.elapsed(), new_view));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let _ = stop_tx.send(true);
+    let mut stats = Vec::new();
+    for handle in handles {
+        stats.push(handle.await.expect("node task").service.view_certs().stats());
+    }
+    ColdStart { left: left.map(|(at, _)| at), entered_view: left.map(|(_, view)| view), stats: stats[2] }
+}
+
+/// mxv2 Q3/Q6 (the fix): a CP1 cold start below its floor sends no Timeout
+/// on entry, and its peers came up before R3(a) could open. It still asks
+/// every connected peer once at start, and the reply (the `CommitQC` of view
+/// 10) moves it to view 11, long before its own 30 s timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cp1_cold_start_below_its_floor_asks_its_connected_peers_at_start() {
+    let seen = cold_start(Some(40), Duration::from_secs(8)).await;
+    println!("cold start below the floor: {seen:?}");
+    assert!(seen.stats.asked > 0, "asked at start: {:?}", seen.stats);
+    assert!(seen.stats.asked <= 2, "at most once per peer: {:?}", seen.stats);
+    assert!(seen.stats.entered > 0, "a reply moved it on: {:?}", seen.stats);
+    assert_eq!(seen.entered_view, Some(11), "entered on the CommitQC of view 10");
+    assert!(seen.left.is_some_and(|at| at < Duration::from_secs(1)), "left at start, not on a timer: {seen:?}");
+}
+
+/// The AM42 path unchanged: a CP1 cold start with no floor announces a
+/// Timeout on entry, and R3(a) asks each connected peer once off that
+/// Timeout (the start ask does not run a second time); the reply moves it
+/// on well before the first R3(b) step could.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_am42_announced_start_asks_each_peer_exactly_once_at_start() {
+    let seen = cold_start(None, Duration::from_secs(8)).await;
+    println!("cold start with an AM42 Timeout: {seen:?}");
+    assert!(seen.stats.asked > 0 && seen.stats.asked <= 2, "each peer at most once: {:?}", seen.stats);
+    assert!(seen.stats.entered > 0, "a reply moved it on: {:?}", seen.stats);
+    assert_eq!(seen.entered_view, Some(11));
+    // The first R3(b) step is 1 s after the Timeout: leaving sooner is R3(a).
+    assert!(seen.left.is_some_and(|at| at < Duration::from_secs(1)), "left on the start ask: {seen:?}");
 }

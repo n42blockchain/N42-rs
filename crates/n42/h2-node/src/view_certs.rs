@@ -20,7 +20,9 @@
 //!
 //! **Asking (R3).** [`ViewCertSchedule`] decides when: (a) in the start view
 //! once an own Timeout went out, each peer once as its connection comes
-//! up; (b) after each own Timeout, at 1 s, 3 s, 7 s and then every 8 s
+//! up; when AM42 announces no Timeout in the start view (a CP1 anchor start
+//! below its floor, a restart that already voted), every peer already
+//! connected at once, and each later one as it comes up; (b) after each own Timeout, at 1 s, 3 s, 7 s and then every 8 s
 //! while still in the view, bounded by the armed timer. Each step asks
 //! every connected member (the configured fleet's peers, the set's
 //! `p2p_peer_id`s and peers a verified vote hello maps to a validator) plus
@@ -318,6 +320,23 @@ impl ViewCerts {
         ask
     }
 
+    /// The node settled in its start `view` and AM42 announced no Timeout
+    /// there (a CP1 anchor start below its floor, a restart that already
+    /// voted in the view): R3(a) opens without one. Returns the peers to ask
+    /// at once: every connected member plus at most `n` unmapped connected
+    /// peers, each once; later connections are asked by
+    /// [`Self::on_peer_up`]. Nothing outside the start view, nor once R3(a)
+    /// opened (an own Timeout there).
+    pub fn on_start_without_timeout(&mut self, view: u64, now: Instant, connected: &[PeerId], n: usize) -> Vec<PeerId> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let offered = self.offer(connected, n);
+        let ask = self.schedule.on_start_without_timeout(view, now, &offered);
+        self.record(&ask);
+        ask
+    }
+
     /// A peer's connection is up, or it became mapped to a member: whether
     /// to ask it now (R3(a): each peer once, mapped or not).
     pub fn on_peer_up(&mut self, peer: &PeerId, now: Instant) -> bool {
@@ -509,6 +528,27 @@ mod tests {
         let mut off = ViewCerts::default();
         assert!(off.on_own_timeout(4, t0, deadline, &connected, 4).is_empty());
         assert_eq!(off.next_due(), None);
+    }
+
+    /// The start ask (no own Timeout in the start view): every connected
+    /// member plus at most `n` unmapped peers, once; off, nothing.
+    #[test]
+    fn the_start_ask_takes_every_member_and_at_most_n_unmapped_peers_once() {
+        let members = peers(2);
+        let unmapped = peers(6);
+        let connected: Vec<PeerId> = members.iter().chain(&unmapped).copied().collect();
+        let t0 = Instant::now();
+        let mut off = ViewCerts::default();
+        assert!(off.on_start_without_timeout(7, t0, &connected, 4).is_empty());
+        let mut certs = ViewCerts::default();
+        certs.enable(7, members.clone());
+        certs.on_announce(7);
+        let ask = certs.on_start_without_timeout(7, t0, &connected, 4);
+        assert!(members.iter().all(|m| ask.contains(m)), "every member: {ask:?}");
+        assert_eq!(ask.iter().filter(|p| unmapped.contains(p)).count(), 4, "at most n unmapped");
+        assert_eq!((certs.stats().asked, certs.stats().asked_unmapped), (6, 4));
+        assert!(certs.on_start_without_timeout(7, t0, &connected, 4).is_empty(), "once");
+        assert!(!certs.on_peer_up(&members[0], t0), "asked at start");
     }
 
     /// Test 4: with more than n unmapped peers, each step asks every member

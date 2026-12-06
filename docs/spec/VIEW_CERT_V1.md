@@ -184,4 +184,9 @@ replaying old Timeouts. "Serve on a stale Timeout" becomes "serve on request" (R
   connection comes up is asked once, mapped or not. A forged reply is counted against the
   transport peer id, so an unmapped peer is penalised the same way. R3(b) restarts on every
   own Timeout of the view (a repeat included), bounded by the timer that Timeout armed. R3(a) is
-  bound to the view AM42 announces in. The 1.05 s spacing is `VIEW_CERT_MIN_GAP`.
+  bound to the view AM42 announces in. When AM42 announces no Timeout there (mxv2: a CP1 anchor
+  start below its floor, "already voted in this view; no Timeout"), R3(a) opens without one: every
+  peer already connected (members, at most n unmapped) is asked once at the announcement, because
+  its connection came up before R3(a) could open, and later connections are asked as they come up
+  (`ViewCertSchedule::on_start_without_timeout`; only in the start view, never once R3(a) opened on
+  an own Timeout). The 1.05 s spacing is `VIEW_CERT_MIN_GAP`.

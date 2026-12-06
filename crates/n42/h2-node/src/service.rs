@@ -8377,9 +8377,30 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.announce_due = false;
         // R3(a) of view_cert is bound to the view announced in.
         self.view_certs.on_announce(self.engine.current_view());
-        if let Err(err) = self.engine.announce_view() {
-            report_engine_error(&err, "view announcement", &mut self.fatal);
+        match self.engine.announce_view() {
+            // The Timeout's output opens R3(a) (`on_own_timeout`).
+            Ok(true) => {}
+            // No Timeout (mxv2: a CP1 start below its floor, "already voted
+            // in this view"): the peers already connected came up before
+            // R3(a) could open, so they are asked now, once each.
+            Ok(false) => self.view_cert_start_ask(),
+            Err(err) => report_engine_error(&err, "view announcement", &mut self.fatal),
         }
+    }
+
+    /// R3(a) of `view_cert` in a start view AM42 sent no Timeout in: every
+    /// connected peer once (members, at most `n` unmapped), only while still
+    /// in the start view and only if R3(a) never opened.
+    fn view_cert_start_ask(&mut self) {
+        let view = self.engine.current_view();
+        let peers = self.transport.connected_peer_ids();
+        let n = self.view_cert_set_size();
+        let ask = self.view_certs.on_start_without_timeout(view, std::time::Instant::now(), &peers, n);
+        if !ask.is_empty() {
+            info!(target: "n42.h2.node", view, asked = ask.len(),
+                "view_cert: start view without an own Timeout; asking the connected peers");
+        }
+        self.ask_view_certs(ask);
     }
 
     /// A direct body may carry no source identity or arrive before its peer's

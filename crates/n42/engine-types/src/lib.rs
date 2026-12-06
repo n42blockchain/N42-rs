@@ -138,3 +138,5 @@ mod profile1_deploy_size;
 mod p1_saturation_vectors;
 #[cfg(test)]
 mod p1_precompile_suites;
+#[cfg(test)]
+mod p1_shared_vectors;

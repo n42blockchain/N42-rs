@@ -19,14 +19,14 @@ pub const REFUSAL_REASON: &str = "with a forwarder eth_sendRawTransaction return
      drops the local pool's verdict, so it can answer a hash for a transaction in no pool; \
      transactions this node admits already reach the fleet through the validator's transaction_v2 gossip";
 
-/// Whether the genesis makes this an N42 HotStuff chain: it names a
+/// Whether the genesis makes this an N42 `HotStuff` chain: it names a
 /// HotStuff-2 validator set, or declares `"n42Profile": 1`.
 pub fn is_hotstuff_chain(genesis: &Genesis) -> bool {
     reth_chainspec::qmdb::is_profile1(genesis)
         || n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(genesis).is_ok()
 }
 
-/// Refuses `--rpc.forwarder` (alias `--rpc-forwarder`) on an N42 HotStuff
+/// Refuses `--rpc.forwarder` (alias `--rpc-forwarder`) on an N42 `HotStuff`
 /// chain; any other chain keeps reth's behaviour.
 pub fn check(forwarder: Option<&str>, genesis: &Genesis) -> Result<(), String> {
     match forwarder {

@@ -614,26 +614,35 @@ mod tests {
     /// engine would accept and persist as a step back.
     #[test]
     fn genesis_goes_out_only_as_the_genesis_floor() {
+        // `h(0)` is the zero hash, which reads as "unchanged" anyway: this
+        // test's genesis is a real hash.
+        const G: u8 = 0xa0;
+        let on_genesis = |s: &mut Settlement| {
+            s.note(h(1), 1, h(G), 1);
+            s.note(h(2), 2, h(1), 2);
+            s.note(h(3), 3, h(2), 3);
+        };
         let mut s = Settlement::new(SettlementTags::Split);
         s.set_persisted(persisted(100));
-        chain(&mut s, 3);
+        on_genesis(&mut s);
         // A commit of block 1 certifies genesis, but nothing set a floor.
         s.advance(h(1), |_| true);
-        assert_eq!(s.safe(), Some(Tag { number: 0, hash: h(0) }));
+        assert_eq!(s.safe(), Some(Tag { number: 0, hash: h(G) }));
         assert_eq!(s.tags_for(h(1)), (B256::ZERO, B256::ZERO));
         assert_eq!(s.tags_for(h(0xee)), (B256::ZERO, B256::ZERO));
-        // A pivot floor: genesis is below it and never goes out.
+        // A pivot floor: genesis is below it and never goes out, nor is the
+        // genesis floor set after it taken.
         let mut pivot = Settlement::new(SettlementTags::Split);
         pivot.set_floor_at(Tag { number: 2, hash: h(2) });
-        pivot.set_floor(h(0));
+        pivot.set_floor(h(G));
         assert_eq!(pivot.floor(), Some(Tag { number: 2, hash: h(2) }), "the first floor stays");
-        chain(&mut pivot, 3);
+        on_genesis(&mut pivot);
         assert_eq!(pivot.tags_for(h(3)), (h(2), h(2)));
         assert_eq!(pivot.tags_for(h(0xee)), (B256::ZERO, B256::ZERO));
         // The genesis floor itself goes out beneath any head.
         let mut fresh = Settlement::new(SettlementTags::Split);
-        fresh.set_floor(h(0));
-        assert_eq!(fresh.tags_for(h(0xee)), (h(0), h(0)));
+        fresh.set_floor(h(G));
+        assert_eq!(fresh.tags_for(h(0xee)), (h(G), h(G)));
     }
 
     /// What the execution layer held at the start bounds every forkchoice:

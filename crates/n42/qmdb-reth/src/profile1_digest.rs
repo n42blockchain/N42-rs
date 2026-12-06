@@ -793,8 +793,7 @@ mod tests {
         }
         let events = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Capture(events.clone()), f);
-        let out = events.lock().expect("lock").clone();
-        out
+        events.lock().expect("lock").clone()
     }
 
     /// AM45 item 3: the effective timers live only in the pacemaker's

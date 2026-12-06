@@ -2900,8 +2900,8 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// `/rpc/view_cert/1` (`docs/spec/VIEW_CERT_V1.md` draft 5, Profile 1):
     /// serves this node's highest entering certificate to any connected
-    /// peer (one reply per peer per second, `2(n - 1) + 8` in total, also
-    /// under the E < S silence) and, while stuck in a view after its own
+    /// peer (one reply per peer per second, at most `2(n - 1) + 8` in total
+    /// to peers not mapped to a member, also under the E < S silence) and, while stuck in a view after its own
     /// Timeout, asks the connected members plus at most `n` unmapped
     /// connected peers per step for one (R3). Members (peers mapped to a
     /// validator) are the configured fleet's peers, the set's

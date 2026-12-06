@@ -3,8 +3,9 @@
 Cross-client rule, approved by n42-b2 on 2026-12-05 from draft 3 (rs; acked by gov5 and n42-26),
 with draft 4's amendments (R3 ask spacing, R4 drop instead of buffering) and draft 5's (n42-b2
 ruling (i) on the mxv1 findings: R2 serves any connected peer within a per-peer and a global limit,
-R3 asks unmapped connected peers too; acked by gov5 and n42-26, awaiting n42-b2's approval; draft
-text sha256 a3b2ead6…43ca).
+R3 asks unmapped connected peers too; approved by n42-b2) and draft 6's (R2: the global limit
+applies only to replies to peers not mapped to a member; n42-26 agreed, gov5 and n42-b2 pending;
+draft text sha256 e6e5cf88…205a).
 Byte-exact vectors: `crates/n42/h2-wire/testdata/view_cert_vectors.json`
 (generator `crates/n42/h2-wire/examples/view_cert_vectors.rs`).
 
@@ -69,10 +70,16 @@ On a request for view `v`, the server answers with its highest-ranked certificat
   when R3(a) asks.) The reply is an unsigned certificate that verifies on its own, so serving a
   non-member reveals nothing a gossip subscriber does not see.
 - Per-peer limit: at most one reply per peer per second, keyed by transport (libp2p) peer id.
-- Global limit: at most G = 2 * (n - 1) + 8 replies per second in total, where n is the validator
-  count of the set of the server's current view (14 at n = 4, 20 at n = 7). This covers every other
-  member asking at once with a margin, so many connected non-members cannot multiply the work.
-- The per-peer limiter is a bounded map with at least G entries. An entry older than 1 s limits
+- Global limit: at most G = 2 * (n - 1) + 8 replies per second in total to peers NOT mapped to a
+  member, where n is the validator count of the set of the server's current view (14 at n = 4, 20
+  at n = 7). G counts and applies only to those replies. A peer mapped to a member is limited only
+  by the per-peer limit, so members get at most n - 1 replies per second between them, and many
+  connected non-members cannot multiply the work or crowd out a member. (Amendment, draft 6: with G
+  shared by everyone, about G stranger peer ids asking once a second each could use up G
+  permanently and starve the members this protocol exists for. Residual: right after the server's
+  own cold start, before a member is mapped, that member competes with strangers for G; this lasts
+  only until its first signed message, and strangers are rare in the Profile-1 explicit-peer mesh.)
+- The per-peer limiter is a bounded map with at least G + n entries. An entry older than 1 s limits
   nothing and may be evicted at any time, so a full map never forces a refusal that the two limits
   above would not make.
 - A request over either limit is refused: the stream is closed or reset without a reply. Every
@@ -168,8 +175,10 @@ replaying old Timeouts. "Serve on a stale Timeout" becomes "serve on request" (R
 - Node: `n42_h2_node::view_certs`; `h2_validator` enables it on Profile 1. The R2 limiter is
   `n42_h2_consensus::protocol::view_cert_limit::ViewCertReplyLimit`: one map keyed by libp2p peer
   id, an entry per allowed reply; entries a second old are evicted before every decision, so the
-  entries left are exactly the last second's replies, their count is the global count, and a full
-  map holds only fresh entries. Its capacity is `G` of the largest set (4,096: 8,198 entries).
+  entries left are exactly the last second's replies, and a full
+  map holds only fresh entries. Each entry records whether its peer was mapped when answered;
+  the unmapped ones are the global count. Its capacity is `G + n` of the largest set (4,096:
+  8,198 + 4,096 = 12,294 entries).
   A refusal is logged at debug at most once a second, with the count suppressed. R3's unmapped
   peers rotate least-recently-asked first (`UnmappedRotation`); under R3(a) every peer whose
   connection comes up is asked once, mapped or not. A forged reply is counted against the

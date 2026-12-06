@@ -7,9 +7,10 @@
 //!
 //! **Serving (R2).** Any connected peer, whether or not it is mapped to a
 //! member: the reply is an unsigned certificate that verifies on its own.
-//! At most one reply per transport peer per second and at most
-//! `G = 2(n - 1) + 8` replies per second in total, `n` the size of the set
-//! of the current view ([`ViewCertReplyLimit`]). A refused request is
+//! At most one reply per transport peer per second, and at most
+//! `G = 2(n - 1) + 8` replies per second in total to peers not mapped to a
+//! member at the time (draft 6: a mapped member is limited only per peer),
+//! `n` the size of the set of the current view ([`ViewCertReplyLimit`]). A refused request is
 //! dropped (no reply). Refusals and served replies (peer, asked view,
 //! kind, certificate view) are each logged at debug, at most once a second
 //! with the count suppressed since. The E < S silence does not apply. The answer is
@@ -51,8 +52,11 @@ pub enum NoReply {
     NotServing,
     /// This peer was answered within the last second.
     PeerLimit,
-    /// `G` replies went out within the last second.
+    /// `G` replies to unmapped peers went out within the last second.
     GlobalLimit,
+    /// The limiter map is full of fresh entries (not with its default
+    /// capacity).
+    Full,
 }
 
 impl From<ViewCertRefusal> for NoReply {
@@ -60,6 +64,7 @@ impl From<ViewCertRefusal> for NoReply {
         match refusal {
             ViewCertRefusal::PeerLimit => Self::PeerLimit,
             ViewCertRefusal::GlobalLimit => Self::GlobalLimit,
+            ViewCertRefusal::Full => Self::Full,
         }
     }
 }
@@ -196,7 +201,9 @@ impl ViewCerts {
     ) -> Result<ViewCertResponse, NoReply> {
         let admitted = if self.enabled {
             let n = engine.epoch_manager().validator_set_for_view(engine.current_view()).len() as usize;
-            self.limit.admit(peer, now, view_cert_global_limit(n)).map_err(NoReply::from)
+            // Draft 6: G applies only to peers not mapped to a member now.
+            let mapped = self.members.contains(peer);
+            self.limit.admit(peer, now, view_cert_global_limit(n), mapped).map_err(NoReply::from)
         } else {
             Err(NoReply::NotServing)
         };
@@ -443,6 +450,28 @@ mod tests {
         assert_eq!(view_cert_global_limit(4), 14);
         assert_eq!((served, global), (14, 26));
         assert!(certs.limiter_tracked() <= 14);
+    }
+
+    /// Draft 6 (node): with G strangers saturating G, a mapped member is
+    /// still served; a peer unmapped when it asks counts against G.
+    #[test]
+    fn members_are_served_past_g_and_an_unmapped_asker_counts_against_it() {
+        let (engine, _rx) = crate::view_certs::tests_support::engine();
+        let members = peers(3);
+        let mut certs = ViewCerts::default();
+        certs.enable(engine.current_view(), members.clone());
+        let t0 = Instant::now();
+        let late = PeerId::random();
+        // The future member asks first, unmapped: one of the 14.
+        assert!(certs.answer(&engine, &late, 0, t0).is_ok());
+        let served = peers(40).iter().filter(|p| certs.answer(&engine, p, 0, t0 + Duration::from_millis(1)).is_ok()).count();
+        assert_eq!(served, 13, "G = 14 counts the unmapped asker");
+        for member in &members {
+            assert!(certs.answer(&engine, member, 0, t0 + Duration::from_millis(2)).is_ok(), "a member past G");
+        }
+        assert!(certs.add_member(late));
+        assert_eq!(certs.answer(&engine, &late, 0, t0 + Duration::from_millis(3)), Err(NoReply::PeerLimit));
+        assert!(certs.answer(&engine, &late, 0, t0 + Duration::from_secs(1)).is_ok(), "mapped now");
     }
 
     /// R3: connected members and unmapped peers are asked; (a) each once

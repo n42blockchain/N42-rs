@@ -1120,6 +1120,57 @@ struct PhoneFileJson {
     validator_public_keys: Vec<String>,
     notes: Vec<&'static str>,
     cases: Vec<PhoneCaseJson>,
+    receipt_vectors: Vec<ReceiptVectorJson>,
+}
+
+/// Section 5's Profile-1 receipt: a BLS min-pk signature under the POP DST
+/// over `hash 32 || number u64 LE || receiptsRoot 32`.
+#[derive(Serialize)]
+struct ReceiptVectorJson {
+    id: &'static str,
+    description: &'static str,
+    /// `KeyGen(ikm)`; the secret scalar is `secret_key_hex`.
+    ikm_rule: String,
+    secret_key_hex: String,
+    public_key_hex: String,
+    block_hash: String,
+    block_number: u64,
+    block_number_hex: &'static str,
+    receipts_root: String,
+    dst: &'static str,
+    message_hex: String,
+    signature_hex: String,
+}
+
+/// The fixed receipt vector, signed here with h2-primitives' BLS (the POP
+/// ciphersuite); `n42-mobileverify` has a test that its own signer
+/// reproduces `signature_hex` byte for byte.
+fn receipt_vectors() -> Vec<ReceiptVectorJson> {
+    let rule = format!("sha256(\"{SEED_DOMAIN}/receipt-v1/key\")");
+    let ikm: [u8; 32] = Sha256::digest(format!("{SEED_DOMAIN}/receipt-v1/key").as_bytes()).into();
+    let sk = BlsSecretKey::key_gen(&ikm).expect("seeded key");
+    let block_hash = keccak256(format!("{SEED_DOMAIN}/receipt-v1/block-hash"));
+    let receipts_root = keccak256(format!("{SEED_DOMAIN}/receipt-v1/receipts-root"));
+    let number: u64 = 0x0102030405060708;
+    let mut message = Vec::with_capacity(72);
+    message.extend_from_slice(block_hash.as_slice());
+    message.extend_from_slice(&number.to_le_bytes());
+    message.extend_from_slice(receipts_root.as_slice());
+    let sig = sk.sign_h2_v4(&message);
+    vec![ReceiptVectorJson {
+        id: "receipt_v1_fixed",
+        description: "one Profile-1 receipt; timestamp_ms is not signed. The number's bytes are 08 07 .. 01 in the message.",
+        ikm_rule: format!("{rule}; BLS key = KeyGen(ikm)"),
+        secret_key_hex: hex0x(&sk.to_bytes()),
+        public_key_hex: hex0x(&sk.public_key().to_bytes()),
+        block_hash: hex0x(block_hash.as_slice()),
+        block_number: number,
+        block_number_hex: "0x0102030405060708",
+        receipts_root: hex0x(receipts_root.as_slice()),
+        dst: "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
+        message_hex: hex0x(&message),
+        signature_hex: hex0x(&sig.to_bytes()),
+    }]
 }
 
 /// Section 5's vectors, as data: a packet for H = 1000 and what the phone
@@ -1234,5 +1285,6 @@ fn phone_vectors(n4: &KeySet, chain: &[N42Header]) -> PhoneFileJson {
             "record is the phone's durable per-(chain_id, G) record before the packet; expect is whether the phone signs.",
         ],
         cases,
+        receipt_vectors: receipt_vectors(),
     }
 }

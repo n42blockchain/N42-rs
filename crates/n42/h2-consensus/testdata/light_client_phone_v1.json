@@ -159,5 +159,21 @@
       "expect": "refuse",
       "reason": "H is at or below signed_floor"
     }
+  ],
+  "receipt_vectors": [
+    {
+      "id": "receipt_v1_fixed",
+      "description": "one Profile-1 receipt; timestamp_ms is not signed. The number's bytes are 08 07 .. 01 in the message.",
+      "ikm_rule": "sha256(\"n42-light-client-proof-v1/receipt-v1/key\"); BLS key = KeyGen(ikm)",
+      "secret_key_hex": "0x4f08c88980d54adb2ec0af57095f4b8204ca70c752a489278f7786ebc39d35bf",
+      "public_key_hex": "0x93200623b0e88a2e3dbd57526660eef88165fdcb01b234afc5a6fc9c7d47572b76056b0175ada730a1573968c2ca1b5f",
+      "block_hash": "0xf68269ab5d7be02b9851e0de594e7795c1bc74d0adc7de949ed5fe40a1650ec4",
+      "block_number": 72623859790382856,
+      "block_number_hex": "0x0102030405060708",
+      "receipts_root": "0x4b8b4ecf2ecbe8e758f07f4e0e01072f1fce797b2142100bb609b7f48febfb83",
+      "dst": "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
+      "message_hex": "0xf68269ab5d7be02b9851e0de594e7795c1bc74d0adc7de949ed5fe40a1650ec408070605040302014b8b4ecf2ecbe8e758f07f4e0e01072f1fce797b2142100bb609b7f48febfb83",
+      "signature_hex": "0xa090866096ec243bf29579258e16b04dc76c8cf20f887d0fe01c252511265d3c6cc4a4e57ae9f4a62a67a4c008a5aaf9091f6cdc7a55647082c10a3b8a000542579af4e2dca2f70ccc1f6b4060c5a3c856b57e3a3001c8ff5f2548d85fa5db3e"
+    }
   ]
 }

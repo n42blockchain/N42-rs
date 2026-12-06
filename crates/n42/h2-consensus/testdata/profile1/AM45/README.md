@@ -32,3 +32,11 @@ gov5's V7 (`../gov5/V7/leader_schedule.json`) reports effective timers in `profi
 (I = 8000, 24000 / 96000) now reads max 120000; the standard genesis (I = 500, 6000 / 30000) is unchanged. Regenerated
 on gov5 `fix/p1-timer-floor` e5f2115c (SHA-256 `74b20675866c3a2697b7518a6d68bd83577b9d8b50de1c75039d8a9df7c16757`).
 The AM33 vector is unaffected.
+
+## File `rebroadcast.json` (AM42 item 2 with AM45's timers)
+
+Written by `gen_rebroadcast.py` (`python3 -I gen_rebroadcast.py`). Chain 94 (12000 / 60000 effective) at n = 4 and
+n = 7, for a view entered with count `c = 0..10`: the view timer `timeout(c)`, the Timeout send times while the view
+has no TC (`timeout(c) + k * base_eff`, k = 0..5), `c` after the first timeout, and the next view's timer after a TC
+(`timeout(c + 1)`). `restart` gives the send offsets after a restart into the stalled view (0, then every base_eff).
+`backoffPacedSendTimesMs` is the superseded behaviour (re-sends paced by `timeout(c + 1)`), for contrast only.

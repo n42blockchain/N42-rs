@@ -1,0 +1,527 @@
+{
+  "vector": "AM45-rebroadcast",
+  "standard": "N42 mixed production standard, AM42 item 2 with AM45's timers: Timeout re-sends at base_eff",
+  "rules": [
+    "base_eff, max_eff = AM45(blockIntervalMs, baseTimeoutMs, maxTimeoutMs); timeout(c) = min(base_eff * 2^floor(c / g), max_eff).",
+    "A view entered with count c times out at timeout(c) after entry; the first Timeout goes out then and c becomes c + 1.",
+    "While the view has no TC or QC, the member re-sends its Timeout every base_eff after its first send, whatever c is.",
+    "A TC for the view enters the next view at once; that view's timer is timeout(c + 1).",
+    "After a restart into the stalled view the member re-sends at once, then every base_eff.",
+    "backoffPacedSendTimesMs is the superseded behaviour (re-sends paced by timeout(c + 1)), for contrast only."
+  ],
+  "chain": {
+    "blockIntervalMs": 8000,
+    "baseTimeoutMs": 6000,
+    "maxTimeoutMs": 30000,
+    "effectiveBaseMs": 12000,
+    "effectiveMaxMs": 60000
+  },
+  "fleets": [
+    {
+      "n": 4,
+      "g": 2,
+      "views": [
+        {
+          "cOnEntry": 0,
+          "viewTimerMs": 12000,
+          "timeoutSendTimesMs": [
+            12000,
+            24000,
+            36000,
+            48000,
+            60000,
+            72000
+          ],
+          "cAfterFirstTimeout": 1,
+          "nextViewTimerAfterTcMs": 12000,
+          "backoffPacedSendTimesMs": [
+            12000,
+            24000,
+            36000,
+            48000,
+            60000,
+            72000
+          ]
+        },
+        {
+          "cOnEntry": 1,
+          "viewTimerMs": 12000,
+          "timeoutSendTimesMs": [
+            12000,
+            24000,
+            36000,
+            48000,
+            60000,
+            72000
+          ],
+          "cAfterFirstTimeout": 2,
+          "nextViewTimerAfterTcMs": 24000,
+          "backoffPacedSendTimesMs": [
+            12000,
+            36000,
+            60000,
+            84000,
+            108000,
+            132000
+          ]
+        },
+        {
+          "cOnEntry": 2,
+          "viewTimerMs": 24000,
+          "timeoutSendTimesMs": [
+            24000,
+            36000,
+            48000,
+            60000,
+            72000,
+            84000
+          ],
+          "cAfterFirstTimeout": 3,
+          "nextViewTimerAfterTcMs": 24000,
+          "backoffPacedSendTimesMs": [
+            24000,
+            48000,
+            72000,
+            96000,
+            120000,
+            144000
+          ]
+        },
+        {
+          "cOnEntry": 3,
+          "viewTimerMs": 24000,
+          "timeoutSendTimesMs": [
+            24000,
+            36000,
+            48000,
+            60000,
+            72000,
+            84000
+          ],
+          "cAfterFirstTimeout": 4,
+          "nextViewTimerAfterTcMs": 48000,
+          "backoffPacedSendTimesMs": [
+            24000,
+            72000,
+            120000,
+            168000,
+            216000,
+            264000
+          ]
+        },
+        {
+          "cOnEntry": 4,
+          "viewTimerMs": 48000,
+          "timeoutSendTimesMs": [
+            48000,
+            60000,
+            72000,
+            84000,
+            96000,
+            108000
+          ],
+          "cAfterFirstTimeout": 5,
+          "nextViewTimerAfterTcMs": 48000,
+          "backoffPacedSendTimesMs": [
+            48000,
+            96000,
+            144000,
+            192000,
+            240000,
+            288000
+          ]
+        },
+        {
+          "cOnEntry": 5,
+          "viewTimerMs": 48000,
+          "timeoutSendTimesMs": [
+            48000,
+            60000,
+            72000,
+            84000,
+            96000,
+            108000
+          ],
+          "cAfterFirstTimeout": 6,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            48000,
+            108000,
+            168000,
+            228000,
+            288000,
+            348000
+          ]
+        },
+        {
+          "cOnEntry": 6,
+          "viewTimerMs": 60000,
+          "timeoutSendTimesMs": [
+            60000,
+            72000,
+            84000,
+            96000,
+            108000,
+            120000
+          ],
+          "cAfterFirstTimeout": 7,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            60000,
+            120000,
+            180000,
+            240000,
+            300000,
+            360000
+          ]
+        },
+        {
+          "cOnEntry": 7,
+          "viewTimerMs": 60000,
+          "timeoutSendTimesMs": [
+            60000,
+            72000,
+            84000,
+            96000,
+            108000,
+            120000
+          ],
+          "cAfterFirstTimeout": 8,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            60000,
+            120000,
+            180000,
+            240000,
+            300000,
+            360000
+          ]
+        },
+        {
+          "cOnEntry": 8,
+          "viewTimerMs": 60000,
+          "timeoutSendTimesMs": [
+            60000,
+            72000,
+            84000,
+            96000,
+            108000,
+            120000
+          ],
+          "cAfterFirstTimeout": 9,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            60000,
+            120000,
+            180000,
+            240000,
+            300000,
+            360000
+          ]
+        },
+        {
+          "cOnEntry": 9,
+          "viewTimerMs": 60000,
+          "timeoutSendTimesMs": [
+            60000,
+            72000,
+            84000,
+            96000,
+            108000,
+            120000
+          ],
+          "cAfterFirstTimeout": 10,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            60000,
+            120000,
+            180000,
+            240000,
+            300000,
+            360000
+          ]
+        },
+        {
+          "cOnEntry": 10,
+          "viewTimerMs": 60000,
+          "timeoutSendTimesMs": [
+            60000,
+            72000,
+            84000,
+            96000,
+            108000,
+            120000
+          ],
+          "cAfterFirstTimeout": 11,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            60000,
+            120000,
+            180000,
+            240000,
+            300000,
+            360000
+          ]
+        }
+      ]
+    },
+    {
+      "n": 7,
+      "g": 3,
+      "views": [
+        {
+          "cOnEntry": 0,
+          "viewTimerMs": 12000,
+          "timeoutSendTimesMs": [
+            12000,
+            24000,
+            36000,
+            48000,
+            60000,
+            72000
+          ],
+          "cAfterFirstTimeout": 1,
+          "nextViewTimerAfterTcMs": 12000,
+          "backoffPacedSendTimesMs": [
+            12000,
+            24000,
+            36000,
+            48000,
+            60000,
+            72000
+          ]
+        },
+        {
+          "cOnEntry": 1,
+          "viewTimerMs": 12000,
+          "timeoutSendTimesMs": [
+            12000,
+            24000,
+            36000,
+            48000,
+            60000,
+            72000
+          ],
+          "cAfterFirstTimeout": 2,
+          "nextViewTimerAfterTcMs": 12000,
+          "backoffPacedSendTimesMs": [
+            12000,
+            24000,
+            36000,
+            48000,
+            60000,
+            72000
+          ]
+        },
+        {
+          "cOnEntry": 2,
+          "viewTimerMs": 12000,
+          "timeoutSendTimesMs": [
+            12000,
+            24000,
+            36000,
+            48000,
+            60000,
+            72000
+          ],
+          "cAfterFirstTimeout": 3,
+          "nextViewTimerAfterTcMs": 24000,
+          "backoffPacedSendTimesMs": [
+            12000,
+            36000,
+            60000,
+            84000,
+            108000,
+            132000
+          ]
+        },
+        {
+          "cOnEntry": 3,
+          "viewTimerMs": 24000,
+          "timeoutSendTimesMs": [
+            24000,
+            36000,
+            48000,
+            60000,
+            72000,
+            84000
+          ],
+          "cAfterFirstTimeout": 4,
+          "nextViewTimerAfterTcMs": 24000,
+          "backoffPacedSendTimesMs": [
+            24000,
+            48000,
+            72000,
+            96000,
+            120000,
+            144000
+          ]
+        },
+        {
+          "cOnEntry": 4,
+          "viewTimerMs": 24000,
+          "timeoutSendTimesMs": [
+            24000,
+            36000,
+            48000,
+            60000,
+            72000,
+            84000
+          ],
+          "cAfterFirstTimeout": 5,
+          "nextViewTimerAfterTcMs": 24000,
+          "backoffPacedSendTimesMs": [
+            24000,
+            48000,
+            72000,
+            96000,
+            120000,
+            144000
+          ]
+        },
+        {
+          "cOnEntry": 5,
+          "viewTimerMs": 24000,
+          "timeoutSendTimesMs": [
+            24000,
+            36000,
+            48000,
+            60000,
+            72000,
+            84000
+          ],
+          "cAfterFirstTimeout": 6,
+          "nextViewTimerAfterTcMs": 48000,
+          "backoffPacedSendTimesMs": [
+            24000,
+            72000,
+            120000,
+            168000,
+            216000,
+            264000
+          ]
+        },
+        {
+          "cOnEntry": 6,
+          "viewTimerMs": 48000,
+          "timeoutSendTimesMs": [
+            48000,
+            60000,
+            72000,
+            84000,
+            96000,
+            108000
+          ],
+          "cAfterFirstTimeout": 7,
+          "nextViewTimerAfterTcMs": 48000,
+          "backoffPacedSendTimesMs": [
+            48000,
+            96000,
+            144000,
+            192000,
+            240000,
+            288000
+          ]
+        },
+        {
+          "cOnEntry": 7,
+          "viewTimerMs": 48000,
+          "timeoutSendTimesMs": [
+            48000,
+            60000,
+            72000,
+            84000,
+            96000,
+            108000
+          ],
+          "cAfterFirstTimeout": 8,
+          "nextViewTimerAfterTcMs": 48000,
+          "backoffPacedSendTimesMs": [
+            48000,
+            96000,
+            144000,
+            192000,
+            240000,
+            288000
+          ]
+        },
+        {
+          "cOnEntry": 8,
+          "viewTimerMs": 48000,
+          "timeoutSendTimesMs": [
+            48000,
+            60000,
+            72000,
+            84000,
+            96000,
+            108000
+          ],
+          "cAfterFirstTimeout": 9,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            48000,
+            108000,
+            168000,
+            228000,
+            288000,
+            348000
+          ]
+        },
+        {
+          "cOnEntry": 9,
+          "viewTimerMs": 60000,
+          "timeoutSendTimesMs": [
+            60000,
+            72000,
+            84000,
+            96000,
+            108000,
+            120000
+          ],
+          "cAfterFirstTimeout": 10,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            60000,
+            120000,
+            180000,
+            240000,
+            300000,
+            360000
+          ]
+        },
+        {
+          "cOnEntry": 10,
+          "viewTimerMs": 60000,
+          "timeoutSendTimesMs": [
+            60000,
+            72000,
+            84000,
+            96000,
+            108000,
+            120000
+          ],
+          "cAfterFirstTimeout": 11,
+          "nextViewTimerAfterTcMs": 60000,
+          "backoffPacedSendTimesMs": [
+            60000,
+            120000,
+            180000,
+            240000,
+            300000,
+            360000
+          ]
+        }
+      ]
+    }
+  ],
+  "restart": {
+    "timeoutSendOffsetsMs": [
+      0,
+      12000,
+      24000,
+      36000,
+      48000,
+      60000
+    ]
+  }
+}

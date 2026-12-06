@@ -1574,10 +1574,19 @@ Rule:
    the pull, it waits for TC(v). gov5 confirmed the cause from a kept joiner log: its back-off reached 96 s during
    the pull and was never reset at head, and the 10876 proposal sat as a future block that was never re-evaluated
    once its parent was imported.
-2. **Re-broadcast at the base rate.** (DEFERRED to v1.4 with its transport, 2026-11-29 scope freeze; v1.3 relies
-   on item 1's entry announce.) A node in back-off re-broadcasts its last Timeout at least once per base
-   timeout (`baseTimeout`, 24 s on the Profile-1 geneses), even when its view timer is longer. Back-off delays giving
-   up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
+2. **Re-broadcast at the base rate.** (The cadence is IN FORCE on Profile 1 by n42-b2's ruling of 2026-12-06, no
+   longer deferred; only the AM42 transport below stays deferred to v1.4.) While a view has no TC (and no QC), a
+   member that has sent its Timeout for that view re-sends it every `base_eff` (AM45: 12 s on chain 94), counted from
+   its first send, independent of the back-off schedule. The back-off (AM33, with AM45's `base_eff` / `max_eff`)
+   governs only the timer of the NEXT views: the count `c` still grows by one at the view's first timeout and by
+   nothing at a re-send, and the view entered on the TC is timed `timeout(c)` with that `c`. A TC or a QC for the
+   view (any certificate that moves the member out of it) stops the re-sends. A member that restarts into a stalled
+   view it has already timed out re-sends at once (item 1) and then every `base_eff` from that send. Back-off delays
+   giving up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
+   Vector: `crates/n42/h2-consensus/testdata/profile1/AM45/rebroadcast.json` (written by `gen_rebroadcast.py`
+   beside it; chain 94 at n = 4 and 7, `c = 0..10` on entry: send times `timeout(c) + k * base_eff`, the next
+   view's timer `timeout(c + 1)`, the restart offsets). gov5: `internal/consensus/hotstuff/timeout.go` `rearmBase`
+   (e5f2115c).
    A re-broadcast must actually reach peers. Over gossipsub a repeat is byte-identical, so the sender's own
    publish cache and every peer's seen-cache drop it (gov5's seen-TTL is 30 s; n42-rs logs "already published"
    for about 120 s), which turns plain re-publishing into a no-op. The v4 envelope has no unsigned field and its

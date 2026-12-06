@@ -26,8 +26,7 @@
 use std::future::Future;
 use std::io;
 
-use alloy_primitives::{Bytes, B256};
-use alloy_rlp::Decodable;
+use alloy_primitives::B256;
 use futures::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response;
 use libp2p::StreamProtocol;
@@ -47,10 +46,9 @@ pub fn commit_qc_protocol() -> StreamProtocol {
 
 /// The encoded size of a [`CommitQcRequest`].
 pub const COMMIT_QC_REQUEST_LEN: usize = 40;
-/// The largest QC wire form (§6.1).
-pub const MAX_QC_BYTES: usize = 2048;
-/// The most headers one reply carries.
-pub const MAX_COMMIT_QC_HEADERS: usize = 256;
+pub use n42_h2_consensus::commit_qc_chain::{
+    CheckedCommitQc, CommitQcChainError, CommitQcResponse, MAX_COMMIT_QC_HEADERS, MAX_QC_BYTES,
+};
 /// The largest SUCCESS payload of the protocol.
 pub const MAX_COMMIT_QC_PAYLOAD: u64 = (4 + MAX_QC_BYTES + 2 + MAX_COMMIT_QC_HEADERS * (4 + MAX_HEADER_BYTES as usize)) as u64;
 /// How many canonical headers above the target a server reads looking for
@@ -93,89 +91,6 @@ impl CommitQcRequest {
     /// Whether this asks for the server's highest QC.
     pub fn is_highest(&self) -> bool {
         *self == Self::HIGHEST
-    }
-}
-
-/// The SUCCESS payload: the QC's wire form and the RLP headers from the QC's
-/// block down to the requested number.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CommitQcResponse {
-    /// The QC, §1.2 wire form.
-    pub qc: Vec<u8>,
-    /// RLP headers, the QC's block first.
-    pub headers: Vec<Bytes>,
-}
-
-impl CommitQcResponse {
-    /// The payload bytes (gov5's `CommitQCResponse.Encode`).
-    pub fn encode(&self) -> Result<Vec<u8>, String> {
-        self.encode_capped(MAX_COMMIT_QC_HEADERS)
-    }
-
-    /// The payload bytes with at most `max_headers` headers (at most
-    /// `u16::MAX`). Wire replies use [`Self::encode`]; a larger cap is for an
-    /// offline file of this layout (a snapshot bundle's `commit-qc.bin`).
-    pub fn encode_capped(&self, max_headers: usize) -> Result<Vec<u8>, String> {
-        if self.qc.is_empty() || self.qc.len() > MAX_QC_BYTES {
-            return Err(format!("syncwire: QC of {} bytes", self.qc.len()));
-        }
-        if self.headers.len() > max_headers.min(u16::MAX as usize) {
-            return Err(format!("syncwire: {} headers", self.headers.len()));
-        }
-        let mut out = Vec::with_capacity(6 + self.qc.len() + self.headers.iter().map(|h| h.len() + 4).sum::<usize>());
-        out.extend_from_slice(&(self.qc.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.qc);
-        out.extend_from_slice(&(self.headers.len() as u16).to_le_bytes());
-        for header in &self.headers {
-            if header.is_empty() || header.len() as u64 > MAX_HEADER_BYTES {
-                return Err(format!("syncwire: header of {} bytes", header.len()));
-            }
-            out.extend_from_slice(&(header.len() as u32).to_le_bytes());
-            out.extend_from_slice(header);
-        }
-        Ok(out)
-    }
-
-    /// Decodes a payload, shape only (gov5's `DecodeCommitQCResponse`),
-    /// with the wire bound of [`MAX_COMMIT_QC_HEADERS`] headers.
-    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        Self::decode_capped(bytes, MAX_COMMIT_QC_HEADERS)
-    }
-
-    /// Decodes a payload of the same layout carrying at most `max_headers`
-    /// headers. Wire replies use [`Self::decode`]; a larger cap is for an
-    /// offline file of this layout (a snapshot bundle's `commit-qc.bin`).
-    pub fn decode_capped(bytes: &[u8], max_headers: usize) -> Result<Self, String> {
-        let mut rest = bytes;
-        let mut take = |n: usize| -> Result<&[u8], String> {
-            if rest.len() < n {
-                return Err("syncwire: short message".to_owned());
-            }
-            let (head, tail) = rest.split_at(n);
-            rest = tail;
-            Ok(head)
-        };
-        let qc_len = u32::from_le_bytes(take(4)?.try_into().unwrap_or_default()) as usize;
-        if qc_len == 0 || qc_len > MAX_QC_BYTES {
-            return Err(format!("syncwire: QC length {qc_len}"));
-        }
-        let qc = take(qc_len)?.to_vec();
-        let count = u16::from_le_bytes(take(2)?.try_into().unwrap_or_default()) as usize;
-        if count > max_headers {
-            return Err(format!("syncwire: {count} headers > {max_headers}"));
-        }
-        let mut headers = Vec::with_capacity(count);
-        for i in 0..count {
-            let len = u32::from_le_bytes(take(4)?.try_into().unwrap_or_default()) as u64;
-            if len == 0 || len > MAX_HEADER_BYTES {
-                return Err(format!("syncwire: header {i} length {len}"));
-            }
-            headers.push(Bytes::copy_from_slice(take(len as usize)?));
-        }
-        if !rest.is_empty() {
-            return Err(format!("syncwire: {} trailing bytes", rest.len()));
-        }
-        Ok(Self { qc, headers })
     }
 }
 
@@ -295,31 +210,11 @@ pub async fn serve_commit_qc<S: CommitQcSource>(source: &S, request: CommitQcReq
     response.encode().map_err(server_error)
 }
 
-/// A reply whose shape checked: the QC decoded, the headers a descending
-/// chain from the QC's block down to the requested block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckedCommitQc {
-    /// The QC, decoded (its signature not yet verified).
-    pub qc: H2QuorumCertificate,
-    /// Its wire form.
-    pub qc_wire: Vec<u8>,
-    /// The headers with their hashes, the QC's block first. Empty when the
-    /// QC's block is more than 256 headers above the request.
-    pub headers: Vec<(B256, N42Header)>,
-}
-
-impl CheckedCommitQc {
-    /// The block the headers reach down to, `(number, hash)`: the requested
-    /// one. `None` when the reply carries no headers.
-    pub fn lowest(&self) -> Option<(u64, B256)> {
-        self.headers.last().map(|(hash, header)| (header.number, *hash))
-    }
-}
-
 /// gov5's `ReadCommitQC` checks of a SUCCESS payload: the QC decodes, the
-/// first header is its block, each next header is the parent of the one
-/// before, and (with headers) the lowest is the requested block. `Err` is a
-/// provable fault of the server.
+/// first header is its block and its view is not above the QC's (light
+/// client proof v1 §4.4), each next header is the parent of the one before,
+/// and (with headers) the lowest is the requested block. `Err` is a provable
+/// fault of the server.
 pub fn check_commit_qc(request: &CommitQcRequest, payload: &[u8]) -> Result<CheckedCommitQc, String> {
     check_commit_qc_capped(request, payload, MAX_COMMIT_QC_HEADERS)
 }
@@ -333,26 +228,9 @@ pub fn check_commit_qc_capped(
     payload: &[u8],
     max_headers: usize,
 ) -> Result<CheckedCommitQc, String> {
-    let response = CommitQcResponse::decode_capped(payload, max_headers)?;
-    let qc = decode_h2_qc(&response.qc).map_err(|e| format!("QC: {e}"))?;
-    let mut headers: Vec<(B256, N42Header)> = Vec::with_capacity(response.headers.len());
-    for (i, raw) in response.headers.iter().enumerate() {
-        let mut cursor = &raw[..];
-        let header = N42Header::decode(&mut cursor).map_err(|e| format!("header {i}: {e}"))?;
-        if !cursor.is_empty() {
-            return Err(format!("header {i}: trailing bytes"));
-        }
-        let hash = alloy_primitives::keccak256(raw);
-        if i == 0 && hash != qc.block_hash {
-            return Err(format!("first header {hash} is not the QC's block {}", qc.block_hash));
-        }
-        if let Some((_, above)) = headers.last()
-            && (header.number.checked_add(1) != Some(above.number) || above.parent_hash != hash)
-        {
-            return Err(format!("header {i} does not link"));
-        }
-        headers.push((hash, header));
-    }
+    let checked = n42_h2_consensus::commit_qc_chain::check_commit_qc_chain(payload, max_headers)
+        .map_err(|e| e.to_string())?;
+    let headers = &checked.headers;
     if let Some((hash, low)) = headers.last()
         && !request.is_highest()
     {
@@ -363,7 +241,7 @@ pub fn check_commit_qc_capped(
             return Err(format!("lowest header {} is not the requested {}", low.number, request.number));
         }
     }
-    Ok(CheckedCommitQc { qc, qc_wire: response.qc, headers })
+    Ok(checked)
 }
 
 /// What a server reads off an inbound stream: the request, or gov5's
@@ -446,6 +324,7 @@ pub fn commit_qc_behaviour(serve: bool) -> CommitQcBehaviour {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_rlp::Decodable;
     use crate::sync_v11::bodies::item_links;
     use crate::sync_v11::vectors;
     use futures::FutureExt;
@@ -605,6 +484,31 @@ mod tests {
         trailing.push(0);
         assert!(CommitQcResponse::decode(&trailing).is_err());
         assert!(CommitQcResponse { qc: Vec::new(), headers: Vec::new() }.encode().is_err());
+    }
+
+    /// Light client proof v1 §4.4 (coordinator ruling): a reply whose first
+    /// header names a view above the QC's is a fault; a view at or below it
+    /// (a re-proposal, AM38 item 6) is not.
+    #[test]
+    fn the_first_headers_view_is_bounded_by_the_qcs() {
+        let source = vector_source();
+        let nine = source.headers[&9].hash_slow();
+        let request = CommitQcRequest { number: 9, hash: nine };
+        let payload = serve_commit_qc(&source, request).now_or_never().unwrap().unwrap();
+        let checked = check_commit_qc(&request, &payload).unwrap();
+        let header_view = n42_h2_consensus::header_view(&source.headers[&9]).unwrap();
+        assert!(checked.qc.view >= header_view, "the served QC satisfies the bound");
+        let with_view = |view: u64| {
+            let mut qc = checked.qc.clone();
+            qc.view = view;
+            CommitQcResponse { qc: encode_h2_qc(&qc).unwrap(), headers: CommitQcResponse::decode(&payload).unwrap().headers }
+                .encode()
+                .unwrap()
+        };
+        assert!(check_commit_qc(&request, &with_view(header_view)).is_ok(), "equal");
+        assert!(check_commit_qc(&request, &with_view(header_view + 5)).is_ok(), "a re-proposal");
+        let err = check_commit_qc(&request, &with_view(header_view - 1)).unwrap_err();
+        assert!(err.contains("above the QC's view"), "{err}");
     }
 
     #[test]

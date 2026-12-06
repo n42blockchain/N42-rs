@@ -19,10 +19,12 @@
 //! `n42-consensus-service` orchestrator are not ported, because those are where
 //! the reth-version wall actually is. See `docs/N42_26_PORT.md`.
 
+pub mod commit_qc_chain;
 pub mod error;
 pub mod h2_finality;
 pub mod header_profile;
 pub mod header_rules;
+pub mod light_client;
 pub mod protocol;
 pub mod rotor;
 pub mod validator;

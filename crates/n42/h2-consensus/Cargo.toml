@@ -14,6 +14,8 @@ description = "HotStuff-2 validator set and read-only H2-v4 finality verificatio
 [dependencies]
 n42-h2-primitives.workspace = true
 n42-h2-wire.workspace = true
+# Light client proof v1 state entries: QMDB v2 proofs and gov5 key derivation.
+n42-twig-core.workspace = true
 alloy-primitives = { workspace = true, features = ["serde"] }
 alloy-consensus.workspace = true
 # For EIP-7928's access-list hash, which a payload carries only as the list.

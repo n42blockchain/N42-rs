@@ -48,7 +48,7 @@ pub const DEFAULT_RANGE_V2_BYTES: u64 = 64 << 20;
 /// The server cap on a reply's decoded bytes.
 pub const MAX_RANGE_V2_REPLY_BYTES: u64 = 128 << 20;
 /// The largest header a HEADERS_ONLY chunk (or a `commit_qc/1` header) may be.
-pub const MAX_HEADER_BYTES: u64 = 64 << 10;
+pub const MAX_HEADER_BYTES: u64 = n42_h2_consensus::commit_qc_chain::MAX_HEADER_BYTES;
 /// The HEADERS_ONLY flag.
 pub const FLAG_HEADERS_ONLY: u64 = 1;
 

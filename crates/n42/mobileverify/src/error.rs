@@ -65,6 +65,19 @@ pub enum MobileVerifyError {
     /// `ErrBadReceiptSignature` wrapping a signature decode failure.
     #[error("mobileverify: invalid receipt signature: signature decode: {0}")]
     BadReceiptSigDecode(&'static str),
+    /// A second receipt from one device for one block whose signed content
+    /// differs from the first (N42 only; gov5 lets the latest win). The
+    /// first receipt stays admitted.
+    #[error("mobileverify: conflicting receipt: device {index} already attested block {block_number} with different content")]
+    ConflictingReceipt {
+        /// The device's index.
+        index: u32,
+        /// The block number.
+        block_number: u64,
+    },
+    /// Conflict evidence that does not prove a conflict (N42 only).
+    #[error("mobileverify: invalid conflict evidence: {0}")]
+    BadConflictEvidence(&'static str),
     /// `ErrWindowClosed`.
     #[error("mobileverify: collection window closed")]
     WindowClosed,

@@ -1843,12 +1843,16 @@ clients read it.
    (gov5 `fix/p1-timer-floor` e5f2115c, `leader_schedule.json` SHA-256
    `74b20675866c3a2697b7518a6d68bd83577b9d8b50de1c75039d8a9df7c16757`). AM33's vector is unaffected (it states
    base and max directly).
-5. **One start line (MUST).** Each client logs once at start, on a Profile-1 chain, exactly this line (the values
-   in decimal, no separators; a client may put it inside its own log prefix, the text from `profile-1` on is fixed):
+5. **One start record (MUST).** Each client logs once at start, at info level, on a Profile-1 chain, one record
+   whose message is exactly `HotStuff Profile-1 view timer` with five fields, each a decimal integer in ms:
+   `genesisBaseTimeoutMs`, `genesisMaxTimeoutMs`, `blockIntervalMs` (the genesis values), `baseTimeoutMs` and
+   `maxTimeoutMs` (the effective values of item 1). The envelope (level and time format, target, key order) is each
+   client's own. gov5's rendering at chain 94's values, as quoted by the coordinator (excerpt):
 
-       profile-1 pacemaker timers: interval_ms=8000 base_ms=6000 max_ms=30000 effective_base_ms=12000 effective_max_ms=60000
+       {"baseTimeoutMs":12000,"blockIntervalMs":8000,"genesisBaseTimeoutMs":6000,"genesisMaxTimeoutMs":30000,"msg":"HotStuff Profile-1 view timer",...}
 
-   `interval_ms`, `base_ms`, `max_ms` are the genesis values; `effective_*` the values of item 1.
+   n42-rs: `info!(target: "n42.h2", genesisBaseTimeoutMs, genesisMaxTimeoutMs, blockIntervalMs, baseTimeoutMs,
+   maxTimeoutMs, "HotStuff Profile-1 view timer")` from `h2_validator`.
 
 Rationale: an 8 s slot against a 6 s timer armed at view entry costs one timeout and one TC per tenure. With
 `base_eff >= 1.5 I` the timer outlasts the view: a member enters view v+1 when v commits, latency `d` after v's

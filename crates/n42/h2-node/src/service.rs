@@ -1831,6 +1831,52 @@ fn instant_of_unix_ms(target_ms: u64) -> std::time::Instant {
 /// layer; an `Err` aborts the commit rather than finalising something this node
 /// could not record.
 /// A test's hook on the engine after a leader's build (`after_build_hook`).
+/// Where a Timeout the gossip layer refuses as a duplicate goes directly
+/// over the vote protocol ([`ConsensusService::publish_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateTimeout {
+    /// Nowhere: a relay of a peer's timeout, which gossip carries already.
+    Drop,
+    /// Every connected peer: this node's own timeout, re-sent while its view
+    /// stays timed out.
+    AllPeers,
+    /// One member: this node's own Timeout addressed to it (the AM42 item-6
+    /// answer to that member's stale Timeout).
+    Validator(u32),
+}
+
+/// The duplicate fallback for a message [`ConsensusService::send_to_validator`]
+/// publishes: this node's own Timeout addressed to `target` goes to `target`;
+/// anything else (a relay, a vote) is left to gossip.
+fn addressed_duplicate_timeout(
+    message: &n42_h2_primitives::consensus::ConsensusMessage,
+    my_index: u32,
+    target: u32,
+) -> DuplicateTimeout {
+    match message {
+        n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) if timeout.sender == my_index => {
+            DuplicateTimeout::Validator(target)
+        }
+        _ => DuplicateTimeout::Drop,
+    }
+}
+
+/// The peers a duplicate Timeout goes to: every connected peer, or the
+/// member's peer when this node knows it (from its vote hello) and every
+/// connected peer otherwise -- on Profile 1 no member announces itself, and
+/// an answer that reaches the asking member through any peer is the point.
+fn duplicate_timeout_peers(
+    fallback: DuplicateTimeout,
+    peer_of: impl Fn(u32) -> Option<PeerId>,
+    connected: Vec<PeerId>,
+) -> Vec<PeerId> {
+    match fallback {
+        DuplicateTimeout::Drop => Vec::new(),
+        DuplicateTimeout::AllPeers => connected,
+        DuplicateTimeout::Validator(index) => peer_of(index).map_or(connected, |peer| vec![peer]),
+    }
+}
+
 #[cfg(test)]
 type AfterBuildHook = Box<dyn FnMut(&mut ConsensusEngine) + Send>;
 
@@ -5945,8 +5991,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         // relayed timeout is one this node received from the topic, which
         // carries it to the target too. Fanning every relay out to every
         // connected peer made a view change cost each node O(n^2) direct
-        // sends (gate 5, docs/PROFILE1_100_VALIDATORS.md).
-        self.publish_with(message, events, false);
+        // sends (gate 5, docs/PROFILE1_100_VALIDATORS.md). This node's own
+        // Timeout addressed to one member (the AM42 item-6 answer to its stale
+        // Timeout) is the exception: refused as a gossip duplicate, it goes
+        // to that member directly (see [`addressed_duplicate_timeout`]).
+        let fallback = addressed_duplicate_timeout(&message, self.engine.my_index(), target);
+        self.publish_with(message, events, fallback);
     }
 
     /// Encodes `message` as its gossip bytes and sends it to `peer` over the
@@ -5983,19 +6033,20 @@ impl<E: ExecutionLayer> H2Service<E> {
         message: n42_h2_primitives::consensus::ConsensusMessage,
         events: &mut Vec<ServiceEvent>,
     ) {
-        self.publish_with(message, events, true);
+        self.publish_with(message, events, DuplicateTimeout::AllPeers);
     }
 
-    /// [`Self::publish`]; `retransmit_duplicate_timeout` says whether a
-    /// timeout the gossip layer refuses as a duplicate is sent to every
-    /// connected peer directly. That is for this node's own timeout, re-sent
-    /// while its view stays timed out (a late subscriber may have missed the
-    /// first copy); a relay of a peer's timeout passes `false`.
+    /// [`Self::publish`]; `duplicate_timeout` says where a timeout the
+    /// gossip layer refuses as a duplicate is sent directly: to every
+    /// connected peer for this node's own timeout, re-sent while its view
+    /// stays timed out (a late subscriber may have missed the first copy); to
+    /// one member for this node's own answer to that member's stale Timeout;
+    /// nowhere for a relay of a peer's timeout.
     fn publish_with(
         &mut self,
         message: n42_h2_primitives::consensus::ConsensusMessage,
         events: &mut Vec<ServiceEvent>,
-        retransmit_duplicate_timeout: bool,
+        duplicate_timeout: DuplicateTimeout,
     ) {
         let view = message.view();
         if self.safety_halt.is_some() {
@@ -6040,10 +6091,14 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Local gossip de-duplication does not mean late subscribers
                 // received this timeout. Retries must remain deliverable after
                 // the gossip history has expired while its id is still cached.
-                if retransmit_duplicate_timeout
+                if duplicate_timeout != DuplicateTimeout::Drop
                     && matches!(message, n42_h2_primitives::consensus::ConsensusMessage::Timeout(_))
                 {
-                    let peers = self.transport.connected_peer_ids();
+                    let peers = duplicate_timeout_peers(
+                        duplicate_timeout,
+                        |index| self.direct_votes.peer_of(index),
+                        self.transport.connected_peer_ids(),
+                    );
                     debug!(target: "n42.h2.node", view, peers = peers.len(),
                            "duplicate timeout gossip; retransmitting directly");
                     // Bind RPC retries to the full chain identity even when

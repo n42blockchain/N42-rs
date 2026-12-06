@@ -1939,3 +1939,31 @@ async fn a_restart_replays_a_journalled_block_by_hash_when_the_layer_has_another
     assert!(svc.body_store.contains_key(&a), "served from the store by hash");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// AM42 item 6: this node's answer to a member's stale Timeout (its own
+/// Timeout addressed to that member) is sent to the member directly when
+/// gossip refuses it as a duplicate -- to its peer when known, to every
+/// connected peer otherwise; a relay of a peer's Timeout and a vote are
+/// left to gossip; this node's broadcast re-sends still go to every peer.
+#[test]
+fn a_duplicate_stale_timeout_answer_goes_to_the_asking_member() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    let timeout = |sender| {
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view: 7,
+            high_qc: QuorumCertificate::genesis(),
+            sender,
+            signature: BlsSecretKey::key_gen(&[1; 32]).expect("key").sign(b"any"),
+        })
+    };
+    assert_eq!(addressed_duplicate_timeout(&timeout(0), 0, 3), DuplicateTimeout::Validator(3));
+    assert_eq!(addressed_duplicate_timeout(&timeout(2), 0, 3), DuplicateTimeout::Drop, "a relay");
+
+    let (asking, other) = (PeerId::random(), PeerId::random());
+    let connected = vec![asking, other];
+    let known = |index: u32| (index == 3).then_some(asking);
+    assert_eq!(duplicate_timeout_peers(DuplicateTimeout::Validator(3), known, connected.clone()), vec![asking]);
+    assert_eq!(duplicate_timeout_peers(DuplicateTimeout::Validator(2), known, connected.clone()), connected);
+    assert_eq!(duplicate_timeout_peers(DuplicateTimeout::AllPeers, known, connected.clone()), connected);
+    assert!(duplicate_timeout_peers(DuplicateTimeout::Drop, known, connected).is_empty());
+}

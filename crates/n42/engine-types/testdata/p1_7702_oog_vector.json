@@ -1,5 +1,11 @@
 {
   "contrast": {
+    "block": {
+      "gasUsed": 35190,
+      "receiptsRoot": "0x2713c726d1d12b0bcdda02a5efb83fd214ca2242e518b858c1be99d58fb0a0b2",
+      "regularGasUsed": 34816,
+      "stateGasUsed": 35190
+    },
     "gasLimit": 500000,
     "gasUsed": 70006,
     "hash": "0x0e3da640434deb51384e77c245b8f8a29c8d0fee7cb9f45e8097a3e65de19962",
@@ -24,7 +30,7 @@
     "raw": "0x04f8c95e80843b9aca0084773594008307a1209459ff7e1afaae7e4fc31de47bdab72f2040402c2f8080c0f85cf85a5e9400000000000000000000000000000000000077028080a004d5208331eff58fa9430ef360d7e51d70d19fa8a1213fae4fef6e143c06f618a058f53faecd98ec5dc2c0d0ddb9f91559f55ff4bb277e112475f18cb75b76090701a0995976090d7bf4a4b0ed3e8f487c6d8e4014b49e1c7fd289081b301aef5e1a83a0726e6adad957c32350d1be5cf784e98d72e21eaa3d2e344b103b72b788b11ce3",
     "status": 1
   },
-  "description": "A type-4 transaction whose single authorization is valid (chain 94, nonce 0, authority funded, no code) and whose gas limit is exactly the intrinsic gas. On Amsterdam (EIP-2780 with EIP-8037) the authorization's runtime charge (ACCOUNT_WRITE execution gas and the delegation bytes' state gas) runs out of gas, so the top frame halts: status 0, the delegation is rolled back (the authority keeps no code and nonce 0), the sender's nonce is consumed and all execution gas is charged. `contrast` is the same transaction with a gas limit of 500000: the delegation is applied.",
+  "description": "A type-4 transaction whose single authorization is valid (chain 94, nonce 0, authority funded, no code) and whose gas limit is exactly the intrinsic gas. On Amsterdam (EIP-2780 with EIP-8037) the authorization's runtime charge (ACCOUNT_WRITE execution gas and the delegation bytes' state gas) runs out of gas, so the top frame halts: status 0, the delegation is rolled back (the authority keeps no code and nonce 0), the sender's nonce is consumed and all execution gas is charged. `contrast` is the same transaction with a gas limit of 500000: the delegation is applied. v2 adds `block`: the receiptsRoot (gov5's receipt encoding) and the header gasUsed of a block holding the transaction alone (EIP-8037: the larger of the regular and state dimensions).",
   "env": {
     "baseFee": 7,
     "coinbase": "0x00000000000000000000000000000000000c0b01",
@@ -35,6 +41,12 @@
     "timestamp": 1000
   },
   "expected": {
+    "block": {
+      "gasUsed": 22816,
+      "receiptsRoot": "0xd527e467ab5a9b176211109fc5fcc1f7c465ed7239b234f434d15ca033d60f51",
+      "regularGasUsed": 22816,
+      "stateGasUsed": 0
+    },
     "gasLimit": 22816,
     "gasUsed": 22816,
     "hash": "0x4a26ce7799282655de938aad1bcf39d6630cb9a2cc1dd1d3e29f7d6074d1a9d6",
@@ -59,7 +71,7 @@
     "raw": "0x04f8c85e80843b9aca0084773594008259209459ff7e1afaae7e4fc31de47bdab72f2040402c2f8080c0f85cf85a5e9400000000000000000000000000000000000077028080a004d5208331eff58fa9430ef360d7e51d70d19fa8a1213fae4fef6e143c06f618a058f53faecd98ec5dc2c0d0ddb9f91559f55ff4bb277e112475f18cb75b76090701a080a49849d2bf9b338fad3f395e03b796d1e4e52376330444e87985715873a205a01f092de6616aeaf28d3b30da749e8bfd9a8090769bd12f28262f70787f44df9f",
     "status": 0
   },
-  "format": "n42-p1-7702-oog/1",
+  "format": "n42-p1-7702-oog/2",
   "generator": "n42-rs crates/n42/engine-types/src/p1_shared_vectors.rs (N42EvmConfig stock block executor)",
   "intrinsicGas": 22816,
   "keys": {

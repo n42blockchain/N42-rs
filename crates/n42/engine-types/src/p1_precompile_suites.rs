@@ -82,6 +82,12 @@ pub(crate) fn p1_chain(chain_id: u64) -> Arc<reth_chainspec::ChainSpec> {
 pub(crate) struct Outcome {
     pub(crate) receipt: n42_tx_types::Receipt,
     pub(crate) coinbase: Address,
+    /// The block's gas used as the executor computes it for the header
+    /// (`final_block_gas_used`: under EIP-8037 the larger of the regular and
+    /// the state dimension), and the two dimensions.
+    pub(crate) block_gas_used: u64,
+    pub(crate) block_regular_gas_used: u64,
+    pub(crate) block_state_gas_used: u64,
     pub(crate) post: CacheDB<EmptyDB>,
 }
 
@@ -108,9 +114,20 @@ pub(crate) fn run_tx(
     let recovered = alloy_consensus::transaction::Recovered::new_unchecked(tx, sender);
     ex.execute_transaction(recovered).map_err(|e| e.to_string())?;
     let receipt = ex.receipts().last().expect("one receipt").clone();
+    let (block_regular_gas_used, block_state_gas_used) = {
+        let meters = &std::ops::DerefMut::deref_mut(&mut ex).inner;
+        (meters.block_regular_gas_used, meters.block_state_gas_used)
+    };
+    // Amsterdam (asserted above) separates the block's two gas dimensions.
+    let block_gas_used = evm2::block::ethereum::final_block_gas_used(
+        true,
+        receipt.cumulative_gas_used,
+        block_regular_gas_used,
+        block_state_gas_used,
+    );
     let bundle = ex.into_state();
     crate::profile1_vectors::apply(&mut post, &bundle);
-    Ok(Outcome { receipt, coinbase, post })
+    Ok(Outcome { receipt, coinbase, block_gas_used, block_regular_gas_used, block_state_gas_used, post })
 }
 
 /// The block header the vector harness and the 7702 vector use.

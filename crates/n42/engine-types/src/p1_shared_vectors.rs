@@ -149,6 +149,12 @@ fn outcome_json(out: &crate::p1_precompile_suites::Outcome, gas_limit: u64) -> V
         "status": u8::from(out.receipt.success),
         "gasUsed": out.receipt.cumulative_gas_used,
         "logs": out.receipt.logs.len(),
+        "block": {
+            "receiptsRoot": format!("{:#x}", crate::gov5_receipt_root_bloom(std::slice::from_ref(&out.receipt)).0),
+            "gasUsed": out.block_gas_used,
+            "regularGasUsed": out.block_regular_gas_used,
+            "stateGasUsed": out.block_state_gas_used,
+        },
         "post": {
             format!("{:#x}", sender_key().address()): account_json(&out.post, &sender_key().address()),
             format!("{:#x}", authority_key().address()): account_json(&out.post, &authority_key().address()),
@@ -181,8 +187,8 @@ fn vector_7702() -> Value {
     let contrast = run_7702(CONTRAST_GAS).expect("accepted");
     let auth = authorization();
     json!({
-        "format": "n42-p1-7702-oog/1",
-        "description": "A type-4 transaction whose single authorization is valid (chain 94, nonce 0, authority funded, no code) and whose gas limit is exactly the intrinsic gas. On Amsterdam (EIP-2780 with EIP-8037) the authorization's runtime charge (ACCOUNT_WRITE execution gas and the delegation bytes' state gas) runs out of gas, so the top frame halts: status 0, the delegation is rolled back (the authority keeps no code and nonce 0), the sender's nonce is consumed and all execution gas is charged. `contrast` is the same transaction with a gas limit of 500000: the delegation is applied.",
+        "format": "n42-p1-7702-oog/2",
+        "description": "A type-4 transaction whose single authorization is valid (chain 94, nonce 0, authority funded, no code) and whose gas limit is exactly the intrinsic gas. On Amsterdam (EIP-2780 with EIP-8037) the authorization's runtime charge (ACCOUNT_WRITE execution gas and the delegation bytes' state gas) runs out of gas, so the top frame halts: status 0, the delegation is rolled back (the authority keeps no code and nonce 0), the sender's nonce is consumed and all execution gas is charged. `contrast` is the same transaction with a gas limit of 500000: the delegation is applied. v2 adds `block`: the receiptsRoot (gov5's receipt encoding) and the header gasUsed of a block holding the transaction alone (EIP-8037: the larger of the regular and state dimensions).",
         "rules": "Profile 1, chain 94: every fork through Amsterdam at 0 (V1 genesis_8s.json with chainId 94); evm2 66687c18 Amsterdam; executed as the only transaction of the block, no system calls",
         "generator": "n42-rs crates/n42/engine-types/src/p1_shared_vectors.rs (N42EvmConfig stock block executor)",
         "env": {
@@ -248,7 +254,7 @@ fn p1_7702_oog_vector_reads_back() {
     let raw = std::fs::read(testdata("p1_7702_oog_vector.json")).expect("the vector");
     assert_eq!(sha256_hex(&raw), recorded_sum("p1_7702_oog_vector.json"), "the vector's SHA256SUMS line");
     let v: Value = serde_json::from_slice(&raw).expect("json");
-    assert_eq!(v["format"], "n42-p1-7702-oog/1");
+    assert_eq!(v["format"], "n42-p1-7702-oog/2");
     let c = config(&p1_chain(v["tx"]["chainId"].as_u64().expect("chain id")));
 
     let mut pre = CacheDB::new(EmptyDB::default());
@@ -285,6 +291,10 @@ fn p1_7702_oog_vector_reads_back() {
         assert_eq!(u8::from(out.receipt.success), want["status"].as_u64().expect("status") as u8, "{case}: status");
         assert_eq!(out.receipt.cumulative_gas_used, want["gasUsed"].as_u64().expect("gasUsed"), "{case}: gasUsed");
         assert_eq!(out.receipt.logs.len() as u64, want["logs"].as_u64().expect("logs"), "{case}: logs");
+        let root = crate::gov5_receipt_root_bloom(std::slice::from_ref(&out.receipt)).0;
+        assert_eq!(format!("{root:#x}"), want["block"]["receiptsRoot"].as_str().expect("root"), "{case}: receiptsRoot");
+        assert_eq!(out.block_gas_used, want["block"]["gasUsed"].as_u64().expect("block gas"), "{case}: block gasUsed");
+        assert_eq!(out.block_gas_used, out.block_regular_gas_used.max(out.block_state_gas_used), "{case}: EIP-8037 block gas");
         for (who, account) in want["post"].as_object().expect("post") {
             let who: Address = who.parse().expect("an address");
             assert_eq!(&account_json(&out.post, &who), account, "{case}: post {who}");
@@ -301,6 +311,13 @@ fn p1_7702_oog_vector_reads_back() {
     assert_eq!(v["contrast"]["status"], 1);
     assert_eq!(v["contrast"]["post"][authority]["code"], designator.as_str(), "with enough gas the delegation is applied");
     assert_eq!(v["contrast"]["post"][authority]["nonce"], 1);
+    // gov5's values for the same blocks (prefix and suffix of the root).
+    let gov5 = [("expected", "0xd527e467", "0f51", 22_816), ("contrast", "0x2713c726", "a0b2", 35_190)];
+    for (case, prefix, suffix, gas) in gov5 {
+        let root = v[case]["block"]["receiptsRoot"].as_str().expect("root");
+        assert!(root.starts_with(prefix) && root.ends_with(suffix), "{case}: receiptsRoot {root} against gov5's {prefix}..{suffix}");
+        assert_eq!(v[case]["block"]["gasUsed"], gas, "{case}: block gasUsed against gov5's");
+    }
     // The file is what this node computes now.
     assert_eq!(vector_7702(), v, "the vector matches a fresh run");
 }

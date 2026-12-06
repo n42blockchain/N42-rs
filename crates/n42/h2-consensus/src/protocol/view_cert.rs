@@ -10,8 +10,8 @@
 //!   it lets the asker enter (`enter`: QC(v) → v + 1, TC(v) → VAT(v)), the
 //!   QC on a tie; returned only when it enters above the asked view, else
 //!   RESOURCE_UNAVAILABLE. Answered even under the E < S silence: the reply
-//!   carries no new signature. Whom to answer (members only, once a second
-//!   each) is the node's.
+//!   carries no new signature. Whom to answer is the node's: any connected
+//!   peer, within the limits of [`super::view_cert_limit`].
 //! - **Receipt** ([`ConsensusEngine::process_view_cert`], R4): the
 //!   certificate goes through the functions gossip uses, not a copy: a QC
 //!   through the QC view jump of a future-view message
@@ -26,11 +26,13 @@
 //!   that fails decoding or verification against a known set is
 //!   [`CertAdoption::Forged`], one misbehaviour of its sender.
 //! - **Asking** ([`ViewCertSchedule`], R3): (a) while still in its start
-//!   view, once AM42 has announced its Timeout there, each member as soon as
+//!   view, once AM42 has announced its Timeout there, each peer as soon as
 //!   its connection is up, once; (b) after each own Timeout(v), every
-//!   connected member at 1 s, 3 s and 7 s, then every 8 s, while still in
-//!   `v` and before the armed timeout of `v`. Any view advance cancels every
-//!   pending ask.
+//!   connected peer offered at 1 s, 3 s and 7 s, then every 8 s, while
+//!   still in `v` and before the armed timeout of `v`. Any view advance
+//!   cancels every pending ask. The peers offered are every connected
+//!   member plus at most `n` connected peers not yet mapped to a member,
+//!   rotating across steps ([`UnmappedRotation`], draft 5).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -376,6 +378,52 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
     }
 }
 
+/// R3 (draft 5): each ask step also goes to at most `n` connected peers
+/// not yet mapped to a member, rotating through them across steps: the
+/// least recently asked first (never asked before all), ties in the
+/// caller's order.
+#[derive(Debug)]
+pub struct UnmappedRotation<P> {
+    /// Ask steps that asked an unmapped peer so far.
+    step: u64,
+    /// The step each unmapped peer was last asked in.
+    last: HashMap<P, u64>,
+}
+
+impl<P> Default for UnmappedRotation<P> {
+    fn default() -> Self {
+        Self { step: 0, last: HashMap::new() }
+    }
+}
+
+impl<P: Eq + Hash + Clone> UnmappedRotation<P> {
+    /// The unmapped peers to offer one ask step: at most `n` of `unmapped`
+    /// (the connected peers not mapped to a member), least recently asked
+    /// first. Forgets peers no longer in `unmapped`, so the memory is
+    /// bounded by the connections.
+    pub fn pick(&mut self, unmapped: &[P], n: usize) -> Vec<P> {
+        self.last.retain(|peer, _| unmapped.contains(peer));
+        let mut order: Vec<&P> = unmapped.iter().collect();
+        order.sort_by_key(|peer| self.last.get(*peer).copied().unwrap_or(0));
+        order.into_iter().take(n).cloned().collect()
+    }
+
+    /// The unmapped peers one ask step actually asked.
+    pub fn asked<'a>(&mut self, peers: impl IntoIterator<Item = &'a P>)
+    where
+        P: 'a,
+    {
+        let mut peers = peers.into_iter().peekable();
+        if peers.peek().is_none() {
+            return;
+        }
+        self.step += 1;
+        for peer in peers {
+            self.last.insert(peer.clone(), self.step);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +539,26 @@ mod tests {
         assert_eq!(s.next_due(), Some(t0 + ms(4_050)));
         assert!(s.on_view(5), "a delayed ask counts as pending");
         assert_eq!(s.next_due(), None, "a delayed ask is dropped on a view advance");
+    }
+
+    /// Draft 5 rotation: at most `n` unmapped peers per step, least
+    /// recently asked first, so successive steps cover every one.
+    #[test]
+    fn the_unmapped_rotation_offers_at_most_n_and_covers_all() {
+        let mut r = UnmappedRotation::<u32>::default();
+        let unmapped: Vec<u32> = (0..10).collect();
+        let mut seen = HashSet::new();
+        for step in 0..3 {
+            let pick = r.pick(&unmapped, 4);
+            assert_eq!(pick.len(), 4);
+            r.asked(&pick);
+            seen.extend(pick);
+        }
+        assert_eq!(seen.len(), 10, "three steps of four cover ten");
+        // A peer that left is forgotten; a new one comes first.
+        let pick = r.pick(&[3, 11], 1);
+        assert_eq!(pick, vec![11]);
+        assert!(r.pick(&[], 4).is_empty());
     }
 
     /// R3(a) is bound to the view AM42 announces in: a node that entered

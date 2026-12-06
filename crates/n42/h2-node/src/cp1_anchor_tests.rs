@@ -448,3 +448,114 @@ fn a_bundle_anchor_with_a_gap_is_refused() {
         assert!(refused_with(&outcome, "does not link"), "header {at} unlinked: {outcome:?}");
     }
 }
+
+/// mxv1, rs member 2, through the start path: a fresh consensus store, a
+/// bundle anchor in the datadir, the execution layer at the pivot P (with
+/// safe = finalized = P stored by the init, or with no tags, as the older
+/// init left it), then a range catch-up of P+1 and P+2 and commits on top.
+/// Every forkchoice carries P or zero ("unchanged") until the chain passes
+/// P+1, never genesis or anything below P, and the tags only move forward.
+#[tokio::test]
+async fn a_bundle_start_through_the_start_path_never_sends_a_tag_below_the_pivot() {
+    for init_stored_tags in [true, false] {
+        bundle_start_through_the_start_path(init_stored_tags).await;
+    }
+}
+
+async fn bundle_start_through_the_start_path(init_stored_tags: bool) {
+    use crate::settlement_start::{apply_settlement_start, decide_start, SettlementFloor};
+    use n42_h2_execution::{ElCall, ExecutionDriver, HeldTags, MockExecutionLayer, PersistedHeight, SettlementTags, Tag};
+
+    const P: u64 = 162;
+    let dir = tempfile::tempdir().expect("datadir");
+    // A fresh consensus store, opened as h2_validator opens it.
+    let store = crate::ConsensusStore::open(dir.path()).expect("store");
+    let loaded = store.load().expect("load");
+    assert!(loaded.is_none(), "a bundle start has no journal");
+    let (keys, set) = keys();
+    let (tx, _rx) = mpsc::channel(1024);
+    let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
+    let mut e =
+        ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log);
+    e.enable_h2_v4_signing(ID);
+    let journal_present = loaded.is_some() || e.journalled_entry().is_some() || e.highest_signed_view() > 0;
+
+    // The init: the anchor in the datadir, the execution layer at P.
+    let (payload, (number, pivot)) = anchor_of(&e, &keys, &set, P, 1);
+    assert_eq!(number, P);
+    std::fs::write(dir.path().join(ANCHOR_QC_FILE), &payload).expect("anchor");
+    let el = MockExecutionLayer::new();
+    for (_, rlp) in chain(anchor_low(P), P, 1) {
+        let header: N42Header = alloy_rlp::Decodable::decode(&mut rlp.as_ref()).expect("header");
+        el.hold_block(n42_h2_execution::ChainBlock { header, transactions: Vec::new(), withdrawals: None });
+    }
+    let pivot_tag = Tag { number: P, hash: pivot };
+    if init_stored_tags {
+        el.hold_tags(HeldTags { safe: Some(pivot_tag), finalized: Some(pivot_tag) });
+    }
+
+    let decision = decide_start(&el, &mut e, None, journal_present, Some(dir.path()), ID.genesis_hash).await.expect("start");
+    assert_eq!(decision.seed, Some(AnchorSeed::Seeded { qc_view: V, view: V + 1 }));
+    assert_eq!(decision.el_head, Some((P, pivot)));
+    assert_eq!((decision.head, decision.floor), (pivot, SettlementFloor::Pivot { number: P, hash: pivot }));
+
+    let mut driver = ExecutionDriver::new(el.clone(), decision.head);
+    driver.set_commit_fcu_async(false);
+    driver.set_settlement_tags(SettlementTags::Split);
+    driver.set_deferred_execution_time(Some(0));
+    driver.set_persisted_height(Arc::new(|| PersistedHeight::Known(P)));
+    let held = apply_settlement_start(&mut driver, decision.floor).await;
+    assert_eq!(held.safe.is_some(), init_stored_tags);
+    assert_eq!((driver.safe_tag(), driver.finalized_tag()), (Some(pivot_tag), Some(pivot_tag)));
+
+    // The range catch-up (head only), then commits.
+    let mut blocks = vec![(P, pivot)];
+    let mut parent = pivot;
+    for n in P + 1..=P + 6 {
+        let built = MockExecutionLayer::built_block_on(n, parent);
+        parent = built.hash;
+        blocks.push((n, built.hash));
+        if n <= P + 2 {
+            driver.import_pulled(built.execution_data).await.expect("pulled");
+        } else {
+            driver.cache_payload(built.hash, built.execution_data);
+            driver.handle_output(&EngineOutput::BlockCommitted {
+                view: V + n - P,
+                block_hash: built.hash,
+                commit_qc: QuorumCertificate::genesis(),
+                validator_changes: None,
+            })
+            .await;
+        }
+    }
+    let number_of = |hash: B256| blocks.iter().find(|(_, h)| *h == hash).map(|(n, _)| *n);
+    let sent: Vec<_> = el
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            ElCall::ForkchoiceUpdated(fc) | ElCall::ForkchoiceUpdatedWithAttrs(fc) => Some(fc),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 6, "two pulls and four commits: {sent:?}");
+    let mut last = (P, P);
+    for fc in &sent {
+        let head = number_of(fc.head_block_hash).expect("a known head");
+        let mut now = last;
+        for (i, tag) in [fc.safe_block_hash, fc.finalized_block_hash].into_iter().enumerate() {
+            if tag == B256::ZERO {
+                continue;
+            }
+            let number = number_of(tag).unwrap_or_else(|| panic!("stored tags {init_stored_tags}, head {head}: tag {tag} is not P or above (genesis {})", ID.genesis_hash));
+            if head <= P + 2 {
+                assert_eq!(number, P, "head {head}: the pivot until the chain passes P+1");
+            }
+            if i == 0 { now.0 = number } else { now.1 = number }
+        }
+        assert!(now.0 >= last.0 && now.1 >= last.1, "a tag moved back: {last:?} -> {now:?}");
+        last = now;
+    }
+    assert_eq!(last, (P + 5, P), "safe follows the commits; finalized waits for persistence");
+    let held = el.held_tags();
+    assert!(held.safe.is_some_and(|t| t.number >= P) && held.finalized.is_some_and(|t| t.number >= P), "{held:?}");
+}

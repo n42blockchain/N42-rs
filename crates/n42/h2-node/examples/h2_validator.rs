@@ -77,7 +77,7 @@ use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{JwtSecret, PayloadAttributes};
 use n42_h2_consensus::{ConsensusEngine, EngineOutput, ValidatorInfo, ValidatorSet};
 use n42_h2_el_rpc::{EngineApiClient, HttpTransport};
-use n42_h2_execution::{ExecutionDriver, ExecutionLayer};
+use n42_h2_execution::ExecutionDriver;
 use n42_h2_net::{H2V4Transport, TransportConfig};
 use n42_h2_node::{ConsensusStore, H2Service, ServiceEvent};
 use n42_h2_primitives::bls::BlsSecretKey;
@@ -725,85 +725,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
-        // The driver starts where the execution layer actually is. The
-        // checkpoint's last committed block may be one this node committed on
-        // the fleet's certificates while behind, without ever importing it; a
-        // driver anchored on a block the execution layer lacks would send
-        // every forkchoice to an unknown head.
-        let start_head = match recovered_head {
-            Some(hash) if el.block_by_hash(hash).await?.is_some() => hash,
-            Some(hash) => {
-                let latest = el.latest_block_number().await?.unwrap_or(0);
-                let head = el
-                    .block_by_number(latest)
-                    .await?
-                    .map(|block| block.header.hash_slow())
-                    .unwrap_or(identity.genesis_hash);
-                println!("execution    : at {latest} ({head:#x}), not at the checkpoint's {hash:#x}; starting from the execution layer");
-                head
+        // The start head, the CP1 anchor seed and the settlement floor
+        // (n42_h2_node::settlement_start): the driver starts where the
+        // execution layer actually is (the journal's committed block when
+        // the execution layer holds it, else its head; a first start from a
+        // bundle at the pivot), at genesis only when the execution layer is
+        // at block 0 or its head cannot be read. A validator whose datadir was initialised from a
+        // snapshot bundle (`n42-init-snapshot init --bundle ...
+        // --consensus-datadir`) and that has no journal takes the bundle's
+        // anchor CommitQC as its lock and enters its view + 1, journalled
+        // before anything is signed -- once the anchor is re-verified and
+        // bound to this node's snapshot (its QC or headers reach the
+        // execution layer's head). A journal present wins; any failure
+        // (unreadable or oversized file, another snapshot's anchor, a QC
+        // that does not verify, no head) is logged and the node starts as
+        // without it. The floor rules above are unchanged.
+        let start = n42_h2_node::settlement_start::decide_start(
+            &el,
+            &mut engine,
+            recovered_head,
+            journal_present,
+            datadir.as_deref().map(std::path::Path::new),
+            identity.genesis_hash,
+        )
+        .await?;
+        if let Some(hash) = start.checkpoint_not_held {
+            match start.el_head {
+                Some((latest, head)) => println!("execution    : at {latest} ({head:#x}), not at the checkpoint's {hash:#x}; starting from the execution layer"),
+                None => println!("execution    : head unknown, not at the checkpoint's {hash:#x}; starting from genesis"),
             }
-            None => identity.genesis_hash,
-        };
-        // CP1: a validator whose datadir was initialised from a snapshot
-        // bundle (`n42-init-snapshot init --bundle ... --consensus-datadir`)
-        // and that has no journal takes the bundle's anchor CommitQC as its
-        // lock and enters its view + 1, journalled before anything is
-        // signed -- once the anchor is re-verified and bound to this node's
-        // snapshot (its QC or headers reach the execution layer's head). A
-        // journal present wins; any failure (unreadable or oversized file,
-        // another snapshot's anchor, a QC that does not verify, no head)
-        // is logged and the node starts as without it. The floor rules
-        // above are unchanged.
-        // CP1: the bundle's pivot, on the first start from a bundle (the
-        // anchor bound to the execution layer's head, which the bundle's
-        // headers check is the pivot): the floor of the settlement tags.
-        let mut bundle_pivot = None;
-        if let Some(dir) = &datadir {
-            use n42_h2_node::cp1_anchor::{read_anchor, seed_from_anchor, AnchorSeed};
-            let anchor = match read_anchor(std::path::Path::new(dir)) {
-                Ok(anchor) => anchor,
-                Err(err) => {
-                    eprintln!("cp1 anchor   : NOT READ ({err}); starting without it");
-                    tracing::warn!(target: "n42.h2.node", %err, "the CP1 anchor file could not be read; starting without it");
-                    None
-                }
-            };
-            let snapshot_head = if anchor.is_some() && !journal_present {
-                match el.latest_block_number().await {
-                    Ok(Some(number)) => match el.block_by_number(number).await {
-                        Ok(Some(block)) => Some((number, block.header.hash_slow())),
-                        Ok(None) => None,
-                        Err(err) => {
-                            tracing::warn!(target: "n42.h2.node", %err, "the execution layer's head block could not be read");
-                            None
-                        }
-                    },
-                    Ok(None) => None,
-                    Err(err) => {
-                        tracing::warn!(target: "n42.h2.node", %err, "the execution layer's head could not be read");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let seed = seed_from_anchor(&mut engine, anchor.as_deref(), journal_present, snapshot_head);
-            if matches!(seed, AnchorSeed::Seeded { .. } | AnchorSeed::LockedNotEntered { .. }) {
-                bundle_pivot = snapshot_head;
-            }
-            match seed {
-                AnchorSeed::JournalPresent if anchor.is_some() => {
+        }
+        if let Some(err) = &start.anchor_read_error {
+            eprintln!("cp1 anchor   : NOT READ ({err}); starting without it");
+        }
+        {
+            use n42_h2_node::cp1_anchor::AnchorSeed;
+            match &start.seed {
+                Some(AnchorSeed::JournalPresent) if start.anchor_present => {
                     println!("cp1 anchor   : present, not used (the consensus journal decides the start)");
                 }
-                AnchorSeed::NoAnchor | AnchorSeed::JournalPresent => {}
-                AnchorSeed::Seeded { qc_view, view } => {
+                None | Some(AnchorSeed::NoAnchor | AnchorSeed::JournalPresent) => {}
+                Some(AnchorSeed::Seeded { qc_view, view }) => {
                     println!("cp1 anchor   : locked on the anchor CommitQC of view {qc_view}; entered view {view} (journalled)");
                 }
-                AnchorSeed::Refused(reason) => {
+                Some(AnchorSeed::Refused(reason)) => {
                     eprintln!("cp1 anchor   : REFUSED ({reason}); starting without it");
                     tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused; starting without it");
                 }
-                AnchorSeed::LockedNotEntered { qc_view, reason } => {
+                Some(AnchorSeed::LockedNotEntered { qc_view, reason }) => {
                     eprintln!(
                         "cp1 anchor   : NOT SEEDED: the lock was raised to the anchor CommitQC of view {qc_view} in memory, \
                          but the view was not entered ({reason}); starting at view {} with that lock",
@@ -814,6 +783,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        let start_head = start.head;
         let mut driver = ExecutionDriver::new(el, start_head);
         // The execution layer's persistence readings, polled beside the loop
         // on a connection of their own: the unpersisted-block count for the
@@ -831,22 +801,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         // Settlement tags (docs/PHASE_D_DEFERRED_EXECUTION.md section 17):
         // safe = certified, finalized = certified and persisted here. A node
-        // starting on a fresh chain floors both at genesis; a restarted one
-        // leaves the tags its execution layer restored until a commit moves
-        // them.
+        // starting on a fresh chain floors both at genesis, a first start
+        // from a bundle at its pivot; a restarted one leaves the tags its
+        // execution layer restored until a commit moves them.
         if split_tags {
             if let Some(gauge) = persistence_gauge.clone() {
                 driver.set_persisted_height(std::sync::Arc::new(move || gauge.persisted()));
             }
-            if start_head == identity.genesis_hash {
-                driver.set_settlement_floor(identity.genesis_hash);
-            } else if let Some((number, hash)) = bundle_pivot.filter(|(_, hash)| *hash == start_head) {
-                // The init stored the pivot as the execution layer's safe and
-                // finalized block; the driver holds it too, so its forkchoices
-                // carry it from the first one on.
-                driver.set_settlement_pivot(number, hash);
-                println!("settlement   : bundle start, safe = finalized = the pivot {number} ({hash:#x}) until a commit passes it");
+            // The floor: genesis on a chain at block 0, the pivot on a first
+            // start from a bundle, none otherwise; and never a tag below the
+            // safe and finalized blocks the execution layer already holds.
+            let held = n42_h2_node::settlement_start::apply_settlement_start(&mut driver, start.floor).await;
+            match start.floor {
+                n42_h2_node::settlement_start::SettlementFloor::Pivot { number, hash } => {
+                    println!("settlement   : bundle start, safe = finalized = the pivot {number} ({hash:#x}) until a commit passes it");
+                }
+                n42_h2_node::settlement_start::SettlementFloor::Genesis => {
+                    println!("settlement   : fresh chain, safe = finalized = genesis until a commit passes it");
+                }
+                n42_h2_node::settlement_start::SettlementFloor::None => {
+                    println!("settlement   : no floor; zero tags (unchanged) until a commit proves one");
+                }
             }
+            let number = |tag: Option<n42_h2_execution::Tag>| tag.map_or_else(|| "none".to_string(), |tag| tag.number.to_string());
+            println!(
+                "settlement   : the execution layer holds safe {} finalized {}; no tag goes out below them",
+                number(held.safe),
+                number(held.finalized),
+            );
             println!("settlement   : split (latest = committed, safe = certified, finalized = certified and persisted)");
         } else {
             println!("settlement   : legacy (latest = safe = finalized = committed)");

@@ -971,7 +971,11 @@ async fn build_gap_node(
     engine.enable_h2_v4_signing(identity);
     let el = MockExecutionLayer::new();
     let driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
-    let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS).with_view_certs(view_certs);
+    // Gossip-only votes: no vote hello, so no mapping is learned beyond
+    // `members` (empty for the cold-start case).
+    let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS)
+        .with_vote_transport(n42_h2_node::direct_votes::VoteTransport::Gossip)
+        .with_view_certs(view_certs);
     for member in members {
         service.add_view_report_member(*member);
     }
@@ -987,6 +991,41 @@ async fn build_gap_node(
 /// Returns how long after the TC entered 2 at member 0 or 1 member 3 left
 /// view 1 (`None`: not within `wait`).
 async fn tc_gap(view_certs: bool, wait: Duration) -> Option<Duration> {
+    tc_gap_with(view_certs, true, wait).await.0
+}
+
+/// Drives `node` until `stop` turns true, then hands it back.
+fn spawn_stoppable(
+    index: usize,
+    mut node: Node,
+    tx: mpsc::UnboundedSender<(usize, ServiceEvent)>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Node> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop.changed() => return node,
+                stepped = node.service.step() => match stepped {
+                    Ok(events) => {
+                        for event in events {
+                            let _ = tx.send((index, event));
+                        }
+                    }
+                    Err(_) => return node,
+                },
+            }
+        }
+    })
+}
+
+/// [`tc_gap`]; `mapped` false starts every node with an empty member map
+/// (no fleet peer ids, no vote hellos): nothing maps a peer to a member.
+/// Also returns the `view_cert` counters of members 0, 1 and 3.
+async fn tc_gap_with(
+    view_certs: bool,
+    mapped: bool,
+    wait: Duration,
+) -> (Option<Duration>, Vec<n42_h2_node::view_certs::ViewCertStats>) {
     const BASE_MS: u64 = 3_000;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -994,18 +1033,27 @@ async fn tc_gap(view_certs: bool, wait: Duration) -> Option<Duration> {
         .try_init();
     let (keys, validator_set) = validator_keys();
     let keypairs: Vec<_> = (0..3).map(|_| libp2p::identity::Keypair::generate_ed25519()).collect();
-    let ids: Vec<libp2p::PeerId> = keypairs.iter().map(|k| k.public().to_peer_id()).collect();
+    let ids: Vec<libp2p::PeerId> =
+        if mapped { keypairs.iter().map(|k| k.public().to_peer_id()).collect() } else { Vec::new() };
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (n0, addr0) =
         build_gap_node(0, keys[0].clone(), &validator_set, None, keypairs[0].clone(), BASE_MS, view_certs, &ids).await;
+    // Unmapped: dial member 0 by address alone, so it is no fleet peer.
+    let addr0: libp2p::Multiaddr = if mapped {
+        addr0
+    } else {
+        addr0.iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect()
+    };
     let (n1, _) = build_gap_node(1, keys[1].clone(), &validator_set, Some(addr0.clone()), keypairs[1].clone(), BASE_MS, view_certs, &ids)
         .await;
-    let mut handles = vec![spawn_node(0, n0, tx.clone()), spawn_node(1, n1, tx.clone())];
+    let mut handles =
+        vec![spawn_stoppable(0, n0, tx.clone(), stop_rx.clone()), spawn_stoppable(1, n1, tx.clone(), stop_rx.clone())];
     // 0 and 1 mesh, then time out view 1 (one base timeout).
     tokio::time::sleep(Duration::from_millis(BASE_MS + 2_000)).await;
     let (n3, _) = build_gap_node(3, keys[3].clone(), &validator_set, Some(addr0), keypairs[2].clone(), BASE_MS, view_certs, &ids)
         .await;
-    handles.push(spawn_node(3, n3, tx.clone()));
+    handles.push(spawn_stoppable(3, n3, tx.clone(), stop_rx));
     drop(tx);
     let outcome = tokio::time::timeout(Duration::from_secs(40), async {
         let mut tc_at = None;
@@ -1032,10 +1080,12 @@ async fn tc_gap(view_certs: bool, wait: Duration) -> Option<Duration> {
     })
     .await
     .expect("TC(1) never formed on members 0 and 1");
+    let _ = stop_tx.send(true);
+    let mut stats = Vec::new();
     for handle in handles {
-        handle.abort();
+        stats.push(handle.await.expect("node task").service.view_certs().stats());
     }
-    outcome
+    (outcome, stats)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1045,6 +1095,21 @@ async fn a_restarted_member_leaves_the_view_its_timeout_completed_within_a_secon
     let left = tc_gap(true, Duration::from_secs(6)).await.expect("member 3 never left view 1");
     println!("member 3 left view 1 {left:?} after the TC formed");
     // Without the rule it leaves at 3.0 s (the others time out view 2).
+    assert!(left <= Duration::from_millis(1_500), "left {left:?} after the TC formed");
+}
+
+/// Test 1 (draft 5, the B / Q4 cold start): no node maps any peer to a
+/// member (no fleet peer ids, no vote hellos). The restarted member still
+/// asks its unmapped peers, they still serve it, and it leaves the view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_mapping_learned_a_restarted_member_is_still_asked_and_served() {
+    let (left, stats) = tc_gap_with(true, false, Duration::from_secs(6)).await;
+    println!("member 3 left view 1 {left:?} after the TC formed; stats {stats:?}");
+    let (n0, n1, n3) = (stats[0], stats[1], stats[2]);
+    assert!(n3.asked > 0 && n3.asked_unmapped == n3.asked, "member 3 asked its unmapped peers: {n3:?}");
+    assert!(n0.served + n1.served > 0, "an unmapped asker was served: {n0:?} {n1:?}");
+    assert!(n3.entered > 0, "member 3 left the view on a served certificate: {n3:?}");
+    let left = left.expect("member 3 never left view 1");
     assert!(left <= Duration::from_millis(1_500), "left {left:?} after the TC formed");
 }
 

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use n42_h2_consensus::EngineOutput;
-use n42_h2_el_rpc::committed_marker::{CommittedPusher, COMMITTED_METHOD};
+use n42_h2_el_rpc::committed_marker::{CommittedPusher, RetryPolicy, COMMITTED_METHOD};
 use n42_h2_el_rpc::{JsonRpcTransport, RpcError, TransportError};
 use n42_h2_execution::{DriverAction, ElCall, ExecutionDriver, MockExecutionLayer, SettlementTags};
 use serde_json::Value;
@@ -54,7 +54,12 @@ async fn commit_three(endpoint: Endpoint, timeout: Duration, async_fcu: bool) ->
     let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
     driver.set_commit_fcu_async(async_fcu);
     driver.set_settlement_tags(SettlementTags::Split);
-    let pusher = CommittedPusher::spawn(endpoint, timeout);
+    let retry = RetryPolicy {
+        backoff_start: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(50),
+        probe_every: Duration::from_millis(50),
+    };
+    let pusher = CommittedPusher::spawn_with(endpoint, timeout, retry);
     let observer = pusher.clone();
     driver.set_commit_observer(Arc::new(move |number, hash| observer.push(number, hash)));
     let mut reports = driver.take_commit_reports();
@@ -87,19 +92,22 @@ async fn commit_three(endpoint: Endpoint, timeout: Duration, async_fcu: bool) ->
 
 #[tokio::test]
 async fn a_slow_marker_endpoint_never_holds_a_commit() {
-    let calls = Arc::default();
     for async_fcu in [false, true] {
+        // Each run its own record: a pusher's task outlives its handle.
+        let calls: Arc<Mutex<Vec<u64>>> = Arc::default();
         let endpoint = Endpoint { calls: Arc::clone(&calls), delay: Duration::from_secs(30), fail: false };
         let (pusher, forkchoices, longest) = commit_three(endpoint, Duration::from_millis(150), async_fcu).await;
         assert_eq!(forkchoices, 3, "every commit sent its forkchoice");
         assert!(longest < Duration::from_millis(100), "a commit took {longest:?}: it waited on the marker");
         tokio::time::sleep(Duration::from_millis(400)).await;
-        // Every push timed out and is counted; the commits outran the
-        // pusher, so the values coalesced, ascending and ending at 3.
-        let sent = std::mem::take(&mut *calls.lock().unwrap());
-        assert_eq!(pusher.counters().failed.load(Ordering::Relaxed) as usize, sent.len(), "async {async_fcu}");
+        // Every push timed out and is counted (one may still be in flight)
+        // and kept for a retry; the commits outran the pusher, so the
+        // values coalesced, never going back, and the newest is retried.
+        let failed = pusher.counters().failed.load(Ordering::Relaxed) as usize;
+        let sent = calls.lock().unwrap().clone();
+        assert!(failed >= 1 && sent.len() - failed <= 1, "async {async_fcu}: {failed} failed, {sent:?}");
         assert_eq!(pusher.counters().offered.load(Ordering::Relaxed), 3);
-        assert!(!sent.is_empty() && sent.windows(2).all(|w| w[0] < w[1]) && sent.last() == Some(&3), "{sent:?}");
+        assert!(sent.windows(2).all(|w| w[0] <= w[1]) && sent.last() == Some(&3), "{sent:?}");
     }
 }
 

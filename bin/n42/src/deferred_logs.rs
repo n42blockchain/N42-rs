@@ -429,11 +429,10 @@ impl DeferredLogs {
         let Some((number, hash)) = emitted else { return Ok(()) };
         if let Some(header) = self.source.headers(number, number)?.into_iter().find(|h| h.number == number)
             && header.hash != hash
+            && let Some(faults) = self.fault(hash, header.hash)
         {
-            if let Some(faults) = self.fault(hash, header.hash) {
-                tracing::error!(target: "rpc::n42::logs", number, emitted = %hash, canonical = %header.hash, faults,
-                    "a block already emitted to log clients was reorged out; no removed logs are sent");
-            }
+            tracing::error!(target: "rpc::n42::logs", number, emitted = %hash, canonical = %header.hash, faults,
+                "a block already emitted to log clients was reorged out; no removed logs are sent");
         }
         Ok(())
     }

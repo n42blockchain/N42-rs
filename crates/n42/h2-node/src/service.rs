@@ -4109,6 +4109,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // A height is only worth what the peer can still serve.
                 self.peer_heights.remove(&peer);
                 self.fill_bytes.forget(&peer);
+                self.view_certs.forget_peer(&peer);
             }
             TransportEvent::VoteHello { peer, index, signature } => {
                 if !self.direct_votes.hello_worth_verifying(index, peer) {

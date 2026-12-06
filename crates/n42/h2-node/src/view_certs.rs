@@ -332,10 +332,28 @@ impl ViewCerts {
         if !self.enabled {
             return Vec::new();
         }
-        let offered = self.offer(connected, n);
-        let ask = self.schedule.due(now, &offered);
+        let (members, unmapped): (Vec<PeerId>, Vec<PeerId>) =
+            connected.iter().partition(|peer| self.members.contains(*peer));
+        // Every unmapped peer in rotation order; the schedule takes at most
+        // `n` of them per step, ripened delayed asks counted first.
+        let order = self.rotation.pick(&unmapped, unmapped.len());
+        let ask = self.schedule.due(now, &members, &order, n);
         self.record(&ask);
         ask
+    }
+
+    /// `peer`'s connection went: its R3(a) mark, any delayed ask to it and
+    /// its penalty count are dropped, so nothing grows with peer-id churn.
+    pub fn forget_peer(&mut self, peer: &PeerId) {
+        self.schedule.forget_peer(peer);
+        self.penalties.remove(peer);
+    }
+
+    /// Entries held per peer (tests): R3(a)'s asked set, the gap map, the
+    /// delayed asks and the penalty counts.
+    #[cfg(test)]
+    fn held(&self) -> (usize, usize) {
+        (self.schedule.held(), self.penalties.len())
     }
 
     /// The view asks are for.
@@ -509,6 +527,30 @@ mod tests {
         assert_eq!(certs.penalty(&peer), 1, "a low reply costs nothing");
         assert!(matches!(certs.on_reply(&mut engine, peer, 0, Err("timeout".into())), Ok(None)));
         assert_eq!(certs.penalty(&peer), 1);
+    }
+
+    /// Penalty counts and the schedule's per-peer entries are dropped when
+    /// a peer's connection goes: 10,000 forging peers that come and go
+    /// leave nothing behind.
+    #[test]
+    fn penalties_and_schedule_entries_of_departed_peers_are_dropped() {
+        let (mut engine, _rx) = crate::view_certs::tests_support::engine();
+        let mut certs = ViewCerts::default();
+        certs.enable(engine.current_view(), std::iter::empty());
+        let t0 = Instant::now();
+        assert!(certs.on_own_timeout(engine.current_view(), t0, t0 + Duration::from_secs(3_600), &[], 4).is_empty());
+        for i in 0..10_000u64 {
+            let peer = PeerId::random();
+            let now = t0 + Duration::from_millis(i * 2);
+            assert!(certs.on_peer_up(&peer, now));
+            let forged = certs.on_reply(&mut engine, peer, 0, Ok(ViewCertResponse::Cert(vec![9, 9])));
+            assert!(matches!(forged, Ok(Some(CertAdoption::Forged(_)))));
+            assert_eq!(certs.penalty(&peer), 1);
+            certs.forget_peer(&peer);
+            let (schedule, penalties) = certs.held();
+            assert_eq!(penalties, 0);
+            assert!(schedule <= 530, "schedule entries {schedule}");
+        }
     }
 
     /// Test 5: an invalid reply from a peer not mapped to any member

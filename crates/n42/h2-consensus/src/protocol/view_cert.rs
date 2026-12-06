@@ -223,7 +223,8 @@ pub struct ViewCertSchedule<P> {
     start_view: Option<ViewNumber>,
     /// R3(a) is open: AM42 announced an own Timeout in the start view.
     start_open: bool,
-    /// Members asked under R3(a).
+    /// Peers asked under R3(a); a peer leaves it when its connection goes
+    /// ([`Self::forget_peer`]), so it is bounded by the connections.
     start_asked: HashSet<P>,
     /// R3(a) has opened once: it never runs again.
     start_ran: bool,
@@ -233,11 +234,13 @@ pub struct ViewCertSchedule<P> {
     deadline: Option<Instant>,
     /// R3(b): scheduled asks made since `timeout_at`.
     step: u32,
-    /// When each member was last asked (any view): asks to one member are
-    /// at least [`VIEW_CERT_MIN_GAP`] apart.
+    /// When each peer was last asked (any view): asks to one peer are at
+    /// least [`VIEW_CERT_MIN_GAP`] apart. An entry that old constrains
+    /// nothing and is pruned on every call that carries the time, so the map
+    /// holds only the peers asked within the gap.
     last_asked: HashMap<P, Instant>,
     /// Asks delayed to keep that gap, and when each is due. Dropped on a
-    /// view change.
+    /// view change, or when the peer is no longer connected.
     delayed: HashMap<P, Instant>,
 }
 
@@ -267,6 +270,19 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
         if !self.start_ran {
             self.start_view = Some(view);
         }
+    }
+
+    /// Drops the gap entries that no longer constrain anything.
+    fn prune(&mut self, now: Instant) {
+        self.last_asked.retain(|_, last| now.saturating_duration_since(*last) < VIEW_CERT_MIN_GAP);
+    }
+
+    /// A peer's connection went: it leaves R3(a)'s asked set (asked again
+    /// under R3(a) if it comes back while that is open) and any delayed ask
+    /// to it is dropped.
+    pub fn forget_peer(&mut self, peer: &P) {
+        self.start_asked.remove(peer);
+        self.delayed.remove(peer);
     }
 
     /// Asks `peer` at `now` if the gap allows (recording it), else delays
@@ -310,6 +326,7 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
     /// under R3(a) (each once).
     pub fn on_own_timeout(&mut self, view: ViewNumber, now: Instant, deadline: Instant, connected: &[P]) -> Vec<P> {
         self.on_view(view);
+        self.prune(now);
         self.timeout_at = Some(now);
         self.deadline = Some(deadline);
         self.step = 0;
@@ -327,6 +344,7 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
     /// member). Whether to ask it now: R3(a) is open and it was not asked
     /// under it yet.
     pub fn on_member_up(&mut self, peer: &P, now: Instant) -> bool {
+        self.prune(now);
         self.start_open
             && self.start_view == Some(self.view)
             && self.start_asked.insert(peer.clone())
@@ -348,28 +366,67 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
         (at < self.deadline?).then_some(at)
     }
 
-    /// The asks due at `now`: on a scheduled R3(b) ask every member in
-    /// `connected` once (advancing to the next), and any delayed ask whose
-    /// gap has passed. A member asked less than [`VIEW_CERT_MIN_GAP`] ago is
-    /// delayed, not skipped.
-    pub fn due(&mut self, now: Instant, connected: &[P]) -> Vec<P> {
-        let mut candidates: Vec<P> = Vec::new();
-        if self.next_scheduled().is_some_and(|at| at <= now) {
-            // A late wake-up skips the asks it slept through: one
-            // request per member per ask, never a burst.
+    /// The asks due at `now`, one ask step. `members` are the connected
+    /// members; `unmapped` the connected peers not mapped to a member, in
+    /// the order to offer them (the rotation's). On a scheduled R3(b) ask
+    /// every member is asked once (advancing to the next ask); any delayed
+    /// ask whose gap has passed goes out if its peer is still connected
+    /// (one that is not is dropped). At most `n` unmapped peers are asked
+    /// per step: ripened delayed ones first, then, on a scheduled ask, the
+    /// next of `unmapped`; a ripened one over the budget is deferred to the
+    /// next scheduled ask (dropped when there is none). A peer asked less
+    /// than [`VIEW_CERT_MIN_GAP`] ago is delayed, not skipped.
+    pub fn due(&mut self, now: Instant, members: &[P], unmapped: &[P], n: usize) -> Vec<P> {
+        self.prune(now);
+        let scheduled = self.next_scheduled().is_some_and(|at| at <= now);
+        if scheduled {
+            // A late wake-up skips the asks it slept through: one request
+            // per peer per ask, never a burst.
             while self.next_scheduled().is_some_and(|at| at <= now) {
                 self.step += 1;
             }
-            candidates.extend(connected.iter().cloned());
         }
-        let ripe: Vec<P> = self.delayed.iter().filter(|(_, at)| **at <= now).map(|(peer, _)| peer.clone()).collect();
-        for peer in ripe {
+        let mut candidates: Vec<P> = if scheduled { members.to_vec() } else { Vec::new() };
+        let mut budget = n;
+        let mut ripe: Vec<(P, Instant)> =
+            self.delayed.iter().filter(|(_, at)| **at <= now).map(|(peer, at)| (peer.clone(), *at)).collect();
+        // Oldest first, so a deferral falls on the youngest.
+        ripe.sort_by_key(|(_, at)| *at);
+        let next = self.next_scheduled();
+        for (peer, _) in ripe {
             self.delayed.remove(&peer);
-            if !candidates.contains(&peer) {
-                candidates.push(peer);
+            if members.contains(&peer) {
+                if !candidates.contains(&peer) {
+                    candidates.push(peer);
+                }
+            } else if unmapped.contains(&peer) {
+                if budget > 0 {
+                    budget -= 1;
+                    candidates.push(peer);
+                } else if let Some(at) = next {
+                    self.delayed.insert(peer, at);
+                }
+            }
+            // Neither: no longer connected; dropped.
+        }
+        if scheduled {
+            for peer in unmapped {
+                if budget == 0 {
+                    break;
+                }
+                if !candidates.contains(peer) {
+                    budget -= 1;
+                    candidates.push(peer.clone());
+                }
             }
         }
         candidates.into_iter().filter(|peer| self.ask_or_delay(peer, now)).collect()
+    }
+
+    /// Entries held per peer: R3(a)'s asked set, the gap map and the
+    /// delayed asks (diagnostics, tests).
+    pub fn held(&self) -> usize {
+        self.start_asked.len() + self.last_asked.len() + self.delayed.len()
     }
 
     /// The view the schedule is for.
@@ -443,7 +500,7 @@ mod tests {
         let mut asked_at = Vec::new();
         let mut now = t0;
         while now < t0 + secs(70) {
-            let asks = s.due(now, &[1, 2, 3]);
+            let asks = s.due(now, &[1, 2, 3], &[], 0);
             if !asks.is_empty() {
                 assert_eq!(asks, vec![1, 2, 3], "one request per member per ask");
                 asked_at.push((now - t0).as_millis() as u64);
@@ -460,9 +517,9 @@ mod tests {
         let mut s = ViewCertSchedule::<u32>::new(3);
         let t0 = Instant::now();
         s.on_own_timeout(3, t0, t0 + secs(4), &[]);
-        assert!(s.due(t0 + Duration::from_millis(999), &[1]).is_empty(), "not before 1 s");
-        assert_eq!(s.due(t0 + secs(1), &[1]), vec![1]);
-        assert_eq!(s.due(t0 + secs(3), &[1]), vec![1]);
+        assert!(s.due(t0 + Duration::from_millis(999), &[1], &[], 0).is_empty(), "not before 1 s");
+        assert_eq!(s.due(t0 + secs(1), &[1], &[], 0), vec![1]);
+        assert_eq!(s.due(t0 + secs(3), &[1], &[], 0), vec![1]);
         assert_eq!(s.next_due(), None, "7 s is past the 4 s timer");
         // The timer fires and the Timeout repeats: the schedule starts over.
         let t1 = t0 + secs(4);
@@ -478,7 +535,7 @@ mod tests {
         assert!(s.next_due().is_some());
         assert!(s.on_view(8), "a pending ask was cancelled");
         assert_eq!(s.next_due(), None);
-        assert!(s.due(t0 + secs(1), &[1, 2]).is_empty(), "no retry after the advance");
+        assert!(s.due(t0 + secs(1), &[1, 2], &[], 0).is_empty(), "no retry after the advance");
         assert!(!s.on_member_up(&5, t0), "R3(a) closed with the start view");
         assert!(!s.on_view(8), "same view: nothing to cancel");
     }
@@ -488,7 +545,7 @@ mod tests {
         let mut s = ViewCertSchedule::<u32>::new(2);
         let t0 = Instant::now();
         s.on_own_timeout(2, t0, t0 + secs(60), &[]);
-        assert_eq!(s.due(t0 + secs(8), &[1]), vec![1], "1, 3 and 7 s all slept through: one ask");
+        assert_eq!(s.due(t0 + secs(8), &[1], &[], 0), vec![1], "1, 3 and 7 s all slept through: one ask");
         assert_eq!(s.next_due(), Some(t0 + secs(15)));
     }
 
@@ -525,20 +582,70 @@ mod tests {
         let t0 = Instant::now();
         assert!(s.on_own_timeout(4, t0, t0 + secs(60), &[]).is_empty());
         assert!(s.on_member_up(&1, t0 + ms(300)));
-        assert_eq!(s.due(t0 + secs(1), &[1, 2]), vec![2], "member 1 waits out its gap");
+        assert_eq!(s.due(t0 + secs(1), &[1, 2], &[], 0), vec![2], "member 1 waits out its gap");
         assert_eq!(s.next_due(), Some(t0 + ms(1_350)));
-        assert!(s.due(t0 + ms(1_349), &[1, 2]).is_empty());
-        assert_eq!(s.due(t0 + ms(1_350), &[1, 2]), vec![1]);
+        assert!(s.due(t0 + ms(1_349), &[1, 2], &[], 0).is_empty());
+        assert_eq!(s.due(t0 + ms(1_350), &[1, 2], &[], 0), vec![1]);
         assert_eq!(s.next_due(), Some(t0 + secs(3)));
-        assert_eq!(s.due(t0 + secs(3), &[1, 2]), vec![1, 2]);
+        assert_eq!(s.due(t0 + secs(3), &[1, 2], &[], 0), vec![1, 2]);
         // A repeat Timeout at 3 s restarts (b): its 1 s ask (4 s) is within
         // member 1's gap and is delayed to 4.05 s, then a view advance
         // drops the delayed ask.
         s.on_own_timeout(4, t0 + secs(3), t0 + secs(60), &[]);
-        assert!(s.due(t0 + secs(4), &[1]).is_empty(), "1 was asked at 3 s");
+        assert!(s.due(t0 + secs(4), &[1], &[], 0).is_empty(), "1 was asked at 3 s");
         assert_eq!(s.next_due(), Some(t0 + ms(4_050)));
         assert!(s.on_view(5), "a delayed ask counts as pending");
         assert_eq!(s.next_due(), None, "a delayed ask is dropped on a view advance");
+    }
+
+    /// 10,000 distinct peers come up in the start view, are asked under
+    /// R3(a) and go again: the gap map keeps only the last 1.05 s and the
+    /// R3(a) set only the connected peers.
+    #[test]
+    fn peer_id_churn_leaves_the_schedule_maps_bounded() {
+        let mut s = ViewCertSchedule::<u32>::new(4);
+        let t0 = Instant::now();
+        assert!(s.on_own_timeout(4, t0, t0 + secs(3_600), &[]).is_empty());
+        let mut most = 0;
+        for i in 0..10_000u32 {
+            let now = t0 + ms(u64::from(i));
+            assert!(s.on_member_up(&i, now), "peer {i} asked under R3(a)");
+            if i >= 50 {
+                s.forget_peer(&(i - 50)); // connected for 50 ms
+            }
+            most = most.max(s.held());
+        }
+        // Peers asked within the last 1.05 s, plus the 50 still connected.
+        assert!(most <= 1_050 + 51, "held {most}");
+        assert!(s.start_asked.len() <= 50 && s.last_asked.len() <= 1_050);
+    }
+
+    /// Ripened delayed asks to unmapped peers count against the step's `n`
+    /// (the excess deferred to the next scheduled ask), and one to a peer
+    /// no longer connected is dropped.
+    #[test]
+    fn ripened_unmapped_asks_count_against_n_and_disconnected_ones_drop() {
+        let (a, b, c, d, e, x) = (1u32, 2, 3, 4, 5, 9);
+        let mut s = ViewCertSchedule::<u32>::new(4);
+        let t0 = Instant::now();
+        assert!(s.on_own_timeout(4, t0, t0 + secs(60), &[]).is_empty());
+        for peer in [a, b, c, x] {
+            assert!(s.on_member_up(&peer, t0 + ms(500)));
+        }
+        // The 1 s step offers all four: all inside their gap, delayed.
+        assert!(s.due(t0 + secs(1), &[], &[a, b, c, x], 4).is_empty());
+        assert_eq!(s.delayed.len(), 4);
+        // Slept until the 3 s step: a, b, c ripe (x is gone), n = 2.
+        let ask = s.due(t0 + secs(3), &[], &[d, e, a, b, c], 2);
+        assert_eq!(ask.len(), 2, "at most n unmapped per step: {ask:?}");
+        assert!(ask.iter().all(|p| [a, b, c].contains(p)), "ripened first: {ask:?}");
+        assert!(!s.delayed.contains_key(&x), "not connected: dropped");
+        let deferred: Vec<u32> = s.delayed.keys().copied().collect();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(s.delayed[&deferred[0]], t0 + secs(7), "deferred to the next scheduled ask");
+        // At 7 s the deferred one goes first, then one more of the offer.
+        let ask = s.due(t0 + secs(7), &[], &[d, e, deferred[0]], 2);
+        assert_eq!(ask, vec![deferred[0], d]);
     }
 
     /// Draft 5 rotation: at most `n` unmapped peers per step, least

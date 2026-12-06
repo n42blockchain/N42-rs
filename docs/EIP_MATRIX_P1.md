@@ -14,6 +14,11 @@ nothing for an execution client to do. Marks: **ALREADY ON** · **ADOPT** (next 
 
 ## (a) Where the clients differ today (each splits the chain if a transaction exercises it)
 
+The code-level comparison of precompiles, warm set, system contracts and execution parameters is
+`docs/P1_EXECUTION_SURFACE.md`. Its six differing rows are folded in below. One more difference holds only
+without code at a system contract: evm2 does not check that 2935, 7002 or 7251 has code; gov5 skips 2935 and
+refuses the block for the other two. This is moot on chain 94, where all four contracts carry canonical code.
+
 1. **0x…0302 randomness precompile (not an EIP; the one live split).** n42-26 installs it at every spec, Profile 1
    included (`crates/n42-execution/src/evm_factory.rs`); rs has none (no such address in rs sources); gov5 has it
    but nil on chain 94 and refused if set. A CALL to 0x0302 costs, returns and logs differently on n42-26. The chain-94

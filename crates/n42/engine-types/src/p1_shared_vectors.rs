@@ -13,6 +13,9 @@
 //! - `testdata/p256_length_vectors.json`: gov5's P256VERIFY length-boundary
 //!   vectors (v2, byte-identical copy), read back by
 //!   `p256_length_vectors_read_back`.
+//! - `testdata/p1_precompile_derived_vectors.json`: gov5's 39 derived
+//!   precompile vectors (byte-identical copy of `derived_vectors.json`), read
+//!   back by `p1_precompile_derived_vectors_read_back`.
 //! - The full active hardfork set of a profile-1 chain spec, and evm2's
 //!   spec id at genesis.
 
@@ -431,4 +434,60 @@ fn profile1_activates_exactly_frontier_through_amsterdam_at_genesis() {
         assert!(!chain94.is_ethereum_fork_active_at_timestamp(*bpo, u64::MAX), "{bpo:?}");
     }
     assert!(!chain94.is_ethereum_fork_active_at_timestamp(EthereumHardfork::Bogota, u64::MAX));
+}
+
+// ---------------------------------------------------------------------------
+// gov5's derived precompile vectors (39, v1).
+// ---------------------------------------------------------------------------
+
+/// gov5's 39 derived precompile vectors (`p1-precompile-derived-v1`,
+/// byte-identical copy): one mutation of an upstream vector each, judged by
+/// the EIP text. Each runs through the P1 transaction path; a succeeding
+/// case with all gas, exactly its price and one gas less (fails), a failing
+/// case with all gas and with 100,000 gas (fails, consuming all of it).
+#[test]
+fn p1_precompile_derived_vectors_read_back() {
+    use crate::p1_precompile_suites::{call_with, run_vector};
+    let raw = std::fs::read(testdata("p1_precompile_derived_vectors.json")).expect("the vectors");
+    assert_eq!(
+        sha256_hex(&raw),
+        "300a3e0f68b63399bfe9f441f6631345a60021b7641b16cd86051e37272653da",
+        "gov5's p1-precompile-derived-v1 derived_vectors.json, byte-identical"
+    );
+    assert_eq!(sha256_hex(&raw), recorded_sum("p1_precompile_derived_vectors.json"));
+    let cases: Vec<Value> = serde_json::from_slice(&raw).expect("json");
+    assert_eq!(cases.len(), 39);
+    let c = config(&p1_chain(94));
+    let mut families = std::collections::BTreeMap::<u16, (usize, usize)>::new();
+    let mut failures = Vec::new();
+    for case in &cases {
+        let name = case["name"].as_str().expect("name");
+        let address: Address = case["address"].as_str().expect("address").parse().expect("an address");
+        let to = u16::from_be_bytes([address.0[18], address.0[19]]);
+        assert!(address.0[..18].iter().all(|b| *b == 0), "{name}: a precompile address");
+        let input = hex(&case["input_hex"]);
+        let success = case["success"].as_bool().expect("success");
+        let want = success.then(|| (hex(&case["expected_output_hex"]), case["gas"].as_u64().expect("gas")));
+        let mut verdict = run_vector(&c, to, &input, want.as_ref()).map(|_| ());
+        if verdict.is_ok() && !success {
+            verdict = match call_with(&c, to, &input, Some(100_000)) {
+                Ok((false, 100_000, out)) if out.is_empty() => Ok(()),
+                Ok((ok, gas, out)) => Err(format!(
+                    "with 100000 gas: success {ok}, gas {gas}, output 0x{}",
+                    alloy_primitives::hex::encode(out)
+                )),
+                Err(e) => Err(format!("harness: {e}")),
+            };
+        }
+        let entry = families.entry(to).or_default();
+        entry.0 += 1;
+        match verdict {
+            Ok(()) => entry.1 += 1,
+            Err(why) => failures.push(format!("{address} {name}: {why}")),
+        }
+    }
+    for (to, (cases, pass)) in &families {
+        println!("DERIVED {to:#06x} | cases {cases} | pass {pass}");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

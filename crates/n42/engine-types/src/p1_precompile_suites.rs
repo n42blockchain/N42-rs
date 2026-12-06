@@ -209,7 +209,7 @@ fn vector_tx(nonce: u64) -> N42TxEnvelope {
 /// exactly `call_gas`): (success, gas the precompile charged, return data).
 /// The gas is meaningful only on success (a failing precompile consumes all
 /// the gas it was given).
-fn call_with(c: &Config, to: u16, input: &[u8], call_gas: Option<u32>) -> Result<(bool, u64, Vec<u8>), String> {
+pub(crate) fn call_with(c: &Config, to: u16, input: &[u8], call_gas: Option<u32>) -> Result<(bool, u64, Vec<u8>), String> {
     let mut db = CacheDB::new(EmptyDB::default());
     db.insert_account_info(&SENDER, AccountInfo { balance: U256::from(10u128.pow(24)), ..Default::default() });
     db.insert_account_info(
@@ -399,7 +399,7 @@ fn expectation(v: &Value, to: u16, from: GasFrom, input: &[u8]) -> Option<(Vec<u
 /// gas (must succeed with the same output), and with one gas less (must
 /// fail). A vector that needs more gas than a transaction may carry
 /// (EIP-7825's 2^24 cap) can only run out of gas on P1: checked as such.
-fn run_vector(c: &Config, to: u16, input: &[u8], want: Option<&(Vec<u8>, u64)>) -> Result<Option<String>, String> {
+pub(crate) fn run_vector(c: &Config, to: u16, input: &[u8], want: Option<&(Vec<u8>, u64)>) -> Result<Option<String>, String> {
     let (ok, gas, out) = call_precompile(c, to, input).map_err(|e| format!("harness: {e}"))?;
     let Some((expected, want_gas)) = want else {
         return if ok { Err(format!("expected failure, got success with output 0x{}", alloy_primitives::hex::encode(&out))) } else { Ok(None) };

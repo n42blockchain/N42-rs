@@ -902,7 +902,7 @@ pub fn refuse_env(is_p1: bool, env: &ExecEnv) -> Result<(), Profile1Error> {
 pub const FORBIDDEN_FLAGS: &[Rule] = &[
     Rule { name: "--builder.gaslimit", when: When::Set, reason: "every header's gas limit is config.hotstuff.gasLimit (A23)" },
     Rule { name: "--block-interval-ms", when: When::Set, reason: "pacing is config.hotstuff.blockIntervalMs (A17)" },
-    Rule { name: "--timeout-ms", when: When::Set, reason: "the view timeouts are config.hotstuff.baseTimeoutMs / maxTimeoutMs (A16)" },
+    Rule { name: "--timeout-ms", when: When::Set, reason: "the view timers (base, maximum and back-off) come only from the genesis's config.hotstuff.baseTimeoutMs / maxTimeoutMs (A16)" },
     Rule { name: "--fault-tolerance", when: When::Set, reason: "f = (n - 1) / 3 over the genesis set (A3)" },
     Rule { name: "--chain-id", when: When::Set, reason: "the chain id comes from the genesis (A1)" },
     Rule { name: "--genesis", when: When::Set, reason: "the genesis hash is computed from the genesis file (A1)" },
@@ -1447,6 +1447,47 @@ mod tests {
         }
         // A binary that sets no MALLOC_CONF (n42-init-snapshot) accepts none.
         refuse_env(true, &env(&[(MALLOC_CONF, &own)])).expect_err("no own form");
+    }
+
+    /// The view timers on profile 1 come from the genesis alone (A16). The
+    /// only command-line override `h2_validator` has is `--timeout-ms` (the
+    /// base; the maximum and the back-off have no flag), and fleet7 passes it
+    /// as `F7_VIEW_TIMEOUT_MS`. The start-up gate, which runs before any
+    /// network or journal activity, refuses it in both spellings on the
+    /// profile-1 genesis file and accepts it on the fleet7 and devnet files.
+    #[test]
+    fn view_timer_overrides_are_refused_at_start_on_profile_1_only() {
+        let draft = draft_path();
+        let draft = draft.to_str().expect("utf-8");
+        for flag in [&["--timeout-ms", "6000"][..], &["--timeout-ms=500"]] {
+            let mut start = args(&["--chain", draft, "--index", "0"]);
+            start.extend(args(flag));
+            let err = refuse_start(&env(&[]), &start).expect_err(flag[0]);
+            assert!(
+                matches!(&err, Profile1Error::Override { name, .. } if name == "--timeout-ms"),
+                "{flag:?}: {err:?}"
+            );
+            let text = err.to_string();
+            assert!(text.contains("view timers"), "{text}");
+            assert!(text.contains("baseTimeoutMs / maxTimeoutMs"), "{text}");
+            assert!(!text.contains("6000") && !text.contains("500"), "{flag:?} shows its value: {text}");
+        }
+        // Off profile 1 the same flag passes the gate, unchanged.
+        for file in ["n42_fleet7.json", "n42_fleet7_bench.json", "n42_devnet.json"] {
+            let path = genesis_dir().join(file);
+            assert!(path.exists(), "{file}");
+            let start = args(&["--chain", path.to_str().expect("utf-8"), "--index", "0", "--timeout-ms", "6000"]);
+            refuse_start(&env(&[]), &start).unwrap_or_else(|err| panic!("{file}: {err}"));
+        }
+        // No variable sets a view timer today; one added later would be an
+        // `N42_*` name, which the allowlist refuses on profile 1 and nowhere
+        // else.
+        for name in ["N42_VIEW_TIMEOUT_MS", "N42_MAX_TIMEOUT_MS", "N42_TIMEOUT_BACKOFF"] {
+            let start = args(&["--chain", draft]);
+            let err = refuse_start(&env(&[(name, "6000")]), &start).expect_err(name);
+            assert!(matches!(&err, Profile1Error::EnvNotAllowed { name: n, .. } if n == name), "{err:?}");
+            refuse_env(false, &env(&[(name, "6000")])).expect("off profile 1");
+        }
     }
 
     #[test]

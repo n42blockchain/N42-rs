@@ -957,3 +957,17 @@ async fn a_reorg_below_what_was_emitted_is_a_counted_fault_and_never_removed() {
     assert_eq!(numbers(&filter_changes(&rig, &poll).await), vec![7]);
     assert_eq!(rig.logs.reorg_faults(), 2, "one per subscription and poll");
 }
+
+#[tokio::test]
+async fn a_marked_block_that_is_no_longer_canonical_is_not_emitted() {
+    let chain = Chain::new(every_block_logs(), 1);
+    chain.head.store(5, Ordering::SeqCst);
+    let rig = rig(chain);
+    let poll: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
+    filter_changes(&rig, &poll).await;
+    rig.commit(6);
+    // reth replaces the marked block 6 before the poll reads it.
+    rig.chain.reorg(6, vec![log(A, &[T2])]);
+    assert!(filter_changes(&rig, &poll).await.is_empty(), "the top is confirmed by the marker's hash");
+    assert_eq!(rig.logs.reorg_faults(), 1);
+}

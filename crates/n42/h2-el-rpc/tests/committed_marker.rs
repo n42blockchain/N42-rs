@@ -113,3 +113,29 @@ async fn a_failing_marker_endpoint_is_counted_and_the_commits_complete() {
     assert_eq!(failed as usize, calls.lock().unwrap().len());
     assert_eq!(pusher.counters().sent.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn only_a_commit_the_execution_layer_made_canonical_is_pushed() {
+    use alloy_rpc_types_engine::PayloadStatusEnum;
+    for (status, error) in [
+        (PayloadStatusEnum::Syncing, None),
+        (PayloadStatusEnum::Accepted, None),
+        (PayloadStatusEnum::Invalid { validation_error: "bad".into() }, None),
+        (PayloadStatusEnum::Valid, Some("connection refused".to_owned())),
+    ] {
+        let el = MockExecutionLayer::with_behaviour(n42_h2_execution::MockBehaviour {
+            forkchoice_status: status.clone(),
+            forkchoice_error: error,
+            ..Default::default()
+        });
+        let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
+        driver.set_commit_fcu_async(false);
+        let pushed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&pushed);
+        driver.set_commit_observer(Arc::new(move |number, _| seen.lock().unwrap().push(number)));
+        let block = MockExecutionLayer::built_block_on(1, GENESIS);
+        driver.cache_payload(block.hash, block.execution_data);
+        driver.handle_output(&committed(block.hash)).await;
+        assert!(pushed.lock().unwrap().is_empty(), "{status:?}: the marker is told only after a Valid answer");
+    }
+}

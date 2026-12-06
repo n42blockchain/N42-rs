@@ -419,7 +419,9 @@ mod tests {
         assert!(certs.due(t0 + Duration::from_millis(999), &connected, 4).is_empty());
         // Asked at t0 under (a): the 1 s ask waits out the 1.05 s gap.
         assert!(certs.due(t0 + Duration::from_secs(1), &connected, 4).is_empty());
-        assert_eq!(certs.due(t0 + Duration::from_millis(1_050), &connected, 4), vec![members[0], stranger]);
+        // The delayed asks ripen together (in no particular order).
+        let ripe: HashSet<PeerId> = certs.due(t0 + Duration::from_millis(1_050), &connected, 4).into_iter().collect();
+        assert_eq!(ripe, HashSet::from([members[0], stranger]));
         assert_eq!(certs.next_due(), Some(t0 + Duration::from_secs(3)));
         // A view change cancels it all.
         certs.on_view(5);

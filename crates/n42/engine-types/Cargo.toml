@@ -121,3 +121,5 @@ n42-qmdb-state.workspace = true
 # headers as the database does.
 reth-cli.workspace = true
 reth-codecs.workspace = true
+# `p1_admission`'s vector file is checked against its SHA256SUMS.
+sha2.workspace = true

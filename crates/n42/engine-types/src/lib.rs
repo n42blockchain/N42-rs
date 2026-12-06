@@ -52,6 +52,7 @@ pub mod frame_blocks;
 pub mod frame_scan;
 pub mod includability;
 pub mod p1_includability;
+pub mod p1_admission;
 pub mod batch_state;
 pub mod graft_fold;
 pub mod parallel_build;

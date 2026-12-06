@@ -1,0 +1,31 @@
+{
+  "cases": [
+    {
+      "authority": "0x16AbcDab9880c2D58230998de45C493c478Dc0D8",
+      "chain_id": 4350,
+      "expected": {
+        "admitted": false,
+        "code": -32000,
+        "message": "self-sponsored authorization is not includable on Profile 1"
+      },
+      "hash": "0x0a10c1e2a40a67727648f5d71c0145b2875724aecc7e49b0a86d817af4a62803",
+      "name": "refuse_self_sponsored_authorization",
+      "raw": "0x04f8cd8210fe80843b9aca008477359400830186a09477777777777777777777777777777777777777778080c0f85ef85c8210fe9455555555555555555555555555555555555555550101a0e1edeab1ded12afe2986562c2e0ed8c450405a3bd09ece657dcebf4cc9629803a005a712d4aa8abe9e2ab9911533748f629815c7bc893f206bea52fdedbf7b96c301a04caf81a31275fd7b885a3d12f3672d37d5fe5fdacb3ac8f7b561edef6d82d81ea008f9518a918945732444cb104c09b81b54e902ee67f98026e23654359db9d79c",
+      "sender": "0x16AbcDab9880c2D58230998de45C493c478Dc0D8"
+    },
+    {
+      "authority": "0x16AbcDab9880c2D58230998de45C493c478Dc0D8",
+      "chain_id": 4350,
+      "expected": {
+        "admitted": true
+      },
+      "hash": "0x6be3787a9ccaf32565f3ea24677154749eec808f095bb40acdcc31ea77a3abba",
+      "name": "accept_sponsored_authorization",
+      "raw": "0x04f8cd8210fe80843b9aca008477359400830186a09477777777777777777777777777777777777777778080c0f85ef85c8210fe9455555555555555555555555555555555555555550101a0e1edeab1ded12afe2986562c2e0ed8c450405a3bd09ece657dcebf4cc9629803a005a712d4aa8abe9e2ab9911533748f629815c7bc893f206bea52fdedbf7b96c301a0278fcfab235542158045bfaff9b8050f06f653571de90883155ac5969ec15efaa04bc2d8bc76f34527eab1f6b086c088907a90e96c438dd1cb574d1d0d22b66d06",
+      "sender": "0x6689120b676737DAfb2E568AAedA52ffD75625b0"
+    }
+  ],
+  "chain_id": 4350,
+  "description": "Profile 1 admission: a type-4 transaction whose recovered authorization list contains its own sender is refused by every admission path with JSON-RPC error -32000 and the message below, byte-exact; the same authorization carried by another sender is admitted. Keys: authority 0x71 repeated, other sender 0x72 repeated (secp256k1 secret keys of 32 equal bytes).",
+  "schema": "n42-p1-admission-vectors-1"
+}

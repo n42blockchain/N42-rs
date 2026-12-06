@@ -401,6 +401,8 @@ where
         // `N42PooledTransaction::ensure_max_init_code_size`).
         let native = reth_chainspec::qmdb::is_n42_native(ctx.chain_spec().genesis());
         n42_tx_types::set_n42_native(native);
+        let profile1 = reth_chainspec::qmdb::is_profile1(ctx.chain_spec().genesis());
+        n42_tx_types::p1_admission::set_profile1(profile1);
         let mut validator = TransactionValidationTaskExecutor::eth_builder(ctx.provider().clone(), evm_config);
         if alt_sig {
             validator = validator.with_custom_tx_type(n42_tx_types::ALT_SIG_TX_TYPE_ID);
@@ -413,7 +415,13 @@ where
             .with_local_transactions_config(pool_config.local_transactions_config.clone())
             .set_tx_fee_cap(ctx.config().rpc.rpc_tx_fee_cap)
             .with_additional_tasks(ctx.config().txpool.additional_validation_tasks)
-            .build_with_tasks::<N42PooledTransaction, _>(ctx.task_executor().clone(), blob_store.clone());
+            .build_with_tasks::<N42PooledTransaction, _>(ctx.task_executor().clone(), blob_store.clone())
+            // Profile 1: a type-4 transaction whose authority list recovers
+            // to its own sender is never includable (stage 3,
+            // `authority_is_sender`), so the pool refuses it on every path
+            // into it, the reload of the persisted pool and the re-injection
+            // after a reorg included (`crate::p1_admission`).
+            .map(|validator| crate::p1_admission::P1AdmissionValidator::new(validator, profile1));
 
         let transaction_pool =
             reth_transaction_pool::Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, pool_config);

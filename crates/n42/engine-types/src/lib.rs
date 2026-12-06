@@ -142,3 +142,5 @@ mod p1_precompile_suites;
 mod p1_shared_vectors;
 #[cfg(test)]
 mod profile1_no_0302;
+#[cfg(test)]
+mod profile1_fused_ops;

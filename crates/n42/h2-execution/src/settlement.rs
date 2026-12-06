@@ -491,4 +491,39 @@ mod tests {
         fresh.set_floor(h(0));
         assert_eq!(fresh.tags_for(h(0xee)), (h(0), h(0)));
     }
+
+    /// A node cold-started from a CP1 bundle at pivot P: its execution layer
+    /// restored safe = finalized = P from the datadir (`n42-init-snapshot`
+    /// stores them), and the driver sets no floor. Until a commit moves the
+    /// tags its forkchoices carry zero ("unchanged"), so the layer keeps P;
+    /// after that every tag it sends is at or above P, never below.
+    #[test]
+    fn a_bundle_start_never_sends_a_tag_below_the_pivot() {
+        const P: u8 = 40;
+        let mut s = Settlement::new(SettlementTags::Split);
+        let disk = Arc::new(std::sync::atomic::AtomicU64::new(u64::from(P)));
+        let reading = Arc::clone(&disk);
+        s.set_persisted(Arc::new(move || PersistedHeight::Known(reading.load(std::sync::atomic::Ordering::Relaxed))));
+        assert_eq!(s.tags_for(h(P)), (B256::ZERO, B256::ZERO), "the restored pivot stays");
+        // Blocks P+1.. on the pivot, the only links the driver knows.
+        for i in P + 1..=P + 8 {
+            s.note(h(i), u64::from(i), h(i - 1), u64::from(i));
+        }
+        let mut sent = vec![(u64::from(P), u64::from(P))];
+        for (head, persisted) in [(P + 1, P), (P + 2, P), (P + 3, P + 1), (P + 5, P + 4), (P + 8, P + 6)] {
+            disk.store(u64::from(persisted), std::sync::atomic::Ordering::Relaxed);
+            s.advance(h(head), |_| true);
+            let (safe, finalized) = s.tags_for(h(head));
+            let (safe_tag, finalized_tag) = (s.safe().unwrap(), s.finalized().unwrap());
+            assert_eq!((safe, finalized), (safe_tag.hash, finalized_tag.hash), "both on the head's chain");
+            sent.push((safe_tag.number, finalized_tag.number));
+        }
+        assert_eq!(sent[1], (u64::from(P), u64::from(P)), "the first commit certifies the pivot itself");
+        assert!(sent.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].1 >= w[0].1), "monotone from the pivot: {sent:?}");
+        assert_eq!(sent.last(), Some(&(u64::from(P) + 7, u64::from(P) + 6)));
+        // A persisted reading that drops (or goes unknown) moves nothing back.
+        disk.store(0, std::sync::atomic::Ordering::Relaxed);
+        s.advance(h(P + 8), |_| true);
+        assert_eq!(s.finalized().map(|t| t.number), Some(u64::from(P) + 6));
+    }
 }

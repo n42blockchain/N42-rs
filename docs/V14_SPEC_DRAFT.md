@@ -175,9 +175,9 @@ Check ids (one per refusal path; each is also given where its check is defined):
 | `unknown_kind` | check 4 | cert_kind is not 1-4 |
 | `changes_hash` | check 4 (kinds 1 and 4) | kind 1 or kind 4 carries a non-zero changes_hash |
 | `cert_encoding` | check 4, canonical encoding and strict decode (kinds 1-3) | the QC or TC does not decode strictly or does not re-encode to the same bytes (padding bit, trailing byte, wrong lengths) |
-| `qc_aggregate` | check 4 (kinds 1-2) | kind 1: not the genesis QC and the aggregate fails in the Vote domain; kind 2: the aggregate fails in the Commit domain with the carried changes_hash, or view 0 |
+| `qc_aggregate` | check 4 (kinds 1-2) | kind 1: not the genesis QC and the aggregate fails in the Vote domain; kind 2: the aggregate fails in the Commit domain with the carried changes_hash, or view 0, or (H2-v4) the carried changes_hash is non-zero |
 | `tc_aggregate` | check 4 (kind 3) | the TC aggregate fails over `base(4, tc.view)` |
-| `tc_high_qc` | check 4 (kind 3) | `high_qc.view ≥ tc.view`, which includes every TC of view 0 (its HighQC cannot be below 0), or the HighQC is not admissible as an embedded QC |
+| `tc_high_qc` | check 4 (kind 3) | `high_qc.view ≥ tc.view`, which includes every TC of view 0 (its HighQC cannot be below 0), or the HighQC is not admissible as an embedded QC, or (H2-v4) the carried changes_hash is non-zero |
 | `jc_length` | JC encoding | the JC ends inside its layout, or bytes follow the aggregate |
 | `jc_no_group` | JC encoding | g = 0 |
 | `jc_empty_group` | JC encoding | a group with count 0 |
@@ -319,6 +319,12 @@ if all hold:
    - kind 4: changes_hash is zero (`changes_hash`); the JC decodes canonically against the set (see "Join
      certificate", ids `jc_length` to `jc_view_zero`) and its aggregate verifies (`jc_aggregate`); its view is
      `min(view_i) − 1`;
+   - **on H2-v4 (Profile 1), a non-zero changes_hash is refused for kinds 2 and 3** (n42-b2's ruling, option A,
+     2026-12-05): H2-v4 signs the Commit domain over the zero changes_hash only (gov5 `interop_v4.go`), so a
+     carried non-zero hash names a domain no v4 certificate is signed in, and the certificate fails in its kind's
+     domain: `qc_aggregate` for kind 2, `tc_high_qc` for kind 3. It is the same rule, through the same
+     verification, as for every other path that verifies a Commit-domain certificate (gossip, headers, the
+     Decide envelope, `/rpc/view_cert/1`);
 5. `enter(cert) >= v_m` (`bound`), under the genesis's `leaderTenure` and `epochLength`. At tenure 1 this is the schema-3
    check `cert.view + 1 >= v_m` for every kind (a QC and a TC of view c both enter c + 1); at tenure > 1 a TC of
    view t enters `VAT(t)`, which can be up to t + tenure. For a JC it reads `min(view_i) >= v_m`, unchanged.
@@ -679,7 +685,7 @@ refusal, its check id (`result.check`, schema 5; "What must match").
 | `accept_genesis_qc` | m = 0, v_m 0, kind 1, the genesis QC (52 bytes); body 198 bytes | accept, 0 |
 | `refuse_genesis_qc_v_m_2` | the same with v_m 2 | refuse: bound 0 + 1 < 2 (check `bound`) |
 | `accept_tc_with_genesis_high_qc` | m = 3, v_m 4, TC view 3 ({1,2,3}) whose HighQC is the genesis QC | accept, 3 |
-| `accept_commit_qc_with_changes_hash` | m = 3, kind 2, Commit-domain QC view 40, changes_hash `keccak256("n42-v14-vector-changes-40")` | accept, 40 |
+| `refuse_commit_qc_nonzero_changes_hash_v4` | m = 3, kind 2, Commit-domain QC view 40 signed and carried with changes_hash `keccak256("n42-v14-vector-changes-40")` (bytes unchanged; was `accept_commit_qc_with_changes_hash`, accept 40, until n42-b2's ruling of 2026-12-05) | refuse: H2-v4 signs the Commit domain over zero only (check `qc_aggregate`) |
 | `refuse_commit_qc_wrong_changes_hash` | the same cert under another changes_hash (signed by m) | refuse: certificate (check `qc_aggregate`) |
 | `refuse_kind1_nonzero_changes_hash` | kind 1 with a non-zero changes_hash | refuse (check `changes_hash`) |
 | `refuse_unknown_kind` | cert_kind 4 carrying `accept_qc`'s QC (bytes unchanged since schema 1) | refuse; since the JC amendment at the JC decode (schema 3: `JC: empty group`), before it as an unknown kind (check `["jc_duplicate", "jc_empty_group", "jc_length", "jc_non_member", "jc_signer_order"]`) |
@@ -746,7 +752,7 @@ Quoted for a first check:
 | `accept_qc` signature (sk_2) | `0x95a693f797818a9b080a65f672751d7615d9b7385611ea61b7d4b572754a89819b869e1ec46e619a757186e06d2daece0e6873ded61574a4b8a2501a12177fa9109e66e25d7977e2c69be8332474f70ddce15fbfbdf03dc182c6332346af5e21` |
 | `accept_genesis_qc` signature (sk_0) | `0x8496e9191e404f0b04164b1eda5469351adecabf59def1c02b565a759fa9e1f7eb9cd9775784010ac257982a2596b0d211745c2079fed18733e3fcd9b2598f39e197aa7123f4adcbaf4f31da8e19b2221930193e1ae8a93dc7c8d72172a28e59` |
 | `accept_tc` signature (sk_1) | `0xa5470c71ca6d80ede2c43594317392837fbbe29ee67a31ca0f9b842c091c1facb91d6d6106ae99afec5583480107541608140e211038a9f97f26a85f5ff1f370ad7d74a9142d190feb03a34381e5ad48bed60b3191bf81e013b073446b04f941` |
-| `accept_commit_qc_with_changes_hash` signature (sk_3) | `0x81e2845f09d2ea4a6db9cb24a90e547df963a435846dedefb1972bf91902436b0823d6b31129db77e6308b8bb79ecc8e18dc9344e434be7f1f47e540a7238b4502738fcf3cc116f1f266bc639f01a665099154dd93278256df24272039d0a87f` |
+| `refuse_commit_qc_nonzero_changes_hash_v4` signature (sk_3; the reply is signed, its certificate refused) | `0x81e2845f09d2ea4a6db9cb24a90e547df963a435846dedefb1972bf91902436b0823d6b31129db77e6308b8bb79ecc8e18dc9344e434be7f1f47e540a7238b4502738fcf3cc116f1f266bc639f01a665099154dd93278256df24272039d0a87f` |
 
 ---
 

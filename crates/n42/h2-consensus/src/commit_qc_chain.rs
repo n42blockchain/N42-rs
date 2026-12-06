@@ -77,6 +77,16 @@ impl CommitQcResponse {
     /// headers. Wire replies use [`Self::decode`]; a larger cap is for an
     /// offline file of this layout.
     pub fn decode_capped(bytes: &[u8], max_headers: usize) -> Result<Self, String> {
+        let (response, rest) = Self::decode_prefix(bytes, max_headers)?;
+        if !rest.is_empty() {
+            return Err(format!("syncwire: {} trailing bytes", rest.len()));
+        }
+        Ok(response)
+    }
+
+    /// Decodes a payload at the start of `bytes` and returns what follows it:
+    /// the layout embedded in a larger container (a light client proof).
+    pub fn decode_prefix(bytes: &[u8], max_headers: usize) -> Result<(Self, &[u8]), String> {
         let mut rest = bytes;
         let mut take = |n: usize| -> Result<&[u8], String> {
             if rest.len() < n {
@@ -103,10 +113,7 @@ impl CommitQcResponse {
             }
             headers.push(Bytes::copy_from_slice(take(len as usize)?));
         }
-        if !rest.is_empty() {
-            return Err(format!("syncwire: {} trailing bytes", rest.len()));
-        }
-        Ok(Self { qc, headers })
+        Ok((Self { qc, headers }, rest))
     }
 }
 
@@ -177,7 +184,12 @@ pub enum CommitQcChainError {
 /// Decodes a payload of at most `max_headers` headers: the framing, the QC
 /// and every header's RLP. No chain check.
 pub fn decode_commit_qc_payload(payload: &[u8], max_headers: usize) -> Result<CheckedCommitQc, CommitQcChainError> {
-    let response = CommitQcResponse::decode_capped(payload, max_headers).map_err(CommitQcChainError::Shape)?;
+    decode_commit_qc_response(CommitQcResponse::decode_capped(payload, max_headers).map_err(CommitQcChainError::Shape)?)
+}
+
+/// Decodes the QC and every header of a payload already split into its
+/// parts. No chain check.
+pub fn decode_commit_qc_response(response: CommitQcResponse) -> Result<CheckedCommitQc, CommitQcChainError> {
     let qc = decode_h2_qc(&response.qc).map_err(CommitQcChainError::Qc)?;
     let mut headers = Vec::with_capacity(response.headers.len());
     for (index, raw) in response.headers.iter().enumerate() {
@@ -283,7 +295,7 @@ mod tests {
         // No view at all.
         let bare = hashed(N42Header::from(Header { number: 10, parent_hash: chain[1].0, ..Default::default() }));
         assert!(matches!(
-            check_commit_qc_links(&qc(41, bare.0), &[bare.clone()], true),
+            check_commit_qc_links(&qc(41, bare.0), std::slice::from_ref(&bare), true),
             Err(CommitQcChainError::NoHeaderView(_))
         ));
         assert_eq!(check_commit_qc_links(&qc(41, bare.0), &[bare], false), Ok(()), "the sync client passes it");

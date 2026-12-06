@@ -24,6 +24,7 @@ pub mod error;
 pub mod h2_finality;
 pub mod header_profile;
 pub mod header_rules;
+pub mod light_client;
 pub mod protocol;
 pub mod rotor;
 pub mod validator;

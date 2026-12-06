@@ -7415,6 +7415,7 @@ dependencies = [
  "n42-h2-wire",
  "n42-header",
  "n42-legacy-codec",
+ "n42-twig-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",

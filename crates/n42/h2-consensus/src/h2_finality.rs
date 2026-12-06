@@ -515,7 +515,7 @@ fn signer_indices(
     })
 }
 
-fn canonical_signer_indices(qc: &H2QuorumCertificate, expected_count: usize) -> Option<Vec<u32>> {
+pub(crate) fn canonical_signer_indices(qc: &H2QuorumCertificate, expected_count: usize) -> Option<Vec<u32>> {
     let bitmap = &qc.signers_bitmap;
     let encoded_count = bitmap
         .get(..2)

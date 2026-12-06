@@ -341,6 +341,15 @@ fn main() {
                 }
             }
 
+            // `--rpc.forwarder` on a HotStuff chain would answer the
+            // forwarder's hash whatever the local pool said; refused
+            // (`n42::rpc_forwarder`).
+            n42::rpc_forwarder::check(
+                builder.config().rpc.rpc_forwarder.as_ref().map(|url| url.as_str()),
+                builder.config().chain.genesis(),
+            )
+            .map_err(|err| eyre::eyre!(err))?;
+
             // `deferredExecutionDepth` (docs/DEFERRED_DEPTH_2_DESIGN.md): a
             // malformed value or a depth this node does not run is refused here,
             // never read as depth 1 -- a depth-1 member of a depth-2 fleet

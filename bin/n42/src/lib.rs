@@ -57,6 +57,8 @@ pub mod queue_prune;
 pub mod queue_reorg;
 pub mod road_runtime;
 pub mod rpc_defaults;
+/// The start-up refusal of `--rpc.forwarder` on an N42 HotStuff chain.
+pub mod rpc_forwarder;
 pub mod snapshot_anchor;
 pub mod snapshot_bundle;
 /// CP1 section 7: no history below the snapshot (`n42_lowestAvailableBlock`, the -32010 gate).

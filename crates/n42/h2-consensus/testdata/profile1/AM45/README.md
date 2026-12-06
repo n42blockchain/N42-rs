@@ -22,6 +22,10 @@ All values are u64 milliseconds; `I` is `blockIntervalMs`, `base` / `max` are `b
 | `cases` | named cases: chain 94, the no-op, odd `I` (7001, 1, 3), base exactly 1.5 I, max already above 5 base_eff, the standard 8 s genesis, `I = 0`, saturation |
 | `backoff` | `timeout(c)` for `c = 0..10` with the effective values: chain 94 at n = 4 and 7, `I = 7001` at n = 4, a small case at n = 1, a saturating case |
 
+The derivation (`gov5Cases`, `cases`) is normative for every u64 input. The `backoff` rows are normative only for
+armable timers: one above 86,400,000 ms (one day) is derivation-only, and how a client arms it is out of scope. The
+`base-saturates-5x` row is derivation-only.
+
 ## Effect on other vectors
 
 gov5's V7 (`../gov5/V7/leader_schedule.json`) reports effective timers in `profiles`: V1's `genesis_8s.json`

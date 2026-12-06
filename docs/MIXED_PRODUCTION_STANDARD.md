@@ -1866,7 +1866,10 @@ independent Python script that computes exactly the formulas of items 1 and 2 wi
 saturating with `min(x, 2^64 - 1)`, and `g = min(floor((n - 1) / 3) + 1, 3)`. It holds gov5's eight cases
 verbatim, the named cases (chain 94, the no-op, odd `I` 7001 / 1 / 3, base exactly 1.5 I, max above 5 base_eff,
 `I = 0`, saturation) and the back-off `timeout(c)` for `c = 0..10` (chain 94 at n = 4: 12, 12, 24, 24, 48, 48, 60,
-60, 60, 60, 60 s).
+60, 60, 60, 60 s). The derivation (item 1) is normative for every u64 input; the back-off rows are normative only for
+armable values. A timer above 86,400,000 ms (one day) is derivation-only: how a client arms it is out of scope. The
+`base-saturates-5x` back-off row is therefore derivation-only (gov5's `time.Duration` cannot hold it). No genesis
+bound follows from this (see "Tracked, not now").
 
 Tracked, not now:
 - Anchoring the view timer at the earliest proposal time (the slot) instead of view entry, which would make the

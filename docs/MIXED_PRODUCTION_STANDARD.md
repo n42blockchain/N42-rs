@@ -1807,3 +1807,59 @@ Current behaviour:
   items 1-6, the item 5 list above; N1 (a forged stale Timeout QC made the named block the FCU head, reproduced on
   main) fixed: engine-verified bindings only, and catch-up moves head, safe and floor only up to a verified
   CommitQC; the AM33 `c` double count fixed.
+
+## Amendment AM45 (2026-12-06, ruling by n42-b2, binding; drafted by n42-rs, arithmetic aligned with gov5 `params.Profile1EffectiveTimeoutsMs`): effective pacemaker timers on Profile 1
+
+Finding: chain 94 runs `blockIntervalMs` 8000 with `baseTimeoutMs` 6000 and `maxTimeoutMs` 30000. A view timer is
+armed when a member enters the view, but the leader proposes on the 8 s slot grid (AM27). With a 6 s timer every
+view whose proposal waits for its slot expires before the proposal arrives, so each tenure pays one timeout and one
+TC before blocks flow. The genesis is frozen (AM39 binds it into the genesis hash), so the fix is in how the
+clients read it.
+
+1. **Formula (MUST).** On Profile 1, with `I = blockIntervalMs`, `base = baseTimeoutMs`, `max = maxTimeoutMs`, all
+   u64 milliseconds:
+
+       base_eff = max(base, sat(ceil(3 * I / 2)))
+       max_eff  = max(max,  sat(5 * base_eff))
+       sat(x)   = min(x, 2^64 - 1)
+
+   `ceil(3I/2)` (= `(3I + 1) div 2`) and `5 * base_eff` are computed exactly, in wider arithmetic (u128), and then
+   saturated to `2^64 - 1`. `I = 0` gives `ceil(3I/2) = 0` and leaves `base`; `max_eff` still follows the formula.
+   Chain 94: (I, base, max) = (8000, 6000, 30000) gives (12000, 60000).
+2. **Where it applies (MUST).** Every place that reads `base` or `max` reads `base_eff` / `max_eff`: the view timer,
+   AM33's back-off `timeout(c) = min(base_eff * 2^floor(c / g), max_eff)` and its cap, the first timer after a
+   restart (AM33 (a): `base_eff`, then `timeout(c)`), and any formula that recomputes a timeout from a stored
+   timeout count. On Profile 1 the adaptive base of AM33 is off (genesis base only, ruled earlier), so AM33's
+   `base_eff` is this item's `base_eff`.
+3. **Not in the genesis or the digest (MUST).** The genesis keeps the raw `baseTimeoutMs` / `maxTimeoutMs` /
+   `blockIntervalMs`. The AM39 consensus-config digest and the genesis hash read the raw values: no genesis byte,
+   digest or hash changes. There is no flag and no environment variable for this rule.
+4. **No-op.** The rule changes nothing exactly when `base >= ceil(3I/2)` **and** `max >= 5 * base`; for instance
+   the next replay genesis (8000, 12000, 60000) gives (12000, 60000). When `base` is already large enough but `max`
+   is below `5 * base`, `max` changes: (I, base, max) = (8000, 20000, 30000) gives (20000, 100000), and the
+   standard 8 s genesis (8000, 24000, 96000) gives (24000, 120000).
+5. **One start line (MUST).** Each client logs once at start, on a Profile-1 chain, exactly this line (the values
+   in decimal, no separators; a client may put it inside its own log prefix, the text from `profile-1` on is fixed):
+
+       profile-1 pacemaker timers: interval_ms=8000 base_ms=6000 max_ms=30000 effective_base_ms=12000 effective_max_ms=60000
+
+   `interval_ms`, `base_ms`, `max_ms` are the genesis values; `effective_*` the values of item 1.
+
+Rationale: an 8 s slot against a 6 s timer armed at view entry costs one timeout and one TC per tenure. With
+`base_eff >= 1.5 I` the timer outlasts the wait for the slot plus a commit latency of up to `I / 2`, so a healthy
+leader commits every view of its tenure without a timeout; `max_eff = 5 * base_eff` keeps chain 94's ratio of
+max to base, so the back-off still has room to double twice.
+
+Vectors: `crates/n42/h2-consensus/testdata/profile1/AM45/vectors.json` (SHA-256
+`8c3c3ed243de7a92814684731cdb658407c38d386619cc47ff7d8ff927b6f825`), written by `gen_vectors.py` beside it, an
+independent Python script that computes exactly the formulas of items 1 and 2 with Python's unbounded integers,
+saturating with `min(x, 2^64 - 1)`, and `g = min(floor((n - 1) / 3) + 1, 3)`. It holds gov5's eight cases
+verbatim, the named cases (chain 94, the no-op, odd `I` 7001 / 1 / 3, base exactly 1.5 I, max above 5 base_eff,
+`I = 0`, saturation) and the back-off `timeout(c)` for `c = 0..10` (chain 94 at n = 4: 12, 12, 24, 24, 48, 48, 60,
+60, 60, 60, 60 s).
+
+Tracked, not now:
+- Anchoring the view timer at the earliest proposal time (the slot) instead of view entry, which would make the
+  timer independent of the interval.
+- Genesis validation that warns when `base < 1.5 I` (a warning only; a refusal would change which genesis files
+  load).

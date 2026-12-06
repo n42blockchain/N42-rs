@@ -1,0 +1,23 @@
+# AM45: Profile 1 effective pacemaker timers
+
+Written by `gen_vectors.py` in this directory (Python 3, standard library only, no client code):
+`python3 -I gen_vectors.py` rewrites `vectors.json`. Compare by SHA-256 of the raw bytes (`SHA256SUMS`,
+`sha256sum -c SHA256SUMS`).
+
+## Rule (`docs/MIXED_PRODUCTION_STANDARD.md`, AM45)
+
+    base_eff   = max(base, sat(ceil(3 * I / 2)))      ceil(3I/2) = (3I + 1) // 2, exact
+    max_eff    = max(max,  sat(5 * base_eff))         exact
+    sat(x)     = min(x, 2^64 - 1)
+    timeout(c) = min(sat(base_eff * 2^floor(c / g)), max_eff),   g = min(f + 1, 3),  f = floor((n - 1) / 3)
+
+All values are u64 milliseconds; `I` is `blockIntervalMs`, `base` / `max` are `baseTimeoutMs` / `maxTimeoutMs`.
+`I = 0` keeps `base`. The rule is a no-op exactly when `base >= ceil(3I/2)` and `max >= 5 * base`.
+
+## File `vectors.json`
+
+| Section | Content |
+| --- | --- |
+| `gov5Cases` | gov5's cases (`params.Profile1EffectiveTimeoutsMs`) verbatim, `(base, max, I) -> (base_eff, max_eff)`; the script asserts each |
+| `cases` | named cases: chain 94, the no-op, odd `I` (7001, 1, 3), base exactly 1.5 I, max already above 5 base_eff, the standard 8 s genesis, `I = 0`, saturation |
+| `backoff` | `timeout(c)` for `c = 0..10` with the effective values: chain 94 at n = 4 and 7, `I = 7001` at n = 4, a small case at n = 1, a saturating case |

@@ -1,0 +1,309 @@
+{
+  "vector": "AM45",
+  "standard": "N42 mixed production standard, amendment AM45: Profile 1 effective pacemaker timers",
+  "rules": [
+    "base_eff = max(base, sat(ceil(3 * I / 2))), u64 ms, I = blockIntervalMs; I = 0 keeps base.",
+    "max_eff = max(max, sat(5 * base_eff)).",
+    "sat(x) = min(x, 2^64 - 1); ceil(3I/2) and 5 * base_eff are computed exactly (u128) before saturating.",
+    "A no-op exactly when base >= ceil(3I/2) and max >= 5 * base.",
+    "timeout(c) = min(base_eff * 2^floor(c / g), max_eff), g = min(f + 1, 3), f = floor((n - 1) / 3).",
+    "The genesis keeps the raw values; the AM39 digest and the genesis hash read the raw values."
+  ],
+  "gov5Cases": [
+    {
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "blockIntervalMs": 8000,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 60000
+    },
+    {
+      "baseTimeoutMs": 20000,
+      "maxTimeoutMs": 30000,
+      "blockIntervalMs": 8000,
+      "effectiveBaseMs": 20000,
+      "effectiveMaxMs": 100000
+    },
+    {
+      "baseTimeoutMs": 12000,
+      "maxTimeoutMs": 90000,
+      "blockIntervalMs": 8000,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 90000
+    },
+    {
+      "baseTimeoutMs": 1,
+      "maxTimeoutMs": 1,
+      "blockIntervalMs": 7,
+      "effectiveBaseMs": 11,
+      "effectiveMaxMs": 55
+    },
+    {
+      "baseTimeoutMs": 1,
+      "maxTimeoutMs": 1,
+      "blockIntervalMs": 1,
+      "effectiveBaseMs": 2,
+      "effectiveMaxMs": 10
+    },
+    {
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "blockIntervalMs": 0,
+      "effectiveBaseMs": 6000,
+      "effectiveMaxMs": 30000
+    },
+    {
+      "baseTimeoutMs": 1,
+      "maxTimeoutMs": 1,
+      "blockIntervalMs": 18446744073709551615,
+      "effectiveBaseMs": 18446744073709551615,
+      "effectiveMaxMs": 18446744073709551615
+    },
+    {
+      "baseTimeoutMs": 4611686018427387903,
+      "maxTimeoutMs": 1,
+      "blockIntervalMs": 0,
+      "effectiveBaseMs": 4611686018427387903,
+      "effectiveMaxMs": 18446744073709551615
+    }
+  ],
+  "cases": [
+    {
+      "name": "chain-94",
+      "note": "chain 94 today: one timeout and one TC per tenure at the raw values",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 60000
+    },
+    {
+      "name": "no-op",
+      "note": "next replay genesis: base >= ceil(3I/2) and max >= 5 base, unchanged",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 12000,
+      "maxTimeoutMs": 60000,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 60000
+    },
+    {
+      "name": "odd-interval-7001",
+      "note": "3I/2 = 10501.5, rounds up to 10502",
+      "blockIntervalMs": 7001,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 10502,
+      "effectiveMaxMs": 52510
+    },
+    {
+      "name": "odd-interval-1",
+      "note": "3I/2 = 1.5, rounds up to 2",
+      "blockIntervalMs": 1,
+      "baseTimeoutMs": 1,
+      "maxTimeoutMs": 1,
+      "effectiveBaseMs": 2,
+      "effectiveMaxMs": 10
+    },
+    {
+      "name": "base-exactly-1.5I",
+      "note": "base = 1.5 I exactly and max = 5 base: unchanged",
+      "blockIntervalMs": 4000,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 6000,
+      "effectiveMaxMs": 30000
+    },
+    {
+      "name": "base-exactly-1.5I-low-max",
+      "note": "base = 1.5 I, kept; max < 5 base, raised to 5 base",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 12000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 60000
+    },
+    {
+      "name": "max-above-5x",
+      "note": "max already above 5 base_eff, kept",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 100000,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 100000
+    },
+    {
+      "name": "standard-8s",
+      "note": "the standard genesis_8s: base kept, max 96000 < 5 base = 120000, raised",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 24000,
+      "maxTimeoutMs": 96000,
+      "effectiveBaseMs": 24000,
+      "effectiveMaxMs": 120000
+    },
+    {
+      "name": "interval-500",
+      "note": "gov5 V8 shape: unchanged",
+      "blockIntervalMs": 500,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 6000,
+      "effectiveMaxMs": 30000
+    },
+    {
+      "name": "small-3",
+      "note": "3I/2 = 4.5, rounds up to 5",
+      "blockIntervalMs": 3,
+      "baseTimeoutMs": 1,
+      "maxTimeoutMs": 2,
+      "effectiveBaseMs": 5,
+      "effectiveMaxMs": 25
+    },
+    {
+      "name": "small-2",
+      "note": "zero base and max: base_eff = 3, max_eff = 15",
+      "blockIntervalMs": 2,
+      "baseTimeoutMs": 0,
+      "maxTimeoutMs": 0,
+      "effectiveBaseMs": 3,
+      "effectiveMaxMs": 15
+    },
+    {
+      "name": "interval-zero",
+      "note": "I = 0: base kept; max = 5 base, kept",
+      "blockIntervalMs": 0,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 6000,
+      "effectiveMaxMs": 30000
+    },
+    {
+      "name": "interval-zero-low-max",
+      "note": "I = 0: base kept; max raised to 5 base",
+      "blockIntervalMs": 0,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 20000,
+      "effectiveBaseMs": 6000,
+      "effectiveMaxMs": 30000
+    },
+    {
+      "name": "interval-u64-max",
+      "note": "3I/2 saturates to u64::MAX, and so does 5 base_eff",
+      "blockIntervalMs": 18446744073709551615,
+      "baseTimeoutMs": 1,
+      "maxTimeoutMs": 1,
+      "effectiveBaseMs": 18446744073709551615,
+      "effectiveMaxMs": 18446744073709551615
+    },
+    {
+      "name": "base-saturates-5x",
+      "note": "5 base overflows u64 and saturates",
+      "blockIntervalMs": 0,
+      "baseTimeoutMs": 4611686018427387903,
+      "maxTimeoutMs": 1,
+      "effectiveBaseMs": 4611686018427387903,
+      "effectiveMaxMs": 18446744073709551615
+    }
+  ],
+  "backoff": [
+    {
+      "case": "chain-94",
+      "n": 4,
+      "g": 2,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 60000,
+      "timeoutMsByC": [
+        12000,
+        12000,
+        24000,
+        24000,
+        48000,
+        48000,
+        60000,
+        60000,
+        60000,
+        60000,
+        60000
+      ]
+    },
+    {
+      "case": "chain-94",
+      "n": 7,
+      "g": 3,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 60000,
+      "timeoutMsByC": [
+        12000,
+        12000,
+        12000,
+        24000,
+        24000,
+        24000,
+        48000,
+        48000,
+        48000,
+        60000,
+        60000
+      ]
+    },
+    {
+      "case": "odd-interval-7001",
+      "n": 4,
+      "g": 2,
+      "effectiveBaseMs": 10502,
+      "effectiveMaxMs": 52510,
+      "timeoutMsByC": [
+        10502,
+        10502,
+        21004,
+        21004,
+        42008,
+        42008,
+        52510,
+        52510,
+        52510,
+        52510,
+        52510
+      ]
+    },
+    {
+      "case": "small-3",
+      "n": 1,
+      "g": 1,
+      "effectiveBaseMs": 5,
+      "effectiveMaxMs": 25,
+      "timeoutMsByC": [
+        5,
+        10,
+        20,
+        25,
+        25,
+        25,
+        25,
+        25,
+        25,
+        25,
+        25
+      ]
+    },
+    {
+      "case": "base-saturates-5x",
+      "n": 4,
+      "g": 2,
+      "effectiveBaseMs": 4611686018427387903,
+      "effectiveMaxMs": 18446744073709551615,
+      "timeoutMsByC": [
+        4611686018427387903,
+        4611686018427387903,
+        9223372036854775806,
+        9223372036854775806,
+        18446744073709551612,
+        18446744073709551612,
+        18446744073709551615,
+        18446744073709551615,
+        18446744073709551615,
+        18446744073709551615,
+        18446744073709551615
+      ]
+    }
+  ]
+}

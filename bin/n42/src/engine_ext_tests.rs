@@ -66,7 +66,7 @@ fn ext(script: Script, raw_endpoint: Option<std::net::SocketAddr>) -> N42EngineE
             }
         }
     });
-    N42EngineExt { payloads: PayloadBuilderHandle::new(tx), raw_endpoint, in_memory_blocks: None, persisted_block: None, blocks_by_range: None, import_range: None, includability: None }
+    N42EngineExt { payloads: PayloadBuilderHandle::new(tx), raw_endpoint, in_memory_blocks: None, persisted_block: None, committed: None, blocks_by_range: None, import_range: None, includability: None }
 }
 
 #[tokio::test]
@@ -119,6 +119,30 @@ async fn the_persisted_block_is_served_when_the_node_reads_it() {
     assert_eq!(ext.persisted_block().await.unwrap(), None, "a node that does not read it says null");
     ext.persisted_block = Some(Arc::new(|| 1234));
     assert_eq!(ext.persisted_block().await.unwrap(), Some(1234));
+}
+
+#[tokio::test]
+async fn the_committed_marker_moves_forward_only_and_only_to_a_canonical_block() {
+    use alloy_primitives::B256;
+    let hash = |n: u64| B256::from(alloy_primitives::U256::from(0x1000 + n));
+    let mut ext = ext(Script::Unknown, None);
+    assert_eq!(ext.committed(hash(1), 1).await.unwrap(), None, "a node that keeps no marker says null");
+    // Canonical through block 10.
+    let head = Arc::new(std::sync::atomic::AtomicU64::new(10));
+    let read = head.clone();
+    let marker = Arc::new(crate::deferred_logs::CommittedMarker::default());
+    ext.committed = Some(crate::engine_ext::marker_writer(marker.clone(), move |n| {
+        (n <= read.load(std::sync::atomic::Ordering::SeqCst)).then(|| hash(n))
+    }));
+    assert_eq!(ext.committed(hash(5), 5).await.unwrap(), Some(5));
+    assert_eq!(ext.committed(hash(3), 3).await.unwrap(), Some(5), "a lower number is ignored");
+    assert_eq!(ext.committed(hash(5), 5).await.unwrap(), Some(5));
+    assert_eq!(marker.ignored(), 2);
+    assert_eq!(ext.committed(B256::repeat_byte(7), 7).await.unwrap(), Some(5), "not the canonical block 7");
+    assert_eq!(ext.committed(hash(12), 12).await.unwrap(), Some(5), "reth's head is behind: wait");
+    head.store(12, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ext.committed(hash(12), 12).await.unwrap(), Some(12));
+    assert_eq!(marker.get(), Some((12, hash(12))));
 }
 
 #[tokio::test]

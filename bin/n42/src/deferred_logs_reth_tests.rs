@@ -11,7 +11,6 @@ use crate::deferred_logs::{DeferredLogs, Limits};
 use alloy_consensus::{Header as EthHeader, Signed, TxLegacy};
 use alloy_primitives::{Address, LogData, Signature};
 use reth_ethereum_primitives::{Block as EthBlock, BlockBody, Receipt, TransactionSigned, TxType};
-use reth_execution_types::{Chain, ExecutionOutcome};
 use reth_network_api::noop::NoopNetwork;
 use reth_node_ethereum::EthEvmConfig;
 use reth_provider::test_utils::MockEthProvider;
@@ -137,54 +136,52 @@ async fn reth_source_matches_reths_filter() {
     assert!(found > 0);
 }
 
-fn recovered(block: &EthBlock) -> RecoveredBlock<EthBlock> {
-    let senders = vec![Address::repeat_byte(0x5e); block.body.transactions.len()];
-    RecoveredBlock::new_unhashed(block.clone(), senders)
-}
-
+/// A logs subscription's batch on reth's source: the committed marker moved
+/// from block 1 to 3, so blocks 2 and 3 are read as the range path reads
+/// them and rendered as reth's `append_matching_block_logs` renders them.
 #[tokio::test(flavor = "multi_thread")]
-async fn canon_updates_match_reths_rendering() {
+async fn marker_batches_match_reths_rendering() {
     let fixture = fixture();
     let eth = eth_api!(fixture.provider);
-    let chain = |range: std::ops::Range<usize>| {
-        let blocks: Vec<_> = range.clone().map(|i| recovered(&fixture.blocks[i])).collect();
-        let outcome = ExecutionOutcome {
-            receipts: range.clone().map(|i| fixture.receipts[i].clone()).collect(),
-            first_block: range.start as u64 + 1,
-            ..Default::default()
-        };
-        Arc::new(Chain::new(blocks, outcome, Default::default()))
-    };
-    // Blocks 2 and 3 reverted, then committed again.
-    let update = RethCanonUpdate {
-        eth: eth.clone(),
-        notification: CanonStateNotification::Reorg { old: chain(1..3), new: chain(1..3) },
-    };
-    let mut filters = filters();
-    filters.push(Filter::new());
+    let logs = Arc::new(DeferredLogs::new(Arc::new(RethLogSource(eth.clone())), 1, false, Limits::default()));
+    assert!(logs.marker().advance(3, fixture.hashes[2]));
     let mut found = 0;
-    for filter in filters {
+    for filter in filters() {
         let mut expected = Vec::new();
-        for removed in [true, false] {
-            for i in 1..3 {
-                let block = Arc::new(recovered(&fixture.blocks[i]));
-                let header = block.clone_sealed_header();
-                append_matching_block_logs(
-                    &mut expected,
-                    eth.converter(),
-                    ProviderOrBlock::<MockEthProvider>::Block(block),
-                    &filter,
-                    &header,
-                    &fixture.receipts[i],
-                    removed,
-                )
-                .unwrap();
-            }
+        for i in 1..3 {
+            let block = Arc::new(RecoveredBlock::new_unhashed(
+                fixture.blocks[i].clone(),
+                vec![Address::repeat_byte(0x5e); fixture.blocks[i].body.transactions.len()],
+            ));
+            let header = block.clone_sealed_header();
+            append_matching_block_logs(
+                &mut expected,
+                eth.converter(),
+                ProviderOrBlock::<MockEthProvider>::Block(block),
+                &filter,
+                &header,
+                &fixture.receipts[i],
+                false,
+            )
+            .unwrap();
         }
         let expected = serde_json::to_value(expected).unwrap();
-        let ours = update.matching_logs(&filter);
+        let (ours, emitted) = {
+            let logs = logs.clone();
+            let filter = filter.clone();
+            let start = (1, fixture.hashes[0]);
+            tokio::task::spawn_blocking(move || {
+                let mut emitted = Some(start);
+                let ours = logs.next_committed(&filter, &mut emitted, &AtomicBool::new(false)).unwrap();
+                (ours, emitted)
+            })
+            .await
+            .unwrap()
+        };
         assert_eq!(Value::Array(ours.clone()), expected, "{filter:?}");
+        assert_eq!(emitted, Some((3, fixture.hashes[2])));
         found += ours.len();
     }
     assert!(found > 0);
+    assert_eq!(logs.reorg_faults(), 0);
 }

@@ -2,22 +2,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! [`LogSource`] over reth's eth API: its provider, its RPC cache, its RPC
-//! converter, its blocking-IO permits and its canonical-state notifications.
+//! converter and its blocking-IO permits.
 //! Logs are read and rendered as reth's filter reads and renders them (the
 //! cache first, `logs_utils::append_matching_block_logs`, which has no bloom
-//! gate) and as its `log_stream` does, minus the header-bloom gate.
+//! gate), minus the header-bloom gate.
 
-use super::{CanonUpdate, HeaderRef, LogSource, Permit};
-use alloy_consensus::{transaction::TxHashRef, BlockHeader, TxReceipt};
+use super::{HeaderRef, LogSource, Permit};
+use alloy_consensus::BlockHeader;
 use alloy_primitives::{Bloom, Sealable, B256};
-use alloy_rpc_types::{BlockNumberOrTag, Filter, Log};
-use futures::{future::BoxFuture, stream::BoxStream, FutureExt, StreamExt};
+use alloy_rpc_types::{BlockNumberOrTag, Filter};
+use futures::{future::BoxFuture, FutureExt};
 use jsonrpsee::types::ErrorObjectOwned;
 use reth_primitives_traits::{BlockTy, HeaderTy, ReceiptTy, RecoveredBlock, SealedHeader};
-use reth_provider::{
-    BlockIdReader, BlockNumReader, CanonStateNotification, CanonStateSubscriptions, HeaderProvider, ProviderError,
-    ReceiptProvider,
-};
+use reth_provider::{BlockIdReader, BlockNumReader, HeaderProvider, ProviderError, ReceiptProvider};
 use reth_rpc::eth::filter::EthFilterError;
 use reth_rpc_convert::RpcConvert;
 use reth_rpc_eth_api::{helpers::blocking_task::SpawnBlocking, EthApiTypes, RpcNodeCore, RpcNodeCoreExt};
@@ -95,6 +92,11 @@ where
 
     fn resolve(&self, tag: BlockNumberOrTag) -> Result<Option<u64>, ErrorObjectOwned> {
         self.0.provider().convert_block_number(tag).map_err(provider_error)
+    }
+
+    /// The database's last block: what persistence has written.
+    fn persisted(&self) -> Result<Option<u64>, ErrorObjectOwned> {
+        self.0.provider().last_block_number().map(Some).map_err(provider_error)
     }
 
     fn check_available(&self, number: u64) -> Result<(), ErrorObjectOwned> {
@@ -180,76 +182,6 @@ where
         };
         self.check_available(header.number())?;
         self.render(&header, &receipts, block, filter)
-    }
-
-    fn canon_updates(&self) -> BoxStream<'static, Arc<dyn CanonUpdate>> {
-        let eth = self.0.clone();
-        self.0
-            .provider()
-            .canonical_state_stream()
-            .map(move |notification| {
-                Arc::new(RethCanonUpdate { eth: eth.clone(), notification }) as Arc<dyn CanonUpdate>
-            })
-            .boxed()
-    }
-}
-
-/// One canonical-state notification, matched as reth's `log_stream` matches it.
-pub(super) struct RethCanonUpdate<Eth: RpcNodeCore> {
-    pub(super) eth: Eth,
-    pub(super) notification: CanonStateNotification<Eth::Primitives>,
-}
-
-impl<Eth> CanonUpdate for RethCanonUpdate<Eth>
-where
-    Eth: RpcNodeCore + EthApiTypes<RpcConvert: RpcConvert<Primitives = Eth::Primitives>>,
-{
-    /// reth's `EthSubscriptions::log_stream` for one notification, without
-    /// `matching_block_logs_with_tx_hashes`'s header-bloom gate.
-    fn matching_logs(&self, filter: &Filter) -> Vec<Value> {
-        let converter = self.eth.converter();
-        let reverted = self.notification.reverted();
-        let committed = self.notification.committed();
-        let reverted = reverted
-            .iter()
-            .flat_map(|chain| chain.blocks_and_receipts().map(|(block, receipts)| (block, receipts, true)));
-        let committed = committed.blocks_and_receipts().map(|(block, receipts)| (block, receipts, false));
-        let mut out = Vec::new();
-        for (block, receipts, removed) in reverted.chain(committed) {
-            let header = block.sealed_header();
-            let num_hash = header.num_hash();
-            if !filter.matches_block(&num_hash) {
-                continue;
-            }
-            // The index of a log in the whole block.
-            let mut log_index = 0u64;
-            for (index, (tx, receipt)) in block.transactions_recovered().zip(receipts.iter()).enumerate() {
-                for log in receipt.logs() {
-                    if filter.matches(log) {
-                        let rpc = Log {
-                            inner: log.clone(),
-                            block_hash: Some(num_hash.hash),
-                            block_number: Some(num_hash.number),
-                            transaction_hash: Some(*tx.tx_hash()),
-                            transaction_index: Some(index as u64),
-                            log_index: Some(log_index),
-                            removed,
-                            block_timestamp: Some(header.timestamp()),
-                        };
-                        match converter.convert_log(rpc, receipt, header).map(serde_json::to_value) {
-                            Ok(Ok(value)) => out.push(value),
-                            Ok(Err(err)) => tracing::error!(target: "rpc", %err, "failed to render a log"),
-                            Err(err) => {
-                                let err: ErrorObjectOwned = err.into();
-                                tracing::error!(target: "rpc", %err, "failed to convert a log");
-                            }
-                        }
-                    }
-                    log_index += 1;
-                }
-            }
-        }
-        out
     }
 }
 

@@ -26,7 +26,13 @@ fn log(address: Address, topics: &[B256]) -> alloy_primitives::Log {
     alloy_primitives::Log { address, data: LogData::new_unchecked(topics.to_vec(), Default::default()) }
 }
 
-type UpdateSender = futures::channel::mpsc::UnboundedSender<Arc<dyn CanonUpdate>>;
+/// The hash of the sibling that replaced block `n` in a reorg.
+fn sibling_hash(n: u64) -> B256 {
+    B256::from(alloy_primitives::U256::from(0x9000 + n))
+}
+
+/// A tag's "none" in the fake.
+const NONE: u64 = u64::MAX;
 
 /// A deferred-execution chain: each block's logs (one transaction a log),
 /// the canonical head, the blocks whose receipts were read.
@@ -40,7 +46,12 @@ struct Chain {
     /// Blocks below this are pruned.
     earliest: AtomicU64,
     reads: Mutex<Vec<u64>>,
-    updates: Mutex<Option<UpdateSender>>,
+    /// Blocks replaced by a sibling (a reorg): its logs.
+    siblings: Mutex<HashMap<u64, Vec<alloy_primitives::Log>>>,
+    /// reth's `safe` and `finalized` tags and its persisted block.
+    safe: AtomicU64,
+    finalized: AtomicU64,
+    persisted: AtomicU64,
     /// Permits taken, and those still held.
     permits: AtomicUsize,
     held: Arc<AtomicUsize>,
@@ -69,7 +80,10 @@ impl Chain {
             gate,
             earliest: AtomicU64::new(0),
             reads: Mutex::default(),
-            updates: Mutex::default(),
+            siblings: Mutex::default(),
+            safe: AtomicU64::new(NONE),
+            finalized: AtomicU64::new(NONE),
+            persisted: AtomicU64::new(NONE),
             permits: AtomicUsize::new(0),
             held: Arc::default(),
         })
@@ -79,9 +93,28 @@ impl Chain {
         self.head.load(Ordering::SeqCst)
     }
 
+    /// The canonical block `n`'s hash.
+    fn hash(&self, n: u64) -> B256 {
+        if self.siblings.lock().unwrap().contains_key(&n) { sibling_hash(n) } else { block_hash(n) }
+    }
+
+    /// The canonical block `n`'s logs.
+    fn logs_of(&self, n: u64) -> Vec<alloy_primitives::Log> {
+        self.siblings.lock().unwrap().get(&n).cloned().unwrap_or_else(|| self.logs[n as usize].clone())
+    }
+
+    /// A reorg: block `n` is replaced by a sibling holding `logs`.
+    fn reorg(&self, n: u64, logs: Vec<alloy_primitives::Log>) {
+        self.siblings.lock().unwrap().insert(n, logs);
+    }
+
+    fn tag(value: &AtomicU64) -> Option<u64> {
+        Some(value.load(Ordering::SeqCst)).filter(|v| *v != NONE)
+    }
+
     fn own_bloom(&self, n: u64) -> Bloom {
         let mut bloom = Bloom::default();
-        for log in &self.logs[n as usize] {
+        for log in &self.logs_of(n) {
             bloom.accrue_log(log);
         }
         bloom
@@ -101,14 +134,14 @@ impl Chain {
 
     /// Block `n`'s logs as reth renders them.
     fn rpc_logs(&self, n: u64, filter: &Filter, removed: bool) -> Vec<Value> {
-        self.logs[n as usize]
+        self.logs_of(n)
             .iter()
             .enumerate()
             .filter(|(_, log)| filter.matches(log))
             .map(|(i, log)| {
                 serde_json::to_value(Log {
                     inner: log.clone(),
-                    block_hash: Some(block_hash(n)),
+                    block_hash: Some(self.hash(n)),
                     block_number: Some(n),
                     block_timestamp: Some(1_000 + n),
                     transaction_hash: Some(B256::from(alloy_primitives::U256::from((n << 32) + i as u64))),
@@ -137,12 +170,6 @@ impl Chain {
     fn take_reads(&self) -> Vec<u64> {
         std::mem::take(&mut *self.reads.lock().unwrap())
     }
-
-    fn send(self: &Arc<Self>, reverted: Vec<u64>, committed: Vec<u64>) {
-        let tx = self.updates.lock().unwrap().clone().unwrap();
-        tx.unbounded_send(Arc::new(Update { chain: self.clone(), reverted, committed }) as Arc<dyn CanonUpdate>)
-            .unwrap();
-    }
 }
 
 impl LogSource for Chain {
@@ -154,8 +181,14 @@ impl LogSource for Chain {
         Ok(match tag {
             BlockNumberOrTag::Earliest => Some(0),
             BlockNumberOrTag::Number(n) => Some(n),
-            _ => Some(self.head()),
+            BlockNumberOrTag::Safe => Self::tag(&self.safe),
+            BlockNumberOrTag::Finalized => Self::tag(&self.finalized),
+            BlockNumberOrTag::Latest | BlockNumberOrTag::Pending => Some(self.head()),
         })
+    }
+
+    fn persisted(&self) -> Result<Option<u64>, ErrorObjectOwned> {
+        Ok(Self::tag(&self.persisted))
     }
 
     fn acquire(&self) -> BoxFuture<'static, Result<Permit, ErrorObjectOwned>> {
@@ -178,48 +211,28 @@ impl LogSource for Chain {
     }
 
     fn block_number(&self, hash: B256) -> Result<Option<u64>, ErrorObjectOwned> {
-        Ok((0..=self.head()).find(|n| block_hash(*n) == hash))
+        Ok((0..=self.head()).find(|n| self.hash(*n) == hash))
     }
 
     fn headers(&self, from: u64, to: u64) -> Result<Vec<HeaderRef>, ErrorObjectOwned> {
         Ok((from..=to.min(self.head()))
-            .map(|n| HeaderRef { number: n, hash: block_hash(n), bloom: self.header_bloom(n), header: Arc::new(n) })
+            .map(|n| HeaderRef { number: n, hash: self.hash(n), bloom: self.header_bloom(n), header: Arc::new(n) })
             .collect())
     }
 
     fn block_logs(&self, header: &HeaderRef, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned> {
         let n = *header.header.downcast_ref::<u64>().unwrap();
-        assert_eq!(header.hash, block_hash(n));
+        assert_eq!(header.hash, self.hash(n));
         self.reads.lock().unwrap().push(n);
         Ok(self.rpc_logs(n, filter, false))
     }
 
     fn logs_at_hash(&self, hash: B256, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned> {
-        let n = (0..=self.head()).find(|n| block_hash(*n) == hash).ok_or_else(|| self.header_not_found(hash))?;
+        let n = (0..=self.head()).find(|n| self.hash(*n) == hash).ok_or_else(|| self.header_not_found(hash))?;
         self.reads.lock().unwrap().push(n);
         Ok(self.rpc_logs(n, filter, false))
     }
 
-    fn canon_updates(&self) -> BoxStream<'static, Arc<dyn CanonUpdate>> {
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        *self.updates.lock().unwrap() = Some(tx);
-        futures::StreamExt::boxed(rx)
-    }
-}
-
-/// A notification: reverted blocks, then committed ones.
-struct Update {
-    chain: Arc<Chain>,
-    reverted: Vec<u64>,
-    committed: Vec<u64>,
-}
-
-impl CanonUpdate for Update {
-    fn matching_logs(&self, filter: &Filter) -> Vec<Value> {
-        let reverted = self.reverted.iter().map(|n| (*n, true));
-        let committed = self.committed.iter().map(|n| (*n, false));
-        reverted.chain(committed).flat_map(|(n, removed)| self.chain.rpc_logs(n, filter, removed)).collect()
-    }
 }
 
 /// Blocks 0..=8: one log in block K = 3 with nothing around it (chain
@@ -278,7 +291,28 @@ struct Rig {
     wrapped: Methods,
 }
 
+impl Rig {
+    /// The validator's marker for the canonical block `n`.
+    fn mark(&self, n: u64) -> bool {
+        self.logs.marker().advance(n, self.chain.hash(n))
+    }
+
+    /// Block `n` becomes the head and is committed.
+    fn commit(&self, n: u64) {
+        self.chain.head.store(n, Ordering::SeqCst);
+        assert!(self.mark(n));
+    }
+}
+
+/// The wrapper over `chain`, its committed marker at the head.
 fn rig_with(chain: Arc<Chain>, limits: Limits) -> Rig {
+    let rig = unmarked_rig(chain, limits);
+    rig.mark(rig.chain.head());
+    rig
+}
+
+/// The wrapper over `chain` before the first marker.
+fn unmarked_rig(chain: Arc<Chain>, limits: Limits) -> Rig {
     let reth: Methods = reth_module().into();
     let logs = Arc::new(DeferredLogs::new(chain.clone(), chain.depth, false, limits));
     let wrapped = wrapped_module(logs.clone(), &reth).into();
@@ -483,9 +517,10 @@ async fn range_errors_are_reths() {
 
 #[tokio::test]
 async fn polled_filters_see_block_k() {
-    let rig = rig(Chain::new(chain_logs(), 1));
+    let chain = Chain::new(chain_logs(), 1);
     // Install with K-1 at the head; reth's first poll reads from that block.
-    rig.chain.head.store(K - 1, Ordering::SeqCst);
+    chain.head.store(K - 1, Ordering::SeqCst);
+    let rig = rig(chain);
     let address: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
     let topic: Value = rig.wrapped.call("eth_newFilter", [by_topic()]).await.unwrap();
     assert!(address.as_str().unwrap().starts_with("0x"));
@@ -493,7 +528,7 @@ async fn polled_filters_see_block_k() {
     assert_eq!(empty, json!([]), "K-1 has no log");
     let none_new: Value = rig.wrapped.call("eth_getFilterChanges", [&address]).await.unwrap();
     assert_eq!(none_new, json!([]));
-    rig.chain.head.store(K + 1, Ordering::SeqCst);
+    rig.commit(K + 1);
     rig.chain.take_reads();
     for id in [&address, &topic] {
         let changes: Value = rig.wrapped.call("eth_getFilterChanges", [id]).await.unwrap();
@@ -504,7 +539,7 @@ async fn polled_filters_see_block_k() {
     // Each poll read K (its carrier K+1 matches) and the head K+1, whose
     // carrier is not canonical yet; nothing else.
     assert_eq!(rig.chain.take_reads(), vec![K, K + 1, K, K + 1]);
-    rig.chain.head.store(6, Ordering::SeqCst);
+    rig.commit(6);
     let changes: Value = rig.wrapped.call("eth_getFilterChanges", [&address]).await.unwrap();
     assert_eq!(numbers(changes.as_array().unwrap()), vec![6]);
     let latest: Value = rig.wrapped.call("eth_getFilterLogs", [&address]).await.unwrap();
@@ -537,28 +572,46 @@ async fn polled_filters_expire() {
 }
 
 async fn next_logs(sub: &mut jsonrpsee::core::server::Subscription) -> Vec<(u64, bool)> {
+    next_hashed(sub).await.into_iter().map(|(n, _, removed)| (n, removed)).collect()
+}
+
+/// The logs a subscription delivers until it is quiet: block number, block
+/// hash, `removed`.
+async fn next_hashed(sub: &mut jsonrpsee::core::server::Subscription) -> Vec<(u64, B256, bool)> {
     let mut seen = Vec::new();
     while let Ok(Some(Ok((log, _)))) = tokio::time::timeout(Duration::from_millis(100), sub.next::<Log>()).await {
-        seen.push((log.block_number.unwrap(), log.removed));
+        seen.push((log.block_number.unwrap(), log.block_hash.unwrap(), log.removed));
     }
     seen
 }
 
+async fn subscribe_logs(rig: &Rig, extra: &Value) -> jsonrpsee::core::server::Subscription {
+    let sub = rig.wrapped.subscribe_unbounded("eth_subscribe", Forwarded(Some(json!(["logs", extra])))).await.unwrap();
+    // The subscription reads its start (the committed head) first.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    sub
+}
+
 #[tokio::test]
-async fn subscriptions_see_block_k_and_reorgs() {
-    let rig = rig(Chain::new(chain_logs(), 1));
+async fn subscriptions_see_block_k_once_committed() {
+    let chain = Chain::new(chain_logs(), 1);
+    chain.head.store(K - 2, Ordering::SeqCst);
+    let rig = rig(chain);
     for extra in [by_address(), by_topic()] {
-        let mut sub =
-            rig.wrapped.subscribe_unbounded("eth_subscribe", Forwarded(Some(json!(["logs", extra])))).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        rig.chain.send(vec![], vec![K - 1]);
-        rig.chain.send(vec![], vec![K]);
-        // Block 5's only log is (B, T2): neither filter's.
-        rig.chain.send(vec![], vec![5]);
-        assert_eq!(next_logs(&mut sub).await, vec![(K, false)]);
-        // A reorg replaces K: its logs come back removed.
-        rig.chain.send(vec![K], vec![K + 1]);
-        assert_eq!(next_logs(&mut sub).await, vec![(K, true)]);
+        let mut sub = subscribe_logs(&rig, &extra).await;
+        assert!(next_logs(&mut sub).await.is_empty(), "nothing at or below the start");
+        drop(sub);
+    }
+    let mut subs = Vec::new();
+    for extra in [by_address(), by_topic()] {
+        subs.push(subscribe_logs(&rig, &extra).await);
+    }
+    rig.commit(K - 1);
+    rig.commit(K);
+    // Block 5's only log is (B, T2): neither filter's.
+    rig.commit(5);
+    for sub in &mut subs {
+        assert_eq!(next_logs(sub).await, vec![(K, false)]);
     }
     // Other subscriptions are reth's.
     let mut heads =
@@ -678,7 +731,8 @@ async fn install_replaces_subscribe_and_unsubscribe_together() {
         .with_http(reth_module())
         .with_ws(reth_module());
     let logs = Arc::new(DeferredLogs::new(chain.clone(), 1, false, Limits::default()));
-    install(&mut modules, logs).unwrap();
+    logs.marker().advance(K - 1, block_hash(K - 1));
+    install(&mut modules, logs.clone()).unwrap();
     let ws = modules.ws_methods(|_| true).unwrap();
     assert!(ws.method("eth_subscribe").is_some() && ws.method("eth_unsubscribe").is_some());
     let server = jsonrpsee::server::Server::builder().build("127.0.0.1:0").await.unwrap();
@@ -690,7 +744,7 @@ async fn install_replaces_subscribe_and_unsubscribe_together() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    chain.send(vec![], vec![K]);
+    logs.marker().advance(K, block_hash(K));
     let log = tokio::time::timeout(Duration::from_secs(2), sub.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(log.block_number, Some(K));
     let SubscriptionKind::Subscription(id) = sub.kind().clone() else { panic!("a subscription id") };
@@ -713,4 +767,193 @@ async fn install_replaces_subscribe_and_unsubscribe_together() {
         jsonrpsee::core::client::ClientT::request(&client, "eth_unsubscribe", jsonrpsee::rpc_params![id]).await.unwrap();
     assert!(removed);
     handle.stop().unwrap();
+}
+
+// Committed-only delivery (ruling B2).
+
+async fn filter_changes(rig: &Rig, id: &Value) -> Vec<Value> {
+    let changes: Value = rig.wrapped.call("eth_getFilterChanges", [id]).await.unwrap();
+    changes.as_array().unwrap().clone()
+}
+
+fn hashes(logs: &[Value]) -> Vec<(u64, B256)> {
+    logs.iter()
+        .map(|l| {
+            let log = serde_json::from_value::<Log>(l.clone()).unwrap();
+            assert!(!log.removed, "never removed: true");
+            (log.block_number.unwrap(), log.block_hash.unwrap())
+        })
+        .collect()
+}
+
+/// Blocks 0..=8 with an A log in every block from 4 on.
+fn every_block_logs() -> Vec<Vec<alloy_primitives::Log>> {
+    (0..=8u64).map(|n| if n >= 4 { vec![log(A, &[T1])] } else { vec![] }).collect()
+}
+
+#[tokio::test]
+async fn an_abandoned_head_is_never_delivered_and_its_committed_sibling_once() {
+    // loop147-152: block N = 6 becomes the head and canonical without a
+    // marker (built on a certified, uncommitted justify); the view times
+    // out, a TC carries highQC N-1, and a sibling N' is committed.
+    const N: u64 = 6;
+    let chain = Chain::new(every_block_logs(), 1);
+    chain.head.store(N - 1, Ordering::SeqCst);
+    let rig = rig(chain);
+    let mut sub = subscribe_logs(&rig, &by_address()).await;
+    let poll: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
+    assert_eq!(hashes(&filter_changes(&rig, &poll).await), vec![(N - 1, block_hash(N - 1))], "reth's install block");
+    rig.chain.head.store(N, Ordering::SeqCst);
+    // A canonical-state notification for N arrives; the marker does not.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(next_hashed(&mut sub).await.is_empty(), "N is not committed");
+    assert!(filter_changes(&rig, &poll).await.is_empty());
+    let latest = get_logs(&rig.wrapped, by_address()).await.unwrap();
+    assert_eq!(hashes(&latest), vec![(N - 1, block_hash(N - 1))], "latest is the committed N-1");
+    // reth reorgs to the sibling N', which is then committed.
+    rig.chain.reorg(N, vec![log(A, &[T2])]);
+    assert!(next_hashed(&mut sub).await.is_empty());
+    assert!(filter_changes(&rig, &poll).await.is_empty());
+    assert!(rig.mark(N));
+    let delivered = next_hashed(&mut sub).await;
+    assert_eq!(delivered, vec![(N, sibling_hash(N), false)], "N' once, N never");
+    assert_eq!(hashes(&filter_changes(&rig, &poll).await), vec![(N, sibling_hash(N))]);
+    assert!(filter_changes(&rig, &poll).await.is_empty(), "once");
+    assert_eq!(hashes(&get_logs(&rig.wrapped, by_address()).await.unwrap()), vec![(N, sibling_hash(N))]);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(next_hashed(&mut sub).await.is_empty(), "once");
+    assert_eq!(rig.logs.reorg_faults(), 0, "a reorg above the committed head is no fault");
+}
+
+#[tokio::test]
+async fn a_head_built_on_a_certified_block_waits_for_its_marker() {
+    // The leader builds N+1 on the certified, uncommitted N... and the
+    // execution layer's head is N+1 while the marker is at N.
+    const N: u64 = 6;
+    let chain = Chain::new(every_block_logs(), 1);
+    chain.head.store(N, Ordering::SeqCst);
+    let rig = rig(chain);
+    let mut sub = subscribe_logs(&rig, &by_address()).await;
+    let poll: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
+    filter_changes(&rig, &poll).await;
+    rig.chain.head.store(N + 1, Ordering::SeqCst);
+    assert_eq!(numbers(&get_logs(&rig.wrapped, by_address()).await.unwrap()), vec![N], "latest = N");
+    let to_latest = with(json!({ "fromBlock": "0x4", "toBlock": "latest" }), &by_address());
+    assert_eq!(numbers(&get_logs(&rig.wrapped, to_latest).await.unwrap()), vec![4, 5, N]);
+    let pending = with(json!({ "fromBlock": "pending", "toBlock": "pending" }), &by_address());
+    assert_eq!(numbers(&get_logs(&rig.wrapped, pending).await.unwrap()), vec![N], "pending = N");
+    let filter_logs: Value = rig.wrapped.call("eth_getFilterLogs", [&poll]).await.unwrap();
+    assert_eq!(numbers(filter_logs.as_array().unwrap()), vec![N]);
+    assert!(next_logs(&mut sub).await.is_empty());
+    assert!(filter_changes(&rig, &poll).await.is_empty(), "nothing from N+1");
+    // An explicit number is answered as before.
+    assert_eq!(numbers(&get_logs(&rig.wrapped, range(N + 1, N + 1, &by_address())).await.unwrap()), vec![N + 1]);
+    assert!(rig.mark(N + 1));
+    assert_eq!(next_logs(&mut sub).await, vec![(N + 1, false)]);
+    assert_eq!(numbers(&filter_changes(&rig, &poll).await), vec![N + 1]);
+    assert_eq!(numbers(&get_logs(&rig.wrapped, by_address()).await.unwrap()), vec![N + 1]);
+}
+
+#[tokio::test]
+async fn a_pulled_range_is_delivered_as_the_marker_follows_ascending_and_once() {
+    let chain = Chain::new(every_block_logs(), 1);
+    chain.head.store(2, Ordering::SeqCst);
+    let rig = rig(chain);
+    let mut sub = subscribe_logs(&rig, &by_address()).await;
+    let poll: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
+    filter_changes(&rig, &poll).await;
+    // Range sync: the head jumps to 8 while the marker is at 2.
+    rig.chain.head.store(8, Ordering::SeqCst);
+    assert!(get_logs(&rig.wrapped, by_address()).await.unwrap().is_empty(), "latest = 2");
+    assert!(next_logs(&mut sub).await.is_empty());
+    assert!(filter_changes(&rig, &poll).await.is_empty());
+    rig.mark(5);
+    assert_eq!(next_logs(&mut sub).await, vec![(4, false), (5, false)]);
+    assert_eq!(numbers(&filter_changes(&rig, &poll).await), vec![4, 5]);
+    rig.mark(6);
+    rig.mark(8);
+    let rest = next_logs(&mut sub).await;
+    assert_eq!(rest, vec![(6, false), (7, false), (8, false)], "ascending, each once");
+    assert_eq!(numbers(&filter_changes(&rig, &poll).await), vec![6, 7, 8]);
+    assert!(filter_changes(&rig, &poll).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_marker_past_reths_head_waits() {
+    let chain = Chain::new(every_block_logs(), 1);
+    chain.head.store(4, Ordering::SeqCst);
+    let rig = rig(chain);
+    let mut sub = subscribe_logs(&rig, &by_address()).await;
+    // The marker names a block reth does not have yet: nothing unknown is
+    // sent, and `latest` stays at reth's head.
+    assert!(rig.logs.marker().advance(6, block_hash(6)));
+    assert!(next_logs(&mut sub).await.is_empty());
+    assert_eq!(numbers(&get_logs(&rig.wrapped, by_address()).await.unwrap()), vec![4]);
+    rig.chain.head.store(6, Ordering::SeqCst);
+    rig.mark(7);
+    // The wake on 7 finds reth at 6: it waits.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.chain.head.store(7, Ordering::SeqCst);
+    rig.mark(7);
+    assert!(next_logs(&mut sub).await.is_empty(), "waits for the next update");
+    rig.chain.head.store(8, Ordering::SeqCst);
+    rig.mark(8);
+    assert_eq!(next_logs(&mut sub).await, vec![(5, false), (6, false), (7, false), (8, false)]);
+}
+
+#[tokio::test]
+async fn after_a_restart_latest_is_safe_then_persisted_then_finalized_never_the_head() {
+    let rig = unmarked_rig(Chain::new(every_block_logs(), 1), Limits::default());
+    assert_eq!(rig.chain.head(), 8);
+    let latest = async |rig: &Rig| numbers(&get_logs(&rig.wrapped, by_address()).await.unwrap());
+    assert_eq!(rig.logs.committed().unwrap(), (0, None), "nothing known: genesis, never the head");
+    assert!(latest(&rig).await.is_empty());
+    rig.chain.finalized.store(4, Ordering::SeqCst);
+    assert_eq!(latest(&rig).await, vec![4], "finalized");
+    rig.chain.persisted.store(5, Ordering::SeqCst);
+    assert_eq!(latest(&rig).await, vec![5], "persisted before finalized");
+    rig.chain.safe.store(6, Ordering::SeqCst);
+    assert_eq!(latest(&rig).await, vec![6], "safe first");
+    // A subscription follows safe until the first marker.
+    let mut sub = subscribe_logs(&rig, &by_address()).await;
+    rig.chain.safe.store(7, Ordering::SeqCst);
+    tokio::time::sleep(SUBSCRIPTION_TICK).await;
+    assert_eq!(next_logs(&mut sub).await, vec![(7, false)]);
+    // The first marker takes over, whatever safe says.
+    assert!(rig.mark(8));
+    assert_eq!(next_logs(&mut sub).await, vec![(8, false)]);
+    rig.chain.safe.store(3, Ordering::SeqCst);
+    assert_eq!(latest(&rig).await, vec![8]);
+}
+
+#[tokio::test]
+async fn the_marker_never_moves_back() {
+    let rig = rig(Chain::new(every_block_logs(), 1));
+    let mut sub = subscribe_logs(&rig, &by_address()).await;
+    assert!(!rig.mark(5), "below the head's marker");
+    assert!(!rig.mark(8), "equal");
+    assert_eq!(rig.logs.marker().get(), Some((8, block_hash(8))));
+    assert_eq!(rig.logs.marker().ignored(), 2);
+    assert_eq!(numbers(&get_logs(&rig.wrapped, by_address()).await.unwrap()), vec![8]);
+    assert!(next_logs(&mut sub).await.is_empty(), "nothing re-sent");
+}
+
+#[tokio::test]
+async fn a_reorg_below_what_was_emitted_is_a_counted_fault_and_never_removed() {
+    let chain = Chain::new(every_block_logs(), 1);
+    chain.head.store(5, Ordering::SeqCst);
+    let rig = rig(chain);
+    let mut sub = subscribe_logs(&rig, &by_address()).await;
+    let poll: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
+    filter_changes(&rig, &poll).await;
+    rig.commit(6);
+    assert_eq!(next_logs(&mut sub).await, vec![(6, false)]);
+    assert_eq!(numbers(&filter_changes(&rig, &poll).await), vec![6]);
+    // The committed 6 is reorged out (it must never happen).
+    rig.chain.reorg(6, vec![log(A, &[T2])]);
+    rig.commit(7);
+    let after = next_hashed(&mut sub).await;
+    assert_eq!(after, vec![(7, block_hash(7), false)], "no removed logs, and on");
+    assert_eq!(numbers(&filter_changes(&rig, &poll).await), vec![7]);
+    assert_eq!(rig.logs.reorg_faults(), 2, "one per subscription and poll");
 }

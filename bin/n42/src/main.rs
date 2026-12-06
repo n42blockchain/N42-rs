@@ -906,11 +906,22 @@ fn main() {
                             compute
                         })
                     };
+                    // The validator's committed marker (`n42Engine_committed`),
+                    // read by the deferred-execution log queries below: kept
+                    // only for a block canonical here, and only forward.
+                    let committed_marker = std::sync::Arc::new(n42::deferred_logs::CommittedMarker::default());
+                    let committed = {
+                        let headers = ctx.provider().clone();
+                        n42::engine_ext::marker_writer(committed_marker.clone(), move |number| {
+                            reth_provider::BlockHashReader::block_hash(&headers, number).ok().flatten()
+                        })
+                    };
                     let engine_ext = N42EngineExt {
                         payloads: ctx.node().payload_builder_handle().clone(),
                         raw_endpoint,
                         in_memory_blocks: Some(in_memory_blocks),
                         persisted_block: Some(persisted_block),
+                        committed: Some(committed),
                         blocks_by_range: Some(blocks_by_range),
                         import_range,
                         includability,
@@ -1063,10 +1074,13 @@ fn main() {
                             let source: std::sync::Arc<dyn n42::deferred_logs::LogSource> = std::sync::Arc::new(
                                 n42::deferred_logs::RethLogSource(ctx.registry.eth_api().clone()),
                             );
-                            let logs = std::sync::Arc::new(n42::deferred_logs::DeferredLogs::new(source, depth, !profile1, limits));
+                            let logs = std::sync::Arc::new(
+                                n42::deferred_logs::DeferredLogs::new(source, depth, !profile1, limits)
+                                    .with_marker(committed_marker.clone()),
+                            );
                             n42::deferred_logs::install(ctx.modules, logs.clone())?;
                             n42::deferred_logs::install_auth(ctx.auth_module, logs)?;
-                            info!(target: "reth::cli", depth, "deferred execution: log filters gate block N on header N+depth's bloom");
+                            info!(target: "reth::cli", depth, "deferred execution: log filters gate block N on header N+depth's bloom; latest and log subscriptions follow the committed marker");
                         }
                     }
 

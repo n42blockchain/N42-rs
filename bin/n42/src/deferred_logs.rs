@@ -37,15 +37,31 @@
 //!   for [`FILTER_TTL`] is gone, as in reth. Nothing is installed in reth.
 //!   Ids this module did not issue (block and transaction filters, filters
 //!   without address or topic) go to reth.
-//! - `eth_subscribe("logs", filter)`: driven by canonical-state
-//!   notifications, each block's receipts matched against the filter with no
-//!   bloom, reverted blocks' logs sent with `removed: true` first, as reth
-//!   does. Every other subscription is relayed to reth over a bounded buffer,
+//! - `eth_subscribe("logs", filter)`: driven by the committed marker (below),
+//!   each advance answered by the range path over the blocks since the last
+//!   one. Every other subscription is relayed to reth over a bounded buffer,
 //!   so a slow client back-pressures reth's stream as it does unwrapped.
+//!
+//! Committed blocks only (ruling B2). reth's canonical head can run ahead of
+//! consensus commit (a leader building on a certified, uncommitted block; a
+//! pulled range; an own block sealed ahead), and such a block can still be
+//! abandoned, which reth then reorgs. So `latest`, `pending` (where it means
+//! the head) and a missing `toBlock` resolve to the committed head, and
+//! subscriptions and filter polls emit only canonical blocks in
+//! (last emitted, committed], ascending, each once, never `removed: true`.
+//! The committed head is the [`CommittedMarker`] the validator pushes
+//! (`n42Engine_committed`) after each commit forkchoice lands; before the
+//! first one of this run it is reth's `safe` block, else the persisted block,
+//! else `finalized` -- never the head -- and it is never past the canonical
+//! head. Before a block is emitted the top of the run is confirmed canonical
+//! by the marker's hash; a canonical block at or below the last one emitted
+//! that changed is a safety fault, logged and counted, and still nothing is
+//! sent as removed. Explicit block numbers and `blockHash` queries are
+//! answered as before.
 
 use alloy_primitives::{Bloom, B256};
 use alloy_rpc_types::{BlockNumberOrTag, Filter, FilterBlockOption};
-use futures::{future::BoxFuture, stream::BoxStream};
+use futures::future::BoxFuture;
 use jsonrpsee::{
     core::{server::MethodsError, traits::ToRpcParams, SubscriptionResult},
     types::{ErrorObjectOwned, Params},
@@ -56,7 +72,7 @@ use std::{
     any::Any,
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -98,12 +114,59 @@ impl std::fmt::Debug for HeaderRef {
 /// A held blocking-IO permit.
 pub type Permit = Box<dyn Send>;
 
-/// A canonical-state notification: matches a filter against the reverted
-/// blocks (`removed: true`) and then the committed ones.
-pub trait CanonUpdate: Send + Sync {
-    /// The RPC logs of the update that `filter` matches, in order.
-    fn matching_logs(&self, filter: &Filter) -> Vec<Value>;
+/// How often a logs subscription looks at the committed head without a
+/// marker advance (the fallback before the first marker moves with `safe`).
+const SUBSCRIPTION_TICK: Duration = Duration::from_secs(1);
+
+/// The newest block consensus committed, as the validator reports it
+/// (`n42Engine_committed`): monotonic, a lower or equal number is ignored.
+#[derive(Debug)]
+pub struct CommittedMarker {
+    tx: tokio::sync::watch::Sender<Option<(u64, B256)>>,
+    ignored: AtomicU64,
 }
+
+impl Default for CommittedMarker {
+    fn default() -> Self {
+        Self { tx: tokio::sync::watch::Sender::new(None), ignored: AtomicU64::new(0) }
+    }
+}
+
+impl CommittedMarker {
+    /// The marker; `None` before the first one of this run.
+    pub fn get(&self) -> Option<(u64, B256)> {
+        *self.tx.borrow()
+    }
+
+    /// A receiver woken on every advance.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<(u64, B256)>> {
+        self.tx.subscribe()
+    }
+
+    /// Moves the marker to `number`/`hash` when `number` is above it; a
+    /// lower or equal number is ignored (and counted). Whether it moved.
+    pub fn advance(&self, number: u64, hash: B256) -> bool {
+        let moved = self.tx.send_if_modified(|current| match current {
+            Some((at, _)) if number <= *at => false,
+            _ => {
+                *current = Some((number, hash));
+                true
+            }
+        });
+        if !moved {
+            self.ignored.fetch_add(1, Ordering::Relaxed);
+        }
+        moved
+    }
+
+    /// Advances refused because they were not above the marker.
+    pub fn ignored(&self) -> u64 {
+        self.ignored.load(Ordering::Relaxed)
+    }
+}
+
+/// The last block a subscription or a polled filter emitted through.
+type Emitted = Option<(u64, B256)>;
 
 /// What this module reads of the node. The synchronous methods may block on
 /// the database and run on a blocking thread.
@@ -115,6 +178,8 @@ pub trait LogSource: Send + Sync + 'static {
     /// A tag (`safe`, `finalized`, `earliest`) as a number; `None` when the
     /// node has none.
     fn resolve(&self, tag: BlockNumberOrTag) -> Result<Option<u64>, ErrorObjectOwned>;
+    /// The last persisted block; `None` when the node does not say.
+    fn persisted(&self) -> Result<Option<u64>, ErrorObjectOwned>;
     /// reth's refusal of a block below the earliest one it holds
     /// (`PrunedHistoryUnavailable`), if `number` is below it.
     fn check_available(&self, number: u64) -> Result<(), ErrorObjectOwned>;
@@ -131,8 +196,6 @@ pub trait LogSource: Send + Sync + 'static {
     /// The same for any known block by hash (reth's `blockHash` path,
     /// without its gate); reth's errors for an unknown or pruned block.
     fn logs_at_hash(&self, hash: B256, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned>;
-    /// The node's canonical-state notifications.
-    fn canon_updates(&self) -> BoxStream<'static, Arc<dyn CanonUpdate>>;
 }
 
 /// reth's limits on a log query.
@@ -148,6 +211,8 @@ struct KeptFilter {
     filter: Filter,
     /// The first block the next poll reads (reth's `ActiveFilter::block`).
     next_block: u64,
+    /// The last block a poll emitted through.
+    emitted: Emitted,
     polled: Instant,
 }
 
@@ -161,6 +226,10 @@ pub struct DeferredLogs {
     own_too: bool,
     limits: Limits,
     filters: Mutex<HashMap<String, KeptFilter>>,
+    /// The committed head the validator reports.
+    marker: Arc<CommittedMarker>,
+    /// Safety faults seen: a block at or below one already emitted changed.
+    reorg_faults: AtomicU64,
 }
 
 impl std::fmt::Debug for DeferredLogs {
@@ -266,7 +335,128 @@ impl DeferredLogs {
     /// A wrapper over `source` for a chain of deferred-execution depth
     /// `depth`; `own_too` when deferred execution starts at a gate.
     pub fn new(source: Arc<dyn LogSource>, depth: u64, own_too: bool, limits: Limits) -> Self {
-        Self { source, depth: depth.max(1), own_too, limits, filters: Mutex::default() }
+        Self {
+            source,
+            depth: depth.max(1),
+            own_too,
+            limits,
+            filters: Mutex::default(),
+            marker: Arc::default(),
+            reorg_faults: AtomicU64::new(0),
+        }
+    }
+
+    /// Reads the committed head from `marker` (the one `n42Engine_committed`
+    /// advances).
+    pub fn with_marker(mut self, marker: Arc<CommittedMarker>) -> Self {
+        self.marker = marker;
+        self
+    }
+
+    /// The marker this wrapper reads.
+    pub fn marker(&self) -> &Arc<CommittedMarker> {
+        &self.marker
+    }
+
+    /// Safety faults seen so far (see [`Self::check_emitted`]).
+    pub fn reorg_faults(&self) -> u64 {
+        self.reorg_faults.load(Ordering::Relaxed)
+    }
+
+    /// The committed head served as `latest`: the marker, or before the
+    /// first one `safe`, else the persisted block, else `finalized` (never
+    /// the canonical head); capped at the canonical head. The marker's hash
+    /// comes with it when the marker is what was read and is not capped.
+    pub fn committed(&self) -> Result<(u64, Option<B256>), ErrorObjectOwned> {
+        self.committed_head().map(|(number, hash, _)| (number, hash))
+    }
+
+    /// [`Self::committed`], and whether the marker was past the canonical
+    /// head (and capped to it).
+    fn committed_head(&self) -> Result<(u64, Option<B256>, bool), ErrorObjectOwned> {
+        let best = self.source.best_number()?;
+        let (number, hash) = match self.marker.get() {
+            Some((number, hash)) => (number, Some(hash)),
+            None => {
+                // An unset tag is "none" here (reth answers it with an
+                // error), and the next one is asked.
+                let tag = |tag| self.source.resolve(tag).ok().flatten();
+                let fallback = match tag(BlockNumberOrTag::Safe) {
+                    Some(safe) => Some(safe),
+                    None => match self.source.persisted().ok().flatten() {
+                        Some(persisted) => Some(persisted),
+                        None => tag(BlockNumberOrTag::Finalized),
+                    },
+                };
+                (fallback.unwrap_or(0), None)
+            }
+        };
+        Ok(if number > best { (best, None, true) } else { (number, hash, false) })
+    }
+
+    /// The committed head confirmed canonical: its header is held and, when
+    /// the marker named its hash, is that block. `None` to wait (reth's
+    /// head is behind the marker, or the marker's block is not canonical --
+    /// the latter a safety fault, logged and counted).
+    fn committed_top(&self) -> Result<Option<(u64, B256)>, ErrorObjectOwned> {
+        let (number, expected, capped) = self.committed_head()?;
+        if capped {
+            return Ok(None);
+        }
+        let Some(header) = self.source.headers(number, number)?.into_iter().find(|h| h.number == number) else {
+            return Ok(None);
+        };
+        if let Some(expected) = expected
+            && expected != header.hash
+        {
+            let faults = self.reorg_faults.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::error!(target: "rpc::n42::logs", number, marker = %expected, canonical = %header.hash, faults,
+                "the committed block is not canonical: the execution layer reorged below the committed marker");
+            return Ok(None);
+        }
+        Ok(Some((number, header.hash)))
+    }
+
+    /// Checks that the last block emitted is still canonical. One that is
+    /// not was reorged at or below what clients were already sent: a safety
+    /// fault, logged and counted. Nothing is sent as removed either way.
+    fn check_emitted(&self, emitted: Emitted) -> Result<(), ErrorObjectOwned> {
+        let Some((number, hash)) = emitted else { return Ok(()) };
+        if let Some(header) = self.source.headers(number, number)?.into_iter().find(|h| h.number == number)
+            && header.hash != hash
+        {
+            let faults = self.reorg_faults.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::error!(target: "rpc::n42::logs", number, emitted = %hash, canonical = %header.hash, faults,
+                "a block already emitted to log clients was reorged out; no removed logs are sent");
+        }
+        Ok(())
+    }
+
+    /// A subscription's next batch: the logs `filter` matches in the
+    /// canonical blocks (emitted, committed], read as the range path reads
+    /// them, without the response limits; `emitted` moves to the committed
+    /// head. Nothing when the committed head did not move or is not
+    /// confirmed yet.
+    fn next_committed(
+        &self,
+        filter: &Filter,
+        emitted: &mut Emitted,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Value>, ErrorObjectOwned> {
+        let (number, _) = self.committed()?;
+        if emitted.is_some_and(|(at, _)| number <= at) {
+            return Ok(Vec::new());
+        }
+        self.check_emitted(*emitted)?;
+        let Some((top, hash)) = self.committed_top()? else { return Ok(Vec::new()) };
+        let from = match *emitted {
+            Some((at, _)) if top <= at => return Ok(Vec::new()),
+            Some((at, _)) => at + 1,
+            None => top,
+        };
+        let logs = self.scan(filter, from, top, cancelled, false)?;
+        *emitted = Some((top, hash));
+        Ok(logs)
     }
 
     /// Whether block `n` may hold logs `filter` matches: the bloom of header
@@ -287,10 +477,23 @@ impl DeferredLogs {
         to: u64,
         cancelled: &AtomicBool,
     ) -> Result<Vec<Value>, ErrorObjectOwned> {
+        self.scan(filter, from, to, cancelled, true)
+    }
+
+    /// [`Self::range_logs`], with reth's response limits or without them
+    /// (a subscription's batch).
+    fn scan(
+        &self,
+        filter: &Filter,
+        from: u64,
+        to: u64,
+        cancelled: &AtomicBool,
+        limited: bool,
+    ) -> Result<Vec<Value>, ErrorObjectOwned> {
         if to < from {
             return Err(invalid_range());
         }
-        if let Some(max) = self.limits.max_blocks_per_filter.filter(|max| to - from > *max) {
+        if let Some(max) = self.limits.max_blocks_per_filter.filter(|max| limited && to - from > *max) {
             return Err(exceeds_max_blocks(max));
         }
         let best = self.source.best_number()?;
@@ -311,6 +514,7 @@ impl DeferredLogs {
                 }
                 logs.extend(self.source.block_logs(header, filter)?);
                 if let Some(max) = self.limits.max_logs_per_response
+                    && limited
                     && from != to
                     && logs.len() > max
                 {
@@ -327,25 +531,28 @@ impl DeferredLogs {
 
     fn resolve(&self, bound: Option<BlockNumberOrTag>) -> Result<Option<u64>, ErrorObjectOwned> {
         match bound {
-            // Without a pending block to serve, reth resolves `pending` to
-            // the head; a deferred-execution node builds none.
-            None | Some(BlockNumberOrTag::Pending) => Ok(None),
+            // `latest`, and `pending` (without a pending block to serve,
+            // reth resolves it to the head; a deferred-execution node builds
+            // none): the committed head, which is each caller's default.
+            None | Some(BlockNumberOrTag::Latest | BlockNumberOrTag::Pending) => Ok(None),
             Some(BlockNumberOrTag::Number(n)) => Ok(Some(n)),
             Some(tag) => self.source.resolve(tag),
         }
     }
 
     /// The range of a `Range` filter given its default start (reth's
-    /// `get_filter_block_range`).
+    /// `get_filter_block_range`): `latest` and a missing `toBlock` are
+    /// `committed`; a block past the canonical head `best` is refused.
     fn bounds(
         &self,
         from_block: Option<BlockNumberOrTag>,
         to_block: Option<BlockNumberOrTag>,
         start: u64,
+        committed: u64,
         best: u64,
     ) -> Result<(u64, u64), ErrorObjectOwned> {
         let from = self.resolve(from_block)?.unwrap_or(start);
-        let to = self.resolve(to_block)?.unwrap_or(best);
+        let to = self.resolve(to_block)?.unwrap_or(committed);
         if from > to {
             return Err(invalid_range());
         }
@@ -386,7 +593,8 @@ impl DeferredLogs {
                 {
                     return Err(exceeds_head(to, best));
                 }
-                let (from, to) = self.bounds(from_block, to_block, best, best)?;
+                let (committed, _) = self.committed()?;
+                let (from, to) = self.bounds(from_block, to_block, committed, committed, best)?;
                 self.source.check_available(from)?;
                 self.range_logs(filter, from, to, cancelled)
             }
@@ -394,7 +602,7 @@ impl DeferredLogs {
     }
 
     fn new_filter(&self, filter: Filter) -> Result<Value, ErrorObjectOwned> {
-        let next_block = self.source.best_number()?;
+        let (next_block, _) = self.committed()?;
         let id = match jsonrpsee::core::traits::IdProvider::next_id(
             &reth_rpc_eth_types::EthSubscriptionIdProvider::default(),
         ) {
@@ -403,7 +611,7 @@ impl DeferredLogs {
         };
         let mut filters = self.filters.lock().map_err(|_| poisoned())?;
         filters.retain(|_, kept| kept.polled.elapsed() < FILTER_TTL);
-        filters.insert(filter_id(&id), KeptFilter { filter, next_block, polled: Instant::now() });
+        filters.insert(filter_id(&id), KeptFilter { filter, next_block, emitted: None, polled: Instant::now() });
         Ok(id)
     }
 
@@ -424,21 +632,41 @@ impl DeferredLogs {
         Some(Ok(kept.filter.clone()))
     }
 
-    /// `eth_getFilterChanges` of a kept filter (reth's `filter_changes`).
+    /// `eth_getFilterChanges` of a kept filter (reth's `filter_changes`),
+    /// over the committed blocks since the last poll.
     fn filter_changes(&self, id: &Value, cancelled: &AtomicBool) -> Result<Value, ErrorObjectOwned> {
         let best = self.source.best_number()?;
-        let (filter, start) = {
+        let (emitted, next_block) = {
             let mut filters = self.filters.lock().map_err(|_| poisoned())?;
             let kept = filters.get_mut(&filter_id(id)).ok_or_else(filter_not_found)?;
             kept.polled = Instant::now();
-            if kept.next_block > best {
+            (kept.emitted, kept.next_block)
+        };
+        let Some((committed, hash)) = self.committed_top()? else { return Ok(json!([])) };
+        if next_block > committed {
+            return Ok(json!([]));
+        }
+        self.check_emitted(emitted)?;
+        let (filter, start) = {
+            let mut filters = self.filters.lock().map_err(|_| poisoned())?;
+            let kept = filters.get_mut(&filter_id(id)).ok_or_else(filter_not_found)?;
+            if kept.next_block > committed {
                 return Ok(json!([]));
             }
-            let start = std::mem::replace(&mut kept.next_block, best + 1);
+            let start = std::mem::replace(&mut kept.next_block, committed + 1);
+            kept.emitted = Some((committed, hash));
             (kept.filter.clone(), start)
         };
         let (from, to) = match filter.block_option {
-            FilterBlockOption::Range { from_block, to_block } => self.bounds(from_block, to_block, start, best)?,
+            FilterBlockOption::Range { from_block, to_block } => {
+                let (from, to) = self.bounds(from_block, to_block, start, committed, best)?;
+                // An explicit `toBlock` past the committed head: only
+                // committed blocks are emitted.
+                if from > committed {
+                    return Ok(json!([]));
+                }
+                (from, to.min(committed))
+            }
             FilterBlockOption::AtBlockHash(hash) => {
                 let n = self.source.block_number(hash)?.ok_or_else(|| self.source.header_not_found(hash))?;
                 (n, n)
@@ -521,7 +749,7 @@ impl DeferredLogs {
     /// `eth_subscribe`: `logs` with an address or topic is served from the
     /// canonical-state notifications; anything else is relayed to reth.
     async fn subscribe(
-        &self,
+        self: &Arc<Self>,
         params: Params<'static>,
         pending: PendingSubscriptionSink,
         inner: Methods,
@@ -575,20 +803,66 @@ impl DeferredLogs {
         Ok(())
     }
 
-    async fn serve_logs(&self, filter: Filter, pending: PendingSubscriptionSink) -> SubscriptionResult {
-        let mut updates = self.source.canon_updates();
+    /// A logs subscription: from the committed head at subscription, each
+    /// advance of the committed marker (or, before the first one, of the
+    /// fallback, looked at every [`SUBSCRIPTION_TICK`]) is answered with the
+    /// logs of the blocks since the last one, in order, each block once.
+    async fn serve_logs(self: &Arc<Self>, filter: Filter, pending: PendingSubscriptionSink) -> SubscriptionResult {
+        let mut marker = self.marker.subscribe();
+        marker.mark_unchanged();
+        let start = self.blocking(|this, _| this.committed_top()).await;
         let sink = pending.accept().await?;
+        let mut emitted: Emitted = match start {
+            Ok(Some(top)) => Some(top),
+            // Not confirmed yet: the first confirmed head is the start.
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(target: "rpc::n42::logs", %err, "logs subscription: reading the committed head failed");
+                None
+            }
+        };
+        let mut ticks = tokio::time::interval(SUBSCRIPTION_TICK);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = sink.closed() => break,
-                update = futures::StreamExt::next(&mut updates) => {
-                    let Some(update) = update else { break };
-                    for log in update.matching_logs(&filter) {
-                        let message = SubscriptionMessage::from(serde_json::value::to_raw_value(&log)?);
-                        if sink.send(message).await.is_err() {
-                            return Ok(());
-                        }
+                changed = marker.changed() => if changed.is_err() { break },
+                _ = ticks.tick() => {}
+            }
+            // Nothing new under a marker already emitted through: no read.
+            if let (Some((at, _)), Some((done, _))) = (self.marker.get(), emitted)
+                && at <= done
+            {
+                continue;
+            }
+            let first = emitted.is_none();
+            let filter = filter.clone();
+            let mut cursor = emitted;
+            let batch = self
+                .blocking(move |this, cancelled| {
+                    if first {
+                        // No start yet: the first confirmed head is it, and
+                        // nothing at or below it is sent.
+                        return Ok((Vec::new(), this.committed_top()?));
                     }
+                    let logs = this.next_committed(&filter, &mut cursor, cancelled)?;
+                    Ok((logs, cursor))
+                })
+                .await;
+            let logs = match batch {
+                Ok((logs, cursor)) => {
+                    emitted = cursor;
+                    logs
+                }
+                Err(err) => {
+                    tracing::warn!(target: "rpc::n42::logs", %err, "logs subscription: a batch failed; retried on the next advance");
+                    continue;
+                }
+            };
+            for log in logs {
+                let message = SubscriptionMessage::from(serde_json::value::to_raw_value(&log)?);
+                if sink.send(message).await.is_err() {
+                    return Ok(());
                 }
             }
         }

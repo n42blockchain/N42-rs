@@ -162,6 +162,8 @@ fn the_builder_screen_and_the_pool_agree() {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct AdmitAll {
     pub(crate) seen: Arc<AtomicUsize>,
+    /// The senders' on-chain nonces (0 when absent).
+    pub(crate) nonces: Arc<std::sync::Mutex<std::collections::HashMap<Address, u64>>>,
 }
 
 impl TransactionValidator for AdmitAll {
@@ -178,7 +180,7 @@ impl TransactionValidator for AdmitAll {
             .map(|list| list.iter().filter_map(|auth| auth.recover_authority().ok()).collect());
         TransactionValidationOutcome::Valid {
             balance: U256::from(10u128.pow(24)),
-            state_nonce: 0,
+            state_nonce: self.nonces.lock().expect("nonces").get(&transaction.sender()).copied().unwrap_or(0),
             bytecode_hash: None,
             transaction: ValidTransaction::Valid(transaction),
             propagate: true,
@@ -225,8 +227,13 @@ async fn the_validator_refuses_before_the_inner_one_and_keeps_a_batch_in_order()
 pub(crate) type TestPool = Pool<P1AdmissionValidator<AdmitAll>, CoinbaseTipOrdering<N42PooledTransaction>, InMemoryBlobStore>;
 
 pub(crate) fn test_pool(profile1: bool) -> TestPool {
+    test_pool_over(AdmitAll::default(), profile1)
+}
+
+/// [`test_pool`] over `inner` (keep a clone to set the senders' nonces).
+pub(crate) fn test_pool_over(inner: AdmitAll, profile1: bool) -> TestPool {
     Pool::new(
-        P1AdmissionValidator::new(AdmitAll::default(), profile1),
+        P1AdmissionValidator::new(inner, profile1),
         CoinbaseTipOrdering::default(),
         InMemoryBlobStore::default(),
         PoolConfig::default(),

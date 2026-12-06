@@ -161,4 +161,4 @@ where
 
 #[cfg(test)]
 #[path = "p1_admission_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -5732,6 +5732,30 @@ mod includability_tests {
         accounts: &[(Address, u64, U256)],
         txs: Vec<Candidate>,
     ) -> RecoveredBlock<n42_tx_types::Block> {
+        let listed = Listed { txs: txs.into(), refused: Vec::new() };
+        build_from(spec, slot_number, mobile_registry_root, accounts, Box::new(listed))
+    }
+
+    /// [`build_on`] from any best-transactions iterator (a real pool's).
+    fn build_from(
+        spec: Arc<ChainSpec>,
+        slot_number: Option<u64>,
+        mobile_registry_root: Option<B256>,
+        accounts: &[(Address, u64, U256)],
+        best: BestTransactionsIter<NoopTransactionPool<Pooled>>,
+    ) -> RecoveredBlock<n42_tx_types::Block> {
+        build_from_with(spec.clone(), spec, slot_number, mobile_registry_root, accounts, best)
+    }
+
+    /// [`build_from`] with the consensus built over `consensus_spec`.
+    fn build_from_with(
+        spec: Arc<ChainSpec>,
+        consensus_spec: Arc<ChainSpec>,
+        slot_number: Option<u64>,
+        mobile_registry_root: Option<B256>,
+        accounts: &[(Address, u64, U256)],
+        best: BestTransactionsIter<NoopTransactionPool<Pooled>>,
+    ) -> RecoveredBlock<n42_tx_types::Block> {
         let client = MockEthProvider::default().with_chain_spec((*spec).clone());
         for (address, nonce, balance) in accounts {
             let mut account = ExtendedAccount::new(*nonce, *balance);
@@ -5766,23 +5790,37 @@ mod includability_tests {
             target_gas_limit: None,
             mobile_registry_root,
         };
+        let parent = SealedHeader::seal_slow(parent);
+        if reth_chainspec::qmdb::is_profile1(spec.genesis()) {
+            // Deferred from genesis: the header carries the parent's
+            // execution, filed as the node files its own.
+            crate::executed_fields::remember(
+                parent.hash(),
+                crate::executed_fields::ExecutedFields {
+                    state_root: B256::repeat_byte(0x5e),
+                    receipts_root: alloy_consensus::EMPTY_ROOT_HASH,
+                    logs_bloom: Default::default(),
+                    gas_used: 0,
+                    requests_hash: crate::executed_fields::NO_REQUESTS_HASH,
+                },
+            );
+        }
         let config = PayloadConfig {
-            parent_header: Arc::new(SealedHeader::seal_slow(parent)),
+            parent_header: Arc::new(parent),
             parent_block_info: None,
             attributes,
             payload_id: Default::default(),
         };
         let args = BuildArguments::new(Default::default(), None, None, config, Default::default(), None);
         let evm_config = crate::n42_evm::N42EvmConfig::new(spec.clone());
-        let listed = Listed { txs: txs.into(), refused: Vec::new() };
         let outcome = default_n42_payload(
             evm_config,
             client,
             NoopTransactionPool::<Pooled>::new(),
             EthereumBuilderConfig::new().with_gas_limit(gas_limit()),
             args,
-            move |_| Box::new(listed) as BestTransactionsIter<NoopTransactionPool<Pooled>>,
-            Arc::new(crate::hotstuff_consensus::HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(spec))).expect("the genesis committee pool builds")),
+            move |_| best,
+            Arc::new(crate::hotstuff_consensus::HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(consensus_spec))).expect("the genesis committee pool builds")),
             None,
             None,
             None,
@@ -6326,6 +6364,127 @@ mod includability_tests {
         assert_eq!(ours.result.receipts, stock.result.receipts, "receipts");
         assert_eq!(ours.result.gas_used, stock.result.gas_used, "gas used");
         assert_eq!(ours.state.state, stock.state.state, "state");
+    }
+
+    /// Profile 1, the cross-transaction half of stage 3 (coordinator ruling
+    /// n42-b2, item 3): a sponsored type-4 transaction whose authority also
+    /// sends is admitted by the pool, and the builder takes one of the two
+    /// per block and defers the other (`BuilderRules::screen` then
+    /// `mark_invalid`, which skips it for this build only). Over a real
+    /// reth pool, with the authority sending one transaction a block at the
+    /// sponsor's tip, the sponsored transaction is deferred once, then
+    /// included -- the pool's best order is tip, then arrival, so the
+    /// authority's later transactions queue behind it -- and the
+    /// authority's own next transaction follows in the block after. Nothing
+    /// is dropped from the pool on the way.
+    #[tokio::test]
+    async fn profile1_defers_a_sponsored_authorization_and_does_not_starve_it() {
+        use crate::p1_admission::tests::{key, test_pool_over, AdmitAll};
+        use alloy_signer::SignerSync as _;
+        use reth_transaction_pool::{
+            CanonicalStateUpdate, PoolUpdateKind, TransactionPool as _, TransactionPoolExt as _,
+        };
+
+        let (sponsor, authority) = (key(0x61), key(0x62));
+        use alloy_consensus::SignableTransaction as _;
+        use n42_tx_types::N42TxEnvelope;
+        let signed = |tx: N42TxEnvelope, from: &alloy_signer_local::PrivateKeySigner| {
+            let len = alloy_eips::eip2718::Encodable2718::encode_2718_len(&tx);
+            crate::N42PooledTransaction::new(Recovered::new_unchecked(tx, from.address()), len)
+        };
+        let envelope = |tx: alloy_consensus::TypedTransaction, from: &alloy_signer_local::PrivateKeySigner| {
+            let signature = from.sign_hash_sync(&tx.signature_hash()).expect("signs");
+            N42TxEnvelope::Eth(alloy_consensus::TxEnvelope::new_unhashed(tx, signature).into())
+        };
+        let transfer = |from: &alloy_signer_local::PrivateKeySigner, nonce: u64| {
+            let tx = TxEip1559 {
+                chain_id: 1,
+                nonce,
+                gas_limit: 21_000,
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(address(800)),
+                value: U256::from(1u64),
+                ..Default::default()
+            };
+            signed(envelope(tx.into(), from), from)
+        };
+        // The authorization names a nonce the authority will not have, so
+        // execution skips the tuple (no delegation, no nonce bump) while the
+        // includability check still counts its authority.
+        let auth = {
+            let auth = alloy_eips::eip7702::Authorization { chain_id: U256::from(1u64), address: address(900), nonce: 99 };
+            let signature = authority.sign_hash_sync(&auth.signature_hash()).expect("signs");
+            auth.into_signed(signature)
+        };
+        let sponsored = {
+            let tx = alloy_consensus::TxEip7702 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 200_000,
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: address(701),
+                authorization_list: vec![auth],
+                ..Default::default()
+            };
+            signed(envelope(tx.into(), &sponsor), &sponsor)
+        };
+
+        let mut genesis = alloy_genesis::Genesis::default();
+        genesis.config.extra_fields.insert(reth_chainspec::qmdb::N42_PROFILE_KEY.to_owned(), serde_json::json!(1));
+        let spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).prague_activated().build());
+        assert!(reth_chainspec::qmdb::is_profile1(spec.genesis()));
+        // The consensus object is only handed through the build; a
+        // profile-1 one would need the genesis committee pool.
+        let consensus_spec = chain(false);
+
+        let validator = AdmitAll::default();
+        let pool = test_pool_over(validator.clone(), true);
+        let first = transfer(&authority, 0);
+        pool.add_transaction(TransactionOrigin::External, first.clone()).await.expect("the authority's transfer");
+        pool.add_transaction(TransactionOrigin::External, sponsored.clone()).await.expect("sponsored: admitted");
+
+        let mut nonces: HashMap<Address, u64> = HashMap::new();
+        let mut blocks: Vec<Vec<B256>> = Vec::new();
+        let mut sent: Vec<B256> = Vec::new();
+        for height in 0..3u64 {
+            let accounts: Vec<(Address, u64, U256)> = [sponsor.address(), authority.address()]
+                .iter()
+                .map(|a| (*a, nonces.get(a).copied().unwrap_or(0), RICH))
+                .collect();
+            let best = pool.best_transactions();
+            let block = build_from_with(spec.clone(), consensus_spec.clone(), Some(1_000_000_001 + height), Some(B256::ZERO), &accounts, best);
+            let mined: Vec<B256> = block.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
+            for sender in block.senders() {
+                *nonces.entry(*sender).or_insert(0) += 1;
+            }
+            let changed = nonces
+                .iter()
+                .map(|(address, nonce)| reth_execution_types::ChangedAccount { address: *address, nonce: *nonce, balance: RICH })
+                .collect();
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: block.sealed_block(),
+                pending_block_base_fee: BASE_FEE,
+                pending_block_blob_fee: None,
+                changed_accounts: changed,
+                mined_transactions: mined.clone(),
+                update_kind: PoolUpdateKind::Commit,
+            });
+            validator.nonces.lock().expect("nonces").extend(nonces.iter().map(|(a, n)| (*a, *n)));
+            blocks.push(mined);
+            // The authority keeps sending: its next transaction arrives
+            // after every block.
+            let next = transfer(&authority, height + 1);
+            sent.push(*next.hash());
+            pool.add_transaction(TransactionOrigin::External, next).await.expect("the authority's next transfer");
+            assert!(pool.get(sponsored.hash()).is_some() || blocks.iter().flatten().any(|h| h == sponsored.hash()), "never dropped");
+        }
+        assert_eq!(blocks[0], vec![*first.hash()], "block 1: the authority's transfer; the sponsored one deferred");
+        assert_eq!(blocks[1], vec![*sponsored.hash()], "block 2: the sponsored one, the authority's next deferred");
+        assert_eq!(blocks[2], sent[..2], "block 3: the authority's deferred transfer and the one after it");
+        assert_eq!(nonces.get(&sponsor.address()), Some(&1));
+        assert_eq!(nonces.get(&authority.address()), Some(&3));
     }
 }
 

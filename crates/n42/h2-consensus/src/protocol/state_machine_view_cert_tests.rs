@@ -118,6 +118,22 @@ fn an_invalid_tc_is_refused_exactly_as_by_gossip_and_a_valid_one_lands_alike() {
     let good = ViewCertReply::decode(&body("kind3_tc_epoch_boundary")).expect("decode");
     let ViewReportCert::Tc(wire) = good.decode_cert().expect("cert") else { panic!("a TC") };
     let tc = wire_bridge::tc_to_engine(&wire, 4).expect("tc");
+
+    // A valid TC aggregate (it signs base(4, view) only) with a forged
+    // HighQC: refused by the shared `adopt_tc_certificate` on both roads.
+    let mut forged_high = wire.clone();
+    forged_high.high_qc.block_hash = B256::repeat_byte(0xee);
+    let forged_tc = wire_bridge::tc_to_engine(&forged_high, 4).expect("tc");
+    let forged_body = ViewCertReply::new(&ViewReportCert::Tc(forged_high), B256::ZERO).expect("reply").encode();
+    let (mut by_gossip, _, _, _rx_fg) = vector_engine(0);
+    assert!(!by_gossip.adopt_embedded_tc(&forged_tc).expect("no fault"), "the piggyback ignores a forged HighQC");
+    let (mut by_cert, _, _, _rx_fc) = vector_engine(0);
+    assert!(matches!(by_cert.process_view_cert(&forged_body).expect("no fault"), CertAdoption::Forged(_)));
+    for e in [&by_gossip, &by_cert] {
+        assert_eq!(e.current_view(), 1, "a forged HighQC moves nothing");
+        assert!(e.high_tc().is_none());
+    }
+
     let (mut by_gossip, _, _, _rx_by_gossip) = vector_engine(0);
     assert!(by_gossip.adopt_embedded_tc(&tc).expect("adopt"));
     let (mut by_cert, _, _, _rx_by_cert) = vector_engine(0);

@@ -884,6 +884,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if profile1 {
             println!("view reports : served to any peer once a second (V14-1){}", if collect_w0 { "; collecting N0 for the vote floor" } else { "" });
         }
+        // The TC-gap rule (docs/spec/VIEW_CERT_V1.md): Profile 1, like V14-1.
+        service = service.with_view_certs(profile1);
+        if profile1 {
+            println!("view certs   : /rpc/view_cert/1 served to members, asked after an own Timeout");
+        }
         if vote_rules.profile1 {
             service = service.with_vote_rules(vote_rules);
             println!("vote rules   : profile 1 (Round 1 after the check, commit vote after the own import)");

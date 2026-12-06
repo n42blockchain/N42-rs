@@ -804,6 +804,8 @@ pub struct H2Service<E> {
     /// v1.4 V14-1: serving signed view reports, and collecting W0 on a
     /// Profile-1 start without journal or floor.
     view_reports: crate::view_reports::ViewReports,
+    /// `/rpc/view_cert/1` (the TC-gap rule): serving and asking.
+    view_certs: crate::view_certs::ViewCerts,
 }
 
 /// How long a leader whose builder declined waits before asking it again.
@@ -2143,6 +2145,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             direct_push: false,
             build_on_seal: n42_env::flag("N42_BUILD_ON_SEAL", false),
             view_reports: crate::view_reports::ViewReports::default(),
+            view_certs: crate::view_certs::ViewCerts::default(),
             first_on_output_view: None,
             last_proposal_sent_at: None,
             build_start_counts: [0; 4],
@@ -2889,9 +2892,60 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Tracks `peer` as a member for view-report serving (a static mesh
-    /// whose peer ids are known out of band).
+    /// whose peer ids are known out of band); a member for view_cert too.
     pub fn add_view_report_member(&mut self, peer: PeerId) -> bool {
+        self.view_certs.add_member(peer);
         self.view_reports.add_member(peer)
+    }
+
+    /// `/rpc/view_cert/1` (`docs/spec/VIEW_CERT_V1.md`, Profile 1): serves
+    /// this node's highest entering certificate to members (one reply per
+    /// member per second, also under the E < S silence) and, while stuck in
+    /// a view after its own Timeout, asks the connected members for one
+    /// (R3). Members are the configured fleet's peers, the set's
+    /// `p2p_peer_id`s and peers a verified vote hello maps to a validator.
+    pub fn with_view_certs(mut self, enabled: bool) -> Self {
+        if enabled {
+            let named: Vec<PeerId> = self
+                .engine
+                .epoch_manager()
+                .current_validator_set()
+                .validator_infos()
+                .iter()
+                .filter_map(|info| info.p2p_peer_id.as_deref()?.parse().ok())
+                .collect();
+            let view = self.engine.current_view();
+            self.view_certs.enable(view, self.transport.fleet_peer_ids().iter().copied().chain(named));
+        }
+        self
+    }
+
+    /// The view_cert state (tests, diagnostics).
+    pub const fn view_certs(&self) -> &crate::view_certs::ViewCerts {
+        &self.view_certs
+    }
+
+    /// Sends one view_cert request per peer, for the current view.
+    fn ask_view_certs(&mut self, peers: Vec<PeerId>) {
+        let view = self.engine.current_view();
+        for peer in peers {
+            debug!(target: "n42.h2.node", %peer, view, "view_cert: asking");
+            self.transport.request_view_cert(peer, view);
+        }
+    }
+
+    /// The scheduled view_cert ask (R3(b)), when due.
+    fn view_cert_round(&mut self) {
+        let peers = self.transport.connected_peer_ids();
+        let ask = self.view_certs.due(std::time::Instant::now(), &peers);
+        self.ask_view_certs(ask);
+    }
+
+    /// R3(a): a member came up; asked once if the start view's window is open.
+    fn view_cert_member_up(&mut self, peer: PeerId) {
+        if self.transport.connected_peer_ids().contains(&peer) && self.view_certs.on_member_up(&peer) {
+            self.ask_view_certs(vec![peer]);
+        }
     }
 
     /// The V14-1 state (tests, diagnostics).
@@ -3096,6 +3150,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let commit_reports = self.commit_reports.as_mut();
         let pulled_reports = self.pulled_reports.as_mut();
         let pull_ticks = !self.in_import.is_empty() || self.catch_up.as_ref().is_some_and(|c| c.sched.is_some());
+        let view_cert_at = self.view_certs.next_due().map(tokio::time::Instant::from_std);
         let view_report_due = self.view_reports.is_collecting();
         let view_report_at = self
             .view_reports
@@ -3119,6 +3174,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             () = tokio::time::sleep_until(view_report_at), if view_report_due => {
                 self.view_report_round();
+            }
+            () = tokio::time::sleep_until(view_cert_at.unwrap_or_else(tokio::time::Instant::now)), if view_cert_at.is_some() => {
+                self.view_cert_round();
             }
             () = tokio::time::sleep(PULL_TICK), if pull_ticks => {
                 // A pipelined pull's deadlines and stall watchdog are looked
@@ -4030,6 +4088,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::PeerConnected(peer) => {
                 debug!(target: "n42.h2.node", %peer, "peer connected");
                 self.send_vote_hello(peer);
+                self.view_cert_member_up(peer);
             }
             TransportEvent::PeerDisconnected(peer) => {
                 self.direct_votes.forget_peer(&peer);
@@ -4049,8 +4108,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                     debug!(target: "n42.h2.node", %peer, index, "validator announced for direct votes");
                     self.direct_votes.learn(index, peer);
                     // A verified hello proves the peer holds a validator's
-                    // key: a member for V14-1 serving.
+                    // key: a member for V14-1 serving and for view_cert.
                     self.view_reports.add_member(peer);
+                    if self.view_certs.add_member(peer) {
+                        self.view_cert_member_up(peer);
+                    }
                 } else {
                     debug!(target: "n42.h2.node", %peer, index, "vote hello did not verify; ignored");
                 }
@@ -4081,6 +4143,19 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             TransportEvent::ViewReportFetched { peer, nonce, reply } => {
                 let _ = self.view_reports.on_reply(&mut self.engine, peer, nonce, reply);
+            }
+            TransportEvent::ViewCertRequest { peer, view, channel } => {
+                // No reply: the channel drops and the peer sees a no-reply.
+                match self.view_certs.answer(&self.engine, &peer, view, std::time::Instant::now()) {
+                    Ok(reply) => self.transport.respond_view_cert(channel, reply),
+                    Err(why) => debug!(target: "n42.h2.node", %peer, view, ?why, "view_cert request: no reply"),
+                }
+            }
+            TransportEvent::ViewCertFetched { peer, view, reply } => {
+                // The engine's outputs (ViewChanged, sync) are drained by the
+                // loop as for a gossip message.
+                let _ = self.view_certs.on_reply(&mut self.engine, peer, view, reply);
+                self.view_certs.on_view(self.engine.current_view());
             }
             _ => {}
         }
@@ -4448,6 +4523,19 @@ impl<E: ExecutionLayer> H2Service<E> {
             // out. Treating these differently would mean inventing a channel
             // gov5 does not have.
             EngineOutput::BroadcastMessage(message) => {
+                // R3: an own Timeout of the current view starts the view_cert
+                // schedule over, bounded by the timer it armed.
+                if let n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) = &message
+                    && self.view_certs.is_enabled()
+                    && timeout.sender == self.engine.my_index()
+                    && timeout.view == self.engine.current_view()
+                {
+                    let now = std::time::Instant::now();
+                    let deadline = now + self.engine.pacemaker().remaining();
+                    let peers = self.transport.connected_peer_ids();
+                    let ask = self.view_certs.on_own_timeout(timeout.view, now, deadline, &peers);
+                    self.ask_view_certs(ask);
+                }
                 #[cfg(feature = "test-hooks")]
                 let injected = self.test_equivocation.is_some().then(|| message.clone());
                 self.publish(message, events);
@@ -4499,6 +4587,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 });
             }
             EngineOutput::ViewChanged { new_view } => {
+                self.view_certs.on_view(new_view);
                 events.push(ServiceEvent::ViewChanged { new_view });
             }
             EngineOutput::SyncRequired {

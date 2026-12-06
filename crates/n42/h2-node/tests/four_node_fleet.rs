@@ -936,3 +936,120 @@ async fn under_leader_tenures_a_build_ahead_never_names_an_uncommitted_head() {
     }
     assert!(builds >= 8, "the leaders built ({builds} build forkchoices)");
 }
+
+/// A member for the TC-gap tests: no store, no payload builder, a base view
+/// timeout of `base_ms`, `/rpc/view_cert/1` on or off, and the other
+/// members' peer ids known out of band (a static mesh).
+#[allow(clippy::too_many_arguments)]
+async fn build_gap_node(
+    index: usize,
+    key: BlsSecretKey,
+    validator_set: &ValidatorSet,
+    peer: Option<libp2p::Multiaddr>,
+    keypair: libp2p::identity::Keypair,
+    base_ms: u64,
+    view_certs: bool,
+    members: &[libp2p::PeerId],
+) -> (Node, libp2p::Multiaddr) {
+    let identity = identity();
+    let mut config = TransportConfig::new(identity).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().unwrap());
+    if let Some(addr) = peer {
+        config = config.with_peer(addr);
+    }
+    let mut transport = H2V4Transport::with_keypair(config, keypair).expect("transport");
+    let listen_addr = loop {
+        match transport.next_event().await {
+            Some(TransportEvent::Listening(addr)) => break addr,
+            Some(_) => {}
+            None => panic!("transport ended before listening"),
+        }
+    };
+    let addr = listen_addr.with(libp2p::multiaddr::Protocol::P2p(*transport.local_peer_id()));
+    let (output_tx, output_rx) = mpsc::channel::<EngineOutput>(256);
+    let mut engine =
+        ConsensusEngine::new(index as u32, key, validator_set.clone(), base_ms, base_ms * 4, output_tx);
+    engine.enable_h2_v4_signing(identity);
+    let el = MockExecutionLayer::new();
+    let driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
+    let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS).with_view_certs(view_certs);
+    for member in members {
+        service.add_view_report_member(*member);
+    }
+    (Node { service, el }, addr)
+}
+
+/// mxb3 case N, and case B under it. Members 0 and 1 time out view 1 and
+/// wait for a third Timeout (member 2 is down). Member 3 then (re)starts
+/// fresh: its own Timeout(1) completes TC(1) on 0 and 1, which enter
+/// VAT(1) = 2. Nothing reaches 3: the others' Timeouts(1) went out before it
+/// connected and their repeats are byte-identical, so gossipsub drops them
+/// as duplicates (case B); view 2's NewView goes to its leader, member 2.
+/// Returns how long after the TC entered 2 at member 0 or 1 member 3 left
+/// view 1 (`None`: not within `wait`).
+async fn tc_gap(view_certs: bool, wait: Duration) -> Option<Duration> {
+    const BASE_MS: u64 = 3_000;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let (keys, validator_set) = validator_keys();
+    let keypairs: Vec<_> = (0..3).map(|_| libp2p::identity::Keypair::generate_ed25519()).collect();
+    let ids: Vec<libp2p::PeerId> = keypairs.iter().map(|k| k.public().to_peer_id()).collect();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (n0, addr0) =
+        build_gap_node(0, keys[0].clone(), &validator_set, None, keypairs[0].clone(), BASE_MS, view_certs, &ids).await;
+    let (n1, _) = build_gap_node(1, keys[1].clone(), &validator_set, Some(addr0.clone()), keypairs[1].clone(), BASE_MS, view_certs, &ids)
+        .await;
+    let mut handles = vec![spawn_node(0, n0, tx.clone()), spawn_node(1, n1, tx.clone())];
+    // 0 and 1 mesh, then time out view 1 (one base timeout).
+    tokio::time::sleep(Duration::from_millis(BASE_MS + 2_000)).await;
+    let (n3, _) = build_gap_node(3, keys[3].clone(), &validator_set, Some(addr0), keypairs[2].clone(), BASE_MS, view_certs, &ids)
+        .await;
+    handles.push(spawn_node(3, n3, tx.clone()));
+    drop(tx);
+    let outcome = tokio::time::timeout(Duration::from_secs(40), async {
+        let mut tc_at = None;
+        loop {
+            let deadline = tc_at.map(|at: tokio::time::Instant| at + wait);
+            let next = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => return None,
+                },
+                None => rx.recv().await,
+            };
+            match next {
+                Some((index, ServiceEvent::ViewChanged { new_view })) if new_view >= 2 => {
+                    if index == 3 {
+                        return Some(tc_at.map_or(Duration::ZERO, |at| at.elapsed()));
+                    }
+                    tc_at.get_or_insert_with(tokio::time::Instant::now);
+                }
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await
+    .expect("TC(1) never formed on members 0 and 1");
+    for handle in handles {
+        handle.abort();
+    }
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_member_leaves_the_view_its_timeout_completed_within_a_second_or_two_via_view_cert() {
+    // R3(b) asks at 1 s after the own Timeout (R3(a) asks at once, maybe
+    // before 0 and 1 hold the TC): the TC comes back by the 1 s ask.
+    let left = tc_gap(true, Duration::from_secs(6)).await.expect("member 3 never left view 1");
+    println!("member 3 left view 1 {left:?} after the TC formed");
+    assert!(left <= Duration::from_millis(2_500), "left {left:?} after the TC formed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_view_cert_a_restarted_member_stays_in_the_view_its_timeout_completed() {
+    // The contrast: without the rule nothing brings TC(1) to member 3 before
+    // the others time out view 2 (a full base timeout or more).
+    assert_eq!(tc_gap(false, Duration::from_secs(2)).await, None, "left without view_cert");
+}

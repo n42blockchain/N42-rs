@@ -754,6 +754,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // another snapshot's anchor, a QC that does not verify, no head)
         // is logged and the node starts as without it. The floor rules
         // above are unchanged.
+        // CP1: the bundle's pivot, on the first start from a bundle (the
+        // anchor bound to the execution layer's head, which the bundle's
+        // headers check is the pivot): the floor of the settlement tags.
+        let mut bundle_pivot = None;
         if let Some(dir) = &datadir {
             use n42_h2_node::cp1_anchor::{read_anchor, seed_from_anchor, AnchorSeed};
             let anchor = match read_anchor(std::path::Path::new(dir)) {
@@ -783,7 +787,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
-            match seed_from_anchor(&mut engine, anchor.as_deref(), journal_present, snapshot_head) {
+            let seed = seed_from_anchor(&mut engine, anchor.as_deref(), journal_present, snapshot_head);
+            if matches!(seed, AnchorSeed::Seeded { .. } | AnchorSeed::LockedNotEntered { .. }) {
+                bundle_pivot = snapshot_head;
+            }
+            match seed {
                 AnchorSeed::JournalPresent if anchor.is_some() => {
                     println!("cp1 anchor   : present, not used (the consensus journal decides the start)");
                 }
@@ -832,6 +840,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if start_head == identity.genesis_hash {
                 driver.set_settlement_floor(identity.genesis_hash);
+            } else if let Some((number, hash)) = bundle_pivot.filter(|(_, hash)| *hash == start_head) {
+                // The init stored the pivot as the execution layer's safe and
+                // finalized block; the driver holds it too, so its forkchoices
+                // carry it from the first one on.
+                driver.set_settlement_pivot(number, hash);
+                println!("settlement   : bundle start, safe = finalized = the pivot {number} ({hash:#x}) until a commit passes it");
             }
             println!("settlement   : split (latest = committed, safe = certified, finalized = certified and persisted)");
         } else {

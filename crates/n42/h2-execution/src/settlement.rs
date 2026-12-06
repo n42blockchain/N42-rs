@@ -289,6 +289,11 @@ impl Settlement {
         self.lineage.note(hash, Link { number, parent, timestamp });
     }
 
+    /// The number of a block whose place in the chain the driver knows.
+    pub(crate) fn number_of(&self, hash: &B256) -> Option<u64> {
+        self.lineage.get(hash).map(|link| link.number)
+    }
+
     /// Whether the driver already knows `hash`'s place in the chain.
     pub(crate) fn knows(&self, hash: &B256) -> bool {
         self.lineage.links.contains_key(hash)

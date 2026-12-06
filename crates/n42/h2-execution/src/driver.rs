@@ -470,6 +470,14 @@ pub type PayloadNormalizer = dyn Fn(&ExecutionData, Option<&n42_h2_consensus::N4
     + Send
     + Sync;
 
+/// Told the number and hash of each committed block whose forkchoice the
+/// execution layer answered `Valid` (`n42Engine_committed`, the logs
+/// wrapper's committed marker). Called on the consensus loop or on the
+/// commit report's path, synchronously: it must return at once and never
+/// wait on anything (the validator's implementation only records the value
+/// for a task of its own; `n42_h2_el_rpc::committed_marker`).
+pub type CommitObserver = std::sync::Arc<dyn Fn(u64, B256) + Send + Sync>;
+
 /// Decodes a held [`ForeignBody`] into the payload the `NEW_PAYLOAD`
 /// fallback sends. The wire form belongs to the node (`n42-h2-net`), not
 /// here, so the node installs it.
@@ -495,6 +503,16 @@ impl BodyDecoder {
 impl std::fmt::Debug for BodyDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("BodyDecoder")
+    }
+}
+
+/// The installed [`CommitObserver`], with a `Debug` of its own.
+#[derive(Clone)]
+struct Observer(CommitObserver);
+
+impl std::fmt::Debug for Observer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommitObserver")
     }
 }
 
@@ -923,6 +941,8 @@ pub struct ExecutionDriver<E> {
     /// Set by [`Self::halt`]: no forkchoice and no import leaves the driver
     /// again.
     halted: bool,
+    /// Told every commit that landed ([`Self::set_commit_observer`]).
+    commit_observer: Option<Observer>,
 }
 
 /// `N42_BODY_ONCE`, read once: opt-in, and read on the validator's side,
@@ -1156,6 +1176,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             commit_reports_rx: Some(commit_rx),
             settlement: crate::settlement::Settlement::new(crate::settlement::settlement_tags()),
             halted: false,
+            commit_observer: None,
         }
     }
 
@@ -1291,6 +1312,13 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// safe tag.
     pub fn set_persisted_height(&mut self, source: crate::settlement::PersistedSource) {
         self.settlement.set_persisted(source);
+    }
+
+    /// Installs the [`CommitObserver`], told the number and hash of every
+    /// commit whose forkchoice landed (`Valid`), after the driver applied it.
+    /// The observer must not block: nothing on the commit path waits for it.
+    pub fn set_commit_observer(&mut self, observer: CommitObserver) {
+        self.commit_observer = Some(Observer(observer));
     }
 
     /// This node's last persisted block as the installed source reads it
@@ -3706,8 +3734,19 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                         actions.push(DriverAction::Finalized { block_hash: ancestor });
                     }
                     self.head = block_hash;
+                    // Read before `forget_committed` drops the payload.
+                    let number = (matches!(status, PayloadStatusEnum::Valid) && self.commit_observer.is_some())
+                        .then(|| self.number_of(&block_hash).or_else(|| self.settlement.number_of(&block_hash)))
+                        .flatten();
                     self.forget_committed(block_hash);
                     actions.push(DriverAction::Finalized { block_hash });
+                    // The commit is applied: the observer only hears of it
+                    // (best effort, never awaited).
+                    if let (Some(Observer(observer)), Some(number)) = (&self.commit_observer, number) {
+                        observer(number, block_hash);
+                    } else if self.commit_observer.is_some() && matches!(status, PayloadStatusEnum::Valid) {
+                        debug!(target: "n42.h2.el", block = ?block_hash, "a landed commit of unknown number; the committed marker is not told");
+                    }
                     actions
                 }
             },

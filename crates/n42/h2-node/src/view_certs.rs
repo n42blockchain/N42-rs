@@ -10,8 +10,9 @@
 //! At most one reply per transport peer per second and at most
 //! `G = 2(n - 1) + 8` replies per second in total, `n` the size of the set
 //! of the current view ([`ViewCertReplyLimit`]). A refused request is
-//! dropped (no reply) and logged at debug, at most once a second with the
-//! count since. The E < S silence does not apply. The answer is
+//! dropped (no reply). Refusals and served replies (peer, asked view,
+//! kind, certificate view) are each logged at debug, at most once a second
+//! with the count suppressed since. The E < S silence does not apply. The answer is
 //! [`ConsensusEngine::view_cert_reply`]: the highest-ranked held
 //! certificate when it enters above the asked view, else
 //! `RESOURCE_UNAVAILABLE`.
@@ -84,27 +85,26 @@ pub struct ViewCertStats {
     pub refused: u64,
 }
 
-/// The least time between two refusal log lines.
-const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(1);
+/// The least time between two serve, or two refusal, log lines.
+const SERVER_LOG_EVERY: Duration = Duration::from_secs(1);
 
-/// Rate-limited logging of refusals: the first refusal of a window is
-/// logged with the count suppressed since the previous line.
+/// Rate-limited server logging: the first event of a window is logged with
+/// the count suppressed since the previous line.
 #[derive(Debug, Default)]
-struct RefusalLog {
+struct LogLimit {
     last: Option<Instant>,
     suppressed: u64,
 }
 
-impl RefusalLog {
-    fn refused(&mut self, peer: &PeerId, view: u64, why: NoReply, now: Instant) {
-        if self.last.is_some_and(|last| now.saturating_duration_since(last) < REFUSAL_LOG_EVERY) {
+impl LogLimit {
+    /// `Some(suppressed since the last line)` when a line may be logged now.
+    fn admit(&mut self, now: Instant) -> Option<u64> {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < SERVER_LOG_EVERY) {
             self.suppressed += 1;
-            return;
+            return None;
         }
-        debug!(target: "n42.h2.node", %peer, view, ?why, suppressed = self.suppressed,
-            "view_cert request refused: no reply");
         self.last = Some(now);
-        self.suppressed = 0;
+        Some(std::mem::take(&mut self.suppressed))
     }
 }
 
@@ -115,7 +115,8 @@ pub struct ViewCerts {
     /// Peers mapped to a member (asked every step).
     members: HashSet<PeerId>,
     limit: ViewCertReplyLimit<PeerId>,
-    refusals: RefusalLog,
+    refusals: LogLimit,
+    serves: LogLimit,
     schedule: ViewCertSchedule<PeerId>,
     rotation: UnmappedRotation<PeerId>,
     penalties: HashMap<PeerId, u32>,
@@ -128,7 +129,8 @@ impl Default for ViewCerts {
             enabled: false,
             members: HashSet::new(),
             limit: ViewCertReplyLimit::default(),
-            refusals: RefusalLog::default(),
+            refusals: LogLimit::default(),
+            serves: LogLimit::default(),
             schedule: ViewCertSchedule::new(0),
             rotation: UnmappedRotation::default(),
             penalties: HashMap::new(),
@@ -200,10 +202,24 @@ impl ViewCerts {
         };
         if let Err(why) = admitted {
             self.stats.refused += 1;
-            self.refusals.refused(peer, view, why, now);
+            if let Some(suppressed) = self.refusals.admit(now) {
+                debug!(target: "n42.h2.node", %peer, view, ?why, suppressed, "view_cert request refused: no reply");
+            }
             return Err(why);
         }
-        Ok(match engine.view_cert_reply(view) {
+        let reply = engine.view_cert_reply(view);
+        if let Some(suppressed) = self.serves.admit(now) {
+            match &reply {
+                Some(reply) => {
+                    let cert_view = reply.decode_cert().map(|cert| cert.view()).ok();
+                    debug!(target: "n42.h2.node", %peer, asked = view, kind = reply.cert_kind, ?cert_view,
+                        suppressed, "view_cert request served");
+                }
+                None => debug!(target: "n42.h2.node", %peer, asked = view, suppressed,
+                    "view_cert request served: RESOURCE_UNAVAILABLE"),
+            }
+        }
+        Ok(match reply {
             Some(reply) => {
                 self.stats.served += 1;
                 ViewCertResponse::Cert(reply.encode())
@@ -374,6 +390,19 @@ mod tests {
         assert!(matches!(certs.answer(&engine, &askers[0], 0, t0 + Duration::from_secs(1)), Ok(ViewCertResponse::Cert(_))));
         let stats = certs.stats();
         assert_eq!((stats.served, stats.served_unavailable, stats.refused), (2, 1, 1));
+    }
+
+    /// Serve and refusal lines: at most one a second, carrying the count
+    /// suppressed since the previous one.
+    #[test]
+    fn server_log_lines_are_rate_limited_with_the_suppressed_count() {
+        let mut log = LogLimit::default();
+        let t0 = Instant::now();
+        assert_eq!(log.admit(t0), Some(0));
+        assert_eq!(log.admit(t0 + Duration::from_millis(10)), None);
+        assert_eq!(log.admit(t0 + Duration::from_millis(999)), None);
+        assert_eq!(log.admit(t0 + Duration::from_secs(1)), Some(2));
+        assert_eq!(log.admit(t0 + Duration::from_millis(2_500)), Some(0));
     }
 
     /// Test 2 (node): more than G = 14 distinct peers asking a four-member

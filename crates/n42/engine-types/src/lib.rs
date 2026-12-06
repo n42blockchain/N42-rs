@@ -136,3 +136,5 @@ mod profile1_eips;
 mod profile1_deploy_size;
 #[cfg(test)]
 mod p1_saturation_vectors;
+#[cfg(test)]
+mod profile1_no_0302;

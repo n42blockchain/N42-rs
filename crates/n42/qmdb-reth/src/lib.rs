@@ -47,7 +47,7 @@ pub use changes::{
     changes_from_alloc, changes_from_bundle, changes_from_execution, system_caller_leaf_at, with_prague_system_caller, sorted_operations_from_accounts, sorted_operations_from_accounts_timed, sorted_operations_from_execution, operations_ahead, OpsAhead, OpsSplit,
 };
 pub use hotstuff::{
-    refuse_unimplemented_rules, GenesisValidator, HotStuffConfigError, HotStuffGenesisConfig, UNIMPLEMENTED_ACTIVATING_FIELDS,
+    refuse_unimplemented_rules, GenesisValidator, HotStuffConfigError, HotStuffGenesisConfig, Profile1Timers, UNIMPLEMENTED_ACTIVATING_FIELDS,
 };
 pub use reth_chainspec::qmdb::{
     check_deferred_execution_depth, deferred_execution_active_at, deferred_execution_depth, deferred_execution_depth_at,

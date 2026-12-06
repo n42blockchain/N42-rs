@@ -20,7 +20,7 @@ pub mod view_report_limit;
 pub mod vote_hello;
 mod voting;
 
-pub use pacemaker::{profile1_effective_timeouts_ms, profile1_timer_line, Pacemaker};
+pub use pacemaker::{profile1_effective_timeouts_ms, Pacemaker};
 pub use quorum::{TimeoutCollector, VoteCollector};
 pub use round::{Phase, RoundState};
 pub use vote_floor::VoteFloor;

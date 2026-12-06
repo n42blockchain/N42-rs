@@ -44,16 +44,6 @@ pub const fn profile1_effective_timeouts_ms(base_ms: u64, max_ms: u64, interval_
     (base_eff, max_eff)
 }
 
-/// AM45 item 5: the one start line every client logs on a Profile-1 chain,
-/// byte for byte: the genesis values, then the effective ones.
-pub fn profile1_timer_line(interval_ms: u64, base_ms: u64, max_ms: u64) -> String {
-    let (base_eff, max_eff) = profile1_effective_timeouts_ms(base_ms, max_ms, interval_ms);
-    format!(
-        "profile-1 pacemaker timers: interval_ms={interval_ms} base_ms={base_ms} max_ms={max_ms} \
-         effective_base_ms={base_eff} effective_max_ms={max_eff}"
-    )
-}
-
 #[derive(Debug)]
 pub struct Pacemaker {
     base_timeout: Duration,

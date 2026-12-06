@@ -752,6 +752,51 @@ mod tests {
         (spec.unwrap_or_else(|e| panic!("chain-94 timers: {e:#}")), config)
     }
 
+    /// One captured tracing event: level, target, fields in order.
+    type Captured = (tracing::Level, String, Vec<(String, String)>);
+
+    /// Every event `f` emits, through a minimal subscriber.
+    fn capture_events(f: impl FnOnce()) -> Vec<Captured> {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+
+        struct Fields(Vec<(String, String)>);
+        impl Visit for Fields {
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<Captured>>>);
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields(Vec::new());
+                event.record(&mut fields);
+                let meta = event.metadata();
+                self.0.lock().expect("lock").push((*meta.level(), meta.target().to_string(), fields.0));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Capture(events.clone()), f);
+        let out = events.lock().expect("lock").clone();
+        out
+    }
+
     /// AM45 item 3: the effective timers live only in the pacemaker's
     /// fields. The AM39 digest and the genesis hash read the raw genesis
     /// values, on a chain-94-shaped genesis (where both timers change) and
@@ -775,9 +820,22 @@ mod tests {
         assert_eq!((hotstuff.base_timeout, hotstuff.max_timeout), (12_000, 60_000), "the timers are AM45's");
         let p1 = hotstuff.profile1().expect("a profile-1 genesis");
         assert_eq!((p1.block_interval_ms, p1.base_timeout_ms, p1.max_timeout_ms), (8_000, 6_000, 30_000), "genesis values");
+        // AM45 item 5: one info record, the standard's message and fields.
+        let records = capture_events(|| hotstuff.log_profile1_timers());
         assert_eq!(
-            hotstuff.profile1_timer_line().as_deref(),
-            Some("profile-1 pacemaker timers: interval_ms=8000 base_ms=6000 max_ms=30000 effective_base_ms=12000 effective_max_ms=60000")
+            records,
+            vec![(
+                tracing::Level::INFO,
+                "n42.h2".to_string(),
+                vec![
+                    ("message".to_string(), "HotStuff Profile-1 view timer".to_string()),
+                    ("genesisBaseTimeoutMs".to_string(), "6000".to_string()),
+                    ("genesisMaxTimeoutMs".to_string(), "30000".to_string()),
+                    ("blockIntervalMs".to_string(), "8000".to_string()),
+                    ("baseTimeoutMs".to_string(), "12000".to_string()),
+                    ("maxTimeoutMs".to_string(), "60000".to_string()),
+                ],
+            )]
         );
 
         let mxa1 = parse(&am39_dir().join("genesis-mxa1-am39.json")).expect("mxa1-am39");

@@ -367,10 +367,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_timeout_ms.get_or_insert(hotstuff.max_timeout);
             period_secs = hotstuff.period.max(1);
             // AM45: the timers above are already the effective ones; this
-            // names them and the genesis values, once.
-            if let Some(line) = hotstuff.profile1_timer_line() {
-                println!("{line}");
-            }
+            // names them and the genesis values, once, on profile 1.
+            hotstuff.log_profile1_timers();
             hotstuff_config = Some(hotstuff.clone());
             (
                 H2V4ChainIdentity {

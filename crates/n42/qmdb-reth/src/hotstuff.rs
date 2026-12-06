@@ -200,6 +200,22 @@ impl CommitteePoolGenesis {
     }
 }
 
+/// AM45 item 5: a profile-1 chain's view timers, the genesis's and the
+/// effective ones, in ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile1Timers {
+    /// `config.hotstuff.baseTimeoutMs` as the genesis has it.
+    pub genesis_base_timeout_ms: u64,
+    /// `config.hotstuff.maxTimeoutMs` as the genesis has it.
+    pub genesis_max_timeout_ms: u64,
+    /// `config.hotstuff.blockIntervalMs`.
+    pub block_interval_ms: u64,
+    /// The effective base timeout the pacemaker runs.
+    pub base_timeout_ms: u64,
+    /// The effective maximum timeout the pacemaker runs.
+    pub max_timeout_ms: u64,
+}
+
 impl HotStuffGenesisConfig {
     /// The committee pool the chain runs, built from the genesis; `None`
     /// when the chain has none.
@@ -335,12 +351,33 @@ impl HotStuffGenesisConfig {
         self.profile1.as_ref()
     }
 
-    /// AM45 item 5: the start line naming the genesis and effective
-    /// timers, on a profile-1 chain (`None` elsewhere).
-    pub fn profile1_timer_line(&self) -> Option<String> {
-        self.profile1.as_ref().map(|p1| {
-            n42_h2_consensus::profile1_timer_line(p1.block_interval_ms, p1.base_timeout_ms, p1.max_timeout_ms)
+    /// AM45 item 5: on a profile-1 chain, the genesis timers and the
+    /// effective ones the pacemaker runs, `None` elsewhere.
+    pub fn profile1_timers(&self) -> Option<Profile1Timers> {
+        self.profile1.as_ref().map(|p1| Profile1Timers {
+            genesis_base_timeout_ms: p1.base_timeout_ms,
+            genesis_max_timeout_ms: p1.max_timeout_ms,
+            block_interval_ms: p1.block_interval_ms,
+            base_timeout_ms: self.base_timeout,
+            max_timeout_ms: self.max_timeout,
         })
+    }
+
+    /// AM45 item 5: logs the start record once (the caller calls it once,
+    /// at start), at info, on a profile-1 chain; does nothing elsewhere.
+    /// The message and the five field names are the standard's.
+    pub fn log_profile1_timers(&self) {
+        if let Some(t) = self.profile1_timers() {
+            tracing::info!(
+                target: "n42.h2",
+                genesisBaseTimeoutMs = t.genesis_base_timeout_ms,
+                genesisMaxTimeoutMs = t.genesis_max_timeout_ms,
+                blockIntervalMs = t.block_interval_ms,
+                baseTimeoutMs = t.base_timeout_ms,
+                maxTimeoutMs = t.max_timeout_ms,
+                "HotStuff Profile-1 view timer"
+            );
+        }
     }
 
     /// The vote and execution-write rules the chain runs: profile 1's when
@@ -486,7 +523,7 @@ mod tests {
         assert!(!reth_chainspec::qmdb::is_profile1(&genesis));
         let config = HotStuffGenesisConfig::from_genesis(&genesis).expect("a hotstuff block");
         assert_eq!((config.base_timeout, config.max_timeout, config.period), (1_000, 2_000, 8));
-        assert_eq!(config.profile1_timer_line(), None);
+        assert_eq!(config.profile1_timers(), None);
     }
 
     #[test]

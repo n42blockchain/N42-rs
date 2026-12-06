@@ -3,11 +3,11 @@
 
 //! AM45's shared vectors (`testdata/profile1/AM45`, written by its
 //! independent `gen_vectors.py`) against this node's derivation
-//! (`profile1_effective_timeouts_ms`), its back-off (`Pacemaker` built with
-//! the effective values) and its start line.
+//! (`profile1_effective_timeouts_ms`) and its back-off (`Pacemaker` built
+//! with the effective values).
 
 use alloy_primitives::hex;
-use n42_h2_consensus::{profile1_effective_timeouts_ms, profile1_timer_line, Pacemaker};
+use n42_h2_consensus::{profile1_effective_timeouts_ms, Pacemaker};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -63,10 +63,10 @@ fn backoff_matches_the_vectors() {
         assert_eq!(u64::from(Pacemaker::backoff_group_size(n)), number(&row["g"]), "{row}");
         let want: Vec<u64> = rows(row, "timeoutMsByC").iter().map(number).collect();
         assert_eq!(want.len(), 11, "c = 0..10");
-        // The pacemaker arms a deadline of now + base at construction, which
-        // a base near u64::MAX ms would overflow: those rows check the vector
-        // against itself only through the derivation above.
-        if base_eff > 1 << 40 {
+        // AM45: back-off rows are normative only for armable timers (up to
+        // one day); `base-saturates-5x` is derivation-only, and the pacemaker
+        // (which arms now + base at construction) is not built for it.
+        if max_eff > 86_400_000 {
             continue;
         }
         let pacemaker = Pacemaker::with_committee_size(base_eff, max_eff, n);
@@ -75,13 +75,4 @@ fn backoff_matches_the_vectors() {
         on_pacemaker += 1;
     }
     assert!(on_pacemaker >= 4, "{on_pacemaker} back-off rows on the pacemaker");
-}
-
-/// AM45 item 5, byte for byte, at chain 94's values.
-#[test]
-fn the_start_line_is_the_agreed_text() {
-    assert_eq!(
-        profile1_timer_line(8_000, 6_000, 30_000),
-        "profile-1 pacemaker timers: interval_ms=8000 base_ms=6000 max_ms=30000 effective_base_ms=12000 effective_max_ms=60000"
-    );
 }

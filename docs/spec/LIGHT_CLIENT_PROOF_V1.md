@@ -116,7 +116,12 @@ A phone that signs a receipt for block H (the 72-byte message `hash 32 ‖ numbe
    then checks `header(H+1).parentHash == packet.block_hash == keccak256(RLP(header H))`, and takes `number` from
    header H, never from a separate packet field. A proof whose target is H itself is refused: only header H+1 carries
    H's results.
-2. **Re-execute H, then compare the receipts root.** The computed receipts root MUST equal
+2. **Bind the transactions, re-execute H, then compare the receipts root.** Before re-executing H the phone
+   recomputes the transactions root from the packet's transaction list, each transaction taken as its canonical
+   EIP-2718 bytes, and requires it to equal `header(H).transactionsRoot`; it signs nothing otherwise. (With rule 1
+   header H is final, so this binds the re-executed transactions to the final block; the pre-state read log stays
+   unauthenticated in v1, as stated below. n42-b2 ruling 2026-12-06, from gov5's finding that its packets carried
+   transactions in a client-internal encoding that was lossy for type 4.) The computed receipts root MUST equal
    `header(H+1).receiptsRoot` (deferred depth 1); the phone signs nothing otherwise. **The post-state root is not
    checked in v1**: the phone replays a positional read log and holds no QMDB tree. No SDK may claim a state-root
    check under scheme 1; it comes with a QMDB update witness in v2. Against a final H+1, a matching receipts root is a

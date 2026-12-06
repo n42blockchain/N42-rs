@@ -116,6 +116,16 @@ fn response(keys: &[BlsSecretKey], note: &str, cert: &ViewReportCert, changes_ha
     })
 }
 
+/// [`response`] with the v4 profile's verification: a Commit domain over a
+/// non-zero changes hash never verifies.
+fn response_v4(keys: &[BlsSecretKey], note: &str, cert: &ViewReportCert, changes_hash: B256) -> Value {
+    let mut out = response(keys, note, cert, changes_hash);
+    if changes_hash != B256::ZERO {
+        out["result"] = json!({"decode": true, "verify": false, "check": "cert_signature"});
+    }
+    out
+}
+
 fn refused(note: &str, body: &[u8]) -> Value {
     let err = ViewCertReply::decode(body).and_then(|r| r.decode_cert()).expect_err(note);
     json!({
@@ -160,14 +170,19 @@ fn main() {
     let id = identity();
     let pubkeys: Vec<String> = keys.iter().map(|k| hx(k.public_key().to_bytes())).collect();
     let block = |view: u64| keccak256(format!("n42-view-cert-block-{view}").as_bytes());
+    // The H2-v4 profile signs the Commit domain over the zero changes hash
+    // (gov5 interop_v4.go hardcodes it; n42-rs `commit_message`), so every
+    // Commit QC a v4 chain forms carries zero. `changes` is used only for
+    // the refusal that shows a carried hash is not trusted beyond that.
     let changes = keccak256(b"n42-view-cert-changes");
 
     // ---------------- certificates ----------------
     let qc40 = qc(&keys, 40, block(40), block(40), &[0, 1, 2]);
-    let commit40 = qc_in(&keys, Domain::Commit(changes), 40, block(40), block(40), &[0, 1, 3]);
+    let commit40 = qc_in(&keys, Domain::Commit(B256::ZERO), 40, block(40), block(40), &[0, 1, 3]);
+    let commit40_changes = qc_in(&keys, Domain::Commit(changes), 40, block(40), block(40), &[0, 1, 3]);
     let qc199 = qc(&keys, 199, block(199), block(199), &[1, 2, 3]);
     let tc200 = tc(&keys, 200, &[0, 1, 3], qc199.clone());
-    let commit207 = qc_in(&keys, Domain::Commit(changes), 207, block(207), block(207), &[0, 2, 3]);
+    let commit207 = qc_in(&keys, Domain::Commit(B256::ZERO), 207, block(207), block(207), &[0, 2, 3]);
     let tc209 = tc(&keys, 209, &[0, 1, 2, 3], commit207.clone());
     let tc1 = tc(&keys, 1, &[0, 1, 2], genesis_qc());
     // Signed over view 201, labelled 200: decodes, fails the aggregate.
@@ -178,7 +193,7 @@ fn main() {
     responses.insert("kind1_vote_qc".into(), response(&keys, "QC(40), Vote domain: enters 41", &ViewReportCert::VoteQc(qc40.clone()), B256::ZERO));
     responses.insert(
         "kind2_commit_qc".into(),
-        response(&keys, "QC(40), Commit domain over changes_hash: enters 41", &ViewReportCert::CommitQc(commit40.clone()), changes),
+        response(&keys, "QC(40), Commit domain (changes_hash zero, the v4 profile's): enters 41", &ViewReportCert::CommitQc(commit40.clone()), B256::ZERO),
     );
     responses.insert(
         "kind3_tc_epoch_boundary".into(),
@@ -186,7 +201,7 @@ fn main() {
     );
     responses.insert(
         "kind3_tc_commit_high_qc".into(),
-        response(&keys, "TC(209) with a Commit-domain HighQC(207): changes_hash is the HighQC's; VAT(209) = 216", &ViewReportCert::Tc(tc209), changes),
+        response(&keys, "TC(209) with a Commit-domain HighQC(207) (changes_hash zero, the v4 profile's); VAT(209) = 216", &ViewReportCert::Tc(tc209), B256::ZERO),
     );
     responses.insert(
         "kind3_tc_genesis_high_qc".into(),
@@ -199,7 +214,11 @@ fn main() {
     );
     responses.insert(
         "verify_fail_commit_qc_wrong_changes_hash".into(),
-        response(&keys, "Commit QC(40) carried with a changes_hash it was not signed over", &ViewReportCert::CommitQc(commit40.clone()), keccak256(b"other")),
+        response(&keys, "Commit QC(40) signed over zero, carried with a changes_hash it was not signed over", &ViewReportCert::CommitQc(commit40.clone()), changes),
+    );
+    responses.insert(
+        "verify_fail_commit_qc_nonzero_changes_hash".into(),
+        response_v4(&keys, "Commit QC(40) signed over a non-zero changes_hash and carried with it: the v4 profile signs the Commit domain over zero only, so it is refused, as by gossip", &ViewReportCert::CommitQc(commit40_changes), changes),
     );
     responses.insert(
         "verify_fail_commit_qc_as_kind1".into(),
@@ -305,6 +324,7 @@ fn main() {
         },
         "framing": "request: varint(8) ‖ snappy-framed(body). response: 0x00 ‖ varint(len) ‖ snappy-framed(body), or 0x03 RESOURCE_UNAVAILABLE. The declared length is capped before decompression and the decoded length must equal it. `body` is the byte-exact contract; a response `wire` is this encoder's framing and informative (snappy compression is not canonical across implementations); a request `wire` is one uncompressed chunk and the same everywhere.",
         "result_fields": "decode: the body passes the layout and certificate-encoding checks (check ids as the V14-1 vectors: over_cap, body_length, unknown_kind, changes_hash, cert_encoding); verify: the certificate's signatures verify as the same certificate received by gossip (cert_signature: one misbehaviour of the sender); enter: the view the certificate lets the asker enter under `rules`",
+        "commit_domain": "the H2-v4 profile signs the Commit domain over the zero changes_hash (gov5 interop_v4.go); a kind-2 QC, or a kind-3 Commit-domain HighQC, verifies over zero, as the same certificate does by gossip",
         "requests": requests,
         "responses": responses,
         "enter_ranking": ranking_cases,

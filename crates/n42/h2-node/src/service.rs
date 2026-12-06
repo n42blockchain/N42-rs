@@ -1233,6 +1233,15 @@ const TX_FORWARD_QUEUE: usize = 4;
 /// How many gossiped transactions may wait in the loop for the next handoff.
 const INBOUND_TX_CAP: usize = 8000;
 
+// A transaction dropped from the inbound queue at the cap never reached the
+// pool, yet is not taken back out of `gossiped_transactions`: both are filled
+// in arrival order, one entry per hearing, so a dropped transaction has at
+// least `INBOUND_TX_CAP` later hearings behind it and its own entry was
+// evicted from the ring before it was dropped. Taking "one occurrence" out at
+// the drop could only remove a later hearing's entry. Revisit that if the
+// ring ever grows past the queue.
+const _: () = assert!(INBOUND_TX_CAP >= REMEMBERED_TIMESTAMPS * 16);
+
 /// Reports of refused gossiped transactions waiting for the loop, each one
 /// forwarded chunk's worth. The loop drains them every step; a full queue
 /// loses only the unmarking.

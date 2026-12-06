@@ -951,6 +951,10 @@ async fn gossiped_transactions_are_queued_remembered_and_capped() {
     }
     assert_eq!(rig.svc.inbound_transactions.len(), INBOUND_TX_CAP);
     assert!(!rig.svc.inbound_transactions.contains(&txs[0]), "the first transaction was pushed out");
+    assert!(
+        !rig.svc.gossiped_transactions.contains(&keccak256(&txs[0])),
+        "and was forgotten by the ring before that: a drop at the cap needs no unmarking"
+    );
     assert!(rig.svc.gossiped_transactions.len() <= REMEMBERED_TIMESTAMPS * 16);
 }
 

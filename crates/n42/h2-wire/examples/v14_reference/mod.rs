@@ -863,7 +863,10 @@ fn decode_qc_cert(cert: &[u8]) -> Result<H2QuorumCertificate, Refusal> {
 }
 
 /// Kinds 1-2: the genesis QC (kind 1 only), else the aggregate in the kind's
-/// domain.
+/// domain. H2-v4 signs the Commit domain over the zero changes_hash only
+/// (gov5 interop_v4.go), so a kind 2 carrying any other is refused here
+/// (`qc_aggregate`), as on every path that verifies a Commit-domain
+/// certificate (n42-b2's ruling, option A, 2026-12-05).
 fn qc_cert_verifies(
     keys: &[BlsSecretKey],
     kind: u8,
@@ -875,7 +878,8 @@ fn qc_cert_verifies(
     } else if kind == KIND_QC_VOTE {
         verify_qc(keys, q)
     } else {
-        aggregate_ok(
+        changes_hash == B256::ZERO
+            && aggregate_ok(
             keys,
             &qc_message(Domain::Commit(changes_hash), q.view, q.block_hash),
             &q.aggregate_signature,
@@ -893,8 +897,11 @@ fn tc_aggregate_ok(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> bool {
     )
 }
 
+/// A kind-3 HighQC: below the TC and admissible in some domain. On H2-v4 a
+/// non-zero changes_hash is refused (`tc_high_qc`), whatever the HighQC's
+/// domain: see [`qc_cert_verifies`].
 fn tc_high_qc_ok(keys: &[BlsSecretKey], t: &H2TimeoutCertificate, changes_hash: B256) -> bool {
-    t.high_qc.view < t.view && verify_embedded_qc(keys, &t.high_qc, changes_hash)
+    changes_hash == B256::ZERO && t.high_qc.view < t.view && verify_embedded_qc(keys, &t.high_qc, changes_hash)
 }
 
 fn signature_ok(keys: &[BlsSecretKey], r: &Report, nonce: B256) -> Result<(), Refusal> {

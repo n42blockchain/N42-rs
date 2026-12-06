@@ -450,7 +450,7 @@ mod tests {
                 assert!(ids.iter().any(|id| id == err.check()), "{name}: {} not in {ids:?}", err.check());
             }
         }
-        assert!(accepts >= 10, "{accepts} accepts");
+        assert!(accepts >= 9, "{accepts} accepts");
         assert!(decided >= 10, "{decided} refusals decided at decode");
     }
 

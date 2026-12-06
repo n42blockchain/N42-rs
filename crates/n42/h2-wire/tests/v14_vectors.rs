@@ -245,7 +245,7 @@ fn every_view_report_entry_matches_outcome_and_check() {
         refusals += 1;
         sets += usize::from(allowed.len() > 1);
     }
-    assert_eq!((accepts, refusals, sets), (13, 30, 4), "entry counts");
+    assert_eq!((accepts, refusals, sets), (12, 31, 4), "entry counts");
 }
 
 /// Every refuse entry anywhere in the file has a `check`, every id used is
@@ -295,5 +295,5 @@ fn every_check_id_is_in_the_spec_table() {
             _ => {}
         }
     }
-    assert_eq!(refusals, 30, "refuse entries in the file");
+    assert_eq!(refusals, 31, "refuse entries in the file");
 }

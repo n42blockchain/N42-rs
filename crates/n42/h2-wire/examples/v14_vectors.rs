@@ -305,7 +305,9 @@ fn main() {
         tc_ssz(&keys, &tc0_genesis),
     );
 
-    // Kind 2: a CommitQC with a non-zero changes_hash (the Profile-2 case).
+    // Kind 2: a CommitQC with a non-zero changes_hash. H2-v4 signs the
+    // Commit domain over zero only, so it is refused (`qc_aggregate`; n42-b2's
+    // ruling, option A, 2026-12-05).
     let changes = keccak256(b"n42-v14-vector-changes-40");
     let commit40 = encode_h2_qc(&qc_in(
         &keys,
@@ -655,7 +657,7 @@ fn main() {
             "refuse_genesis_qc_v_m_2": report_json(&keys, &genesis_v2, nonce, body_cap),
             "accept_tc_with_genesis_high_qc": report_json(&keys, &tc_genesis_high, nonce, body_cap),
             "refuse_tc_view_0": report_json(&keys, &tc_view_0, nonce, body_cap),
-            "accept_commit_qc_with_changes_hash": report_json(&keys, &accept_commit, nonce, body_cap),
+            "refuse_commit_qc_nonzero_changes_hash_v4": report_json(&keys, &accept_commit, nonce, body_cap),
             "refuse_commit_qc_wrong_changes_hash": report_json(&keys, &wrong_changes, nonce, body_cap),
             "refuse_kind1_nonzero_changes_hash": report_json(&keys, &kind1_nonzero, nonce, body_cap),
             "refuse_unknown_kind": report_json(&keys, &unknown_kind, nonce, body_cap),

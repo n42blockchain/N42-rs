@@ -1289,3 +1289,45 @@ fn profile1_drops_a_self_sponsored_authorization_at_the_ingest() {
     assert_eq!(recovered.len(), 3, "off Profile 1 nothing is dropped");
     assert!(indexed.is_some());
 }
+
+/// A legacy transfer from `key_index`, with a chain id (EIP-155) or
+/// without one (pre-EIP-155).
+fn legacy_tx(key_index: u8, nonce: u64, chain_id: Option<u64>) -> N42PooledTxEnvelope {
+    let tx = alloy_consensus::TxLegacy {
+        chain_id,
+        nonce,
+        gas_price: 10_000_000_000,
+        gas_limit: 21_000,
+        to: TxKind::Call(Address::repeat_byte(0xbb)),
+        value: U256::from(1u64),
+        ..Default::default()
+    };
+    let signature = secp_sign(key_index, tx.signature_hash());
+    N42PooledTxEnvelope::Eth(PooledTransactionVariant::Legacy(tx.into_signed(signature)))
+}
+
+/// Profile 1, round 7 item 7: a legacy transaction without a chain id is
+/// dropped by the ingest before either door, counted apart from the
+/// self-sponsored drops, and its frame is unaligned; an EIP-155 legacy
+/// transaction beside it is kept. Off Profile 1 both are kept.
+#[test]
+fn profile1_drops_a_legacy_transaction_without_chain_id_at_the_ingest() {
+    let _lock = counter_lock();
+    let frame = vec![legacy_tx(33, 0, Some(94)), legacy_tx(34, 0, None), eth_tx(33, 1)];
+    let unprotected = *frame[1].hash();
+
+    n42_tx_types::p1_admission::set_profile1(true);
+    let (legacy_before, own_before) = (load(&STATS.dropped_legacy_no_chain_id), load(&STATS.dropped_self_sponsored));
+    let (recovered, indexed) = recover_frame::<Pool>(3, frame.clone(), Vec::new(), &[], None);
+    let legacy = load(&STATS.dropped_legacy_no_chain_id) - legacy_before;
+    let own = load(&STATS.dropped_self_sponsored) - own_before;
+    n42_tx_types::p1_admission::set_profile1(false);
+    assert_eq!(recovered.len(), 2);
+    assert!(recovered.iter().all(|tx| *tx.hash() != unprotected));
+    assert_eq!((legacy, own), (1, 0));
+    assert!(indexed.is_none(), "a frame that lost one is unaligned");
+
+    let (recovered, indexed) = recover_frame::<Pool>(3, frame, Vec::new(), &[], None);
+    assert_eq!(recovered.len(), 3, "off Profile 1 nothing is dropped");
+    assert!(indexed.is_some());
+}

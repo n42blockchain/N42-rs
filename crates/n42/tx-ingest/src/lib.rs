@@ -1011,6 +1011,7 @@ fn spawn_stats_reporter() {
                     dropped_altsig_disabled = STATS.dropped_altsig_disabled.load(Ordering::Relaxed),
                     dropped_blob_native = STATS.dropped_blob_native.load(Ordering::Relaxed),
                     dropped_self_sponsored = STATS.dropped_self_sponsored.load(Ordering::Relaxed),
+                    dropped_legacy_no_chain_id = STATS.dropped_legacy_no_chain_id.load(Ordering::Relaxed),
                     dropped_altsig_claim = STATS.dropped_altsig_claim.load(Ordering::Relaxed),
                     // Cumulative: frames noted in the queue's frame index,
                     // and frames with a dropped transaction (never whole).
@@ -1709,6 +1710,9 @@ struct IngestStats {
     /// Profile 1: type-4 transactions whose authority list recovers to
     /// their own sender (never includable there).
     dropped_self_sponsored: AtomicU64,
+    /// Profile 1: legacy transactions without a chain id (pre-EIP-155;
+    /// never includable there).
+    dropped_legacy_no_chain_id: AtomicU64,
     /// 0x50 transactions in a claiming frame whose claim was not the sender
     /// their key derives.
     dropped_altsig_claim: AtomicU64,
@@ -1749,6 +1753,7 @@ static STATS: IngestStats = IngestStats {
     dropped_altsig_disabled: AtomicU64::new(0),
     dropped_blob_native: AtomicU64::new(0),
     dropped_self_sponsored: AtomicU64::new(0),
+    dropped_legacy_no_chain_id: AtomicU64::new(0),
     dropped_altsig_claim: AtomicU64::new(0),
     frames_admitted: AtomicU64::new(0),
     frames_unaligned: AtomicU64::new(0),
@@ -2061,24 +2066,46 @@ where
     (recovered, frame)
 }
 
-/// Profile 1: drops a type-4 transaction whose recovered authority list
-/// contains its own sender (`n42_tx_types::p1_admission`), before either
-/// door -- the pool would refuse it, and the direct door
-/// (`N42_TX_INGEST_DIRECT=1`) has no pool to refuse it. A frame that loses
-/// one is unaligned ([`frame_of`]), as for any other drop. Nothing on
-/// another chain, and nothing but a length check for a transaction without
-/// an authorization list.
+/// Profile 1: drops what the pool refuses from the transaction alone
+/// (`n42_tx_types::p1_admission::static_refusal`): a type-4 transaction
+/// whose recovered authority list contains its own sender, and a legacy
+/// transaction without a chain id. Done before either door -- the pool
+/// would refuse them, and the direct door (`N42_TX_INGEST_DIRECT=1`) has no
+/// pool to refuse them. A frame that loses one is unaligned ([`frame_of`]),
+/// as for any other drop. Nothing on another chain, and nothing but a type
+/// and length check for a transaction that is neither.
+///
+/// The state-dependent refusal (a sender with code, round 7 item 8) is not
+/// decided here: the ingest holds no state. Through the pool door the
+/// pool's validator decides it; the direct door skips the pool's
+/// validation by design, and the builder's `sender_code` screen refuses such
+/// a transaction at build time (no hash was handed out for it: the binary
+/// ingest acknowledges counts).
 fn drop_self_sponsored<T: PoolTransaction>(recovered: &mut Vec<T>) {
     if !n42_tx_types::p1_admission::profile1() {
         return;
     }
-    let before = recovered.len();
-    recovered.retain(|tx| !n42_tx_types::p1_admission::self_sponsored(tx, tx.sender()));
-    let dropped = before - recovered.len();
-    if dropped > 0 {
-        let total = STATS.dropped_self_sponsored.fetch_add(dropped as u64, Ordering::Relaxed) + dropped as u64;
-        if drop_warn_allowed() {
-            warn!(target: "n42.tx_ingest", dropped = total, "{}", n42_tx_types::p1_admission::SELF_SPONSORED_AUTHORIZATION);
+    let (mut self_sponsored, mut legacy) = (0u64, 0u64);
+    recovered.retain(|tx| match n42_tx_types::p1_admission::static_refusal(tx, tx.sender()) {
+        None => true,
+        Some(n42_tx_types::p1_admission::LEGACY_WITHOUT_CHAIN_ID) => {
+            legacy += 1;
+            false
+        }
+        Some(_) => {
+            self_sponsored += 1;
+            false
+        }
+    });
+    for (dropped, counter, message) in [
+        (self_sponsored, &STATS.dropped_self_sponsored, n42_tx_types::p1_admission::SELF_SPONSORED_AUTHORIZATION),
+        (legacy, &STATS.dropped_legacy_no_chain_id, n42_tx_types::p1_admission::LEGACY_WITHOUT_CHAIN_ID),
+    ] {
+        if dropped > 0 {
+            let total = counter.fetch_add(dropped, Ordering::Relaxed) + dropped;
+            if drop_warn_allowed() {
+                warn!(target: "n42.tx_ingest", dropped = total, "{}", message);
+            }
         }
     }
 }

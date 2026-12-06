@@ -118,6 +118,8 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 similar-asserts.workspace = true
 tempfile.workspace = true
 blake3.workspace = true
+# `queue_reorg`'s Profile-1 test signs an authorization.
+alloy-signer.workspace = true
 
 [features]
 # TEST ONLY: the fault injectors (`--test-qmdb-mislabel` with

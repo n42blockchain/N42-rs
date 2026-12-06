@@ -104,6 +104,40 @@ pub(crate) mod tests {
         assert_eq!(back[0].nonce(), 1);
         assert_eq!(back[1].nonce(), 2);
     }
+
+    /// Profile 1: the reorg door offers back neither static refusal
+    /// (`n42_tx_types::p1_admission::refused`): not a legacy transaction
+    /// without a chain id (round 7, item 7), not a self-sponsored
+    /// authorization; an EIP-155 legacy transaction comes back. Off
+    /// Profile 1 all three do.
+    #[test]
+    fn profile1_offers_back_no_statically_refused_transaction() {
+        use alloy_signer::SignerSync as _;
+        let legacy = |nonce: u64, chain_id: Option<u64>, seed: u8| {
+            let inner = alloy_consensus::TxLegacy { chain_id, nonce, gas_limit: 21_000, gas_price: 10_000_000_000, to: TxKind::Call(addr(900)), ..Default::default() };
+            n42_tx_types::N42TxEnvelope::from(reth_ethereum_primitives::TransactionSigned::from(Signed::new_unchecked(inner, Signature::test_signature(), B256::repeat_byte(seed))))
+        };
+        let key = alloy_signer_local::PrivateKeySigner::from_bytes(&B256::repeat_byte(0x71)).expect("key");
+        let own = {
+            let auth = alloy_eips::eip7702::Authorization { chain_id: U256::from(1u64), address: addr(55), nonce: 1 };
+            let signature = key.sign_hash_sync(&auth.signature_hash()).expect("signs");
+            let inner = alloy_consensus::TxEip7702 { chain_id: 1, gas_limit: 100_000, to: addr(77), authorization_list: vec![auth.into_signed(signature)], ..Default::default() };
+            n42_tx_types::N42TxEnvelope::from(reth_ethereum_primitives::TransactionSigned::from(Signed::new_unchecked(inner, Signature::test_signature(), B256::repeat_byte(9))))
+        };
+        let (a, b) = (addr(1), key.address());
+        let old = Chain::new(
+            vec![block(10, vec![(a, legacy(0, Some(1), 1)), (a, legacy(1, None, 2)), (b, own)])],
+            Default::default(),
+            Default::default(),
+        );
+        let new: Chain<N42Primitives> = Chain::default();
+        n42_tx_types::p1_admission::set_profile1(true);
+        let back = reverted_transactions(&old, &new);
+        n42_tx_types::p1_admission::set_profile1(false);
+        let got: Vec<(Address, u64)> = back.iter().map(|t| (t.sender(), t.nonce())).collect();
+        assert_eq!(got, vec![(a, 0)], "only the EIP-155 legacy transaction comes back");
+        assert_eq!(reverted_transactions(&old, &new).len(), 3, "off Profile 1 all three do");
+    }
 }
 
 #[cfg(test)]

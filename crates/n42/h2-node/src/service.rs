@@ -2898,11 +2898,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.view_reports.add_member(peer)
     }
 
-    /// `/rpc/view_cert/1` (`docs/spec/VIEW_CERT_V1.md`, Profile 1): serves
-    /// this node's highest entering certificate to members (one reply per
-    /// member per second, also under the E < S silence) and, while stuck in
-    /// a view after its own Timeout, asks the connected members for one
-    /// (R3). Members are the configured fleet's peers, the set's
+    /// `/rpc/view_cert/1` (`docs/spec/VIEW_CERT_V1.md` draft 5, Profile 1):
+    /// serves this node's highest entering certificate to any connected
+    /// peer (one reply per peer per second, `2(n - 1) + 8` in total, also
+    /// under the E < S silence) and, while stuck in a view after its own
+    /// Timeout, asks the connected members plus at most `n` unmapped
+    /// connected peers per step for one (R3). Members (peers mapped to a
+    /// validator) are the configured fleet's peers, the set's
     /// `p2p_peer_id`s and peers a verified vote hello maps to a validator.
     pub fn with_view_certs(mut self, enabled: bool) -> Self {
         if enabled {
@@ -2925,6 +2927,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         &self.view_certs
     }
 
+    /// The validator count of the current view's set (R2's `G`, R3's `n`).
+    fn view_cert_set_size(&self) -> usize {
+        self.engine.epoch_manager().validator_set_for_view(self.engine.current_view()).len() as usize
+    }
+
     /// Sends one `view_cert` request per peer, for the current view.
     fn ask_view_certs(&mut self, peers: Vec<PeerId>) {
         let view = self.engine.current_view();
@@ -2937,14 +2944,16 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// The scheduled `view_cert` ask (R3(b)), when due.
     fn view_cert_round(&mut self) {
         let peers = self.transport.connected_peer_ids();
-        let ask = self.view_certs.due(std::time::Instant::now(), &peers);
+        let n = self.view_cert_set_size();
+        let ask = self.view_certs.due(std::time::Instant::now(), &peers, n);
         self.ask_view_certs(ask);
     }
 
-    /// R3(a): a member came up; asked once if the start view's window is open.
-    fn view_cert_member_up(&mut self, peer: PeerId) {
+    /// R3(a): a peer came up (or became mapped to a member); asked once if
+    /// the start view's window is open.
+    fn view_cert_peer_up(&mut self, peer: PeerId) {
         if self.transport.connected_peer_ids().contains(&peer)
-            && self.view_certs.on_member_up(&peer, std::time::Instant::now())
+            && self.view_certs.on_peer_up(&peer, std::time::Instant::now())
         {
             self.ask_view_certs(vec![peer]);
         }
@@ -4093,7 +4102,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::PeerConnected(peer) => {
                 debug!(target: "n42.h2.node", %peer, "peer connected");
                 self.send_vote_hello(peer);
-                self.view_cert_member_up(peer);
+                self.view_cert_peer_up(peer);
             }
             TransportEvent::PeerDisconnected(peer) => {
                 self.direct_votes.forget_peer(&peer);
@@ -4116,7 +4125,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     // key: a member for V14-1 serving and for view_cert.
                     self.view_reports.add_member(peer);
                     if self.view_certs.add_member(peer) {
-                        self.view_cert_member_up(peer);
+                        self.view_cert_peer_up(peer);
                     }
                 } else {
                     debug!(target: "n42.h2.node", %peer, index, "vote hello did not verify; ignored");
@@ -4150,10 +4159,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                 let _ = self.view_reports.on_reply(&mut self.engine, peer, nonce, reply);
             }
             TransportEvent::ViewCertRequest { peer, view, channel } => {
-                // No reply: the channel drops and the peer sees a no-reply.
-                match self.view_certs.answer(&self.engine, &peer, view, std::time::Instant::now()) {
-                    Ok(reply) => self.transport.respond_view_cert(channel, reply),
-                    Err(why) => debug!(target: "n42.h2.node", %peer, view, ?why, "view_cert request: no reply"),
+                // Any connected peer (R2). A refusal drops the channel (the
+                // peer sees a no-reply); `answer` logs it, rate-limited.
+                if let Ok(reply) = self.view_certs.answer(&self.engine, &peer, view, std::time::Instant::now()) {
+                    self.transport.respond_view_cert(channel, reply);
                 }
             }
             TransportEvent::ViewCertFetched { peer, view, reply } => {
@@ -4540,7 +4549,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     let now = std::time::Instant::now();
                     let deadline = now + self.engine.pacemaker().remaining();
                     let peers = self.transport.connected_peer_ids();
-                    let ask = self.view_certs.on_own_timeout(timeout.view, now, deadline, &peers);
+                    let n = self.view_cert_set_size();
+                    let ask = self.view_certs.on_own_timeout(timeout.view, now, deadline, &peers, n);
                     self.ask_view_certs(ask);
                 }
                 #[cfg(feature = "test-hooks")]

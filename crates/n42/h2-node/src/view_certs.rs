@@ -2,34 +2,43 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `/rpc/view_cert/1` in the node (`docs/spec/VIEW_CERT_V1.md`, the TC-gap
-//! rule): serving this node's highest entering certificate to members, and
-//! asking members for one while stuck in a view.
+//! rule, draft 5): serving this node's highest entering certificate to any
+//! connected peer, and asking peers for one while stuck in a view.
 //!
-//! **Serving (R2).** Members only (the configured fleet's peers, the set's
-//! `p2p_peer_id`s and peers a verified vote hello maps to a validator); a
-//! stranger's request is dropped (no reply). At most one reply per member
-//! per second (`PerPeerReplyLimit`). The E < S silence does not apply. The
-//! answer is [`ConsensusEngine::view_cert_reply`]: the highest-ranked held
+//! **Serving (R2).** Any connected peer, whether or not it is mapped to a
+//! member: the reply is an unsigned certificate that verifies on its own.
+//! At most one reply per transport peer per second and at most
+//! `G = 2(n - 1) + 8` replies per second in total, `n` the size of the set
+//! of the current view ([`ViewCertReplyLimit`]). A refused request is
+//! dropped (no reply) and logged at debug, at most once a second with the
+//! count since. The E < S silence does not apply. The answer is
+//! [`ConsensusEngine::view_cert_reply`]: the highest-ranked held
 //! certificate when it enters above the asked view, else
 //! `RESOURCE_UNAVAILABLE`.
 //!
 //! **Asking (R3).** [`ViewCertSchedule`] decides when: (a) in the start view
-//! once an own Timeout went out, each member once as its connection comes
-//! up; (b) after each own Timeout, every connected member at 1 s, 3 s, 7 s
-//! and then every 8 s while still in the view, bounded by the armed timer.
-//! Any view change cancels every pending ask.
+//! once an own Timeout went out, each peer once as its connection comes
+//! up; (b) after each own Timeout, at 1 s, 3 s, 7 s and then every 8 s
+//! while still in the view, bounded by the armed timer. Each step asks
+//! every connected member (the configured fleet's peers, the set's
+//! `p2p_peer_id`s and peers a verified vote hello maps to a validator) plus
+//! at most `n` connected peers not yet mapped, rotating through them across
+//! steps ([`UnmappedRotation`]). Any view change cancels every pending ask.
 //!
 //! **Receipt (R4).** [`ConsensusEngine::process_view_cert`]: the gossip
-//! verification and processing path. A reply that fails it counts one
-//! misbehaviour of the sender (a per-peer penalty count, as for V14-1: this
-//! build's `GossipSub` runs without peer scoring); one that does not enter
-//! above the view is ignored without penalty.
+//! verification and processing path, whatever the sender. A reply that
+//! fails it counts one misbehaviour of the transport peer that sent it (a
+//! per-peer penalty count, as for V14-1: this build's `GossipSub` runs
+//! without peer scoring; keyed by peer id, so an unmapped peer is counted
+//! too); one that cannot be checked yet or does not enter above the view is
+//! dropped without penalty.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use n42_h2_consensus::protocol::view_cert::{CertAdoption, ViewCertSchedule};
-use n42_h2_consensus::protocol::view_report_limit::PerPeerReplyLimit;
+use n42_h2_consensus::protocol::view_cert::{CertAdoption, UnmappedRotation, ViewCertSchedule};
+use n42_h2_consensus::protocol::view_cert_limit::{view_cert_global_limit, ViewCertRefusal, ViewCertReplyLimit};
+use n42_h2_consensus::protocol::view_report_limit::MAX_TRACKED_PEERS;
 use n42_h2_consensus::ConsensusEngine;
 use n42_h2_net::{PeerId, ViewCertResponse};
 use tracing::{debug, info, warn};
@@ -39,10 +48,19 @@ use tracing::{debug, info, warn};
 pub enum NoReply {
     /// The feature is off (not Profile 1).
     NotServing,
-    /// The asking peer is not known as a member.
-    NotAMember,
-    /// This member was answered within the last second.
-    Limited,
+    /// This peer was answered within the last second.
+    PeerLimit,
+    /// `G` replies went out within the last second.
+    GlobalLimit,
+}
+
+impl From<ViewCertRefusal> for NoReply {
+    fn from(refusal: ViewCertRefusal) -> Self {
+        match refusal {
+            ViewCertRefusal::PeerLimit => Self::PeerLimit,
+            ViewCertRefusal::GlobalLimit => Self::GlobalLimit,
+        }
+    }
 }
 
 /// Counters (tests, diagnostics).
@@ -50,6 +68,8 @@ pub enum NoReply {
 pub struct ViewCertStats {
     /// Requests sent.
     pub asked: u64,
+    /// Requests sent to peers not mapped to a member.
+    pub asked_unmapped: u64,
     /// Replies that took this node out of its view.
     pub entered: u64,
     /// Replies that verified but did not enter above the view.
@@ -60,14 +80,44 @@ pub struct ViewCertStats {
     pub served: u64,
     /// Requests answered `RESOURCE_UNAVAILABLE`.
     pub served_unavailable: u64,
+    /// Requests refused (no reply).
+    pub refused: u64,
+}
+
+/// The least time between two refusal log lines.
+const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(1);
+
+/// Rate-limited logging of refusals: the first refusal of a window is
+/// logged with the count suppressed since the previous line.
+#[derive(Debug, Default)]
+struct RefusalLog {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RefusalLog {
+    fn refused(&mut self, peer: &PeerId, view: u64, why: NoReply, now: Instant) {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < REFUSAL_LOG_EVERY) {
+            self.suppressed += 1;
+            return;
+        }
+        debug!(target: "n42.h2.node", %peer, view, ?why, suppressed = self.suppressed,
+            "view_cert request refused: no reply");
+        self.last = Some(now);
+        self.suppressed = 0;
+    }
 }
 
 /// What the node does with view certificates.
 #[derive(Debug)]
 pub struct ViewCerts {
     enabled: bool,
-    limit: PerPeerReplyLimit<PeerId>,
+    /// Peers mapped to a member (asked every step).
+    members: HashSet<PeerId>,
+    limit: ViewCertReplyLimit<PeerId>,
+    refusals: RefusalLog,
     schedule: ViewCertSchedule<PeerId>,
+    rotation: UnmappedRotation<PeerId>,
     penalties: HashMap<PeerId, u32>,
     stats: ViewCertStats,
 }
@@ -76,8 +126,11 @@ impl Default for ViewCerts {
     fn default() -> Self {
         Self {
             enabled: false,
-            limit: PerPeerReplyLimit::for_members(std::iter::empty()),
+            members: HashSet::new(),
+            limit: ViewCertReplyLimit::default(),
+            refusals: RefusalLog::default(),
             schedule: ViewCertSchedule::new(0),
+            rotation: UnmappedRotation::default(),
             penalties: HashMap::new(),
             stats: ViewCertStats::default(),
         }
@@ -86,11 +139,14 @@ impl Default for ViewCerts {
 
 impl ViewCerts {
     /// Turns the rule on for a node starting in `start_view`; `members` are
-    /// served and asked, more come from [`Self::add_member`].
+    /// the peers mapped to members so far, more come from
+    /// [`Self::add_member`].
     pub fn enable(&mut self, start_view: u64, members: impl IntoIterator<Item = PeerId>) {
         self.enabled = true;
-        self.limit = PerPeerReplyLimit::for_members(members);
+        self.members = members.into_iter().take(MAX_TRACKED_PEERS).collect();
+        self.limit = ViewCertReplyLimit::default();
         self.schedule = ViewCertSchedule::new(start_view);
+        self.rotation = UnmappedRotation::default();
     }
 
     /// Whether the rule is on.
@@ -98,17 +154,21 @@ impl ViewCerts {
         self.enabled
     }
 
-    /// A peer known to be a member. Returns whether it is a member now.
+    /// A peer mapped to a member. Returns whether it is mapped now.
     pub fn add_member(&mut self, peer: PeerId) -> bool {
-        self.limit.add_member(peer)
+        if self.members.len() >= MAX_TRACKED_PEERS && !self.members.contains(&peer) {
+            return false;
+        }
+        self.members.insert(peer);
+        true
     }
 
-    /// Whether `peer` is a member.
+    /// Whether `peer` is mapped to a member.
     pub fn is_member(&self, peer: &PeerId) -> bool {
-        self.limit.is_member(peer)
+        self.members.contains(peer)
     }
 
-    /// Forged replies counted against `peer`.
+    /// Forged replies counted against transport peer `peer`.
     pub fn penalty(&self, peer: &PeerId) -> u32 {
         self.penalties.get(peer).copied().unwrap_or(0)
     }
@@ -118,8 +178,13 @@ impl ViewCerts {
         self.stats
     }
 
+    /// Peers the reply limiter tracks now.
+    pub fn limiter_tracked(&self) -> usize {
+        self.limit.tracked()
+    }
+
     /// R2: the answer to `peer`'s request for `view`, or why there is none
-    /// (the channel is then dropped).
+    /// (the channel is then dropped; the refusal is logged, rate-limited).
     pub fn answer(
         &mut self,
         engine: &ConsensusEngine,
@@ -127,14 +192,16 @@ impl ViewCerts {
         view: u64,
         now: Instant,
     ) -> Result<ViewCertResponse, NoReply> {
-        if !self.enabled {
-            return Err(NoReply::NotServing);
-        }
-        if !self.limit.is_member(peer) {
-            return Err(NoReply::NotAMember);
-        }
-        if !self.limit.admit(peer, now) {
-            return Err(NoReply::Limited);
+        let admitted = if self.enabled {
+            let n = engine.epoch_manager().validator_set_for_view(engine.current_view()).len() as usize;
+            self.limit.admit(peer, now, view_cert_global_limit(n)).map_err(NoReply::from)
+        } else {
+            Err(NoReply::NotServing)
+        };
+        if let Err(why) = admitted {
+            self.stats.refused += 1;
+            self.refusals.refused(peer, view, why, now);
+            return Err(why);
         }
         Ok(match engine.view_cert_reply(view) {
             Some(reply) => {
@@ -148,9 +215,10 @@ impl ViewCerts {
         })
     }
 
-    /// R4: a reply arrived for `view`. Returns the engine's adoption; an
-    /// error is the engine's (a local fault), for the caller to report as
-    /// the gossip paths do.
+    /// R4: a reply arrived for `view` from transport peer `peer` (mapped to
+    /// a member or not). Returns the engine's adoption; an error is the
+    /// engine's (a local fault), for the caller to report as the gossip
+    /// paths do.
     pub fn on_reply(
         &mut self,
         engine: &mut ConsensusEngine,
@@ -174,7 +242,7 @@ impl ViewCerts {
             CertAdoption::Entered => {
                 self.stats.entered += 1;
                 info!(target: "n42.h2.node", %peer, asked = view, now = engine.current_view(),
-                    "view_cert: left the view on a member's certificate");
+                    "view_cert: left the view on a peer's certificate");
             }
             // UnknownSet: cannot be checked yet; dropped, never a penalty.
             CertAdoption::NotAhead | CertAdoption::UnknownSet => {
@@ -185,6 +253,7 @@ impl ViewCerts {
                 let strikes = self.penalties.entry(peer).or_default();
                 *strikes += 1;
                 warn!(target: "n42.h2.node", %peer, view, reason, strikes = *strikes,
+                    mapped = self.members.contains(&peer),
                     "view_cert: reply failed verification: penalised as one gossip Reject");
             }
         }
@@ -207,22 +276,32 @@ impl ViewCerts {
     }
 
     /// An own Timeout for `view` went out, the view's timer armed to
-    /// `deadline`. Returns the members to ask at once (R3(a)).
-    pub fn on_own_timeout(&mut self, view: u64, now: Instant, deadline: Instant, connected: &[PeerId]) -> Vec<PeerId> {
+    /// `deadline`; `n` is the set's size. Returns the peers to ask at once
+    /// (R3(a)).
+    pub fn on_own_timeout(
+        &mut self,
+        view: u64,
+        now: Instant,
+        deadline: Instant,
+        connected: &[PeerId],
+        n: usize,
+    ) -> Vec<PeerId> {
         if !self.enabled {
             return Vec::new();
         }
-        let members = self.members_of(connected);
-        let ask = self.schedule.on_own_timeout(view, now, deadline, &members);
-        self.stats.asked += ask.len() as u64;
+        let offered = self.offer(connected, n);
+        let ask = self.schedule.on_own_timeout(view, now, deadline, &offered);
+        self.record(&ask);
         ask
     }
 
-    /// A member's connection is up (or it became known as one): whether to
-    /// ask it now (R3(a)).
-    pub fn on_member_up(&mut self, peer: &PeerId, now: Instant) -> bool {
-        let ask = self.enabled && self.limit.is_member(peer) && self.schedule.on_member_up(peer, now);
-        self.stats.asked += u64::from(ask);
+    /// A peer's connection is up, or it became mapped to a member: whether
+    /// to ask it now (R3(a): each peer once, mapped or not).
+    pub fn on_peer_up(&mut self, peer: &PeerId, now: Instant) -> bool {
+        let ask = self.enabled && self.schedule.on_member_up(peer, now);
+        if ask {
+            self.record(std::slice::from_ref(peer));
+        }
         ask
     }
 
@@ -231,14 +310,15 @@ impl ViewCerts {
         self.enabled.then(|| self.schedule.next_due()).flatten()
     }
 
-    /// The scheduled ask due at `now`: the connected members to ask.
-    pub fn due(&mut self, now: Instant, connected: &[PeerId]) -> Vec<PeerId> {
+    /// The scheduled ask due at `now`: the connected peers to ask, `n` the
+    /// set's size.
+    pub fn due(&mut self, now: Instant, connected: &[PeerId], n: usize) -> Vec<PeerId> {
         if !self.enabled {
             return Vec::new();
         }
-        let members = self.members_of(connected);
-        let ask = self.schedule.due(now, &members);
-        self.stats.asked += ask.len() as u64;
+        let offered = self.offer(connected, n);
+        let ask = self.schedule.due(now, &offered);
+        self.record(&ask);
         ask
     }
 
@@ -247,50 +327,81 @@ impl ViewCerts {
         self.schedule.view()
     }
 
-    fn members_of(&self, connected: &[PeerId]) -> Vec<PeerId> {
-        connected.iter().filter(|peer| self.limit.is_member(peer)).copied().collect()
+    /// One ask step's peers: every connected member, then at most `n`
+    /// connected unmapped peers in rotation.
+    fn offer(&mut self, connected: &[PeerId], n: usize) -> Vec<PeerId> {
+        let (mut offered, unmapped): (Vec<PeerId>, Vec<PeerId>) =
+            connected.iter().partition(|peer| self.members.contains(*peer));
+        offered.extend(self.rotation.pick(&unmapped, n));
+        offered
+    }
+
+    /// Counts the asks made and moves the rotation past the unmapped ones.
+    fn record(&mut self, ask: &[PeerId]) {
+        let unmapped: Vec<&PeerId> = ask.iter().filter(|peer| !self.members.contains(*peer)).collect();
+        self.stats.asked += ask.len() as u64;
+        self.stats.asked_unmapped += unmapped.len() as u64;
+        self.rotation.asked(unmapped);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn peers(n: usize) -> Vec<PeerId> {
         (0..n).map(|_| PeerId::random()).collect()
     }
 
-    /// Members only; a stranger gets no reply; one reply per member per
-    /// second; off, nobody is answered.
+    /// Test 1 (unit): an empty member map serves a fresh asker (the B /
+    /// Q4 cold start); one reply per peer per second; off, nobody.
     #[test]
-    fn serving_is_members_only_and_rate_limited() {
+    fn an_empty_member_map_serves_a_fresh_asker_once_a_second() {
         let (engine, _rx) = crate::view_certs::tests_support::engine();
-        let members = peers(2);
-        let stranger = PeerId::random();
+        let askers = peers(2);
         let mut off = ViewCerts::default();
         let t0 = Instant::now();
-        assert_eq!(off.answer(&engine, &members[0], 0, t0), Err(NoReply::NotServing));
+        assert_eq!(off.answer(&engine, &askers[0], 0, t0), Err(NoReply::NotServing));
 
         let mut certs = ViewCerts::default();
-        certs.enable(engine.current_view(), members.clone());
-        assert_eq!(certs.answer(&engine, &stranger, 0, t0), Err(NoReply::NotAMember));
+        certs.enable(engine.current_view(), std::iter::empty());
+        assert!(!certs.is_member(&askers[0]));
         // The genesis QC enters view 1: above view 0, so a certificate; at
         // view 5 nothing enters above, so RESOURCE_UNAVAILABLE.
-        assert!(matches!(certs.answer(&engine, &members[0], 0, t0), Ok(ViewCertResponse::Cert(_))));
-        assert_eq!(certs.answer(&engine, &members[0], 0, t0 + Duration::from_millis(999)), Err(NoReply::Limited));
-        assert_eq!(certs.answer(&engine, &members[1], 5, t0), Ok(ViewCertResponse::Unavailable));
-        assert!(matches!(certs.answer(&engine, &members[0], 0, t0 + Duration::from_secs(1)), Ok(ViewCertResponse::Cert(_))));
-        // A member learnt later is served too.
-        assert!(certs.add_member(stranger));
-        assert!(certs.answer(&engine, &stranger, 0, t0).is_ok());
-        assert_eq!((certs.stats().served, certs.stats().served_unavailable), (3, 1));
+        assert!(matches!(certs.answer(&engine, &askers[0], 0, t0), Ok(ViewCertResponse::Cert(_))));
+        assert_eq!(certs.answer(&engine, &askers[0], 0, t0 + Duration::from_millis(999)), Err(NoReply::PeerLimit));
+        assert_eq!(certs.answer(&engine, &askers[1], 5, t0), Ok(ViewCertResponse::Unavailable));
+        assert!(matches!(certs.answer(&engine, &askers[0], 0, t0 + Duration::from_secs(1)), Ok(ViewCertResponse::Cert(_))));
+        let stats = certs.stats();
+        assert_eq!((stats.served, stats.served_unavailable, stats.refused), (2, 1, 1));
     }
 
-    /// R3: only connected members are asked; (a) each once in the start
-    /// view; (b) on the schedule; a view change cancels.
+    /// Test 2 (node): more than G = 14 distinct peers asking a four-member
+    /// node within a second get at most 14 replies; the map stays within G.
     #[test]
-    fn asks_members_on_the_schedule_and_cancels_on_a_view_change() {
+    fn more_than_g_distinct_askers_in_a_second_get_at_most_g_replies() {
+        let (engine, _rx) = crate::view_certs::tests_support::engine();
+        let mut certs = ViewCerts::default();
+        certs.enable(engine.current_view(), std::iter::empty());
+        let t0 = Instant::now();
+        let mut served = 0;
+        let mut global = 0;
+        for (i, peer) in peers(40).iter().enumerate() {
+            match certs.answer(&engine, peer, 0, t0 + Duration::from_millis(i as u64 * 20)) {
+                Ok(_) => served += 1,
+                Err(NoReply::GlobalLimit) => global += 1,
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(view_cert_global_limit(4), 14);
+        assert_eq!((served, global), (14, 26));
+        assert!(certs.limiter_tracked() <= 14);
+    }
+
+    /// R3: connected members and unmapped peers are asked; (a) each once
+    /// in the start view; (b) on the schedule; a view change cancels.
+    #[test]
+    fn asks_peers_on_the_schedule_and_cancels_on_a_view_change() {
         let members = peers(3);
         let stranger = PeerId::random();
         let mut certs = ViewCerts::default();
@@ -298,28 +409,52 @@ mod tests {
         let t0 = Instant::now();
         let deadline = t0 + Duration::from_secs(60);
         let connected = vec![members[0], stranger];
-        // R3(a): the connected member at once, the stranger never.
-        assert_eq!(certs.on_own_timeout(4, t0, deadline, &connected), vec![members[0]]);
-        assert!(certs.on_member_up(&members[1], t0), "a member coming up is asked once");
-        assert!(!certs.on_member_up(&members[1], t0));
-        assert!(!certs.on_member_up(&members[2], t0), "not a member");
+        // R3(a): the connected member and the unmapped peer at once.
+        assert_eq!(certs.on_own_timeout(4, t0, deadline, &connected, 4), vec![members[0], stranger]);
+        assert!(certs.on_peer_up(&members[1], t0), "a member coming up is asked once");
+        assert!(!certs.on_peer_up(&members[1], t0));
+        assert!(certs.on_peer_up(&members[2], t0), "an unmapped peer coming up is asked too");
         // R3(b) at 1 s, then 3 s.
         assert_eq!(certs.next_due(), Some(t0 + Duration::from_secs(1)));
-        assert!(certs.due(t0 + Duration::from_millis(999), &connected).is_empty());
+        assert!(certs.due(t0 + Duration::from_millis(999), &connected, 4).is_empty());
         // Asked at t0 under (a): the 1 s ask waits out the 1.05 s gap.
-        assert!(certs.due(t0 + Duration::from_secs(1), &connected).is_empty());
-        assert_eq!(certs.due(t0 + Duration::from_millis(1_050), &connected), vec![members[0]]);
+        assert!(certs.due(t0 + Duration::from_secs(1), &connected, 4).is_empty());
+        assert_eq!(certs.due(t0 + Duration::from_millis(1_050), &connected, 4), vec![members[0], stranger]);
         assert_eq!(certs.next_due(), Some(t0 + Duration::from_secs(3)));
         // A view change cancels it all.
         certs.on_view(5);
         assert_eq!(certs.next_due(), None);
-        assert!(certs.due(t0 + Duration::from_secs(3), &connected).is_empty());
-        assert!(!certs.on_member_up(&members[1], t0));
-        assert_eq!(certs.stats().asked, 3);
+        assert!(certs.due(t0 + Duration::from_secs(3), &connected, 4).is_empty());
+        assert!(!certs.on_peer_up(&members[1], t0));
+        assert_eq!((certs.stats().asked, certs.stats().asked_unmapped), (6, 3));
         // Off: nothing is ever asked.
         let mut off = ViewCerts::default();
-        assert!(off.on_own_timeout(4, t0, deadline, &connected).is_empty());
+        assert!(off.on_own_timeout(4, t0, deadline, &connected, 4).is_empty());
         assert_eq!(off.next_due(), None);
+    }
+
+    /// Test 4: with more than n unmapped peers, each step asks every member
+    /// and at most n unmapped peers, and successive steps cover them all.
+    #[test]
+    fn each_step_asks_at_most_n_unmapped_peers_rotating_through_all() {
+        let n = 4;
+        let members = peers(2);
+        let unmapped = peers(10);
+        let mut certs = ViewCerts::default();
+        certs.enable(1, members.clone());
+        certs.on_view(9); // not the start view: (b) only
+        let connected: Vec<PeerId> = members.iter().chain(&unmapped).copied().collect();
+        let t0 = Instant::now();
+        assert!(certs.on_own_timeout(9, t0, t0 + Duration::from_secs(60), &connected, n).is_empty());
+        let mut seen = HashSet::new();
+        for at in [1, 3, 7] {
+            let ask = certs.due(t0 + Duration::from_secs(at), &connected, n);
+            assert!(members.iter().all(|m| ask.contains(m)), "every member, every step");
+            let asked: Vec<&PeerId> = ask.iter().filter(|p| unmapped.contains(p)).collect();
+            assert_eq!(asked.len(), n, "at most n unmapped per step");
+            seen.extend(asked.into_iter().copied());
+        }
+        assert_eq!(seen.len(), unmapped.len(), "three steps of four cover all ten");
     }
 
     /// R4: a forged reply counts one misbehaviour of the sender; an
@@ -343,6 +478,32 @@ mod tests {
         assert_eq!(certs.penalty(&peer), 1, "a low reply costs nothing");
         assert!(matches!(certs.on_reply(&mut engine, peer, 0, Err("timeout".into())), Ok(None)));
         assert_eq!(certs.penalty(&peer), 1);
+    }
+
+    /// Test 5: an invalid reply from a peer not mapped to any member
+    /// penalises that transport peer and changes no consensus state; a low
+    /// one from it costs nothing.
+    #[test]
+    fn an_invalid_reply_from_an_unmapped_peer_penalises_it_and_changes_nothing() {
+        let (mut engine, _rx) = crate::view_certs::tests_support::vector_engine(0);
+        let mut certs = ViewCerts::default();
+        certs.enable(engine.current_view(), std::iter::empty());
+        let stranger = PeerId::random();
+        assert!(!certs.is_member(&stranger));
+        let state = |e: &ConsensusEngine| {
+            (e.current_view(), e.locked_qc().view, e.view_cert_reply(0).map(|r| r.encode()))
+        };
+        let before = state(&engine);
+        let view = engine.current_view();
+        let forged = crate::view_certs::tests_support::vector_body("verify_fail_tc_bad_aggregate");
+        let adoption = certs.on_reply(&mut engine, stranger, view, Ok(ViewCertResponse::Cert(forged)));
+        assert!(matches!(adoption, Ok(Some(CertAdoption::Forged(_)))), "{adoption:?}");
+        assert_eq!(certs.penalty(&stranger), 1, "the transport peer is penalised");
+        assert_eq!(state(&engine), before, "no state changed");
+        let low = engine.view_cert_reply(0).expect("genesis").encode();
+        let adoption = certs.on_reply(&mut engine, stranger, view, Ok(ViewCertResponse::Cert(low)));
+        assert!(matches!(adoption, Ok(Some(CertAdoption::NotAhead))), "{adoption:?}");
+        assert_eq!(certs.penalty(&stranger), 1, "a low reply costs nothing");
     }
 }
 
@@ -369,8 +530,8 @@ mod gap_tests {
         let t0 = Instant::now();
         let view = client_engine.current_view();
 
-        assert!(client.on_own_timeout(view, t0, t0 + Duration::from_secs(60), &[]).is_empty());
-        assert!(client.on_member_up(&server_peer, t0 + ms(300)), "R3(a)");
+        assert!(client.on_own_timeout(view, t0, t0 + Duration::from_secs(60), &[], 4).is_empty());
+        assert!(client.on_peer_up(&server_peer, t0 + ms(300)), "R3(a)");
         let lost = server.answer(&server_engine, &client_peer, view, t0 + ms(300)).expect("answered");
         assert_eq!(lost, ViewCertResponse::Unavailable, "the R3(a) ask loses");
         assert!(matches!(client.on_reply(&mut client_engine, server_peer, view, Ok(lost)), Ok(None)));
@@ -382,12 +543,12 @@ mod gap_tests {
         let mut probe = ViewCerts::default();
         probe.enable(0, [client_peer]);
         assert!(probe.answer(&server_engine, &client_peer, view, t0 + ms(300)).is_ok());
-        assert_eq!(probe.answer(&server_engine, &client_peer, view, t0 + ms(1_000)), Err(NoReply::Limited));
+        assert_eq!(probe.answer(&server_engine, &client_peer, view, t0 + ms(1_000)), Err(NoReply::PeerLimit));
 
-        assert!(client.due(t0 + ms(1_000), &[server_peer]).is_empty(), "delayed, not sent into the limit");
+        assert!(client.due(t0 + ms(1_000), &[server_peer], 4).is_empty(), "delayed, not sent into the limit");
         let at = client.next_due().expect("the delayed ask");
         assert_eq!(at, t0 + ms(1_350));
-        assert_eq!(client.due(at, &[server_peer]), vec![server_peer]);
+        assert_eq!(client.due(at, &[server_peer], 4), vec![server_peer]);
         let reply = server.answer(&server_engine, &client_peer, view, at).expect("within the limit");
         assert!(matches!(reply, ViewCertResponse::Cert(_)));
         assert!(matches!(client.on_reply(&mut client_engine, server_peer, view, Ok(reply)), Ok(Some(CertAdoption::Entered))));

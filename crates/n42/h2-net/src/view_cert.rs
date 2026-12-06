@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `/rpc/view_cert/1/ssz_snappy` (`docs/spec/VIEW_CERT_V1.md`, the TC-gap
-//! rule): a validator still in view `v` asks members for a certificate that
+//! rule): a validator still in view `v` asks peers for a certificate that
 //! takes it out of `v`.
 //!
 //! Framing exactly as `/rpc/view_report/1` (the status framing): request
@@ -14,8 +14,8 @@
 //! must equal it. The body is [`n42_h2_wire::view_cert::ViewCertReply`];
 //! whether its certificate counts is the consensus layer's check.
 //!
-//! The transport surfaces every request; whom to answer (members only, one
-//! reply per member per second) is the node's. A dropped channel is a
+//! The transport surfaces every request; whom to answer (any connected
+//! peer, within a per-peer and a global reply limit) is the node's. A dropped channel is a
 //! no-reply, as is a peer that does not speak the protocol (a v1.3 binary).
 
 use std::collections::HashMap;

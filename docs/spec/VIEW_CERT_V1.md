@@ -1,6 +1,7 @@
 # VIEW_CERT_V1: view certificate by direct req/resp (the TC gap)
 
-Cross-client rule, approved by n42-b2 on 2026-12-05 from draft 3 (rs; acked by gov5 and n42-26).
+Cross-client rule, approved by n42-b2 on 2026-12-05 from draft 3 (rs; acked by gov5 and n42-26),
+with draft 4's amendments (R3 ask spacing, R4 drop instead of buffering).
 Byte-exact vectors: `crates/n42/h2-wire/testdata/view_cert_vectors.json`
 (generator `crates/n42/h2-wire/examples/view_cert_vectors.rs`).
 
@@ -86,6 +87,9 @@ Limits:
   most 10 requests per member, well under the server's 1/s/member.
 - When the view advances by any path (a gossiped TC or QC, or a view_cert reply), every pending ask
   is cancelled, including any scheduled retry.
+- A client never sends two requests to the same member less than 1.05 s apart; an ask that would
+  fall earlier is delayed to that spacing, not skipped, and is cancelled with the other pending asks
+  when the view advances.
 
 In normal operation a TC forms within milliseconds of the f + 1-th Timeout, so (b) costs nothing.
 It only spends messages in views that are already lost.
@@ -96,8 +100,8 @@ A certificate received by view_cert is verified exactly like the same certificat
 same domain, the set of its own epoch, quorum, and canonical encoding. It is then processed through
 the same path: highQC and lock update, view advance, and AM38 rules.
 
-- It goes through the same buffering as gossip for a certificate above the current view, including
-  the future-epoch rules.
+- A reply that cannot be verified yet (e.g. its validator set is unknown) is dropped, not buffered;
+  the next ask retries; it is never a penalty.
 - A verified reply may only advance the view and raise highQC and the lock. It never makes the
   asker sign anything beyond what the same certificate received by gossip would make it sign.
 - A reply with `enter(cert) ≤ v` is ignored without penalty: the server may have moved on only to
@@ -135,6 +139,8 @@ replaying old Timeouts. "Serve on a stale Timeout" becomes "serve on request" (R
   (`crates/n42/h2-consensus/src/protocol/view_cert.rs`). A TC goes through `adopt_tc_certificate`
   (shared with the gossip piggyback), a QC through `jump_by_carried_qc` (shared with the gossip QC
   jump, the kind fixing the domain: kind 1 as a PrepareQC, kind 2 as a Decide). A low reply still
-  offers its QC to the lock (AM38 item 1), as a stale gossip message does.
+  offers its QC to the lock (AM38 item 1), as a stale gossip message does. A reply whose set (or
+  whose TC's HighQC's set) is unknown is `UnknownSet`: dropped, no penalty.
 - Node: `n42_h2_node::view_certs`; `h2_validator` enables it on Profile 1. R3(b) restarts on every
-  own Timeout of the view (a repeat included), bounded by the timer that Timeout armed.
+  own Timeout of the view (a repeat included), bounded by the timer that Timeout armed. R3(a) is
+  bound to the view AM42 announces in. The 1.05 s spacing is `VIEW_CERT_MIN_GAP`.

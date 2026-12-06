@@ -106,8 +106,17 @@ pub fn install_prometheus() -> Option<PrometheusHandle> {
     metrics::describe_counter!(METRIC_TC_FORMED_TOTAL, "Timeout certificates this node formed");
     metrics::describe_counter!(METRIC_EQUIVOCATIONS_TOTAL, "Equivocations recorded (E15)");
     metrics::describe_counter!(METRIC_BLOCKS_REFUSED_TOTAL, "Blocks refused, by reason");
+    metrics::describe_counter!(
+        n42_mobileverify::collector::METRIC_RECEIPT_CONFLICTS_TOTAL,
+        "Mobile receipts refused because the device already attested the block with different content"
+    );
     // Present from the first scrape, before anything happened.
-    for name in [METRIC_VIEW_TIMEOUTS_TOTAL, METRIC_TC_FORMED_TOTAL, METRIC_EQUIVOCATIONS_TOTAL] {
+    for name in [
+        METRIC_VIEW_TIMEOUTS_TOTAL,
+        METRIC_TC_FORMED_TOTAL,
+        METRIC_EQUIVOCATIONS_TOTAL,
+        n42_mobileverify::collector::METRIC_RECEIPT_CONFLICTS_TOTAL,
+    ] {
         metrics::counter!(name).increment(0);
     }
     Some(handle)

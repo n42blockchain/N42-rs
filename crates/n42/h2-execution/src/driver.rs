@@ -1299,6 +1299,17 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         self.settlement.persisted_height()
     }
 
+    /// The last block consensus is proven to have committed when the node
+    /// starts: the journal's commit QC block, a bundle's pivot, or genesis on
+    /// a fresh chain. [`Self::new`] takes the start head for it; a start head
+    /// that is only where the execution layer stands (no journal, no pivot)
+    /// is not proven, and the caller sets this to `B256::ZERO` so that head
+    /// is neither reported committed ([`Self::is_committed`]) nor sent as
+    /// legacy safe and finalized (zero is "unchanged").
+    pub fn set_last_committed(&mut self, block: B256) {
+        self.finalized = block;
+    }
+
     /// A node starting on a fresh chain: genesis is the floor of both tags.
     /// A restarted node leaves this out, so its first forkchoices do not
     /// move the tags its execution layer restored back to genesis.

@@ -160,6 +160,8 @@ struct MockState {
     /// ([`MockExecutionLayer::hold_tags`]) and, as an engine does, by every
     /// forkchoice that names a block it has (zero leaves a tag as it is).
     held: crate::settlement::HeldTags,
+    /// How many of the next head reads (`latest_block_number`) fail.
+    failing_head_reads: usize,
 }
 
 /// An [`ExecutionLayer`] that records calls instead of executing.
@@ -232,6 +234,12 @@ impl MockExecutionLayer {
     /// layer restored from disk (or initialised from a snapshot) does.
     pub fn hold_tags(&self, held: crate::settlement::HeldTags) {
         self.state.lock().expect("mock state lock").held = held;
+    }
+
+    /// Fails the next `reads` head reads (`latest_block_number`), as an
+    /// execution layer that is not answering yet does.
+    pub fn fail_head_reads(&self, reads: usize) {
+        self.state.lock().expect("mock state lock").failing_head_reads = reads;
     }
 
     /// The safe and finalized blocks this mock holds now.
@@ -531,7 +539,12 @@ impl ExecutionLayer for MockExecutionLayer {
     }
 
     async fn latest_block_number(&self) -> Result<Option<u64>, ElError> {
-        Ok(Some(self.state.lock().expect("mock state lock").blocks.keys().copied().max().unwrap_or(0)))
+        let mut state = self.state.lock().expect("mock state lock");
+        if state.failing_head_reads > 0 {
+            state.failing_head_reads -= 1;
+            return Err(ElError::new("mock: the head read failed"));
+        }
+        Ok(Some(state.blocks.keys().copied().max().unwrap_or(0)))
     }
 
     async fn block_by_hash(&self, hash: B256) -> Result<Option<ChainBlock>, ElError> {

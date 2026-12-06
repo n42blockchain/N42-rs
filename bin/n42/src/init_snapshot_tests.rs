@@ -1030,7 +1030,7 @@ fn a_bundle_pivot_is_restored_as_safe_and_finalized() {
     save_certified_pivot(&provider_rw, pivot.0).unwrap();
     provider_rw.commit().unwrap();
 
-    let blockchain = BlockchainProvider::new(provider_factory.clone()).unwrap();
+    let blockchain = BlockchainProvider::new(provider_factory).unwrap();
     let state = blockchain.canonical_in_memory_state();
     let safe = state.get_safe_header().map(|h| (h.number, h.hash()));
     let finalized = state.get_finalized_header().map(|h| (h.number, h.hash()));

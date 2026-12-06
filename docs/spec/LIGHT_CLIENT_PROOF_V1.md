@@ -101,7 +101,10 @@ StateEntry := anchor u16 (an index into chain.headers) ‖ kind u8 (1 = account,
 
 ## 5. Phone-signing rules (MOBILEVERIFY v3, "mining v3"). Normative for every SDK.
 
-A phone that signs a receipt for block H (the 72-byte message `hash ‖ number ‖ receiptsRoot`) MUST, in this order:
+A phone that signs a receipt for block H (the 72-byte message `hash 32 ‖ number u64 little-endian ‖ receiptsRoot 32`;
+`timestamp_ms` is not signed. Confirmed in code by gov5 main 537a2b92 `cmd/evmsdk/verification_receipt.go:46` and
+`internal/mobileverify/receipt.go:51`, and by n42-26 main 35b99e77 `crates/n42-mobile/src/receipt.rs:46`. The
+signature DST still differs between clients, an open item of the receipt format) MUST, in this order:
 
 1. **Check finality first.** The packet for H carries a `LightClientProofV1` whose target is **H+1** (a CommitQC
    naming `hash(H+1)`, or a later block plus headers down to H+1), with `changes_hash` zero. The phone runs §4 on it,

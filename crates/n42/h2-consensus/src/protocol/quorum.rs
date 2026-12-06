@@ -96,6 +96,21 @@ impl ConsensusSigningProfile {
         }
     }
 
+    /// The one rule for a changes_hash carried with a Commit-domain
+    /// certificate (n42-b2's ruling, option A, 2026-12-05): gov5's profiles
+    /// sign the Commit domain over zero only, so anything else names a
+    /// domain no certificate on such a chain is signed in, and is refused.
+    /// Every path that verifies a Commit-domain certificate goes through it:
+    /// [`verify_commit_qc_with_profile`] and [`verify_qc_domain_with_profile`]
+    /// (gossip, headers, the Decide envelope), `view_cert/1` and the
+    /// view-report kinds 2 and 3.
+    pub fn check_changes_hash(self, changes_hash: B256) -> ConsensusResult<()> {
+        if self.is_gov5() && changes_hash != B256::ZERO {
+            return Err(ConsensusError::H2V4ValidatorChangesUnsupported);
+        }
+        Ok(())
+    }
+
     /// The domain a Commit QC formed or verified under this profile is in:
     /// H2-v4 signs the zero changes_hash (see [`Self::commit_message`]), the
     /// native profile the given one.
@@ -683,6 +698,7 @@ pub fn verify_commit_qc_with_profile(
     changes_hash: &B256,
     signing_profile: ConsensusSigningProfile,
 ) -> ConsensusResult<()> {
+    signing_profile.check_changes_hash(*changes_hash)?;
     let quorum_size = validator_set.quorum_size();
     let signer_pks = collect_signer_keys(
         &qc.signers,
@@ -739,6 +755,7 @@ pub fn verify_qc_domain_with_profile(
     changes_hash: &B256,
     signing_profile: ConsensusSigningProfile,
 ) -> ConsensusResult<QcDomain> {
+    signing_profile.check_changes_hash(*changes_hash)?;
     let quorum_size = validator_set.quorum_size();
     let signer_pks = collect_signer_keys(
         &qc.signers,
@@ -765,23 +782,6 @@ pub fn verify_qc_domain_with_profile(
                 "aggregated signature verification failed (tried both prepare and commit domains)"
                     .to_string(),
         })
-}
-
-/// v1.4 V14-1: a QC's aggregate over an explicit `message` (a view report's
-/// Commit-domain QC under the changes_hash it carries, which
-/// [`ConsensusSigningProfile::commit_message`] does not take under H2-v4).
-/// The bitmap and quorum checks are the others'.
-pub fn verify_qc_over_with_profile(
-    qc: &QuorumCertificate,
-    validator_set: &ValidatorSet,
-    message: &[u8],
-    signing_profile: ConsensusSigningProfile,
-) -> ConsensusResult<()> {
-    let signer_pks =
-        collect_signer_keys(&qc.signers, validator_set, validator_set.quorum_size(), qc.view, CertKind::QC)?;
-    signing_profile.verify_aggregate(message, &qc.aggregate_signature, &signer_pks).then_some(()).ok_or_else(|| {
-        ConsensusError::InvalidQC { view: qc.view, reason: "aggregated signature verification failed".to_string() }
-    })
 }
 
 /// Verifies a TimeoutCertificate against the validator set.

@@ -30,11 +30,11 @@ use std::time::Duration;
 
 use alloy_primitives::B256;
 use n42_h2_primitives::consensus::{
-    h2_v4_commit_signing_message, h2_v4_vote_signing_message, EntryCertificate, H2V4ChainIdentity, QcDomain,
+    EntryCertificate, H2V4ChainIdentity, QcDomain,
     ViewNumber,
 };
 use n42_h2_primitives::BlsSignature;
-use n42_h2_wire::view_report::{ViewReport, ViewReportCert, ViewReportError};
+use n42_h2_wire::view_report::{ViewReport, ViewReportCert, ViewReportError, CERT_KIND_COMMIT_QC, CERT_KIND_TC};
 
 use super::quorum::ConsensusSigningProfile;
 use super::state_machine::ConsensusEngine;
@@ -174,6 +174,13 @@ pub fn check_view_report(
     let (enter, qc_domain) = match &cert {
         ViewReportCert::VoteQc(wire) | ViewReportCert::CommitQc(wire) => {
             let commit = matches!(cert, ViewReportCert::CommitQc(_));
+            // H2-v4: a kind 2 with a non-zero changes_hash, before any
+            // pairing (the one rule, `check_changes_hash`).
+            if commit {
+                profile.check_changes_hash(report.changes_hash).map_err(|_| {
+                    ViewReportRefusal::Decode(ViewReportError::NonZeroChangesHash(CERT_KIND_COMMIT_QC))
+                })?;
+            }
             if wire.view == 0 {
                 // Only kind 1 may carry view 0, and only the genesis QC.
                 if commit || !wire_bridge::is_genesis_qc(wire) {
@@ -182,19 +189,26 @@ pub fn check_view_report(
             } else {
                 let qc = wire_bridge::qc_to_engine(wire, n, "view report QC")
                     .map_err(|_| ViewReportRefusal::QcAggregate)?;
-                let message = if commit {
-                    h2_v4_commit_signing_message(identity, qc.view, qc.block_hash, report.changes_hash).to_vec()
+                // The verification gossip uses: a PrepareQC's (Vote) or a
+                // Decide's (Commit, which refuses a non-zero changes_hash on
+                // H2-v4: `check_changes_hash`).
+                if commit {
+                    super::quorum::verify_commit_qc_with_profile(&qc, set, &report.changes_hash, profile)
                 } else {
-                    h2_v4_vote_signing_message(identity, qc.view, qc.block_hash).to_vec()
-                };
-                super::quorum::verify_qc_over_with_profile(&qc, set, &message, profile)
-                    .map_err(|_| ViewReportRefusal::QcAggregate)?;
+                    super::quorum::verify_qc_with_profile(&qc, set, profile)
+                }
+                .map_err(|_| ViewReportRefusal::QcAggregate)?;
             }
-            let domain = if commit { QcDomain::Commit(report.changes_hash) } else { QcDomain::Vote };
+            let domain = if commit { profile.commit_domain(report.changes_hash) } else { QcDomain::Vote };
             (wire.view.saturating_add(1), domain)
         }
         ViewReportCert::Tc(wire) => {
             let tc = wire_bridge::tc_to_engine(wire, n).map_err(|_| ViewReportRefusal::TcAggregate)?;
+            // H2-v4: a non-zero changes_hash, whatever the HighQC's domain,
+            // before any pairing (the one rule, `check_changes_hash`).
+            profile
+                .check_changes_hash(report.changes_hash)
+                .map_err(|_| ViewReportRefusal::Decode(ViewReportError::NonZeroChangesHash(CERT_KIND_TC)))?;
             super::quorum::verify_tc_with_profile(&tc, set, profile).map_err(|_| ViewReportRefusal::TcAggregate)?;
             // A TC of view 0 fails here: no HighQC is below view 0.
             if wire.high_qc.view >= wire.view {
@@ -205,18 +219,11 @@ pub fn check_view_report(
             } else if wire.high_qc.view == 0 {
                 return Err(ViewReportRefusal::TcHighQc);
             } else {
-                // An embedded QC: the Vote domain, else the Commit domain
-                // under the carried changes_hash.
-                let high = &tc.high_qc;
-                let vote = h2_v4_vote_signing_message(identity, high.view, high.block_hash);
-                let commit = h2_v4_commit_signing_message(identity, high.view, high.block_hash, report.changes_hash);
-                if super::quorum::verify_qc_over_with_profile(high, set, &vote, profile).is_ok() {
-                    QcDomain::Vote
-                } else if super::quorum::verify_qc_over_with_profile(high, set, &commit, profile).is_ok() {
-                    QcDomain::Commit(report.changes_hash)
-                } else {
-                    return Err(ViewReportRefusal::TcHighQc);
-                }
+                // An embedded QC, verified as gossip verifies a TC's HighQC:
+                // the Vote domain, else the Commit domain under the carried
+                // changes_hash.
+                super::quorum::verify_qc_domain_with_profile(&tc.high_qc, set, &report.changes_hash, profile)
+                    .map_err(|_| ViewReportRefusal::TcHighQc)?
             };
             (vat(wire.view), domain)
         }
@@ -521,8 +528,11 @@ mod tests {
                 }
             }
         }
-        assert!(accepts >= 10 && refusals >= 25, "{accepts} accepts, {refusals} refusals");
-        assert_eq!(kinds.into_iter().collect::<Vec<_>>(), vec![1, 2, 3, 4], "accepts of every kind");
+        assert!(accepts >= 9 && refusals >= 26, "{accepts} accepts, {refusals} refusals");
+        // The one kind-2 accept carried a non-zero changes_hash and became a
+        // refusal under n42-b2's ruling (option A); the view_cert vectors
+        // carry a kind-2 accept over zero.
+        assert_eq!(kinds.into_iter().collect::<Vec<_>>(), vec![1, 3, 4], "accepts of every other kind");
     }
 
     /// Check 2 and 5 are not forged; the rest of the refusals are.

@@ -37,7 +37,7 @@ use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
-use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, ViewNumber};
+use n42_h2_primitives::consensus::{EntryCertificate, ViewNumber};
 use n42_h2_wire::view_cert::ViewCertReply;
 use n42_h2_wire::view_report::ViewReportCert;
 
@@ -130,8 +130,8 @@ impl ConsensusEngine {
                     // The domain the reply names must be one this profile
                     // signs: H2-v4 signs the Commit domain over zero only,
                     // and its gossip check reads no hash from the message.
-                    if self.signing_profile.commit_domain(reply.changes_hash) != QcDomain::Commit(reply.changes_hash) {
-                        return Ok(CertAdoption::Forged("changes_hash: not the profile's Commit domain".into()));
+                    if let Err(err) = self.signing_profile.check_changes_hash(reply.changes_hash) {
+                        return Ok(CertAdoption::Forged(format!("changes_hash: {err}")));
                     }
                     CarriedQc::Commit(reply.changes_hash)
                 } else {
@@ -152,6 +152,9 @@ impl ConsensusEngine {
                     Ok(tc) => tc,
                     Err(err) => return Ok(CertAdoption::Forged(format!("TC: {err}"))),
                 };
+                if let Err(err) = self.signing_profile.check_changes_hash(reply.changes_hash) {
+                    return Ok(CertAdoption::Forged(format!("changes_hash: {err}")));
+                }
                 let adoption = self.adopt_tc_certificate(&tc, Some(reply.changes_hash), "view_cert TC")?;
                 if adoption == CertAdoption::NotAhead {
                     // AM38 item 1: as a stale NewView's TC, its high QC may

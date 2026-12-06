@@ -147,16 +147,24 @@ fn entries_are_journalled_and_restored_with_their_qc_domain() {
 
 /// Under H2-v4 every Commit QC signs the zero changes_hash
 /// (`ConsensusSigningProfile::commit_message`), so its domain is
-/// `Commit(0)` whatever changes_hash the caller had cached: reporting the
-/// cached one as kind 2 would make the report fail at every requester.
+/// `Commit(0)`, and a non-zero changes_hash is refused before any pairing
+/// on every Commit-domain path (`check_changes_hash`, n42-b2's ruling,
+/// option A): reporting one as kind 2 would make the report fail at every
+/// requester.
 #[test]
 fn an_h2_v4_commit_qc_is_in_the_zero_changes_hash_domain() {
     let (e, sks, vs, _rx) = engine(0, true, VoteRules::PROFILE1);
     let cached = B256::repeat_byte(9);
     let commit = commit_qc(&e, &sks, &vs, 7, B256::repeat_byte(0x57), cached);
-    let domain = crate::protocol::quorum::verify_qc_domain_with_profile(&commit, &vs, &cached, e.signing_profile)
+    let domain = crate::protocol::quorum::verify_qc_domain_with_profile(&commit, &vs, &B256::ZERO, e.signing_profile)
         .expect("verifies");
     assert_eq!(domain, QcDomain::Commit(B256::ZERO));
+    for refused in [
+        crate::protocol::quorum::verify_qc_domain_with_profile(&commit, &vs, &cached, e.signing_profile).map(|_| ()),
+        crate::protocol::quorum::verify_commit_qc_with_profile(&commit, &vs, &cached, e.signing_profile),
+    ] {
+        assert!(matches!(refused, Err(crate::ConsensusError::H2V4ValidatorChangesUnsupported)), "{refused:?}");
+    }
     assert_eq!(e.signing_profile.commit_domain(cached), QcDomain::Commit(B256::ZERO));
     let (native, ..) = engine(0, false, VoteRules::TODAY);
     assert_eq!(native.signing_profile.commit_domain(cached), QcDomain::Commit(cached), "the native profile signs it");

@@ -11,7 +11,7 @@
 //! per second (`PerPeerReplyLimit`). The E < S silence does not apply. The
 //! answer is [`ConsensusEngine::view_cert_reply`]: the highest-ranked held
 //! certificate when it enters above the asked view, else
-//! RESOURCE_UNAVAILABLE.
+//! `RESOURCE_UNAVAILABLE`.
 //!
 //! **Asking (R3).** [`ViewCertSchedule`] decides when: (a) in the start view
 //! once an own Timeout went out, each member once as its connection comes
@@ -54,11 +54,11 @@ pub struct ViewCertStats {
     pub entered: u64,
     /// Replies that verified but did not enter above the view.
     pub not_ahead: u64,
-    /// RESOURCE_UNAVAILABLE replies.
+    /// `RESOURCE_UNAVAILABLE` replies.
     pub unavailable: u64,
     /// Requests answered with a certificate.
     pub served: u64,
-    /// Requests answered RESOURCE_UNAVAILABLE.
+    /// Requests answered `RESOURCE_UNAVAILABLE`.
     pub served_unavailable: u64,
 }
 

@@ -2892,7 +2892,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Tracks `peer` as a member for view-report serving (a static mesh
-    /// whose peer ids are known out of band); a member for view_cert too.
+    /// whose peer ids are known out of band); a member for `view_cert` too.
     pub fn add_view_report_member(&mut self, peer: PeerId) -> bool {
         self.view_certs.add_member(peer);
         self.view_reports.add_member(peer)
@@ -2920,12 +2920,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         self
     }
 
-    /// The view_cert state (tests, diagnostics).
+    /// The `view_cert` state (tests, diagnostics).
     pub const fn view_certs(&self) -> &crate::view_certs::ViewCerts {
         &self.view_certs
     }
 
-    /// Sends one view_cert request per peer, for the current view.
+    /// Sends one `view_cert` request per peer, for the current view.
     fn ask_view_certs(&mut self, peers: Vec<PeerId>) {
         let view = self.engine.current_view();
         for peer in peers {
@@ -2934,7 +2934,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
-    /// The scheduled view_cert ask (R3(b)), when due.
+    /// The scheduled `view_cert` ask (R3(b)), when due.
     fn view_cert_round(&mut self) {
         let peers = self.transport.connected_peer_ids();
         let ask = self.view_certs.due(std::time::Instant::now(), &peers);

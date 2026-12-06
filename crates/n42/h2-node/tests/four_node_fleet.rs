@@ -983,7 +983,7 @@ async fn build_gap_node(
 /// fresh: its own Timeout(1) completes TC(1) on 0 and 1, which enter
 /// VAT(1) = 2. Nothing reaches 3: the others' Timeouts(1) went out before it
 /// connected and their repeats are byte-identical, so gossipsub drops them
-/// as duplicates (case B); view 2's NewView goes to its leader, member 2.
+/// as duplicates (case B); view 2's `NewView` goes to its leader, member 2.
 /// Returns how long after the TC entered 2 at member 0 or 1 member 3 left
 /// view 1 (`None`: not within `wait`).
 async fn tc_gap(view_certs: bool, wait: Duration) -> Option<Duration> {

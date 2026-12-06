@@ -1848,7 +1848,7 @@ enum DuplicateTimeout {
 /// The duplicate fallback for a message [`ConsensusService::send_to_validator`]
 /// publishes: this node's own Timeout addressed to `target` goes to `target`;
 /// anything else (a relay, a vote) is left to gossip.
-fn addressed_duplicate_timeout(
+const fn addressed_duplicate_timeout(
     message: &n42_h2_primitives::consensus::ConsensusMessage,
     my_index: u32,
     target: u32,

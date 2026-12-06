@@ -438,11 +438,15 @@ async fn a_peers_timeout_that_came_by_gossip_is_not_published_again() {
 }
 
 #[tokio::test]
-async fn a_relayed_timeout_already_on_the_topic_is_not_fanned_out_to_every_peer() {
-    // Gate 5: a relay of a timeout this node already holds in its gossip
-    // cache must not go to every connected peer directly, or one view change
-    // costs each of n nodes n^2 direct sends. Its own repeated timeout still
-    // does (the test above).
+async fn an_own_timeout_answer_refused_as_a_duplicate_reaches_its_member_directly() {
+    // AM42 item 6: this node's own Timeout addressed to one member (its
+    // answer to that member's stale Timeout) is refused by gossip as a
+    // duplicate within the cache time, so it goes to the member over the
+    // vote protocol. A relay of a peer's timeout still is not fanned out
+    // (gate 5: one view change must not cost each of n nodes n^2 direct
+    // sends); `addressed_duplicate_timeout` leaves a relay to gossip, and a
+    // relay this node saw on the topic is not published again (the test
+    // above).
     let (keys, set) = keys(4);
     let mut a = node_in(&keys, &set, 0, None).await;
     a.svc = a.svc.with_gov5_h2_profile(keys[0].clone());
@@ -466,12 +470,12 @@ async fn a_relayed_timeout_already_on_the_topic_is_not_fanned_out_to_every_peer(
     })
     .await;
     a.svc.send_to_validator(2, timeout, &mut events);
-    let fanned_out = tokio::time::timeout(
-        Duration::from_secs(3),
+    let direct = tokio::time::timeout(
+        Duration::from_secs(10),
         pump(&mut a, &mut late, (false, false), &mut events, |_, late, _| late.seen.contains(&"direct_vote")),
     )
     .await;
-    assert!(fanned_out.is_err(), "a relayed duplicate timeout went to a peer directly");
+    assert!(direct.is_ok(), "the duplicate answer did not reach its member directly");
 }
 
 /// A pool that answers `refuse` with the error `message` and admits

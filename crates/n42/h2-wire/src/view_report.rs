@@ -283,36 +283,55 @@ impl ViewReport {
     /// JC's decode is canonical by construction), kinds 1 and 4 with a zero
     /// changes_hash. Says nothing about its signatures.
     pub fn decode_cert(&self, n: usize) -> Result<ViewReportCert, ViewReportError> {
-        match self.cert_kind {
-            CERT_KIND_VOTE_QC | CERT_KIND_COMMIT_QC => {
-                let qc = decode_h2_qc(&self.cert).map_err(ViewReportError::Cert)?;
-                if encode_h2_qc(&qc).map_err(ViewReportError::Cert)? != self.cert {
-                    return Err(ViewReportError::NonCanonical);
-                }
-                if self.cert_kind == CERT_KIND_VOTE_QC {
-                    if self.changes_hash != B256::ZERO {
-                        return Err(ViewReportError::NonZeroChangesHash(CERT_KIND_VOTE_QC));
-                    }
-                    Ok(ViewReportCert::VoteQc(qc))
-                } else {
-                    Ok(ViewReportCert::CommitQc(qc))
-                }
+        decode_report_cert(self.cert_kind, self.changes_hash, &self.cert, Some(n))
+    }
+}
+
+/// The certificate of `cert_kind` in `cert`: a known kind, decoded strictly
+/// and canonical (a QC or TC re-encoded and byte-compared; a JC's decode is
+/// canonical by construction), kinds 1 and 4 with a zero changes_hash. Kind
+/// 4 is known only with `jc_set`, the set size a JC decodes against; without
+/// it (`/rpc/view_cert/1`, which carries kinds 1-3 only) it is an unknown
+/// kind. Shared by the view-report and view-cert bodies, so both read the
+/// certificate encodings one way. Says nothing about signatures.
+pub(crate) fn decode_report_cert(
+    cert_kind: u8,
+    changes_hash: B256,
+    cert: &[u8],
+    jc_set: Option<usize>,
+) -> Result<ViewReportCert, ViewReportError> {
+    match cert_kind {
+        CERT_KIND_VOTE_QC | CERT_KIND_COMMIT_QC => {
+            let qc = decode_h2_qc(cert).map_err(ViewReportError::Cert)?;
+            if encode_h2_qc(&qc).map_err(ViewReportError::Cert)? != cert {
+                return Err(ViewReportError::NonCanonical);
             }
-            CERT_KIND_TC => {
-                let tc = decode_h2_tc(&self.cert).map_err(ViewReportError::Cert)?;
-                if encode_h2_tc(&tc).map_err(ViewReportError::Cert)? != self.cert {
-                    return Err(ViewReportError::NonCanonical);
+            if cert_kind == CERT_KIND_VOTE_QC {
+                if changes_hash != B256::ZERO {
+                    return Err(ViewReportError::NonZeroChangesHash(CERT_KIND_VOTE_QC));
                 }
-                Ok(ViewReportCert::Tc(tc))
+                Ok(ViewReportCert::VoteQc(qc))
+            } else {
+                Ok(ViewReportCert::CommitQc(qc))
             }
-            CERT_KIND_JC => {
-                if self.changes_hash != B256::ZERO {
-                    return Err(ViewReportError::NonZeroChangesHash(CERT_KIND_JC));
-                }
-                decode_jc(&self.cert, n).map(ViewReportCert::Jc).map_err(ViewReportError::Jc)
-            }
-            other => Err(ViewReportError::UnknownKind(other)),
         }
+        CERT_KIND_TC => {
+            let tc = decode_h2_tc(cert).map_err(ViewReportError::Cert)?;
+            if encode_h2_tc(&tc).map_err(ViewReportError::Cert)? != cert {
+                return Err(ViewReportError::NonCanonical);
+            }
+            Ok(ViewReportCert::Tc(tc))
+        }
+        CERT_KIND_JC => {
+            let Some(n) = jc_set else {
+                return Err(ViewReportError::UnknownKind(CERT_KIND_JC));
+            };
+            if changes_hash != B256::ZERO {
+                return Err(ViewReportError::NonZeroChangesHash(CERT_KIND_JC));
+            }
+            decode_jc(cert, n).map(ViewReportCert::Jc).map_err(ViewReportError::Jc)
+        }
+        other => Err(ViewReportError::UnknownKind(other)),
     }
 }
 

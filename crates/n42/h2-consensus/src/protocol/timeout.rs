@@ -2,6 +2,7 @@ use n42_h2_primitives::consensus::{
     ConsensusMessage, EntryCertificate, JoinCertificate, NewView, TimeoutCertificate, TimeoutMessage,
 };
 
+use alloy_primitives::B256;
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
 use super::state_machine::{ConsensusEngine, EngineOutput};
@@ -247,6 +248,16 @@ impl ConsensusEngine {
         &self,
         qc: &n42_h2_primitives::consensus::QuorumCertificate,
     ) -> ConsensusResult<()> {
+        self.verify_embedded_qc_with(qc, None)
+    }
+
+    /// [`Self::verify_embedded_qc`] with the Commit-domain changes hash the
+    /// sender names (`None`: the local cache, else zero).
+    pub(super) fn verify_embedded_qc_with(
+        &self,
+        qc: &n42_h2_primitives::consensus::QuorumCertificate,
+        changes_hash: Option<B256>,
+    ) -> ConsensusResult<()> {
         if qc.view == 0 {
             if !crate::wire_bridge::is_engine_genesis_qc(qc) {
                 return Err(crate::error::ConsensusError::InvalidQC {
@@ -260,7 +271,7 @@ impl ConsensusEngine {
             // move back to genesis (audit 2026-10 R2-C5).
             return Ok(());
         }
-        self.verify_qc_any_domain_or_known(qc)
+        self.verify_qc_any_domain_or_known_with(qc, changes_hash)
     }
 
     /// AM38 item 1 for a timeout of a past view: its high QC raises the lock
@@ -810,24 +821,47 @@ impl ConsensusEngine {
     /// and one that does not verify is ignored, not an error: the message
     /// carrying it is judged on its own. `Ok(true)` when the node moved.
     pub fn adopt_embedded_tc(&mut self, tc: &TimeoutCertificate) -> ConsensusResult<bool> {
+        Ok(self.adopt_tc_certificate(tc, None, "piggybacked TC")?.entered())
+    }
+
+    /// The one road a TC received outside a NewView takes (gov5's
+    /// `SyncInfo` piggyback, and a `view_cert/1` reply): only a TC that
+    /// would move this node is verified -- against the set for its exact
+    /// view, with its high QC -- then the lock is raised to its high QC, it
+    /// is kept as the highest TC, and the node enters `VAT(tc.view)`,
+    /// journalled with the TC. `changes_hash` is the Commit-domain changes
+    /// hash the sender names for the high QC (a `view_cert/1` kind-3
+    /// reply); `None` reads the local cache, as for a piggyback. A TC that
+    /// cannot move the node is [`CertAdoption::NotAhead`], one whose set is
+    /// unknown [`CertAdoption::UnknownSet`] (a gap in this node's history,
+    /// not the sender's fault), one that does not verify
+    /// [`CertAdoption::Forged`]: the piggyback ignores it, a view-cert
+    /// reply counts it against its sender.
+    pub(super) fn adopt_tc_certificate(
+        &mut self,
+        tc: &TimeoutCertificate,
+        changes_hash: Option<B256>,
+        source: &'static str,
+    ) -> ConsensusResult<super::view_cert::CertAdoption> {
+        use super::view_cert::CertAdoption;
         let current_view = self.round_state.current_view();
         let target_view = self.view_after_tc(tc.view);
         if tc.view == 0 || target_view <= current_view {
-            return Ok(false);
+            return Ok(CertAdoption::NotAhead);
         }
         let Some(tc_set) = self.epoch_manager.known_validator_set_for_view(tc.view) else {
-            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, "piggybacked TC for a view with no known set; ignored");
-            return Ok(false);
+            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, "TC for a view with no known set; ignored");
+            return Ok(CertAdoption::UnknownSet);
         };
         if let Err(err) = super::quorum::verify_tc_with_profile(tc, tc_set, self.signing_profile) {
-            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, %err, "piggybacked TC does not verify; ignored");
-            return Ok(false);
+            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC does not verify; ignored");
+            return Ok(CertAdoption::Forged(format!("TC: {err}")));
         }
-        if let Err(err) = self.verify_embedded_qc(&tc.high_qc) {
-            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, %err, "piggybacked TC's high QC does not verify; ignored");
-            return Ok(false);
+        if let Err(err) = self.verify_embedded_qc_with(&tc.high_qc, changes_hash) {
+            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC's high QC does not verify; ignored");
+            return Ok(CertAdoption::Forged(format!("TC high QC: {err}")));
         }
-        tracing::info!(target: "n42::cl::timeout", current_view, target_view, "piggybacked TC: catching up to the fleet");
+        tracing::info!(target: "n42::cl::timeout", current_view, target_view, source, "TC ahead of this node: catching up to the fleet");
         self.note_certificate_signers(tc.view, &tc.signers);
         self.round_state.update_locked_qc(&tc.high_qc);
         self.note_high_tc(tc);
@@ -836,7 +870,7 @@ impl ConsensusEngine {
         self.advance_to_view_by(target_view, EntryCertificate::Tc(tc.clone()))?;
         let actual_view = self.round_state.current_view();
         self.emit(EngineOutput::ViewChanged { new_view: actual_view })?;
-        Ok(true)
+        Ok(CertAdoption::Entered)
     }
 
     /// Builds a TC from the current timeout_collector and broadcasts NewView.

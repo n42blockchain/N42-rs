@@ -13,6 +13,7 @@ pub mod test_equivocation;
 mod timeout;
 mod vote_batch;
 pub mod vote_floor;
+pub mod view_cert;
 pub mod view_report;
 pub mod view_report_limit;
 pub mod vote_hello;

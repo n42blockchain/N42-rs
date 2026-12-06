@@ -1,0 +1,373 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The TC-gap rule (`docs/spec/VIEW_CERT_V1.md`, `/rpc/view_cert/1`): a
+//! member whose own Timeout(v) completed TC(v) on the others is never sent
+//! that TC, so it pulls the certificate by request/response.
+//!
+//! - **Server** ([`ConsensusEngine::view_cert_reply`], R2): the highest
+//!   certificate this node holds as valid, a QC or a TC, ranked by the view
+//!   it lets the asker enter (`enter`: QC(v) → v + 1, TC(v) → VAT(v)), the
+//!   QC on a tie; returned only when it enters above the asked view, else
+//!   RESOURCE_UNAVAILABLE. Answered even under the E < S silence: the reply
+//!   carries no new signature. Whom to answer (members only, once a second
+//!   each) is the node's.
+//! - **Receipt** ([`ConsensusEngine::process_view_cert`], R4): the
+//!   certificate goes through the functions gossip uses, not a copy: a QC
+//!   through the QC view jump of a future-view message
+//!   (`jump_by_carried_qc`: the Vote domain for kind 1 as a PrepareQC, the
+//!   Commit domain over the carried changes_hash for kind 2 as a Decide),
+//!   a TC through the road of a piggybacked TC (`adopt_tc_certificate`:
+//!   its exact view's set, its high QC, lock, highest TC, `VAT`). Both
+//!   verify only what would move the view, raise the lock and enter the
+//!   view journalled with the certificate; neither signs anything. A reply
+//!   that does not move the view only raises the lock (AM38 item 1, as a
+//!   stale NewView or PrepareQC does) and costs its sender nothing; one
+//!   that fails decoding or verification against a known set is
+//!   [`CertAdoption::Forged`], one misbehaviour of its sender.
+//! - **Asking** ([`ViewCertSchedule`], R3): (a) while still in its start
+//!   view, once AM42 has announced its Timeout there, each member as soon as
+//!   its connection is up, once; (b) after each own Timeout(v), every
+//!   connected member at 1 s, 3 s and 7 s, then every 8 s, while still in
+//!   `v` and before the armed timeout of `v`. Any view advance cancels every
+//!   pending ask.
+
+use std::collections::HashSet;
+use std::hash::Hash;
+use std::time::{Duration, Instant};
+
+use alloy_primitives::B256;
+use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, ViewNumber};
+use n42_h2_wire::view_cert::ViewCertReply;
+use n42_h2_wire::view_report::ViewReportCert;
+
+use super::state_machine::ConsensusEngine;
+use crate::wire_bridge;
+
+/// What a certificate received outside the normal message flow did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertAdoption {
+    /// It verified and the node entered the view it leads to.
+    Entered,
+    /// It cannot move the view (`enter(cert) <= current view`): ignored
+    /// without penalty (its QC may still raise the lock, AM38 item 1).
+    NotAhead,
+    /// No validator set is known for its view: unchecked, not the sender's
+    /// fault.
+    UnknownSet,
+    /// It does not decode canonically, or does not verify against its
+    /// view's known set: one misbehaviour of the sender.
+    Forged(String),
+}
+
+impl CertAdoption {
+    /// Whether the node entered a later view.
+    pub const fn entered(&self) -> bool {
+        matches!(self, Self::Entered)
+    }
+}
+
+/// The signing domain a carried QC is checked in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarriedQc {
+    /// The Vote domain (a PrepareQC; a `view_cert/1` kind 1).
+    Vote,
+    /// The Commit domain over this changes hash (a Decide; a kind 2).
+    Commit(B256),
+    /// Either domain, the Commit one under the cached changes hash (a
+    /// proposal's justify, a Timeout's or NewView's high QC).
+    AnyDomain,
+}
+
+impl ConsensusEngine {
+    /// R2: the reply to a `view_cert/1` request for `view`: the maximal
+    /// QC or TC this node holds (`enter()`, then the view, then the QC) when
+    /// it enters above `view`; `None` is RESOURCE_UNAVAILABLE. A
+    /// certificate whose QC (a TC's HighQC) verifies in no domain cannot be
+    /// sent as a kind and is passed over for the next best. Not silenced by
+    /// E < S, and records nothing.
+    pub fn view_cert_reply(&self, view: ViewNumber) -> Option<ViewCertReply> {
+        let vat = self.vat();
+        let mut held: Vec<EntryCertificate> =
+            self.held_certificates().into_iter().filter(|cert| !matches!(cert, EntryCertificate::Jc(_))).collect();
+        while !held.is_empty() {
+            let index = (0..held.len()).reduce(|best, i| if held[i].ranks_above(&held[best], vat) { i } else { best })?;
+            let best = held.swap_remove(index);
+            if best.enter(vat) <= view {
+                return None;
+            }
+            if let Some((wire, changes_hash)) = self.report_wire_cert(&best)
+                && let Ok(reply) = ViewCertReply::new(&wire, changes_hash)
+            {
+                return Some(reply);
+            }
+            tracing::warn!(target: "n42::cl::view_cert", kind = best.kind_name(), view = best.view(),
+                "a held certificate cannot be sent; answering with the next best");
+        }
+        None
+    }
+
+    /// R4: a `view_cert/1` reply body, through the gossip functions (see
+    /// the module). Returns what it did; an error is a local fault only
+    /// (the journal write of the view entry).
+    pub fn process_view_cert(&mut self, body: &[u8]) -> crate::ConsensusResult<CertAdoption> {
+        let decoded = ViewCertReply::decode(body).and_then(|reply| reply.decode_cert().map(|cert| (reply, cert)));
+        let (reply, cert) = match decoded {
+            Ok(decoded) => decoded,
+            Err(err) => return Ok(CertAdoption::Forged(format!("{}: {err}", err.check()))),
+        };
+        let adoption = match &cert {
+            ViewReportCert::VoteQc(wire) | ViewReportCert::CommitQc(wire) => {
+                let n = self.validator_set_for_view(wire.view).len() as usize;
+                let qc = match wire_bridge::qc_to_engine(wire, n, "view_cert QC") {
+                    Ok(qc) => qc,
+                    Err(err) => return Ok(CertAdoption::Forged(format!("QC: {err}"))),
+                };
+                if qc.view == 0 {
+                    return Ok(CertAdoption::NotAhead);
+                }
+                let carried = if matches!(cert, ViewReportCert::CommitQc(_)) {
+                    // The domain the reply names must be one this profile
+                    // signs: H2-v4 signs the Commit domain over zero only,
+                    // and its gossip check reads no hash from the message.
+                    if self.signing_profile.commit_domain(reply.changes_hash) != QcDomain::Commit(reply.changes_hash) {
+                        return Ok(CertAdoption::Forged("changes_hash: not the profile's Commit domain".into()));
+                    }
+                    CarriedQc::Commit(reply.changes_hash)
+                } else {
+                    CarriedQc::Vote
+                };
+                let adoption = self.jump_by_carried_qc(&qc, carried, qc.view, "view_cert QC")?;
+                self.unauthenticated = None;
+                if adoption == CertAdoption::NotAhead {
+                    // AM38 item 1: a QC that cannot move the view may still
+                    // raise the lock, as a late PrepareQC's does.
+                    self.adopt_qc(&qc);
+                }
+                adoption
+            }
+            ViewReportCert::Tc(wire) => {
+                let n = self.validator_set_for_view(wire.view).len() as usize;
+                let tc = match wire_bridge::tc_to_engine(wire, n) {
+                    Ok(tc) => tc,
+                    Err(err) => return Ok(CertAdoption::Forged(format!("TC: {err}"))),
+                };
+                let adoption = self.adopt_tc_certificate(&tc, Some(reply.changes_hash), "view_cert TC")?;
+                if adoption == CertAdoption::NotAhead {
+                    // AM38 item 1: as a stale NewView's TC, its high QC may
+                    // still raise the lock.
+                    self.adopt_qc(&tc.high_qc);
+                }
+                adoption
+            }
+            ViewReportCert::Jc(_) => CertAdoption::Forged("unknown_kind: cert_kind 4".into()),
+        };
+        Ok(adoption)
+    }
+}
+
+/// When to ask after an own Timeout (R3(b)): 1 s, 3 s, 7 s after it.
+pub const VIEW_CERT_ASK_AT: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(7)];
+/// Then every 8 s while still in the view.
+pub const VIEW_CERT_ASK_EVERY: Duration = Duration::from_secs(8);
+
+/// The offset of scheduled ask `step` from the own Timeout.
+fn ask_offset(step: u32) -> Duration {
+    match VIEW_CERT_ASK_AT.get(step as usize) {
+        Some(at) => *at,
+        None => VIEW_CERT_ASK_AT[2] + VIEW_CERT_ASK_EVERY * (step - 2),
+    }
+}
+
+/// The R3 client schedule. `P` is the transport's peer identity. Pure: the
+/// caller tells it the view, its own Timeouts and members coming up, and
+/// asks it what is due; at most one request per member per scheduled ask
+/// comes out of it.
+#[derive(Debug)]
+pub struct ViewCertSchedule<P> {
+    /// The view the node is in, as last told.
+    view: ViewNumber,
+    /// R3(a): the start view, until the node leaves it.
+    start_view: Option<ViewNumber>,
+    /// R3(a) is open: AM42 announced an own Timeout in the start view.
+    start_open: bool,
+    /// Members asked under R3(a).
+    start_asked: HashSet<P>,
+    /// R3(b): the own Timeout the asks count from.
+    timeout_at: Option<Instant>,
+    /// R3(b): the armed timeout of the view at that Timeout.
+    deadline: Option<Instant>,
+    /// R3(b): scheduled asks made since `timeout_at`.
+    step: u32,
+}
+
+impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
+    /// A schedule for a node starting in `start_view`.
+    pub fn new(start_view: ViewNumber) -> Self {
+        Self {
+            view: start_view,
+            start_view: Some(start_view),
+            start_open: false,
+            start_asked: HashSet::new(),
+            timeout_at: None,
+            deadline: None,
+            step: 0,
+        }
+    }
+
+    /// The node is in `view`. Any change cancels every pending ask (R3) and
+    /// closes R3(a) for good. Returns whether anything was cancelled.
+    pub fn on_view(&mut self, view: ViewNumber) -> bool {
+        if view == self.view {
+            return false;
+        }
+        self.view = view;
+        let pending = self.timeout_at.is_some() || self.start_open;
+        self.timeout_at = None;
+        self.deadline = None;
+        self.step = 0;
+        self.start_view = None;
+        self.start_open = false;
+        self.start_asked.clear();
+        pending
+    }
+
+    /// An own Timeout for `view` went out at `now` (the local timer, the
+    /// AM33(b) f + 1 join, AM42, or a repeat), with the view's timer armed
+    /// to `deadline`. Starts R3(b) over from `now`; in the start view it
+    /// also opens R3(a). Returns the members of `connected` to ask at once
+    /// under R3(a) (each once).
+    pub fn on_own_timeout(&mut self, view: ViewNumber, now: Instant, deadline: Instant, connected: &[P]) -> Vec<P> {
+        self.on_view(view);
+        self.timeout_at = Some(now);
+        self.deadline = Some(deadline);
+        self.step = 0;
+        if self.start_view == Some(view) {
+            self.start_open = true;
+            return connected.iter().filter(|peer| self.start_asked.insert((*peer).clone())).cloned().collect();
+        }
+        Vec::new()
+    }
+
+    /// R3(a): a member's connection came up (or it became known as a
+    /// member). Whether to ask it now: R3(a) is open and it was not asked
+    /// under it yet.
+    pub fn on_member_up(&mut self, peer: &P) -> bool {
+        self.start_open && self.start_view == Some(self.view) && self.start_asked.insert(peer.clone())
+    }
+
+    /// When the next R3(b) ask is due, if one is scheduled.
+    pub fn next_due(&self) -> Option<Instant> {
+        let at = self.timeout_at? + ask_offset(self.step);
+        (at < self.deadline?).then_some(at)
+    }
+
+    /// The R3(b) ask due at `now`, if any: every member in `connected`
+    /// once. Advances to the next scheduled ask.
+    pub fn due(&mut self, now: Instant, connected: &[P]) -> Vec<P> {
+        match self.next_due() {
+            Some(at) if at <= now => {
+                // A late wake-up skips the asks it slept through: one
+                // request per member per ask, never a burst.
+                while self.next_due().is_some_and(|at| at <= now) {
+                    self.step += 1;
+                }
+                connected.to_vec()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The view the schedule is for.
+    pub const fn view(&self) -> ViewNumber {
+        self.view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    /// Every ask over a 60 s armed timeout: 1, 3, 7, 15, 23, 31, 39, 47, 55
+    /// -- nine, at most one per member each, never two within a second.
+    #[test]
+    fn the_r3b_schedule_is_1_3_7_then_every_8_bounded_by_the_armed_timeout() {
+        let mut s = ViewCertSchedule::<u32>::new(1);
+        s.on_view(5);
+        let t0 = Instant::now();
+        assert!(s.on_own_timeout(5, t0, t0 + secs(60), &[1, 2]).is_empty(), "not the start view: no R3(a)");
+        let mut asked_at = Vec::new();
+        let mut now = t0;
+        while now < t0 + secs(70) {
+            let asks = s.due(now, &[1, 2, 3]);
+            if !asks.is_empty() {
+                assert_eq!(asks, vec![1, 2, 3], "one request per member per ask");
+                asked_at.push((now - t0).as_millis() as u64);
+            }
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(asked_at, vec![1_000, 3_000, 7_000, 15_000, 23_000, 31_000, 39_000, 47_000, 55_000]);
+        assert!(asked_at.len() <= 10, "at most ten per member over a 60 s view");
+        assert_eq!(s.next_due(), None, "nothing past the armed timeout");
+    }
+
+    #[test]
+    fn a_short_armed_timeout_bounds_the_asks() {
+        let mut s = ViewCertSchedule::<u32>::new(3);
+        let t0 = Instant::now();
+        s.on_own_timeout(3, t0, t0 + secs(4), &[]);
+        assert!(s.due(t0 + Duration::from_millis(999), &[1]).is_empty(), "not before 1 s");
+        assert_eq!(s.due(t0 + secs(1), &[1]), vec![1]);
+        assert_eq!(s.due(t0 + secs(3), &[1]), vec![1]);
+        assert_eq!(s.next_due(), None, "7 s is past the 4 s timer");
+        // The timer fires and the Timeout repeats: the schedule starts over.
+        let t1 = t0 + secs(4);
+        s.on_own_timeout(3, t1, t1 + secs(8), &[]);
+        assert_eq!(s.next_due(), Some(t1 + secs(1)));
+    }
+
+    #[test]
+    fn a_view_advance_cancels_every_pending_ask() {
+        let mut s = ViewCertSchedule::<u32>::new(7);
+        let t0 = Instant::now();
+        s.on_own_timeout(7, t0, t0 + secs(60), &[1]);
+        assert!(s.next_due().is_some());
+        assert!(s.on_view(8), "a pending ask was cancelled");
+        assert_eq!(s.next_due(), None);
+        assert!(s.due(t0 + secs(1), &[1, 2]).is_empty(), "no retry after the advance");
+        assert!(!s.on_member_up(&5), "R3(a) closed with the start view");
+        assert!(!s.on_view(8), "same view: nothing to cancel");
+    }
+
+    #[test]
+    fn a_late_wake_up_sends_one_ask_not_a_burst() {
+        let mut s = ViewCertSchedule::<u32>::new(2);
+        let t0 = Instant::now();
+        s.on_own_timeout(2, t0, t0 + secs(60), &[]);
+        assert_eq!(s.due(t0 + secs(8), &[1]), vec![1], "1, 3 and 7 s all slept through: one ask");
+        assert_eq!(s.next_due(), Some(t0 + secs(15)));
+    }
+
+    /// R3(a): nothing before AM42's Timeout; then every connected member at
+    /// once and each later member as it comes up, each once, only while
+    /// still in the start view.
+    #[test]
+    fn r3a_asks_each_member_once_as_it_comes_up_after_the_am42_timeout() {
+        let mut s = ViewCertSchedule::<u32>::new(12);
+        assert!(!s.on_member_up(&1), "AM42 has not announced a Timeout yet");
+        let t0 = Instant::now();
+        assert_eq!(s.on_own_timeout(12, t0, t0 + secs(30), &[2, 3]), vec![2, 3]);
+        assert!(s.on_member_up(&1), "a member whose connection comes up later");
+        assert!(!s.on_member_up(&1), "once per member");
+        assert!(!s.on_member_up(&2), "already asked");
+        // A repeat Timeout in the start view asks no one twice under (a).
+        assert!(s.on_own_timeout(12, t0 + secs(30), t0 + secs(60), &[1, 2, 3]).is_empty());
+        s.on_view(13);
+        assert!(!s.on_member_up(&4), "left the start view: (a) is over");
+        assert!(s.on_own_timeout(13, t0, t0 + secs(30), &[4]).is_empty(), "(a) never reopens");
+    }
+}

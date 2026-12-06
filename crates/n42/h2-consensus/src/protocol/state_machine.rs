@@ -9,6 +9,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use super::bounded_fifo::BoundedFifoMap;
+use super::view_cert::CarriedQc;
 use super::pacemaker::Pacemaker;
 use super::quorum::{ConsensusSigningProfile, TimeoutCollector, VoteCollector};
 #[cfg(test)]
@@ -2225,66 +2226,74 @@ impl ConsensusEngine {
         msg: &ConsensusMessage,
         msg_view: ViewNumber,
     ) -> ConsensusResult<bool> {
-        let current_view = self.round_state.current_view();
-
         // Genesis QC (view 0) has no real signatures — skip it.
         let qc = match Self::extract_qc_from_message(msg) {
-            Some(qc) if qc.view > 0 => qc,
+            Some(qc) if qc.view > 0 => qc.clone(),
             _ => return Ok(false),
         };
-
-        // A QC proves a quorum reached qc.view, so the jump target is its
-        // successor (see below). A QC that cannot move the view is refused
-        // before any pairing.
-        if qc.view.saturating_add(1) <= current_view {
-            return Ok(false);
-        }
-        if matches!(msg, ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)) {
-            return Ok(false);
-        }
-
-        // A QC this node already holds as its lock or its last commit was
-        // verified before it got there: it still justifies the jump (the
-        // next leader proposes on exactly that lock, and its proposal may
-        // arrive before the Decide that would move this follower), only the
-        // pairing is skipped. (A memo of verified QCs would never hit: one
-        // that verifies always jumps, and the view early-out above refuses
-        // it after that.)
-        let already_verified =
-            qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc();
-
         // Proposal/Timeout/NewView can carry either a prepare QC or a commit QC as
         // their justify/high QC, so the view-jump path must accept both domains.
         // For Decide we know the exact changes_hash from the message; for others
-        // we fall back to ZERO since the proposal is not yet cached on this
-        // far-behind node (acceptable: the next regular proposal will retry).
+        // we fall back to the cache (else ZERO) since the proposal is not yet
+        // cached on this far-behind node (acceptable: the next regular proposal
+        // will retry).
+        let carried = match msg {
+            ConsensusMessage::Decide(decide) => CarriedQc::Commit(decide.validator_changes_hash),
+            ConsensusMessage::PrepareQC(_) => CarriedQc::Vote,
+            ConsensusMessage::Proposal(_) | ConsensusMessage::Timeout(_) | ConsensusMessage::NewView(_) => {
+                CarriedQc::AnyDomain
+            }
+            ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => return Ok(false),
+        };
+        Ok(self.jump_by_carried_qc(&qc, carried, msg_view, "QC carried for a view jump")?.entered())
+    }
+
+    /// The QC view jump for a QC carried by something that is not itself a
+    /// quorum proof of its view (a future-view message, a `view_cert/1`
+    /// reply): verified in `carried`'s domain against the set authorized
+    /// for its exact view, then [`Self::enter_after_verified_qc`]. A QC
+    /// that cannot move the view is refused before any pairing
+    /// ([`super::view_cert::CertAdoption::NotAhead`]). A QC this node
+    /// already holds as its lock or its last commit was verified before it
+    /// got there: it still justifies the jump, only the pairing is skipped.
+    /// One that does not verify is forged only when the set it names is
+    /// known (an unknown set is a gap in this node's history, not the
+    /// sender's fault): it is recorded as unauthenticated (`what`) for the
+    /// caller to count. `msg_view` is logged only: the target is exactly
+    /// `qc.view + 1`.
+    pub(super) fn jump_by_carried_qc(
+        &mut self,
+        qc: &QuorumCertificate,
+        carried: CarriedQc,
+        msg_view: ViewNumber,
+        what: &'static str,
+    ) -> ConsensusResult<super::view_cert::CertAdoption> {
+        use super::view_cert::CertAdoption;
+        let current_view = self.round_state.current_view();
+        if qc.view == 0 || qc.view.saturating_add(1) <= current_view {
+            return Ok(CertAdoption::NotAhead);
+        }
+
+        let already_verified =
+            qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc();
+
         // Every arm resolves the set authorized for the QC's exact view and
         // refuses the jump when it is unknown, never a guessed set.
         let verify_result = if already_verified {
             Ok(())
         } else {
-            match msg {
-                ConsensusMessage::Decide(decide) => {
-                    self.resolve_qc_validator_set(qc).and_then(|set| {
-                        super::quorum::verify_commit_qc_with_profile(
-                            qc,
-                            set,
-                            &decide.validator_changes_hash,
-                            self.signing_profile,
-                        )
+            match carried {
+                CarriedQc::Commit(changes_hash) => self
+                    .resolve_qc_validator_set(qc)
+                    .and_then(|set| {
+                        super::quorum::verify_commit_qc_with_profile(qc, set, &changes_hash, self.signing_profile)
                     })
-                    .inspect(|()| self.note_qc_domain(qc, self.signing_profile.commit_domain(decide.validator_changes_hash)))
-                }
-                ConsensusMessage::PrepareQC(_) => {
-                    self.resolve_qc_validator_set(qc).and_then(|set| {
-                        super::quorum::verify_qc_with_profile(qc, set, self.signing_profile)
-                    })
-                    .inspect(|()| self.note_qc_domain(qc, QcDomain::Vote))
-                }
-                ConsensusMessage::Proposal(_)
-                | ConsensusMessage::Timeout(_)
-                | ConsensusMessage::NewView(_) => self.verify_qc_any_domain_or_known(qc),
-                ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => return Ok(false),
+                    .inspect(|()| self.note_qc_domain(qc, self.signing_profile.commit_domain(changes_hash))),
+                CarriedQc::Vote => self
+                    .resolve_qc_validator_set(qc)
+                    .and_then(|set| super::quorum::verify_qc_with_profile(qc, set, self.signing_profile))
+                    .inspect(|()| self.note_qc_domain(qc, QcDomain::Vote)),
+                CarriedQc::AnyDomain => self.verify_qc_any_domain_or_known(qc),
             }
         };
         if let Err(error) = verify_result {
@@ -2293,34 +2302,31 @@ impl ConsensusEngine {
                 msg_view,
                 qc_view = qc.view,
                 %error,
+                what,
                 "QC view jump failed: QC does not verify against its view's validator set"
             );
-            // Forged only when the set it names is known: an unknown set is
-            // a gap in this node's history, not the sender's fault.
             if self.resolve_qc_validator_set(qc).is_ok() {
-                self.unauthenticated = Some((qc.view, "QC carried for a view jump"));
+                self.unauthenticated = Some((qc.view, what));
+                return Ok(CertAdoption::Forged(error.to_string()));
             }
-            return Ok(false);
+            return Ok(CertAdoption::UnknownSet);
         }
 
         // A QC proves that a quorum reached qc.view, so its successor is the highest
-        // view justified by this message. The outer msg_view may have only one signer;
+        // view justified by it. The outer msg_view may have only one signer;
         // allowing it to influence the target lets one Byzantine validator drag peers
         // through arbitrary views by attaching a valid historical QC.
         let target_view = qc.view.saturating_add(1);
-        if target_view <= current_view {
-            return Ok(false);
-        }
-
         tracing::info!(target: "n42::cl::engine",
             current_view,
             target_view,
             qc_view = qc.view,
             msg_view,
+            what,
             "QC-based view jump: recovering node catching up to network"
         );
 
-        self.enter_after_verified_qc(qc)
+        Ok(if self.enter_after_verified_qc(qc)? { CertAdoption::Entered } else { CertAdoption::NotAhead })
     }
 
     /// The QC view jump shared by every road that holds a QC this engine
@@ -2621,11 +2627,22 @@ impl ConsensusEngine {
         &self,
         qc: &QuorumCertificate,
     ) -> ConsensusResult<()> {
+        self.verify_qc_any_domain_or_known_with(qc, None)
+    }
+
+    /// [`Self::verify_qc_any_domain_or_known`] with the Commit-domain
+    /// changes hash a sender names for the QC (`None`: the cached one for
+    /// its block, else zero).
+    pub(super) fn verify_qc_any_domain_or_known_with(
+        &self,
+        qc: &QuorumCertificate,
+        changes_hash: Option<B256>,
+    ) -> ConsensusResult<()> {
         if qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc() {
             return Ok(());
         }
 
-        let changes_hash = self.cached_changes_hash(&qc.block_hash);
+        let changes_hash = changes_hash.unwrap_or_else(|| self.cached_changes_hash(&qc.block_hash));
         let domain = super::quorum::verify_qc_domain_with_profile(
             qc,
             self.resolve_qc_validator_set(qc)?,
@@ -8187,3 +8204,7 @@ mod v14_wire_tests;
 #[cfg(test)]
 #[path = "state_machine_p1_base_timeout_tests.rs"]
 mod p1_base_timeout_tests;
+
+#[cfg(test)]
+#[path = "state_machine_view_cert_tests.rs"]
+mod view_cert_tests;

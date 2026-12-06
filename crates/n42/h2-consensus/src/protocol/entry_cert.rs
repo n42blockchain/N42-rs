@@ -56,7 +56,7 @@ pub struct EntryState {
 
 impl ConsensusEngine {
     /// The chain's `ViewAfterTimeout`, as the engine moves on a TC.
-    fn vat(&self) -> impl Fn(ViewNumber) -> ViewNumber + Copy + '_ {
+    pub(super) fn vat(&self) -> impl Fn(ViewNumber) -> ViewNumber + Copy + '_ {
         move |tc_view| self.view_after_tc(tc_view)
     }
 
@@ -208,20 +208,7 @@ impl ConsensusEngine {
         if self.view_report_silenced() {
             return None;
         }
-        let genesis = EntryCertificate::Qc(n42_h2_primitives::consensus::QuorumCertificate::genesis());
-        let mut held: Vec<EntryCertificate> = [
-            self.entry.journalled.clone(),
-            self.entry.reported.clone(),
-            self.high_tc.clone().map(EntryCertificate::Tc),
-            Some(EntryCertificate::Qc(self.round_state.locked_qc().clone())),
-            Some(EntryCertificate::Qc(self.round_state.last_committed_qc().clone())),
-            self.prepare_qc.clone().map(EntryCertificate::Qc),
-            self.previous_prepare_qc.clone().map(EntryCertificate::Qc),
-            Some(genesis),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut held = self.held_certificates();
         while !held.is_empty() {
             let index = held
                 .iter()
@@ -239,6 +226,27 @@ impl ConsensusEngine {
                 "a held certificate embeds a QC of no known domain; reporting the next best");
         }
         None
+    }
+
+    /// Every certificate this node holds as valid: journalled, reported
+    /// before, its highest TC, its lock, its last commit QC, its prepare
+    /// QCs, and the genesis QC. What the view-report and view-cert servers
+    /// choose from.
+    pub(super) fn held_certificates(&self) -> Vec<EntryCertificate> {
+        let genesis = EntryCertificate::Qc(n42_h2_primitives::consensus::QuorumCertificate::genesis());
+        [
+            self.entry.journalled.clone(),
+            self.entry.reported.clone(),
+            self.high_tc.clone().map(EntryCertificate::Tc),
+            Some(EntryCertificate::Qc(self.round_state.locked_qc().clone())),
+            Some(EntryCertificate::Qc(self.round_state.last_committed_qc().clone())),
+            self.prepare_qc.clone().map(EntryCertificate::Qc),
+            self.previous_prepare_qc.clone().map(EntryCertificate::Qc),
+            Some(genesis),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Records the certificate of a reply actually built.

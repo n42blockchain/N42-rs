@@ -288,9 +288,11 @@ pub struct Profile1Config {
     pub validators: Vec<GenesisValidator>,
     /// Views per leader (A15), at least 1.
     pub leader_tenure: u64,
-    /// First view timeout, ms (A16).
+    /// First view timeout, ms (A16), as the genesis has it; the timers
+    /// run on AM45's effective value (`HotStuffGenesisConfig::base_timeout`).
     pub base_timeout_ms: u64,
-    /// Backoff ceiling, ms (A16), at least `base_timeout_ms`.
+    /// Backoff ceiling, ms (A16), at least `base_timeout_ms`, as the genesis
+    /// has it; the timers run on AM45's effective value.
     pub max_timeout_ms: u64,
     /// Minimum pacing after the parent is held, ms (A17).
     pub block_interval_ms: u64,
@@ -1096,8 +1098,9 @@ mod tests {
         assert!(!hotstuff.two_phase_vote_gate, "VoteRules carries the gate on profile 1");
         assert_eq!(hotstuff.vote_rules(), n42_h2_consensus::VoteRules::PROFILE1);
         assert!(hotstuff.interop_v4);
+        // AM45: base 24000 >= 1.5 * 8000 stays; max 96000 < 5 * 24000 rises.
         assert_eq!(hotstuff.base_timeout, 24_000);
-        assert_eq!(hotstuff.max_timeout, 96_000);
+        assert_eq!(hotstuff.max_timeout, 120_000);
         assert_eq!(hotstuff.period, 8);
         assert_eq!(hotstuff.leader_tenure, 1);
         assert_eq!(hotstuff.epoch_length, 10_800);

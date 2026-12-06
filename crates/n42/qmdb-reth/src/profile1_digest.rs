@@ -728,6 +728,65 @@ mod tests {
     /// The full hash this node computes for `genesis-mxa1-am39.json`.
     const MXA1_AM39_GENESIS_HASH: &str = "0xc9fbc5b65a59f60c2f814fd6c2fda63bdef50db70149a9658f2da863bbe3ab01";
 
+    /// The genesis hash of [`chain94_timers_genesis`], pinned with the AM45
+    /// derivation switched off (raw timers): the effective ones must not
+    /// move it.
+    const CHAIN94_TIMERS_GENESIS_HASH: &str = "0x060d7ccd332b781f0e47de89862bb12aeba8d252483b1dfd79ea5748a61d5015";
+
+    /// mxa1-am39 with chain 94's timers (8000, 6000, 30000) and its
+    /// extraData resealed to the digest of that raw config.
+    fn chain94_timers_genesis() -> (std::sync::Arc<reth_chainspec::ChainSpec>, Map<String, Value>) {
+        let path = am39_dir().join("genesis-mxa1-am39.json");
+        let mut json: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        json["config"]["hotstuff"]["baseTimeoutMs"] = serde_json::json!(6_000);
+        json["config"]["hotstuff"]["maxTimeoutMs"] = serde_json::json!(30_000);
+        let config = json["config"].as_object().expect("a config").clone();
+        let (digest, _) = config_digest(&config).expect("a digest");
+        json["extraData"] = Value::String(digest.to_string());
+        let dir = std::env::temp_dir().join(format!("n42-am45-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("genesis-chain94-timers.json");
+        std::fs::write(&file, serde_json::to_vec(&json).expect("json")).expect("write");
+        let spec = parse(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        (spec.unwrap_or_else(|e| panic!("chain-94 timers: {e:#}")), config)
+    }
+
+    /// AM45 item 3: the effective timers live only in the pacemaker's
+    /// fields. The AM39 digest and the genesis hash read the raw genesis
+    /// values, on a chain-94-shaped genesis (where both timers change) and
+    /// on mxa1-am39 (where `max` changes, 96000 -> 120000).
+    #[test]
+    fn am45_effective_timers_leave_the_digest_and_the_genesis_hash() {
+        let (spec, raw) = chain94_timers_genesis();
+        let (digest, _) = config_digest(&raw).expect("a digest");
+        check_genesis_config_digest(&spec.genesis).expect("extraData is the raw config's digest");
+        assert_eq!(genesis_config_digest(&spec.genesis).expect("typed digest").0, digest);
+        assert_eq!(spec.genesis_header().extra_data.as_ref(), digest.as_slice());
+        assert_eq!(spec.genesis_hash().to_string(), CHAIN94_TIMERS_GENESIS_HASH);
+        // A digest over the effective values would be another digest, which
+        // the check above would refuse.
+        let mut effective = raw.clone();
+        effective["hotstuff"]["baseTimeoutMs"] = serde_json::json!(12_000);
+        effective["hotstuff"]["maxTimeoutMs"] = serde_json::json!(60_000);
+        assert_ne!(config_digest(&effective).expect("a digest").0, digest);
+
+        let hotstuff = crate::HotStuffGenesisConfig::from_genesis(&spec.genesis).expect("a hotstuff block");
+        assert_eq!((hotstuff.base_timeout, hotstuff.max_timeout), (12_000, 60_000), "the timers are AM45's");
+        let p1 = hotstuff.profile1().expect("a profile-1 genesis");
+        assert_eq!((p1.block_interval_ms, p1.base_timeout_ms, p1.max_timeout_ms), (8_000, 6_000, 30_000), "genesis values");
+        assert_eq!(
+            hotstuff.profile1_timer_line().as_deref(),
+            Some("profile-1 pacemaker timers: interval_ms=8000 base_ms=6000 max_ms=30000 effective_base_ms=12000 effective_max_ms=60000")
+        );
+
+        let mxa1 = parse(&am39_dir().join("genesis-mxa1-am39.json")).expect("mxa1-am39");
+        let hotstuff = crate::HotStuffGenesisConfig::from_genesis(&mxa1.genesis).expect("a hotstuff block");
+        assert_eq!((hotstuff.base_timeout, hotstuff.max_timeout), (24_000, 120_000));
+        check_genesis_config_digest(&mxa1.genesis).expect("the raw digest");
+        assert_eq!(mxa1.genesis_hash().to_string(), MXA1_AM39_GENESIS_HASH);
+    }
+
     /// gov5's AM39 refused geneses, each refused for the same cause through
     /// the parser (a non-empty extraData) or the strict check (`n42 init`,
     /// `n42 node`) for the empty one. gov5's text is mapped by cause.

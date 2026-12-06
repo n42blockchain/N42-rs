@@ -335,6 +335,14 @@ impl HotStuffGenesisConfig {
         self.profile1.as_ref()
     }
 
+    /// AM45 item 5: the start line naming the genesis and effective
+    /// timers, on a profile-1 chain (`None` elsewhere).
+    pub fn profile1_timer_line(&self) -> Option<String> {
+        self.profile1.as_ref().map(|p1| {
+            n42_h2_consensus::profile1_timer_line(p1.block_interval_ms, p1.base_timeout_ms, p1.max_timeout_ms)
+        })
+    }
+
     /// The vote and execution-write rules the chain runs: profile 1's when
     /// the genesis is a valid profile-1 genesis ([`Self::profile1`]),
     /// today's otherwise. What `h2_validator` hands
@@ -377,6 +385,15 @@ impl HotStuffGenesisConfig {
         if let Some(max) = self.max_timeout_ms {
             self.max_timeout = max;
         }
+        // AM45: the timers run on the effective values, never the raw ones
+        // (the genesis, its AM39 digest and its hash keep those). Every
+        // consumer (view timer, back-off and cap, the first timer after a
+        // restart, the restored timeout count) reads these two fields.
+        (self.base_timeout, self.max_timeout) = n42_h2_consensus::profile1_effective_timeouts_ms(
+            self.base_timeout,
+            self.max_timeout,
+            self.block_interval_ms.unwrap_or(0),
+        );
         // A17: `blockIntervalMs` replaces `period`. Engine API timestamps
         // are whole seconds, so the period the leader stamps from is the
         // interval rounded up to a second.
@@ -450,6 +467,26 @@ mod tests {
         assert_eq!(config.fault_tolerance(), 1);
         // Order is bitmap order and must survive parsing untouched.
         assert_eq!(set[0].address, config.validators[0].address);
+    }
+
+    /// AM45 is Profile 1 only: a non-profile-1 chain whose timers the
+    /// formula would raise (8 s pacing, 1 s / 2 s timers) keeps them.
+    #[test]
+    fn am45_leaves_a_non_profile1_chain_alone() {
+        let mut genesis = N42_DEVNET.genesis.clone();
+        let mut hotstuff: serde_json::Value =
+            genesis.config.extra_fields.get_deserialized(HOTSTUFF_KEY).expect("a hotstuff block").expect("json");
+        hotstuff["period"] = serde_json::json!(8);
+        hotstuff["baseTimeout"] = serde_json::json!(1_000);
+        hotstuff["maxTimeout"] = serde_json::json!(2_000);
+        hotstuff["blockIntervalMs"] = serde_json::json!(8_000);
+        hotstuff["baseTimeoutMs"] = serde_json::json!(1_000);
+        hotstuff["maxTimeoutMs"] = serde_json::json!(2_000);
+        genesis.config.extra_fields.insert(HOTSTUFF_KEY.to_string(), hotstuff);
+        assert!(!reth_chainspec::qmdb::is_profile1(&genesis));
+        let config = HotStuffGenesisConfig::from_genesis(&genesis).expect("a hotstuff block");
+        assert_eq!((config.base_timeout, config.max_timeout, config.period), (1_000, 2_000, 8));
+        assert_eq!(config.profile1_timer_line(), None);
     }
 
     #[test]

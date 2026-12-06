@@ -441,7 +441,10 @@ any block that carries one. Ruling (n42-b2, 2026-12-06):
    the validator's transaction forward and binary ingest, and re-injection after a reorg or unwind. Local
    submission returns JSON-RPC error code -32000 with this message, byte-identical in all three clients:
    `self-sponsored authorization is not includable on Profile 1`.
-   A transaction refused on a gossip path is dropped and not re-broadcast; the peer is not penalised.
+   A transaction arriving on a gossip path is refused at admission on every path; a client SHOULD NOT relay it,
+   and the peer is not penalised. Recorded exception (n42-b2, 2026-12-06): gov5's gossip validator still relays
+   pool-refused transactions; this is an accepted known gap, gov5's open item "gossip relay of pool-refused txs",
+   to be closed for all refusal reasons together.
 2. **Eviction.** Such transactions already in a pool are removed at start-up and when the rule first applies.
    Each client states how (section 14).
 3. **The block rule is unchanged.** `authority_is_sender` still refuses the block; relaxing it would be a fork

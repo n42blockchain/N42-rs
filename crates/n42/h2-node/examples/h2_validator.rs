@@ -77,7 +77,6 @@ use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{JwtSecret, PayloadAttributes};
 use n42_h2_consensus::{ConsensusEngine, EngineOutput, ValidatorInfo, ValidatorSet};
 use n42_h2_el_rpc::{EngineApiClient, HttpTransport};
-use n42_h2_execution::ExecutionDriver;
 use n42_h2_net::{H2V4Transport, TransportConfig};
 use n42_h2_node::{ConsensusStore, H2Service, ServiceEvent};
 use n42_h2_primitives::bls::BlsSecretKey;
@@ -730,7 +729,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // execution layer actually is (the journal's committed block when
         // the execution layer holds it, else its head; a first start from a
         // bundle at the pivot), at genesis only when the execution layer is
-        // at block 0 or its head cannot be read. A validator whose datadir was initialised from a
+        // at block 0; a head that cannot be read aborts the start. A validator whose datadir was initialised from a
         // snapshot bundle (`n42-init-snapshot init --bundle ...
         // --consensus-datadir`) and that has no journal takes the bundle's
         // anchor CommitQC as its lock and enters its view + 1, journalled
@@ -738,22 +737,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // bound to this node's snapshot (its QC or headers reach the
         // execution layer's head). A journal present wins; any failure
         // (unreadable or oversized file, another snapshot's anchor, a QC
-        // that does not verify, no head) is logged and the node starts as
-        // without it. The floor rules above are unchanged.
+        // that does not verify) is logged and the node starts as without
+        // it. The vote floor rules above are unchanged by any of this.
         let start = n42_h2_node::settlement_start::decide_start(
             &el,
             &mut engine,
             recovered_head,
             journal_present,
             datadir.as_deref().map(std::path::Path::new),
-            identity.genesis_hash,
+            n42_h2_node::settlement_start::StartRetry::default(),
         )
         .await?;
         if let Some(hash) = start.checkpoint_not_held {
-            match start.el_head {
-                Some((latest, head)) => println!("execution    : at {latest} ({head:#x}), not at the checkpoint's {hash:#x}; starting from the execution layer"),
-                None => println!("execution    : head unknown, not at the checkpoint's {hash:#x}; starting from genesis"),
-            }
+            let (latest, head) = start.el_head;
+            println!("execution    : at {latest} ({head:#x}), not at the checkpoint's {hash:#x}; starting from the execution layer (not reported committed)");
         }
         if let Some(err) = &start.anchor_read_error {
             eprintln!("cp1 anchor   : NOT READ ({err}); starting without it");
@@ -783,8 +780,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        let start_head = start.head;
-        let mut driver = ExecutionDriver::new(el, start_head);
+        let mut driver = n42_h2_node::settlement_start::start_driver(el, start.start);
         // The execution layer's persistence readings, polled beside the loop
         // on a connection of their own: the unpersisted-block count for the
         // leader's build throttle and the persisted block for the finalized
@@ -811,8 +807,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The floor: genesis on a chain at block 0, the pivot on a first
             // start from a bundle, none otherwise; and never a tag below the
             // safe and finalized blocks the execution layer already holds.
-            let held = n42_h2_node::settlement_start::apply_settlement_start(&mut driver, start.floor).await;
-            match start.floor {
+            let held = n42_h2_node::settlement_start::apply_settlement_start(&mut driver, start.start.floor).await;
+            match start.start.floor {
                 n42_h2_node::settlement_start::SettlementFloor::Pivot { number, hash } => {
                     println!("settlement   : bundle start, safe = finalized = the pivot {number} ({hash:#x}) until a commit passes it");
                 }

@@ -5,20 +5,25 @@
 //! settlement tags (`docs/PHASE_D_DEFERRED_EXECUTION.md` section 17).
 //!
 //! `h2_validator` calls [`decide_start`] once the consensus journal is
-//! restored, builds its driver on [`StartDecision::head`], and calls
+//! restored, builds its driver with [`start_driver`], and calls
 //! [`apply_settlement_start`] under the split tags. The rules:
 //!
+//! - the execution layer's head must be read; a read that keeps failing
+//!   ([`StartRetry`]) aborts the start rather than guessing: genesis is only
+//!   ever the start of an execution layer that reports block 0;
 //! - a journal with a commit QC whose block the execution layer holds starts
-//!   there; any other start starts at the execution layer's head, and at
-//!   genesis only when that head is not known;
+//!   there; any other start starts at the execution layer's head;
 //! - the first start from a CP1 bundle (the anchor seeded the engine, or
 //!   raised its lock) starts at the bundle's pivot and floors both tags
 //!   there, whatever the init stored as the execution layer's tags (an older
 //!   init stored none);
-//! - genesis is the floor only when the execution layer really is at block
-//!   0; any other start (a restart, a snapshot without an anchor, a refused
-//!   anchor) sets no floor and sends zero tags ("unchanged") until a commit
-//!   proves one;
+//! - genesis is the floor only when the execution layer is at block 0; any
+//!   other start (a restart, a snapshot without an anchor, a refused anchor)
+//!   sets no floor and sends zero tags ("unchanged") until a commit proves
+//!   one;
+//! - the driver's last committed block is the last *proven* one (the
+//!   journal's QC block, the pivot, genesis on a fresh chain); a start head
+//!   that is only where the execution layer stands is not reported committed;
 //! - whatever the floor, the safe and finalized blocks the execution layer
 //!   already holds bound every forkchoice: a tag below them goes out as zero.
 //!
@@ -52,42 +57,57 @@ pub enum SettlementFloor {
     None,
 }
 
+/// Where the driver starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartPoint {
+    /// The driver's start head.
+    pub head: B256,
+    /// The last block proven committed at the start (the driver's committed
+    /// marker); `B256::ZERO` when none is (a start at the execution layer's
+    /// head with no journal and no pivot).
+    pub last_committed: B256,
+    /// The settlement floor.
+    pub floor: SettlementFloor,
+}
+
 /// The pure start rule (see the module docs).
 ///
 /// `recovered_head` is the journal's last committed block, already checked
 /// to be held by the execution layer (`None` when the journal has no commit
 /// QC or the execution layer lacks its block); `el_head` is the execution
-/// layer's head as `(number, hash)`, `None` when it could not be read;
-/// `bundle_pivot` is the pivot of a first start from a bundle (set only when
-/// the anchor seeded the engine or raised its lock, which happens only
-/// without a journal). Returns the driver's start head and the floor.
+/// layer's head as `(number, hash)`; `bundle_pivot` is the pivot of a first
+/// start from a bundle (set only when the anchor seeded the engine or raised
+/// its lock, which happens only without a journal).
 pub fn settlement_start(
     recovered_head: Option<B256>,
     journal_present: bool,
-    el_head: Option<(u64, B256)>,
+    el_head: (u64, B256),
     bundle_pivot: Option<(u64, B256)>,
-    genesis: B256,
-) -> (B256, SettlementFloor) {
+) -> StartPoint {
     if let Some((number, hash)) = bundle_pivot.filter(|_| !journal_present) {
-        return (hash, SettlementFloor::Pivot { number, hash });
+        return StartPoint { head: hash, last_committed: hash, floor: SettlementFloor::Pivot { number, hash } };
     }
-    let head = recovered_head.or_else(|| el_head.map(|(_, hash)| hash)).unwrap_or(genesis);
-    let floor = match el_head {
-        Some((0, hash)) if head == hash => SettlementFloor::Genesis,
-        _ => SettlementFloor::None,
-    };
-    (head, floor)
+    let fresh_chain = el_head.0 == 0;
+    match recovered_head {
+        Some(head) => StartPoint {
+            head,
+            last_committed: head,
+            floor: if fresh_chain && head == el_head.1 { SettlementFloor::Genesis } else { SettlementFloor::None },
+        },
+        None if fresh_chain => {
+            StartPoint { head: el_head.1, last_committed: el_head.1, floor: SettlementFloor::Genesis }
+        }
+        None => StartPoint { head: el_head.1, last_committed: B256::ZERO, floor: SettlementFloor::None },
+    }
 }
 
 /// What [`decide_start`] found, for the driver and for the start-up log.
 #[derive(Debug)]
 pub struct StartDecision {
-    /// The driver's start head.
-    pub head: B256,
-    /// The settlement floor.
-    pub floor: SettlementFloor,
-    /// The execution layer's head, when it could be read.
-    pub el_head: Option<(u64, B256)>,
+    /// Where the driver starts.
+    pub start: StartPoint,
+    /// The execution layer's head.
+    pub el_head: (u64, B256),
     /// The journal's committed block, when the execution layer does not hold
     /// it (the start falls back to the execution layer's head).
     pub checkpoint_not_held: Option<B256>,
@@ -99,48 +119,89 @@ pub struct StartDecision {
     pub seed: Option<AnchorSeed>,
 }
 
-/// The execution layer's head as `(number, hash)`; `None` (logged) when it
-/// cannot be read.
-pub async fn read_el_head<E: ExecutionLayer>(el: &E) -> Option<(u64, B256)> {
-    match el.latest_block_number().await {
-        Ok(Some(number)) => match el.block_by_number(number).await {
-            Ok(Some(block)) => Some((number, block.header.hash_slow())),
-            Ok(None) => None,
-            Err(err) => {
-                warn!(target: "n42.h2.node", %err, "the execution layer's head block could not be read");
-                None
+/// How often [`decide_start`] asks the execution layer before giving up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartRetry {
+    /// Attempts in all.
+    pub attempts: u32,
+    /// The wait after a failed attempt.
+    pub delay: std::time::Duration,
+}
+
+impl Default for StartRetry {
+    /// Five attempts two seconds apart.
+    fn default() -> Self {
+        Self { attempts: 5, delay: std::time::Duration::from_secs(2) }
+    }
+}
+
+impl StartRetry {
+    async fn run<T, F, Fut>(self, what: &str, mut read: F) -> Result<T, ElError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, ElError>>,
+    {
+        let attempts = self.attempts.max(1);
+        let mut attempt = 1;
+        loop {
+            match read().await {
+                Ok(value) => return Ok(value),
+                Err(err) if attempt >= attempts => {
+                    return Err(ElError::new(format!("{what}: no answer after {attempts} attempts, the last: {err}")));
+                }
+                Err(err) => {
+                    warn!(target: "n42.h2.node", %err, attempt, attempts, "{what}; asking again");
+                    attempt += 1;
+                    tokio::time::sleep(self.delay).await;
+                }
             }
-        },
-        Ok(None) => None,
-        Err(err) => {
-            warn!(target: "n42.h2.node", %err, "the execution layer's head could not be read");
-            None
         }
     }
+}
+
+/// The execution layer's head as `(number, hash)`, one attempt: an execution
+/// layer that reports no head, or does not serve its head block, is an error.
+pub async fn read_el_head<E: ExecutionLayer>(el: &E) -> Result<(u64, B256), ElError> {
+    let number = el
+        .latest_block_number()
+        .await?
+        .ok_or_else(|| ElError::new("the execution layer reports no head"))?;
+    let block = el
+        .block_by_number(number)
+        .await?
+        .ok_or_else(|| ElError::new(format!("the execution layer does not serve its head block {number}")))?;
+    Ok((number, block.header.hash_slow()))
 }
 
 /// The start of a validator whose consensus journal is restored into
 /// `engine`: reads the execution layer's head, checks the journal's
 /// committed block `checkpoint` against it, seeds the engine from the CP1
 /// anchor in `datadir` when there is no journal, and applies
-/// [`settlement_start`]. An execution layer error while checking the
-/// checkpoint is returned; every other failure is logged and the start goes
-/// on without what failed.
+/// [`settlement_start`]. The execution layer is asked as `retry` says; an
+/// answer that does not come aborts the start (an error), since a guess
+/// (genesis) on an execution layer far ahead would refuse the anchor and
+/// start the driver and its tags from block 0. Anchor failures are logged
+/// and the start goes on without the anchor.
 pub async fn decide_start<E: ExecutionLayer>(
     el: &E,
     engine: &mut ConsensusEngine,
     checkpoint: Option<B256>,
     journal_present: bool,
     datadir: Option<&Path>,
-    genesis: B256,
+    retry: StartRetry,
 ) -> Result<StartDecision, ElError> {
-    let el_head = read_el_head(el).await;
+    let el_head = retry.run("the execution layer's head could not be read", || read_el_head(el)).await?;
     // The driver starts where the execution layer actually is: the
     // checkpoint's last committed block may be one this node committed on
     // the fleet's certificates while behind, without ever importing it.
     let (recovered_head, checkpoint_not_held) = match checkpoint {
-        Some(hash) if el.block_by_hash(hash).await?.is_some() => (Some(hash), None),
-        Some(hash) => (None, Some(hash)),
+        Some(hash) => {
+            let held = retry
+                .run("the journal's committed block could not be looked up", || el.block_by_hash(hash))
+                .await?
+                .is_some();
+            if held { (Some(hash), None) } else { (None, Some(hash)) }
+        }
         None => (None, None),
     };
     let mut anchor_present = false;
@@ -159,15 +220,30 @@ pub async fn decide_start<E: ExecutionLayer>(
         anchor_present = anchor.is_some();
         // The anchor is bound to this node's snapshot: the execution layer's
         // head, which the bundle's headers check is the pivot.
-        let snapshot_head = if anchor_present && !journal_present { el_head } else { None };
+        let snapshot_head = (anchor_present && !journal_present).then_some(el_head);
         let outcome = seed_from_anchor(engine, anchor.as_deref(), journal_present, snapshot_head);
         if matches!(outcome, AnchorSeed::Seeded { .. } | AnchorSeed::LockedNotEntered { .. }) {
             bundle_pivot = snapshot_head;
         }
         seed = Some(outcome);
     }
-    let (head, floor) = settlement_start(recovered_head, journal_present, el_head, bundle_pivot, genesis);
-    Ok(StartDecision { head, floor, el_head, checkpoint_not_held, anchor_present, anchor_read_error, seed })
+    let start = settlement_start(recovered_head, journal_present, el_head, bundle_pivot);
+    Ok(StartDecision {
+        start,
+        el_head,
+        checkpoint_not_held,
+        anchor_present,
+        anchor_read_error,
+        seed,
+    })
+}
+
+/// The execution driver at `start`: its head the start head, its committed
+/// marker the last proven block ([`StartPoint::last_committed`]).
+pub fn start_driver<E: ExecutionLayer>(el: E, start: StartPoint) -> ExecutionDriver<E> {
+    let mut driver = ExecutionDriver::new(el, start.head);
+    driver.set_last_committed(start.last_committed);
+    driver
 }
 
 /// Sets the driver's settlement floor from `floor` and bounds its tags by

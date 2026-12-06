@@ -463,8 +463,8 @@ async fn a_bundle_start_through_the_start_path_never_sends_a_tag_below_the_pivot
 }
 
 async fn bundle_start_through_the_start_path(init_stored_tags: bool) {
-    use crate::settlement_start::{apply_settlement_start, decide_start, SettlementFloor};
-    use n42_h2_execution::{ElCall, ExecutionDriver, HeldTags, MockExecutionLayer, PersistedHeight, SettlementTags, Tag};
+    use crate::settlement_start::{apply_settlement_start, decide_start, start_driver, SettlementFloor};
+    use n42_h2_execution::{ElCall, HeldTags, MockExecutionLayer, PersistedHeight, SettlementTags, Tag};
 
     const P: u64 = 162;
     let dir = tempfile::tempdir().expect("datadir");
@@ -494,17 +494,18 @@ async fn bundle_start_through_the_start_path(init_stored_tags: bool) {
         el.hold_tags(HeldTags { safe: Some(pivot_tag), finalized: Some(pivot_tag) });
     }
 
-    let decision = decide_start(&el, &mut e, None, journal_present, Some(dir.path()), ID.genesis_hash).await.expect("start");
+    let decision = decide_start(&el, &mut e, None, journal_present, Some(dir.path()), fast_retry()).await.expect("start");
     assert_eq!(decision.seed, Some(AnchorSeed::Seeded { qc_view: V, view: V + 1 }));
-    assert_eq!(decision.el_head, Some((P, pivot)));
-    assert_eq!((decision.head, decision.floor), (pivot, SettlementFloor::Pivot { number: P, hash: pivot }));
+    assert_eq!(decision.el_head, (P, pivot));
+    assert_eq!((decision.start.head, decision.start.floor), (pivot, SettlementFloor::Pivot { number: P, hash: pivot }));
 
-    let mut driver = ExecutionDriver::new(el.clone(), decision.head);
+    let mut driver = start_driver(el.clone(), decision.start);
+    assert!(driver.is_committed(&pivot), "the pivot is proven committed");
     driver.set_commit_fcu_async(false);
     driver.set_settlement_tags(SettlementTags::Split);
     driver.set_deferred_execution_time(Some(0));
     driver.set_persisted_height(Arc::new(|| PersistedHeight::Known(P)));
-    let held = apply_settlement_start(&mut driver, decision.floor).await;
+    let held = apply_settlement_start(&mut driver, decision.start.floor).await;
     assert_eq!(held.safe.is_some(), init_stored_tags);
     assert_eq!((driver.safe_tag(), driver.finalized_tag()), (Some(pivot_tag), Some(pivot_tag)));
 
@@ -558,4 +559,107 @@ async fn bundle_start_through_the_start_path(init_stored_tags: bool) {
     assert_eq!(last, (P + 5, P), "safe follows the commits; finalized waits for persistence");
     let held = el.held_tags();
     assert!(held.safe.is_some_and(|t| t.number >= P) && held.finalized.is_some_and(|t| t.number >= P), "{held:?}");
+}
+
+fn fast_retry() -> crate::settlement_start::StartRetry {
+    crate::settlement_start::StartRetry { attempts: 5, delay: std::time::Duration::from_millis(1) }
+}
+
+/// A fresh engine on a fresh consensus store in `dir`, as `h2_validator`
+/// builds it.
+fn fresh_engine(dir: &std::path::Path) -> (ConsensusEngine, Vec<BlsSecretKey>, ValidatorSet, mpsc::Receiver<EngineOutput>) {
+    let store = crate::ConsensusStore::open(dir).expect("store");
+    assert!(store.load().expect("load").is_none());
+    let (keys, set) = keys();
+    let (tx, rx) = mpsc::channel(1024);
+    let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
+    let mut e =
+        ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log);
+    e.enable_h2_v4_signing(ID);
+    (e, keys, set, rx)
+}
+
+/// An execution layer holding the chain `low..=top` of `salt`'s headers.
+fn el_holding(low: u64, top: u64, salt: u8) -> n42_h2_execution::MockExecutionLayer {
+    let el = n42_h2_execution::MockExecutionLayer::new();
+    for (_, rlp) in chain(low, top, salt) {
+        let header: N42Header = alloy_rlp::Decodable::decode(&mut rlp.as_ref()).expect("header");
+        el.hold_block(n42_h2_execution::ChainBlock { header, transactions: Vec::new(), withdrawals: None });
+    }
+    el
+}
+
+/// The journal's committed block is not on the execution layer and the
+/// execution layer's head cannot be read: the start aborts after its
+/// attempts rather than starting at genesis.
+#[tokio::test]
+async fn an_unreadable_head_aborts_the_start_instead_of_starting_at_genesis() {
+    let dir = tempfile::tempdir().expect("datadir");
+    let (mut e, _, _, _rx) = fresh_engine(dir.path());
+    let el = el_holding(1, 40, 1);
+    el.fail_head_reads(usize::MAX);
+    let err = crate::settlement_start::decide_start(&el, &mut e, Some(B256::repeat_byte(0x99)), true, None, fast_retry())
+        .await
+        .expect_err("no head, no start");
+    assert!(err.to_string().contains("after 5 attempts"), "{err}");
+    // The same without a journal or an anchor.
+    let err = crate::settlement_start::decide_start(&el, &mut e, None, false, Some(dir.path()), fast_retry())
+        .await
+        .expect_err("no head, no start");
+    assert!(err.to_string().contains("head could not be read"), "{err}");
+}
+
+/// A head read that fails twice and then answers: the start goes on at the
+/// execution layer's head; with no journal and no pivot, nothing proves
+/// that head committed, so the driver does not report it committed.
+#[tokio::test]
+async fn a_transient_head_error_retries_and_an_unproven_head_is_not_committed() {
+    let dir = tempfile::tempdir().expect("datadir");
+    let (mut e, _, _, _rx) = fresh_engine(dir.path());
+    let el = el_holding(1, 40, 1);
+    let head = chain(1, 40, 1)[0].0;
+    el.fail_head_reads(2);
+    let decision = crate::settlement_start::decide_start(&el, &mut e, Some(B256::repeat_byte(0x99)), true, None, fast_retry())
+        .await
+        .expect("a start after two failures");
+    assert_eq!(decision.el_head, (40, head));
+    assert_eq!(decision.checkpoint_not_held, Some(B256::repeat_byte(0x99)));
+    assert_eq!(decision.start.head, head);
+    assert_eq!(decision.start.last_committed, B256::ZERO);
+    let driver = crate::settlement_start::start_driver(el.clone(), decision.start);
+    assert_eq!(driver.head(), head);
+    assert!(!driver.is_committed(&head), "the execution layer's head is not proven committed");
+
+    // No journal, no anchor, the execution layer ahead: the same.
+    let decision = crate::settlement_start::decide_start(&el, &mut e, None, false, Some(dir.path()), fast_retry())
+        .await
+        .expect("a start");
+    assert_eq!((decision.start.head, decision.start.floor), (head, crate::settlement_start::SettlementFloor::None));
+    let driver = crate::settlement_start::start_driver(el, decision.start);
+    assert!(!driver.is_committed(&head), "the execution layer's head is not proven committed");
+}
+
+/// A first start from a bundle whose head read fails twice: it retries,
+/// binds the anchor to the head it then reads, and seeds.
+#[tokio::test]
+async fn a_bundle_start_with_a_transient_head_error_still_seeds() {
+    const P: u64 = 162;
+    let dir = tempfile::tempdir().expect("datadir");
+    let (mut e, keys, set, _rx) = fresh_engine(dir.path());
+    let (payload, (_, pivot)) = anchor_of(&e, &keys, &set, P, 1);
+    std::fs::write(dir.path().join(ANCHOR_QC_FILE), &payload).expect("anchor");
+    let el = el_holding(anchor_low(P), P, 1);
+    el.fail_head_reads(2);
+    let decision = crate::settlement_start::decide_start(&el, &mut e, None, false, Some(dir.path()), fast_retry())
+        .await
+        .expect("a start after two failures");
+    assert_eq!(decision.seed, Some(AnchorSeed::Seeded { qc_view: V, view: V + 1 }));
+    assert_eq!(
+        decision.start,
+        crate::settlement_start::StartPoint {
+            head: pivot,
+            last_committed: pivot,
+            floor: crate::settlement_start::SettlementFloor::Pivot { number: P, hash: pivot },
+        },
+    );
 }

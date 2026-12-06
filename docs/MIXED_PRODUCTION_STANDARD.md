@@ -1590,10 +1590,17 @@ Rule:
    (e5f2115c).
    A re-broadcast must actually reach peers. Over gossipsub a repeat is byte-identical, so the sender's own
    publish cache and every peer's seen-cache drop it (gov5's seen-TTL is 30 s; n42-rs logs "already published"
-   for about 120 s), which turns plain re-publishing into a no-op. The v4 envelope has no unsigned field and its
+   for 30 s, its duplicate cache `SEEN_MESSAGES_TTL`), which turns plain re-publishing into a no-op. The v4 envelope has no unsigned field and its
    decoding is canonical, so no client can vary the bytes without a wire change, and no direct consensus channel
    is shared by all three (`/n42/vote/1` is n42-rs only, and not standard, line 398). The re-broadcast goes over
    the AM42 transport below (`/rpc/consensus_msg/1/ssz_snappy`).
+   Known gap (n42-b2's ruling of 2026-12-06, option A): until that transport exists, byte-identical Timeout re-sends
+   are held back by the gossip duplicate caches (n42-rs 30 s; gov5 about 36-96 s; n42-26 about 72 s), so a late
+   joiner that has to collect the others' Timeouts can wait up to about 96 s for the TC. This costs liveness only,
+   never safety. The AM42 transport (`/rpc/consensus_msg/1`) is the FIRST item of normal development after the
+   cutover, in all three clients. The duplicate-cache TTLs are not shortened in this pin. (n42-rs alone also sends a
+   Timeout refused as a gossip duplicate directly over its `/n42/vote/1`, to every connected peer for its own
+   re-sends and to the asking member for an item-6 answer; that is not standard.)
 
 3. **Vote on a standing proposal.** A node that reaches a view whose proposal it missed, or could not validate at the
    time (its parent was still being imported), validates it as soon as the parent is available. It votes on that

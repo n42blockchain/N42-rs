@@ -484,6 +484,10 @@ admission refusals, with the same paths, gossip handling and recorded exception 
    delegation for its sender lands in a block, then the transaction is gone and `eth_getTransactionByHash` no
    longer reports it pending.
 9. **The block rules are unchanged** (`chain_id`, `sender_code`).
+10. **Which refusal texts are normative.** Only the three Profile-1 admission strings of items 1, 7 and 8 are
+    normative and byte-exact. Every other pool refusal text (gapped nonce, in-flight limit, fee, size and the like)
+    is client-specific and MUST NOT be parsed; only its error code and outcome (refused, no hash) must match
+    (n42-b2 ruling, 2026-12-06).
 
 Vectors (round 7, added to the same file by rs): `refuse_legacy_without_chain_id` (raw transaction, expected
 error) and `refuse_sender_with_delegation` (a parent-state account with a delegation designator, the raw

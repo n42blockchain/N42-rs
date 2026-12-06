@@ -38,5 +38,6 @@ The AM33 vector is unaffected.
 Written by `gen_rebroadcast.py` (`python3 -I gen_rebroadcast.py`). Chain 94 (12000 / 60000 effective) at n = 4 and
 n = 7, for a view entered with count `c = 0..10`: the view timer `timeout(c)`, the Timeout send times while the view
 has no TC (`timeout(c) + k * base_eff`, k = 0..5), `c` after the first timeout, and the next view's timer after a TC
-(`timeout(c + 1)`). `restart` gives the send offsets after a restart into the stalled view (0, then every base_eff).
+(`timeout(c + 1)`). `restart` gives the first timer after a restart (base_eff, AM33 (a)) and the send offsets from the first send after a
+restart into the stalled view (0, then every base_eff); that first send is at once when AM42 item 1 announces.
 `backoffPacedSendTimesMs` is the superseded behaviour (re-sends paced by `timeout(c + 1)`), for contrast only.

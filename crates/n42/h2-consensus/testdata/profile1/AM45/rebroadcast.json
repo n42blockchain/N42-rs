@@ -6,7 +6,7 @@
     "A view entered with count c times out at timeout(c) after entry; the first Timeout goes out then and c becomes c + 1.",
     "While the view has no TC or QC, the member re-sends its Timeout every base_eff after its first send, whatever c is.",
     "A TC for the view enters the next view at once; that view's timer is timeout(c + 1).",
-    "After a restart into the stalled view the member re-sends at once, then every base_eff.",
+    "After a restart into the stalled view the first send is at once (AM42 item 1) or at base_eff (AM33 (a)); then every base_eff from that send.",
     "backoffPacedSendTimesMs is the superseded behaviour (re-sends paced by timeout(c + 1)), for contrast only."
   ],
   "chain": {
@@ -515,7 +515,8 @@
     }
   ],
   "restart": {
-    "timeoutSendOffsetsMs": [
+    "firstTimerAfterRestartMs": 12000,
+    "timeoutSendOffsetsFromFirstSendMs": [
       0,
       12000,
       24000,

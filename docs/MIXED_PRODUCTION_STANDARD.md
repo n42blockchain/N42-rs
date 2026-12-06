@@ -1581,11 +1581,12 @@ Rule:
    governs only the timer of the NEXT views: the count `c` still grows by one at the view's first timeout and by
    nothing at a re-send, and the view entered on the TC is timed `timeout(c)` with that `c`. A TC or a QC for the
    view (any certificate that moves the member out of it) stops the re-sends. A member that restarts into a stalled
-   view it has already timed out re-sends at once (item 1) and then every `base_eff` from that send. Back-off delays
+   view sends its Timeout first either at once (item 1's announce) or when its first timer after the restart,
+   `base_eff` (AM33 (a)), expires, and from that first send re-sends every `base_eff`. Back-off delays
    giving up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
    Vector: `crates/n42/h2-consensus/testdata/profile1/AM45/rebroadcast.json` (written by `gen_rebroadcast.py`
    beside it; chain 94 at n = 4 and 7, `c = 0..10` on entry: send times `timeout(c) + k * base_eff`, the next
-   view's timer `timeout(c + 1)`, the restart offsets). gov5: `internal/consensus/hotstuff/timeout.go` `rearmBase`
+   view's timer `timeout(c + 1)`, the restart offsets from the first send). gov5: `internal/consensus/hotstuff/timeout.go` `rearmBase`
    (e5f2115c).
    A re-broadcast must actually reach peers. Over gossipsub a repeat is byte-identical, so the sender's own
    publish cache and every peer's seen-cache drop it (gov5's seen-TTL is 30 s; n42-rs logs "already published"

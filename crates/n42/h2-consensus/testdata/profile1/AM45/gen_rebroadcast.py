@@ -12,8 +12,9 @@ A member enters a view at t = 0 with count c (AM33: c as it stands on entry).
   timeout(c) + k * base_eff, k = 1, 2, ...  The back-off schedule does not pace the re-sends.
 - When a TC for the view forms (at any time T after the first send), the next view is entered at T and its timer
   is armed for timeout(c + 1): the back-off governs only the next views.
-- A member that restarts into the stalled view (its Timeout already sent, no TC) sends it again at once and then
-  every base_eff: offsets 0, base_eff, 2 base_eff, ... from the restart.
+- A member that restarts into the stalled view (no TC) sends its Timeout first either at once (an AM42 item 1
+  announce) or when its first timer after the restart, base_eff (AM33 (a)), expires; from that first send it re-sends
+  every base_eff: offsets 0, base_eff, 2 base_eff, ... from the first send after the restart.
 
 Writes rebroadcast.json next to this file.
 """
@@ -62,13 +63,14 @@ def main():
             "A view entered with count c times out at timeout(c) after entry; the first Timeout goes out then and c becomes c + 1.",
             "While the view has no TC or QC, the member re-sends its Timeout every base_eff after its first send, whatever c is.",
             "A TC for the view enters the next view at once; that view's timer is timeout(c + 1).",
-            "After a restart into the stalled view the member re-sends at once, then every base_eff.",
+            "After a restart into the stalled view the first send is at once (AM42 item 1) or at base_eff (AM33 (a)); then every base_eff from that send.",
             "backoffPacedSendTimesMs is the superseded behaviour (re-sends paced by timeout(c + 1)), for contrast only.",
         ],
         "chain": {"blockIntervalMs": INTERVAL, "baseTimeoutMs": BASE, "maxTimeoutMs": MAX,
                   "effectiveBaseMs": base_eff, "effectiveMaxMs": max_eff},
         "fleets": fleets,
-        "restart": {"timeoutSendOffsetsMs": [k * base_eff for k in range(SENDS)]},
+        "restart": {"firstTimerAfterRestartMs": base_eff,
+                    "timeoutSendOffsetsFromFirstSendMs": [k * base_eff for k in range(SENDS)]},
     }
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rebroadcast.json")
     with open(out, "w", encoding="utf-8", newline="\n") as f:

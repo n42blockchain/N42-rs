@@ -27,7 +27,7 @@
       "rotateOnTimeoutActive": true,
       "rotateOnTimeoutFromView": 0,
       "baseTimeoutMs": 24000,
-      "maxTimeoutMs": 96000
+      "maxTimeoutMs": 120000
     }
   ],
   "leaderSchedule": [

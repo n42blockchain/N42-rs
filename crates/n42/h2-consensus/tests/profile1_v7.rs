@@ -24,8 +24,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-/// SHA-256 of `leader_schedule.json` as gov5 published it.
-const SCHEDULE_SHA256: &str = "a08180b1fc9625c0b6cd6128b775e40dcdf04a900b9ba3bf45aa9210340fd445";
+/// SHA-256 of `leader_schedule.json` as gov5 published it (regenerated on
+/// gov5 `fix/p1-timer-floor` e5f2115c for AM45's effective timers).
+const SCHEDULE_SHA256: &str = "74b20675866c3a2697b7518a6d68bd83577b9d8b50de1c75039d8a9df7c16757";
 
 fn vector() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/gov5/V7/leader_schedule.json");
@@ -81,6 +82,14 @@ fn profiles_are_profile_1s() {
     }
     assert_eq!((number(&profiles[0]["leaderTenure"]), number(&profiles[0]["epochLength"])), (8, 200));
     assert_eq!((number(&profiles[1]["leaderTenure"]), number(&profiles[1]["epochLength"])), (1, 10_800));
+    // AM45: the profiles carry the effective timers. The standard genesis
+    // (I = 500 ms, 6 s / 30 s) is a no-op; genesis_8s (I = 8000 ms,
+    // 24 s / 96 s) keeps its base and raises max to 5 * 24 s.
+    for (p, (interval, base, max)) in profiles.iter().zip([(500, 6_000, 30_000), (8_000, 24_000, 96_000)]) {
+        let timers = (number(&p["baseTimeoutMs"]), number(&p["maxTimeoutMs"]));
+        assert_eq!(timers, n42_h2_consensus::profile1_effective_timeouts_ms(base, max, interval), "{p}");
+    }
+    assert_eq!(number(&profiles[1]["maxTimeoutMs"]), 120_000);
 }
 
 #[test]

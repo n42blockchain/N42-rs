@@ -19,7 +19,7 @@ gov5 commit: a64a7947 (branch feat/p1-vectors-e2).
 
 | Section | Content |
 | --- | --- |
-| `profiles` | what gov5 derives from the standard genesis (n = 4, T = 8, E = 200, 6 s / 30 s) and from V1's `genesis_8s.json` (T = 1, E = 10800, 24 s / 96 s); rotate-on-timeout active from view 0 in both |
+| `profiles` | what gov5 derives from the standard genesis (n = 4, T = 8, E = 200, 6 s / 30 s) and from V1's `genesis_8s.json` (T = 1, E = 10800, 24 s / 120 s effective: max_eff = max(96 s, 5 x 24 s), chain-94 timer ruling 2026-12-06); rotate-on-timeout active from view 0 in both |
 | `leaderSchedule` | view -> leader for the two profiles, SYNC's n = 7 / T = 8, n = 100 / T = 1 (gate 5d), T = 0 (read as 1), views near 2^64 |
 | `tenureWindows` | view -> window index, first and last view, leader |
 | `epochs` | view -> epoch, boundary flag, for E = 200, 10800, 10, 50 |

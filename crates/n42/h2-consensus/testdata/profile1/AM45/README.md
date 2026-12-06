@@ -21,3 +21,10 @@ All values are u64 milliseconds; `I` is `blockIntervalMs`, `base` / `max` are `b
 | `gov5Cases` | gov5's cases (`params.Profile1EffectiveTimeoutsMs`) verbatim, `(base, max, I) -> (base_eff, max_eff)`; the script asserts each |
 | `cases` | named cases: chain 94, the no-op, odd `I` (7001, 1, 3), base exactly 1.5 I, max already above 5 base_eff, the standard 8 s genesis, `I = 0`, saturation |
 | `backoff` | `timeout(c)` for `c = 0..10` with the effective values: chain 94 at n = 4 and 7, `I = 7001` at n = 4, a small case at n = 1, a saturating case |
+
+## Effect on other vectors
+
+gov5's V7 (`../gov5/V7/leader_schedule.json`) reports effective timers in `profiles`: V1's `genesis_8s.json`
+(I = 8000, 24000 / 96000) now reads max 120000; the standard genesis (I = 500, 6000 / 30000) is unchanged. Regenerated
+on gov5 `fix/p1-timer-floor` e5f2115c (SHA-256 `74b20675866c3a2697b7518a6d68bd83577b9d8b50de1c75039d8a9df7c16757`).
+The AM33 vector is unaffected.

@@ -417,10 +417,12 @@ where
             .with_additional_tasks(ctx.config().txpool.additional_validation_tasks)
             .build_with_tasks::<N42PooledTransaction, _>(ctx.task_executor().clone(), blob_store.clone())
             // Profile 1: a type-4 transaction whose authority list recovers
-            // to its own sender is never includable (stage 3,
-            // `authority_is_sender`), so the pool refuses it on every path
-            // into it, the reload of the persisted pool and the re-injection
-            // after a reorg included (`crate::p1_admission`).
+            // to its own sender (stage 3, `authority_is_sender`), a legacy
+            // transaction without a chain id (`chain_id`) and one whose
+            // sender has code or a delegation (`sender_code`) are never
+            // includable, so the pool refuses them on every path into it,
+            // the reload of the persisted pool and the re-injection after a
+            // reorg included (`crate::p1_admission`).
             .map(|validator| crate::p1_admission::P1AdmissionValidator::new(validator, profile1));
 
         let transaction_pool =
@@ -454,6 +456,16 @@ where
                         }
                     }
                 });
+                // Profile 1, round 7 item 8: a sender whose delegation lands
+                // in a canonical block loses its pooled transactions just
+                // before the maintenance task sees that block
+                // (`crate::p1_admission::evict_on_delegation`).
+                let stream = crate::p1_admission::evict_on_delegation(
+                    Box::pin(stream),
+                    transaction_pool.clone(),
+                    ctx.provider().clone(),
+                    profile1,
+                );
                 futures_util::StreamExt::boxed(stream)
             };
             let client = ctx.provider().clone();

@@ -23,9 +23,40 @@
       "name": "accept_sponsored_authorization",
       "raw": "0x04f8cd8210fe80843b9aca008477359400830186a09477777777777777777777777777777777777777778080c0f85ef85c8210fe9455555555555555555555555555555555555555550101a0e1edeab1ded12afe2986562c2e0ed8c450405a3bd09ece657dcebf4cc9629803a005a712d4aa8abe9e2ab9911533748f629815c7bc893f206bea52fdedbf7b96c301a0278fcfab235542158045bfaff9b8050f06f653571de90883155ac5969ec15efaa04bc2d8bc76f34527eab1f6b086c088907a90e96c438dd1cb574d1d0d22b66d06",
       "sender": "0x6689120b676737DAfb2E568AAedA52ffD75625b0"
+    },
+    {
+      "chain_id": null,
+      "expected": {
+        "admitted": false,
+        "code": -32000,
+        "message": "legacy transaction without chain id is not includable on Profile 1"
+      },
+      "hash": "0x474a8629da33fe1e1f7447771ad5c75f2aa93bfce66b2f4a6361aa864e7c07f5",
+      "name": "refuse_legacy_without_chain_id",
+      "raw": "0xf86380847735940082520894777777777777777777777777777777777777777701801ca0a859655b9e0ca3e853802470f819b0b8df98fca24b6b9f7461428af37bcf0316a042c8bfef8b0de176f224bfdf22657208c60b29cd9d7d0a313fa2ce23e2d0f717",
+      "sender": "0x3072B329d98AB8fC73ed35a594387CBf7Ee1806d"
+    },
+    {
+      "chain_id": 4350,
+      "expected": {
+        "admitted": false,
+        "code": -32000,
+        "message": "sender with code or delegation is not includable on Profile 1"
+      },
+      "hash": "0x4564a8a2388bcddb67ae1d784adc07fa35ccb6e4b4005342192310c687a65313",
+      "name": "refuse_sender_with_delegation",
+      "pre_state": {
+        "0x6B1Abbc6b0fecAc854DCd22d16BB3003bf9873A1": {
+          "balance": "0xd3c21bcecceda1000000",
+          "code": "0xef01005555555555555555555555555555555555555555",
+          "nonce": 1
+        }
+      },
+      "raw": "0x02f86c8210fe01843b9aca0084773594008252089477777777777777777777777777777777777777770180c001a073c01ad98c7d90a91fd2464a5af32f4a75fa861b1f88835972b28939a0086c3ca05e1eb21bbcf969c592d27c96d981dc223e2974f5b8957596aa37c09998c58ca9",
+      "sender": "0x6B1Abbc6b0fecAc854DCd22d16BB3003bf9873A1"
     }
   ],
   "chain_id": 4350,
-  "description": "Profile 1 admission: a type-4 transaction whose recovered authorization list contains its own sender is refused by every admission path with JSON-RPC error -32000 and the message below, byte-exact; the same authorization carried by another sender is admitted. Keys: authority 0x71 repeated, other sender 0x72 repeated (secp256k1 secret keys of 32 equal bytes).",
+  "description": "Profile 1 admission: a type-4 transaction whose recovered authorization list contains its own sender is refused by every admission path with JSON-RPC error -32000 and the message below, byte-exact; the same authorization carried by another sender is admitted. Round 7: a legacy transaction without a chain id (pre-EIP-155) is refused, and so is a transaction whose sender has code in the pool's current state (pre_state: the parent-state account), an EIP-7702 delegation designator included. Keys: authority 0x71 repeated, other sender 0x72 repeated, delegated sender 0x73 repeated, legacy sender 0x74 repeated (secp256k1 secret keys of 32 equal bytes).",
   "schema": "n42-p1-admission-vectors-1"
 }

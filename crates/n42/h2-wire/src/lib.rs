@@ -16,6 +16,7 @@
 pub mod h2_v4;
 pub mod h2_wire;
 pub mod join_certificate;
+pub mod view_cert;
 pub mod view_report;
 
 pub use h2_v4::*;

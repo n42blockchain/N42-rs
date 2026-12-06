@@ -14,3 +14,4 @@ Items ruled open by the coordinator (n42-b2) that rs tracks. Each entry names it
   by us, so it is not affected.
 - To do then: carry a POP per validator key in the genesis file, verify it at genesis load in every client and in
   `LightClientPins::new`, with a shared vector (valid POP, POP of another key, rogue-key set).
+- Proposal: `docs/spec/GENESIS_KEY_POP_DRAFT.md` (draft 1, 2026-12-06).

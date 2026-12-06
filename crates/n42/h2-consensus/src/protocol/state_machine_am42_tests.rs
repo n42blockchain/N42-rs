@@ -5,8 +5,9 @@
 //! after this node's Timeout for it; rejoin view sync -- the announcement on
 //! entry (timer to base, a standing proposal first, a Timeout only when no
 //! vote is cast), the answer to a stale Timeout, and the rejoiner moving
-//! only on a certificate -- the TC that answer carries. (Item 2, the re-broadcast at the base rate,
-//! is deferred to v1.4.)
+//! only on a certificate -- the TC that answer carries. Item 2, the re-send at
+//! the base rate (in force since n42-b2's ruling of 2026-12-06; its transport is
+//! still v1.4), is `state_machine_rebroadcast_tests.rs`.
 
 use super::profile1_tests::{engine, follower_of, outputs, propose, timeout, votes_for};
 use super::*;

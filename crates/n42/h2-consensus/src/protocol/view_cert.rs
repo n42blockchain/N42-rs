@@ -32,7 +32,7 @@
 //!   `v` and before the armed timeout of `v`. Any view advance cancels every
 //!   pending ask.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
@@ -118,7 +118,18 @@ impl ConsensusEngine {
         };
         let adoption = match &cert {
             ViewReportCert::VoteQc(wire) | ViewReportCert::CommitQc(wire) => {
-                let n = self.validator_set_for_view(wire.view).len() as usize;
+                // Decoded against the set of the QC's own view; with none
+                // known the reply cannot be checked yet: dropped, never a
+                // penalty (the next ask retries).
+                if matches!(cert, ViewReportCert::CommitQc(_))
+                    && let Err(err) = self.signing_profile.check_changes_hash(reply.changes_hash)
+                {
+                    return Ok(CertAdoption::Forged(format!("changes_hash: {err}")));
+                }
+                let Some(set) = self.epoch_manager.known_validator_set_for_view(wire.view) else {
+                    return Ok(CertAdoption::UnknownSet);
+                };
+                let n = set.len() as usize;
                 let qc = match wire_bridge::qc_to_engine(wire, n, "view_cert QC") {
                     Ok(qc) => qc,
                     Err(err) => return Ok(CertAdoption::Forged(format!("QC: {err}"))),
@@ -127,12 +138,7 @@ impl ConsensusEngine {
                     return Ok(CertAdoption::NotAhead);
                 }
                 let carried = if matches!(cert, ViewReportCert::CommitQc(_)) {
-                    // The domain the reply names must be one this profile
-                    // signs: H2-v4 signs the Commit domain over zero only,
-                    // and its gossip check reads no hash from the message.
-                    if let Err(err) = self.signing_profile.check_changes_hash(reply.changes_hash) {
-                        return Ok(CertAdoption::Forged(format!("changes_hash: {err}")));
-                    }
+                    // The hash was checked above (H2-v4: zero only).
                     CarriedQc::Commit(reply.changes_hash)
                 } else {
                     CarriedQc::Vote
@@ -147,14 +153,30 @@ impl ConsensusEngine {
                 adoption
             }
             ViewReportCert::Tc(wire) => {
-                let n = self.validator_set_for_view(wire.view).len() as usize;
-                let tc = match wire_bridge::tc_to_engine(wire, n) {
-                    Ok(tc) => tc,
-                    Err(err) => return Ok(CertAdoption::Forged(format!("TC: {err}"))),
-                };
+                // Before any decode against a set and any pairing.
                 if let Err(err) = self.signing_profile.check_changes_hash(reply.changes_hash) {
                     return Ok(CertAdoption::Forged(format!("changes_hash: {err}")));
                 }
+                let Some(set) = self.epoch_manager.known_validator_set_for_view(wire.view) else {
+                    return Ok(CertAdoption::UnknownSet);
+                };
+                let n = set.len() as usize;
+                let tc = match wire_bridge::tc_to_engine(wire, n) {
+                    Ok(tc) => tc,
+                    // The HighQC is decoded at the TC's set size: when its own
+                    // view's set is unknown or of another size the failure is
+                    // this node's uncertainty, not the sender's fault.
+                    Err(_)
+                        if wire.high_qc.view != 0
+                            && self
+                                .epoch_manager
+                                .known_validator_set_for_view(wire.high_qc.view)
+                                .is_none_or(|high| high.len() as usize != n) =>
+                    {
+                        return Ok(CertAdoption::UnknownSet);
+                    }
+                    Err(err) => return Ok(CertAdoption::Forged(format!("TC: {err}"))),
+                };
                 let adoption = self.adopt_tc_certificate(&tc, Some(reply.changes_hash), "view_cert TC")?;
                 if adoption == CertAdoption::NotAhead {
                     // AM38 item 1: as a stale NewView's TC, its high QC may
@@ -173,6 +195,11 @@ impl ConsensusEngine {
 pub const VIEW_CERT_ASK_AT: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(7)];
 /// Then every 8 s while still in the view.
 pub const VIEW_CERT_ASK_EVERY: Duration = Duration::from_secs(8);
+/// The least time between two asks to one member: the server answers each
+/// member at most once a second (R2), so an ask sooner than that would be
+/// dropped. An early ask is delayed to this point, never skipped (gov5
+/// uses the same 1.05 s).
+pub const VIEW_CERT_MIN_GAP: Duration = Duration::from_millis(1_050);
 
 /// The offset of scheduled ask `step` from the own Timeout.
 fn ask_offset(step: u32) -> Duration {
@@ -196,12 +223,20 @@ pub struct ViewCertSchedule<P> {
     start_open: bool,
     /// Members asked under R3(a).
     start_asked: HashSet<P>,
+    /// R3(a) has opened once: it never runs again.
+    start_ran: bool,
     /// R3(b): the own Timeout the asks count from.
     timeout_at: Option<Instant>,
     /// R3(b): the armed timeout of the view at that Timeout.
     deadline: Option<Instant>,
     /// R3(b): scheduled asks made since `timeout_at`.
     step: u32,
+    /// When each member was last asked (any view): asks to one member are
+    /// at least [`VIEW_CERT_MIN_GAP`] apart.
+    last_asked: HashMap<P, Instant>,
+    /// Asks delayed to keep that gap, and when each is due. Dropped on a
+    /// view change.
+    delayed: HashMap<P, Instant>,
 }
 
 impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
@@ -212,10 +247,39 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
             start_view: Some(start_view),
             start_open: false,
             start_asked: HashSet::new(),
+            start_ran: false,
             timeout_at: None,
             deadline: None,
             step: 0,
+            last_asked: HashMap::new(),
+            delayed: HashMap::new(),
         }
+    }
+
+    /// R3(a) is bound to the view AM42 announces in, not to the view the
+    /// schedule was built in: a node may enter another view first (the
+    /// catch-up's lock-based entry). Restarts R3(a) for `view` unless it
+    /// already ran.
+    pub fn on_announce(&mut self, view: ViewNumber) {
+        self.on_view(view);
+        if !self.start_ran {
+            self.start_view = Some(view);
+        }
+    }
+
+    /// Asks `peer` at `now` if the gap allows (recording it), else delays
+    /// the ask to the end of the gap. Returns whether it is asked now.
+    fn ask_or_delay(&mut self, peer: &P, now: Instant) -> bool {
+        if let Some(at) = self.last_asked.get(peer).map(|last| *last + VIEW_CERT_MIN_GAP)
+            && at > now
+        {
+            let due = self.delayed.entry(peer.clone()).or_insert(at);
+            *due = (*due).min(at);
+            return false;
+        }
+        self.delayed.remove(peer);
+        self.last_asked.insert(peer.clone(), now);
+        true
     }
 
     /// The node is in `view`. Any change cancels every pending ask (R3) and
@@ -232,6 +296,8 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
         self.start_view = None;
         self.start_open = false;
         self.start_asked.clear();
+        let pending = pending || !self.delayed.is_empty();
+        self.delayed.clear();
         pending
     }
 
@@ -247,7 +313,10 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
         self.step = 0;
         if self.start_view == Some(view) {
             self.start_open = true;
-            return connected.iter().filter(|peer| self.start_asked.insert((*peer).clone())).cloned().collect();
+            self.start_ran = true;
+            let fresh: Vec<P> =
+                connected.iter().filter(|peer| self.start_asked.insert((*peer).clone())).cloned().collect();
+            return fresh.into_iter().filter(|peer| self.ask_or_delay(peer, now)).collect();
         }
         Vec::new()
     }
@@ -255,30 +324,50 @@ impl<P: Eq + Hash + Clone> ViewCertSchedule<P> {
     /// R3(a): a member's connection came up (or it became known as a
     /// member). Whether to ask it now: R3(a) is open and it was not asked
     /// under it yet.
-    pub fn on_member_up(&mut self, peer: &P) -> bool {
-        self.start_open && self.start_view == Some(self.view) && self.start_asked.insert(peer.clone())
+    pub fn on_member_up(&mut self, peer: &P, now: Instant) -> bool {
+        self.start_open
+            && self.start_view == Some(self.view)
+            && self.start_asked.insert(peer.clone())
+            && self.ask_or_delay(peer, now)
     }
 
-    /// When the next R3(b) ask is due, if one is scheduled.
+    /// When the next R3(b) ask is due: the scheduled one, or a delayed one.
     pub fn next_due(&self) -> Option<Instant> {
+        let scheduled = self.next_scheduled();
+        let delayed = self.delayed.values().min().copied().filter(|at| self.deadline.is_none_or(|end| *at < end));
+        match (scheduled, delayed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn next_scheduled(&self) -> Option<Instant> {
         let at = self.timeout_at? + ask_offset(self.step);
         (at < self.deadline?).then_some(at)
     }
 
-    /// The R3(b) ask due at `now`, if any: every member in `connected`
-    /// once. Advances to the next scheduled ask.
+    /// The asks due at `now`: on a scheduled R3(b) ask every member in
+    /// `connected` once (advancing to the next), and any delayed ask whose
+    /// gap has passed. A member asked less than [`VIEW_CERT_MIN_GAP`] ago is
+    /// delayed, not skipped.
     pub fn due(&mut self, now: Instant, connected: &[P]) -> Vec<P> {
-        match self.next_due() {
-            Some(at) if at <= now => {
-                // A late wake-up skips the asks it slept through: one
-                // request per member per ask, never a burst.
-                while self.next_due().is_some_and(|at| at <= now) {
-                    self.step += 1;
-                }
-                connected.to_vec()
+        let mut candidates: Vec<P> = Vec::new();
+        if self.next_scheduled().is_some_and(|at| at <= now) {
+            // A late wake-up skips the asks it slept through: one
+            // request per member per ask, never a burst.
+            while self.next_scheduled().is_some_and(|at| at <= now) {
+                self.step += 1;
             }
-            _ => Vec::new(),
+            candidates.extend(connected.iter().cloned());
         }
+        let ripe: Vec<P> = self.delayed.iter().filter(|(_, at)| **at <= now).map(|(peer, _)| peer.clone()).collect();
+        for peer in ripe {
+            self.delayed.remove(&peer);
+            if !candidates.contains(&peer) {
+                candidates.push(peer);
+            }
+        }
+        candidates.into_iter().filter(|peer| self.ask_or_delay(peer, now)).collect()
     }
 
     /// The view the schedule is for.
@@ -342,7 +431,7 @@ mod tests {
         assert!(s.on_view(8), "a pending ask was cancelled");
         assert_eq!(s.next_due(), None);
         assert!(s.due(t0 + secs(1), &[1, 2]).is_empty(), "no retry after the advance");
-        assert!(!s.on_member_up(&5), "R3(a) closed with the start view");
+        assert!(!s.on_member_up(&5, t0), "R3(a) closed with the start view");
         assert!(!s.on_view(8), "same view: nothing to cancel");
     }
 
@@ -361,16 +450,61 @@ mod tests {
     #[test]
     fn r3a_asks_each_member_once_as_it_comes_up_after_the_am42_timeout() {
         let mut s = ViewCertSchedule::<u32>::new(12);
-        assert!(!s.on_member_up(&1), "AM42 has not announced a Timeout yet");
         let t0 = Instant::now();
+        assert!(!s.on_member_up(&1, t0), "AM42 has not announced a Timeout yet");
         assert_eq!(s.on_own_timeout(12, t0, t0 + secs(30), &[2, 3]), vec![2, 3]);
-        assert!(s.on_member_up(&1), "a member whose connection comes up later");
-        assert!(!s.on_member_up(&1), "once per member");
-        assert!(!s.on_member_up(&2), "already asked");
+        assert!(s.on_member_up(&1, t0), "a member whose connection comes up later");
+        assert!(!s.on_member_up(&1, t0), "once per member");
+        assert!(!s.on_member_up(&2, t0), "already asked");
         // A repeat Timeout in the start view asks no one twice under (a).
         assert!(s.on_own_timeout(12, t0 + secs(30), t0 + secs(60), &[1, 2, 3]).is_empty());
         s.on_view(13);
-        assert!(!s.on_member_up(&4), "left the start view: (a) is over");
+        assert!(!s.on_member_up(&4, t0), "left the start view: (a) is over");
         assert!(s.on_own_timeout(13, t0, t0 + secs(30), &[4]).is_empty(), "(a) never reopens");
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Asks to one member are at least 1.05 s apart: an R3(a) ask 0.3 s
+    /// after the Timeout delays the 1 s R3(b) ask to 1.35 s (the server
+    /// would drop it as within its 1/s), it is not skipped, and the 3 s ask
+    /// keeps its time.
+    #[test]
+    fn an_ask_within_the_gap_is_delayed_not_skipped() {
+        let mut s = ViewCertSchedule::<u32>::new(4);
+        let t0 = Instant::now();
+        assert!(s.on_own_timeout(4, t0, t0 + secs(60), &[]).is_empty());
+        assert!(s.on_member_up(&1, t0 + ms(300)));
+        assert_eq!(s.due(t0 + secs(1), &[1, 2]), vec![2], "member 1 waits out its gap");
+        assert_eq!(s.next_due(), Some(t0 + ms(1_350)));
+        assert!(s.due(t0 + ms(1_349), &[1, 2]).is_empty());
+        assert_eq!(s.due(t0 + ms(1_350), &[1, 2]), vec![1]);
+        assert_eq!(s.next_due(), Some(t0 + secs(3)));
+        assert_eq!(s.due(t0 + secs(3), &[1, 2]), vec![1, 2]);
+        // A repeat Timeout at 3 s restarts (b): its 1 s ask (4 s) is within
+        // member 1's gap and is delayed to 4.05 s, then a view advance
+        // drops the delayed ask.
+        s.on_own_timeout(4, t0 + secs(3), t0 + secs(60), &[]);
+        assert!(s.due(t0 + secs(4), &[1]).is_empty(), "1 was asked at 3 s");
+        assert_eq!(s.next_due(), Some(t0 + ms(4_050)));
+        assert!(s.on_view(5), "a delayed ask counts as pending");
+        assert_eq!(s.next_due(), None, "a delayed ask is dropped on a view advance");
+    }
+
+    /// R3(a) is bound to the view AM42 announces in: a node that entered
+    /// another view first (catch-up) still asks under (a) there, once.
+    #[test]
+    fn r3a_is_bound_to_the_view_am42_announces_in() {
+        let mut s = ViewCertSchedule::<u32>::new(5);
+        let t0 = Instant::now();
+        s.on_view(9);
+        s.on_announce(9);
+        assert_eq!(s.on_own_timeout(9, t0, t0 + secs(30), &[1]), vec![1]);
+        assert!(s.on_member_up(&2, t0));
+        s.on_view(10);
+        s.on_announce(10);
+        assert!(s.on_own_timeout(10, t0 + secs(2), t0 + secs(30), &[3]).is_empty(), "(a) runs once");
     }
 }

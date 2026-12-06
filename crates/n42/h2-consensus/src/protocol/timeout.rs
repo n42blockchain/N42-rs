@@ -857,6 +857,13 @@ impl ConsensusEngine {
             tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC does not verify; ignored");
             return Ok(CertAdoption::Forged(format!("TC: {err}")));
         }
+        // A HighQC of a view whose set this node does not know cannot be
+        // checked yet: not the sender's fault (gossip treats it alike).
+        if tc.high_qc.view != 0 && self.epoch_manager.known_validator_set_for_view(tc.high_qc.view).is_none() {
+            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, high_qc_view = tc.high_qc.view, source,
+                "TC's high QC is of a view with no known set; ignored");
+            return Ok(CertAdoption::UnknownSet);
+        }
         if let Err(err) = self.verify_embedded_qc_with(&tc.high_qc, changes_hash) {
             tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC's high QC does not verify; ignored");
             return Ok(CertAdoption::Forged(format!("TC high QC: {err}")));

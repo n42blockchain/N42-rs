@@ -30,6 +30,15 @@ fn body(name: &str) -> Vec<u8> {
 /// Member `me` of the vectors' set (the V14-1 keys), H2-v4 under the
 /// vectors' identity, tenure 8, rotate-on-timeout from view 0, epoch 200.
 fn vector_engine(me: u32) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>) {
+    vector_engine_with(me, None)
+}
+
+/// [`vector_engine`] whose sets are those of `epochs(set)` (epoch length,
+/// starting epoch): views outside the current epoch have no known set.
+fn vector_engine_with(
+    me: u32,
+    epochs: Option<(u64, u64)>,
+) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>) {
     let v = vectors();
     let sks: Keys = (0..4u8)
         .map(|i| {
@@ -47,7 +56,17 @@ fn vector_engine(me: u32) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receive
         .collect();
     let vs = ValidatorSet::new(&infos, 1);
     let (tx, rx) = mpsc::channel(1024);
-    let mut engine = ConsensusEngine::new(me, sks[me as usize].clone(), vs.clone(), 60_000, 120_000, tx);
+    let mut engine = match epochs {
+        None => ConsensusEngine::new(me, sks[me as usize].clone(), vs.clone(), 60_000, 120_000, tx),
+        Some((length, start)) => ConsensusEngine::with_epoch_manager(
+            me,
+            sks[me as usize].clone(),
+            crate::EpochManager::from_epoch(vs.clone(), length, start),
+            60_000,
+            120_000,
+            tx,
+        ),
+    };
     engine.enable_h2_v4_signing(H2V4ChainIdentity {
         chain_id: v["chain_id"].as_u64().expect("chain"),
         genesis_hash: B256::from_slice(&hex_bytes(&v["genesis_hash"])),
@@ -268,4 +287,67 @@ fn the_enter_ranking_vectors_hold_on_the_engines_order() {
             }
         }
     }
+}
+
+/// Finding 3: a reply this node cannot check yet (no set known for the
+/// certificate's view, or for its TC's HighQC's view) is dropped as
+/// `UnknownSet`, never `Forged` (no penalty), and the piggyback ignores the
+/// same TC; the next ask retries.
+#[test]
+fn a_reply_whose_set_is_unknown_is_dropped_never_forged() {
+    // Epochs of 10 views from epoch 0: views 40 and 200 have no known set.
+    let (mut e, _, _, _rx) = vector_engine_with(0, Some((10, 0)));
+    for name in ["kind1_vote_qc", "kind2_commit_qc", "kind3_tc_epoch_boundary", "verify_fail_tc_bad_aggregate"] {
+        assert_eq!(e.process_view_cert(&body(name)).expect("no fault"), CertAdoption::UnknownSet, "{name}");
+    }
+    assert_eq!(e.current_view(), 1);
+
+    // Epochs of 199 views from epoch 1: TC(200) is in the current epoch,
+    // its HighQC(199) in epoch 0, whose set is not kept.
+    let good = ViewCertReply::decode(&body("kind3_tc_epoch_boundary")).expect("decode");
+    let ViewReportCert::Tc(wire) = good.decode_cert().expect("cert") else { panic!("a TC") };
+    let tc = wire_bridge::tc_to_engine(&wire, 4).expect("tc");
+    let (mut by_gossip, _, _, _rx_g) = vector_engine_with(0, Some((199, 1)));
+    assert!(!by_gossip.adopt_embedded_tc(&tc).expect("no fault"), "the piggyback ignores it");
+    let (mut by_cert, _, _, _rx_c) = vector_engine_with(0, Some((199, 1)));
+    assert_eq!(by_cert.process_view_cert(&body("kind3_tc_epoch_boundary")).expect("no fault"), CertAdoption::UnknownSet);
+    for e in [&by_gossip, &by_cert] {
+        assert!(e.high_tc().is_none());
+    }
+}
+
+/// The explicit v4 changes_hash check runs before any set resolution and
+/// any pairing: a reply whose certificate would also fail its aggregate
+/// (or whose set is unknown) is refused with the changes_hash reason, not
+/// the signature's.
+#[test]
+fn the_v4_changes_hash_check_comes_before_any_pairing() {
+    let nonzero = B256::repeat_byte(0x5a);
+    let with_hash = |name: &str| {
+        let mut reply = ViewCertReply::decode(&body(name)).expect("decode");
+        reply.changes_hash = nonzero;
+        reply.encode()
+    };
+    // A TC whose aggregate does not verify: the hash is refused first.
+    let (mut e, _, _, _rx) = vector_engine(0);
+    match e.process_view_cert(&with_hash("verify_fail_tc_bad_aggregate")).expect("no fault") {
+        CertAdoption::Forged(reason) => assert!(reason.starts_with("changes_hash"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    // A Commit QC whose aggregate does not verify (block hash swapped).
+    let mut commit = ViewCertReply::decode(&body("kind2_commit_qc")).expect("decode");
+    let ViewReportCert::CommitQc(mut wire) = commit.decode_cert().expect("cert") else { panic!("kind 2") };
+    wire.block_hash = B256::repeat_byte(0xee);
+    commit = ViewCertReply::new(&ViewReportCert::CommitQc(wire), nonzero).expect("reply");
+    match e.process_view_cert(&commit.encode()).expect("no fault") {
+        CertAdoption::Forged(reason) => assert!(reason.starts_with("changes_hash"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    // Before the set is even resolved.
+    let (mut unknown, _, _, _rx_u) = vector_engine_with(0, Some((10, 0)));
+    match unknown.process_view_cert(&with_hash("kind3_tc_epoch_boundary")).expect("no fault") {
+        CertAdoption::Forged(reason) => assert!(reason.starts_with("changes_hash"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.current_view(), 1);
 }

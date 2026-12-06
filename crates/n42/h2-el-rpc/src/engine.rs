@@ -3031,17 +3031,20 @@ async fn request_own_body_unbounded(
 impl<T: JsonRpcTransport> EngineApiClient<T> {
     /// The block the execution layer holds under `tag` ("safe" or
     /// "finalized"), by number and hash: `None` when it holds none (a null
-    /// answer, or an RPC error such as reth's "unknown block" for a tag never
-    /// set). A transport failure is an error: holding none and not knowing
-    /// are different answers.
+    /// answer, or reth's "unknown block" error, code -39001, for a tag never
+    /// set). Any other error, RPC or transport, is an error (logged here at
+    /// warn): holding none and not knowing are different answers.
     async fn held_tag(&self, tag: &str) -> Result<Option<n42_h2_execution::Tag>, ElError> {
         let block = match self.transport.call("eth_getBlockByNumber", vec![json!(tag), json!(false)]).await {
             Ok(block) => block,
-            Err(TransportError::Rpc(err)) => {
+            Err(TransportError::Rpc(err)) if is_unknown_block(err.code, &err.message) => {
                 debug!(target: "n42.h2.el", tag, %err, "the execution layer holds no such block");
                 return Ok(None);
             }
-            Err(err) => return Err(ElError::new(err.to_string())),
+            Err(err) => {
+                warn!(target: "n42.h2.el", tag, %err, "the execution layer's tag could not be read");
+                return Err(ElError::new(err.to_string()));
+            }
         };
         if block.is_null() {
             return Ok(None);
@@ -3056,6 +3059,13 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
         let hash: B256 = hash.parse().map_err(|e| ElError::new(format!("eth_getBlockByNumber({tag}) hash {hash}: {e}")))?;
         Ok(Some(n42_h2_execution::Tag { number, hash }))
     }
+}
+
+/// reth's answer for a block tag it does not hold (`UnknownSafeOrFinalizedBlock`:
+/// -39001 "unknown block"), or a "not found" message from another client.
+fn is_unknown_block(code: i64, message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    code == -39001 || message.contains("unknown block") || message.contains("not found")
 }
 
 /// A block as the node's RPC returns it: its transactions are the node's

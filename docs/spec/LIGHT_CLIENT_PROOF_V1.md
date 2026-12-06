@@ -101,10 +101,15 @@ StateEntry := anchor u16 (an index into chain.headers) ‖ kind u8 (1 = account,
 
 ## 5. Phone-signing rules (MOBILEVERIFY v3, "mining v3"). Normative for every SDK.
 
+**Receipt format (decided, n42-b2 2026-12-06).** Profile 1 has one receipt format, gov5's and rs's: a BLS12-381
+min-pk signature with DST `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_` over the 72-byte message
+`hash 32 ‖ number u64 little-endian ‖ receiptsRoot 32`; `timestamp_ms` is carried but not signed. n42-26 (NUL DST
+today) adopts it in its phone step 3. The phone vector set carries one cross-client receipt vector: a fixed key, a
+fixed message, and the expected signature.
+
 A phone that signs a receipt for block H (the 72-byte message `hash 32 ‖ number u64 little-endian ‖ receiptsRoot 32`;
 `timestamp_ms` is not signed. Confirmed in code by gov5 main 537a2b92 `cmd/evmsdk/verification_receipt.go:46` and
-`internal/mobileverify/receipt.go:51`, and by n42-26 main 35b99e77 `crates/n42-mobile/src/receipt.rs:46`. The
-signature DST still differs between clients, an open item of the receipt format) MUST, in this order:
+`internal/mobileverify/receipt.go:51`, and by n42-26 main 35b99e77 `crates/n42-mobile/src/receipt.rs:46`) MUST, in this order:
 
 1. **Check finality first.** The packet for H carries a `LightClientProofV1` whose target is **H+1** (a CommitQC
    naming `hash(H+1)`, or a later block plus headers down to H+1), with `changes_hash` zero. The phone runs §4 on it,

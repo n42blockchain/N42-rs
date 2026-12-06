@@ -1695,8 +1695,9 @@ Rule (applies whenever the node starts with no journal: no AM35 vote/lock record
    for quorum could never move past W0 + 2. E7a still applies: after its Timeout(v) the node casts no vote in v.
    This holds for every vote floor, not only this one (AM38 item 9's journalled floor, rule 7's operator floor, and
    the floor of a CP1 bundle start): the floor bars Round-1 votes, CommitVotes and proposals; Timeouts at or below
-   the floor are signed and sent. A Timeout's signature covers only its view and the chain identity (H2-v4
-   `timeout_signing_message(identity, view)`), not its HighQC, so it can never conflict with a vote. (Clarification,
+   the floor are signed and sent, including the AM42 restart announce and its repeats. A Timeout's signature covers
+   only its view, its phase tag and the chain identity (H2-v4 `base(identity, Timeout, view)`, 56 bytes), not its
+   HighQC, so it can never conflict with a vote. (Clarification,
    2026-12-06, from mxv2; all three clients already behave this way.)
 4. **Persist the floor.** The node persists the floor W0 + 2 with its first journal write, before any message it
    signs, so a crash during or right after this start resumes from that floor rather than collecting again. It

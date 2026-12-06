@@ -151,13 +151,18 @@ struct HeaderSpec {
 
 /// A sealed 24-element Profile-1 header.
 fn make_header(set: &KeySet, spec: HeaderSpec) -> N42Header {
+    make_header_with_tx_root(set, spec, alloy_consensus::EMPTY_ROOT_HASH)
+}
+
+/// `make_header` with a chosen transactionsRoot.
+fn make_header_with_tx_root(set: &KeySet, spec: HeaderSpec, transactions_root: B256) -> N42Header {
     let n = spec.number;
     let inner = Header {
         parent_hash: spec.parent,
         ommers_hash: B256::ZERO,
         beneficiary: Address::with_last_byte((spec.view % set.n() as u64) as u8 + 1),
         state_root: spec.state_root,
-        transactions_root: alloy_consensus::EMPTY_ROOT_HASH,
+        transactions_root,
         receipts_root: receipts_root(n, spec.salt),
         logs_bloom: Default::default(),
         difficulty: U256::ZERO,
@@ -190,6 +195,76 @@ fn make_header(set: &KeySet, spec: HeaderSpec) -> N42Header {
 /// main chain).
 fn receipts_root(number: u64, salt: u8) -> B256 {
     keccak256(format!("{SEED_DOMAIN}/receipts/{number}/{salt}"))
+}
+
+/// A fixed, deterministic signature (the ordered root depends on the
+/// encoded bytes, not on the signature being from a funded key).
+fn fixed_signature(tag: u8) -> alloy_primitives::Signature {
+    let r = U256::from_be_bytes(keccak256([b'r', tag]).0);
+    let s = U256::from_be_bytes(keccak256([b's', tag]).0) >> 2;
+    alloy_primitives::Signature::new(r, s, tag % 2 == 0)
+}
+
+fn type4(authorizations: Vec<alloy_eips::eip7702::SignedAuthorization>) -> alloy_consensus::TxEnvelope {
+    alloy_consensus::TxEnvelope::Eip7702(alloy_consensus::Signed::new_unhashed(
+        alloy_consensus::TxEip7702 {
+            chain_id: CHAIN_ID,
+            nonce: 9,
+            gas_limit: 120_000,
+            max_fee_per_gas: 3_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: Address::with_last_byte(0x44),
+            value: U256::from(5u64),
+            input: Bytes::from_static(&[0xde, 0xad]),
+            access_list: Default::default(),
+            authorization_list: authorizations,
+        },
+        fixed_signature(3),
+    ))
+}
+
+/// The phone vectors' transaction list: a legacy, an EIP-1559 and a type-4
+/// with one authorization, each as its canonical EIP-2718 bytes.
+fn phone_transactions() -> Vec<alloy_consensus::TxEnvelope> {
+    use alloy_eips::eip7702::{Authorization, SignedAuthorization};
+    let legacy = alloy_consensus::TxEnvelope::Legacy(alloy_consensus::Signed::new_unhashed(
+        alloy_consensus::TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce: 1,
+            gas_price: 2_000_000_000,
+            gas_limit: 21_000,
+            to: alloy_primitives::TxKind::Call(Address::with_last_byte(0x11)),
+            value: U256::from(1_000u64),
+            input: Bytes::new(),
+        },
+        fixed_signature(1),
+    ));
+    let eip1559 = alloy_consensus::TxEnvelope::Eip1559(alloy_consensus::Signed::new_unhashed(
+        alloy_consensus::TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce: 2,
+            gas_limit: 50_000,
+            max_fee_per_gas: 3_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: alloy_primitives::TxKind::Call(Address::with_last_byte(0x22)),
+            value: U256::from(2_000u64),
+            access_list: Default::default(),
+            input: Bytes::from_static(&[1, 2, 3]),
+        },
+        fixed_signature(2),
+    ));
+    let auth = SignedAuthorization::new_unchecked(
+        Authorization { chain_id: U256::from(CHAIN_ID), address: Address::with_last_byte(0x33), nonce: 4 },
+        1,
+        U256::from_be_bytes(keccak256(b"auth-r").0),
+        U256::from_be_bytes(keccak256(b"auth-s").0) >> 2,
+    );
+    vec![legacy, eip1559, type4(vec![auth])]
+}
+
+fn canonical_bytes(txs: &[alloy_consensus::TxEnvelope]) -> Vec<Vec<u8>> {
+    use alloy_eips::eip2718::Encodable2718;
+    txs.iter().map(|t| t.encoded_2718()).collect()
 }
 
 fn rlp(header: &N42Header) -> Bytes {
@@ -1105,6 +1180,10 @@ struct PhoneCaseJson {
     computed_receipts_root: String,
     /// The phone's durable record before this packet.
     record: PhoneRecordJson,
+    /// The packet's transactions as canonical EIP-2718 bytes; absent means
+    /// an empty list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transactions: Option<Vec<String>>,
     expect: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
@@ -1194,6 +1273,7 @@ fn phone_vectors(n4: &KeySet, chain: &[N42Header]) -> PhoneFileJson {
         proof_hex,
         computed_receipts_root: hex0x(h1.receipts_root.as_slice()),
         record: fresh(),
+        transactions: None,
         expect,
         reason: None,
     };
@@ -1269,6 +1349,58 @@ fn phone_vectors(n4: &KeySet, chain: &[N42Header]) -> PhoneFileJson {
             "a key restored without its record set signed_floor = H at restore time",
             "5.3",
             proof_for(h1, &[]),
+            "refuse",
+        )
+    });
+    // Transaction binding (5.2): a phone-only H' = 1000 whose transactionsRoot
+    // is the ordered root of real transactions (the main chain's H has an empty
+    // list, so the proof vectors stay as they are), with its child H'+1.
+    let txs = phone_transactions();
+    let tx_bytes = canonical_bytes(&txs);
+    let tx_root = alloy_consensus::proofs::calculate_transaction_root(&txs);
+    let spec_h = HeaderSpec {
+        number: h.number,
+        parent: h.parent_hash,
+        view: view_of(h.number),
+        parent_qc: (view_of(h.number) - 2, h.parent_hash),
+        state_root: h.state_root,
+        registry_root: true,
+        salt: 0,
+    };
+    let h_tx = make_header_with_tx_root(n4, spec_h, tx_root);
+    let h1_tx = make_header(
+        n4,
+        HeaderSpec {
+            number: h1.number,
+            parent: hash(&h_tx),
+            view: view_of(h1.number),
+            parent_qc: (view_of(h.number), hash(&h_tx)),
+            state_root: h1.state_root,
+            registry_root: true,
+            salt: 0,
+        },
+    );
+    let tx_case = |name: &str, description: &str, list: &[Vec<u8>], expect: &'static str| PhoneCaseJson {
+        header_h_rlp: hex0x(&rlp(&h_tx)),
+        packet_block_hash: hex0x(hash(&h_tx).as_slice()),
+        transactions: Some(list.iter().map(|t| hex0x(t)).collect()),
+        ..base(name, description, "5.2", proof_for(&h1_tx, &[]), expect)
+    };
+    // The same type-4 with its authorization list dropped.
+    let mut dropped = tx_bytes.clone();
+    dropped[2] = canonical_bytes(&[type4(Vec::new())]).remove(0);
+    cases.push(tx_case(
+        "accept_tx_root_match",
+        "header H's transactionsRoot is the ordered root of the packet's legacy, EIP-1559 and type-4 (one authorization) transactions",
+        &tx_bytes,
+        "ok",
+    ));
+    cases.push(PhoneCaseJson {
+        reason: Some("tx_root: the recomputed transactions root is not header(H).transactionsRoot"),
+        ..tx_case(
+            "refuse_tx_root_mismatch",
+            "the type-4 transaction is re-encoded without its authorization list: the recomputed root differs from header H's",
+            &dropped,
             "refuse",
         )
     });

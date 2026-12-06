@@ -166,7 +166,12 @@ fn phone_signs(file: &Value, case: &Value) -> Result<(), String> {
     if target.parent_hash != packet_hash || packet_hash != keccak256(&header_rlp) {
         return Err("parent link".into());
     }
-    // 5.2.
+    // 5.2: the transactions root first (absent means an empty list).
+    let txs: Vec<Vec<u8>> =
+        case.get("transactions").map(|l| l.as_array().unwrap().iter().map(bytes).collect()).unwrap_or_default();
+    if alloy_consensus::proofs::ordered_trie_root_encoded(&txs) != header_h.transactions_root {
+        return Err("tx_root".into());
+    }
     if b256(&case["computed_receipts_root"]) != target.receipts_root {
         return Err("receipts root".into());
     }
@@ -188,7 +193,7 @@ fn every_phone_case_meets_its_expectation_and_carries_a_valid_proof() {
     let file = json(generate::PHONE_FILE);
     assert_eq!(file["schema"], "n42-light-client-phone-v1");
     let cases = file["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 8);
+    assert_eq!(cases.len(), 10);
     let pins = LightClientPins::new(
         file["chain_id"].as_u64().unwrap(),
         b256(&file["genesis_hash"]),
@@ -229,5 +234,27 @@ fn each_follow_up_refusal_is_its_own_rule() {
         let err = verify_light_client_proof_v1(&bytes(&case["proof_hex"]), &pins(&file, "n4")).expect_err(name);
         assert_eq!(err.tag_str(), case["expect"].as_str().unwrap(), "{name}: {err}");
         assert!(err.reason.contains(reason), "{name}: {err}");
+    }
+}
+
+/// The tx-root cases are refused by the root, and only by it: the matching
+/// list passes it, and the altered list differs from the matching one in
+/// exactly one transaction.
+#[test]
+fn the_tx_root_cases_turn_on_the_root_alone() {
+    let file = json(generate::PHONE_FILE);
+    let find = |n: &str| file["cases"].as_array().unwrap().iter().find(|c| c["name"] == n).expect(n).clone();
+    let (ok, bad) = (find("accept_tx_root_match"), find("refuse_tx_root_mismatch"));
+    assert_eq!(phone_signs(&file, &ok), Ok(()));
+    assert_eq!(phone_signs(&file, &bad), Err("tx_root".to_owned()));
+    let (a, b) = (ok["transactions"].as_array().unwrap(), bad["transactions"].as_array().unwrap());
+    assert_eq!(a.len(), 3);
+    assert_eq!(a.iter().zip(b).filter(|(x, y)| x != y).count(), 1);
+    // Types 0, 2 and 4 in order.
+    let first = |v: &Value| bytes(v)[0];
+    assert!(first(&a[0]) >= 0xc0 && first(&a[1]) == 2 && first(&a[2]) == 4);
+    // Only the transaction list differs between the two packets.
+    for key in ["header_h_rlp", "proof_hex", "packet_block_hash", "computed_receipts_root"] {
+        assert_eq!(ok[key], bad[key], "{key}");
     }
 }

@@ -71,7 +71,7 @@ pub fn settlement_start(
     if let Some((number, hash)) = bundle_pivot.filter(|_| !journal_present) {
         return (hash, SettlementFloor::Pivot { number, hash });
     }
-    let head = recovered_head.or(el_head.map(|(_, hash)| hash)).unwrap_or(genesis);
+    let head = recovered_head.or_else(|| el_head.map(|(_, hash)| hash)).unwrap_or(genesis);
     let floor = match el_head {
         Some((0, hash)) if head == hash => SettlementFloor::Genesis,
         _ => SettlementFloor::None,

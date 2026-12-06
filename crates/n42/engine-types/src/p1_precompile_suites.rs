@@ -13,14 +13,17 @@
 //! Two inputs, both external and read-only (the tests are `#[ignore]`d and
 //! name their directory in an environment variable):
 //!
-//! - `P1_PRECOMPILE_VECTORS`: a directory of go-ethereum's
-//!   `core/vm/testdata/precompiles/*.json` (input, expected output, gas; the
-//!   BLS12-381 files are the EIP-2537 assets, `p256Verify.json` carries the
-//!   Wycheproof-derived cases). Each vector is a transaction on chain 94
-//!   that calls a tiny caller contract, which copies the vector's input from
-//!   a data account's code and CALLs the precompile with it and logs `success || gas used by the CALL || return
-//!   data`; the gas the precompile charged is the CALL's cost less the warm
-//!   access cost.
+//! - `P1_GETH_VECTORS` and `P1_EEST_VECTORS`: go-ethereum 91bc0a94's
+//!   `core/vm/testdata/precompiles/*.json` and execution-spec-tests
+//!   10eaa63d's precompile vector files (EIP-2537, go-kzg-4844 point
+//!   evaluation, EIP-7883, EIP-7951), the same 60 files gov5 and n42-26 run,
+//!   each checked against `testdata/p1_precompile_sources.sha256`. Each
+//!   vector is a transaction on chain 94 that calls a tiny caller contract,
+//!   which copies the vector's input from a data account's code and CALLs
+//!   the precompile with it, then logs `success || gas used by the CALL ||
+//!   return data`; the gas the precompile charged is the CALL's cost less
+//!   the warm access cost. A succeeding vector runs again with exactly its
+//!   price (same output) and with one gas less (fails, consuming all).
 //! - `P1_EEST_FIXTURES`: an execution-spec-tests release (the directory
 //!   holding `fixtures/state_tests`). Every `state_tests/for_amsterdam` case
 //!   of the precompile EIPs runs whole: the fixture's `pre`, its `env` as the
@@ -40,7 +43,7 @@
 //! Run:
 //!
 //! ```text
-//! P1_PRECOMPILE_VECTORS=<dir> P1_EEST_FIXTURES=<dir> \
+//! P1_GETH_VECTORS=<dir> P1_EEST_VECTORS=<dir> P1_EEST_FIXTURES=<dir> \
 //!   cargo test -p n42-engine-types --lib p1_precompile_suites -- --ignored --nocapture
 //! ```
 
@@ -152,9 +155,10 @@ const INPUT: Address = alloy_primitives::address!("0x000000000000000000000000000
 
 /// The caller contract for precompile `to` and an input of `len` bytes:
 /// copies the input from [`INPUT`]'s code to memory, reads GAS, CALLs `to`
-/// with all of it (output size 0, so the CALL expands no memory), reads GAS
-/// again, and logs `success || g1 - g2 || returndata`.
-fn caller_code(to: u16, len: usize) -> Bytes {
+/// (output size 0, so the CALL expands no memory) with all its gas, or with
+/// exactly `call_gas`, reads GAS again, and logs
+/// `success || g1 - g2 || returndata`.
+fn caller_code(to: u16, len: usize, call_gas: Option<u32>) -> Bytes {
     let [hi, lo] = to.to_be_bytes();
     let len = u32::try_from(len).expect("an input under 16 MiB").to_be_bytes();
     let mut code = vec![0x62, len[1], len[2], len[3], 0x5f, 0x5f, 0x73]; // PUSH3 len PUSH0 PUSH0 PUSH20
@@ -166,7 +170,16 @@ fn caller_code(to: u16, len: usize) -> Bytes {
         0x62, len[1], len[2], len[3], // PUSH3 len (argsSize)
         0x5f, 0x5f, // argsOffset value
         0x61, hi, lo, // PUSH2 to
-        0x5a, 0xf1, // GAS CALL
+    ]);
+    match call_gas {
+        None => code.push(0x5a), // GAS
+        Some(gas) => {
+            code.push(0x63); // PUSH4 gas
+            code.extend_from_slice(&gas.to_be_bytes());
+        }
+    }
+    code.extend_from_slice(&[
+        0xf1, // CALL
         0x5a, // GAS (g2)
         0x90, 0x5f, 0x52, // SWAP1 PUSH0 MSTORE      -> mem[0] = success; stack [g1, g2]
         0x90, 0x03, // SWAP1 SUB                     -> g1 - g2
@@ -192,13 +205,17 @@ fn vector_tx(nonce: u64) -> N42TxEnvelope {
     N42TxEnvelope::from(reth_ethereum_primitives::TransactionSigned::from(signed))
 }
 
-/// What the precompile at `to` did with `input`: (success, gas it charged,
-/// return data). The gas is meaningful only on success (a failing
-/// precompile consumes all the gas it was given).
-fn call_precompile(c: &Config, to: u16, input: &[u8]) -> Result<(bool, u64, Vec<u8>), String> {
+/// One CALL of the precompile at `to` with `input` (all the caller's gas, or
+/// exactly `call_gas`): (success, gas the precompile charged, return data).
+/// The gas is meaningful only on success (a failing precompile consumes all
+/// the gas it was given).
+fn call_with(c: &Config, to: u16, input: &[u8], call_gas: Option<u32>) -> Result<(bool, u64, Vec<u8>), String> {
     let mut db = CacheDB::new(EmptyDB::default());
     db.insert_account_info(&SENDER, AccountInfo { balance: U256::from(10u128.pow(24)), ..Default::default() });
-    db.insert_account_info(&CALLER, AccountInfo::default().with_code(Bytecode::new_raw(caller_code(to, input.len()))));
+    db.insert_account_info(
+        &CALLER,
+        AccountInfo::default().with_code(Bytecode::new_raw(caller_code(to, input.len(), call_gas))),
+    );
     if !input.is_empty() {
         db.insert_account_info(&INPUT, AccountInfo::default().with_code(Bytecode::new_raw(Bytes::copy_from_slice(input))));
     }
@@ -210,38 +227,60 @@ fn call_precompile(c: &Config, to: u16, input: &[u8]) -> Result<(bool, u64, Vec<
     let data = &log.data.data;
     let success = U256::from_be_slice(&data[..32]) == U256::from(1u8);
     let window = U256::from_be_slice(&data[32..64]).to::<u64>();
-    Ok((success, window.saturating_sub(WINDOW_OVERHEAD), data[64..].to_vec()))
+    // PUSH4 costs 3 where GAS costs 2.
+    let overhead = WINDOW_OVERHEAD + u64::from(call_gas.is_some());
+    Ok((success, window.saturating_sub(overhead), data[64..].to_vec()))
 }
 
-/// The precompile a geth vector file exercises and whether its gas column is
-/// the Osaka/Amsterdam price (`modexp.json` and `modexp_eip2565.json` carry
-/// the Byzantium and Berlin prices).
-fn precompile_of(file: &str) -> (u16, bool) {
-    let stem = file.trim_end_matches(".json").trim_start_matches("fail-");
+/// [`call_with`] with all the caller's gas.
+pub(crate) fn call_precompile(c: &Config, to: u16, input: &[u8]) -> Result<(bool, u64, Vec<u8>), String> {
+    call_with(c, to, input, None)
+}
+
+/// Where a vector file's gas expectation comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GasFrom {
+    /// The vector's `Gas` field (the Osaka/Amsterdam price).
+    Gas,
+    /// The vector's `GasNew` field (EEST `eip7883/vectors.json`).
+    GasNew,
+    /// [`modexp_gas`] (EIP-2565 with EIP-7883): `modexp.json` and
+    /// `modexp_eip2565.json` carry pre-Osaka prices, `eip7883/legacy.json`
+    /// none.
+    Oracle,
+    /// EEST `eip4844/go_kzg_4844_verify_kzg_proof.json`: the point
+    /// evaluation input is built from (commitment, z, y, proof).
+    Kzg,
+}
+
+/// The precompile a vector file (`<source>/<path>`) exercises.
+fn precompile_of(file: &str) -> (u16, GasFrom) {
+    let stem = file.rsplit('/').next().unwrap_or(file).trim_end_matches(".json").trim_start_matches("fail-");
     match stem {
-        "ecRecover" => (0x01, true),
-        "modexp" | "modexp_eip2565" => (0x05, false),
-        "modexp_eip7883" => (0x05, true),
-        "bn256Add" => (0x06, true),
-        "bn256ScalarMul" => (0x07, true),
-        "bn256Pairing" => (0x08, true),
-        "blake2F" | "blake2f" => (0x09, true),
-        "pointEvaluation" => (0x0a, true),
-        "blsG1Add" => (0x0b, true),
-        "blsG1Mul" | "blsG1MultiExp" => (0x0c, true),
-        "blsG2Add" => (0x0d, true),
-        "blsG2Mul" | "blsG2MultiExp" => (0x0e, true),
-        "blsPairing" => (0x0f, true),
-        "blsMapG1" => (0x10, true),
-        "blsMapG2" => (0x11, true),
-        "p256Verify" => (0x100, true),
+        "ecRecover" => (0x01, GasFrom::Gas),
+        "modexp" | "modexp_eip2565" | "legacy" => (0x05, GasFrom::Oracle),
+        "modexp_eip7883" => (0x05, GasFrom::Gas),
+        "vectors" => (0x05, GasFrom::GasNew),
+        "bn256Add" => (0x06, GasFrom::Gas),
+        "bn256ScalarMul" => (0x07, GasFrom::Gas),
+        "bn256Pairing" => (0x08, GasFrom::Gas),
+        "blake2F" | "blake2f" => (0x09, GasFrom::Gas),
+        "pointEvaluation" => (0x0a, GasFrom::Gas),
+        "go_kzg_4844_verify_kzg_proof" => (0x0a, GasFrom::Kzg),
+        "blsG1Add" | "add_G1_bls" => (0x0b, GasFrom::Gas),
+        "blsG1Mul" | "blsG1MultiExp" | "mul_G1_bls" | "msm_G1_bls" => (0x0c, GasFrom::Gas),
+        "blsG2Add" | "add_G2_bls" => (0x0d, GasFrom::Gas),
+        "blsG2Mul" | "blsG2MultiExp" | "mul_G2_bls" | "msm_G2_bls" => (0x0e, GasFrom::Gas),
+        "blsPairing" | "pairing_check_bls" => (0x0f, GasFrom::Gas),
+        "blsMapG1" | "map_fp_to_G1_bls" => (0x10, GasFrom::Gas),
+        "blsMapG2" | "map_fp2_to_G2_bls" => (0x11, GasFrom::Gas),
+        s if s == "p256Verify" || s.starts_with("secp256r1_") => (0x100, GasFrom::Gas),
         other => panic!("unknown vector file {other}"),
     }
 }
 
-/// EIP-7823: whether a modexp input names an operand longer than 1,024
-/// bytes (refused from Osaka on).
-fn modexp_over_bound(input: &[u8]) -> bool {
+/// The modexp input's three length words.
+fn modexp_lengths(input: &[u8]) -> [U256; 3] {
     let word = |i: usize| {
         let mut w = [0u8; 32];
         for (j, b) in w.iter_mut().enumerate() {
@@ -249,11 +288,63 @@ fn modexp_over_bound(input: &[u8]) -> bool {
         }
         U256::from_be_bytes(w)
     };
-    (0..3).any(|i| word(i) > U256::from(1024u64))
+    [word(0), word(1), word(2)]
+}
+
+/// EIP-7823: whether a modexp input names an operand longer than 1,024
+/// bytes (refused from Osaka on).
+fn modexp_over_bound(input: &[u8]) -> bool {
+    modexp_lengths(input).iter().any(|l| *l > U256::from(1024u64))
+}
+
+/// An independent MODEXP price on Osaka/Amsterdam, from the EIP text
+/// (EIP-2565 as amended by EIP-7883): `max(500, complexity * iterations)`,
+/// complexity 16 up to 32 bytes and `2 * ceil(max_len / 8)^2` above, the
+/// exponent's iteration count with 16 per byte past the first 32. Inputs
+/// within EIP-7823's bounds only. Pinned against every `Gas` of
+/// `modexp_eip7883.json` and every `GasNew` of EEST `eip7883/vectors.json`.
+fn modexp_gas(input: &[u8]) -> u64 {
+    let [b, e, m] = modexp_lengths(input).map(|l| l.to::<u64>());
+    let max_len = b.max(m);
+    let words = max_len.div_ceil(8);
+    let complexity = if max_len <= 32 { 16 } else { 2 * words * words };
+    let head_len = e.min(32) as usize;
+    let mut head = [0u8; 32];
+    for (i, byte) in head[32 - head_len..].iter_mut().enumerate() {
+        *byte = input.get(96 + b as usize + i).copied().unwrap_or(0);
+    }
+    let head = U256::from_be_bytes(head);
+    let head_bits = head.bit_len() as u64;
+    let iterations = if e <= 32 {
+        head_bits.saturating_sub(1)
+    } else {
+        16 * (e - 32) + head_bits.saturating_sub(1)
+    };
+    500u64.max(complexity * iterations.max(1))
+}
+
+/// The point evaluation input of a go-kzg-4844 case: versioned hash
+/// (`0x01 || sha256(commitment)[1..]`), z, y, commitment, proof. A field
+/// that is not hex is left out (the input is then malformed, as the case
+/// means it to be).
+fn kzg_input(case: &Value) -> Vec<u8> {
+    use sha2::Digest as _;
+    let field = |k: &str| {
+        case["input"][k].as_str().and_then(|s| alloy_primitives::hex::decode(s).ok()).unwrap_or_default()
+    };
+    let commitment = field("commitment");
+    let mut hash: [u8; 32] = sha2::Sha256::digest(&commitment).into();
+    hash[0] = 0x01;
+    let mut input = hash.to_vec();
+    input.extend(field("z"));
+    input.extend(field("y"));
+    input.extend(commitment);
+    input.extend(field("proof"));
+    input
 }
 
 /// Calibrates the caller's window on the identity precompile (15 gas for an
-/// empty input, 18 for one word): pins [`WINDOW_OVERHEAD`].
+/// empty input, 18 for one word): pins [`WINDOW_OVERHEAD`] in both modes.
 fn calibration(c: &Config) {
     let (ok, gas, out) = call_precompile(c, 0x04, &[]).expect("identity runs");
     assert!(ok && out.is_empty());
@@ -261,6 +352,11 @@ fn calibration(c: &Config) {
     let (ok, gas, out) = call_precompile(c, 0x04, &[7u8; 32]).expect("identity runs");
     assert!(ok && out == vec![7u8; 32]);
     assert_eq!(gas, 18);
+    let (ok, gas, _) = call_with(c, 0x04, &[7u8; 32], Some(18)).expect("identity runs");
+    assert!(ok);
+    assert_eq!(gas, 18, "the bounded window's overhead");
+    let (ok, _, _) = call_with(c, 0x04, &[7u8; 32], Some(17)).expect("identity runs");
+    assert!(!ok, "17 gas is one short");
 }
 
 #[derive(Default)]
@@ -270,86 +366,146 @@ struct Tally {
     failures: Vec<String>,
 }
 
-fn run_vector_file(c: &Config, path: &Path) -> Tally {
-    let file = path.file_name().expect("a file").to_str().expect("utf-8").to_owned();
-    let (to, osaka_gas) = precompile_of(&file);
-    let vectors: Vec<Value> = serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
+/// One vector's expectation: `Some((output, gas))` for a success, `None`
+/// for a failure.
+fn expectation(v: &Value, to: u16, from: GasFrom, input: &[u8]) -> Option<(Vec<u8>, u64)> {
+    if from == GasFrom::Kzg {
+        // FIELD_ELEMENTS_PER_BLOB || BLS_MODULUS (geth's pointEvaluation.json).
+        let ok = alloy_primitives::hex::decode(
+            "000000000000000000000000000000000000000000000000000000000000100073eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001",
+        )
+        .expect("hex");
+        return (v["output"] == Value::Bool(true)).then_some((ok, 50_000));
+    }
+    if v.get("ExpectedError").is_some() {
+        return None;
+    }
+    if to == 0x05 && modexp_over_bound(input) {
+        // A pre-Osaka modexp vector with an operand over 1,024 bytes:
+        // EIP-7823 makes it fail on Amsterdam.
+        return None;
+    }
+    let gas = match from {
+        GasFrom::Gas => v["Gas"].as_u64().expect("Gas"),
+        GasFrom::GasNew => v["GasNew"].as_u64().expect("GasNew"),
+        GasFrom::Oracle => modexp_gas(input),
+        GasFrom::Kzg => unreachable!(),
+    };
+    Some((hex(&v["Expected"]), gas))
+}
+
+/// Runs one vector three ways through the P1 executor: with all the
+/// caller's gas (output, success, measured gas), with exactly the expected
+/// gas (must succeed with the same output), and with one gas less (must
+/// fail). A vector that needs more gas than a transaction may carry
+/// (EIP-7825's 2^24 cap) can only run out of gas on P1: checked as such.
+fn run_vector(c: &Config, to: u16, input: &[u8], want: Option<&(Vec<u8>, u64)>) -> Result<Option<String>, String> {
+    let (ok, gas, out) = call_precompile(c, to, input).map_err(|e| format!("harness: {e}"))?;
+    let Some((expected, want_gas)) = want else {
+        return if ok { Err(format!("expected failure, got success with output 0x{}", alloy_primitives::hex::encode(&out))) } else { Ok(None) };
+    };
+    if *want_gas >= TX_GAS {
+        if ok {
+            return Err(format!("succeeded with {gas} gas, under the vector's {want_gas}"));
+        }
+        return Ok(Some(format!("needs {want_gas} gas, over the transaction cap; checked as an out-of-gas failure")));
+    }
+    if !ok {
+        return Err(format!("failed; expected 0x{} gas {want_gas}", alloy_primitives::hex::encode(expected)));
+    }
+    if out != *expected {
+        return Err(format!("output 0x{} expected 0x{}", alloy_primitives::hex::encode(&out), alloy_primitives::hex::encode(expected)));
+    }
+    if gas != *want_gas {
+        return Err(format!("gas {gas} expected {want_gas}"));
+    }
+    let exact = u32::try_from(*want_gas).expect("under the cap");
+    let (ok, gas, out) = call_with(c, to, input, Some(exact)).map_err(|e| format!("harness: {e}"))?;
+    if !ok || out != *expected || gas != *want_gas {
+        return Err(format!("with exactly {want_gas} gas: success {ok}, gas {gas}, output 0x{}", alloy_primitives::hex::encode(&out)));
+    }
+    if exact == 0 {
+        return Ok(None);
+    }
+    let (ok, gas, _) = call_with(c, to, input, Some(exact - 1)).map_err(|e| format!("harness: {e}"))?;
+    if ok {
+        return Err(format!("succeeded with {} gas, one under the price", exact - 1));
+    }
+    if gas != *want_gas - 1 {
+        return Err(format!("a failure with {} gas consumed {gas}, not all of it", exact - 1));
+    }
+    Ok(None)
+}
+
+fn run_vector_file(c: &Config, root: &Path, file: &str) -> Tally {
+    let (to, from) = precompile_of(file);
+    let vectors: Vec<Value> = serde_json::from_slice(&std::fs::read(root.join(file)).expect("read")).expect("json");
     let mut tally = Tally::default();
     for v in &vectors {
         tally.cases += 1;
-        let name = v["Name"].as_str().unwrap_or("?");
-        let input = hex(&v["Input"]);
-        let result = call_precompile(c, to, &input);
-        let verdict = match (&result, v.get("ExpectedError")) {
-            (Err(e), _) => Err(format!("harness: {e}")),
-            (Ok((ok, _, out)), Some(err)) => {
-                if *ok {
-                    Err(format!("expected failure ({err}), got success with output 0x{}", alloy_primitives::hex::encode(out)))
-                } else {
-                    Ok(())
+        let name = v["Name"].as_str().or_else(|| v["name"].as_str()).unwrap_or("?");
+        let input = if from == GasFrom::Kzg { kzg_input(v) } else { hex(&v["Input"]) };
+        let want = expectation(v, to, from, &input);
+        match run_vector(c, to, &input, want.as_ref()) {
+            Ok(note) => {
+                tally.pass += 1;
+                if let Some(note) = note {
+                    println!("NOTE {file} {name}: {note}");
                 }
             }
-            (Ok((ok, gas, out)), None) => {
-                let expected = hex(&v["Expected"]);
-                let want_gas = v["Gas"].as_u64().expect("Gas");
-                let refused_by_7823 = to == 0x05 && modexp_over_bound(&input);
-                if want_gas >= TX_GAS {
-                    // More gas than one transaction may carry (EIP-7825):
-                    // on P1 the call can only run out of gas.
-                    println!("NOTE {file} {name}: needs {want_gas} gas, over the transaction cap; checked as an out-of-gas failure");
-                    if *ok { Err(format!("succeeded with {gas} gas, under the vector's {want_gas}")) } else { Ok(()) }
-                } else if refused_by_7823 {
-                    // A pre-Osaka modexp vector with an operand over 1,024
-                    // bytes: EIP-7823 makes it fail on Amsterdam.
-                    if *ok { Err("an operand over 1,024 bytes succeeded (EIP-7823 refuses it)".to_owned()) } else { Ok(()) }
-                } else if !ok {
-                    Err(format!("failed; expected 0x{} gas {want_gas}", alloy_primitives::hex::encode(&expected)))
-                } else if *out != expected {
-                    Err(format!(
-                        "output 0x{} expected 0x{}",
-                        alloy_primitives::hex::encode(out),
-                        alloy_primitives::hex::encode(&expected)
-                    ))
-                } else if osaka_gas && *gas != want_gas {
-                    Err(format!("gas {gas} expected {want_gas}"))
-                } else {
-                    Ok(())
-                }
-            }
-        };
-        match verdict {
-            Ok(()) => tally.pass += 1,
-            Err(why) => tally.failures.push(format!(
-                "{file} {name}: {why}; input 0x{}",
-                alloy_primitives::hex::encode(&input)
-            )),
+            Err(why) => tally.failures.push(format!("{file} {name}: {why}; input 0x{}", alloy_primitives::hex::encode(&input))),
         }
     }
     tally
 }
 
-/// go-ethereum's precompile vectors, every file, through the P1 executor on
-/// chain 94.
+/// The vector files and their SHA-256 (of the upstream bytes), as gov5's
+/// `internal/testdata/p1precompiles/README.md` lists them:
+/// go-ethereum 91bc0a94 `core/vm/testdata/precompiles` (29 files) and
+/// execution-spec-tests 10eaa63d vector files (31).
+fn sources() -> Vec<(String, String, String)> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/p1_precompile_sources.sha256");
+    let text = std::fs::read_to_string(&path).expect("p1_precompile_sources.sha256");
+    text.lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let mut parts = l.split_whitespace();
+            let sum = parts.next().expect("sum").to_owned();
+            let source = parts.next().expect("source").to_owned();
+            let file = parts.next().expect("file").to_owned();
+            (sum, source, file)
+        })
+        .collect()
+}
+
+/// Every vector of go-ethereum 91bc0a94 and execution-spec-tests 10eaa63d
+/// (the files gov5 and n42-26 run), through the P1 executor on chain 94.
 #[test]
-#[ignore = "needs P1_PRECOMPILE_VECTORS (go-ethereum core/vm/testdata/precompiles)"]
+#[ignore = "needs P1_GETH_VECTORS and P1_EEST_VECTORS (the upstream vector directories)"]
 fn precompile_vectors_through_the_p1_executor() {
-    let dir = external_dir("P1_PRECOMPILE_VECTORS");
+    use sha2::Digest as _;
+    let roots = [("geth", external_dir("P1_GETH_VECTORS")), ("eest", external_dir("P1_EEST_VECTORS"))];
     let c = config(&p1_chain(94));
     calibration(&c);
-    let mut files: Vec<PathBuf> =
-        std::fs::read_dir(&dir).expect("the vector directory").map(|e| e.expect("entry").path()).collect();
-    files.retain(|p| p.extension().is_some_and(|e| e == "json"));
-    files.sort();
+    // Self-check the modexp oracle against both Osaka-priced files.
+    for (source, file, field) in [("geth", "modexp_eip7883.json", "Gas"), ("eest", "eip7883/vectors.json", "GasNew")] {
+        let root = &roots.iter().find(|(s, _)| *s == source).expect("root").1;
+        let vectors: Vec<Value> = serde_json::from_slice(&std::fs::read(root.join(file)).expect("read")).expect("json");
+        for v in &vectors {
+            assert_eq!(modexp_gas(&hex(&v["Input"])), v[field].as_u64().expect("gas"), "oracle on {file} {}", v["Name"]);
+        }
+    }
     let mut all_failures = Vec::new();
     let (mut cases, mut pass) = (0, 0);
-    for path in &files {
-        let tally = run_vector_file(&c, path);
-        let name = path.file_name().unwrap().to_string_lossy();
-        let gas_note = if precompile_of(&name).1 { "" } else { " (output only; pre-Osaka gas column)" };
-        println!("VECTORS {name} | cases {} | pass {} | failures {}{gas_note}", tally.cases, tally.pass, tally.failures.len());
+    for (sum, source, file) in sources() {
+        let root = &roots.iter().find(|(s, _)| *s == source).unwrap_or_else(|| panic!("source {source}")).1;
+        let bytes = std::fs::read(root.join(&file)).unwrap_or_else(|e| panic!("{source}/{file}: {e}"));
+        assert_eq!(alloy_primitives::hex::encode(sha2::Sha256::digest(&bytes)), sum, "{source}/{file}: sha256");
+        let tally = run_vector_file(&c, root, &file);
+        println!("VECTORS {source}/{file} | cases {} | pass {} | failures {}", tally.cases, tally.pass, tally.failures.len());
         cases += tally.cases;
         pass += tally.pass;
-        all_failures.extend(tally.failures);
+        all_failures.extend(tally.failures.into_iter().map(|f| format!("{source}/{f}")));
     }
     println!("VECTORS total | cases {cases} | pass {pass} | failures {}", all_failures.len());
     for failure in &all_failures {
@@ -357,6 +513,7 @@ fn precompile_vectors_through_the_p1_executor() {
     }
     assert!(all_failures.is_empty(), "{} vector failures", all_failures.len());
 }
+
 
 // ---------------------------------------------------------------------------
 // execution-spec-tests state tests, Amsterdam entries, run whole.

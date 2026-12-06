@@ -1076,7 +1076,7 @@ fn main() {
                             );
                             let logs = std::sync::Arc::new(
                                 n42::deferred_logs::DeferredLogs::new(source, depth, !profile1, limits)
-                                    .with_marker(committed_marker.clone()),
+                                    .with_marker(committed_marker),
                             );
                             n42::deferred_logs::install(ctx.modules, logs.clone())?;
                             n42::deferred_logs::install_auth(ctx.auth_module, logs)?;

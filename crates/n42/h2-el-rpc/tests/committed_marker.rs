@@ -65,14 +65,16 @@ async fn commit_three(endpoint: Endpoint, timeout: Duration, async_fcu: bool) ->
         parent = block.hash;
         driver.cache_payload(block.hash, block.execution_data);
         let started = Instant::now();
-        let mut actions = vec![driver.handle_output(&committed(block.hash)).await];
-        if async_fcu {
+        let sent = driver.handle_output(&committed(block.hash)).await;
+        let actions = if async_fcu {
             let report = tokio::time::timeout(Duration::from_secs(1), reports.as_mut().unwrap().recv())
                 .await
                 .expect("the spawned forkchoice reports")
                 .expect("a report");
-            actions = driver.finish_commit(report).await;
-        }
+            driver.finish_commit(report).await
+        } else {
+            vec![sent]
+        };
         longest = longest.max(started.elapsed());
         assert!(
             actions.iter().any(|action| matches!(action, DriverAction::Finalized { block_hash } if *block_hash == block.hash)),

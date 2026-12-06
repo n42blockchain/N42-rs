@@ -354,7 +354,7 @@ impl DeferredLogs {
     }
 
     /// The marker this wrapper reads.
-    pub fn marker(&self) -> &Arc<CommittedMarker> {
+    pub const fn marker(&self) -> &Arc<CommittedMarker> {
         &self.marker
     }
 

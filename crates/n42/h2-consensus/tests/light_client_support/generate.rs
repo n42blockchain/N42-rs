@@ -314,6 +314,36 @@ impl World {
     }
 }
 
+/// A state with leaves whose values break their encodings: a 31-byte
+/// storage value and a non-minimal MarshalV2 account.
+struct OddWorld {
+    tree: QmdbCompatTree,
+    contract: Address,
+    slot: B256,
+    account: Address,
+}
+
+impl OddWorld {
+    fn new() -> Self {
+        let contract = Address::repeat_byte(0xc1);
+        let slot = B256::with_last_byte(2);
+        let account = Address::repeat_byte(0xd0);
+        let mut tree = QmdbCompatTree::new();
+        tree.set(gov5_account_key(&Address::repeat_byte(0xa1).0 .0), encode_gov5_account_value(1, &eth(1), &[0; 32]))
+            .expect("set");
+        tree.set(gov5_storage_key(&contract.0 .0, &slot.0), vec![0x2a; 31]).expect("set");
+        // Balance 10 written with a leading zero byte: the encoder writes 02 01 0a.
+        tree.set(gov5_account_key(&account.0 .0), vec![0x02, 0x02, 0x00, 0x0a]).expect("set");
+        Self { tree, contract, slot, account }
+    }
+
+    fn prove(&self, key: [u8; 32]) -> Vec<u8> {
+        let proof = self.tree.prove(&key).expect("a live key");
+        assert!(proof.verify_for_key(&self.tree.root(), &key));
+        proof.encode().expect("encodes")
+    }
+}
+
 #[derive(Serialize)]
 struct StateJson {
     anchor: u16,
@@ -870,6 +900,145 @@ pub fn generate() -> Generated {
         "n4",
         state_case(&[StateEntry { proof: world.inactive_proof(), ..account.clone() }]),
         "state",
+        None,
+    ));
+
+    // ---- follow-ups: one refusal per decode or chain rule ----
+    let mut no_view = h0.clone();
+    no_view.extra_data = Bytes::from_static(b"no N42H magic: this header names no view");
+    cases.push(case(
+        "first_header_no_view",
+        "a 24-element header whose extra data has no N42H magic, under a valid QC on its hash",
+        "n4",
+        proof(&payload(&commit_qc(&n4, &three, view_of(1_000), hash(&no_view)), &[&no_view]), &[]),
+        "link",
+        None,
+    ));
+    let mut padded_rlp = rlp(h0).to_vec();
+    padded_rlp.push(0);
+    cases.push(case(
+        "header_rlp_trailing_bytes",
+        "valid_direct with one byte after header 1000's RLP list, inside its length frame",
+        "n4",
+        proof(
+            &CommitQcResponse { qc: direct_qc.clone(), headers: vec![padded_rlp.into()] }.encode().expect("payload"),
+            &[],
+        ),
+        "format",
+        None,
+    ));
+    let long = build_chain(&n4, 1_000, 1_256, state_root);
+    let long_desc: Vec<Bytes> = long.iter().rev().map(rlp).collect();
+    let long_top = long.last().expect("a header");
+    cases.push(case(
+        "header_count_257",
+        "a valid QC on block 1256 with the 257 linked headers 1256 down to 1000",
+        "n4",
+        proof(
+            &CommitQcResponse { qc: commit_qc(&n4, &three, view_of(1_256), hash(long_top)), headers: long_desc }
+                .encode_capped(257)
+                .expect("payload"),
+            &[],
+        ),
+        "format",
+        None,
+    ));
+    let direct_bytes = direct_sig.to_bytes();
+    cases.push(case(
+        "sig_length_95",
+        "valid_direct's aggregate without its last byte",
+        "n4",
+        with_signature(&direct_bytes[..95]),
+        "format",
+        None,
+    ));
+    let mut longer = direct_bytes.to_vec();
+    longer.push(0);
+    cases.push(case(
+        "sig_length_97",
+        "valid_direct's aggregate and one more byte",
+        "n4",
+        with_signature(&longer),
+        "format",
+        None,
+    ));
+    let mut padded_qc = direct_qc.clone();
+    padded_qc.push(0);
+    cases.push(case(
+        "qc_trailing_bytes",
+        "valid_direct's QC wire and one more byte, counted by qc_len",
+        "n4",
+        proof(&payload(&padded_qc, &[h0]), &[]),
+        "format",
+        None,
+    ));
+    let mut kind_three = Vec::new();
+    StateEntry { anchor: 1, address: world.alice, kind: StateKind::Account, proof: world.account_proof(world.alice) }
+        .encode_into(&mut kind_three);
+    kind_three[2] = 3;
+    let mut kind_three_proof = proof(&state_chain, &[]);
+    let count_at = kind_three_proof.len() - 2;
+    kind_three_proof[count_at..].copy_from_slice(&1u16.to_le_bytes());
+    kind_three_proof.extend_from_slice(&kind_three);
+    cases.push(case(
+        "state_kind_3",
+        "valid_state's chain with one entry of kind 3 (an account entry's bytes with the kind changed)",
+        "n4",
+        kind_three_proof,
+        "format",
+        None,
+    ));
+    // A second small state whose leaves break the value encodings; its
+    // proofs verify, the values do not decode.
+    let odd = OddWorld::new();
+    let odd_root = B256::from(odd.tree.root());
+    let odd_chain = build_chain(&n4, 1_000, 1_001, |n| {
+        if n == 1_001 {
+            odd_root
+        } else {
+            keccak256(format!("{SEED_DOMAIN}/odd-state/{n}"))
+        }
+    });
+    let odd_top = &odd_chain[1];
+    let odd_payload = payload(&commit_qc(&n4, &three, view_of(1_001), hash(odd_top)), &[odd_top, &odd_chain[0]]);
+    cases.push(case(
+        "storage_value_not_32_bytes",
+        "a storage slot whose proven leaf value is 31 bytes; the proof verifies under header 1001's stateRoot",
+        "n4",
+        proof(
+            &odd_payload,
+            &[StateEntry {
+                anchor: 0,
+                address: odd.contract,
+                kind: StateKind::Storage(odd.slot),
+                proof: odd.prove(gov5_storage_key(&odd.contract.0 .0, &odd.slot.0)),
+            }],
+        ),
+        "state",
+        None,
+    ));
+    cases.push(case(
+        "account_leaf_non_minimal",
+        "an account whose proven MarshalV2 leaf is 02 02 00 0a (a balance with a leading zero byte); the proof verifies",
+        "n4",
+        proof(
+            &odd_payload,
+            &[StateEntry {
+                anchor: 0,
+                address: odd.account,
+                kind: StateKind::Account,
+                proof: odd.prove(gov5_account_key(&odd.account.0 .0)),
+            }],
+        ),
+        "state",
+        None,
+    ));
+    cases.push(case(
+        "bitmap_empty_field",
+        "valid_direct with a zero-length bitmap field (the genesis QC's wire spelling)",
+        "n4",
+        with_bitmap(Vec::new()),
+        "bitmap",
         None,
     ));
 

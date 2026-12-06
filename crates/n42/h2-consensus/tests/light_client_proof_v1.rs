@@ -135,7 +135,9 @@ fn every_case_meets_its_expectation() {
         "bitmap_all_zero", "bitmap_count_mismatch", "bitmap_padding_bit", "bitmap_bit_beyond_n", "sig_identity",
         "sig_not_in_subgroup", "sig_non_canonical", "nonzero_changes_hash", "broken_parent_link",
         "first_header_not_qc_block", "number_gap", "bad_state_proof", "state_key_mismatch", "wrong_anchor_root",
-        "anchor_out_of_range", "inactive_leaf",
+        "anchor_out_of_range", "inactive_leaf", "first_header_no_view", "header_rlp_trailing_bytes",
+        "header_count_257", "sig_length_95", "sig_length_97", "qc_trailing_bytes", "state_kind_3",
+        "storage_value_not_32_bytes", "account_leaf_non_minimal", "bitmap_empty_field",
     ] {
         assert!(names.contains(name), "{name} is missing");
     }
@@ -202,5 +204,30 @@ fn every_phone_case_meets_its_expectation_and_carries_a_valid_proof() {
             "refuse" => assert!(signs.is_err(), "{name} would sign"),
             other => panic!("{name}: {other}"),
         }
+    }
+}
+
+/// This verifier's reasons for the follow-up refusals: each case is
+/// refused by the rule its name gives, not by an earlier step.
+#[test]
+fn each_follow_up_refusal_is_its_own_rule() {
+    let file = json(generate::PROOF_FILE);
+    let reasons = [
+        ("first_header_no_view", "first header carries no view"),
+        ("header_rlp_trailing_bytes", "header 0: trailing bytes"),
+        ("header_count_257", "257 headers > 256"),
+        ("sig_length_95", "signature of 95 bytes"),
+        ("sig_length_97", "signature of 97 bytes"),
+        ("qc_trailing_bytes", "QC: H2 message has trailing bytes"),
+        ("state_kind_3", "kind 3"),
+        ("storage_value_not_32_bytes", "a slot value of 31 bytes"),
+        ("account_leaf_non_minimal", "not a MarshalV2 account"),
+        ("bitmap_empty_field", "bitmap is not canonical for 4 validators"),
+    ];
+    for (name, reason) in reasons {
+        let case = file["cases"].as_array().unwrap().iter().find(|c| c["name"] == name).expect(name);
+        let err = verify_light_client_proof_v1(&bytes(&case["proof_hex"]), &pins(&file, "n4")).expect_err(name);
+        assert_eq!(err.tag_str(), case["expect"].as_str().unwrap(), "{name}: {err}");
+        assert!(err.reason.contains(reason), "{name}: {err}");
     }
 }

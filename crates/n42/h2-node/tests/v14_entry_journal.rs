@@ -695,8 +695,9 @@ fn time_out_and_advance(e: &mut ConsensusEngine, sks: &[BlsSecretKey], vs: &Vali
 /// A member restarted after consecutive timeouts arms the view it resumes
 /// with the backoff it had before the restart, not the base timeout (the
 /// counter rides in the view-entry record; the checkpoint is written only
-/// at a commit, where the count is 0). Its next Timeout backs off from the
-/// restored count, as its peers' do.
+/// at a commit, where the count is 0). Its count after the next Timeout,
+/// and so the next view's timer, backs off from the restored count, as its
+/// peers' do; the timed-out view itself re-sends at the base (AM42 item 2).
 #[test]
 fn a_restart_keeps_the_timeout_backoff_of_the_view_it_resumes() {
     let dir = TempDir::new("am33");
@@ -737,7 +738,10 @@ fn a_restart_keeps_the_timeout_backoff_of_the_view_it_resumes() {
     assert_eq!(r.engine.consecutive_timeouts(), count_before + 1);
     let next_after = r.engine.pacemaker().timeout_duration(r.engine.consecutive_timeouts());
     assert_eq!(next_after, next_before);
-    assert!(r.engine.pacemaker().remaining() > next_before / 2 && r.engine.pacemaker().remaining() <= next_before);
+    // AM42 item 2: the timed-out view's own timer now paces its re-sends at
+    // the base; the back-off above is the next view's.
+    let rebroadcast = std::time::Duration::from_millis(base);
+    assert!(r.engine.pacemaker().remaining() > rebroadcast / 2 && r.engine.pacemaker().remaining() <= rebroadcast);
 }
 
 /// The count comes back capped, whichever record holds it.

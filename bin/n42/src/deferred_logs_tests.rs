@@ -8,7 +8,7 @@
 use super::*;
 use alloy_primitives::{Address, LogData};
 use alloy_rpc_types::Log;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const A: Address = Address::repeat_byte(0xaa);
 const B: Address = Address::repeat_byte(0xbb);
@@ -34,14 +34,45 @@ struct Chain {
     logs: Vec<Vec<alloy_primitives::Log>>,
     head: AtomicU64,
     depth: u64,
+    /// Below this block a header carries its own bloom (a chain whose
+    /// deferred execution starts at a `deferredExecutionTime` gate).
+    gate: u64,
+    /// Blocks below this are pruned.
+    earliest: AtomicU64,
     reads: Mutex<Vec<u64>>,
     updates: Mutex<Option<UpdateSender>>,
+    /// Permits taken, and those still held.
+    permits: AtomicUsize,
+    held: Arc<AtomicUsize>,
+}
+
+/// A held fake permit.
+struct FakePermit(Arc<AtomicUsize>);
+
+impl Drop for FakePermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Chain {
     fn new(logs: Vec<Vec<alloy_primitives::Log>>, depth: u64) -> Arc<Self> {
+        Self::gated(logs, depth, 0)
+    }
+
+    fn gated(logs: Vec<Vec<alloy_primitives::Log>>, depth: u64, gate: u64) -> Arc<Self> {
         let head = AtomicU64::new(logs.len() as u64 - 1);
-        Arc::new(Self { logs, head, depth, reads: Mutex::default(), updates: Mutex::default() })
+        Arc::new(Self {
+            logs,
+            head,
+            depth,
+            gate,
+            earliest: AtomicU64::new(0),
+            reads: Mutex::default(),
+            updates: Mutex::default(),
+            permits: AtomicUsize::new(0),
+            held: Arc::default(),
+        })
     }
 
     fn head(&self) -> u64 {
@@ -56,9 +87,16 @@ impl Chain {
         bloom
     }
 
-    /// Header `n`'s `logsBloom`: block `n - depth`'s.
+    /// Header `n`'s `logsBloom`: its own below the gate, block `n - depth`'s
+    /// from it.
     fn header_bloom(&self, n: u64) -> Bloom {
-        if n < self.depth { Bloom::default() } else { self.own_bloom(n - self.depth) }
+        if n < self.gate {
+            self.own_bloom(n)
+        } else if n < self.depth {
+            Bloom::default()
+        } else {
+            self.own_bloom(n - self.depth)
+        }
     }
 
     /// Block `n`'s logs as reth renders them.
@@ -120,20 +158,44 @@ impl LogSource for Chain {
         })
     }
 
-    fn check_available(&self, _number: u64) -> Result<(), ErrorObjectOwned> {
+    fn acquire(&self) -> BoxFuture<'static, Result<Permit, ErrorObjectOwned>> {
+        self.permits.fetch_add(1, Ordering::SeqCst);
+        self.held.fetch_add(1, Ordering::SeqCst);
+        let permit = FakePermit(self.held.clone());
+        Box::pin(async move { Ok(Box::new(permit) as Permit) })
+    }
+
+    fn check_available(&self, number: u64) -> Result<(), ErrorObjectOwned> {
+        let earliest = self.earliest.load(Ordering::SeqCst);
+        if number < earliest {
+            return Err(error(4444, format!("pruned history unavailable: {number} < {earliest}")));
+        }
         Ok(())
+    }
+
+    fn header_not_found(&self, hash: B256) -> ErrorObjectOwned {
+        error(-32001, format!("block not found: hash {hash}"))
     }
 
     fn block_number(&self, hash: B256) -> Result<Option<u64>, ErrorObjectOwned> {
         Ok((0..=self.head()).find(|n| block_hash(*n) == hash))
     }
 
-    fn headers(&self, from: u64, to: u64) -> Result<Vec<(u64, B256, Bloom)>, ErrorObjectOwned> {
-        Ok((from..=to.min(self.head())).map(|n| (n, block_hash(n), self.header_bloom(n))).collect())
+    fn headers(&self, from: u64, to: u64) -> Result<Vec<HeaderRef>, ErrorObjectOwned> {
+        Ok((from..=to.min(self.head()))
+            .map(|n| HeaderRef { number: n, hash: block_hash(n), bloom: self.header_bloom(n), header: Arc::new(n) })
+            .collect())
     }
 
-    fn block_logs(&self, hash: B256, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned> {
-        let n = (0..=self.head()).find(|n| block_hash(*n) == hash).ok_or_else(|| internal("header not found"))?;
+    fn block_logs(&self, header: &HeaderRef, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned> {
+        let n = *header.header.downcast_ref::<u64>().unwrap();
+        assert_eq!(header.hash, block_hash(n));
+        self.reads.lock().unwrap().push(n);
+        Ok(self.rpc_logs(n, filter, false))
+    }
+
+    fn logs_at_hash(&self, hash: B256, filter: &Filter) -> Result<Vec<Value>, ErrorObjectOwned> {
+        let n = (0..=self.head()).find(|n| block_hash(*n) == hash).ok_or_else(|| self.header_not_found(hash))?;
         self.reads.lock().unwrap().push(n);
         Ok(self.rpc_logs(n, filter, false))
     }
@@ -203,6 +265,7 @@ fn reth_module() -> RpcModule<()> {
         .register_subscription("eth_subscribe", "eth_subscription", "eth_unsubscribe", |_, pending, _, _| async move {
             let sink = pending.accept().await?;
             sink.send(SubscriptionMessage::from(serde_json::value::to_raw_value(&json!("reth head"))?)).await?;
+            sink.closed().await;
             Ok(())
         })
         .unwrap();
@@ -397,7 +460,7 @@ async fn a_busy_block_does_not_trip_the_log_limit() {
 fn a_busy_block_is_not_read_when_its_carrier_says_no() {
     let chain = busy_chain();
     let logs = DeferredLogs::new(chain.clone(), 1, false, Limits::default());
-    assert!(logs.range_logs(&parsed(&json!({ "address": B })), 0, 3).unwrap().is_empty());
+    assert!(logs.range_logs(&parsed(&json!({ "address": B })), 0, 3, &AtomicBool::new(false)).unwrap().is_empty());
     assert!(chain.take_reads().is_empty());
 }
 
@@ -502,4 +565,152 @@ async fn subscriptions_see_block_k_and_reorgs() {
         rig.wrapped.subscribe_unbounded("eth_subscribe", Forwarded(Some(json!(["newHeads"])))).await.unwrap();
     let (head, _) = tokio::time::timeout(Duration::from_secs(1), heads.next::<Value>()).await.unwrap().unwrap().unwrap();
     assert_eq!(head, json!("reth head"));
+}
+
+#[tokio::test]
+async fn own_bloom_counts_before_a_deferred_execution_gate() {
+    // Deferred execution from block 5: headers 0..=4 carry their own bloom,
+    // header 5 carries block 4's. Block 3's log is in header 3 only.
+    let chain = Chain::gated(chain_logs(), 1, 5);
+    assert!(parsed(&by_address()).matches_bloom(chain.header_bloom(K)));
+    assert!(!parsed(&by_address()).matches_bloom(chain.header_bloom(K + 1)));
+    let logs = DeferredLogs::new(chain.clone(), 1, true, Limits::default());
+    let head = chain.head();
+    let never = AtomicBool::new(false);
+    for extra in filters() {
+        let filter = parsed(&extra);
+        for from in 0..=head {
+            for to in from..=head {
+                assert_eq!(logs.range_logs(&filter, from, to, &never).unwrap(), chain.scan(from, to, &filter), "{extra}");
+            }
+        }
+    }
+    // Without the own bloom the carrier alone misses block 3.
+    let carrier_only = DeferredLogs::new(chain, 1, false, Limits::default());
+    assert!(carrier_only.range_logs(&parsed(&by_address()), K, K, &never).unwrap().is_empty());
+}
+
+#[test]
+fn a_cancelled_scan_stops() {
+    let chain = Chain::new(chain_logs(), 1);
+    let logs = DeferredLogs::new(chain.clone(), 1, false, Limits::default());
+    let err = logs.range_logs(&parsed(&by_address()), 0, chain.head(), &AtomicBool::new(true)).unwrap_err();
+    assert_eq!(err.message(), "internal filter error");
+    assert!(chain.take_reads().is_empty());
+}
+
+#[tokio::test]
+async fn scans_hold_a_blocking_permit() {
+    let rig = rig(Chain::new(chain_logs(), 1));
+    get_logs(&rig.wrapped, range(0, 8, &by_address())).await.unwrap();
+    let id: Value = rig.wrapped.call("eth_newFilter", [by_address()]).await.unwrap();
+    let _: Value = rig.wrapped.call("eth_getFilterChanges", [&id]).await.unwrap();
+    let _: Value = rig.wrapped.call("eth_getFilterLogs", [&id]).await.unwrap();
+    assert_eq!(rig.chain.permits.load(Ordering::SeqCst), 3);
+    assert_eq!(rig.chain.held.load(Ordering::SeqCst), 0, "every permit is released");
+    // Unfiltered queries are reth's, which takes its own.
+    let _: Value = rig.wrapped.call("eth_getLogs", [json!({})]).await.unwrap();
+    assert_eq!(rig.chain.permits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn pending_from_is_empty_unless_to_is_pending_or_a_number() {
+    let rig = rig(Chain::new(chain_logs(), 1));
+    for to in ["latest", "earliest", "safe", "finalized"] {
+        let filter = with(json!({ "fromBlock": "pending", "toBlock": to }), &by_address());
+        assert!(get_logs(&rig.wrapped, filter).await.unwrap().is_empty(), "{to}");
+    }
+    // Without a pending block, `pending` is the head on both ends.
+    let filter = with(json!({ "fromBlock": "pending", "toBlock": "pending" }), &by_address());
+    assert_eq!(numbers(&get_logs(&rig.wrapped, filter).await.unwrap()), vec![8]);
+    let filter = with(json!({ "fromBlock": "pending" }), &by_address());
+    assert_eq!(numbers(&get_logs(&rig.wrapped, filter).await.unwrap()), vec![8]);
+}
+
+#[tokio::test]
+async fn a_pruned_block_by_hash_is_refused_even_when_the_gate_says_no() {
+    let rig = rig(Chain::new(chain_logs(), 1));
+    rig.chain.earliest.store(3, Ordering::SeqCst);
+    // Block 1 has no log and its carrier does not match: still refused.
+    let err = get_logs(&rig.wrapped, by_hash(1, &by_address())).await.unwrap_err();
+    assert_eq!(err.code(), 4444);
+    let err = get_logs(&rig.wrapped, range(1, 4, &by_address())).await.unwrap_err();
+    assert_eq!(err.code(), 4444);
+    assert_eq!(numbers(&get_logs(&rig.wrapped, by_hash(K, &by_address())).await.unwrap()), vec![K]);
+}
+
+#[tokio::test]
+async fn errors_map_as_reths() {
+    let rig = rig(Chain::new(chain_logs(), 1));
+    // A polled filter on an unknown block hash: reth's header-not-found.
+    let unknown = B256::repeat_byte(0x99);
+    let id: Value = rig.wrapped.call("eth_newFilter", [with(json!({ "blockHash": unknown }), &by_address())]).await.unwrap();
+    let Err(MethodsError::JsonRpc(err)) = rig.wrapped.call::<_, Value>("eth_getFilterChanges", [&id]).await else {
+        panic!("an unknown block must fail")
+    };
+    assert_eq!(err.code(), -32001);
+    // Named parameters are reth's to refuse or serve.
+    let named = json!({ "filter": by_address() });
+    let answer: Value = rig.wrapped.call("eth_getLogs", Forwarded(Some(named))).await.unwrap();
+    assert_eq!(answer, json!("reth"));
+    // A poisoned filter store answers an error, never reth's.
+    let logs = rig.logs.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = logs.filters.lock().unwrap();
+        panic!("poison the store");
+    })
+    .join();
+    for method in ["eth_getFilterChanges", "eth_getFilterLogs", "eth_uninstallFilter"] {
+        let Err(MethodsError::JsonRpc(err)) = rig.wrapped.call::<_, Value>(method, [json!("0x1")]).await else {
+            panic!("{method} must fail on a poisoned store")
+        };
+        assert_eq!(err.message(), "filter store poisoned", "{method}");
+    }
+}
+
+/// The node's transports: http and ws serve reth's handlers, the wrapper is
+/// installed over them, and a ws client subscribes and unsubscribes by id.
+#[tokio::test(flavor = "multi_thread")]
+async fn install_replaces_subscribe_and_unsubscribe_together() {
+    use jsonrpsee::core::client::{SubscriptionClientT, SubscriptionKind};
+    let chain = Chain::new(chain_logs(), 1);
+    let mut modules = reth_rpc_builder::TransportRpcModules::default()
+        .with_http(reth_module())
+        .with_ws(reth_module());
+    let logs = Arc::new(DeferredLogs::new(chain.clone(), 1, false, Limits::default()));
+    install(&mut modules, logs).unwrap();
+    let ws = modules.ws_methods(|_| true).unwrap();
+    assert!(ws.method("eth_subscribe").is_some() && ws.method("eth_unsubscribe").is_some());
+    let server = jsonrpsee::server::Server::builder().build("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let handle = server.start(ws);
+    let client = jsonrpsee::ws_client::WsClientBuilder::default().build(format!("ws://{addr}")).await.unwrap();
+    let mut sub: jsonrpsee::core::client::Subscription<Log> = client
+        .subscribe("eth_subscribe", jsonrpsee::rpc_params!["logs", by_address()], "eth_unsubscribe")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    chain.send(vec![], vec![K]);
+    let log = tokio::time::timeout(Duration::from_secs(2), sub.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(log.block_number, Some(K));
+    let SubscriptionKind::Subscription(id) = sub.kind().clone() else { panic!("a subscription id") };
+    let removed: bool = jsonrpsee::core::client::ClientT::request(
+        &client,
+        "eth_unsubscribe",
+        jsonrpsee::rpc_params![id.clone()],
+    )
+    .await
+    .unwrap();
+    assert!(removed, "the wrapper's unsubscribe knows the wrapper's ids");
+    let again: bool =
+        jsonrpsee::core::client::ClientT::request(&client, "eth_unsubscribe", jsonrpsee::rpc_params![id]).await.unwrap();
+    assert!(!again);
+    // A relayed subscription's id round-trips too.
+    let heads: jsonrpsee::core::client::Subscription<Value> =
+        client.subscribe("eth_subscribe", jsonrpsee::rpc_params!["newHeads"], "eth_unsubscribe").await.unwrap();
+    let SubscriptionKind::Subscription(id) = heads.kind().clone() else { panic!("a subscription id") };
+    let removed: bool =
+        jsonrpsee::core::client::ClientT::request(&client, "eth_unsubscribe", jsonrpsee::rpc_params![id]).await.unwrap();
+    assert!(removed);
+    handle.stop().unwrap();
 }

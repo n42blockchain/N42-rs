@@ -1064,7 +1064,8 @@ fn main() {
                                 n42::deferred_logs::RethLogSource(ctx.registry.eth_api().clone()),
                             );
                             let logs = std::sync::Arc::new(n42::deferred_logs::DeferredLogs::new(source, depth, !profile1, limits));
-                            n42::deferred_logs::install(ctx.modules, logs)?;
+                            n42::deferred_logs::install(ctx.modules, logs.clone())?;
+                            n42::deferred_logs::install_auth(ctx.auth_module, logs)?;
                             info!(target: "reth::cli", depth, "deferred execution: log filters gate block N on header N+depth's bloom");
                         }
                     }

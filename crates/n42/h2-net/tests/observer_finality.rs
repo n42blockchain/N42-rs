@@ -5,8 +5,11 @@
 //!
 //! This exercises the whole observer path in one place — snappy-framed wire
 //! bytes in, decode against chain identity, BLS quorum verification against the
-//! validator set, finality event out — using the finality fixture gov5 pins.
-//! Everything except the socket.
+//! validator set, finality event out. gov5's pinned finality fixture carries a
+//! quorum-signed non-zero changes_hash, which H2-v4 refuses before any
+//! pairing (n42-b2's ruling, option A), so it is the refusal case; the
+//! finality cases use a Decide over the zero changes_hash
+//! (`support/zero_decide.rs`). Everything except the socket.
 
 use alloy_primitives::{Address, B256};
 use n42_h2_consensus::{ValidatorInfo, ValidatorSet};
@@ -63,27 +66,42 @@ fn fixture() -> (H2V4ChainIdentity, ValidatorSet, Vec<u8>, B256) {
     (identity, ValidatorSet::new(&validators, 1), payload, changes_hash)
 }
 
+#[path = "support/zero_decide.rs"]
+mod zero_decide;
+
+/// A zero-changes_hash Decide on the fixture's identity, as a gossip payload.
+fn zero() -> (H2V4ChainIdentity, ValidatorSet, Vec<u8>) {
+    let identity = zero_decide::fixture_identity();
+    let (validators, envelope) = zero_decide::zero_decide(identity);
+    (identity, validators, encode_gossip(&envelope).unwrap())
+}
+
+/// gov5's fixture: a quorum-signed Decide over a non-zero changes_hash. On
+/// H2-v4 the Commit domain is signed over zero only, so it is refused, as
+/// gov5 refuses it.
+#[tokio::test]
+async fn gov5s_fixture_is_refused_for_its_non_zero_changes_hash() {
+    let (identity, validators, payload, changes_hash) = fixture();
+    assert_ne!(changes_hash, B256::ZERO);
+    let observer = H2V4Observer::new(ObserverConfig::new(identity), validators).unwrap();
+    match observer.handle_payload(None, &payload) {
+        ObserverEvent::Rejected { reason, .. } => {
+            assert!(reason.contains("changes_hash must be zero"), "{reason}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn gossip_payload_becomes_a_verified_finality_event() {
-    let (identity, validators, payload, changes_hash) = fixture();
+    let (identity, validators, payload) = zero();
     let observer = H2V4Observer::new(ObserverConfig::new(identity), validators).unwrap();
 
     match observer.handle_payload(None, &payload) {
-        ObserverEvent::Finality {
-            block_hash,
-            changes_hash: got_changes,
-            view,
-            ..
-        } => {
+        ObserverEvent::Finality { block_hash, changes_hash, view, .. } => {
             assert_ne!(block_hash, B256::ZERO, "finalized a zero block hash");
-            // The proof must carry the fixture's changes hash, not a value of
-            // the verifier's choosing. The fixture uses a non-zero one on
-            // purpose: the deployed v4 profile pins this to zero (static
-            // validators), so a non-zero value here is what proves the field is
-            // genuinely bound into the signed preimage rather than ignored.
-            assert_eq!(got_changes, changes_hash);
-            assert_ne!(changes_hash, B256::ZERO);
-            assert!(view > 0, "decided in view 0");
+            assert_eq!(changes_hash, B256::ZERO);
+            assert_eq!(view, zero_decide::VIEW);
         }
         other => panic!("expected finality, got {other:?}"),
     }
@@ -91,7 +109,7 @@ async fn gossip_payload_becomes_a_verified_finality_event() {
 
 #[tokio::test]
 async fn payload_from_another_chain_is_rejected() {
-    let (identity, validators, payload, _) = fixture();
+    let (identity, validators, payload) = zero();
     let foreign = H2V4ChainIdentity {
         chain_id: identity.chain_id + 1,
         genesis_hash: identity.genesis_hash,
@@ -109,7 +127,7 @@ async fn payload_from_another_chain_is_rejected() {
 
 #[tokio::test]
 async fn a_foreign_genesis_is_rejected_even_on_the_right_chain_id() {
-    let (identity, validators, payload, _) = fixture();
+    let (identity, validators, payload) = zero();
     let foreign = H2V4ChainIdentity {
         chain_id: identity.chain_id,
         genesis_hash: B256::repeat_byte(0xff),
@@ -123,7 +141,7 @@ async fn a_foreign_genesis_is_rejected_even_on_the_right_chain_id() {
 
 #[tokio::test]
 async fn corrupt_payloads_are_rejected_not_panicked_on() {
-    let (identity, validators, payload, _) = fixture();
+    let (identity, validators, payload) = zero();
     let observer = H2V4Observer::new(ObserverConfig::new(identity), validators).unwrap();
 
     for case in [
@@ -154,7 +172,7 @@ async fn corrupt_payloads_are_rejected_not_panicked_on() {
 
 #[tokio::test]
 async fn a_flipped_signature_byte_fails_verification_not_decoding() {
-    let (identity, validators, payload, _) = fixture();
+    let (identity, validators, payload) = zero();
     let observer = H2V4Observer::new(ObserverConfig::new(identity), validators).unwrap();
 
     // Re-frame a mutated envelope so it still decodes but no longer verifies.

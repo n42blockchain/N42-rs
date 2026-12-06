@@ -1,6 +1,7 @@
 //! Read-only verification of chain-bound gov5 H2-v4 consensus traffic.
 
 use alloy_primitives::B256;
+use crate::protocol::quorum::ConsensusSigningProfile;
 use crate::validator::LeaderSelector;
 use crate::ValidatorSet;
 use n42_h2_wire::h2_v4::{
@@ -32,6 +33,11 @@ pub enum H2V4FinalityError {
     InsufficientQuorum { actual: usize, required: usize },
     #[error("H2-v4 CommitQC signature is invalid")]
     InvalidSignature,
+    /// The envelope carries a non-zero changes_hash: H2-v4 signs the Commit
+    /// domain over zero only (n42-b2's ruling, option A). Refused before any
+    /// pairing.
+    #[error("H2-v4 changes_hash must be zero")]
+    NonZeroChangesHash,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +77,17 @@ pub enum H2V4ShadowError {
     InvalidSignature { component: &'static str },
     #[error("H2-v4 {component} is not the canonical genesis QC")]
     InvalidGenesisQc { component: &'static str },
+    /// The envelope carries a non-zero changes_hash: see
+    /// [`H2V4FinalityError::NonZeroChangesHash`].
+    #[error("H2-v4 changes_hash must be zero")]
+    NonZeroChangesHash,
+}
+
+/// The one rule for a carried changes_hash on H2-v4
+/// ([`ConsensusSigningProfile::check_changes_hash`]), applied to an
+/// envelope before any signature work.
+fn changes_hash_admitted(envelope: &H2V4Envelope) -> bool {
+    ConsensusSigningProfile::H2V4(envelope.identity).check_changes_hash(envelope.changes_hash).is_ok()
 }
 
 /// Verifies an H2-v4 Decide as a finality proof. This function is deliberately
@@ -83,6 +100,9 @@ pub fn verify_h2_v4_decide(
     let H2Message::Decide(decide) = &envelope.message else {
         return Err(H2V4FinalityError::NotDecide);
     };
+    if !changes_hash_admitted(envelope) {
+        return Err(H2V4FinalityError::NonZeroChangesHash);
+    }
     verify_decide_fields(decide)?;
 
     let signer_indices = signer_indices(&decide.commit_qc, validator_set.len() as usize)?;
@@ -166,6 +186,12 @@ pub fn verify_h2_v4_shadow_message_with_schedule(
 ) -> Result<H2V4ShadowProof, H2V4ShadowError> {
     let identity = envelope.identity;
     let changes_hash = envelope.changes_hash;
+    // Every kind: the envelope's changes_hash enters the Commit-domain
+    // messages (CommitVote, Decide, an embedded QC, a HighTC's HighQC) and
+    // the proposal's, and on H2-v4 it is zero (no validator changes).
+    if !changes_hash_admitted(envelope) {
+        return Err(H2V4ShadowError::NonZeroChangesHash);
+    }
     let (kind, view) = match &envelope.message {
         H2Message::Proposal(proposal) => {
             verify_leader("Proposal", proposal.view, proposal.proposer, validator_set, leader_tenure)?;
@@ -665,18 +691,48 @@ mod tests {
         }
     }
 
+    /// gov5's pinned fixture is a quorum-signed Decide over a non-zero
+    /// changes_hash. H2-v4 signs the Commit domain over zero only, so it is
+    /// refused before any pairing (n42-b2's ruling, option A; gov5 flipped
+    /// its own expectation the same way). Its bytes stay pinned.
     #[test]
-    fn verifies_gov5_finality_fixture_and_binds_domain() {
+    fn refuses_gov5_finality_fixture_for_its_non_zero_changes_hash() {
         let (envelope, validator_set) = fixture();
+        assert_ne!(envelope.changes_hash, B256::ZERO);
+        assert_eq!(
+            verify_h2_v4_decide(&envelope, &validator_set),
+            Err(H2V4FinalityError::NonZeroChangesHash)
+        );
+        assert_eq!(
+            verify_h2_v4_shadow_message(&envelope, &validator_set),
+            Err(H2V4ShadowError::NonZeroChangesHash)
+        );
+    }
+
+    /// A Decide over the zero changes_hash verifies; any other changes_hash
+    /// is refused before pairing; the quorum is still required.
+    #[test]
+    fn verifies_a_zero_changes_hash_decide_and_binds_domain() {
+        let (keys, validator_set) = shadow_validators();
+        let identity = H2V4ChainIdentity { chain_id: 94, genesis_hash: B256::repeat_byte(0x11) };
+        let (view, block_hash) = (9001, B256::repeat_byte(0x44));
+        let envelope = H2V4Envelope {
+            identity,
+            changes_hash: B256::ZERO,
+            message: H2Message::Decide(H2Decide {
+                view,
+                block_hash,
+                commit_qc: aggregate_qc(&keys, identity, B256::ZERO, view, block_hash, true),
+            }),
+        };
         let proof = verify_h2_v4_decide(&envelope, &validator_set).unwrap();
-        assert_eq!(proof.view, 9001);
-        assert_eq!(proof.block_hash, B256::repeat_byte(0x44));
+        assert_eq!((proof.view, proof.block_hash, proof.changes_hash), (view, block_hash, B256::ZERO));
 
         let mut wrong_changes = envelope.clone();
         wrong_changes.changes_hash[0] ^= 1;
         assert_eq!(
             verify_h2_v4_decide(&wrong_changes, &validator_set),
-            Err(H2V4FinalityError::InvalidSignature)
+            Err(H2V4FinalityError::NonZeroChangesHash)
         );
 
         let mut insufficient = envelope;
@@ -700,7 +756,7 @@ mod tests {
             chain_id: 94,
             genesis_hash: B256::repeat_byte(0x11),
         };
-        let changes_hash = B256::repeat_byte(0x22);
+        let changes_hash = B256::ZERO;
         let view = 5;
         let block_hash = B256::repeat_byte(0x44);
         let genesis_qc = H2QuorumCertificate {
@@ -801,7 +857,7 @@ mod tests {
             chain_id: 94,
             genesis_hash: B256::repeat_byte(0x11),
         };
-        let changes_hash = B256::repeat_byte(0x22);
+        let changes_hash = B256::ZERO;
         let view = 5;
         let block_hash = B256::repeat_byte(0x44);
         let mut envelope = H2V4Envelope {
@@ -827,13 +883,13 @@ mod tests {
                 tx_root_hash: B256::ZERO,
             }),
         };
+        // A relayed changes_hash: refused before any pairing on H2-v4.
         envelope.changes_hash[0] ^= 1;
         assert_eq!(
             verify_h2_v4_shadow_message(&envelope, &validator_set),
-            Err(H2V4ShadowError::InvalidSignature {
-                component: "Proposal"
-            })
+            Err(H2V4ShadowError::NonZeroChangesHash)
         );
+        envelope.changes_hash = changes_hash;
 
         let H2Message::Proposal(proposal) = &mut envelope.message else {
             unreachable!()
@@ -861,7 +917,7 @@ mod tests {
         };
         let new_view = |view: u64, leader: usize| H2V4Envelope {
             identity,
-            changes_hash: B256::repeat_byte(0x22),
+            changes_hash: B256::ZERO,
             message: H2Message::NewView(H2NewView {
                 view,
                 timeout_certificate: aggregate_tc(&keys, identity, 2),

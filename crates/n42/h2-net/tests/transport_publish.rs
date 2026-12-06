@@ -10,55 +10,31 @@
 //! never exercises: without it a Rust validator can vote into the void and look
 //! healthy doing it.
 //!
-//! The envelope is gov5's own cross-client fixture, so a pass here means the
-//! bytes this node emits are the bytes a Go fleet member verifies.
+//! The envelope is a Decide over the zero changes_hash on the identity of
+//! gov5's cross-client fixture: the fixture's own Decide carries a non-zero
+//! changes_hash, which H2-v4 refuses (n42-b2's ruling, option A).
 
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::B256;
 use libp2p::Multiaddr;
-use n42_h2_consensus::{ValidatorInfo, ValidatorSet};
+use n42_h2_consensus::ValidatorSet;
 use n42_h2_net::{
     H2V4Observer, H2V4Transport, ObserverConfig, ObserverEvent, PublishError, TransportConfig,
     TransportEvent,
 };
 use n42_h2_primitives::consensus::H2V4ChainIdentity;
-use n42_h2_primitives::BlsPublicKey;
-use n42_h2_wire::h2_v4::{decode_envelope, H2V4Envelope};
-use serde::Deserialize;
+use n42_h2_wire::h2_v4::H2V4Envelope;
 
-#[derive(Deserialize)]
-struct Fixture {
-    chain_id: u64,
-    genesis_hash: String,
-    validator_public_keys: Vec<String>,
-    envelope_hex: String,
-}
+#[path = "support/zero_decide.rs"]
+mod zero_decide;
 
+/// A Decide over the zero changes_hash on the identity of gov5's fixture
+/// (the fixture's own Decide carries a non-zero one, which H2-v4 refuses).
 fn fixture() -> (H2V4ChainIdentity, ValidatorSet, H2V4Envelope) {
-    let f: Fixture = serde_json::from_str(include_str!(
-        "../../h2-consensus/testdata/h2_v4_finality_v1.json"
-    ))
-    .unwrap();
-    let identity = H2V4ChainIdentity {
-        chain_id: f.chain_id,
-        genesis_hash: B256::from_slice(&hex::decode(&f.genesis_hash).unwrap()),
-    };
-    let envelope = decode_envelope(&hex::decode(&f.envelope_hex).unwrap(), identity).unwrap();
-    let validators = f
-        .validator_public_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| ValidatorInfo {
-            address: Address::with_last_byte(i as u8 + 1),
-            bls_public_key: BlsPublicKey::from_bytes(
-                &<[u8; 48]>::try_from(hex::decode(k).unwrap()).unwrap(),
-            )
-            .unwrap(),
-            p2p_peer_id: None,
-        })
-        .collect::<Vec<_>>();
-    (identity, ValidatorSet::new(&validators, 1), envelope)
+    let identity = zero_decide::fixture_identity();
+    let (validators, envelope) = zero_decide::zero_decide(identity);
+    (identity, validators, envelope)
 }
 
 #[tokio::test]

@@ -12,55 +12,26 @@
 
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::B256;
 use futures::StreamExt;
 use libp2p::gossipsub::{self, MessageAuthenticity};
 use libp2p::{Multiaddr, SwarmBuilder};
-use n42_h2_consensus::{ValidatorInfo, ValidatorSet};
+use n42_h2_consensus::ValidatorSet;
 use n42_h2_net::config::gov5_gossipsub_config;
 use n42_h2_net::topic::h2_v4_topic;
 use n42_h2_net::{H2V4Observer, ObserverConfig, ObserverEvent};
 use n42_h2_primitives::consensus::H2V4ChainIdentity;
-use n42_h2_primitives::BlsPublicKey;
-use n42_h2_wire::h2_v4::{decode_envelope, encode_gossip};
-use serde::Deserialize;
+use n42_h2_wire::h2_v4::encode_gossip;
 
-#[derive(Deserialize)]
-struct Fixture {
-    chain_id: u64,
-    genesis_hash: String,
-    validator_public_keys: Vec<String>,
-    envelope_hex: String,
-}
+#[path = "support/zero_decide.rs"]
+mod zero_decide;
 
+/// A Decide over the zero changes_hash on the identity of gov5's fixture
+/// (the fixture's own Decide carries a non-zero one, which H2-v4 refuses).
 fn fixture() -> (H2V4ChainIdentity, ValidatorSet, Vec<u8>) {
-    let f: Fixture = serde_json::from_str(include_str!(
-        "../../h2-consensus/testdata/h2_v4_finality_v1.json"
-    ))
-    .unwrap();
-    let identity = H2V4ChainIdentity {
-        chain_id: f.chain_id,
-        genesis_hash: B256::from_slice(&hex::decode(&f.genesis_hash).unwrap()),
-    };
-    let envelope = decode_envelope(&hex::decode(&f.envelope_hex).unwrap(), identity).unwrap();
-    let validators = f
-        .validator_public_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| ValidatorInfo {
-            address: Address::with_last_byte(i as u8 + 1),
-            bls_public_key: BlsPublicKey::from_bytes(
-                &<[u8; 48]>::try_from(hex::decode(k).unwrap()).unwrap(),
-            )
-            .unwrap(),
-            p2p_peer_id: None,
-        })
-        .collect::<Vec<_>>();
-    (
-        identity,
-        ValidatorSet::new(&validators, 1),
-        encode_gossip(&envelope).unwrap(),
-    )
+    let identity = zero_decide::fixture_identity();
+    let (validators, envelope) = zero_decide::zero_decide(identity);
+    (identity, validators, encode_gossip(&envelope).unwrap())
 }
 
 /// A minimal publisher standing in for a gov5 fleet member.

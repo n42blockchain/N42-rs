@@ -209,7 +209,7 @@ fn finality() {
     for signers in [quorum, keys.len()] {
         let view = 1_234_567;
         let block_hash = B256::repeat_byte(0x44);
-        let changes_hash = B256::repeat_byte(0x22);
+        let changes_hash = B256::ZERO; // H2-v4 refuses any other (check_changes_hash)
         let message = commit_signing_message(identity, view, block_hash, changes_hash);
         let sigs: Vec<BlsSignature> = keys[..signers].iter().map(|k| k.sign_h2_v4(&message)).collect();
         let refs: Vec<&BlsSignature> = sigs.iter().collect();

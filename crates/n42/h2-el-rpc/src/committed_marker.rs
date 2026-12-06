@@ -14,9 +14,11 @@
 //! [`CommittedPusher::push`] only records the newest value and wakes one task
 //! of its own, which sends it on its own connection with a bounded timeout.
 //! At most one call is in flight; values that arrive meanwhile coalesce, the
-//! newest winning. Failures are logged and counted, and the next commit
-//! pushes again. An execution layer without the method (a stock one) is asked
-//! once.
+//! newest winning. A failed or timed-out push is logged, counted and kept:
+//! it is sent again after a bounded backoff ([`RetryPolicy`]) unless a newer
+//! commit replaced it, so a stalled chain still delivers its last commit. An
+//! execution layer without the method (a stock one, or one not yet upgraded)
+//! is said once and probed again every [`RetryPolicy::probe_every`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +26,7 @@ use std::time::Duration;
 
 use alloy_primitives::B256;
 use serde_json::json;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::transport::{JsonRpcTransport, TransportError, METHOD_NOT_FOUND};
 
@@ -33,6 +35,27 @@ pub const COMMITTED_METHOD: &str = "n42Engine_committed";
 
 /// How long one push may take before it is given up (and counted).
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// When a push that did not land is sent again.
+#[derive(Debug, Clone, Copy)]
+pub struct RetryPolicy {
+    /// The first backoff after a failure; doubled on each one after.
+    pub backoff_start: Duration,
+    /// The longest backoff.
+    pub backoff_max: Duration,
+    /// How long after a "method not found" the method is asked again.
+    pub probe_every: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            backoff_start: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(10),
+            probe_every: Duration::from_secs(60),
+        }
+    }
+}
 
 /// What the pusher has done so far.
 #[derive(Debug, Default)]
@@ -43,6 +66,8 @@ pub struct PushCounters {
     pub sent: AtomicU64,
     /// Calls that failed or timed out.
     pub failed: AtomicU64,
+    /// Calls answered "method not found".
+    pub not_found: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -65,13 +90,18 @@ impl CommittedPusher {
     /// Starts the push task over `transport` (its own connection), each call
     /// bounded by `timeout`.
     pub fn spawn<T: JsonRpcTransport>(transport: T, timeout: Duration) -> Self {
+        Self::spawn_with(transport, timeout, RetryPolicy::default())
+    }
+
+    /// [`Self::spawn`] with its own [`RetryPolicy`].
+    pub fn spawn_with<T: JsonRpcTransport>(transport: T, timeout: Duration, retry: RetryPolicy) -> Self {
         let pusher = Self {
             slot: Arc::default(),
             wake: Arc::new(tokio::sync::Notify::new()),
             counters: Arc::default(),
         };
         let task = pusher.clone();
-        tokio::spawn(async move { task.run(transport, timeout).await });
+        tokio::spawn(async move { task.run(transport, timeout, retry).await });
         pusher
     }
 
@@ -95,30 +125,66 @@ impl CommittedPusher {
         &self.counters
     }
 
-    async fn run<T: JsonRpcTransport>(self, transport: T, timeout: Duration) {
+    /// Puts back a value that did not land, unless a newer one is waiting.
+    fn keep(&self, value: (u64, B256)) {
+        if let Ok(mut slot) = self.slot.lock()
+            && slot.next.is_none()
+        {
+            slot.next = Some(value);
+        }
+    }
+
+    async fn run<T: JsonRpcTransport>(self, transport: T, timeout: Duration, retry: RetryPolicy) {
+        // When the kept value is due again; `None` waits for a push.
+        let mut due: Option<tokio::time::Instant> = None;
+        let mut backoff = retry.backoff_start;
+        let mut said_not_found = false;
         loop {
-            self.wake.notified().await;
+            match due.take() {
+                // A push arriving meanwhile only replaces the kept value.
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => self.wake.notified().await,
+            }
             let next = self.slot.lock().ok().and_then(|mut slot| slot.next.take());
             let Some((number, hash)) = next else { continue };
             let call = transport.call(COMMITTED_METHOD, vec![json!(hash), json!(number)]);
             match tokio::time::timeout(timeout, call).await {
                 Ok(Ok(_)) => {
                     self.counters.sent.fetch_add(1, Ordering::Relaxed);
+                    backoff = retry.backoff_start;
+                    if said_not_found {
+                        info!(target: "n42.h2.el", number, "the execution layer now has {COMMITTED_METHOD}");
+                        said_not_found = false;
+                    }
+                    debug!(target: "n42.h2.el", number, "committed marker pushed");
                 }
                 Ok(Err(TransportError::Rpc(err))) if err.code == METHOD_NOT_FOUND => {
-                    warn!(target: "n42.h2.el", "the execution layer has no {COMMITTED_METHOD}; its log queries are not told commits");
-                    return;
+                    self.counters.not_found.fetch_add(1, Ordering::Relaxed);
+                    if !said_not_found {
+                        warn!(target: "n42.h2.el", probe_secs = retry.probe_every.as_secs(),
+                            "the execution layer has no {COMMITTED_METHOD}; its log queries are not told commits until it does");
+                        said_not_found = true;
+                    }
+                    self.keep((number, hash));
+                    due = Some(tokio::time::Instant::now() + retry.probe_every);
                 }
-                Ok(Err(err)) => {
+                failure => {
                     let failed = self.counters.failed.fetch_add(1, Ordering::Relaxed) + 1;
-                    warn!(target: "n42.h2.el", number, %err, failed, "committed marker push failed; the next commit pushes again");
-                }
-                Err(_) => {
-                    let failed = self.counters.failed.fetch_add(1, Ordering::Relaxed) + 1;
-                    warn!(target: "n42.h2.el", number, timeout_ms = timeout.as_millis() as u64, failed, "committed marker push timed out");
+                    let retry_ms = backoff.as_millis() as u64;
+                    match failure {
+                        Ok(Err(err)) => {
+                            warn!(target: "n42.h2.el", number, %err, failed, retry_ms, "committed marker push failed; kept for a retry");
+                        }
+                        _ => {
+                            warn!(target: "n42.h2.el", number, timeout_ms = timeout.as_millis() as u64, failed, retry_ms,
+                                "committed marker push timed out; kept for a retry");
+                        }
+                    }
+                    self.keep((number, hash));
+                    due = Some(tokio::time::Instant::now() + backoff);
+                    backoff = (backoff * 2).min(retry.backoff_max);
                 }
             }
-            debug!(target: "n42.h2.el", number, "committed marker pushed");
         }
     }
 }
@@ -149,6 +215,94 @@ mod tests {
             }
             Ok(json!(number))
         }
+    }
+
+    /// Fails (or answers "method not found") until `ok` is set.
+    struct Recovering {
+        calls: Arc<Mutex<Vec<u64>>>,
+        ok: Arc<std::sync::atomic::AtomicBool>,
+        code: i64,
+    }
+
+    #[async_trait::async_trait]
+    impl JsonRpcTransport for Recovering {
+        async fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, TransportError> {
+            assert_eq!(method, COMMITTED_METHOD);
+            let number = params[1].as_u64().unwrap();
+            self.calls.lock().unwrap().push(number);
+            if self.ok.load(Ordering::SeqCst) {
+                Ok(json!(number))
+            } else {
+                Err(TransportError::Rpc(RpcError { code: self.code, message: "not now".into() }))
+            }
+        }
+    }
+
+    const FAST: RetryPolicy = RetryPolicy {
+        backoff_start: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(40),
+        probe_every: Duration::from_millis(60),
+    };
+
+    #[tokio::test]
+    async fn a_failed_push_is_retried_until_it_lands_without_a_new_commit() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transport = Recovering { calls: Arc::clone(&calls), ok: Arc::clone(&ok), code: -32603 };
+        let pusher = CommittedPusher::spawn_with(transport, PUSH_TIMEOUT, FAST);
+        pusher.push(9, B256::repeat_byte(9));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let failed = pusher.counters().failed.load(Ordering::Relaxed);
+        assert!(failed >= 3, "retried with backoff: {failed}");
+        // Backoff is bounded: 20, 40, 40, ... ms, so no more than ~6 in 150 ms.
+        assert!(failed <= 7, "{failed}");
+        ok.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(pusher.counters().sent.load(Ordering::Relaxed), 1, "the last commit landed with no new one");
+        assert!(calls.lock().unwrap().iter().all(|n| *n == 9));
+        let after = calls.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.lock().unwrap().len(), after, "nothing more once it landed");
+    }
+
+    #[tokio::test]
+    async fn a_newer_commit_replaces_a_kept_one() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transport = Recovering { calls: Arc::clone(&calls), ok: Arc::clone(&ok), code: -32603 };
+        let pusher = CommittedPusher::spawn_with(transport, PUSH_TIMEOUT, FAST);
+        pusher.push(1, B256::repeat_byte(1));
+        settle().await;
+        pusher.push(2, B256::repeat_byte(2));
+        ok.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let seen = calls.lock().unwrap().clone();
+        assert_eq!(seen.last(), Some(&2), "{seen:?}");
+        assert_eq!(pusher.counters().sent.load(Ordering::Relaxed), 1, "1 was never sent again once 2 replaced it");
+    }
+
+    #[tokio::test]
+    async fn an_execution_layer_that_gains_the_method_gets_markers() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transport = Recovering { calls: Arc::clone(&calls), ok: Arc::clone(&ok), code: METHOD_NOT_FOUND };
+        let pusher = CommittedPusher::spawn_with(transport, PUSH_TIMEOUT, FAST);
+        pusher.push(3, B256::repeat_byte(3));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // A commit within the probe interval does not ask again.
+        pusher.push(4, B256::repeat_byte(4));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(calls.lock().unwrap().clone(), vec![3], "probed once per interval");
+        assert_eq!(pusher.counters().not_found.load(Ordering::Relaxed), 1);
+        // The execution layer is upgraded under the running validator.
+        ok.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.lock().unwrap().clone(), vec![3, 4], "the next probe delivers the newest");
+        assert_eq!(pusher.counters().sent.load(Ordering::Relaxed), 1);
+        pusher.push(5, B256::repeat_byte(5));
+        settle().await;
+        assert_eq!(calls.lock().unwrap().last(), Some(&5));
+        assert_eq!(pusher.counters().failed.load(Ordering::Relaxed), 0);
     }
 
     async fn settle() {

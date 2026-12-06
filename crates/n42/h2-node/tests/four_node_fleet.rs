@@ -1040,11 +1040,12 @@ async fn tc_gap(view_certs: bool, wait: Duration) -> Option<Duration> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_member_leaves_the_view_its_timeout_completed_within_a_second_or_two_via_view_cert() {
-    // R3(b) asks at 1 s after the own Timeout (R3(a) asks at once, maybe
-    // before 0 and 1 hold the TC): the TC comes back by the 1 s ask.
+    // R3(a) asks at once, racing the Timeout gossip; if it loses, the R3(b)
+    // ask at 1 s (delayed to 1.05 s after the (a) ask) brings the TC.
     let left = tc_gap(true, Duration::from_secs(6)).await.expect("member 3 never left view 1");
     println!("member 3 left view 1 {left:?} after the TC formed");
-    assert!(left <= Duration::from_millis(2_500), "left {left:?} after the TC formed");
+    // Without the rule it leaves at 3.0 s (the others time out view 2).
+    assert!(left <= Duration::from_millis(1_500), "left {left:?} after the TC formed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

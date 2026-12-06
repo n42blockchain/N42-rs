@@ -353,7 +353,7 @@ mod gap_tests {
 
     /// Finding 1, end to end over the real limiter: the R3(a) ask, sent
     /// 0.3 s after the own Timeout, loses (the server holds no TC yet:
-    /// RESOURCE_UNAVAILABLE). The 1 s R3(b) ask would fall inside the
+    /// `RESOURCE_UNAVAILABLE`). The 1 s R3(b) ask would fall inside the
     /// server's one reply per member per second and be dropped; the client
     /// delays it to 1.35 s instead, and it brings the TC.
     #[test]
@@ -411,7 +411,7 @@ mod tests_support {
         hex::decode(v["responses"][name]["body"].as_str().expect("body").trim_start_matches("0x")).expect("hex")
     }
 
-    /// Member `me` of the view_cert vectors' set (their keys, identity and
+    /// Member `me` of the `view_cert` vectors' set (their keys, identity and
     /// rules: tenure 8, rotate-on-timeout, epoch 200), Profile 1.
     pub(super) fn vector_engine(me: u32) -> (ConsensusEngine, tokio::sync::mpsc::Receiver<EngineOutput>) {
         let v = vectors();

@@ -1043,7 +1043,9 @@ Vectors: `qs-scratch/profile1/vectors/AM33/timeout_backoff.json` (gov5, 2026-11-
 `docs/AM33_DRAFT_CONSECUTIVE_ABSENT_LEADERS.md`.
 
 AM33 clarifications (2026-11-27; checked in all three clients' code; gov5 fixed (a) on fix/p1-am33-restart b1e5c7b0, merge pending its owner): (a) after a restart `c`
-is restored from the snapshot, the first view timer is `base_eff` and every later arm uses `timeout(c)`;
+is restored from the snapshot and every later arm uses `timeout(c)`; the first view timer after the restart is
+client-specific (n42-b2 ruling 2026-12-06, "keep what the clients do"): `base_eff` in gov5 and n42-rs,
+`timeout(c)` (c restored, capped at 128) in n42-26, both computed with AM45's effective values;
 (b) a weak-sync jump (the f+1 future-timeout path) does not reset `c`, and the member times out the target
 view on arrival, which counts one timeout (`c += 1`).
 (b'), clarified 2026-11-29 by n42-58 by delegation, from mxb7: a weak-sync arrival is defined by the messages
@@ -1582,7 +1584,7 @@ Rule:
    nothing at a re-send, and the view entered on the TC is timed `timeout(c)` with that `c`. A TC or a QC for the
    view (any certificate that moves the member out of it) stops the re-sends. A member that restarts into a stalled
    view sends its Timeout first either at once (item 1's announce) or when its first timer after the restart,
-   `base_eff` (AM33 (a)), expires, and from that first send re-sends every `base_eff`. Back-off delays
+   (AM33 (a): `base_eff`, or `timeout(c)` in n42-26) expires, and from that first send re-sends every `base_eff`. Back-off delays
    giving up on a view; it does not delay telling laggards where the fleet is (DiemBFT / Aptos practice).
    Vector: `crates/n42/h2-consensus/testdata/profile1/AM45/rebroadcast.json` (written by `gen_rebroadcast.py`
    beside it; chain 94 at n = 4 and 7, `c = 0..10` on entry: send times `timeout(c) + k * base_eff`, the next
@@ -1845,7 +1847,7 @@ clients read it.
    Chain 94: (I, base, max) = (8000, 6000, 30000) gives (12000, 60000).
 2. **Where it applies (MUST).** Every place that reads `base` or `max` reads `base_eff` / `max_eff`: the view timer,
    AM33's back-off `timeout(c) = min(base_eff * 2^floor(c / g), max_eff)` and its cap, the first timer after a
-   restart (AM33 (a): `base_eff`, then `timeout(c)`), and any formula that recomputes a timeout from a stored
+   restart (AM33 (a): `base_eff` in gov5 and n42-rs, `timeout(c)` in n42-26; then `timeout(c)`), and any formula that recomputes a timeout from a stored
    timeout count. On Profile 1 the adaptive base of AM33 is off (genesis base only, ruled earlier), so AM33's
    `base_eff` is this item's `base_eff`.
 3. **Not in the genesis or the digest (MUST).** The genesis keeps the raw `baseTimeoutMs` / `maxTimeoutMs` /

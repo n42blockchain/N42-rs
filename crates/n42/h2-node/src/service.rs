@@ -2943,7 +2943,9 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// R3(a): a member came up; asked once if the start view's window is open.
     fn view_cert_member_up(&mut self, peer: PeerId) {
-        if self.transport.connected_peer_ids().contains(&peer) && self.view_certs.on_member_up(&peer) {
+        if self.transport.connected_peer_ids().contains(&peer)
+            && self.view_certs.on_member_up(&peer, std::time::Instant::now())
+        {
             self.ask_view_certs(vec![peer]);
         }
     }
@@ -3150,6 +3152,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         let commit_reports = self.commit_reports.as_mut();
         let pulled_reports = self.pulled_reports.as_mut();
         let pull_ticks = !self.in_import.is_empty() || self.catch_up.as_ref().is_some_and(|c| c.sched.is_some());
+        // Any view change cancels the pending asks, also one that reached
+        // the loop without a ViewChanged output.
+        self.view_certs.on_view(self.engine.current_view());
         let view_cert_at = self.view_certs.next_due().map(tokio::time::Instant::from_std);
         let view_report_due = self.view_reports.is_collecting();
         let view_report_at = self
@@ -4154,7 +4159,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::ViewCertFetched { peer, view, reply } => {
                 // The engine's outputs (ViewChanged, sync) are drained by the
                 // loop as for a gossip message.
-                let _ = self.view_certs.on_reply(&mut self.engine, peer, view, reply);
+                if let Err(err) = self.view_certs.on_reply(&mut self.engine, peer, view, reply) {
+                    report_engine_error(&err, "view_cert reply", &mut self.fatal);
+                }
                 self.view_certs.on_view(self.engine.current_view());
             }
             _ => {}
@@ -8357,6 +8364,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         self.announce_due = false;
+        // R3(a) of view_cert is bound to the view announced in.
+        self.view_certs.on_announce(self.engine.current_view());
         if let Err(err) = self.engine.announce_view() {
             report_engine_error(&err, "view announcement", &mut self.fatal);
         }

@@ -148,38 +148,35 @@ impl ViewCerts {
         })
     }
 
-    /// R4: a reply arrived for `view`. Returns the engine's adoption.
+    /// R4: a reply arrived for `view`. Returns the engine's adoption; an
+    /// error is the engine's (a local fault), for the caller to report as
+    /// the gossip paths do.
     pub fn on_reply(
         &mut self,
         engine: &mut ConsensusEngine,
         peer: PeerId,
         view: u64,
         reply: Result<ViewCertResponse, String>,
-    ) -> Option<CertAdoption> {
+    ) -> Result<Option<CertAdoption>, n42_h2_consensus::ConsensusError> {
         let body = match reply {
             Ok(ViewCertResponse::Cert(body)) => body,
             Ok(ViewCertResponse::Unavailable) => {
                 self.stats.unavailable += 1;
-                return None;
+                return Ok(None);
             }
             Err(reason) => {
                 debug!(target: "n42.h2.node", %peer, view, reason, "view_cert: no reply");
-                return None;
+                return Ok(None);
             }
         };
-        let adoption = match engine.process_view_cert(&body) {
-            Ok(adoption) => adoption,
-            Err(err) => {
-                warn!(target: "n42.h2.node", %peer, view, %err, "view_cert: processing failed");
-                return None;
-            }
-        };
+        let adoption = engine.process_view_cert(&body)?;
         match &adoption {
             CertAdoption::Entered => {
                 self.stats.entered += 1;
                 info!(target: "n42.h2.node", %peer, asked = view, now = engine.current_view(),
                     "view_cert: left the view on a member's certificate");
             }
+            // UnknownSet: cannot be checked yet; dropped, never a penalty.
             CertAdoption::NotAhead | CertAdoption::UnknownSet => {
                 self.stats.not_ahead += 1;
                 debug!(target: "n42.h2.node", %peer, view, ?adoption, "view_cert: reply does not enter above the view");
@@ -191,7 +188,15 @@ impl ViewCerts {
                     "view_cert: reply failed verification: penalised as one gossip Reject");
             }
         }
-        Some(adoption)
+        Ok(Some(adoption))
+    }
+
+    /// AM42 announced the node's entry into `view`: R3(a) is bound to it
+    /// (unless it already ran).
+    pub fn on_announce(&mut self, view: u64) {
+        if self.enabled {
+            self.schedule.on_announce(view);
+        }
     }
 
     /// The node is in `view`: any change cancels every pending ask.
@@ -215,8 +220,8 @@ impl ViewCerts {
 
     /// A member's connection is up (or it became known as one): whether to
     /// ask it now (R3(a)).
-    pub fn on_member_up(&mut self, peer: &PeerId) -> bool {
-        let ask = self.enabled && self.limit.is_member(peer) && self.schedule.on_member_up(peer);
+    pub fn on_member_up(&mut self, peer: &PeerId, now: Instant) -> bool {
+        let ask = self.enabled && self.limit.is_member(peer) && self.schedule.on_member_up(peer, now);
         self.stats.asked += u64::from(ask);
         ask
     }
@@ -295,19 +300,21 @@ mod tests {
         let connected = vec![members[0], stranger];
         // R3(a): the connected member at once, the stranger never.
         assert_eq!(certs.on_own_timeout(4, t0, deadline, &connected), vec![members[0]]);
-        assert!(certs.on_member_up(&members[1]), "a member coming up is asked once");
-        assert!(!certs.on_member_up(&members[1]));
-        assert!(!certs.on_member_up(&members[2]), "not a member");
+        assert!(certs.on_member_up(&members[1], t0), "a member coming up is asked once");
+        assert!(!certs.on_member_up(&members[1], t0));
+        assert!(!certs.on_member_up(&members[2], t0), "not a member");
         // R3(b) at 1 s, then 3 s.
         assert_eq!(certs.next_due(), Some(t0 + Duration::from_secs(1)));
         assert!(certs.due(t0 + Duration::from_millis(999), &connected).is_empty());
-        assert_eq!(certs.due(t0 + Duration::from_secs(1), &connected), vec![members[0]]);
+        // Asked at t0 under (a): the 1 s ask waits out the 1.05 s gap.
+        assert!(certs.due(t0 + Duration::from_secs(1), &connected).is_empty());
+        assert_eq!(certs.due(t0 + Duration::from_millis(1_050), &connected), vec![members[0]]);
         assert_eq!(certs.next_due(), Some(t0 + Duration::from_secs(3)));
         // A view change cancels it all.
         certs.on_view(5);
         assert_eq!(certs.next_due(), None);
         assert!(certs.due(t0 + Duration::from_secs(3), &connected).is_empty());
-        assert!(!certs.on_member_up(&members[1]));
+        assert!(!certs.on_member_up(&members[1], t0));
         assert_eq!(certs.stats().asked, 3);
         // Off: nothing is ever asked.
         let mut off = ViewCerts::default();
@@ -323,19 +330,68 @@ mod tests {
         let mut certs = ViewCerts::default();
         let peer = PeerId::random();
         certs.enable(engine.current_view(), [peer]);
-        assert_eq!(certs.on_reply(&mut engine, peer, 0, Ok(ViewCertResponse::Unavailable)), None);
+        assert!(matches!(certs.on_reply(&mut engine, peer, 0, Ok(ViewCertResponse::Unavailable)), Ok(None)));
         assert!(matches!(
             certs.on_reply(&mut engine, peer, 0, Ok(ViewCertResponse::Cert(vec![9, 9]))),
-            Some(CertAdoption::Forged(_))
+            Ok(Some(CertAdoption::Forged(_)))
         ));
         assert_eq!(certs.penalty(&peer), 1);
         // The genesis QC, sent back: it does not enter above the view.
         let low = engine.view_cert_reply(0).expect("genesis").encode();
         let adoption = certs.on_reply(&mut engine, peer, 0, Ok(ViewCertResponse::Cert(low)));
-        assert!(matches!(adoption, Some(CertAdoption::NotAhead)), "{adoption:?}");
+        assert!(matches!(adoption, Ok(Some(CertAdoption::NotAhead))), "{adoption:?}");
         assert_eq!(certs.penalty(&peer), 1, "a low reply costs nothing");
-        assert_eq!(certs.on_reply(&mut engine, peer, 0, Err("timeout".into())), None);
+        assert!(matches!(certs.on_reply(&mut engine, peer, 0, Err("timeout".into())), Ok(None)));
         assert_eq!(certs.penalty(&peer), 1);
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Finding 1, end to end over the real limiter: the R3(a) ask, sent
+    /// 0.3 s after the own Timeout, loses (the server holds no TC yet:
+    /// RESOURCE_UNAVAILABLE). The 1 s R3(b) ask would fall inside the
+    /// server's one reply per member per second and be dropped; the client
+    /// delays it to 1.35 s instead, and it brings the TC.
+    #[test]
+    fn the_r3b_ask_after_a_lost_r3a_ask_is_answered() {
+        let (mut client_engine, _rx_c) = tests_support::vector_engine(0);
+        let (mut server_engine, _rx_s) = tests_support::vector_engine(1);
+        let (client_peer, server_peer) = (PeerId::random(), PeerId::random());
+        let mut client = ViewCerts::default();
+        client.enable(client_engine.current_view(), [server_peer]);
+        let mut server = ViewCerts::default();
+        server.enable(server_engine.current_view(), [client_peer]);
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let view = client_engine.current_view();
+
+        assert!(client.on_own_timeout(view, t0, t0 + Duration::from_secs(60), &[]).is_empty());
+        assert!(client.on_member_up(&server_peer, t0 + ms(300)), "R3(a)");
+        let lost = server.answer(&server_engine, &client_peer, view, t0 + ms(300)).expect("answered");
+        assert_eq!(lost, ViewCertResponse::Unavailable, "the R3(a) ask loses");
+        assert!(matches!(client.on_reply(&mut client_engine, server_peer, view, Ok(lost)), Ok(None)));
+
+        // The others form the TC (here: the server takes it).
+        let tc = tests_support::vector_body("kind3_tc_epoch_boundary");
+        assert_eq!(server_engine.process_view_cert(&tc).expect("adopt"), CertAdoption::Entered);
+        // Asked at 1 s, the server would drop it.
+        let mut probe = ViewCerts::default();
+        probe.enable(0, [client_peer]);
+        assert!(probe.answer(&server_engine, &client_peer, view, t0 + ms(300)).is_ok());
+        assert_eq!(probe.answer(&server_engine, &client_peer, view, t0 + ms(1_000)), Err(NoReply::Limited));
+
+        assert!(client.due(t0 + ms(1_000), &[server_peer]).is_empty(), "delayed, not sent into the limit");
+        let at = client.next_due().expect("the delayed ask");
+        assert_eq!(at, t0 + ms(1_350));
+        assert_eq!(client.due(at, &[server_peer]), vec![server_peer]);
+        let reply = server.answer(&server_engine, &client_peer, view, at).expect("within the limit");
+        assert!(matches!(reply, ViewCertResponse::Cert(_)));
+        assert!(matches!(client.on_reply(&mut client_engine, server_peer, view, Ok(reply)), Ok(Some(CertAdoption::Entered))));
+        assert_eq!(client_engine.current_view(), 201, "VAT(200)");
     }
 }
 
@@ -344,6 +400,48 @@ mod tests_support {
     use n42_h2_consensus::{ConsensusEngine, EngineOutput, ValidatorInfo, ValidatorSet, VoteRules};
     use n42_h2_primitives::consensus::H2V4ChainIdentity;
     use n42_h2_primitives::BlsSecretKey;
+
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../h2-wire/testdata/view_cert_vectors.json")).expect("vectors")
+    }
+
+    /// A response vector's body.
+    pub(super) fn vector_body(name: &str) -> Vec<u8> {
+        let v = vectors();
+        hex::decode(v["responses"][name]["body"].as_str().expect("body").trim_start_matches("0x")).expect("hex")
+    }
+
+    /// Member `me` of the view_cert vectors' set (their keys, identity and
+    /// rules: tenure 8, rotate-on-timeout, epoch 200), Profile 1.
+    pub(super) fn vector_engine(me: u32) -> (ConsensusEngine, tokio::sync::mpsc::Receiver<EngineOutput>) {
+        let v = vectors();
+        let keys: Vec<BlsSecretKey> = (0..4u8)
+            .map(|i| {
+                let ikm = alloy_primitives::keccak256([b"n42-v14-vector-key".as_slice(), &[i]].concat());
+                BlsSecretKey::key_gen(&ikm.0).expect("key")
+            })
+            .collect();
+        let infos: Vec<ValidatorInfo> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| ValidatorInfo {
+                address: alloy_primitives::Address::with_last_byte(i as u8),
+                bls_public_key: key.public_key(),
+                p2p_peer_id: None,
+            })
+            .collect();
+        let (tx, rx) = tokio::sync::mpsc::channel(1024);
+        let mut engine = ConsensusEngine::new(me, keys[me as usize].clone(), ValidatorSet::new(&infos, 1), 60_000, 120_000, tx);
+        let genesis = hex::decode(v["genesis_hash"].as_str().expect("genesis").trim_start_matches("0x")).expect("hex");
+        engine.enable_h2_v4_signing(H2V4ChainIdentity {
+            chain_id: v["chain_id"].as_u64().expect("chain"),
+            genesis_hash: alloy_primitives::B256::from_slice(&genesis),
+        });
+        engine.set_vote_rules(VoteRules::PROFILE1);
+        engine.set_leader_tenure(v["rules"]["leader_tenure"].as_u64().expect("tenure"));
+        engine.set_rotate_on_timeout(Some(0), v["rules"]["epoch_length"].as_u64().expect("epoch"));
+        (engine, rx)
+    }
 
     /// A Profile-1 engine of a four-member set at its start (view 0 or 1),
     /// with its output receiver.

@@ -1496,6 +1496,7 @@ async fn an_item6_rebuild_leaves_one_sealed_header_of_the_view_on_the_wire() {
     let proposed: Vec<B256> =
         svc.outbox.iter().filter_map(|m| match m { Msg::Proposal(p) if p.view == view => Some(p.block_hash), _ => None }).collect();
     assert_eq!(proposed, vec![second], "the fresh block is the view's proposal");
+    assert_eq!(svc.broadcast_proposal_view, Some(view), "the timeout line's proposed flag: this view's proposal went out");
     assert_eq!(svc.body_outbox.len(), 1, "one body of the view gossiped");
     assert!(svc.body_store.contains_key(&second) && !svc.body_store.contains_key(&first));
     // The own import runs on a spawned task.
@@ -1572,4 +1573,8 @@ async fn a_refused_view_is_logged_once_per_view() {
     within(svc.propose_if_leader(&mut events)).await.expect("ok");
     assert_eq!(svc.refusal_logs, 2, "view {view} asked again after view {}: still logged once", view + 1);
     assert_eq!(own_block_effects(&svc, &rig.el), (0, 0, 0), "nothing built, published or proposed");
+    // mxv2 (rs1, VIEW 360 at its floor): the view is marked done for the
+    // builder, but the timeout line must not say a proposal went out.
+    assert_eq!(svc.proposed_view, Some(view));
+    assert_eq!(svc.broadcast_proposal_view, None, "no proposal was broadcast");
 }

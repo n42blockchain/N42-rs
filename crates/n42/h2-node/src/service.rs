@@ -357,6 +357,10 @@ pub struct H2Service<E> {
     /// The view this node last built a block for, so a leader does not rebuild
     /// on every event it handles while still in the same view.
     proposed_view: Option<u64>,
+    /// The view this node last broadcast its own proposal in. Unlike
+    /// `proposed_view`, which a view the engine refused to propose in or a
+    /// leader that cannot build also sets, only a proposal that went out.
+    broadcast_proposal_view: Option<u64>,
     /// The view whose own block the engine refused under AM38 item 6 and
     /// was rebuilt once (see `propose_if_leader`).
     item6_rebuilt_view: Option<u64>,
@@ -1856,6 +1860,37 @@ fn build_chain() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_BUILD_CHAIN", false))
 }
 
+/// The "view timed out" line's reason. `proposed`: this node broadcast its
+/// own proposal in the view; `builds`: it is configured to propose at all;
+/// `may_propose`: the engine would sign a proposal in the view (no vote
+/// floor at or above it, no halt, no vote already cast). A proposal that
+/// went out explains the timeout by the votes; otherwise the leader's reason
+/// for sending none.
+const fn view_timeout_reason(
+    leader: bool,
+    proposed: bool,
+    deferred: Option<&'static str>,
+    builds: bool,
+    may_propose: bool,
+) -> &'static str {
+    if proposed {
+        return "proposed; the votes did not arrive";
+    }
+    if !leader {
+        return "not this node's view to lead";
+    }
+    if let Some(reason) = deferred {
+        return reason;
+    }
+    if !builds {
+        "led this view; this node does not propose (no payload builder)"
+    } else if !may_propose {
+        "led this view; the engine would not propose (vote floor, halt or a vote already cast)"
+    } else {
+        "led this view; no proposal was sent"
+    }
+}
+
 /// The "proposal sent" line's build start: how long after this leader's
 /// previous proposal the build of this block started (negative: before it,
 /// the chain's start at the parent's seal), and what started it. Zero when
@@ -2104,6 +2139,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             build_throttle: None,
             last_drain: (0, 0, 0, ""),
             proposed_view: None,
+            broadcast_proposal_view: None,
             item6_rebuilt_view: None,
             refusal_logged_views: [None; 2],
             refusal_logs: 0,
@@ -3322,14 +3358,15 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // two shapes below it is decides what to fix.
                 let view = self.engine.current_view();
                 let leader = self.engine.is_current_leader();
-                warn!(
-                    target: "n42.h2.node",
-                    view,
+                let proposed = self.broadcast_proposal_view == Some(view);
+                let reason = view_timeout_reason(
                     leader,
-                    proposed = self.proposed_view == Some(view),
-                    reason = self.defer_reason.unwrap_or(if leader { "proposed; the votes did not arrive" } else { "not this node's view to lead" }),
-                    "view timed out"
+                    proposed,
+                    self.defer_reason,
+                    self.payload_attributes.is_some(),
+                    self.engine.may_propose_in(view),
                 );
+                warn!(target: "n42.h2.node", view, leader, proposed, reason, "view timed out");
                 // A leader's build prepared ahead was on the block that just
                 // went unanswered; the next proposal extends the last QC's
                 // block, so that build is not the one it wants.
@@ -4540,6 +4577,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             // out. Treating these differently would mean inventing a channel
             // gov5 does not have.
             EngineOutput::BroadcastMessage(message) => {
+                if let n42_h2_primitives::consensus::ConsensusMessage::Proposal(proposal) = &message
+                    && proposal.proposer == self.engine.my_index()
+                {
+                    self.broadcast_proposal_view = Some(proposal.view);
+                }
                 // R3: an own Timeout of the current view starts the view_cert
                 // schedule over, bounded by the timer it armed.
                 if let n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) = &message
@@ -10124,6 +10166,25 @@ fn stale_build_parent(parent_number: u64, committed: Option<u64>) -> Option<u64>
 
 #[cfg(test)]
 mod tests {
+    /// mxv2: rs2 (no payload builder) led VIEW 112 and logged
+    /// `proposed=false` with "proposed; the votes did not arrive"; rs1 led
+    /// VIEW 360 at its floor, sent nothing, and logged `proposed=true`. The
+    /// reason now follows the flag: only a broadcast proposal blames the
+    /// votes.
+    #[test]
+    fn the_view_timeout_reason_follows_whether_a_proposal_went_out() {
+        use super::view_timeout_reason as reason;
+        assert_eq!(reason(true, true, None, true, true), "proposed; the votes did not arrive");
+        assert_eq!(reason(true, false, None, false, true), "led this view; this node does not propose (no payload builder)");
+        assert_eq!(
+            reason(true, false, None, true, false),
+            "led this view; the engine would not propose (vote floor, halt or a vote already cast)"
+        );
+        assert_eq!(reason(true, false, Some("the attribute builder declined"), true, true), "the attribute builder declined");
+        assert_eq!(reason(true, false, None, true, true), "led this view; no proposal was sent");
+        assert_eq!(reason(false, false, None, true, true), "not this node's view to lead");
+    }
+
     #[test]
     fn a_pulled_head_in_the_unproven_tail_is_not_committed() {
         assert!(super::pulled_head_proven(None, 40), "nothing unproven");

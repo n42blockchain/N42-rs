@@ -101,7 +101,7 @@ fn tx(i: u32) -> Bytes {
 async fn gossiped_transactions_are_posted_as_raw_transaction_batches() {
     let rpc = MockRpc::start(|_| json!([])).await;
     let (sink, source) = mpsc::channel(4);
-    let task = tokio::spawn(forward_transactions(rpc.url.clone(), source));
+    let task = tokio::spawn(forward_transactions(rpc.url.clone(), source, None));
     sink.send(vec![tx(1), tx(2)]).await.expect("open");
     eventually("the first post", || !rpc.bodies().is_empty()).await;
     let bodies = rpc.bodies();
@@ -132,7 +132,7 @@ async fn forwarding_to_an_unreachable_pool_drops_the_batch_and_keeps_running() {
         format!("http://{}/", probe.local_addr().expect("addr")).parse::<url::Url>().expect("url")
     };
     let (sink, source) = mpsc::channel(4);
-    let task = tokio::spawn(forward_transactions(url, source));
+    let task = tokio::spawn(forward_transactions(url, source, None));
     sink.send(vec![tx(1)]).await.expect("the forwarder took it");
     sink.send(vec![tx(2)]).await.expect("and is still taking batches after a failure");
     drop(sink);
@@ -297,6 +297,15 @@ async fn an_unreachable_pool_is_polled_quietly_until_the_sink_closes() {
 /// answers `(accepted, pending)`. `close_after_frame` drops the connection
 /// after answering one frame.
 pub(crate) async fn ingest_server(close_after_frame: bool) -> (String, mpsc::UnboundedReceiver<(usize, Vec<Vec<u8>>)>) {
+    ingest_server_answering(close_after_frame, true).await
+}
+
+/// [`ingest_server`], answering `accepted = 0` for every frame unless
+/// `accept` is set.
+pub(crate) async fn ingest_server_answering(
+    close_after_frame: bool,
+    accept: bool,
+) -> (String, mpsc::UnboundedReceiver<(usize, Vec<Vec<u8>>)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
     let (frames, received) = mpsc::unbounded_channel();
@@ -319,7 +328,8 @@ pub(crate) async fn ingest_server(close_after_frame: bool) -> (String, mpsc::Unb
                         txs.push(raw);
                     }
                     let _ = frames.send((connection, txs));
-                    if stream.write_all(&count.to_le_bytes()).await.is_err() || stream.write_all(&7u32.to_le_bytes()).await.is_err() {
+                    let accepted: u32 = if accept { count } else { 0 };
+                    if stream.write_all(&accepted.to_le_bytes()).await.is_err() || stream.write_all(&7u32.to_le_bytes()).await.is_err() {
                         return;
                     }
                     if close_after_frame {
@@ -336,7 +346,7 @@ pub(crate) async fn ingest_server(close_after_frame: bool) -> (String, mpsc::Unb
 async fn gossiped_transactions_reach_the_ingest_in_frames_across_its_connections() {
     let (addr, mut frames) = ingest_server(false).await;
     let (sink, source) = mpsc::channel(4);
-    let task = tokio::spawn(forward_transactions_over_ingest(addr, source, 2));
+    let task = tokio::spawn(forward_transactions_over_ingest(addr, source, 2, None));
     let batch: Vec<Bytes> = (0..INGEST_FRAME as u32 + 3).map(tx).collect();
     sink.send(batch.clone()).await.expect("open");
     let mut seen = Vec::new();
@@ -361,7 +371,7 @@ async fn gossiped_transactions_reach_the_ingest_in_frames_across_its_connections
 async fn a_dropped_ingest_connection_is_remade_on_a_later_frame() {
     let (addr, mut frames) = ingest_server(true).await;
     let (sink, source) = mpsc::channel(4);
-    let task = tokio::spawn(forward_transactions_over_ingest(addr, source, 1));
+    let task = tokio::spawn(forward_transactions_over_ingest(addr, source, 1, None));
     sink.send(vec![tx(1)]).await.expect("open");
     let (first, txs) = tokio::time::timeout(Duration::from_secs(20), frames.recv()).await.expect("a frame").expect("open");
     assert_eq!(txs, vec![tx(1).to_vec()]);
@@ -389,9 +399,100 @@ async fn an_unreachable_ingest_drops_frames_without_stopping() {
         probe.local_addr().expect("addr").to_string()
     };
     let (sink, source) = mpsc::channel(4);
-    let task = tokio::spawn(forward_transactions_over_ingest(addr, source, 0));
+    let task = tokio::spawn(forward_transactions_over_ingest(addr, source, 0, None));
     sink.send(vec![tx(1)]).await.expect("open");
     sink.send(vec![tx(2)]).await.expect("still open after a refused connection");
     drop(sink);
     tokio::time::timeout(Duration::from_secs(20), task).await.expect("ends").expect("no panic");
+}
+
+fn hash(raw: &Bytes) -> B256 {
+    alloy_primitives::keccak256(raw)
+}
+
+#[test]
+fn a_batch_reply_names_the_refused_transactions_by_id() {
+    let chunk = vec![tx(0), tx(1), tx(2)];
+    // Out of order, as a server may answer a batch.
+    let reply = json!([
+        {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "insufficient funds"}},
+        {"jsonrpc": "2.0", "id": 0, "result": B256::repeat_byte(1)},
+        {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "already known"}},
+    ])
+    .to_string();
+    assert_eq!(refused_in_reply(reply.as_bytes(), &chunk), vec![hash(&chunk[2]), hash(&chunk[1])]);
+
+    let all_admitted = json!([
+        {"jsonrpc": "2.0", "id": 0, "result": B256::repeat_byte(1)},
+        {"jsonrpc": "2.0", "id": 1, "result": B256::repeat_byte(2)},
+    ])
+    .to_string();
+    assert!(refused_in_reply(all_admitted.as_bytes(), &chunk).is_empty());
+
+    // One error for the whole batch refused all of it.
+    let whole = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "too large"}}).to_string();
+    assert_eq!(refused_in_reply(whole.as_bytes(), &chunk), chunk.iter().map(hash).collect::<Vec<_>>());
+
+    // An unreadable reply, or an id outside the chunk, says nothing.
+    assert!(refused_in_reply(b"<html>", &chunk).is_empty());
+    let stray = json!([{"jsonrpc": "2.0", "id": 9, "error": {"code": 1, "message": "x"}}]).to_string();
+    assert!(refused_in_reply(stray.as_bytes(), &chunk).is_empty());
+}
+
+#[tokio::test]
+async fn the_forwarder_reports_what_the_pool_refused() {
+    let refuse = json!(tx(2));
+    let rpc = MockRpc::start(move |req| {
+        let calls = req.as_array().cloned().unwrap_or_default();
+        json!(calls
+            .iter()
+            .map(|call| if call["params"][0] == refuse {
+                json!({"jsonrpc": "2.0", "id": call["id"], "error": {"code": -32000, "message": "insufficient funds"}})
+            } else {
+                json!({"jsonrpc": "2.0", "id": call["id"], "result": B256::repeat_byte(1)})
+            })
+            .collect::<Vec<_>>())
+    })
+    .await;
+    let (sink, source) = mpsc::channel(4);
+    let (refused_tx, mut refused) = mpsc::channel(4);
+    let task = tokio::spawn(forward_transactions(rpc.url.clone(), source, Some(refused_tx)));
+    sink.send(vec![tx(1), tx(2), tx(3)]).await.expect("open");
+    let report = tokio::time::timeout(Duration::from_secs(20), refused.recv()).await.expect("a report").expect("open");
+    assert_eq!(report, vec![hash(&tx(2))]);
+    // A batch the pool admits whole is not reported.
+    sink.send(vec![tx(4)]).await.expect("open");
+    eventually("the second post", || rpc.bodies().len() >= 2).await;
+    drop(sink);
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("ends").expect("no panic");
+    // The forwarder has ended and dropped its sender: the channel closes
+    // with nothing further in it.
+    let rest = tokio::time::timeout(Duration::from_secs(10), refused.recv()).await.expect("closes");
+    assert_eq!(rest, None, "nothing refused in the second batch");
+}
+
+#[tokio::test]
+async fn an_ingest_frame_refused_whole_is_reported_and_one_accepted_is_not() {
+    let (addr, mut frames) = ingest_server_answering(false, false).await;
+    let (sink, source) = mpsc::channel(4);
+    let (refused_tx, mut refused) = mpsc::channel(4);
+    let task = tokio::spawn(forward_transactions_over_ingest(addr, source, 1, Some(refused_tx)));
+    sink.send(vec![tx(1), tx(2)]).await.expect("open");
+    let report = tokio::time::timeout(Duration::from_secs(20), refused.recv()).await.expect("a report").expect("open");
+    assert_eq!(report, vec![hash(&tx(1)), hash(&tx(2))]);
+    let _ = frames.recv().await;
+    drop(sink);
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("ends").expect("no panic");
+
+    let (addr, mut frames) = ingest_server_answering(false, true).await;
+    let (sink, source) = mpsc::channel(4);
+    let (refused_tx, mut refused) = mpsc::channel(4);
+    let task = tokio::spawn(forward_transactions_over_ingest(addr, source, 1, Some(refused_tx)));
+    sink.send(vec![tx(1), tx(2)]).await.expect("open");
+    let _ = tokio::time::timeout(Duration::from_secs(20), frames.recv()).await.expect("a frame");
+    drop(sink);
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("ends").expect("no panic");
+    // Every lane has ended once the channel closes.
+    let rest = tokio::time::timeout(Duration::from_secs(10), refused.recv()).await.expect("closes");
+    assert_eq!(rest, None, "an accepted frame is not reported");
 }

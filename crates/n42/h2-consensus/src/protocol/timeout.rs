@@ -412,7 +412,7 @@ impl ConsensusEngine {
             // Re-broadcasting ensures validators who missed the first message (network
             // jitter, late join) can still collect our vote for TC formation.
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
-            self.arm_view_timer(view);
+            self.arm_rebroadcast_timer(view);
 
             let timeout_msg = self.sign_own_timeout(view)?;
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(
@@ -448,7 +448,8 @@ impl ConsensusEngine {
         // Reset pacemaker BEFORE processing to prevent the select! loop from spinning
         // on a deadline that stays in the past. If process_timeout forms a TC and calls
         // advance_to_view, the pacemaker will be reset again — a harmless double reset.
-        self.arm_view_timer(view);
+        // From here the timer paces re-sends at the base rate (AM42 item 2).
+        self.arm_rebroadcast_timer(view);
 
         // Clear pending block data: similar to Tendermint's "prevote nil".
         self.pending_proposal = None;

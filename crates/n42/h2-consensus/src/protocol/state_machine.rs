@@ -2553,6 +2553,15 @@ impl ConsensusEngine {
         self.pacemaker.reset_for_view(view, self.round_state.consecutive_timeouts());
     }
 
+    /// AM42 item 2 (in force with AM45's timers): once this node has sent
+    /// Timeout(`view`), the timer only paces its re-sends, every `base_eff`
+    /// whatever the count is (gov5 `rearmBase`). The count is left as it is
+    /// (AM33), so the next view's timer still backs off.
+    pub(super) fn arm_rebroadcast_timer(&mut self, view: ViewNumber) {
+        self.pacemaker.set_committee_size(self.validator_set().len() as usize);
+        self.pacemaker.reset_for_view(view, 0);
+    }
+
     pub(super) fn validator_set_for_view(&self, view: ViewNumber) -> &ValidatorSet {
         self.epoch_manager.validator_set_for_view(view)
     }
@@ -8207,6 +8216,9 @@ mod p1_base_timeout_tests;
 #[cfg(test)]
 #[path = "state_machine_p1_effective_timer_tests.rs"]
 mod p1_effective_timer_tests;
+#[cfg(test)]
+#[path = "state_machine_rebroadcast_tests.rs"]
+mod rebroadcast_tests;
 
 #[cfg(test)]
 #[path = "state_machine_view_cert_tests.rs"]

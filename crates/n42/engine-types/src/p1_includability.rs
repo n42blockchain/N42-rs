@@ -29,11 +29,6 @@ const ALT_SIG_TX_TYPE: u8 = 0x50;
 /// Profile 1 (`execution_gas_cap`).
 pub const EXECUTION_GAS_CAP: u64 = 1 << 24;
 
-/// secp256k1's group order.
-const SECP256K1_N: U256 = U256::from_be_bytes(alloy_primitives::hex!(
-    "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
-));
-
 /// What the check reads of a sender in the parent's post-state. An absent
 /// account is the default: nonce 0, balance 0, no code.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -117,18 +112,10 @@ pub fn worst_case<T: alloy_consensus::Transaction>(tx: &T) -> Option<U256> {
 
 /// F3: the authority an authorization recovers to under EIP-7702's bounds
 /// (y-parity 0 or 1, 0 < r < n, 0 < s <= n/2, ecrecover succeeds); `None`
-/// for a tuple execution skips.
+/// for a tuple execution skips. The pool's admission rule reads the same
+/// function (`n42_tx_types::p1_admission`).
 pub fn recovers(authorization: &SignedAuthorization) -> Option<Address> {
-    let (r, s) = (authorization.r(), authorization.s());
-    let bounded = authorization.y_parity() <= 1
-        && !r.is_zero()
-        && r < SECP256K1_N
-        && !s.is_zero()
-        && s <= SECP256K1_N >> 1;
-    if !bounded {
-        return None;
-    }
-    authorization.recover_authority().ok()
+    n42_tx_types::p1_admission::recovers(authorization)
 }
 
 /// Stages 0 (type and chain id; decoding and recovery are the caller's) to

@@ -156,6 +156,12 @@ struct MockState {
     next_parent: B256,
     /// The runs `import_range` took, by length.
     range_imports: Vec<usize>,
+    /// The safe and finalized blocks this mock holds: set by a test
+    /// ([`MockExecutionLayer::hold_tags`]) and, as an engine does, by every
+    /// forkchoice that names a block it has (zero leaves a tag as it is).
+    held: crate::settlement::HeldTags,
+    /// How many of the next head reads (`latest_block_number`) fail.
+    failing_head_reads: usize,
 }
 
 /// An [`ExecutionLayer`] that records calls instead of executing.
@@ -204,7 +210,49 @@ impl MockExecutionLayer {
     }
 
     fn record(&self, call: ElCall) {
-        self.state.lock().expect("mock state lock").calls.push(call);
+        let mut state = self.state.lock().expect("mock state lock");
+        if let ElCall::ForkchoiceUpdated(fc) | ElCall::ForkchoiceUpdatedWithAttrs(fc) = &call {
+            let find = |blocks: &std::collections::HashMap<u64, ChainBlock>, hash: B256| {
+                blocks
+                    .iter()
+                    .find(|(_, block)| block.header.hash_slow() == hash)
+                    .map(|(number, _)| crate::settlement::Tag { number: *number, hash })
+            };
+            // An engine checks only that a tag is canonical, not that it
+            // moves forward: what it is sent, it holds.
+            if let Some(tag) = find(&state.blocks, fc.safe_block_hash) {
+                state.held.safe = Some(tag);
+            }
+            if let Some(tag) = find(&state.blocks, fc.finalized_block_hash) {
+                state.held.finalized = Some(tag);
+            }
+        }
+        state.calls.push(call);
+    }
+
+    /// Sets the safe and finalized blocks this mock holds, as an execution
+    /// layer restored from disk (or initialised from a snapshot) does.
+    pub fn hold_tags(&self, held: crate::settlement::HeldTags) {
+        self.state.lock().expect("mock state lock").held = held;
+    }
+
+    /// Fails the next `reads` head reads (`latest_block_number`), as an
+    /// execution layer that is not answering yet does.
+    pub fn fail_head_reads(&self, reads: usize) {
+        self.state.lock().expect("mock state lock").failing_head_reads = reads;
+    }
+
+    /// The safe and finalized blocks this mock holds now.
+    pub fn held_tags(&self) -> crate::settlement::HeldTags {
+        self.state.lock().expect("mock state lock").held
+    }
+
+    /// Holds `block` as a canonical block, as an execution layer initialised
+    /// from a snapshot holds its pivot: served by number and hash, and
+    /// counted in the height it reports.
+    pub fn hold_block(&self, block: ChainBlock) {
+        let number = block.header.number;
+        self.state.lock().expect("mock state lock").blocks.insert(number, block);
     }
 
     /// Builds an [`ExecutionData`] whose block hash is `hash`.
@@ -491,7 +539,12 @@ impl ExecutionLayer for MockExecutionLayer {
     }
 
     async fn latest_block_number(&self) -> Result<Option<u64>, ElError> {
-        Ok(Some(self.state.lock().expect("mock state lock").blocks.keys().copied().max().unwrap_or(0)))
+        let mut state = self.state.lock().expect("mock state lock");
+        if state.failing_head_reads > 0 {
+            state.failing_head_reads -= 1;
+            return Err(ElError::new("mock: the head read failed"));
+        }
+        Ok(Some(state.blocks.keys().copied().max().unwrap_or(0)))
     }
 
     async fn block_by_hash(&self, hash: B256) -> Result<Option<ChainBlock>, ElError> {
@@ -530,6 +583,10 @@ impl ExecutionLayer for MockExecutionLayer {
             }
         }
         Ok(Some(out))
+    }
+
+    async fn held_settlement_tags(&self) -> Result<crate::settlement::HeldTags, ElError> {
+        Ok(self.held_tags())
     }
 
     async fn lowest_available_block(&self) -> Result<u64, ElError> {

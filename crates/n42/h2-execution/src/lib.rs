@@ -34,5 +34,5 @@ pub use el::{
 pub use execution_path::{ExecutionPath, ExecutionScheduling, ExecutionWorkload};
 pub use mock::{ElCall, MockBehaviour, MockExecutionLayer};
 pub use settlement::{
-    parse_settlement_tags, settlement_tags, PersistedHeight, PersistedSource, SettlementTags, Tag, SETTLEMENT_TAGS_ENV,
+    parse_settlement_tags, settlement_tags, HeldTags, PersistedHeight, PersistedSource, SettlementTags, Tag, SETTLEMENT_TAGS_ENV,
 };

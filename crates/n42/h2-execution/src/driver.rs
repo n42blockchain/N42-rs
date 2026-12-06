@@ -1299,6 +1299,17 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         self.settlement.persisted_height()
     }
 
+    /// The last block consensus is proven to have committed when the node
+    /// starts: the journal's commit QC block, a bundle's pivot, or genesis on
+    /// a fresh chain. [`Self::new`] takes the start head for it; a start head
+    /// that is only where the execution layer stands (no journal, no pivot)
+    /// is not proven, and the caller sets this to `B256::ZERO` so that head
+    /// is neither reported committed ([`Self::is_committed`]) nor sent as
+    /// legacy safe and finalized (zero is "unchanged").
+    pub fn set_last_committed(&mut self, block: B256) {
+        self.finalized = block;
+    }
+
     /// A node starting on a fresh chain: genesis is the floor of both tags.
     /// A restarted node leaves this out, so its first forkchoices do not
     /// move the tags its execution layer restored back to genesis.
@@ -1312,6 +1323,21 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// certifies a block above it. Leave it out on any other start.
     pub fn set_settlement_pivot(&mut self, number: u64, hash: B256) {
         self.settlement.set_floor_at(crate::settlement::Tag { number, hash });
+    }
+
+    /// The safe and finalized blocks the execution layer held at the start
+    /// ([`ExecutionLayer::held_settlement_tags`]): no forkchoice names a tag
+    /// below either (it sends zero, "unchanged", instead), so nothing this
+    /// node derives can move a tag the execution layer already persisted
+    /// back. Split mode only; legacy sends what it always sent.
+    pub fn set_settlement_held(&mut self, held: crate::settlement::HeldTags) {
+        self.settlement.set_held(held.safe.map(|tag| tag.number), held.finalized.map(|tag| tag.number));
+    }
+
+    /// The floor of the settlement tags this node set, if any
+    /// ([`Self::set_settlement_floor`], [`Self::set_settlement_pivot`]).
+    pub fn settlement_floor(&self) -> Option<crate::settlement::Tag> {
+        self.settlement.floor()
     }
 
     /// The newest block whose execution is certified, as the forkchoice

@@ -86,6 +86,16 @@ pub struct Tag {
     pub hash: B256,
 }
 
+/// The safe and finalized blocks an execution layer holds right now (its
+/// `eth_getBlockByNumber("safe" / "finalized")`); `None` where it holds none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeldTags {
+    /// The safe block.
+    pub safe: Option<Tag>,
+    /// The finalized block.
+    pub finalized: Option<Tag>,
+}
+
 /// What the driver knows about a block's place in the chain.
 #[derive(Debug, Clone, Copy)]
 struct Link {
@@ -153,6 +163,17 @@ pub(crate) struct Settlement {
     mode: SettlementTags,
     safe: Option<Tag>,
     finalized: Option<Tag>,
+    /// The floor this node set explicitly ([`Self::set_floor_at`]): genesis
+    /// on a fresh chain, a bundle's pivot on the first start from it. No
+    /// forkchoice carries a tag below it, and a tag at height 0 goes out
+    /// only when this is the genesis floor.
+    floor: Option<Tag>,
+    /// The safe and finalized heights the execution layer already held when
+    /// this node started ([`Self::set_held`]): what reth persisted from an
+    /// earlier run or from the snapshot init. No forkchoice carries a tag
+    /// below them; it carries zero ("unchanged") instead.
+    held_safe: Option<u64>,
+    held_finalized: Option<u64>,
     lineage: Lineage,
     persisted: Option<PersistedSource>,
     said_not_reported: bool,
@@ -168,6 +189,8 @@ impl std::fmt::Debug for Settlement {
             .field("mode", &self.mode)
             .field("safe", &self.safe)
             .field("finalized", &self.finalized)
+            .field("floor", &self.floor)
+            .field("held", &(self.held_safe, self.held_finalized))
             .field("lineage", &self.lineage.links.len())
             .field("persisted", &self.persisted.is_some())
             .finish()
@@ -180,6 +203,9 @@ impl Settlement {
             mode,
             safe: None,
             finalized: None,
+            floor: None,
+            held_safe: None,
+            held_finalized: None,
             lineage: Lineage::new(),
             persisted: None,
             said_not_reported: false,
@@ -223,14 +249,31 @@ impl Settlement {
     /// snapshot bundle on the node's first start from it. They hold it as a
     /// high-water mark: a commit only moves them above it (a commit of the
     /// pivot's child certifies the pivot itself and keeps it). A tag already
-    /// set is left as it is.
+    /// set is left as it is, and so is a floor already set.
     pub(crate) fn set_floor_at(&mut self, floor: Tag) {
+        if self.floor.is_none() {
+            self.floor = Some(floor);
+        }
         if self.safe.is_none() {
             self.safe = Some(floor);
         }
         if self.finalized.is_none() {
             self.finalized = Some(floor);
         }
+    }
+
+    /// The safe and finalized heights the execution layer holds at the
+    /// start. A forkchoice never names a tag below them (it sends zero, which
+    /// leaves the execution layer's tag where it is): a tag the execution
+    /// layer accepted is never moved back, whatever this node derives.
+    pub(crate) fn set_held(&mut self, safe: Option<u64>, finalized: Option<u64>) {
+        self.held_safe = safe;
+        self.held_finalized = finalized;
+    }
+
+    /// See [`Self::set_floor_at`].
+    pub(crate) const fn floor(&self) -> Option<Tag> {
+        self.floor
     }
 
     pub(crate) const fn safe(&self) -> Option<Tag> {
@@ -331,17 +374,34 @@ impl Settlement {
     /// The `(safe, finalized)` hashes a forkchoice to `head` carries. A tag
     /// that is not provably an ancestor of `head` (or `head` itself) goes as
     /// zero, which the engine reads as "unchanged": a forkchoice whose safe
-    /// or finalized block is off the head's chain is refused outright.
+    /// or finalized block is off the head's chain is refused outright. So
+    /// does a tag below the floor this node set or below what the execution
+    /// layer held at the start ([`Self::set_held`]), and a tag at height 0
+    /// unless the floor is genesis: the engine checks only that a tag is
+    /// canonical, so a stale one would move its tag backwards.
     pub(crate) fn tags_for(&self, head: B256) -> (B256, B256) {
-        let on_chain = |tag: Option<Tag>| match tag {
-            Some(tag) if self.is_ancestor(tag, head) => tag.hash,
+        let on_chain = |tag: Option<Tag>, held: Option<u64>| match tag {
+            Some(tag) if self.may_send(tag, held) && self.is_ancestor(tag, head) => tag.hash,
             _ => B256::ZERO,
         };
-        (on_chain(self.safe), on_chain(self.finalized))
+        (on_chain(self.safe, self.held_safe), on_chain(self.finalized, self.held_finalized))
+    }
+
+    /// Whether `tag` may go out at all, wherever the head is.
+    fn may_send(&self, tag: Tag, held: Option<u64>) -> bool {
+        if held.is_some_and(|held| tag.number < held) {
+            return false;
+        }
+        if self.floor.is_some_and(|floor| tag.number < floor.number) {
+            return false;
+        }
+        // Genesis goes out only as the genesis floor of a fresh chain.
+        tag.number > 0 || self.floor.is_some_and(|floor| floor.number == 0 && floor.hash == tag.hash)
     }
 
     fn is_ancestor(&self, tag: Tag, head: B256) -> bool {
-        // Height 0 is only ever the floor: genesis, beneath every head.
+        // The genesis floor is beneath every head (`may_send` lets no other
+        // height-0 tag through).
         tag.number == 0 || tag.hash == head || self.lineage.ancestor_at(head, tag.number) == Some(tag.hash)
     }
 }
@@ -547,5 +607,67 @@ mod tests {
         assert!(sent.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].1 >= w[0].1), "monotone from the pivot: {sent:?}");
         assert!(sent.iter().all(|&(safe, finalized)| safe >= u64::from(P) && finalized >= u64::from(P)));
         assert_eq!(sent.last(), Some(&(u64::from(P) + 7, u64::from(P) + 6)));
+    }
+
+    /// A tag at height 0 goes out only as the genesis floor: a node with no
+    /// floor (a restart) or with a pivot floor never sends genesis, which the
+    /// engine would accept and persist as a step back.
+    #[test]
+    fn genesis_goes_out_only_as_the_genesis_floor() {
+        // `h(0)` is the zero hash, which reads as "unchanged" anyway: this
+        // test's genesis is a real hash.
+        const G: u8 = 0xa0;
+        let on_genesis = |s: &mut Settlement| {
+            s.note(h(1), 1, h(G), 1);
+            s.note(h(2), 2, h(1), 2);
+            s.note(h(3), 3, h(2), 3);
+        };
+        let mut s = Settlement::new(SettlementTags::Split);
+        s.set_persisted(persisted(100));
+        on_genesis(&mut s);
+        // A commit of block 1 certifies genesis, but nothing set a floor.
+        s.advance(h(1), |_| true);
+        assert_eq!(s.safe(), Some(Tag { number: 0, hash: h(G) }));
+        assert_eq!(s.tags_for(h(1)), (B256::ZERO, B256::ZERO));
+        assert_eq!(s.tags_for(h(0xee)), (B256::ZERO, B256::ZERO));
+        // A pivot floor: genesis is below it and never goes out, nor is the
+        // genesis floor set after it taken.
+        let mut pivot = Settlement::new(SettlementTags::Split);
+        pivot.set_floor_at(Tag { number: 2, hash: h(2) });
+        pivot.set_floor(h(G));
+        assert_eq!(pivot.floor(), Some(Tag { number: 2, hash: h(2) }), "the first floor stays");
+        on_genesis(&mut pivot);
+        assert_eq!(pivot.tags_for(h(3)), (h(2), h(2)));
+        assert_eq!(pivot.tags_for(h(0xee)), (B256::ZERO, B256::ZERO));
+        // The genesis floor itself goes out beneath any head.
+        let mut fresh = Settlement::new(SettlementTags::Split);
+        fresh.set_floor(h(G));
+        assert_eq!(fresh.tags_for(h(0xee)), (h(G), h(G)));
+    }
+
+    /// What the execution layer held at the start bounds every forkchoice:
+    /// a tag below it goes out as zero ("unchanged"), one at or above it as
+    /// itself.
+    #[test]
+    fn a_tag_below_what_the_execution_layer_holds_goes_as_zero() {
+        let mut s = Settlement::new(SettlementTags::Split);
+        s.set_persisted(persisted(100));
+        s.set_held(Some(5), Some(5));
+        chain(&mut s, 9);
+        s.advance(h(4), |_| true);
+        assert_eq!(s.safe().map(|t| t.number), Some(3));
+        assert_eq!(s.tags_for(h(4)), (B256::ZERO, B256::ZERO), "3 is below the held 5");
+        s.advance(h(6), |_| true);
+        assert_eq!(s.tags_for(h(6)), (h(5), h(5)), "at the held height");
+        s.advance(h(9), |_| true);
+        assert_eq!(s.tags_for(h(9)), (h(8), h(8)));
+        // Held safe and finalized apart: each bounds its own tag.
+        let mut apart = Settlement::new(SettlementTags::Split);
+        apart.set_persisted(persisted(2));
+        apart.set_held(Some(1), Some(3));
+        chain(&mut apart, 4);
+        apart.advance(h(4), |_| true);
+        assert_eq!((apart.safe().map(|t| t.number), apart.finalized().map(|t| t.number)), (Some(3), Some(2)));
+        assert_eq!(apart.tags_for(h(4)), (h(3), B256::ZERO));
     }
 }

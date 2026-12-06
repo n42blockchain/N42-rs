@@ -473,3 +473,117 @@ async fn a_relayed_timeout_already_on_the_topic_is_not_fanned_out_to_every_peer(
     .await;
     assert!(fanned_out.is_err(), "a relayed duplicate timeout went to a peer directly");
 }
+
+/// A pool that answers `refuse` with the error `message` and admits
+/// everything else, answering each `eth_sendRawTransaction` batch per
+/// element; the pending-filter calls of the transaction source get `null`, so
+/// that source reports nothing by itself.
+async fn pool_answering(refuse: Bytes, message: &'static str) -> MockRpc {
+    let refuse = json!(refuse);
+    MockRpc::start(move |req| match req.as_array() {
+        Some(calls) => json!(calls
+            .iter()
+            .map(|call| if call["params"][0] == refuse {
+                json!({"jsonrpc": "2.0", "id": call["id"], "error": {"code": -32000, "message": message}})
+            } else {
+                json!({"jsonrpc": "2.0", "id": call["id"], "result": B256::repeat_byte(1)})
+            })
+            .collect::<Vec<_>>()),
+        None => json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_gossiped_transaction_the_pool_refused_is_gossiped_once_the_pool_admits_it_locally() {
+    let refused = Bytes::from_static(&[7, 7, 7]);
+    let admitted = Bytes::from_static(&[8, 8]);
+    let rpc = pool_answering(refused.clone(), "insufficient funds for gas * price + value").await;
+    let (mut a, mut b) = meshed().await;
+    b.svc = b.svc.with_transaction_source(rpc.url.clone());
+
+    // B hears both from the fleet and hands them to its pool, which refuses
+    // one of them.
+    let data = compress_block_rlp(&encode_tx_batch(&[refused.clone(), admitted.clone()]).expect("batch")).expect("snappy");
+    b.svc.handle_transport_event(TransportEvent::Transactions { from: None, data }).expect("ok");
+    assert!(b.svc.gossiped_transactions.contains(&keccak256(&refused)));
+    b.svc.forward_inbound_transactions();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while b.svc.gossiped_transactions.contains(&keccak256(&refused)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            b.svc.forward_inbound_transactions();
+        }
+    })
+    .await
+    .expect("the refusal was taken back out");
+    assert!(b.svc.gossiped_transactions.contains(&keccak256(&admitted)), "the admitted one stays remembered");
+
+    // The same transaction submitted locally is admitted, and the pending
+    // filter hands both over: the refused one goes out, the admitted one is
+    // not echoed.
+    for _ in 0..60 {
+        if a.svc.inbound_transactions.contains(&refused) {
+            break;
+        }
+        b.svc.publish_transactions(vec![refused.clone(), admitted.clone()]);
+        settle(&mut a, &mut b, 150).await;
+    }
+    settle(&mut a, &mut b, 300).await;
+    assert_eq!(Vec::from(a.svc.inbound_transactions.clone()), vec![refused], "only the once-refused one was gossiped");
+}
+
+#[tokio::test]
+async fn a_refusal_takes_back_one_hearing_of_a_transaction_heard_twice() {
+    let mut rig = node(1, 0, None).await;
+    let (refused_tx, refused_rx) = mpsc::channel(4);
+    rig.svc.refused_inbound = Some(refused_rx);
+    let (x, y) = (B256::repeat_byte(1), B256::repeat_byte(2));
+    rig.svc.gossiped_transactions.extend([x, y, x]);
+    // Heard twice: refused the first time, admitted the second.
+    refused_tx.try_send(vec![x]).expect("room");
+    rig.svc.take_refused_transactions();
+    assert_eq!(Vec::from(rig.svc.gossiped_transactions.clone()), vec![y, x], "one hearing of x stays, so it is not echoed");
+    // Refused twice (both hearings): x is forgotten.
+    refused_tx.try_send(vec![x, x]).expect("room");
+    rig.svc.take_refused_transactions();
+    assert_eq!(Vec::from(rig.svc.gossiped_transactions.clone()), vec![y]);
+}
+
+#[tokio::test]
+async fn a_fleet_copy_of_a_locally_admitted_transaction_answered_already_known_is_not_echoed() {
+    // T is in B's pool from a local submission; the fleet's copy arrives
+    // before B's pending filter reports it, and the pool says "already known".
+    let t = Bytes::from_static(&[5, 5, 5]);
+    let u = Bytes::from_static(&[6, 6]);
+    let rpc = pool_answering(t.clone(), "already known").await;
+    let (mut a, mut b) = meshed().await;
+    b.svc = b.svc.with_transaction_source(rpc.url.clone());
+    let data = compress_block_rlp(&encode_tx_batch(std::slice::from_ref(&t)).expect("batch")).expect("snappy");
+    b.svc.handle_transport_event(TransportEvent::Transactions { from: None, data }).expect("ok");
+    b.svc.forward_inbound_transactions();
+    let posted = |rpc: &MockRpc| rpc.bodies().iter().any(|body| body.is_array());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !posted(&rpc) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("handed to the pool");
+    // Give the reply time to come back and be applied, as it would be.
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        b.svc.forward_inbound_transactions();
+    }
+    assert!(b.svc.gossiped_transactions.contains(&keccak256(&t)), "already known is not a refusal");
+
+    // The pending filter now reports T with a fresh local U: only U goes out.
+    for _ in 0..60 {
+        if a.svc.inbound_transactions.contains(&u) {
+            break;
+        }
+        b.svc.publish_transactions(vec![t.clone(), u.clone()]);
+        settle(&mut a, &mut b, 150).await;
+    }
+    settle(&mut a, &mut b, 300).await;
+    assert_eq!(Vec::from(a.svc.inbound_transactions.clone()), vec![u], "T was not echoed");
+}

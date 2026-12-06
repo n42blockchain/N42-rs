@@ -386,6 +386,10 @@ pub struct H2Service<E> {
     /// Hands gossiped transactions to the pool, off this loop. See
     /// [`crate::tx_source::forward_transactions`].
     inbound_forward: Option<mpsc::Sender<Vec<Bytes>>>,
+    /// Hashes of gossiped transactions the pool refused, reported by the
+    /// forwarder; each takes one occurrence back out of
+    /// `gossiped_transactions`. See [`Self::take_refused_transactions`].
+    refused_inbound: Option<mpsc::Receiver<Vec<B256>>>,
     /// When each body arrived, for the import timing log.
     body_arrived: std::collections::HashMap<B256, std::time::Instant>,
     /// Bodies arriving over the plain TCP channel. See [`crate::body_channel`].
@@ -1232,6 +1236,20 @@ const TX_FORWARD_QUEUE: usize = 4;
 
 /// How many gossiped transactions may wait in the loop for the next handoff.
 const INBOUND_TX_CAP: usize = 8000;
+
+// A transaction dropped from the inbound queue at the cap never reached the
+// pool, yet is not taken back out of `gossiped_transactions`: both are filled
+// in arrival order, one entry per hearing, so a dropped transaction has at
+// least `INBOUND_TX_CAP` later hearings behind it and its own entry was
+// evicted from the ring before it was dropped. Taking "one occurrence" out at
+// the drop could only remove a later hearing's entry. Revisit that if the
+// ring ever grows past the queue.
+const _: () = assert!(INBOUND_TX_CAP >= REMEMBERED_TIMESTAMPS * 16);
+
+/// Reports of refused gossiped transactions waiting for the loop, each one
+/// forwarded chunk's worth. The loop drains them every step; a full queue
+/// loses only the unmarking.
+const TX_REFUSED_QUEUE: usize = 64;
 
 const MAX_HELD_BODIES: usize = 4096;
 
@@ -2149,6 +2167,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             checkpoint: None,
             proposal_deferred: false,
             inbound_forward: None,
+            refused_inbound: None,
             body_arrived: std::collections::HashMap::new(),
             body_rx: None,
             body_pushers: None,
@@ -3038,8 +3057,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         // transport unread, and this is the one piece of work here whose size
         // the fleet sets rather than the chain.
         let (forward_tx, forward_rx) = mpsc::channel(TX_FORWARD_QUEUE);
-        tokio::spawn(crate::tx_source::forward_transactions(rpc_url, forward_rx));
+        let (refused_tx, refused_rx) = mpsc::channel(TX_REFUSED_QUEUE);
+        tokio::spawn(crate::tx_source::forward_transactions(rpc_url, forward_rx, Some(refused_tx)));
         self.inbound_forward = Some(forward_tx);
+        self.refused_inbound = Some(refused_rx);
         self
     }
 
@@ -3064,8 +3085,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// [`crate::tx_source::forward_transactions_over_ingest`] for why.
     pub fn with_transaction_ingest(mut self, addr: String, connections: usize) -> Self {
         let (forward_tx, forward_rx) = mpsc::channel(TX_FORWARD_QUEUE * 4);
-        tokio::spawn(crate::tx_source::forward_transactions_over_ingest(addr, forward_rx, connections));
+        let (refused_tx, refused_rx) = mpsc::channel(TX_REFUSED_QUEUE);
+        tokio::spawn(crate::tx_source::forward_transactions_over_ingest(addr, forward_rx, connections, Some(refused_tx)));
         self.inbound_forward = Some(forward_tx);
+        self.refused_inbound = Some(refused_rx);
         self
     }
 
@@ -3495,6 +3518,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// thinks. See [`crate::tx_source::forward_transactions`] for what that
     /// cost.
     fn forward_inbound_transactions(&mut self) {
+        self.take_refused_transactions();
         let Some(sink) = &self.inbound_forward else {
             self.inbound_transactions.clear();
             return;
@@ -3527,9 +3551,52 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// Takes the transactions the pool refused back out of
+    /// `gossiped_transactions`: one occurrence per refusal, the oldest.
+    ///
+    /// A hash is remembered when its transaction is heard, before the pool
+    /// has said anything, and a refused one must not stay remembered: the
+    /// pool may admit the same transaction later from a local submission,
+    /// and the source then reports it as this pool's own, to be gossiped.
+    /// ("Already known" and "nonce too low" are not refusals and never get
+    /// here; see [`crate::tx_source::refused_in_reply`].)
+    ///
+    /// One occurrence per refusal, not every one, for a transaction heard
+    /// twice whose hearings got different verdicts: refused the first time
+    /// (its sender not yet funded, a full pool) and admitted the second. The
+    /// second hearing's occurrence stays, so the admitted copy is still not
+    /// echoed; a transaction refused at both hearings loses both.
+    ///
+    /// Called every step and before every publish, so a refusal the
+    /// forwarder reported before the pool's echo reached this loop is applied
+    /// first. One pass over the ring per drain, whatever the refusal count.
+    fn take_refused_transactions(&mut self) {
+        let Some(rx) = self.refused_inbound.as_mut() else {
+            return;
+        };
+        let mut refused: alloy_primitives::map::B256HashMap<usize> = Default::default();
+        while let Ok(hashes) = rx.try_recv() {
+            for hash in hashes {
+                *refused.entry(hash).or_default() += 1;
+            }
+        }
+        if refused.is_empty() {
+            return;
+        }
+        self.gossiped_transactions.retain(|hash| match refused.get_mut(hash) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
+
     /// Gossips transactions this node's pool admitted, leaving out the ones
-    /// that came from the fleet in the first place.
+    /// that came from the fleet in the first place (and that the pool
+    /// admitted from there; see [`Self::take_refused_transactions`]).
     fn publish_transactions(&mut self, batch: Vec<Bytes>) {
+        self.take_refused_transactions();
         let fresh: Vec<Bytes> = batch
             .into_iter()
             .filter(|raw| !self.gossiped_transactions.contains(&keccak256(raw)))

@@ -725,6 +725,58 @@ mod tests {
         assert_eq!(hash, MXA1_AM39_GENESIS_HASH);
     }
 
+    /// v1.4 draft (V14-2's activation): a profile-2 genesis must not load on
+    /// this binary. Built from mxa1-am39 with `n42Profile` = 2 and an
+    /// `extraData` that is the digest of its config under encoding version 2
+    /// (the pre-image's version byte and profile byte both 2). The parser and
+    /// the strict check refuse it naming the profile; the profile-1 original
+    /// loads; a profile-1 config whose `extraData` is a version-2 digest is
+    /// refused as a digest mismatch (this node encodes version 1 only).
+    #[test]
+    fn a_profile_2_genesis_is_refused() {
+        let path = am39_dir().join("genesis-mxa1-am39.json");
+        let raw = std::fs::read_to_string(&path).expect("mxa1-am39");
+        let mut json: Value = serde_json::from_str(&raw).expect("json");
+
+        // Profile 1 as published: loads and passes the strict check.
+        let p1 = parse(&path).expect("the profile-1 genesis loads");
+        check_genesis_config_digest(&p1.genesis).expect("profile 1 passes the strict check");
+
+        // The digest under encoding version 2: version byte at offset 8.
+        let version_2_digest = |config: &Map<String, Value>| {
+            let (_, mut encoding) = config_digest(config).expect("encodes");
+            assert_eq!(&encoding[..8], CONFIG_DIGEST_MAGIC);
+            assert_eq!(encoding[8], CONFIG_DIGEST_VERSION);
+            encoding[8] = CONFIG_DIGEST_VERSION + 1;
+            keccak256(&encoding)
+        };
+
+        // Profile 2 with its version-2 digest.
+        json["config"]["n42Profile"] = serde_json::json!(2);
+        let config = json["config"].as_object().expect("config").clone();
+        let (_, encoding) = config_digest(&config).expect("encodes");
+        assert_eq!(encoding[17], 2, "the profile byte follows magic, version and chainId");
+        json["extraData"] = Value::String(version_2_digest(&config).to_string());
+        let err = crate::N42ChainSpecParser::parse(&json.to_string()).expect_err("profile 2 is refused at load");
+        let message = format!("{err:#}");
+        assert!(message.contains("n42Profile = 2: this node implements profile 1 only"), "{message}");
+
+        // The same through the strict check, on a typed genesis.
+        let mut typed: Genesis = serde_json::from_value(json.clone()).expect("typed genesis");
+        let err = check_genesis_config_digest(&typed).expect_err("the strict check refuses profile 2");
+        assert!(err.to_string().contains("this node implements profile 1 only"), "{err}");
+
+        // Profile 1 under a version-2 digest: refused, never read as version 1.
+        json["config"]["n42Profile"] = serde_json::json!(1);
+        let config = json["config"].as_object().expect("config").clone();
+        json["extraData"] = Value::String(version_2_digest(&config).to_string());
+        let err = crate::N42ChainSpecParser::parse(&json.to_string()).expect_err("a version-2 digest is refused");
+        assert!(format!("{err:#}").contains("is not the configDigest"), "{err:#}");
+        typed = serde_json::from_value(json).expect("typed genesis");
+        let err = check_genesis_config_digest(&typed).expect_err("strict check");
+        assert!(err.to_string().contains("is not the configDigest"), "{err}");
+    }
+
     /// The full hash this node computes for `genesis-mxa1-am39.json`.
     const MXA1_AM39_GENESIS_HASH: &str = "0xc9fbc5b65a59f60c2f814fd6c2fda63bdef50db70149a9658f2da863bbe3ab01";
 

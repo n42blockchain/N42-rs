@@ -15,3 +15,12 @@ Items ruled open by the coordinator (n42-b2) that rs tracks. Each entry names it
 - To do then: carry a POP per validator key in the genesis file, verify it at genesis load in every client and in
   `LightClientPins::new`, with a shared vector (valid POP, POP of another key, rogue-key set).
 - Proposal: `docs/spec/GENESIS_KEY_POP_DRAFT.md` (draft 1, 2026-12-06).
+
+## Bundle-started node serves the pivot block with an empty transaction list
+
+- Ruled 2026-12-07 by n42-b2, from mx7702b cell 3 (chain 4351, bundle P = HEIGHT 183 with 40 transactions).
+- Before its first new commit, an rs node cold-started from a CP1 bundle answers `eth_getBlockByNumber` at
+  `latest` / `safe` / `finalized` with block P and an empty transaction list, while by number (`0xb7`) it returns
+  -32010. The bundle's `block.rlp` holds P's full body.
+- Fix in normal development, not in the cutover pin: answer -32010 or the full body, never an empty list. Not a
+  cross-client divergence. Operators: do not serve public RPC from a bundle-started node before its first new commit.

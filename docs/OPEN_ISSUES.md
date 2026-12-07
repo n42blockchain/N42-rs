@@ -24,3 +24,18 @@ Items ruled open by the coordinator (n42-b2) that rs tracks. Each entry names it
   -32010. The bundle's `block.rlp` holds P's full body.
 - Fix in normal development, not in the cutover pin: answer -32010 or the full body, never an empty list. Not a
   cross-client divergence. Operators: do not serve public RPC from a bundle-started node before its first new commit.
+
+## mx7702b follow-ups (rs, normal development; recorded 2026-12-07)
+
+Pin c603986c0 is not affected (n42-b2). Evidence: `/data/n42-build/mx7702b/rs-run.md`.
+
+- **Silent vote drops (with AM42 transport).** In VIEW 816 gov5 m0's gossip vote never reached the rs leader m2,
+  and m2 logged nothing. Log the silent returns on the vote path (`voting.rs` not-leader and no-collector returns)
+  and gossip vote delivery (message id, topic, source peer), so a lost vote can be placed.
+- **Log filters lost on EL restart.** `eth_getFilterChanges` answers -32000 "filter not found" after a restart.
+- **Abandoned block by hash.** rs answers null for a block that consensus abandoned; gov5 serves it. Align the
+  behaviour (documented either way).
+- **Build-ahead at a tenure start.** The next leader builds as soon as the parent commits, so its first block can be
+  nearly empty (HEIGHT 153 and 552 carried 0-1 tx under load). Wait for the slot before sealing, or rebuild.
+- **Stall test shape (AM42).** "Late joiner collects the quorum over gossip" was not exercised; it becomes a required
+  test with the `/rpc/consensus_msg/1` transport.

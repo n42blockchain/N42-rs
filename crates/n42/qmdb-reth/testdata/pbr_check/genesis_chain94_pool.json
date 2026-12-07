@@ -1,0 +1,16 @@
+{
+  "config": {
+    "chainId": 94,
+    "hotstuff": {
+      "committeePool": {"enabled": true, "seedHex": "0x03c75de6b57f3563919956d11700f1d0c932e3c157506b23ed2c40d3ca47bb2f", "poolSize": 200000, "committeeSize": 512, "rampBlocks": 1000000}
+    }
+  },
+  "nonce": "0x0",
+  "timestamp": "0x0",
+  "extraData": "0x",
+  "gasLimit": "0x1c9c380",
+  "difficulty": "0x0",
+  "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "coinbase": "0x0000000000000000000000000000000000000000",
+  "alloc": {}
+}

@@ -1622,3 +1622,138 @@ async fn a_refused_view_is_logged_once_per_view() {
     assert_eq!(svc.proposed_view, Some(view));
     assert_eq!(svc.broadcast_proposal_view, None, "no proposal was broadcast");
 }
+
+// ---------------------------------------------------------------------------
+// AM42 transport: a restarted member's TC from re-senders over consensus_msg
+// ---------------------------------------------------------------------------
+
+/// Pumps every rig's transport until `done`, draining all of them after each
+/// event. An event `deliver` refuses is recorded in the rig's `seen` but not
+/// handed to the service: a node that dropped it (catching up, not yet in
+/// the view).
+async fn pump_rigs(
+    stage: &str,
+    rigs: &mut [Rig],
+    secs: u64,
+    deliver: impl Fn(usize, &TransportEvent) -> bool,
+    done: impl Fn(&[Rig]) -> bool,
+) {
+    let mut ignored = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(secs), async {
+        loop {
+            if done(rigs) {
+                return;
+            }
+            let picked = {
+                let next: Vec<_> = rigs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, rig)| {
+                        Box::pin(async move { (i, rig.svc.transport.next_event().await.expect("transport open")) })
+                    })
+                    .collect();
+                let sleep = tokio::time::sleep(Duration::from_millis(5));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    (picked, _, _) = futures::future::select_all(next) => Some(picked),
+                    () = &mut sleep => None,
+                }
+            };
+            if let Some((i, event)) = picked {
+                rigs[i].seen.push(transport_event_kind(&event));
+                if deliver(i, &event) {
+                    rigs[i].svc.handle_transport_event(event).expect("handled");
+                }
+            }
+            for rig in rigs.iter_mut() {
+                rig.svc.drain_outputs(&mut ignored).await.expect("drains");
+            }
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "{stage}: the pump did not reach its condition in time: {:?}", rigs.iter().map(|r| &r.seen).collect::<Vec<_>>());
+}
+
+/// AM42 item 2 over the AM42 transport (stall cell (ii) shape): a restarted
+/// member dropped the first copies of the others' Timeouts (it was not yet
+/// in the view), so the gossip repeats are held by every duplicate cache.
+/// The three re-senders' next re-sends reach it over `/rpc/consensus_msg/1`
+/// and it forms the TC within one `base_eff` of them -- with the
+/// `/n42/vote/1` fallback off, so nothing else can carry them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_member_gets_its_tc_within_one_base_eff_from_three_re_senders() {
+    let (keys, set) = keys(4);
+    let mut senders = Vec::new();
+    let mut timeouts = Vec::new();
+    for index in 0..3 {
+        let dial = (index > 0).then(|| senders.first().map(|r: &Rig| r.addr.clone())).flatten();
+        let mut rig = node_in(&keys, &set, index, dial).await;
+        rig.svc.engine.on_timeout().expect("times out");
+        let mut events = Vec::new();
+        within(rig.svc.drain_outputs(&mut events)).await.expect("drains");
+        let timeout = rig.svc.outbox.last().expect("queued: no mesh yet").clone();
+        assert!(matches!(timeout, Msg::Timeout(_)));
+        timeouts.push(timeout);
+        senders.push(rig);
+    }
+    let view = senders[0].svc.engine.current_view();
+    let mut joiner = node_in(&keys, &set, 3, Some(senders[0].addr.clone())).await;
+    assert_eq!(joiner.svc.engine.current_view(), view, "the joiner sits in the stalled view");
+    for sender in &senders[1..] {
+        joiner.svc.transport.dial(sender.addr.clone()).expect("dial");
+    }
+    let joiner_id = *joiner.svc.transport.local_peer_id();
+    let mut rigs = senders;
+    rigs.push(joiner);
+    let consensus = |event: &TransportEvent| matches!(event, TransportEvent::Envelope { .. } | TransportEvent::Native { .. });
+    // The re-senders stay in the stalled view: none of them takes another's
+    // Timeout (by either path), so no TC or NewView of theirs can carry the
+    // joiner out -- only the three Timeouts can.
+    let stalled = move |i: usize, event: &TransportEvent| {
+        i == 3 || !(consensus(event) || matches!(event, TransportEvent::ConsensusMsgRequest { .. }))
+    };
+    // Meshed, and the joiner connected to every re-sender.
+    pump_rigs("mesh", &mut rigs, 30, stalled, |rigs| {
+        rigs.iter().all(|r| r.svc.transport.mesh_size() > 0)
+            && rigs[..3].iter().all(|r| r.svc.transport.connected_peer_ids().contains(&joiner_id))
+    })
+    .await;
+    // The first copies: delivered to the joiner's transport and dropped
+    // there (it was still catching up).
+    let mut events = Vec::new();
+    for rig in &mut rigs[..3] {
+        rig.svc.flush_outbox(&mut events);
+    }
+    // A Timeout queued while the mesh was not ready goes over consensus_msg
+    // too when it is flushed; the joiner drops those copies as well.
+    pump_rigs("first copies", &mut rigs, 30, |i, event| i != 3 && stalled(i, event), |rigs| {
+        let count = |want: &str| rigs[3].seen.iter().filter(|kind| **kind == want).count();
+        count("consensus_msg_request") >= 3
+    })
+    .await;
+    rigs[3].seen.clear();
+    assert_eq!(rigs[3].svc.engine.current_view(), view, "the joiner has no TC yet");
+    // A gossip repeat is a duplicate everywhere, and the re-senders know the
+    // joiner speaks consensus_msg: the vote/1 fallback does not fire.
+    for (rig, timeout) in rigs[..3].iter_mut().zip(&timeouts) {
+        let envelope = wire_bridge::to_wire(timeout, rig.svc.identity, B256::ZERO).expect("wire");
+        assert!(rig.svc.transport.publish(&envelope).expect_err("held").is_already_published());
+        rig.svc.consensus_msgs.on_sent(joiner_id, true, false);
+    }
+    let base_eff = rigs[3].svc.engine.pacemaker().timeout_duration(0);
+    let start = std::time::Instant::now();
+    for (rig, timeout) in rigs[..3].iter_mut().zip(&timeouts) {
+        rig.svc.publish(timeout.clone(), &mut events);
+    }
+    // A first gossip copy still in flight is not taken either: only the
+    // consensus_msg path may carry the Timeouts out of the stall.
+    pump_rigs("re-sends", &mut rigs, 30, move |i, event| stalled(i, event) && (i != 3 || !consensus(event)), |rigs| rigs[3].svc.engine.current_view() > view).await;
+    let took = start.elapsed();
+    assert!(took <= base_eff, "the TC took {took:?}, base_eff {base_eff:?}");
+    // f + 1 of them suffice: the joiner then joins the view's timeout
+    // (AM33(b)) and its own Timeout completes the quorum.
+    let requests = rigs[3].seen.iter().filter(|kind| **kind == "consensus_msg_request").count();
+    assert!(requests >= 2, "{:?}", rigs[3].seen);
+    assert!(!rigs[3].seen.contains(&"direct_vote"), "nothing came over the vote protocol");
+    assert_eq!(rigs[3].svc.consensus_msgs.answered, [requests as u64, 0, 0], "every one taken");
+}

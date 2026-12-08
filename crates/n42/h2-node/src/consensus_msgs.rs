@@ -317,8 +317,9 @@ impl ConsensusMsgs {
     /// skipped until it reconnects; one that left [`MAX_SEND_FAILURES`] sends
     /// in a row unanswered is skipped until it reconnects or `retry_after`
     /// has passed (a receiver that stalled while catching up is tried
-    /// again; the node passes 4 x base_eff). Only an answer `0` marks a peer as taking it (which
-    /// turns off the `/n42/vote/1` fallback); `1` and `2` do not.
+    /// again; the node passes 4 x `base_eff`). Only an answer `0` marks a
+    /// peer as taking it (which turns off the `/n42/vote/1` fallback); `1`
+    /// and `2` do not.
     pub fn on_sent(&mut self, peer: PeerId, answer: Option<u8>, unsupported: bool, now: Instant, retry_after: Duration) {
         if unsupported {
             self.mark_unsupported(peer, None);

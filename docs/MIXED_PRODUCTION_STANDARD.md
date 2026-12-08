@@ -1659,11 +1659,14 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   The rpc path checks and fills it; a Timeout the engine already has answers 0 after the ruled order and is not
   handed to the engine again. The first gossip copy of a Timeout rpc already delivered goes through normal AM36
   validation and gets its normal verdict (Accept means forwarded); it is only not handed to the engine a second
-  time.
+  time. At most 32 signature checks are in flight; with no free slot the request is answered 2 and its budget
+  entry is consumed (amended 2026-12-08; ruled by n42-52).
 - Vector V13 (amended 2026-12-08 after gov5's review; ruled by n42-52): a v4 Timeout envelope (bytes), its framed
   request bytes, and the expected result byte for: valid (0), a corrupted signature (1), a same-view repeat from
   the same peer at +5 s (2), a same-view repeat at +12 s (0), and a corrupted signature followed by the valid
-  message from the same peer at +1 s (2). Each client must also show
+  message from the same peer at +1 s (2), and, with 32 checks in flight, a valid message from a fresh peer (2),
+  the same message from that peer within the window after a slot frees (2) and after the window (0). Each client
+  must also show
   that the gossip path yields the same accept or reject for the same envelope bytes.
 - Roll-out: optional per peer. n42-rs implements first; gov5 and n42-26 follow after their E7a / AM42 / AM43 work.
 

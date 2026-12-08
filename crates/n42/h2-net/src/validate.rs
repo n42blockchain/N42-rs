@@ -147,13 +147,7 @@ impl Profile1Gossip {
     /// The verdict on a decoded consensus message (HotStuff native topic or
     /// H2-v4 topic; the decoder has checked the chain identity already).
     pub fn consensus_verdict(&self, message: &H2Message) -> GossipVerdict {
-        if let Err(reason) = check_consensus_fields(message, self.validator_count) {
-            return GossipVerdict::Reject(reason);
-        }
-        if is_stale(message, self.commit_view.get()) {
-            return GossipVerdict::Ignore("view below the latest commit QC");
-        }
-        GossipVerdict::Accept
+        consensus_verdict_for(message, self.validator_count, self.commit_view.get())
     }
 
     /// The verdict on a block topic payload (raw snappy), against this
@@ -191,6 +185,20 @@ impl Profile1Gossip {
             MobileTopic::Registration => registration_verdict(data),
         }
     }
+}
+
+/// The AM36 verdict on a decoded consensus message for a set of
+/// `validator_count` members and a latest commit view: the one function the
+/// gossip topic and the AM42 transport (`/rpc/consensus_msg/1`) both use, so
+/// given bytes get the same verdict on either path.
+pub fn consensus_verdict_for(message: &H2Message, validator_count: usize, commit_view: u64) -> GossipVerdict {
+    if let Err(reason) = check_consensus_fields(message, validator_count) {
+        return GossipVerdict::Reject(reason);
+    }
+    if is_stale(message, commit_view) {
+        return GossipVerdict::Ignore("view below the latest commit QC");
+    }
+    GossipVerdict::Accept
 }
 
 /// The verdict on an H2-v4 payload that did not decode for this chain

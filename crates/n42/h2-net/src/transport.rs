@@ -547,6 +547,30 @@ pub enum TransportEvent {
         /// The answer or the reason.
         reply: Result<crate::view_cert::ViewCertResponse, String>,
     },
+    /// A peer sent one consensus message over
+    /// [`crate::consensus_msg::CONSENSUS_MSG_PROTOCOL`] (AM42 transport): the
+    /// uncompressed v4 envelope, undecoded, within the v4 bound. Answer with
+    /// [`H2V4Transport::respond_consensus_msg`]; a dropped channel is a
+    /// no-reply.
+    ConsensusMsgRequest {
+        /// The transport peer that sent it (the rate limit's key).
+        peer: PeerId,
+        /// The envelope bytes.
+        bytes: Vec<u8>,
+        /// Where the result byte goes.
+        channel: crate::consensus_msg::ConsensusMsgChannel,
+    },
+    /// What became of a message this node sent over the consensus-message
+    /// protocol: the peer's result byte, or why there is none.
+    /// `unsupported` is set when the peer does not speak the protocol.
+    ConsensusMsgSent {
+        /// The peer it went to.
+        peer: PeerId,
+        /// The result byte or the failure.
+        result: Result<u8, String>,
+        /// The peer answered `UnsupportedProtocols`.
+        unsupported: bool,
+    },
     /// An outbound dial failed. Surfaced rather than swallowed: when a node
     /// sits there reporting nothing, the operator needs to know whether it is
     /// connected and idle or never connected at all.
@@ -611,6 +635,8 @@ pub(crate) struct H2Behaviour {
     view_reports: crate::view_report::ViewReportBehaviour,
     /// The TC-gap rule: a member's highest QC or TC on request.
     view_certs: crate::view_cert::ViewCertBehaviour,
+    /// AM42 transport: one consensus message straight to a peer.
+    consensus_msgs: crate::consensus_msg::ConsensusMsgBehaviour,
     /// A cap on inbound connections ([`max_inbound_connections`]): peers are
     /// free to make, and each one may hold serve slots and gossip bodies
     /// (audit 2026-10 B-3).
@@ -749,6 +775,7 @@ impl TransportCore {
             votes: crate::rpc::vote_behaviour(),
             view_reports: crate::view_report::view_report_behaviour(),
             view_certs: crate::view_cert::view_cert_behaviour(),
+            consensus_msgs: crate::consensus_msg::consensus_msg_behaviour(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(max_inbound_connections()))
@@ -1295,6 +1322,41 @@ impl TransportCore {
         let _ = self.swarm.behaviour_mut().view_certs.send_response(channel.0, reply);
     }
 
+    /// Sends one consensus message (an uncompressed v4 envelope) to `peer`
+    /// over the AM42 transport; the result arrives as
+    /// [`TransportEvent::ConsensusMsgSent`].
+    pub fn send_consensus_msg(&mut self, peer: PeerId, envelope: Vec<u8>) {
+        let _ = self.swarm.behaviour_mut().consensus_msgs.send_request(&peer, envelope);
+    }
+
+    /// Answers a [`TransportEvent::ConsensusMsgRequest`] with its result byte.
+    pub fn respond_consensus_msg(&mut self, channel: crate::consensus_msg::ConsensusMsgChannel, code: u8) {
+        let _ = self.swarm.behaviour_mut().consensus_msgs.send_response(channel.0, code);
+    }
+
+    /// A consensus-message event: a request goes up undecoded, a result or a
+    /// failure goes up as [`TransportEvent::ConsensusMsgSent`].
+    fn on_consensus_msg(&mut self, event: request_response::Event<Vec<u8>, u8>) -> Option<TransportEvent> {
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request { request, channel, .. } => Some(TransportEvent::ConsensusMsgRequest {
+                    peer,
+                    bytes: request,
+                    channel: crate::consensus_msg::ConsensusMsgChannel(channel),
+                }),
+                request_response::Message::Response { response, .. } => {
+                    Some(TransportEvent::ConsensusMsgSent { peer, result: Ok(response), unsupported: false })
+                }
+            },
+            request_response::Event::OutboundFailure { peer, error, .. } => Some(TransportEvent::ConsensusMsgSent {
+                peer,
+                unsupported: matches!(error, request_response::OutboundFailure::UnsupportedProtocols),
+                result: Err(error.to_string()),
+            }),
+            request_response::Event::ResponseSent { .. } | request_response::Event::InboundFailure { .. } => None,
+        }
+    }
+
     /// A view-cert event: every request goes up (whom to answer is the
     /// node's), a reply or a failure goes up as
     /// [`TransportEvent::ViewCertFetched`].
@@ -1779,6 +1841,11 @@ impl TransportCore {
                 }
                 SwarmEvent::Behaviour(H2BehaviourEvent::ViewCerts(event)) => {
                     if let Some(event) = self.on_view_cert(event) {
+                        return Some(event);
+                    }
+                }
+                SwarmEvent::Behaviour(H2BehaviourEvent::ConsensusMsgs(event)) => {
+                    if let Some(event) = self.on_consensus_msg(event) {
                         return Some(event);
                     }
                 }
@@ -2278,6 +2345,24 @@ impl H2V4Transport {
         match &mut self.inner {
             Inner::Inline(core) => core.respond_view_cert(channel, reply),
             Inner::OffLoop(off) => off.command(crate::pump::Command::RespondViewCert(channel, reply)),
+        }
+    }
+
+    /// Sends one consensus message (an uncompressed v4 envelope) to `peer`
+    /// over the AM42 transport (`/rpc/consensus_msg/1/ssz_snappy`); the
+    /// result arrives as [`TransportEvent::ConsensusMsgSent`].
+    pub fn send_consensus_msg(&mut self, peer: PeerId, envelope: Vec<u8>) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.send_consensus_msg(peer, envelope),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::SendConsensusMsg(peer, envelope)),
+        }
+    }
+
+    /// Answers a [`TransportEvent::ConsensusMsgRequest`] with its result byte.
+    pub fn respond_consensus_msg(&mut self, channel: crate::consensus_msg::ConsensusMsgChannel, code: u8) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.respond_consensus_msg(channel, code),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RespondConsensusMsg(channel, code)),
         }
     }
 

@@ -1646,11 +1646,15 @@ async fn a_range_is_served_off_the_loop_and_its_slots_are_held_until_the_answer_
     a.svc.pending_imports.clear();
     a.svc.catch_up =
         Some(CatchUp::new(target, 99, 103));
-    let before = b.seen.len();
+    // Counted by kind: B's transport also reports connection, identify and
+    // subscription events ("other"), and under load one of those landing
+    // here used to end the pump with only three requests handled.
+    let ranges = |b: &Rig| b.seen.iter().filter(|kind| **kind == "range_request").count();
+    let before = ranges(&b);
     for start in 100..104 {
         a.svc.transport.request_range(target, RangeRequest { start, count: 1, step: 1 });
     }
-    pump(&mut a, &mut b, (false, false), &mut a_events, |_, b, _| b.seen.len() >= before + 4).await;
+    pump(&mut a, &mut b, (false, false), &mut a_events, |_, b, _| ranges(b) >= before + 4).await;
     assert!(a.svc.pending_imports.is_empty(), "nothing is answered until the loop hands it over");
     assert_eq!(slots_taken(&b.svc.serve_slots), 4, "held while the answers wait");
 

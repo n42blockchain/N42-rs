@@ -11,7 +11,11 @@
 //!   from the envelope header alone; the window is `base_eff / 2`, the live
 //!   effective base timeout halved (6 s on chain 94). The entry is recorded
 //!   before decoding, so a request that fails decode or the signature check
-//!   still consumes the peer's budget. At most [`RATE_LIMIT_CAP`] entries.
+//!   still consumes the peer's budget. Each peer holds at most
+//!   [`PER_PEER_KEYS`] live keys (a full peer is answered `2`, others are
+//!   not affected); [`RATE_LIMIT_CAP`] is a backstop over all peers. A
+//!   message below the latest commit view (AM36's Ignore) is answered `0`
+//!   before the rate limit, without decode or verify.
 //! - The rpc path does not skip on the seen-cache: a byte-identical repeat
 //!   goes on to the engine, where a duplicate Timeout is a no-op. It fills
 //!   the cache, and gossip drops a Timeout the rpc path delivered.
@@ -33,8 +37,14 @@ use n42_h2_net::{GossipVerdict, PeerId};
 use n42_h2_wire::h2_v4::{decode_envelope, encode_envelope, H2V4ChainIdentity, H2V4Envelope};
 use n42_h2_wire::h2_wire::H2MessageKind;
 
-/// Rate-limit entries held at most; a new key above it is answered `2`.
-pub const RATE_LIMIT_CAP: usize = 4096;
+/// Live rate-limit keys one transport peer may hold within a window; a new
+/// key above it is answered `2` for that peer only (an honest member needs
+/// two or three: its Timeout of the view, perhaps the next view's).
+pub const PER_PEER_KEYS: usize = 16;
+/// Rate-limit entries held at most over all peers: a backstop no single peer
+/// can reach (it holds at most [`PER_PEER_KEYS`]).
+pub const RATE_LIMIT_CAP: usize = PER_PEER_KEYS * 64;
+
 /// Seen-cache entries held at most (oldest dropped first).
 pub const SEEN_CAP: usize = 8192;
 
@@ -89,7 +99,10 @@ pub struct ReceiveContext {
 /// The node's AM42 transport state: rate limit, seen-cache, peer support.
 #[derive(Debug, Default)]
 pub struct ConsensusMsgs {
-    limits: HashMap<(PeerId, u8, u64), Instant>,
+    /// Per transport peer: `(kind, view)` -> when it was taken.
+    limits: HashMap<PeerId, HashMap<(u8, u64), Instant>>,
+    /// Entries in `limits`, over every peer.
+    entries: usize,
     pruned_at_view: u64,
     seen: HashMap<MessageId, Instant>,
     seen_order: VecDeque<(MessageId, Instant)>,
@@ -101,33 +114,53 @@ pub struct ConsensusMsgs {
     pub gossip_dropped: u64,
     /// Messages sent.
     pub sent: u64,
+    /// Requests that went on to decode (past the rate limit and the lower
+    /// bound): what a peer can make this node spend.
+    pub decoded: u64,
 }
 
 impl ConsensusMsgs {
-    /// The rate limit: whether `(peer, kind, view)` may be taken at `now`;
-    /// records the entry when it may.
-    fn admit(&mut self, key: (PeerId, u8, u64), now: Instant, window: Duration) -> bool {
-        if let Some(at) = self.limits.get(&key) {
-            if now.saturating_duration_since(*at) < window {
+    /// The rate limit: whether `(kind, view)` may be taken from `peer` at
+    /// `now`; records the entry when it may. Each peer has its own budget of
+    /// [`PER_PEER_KEYS`] live keys, and nothing live is evicted to make room,
+    /// so a peer cannot cycle views to buy more decodes and BLS checks.
+    fn admit(&mut self, peer: PeerId, key: (u8, u64), now: Instant, window: Duration) -> bool {
+        let live = |at: &Instant| now.saturating_duration_since(*at) < window;
+        let held = self.limits.get(&peer).map_or(0, HashMap::len);
+        if let Some(keys) = self.limits.get_mut(&peer) {
+            if keys.get(&key).is_some_and(live) {
                 return false;
             }
-        } else if self.limits.len() >= RATE_LIMIT_CAP {
+            keys.retain(|_, at| live(at));
+        }
+        let now_held = self.limits.get(&peer).map_or(0, HashMap::len);
+        self.entries -= held - now_held;
+        if now_held >= PER_PEER_KEYS {
+            return false;
+        }
+        if self.entries >= RATE_LIMIT_CAP {
             self.prune(now, window);
-            if self.limits.len() >= RATE_LIMIT_CAP {
+            if self.entries >= RATE_LIMIT_CAP {
                 return false;
             }
         }
-        self.limits.insert(key, now);
+        if self.limits.entry(peer).or_default().insert(key, now).is_none() {
+            self.entries += 1;
+        }
         true
     }
 
     fn prune(&mut self, now: Instant, window: Duration) {
-        self.limits.retain(|_, at| now.saturating_duration_since(*at) < window);
+        for keys in self.limits.values_mut() {
+            keys.retain(|_, at| now.saturating_duration_since(*at) < window);
+        }
+        self.limits.retain(|_, keys| !keys.is_empty());
+        self.entries = self.limits.values().map(HashMap::len).sum();
     }
 
     /// Rate-limit entries held.
     pub fn rate_limit_entries(&self) -> usize {
-        self.limits.len()
+        self.entries
     }
 
     /// Records `id` in the seen-cache; true when it was not there.
@@ -199,9 +232,21 @@ impl ConsensusMsgs {
         let Some((kind, view)) = peek_kind_and_view(bytes) else {
             return Judged::answer(RESULT_INVALID);
         };
-        if !self.admit((peer, kind, view), now, ctx.window) {
+        // A lower bound, no upper one (a restarted joiner must take Timeouts
+        // far above its view): a message AM36 would ignore as below the
+        // latest commit QC is answered `0` without decode or verify, and
+        // costs no budget. (Decide and NewView are never stale.)
+        if let Some(commit_view) = ctx.commit_view
+            && view < commit_view
+            && kind != H2MessageKind::Decide as u8
+            && kind != H2MessageKind::NewView as u8
+        {
+            return Judged::answer(RESULT_TAKEN);
+        }
+        if !self.admit(peer, (kind, view), now, ctx.window) {
             return Judged::answer(RESULT_RATE_LIMITED);
         }
+        self.decoded += 1;
         // 2. Decode, and the verdict gossip gives the same bytes (AM36).
         let envelope = match decode_envelope(bytes, ctx.identity) {
             Ok(envelope) => envelope,
@@ -221,6 +266,8 @@ impl ConsensusMsgs {
         // An Ignore (a stale view) still reaches the engine, as on gossip
         // (AM34 item 6). Only a Timeout goes on from here.
         if envelope.message.kind() != H2MessageKind::Timeout {
+            tracing::debug!(target: "n42.h2.node", %peer, kind = ?envelope.message.kind(),
+                "consensus_msg: not a Timeout; passed AM36, dropped");
             return Judged::answer(RESULT_TAKEN);
         }
         // 3. The sender's signature, before any state change.
@@ -455,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_capped_and_pruned_when_the_view_advances() {
+    fn the_backstop_is_capped_and_pruned_when_the_view_advances() {
         let v = v13();
         let identity = chain94(&v);
         let engine = engine(identity);
@@ -463,18 +510,81 @@ mod tests {
         let mut msgs = ConsensusMsgs::default();
         let now = Instant::now();
         let window = Duration::from_secs(6);
-        for i in 0..RATE_LIMIT_CAP {
-            assert!(msgs.admit((PeerId::random(), 5, i as u64), now, window));
+        for _ in 0..RATE_LIMIT_CAP / PER_PEER_KEYS {
+            let peer = PeerId::random();
+            for view in 0..PER_PEER_KEYS as u64 {
+                assert!(msgs.admit(peer, (5, view), now, window));
+            }
         }
         assert_eq!(msgs.rate_limit_entries(), RATE_LIMIT_CAP);
         let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
-        assert_eq!(judged.code, RESULT_RATE_LIMITED, "above the cap");
+        assert_eq!(judged.code, RESULT_RATE_LIMITED, "above the backstop");
         // Once the window has passed, a view advance prunes the table.
         let mut later = ctx(identity, &engine);
         later.current_view += 1;
         let judged = msgs.receive(PeerId::random(), &bytes, now + window, later, verifier(&engine));
         assert_eq!(judged.code, RESULT_TAKEN);
         assert_eq!(msgs.rate_limit_entries(), 1);
+    }
+
+    /// Review #1: one peer's junk at a thousand views costs at most its own
+    /// budget of decodes and signature checks, and another peer's honest
+    /// re-send is still taken.
+    #[test]
+    fn a_peer_that_used_its_budget_costs_little_and_does_not_affect_another() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let good = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let bad = hex_bytes(&v["messages"]["timeout_corrupted_signature"]["envelope"]);
+        let (junk_peer, honest) = (PeerId::random(), PeerId::random());
+        let mut msgs = ConsensusMsgs::default();
+        let now = Instant::now();
+        let verifications = std::cell::Cell::new(0u32);
+        let counting = |envelope: &H2V4Envelope| {
+            verifications.set(verifications.get() + 1);
+            verifier(&engine)(envelope)
+        };
+        let view_at = |base: &[u8], view: u64| {
+            let mut bytes = base.to_vec();
+            let at = n42_h2_wire::h2_v4::ENVELOPE_HEADER_LEN + 5;
+            bytes[at..at + 8].copy_from_slice(&view.to_le_bytes());
+            bytes
+        };
+        let mut codes = [0usize; 3];
+        for view in 1_000..2_000u64 {
+            let judged = msgs.receive(junk_peer, &view_at(&bad, view), now, ctx(identity, &engine), counting);
+            codes[usize::from(judged.code)] += 1;
+        }
+        assert_eq!(codes, [0, PER_PEER_KEYS, 1_000 - PER_PEER_KEYS], "only its budget gets past the rate limit");
+        assert_eq!(msgs.decoded, PER_PEER_KEYS as u64);
+        assert!(verifications.get() as usize <= PER_PEER_KEYS);
+        // The other peer is not affected.
+        let judged = msgs.receive(honest, &good, now, ctx(identity, &engine), verifier(&engine));
+        assert_eq!(judged.code, RESULT_TAKEN);
+        // Nothing live is evicted: the junk peer is still full a moment later.
+        let judged = msgs.receive(junk_peer, &good, now + Duration::from_secs(1), ctx(identity, &engine), verifier(&engine));
+        assert_eq!(judged.code, RESULT_RATE_LIMITED);
+        // A window later its budget is back.
+        let judged = msgs.receive(junk_peer, &good, now + Duration::from_secs(6), ctx(identity, &engine), verifier(&engine));
+        assert_eq!(judged.code, RESULT_TAKEN);
+    }
+
+    /// A message below the latest commit view is answered 0 before the rate
+    /// limit: no decode, no budget.
+    #[test]
+    fn a_message_below_the_commit_view_is_taken_without_decode() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout_corrupted_signature"]["envelope"]);
+        let view = v["messages"]["timeout"]["view"].as_u64().expect("view");
+        let mut msgs = ConsensusMsgs::default();
+        let mut above = ctx(identity, &engine);
+        above.commit_view = Some(view + 1);
+        let judged = msgs.receive(PeerId::random(), &bytes, Instant::now(), above, |_| panic!("not verified"));
+        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_TAKEN, true));
+        assert_eq!((msgs.decoded, msgs.rate_limit_entries()), (0, 0));
     }
 
     #[test]

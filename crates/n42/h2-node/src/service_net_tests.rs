@@ -1631,7 +1631,13 @@ async fn a_range_is_served_off_the_loop_and_its_slots_are_held_until_the_answer_
     let target = peer_of(&b);
     a.svc.transport.request_range(target, RangeRequest { start: 2, count: 10, step: 1 });
     let mut a_events = Vec::new();
-    pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| !a.svc.pending_imports.is_empty()).await;
+    // Until B has also let go of that answer's slot: A can hold the reply
+    // before B's transport has finished sending it, and a slot still held
+    // here would make the fourth request below one over B's share.
+    pump(&mut a, &mut b, (false, true), &mut a_events, |a, b, _| {
+        !a.svc.pending_imports.is_empty() && slots_taken(&b.svc.serve_slots) == 0
+    })
+    .await;
     let (peer, request, served) = &a.svc.pending_imports[0];
     assert_eq!(*peer, target);
     assert_eq!((request.start, request.count), (2, 10));
@@ -1648,8 +1654,12 @@ async fn a_range_is_served_off_the_loop_and_its_slots_are_held_until_the_answer_
         Some(CatchUp::new(target, 99, 103));
     // Counted by kind: B's transport also reports connection, identify and
     // subscription events ("other"), and under load one of those landing
-    // here used to end the pump with only three requests handled.
-    let ranges = |b: &Rig| b.seen.iter().filter(|kind| **kind == "range_request").count();
+    // here used to end the pump with only three requests handled. Once
+    // identify has told A that B speaks sync v1.1, A's range requests go
+    // over `bodies_by_range/2`, so both kinds count.
+    let ranges = |b: &Rig| {
+        b.seen.iter().filter(|kind| matches!(**kind, "range_request" | "range_v2_request")).count()
+    };
     let before = ranges(&b);
     for start in 100..104 {
         a.svc.transport.request_range(target, RangeRequest { start, count: 1, step: 1 });

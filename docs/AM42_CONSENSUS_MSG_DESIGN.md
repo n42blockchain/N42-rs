@@ -24,24 +24,27 @@ client speaks.
 
 ## Receiver
 
-The answer must be the same for given bytes on both paths, so both paths share one function:
+The answer must be the same for given bytes on both paths, so both paths share one decoder and one AM36 verdict.
+The order is fixed (n42-52's ruling of 2026-12-08, after gov5's review):
 
-1. Rate limit, before any validation: key `(peer, message type, view)`, window `baseTimeout / 2` (12 s on the
-   Profile-1 geneses). Type and view are read from the envelope header without checking the signature. If a key
-   repeats within the window, the answer is `2` and the bytes are dropped. Entries older than the window are
-   pruned whenever a view advances. The table is capped at 4096 entries; above the cap the answer is `2`.
-2. Compute the gov5 message id (`message_id::gov5_message_id_parts`, consensus topic). A new seen-set, keyed by
-   that id with `SEEN_MESSAGES_TTL`, is filled by BOTH the gossip path and this path. A hit answers `0`.
-3. Decode and run the AM36 validator (`validate.rs`), the same verdict as gossip: Reject gives `1`; Ignore gives
-   `0` and still hands the message to the engine, as gossip does (AM34 item 6); Accept gives `0` and hands it to
-   the engine.
-4. Nothing received here is republished on gossip.
+1. Rate limit, before any validation: key `(transport peer id, message type, view)`, window `base_eff / 2`, the
+   Profile-1 effective base timeout (AM45) halved, derived from the live `base_eff` and never a constant (6 s on
+   chain 94, where `base_eff` = 12 s). Type and view are read from the envelope header without checking anything
+   else. If a key repeats within the window, the answer is `2` and the bytes are dropped. The entry is recorded
+   before decoding, so a request that then fails decode or the signature check still consumes the peer's budget.
+   The key is the libp2p peer that sent the request, not the envelope's sender index, so one peer cannot use up
+   another member's slot. Entries older than the window are pruned whenever a view advances and when the table is
+   full. The table is capped at 4096 entries; above the cap the answer is `2`.
+2. Decode and run the AM36 validator (`validate.rs`), the same verdict as gossip: Reject gives `1`; Ignore gives
+   `0` and still hands the message on, as gossip does (AM34 item 6); Accept gives `0`.
+3. Verify the sender's BLS signature (ruling 1 below). A failure gives `1`.
+4. Fill the seen-set: the gov5 message id (`message_id::gov5_message_id_parts`) of the envelope, with
+   `SEEN_MESSAGES_TTL`. The gossip path fills the same set. The rpc path does NOT skip on a hit (change 1 below): a
+   byte-identical re-send goes on to the engine, where a duplicate Timeout is a no-op, and answers `0`.
+5. Hand the message to the engine. Nothing received here is republished on gossip.
 
-The BLS signature is checked by the engine, not the transport (AM36 item 2), the same as gossip. Vector V13's
-"corrupted signature gives 1" case therefore needs a validation step that checks the signature for a request on
-this path. Plan: verify the signature before answering, for this path only. That is one pairing per request,
-bounded by the rate limit. The gossip parity test then compares against the engine's verdict, not the transport's.
-Ruled 2026-12-08 (below): verify on this path.
+One peer id carries one validator's messages (no relay): a sentry layout, where one peer forwards several members'
+Timeouts, is out of scope for v1 (n42-52, 2026-12-08).
 
 ## Sender
 
@@ -59,7 +62,8 @@ Ruled 2026-12-08 (below): verify on this path.
 
 - `crates/n42/h2-consensus/testdata/profile1/AM42/consensus_msg.json`, written by a generator beside it with chain
   94's domain. It holds a v4 Timeout envelope, its framed request bytes, and the results for: valid `0`, corrupted
-  signature `1`, a same-view repeat within 12 s `2`, a same-view repeat after 12 s `0`.
+  signature `1`, a same-view repeat from the same peer at +5 s `2`, a same-view repeat at +12 s `0`, and a corrupted
+  signature followed by the valid message from the same peer at +1 s `2`.
 - Unit tests:
   - codec round trip;
   - the over-bound length refused before decompression;
@@ -87,3 +91,21 @@ Ruled 2026-12-08 (below): verify on this path.
 
 All three clients implement against the same vector file,
 `crates/n42/h2-consensus/testdata/profile1/AM42/consensus_msg.json` (n42-rs repository).
+
+## Changes after review (gov5, 2026-12-08)
+
+Adopted by the coordinator and ruled by n42-52 on 2026-12-08. The sections above are written to match.
+
+1. The rpc path does not consult the seen-set. It still fills it, so gossip drops what rpc delivered. A
+   byte-identical re-send over rpc goes on to the signature check and the engine, where a duplicate Timeout is a
+   no-op; the answer is `0`, the same code as before. Duplicates stay bounded by the rate limit. Reason: a receiver
+   that saw the first copy on gossip, then dropped it while catching up or before entering `v`, would otherwise
+   wait the full 30 s again.
+2. The rate-limit window is `base_eff / 2`: the Profile-1 effective base timeout halved, 6 s on chain 94, not 12 s.
+   The `base_eff` re-sends are exactly 12 s apart, so a 12 s window would refuse an honest re-send that arrives a
+   few ms early. It is computed from the live `base_eff`, never a constant.
+3. The rate-limit key is the transport (libp2p) peer id, not the envelope's sender index, so one peer cannot use
+   up another member's slot.
+4. (n42-52) The receiver order is fixed: rate limit by peer id, decode, BLS verify, seen-cache fill, engine. A
+   request that fails decode or the signature check still consumes the peer's budget. V13 carries a case for it.
+5. (n42-52) One peer id carries one validator's messages (no relay); a sentry layout is out of scope for v1.

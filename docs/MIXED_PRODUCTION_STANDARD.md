@@ -1638,20 +1638,27 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
 - Response: one result byte and no body. 0 means taken or ignored (a duplicate, a stale view, or already seen
   through gossip), 1 means invalid (decode or AM36 validation failed), 2 means rate-limited. Then the stream
   closes.
-- Receiver: runs the bytes through the same decoder, AM36 validator and dedup as a gossip message on the consensus
-  topic. The result for given envelope bytes is identical on both paths. It never forwards them on gossip as a
+- Receiver: runs the bytes through the same decoder and AM36 validator as a gossip message on the consensus
+  topic, and verifies the sender's BLS signature before any state change (dedup: see the rate limit below; amended
+  2026-12-08 after gov5's review; ruled by n42-52). The result for given envelope bytes is identical on both paths. It never forwards them on gossip as a
   side effect beyond what AM36 already does for that message type.
 - Sender: used only for AM42 re-broadcasts. While backing off, it sends its last Timeout to each member at least
   once per base timeout. It MAY also send the item-1 entry announce this way. A failure or an unsupported protocol
   is ignored, and gossip stays the primary path.
-- Rate limit, enforced by the receiver: at most one message per peer, per message type, per view within any
-  interval of `baseTimeout / 2` (12 s on the Profile-1 geneses). Excess requests get result 2 and are dropped
-  without validation. A within-view repeat later than that is taken, because that repeat is what reaches a peer
-  that missed the first. A peer that already holds the message dedups it through its gossip seen-cache and
-  returns 0, which is harmless.
-- Vector V13: a v4 Timeout envelope (bytes), its framed request bytes, and the expected result byte for three
-  cases: valid (0), a corrupted signature (1), a same-view repeat within 12 s (2), and a same-view repeat after
-  12 s (0). Each client must also show
+- Rate limit, enforced by the receiver (amended 2026-12-08 after gov5's review; ruled by n42-52): at most one
+  message per transport (libp2p) peer id, per message type, per view within any interval of `base_eff / 2` (the
+  Profile-1 effective base timeout, AM45, halved: 6 s on the Profile-1 geneses, `base_eff` = 12 s on chain 94;
+  always derived from the live `base_eff`, never a constant). Excess requests get result 2 and are dropped without
+  validation. The key is the transport peer, not the envelope's sender index, so one peer cannot use up another
+  member's slot. The receiver order is fixed: rate limit by peer id, decode, BLS verify, seen-cache fill, engine;
+  a request that fails decode or the signature check still consumes the peer's budget. A within-view repeat
+  later than the window is taken, because that repeat is what reaches a peer that missed the first. The rpc path
+  does not skip on the gossip seen-cache: a byte-identical repeat goes on to the signature check and the engine,
+  where a duplicate is a no-op, and answers 0. It does fill the seen-cache, so gossip drops what rpc delivered.
+- Vector V13 (amended 2026-12-08 after gov5's review; ruled by n42-52): a v4 Timeout envelope (bytes), its framed
+  request bytes, and the expected result byte for: valid (0), a corrupted signature (1), a same-view repeat from
+  the same peer at +5 s (2), a same-view repeat at +12 s (0), and a corrupted signature followed by the valid
+  message from the same peer at +1 s (2). Each client must also show
   that the gossip path yields the same accept or reject for the same envelope bytes.
 - Roll-out: optional per peer. n42-rs implements first; gov5 and n42-26 follow after their E7a / AM42 / AM43 work.
 

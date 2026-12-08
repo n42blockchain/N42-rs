@@ -1455,6 +1455,8 @@ async fn an_item6_rebuild_leaves_one_sealed_header_of_the_view_on_the_wire() {
         .svc
         .with_gov5_h2_profile(rig.keys[0].clone())
         .with_payload_attributes(|context| Some(attributes_for(&context)));
+    // Item 6 is a Profile-1 rule: the node records header views only there.
+    svc.header_rules.profile1 = true;
     // The gov5 normalizer, except that the first block is stamped with a
     // header view above the proposal's: the engine refuses it (item 6).
     let header_qc = Arc::clone(&svc.header_qc);
@@ -1509,6 +1511,48 @@ async fn an_item6_rebuild_leaves_one_sealed_header_of_the_view_on_the_wire() {
     let named = el_named(&rig.el);
     assert!(named.contains(&second), "the proposed block was imported: {named:?}");
     assert!(!named.contains(&first), "the refused block reached the execution layer: {named:?}");
+}
+
+/// AM38 item 6 is a Profile-1 rule (gov5 and n42-26 apply it only there). On
+/// a pre-profile chain the node records no header view, so a block whose
+/// header view is outside (justify view, view] is still proposed: gov5
+/// leaders there re-propose blocks sealed in an earlier view, and refusing
+/// them stalled every gov5-led view of a mixed fleet.
+#[tokio::test]
+async fn a_pre_profile_chain_does_not_apply_item6() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    assert!(!svc.header_rules.is_profile1());
+    let header_qc = Arc::clone(&svc.header_qc);
+    let key = rig.keys[0].clone();
+    let sealed = Arc::new(std::sync::Mutex::new(Vec::<B256>::new()));
+    let seen = Arc::clone(&sealed);
+    svc.driver.set_payload_normalizer(move |payload, header, view| {
+        let stamp = view + 5;
+        let number = header.map_or(payload.payload.as_v1().block_number, |h| h.number);
+        let qc = HeaderQc::for_block(&header_qc, number, stamp);
+        let finished = match header {
+            Some(header) => {
+                n42_h2_consensus::normalize_to_gov5_h2_from_header_with_qc(header.clone(), payload, stamp, &qc, Some(&key))
+            }
+            None => n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, stamp, &qc, Some(&key)),
+        }
+        .map(|(data, header)| (data, Some(header)))
+        .map_err(|e| e.to_string())?;
+        seen.lock().expect("sealed").push(finished.0.block_hash());
+        Ok(finished)
+    });
+    let view = svc.engine().current_view();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    let first = *sealed.lock().expect("sealed").first().expect("the block was sealed");
+    assert_eq!(svc.item6_rebuilt_view, None, "no item 6 rebuild on a pre-profile chain");
+    let proposed: Vec<B256> =
+        svc.outbox.iter().filter_map(|m| match m { Msg::Proposal(p) if p.view == view => Some(p.block_hash), _ => None }).collect();
+    assert_eq!(proposed, vec![first], "the block was proposed as built");
 }
 
 /// Review of 01ef018f4, item 2: the "QC moved during the build" rebuild is

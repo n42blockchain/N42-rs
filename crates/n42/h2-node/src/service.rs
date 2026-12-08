@@ -9251,8 +9251,12 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.block_headers.insert(block_hash, header.clone());
             // AM38 item 6: the engine checks the header view against the
             // proposal's (justify view, view]; only gov5's `N42H` layout
-            // carries one.
-            if let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&header.extra_data) {
+            // carries one. A Profile-1 rule: gov5 and n42-26 apply it only on
+            // Profile 1, and a pre-profile chain's leaders re-propose blocks
+            // sealed in an earlier view, so recording it there refuses them.
+            if self.header_rules.is_profile1()
+                && let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&header.extra_data)
+            {
                 self.engine.remember_header_view(block_hash, extra.view);
             }
             // A commit decided before this header was held is checked now,

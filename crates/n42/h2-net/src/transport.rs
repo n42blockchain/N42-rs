@@ -2313,6 +2313,12 @@ impl H2V4Transport {
         &self.fleet_peers
     }
 
+    /// Peers this node can hold connections to at once: the inbound cap
+    /// ([`max_inbound_connections`]) plus the configured fleet it dials.
+    pub fn max_connected_peers(&self) -> usize {
+        max_inbound_connections() as usize + self.fleet_peers.len()
+    }
+
     /// Asks `peer` for its signed view report over `nonce` (v1.4 V14-1);
     /// the answer arrives as [`TransportEvent::ViewReportFetched`].
     pub fn request_view_report(&mut self, peer: PeerId, nonce: B256) {

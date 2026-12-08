@@ -2179,6 +2179,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .map(|decoded| decoded.execution_data())
                 .map_err(|err| err.to_string())
         }));
+        let max_connected_peers = transport.max_connected_peers();
         let commit_view_hint = transport.commit_view_hint();
         Self {
             commit_view_hint,
@@ -2256,7 +2257,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             build_on_seal: n42_env::flag("N42_BUILD_ON_SEAL", false),
             view_reports: crate::view_reports::ViewReports::default(),
             view_certs: crate::view_certs::ViewCerts::default(),
-            consensus_msgs: crate::consensus_msgs::ConsensusMsgs::default(),
+            consensus_msgs: crate::consensus_msgs::ConsensusMsgs::with_peer_limit(max_connected_peers),
             last_own_timeout_view: None,
             announce_timeout_view: None,
             first_on_output_view: None,

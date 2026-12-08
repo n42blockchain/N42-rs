@@ -13,7 +13,9 @@
 //!   before decoding, so a request that fails decode or the signature check
 //!   still consumes the peer's budget. Each peer holds at most
 //!   [`PER_PEER_KEYS`] live keys (a full peer is answered `2`, others are
-//!   not affected); [`RATE_LIMIT_CAP`] is a backstop over all peers. A
+//!   not affected). A backstop over all peers is sized from the transport's
+//!   connection limits ([`ConsensusMsgs::with_peer_limit`]), so the peers
+//!   one node can be connected to cannot fill it. A
 //!   message below the latest commit view (AM36's Ignore) is answered `0`
 //!   before the rate limit, without decode or verify.
 //! - The rpc path does not skip on the seen-cache: a byte-identical repeat
@@ -43,9 +45,6 @@ use n42_h2_wire::h2_wire::H2Message;
 /// key above it is answered `2` for that peer only (an honest member needs
 /// two or three: its Timeout of the view, perhaps the next view's).
 pub const PER_PEER_KEYS: usize = 16;
-/// Rate-limit entries held at most over all peers: a backstop no single peer
-/// can reach (it holds at most [`PER_PEER_KEYS`]).
-pub const RATE_LIMIT_CAP: usize = PER_PEER_KEYS * 64;
 /// Consecutive sends without an answer after which a peer is treated as not
 /// speaking the protocol until it reconnects (an observer, a stuck peer).
 pub const MAX_SEND_FAILURES: u32 = 3;
@@ -101,8 +100,10 @@ pub struct ReceiveContext {
 }
 
 /// The node's AM42 transport state: rate limit, seen-cache, peer support.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ConsensusMsgs {
+    /// Rate-limit entries held at most over all peers.
+    rate_limit_cap: usize,
     /// Per transport peer: `(kind, view)` -> when it was taken.
     limits: HashMap<PeerId, HashMap<(u8, u64), Instant>>,
     /// Entries in `limits`, over every peer.
@@ -124,7 +125,43 @@ pub struct ConsensusMsgs {
     pub decoded: u64,
 }
 
+impl Default for ConsensusMsgs {
+    /// Sized for the transport's default inbound cap and no fleet.
+    fn default() -> Self {
+        Self::with_peer_limit(n42_h2_net::transport::max_inbound_connections() as usize)
+    }
+}
+
 impl ConsensusMsgs {
+    /// State whose backstop holds twice [`PER_PEER_KEYS`] for each of
+    /// `max_peers` peers: the transport's inbound cap plus the members it dials
+    /// ([`n42_h2_net::H2V4Transport::max_connected_peers`]).
+    pub fn with_peer_limit(max_peers: usize) -> Self {
+        Self {
+            // A 2x margin for churn, as gov5 sizes it: the entries of a peer
+            // that disconnects are dropped (`forget_peer`), so the live table
+            // stays at connected peers x PER_PEER_KEYS.
+            rate_limit_cap: PER_PEER_KEYS.saturating_mul(max_peers.max(1)).saturating_mul(2),
+            limits: HashMap::new(),
+            entries: 0,
+            pruned_at_view: 0,
+            send_failures: HashMap::new(),
+            seen: HashMap::new(),
+            seen_order: VecDeque::new(),
+            unsupported: HashSet::new(),
+            supported: HashSet::new(),
+            answered: [0; 3],
+            gossip_dropped: 0,
+            sent: 0,
+            decoded: 0,
+        }
+    }
+
+    /// Rate-limit entries held at most over all peers.
+    pub const fn rate_limit_cap(&self) -> usize {
+        self.rate_limit_cap
+    }
+
     /// The rate limit: whether `(kind, view)` may be taken from `peer` at
     /// `now`; records the entry when it may. Each peer has its own budget of
     /// [`PER_PEER_KEYS`] live keys, and nothing live is evicted to make room,
@@ -143,9 +180,9 @@ impl ConsensusMsgs {
         if now_held >= PER_PEER_KEYS {
             return false;
         }
-        if self.entries >= RATE_LIMIT_CAP {
+        if self.entries >= self.rate_limit_cap {
             self.prune(now, window);
-            if self.entries >= RATE_LIMIT_CAP {
+            if self.entries >= self.rate_limit_cap {
                 return false;
             }
         }
@@ -317,8 +354,13 @@ impl ConsensusMsgs {
         self.unsupported.insert(peer);
     }
 
-    /// Forgets what a disconnected peer was known to speak.
+    /// Forgets a disconnected peer: what it was known to speak and its
+    /// rate-limit entries (a reconnect resets its budget; each one pays a
+    /// Noise handshake, which bounds the rate).
     pub fn forget_peer(&mut self, peer: &PeerId) {
+        if let Some(keys) = self.limits.remove(peer) {
+            self.entries -= keys.len();
+        }
         self.unsupported.remove(peer);
         self.supported.remove(peer);
         self.send_failures.remove(peer);
@@ -534,16 +576,16 @@ mod tests {
         let identity = chain94(&v);
         let engine = engine(identity);
         let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
-        let mut msgs = ConsensusMsgs::default();
+        let mut msgs = ConsensusMsgs::with_peer_limit(4);
         let now = Instant::now();
         let window = Duration::from_secs(6);
-        for _ in 0..RATE_LIMIT_CAP / PER_PEER_KEYS {
+        for _ in 0..8 {
             let peer = PeerId::random();
             for view in 0..PER_PEER_KEYS as u64 {
                 assert!(msgs.admit(peer, (5, view), now, window));
             }
         }
-        assert_eq!(msgs.rate_limit_entries(), RATE_LIMIT_CAP);
+        assert_eq!(msgs.rate_limit_entries(), msgs.rate_limit_cap());
         let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
         assert_eq!(judged.code, RESULT_RATE_LIMITED, "above the backstop");
         // Once the window has passed, a view advance prunes the table.
@@ -552,6 +594,59 @@ mod tests {
         let judged = msgs.receive(PeerId::random(), &bytes, now + window, later, verifier(&engine));
         assert_eq!(judged.code, RESULT_TAKEN);
         assert_eq!(msgs.rate_limit_entries(), 1);
+    }
+
+    /// Re-review #1: the backstop is sized from the connection limits, so
+    /// 64 throwaway peers at a full budget each do not refuse an honest
+    /// member's re-send.
+    #[test]
+    fn sixty_four_full_junk_peers_do_not_refuse_an_honest_re_send() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let mut msgs = ConsensusMsgs::default();
+        assert_eq!(msgs.rate_limit_cap(), 2 * PER_PEER_KEYS * n42_h2_net::transport::max_inbound_connections() as usize);
+        let now = Instant::now();
+        let window = Duration::from_secs(6);
+        for _ in 0..64 {
+            let peer = PeerId::random();
+            for view in 0..PER_PEER_KEYS as u64 {
+                assert!(msgs.admit(peer, (5, view), now, window));
+            }
+        }
+        let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
+        assert_eq!(judged.code, RESULT_TAKEN);
+    }
+
+    /// gov5's check of re-review #1: 200 throwaway ids, each connecting,
+    /// spending its whole budget and disconnecting within one window, never
+    /// make an honest member's re-send be answered 2.
+    #[test]
+    fn two_hundred_churning_peers_do_not_refuse_an_honest_re_send() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let mut msgs = ConsensusMsgs::with_peer_limit(7);
+        let now = Instant::now();
+        let window = Duration::from_secs(6);
+        let honest = PeerId::random();
+        for round in 0..200u64 {
+            let peer = PeerId::random();
+            for view in 0..PER_PEER_KEYS as u64 {
+                assert!(msgs.admit(peer, (5, view), now, window));
+            }
+            msgs.forget_peer(&peer);
+            assert_eq!(msgs.rate_limit_entries(), usize::from(round > 0), "only the honest peer's entry is left");
+            let judged = msgs.receive(honest, &bytes, now, ctx(identity, &engine), verifier(&engine));
+            let want = if round == 0 { RESULT_TAKEN } else { RESULT_RATE_LIMITED };
+            assert_eq!(judged.code, want, "round {round}: only the honest peer's own repeat is limited");
+            assert!(msgs.rate_limit_entries() <= 1);
+        }
+        // Another honest member's re-send is taken.
+        let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
+        assert_eq!(judged.code, RESULT_TAKEN);
     }
 
     /// Review #1: one peer's junk at a thousand views costs at most its own

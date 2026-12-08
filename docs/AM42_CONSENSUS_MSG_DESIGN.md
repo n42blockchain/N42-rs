@@ -142,8 +142,11 @@ Where the code had to pick, it picked the conservative reading:
   `a_bad_signature_timeout_is_refused_on_rpc_and_raises_the_lock_on_gossip`,
   `a_stale_view_timeout_is_taken_unread_on_rpc_and_reaches_the_engine_on_gossip`.
 - Rate limit per transport peer: at most `PER_PEER_KEYS` (16) live keys per window, nothing live evicted, so one
-  peer's junk costs at most 16 decodes and BLS checks per window and never refuses another peer. The global cap
-  (16 x 64) is only a backstop.
+  peer's junk costs at most 16 decodes and BLS checks per window and never refuses another peer. When a peer
+  disconnects its entries are dropped, so the table never holds more than connected peers x 16. A reconnect
+  therefore resets that peer's budget; its BLS rate is then bounded by the connection-setup rate, since each
+  reconnect pays a Noise handshake. The global cap is only a backstop, derived from the transport's limits:
+  16 x (max inbound + the fleet it dials) x 2 for churn, as gov5 sizes it.
 - Lower bound, no upper bound: a message (other than Decide and NewView) below this node's latest commit view, as
   read from the header, is answered `0` before the rate limit, without decode or verify, and costs no budget. It
   does not starve the item-6 answer: that answer is the answering member's latest Timeout; one below the asking

@@ -53,6 +53,9 @@ SIGNATURE = "0xa800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b7400
 CORRUPTED_SIGNATURE = "0x920546af1334ef2828ed639c2e86f0f47d217e95c1479b0d267e427d620cc943cdb521e665b0d3e55cf5e1dab7c06cd10218b4866e235e245467ef082511c7fbb9f2878dfd9d15d42cbd3de9f714bb9f2a663b19f02d292e88ef934c2bd4d61c"
 
 
+VERIFY_SLOTS = 32
+
+
 def u32(x):
     return struct.pack("<I", x)
 
@@ -127,7 +130,12 @@ def main():
         "signatureDst": "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
         "baseEffMs": BASE_EFF_MS,
         "windowMs": WINDOW_MS,
-        "receiverOrder": ["rate limit by transport peer id", "decode", "BLS verify", "seen-cache fill", "engine"],
+        "receiverOrder": ["rate limit by transport peer id", "decode", "BLS verify", "delivered-set check and fill",
+                          "engine"],
+        "verifySlots": VERIFY_SLOTS,
+        "verifySlotsNote": "at most 32 signature checks in flight; with no free slot the request is answered 2 and "
+                           "its budget entry is consumed (amended 2026-12-08; ruled by n42-52). A step's "
+                           "checksInFlight is how many checks are in flight when it arrives (0 when absent).",
         "results": {"0": "taken or ignored", "1": "invalid", "2": "rate-limited"},
         "sender": {"index": SENDER, "blsPublicKey": TEST_PUBLIC_KEY, "blsSecretKey": TEST_SECRET_KEY,
                    "note": "vector V1/V6 test key, never a chain key"},
@@ -168,14 +176,18 @@ def main():
             {"name": "another_peer_has_its_own_budget",
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "result": 0},
                        {"atMs": 1000, "peer": "B", "message": "timeout", "result": 0}]},
+            {"name": "no_free_verify_slot_consumes_the_budget",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "checksInFlight": VERIFY_SLOTS, "result": 2},
+                       {"atMs": 1000, "peer": "A", "message": "timeout", "checksInFlight": 0, "result": 2},
+                       {"atMs": WINDOW_MS, "peer": "A", "message": "timeout", "checksInFlight": 0, "result": 0}]},
         ],
         "framingNote": "framedRequest = varint(len(envelope)) || stream identifier || one data chunk. The varint and "
                        "the stream identifier are fixed; the chunk type is free: this file writes an uncompressed chunk "
                        "(0x01), gov5's and snap's writers a compressed one (0x00). A conformant reader takes both; "
                        "compare a request by its decoded envelope, not by its framed bytes.",
         "caseNotes": "Each case starts from an empty receiver at the timeout's view on chain 94's validator set "
-                     "(the four V1 test keys). A repeat that reaches the engine is a no-op there and answers 0; the "
-                     "rpc path does not skip on the seen-cache.",
+                     "(the four V1 test keys). A repeat of a Timeout the engine already has answers 0 (it is not "
+                     "handed to the engine again); the delivered set is not the gossip seen-cache.",
     }
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "consensus_msg.json")
     with open(path, "w") as f:

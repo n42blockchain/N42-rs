@@ -608,7 +608,18 @@ mod tests {
                 let bytes = hex_bytes(&v["messages"][step["message"].as_str().expect("message")]["envelope"]);
                 let now = start + Duration::from_millis(step["atMs"].as_u64().expect("at"));
                 let peer = peers[step["peer"].as_str().expect("peer")];
-                let judged = msgs.receive(peer, &bytes, now, ctx(identity, &engine), verifier(&engine));
+                // `checksInFlight` at the slot limit: no free slot, so the
+                // request is answered 2 after the loop's steps, its budget
+                // entry consumed (the node's `prepare_consensus_msg`).
+                let busy = step["checksInFlight"].as_u64().unwrap_or(0) >= MAX_BLS_IN_FLIGHT as u64;
+                let judged = if busy {
+                    match msgs.admit_and_decode(peer, &bytes, now, ctx(identity, &engine)) {
+                        Admitted::Answer(code) => Judged::answer(code),
+                        Admitted::Verify(_) => Judged::answer(msgs.busy()),
+                    }
+                } else {
+                    msgs.receive(peer, &bytes, now, ctx(identity, &engine), verifier(&engine))
+                };
                 let want = step["result"].as_u64().expect("result") as u8;
                 assert_eq!(judged.code, want, "{name} at {}", step["atMs"]);
                 // Only a taken Timeout reaches the engine, and once per
@@ -623,7 +634,8 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 9, "{checked}");
+        assert!(checked >= 12, "{checked}");
+        assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 
     /// The same envelope bytes get the same accept or reject on both paths:

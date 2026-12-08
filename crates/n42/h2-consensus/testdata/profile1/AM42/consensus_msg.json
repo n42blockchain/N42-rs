@@ -1,6 +1,6 @@
 {
   "baseEffMs": 12000,
-  "caseNotes": "Each case starts from an empty receiver at the timeout's view on chain 94's validator set (the four V1 test keys). A repeat that reaches the engine is a no-op there and answers 0; the rpc path does not skip on the seen-cache.",
+  "caseNotes": "Each case starts from an empty receiver at the timeout's view on chain 94's validator set (the four V1 test keys). A repeat of a Timeout the engine already has answers 0 (it is not handed to the engine again); the delivered set is not the gossip seen-cache.",
   "cases": [
     {
       "name": "valid",
@@ -91,6 +91,32 @@
           "result": 0
         }
       ]
+    },
+    {
+      "name": "no_free_verify_slot_consumes_the_budget",
+      "steps": [
+        {
+          "atMs": 0,
+          "checksInFlight": 32,
+          "message": "timeout",
+          "peer": "A",
+          "result": 2
+        },
+        {
+          "atMs": 1000,
+          "checksInFlight": 0,
+          "message": "timeout",
+          "peer": "A",
+          "result": 2
+        },
+        {
+          "atMs": 6000,
+          "checksInFlight": 0,
+          "message": "timeout",
+          "peer": "A",
+          "result": 0
+        }
+      ]
     }
   ],
   "chainId": 94,
@@ -123,7 +149,7 @@
     "rate limit by transport peer id",
     "decode",
     "BLS verify",
-    "seen-cache fill",
+    "delivered-set check and fill",
     "engine"
   ],
   "results": {
@@ -140,5 +166,7 @@
   "signatureDst": "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
   "standard": "N42 mixed production standard, AM42 transport (amended 2026-12-08 after gov5's review; ruled by n42-52)",
   "vector": "V13",
+  "verifySlots": 32,
+  "verifySlotsNote": "at most 32 signature checks in flight; with no free slot the request is answered 2 and its budget entry is consumed (amended 2026-12-08; ruled by n42-52). A step's checksInFlight is how many checks are in flight when it arrives (0 when absent).",
   "windowMs": 6000
 }

@@ -743,4 +743,34 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(gossip_engine.locked_qc().view, view, "the engine took its QC");
     }
+
+    /// V13's framing note: the data chunk type is free. The vector's
+    /// request is one uncompressed chunk (0x01); snap's frame encoder, like
+    /// gov5's writer, emits a compressed one (0x00). Both decode to the same
+    /// envelope and get the same answer.
+    #[test]
+    fn a_compressed_chunk_framing_decodes_to_the_same_envelope_and_answer() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let message = &v["messages"]["timeout"];
+        let envelope = hex_bytes(&message["envelope"]);
+        let vector_framing = hex_bytes(&message["framedRequest"]);
+        let snap_framing = n42_h2_net::status::frame_payload(&envelope).expect("frame");
+        // varint, then the 10-byte stream identifier, then the data chunk's type.
+        let varint = n42_h2_net::status::encode_varint(envelope.len() as u64);
+        let chunk_type = |framed: &[u8]| framed[varint.len() + 10];
+        assert_eq!(&vector_framing[..varint.len() + 10], &snap_framing[..varint.len() + 10], "varint and identifier fixed");
+        assert_eq!(chunk_type(&vector_framing), 0x01);
+        assert_eq!(chunk_type(&snap_framing), 0x00, "snap compresses this envelope");
+        let mut answers = Vec::new();
+        for framed in [&vector_framing, &snap_framing] {
+            let decoded = n42_h2_net::status::unframe_payload(framed).expect("a conformant reader takes it");
+            assert_eq!(decoded, envelope);
+            let mut msgs = ConsensusMsgs::default();
+            let judged = msgs.receive(PeerId::random(), &decoded, Instant::now(), ctx(identity, &engine), verifier(&engine));
+            answers.push(judged.code);
+        }
+        assert_eq!(answers, vec![RESULT_TAKEN, RESULT_TAKEN]);
+    }
 }

@@ -94,6 +94,7 @@
     }
   ],
   "chainId": 94,
+  "framingNote": "framedRequest = varint(len(envelope)) || stream identifier || one data chunk. The varint and the stream identifier are fixed; the chunk type is free: this file writes an uncompressed chunk (0x01), gov5's and snap's writers a compressed one (0x00). A conformant reader takes both; compare a request by its decoded envelope, not by its framed bytes.",
   "generator": "crates/n42/h2-consensus/testdata/profile1/AM42/gen_consensus_msg.py",
   "genesisHash": "0xa2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be99",
   "messages": {

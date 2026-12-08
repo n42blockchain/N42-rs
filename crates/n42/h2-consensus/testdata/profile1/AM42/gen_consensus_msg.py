@@ -23,9 +23,10 @@ below are constants, and the Rust test (`crates/n42/h2-net/tests/am42_v13_vector
 and refuses the file if either differs. The corrupted signature is a valid G2 point: the same key's signature over
 view + 1, so it decodes and fails only the verification.
 
-The request is framed as the status request is: unsigned-varint(len(envelope)) || snappy framed stream. This
-generator writes the stream as one uncompressed chunk (type 0x01, masked CRC-32C); a client's encoder may compress
-instead, and every conforming reader decodes both to the same envelope.
+The request is framed as the status request is: unsigned-varint(len(envelope)) || snappy framed stream. The varint
+and the stream identifier chunk (ff 06 00 00 "sNaPpY") are fixed; the data chunk type is free. This generator writes
+one uncompressed chunk (type 0x01, masked CRC-32C); gov5's and snap's writers emit a compressed one (type 0x00). A
+conformant reader takes both, and a client compares a request by its decoded envelope, never by its framed bytes.
 
 Results (AM42 transport, amended 2026-12-08, ruled by n42-52): receiver order rate limit by transport peer id ->
 decode -> BLS verify -> seen-cache fill -> engine; window base_eff / 2 = 6000 ms on chain 94 (base_eff 12000,
@@ -168,6 +169,10 @@ def main():
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "result": 0},
                        {"atMs": 1000, "peer": "B", "message": "timeout", "result": 0}]},
         ],
+        "framingNote": "framedRequest = varint(len(envelope)) || stream identifier || one data chunk. The varint and "
+                       "the stream identifier are fixed; the chunk type is free: this file writes an uncompressed chunk "
+                       "(0x01), gov5's and snap's writers a compressed one (0x00). A conformant reader takes both; "
+                       "compare a request by its decoded envelope, not by its framed bytes.",
         "caseNotes": "Each case starts from an empty receiver at the timeout's view on chain 94's validator set "
                      "(the four V1 test keys). A repeat that reaches the engine is a no-op there and answers 0; the "
                      "rpc path does not skip on the seen-cache.",

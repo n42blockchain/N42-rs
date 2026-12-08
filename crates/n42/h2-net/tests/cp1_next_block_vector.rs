@@ -105,9 +105,9 @@ fn the_next_block_vector_decodes_to_gov5s_hash_and_roots() {
     }
 }
 
-/// SHA-256 of vector v2 (gov5 test/cp1-next-block-import-vector @ 072b74c6):
+/// SHA-256 of vector v2 (gov5 test/cp1-next-block-import-vector @ a5021717):
 /// a real Profile-1 chain with H2-v4 headers.
-const VECTOR_V2_SHA256: &str = "47c12fbc8a5e0def952447d68130ae34a5853ad8225b536fdaf79facbe8a9aa7";
+const VECTOR_V2_SHA256: &str = "86692c45ef570fc781303d2f0063f2f7f2a8eb91f88deae96864ff28a61d33df";
 
 fn hex_field(v: &Value, key: &str) -> Vec<u8> {
     hex::decode(v[key].as_str().unwrap_or_else(|| panic!("{key}"))).expect("hex")

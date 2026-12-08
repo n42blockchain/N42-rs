@@ -105,6 +105,11 @@ const CHECK_ORDER: &[&str] = &[
     "balance",
 ];
 
+/// A named block mutation: (id, description, the change).
+type Mutation = (&'static str, &'static str, fn(&mut Block));
+/// A named block mutation with the check id it is refused with.
+type RewardMutation = (&'static str, &'static str, fn(&mut Block), &'static str);
+
 fn version() -> Version {
     Version::new(SpecId::AMSTERDAM)
 }
@@ -845,7 +850,7 @@ fn binding_violations(block: &Block) -> BTreeSet<&'static str> {
         parent.base_fee,
         alloy_eips::eip1559::BaseFeeParams::ethereum(),
     );
-    let on_grid = header.timestamp >= GENESIS_TIME && (header.timestamp - GENESIS_TIME) % INTERVAL_SECS == 0;
+    let on_grid = header.timestamp >= GENESIS_TIME && (header.timestamp - GENESIS_TIME).is_multiple_of(INTERVAL_SECS);
     if header.parent_hash != parent.hash
         || header.number != parent.number + 1
         || !on_grid
@@ -1892,7 +1897,7 @@ fn vectors() -> Vec<Vector> {
         Some("block_size"),
     ));
     // header_form
-    let forms: [(&'static str, &'static str, fn(&mut Block)); 11] = [
+    let forms: [Mutation; 11] = [
         ("refuse_header_form_ommers_hash_empty_list", "ommersHash is the empty-list hash, not zero (B3)", |b| {
             b.header.inner.ommers_hash = alloy_consensus::EMPTY_OMMER_ROOT_HASH;
         }),
@@ -1915,7 +1920,7 @@ fn vectors() -> Vec<Vector> {
         out.push(vm(name, description, ab(), one(), mutate, Some("header_form")));
     }
     // header_link
-    let links: [(&'static str, &'static str, fn(&mut Block)); 5] = [
+    let links: [Mutation; 5] = [
         ("refuse_header_link_parent_hash", "parentHash is not the parent's hash", |b| b.header.inner.parent_hash = label_hash("other-parent")),
         ("refuse_header_link_number", "number 3 over a parent at 1 (slotNumber follows)", |b| {
             b.header.inner.number = NUMBER + 1;
@@ -1951,7 +1956,7 @@ fn vectors() -> Vec<Vector> {
         Some("committee_evidence"),
     ));
     // deferred_fields
-    let deferred: [(&'static str, &'static str, fn(&mut Block)); 5] = [
+    let deferred: [Mutation; 5] = [
         ("refuse_deferred_state_root", "stateRoot is not the parent's post-state root", |b| b.header.inner.state_root = label_hash("other-state-root")),
         ("refuse_deferred_receipts_root", "receiptsRoot is not the parent's", |b| b.header.inner.receipts_root = label_hash("other-receipts-root")),
         ("refuse_deferred_logs_bloom", "logsBloom is not the parent's", |b| b.header.inner.logs_bloom = Bloom::repeat_byte(0x01)),
@@ -1964,7 +1969,7 @@ fn vectors() -> Vec<Vector> {
         out.push(vm(name, description, ab(), one(), mutate, Some("deferred_fields")));
     }
     // tx_root
-    let tx_roots: [(&'static str, &'static str, fn(&mut Block)); 4] = [
+    let tx_roots: [Mutation; 4] = [
         ("refuse_tx_root_dropped_tx", "the header commits to two transfers, the body carries the first", |b| {
             b.txs.truncate(1);
         }),
@@ -1981,7 +1986,7 @@ fn vectors() -> Vec<Vector> {
     }
     // rewards_root (the header's commitment) and rewards_body (the body's
     // list), both against the rewards the block pays.
-    let rewards: [(&'static str, &'static str, fn(&mut Block), &'static str); 10] = [
+    let rewards: [RewardMutation; 10] = [
         ("refuse_rewards_root_header_only", "the header's withdrawalsRoot is another hash; the body's list is the one paid", |b| {
             b.header.inner.withdrawals_root = Some(label_hash("other-rewards-root"));
         }, "rewards_root"),

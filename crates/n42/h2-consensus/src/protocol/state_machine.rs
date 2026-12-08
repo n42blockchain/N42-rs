@@ -424,7 +424,7 @@ pub(super) enum VoteLogRetry {
     /// the release event does not come again, so the vote is retried here.
     Round1Vote { view: ViewNumber, block_hash: B256 },
     /// A follower's commit vote for this PrepareQC, likewise.
-    CommitVote(n42_h2_primitives::consensus::PrepareQC),
+    CommitVote(Box<n42_h2_primitives::consensus::PrepareQC>),
 }
 
 /// The HotStuff-2 consensus engine.
@@ -1733,7 +1733,7 @@ impl ConsensusEngine {
             VoteLogRetry::CommitVote(pqc)
                 if pqc.view == current_view && self.round_state.may_commit_vote_in(pqc.view) =>
             {
-                self.process_prepare_qc(pqc)
+                self.process_prepare_qc(*pqc)
             }
             _ => Ok(()),
         };

@@ -356,14 +356,14 @@ pub const fn vat(t: u64, rules: Rules, rotate: bool) -> u64 {
     if target < next {
         return next;
     }
-    if rules.epoch_length > 0 && t >= 1 {
-        if let Some(boundary) = ((t - 1) / rules.epoch_length + 1).checked_mul(rules.epoch_length) {
-            if let Some(boundary) = boundary.checked_add(1) {
-                if boundary > t && boundary < target {
-                    return boundary;
-                }
-            }
-        }
+    if rules.epoch_length > 0
+        && t >= 1
+        && let Some(boundary) = ((t - 1) / rules.epoch_length + 1).checked_mul(rules.epoch_length)
+        && let Some(boundary) = boundary.checked_add(1)
+        && boundary > t
+        && boundary < target
+    {
+        return boundary;
     }
     target
 }
@@ -783,6 +783,8 @@ pub struct Report {
 }
 
 impl Report {
+    // A vector helper mirroring the report's fields one to one.
+    #[allow(clippy::too_many_arguments)]
     pub fn signed(
         keys: &[BlsSecretKey],
         signer: usize,

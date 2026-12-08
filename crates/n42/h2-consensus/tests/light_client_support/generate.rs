@@ -202,7 +202,7 @@ fn receipts_root(number: u64, salt: u8) -> B256 {
 fn fixed_signature(tag: u8) -> alloy_primitives::Signature {
     let r = U256::from_be_bytes(keccak256([b'r', tag]).0);
     let s = U256::from_be_bytes(keccak256([b's', tag]).0) >> 2;
-    alloy_primitives::Signature::new(r, s, tag % 2 == 0)
+    alloy_primitives::Signature::new(r, s, tag.is_multiple_of(2))
 }
 
 fn type4(authorizations: Vec<alloy_eips::eip7702::SignedAuthorization>) -> alloy_consensus::TxEnvelope {

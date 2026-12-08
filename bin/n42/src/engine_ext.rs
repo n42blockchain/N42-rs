@@ -49,7 +49,7 @@ pub struct RawBuiltPayload {
 pub struct IncludabilityVerdict {
     /// Whether the block passed.
     pub passed: bool,
-    /// The refusal's check id (docs/P1_INCLUDABILITY_DRAFT.md 3.2).
+    /// The refusal's check id (`docs/P1_INCLUDABILITY_DRAFT.md` 3.2).
     pub check: Option<String>,
     /// The refusal, as text.
     pub reason: Option<String>,

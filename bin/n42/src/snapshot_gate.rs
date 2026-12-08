@@ -351,16 +351,17 @@ impl SnapshotGate {
         // A real header between headersFrom and H: reth's handler reads the
         // block, which has no body indices there; answer from the header
         // store. `debug_getRawHeader` reads the header store itself.
-        if decision == Decision::Forward && matches!(method, "eth_getHeaderByNumber" | "eth_getHeaderByHash") {
-            if let (Some(bounds), Some(param)) = (self.bounds, params.first()) {
-                let number = match parse_ref(param, method == "eth_getHeaderByHash") {
-                    BlockRef::Number(n) => Some(n),
-                    BlockRef::Hash(hash) => self.lookup.block_number(hash),
-                    _ => None,
-                };
-                if let Some(n) = number.filter(|n| *n >= bounds.headers_from && *n < bounds.number() && *n != 0) {
-                    return Decision::Header(n);
-                }
+        if decision == Decision::Forward
+            && matches!(method, "eth_getHeaderByNumber" | "eth_getHeaderByHash")
+            && let (Some(bounds), Some(param)) = (self.bounds, params.first())
+        {
+            let number = match parse_ref(param, method == "eth_getHeaderByHash") {
+                BlockRef::Number(n) => Some(n),
+                BlockRef::Hash(hash) => self.lookup.block_number(hash),
+                _ => None,
+            };
+            if let Some(n) = number.filter(|n| *n >= bounds.headers_from && *n < bounds.number() && *n != 0) {
+                return Decision::Header(n);
             }
         }
         decision
@@ -443,12 +444,11 @@ impl SnapshotGate {
                 // The window never reaches below the bound (or below the
                 // genesis, which stands alone).
                 let span = if newest == 0 { 1 } else { newest.saturating_sub(bound) + 1 };
-                if let Some(count) = params.first_mut() {
-                    if let BlockRef::Number(c) = parse_ref(count, false) {
-                        if c > span {
-                            *count = hex(span);
-                        }
-                    }
+                if let Some(count) = params.first_mut()
+                    && let BlockRef::Number(c) = parse_ref(count, false)
+                    && c > span
+                {
+                    *count = hex(span);
                 }
                 Decision::Forward
             }

@@ -67,3 +67,120 @@ async fn a_message_reaches_the_peer_and_its_result_comes_back() {
     .expect("the result came back");
     assert_eq!(outcome, Ok(2));
 }
+
+fn timeout_envelope(view: u64) -> n42_h2_wire::h2_v4::H2V4Envelope {
+    use n42_h2_wire::h2_wire::{H2Message, H2QuorumCertificate, H2Timeout};
+    let key = n42_h2_primitives::bls::BlsSecretKey::from_bytes(&[9; 32]).unwrap();
+    n42_h2_wire::h2_v4::H2V4Envelope {
+        identity: ID,
+        changes_hash: B256::ZERO,
+        message: H2Message::Timeout(H2Timeout {
+            view,
+            high_qc: H2QuorumCertificate {
+                view: 0,
+                block_hash: B256::ZERO,
+                aggregate_signature: Vec::new(),
+                signers_bitmap: vec![4, 0, 0],
+            },
+            sender: 1,
+            signature: key.sign(&view.to_le_bytes()),
+            high_tc: None,
+        }),
+    }
+}
+
+fn timeout_view(event: &TransportEvent) -> Option<u64> {
+    match event {
+        TransportEvent::Envelope { envelope, .. } => match &envelope.message {
+            n42_h2_wire::h2_wire::H2Message::Timeout(t) => Some(t.view),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The amended AM42 rule (n42-52, 2026-12-08): delivery over rpc never
+/// suppresses gossip forwarding. Three members in a line, A - B - C, C not
+/// connected to A. A sends each Timeout to B over `/rpc/consensus_msg/1`
+/// and publishes it once B has answered, so B surely took the rpc copy
+/// first; C, two hops away, still hears the Timeout by gossip through B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_rpc_delivery_does_not_stop_gossip_reaching_two_hops_away() {
+    let loopback: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+    let mut b = H2V4Transport::new(TransportConfig::new(ID).with_listen_addr(loopback)).unwrap();
+    let b_id = *b.local_peer_id();
+    let b_addr = listening(&mut b).await.with(libp2p::multiaddr::Protocol::P2p(b_id));
+    let mut a = H2V4Transport::new(TransportConfig::new(ID).with_peer(b_addr.clone())).unwrap();
+    let a_id = *a.local_peer_id();
+    let mut c = H2V4Transport::new(TransportConfig::new(ID).with_peer(b_addr)).unwrap();
+    let c_id = *c.local_peer_id();
+
+    let mut connected = false;
+    let mut view = 100u64;
+    // Views B took over rpc before any gossip copy of them.
+    let mut rpc_first = std::collections::HashSet::new();
+    let mut b_gossip = std::collections::HashSet::new();
+    let mut in_flight: Option<n42_h2_wire::h2_v4::H2V4Envelope> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let heard = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            tokio::select! {
+                Some(event) = a.next_event() => {
+                    match event {
+                        TransportEvent::PeerConnected(peer) => {
+                            assert_ne!(peer, c_id, "A must not be connected to C");
+                            connected |= peer == b_id;
+                        }
+                        TransportEvent::ConsensusMsgSent { result, .. } => {
+                            assert_eq!(result, Ok(0));
+                            // B has it over rpc: now the gossip publish.
+                            if let Some(envelope) = in_flight.take() {
+                                let _ = a.publish(&envelope);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(event) = b.next_event() => match event {
+                    TransportEvent::ConsensusMsgRequest { peer, bytes, channel } => {
+                        assert_eq!(peer, a_id);
+                        let envelope = n42_h2_wire::h2_v4::decode_envelope(&bytes, ID).expect("decode");
+                        if let n42_h2_wire::h2_wire::H2Message::Timeout(t) = &envelope.message
+                            && !b_gossip.contains(&t.view)
+                        {
+                            rpc_first.insert(t.view);
+                        }
+                        b.respond_consensus_msg(channel, 0);
+                    }
+                    TransportEvent::PeerConnected(peer) => assert!(peer == a_id || peer == c_id),
+                    event => {
+                        if let Some(v) = timeout_view(&event) {
+                            b_gossip.insert(v);
+                        }
+                    }
+                },
+                Some(event) = c.next_event() => {
+                    if let TransportEvent::PeerConnected(peer) = event {
+                        assert_eq!(peer, b_id, "C must not be connected to A");
+                    }
+                    if let Some(v) = timeout_view(&event)
+                        && rpc_first.contains(&v)
+                    {
+                        break v;
+                    }
+                }
+                _ = tick.tick() => {
+                    if connected && in_flight.is_none() {
+                        view += 1;
+                        let envelope = timeout_envelope(view);
+                        a.send_consensus_msg(b_id, n42_h2_wire::h2_v4::encode_envelope(&envelope).unwrap());
+                        in_flight = Some(envelope);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("C heard, by gossip through B, a Timeout B had already taken over rpc");
+    assert!(heard > 100);
+}

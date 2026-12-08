@@ -681,6 +681,90 @@ mod tests {
         assert_eq!(judged.code, RESULT_TAKEN);
     }
 
+    /// Third review pass: the same peer id that disconnects and reconnects
+    /// within a window keeps its spent budget and is answered 2.
+    #[test]
+    fn a_reconnect_within_the_window_keeps_the_spent_budget() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let mut msgs = ConsensusMsgs::with_peer_limit(7);
+        let now = Instant::now();
+        let window = Duration::from_secs(6);
+        let peer = PeerId::random();
+        for view in 0..PER_PEER_KEYS as u64 {
+            assert!(msgs.admit(peer, (5, view), now, window));
+        }
+        msgs.forget_peer_at(&peer, now);
+        assert_eq!(msgs.rate_limit_entries(), PER_PEER_KEYS, "kept after the disconnect");
+        let later = now + Duration::from_secs(1);
+        let judged = msgs.receive(peer, &bytes, later, ctx(identity, &engine), |_| panic!("not verified"));
+        assert_eq!(judged.code, RESULT_RATE_LIMITED);
+        // After the window the budget is back.
+        let judged = msgs.receive(peer, &bytes, now + window, ctx(identity, &engine), verifier(&engine));
+        assert_eq!(judged.code, RESULT_TAKEN);
+    }
+
+    /// Third review pass: 200 throwaway ids, each spending 16 and leaving,
+    /// never refuse a connected member; eviction of departed peers makes the
+    /// room, oldest first.
+    #[test]
+    fn churning_departed_peers_are_evicted_for_a_connected_member() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let mut msgs = ConsensusMsgs::with_peer_limit(7);
+        let start = Instant::now();
+        let window = Duration::from_secs(6);
+        let mut first = None;
+        for round in 0..200u32 {
+            let at = start + Duration::from_millis(u64::from(round));
+            let peer = PeerId::random();
+            first.get_or_insert(peer);
+            for view in 0..PER_PEER_KEYS as u64 {
+                assert!(msgs.admit(peer, (5, view), at, window), "round {round}");
+            }
+            msgs.forget_peer_at(&peer, at);
+            assert!(msgs.rate_limit_entries() <= msgs.rate_limit_cap());
+            let judged = msgs.receive(PeerId::random(), &bytes, at, ctx(identity, &engine), verifier(&engine));
+            assert_eq!(judged.code, RESULT_TAKEN, "round {round}");
+        }
+        let first = first.expect("a first peer");
+        assert!(!msgs.limits.contains_key(&first), "the oldest departed peer went first");
+    }
+
+    /// Third review pass: a connected peer's entries are never evicted; a
+    /// full table of connected peers refuses a newcomer instead.
+    #[test]
+    fn a_connected_peers_entries_are_never_evicted() {
+        let mut msgs = ConsensusMsgs::with_peer_limit(1);
+        let now = Instant::now();
+        let window = Duration::from_secs(6);
+        let connected = PeerId::random();
+        let departed = PeerId::random();
+        for view in 0..PER_PEER_KEYS as u64 {
+            assert!(msgs.admit(connected, (5, view), now, window));
+            assert!(msgs.admit(departed, (5, view), now, window));
+        }
+        assert_eq!(msgs.rate_limit_entries(), msgs.rate_limit_cap());
+        msgs.forget_peer_at(&departed, now);
+        // The departed peer makes room; the connected one keeps everything.
+        assert!(msgs.admit(PeerId::random(), (5, 0), now, window));
+        assert_eq!(msgs.limits.get(&connected).map(HashMap::len), Some(PER_PEER_KEYS));
+        assert!(!msgs.limits.contains_key(&departed));
+        // Fill the rest with connected peers: a newcomer is now refused,
+        // and no connected entry is evicted.
+        let other = PeerId::random();
+        for view in 0..(PER_PEER_KEYS - 1) as u64 {
+            assert!(msgs.admit(other, (5, view), now, window));
+        }
+        assert_eq!(msgs.rate_limit_entries(), msgs.rate_limit_cap());
+        assert!(!msgs.admit(PeerId::random(), (5, 0), now, window));
+        assert_eq!(msgs.limits.get(&connected).map(HashMap::len), Some(PER_PEER_KEYS));
+    }
+
     /// Review #1: one peer's junk at a thousand views costs at most its own
     /// budget of decodes and signature checks, and another peer's honest
     /// re-send is still taken.

@@ -156,3 +156,6 @@ Where the code had to pick, it picked the conservative reading:
   request, bounded by the rate limit). Skipping it needs a verified entry point into the engine's message path;
   left for later.
 - A kind other than Timeout that passes AM36 on the rpc path is logged at debug when it is dropped.
+- Known edge, no change: if the rpc copy of a message was taken while the node's envelope intake was dropping
+  messages (catching up), the seen-cache entry it filled also makes gossip drop the same bytes later. Gossipsub's own
+  duplicate cache would mostly drop that copy anyway, and the sender re-sends over rpc every `base_eff`.

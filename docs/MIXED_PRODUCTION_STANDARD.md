@@ -1650,11 +1650,16 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   Profile-1 effective base timeout, AM45, halved: 6 s on the Profile-1 geneses, `base_eff` = 12 s on chain 94;
   always derived from the live `base_eff`, never a constant). Excess requests get result 2 and are dropped without
   validation. The key is the transport peer, not the envelope's sender index, so one peer cannot use up another
-  member's slot. The receiver order is fixed: rate limit by peer id, decode, BLS verify, seen-cache fill, engine;
+  member's slot. The receiver order is fixed: rate limit by peer id, decode, BLS verify, delivered-set check and
+  fill, engine;
   a request that fails decode or the signature check still consumes the peer's budget. A within-view repeat
-  later than the window is taken, because that repeat is what reaches a peer that missed the first. The rpc path
-  does not skip on the gossip seen-cache: a byte-identical repeat goes on to the signature check and the engine,
-  where a duplicate is a no-op, and answers 0. It does fill the seen-cache, so gossip drops what rpc delivered.
+  later than the window is taken, because that repeat is what reaches a peer that missed the first. Delivery over
+  rpc never suppresses gossip forwarding (amended 2026-12-08 after the review of gov5's implementation; ruled by
+  n42-52): a "delivered to engine" set, separate from gossip's duplicate handling, replaces the shared seen-cache.
+  The rpc path checks and fills it; a Timeout the engine already has answers 0 after the ruled order and is not
+  handed to the engine again. The first gossip copy of a Timeout rpc already delivered goes through normal AM36
+  validation and gets its normal verdict (Accept means forwarded); it is only not handed to the engine a second
+  time.
 - Vector V13 (amended 2026-12-08 after gov5's review; ruled by n42-52): a v4 Timeout envelope (bytes), its framed
   request bytes, and the expected result byte for: valid (0), a corrupted signature (1), a same-view repeat from
   the same peer at +5 s (2), a same-view repeat at +12 s (0), and a corrupted signature followed by the valid

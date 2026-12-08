@@ -1622,7 +1622,7 @@ enum PreparedConsensusMsg {
     /// No signature to check (not a Timeout of a set member): refused.
     Refused(Box<H2V4Envelope>),
     /// Check on the blocking pool, holding a BLS slot.
-    Check(Box<H2V4Envelope>, n42_h2_consensus::protocol::TimeoutSignatureCheck, tokio::sync::OwnedSemaphorePermit),
+    Check(Box<H2V4Envelope>, Box<n42_h2_consensus::protocol::TimeoutSignatureCheck>, tokio::sync::OwnedSemaphorePermit),
 }
 
 /// One AM42 request back from its BLS check.
@@ -4483,7 +4483,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return PreparedConsensusMsg::Refused(envelope);
         };
         match self.consensus_msg_bls.clone().try_acquire_owned() {
-            Ok(permit) => PreparedConsensusMsg::Check(envelope, check, permit),
+            Ok(permit) => PreparedConsensusMsg::Check(envelope, Box::new(check), permit),
             Err(_) => {
                 debug!(target: "n42.h2.node", %peer, "consensus_msg: every BLS check slot busy; answered 2");
                 PreparedConsensusMsg::Answer(self.consensus_msgs.busy())

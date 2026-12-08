@@ -135,9 +135,9 @@ pub struct ConsensusMsgs {
     pruned_at_view: u64,
     send_failures: HashMap<PeerId, u32>,
     /// Timeouts handed to the engine by either path, and when. An entry
-    /// lives `delivered_ttl` (base_eff / 2): the engine may have discarded
-    /// the copy (a future view outside its buffer, catching up), so the
-    /// next re-send, one base_eff later, is handed over again.
+    /// lives `delivered_ttl` (`base_eff / 2`): the engine may have
+    /// discarded the copy (a future view outside its buffer, catching up),
+    /// so the next re-send, one `base_eff` later, is handed over again.
     delivered: HashMap<MessageId, Instant>,
     delivered_ttl: Duration,
     delivered_order: VecDeque<(MessageId, Instant)>,

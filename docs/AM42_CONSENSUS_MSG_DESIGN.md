@@ -40,11 +40,19 @@ The order is fixed (n42-52's ruling of 2026-12-08, after gov5's review):
    `0` and still hands the message on, as gossip does (AM34 item 6); Accept gives `0`.
 3. Verify the sender's BLS signature (ruling 1 below). A failure gives `1`. In n42-rs the pairing runs on the
    blocking pool, never on the service event loop and never while the engine is borrowed; the loop takes the
-   result back before the engine step. Steps 1 and 2 (and their budget accounting) run on the loop first.
+   result back before the engine step. Steps 1 and 2 (and their budget accounting) run on the loop first. At most
+   32 checks are in flight (a semaphore; the blocking pool is shared with the body fills a follower's vote waits
+   on): a request that finds no slot free is answered `2`, its budget entry stays recorded, and nothing is
+   spawned (fifth review pass, 2026-12-08).
 4. Check and fill the delivered-to-engine set (amended 2026-12-08 after the review of gov5's implementation; ruled
-   by n42-52): the gov5 message id (`message_id::gov5_message_id_parts`) of the envelope, with `SEEN_MESSAGES_TTL`.
-   A Timeout already handed to the engine (by gossip or an earlier request) answers `0` and is not handed again.
-   This set is separate from gossip's duplicate handling and never suppresses gossip forwarding.
+   by n42-52): the gov5 message id (`message_id::gov5_message_id_parts`) of the envelope. A Timeout already handed
+   to the engine (by gossip or an earlier request) answers `0` and is not handed again. This set is separate from
+   gossip's duplicate handling and never suppresses gossip forwarding. An entry lives `base_eff / 2` (the rate
+   limit's window, from the live timer), not `SEEN_MESSAGES_TTL`: the engine may discard the copy it was handed (a
+   future view outside its buffer, or the node catching up), and the engine API does not report cheaply whether
+   it kept or buffered a Timeout, so n42-rs chose the TTL over filling the set from the engine's outcome (fifth
+   review pass, 2026-12-08). The next re-send, one `base_eff` later, is handed to the engine again, which is
+   AM42's target case.
 5. Hand the message to the engine. Nothing received here is republished on gossip.
 
 Delivery over rpc never suppresses gossip forwarding. The sender sends over rpc before the gossip publish, so a

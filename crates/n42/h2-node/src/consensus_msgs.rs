@@ -682,6 +682,31 @@ mod tests {
         assert_eq!(encode_envelope(&rewrapped).expect("encode"), bytes);
     }
 
+    /// Fifth review pass, #6: the engine discarded the first gossip copy (a
+    /// future view outside its buffer, or catching up). The delivered entry
+    /// lives base_eff / 2 only, so the next rpc re-send, one base_eff later,
+    /// is handed to the engine again; a copy inside the window is not.
+    #[test]
+    fn a_re_send_after_a_discarded_gossip_copy_reaches_the_engine() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let envelope = decode_envelope(&bytes, identity).expect("decode");
+        let base_eff = engine.pacemaker().timeout_duration(0);
+        let now = Instant::now();
+        let mut msgs = ConsensusMsgs::default();
+        msgs.set_delivered_ttl(rate_limit_window(base_eff));
+        // Handed to the engine by gossip, which discards it.
+        assert!(!msgs.gossip_timeout(identity.genesis_hash, &envelope, now));
+        // Another member's copy within the window: not handed again.
+        let judged = msgs.receive(PeerId::random(), &bytes, now + base_eff / 4, ctx(identity, &engine), verifier(&engine));
+        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_TAKEN, true));
+        // The re-send, one base_eff later: handed to the engine.
+        let judged = msgs.receive(PeerId::random(), &bytes, now + base_eff, ctx(identity, &engine), verifier(&engine));
+        assert_eq!((judged.code, judged.envelope.is_some()), (RESULT_TAKEN, true), "the re-send reaches the engine");
+    }
+
     /// The reverse: a Timeout gossip delivered first, then the same bytes over
     /// rpc. Answered `0` after the ruled order (the signature is still
     /// checked), and not handed to the engine twice.

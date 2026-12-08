@@ -5,8 +5,9 @@
 //! `docs/AM42_CONSENSUS_MSG_DESIGN.md`, as ruled by n42-52 on 2026-12-08).
 //!
 //! **Receiver.** The order is fixed: rate limit by transport peer id, decode
-//! (with the AM36 verdict gossip gives the same bytes), BLS verify, seen-cache
-//! fill, engine.
+//! (with the AM36 verdict gossip gives the same bytes), BLS verify, the
+//! delivered-to-engine set, engine. The BLS check runs off the event loop
+//! ([`ConsensusMsgs::admit_and_decode`] then [`ConsensusMsgs::finish`]).
 //! - The rate limit's key is `(transport peer, message kind, view)`, read
 //!   from the envelope header alone; the window is `base_eff / 2`, the live
 //!   effective base timeout halved (6 s on chain 94). The entry is recorded
@@ -18,9 +19,13 @@
 //!   answers a member's stale Timeout, AM42 item 6). A backstop over all peers is sized from the transport's
 //!   connection limits ([`ConsensusMsgs::with_peer_limit`]), so the peers
 //!   one node can be connected to cannot fill it. A
-//! - The rpc path does not skip on the seen-cache: a byte-identical repeat
-//!   goes on to the engine, where a duplicate Timeout is a no-op. It fills
-//!   the cache, and gossip drops a Timeout the rpc path delivered.
+//! - Delivery over rpc never suppresses gossip forwarding (n42-52, amended
+//!   2026-12-08): gossip validation and its verdict are the transport's own
+//!   and never read anything this path fills. A separate delivered-to-engine
+//!   set only keeps either path from handing the engine a Timeout the other
+//!   already did: the rpc path checks and fills it after the signature
+//!   (answering `0` either way), the gossip path checks and fills it after
+//!   its verdict.
 //! - Nothing received here is republished on gossip.
 //! - Only a Timeout reaches the engine: the sender side carries nothing
 //!   else, and a Timeout's signature is the one checked here. Any other
@@ -48,13 +53,13 @@ pub const PER_PEER_KEYS: usize = 16;
 /// Consecutive sends without an answer after which a peer is treated as not
 /// speaking the protocol until it reconnects (an observer, a stuck peer).
 pub const MAX_SEND_FAILURES: u32 = 3;
-/// Seen-cache entries held at most (oldest dropped first).
-pub const SEEN_CAP: usize = 8192;
+/// Delivered-to-engine entries held at most (oldest dropped first).
+pub const DELIVERED_CAP: usize = 8192;
 
 /// A gov5 message id (20 bytes).
 pub type MessageId = [u8; n42_h2_net::message_id::MESSAGE_ID_LEN];
 
-/// The seen-cache key of a consensus envelope: gov5's message id over the
+/// The delivered-set key of a consensus envelope: gov5's message id over the
 /// chain-bound v4 topic and the uncompressed envelope bytes. Both paths
 /// compute it from the canonical envelope encoding, so a message that came
 /// on the native topic (re-wrapped with a zero changes hash) and one that
@@ -99,7 +104,18 @@ pub struct ReceiveContext {
     pub current_view: u64,
 }
 
-/// The node's AM42 transport state: rate limit, seen-cache, peer support.
+/// What the receiver does next with a request that passed the rate limit,
+/// decode and AM36.
+#[derive(Debug)]
+pub enum Admitted {
+    /// Answer now: nothing more to check, nothing for the engine.
+    Answer(u8),
+    /// A Timeout whose signature is to be checked (off the loop), then
+    /// passed to [`ConsensusMsgs::finish`].
+    Verify(Box<H2V4Envelope>),
+}
+
+/// The node's AM42 transport state: rate limit, delivered set, peer support.
 #[derive(Debug)]
 pub struct ConsensusMsgs {
     /// Rate-limit entries held at most over all peers.
@@ -114,16 +130,20 @@ pub struct ConsensusMsgs {
     departed: HashMap<PeerId, Instant>,
     pruned_at_view: u64,
     send_failures: HashMap<PeerId, u32>,
-    seen: HashMap<MessageId, Instant>,
-    seen_order: VecDeque<(MessageId, Instant)>,
+    /// Timeouts handed to the engine by either path, and when.
+    delivered: HashMap<MessageId, Instant>,
+    delivered_order: VecDeque<(MessageId, Instant)>,
     /// Peers skipped: `None` until they reconnect (no protocol), `Some(t)`
     /// until `t` as well (sends left unanswered).
     unsupported: HashMap<PeerId, Option<Instant>>,
     supported: HashSet<PeerId>,
     /// Requests answered, by result byte.
     pub answered: [u64; 3],
-    /// Gossip Timeouts dropped because the rpc path delivered them.
+    /// Gossip Timeouts not handed to the engine again because the rpc path
+    /// delivered them (still validated and forwarded by gossip).
     pub gossip_dropped: u64,
+    /// rpc Timeouts answered `0` but not handed to the engine again.
+    pub rpc_redelivered: u64,
     /// Messages sent.
     pub sent: u64,
     /// Requests that went on to decode (past the rate limit and the lower
@@ -153,12 +173,13 @@ impl ConsensusMsgs {
             departed: HashMap::new(),
             pruned_at_view: 0,
             send_failures: HashMap::new(),
-            seen: HashMap::new(),
-            seen_order: VecDeque::new(),
+            delivered: HashMap::new(),
+            delivered_order: VecDeque::new(),
             unsupported: HashMap::new(),
             supported: HashSet::new(),
             answered: [0; 3],
             gossip_dropped: 0,
+            rpc_redelivered: 0,
             sent: 0,
             decoded: 0,
         }
@@ -238,43 +259,49 @@ impl ConsensusMsgs {
         self.entries
     }
 
-    /// Records `id` in the seen-cache; true when it was not there.
-    pub fn note_seen(&mut self, id: MessageId, now: Instant) -> bool {
+    /// Records `id` as delivered to the engine; true when it was not.
+    pub fn note_delivered(&mut self, id: MessageId, now: Instant) -> bool {
         let ttl = n42_h2_net::config::SEEN_MESSAGES_TTL;
-        while let Some((old, at)) = self.seen_order.front().copied() {
-            if now.saturating_duration_since(at) < ttl && self.seen_order.len() < SEEN_CAP {
+        while let Some((old, at)) = self.delivered_order.front().copied() {
+            if now.saturating_duration_since(at) < ttl && self.delivered_order.len() < DELIVERED_CAP {
                 break;
             }
-            self.seen_order.pop_front();
-            if self.seen.get(&old) == Some(&at) {
-                self.seen.remove(&old);
+            self.delivered_order.pop_front();
+            if self.delivered.get(&old) == Some(&at) {
+                self.delivered.remove(&old);
             }
         }
-        let fresh = self.seen.get(&id).is_none_or(|at| now.saturating_duration_since(*at) >= ttl);
-        self.seen.insert(id, now);
-        self.seen_order.push_back((id, now));
+        let fresh = self.delivered.get(&id).is_none_or(|at| now.saturating_duration_since(*at) >= ttl);
+        if fresh {
+            self.delivered.insert(id, now);
+            self.delivered_order.push_back((id, now));
+        }
         fresh
     }
 
-    /// Whether `id` is in the seen-cache.
-    pub fn seen(&self, id: &MessageId, now: Instant) -> bool {
-        self.seen.get(id).is_some_and(|at| now.saturating_duration_since(*at) < n42_h2_net::config::SEEN_MESSAGES_TTL)
+    /// Whether `id` was delivered to the engine.
+    pub fn delivered(&self, id: &MessageId, now: Instant) -> bool {
+        self.delivered
+            .get(id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < n42_h2_net::config::SEEN_MESSAGES_TTL)
     }
 
-    /// The gossip path's side of the shared seen-cache for a Timeout that
-    /// came by gossip: true when the rpc path delivered it already (the
-    /// engine has it; gossip drops it). Fills the cache either way.
+    /// The gossip path, after the transport gave the copy its own AM36
+    /// verdict (and forwarded it on Accept): true when the rpc path already
+    /// handed this Timeout to the engine, so it is not handed again. Fills
+    /// the set otherwise.
     pub fn gossip_timeout(&mut self, genesis_hash: alloy_primitives::B256, envelope: &H2V4Envelope, now: Instant) -> bool {
         let Ok(bytes) = encode_envelope(envelope) else { return false };
-        let delivered = !self.note_seen(envelope_id(genesis_hash, &bytes), now);
+        let delivered = !self.note_delivered(envelope_id(genesis_hash, &bytes), now);
         if delivered {
             self.gossip_dropped += 1;
         }
         delivered
     }
 
-    /// One request from `peer`, in the ruled order. `verify` checks a
-    /// decoded Timeout's signature against the engine's set (true = valid).
+    /// One request from `peer`, in the ruled order, with the signature
+    /// checked inline by `verify` (true = valid). The node runs the two
+    /// halves itself, the check on the blocking pool.
     pub fn receive(
         &mut self,
         peer: PeerId,
@@ -283,21 +310,59 @@ impl ConsensusMsgs {
         ctx: ReceiveContext,
         verify: impl FnOnce(&H2V4Envelope) -> bool,
     ) -> Judged {
-        let judged = self.judge(peer, bytes, now, ctx, verify);
-        if let Some(count) = self.answered.get_mut(usize::from(judged.code)) {
-            *count += 1;
+        match self.admit_and_decode(peer, bytes, now, ctx) {
+            Admitted::Answer(code) => Judged::answer(code),
+            Admitted::Verify(envelope) => {
+                let valid = verify(&envelope);
+                self.finish(*envelope, valid, ctx.identity.genesis_hash, now)
+            }
         }
+    }
+
+    /// The first half of the ruled order: rate limit, decode, AM36. An
+    /// answer given here is counted.
+    pub fn admit_and_decode(&mut self, peer: PeerId, bytes: &[u8], now: Instant, ctx: ReceiveContext) -> Admitted {
+        let admitted = self.judge(peer, bytes, now, ctx);
+        if let Admitted::Answer(code) = admitted {
+            self.count(code);
+        }
+        admitted
+    }
+
+    /// The second half, once the signature was checked: the delivered set,
+    /// then the engine. A Timeout the engine already has (from gossip, or
+    /// an earlier request) is answered `0` without a second delivery.
+    pub fn finish(
+        &mut self,
+        envelope: H2V4Envelope,
+        signature_valid: bool,
+        genesis_hash: alloy_primitives::B256,
+        now: Instant,
+    ) -> Judged {
+        let judged = if !signature_valid {
+            Judged::answer(RESULT_INVALID)
+        } else {
+            let fresh = encode_envelope(&envelope)
+                .map(|bytes| self.note_delivered(envelope_id(genesis_hash, &bytes), now))
+                .unwrap_or(true);
+            if fresh {
+                Judged { code: RESULT_TAKEN, envelope: Some(envelope) }
+            } else {
+                self.rpc_redelivered += 1;
+                Judged::answer(RESULT_TAKEN)
+            }
+        };
+        self.count(judged.code);
         judged
     }
 
-    fn judge(
-        &mut self,
-        peer: PeerId,
-        bytes: &[u8],
-        now: Instant,
-        ctx: ReceiveContext,
-        verify: impl FnOnce(&H2V4Envelope) -> bool,
-    ) -> Judged {
+    fn count(&mut self, code: u8) {
+        if let Some(count) = self.answered.get_mut(usize::from(code)) {
+            *count += 1;
+        }
+    }
+
+    fn judge(&mut self, peer: PeerId, bytes: &[u8], now: Instant, ctx: ReceiveContext) -> Admitted {
         if ctx.current_view > self.pruned_at_view {
             self.pruned_at_view = ctx.current_view;
             self.prune(now, ctx.window);
@@ -305,17 +370,17 @@ impl ConsensusMsgs {
         // 1. Rate limit, on the header alone. Bytes too short to name a kind
         // and a view cannot be keyed and are not an envelope.
         let Some((kind, view)) = peek_kind_and_view(bytes) else {
-            return Judged::answer(RESULT_INVALID);
+            return Admitted::Answer(RESULT_INVALID);
         };
         if !self.admit(peer, (kind, view), now, ctx.window) {
-            return Judged::answer(RESULT_RATE_LIMITED);
+            return Admitted::Answer(RESULT_RATE_LIMITED);
         }
         self.decoded += 1;
         // 2. Decode, and the verdict gossip gives the same bytes (AM36).
         let envelope = match decode_envelope(bytes, ctx.identity) {
             Ok(envelope) => envelope,
             Err(err) => {
-                return Judged::answer(match envelope_error_verdict(&err) {
+                return Admitted::Answer(match envelope_error_verdict(&err) {
                     GossipVerdict::Reject(_) => RESULT_INVALID,
                     // Another chain's identity: ignored, as on gossip.
                     GossipVerdict::Ignore(_) | GossipVerdict::Accept => RESULT_TAKEN,
@@ -325,23 +390,17 @@ impl ConsensusMsgs {
         if let Some(commit_view) = ctx.commit_view
             && let GossipVerdict::Reject(_) = consensus_verdict_for(&envelope.message, ctx.validator_count, commit_view)
         {
-            return Judged::answer(RESULT_INVALID);
+            return Admitted::Answer(RESULT_INVALID);
         }
         // An Ignore (a stale view) still reaches the engine, as on gossip
         // (AM34 item 6). Only a Timeout goes on from here.
         if envelope.message.kind() != H2MessageKind::Timeout {
             tracing::debug!(target: "n42.h2.node", %peer, kind = ?envelope.message.kind(),
                 "consensus_msg: not a Timeout; passed AM36, dropped");
-            return Judged::answer(RESULT_TAKEN);
+            return Admitted::Answer(RESULT_TAKEN);
         }
-        // 3. The sender's signature, before any state change.
-        if !verify(&envelope) {
-            return Judged::answer(RESULT_INVALID);
-        }
-        // 4. The seen-cache: filled, not consulted.
-        self.note_seen(envelope_id(ctx.identity.genesis_hash, bytes), now);
-        // 5. The engine.
-        Judged { code: RESULT_TAKEN, envelope: Some(envelope) }
+        // 3. The sender's signature, before any state change: the caller's.
+        Admitted::Verify(Box::new(envelope))
     }
 
     /// A send's outcome at `now`. A peer that does not speak the protocol is
@@ -522,6 +581,7 @@ mod tests {
             let name = case["name"].as_str().expect("name");
             let mut msgs = ConsensusMsgs::default();
             let peers: HashMap<&str, PeerId> = [("A", PeerId::random()), ("B", PeerId::random())].into_iter().collect();
+            let mut handed = HashSet::new();
             for step in case["steps"].as_array().expect("steps") {
                 let bytes = hex_bytes(&v["messages"][step["message"].as_str().expect("message")]["envelope"]);
                 let now = start + Duration::from_millis(step["atMs"].as_u64().expect("at"));
@@ -529,7 +589,13 @@ mod tests {
                 let judged = msgs.receive(peer, &bytes, now, ctx(identity, &engine), verifier(&engine));
                 let want = step["result"].as_u64().expect("result") as u8;
                 assert_eq!(judged.code, want, "{name} at {}", step["atMs"]);
-                assert_eq!(judged.envelope.is_some(), want == RESULT_TAKEN, "{name}: only a taken Timeout reaches the engine");
+                // Only a taken Timeout reaches the engine, and only once
+                // (the delivered set; a repeat is answered 0 all the same).
+                let first = handed.insert(bytes.clone());
+                assert_eq!(judged.envelope.is_some(), want == RESULT_TAKEN && first, "{name}: engine delivery");
+                if want != RESULT_TAKEN {
+                    handed.remove(&bytes);
+                }
                 checked += 1;
             }
         }
@@ -575,10 +641,39 @@ mod tests {
         }
     }
 
-    /// Change 1 (gov5's review): the rpc path fills the seen-cache but does
-    /// not skip on it; gossip drops a Timeout the rpc path delivered.
+    /// The amended rule (n42-52, 2026-12-08): an rpc delivery followed by
+    /// the same bytes on gossip. The gossip copy gets its own AM36 verdict
+    /// (Accept: forwarded) from state the rpc path never touches, and is not
+    /// handed to the engine a second time.
     #[test]
-    fn the_seen_cache_is_filled_by_both_paths_and_skipped_only_by_gossip() {
+    fn an_rpc_delivery_then_gossip_is_accepted_for_forwarding_and_not_redelivered() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let view = v["messages"]["timeout"]["view"].as_u64().expect("view");
+        let now = Instant::now();
+        let mut msgs = ConsensusMsgs::default();
+        let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
+        assert!(judged.envelope.is_some(), "rpc hands it to the engine");
+        assert!(msgs.delivered(&envelope_id(identity.genesis_hash, &bytes), now));
+        // The transport's validation of the gossip copy: decode, then AM36.
+        let compressed = n42_h2_wire::h2_v4::encode_gossip(&decode_envelope(&bytes, identity).expect("decode")).expect("snappy");
+        let gossip = n42_h2_wire::h2_v4::decode_gossip(&compressed, identity).expect("gossip decode");
+        assert_eq!(consensus_verdict_for(&gossip.message, 4, view.saturating_sub(1)), GossipVerdict::Accept, "forwarded");
+        // The service's step after the verdict: no second delivery.
+        assert!(msgs.gossip_timeout(identity.genesis_hash, &gossip, now), "not handed to the engine again");
+        assert_eq!(msgs.gossip_dropped, 1);
+        // A native-topic copy re-wrapped with a zero changes hash has the same key.
+        let rewrapped = H2V4Envelope { identity, changes_hash: B256::ZERO, message: gossip.message.clone() };
+        assert_eq!(encode_envelope(&rewrapped).expect("encode"), bytes);
+    }
+
+    /// The reverse: a Timeout gossip delivered first, then the same bytes over
+    /// rpc. Answered `0` after the ruled order (the signature is still
+    /// checked), and not handed to the engine twice.
+    #[test]
+    fn a_gossip_delivery_then_rpc_is_answered_zero_and_not_redelivered() {
         let v = v13();
         let identity = chain94(&v);
         let engine = engine(identity);
@@ -586,21 +681,22 @@ mod tests {
         let envelope = decode_envelope(&bytes, identity).expect("decode");
         let now = Instant::now();
         let mut msgs = ConsensusMsgs::default();
-        // Seen on gossip first: an rpc copy still reaches the engine.
-        assert!(!msgs.gossip_timeout(identity.genesis_hash, &envelope, now), "first copy");
+        assert!(!msgs.gossip_timeout(identity.genesis_hash, &envelope, now), "first copy goes to the engine");
+        let mut verified = false;
+        let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), |e| {
+            verified = true;
+            verifier(&engine)(e)
+        });
+        assert!(verified, "BLS still runs in the ruled order");
+        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_TAKEN, true));
+        assert_eq!(msgs.rpc_redelivered, 1);
+        // A second rpc copy from another peer: the same.
         let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
-        assert_eq!(judged.code, RESULT_TAKEN);
-        assert!(judged.envelope.is_some(), "not skipped on the seen-cache");
-        // Delivered over rpc first: the gossip copy is dropped.
-        let mut msgs = ConsensusMsgs::default();
-        let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
-        assert!(judged.envelope.is_some());
-        assert!(msgs.seen(&envelope_id(identity.genesis_hash, &bytes), now));
-        assert!(msgs.gossip_timeout(identity.genesis_hash, &envelope, now), "gossip drops what rpc delivered");
-        assert_eq!(msgs.gossip_dropped, 1);
-        // A native-topic copy re-wrapped with a zero changes hash has the same key.
-        let rewrapped = H2V4Envelope { identity, changes_hash: B256::ZERO, message: envelope.message.clone() };
-        assert_eq!(encode_envelope(&rewrapped).expect("encode"), bytes);
+        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_TAKEN, true));
+        // A bad copy is still answered 1, delivered set or not.
+        let mut corrupt = ConsensusMsgs::default();
+        let judged = corrupt.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), |_| false);
+        assert_eq!(judged.code, RESULT_INVALID);
     }
 
     #[test]
@@ -941,7 +1037,7 @@ mod tests {
         let judged = msgs.receive(PeerId::random(), &bytes, Instant::now(), ctx(identity, &rpc_engine), verifier(&rpc_engine));
         assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_INVALID, true));
         assert_eq!(rpc_engine.locked_qc().view, 0, "nothing reached the rpc side's engine");
-        assert!(!msgs.seen(&envelope_id(identity.genesis_hash, &bytes), Instant::now()), "nor its seen-cache");
+        assert!(!msgs.delivered(&envelope_id(identity.genesis_hash, &bytes), Instant::now()), "nor its delivered set");
 
         assert_eq!(consensus_verdict_for(&envelope.message, 4, 0), GossipVerdict::Accept);
         let result = gossip_engine.process_event(ConsensusEvent::Message(wire_bridge::to_engine(&envelope, 4).expect("engine")));

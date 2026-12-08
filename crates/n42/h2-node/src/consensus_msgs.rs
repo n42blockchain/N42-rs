@@ -44,7 +44,9 @@ pub const PER_PEER_KEYS: usize = 16;
 /// Rate-limit entries held at most over all peers: a backstop no single peer
 /// can reach (it holds at most [`PER_PEER_KEYS`]).
 pub const RATE_LIMIT_CAP: usize = PER_PEER_KEYS * 64;
-
+/// Consecutive sends without an answer after which a peer is treated as not
+/// speaking the protocol until it reconnects (an observer, a stuck peer).
+pub const MAX_SEND_FAILURES: u32 = 3;
 /// Seen-cache entries held at most (oldest dropped first).
 pub const SEEN_CAP: usize = 8192;
 
@@ -104,6 +106,7 @@ pub struct ConsensusMsgs {
     /// Entries in `limits`, over every peer.
     entries: usize,
     pruned_at_view: u64,
+    send_failures: HashMap<PeerId, u32>,
     seen: HashMap<MessageId, Instant>,
     seen_order: VecDeque<(MessageId, Instant)>,
     unsupported: HashSet<PeerId>,
@@ -280,21 +283,43 @@ impl ConsensusMsgs {
         Judged { code: RESULT_TAKEN, envelope: Some(envelope) }
     }
 
-    /// A send's outcome: a peer that does not speak the protocol is
-    /// skipped until it reconnects; one that answered speaks it.
-    pub fn on_sent(&mut self, peer: PeerId, answered: bool, unsupported: bool) {
+    /// A send's outcome. A peer that does not speak the protocol, or that
+    /// left [`MAX_SEND_FAILURES`] sends in a row unanswered, is skipped until
+    /// it reconnects. Only an answer `0` marks a peer as taking it (which
+    /// turns off the `/n42/vote/1` fallback); `1` and `2` do not.
+    pub fn on_sent(&mut self, peer: PeerId, answer: Option<u8>, unsupported: bool) {
         if unsupported {
-            self.supported.remove(&peer);
-            self.unsupported.insert(peer);
-        } else if answered {
-            self.supported.insert(peer);
+            self.mark_unsupported(peer);
+            return;
         }
+        match answer {
+            Some(code) => {
+                self.send_failures.remove(&peer);
+                if code == RESULT_TAKEN {
+                    self.supported.insert(peer);
+                }
+            }
+            None => {
+                let failures = self.send_failures.entry(peer).or_default();
+                *failures += 1;
+                if *failures >= MAX_SEND_FAILURES {
+                    self.mark_unsupported(peer);
+                }
+            }
+        }
+    }
+
+    fn mark_unsupported(&mut self, peer: PeerId) {
+        self.supported.remove(&peer);
+        self.send_failures.remove(&peer);
+        self.unsupported.insert(peer);
     }
 
     /// Forgets what a disconnected peer was known to speak.
     pub fn forget_peer(&mut self, peer: &PeerId) {
         self.unsupported.remove(peer);
         self.supported.remove(peer);
+        self.send_failures.remove(peer);
     }
 
     /// The peers of `peers` a message goes to over the AM42 transport.
@@ -593,11 +618,42 @@ mod tests {
         let (a, b) = (PeerId::random(), PeerId::random());
         assert_eq!(msgs.rpc_peers(&[a, b]), vec![a, b]);
         assert_eq!(msgs.fallback_peers(&[a, b]), vec![a, b], "unknown peers keep the vote/1 fallback");
-        msgs.on_sent(a, false, true);
-        msgs.on_sent(b, true, false);
+        msgs.on_sent(a, None, true);
+        msgs.on_sent(b, Some(RESULT_TAKEN), false);
         assert_eq!(msgs.rpc_peers(&[a, b]), vec![b]);
         assert_eq!(msgs.fallback_peers(&[a, b]), vec![a]);
         msgs.forget_peer(&a);
         assert_eq!(msgs.rpc_peers(&[a, b]), vec![a, b]);
+    }
+
+    /// Review #1(b): only an answer 0 turns the vote/1 fallback off.
+    #[test]
+    fn answers_one_and_two_do_not_mark_a_peer_as_taking_it() {
+        let mut msgs = ConsensusMsgs::default();
+        let peer = PeerId::random();
+        msgs.on_sent(peer, Some(RESULT_INVALID), false);
+        msgs.on_sent(peer, Some(RESULT_RATE_LIMITED), false);
+        assert_eq!(msgs.fallback_peers(&[peer]), vec![peer]);
+        assert_eq!(msgs.rpc_peers(&[peer]), vec![peer], "still sent to");
+        msgs.on_sent(peer, Some(RESULT_TAKEN), false);
+        assert!(msgs.fallback_peers(&[peer]).is_empty());
+    }
+
+    /// Review #5: three sends in a row without an answer (an observer)
+    /// stop the re-sends until the peer reconnects; an answer resets it.
+    #[test]
+    fn three_unanswered_sends_in_a_row_skip_the_peer_until_it_reconnects() {
+        let mut msgs = ConsensusMsgs::default();
+        let peer = PeerId::random();
+        msgs.on_sent(peer, None, false);
+        msgs.on_sent(peer, None, false);
+        msgs.on_sent(peer, Some(RESULT_RATE_LIMITED), false);
+        msgs.on_sent(peer, None, false);
+        msgs.on_sent(peer, None, false);
+        assert_eq!(msgs.rpc_peers(&[peer]), vec![peer], "the answer reset the count");
+        msgs.on_sent(peer, None, false);
+        assert!(msgs.rpc_peers(&[peer]).is_empty());
+        msgs.forget_peer(&peer);
+        assert_eq!(msgs.rpc_peers(&[peer]), vec![peer]);
     }
 }

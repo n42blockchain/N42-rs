@@ -4354,7 +4354,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 {
                     debug!(target: "n42.h2.node", %peer, code, "consensus_msg refused");
                 }
-                self.consensus_msgs.on_sent(peer, result.is_ok(), unsupported);
+                self.consensus_msgs.on_sent(peer, result.ok(), unsupported);
             }
             TransportEvent::ViewCertFetched { peer, view, reply } => {
                 // The engine's outputs (ViewChanged, sync) are drained by the

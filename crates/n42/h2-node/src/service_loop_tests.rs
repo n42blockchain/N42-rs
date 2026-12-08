@@ -1738,7 +1738,7 @@ async fn a_restarted_member_gets_its_tc_within_one_base_eff_from_three_re_sender
     for (rig, timeout) in rigs[..3].iter_mut().zip(&timeouts) {
         let envelope = wire_bridge::to_wire(timeout, rig.svc.identity, B256::ZERO).expect("wire");
         assert!(rig.svc.transport.publish(&envelope).expect_err("held").is_already_published());
-        rig.svc.consensus_msgs.on_sent(joiner_id, true, false);
+        rig.svc.consensus_msgs.on_sent(joiner_id, Some(0), false);
     }
     let base_eff = rigs[3].svc.engine.pacemaker().timeout_duration(0);
     let start = std::time::Instant::now();

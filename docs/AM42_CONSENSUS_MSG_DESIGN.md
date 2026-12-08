@@ -154,7 +154,8 @@ Where the code had to pick, it picked the conservative reading:
   reaches the engine, which answers it with this node's own Timeout. A restarted joiner still takes Timeouts far
   above its own view.
 - Sender: only an answer `0` marks a peer as taking the protocol (turning off its `/n42/vote/1` fallback); `1` and
-  `2` do not. Three sends in a row without an answer (an observer, a stuck peer) skip the peer until it reconnects.
+  `2` do not. Three sends in a row without an answer (an observer, a stuck peer) skip the peer until it reconnects or
+  4 x `base_eff` has passed, so a receiver that stalled while catching up is tried again.
 - The engine still re-checks the signature of a Timeout the rpc path verified (one more pairing per accepted
   request, bounded by the rate limit). Skipping it needs a verified entry point into the engine's message path;
   left for later.

@@ -4355,7 +4355,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 {
                     debug!(target: "n42.h2.node", %peer, code, "consensus_msg refused");
                 }
-                self.consensus_msgs.on_sent(peer, result.ok(), unsupported);
+                // A peer left unanswered is tried again after 4 x base_eff.
+                let retry_after = self.engine.pacemaker().timeout_duration(0) * 4;
+                self.consensus_msgs.on_sent(peer, result.ok(), unsupported, std::time::Instant::now(), retry_after);
             }
             TransportEvent::ViewCertFetched { peer, view, reply } => {
                 // The engine's outputs (ViewChanged, sync) are drained by the
@@ -6259,7 +6261,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let Ok(bytes) = n42_h2_wire::h2_v4::encode_envelope(envelope) else {
             return;
         };
-        let targets = self.consensus_msgs.rpc_peers(peers);
+        let targets = self.consensus_msgs.rpc_peers(peers, std::time::Instant::now());
         debug!(target: "n42.h2.node", peers = targets.len(), "consensus_msg send");
         for peer in targets {
             self.consensus_msgs.sent += 1;

@@ -140,19 +140,19 @@ Where the code had to pick, it picked the conservative reading:
   engine refuses the Timeout but still raises the lock to its HighQC (AM38 item 1). So the rpc path does not apply
   that lock raise from a bad-signature Timeout; this costs liveness only, never safety. Tests:
   `a_bad_signature_timeout_is_refused_on_rpc_and_raises_the_lock_on_gossip`,
-  `a_stale_view_timeout_is_taken_unread_on_rpc_and_reaches_the_engine_on_gossip`.
+  `a_stale_view_timeout_reaches_the_engine_on_both_paths`.
 - Rate limit per transport peer: at most `PER_PEER_KEYS` (16) live keys per window, nothing live evicted, so one
   peer's junk costs at most 16 decodes and BLS checks per window and never refuses another peer. When a peer
   disconnects its entries are dropped, so the table never holds more than connected peers x 16. A reconnect
   therefore resets that peer's budget; its BLS rate is then bounded by the connection-setup rate, since each
   reconnect pays a Noise handshake. The global cap is only a backstop, derived from the transport's limits:
   16 x (max inbound + the fleet it dials) x 2 for churn, as gov5 sizes it.
-- Lower bound, no upper bound: a message (other than Decide and NewView) below this node's latest commit view, as
-  read from the header, is answered `0` before the rate limit, without decode or verify, and costs no budget. It
-  does not starve the item-6 answer: that answer is the answering member's latest Timeout; one below the asking
-  member's commit view carries nothing the asker can use (its QC is below the asker's commit), and the stale-message
-  equivocation evidence (AM34 item 6) still arrives by gossip. A restarted joiner still takes Timeouts far above
-  its own view.
+- No view bound either way (re-review, 2026-12-08; the earlier lower-bound shortcut is removed). A stale message
+  goes through the ruled order like any other: rate limit by peer, decode, AM36, BLS verify, seen-cache fill,
+  engine. Its BLS cost is bounded by the per-peer budget. This keeps parity (malformed bytes at a stale header
+  view are answered `1`, as gossip rejects them) and keeps the item-6 trigger: a member's stale Timeout over rpc
+  reaches the engine, which answers it with this node's own Timeout. A restarted joiner still takes Timeouts far
+  above its own view.
 - Sender: only an answer `0` marks a peer as taking the protocol (turning off its `/n42/vote/1` fallback); `1` and
   `2` do not. Three sends in a row without an answer (an observer, a stuck peer) skip the peer until it reconnects.
 - The engine still re-checks the signature of a Timeout the rpc path verified (one more pairing per accepted

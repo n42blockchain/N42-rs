@@ -13,11 +13,11 @@
 //!   before decoding, so a request that fails decode or the signature check
 //!   still consumes the peer's budget. Each peer holds at most
 //!   [`PER_PEER_KEYS`] live keys (a full peer is answered `2`, others are
-//!   not affected). A backstop over all peers is sized from the transport's
+//!   not affected). There is no view bound either way: a stale message goes
+//!   through the same order (its AM36 Ignore still reaches the engine, which
+//!   answers a member's stale Timeout, AM42 item 6). A backstop over all peers is sized from the transport's
 //!   connection limits ([`ConsensusMsgs::with_peer_limit`]), so the peers
 //!   one node can be connected to cannot fill it. A
-//!   message below the latest commit view (AM36's Ignore) is answered `0`
-//!   before the rate limit, without decode or verify.
 //! - The rpc path does not skip on the seen-cache: a byte-identical repeat
 //!   goes on to the engine, where a duplicate Timeout is a no-op. It fills
 //!   the cache, and gossip drops a Timeout the rpc path delivered.
@@ -274,17 +274,6 @@ impl ConsensusMsgs {
         let Some((kind, view)) = peek_kind_and_view(bytes) else {
             return Judged::answer(RESULT_INVALID);
         };
-        // A lower bound, no upper one (a restarted joiner must take Timeouts
-        // far above its view): a message AM36 would ignore as below the
-        // latest commit QC is answered `0` without decode or verify, and
-        // costs no budget. (Decide and NewView are never stale.)
-        if let Some(commit_view) = ctx.commit_view
-            && view < commit_view
-            && kind != H2MessageKind::Decide as u8
-            && kind != H2MessageKind::NewView as u8
-        {
-            return Judged::answer(RESULT_TAKEN);
-        }
         if !self.admit(peer, (kind, view), now, ctx.window) {
             return Judged::answer(RESULT_RATE_LIMITED);
         }
@@ -692,21 +681,26 @@ mod tests {
         assert_eq!(judged.code, RESULT_TAKEN);
     }
 
-    /// A message below the latest commit view is answered 0 before the rate
-    /// limit: no decode, no budget.
+    /// Re-review #2: malformed bytes whose header names a view below the
+    /// commit view are decoded like any other and answered 1, the verdict
+    /// gossip gives the same payload.
     #[test]
-    fn a_message_below_the_commit_view_is_taken_without_decode() {
+    fn malformed_bytes_at_a_stale_header_view_are_answered_one_on_both_paths() {
         let v = v13();
         let identity = chain94(&v);
         let engine = engine(identity);
-        let bytes = hex_bytes(&v["messages"]["timeout_corrupted_signature"]["envelope"]);
+        let mut bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
         let view = v["messages"]["timeout"]["view"].as_u64().expect("view");
+        bytes.push(0); // a trailing byte: the declared wire length no longer matches
+        let mut stale = ctx(identity, &engine);
+        stale.commit_view = Some(view + 1);
         let mut msgs = ConsensusMsgs::default();
-        let mut above = ctx(identity, &engine);
-        above.commit_view = Some(view + 1);
-        let judged = msgs.receive(PeerId::random(), &bytes, Instant::now(), above, |_| panic!("not verified"));
-        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_TAKEN, true));
-        assert_eq!((msgs.decoded, msgs.rate_limit_entries()), (0, 0));
+        let judged = msgs.receive(PeerId::random(), &bytes, Instant::now(), stale, |_| panic!("not verified"));
+        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_INVALID, true));
+        assert_eq!(msgs.decoded, 1);
+        // Gossip decompresses, then runs the same envelope decoder.
+        let err = decode_envelope(&bytes, identity).expect_err("malformed");
+        assert!(matches!(envelope_error_verdict(&err), GossipVerdict::Reject(_)));
     }
 
     #[test]
@@ -813,12 +807,11 @@ mod tests {
         assert_eq!(gossip_engine.locked_qc().view, view, "and adopts its QC");
     }
 
-    /// Review #2: a Timeout below the latest commit view. The rpc path
-    /// answers 0 without decoding it (the lower bound); gossip's validator
-    /// ignores it (not forwarded) but still hands it to the engine (AM34
-    /// item 6), which takes its QC.
+    /// Review #2: a Timeout below the latest commit view. Both paths give
+    /// AM36's Ignore and hand it to the engine (AM34 item 6), which takes its
+    /// QC; the rpc path checks its signature first.
     #[test]
-    fn a_stale_view_timeout_is_taken_unread_on_rpc_and_reaches_the_engine_on_gossip() {
+    fn a_stale_view_timeout_reaches_the_engine_on_both_paths() {
         let identity = chain94(&v13());
         let rpc_engine = engine(identity);
         let mut gossip_engine = engine(identity);
@@ -829,9 +822,9 @@ mod tests {
         let mut stale = ctx(identity, &rpc_engine);
         stale.commit_view = Some(commit_view);
         let mut msgs = ConsensusMsgs::default();
-        let judged = msgs.receive(PeerId::random(), &bytes, Instant::now(), stale, |_| panic!("not verified"));
-        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_TAKEN, true));
-        assert_eq!(msgs.decoded, 0);
+        let judged = msgs.receive(PeerId::random(), &bytes, Instant::now(), stale, verifier(&rpc_engine));
+        assert_eq!((judged.code, judged.envelope.is_some()), (RESULT_TAKEN, true), "handed to the engine");
+        assert_eq!(msgs.decoded, 1);
 
         assert!(matches!(consensus_verdict_for(&envelope.message, 4, commit_view), GossipVerdict::Ignore(_)));
         let result = gossip_engine.process_event(ConsensusEvent::Message(wire_bridge::to_engine(&envelope, 4).expect("engine")));

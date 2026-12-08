@@ -2005,3 +2005,49 @@ async fn consensus_msg_carries_re_sends_announces_and_item6_answers_only() {
     let vote = ConsensusMessage::Vote(Vote { view: 9, block_hash: B256::ZERO, voter: 0, signature: sig.clone() });
     assert_eq!(svc.consensus_msg_targets(&vote, DuplicateTimeout::AllPeers), None, "a vote");
 }
+
+/// Re-review #3: a member's stale Timeout that arrives over
+/// `/rpc/consensus_msg/1` goes through the ruled order to the engine like
+/// any other, and the engine answers it (AM42 item 6) with this node's own
+/// Timeout, addressed to that member.
+#[tokio::test]
+async fn a_stale_timeout_over_consensus_msg_reaches_the_engine_and_is_answered() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    let mut rig = node(4, 0, None).await;
+    let keys = rig.keys.clone();
+    let svc = &mut rig.svc;
+    let profile = svc.engine.signing_profile();
+    let timeout = |sender: usize, view: u64| {
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: sender as u32,
+            signature: profile.sign(&keys[sender], &profile.timeout_message(view)),
+        })
+    };
+    // This node times out its view and leaves it on a TC with members 1, 2.
+    let mut events = Vec::new();
+    svc.engine.on_timeout().expect("times out");
+    within(svc.drain_outputs(&mut events)).await.expect("drains");
+    let own_view = svc.engine.current_view();
+    for sender in [1, 2] {
+        let _ = svc.engine.process_event(ConsensusEvent::Message(timeout(sender, own_view)));
+        within(svc.drain_outputs(&mut events)).await.expect("drains");
+    }
+    assert!(svc.engine.current_view() > own_view, "the TC moved the view");
+    // Member 3, behind, sends its Timeout of an earlier view over rpc.
+    let stale_view = own_view.checked_sub(1).expect("a view below");
+    let envelope = wire_bridge::to_wire(&timeout(3, stale_view), svc.identity, B256::ZERO).expect("wire");
+    let bytes = n42_h2_wire::h2_v4::encode_envelope(&envelope).expect("encode");
+    let judged = svc.receive_consensus_msg(PeerId::random(), &bytes, std::time::Instant::now());
+    assert_eq!(judged.code, n42_h2_net::consensus_msg::RESULT_TAKEN);
+    let envelope = judged.envelope.expect("handed to the engine");
+    let queued = svc.outbox.len();
+    svc.accept_envelope(&envelope);
+    within(svc.drain_outputs(&mut events)).await.expect("drains");
+    let answer = svc.outbox[queued..].iter().find_map(|message| match message {
+        ConsensusMessage::Timeout(t) if t.sender == 0 => Some(t.view),
+        _ => None,
+    });
+    assert_eq!(answer, Some(own_view), "item 6: answered with this node's own Timeout");
+}

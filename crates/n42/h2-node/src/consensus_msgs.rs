@@ -339,9 +339,7 @@ impl ConsensusMsgs {
         genesis_hash: alloy_primitives::B256,
         now: Instant,
     ) -> Judged {
-        let judged = if !signature_valid {
-            Judged::answer(RESULT_INVALID)
-        } else {
+        let judged = if signature_valid {
             let fresh = encode_envelope(&envelope)
                 .map(|bytes| self.note_delivered(envelope_id(genesis_hash, &bytes), now))
                 .unwrap_or(true);
@@ -351,6 +349,8 @@ impl ConsensusMsgs {
                 self.rpc_redelivered += 1;
                 Judged::answer(RESULT_TAKEN)
             }
+        } else {
+            Judged::answer(RESULT_INVALID)
         };
         self.count(judged.code);
         judged

@@ -53,6 +53,10 @@ pub const PER_PEER_KEYS: usize = 16;
 /// Consecutive sends without an answer after which a peer is treated as not
 /// speaking the protocol until it reconnects (an observer, a stuck peer).
 pub const MAX_SEND_FAILURES: u32 = 3;
+/// BLS checks of the rpc path in flight at once on the blocking pool
+/// (shared with the body fills a follower's vote waits on); a request that
+/// finds none free is answered `2`, its budget entry kept.
+pub const MAX_BLS_IN_FLIGHT: usize = 32;
 /// Delivered-to-engine entries held at most (oldest dropped first).
 pub const DELIVERED_CAP: usize = 8192;
 
@@ -363,6 +367,13 @@ impl ConsensusMsgs {
         };
         self.count(judged.code);
         judged
+    }
+
+    /// A request that passed decode and AM36 but found no BLS check slot
+    /// free: answered `2`, counted, its rate-limit entry kept.
+    pub fn busy(&mut self) -> u8 {
+        self.count(RESULT_RATE_LIMITED);
+        RESULT_RATE_LIMITED
     }
 
     fn count(&mut self, code: u8) {

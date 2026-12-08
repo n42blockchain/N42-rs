@@ -509,6 +509,9 @@ pub struct H2Service<E> {
         tokio::sync::mpsc::Sender<VerifiedConsensusMsg>,
         tokio::sync::mpsc::Receiver<VerifiedConsensusMsg>,
     ),
+    /// AM42 receiver: BLS checks in flight on the blocking pool, at most
+    /// [`crate::consensus_msgs::MAX_BLS_IN_FLIGHT`].
+    consensus_msg_bls: std::sync::Arc<tokio::sync::Semaphore>,
     /// Bodies a proposal named that this node has not seen, with when it
     /// first missed them: the request to peers goes out only after
     /// `body_grace`, because the leader's direct push is normally 30-40 ms
@@ -1612,6 +1615,16 @@ const SERVED_REPLY_CAPACITY: usize = 8;
 /// a worker waits for room.
 const CONSENSUS_MSG_VERIFIED_CAPACITY: usize = 64;
 
+/// An AM42 request after the loop's steps.
+enum PreparedConsensusMsg {
+    /// Answer now.
+    Answer(u8),
+    /// No signature to check (not a Timeout of a set member): refused.
+    Refused(Box<H2V4Envelope>),
+    /// Check on the blocking pool, holding a BLS slot.
+    Check(Box<H2V4Envelope>, n42_h2_consensus::protocol::TimeoutSignatureCheck, tokio::sync::OwnedSemaphorePermit),
+}
+
 /// One AM42 request back from its BLS check.
 struct VerifiedConsensusMsg {
     peer: PeerId,
@@ -2277,6 +2290,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             loop_spend: LoopSpend::default(),
             served_txns: tokio::sync::mpsc::channel(SERVED_REPLY_CAPACITY),
             consensus_msg_verified: tokio::sync::mpsc::channel(CONSENSUS_MSG_VERIFIED_CAPACITY),
+            consensus_msg_bls: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::consensus_msgs::MAX_BLS_IN_FLIGHT,
+            )),
             body_wait: std::collections::HashMap::new(),
             body_grace: body_request_grace(),
             direct_push: false,
@@ -4433,25 +4449,46 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// blocking pool, never on this loop; its result comes back through
     /// `consensus_msg_verified` to [`Self::finish_consensus_msg`].
     fn start_consensus_msg(&mut self, peer: PeerId, bytes: &[u8], channel: n42_h2_net::ConsensusMsgChannel) {
-        let ctx = self.consensus_msg_context();
-        let envelope = match self.consensus_msgs.admit_and_decode(peer, bytes, std::time::Instant::now(), ctx) {
-            crate::consensus_msgs::Admitted::Answer(code) => {
+        match self.prepare_consensus_msg(peer, bytes, std::time::Instant::now()) {
+            PreparedConsensusMsg::Answer(code) => {
                 debug!(target: "n42.h2.node", %peer, code, "consensus_msg request");
                 self.transport.respond_consensus_msg(channel, code);
-                return;
             }
-            crate::consensus_msgs::Admitted::Verify(envelope) => *envelope,
+            PreparedConsensusMsg::Refused(envelope) => {
+                self.finish_consensus_msg(VerifiedConsensusMsg { peer, channel, envelope: *envelope, valid: false });
+            }
+            PreparedConsensusMsg::Check(envelope, check, permit) => {
+                let back = self.consensus_msg_verified.0.clone();
+                tokio::task::spawn_blocking(move || {
+                    let valid = check.verify();
+                    // The slot is free once the check is done.
+                    drop(permit);
+                    // A closed channel (shutdown) just ends it.
+                    let _ = back.blocking_send(VerifiedConsensusMsg { peer, channel, envelope: *envelope, valid });
+                });
+            }
+        }
+    }
+
+    /// Everything of [`Self::start_consensus_msg`] before the spawn: the
+    /// ruled steps on the loop, the signature-check inputs, and a BLS slot
+    /// (none free: answered `2`, the budget entry kept, nothing spawned).
+    fn prepare_consensus_msg(&mut self, peer: PeerId, bytes: &[u8], now: std::time::Instant) -> PreparedConsensusMsg {
+        let ctx = self.consensus_msg_context();
+        let envelope = match self.consensus_msgs.admit_and_decode(peer, bytes, now, ctx) {
+            crate::consensus_msgs::Admitted::Answer(code) => return PreparedConsensusMsg::Answer(code),
+            crate::consensus_msgs::Admitted::Verify(envelope) => envelope,
         };
         let Some(check) = self.consensus_msg_signature_check(&envelope) else {
-            self.finish_consensus_msg(VerifiedConsensusMsg { peer, channel, envelope, valid: false });
-            return;
+            return PreparedConsensusMsg::Refused(envelope);
         };
-        let back = self.consensus_msg_verified.0.clone();
-        tokio::task::spawn_blocking(move || {
-            let valid = check.verify();
-            // A closed channel (shutdown) just ends it.
-            let _ = back.blocking_send(VerifiedConsensusMsg { peer, channel, envelope, valid });
-        });
+        match self.consensus_msg_bls.clone().try_acquire_owned() {
+            Ok(permit) => PreparedConsensusMsg::Check(envelope, check, permit),
+            Err(_) => {
+                debug!(target: "n42.h2.node", %peer, "consensus_msg: every BLS check slot busy; answered 2");
+                PreparedConsensusMsg::Answer(self.consensus_msgs.busy())
+            }
+        }
     }
 
     /// AM42 transport receiver, second half on the loop: the delivered set,

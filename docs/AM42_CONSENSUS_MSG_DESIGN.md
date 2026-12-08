@@ -143,10 +143,13 @@ Where the code had to pick, it picked the conservative reading:
   `a_stale_view_timeout_reaches_the_engine_on_both_paths`.
 - Rate limit per transport peer: at most `PER_PEER_KEYS` (16) live keys per window, nothing live evicted, so one
   peer's junk costs at most 16 decodes and BLS checks per window and never refuses another peer. When a peer
-  disconnects its entries are dropped, so the table never holds more than connected peers x 16. A reconnect
-  therefore resets that peer's budget; its BLS rate is then bounded by the connection-setup rate, since each
-  reconnect pays a Noise handshake. The global cap is only a backstop, derived from the transport's limits:
-  16 x (max inbound + the fleet it dials) x 2 for churn, as gov5 sizes it.
+  disconnects its entries are kept until they expire, marked as a departed peer's, so a reconnect under the same
+  peer id inherits its spent budget: a handshake costs this node under 1 ms, while a reset budget would buy 16 BLS
+  checks (third review pass, 2026-12-08; this replaces dropping the entries on disconnect). The global cap is a
+  backstop derived from the transport's limits: 16 x (max inbound + the fleet it dials) x 2 for churn, as gov5
+  sizes it. When it is full, expired entries go first, then departed peers' entries, oldest departure first; a
+  connected peer's entries are never evicted, so throwaway ids that connect, spend and leave cannot refuse a
+  connected member.
 - No view bound either way (re-review, 2026-12-08; the earlier lower-bound shortcut is removed). A stale message
   goes through the ruled order like any other: rate limit by peer, decode, AM36, BLS verify, seen-cache fill,
   engine. Its BLS cost is bounded by the per-peer budget. This keeps parity (malformed bytes at a stale header

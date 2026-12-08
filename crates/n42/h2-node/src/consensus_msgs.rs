@@ -108,6 +108,10 @@ pub struct ConsensusMsgs {
     limits: HashMap<PeerId, HashMap<(u8, u64), Instant>>,
     /// Entries in `limits`, over every peer.
     entries: usize,
+    /// Peers that disconnected while holding entries, and when: their
+    /// entries stay until they expire (a reconnect inherits the spent
+    /// budget) and are the first evicted when the backstop is full.
+    departed: HashMap<PeerId, Instant>,
     pruned_at_view: u64,
     send_failures: HashMap<PeerId, u32>,
     seen: HashMap<MessageId, Instant>,
@@ -140,12 +144,13 @@ impl ConsensusMsgs {
     /// ([`n42_h2_net::H2V4Transport::max_connected_peers`]).
     pub fn with_peer_limit(max_peers: usize) -> Self {
         Self {
-            // A 2x margin for churn, as gov5 sizes it: the entries of a peer
-            // that disconnects are dropped (`forget_peer`), so the live table
-            // stays at connected peers x PER_PEER_KEYS.
+            // A 2x margin for churn, as gov5 sizes it: a departed peer's
+            // entries are evicted first when it is full, so connected peers
+            // always fit.
             rate_limit_cap: PER_PEER_KEYS.saturating_mul(max_peers.max(1)).saturating_mul(2),
             limits: HashMap::new(),
             entries: 0,
+            departed: HashMap::new(),
             pruned_at_view: 0,
             send_failures: HashMap::new(),
             seen: HashMap::new(),
@@ -182,8 +187,12 @@ impl ConsensusMsgs {
         if now_held >= PER_PEER_KEYS {
             return false;
         }
+        // A request means the peer is connected again: its entries are its
+        // own budget, never evicted.
+        self.departed.remove(&peer);
         if self.entries >= self.rate_limit_cap {
             self.prune(now, window);
+            self.evict_departed();
             if self.entries >= self.rate_limit_cap {
                 return false;
             }
@@ -200,6 +209,28 @@ impl ConsensusMsgs {
         }
         self.limits.retain(|_, keys| !keys.is_empty());
         self.entries = self.limits.values().map(HashMap::len).sum();
+        let limits = &self.limits;
+        self.departed.retain(|peer, _| limits.contains_key(peer));
+    }
+
+    /// Under pressure, after expired entries: departed peers' entries,
+    /// oldest departure first, until one entry fits. A connected peer's
+    /// entries are never evicted.
+    fn evict_departed(&mut self) {
+        if self.entries < self.rate_limit_cap {
+            return;
+        }
+        let mut order: Vec<(Instant, PeerId)> = self.departed.iter().map(|(peer, at)| (*at, *peer)).collect();
+        order.sort_unstable_by_key(|(at, _)| *at);
+        for (_, peer) in order {
+            if self.entries < self.rate_limit_cap {
+                break;
+            }
+            self.departed.remove(&peer);
+            if let Some(keys) = self.limits.remove(&peer) {
+                self.entries -= keys.len();
+            }
+        }
     }
 
     /// Rate-limit entries held.
@@ -348,12 +379,19 @@ impl ConsensusMsgs {
         self.unsupported.insert(peer, until);
     }
 
-    /// Forgets a disconnected peer: what it was known to speak and its
-    /// rate-limit entries (a reconnect resets its budget; each one pays a
-    /// Noise handshake, which bounds the rate).
+    /// Forgets what a disconnected peer was known to speak. Its rate-limit
+    /// entries stay until they expire, marked as a departed peer's, so a
+    /// reconnect under the same id inherits the spent budget (a handshake
+    /// is cheap, 16 BLS checks are not); under pressure they are evicted
+    /// first.
     pub fn forget_peer(&mut self, peer: &PeerId) {
-        if let Some(keys) = self.limits.remove(peer) {
-            self.entries -= keys.len();
+        self.forget_peer_at(peer, Instant::now());
+    }
+
+    /// [`Self::forget_peer`] at `now`.
+    pub fn forget_peer_at(&mut self, peer: &PeerId, now: Instant) {
+        if self.limits.contains_key(peer) {
+            self.departed.insert(*peer, now);
         }
         self.unsupported.remove(peer);
         self.supported.remove(peer);
@@ -632,12 +670,11 @@ mod tests {
             for view in 0..PER_PEER_KEYS as u64 {
                 assert!(msgs.admit(peer, (5, view), now, window));
             }
-            msgs.forget_peer(&peer);
-            assert_eq!(msgs.rate_limit_entries(), usize::from(round > 0), "only the honest peer's entry is left");
+            msgs.forget_peer_at(&peer, now);
             let judged = msgs.receive(honest, &bytes, now, ctx(identity, &engine), verifier(&engine));
             let want = if round == 0 { RESULT_TAKEN } else { RESULT_RATE_LIMITED };
             assert_eq!(judged.code, want, "round {round}: only the honest peer's own repeat is limited");
-            assert!(msgs.rate_limit_entries() <= 1);
+            assert!(msgs.rate_limit_entries() <= msgs.rate_limit_cap());
         }
         // Another honest member's re-send is taken.
         let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));

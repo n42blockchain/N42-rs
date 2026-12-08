@@ -109,3 +109,26 @@ Adopted by the coordinator and ruled by n42-52 on 2026-12-08. The sections above
 4. (n42-52) The receiver order is fixed: rate limit by peer id, decode, BLS verify, seen-cache fill, engine. A
    request that fails decode or the signature check still consumes the peer's budget. V13 carries a case for it.
 5. (n42-52) One peer id carries one validator's messages (no relay); a sentry layout is out of scope for v1.
+
+## Implementation notes (n42-rs, 2026-12-08)
+
+Where the code had to pick, it picked the conservative reading:
+
+- The request body is the uncompressed v4 envelope (`h2_v4::encode_envelope`), the bytes the consensus topic
+  carries before its raw-snappy block; the status framing compresses it once. The bound is the v4 decoder's
+  (`h2_v4::MAX_ENVELOPE_LEN`, header plus 8 KiB, within G5), checked on the declared length.
+- The rate-limit key's kind and view are read from fixed offsets (the kind byte after the 83-byte header, the
+  view at the start of every H2 payload). Bytes too short to name them are answered `1` and leave no entry.
+- An envelope of another chain's identity is answered `0` and dropped, as gossip ignores it (AM36 item 11).
+- Only a Timeout reaches the engine: the sender carries nothing else, and the rpc path verifies only a Timeout's
+  own signature (the engine still checks its HighQC and HighTC, which authenticate themselves). Any other kind
+  that passes AM36 is answered `0` and dropped, with no state change.
+- The seen-cache key is gov5's message id over the v4 topic name and the uncompressed envelope; a native-topic
+  copy is re-wrapped with a zero changes hash, so both paths agree. The gossip side fills it for Timeouts only.
+- The window is `pacemaker.timeout_duration(0) / 2`: the live interval the re-sends are paced by.
+- Sender: a re-send is this node's own Timeout for the view of its previous one. A Timeout that was queued while
+  the mesh was not ready counts as one when it is flushed and also goes over rpc (harmless, rate-limited).
+  The `/n42/vote/1` fallback for a gossip duplicate now goes only to peers not yet known to answer
+  `consensus_msg`. Like that fallback, the sender is not gated on Profile 1.
+- V13 signs chain 94's H2-v4 domain with vector V1's test key 1. The standard library has no pairing, so the two
+  signatures are constants in the generator; the Rust test re-signs both and refuses the file if either differs.

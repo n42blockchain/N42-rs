@@ -104,3 +104,60 @@ fn the_next_block_vector_decodes_to_gov5s_hash_and_roots() {
         assert_eq!(*amount, want["amount"].as_str().expect("amount").parse::<U256>().expect("amount"));
     }
 }
+
+/// SHA-256 of vector v2 (gov5 test/cp1-next-block-import-vector @ 072b74c6):
+/// a real Profile-1 chain with H2-v4 headers.
+const VECTOR_V2_SHA256: &str = "47c12fbc8a5e0def952447d68130ae34a5853ad8225b536fdaf79facbe8a9aa7";
+
+fn hex_field(v: &Value, key: &str) -> Vec<u8> {
+    hex::decode(v[key].as_str().unwrap_or_else(|| panic!("{key}"))).expect("hex")
+}
+
+/// v2 under the full Profile-1 decode: header checks, body shape, tx and
+/// rewards roots. Its header equals `next-header.rlp`, it names P as parent,
+/// and block P+2 carries P+1's execution result (deferred depth 1).
+#[test]
+fn vector_v2_decodes_under_profile1() {
+    n42_h2_consensus::set_profile1_body_rules(true);
+    let raw = include_bytes!("testdata/cp1_next_block_vector_v2.json");
+    assert_eq!(hex::encode(Sha256::digest(raw)), VECTOR_V2_SHA256, "vector v2 bytes");
+    let v: Value = serde_json::from_slice(raw).expect("json");
+
+    let file = hex_field(&v, "next_block_file_hex");
+    assert_eq!(hex::encode(Sha256::digest(&file)), v["next_block_file_sha256"].as_str().expect("sha"));
+    assert_eq!(file, hex_field(&v["bundle_files_hex"], "next-block.rlp"), "the bundle's file");
+    let block = decode_block_rlp(&file, HeaderProfile::Gov5H2).expect("profile-1 decode");
+
+    assert_eq!(block.block_hash, b256(&v["block_hash"]), "block hash");
+    assert_eq!(block.header.transactions_root, b256(&v["tx_root"]));
+    assert_eq!(calculate_transaction_root(&block.transactions), b256(&v["tx_root"]), "recomputed tx root");
+    assert_eq!(block.header.withdrawals_root, Some(b256(&v["rewards_root"])));
+    assert_eq!(
+        n42_h2_consensus::gov5_rewards_root(block.rewards.iter().copied()),
+        b256(&v["rewards_root"]),
+        "recomputed rewards root"
+    );
+    assert_eq!(block.header.parent_hash, b256(&v["header_p_hash"]), "parent is P");
+    assert_eq!(block.header.number, v["pivot_number"].as_u64().expect("P") + 1);
+    assert_eq!(block.header.ommers_hash, B256::ZERO);
+
+    let mut header_rlp = Vec::new();
+    alloy_rlp::Encodable::encode(&block.header, &mut header_rlp);
+    assert_eq!(header_rlp, hex_field(&v, "header_p1_rlp"), "header = next-header.rlp");
+    assert_eq!(header_rlp, hex_field(&v["bundle_files_hex"], "next-header.rlp"));
+    assert_eq!(n42_h2_consensus::header_profile::HeaderExtra::decode(&block.header.extra_data).ok().map(|e| e.view), v["header_p1_extra"]["view"].as_u64(), "view, little-endian");
+
+    let txs = v["txs"].as_array().expect("txs");
+    assert_eq!(block.transactions.len(), txs.len());
+    for (tx, want) in block.transactions.iter().zip(txs) {
+        assert_eq!(*tx.tx_hash(), b256(&want["hash"]), "tx hash");
+    }
+
+    let p2 = decode_block_rlp(&hex_field(&v, "block_p2_rlp"), HeaderProfile::Gov5H2).expect("P+2 decode");
+    assert_eq!(p2.block_hash, b256(&v["header_p2_hash"]));
+    assert_eq!(p2.header.parent_hash, block.block_hash, "P+2 builds on P+1");
+    let want = &v["expected_p1_execution"];
+    assert_eq!(p2.header.state_root, b256(&want["state_root"]), "P+2 carries P+1's state root");
+    assert_eq!(p2.header.receipts_root, b256(&want["receipts_root"]), "and its receipts root");
+    assert_eq!(p2.header.gas_used, want["gas_used"].as_u64().expect("gas"), "and its gas used");
+}

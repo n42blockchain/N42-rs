@@ -164,7 +164,7 @@ impl ConsensusMsgs {
     }
 
     /// Rate-limit entries held.
-    pub fn rate_limit_entries(&self) -> usize {
+    pub const fn rate_limit_entries(&self) -> usize {
         self.entries
     }
 

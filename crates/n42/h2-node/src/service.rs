@@ -817,6 +817,12 @@ pub struct H2Service<E> {
     /// AM42 transport (`/rpc/consensus_msg/1`): rate limit, the seen-cache
     /// shared with gossip, and which peers speak it.
     consensus_msgs: crate::consensus_msgs::ConsensusMsgs,
+    /// The view of this node's last own Timeout published to every peer:
+    /// another one for the same view is an AM42 item-2 re-send.
+    last_own_timeout_view: Option<u64>,
+    /// The view of an AM42 item-1 entry announce whose Timeout has not gone
+    /// out yet.
+    announce_timeout_view: Option<u64>,
 }
 
 /// How long a leader whose builder declined waits before asking it again.
@@ -2251,6 +2257,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             view_reports: crate::view_reports::ViewReports::default(),
             view_certs: crate::view_certs::ViewCerts::default(),
             consensus_msgs: crate::consensus_msgs::ConsensusMsgs::default(),
+            last_own_timeout_view: None,
+            announce_timeout_view: None,
             first_on_output_view: None,
             last_proposal_sent_at: None,
             build_start_counts: [0; 4],
@@ -6143,6 +6151,21 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         self.attach_high_tc(&mut envelope);
 
+        // AM42 transport: a re-send, an entry announce or an item-6 answer
+        // also goes straight to the peers, gossip duplicate or not.
+        let rpc_peers = match self.consensus_msg_targets(&message, duplicate_timeout) {
+            Some(target) => {
+                let peers = duplicate_timeout_peers(
+                    target,
+                    |index| self.direct_votes.peer_of(index),
+                    self.transport.connected_peer_ids(),
+                );
+                self.send_consensus_msg(&envelope, &peers);
+                Some(peers)
+            }
+            None => None,
+        };
+
         let result = if self.native_wire {
             // What a Go member does: consensus on the native topic, and the
             // Decide proof additionally on the chain-bound v4 topic, where
@@ -6170,6 +6193,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                         |index| self.direct_votes.peer_of(index),
                         self.transport.connected_peer_ids(),
                     );
+                    // A peer that took it over the AM42 transport needs no
+                    // second copy; the others (older n42-rs pins) keep the
+                    // vote-protocol fallback during the roll-out.
+                    let peers = match &rpc_peers {
+                        Some(_) => self.consensus_msgs.fallback_peers(&peers),
+                        None => peers,
+                    };
                     debug!(target: "n42.h2.node", view, peers = peers.len(),
                            "duplicate timeout gossip; retransmitting directly");
                     // Bind RPC retries to the full chain identity even when
@@ -6189,6 +6219,50 @@ impl<E: ExecutionLayer> H2Service<E> {
             Err(err) => {
                 warn!(target: "n42.h2.node", %err, view, "publish failed");
             }
+        }
+    }
+
+    /// Where `message` goes over the AM42 transport, if anywhere: this
+    /// node's own Timeout when it is a re-send of the view's Timeout to every
+    /// peer (AM42 item 2), the view's entry announce (item 1), or an answer
+    /// addressed to one member (item 6). Nothing else uses it.
+    fn consensus_msg_targets(
+        &mut self,
+        message: &n42_h2_primitives::consensus::ConsensusMessage,
+        duplicate_timeout: DuplicateTimeout,
+    ) -> Option<DuplicateTimeout> {
+        let n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) = message else {
+            return None;
+        };
+        if timeout.sender != self.engine.my_index() {
+            return None;
+        }
+        match duplicate_timeout {
+            DuplicateTimeout::Drop => None,
+            DuplicateTimeout::Validator(_) => Some(duplicate_timeout),
+            DuplicateTimeout::AllPeers => {
+                let resend = self.last_own_timeout_view == Some(timeout.view);
+                let announce = self.announce_timeout_view == Some(timeout.view);
+                self.last_own_timeout_view = Some(timeout.view);
+                if announce {
+                    self.announce_timeout_view = None;
+                }
+                (resend || announce).then_some(DuplicateTimeout::AllPeers)
+            }
+        }
+    }
+
+    /// Sends `envelope` (uncompressed) over the AM42 transport to each of
+    /// `peers` that has not refused the protocol.
+    fn send_consensus_msg(&mut self, envelope: &H2V4Envelope, peers: &[PeerId]) {
+        let Ok(bytes) = n42_h2_wire::h2_v4::encode_envelope(envelope) else {
+            return;
+        };
+        let targets = self.consensus_msgs.rpc_peers(peers);
+        debug!(target: "n42.h2.node", peers = targets.len(), "consensus_msg send");
+        for peer in targets {
+            self.consensus_msgs.sent += 1;
+            self.transport.send_consensus_msg(peer, bytes.clone());
         }
     }
 
@@ -8613,8 +8687,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         // R3(a) of view_cert is bound to the view announced in.
         self.view_certs.on_announce(self.engine.current_view());
         match self.engine.announce_view() {
-            // The Timeout's output opens R3(a) (`on_own_timeout`).
-            Ok(true) => {}
+            // The Timeout's output opens R3(a) (`on_own_timeout`); it also
+            // goes over the AM42 transport (`consensus_msg_targets`).
+            Ok(true) => self.announce_timeout_view = Some(self.engine.current_view()),
             // No Timeout (mxv2: a CP1 start below its floor, "already voted
             // in this view"): the peers already connected came up before
             // R3(a) could open, so they are asked now, once each.

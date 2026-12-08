@@ -1967,3 +1967,41 @@ fn a_duplicate_stale_timeout_answer_goes_to_the_asking_member() {
     assert_eq!(duplicate_timeout_peers(DuplicateTimeout::AllPeers, known, connected.clone()), connected);
     assert!(duplicate_timeout_peers(DuplicateTimeout::Drop, known, connected).is_empty());
 }
+
+/// AM42 transport, sender side: only this node's own Timeout goes over
+/// `consensus_msg` -- a re-send of the view's Timeout and the entry announce
+/// to every peer, an item-6 answer to the asking member; a first send, a
+/// relay and a vote do not.
+#[tokio::test]
+async fn consensus_msg_carries_re_sends_announces_and_item6_answers_only() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage, Vote};
+    let mut rig = node(4, 0, None).await;
+    let sig = BlsSecretKey::key_gen(&[1; 32]).expect("key").sign(b"any");
+    let timeout = |sender, view| {
+        ConsensusMessage::Timeout(TimeoutMessage { view, high_qc: QuorumCertificate::genesis(), sender, signature: sig.clone() })
+    };
+    let svc = &mut rig.svc;
+    assert_eq!(svc.consensus_msg_targets(&timeout(0, 7), DuplicateTimeout::AllPeers), None, "first send: gossip only");
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 7), DuplicateTimeout::AllPeers),
+        Some(DuplicateTimeout::AllPeers),
+        "a re-send"
+    );
+    assert_eq!(svc.consensus_msg_targets(&timeout(0, 8), DuplicateTimeout::AllPeers), None, "a new view's first send");
+    svc.announce_timeout_view = Some(9);
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 9), DuplicateTimeout::AllPeers),
+        Some(DuplicateTimeout::AllPeers),
+        "the entry announce"
+    );
+    assert_eq!(svc.announce_timeout_view, None);
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 5), DuplicateTimeout::Validator(3)),
+        Some(DuplicateTimeout::Validator(3)),
+        "an item-6 answer"
+    );
+    assert_eq!(svc.consensus_msg_targets(&timeout(2, 9), DuplicateTimeout::Drop), None, "a relay");
+    assert_eq!(svc.consensus_msg_targets(&timeout(2, 9), DuplicateTimeout::AllPeers), None, "not this node's");
+    let vote = ConsensusMessage::Vote(Vote { view: 9, block_hash: B256::ZERO, voter: 0, signature: sig.clone() });
+    assert_eq!(svc.consensus_msg_targets(&vote, DuplicateTimeout::AllPeers), None, "a vote");
+}

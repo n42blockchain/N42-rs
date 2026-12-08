@@ -132,3 +132,27 @@ Where the code had to pick, it picked the conservative reading:
   `consensus_msg`. Like that fallback, the sender is not gated on Profile 1.
 - V13 signs chain 94's H2-v4 domain with vector V1's test key 1. The standard library has no pairing, so the two
   signatures are constants in the generator; the Rust test re-signs both and refuses the file if either differs.
+
+### After the independent review (2026-12-08)
+
+- Parity means: for given envelope bytes, decode and the AM36 Reject verdict are the same on both paths. The rpc
+  path also refuses a bad sender signature, as ruled, where gossip forwards it (AM36 checks no signature) and its
+  engine refuses the Timeout but still raises the lock to its HighQC (AM38 item 1). So the rpc path does not apply
+  that lock raise from a bad-signature Timeout; this costs liveness only, never safety. Tests:
+  `a_bad_signature_timeout_is_refused_on_rpc_and_raises_the_lock_on_gossip`,
+  `a_stale_view_timeout_is_taken_unread_on_rpc_and_reaches_the_engine_on_gossip`.
+- Rate limit per transport peer: at most `PER_PEER_KEYS` (16) live keys per window, nothing live evicted, so one
+  peer's junk costs at most 16 decodes and BLS checks per window and never refuses another peer. The global cap
+  (16 x 64) is only a backstop.
+- Lower bound, no upper bound: a message (other than Decide and NewView) below this node's latest commit view, as
+  read from the header, is answered `0` before the rate limit, without decode or verify, and costs no budget. It
+  does not starve the item-6 answer: that answer is the answering member's latest Timeout; one below the asking
+  member's commit view carries nothing the asker can use (its QC is below the asker's commit), and the stale-message
+  equivocation evidence (AM34 item 6) still arrives by gossip. A restarted joiner still takes Timeouts far above
+  its own view.
+- Sender: only an answer `0` marks a peer as taking the protocol (turning off its `/n42/vote/1` fallback); `1` and
+  `2` do not. Three sends in a row without an answer (an observer, a stuck peer) skip the peer until it reconnects.
+- The engine still re-checks the signature of a Timeout the rpc path verified (one more pairing per accepted
+  request, bounded by the rate limit). Skipping it needs a verified entry point into the engine's message path;
+  left for later.
+- A kind other than Timeout that passes AM36 on the rpc path is logged at debug when it is dropped.

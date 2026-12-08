@@ -36,6 +36,8 @@ use n42_h2_net::validate::{consensus_verdict_for, envelope_error_verdict};
 use n42_h2_net::{GossipVerdict, PeerId};
 use n42_h2_wire::h2_v4::{decode_envelope, encode_envelope, H2V4ChainIdentity, H2V4Envelope};
 use n42_h2_wire::h2_wire::H2MessageKind;
+#[cfg(test)]
+use n42_h2_wire::h2_wire::H2Message;
 
 /// Live rate-limit keys one transport peer may hold within a window; a new
 /// key above it is answered `2` for that peer only (an honest member needs
@@ -655,5 +657,90 @@ mod tests {
         assert!(msgs.rpc_peers(&[peer]).is_empty());
         msgs.forget_peer(&peer);
         assert_eq!(msgs.rpc_peers(&[peer]), vec![peer]);
+    }
+
+    /// A vote-domain QC of view `view` over `block` by the test keys 0..2.
+    fn quorum_qc(identity: H2V4ChainIdentity, view: u64, block: B256) -> n42_h2_wire::h2_wire::H2QuorumCertificate {
+        let keys = test_keys();
+        let message = n42_h2_wire::h2_v4::vote_signing_message(identity, view, block);
+        let signatures: Vec<_> = keys[..3].iter().map(|(sk, _)| sk.sign_h2_v4(&message)).collect();
+        let refs: Vec<_> = signatures.iter().collect();
+        let aggregate = n42_h2_primitives::bls::AggregateSignature::aggregate(&refs).expect("aggregate");
+        n42_h2_wire::h2_wire::H2QuorumCertificate {
+            view,
+            block_hash: block,
+            aggregate_signature: aggregate.to_bytes().to_vec(),
+            signers_bitmap: vec![4, 0, 0b0111],
+        }
+    }
+
+    /// Validator 1's Timeout of `view` carrying `high_qc`, signed over
+    /// `signed_view` (another view = a bad signature).
+    fn timeout_envelope(
+        identity: H2V4ChainIdentity,
+        view: u64,
+        signed_view: u64,
+        high_qc: n42_h2_wire::h2_wire::H2QuorumCertificate,
+    ) -> (H2V4Envelope, Vec<u8>) {
+        let keys = test_keys();
+        let signature = keys[1].0.sign_h2_v4(&n42_h2_wire::h2_v4::timeout_signing_message(identity, signed_view));
+        let envelope = H2V4Envelope {
+            identity,
+            changes_hash: B256::ZERO,
+            message: H2Message::Timeout(n42_h2_wire::h2_wire::H2Timeout { view, high_qc, sender: 1, signature, high_tc: None }),
+        };
+        let bytes = encode_envelope(&envelope).expect("encode");
+        (envelope, bytes)
+    }
+
+    /// Review #2: a Timeout with a bad signature but a valid HighQC. The rpc
+    /// path answers 1 and changes nothing (ruling 1); gossip's validator
+    /// accepts it (AM36 does not check signatures) and its engine refuses
+    /// the Timeout but raises its lock to the HighQC (AM38 item 1). Parity
+    /// is in decode and the AM36 verdict, not in this lock raise.
+    #[test]
+    fn a_bad_signature_timeout_is_refused_on_rpc_and_raises_the_lock_on_gossip() {
+        let identity = chain94(&v13());
+        let rpc_engine = engine(identity);
+        let mut gossip_engine = engine(identity);
+        let view = gossip_engine.current_view().max(1);
+        let qc = quorum_qc(identity, view, B256::repeat_byte(0x77));
+        let (envelope, bytes) = timeout_envelope(identity, view, view + 1, qc);
+        let mut msgs = ConsensusMsgs::default();
+        let judged = msgs.receive(PeerId::random(), &bytes, Instant::now(), ctx(identity, &rpc_engine), verifier(&rpc_engine));
+        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_INVALID, true));
+        assert_eq!(rpc_engine.locked_qc().view, 0, "nothing reached the rpc side's engine");
+        assert!(!msgs.seen(&envelope_id(identity.genesis_hash, &bytes), Instant::now()), "nor its seen-cache");
+
+        assert_eq!(consensus_verdict_for(&envelope.message, 4, 0), GossipVerdict::Accept);
+        let result = gossip_engine.process_event(ConsensusEvent::Message(wire_bridge::to_engine(&envelope, 4).expect("engine")));
+        assert!(result.is_err(), "the engine refuses the Timeout: {result:?}");
+        assert_eq!(gossip_engine.locked_qc().view, view, "and adopts its QC");
+    }
+
+    /// Review #2: a Timeout below the latest commit view. The rpc path
+    /// answers 0 without decoding it (the lower bound); gossip's validator
+    /// ignores it (not forwarded) but still hands it to the engine (AM34
+    /// item 6), which takes its QC.
+    #[test]
+    fn a_stale_view_timeout_is_taken_unread_on_rpc_and_reaches_the_engine_on_gossip() {
+        let identity = chain94(&v13());
+        let rpc_engine = engine(identity);
+        let mut gossip_engine = engine(identity);
+        let view = gossip_engine.current_view().max(1);
+        let qc = quorum_qc(identity, view, B256::repeat_byte(0x78));
+        let (envelope, bytes) = timeout_envelope(identity, view, view, qc);
+        let commit_view = view + 1;
+        let mut stale = ctx(identity, &rpc_engine);
+        stale.commit_view = Some(commit_view);
+        let mut msgs = ConsensusMsgs::default();
+        let judged = msgs.receive(PeerId::random(), &bytes, Instant::now(), stale, |_| panic!("not verified"));
+        assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_TAKEN, true));
+        assert_eq!(msgs.decoded, 0);
+
+        assert!(matches!(consensus_verdict_for(&envelope.message, 4, commit_view), GossipVerdict::Ignore(_)));
+        let result = gossip_engine.process_event(ConsensusEvent::Message(wire_bridge::to_engine(&envelope, 4).expect("engine")));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(gossip_engine.locked_qc().view, view, "the engine took its QC");
     }
 }

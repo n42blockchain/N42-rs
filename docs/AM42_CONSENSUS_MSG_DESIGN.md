@@ -41,7 +41,7 @@ The BLS signature is checked by the engine, not the transport (AM36 item 2), the
 "corrupted signature gives 1" case therefore needs a validation step that checks the signature for a request on
 this path. Plan: verify the signature before answering, for this path only. That is one pairing per request,
 bounded by the rate limit. The gossip parity test then compares against the engine's verdict, not the transport's.
-This difference from the gossip transport is open for confirmation (question 1 below).
+Ruled 2026-12-08 (below): verify on this path.
 
 ## Sender
 
@@ -79,10 +79,11 @@ This difference from the gossip transport is open for confirmation (question 1 b
    `/n42/vote/1` fallback.
 5. service_loop test, then a devnet leg, then a merge request with the exact sha.
 
-## Open questions for the coordinator
+## Rulings (n42-52, 2026-12-08)
 
-1. Signature check on this path only (above). The alternative is to answer `1` only for decode or AM36 failures and
-   change V13's corrupted-signature case to `0`. Recommendation: verify, because otherwise a peer can push
-   unverified bytes that cost nothing to send.
-2. Should an accepted message also be forwarded on gossip? The spec says "never forwards ... beyond what AM36 already
-   does". This design reads that as: not forwarded.
+1. The rpc path verifies the BLS signature before any state change (seen-set, rate-limit entry excepted, engine).
+   V13's corrupted-signature case answers `1`.
+2. An accepted rpc message is not re-forwarded on gossip: point to point; gossip stays the sender-driven fallback.
+
+All three clients implement against the same vector file,
+`crates/n42/h2-consensus/testdata/profile1/AM42/consensus_msg.json` (n42-rs repository).

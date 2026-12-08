@@ -130,8 +130,12 @@ pub struct ConsensusMsgs {
     departed: HashMap<PeerId, Instant>,
     pruned_at_view: u64,
     send_failures: HashMap<PeerId, u32>,
-    /// Timeouts handed to the engine by either path, and when.
+    /// Timeouts handed to the engine by either path, and when. An entry
+    /// lives `delivered_ttl` (base_eff / 2): the engine may have discarded
+    /// the copy (a future view outside its buffer, catching up), so the
+    /// next re-send, one base_eff later, is handed over again.
     delivered: HashMap<MessageId, Instant>,
+    delivered_ttl: Duration,
     delivered_order: VecDeque<(MessageId, Instant)>,
     /// Peers skipped: `None` until they reconnect (no protocol), `Some(t)`
     /// until `t` as well (sends left unanswered).
@@ -174,6 +178,7 @@ impl ConsensusMsgs {
             pruned_at_view: 0,
             send_failures: HashMap::new(),
             delivered: HashMap::new(),
+            delivered_ttl: rate_limit_window(Duration::from_secs(12)),
             delivered_order: VecDeque::new(),
             unsupported: HashMap::new(),
             supported: HashSet::new(),
@@ -261,7 +266,7 @@ impl ConsensusMsgs {
 
     /// Records `id` as delivered to the engine; true when it was not.
     pub fn note_delivered(&mut self, id: MessageId, now: Instant) -> bool {
-        let ttl = n42_h2_net::config::SEEN_MESSAGES_TTL;
+        let ttl = self.delivered_ttl;
         while let Some((old, at)) = self.delivered_order.front().copied() {
             if now.saturating_duration_since(at) < ttl && self.delivered_order.len() < DELIVERED_CAP {
                 break;
@@ -281,9 +286,13 @@ impl ConsensusMsgs {
 
     /// Whether `id` was delivered to the engine.
     pub fn delivered(&self, id: &MessageId, now: Instant) -> bool {
-        self.delivered
-            .get(id)
-            .is_some_and(|at| now.saturating_duration_since(*at) < n42_h2_net::config::SEEN_MESSAGES_TTL)
+        self.delivered.get(id).is_some_and(|at| now.saturating_duration_since(*at) < self.delivered_ttl)
+    }
+
+    /// Sets how long a delivered-set entry lives: `base_eff / 2`, the rate
+    /// limit's window, from the live timer ([`rate_limit_window`]).
+    pub const fn set_delivered_ttl(&mut self, ttl: Duration) {
+        self.delivered_ttl = ttl;
     }
 
     /// The gossip path, after the transport gave the copy its own AM36
@@ -363,6 +372,7 @@ impl ConsensusMsgs {
     }
 
     fn judge(&mut self, peer: PeerId, bytes: &[u8], now: Instant, ctx: ReceiveContext) -> Admitted {
+        self.delivered_ttl = ctx.window;
         if ctx.current_view > self.pruned_at_view {
             self.pruned_at_view = ctx.current_view;
             self.prune(now, ctx.window);
@@ -581,7 +591,8 @@ mod tests {
             let name = case["name"].as_str().expect("name");
             let mut msgs = ConsensusMsgs::default();
             let peers: HashMap<&str, PeerId> = [("A", PeerId::random()), ("B", PeerId::random())].into_iter().collect();
-            let mut handed = HashSet::new();
+            // When each bytes were last handed to the engine.
+            let mut handed: HashMap<Vec<u8>, Instant> = HashMap::new();
             for step in case["steps"].as_array().expect("steps") {
                 let bytes = hex_bytes(&v["messages"][step["message"].as_str().expect("message")]["envelope"]);
                 let now = start + Duration::from_millis(step["atMs"].as_u64().expect("at"));
@@ -589,12 +600,14 @@ mod tests {
                 let judged = msgs.receive(peer, &bytes, now, ctx(identity, &engine), verifier(&engine));
                 let want = step["result"].as_u64().expect("result") as u8;
                 assert_eq!(judged.code, want, "{name} at {}", step["atMs"]);
-                // Only a taken Timeout reaches the engine, and only once
-                // (the delivered set; a repeat is answered 0 all the same).
-                let first = handed.insert(bytes.clone());
-                assert_eq!(judged.envelope.is_some(), want == RESULT_TAKEN && first, "{name}: engine delivery");
-                if want != RESULT_TAKEN {
-                    handed.remove(&bytes);
+                // Only a taken Timeout reaches the engine, and once per
+                // base_eff / 2 (the delivered set; a repeat inside it is
+                // answered 0 all the same).
+                let window = ctx(identity, &engine).window;
+                let due = handed.get(&bytes).is_none_or(|at| now.saturating_duration_since(*at) >= window);
+                assert_eq!(judged.envelope.is_some(), want == RESULT_TAKEN && due, "{name}: engine delivery");
+                if judged.envelope.is_some() {
+                    handed.insert(bytes.clone(), now);
                 }
                 checked += 1;
             }

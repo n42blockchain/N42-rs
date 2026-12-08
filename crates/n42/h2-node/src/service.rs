@@ -4491,8 +4491,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// gave the copy its verdict (and forwarded it on Accept): a Timeout the
     /// rpc path already handed to the engine is not handed again (true).
     fn gossip_timeout_delivered_by_rpc(&mut self, envelope: &H2V4Envelope) -> bool {
-        matches!(envelope.message, H2Message::Timeout(_))
-            && self.consensus_msgs.gossip_timeout(self.identity.genesis_hash, envelope, std::time::Instant::now())
+        if !matches!(envelope.message, H2Message::Timeout(_)) {
+            return false;
+        }
+        self.consensus_msgs
+            .set_delivered_ttl(crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0)));
+        self.consensus_msgs.gossip_timeout(self.identity.genesis_hash, envelope, std::time::Instant::now())
     }
 
     fn accept_envelope(&mut self, envelope: &H2V4Envelope) {

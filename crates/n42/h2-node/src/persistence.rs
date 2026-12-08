@@ -1009,10 +1009,10 @@ fn write_vote_floor(path: &Path, record: VoteFloorRecord) -> Result<(), StoreErr
 
 /// Records `floor` unless a floor at least as high is already recorded.
 fn raise_vote_floor(path: &Path, floor: u64) -> Result<(), StoreError> {
-    if let VoteFloorRecord::Set(held) = read_vote_floor(path)? {
-        if held >= floor {
-            return Ok(());
-        }
+    if let VoteFloorRecord::Set(held) = read_vote_floor(path)?
+        && held >= floor
+    {
+        return Ok(());
     }
     write_vote_floor(path, VoteFloorRecord::Set(floor))
 }

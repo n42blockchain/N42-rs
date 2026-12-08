@@ -33,7 +33,7 @@ use alloy_primitives::B256;
 /// the start is refused instead of the old "durable with a warning" path.
 /// An observer casts no vote and may run without one; off profile 1 the
 /// datadir stays optional.
-pub fn require_datadir(profile1: bool, observer: bool, datadir: Option<&str>) -> Result<(), &'static str> {
+pub const fn require_datadir(profile1: bool, observer: bool, datadir: Option<&str>) -> Result<(), &'static str> {
     if profile1 && !observer && datadir.is_none() {
         return Err("profile 1: a validator needs --datadir (AM35: a commit vote waits for its block's synced copy \
                     in <datadir>/block-journal, and the vote log keeps it from voting twice after a restart)");

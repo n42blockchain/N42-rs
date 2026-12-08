@@ -5034,7 +5034,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let on_seal = on_seal && self.build_on_seal;
         info!(target: "n42.h2.node", ?parent, next, on_seal, chain = chain.is_some(), "build ahead requested");
         let started = if on_seal {
-            self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, Some(next).filter(|_| SEAL_AHEAD)).await
+            self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, SEAL_AHEAD.then_some(next)).await
         } else {
             self.driver.prepare_build_on(parent, attrs).await
         };
@@ -8625,7 +8625,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.imported_height = Some(self.imported_height.map_or(number, |tip| tip.max(number)));
     }
 
-    /// gov5's SyncInfo on a Timeout: the highest TC this node holds rides
+    /// gov5's `SyncInfo` on a Timeout: the highest TC this node holds rides
     /// with it, so a member behind the TC jumps on one message (AM42 item 1).
     /// A TC verifies on its own, whoever relays it.
     fn attach_high_tc(&self, envelope: &mut H2V4Envelope) {

@@ -19,6 +19,7 @@
 //! does not.
 
 pub mod build_throttle;
+pub mod consensus_msgs;
 pub mod cp1_anchor;
 pub mod direct_votes;
 pub mod equivocations;

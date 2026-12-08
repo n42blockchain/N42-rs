@@ -10,6 +10,18 @@ use crate::validator::LeaderSelector;
 use crate::error::{ConsensusError, ConsensusResult};
 
 impl ConsensusEngine {
+    /// Whether `timeout`'s own signature is its sender's over the timeout
+    /// message of its view, under this engine's signing profile and the
+    /// validator set for that view. Changes nothing: the AM42 transport's
+    /// receiver (`/rpc/consensus_msg/1`) checks it before any state change.
+    pub fn verify_timeout_signature(&self, timeout: &TimeoutMessage) -> bool {
+        let set = self.validator_set_for_view(timeout.view);
+        set.get_public_key(timeout.sender).is_ok_and(|pk| {
+            self.signing_profile
+                .verify_single(pk, &self.signing_profile.timeout_message(timeout.view), &timeout.signature)
+        })
+    }
+
     /// Verifies and collects a timeout vote for a bounded future view.
     ///
     /// A lone future timeout never changes the local view. Any receiver may aggregate a quorum of distinct, verified timeout

@@ -814,6 +814,9 @@ pub struct H2Service<E> {
     view_reports: crate::view_reports::ViewReports,
     /// `/rpc/view_cert/1` (the TC-gap rule): serving and asking.
     view_certs: crate::view_certs::ViewCerts,
+    /// AM42 transport (`/rpc/consensus_msg/1`): rate limit, the seen-cache
+    /// shared with gossip, and which peers speak it.
+    consensus_msgs: crate::consensus_msgs::ConsensusMsgs,
 }
 
 /// How long a leader whose builder declined waits before asking it again.
@@ -2247,6 +2250,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             build_on_seal: n42_env::flag("N42_BUILD_ON_SEAL", false),
             view_reports: crate::view_reports::ViewReports::default(),
             view_certs: crate::view_certs::ViewCerts::default(),
+            consensus_msgs: crate::consensus_msgs::ConsensusMsgs::default(),
             first_on_output_view: None,
             last_proposal_sent_at: None,
             build_start_counts: [0; 4],
@@ -3723,6 +3727,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::Envelope { envelope, .. } => {
                 if !self.arriving_direct {
                     self.gossiped_timeouts.note(&envelope.message);
+                    if self.gossip_timeout_delivered_by_rpc(&envelope) {
+                        return Ok(());
+                    }
                 }
                 self.accept_envelope(&envelope);
             }
@@ -3740,6 +3747,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     changes_hash: B256::ZERO,
                     message: *message,
                 };
+                if !self.arriving_direct && self.gossip_timeout_delivered_by_rpc(&envelope) {
+                    return Ok(());
+                }
                 self.accept_envelope(&envelope);
             }
             TransportEvent::Transactions { data, .. } => {
@@ -4260,6 +4270,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.peer_heights.remove(&peer);
                 self.fill_bytes.forget(&peer);
                 self.view_certs.forget_peer(&peer);
+                self.consensus_msgs.forget_peer(&peer);
             }
             TransportEvent::VoteHello { peer, index, signature } => {
                 if !self.direct_votes.hello_worth_verifying(index, peer) {
@@ -4316,6 +4327,27 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.transport.respond_view_cert(channel, reply);
                 }
             }
+            TransportEvent::ConsensusMsgRequest { peer, bytes, channel } => {
+                let judged = self.receive_consensus_msg(peer, &bytes, std::time::Instant::now());
+                self.transport.respond_consensus_msg(channel, judged.code);
+                if let Some(envelope) = judged.envelope {
+                    // Not gossiped: not noted as a gossiped timeout, and
+                    // never republished on gossip by this path.
+                    self.accept_envelope(&envelope);
+                }
+            }
+            TransportEvent::ConsensusMsgSent { peer, result, unsupported } => {
+                if unsupported {
+                    debug!(target: "n42.h2.node", %peer, "peer does not speak consensus_msg; skipped until it reconnects");
+                } else if let Err(err) = &result {
+                    debug!(target: "n42.h2.node", %peer, err, "consensus_msg not delivered");
+                } else if let Ok(code) = result
+                    && code != n42_h2_net::consensus_msg::RESULT_TAKEN
+                {
+                    debug!(target: "n42.h2.node", %peer, code, "consensus_msg refused");
+                }
+                self.consensus_msgs.on_sent(peer, result.is_ok(), unsupported);
+            }
             TransportEvent::ViewCertFetched { peer, view, reply } => {
                 // The engine's outputs (ViewChanged, sync) are drained by the
                 // loop as for a gossip message.
@@ -4339,6 +4371,45 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Feeds a decoded consensus message to the engine.
+    /// AM42 transport receiver: one request in the ruled order (rate limit
+    /// by transport peer, decode, BLS verify, seen-cache fill); the
+    /// envelope it hands back goes to the engine.
+    fn receive_consensus_msg(
+        &mut self,
+        peer: PeerId,
+        bytes: &[u8],
+        now: std::time::Instant,
+    ) -> crate::consensus_msgs::Judged {
+        let ctx = crate::consensus_msgs::ReceiveContext {
+            identity: self.identity,
+            validator_count: self.validator_count,
+            commit_view: self.commit_view_hint.as_ref().map(n42_h2_net::CommitViewHint::get),
+            // base_eff: the re-send interval (AM42 item 2), live.
+            window: crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0)),
+            current_view: self.engine.current_view(),
+        };
+        let engine = &self.engine;
+        let validator_count = self.validator_count;
+        let judged = self.consensus_msgs.receive(peer, bytes, now, ctx, |envelope| {
+            match wire_bridge::to_engine(envelope, validator_count) {
+                Ok(n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout)) => {
+                    engine.verify_timeout_signature(&timeout)
+                }
+                _ => false,
+            }
+        });
+        debug!(target: "n42.h2.node", %peer, code = judged.code, "consensus_msg request");
+        judged
+    }
+
+    /// The gossip side of the seen-cache shared with the AM42 transport: a
+    /// Timeout fills it, and one the rpc path already delivered is dropped
+    /// (true) -- the engine has it.
+    fn gossip_timeout_delivered_by_rpc(&mut self, envelope: &H2V4Envelope) -> bool {
+        matches!(envelope.message, H2Message::Timeout(_))
+            && self.consensus_msgs.gossip_timeout(self.identity.genesis_hash, envelope, std::time::Instant::now())
+    }
+
     fn accept_envelope(&mut self, envelope: &H2V4Envelope) {
         // gov5's SyncInfo TC, before the message itself as gov5 orders it;
         // translated only when the view it leads to is ahead of this node
@@ -10269,6 +10340,8 @@ const fn transport_event_kind(event: &TransportEvent) -> &'static str {
         TransportEvent::RangeRequest { .. } => "range_request",
         TransportEvent::RangeV2Request { .. } => "range_v2_request",
         TransportEvent::CommitQcRequest { .. } => "commit_qc_request",
+        TransportEvent::ConsensusMsgRequest { .. } => "consensus_msg_request",
+        TransportEvent::ConsensusMsgSent { .. } => "consensus_msg_sent",
         _ => "other",
     }
 }

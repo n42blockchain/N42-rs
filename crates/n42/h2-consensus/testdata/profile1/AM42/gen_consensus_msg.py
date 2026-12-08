@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""AM42 transport vector V13: `/rpc/consensus_msg/1/ssz_snappy`.
+
+Python 3, standard library only. Writes consensus_msg.json next to this file.
+
+Chain identity: chain 94 (`mainnet_qmdb_staggered`, genesis 0xa2d2ff5d...be99), the H2-v4 domain every chain-94
+member signs in. Validators: the four TEST keys of vector V1 / V6 (`../gov5/V6/consensus_messages_v6.json`,
+derived from a public test seed); they are not chain 94's keys and sign nothing outside tests.
+
+The envelope is a Timeout of validator 1 with the genesis HighQC and no HighTC:
+
+    wire     = kind(5) || u32le(len(payload)) || payload
+    payload  = u64le(view) || u32le(len(qc)) || qc || u32le(sender) || u32le(96) || signature || u32le(0)
+    qc       = u64le(0) || u32le(32) || 0^32 || u32le(0) || u32le(0)          (the genesis QC: no signers)
+    envelope = "N42H2V4" || u64le(chainId) || genesisHash || changesHash(0^32) || u32le(len(wire)) || wire
+
+The signature is BLS (POP DST `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`) over the H2-v4 timeout preimage
+
+    "N42H2V4" || 0x04 || u64le(chainId) || genesisHash || u64le(view)
+
+by validator 1's test key. BLS signing is deterministic; the standard library has no pairing, so the two signatures
+below are constants, and the Rust test (`crates/n42/h2-net/tests/am42_v13_vector.rs`) re-signs both with the test key
+and refuses the file if either differs. The corrupted signature is a valid G2 point: the same key's signature over
+view + 1, so it decodes and fails only the verification.
+
+The request is framed as the status request is: unsigned-varint(len(envelope)) || snappy framed stream. This
+generator writes the stream as one uncompressed chunk (type 0x01, masked CRC-32C); a client's encoder may compress
+instead, and every conforming reader decodes both to the same envelope.
+
+Results (AM42 transport, amended 2026-12-08, ruled by n42-52): receiver order rate limit by transport peer id ->
+decode -> BLS verify -> seen-cache fill -> engine; window base_eff / 2 = 6000 ms on chain 94 (base_eff 12000,
+AM45); a rate-limit entry is recorded before decoding, so a refused request still consumes the peer's budget; the
+rpc path does not skip on the seen-cache.
+"""
+import json
+import os
+import struct
+
+CHAIN_ID = 94
+GENESIS_HASH = bytes.fromhex("a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be99")
+VIEW = 14_701_401
+SENDER = 1
+BASE_EFF_MS = 12000  # AM45 effective base timeout on chain 94 (I = 8000, base = 6000)
+WINDOW_MS = BASE_EFF_MS // 2
+
+# Validator 1 of V1 / V6 (test key).
+TEST_SECRET_KEY = "0x00b42e91fc8e7b8cdbdac78ba51bcd27e2eefa0b5f615d9f22e965b9dcc28944"
+TEST_PUBLIC_KEY = "0xa98e40d77c8b997e9b7bede8a65904cda7657f3192bb71748ad0379089c51d03848f320f2e1bf04fc81829a757171c0d"
+
+# sign(sk_1, preimage(VIEW)) and sign(sk_1, preimage(VIEW + 1)); checked by the Rust test.
+SIGNATURE = "0xa800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f"
+CORRUPTED_SIGNATURE = "0x920546af1334ef2828ed639c2e86f0f47d217e95c1479b0d267e427d620cc943cdb521e665b0d3e55cf5e1dab7c06cd10218b4866e235e245467ef082511c7fbb9f2878dfd9d15d42cbd3de9f714bb9f2a663b19f02d292e88ef934c2bd4d61c"
+
+
+def u32(x):
+    return struct.pack("<I", x)
+
+
+def u64(x):
+    return struct.pack("<Q", x)
+
+
+def lp(b):
+    return u32(len(b)) + b
+
+
+def preimage(view):
+    return b"N42H2V4" + bytes([4]) + u64(CHAIN_ID) + GENESIS_HASH + u64(view)
+
+
+def envelope(signature):
+    qc = u64(0) + lp(bytes(32)) + lp(b"") + lp(b"")
+    payload = u64(VIEW) + lp(qc) + u32(SENDER) + lp(signature) + lp(b"")
+    wire = bytes([5]) + lp(payload)
+    return b"N42H2V4" + u64(CHAIN_ID) + GENESIS_HASH + bytes(32) + lp(wire)
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def masked(crc):
+    return ((((crc >> 15) | (crc << 17)) & 0xFFFFFFFF) + 0xA282EAD8) & 0xFFFFFFFF
+
+
+def varint(x):
+    out = bytearray()
+    while x >= 0x80:
+        out.append((x & 0x7F) | 0x80)
+        x >>= 7
+    out.append(x)
+    return bytes(out)
+
+
+def framed(data):
+    assert len(data) <= 65536
+    stream = b"\xff\x06\x00\x00sNaPpY"
+    body = struct.pack("<I", masked(crc32c(data))) + data
+    stream += bytes([0x01]) + struct.pack("<I", len(body))[:3] + body
+    return varint(len(data)) + stream
+
+
+def hx(b):
+    return "0x" + b.hex()
+
+
+def main():
+    assert crc32c(b"123456789") == 0xE3069283  # the CRC-32C check value
+    sig = bytes.fromhex(SIGNATURE[2:])
+    bad = bytes.fromhex(CORRUPTED_SIGNATURE[2:])
+    assert len(sig) == 96 and len(bad) == 96 and sig != bad
+    good_env = envelope(sig)
+    bad_env = envelope(bad)
+    doc = {
+        "vector": "V13",
+        "standard": "N42 mixed production standard, AM42 transport (amended 2026-12-08 after gov5's review; ruled by n42-52)",
+        "generator": "crates/n42/h2-consensus/testdata/profile1/AM42/gen_consensus_msg.py",
+        "protocol": "/rpc/consensus_msg/1/ssz_snappy",
+        "chainId": CHAIN_ID,
+        "genesisHash": hx(GENESIS_HASH),
+        "signatureDst": "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
+        "baseEffMs": BASE_EFF_MS,
+        "windowMs": WINDOW_MS,
+        "receiverOrder": ["rate limit by transport peer id", "decode", "BLS verify", "seen-cache fill", "engine"],
+        "results": {"0": "taken or ignored", "1": "invalid", "2": "rate-limited"},
+        "sender": {"index": SENDER, "blsPublicKey": TEST_PUBLIC_KEY, "blsSecretKey": TEST_SECRET_KEY,
+                   "note": "vector V1/V6 test key, never a chain key"},
+        "messages": {
+            "timeout": {
+                "kind": 5,
+                "view": VIEW,
+                "sender": SENDER,
+                "highQc": "genesis (view 0, zero hash, no signers)",
+                "signingPreimage": hx(preimage(VIEW)),
+                "signature": SIGNATURE,
+                "envelope": hx(good_env),
+                "framedRequest": hx(framed(good_env)),
+            },
+            "timeout_corrupted_signature": {
+                "kind": 5,
+                "view": VIEW,
+                "sender": SENDER,
+                "signature": CORRUPTED_SIGNATURE,
+                "signatureNote": "validator 1's signature over the preimage of view + 1: a valid point that does not verify",
+                "envelope": hx(bad_env),
+                "framedRequest": hx(framed(bad_env)),
+            },
+        },
+        "cases": [
+            {"name": "valid", "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "result": 0}]},
+            {"name": "corrupted_signature",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout_corrupted_signature", "result": 1}]},
+            {"name": "same_view_repeat_within_window",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "result": 0},
+                       {"atMs": 5000, "peer": "A", "message": "timeout", "result": 2}]},
+            {"name": "same_view_repeat_after_base_eff",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "result": 0},
+                       {"atMs": 12000, "peer": "A", "message": "timeout", "result": 0}]},
+            {"name": "refused_request_consumes_the_budget",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout_corrupted_signature", "result": 1},
+                       {"atMs": 1000, "peer": "A", "message": "timeout", "result": 2}]},
+            {"name": "another_peer_has_its_own_budget",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "result": 0},
+                       {"atMs": 1000, "peer": "B", "message": "timeout", "result": 0}]},
+        ],
+        "caseNotes": "Each case starts from an empty receiver at the timeout's view on chain 94's validator set "
+                     "(the four V1 test keys). A repeat that reaches the engine is a no-op there and answers 0; the "
+                     "rpc path does not skip on the seen-cache.",
+    }
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "consensus_msg.json")
+    with open(path, "w") as f:
+        json.dump(doc, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+
+if __name__ == "__main__":
+    main()

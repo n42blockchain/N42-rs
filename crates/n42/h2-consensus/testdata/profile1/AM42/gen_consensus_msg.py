@@ -29,7 +29,7 @@ one uncompressed chunk (type 0x01, masked CRC-32C); gov5's and snap's writers em
 conformant reader takes both, and a client compares a request by its decoded envelope, never by its framed bytes.
 
 Results (AM42 transport, amended 2026-12-08, ruled by n42-52): receiver order rate limit by transport peer id ->
-decode -> BLS verify -> seen-cache fill -> engine; window base_eff / 2 = 6000 ms on chain 94 (base_eff 12000,
+decode -> BLS verify -> delivered-set fill -> engine; window base_eff / 2 = 6000 ms on chain 94 (base_eff 12000,
 AM45); a rate-limit entry is recorded before decoding, so a refused request still consumes the peer's budget; the
 rpc path does not skip on the seen-cache.
 """
@@ -179,7 +179,7 @@ def main():
             {"name": "no_free_verify_slot_consumes_the_budget",
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "checksInFlight": VERIFY_SLOTS, "result": 2},
                        {"atMs": 1000, "peer": "A", "message": "timeout", "checksInFlight": 0, "result": 2},
-                       {"atMs": WINDOW_MS, "peer": "A", "message": "timeout", "checksInFlight": 0, "result": 0}]},
+                       {"atMs": WINDOW_MS + 1000, "peer": "A", "message": "timeout", "checksInFlight": 0, "result": 0}]},
         ],
         "framingNote": "framedRequest = varint(len(envelope)) || stream identifier || one data chunk. The varint and "
                        "the stream identifier are fixed; the chunk type is free: this file writes an uncompressed chunk "

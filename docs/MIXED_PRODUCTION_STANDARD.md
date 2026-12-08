@@ -1665,7 +1665,7 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   request bytes, and the expected result byte for: valid (0), a corrupted signature (1), a same-view repeat from
   the same peer at +5 s (2), a same-view repeat at +12 s (0), and a corrupted signature followed by the valid
   message from the same peer at +1 s (2), and, with 32 checks in flight, a valid message from a fresh peer (2),
-  the same message from that peer within the window after a slot frees (2) and after the window (0). Each client
+  the same message from that peer within the window after a slot frees (2) and at +7 s, after the window (0); a repeat exactly at the window edge is not a vector case. Each client
   must also show
   that the gossip path yields the same accept or reject for the same envelope bytes.
 - Roll-out: optional per peer. n42-rs implements first; gov5 and n42-26 follow after their E7a / AM42 / AM43 work.

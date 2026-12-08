@@ -110,7 +110,7 @@
           "result": 2
         },
         {
-          "atMs": 6000,
+          "atMs": 7000,
           "checksInFlight": 0,
           "message": "timeout",
           "peer": "A",

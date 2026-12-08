@@ -2051,3 +2051,43 @@ async fn a_stale_timeout_over_consensus_msg_reaches_the_engine_and_is_answered()
     });
     assert_eq!(answer, Some(own_view), "item 6: answered with this node's own Timeout");
 }
+
+/// Fifth review pass, #4: BLS checks of the rpc path in flight are bounded.
+/// With every slot taken, the next request is answered 2 and nothing is
+/// spawned; its rate-limit entry stays recorded.
+#[tokio::test]
+async fn a_consensus_msg_with_every_bls_slot_busy_is_answered_two_and_spawns_nothing() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    let mut rig = node(4, 0, None).await;
+    let keys = rig.keys.clone();
+    let svc = &mut rig.svc;
+    let profile = svc.engine.signing_profile();
+    let view = svc.engine.current_view();
+    let timeout = ConsensusMessage::Timeout(TimeoutMessage {
+        view,
+        high_qc: QuorumCertificate::genesis(),
+        sender: 1,
+        signature: profile.sign(&keys[1], &profile.timeout_message(view)),
+    });
+    let envelope = wire_bridge::to_wire(&timeout, svc.identity, B256::ZERO).expect("wire");
+    let bytes = n42_h2_wire::h2_v4::encode_envelope(&envelope).expect("encode");
+    let held = svc
+        .consensus_msg_bls
+        .clone()
+        .acquire_many_owned(crate::consensus_msgs::MAX_BLS_IN_FLIGHT as u32)
+        .await
+        .expect("every slot");
+    let now = std::time::Instant::now();
+    let prepared = svc.prepare_consensus_msg(PeerId::random(), &bytes, now);
+    assert!(matches!(prepared, PreparedConsensusMsg::Answer(n42_h2_net::consensus_msg::RESULT_RATE_LIMITED)));
+    assert_eq!(svc.consensus_msgs.answered[2], 1);
+    assert_eq!(svc.consensus_msgs.rate_limit_entries(), 1, "the budget entry stays recorded");
+    assert_eq!(svc.consensus_msg_bls.available_permits(), 0, "no check took a slot");
+    // A slot comes back: the next request is checked.
+    drop(held);
+    let prepared = svc.prepare_consensus_msg(PeerId::random(), &bytes, now);
+    assert!(matches!(prepared, PreparedConsensusMsg::Check(..)));
+    assert_eq!(svc.consensus_msg_bls.available_permits(), crate::consensus_msgs::MAX_BLS_IN_FLIGHT - 1);
+    drop(prepared);
+    assert_eq!(svc.consensus_msg_bls.available_permits(), crate::consensus_msgs::MAX_BLS_IN_FLIGHT, "released");
+}

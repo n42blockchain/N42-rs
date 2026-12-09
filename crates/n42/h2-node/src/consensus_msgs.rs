@@ -4,7 +4,14 @@
 //! The AM42 transport in the node (`/rpc/consensus_msg/1/ssz_snappy`,
 //! `docs/AM42_CONSENSUS_MSG_DESIGN.md`, as ruled by n42-52 on 2026-12-08).
 //!
-//! **Receiver.** The order is fixed: rate limit by transport peer id, decode
+//! **Receiver.** A receiver that is not ready answers `2` first (n42-52
+//! ruling, 2026-12-09): its consensus loop or engine is not started
+//! ([`ReceiveContext::ready`]), or the committee of the view the request's
+//! header names is not known to it ([`ReceiveContext::committee_known`]: a
+//! future epoch's set it does not have gets `2`, never `1`). That answer
+//! comes before the rate limit, decode and BLS and records no budget entry,
+//! so a retry once the receiver is ready is judged as a first request.
+//! Then the order is fixed: rate limit by transport peer id, decode
 //! (with the AM36 verdict gossip gives the same bytes), BLS verify, the
 //! delivered-to-engine set, engine. The BLS check runs off the event loop
 //! ([`ConsensusMsgs::admit_and_decode`] then [`ConsensusMsgs::finish`]).
@@ -106,6 +113,23 @@ pub struct ReceiveContext {
     pub window: Duration,
     /// This node's current view (entries are pruned when it advances).
     pub current_view: u64,
+    /// Whether the consensus loop and engine are started (not-ready cause
+    /// (i) of the n42-52 ruling, 2026-12-09). False: answered `2` before
+    /// anything else, garbage included. A member catching up with a running
+    /// loop is ready: it verifies and uses the Timeout.
+    pub ready: bool,
+    /// Whether this node knows the committee that governs the view the
+    /// request's header names (cause (ii)); see [`committee_known_for`].
+    /// False: answered `2`, never `1`, because `1` may only follow a check
+    /// against the committee that actually governs the view.
+    pub committee_known: bool,
+}
+
+/// [`ReceiveContext::committee_known`] for request `bytes`: `known(view)` for
+/// the view the envelope header names. True when the bytes name no view
+/// (they are answered `1` as not an envelope).
+pub fn committee_known_for(bytes: &[u8], known: impl FnOnce(u64) -> bool) -> bool {
+    peek_kind_and_view(bytes).is_none_or(|(_, view)| known(view))
 }
 
 /// What the receiver does next with a request that passed the rate limit,
@@ -147,6 +171,10 @@ pub struct ConsensusMsgs {
     supported: HashSet<PeerId>,
     /// Requests answered, by result byte.
     pub answered: [u64; 3],
+    /// Requests answered `2` because this node was not ready (counted in
+    /// `answered[2]` as well): loop or engine not started, or no committee
+    /// for the view.
+    pub not_ready: u64,
     /// Gossip Timeouts not handed to the engine again because the rpc path
     /// delivered them (still validated and forwarded by gossip).
     pub gossip_dropped: u64,
@@ -187,6 +215,7 @@ impl ConsensusMsgs {
             unsupported: HashMap::new(),
             supported: HashSet::new(),
             answered: [0; 3],
+            not_ready: 0,
             gossip_dropped: 0,
             rpc_redelivered: 0,
             sent: 0,
@@ -332,8 +361,8 @@ impl ConsensusMsgs {
         }
     }
 
-    /// The first half of the ruled order: rate limit, decode, AM36. An
-    /// answer given here is counted.
+    /// The first half of the ruled order: readiness, rate limit, decode,
+    /// AM36. An answer given here is counted.
     pub fn admit_and_decode(&mut self, peer: PeerId, bytes: &[u8], now: Instant, ctx: ReceiveContext) -> Admitted {
         let admitted = self.judge(peer, bytes, now, ctx);
         if let Admitted::Answer(code) = admitted {
@@ -388,11 +417,22 @@ impl ConsensusMsgs {
             self.pruned_at_view = ctx.current_view;
             self.prune(now, ctx.window);
         }
+        // 0. Not ready (n42-52, 2026-12-09): before the rate limit, decode
+        // and BLS, and no budget entry is recorded for it.
+        if !ctx.ready {
+            self.not_ready += 1;
+            return Admitted::Answer(RESULT_RATE_LIMITED);
+        }
         // 1. Rate limit, on the header alone. Bytes too short to name a kind
         // and a view cannot be keyed and are not an envelope.
         let Some((kind, view)) = peek_kind_and_view(bytes) else {
             return Admitted::Answer(RESULT_INVALID);
         };
+        // No committee for the view: never checked against another set.
+        if !ctx.committee_known {
+            self.not_ready += 1;
+            return Admitted::Answer(RESULT_RATE_LIMITED);
+        }
         if !self.admit(peer, (kind, view), now, ctx.window) {
             return Admitted::Answer(RESULT_RATE_LIMITED);
         }
@@ -539,6 +579,12 @@ mod tests {
     /// A chain-94 engine of the four test keys with V13's explicit `base_eff`
     /// (12 s, AM45's; AM46 derives 6 s, and V13 is not regenerated).
     fn engine(identity: H2V4ChainIdentity) -> ConsensusEngine {
+        engine_with_epoch_length(identity, 0)
+    }
+
+    /// [`engine`] with epochs of `epoch_length` views (0: one fixed set, as
+    /// Profile 1 runs) and nothing staged.
+    fn engine_with_epoch_length(identity: H2V4ChainIdentity, epoch_length: u64) -> ConsensusEngine {
         let keys = test_keys();
         let infos: Vec<ValidatorInfo> = keys
             .iter()
@@ -555,7 +601,7 @@ mod tests {
         let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
             0,
             keys[0].0.clone(),
-            EpochManager::new(ValidatorSet::new(&infos, 1)),
+            EpochManager::with_epoch_length(ValidatorSet::new(&infos, 1), epoch_length),
             12_000,
             60_000,
             tx,
@@ -579,6 +625,18 @@ mod tests {
             commit_view: Some(0),
             window: rate_limit_window(engine.pacemaker().timeout_duration(0)),
             current_view: engine.current_view(),
+            ready: true,
+            committee_known: true,
+        }
+    }
+
+    /// [`ctx`] with the committee check the node makes for `bytes`.
+    fn ctx_for(identity: H2V4ChainIdentity, engine: &ConsensusEngine, bytes: &[u8]) -> ReceiveContext {
+        ReceiveContext {
+            committee_known: committee_known_for(bytes, |view| {
+                engine.epoch_manager().known_validator_set_for_view(view).is_some()
+            }),
+            ..ctx(identity, engine)
         }
     }
 
@@ -612,29 +670,23 @@ mod tests {
                 let bytes = hex_bytes(&v["messages"][step["message"].as_str().expect("message")]["envelope"]);
                 let now = start + Duration::from_millis(step["atMs"].as_u64().expect("at"));
                 let peer = peers[step["peer"].as_str().expect("peer")];
-                // `receiverReady: false` (n42-52 ruling 2026-12-09: a receiver
-                // that is not ready answers 2 before decode and BLS). This
-                // node has no not-ready answer on the rpc path yet (tracked in
-                // docs/OPEN_ISSUES.md), so the step is not replayed here; the
-                // case's later step (ready, after the window) is.
-                // `committeeKnown: false` (refined ruling, (ii): 2, never 1):
-                // on Profile 1 the set never changes (AM5) and the rpc is
-                // on only there, so this receiver always has the committee;
-                // not replayed either.
-                if step["receiverReady"].as_bool() == Some(false) || step["committeeKnown"].as_bool() == Some(false) {
-                    continue;
-                }
+                // `receiverReady: false` and `committeeKnown: false` (n42-52
+                // ruling 2026-12-09, causes (i) and (ii)): the receiver's
+                // not-ready inputs; answered 2 before the rate limit.
+                let mut step_ctx = ctx(identity, &engine);
+                step_ctx.ready = step["receiverReady"].as_bool().unwrap_or(true);
+                step_ctx.committee_known = step["committeeKnown"].as_bool().unwrap_or(true);
                 // `checksInFlight` at the slot limit: no free slot, so the
                 // request is answered 2 after the loop's steps, its budget
                 // entry consumed (the node's `prepare_consensus_msg`).
                 let busy = step["checksInFlight"].as_u64().unwrap_or(0) >= MAX_BLS_IN_FLIGHT as u64;
                 let judged = if busy {
-                    match msgs.admit_and_decode(peer, &bytes, now, ctx(identity, &engine)) {
+                    match msgs.admit_and_decode(peer, &bytes, now, step_ctx) {
                         Admitted::Answer(code) => Judged::answer(code),
                         Admitted::Verify(_) => Judged::answer(msgs.busy()),
                     }
                 } else {
-                    msgs.receive(peer, &bytes, now, ctx(identity, &engine), verifier(&engine))
+                    msgs.receive(peer, &bytes, now, step_ctx, verifier(&engine))
                 };
                 let want = step["result"].as_u64().expect("result") as u8;
                 assert_eq!(judged.code, want, "{name} at {}", step["atMs"]);
@@ -650,7 +702,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 12, "{checked}");
+        assert_eq!(checked, 16, "every step, the not-ready ones included");
         assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 
@@ -1206,5 +1258,99 @@ mod tests {
             answers.push(judged.code);
         }
         assert_eq!(answers, vec![RESULT_TAKEN, RESULT_TAKEN]);
+    }
+
+    /// The n42-52 ruling of 2026-12-09, cause (i): a receiver whose loop or
+    /// engine is not started answers 2 before anything else (garbage
+    /// included), decodes nothing, checks no signature and records no budget
+    /// entry, so the sender's retry as soon as it is ready is taken even
+    /// inside the window.
+    #[test]
+    fn a_receiver_not_ready_answers_two_before_decode_and_keeps_no_budget() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let timeout = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let mut msgs = ConsensusMsgs::default();
+        let peer = PeerId::random();
+        let t0 = Instant::now();
+        let mut not_ready = ctx(identity, &engine);
+        not_ready.ready = false;
+        let never = |_: &H2V4Envelope| -> bool { panic!("no signature check while not ready") };
+        for bytes in [vec![], vec![0xff; 3], vec![0xab; 200], timeout.clone()] {
+            let judged = msgs.receive(peer, &bytes, t0, not_ready, never);
+            assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_RATE_LIMITED, true), "{bytes:02x?}");
+        }
+        assert_eq!(msgs.decoded, 0, "nothing decoded");
+        assert_eq!(msgs.rate_limit_entries(), 0, "no budget entry");
+        assert_eq!((msgs.not_ready, msgs.answered), (4, [0, 0, 4]));
+
+        // Ready a moment later, well inside the window: taken.
+        let window = ctx(identity, &engine).window;
+        let retry = t0 + Duration::from_millis(1);
+        assert!(retry < t0 + window);
+        let judged = msgs.receive(peer, &timeout, retry, ctx(identity, &engine), verifier(&engine));
+        assert_eq!((judged.code, judged.envelope.is_some()), (RESULT_TAKEN, true), "the retry reaches the engine");
+        assert_eq!((msgs.decoded, msgs.rate_limit_entries()), (1, 1));
+        // From here the rate limit applies as before: that request's entry
+        // refuses a repeat inside the window, and that is not a not-ready.
+        let judged = msgs.receive(peer, &timeout, retry + Duration::from_millis(1), ctx(identity, &engine), never);
+        assert_eq!(judged.code, RESULT_RATE_LIMITED);
+        assert_eq!((msgs.not_ready, msgs.answered), (4, [1, 0, 5]));
+    }
+
+    /// Cause (ii): a Timeout for a view two epochs ahead, whose set this
+    /// receiver does not have, is answered 2 and never checked: the current
+    /// set (`validator_set_for_view`'s fallback) would have judged it, 0 for
+    /// one signed by a current member and 1 for a bad signature.
+    #[test]
+    fn a_view_whose_committee_is_unknown_is_answered_two_never_one() {
+        const EPOCH: u64 = 10;
+        let identity = chain94(&v13());
+        let engine = engine_with_epoch_length(identity, EPOCH);
+        let view = engine.current_view().max(1);
+        let ahead = view + 2 * EPOCH;
+        let epochs = engine.epoch_manager();
+        assert_eq!(epochs.epoch_for_view(ahead), epochs.current_epoch() + 2);
+        assert!(epochs.known_validator_set_for_view(ahead).is_none());
+        let never = |_: &H2V4Envelope| -> bool { panic!("not checked against another epoch's set") };
+        let mut msgs = ConsensusMsgs::default();
+        let t0 = Instant::now();
+        for (signed_view, fallback_says) in [(ahead, true), (ahead + 1, false)] {
+            let (envelope, bytes) = timeout_envelope(identity, ahead, signed_view, quorum_qc(identity, view, B256::repeat_byte(0x79)));
+            assert_eq!(verifier(&engine)(&envelope), fallback_says, "what the current set would say");
+            let unknown = ctx_for(identity, &engine, &bytes);
+            assert!(!unknown.committee_known);
+            let judged = msgs.receive(PeerId::random(), &bytes, t0, unknown, never);
+            assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_RATE_LIMITED, true));
+        }
+        assert_eq!((msgs.decoded, msgs.rate_limit_entries(), msgs.not_ready), (0, 0, 2));
+        assert_eq!(msgs.answered, [0, 0, 2], "never 1");
+
+        // A view of the current epoch is judged as before.
+        let (_, bytes) = timeout_envelope(identity, view, view + 1, quorum_qc(identity, view, B256::repeat_byte(0x79)));
+        let known = ctx_for(identity, &engine, &bytes);
+        assert!(known.committee_known);
+        assert_eq!(msgs.receive(PeerId::random(), &bytes, t0, known, verifier(&engine)).code, RESULT_INVALID);
+    }
+
+    /// On Profile 1 the set is fixed (`epoch_length == 0`, AM5): every view
+    /// has its committee, so cause (ii) never fires there.
+    #[test]
+    fn a_profile1_receiver_always_knows_the_committee() {
+        let identity = chain94(&v13());
+        let engine = engine(identity);
+        assert!(!engine.epoch_manager().epochs_enabled());
+        let qc = quorum_qc(identity, 1, B256::repeat_byte(0x7a));
+        let mut msgs = ConsensusMsgs::default();
+        for view in [1, 2, 21, 1_000_000, u64::MAX / 2] {
+            let (_, bytes) = timeout_envelope(identity, view, view, qc.clone());
+            let context = ctx_for(identity, &engine, &bytes);
+            assert!(context.committee_known, "view {view}");
+            assert_ne!(msgs.receive(PeerId::random(), &bytes, Instant::now(), context, verifier(&engine)).code, RESULT_RATE_LIMITED);
+        }
+        assert_eq!(msgs.not_ready, 0);
+        // Bytes that name no view are not a committee question either.
+        assert!(committee_known_for(&[0xff; 3], |_| false));
     }
 }

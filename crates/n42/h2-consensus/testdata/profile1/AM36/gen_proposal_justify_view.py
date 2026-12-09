@@ -8,9 +8,10 @@ Independent of every client's code. The rule (n42-52 ruling, 2026-12-09, every m
                                        vote or commit-vote journal entry, on every path a proposal reaches it by
     justify.view <  proposal.view  ->  not rejected by this rule (the other rules decide)
 
-A verified justify QC in a rejected proposal moves the node to justify view + 1 when that view is at or
-above the node's current view and changes nothing otherwise (n42-52 ruling A); that effect is NOT pinned
-here. Rows assert "rejected, no vote" only.
+A verified justify QC in a rejected proposal moves the node to qc.view + 1 when qc.view > the current
+view; at or below it, raises the lock in place if above it, with no view move (n42-52 ruling A as amended,
+2026-12-09); that effect is NOT pinned here. Rows assert "rejected, no vote" only. The note emitted into
+the JSON below keeps the pre-amendment wording on purpose: changing it would change the pinned bytes.
 
 Inputs are abstract, no byte-exact signatures: n = 4 validators, the proposal is signed by the correct
 leader of its view, its justify QC is a VALID quorum QC (3 of 4 signers) for a block X, the proposed

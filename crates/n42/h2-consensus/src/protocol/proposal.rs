@@ -10,11 +10,11 @@ const MAX_IMPORTED_BLOCKS: usize = 64;
 impl ConsensusEngine {
     /// AM36 item 5 in the engine (n42-52 ruling A, 2026-12-09, every mode):
     /// a proposal whose justify QC view is not below its own view is
-    /// invalid. Refused before any state change of its own -- no lock
-    /// raised in place, no buffering, no equivocation record, no vote or
-    /// commit-vote journal entry, no vote. Its justify QC, once verified,
-    /// moves the node to `qc.view + 1` when `qc.view` is at or above the
-    /// current view and changes nothing otherwise
+    /// invalid. Refused before any state change of its own -- no
+    /// buffering, no equivocation record, no vote or commit-vote journal
+    /// entry, no vote. Its justify QC, once verified, moves the node to
+    /// `qc.view + 1` when `qc.view` is above the current view; at or below
+    /// it, it raises the lock in place if above it, with no view move
     /// ([`Self::hand_refused_proposal_qc_to_standalone_path`]).
     /// AM38 item 6 stays the second barrier.
     ///
@@ -53,23 +53,43 @@ impl ConsensusEngine {
 
     /// The single place that decides what the justify QC of a proposal
     /// refused by [`Self::refuse_justify_not_below_view`] does (n42-52
-    /// ruling A, 2026-12-09): it takes the road a standalone QC carried by a
-    /// message takes (a Timeout's high QC or a NewView's at a future
-    /// view) -- [`Self::jump_by_carried_qc`]: verified in either
-    /// domain against the set of its exact view, then, when `qc.view >=`
-    /// the current view, the node enters `qc.view + 1` with the lock raised
-    /// and the entry journalled. A QC below the current view changes
-    /// nothing (no lock raised in place); one that does not verify is not
-    /// adopted, and when its set is known it is flagged unauthenticated
-    /// (`jump_by_carried_qc`), which [`Self::refuse_justify_not_below_view`]
+    /// ruling A as amended, 2026-12-09), against the current view `V` and
+    /// the lock `L`:
+    /// - `qc.view > V`: the road a standalone QC carried by a message takes
+    ///   (a Timeout's high QC or a NewView's at a future view) --
+    ///   [`Self::jump_by_carried_qc`]: verified in either domain against the
+    ///   set of its exact view, then the node enters `qc.view + 1` with the
+    ///   lock raised and the entry journalled;
+    /// - `qc.view <= V` and above `L`: the lock-only adoption a late
+    ///   Timeout's high QC gets (`raise_lock_in_place`): verified the same
+    ///   way and the lock raised in place -- no view move, no change to the
+    ///   consecutive-timeout counter, no vote;
+    /// - `qc.view <= L`: nothing, not even a verification.
+    ///
+    /// Only this hand-off splits at `V`; `jump_by_carried_qc` keeps its
+    /// `qc.view >= V` jump for its other callers. A QC checked on either
+    /// road that does not verify is not adopted, and when its set is known
+    /// it is flagged unauthenticated, which [`Self::refuse_justify_not_below_view`]
     /// returns as `ConsensusError::Unauthenticated` instead of the refusal.
     fn hand_refused_proposal_qc_to_standalone_path(&mut self, proposal: &Proposal) -> ConsensusResult<()> {
-        self.jump_by_carried_qc(
-            &proposal.justify_qc,
-            super::view_cert::CarriedQc::AnyDomain,
-            proposal.view,
-            "justify QC of a proposal refused for its justify view",
-        )?;
+        const WHAT: &str = "justify QC of a proposal refused for its justify view";
+        let qc = &proposal.justify_qc;
+        if qc.view > self.round_state.current_view() {
+            self.jump_by_carried_qc(qc, super::view_cert::CarriedQc::AnyDomain, proposal.view, WHAT)?;
+            return Ok(());
+        }
+        match self.raise_lock_in_place(qc) {
+            Ok(false) => {}
+            Ok(true) => tracing::info!(target: "n42::cl::proposal", view = proposal.view, qc_view = qc.view,
+                "the refused proposal's justify QC raised the lock in place"),
+            Err(error) => {
+                tracing::debug!(target: "n42::cl::proposal", view = proposal.view, qc_view = qc.view, %error,
+                    "the refused proposal's justify QC does not verify; not adopted");
+                if self.resolve_qc_validator_set(qc).is_ok() {
+                    self.unauthenticated = Some((qc.view, WHAT));
+                }
+            }
+        }
         Ok(())
     }
     /// Recovers validator changes from a late Proposal whose block has already

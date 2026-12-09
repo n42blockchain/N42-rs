@@ -23,7 +23,7 @@ pub const fn profile1_effective_timeouts_ms(base_ms: u64, max_ms: u64, _interval
     (base_ms, max_eff)
 }
 
-/// AM46a item 1: the margin `m(c)` a view timer keeps after its slot
+/// `AM46a` item 1: the margin `m(c)` a view timer keeps after its slot
 /// anchor, in ms, for `timeout_ms = T = timeout(c)`:
 ///
 /// ```text
@@ -47,7 +47,7 @@ pub const fn profile1_view_timer_margin_ms(timeout_ms: u64, interval_ms: u64, ba
     if ceil < timeout_ms as u128 { ceil as u64 } else { timeout_ms }
 }
 
-/// AM46a item 1: the deadline (unix ms) of an anchored arm,
+/// `AM46a` item 1: the deadline (unix ms) of an anchored arm,
 /// `max(entry + T, anchor + m(c))`, both sums saturating. `anchor` is AM46's
 /// ([`crate::SlotGrid::view_timer_anchor_ms`], its `entry + I` cap applied
 /// before this max), `margin_ms` [`profile1_view_timer_margin_ms`] of `T`.
@@ -282,7 +282,7 @@ impl Pacemaker {
     /// Arms the timer at `now + timeout(consecutive_timeouts)`, not anchored
     /// on the grid: AM46 item 2's re-broadcast pacing (AM42 item 2
     /// `rearmBase`, the arm after a Timeout is sent, the announce re-arm)
-    /// and the return from catch-up, which pass `0` (`base_eff`). AM46a
+    /// and the return from catch-up, which pass `0` (`base_eff`). `AM46a`
     /// leaves these arms as they are.
     pub fn reset_for_view(&mut self, view: ViewNumber, consecutive_timeouts: u32) {
         let now_ms = self.clock.now_ms();
@@ -290,7 +290,7 @@ impl Pacemaker {
         self.arm_until(view, consecutive_timeouts, now_ms, now_ms.saturating_add(timeout_ms), None);
     }
 
-    /// AM46a item 1 (replacing AM46 item 2's two anchored arms): arms the
+    /// `AM46a` item 1 (replacing AM46 item 2's two anchored arms): arms the
     /// timer at `max(entry + T, anchor + m(c))` with `T` =
     /// `timeout(consecutive_timeouts)`, entry = now, `anchor` =
     /// [`SlotGrid::view_timer_anchor_ms`] of `parent_time` (the header time,
@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(pm.timeout_duration(0), Duration::from_millis(10000));
     }
 
-    /// AM46a: `m(c)` rounds up, never down: `I = 7001`, `base = 6000` gives
+    /// `AM46a`: `m(c)` rounds up, never down: `I = 7001`, `base = 6000` gives
     /// `ceil(T * 7001 / 12000)` at each back-off step.
     #[test]
     fn am46a_margin_rounds_up() {
@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(profile1_view_timer_margin_ms(6_000, 7_001, 6_000), 7_001_u64.div_ceil(2));
     }
 
-    /// AM46a: with `base < I / 2` the margin is the whole timeout.
+    /// `AM46a`: with `base < I / 2` the margin is the whole timeout.
     #[test]
     fn am46a_margin_is_capped_at_the_timeout() {
         for t in [3_000, 6_000, 12_000, 15_000] {
@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(profile1_view_timer_margin_ms(4_000, 8_000, 4_000), 4_000);
     }
 
-    /// AM46a: `I = 0` gives `m = 0`, so the deadline is `entry + T`.
+    /// `AM46a`: `I = 0` gives `m = 0`, so the deadline is `entry + T`.
     #[test]
     fn am46a_interval_zero_has_no_margin() {
         for t in [0, 6_000, 30_000, u64::MAX] {
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(profile1_view_timer_deadline_ms(1_000, 1_000, 6_000, 0), 7_000);
     }
 
-    /// AM46a: no overflow near `u64::MAX`, in the margin's product or in the
+    /// `AM46a`: no overflow near `u64::MAX`, in the margin's product or in the
     /// deadline's sums, nor in a pacemaker armed on a clock that far out.
     #[test]
     fn am46a_saturates_near_u64_max() {
@@ -545,7 +545,7 @@ mod tests {
         }
     }
 
-    /// AM46a item 2: `entry + T <= deadline <= anchor + T` for every entry
+    /// `AM46a` item 2: `entry + T <= deadline <= anchor + T` for every entry
     /// across a few slots and every back-off step, on the pacemaker's own
     /// arm; and with `base >= ceil(3I / 2)` the deadline is `entry + T`.
     #[test]

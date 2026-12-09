@@ -1,10 +1,10 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! AM46 / AM46a (superseding AM45's lift): on Profile 1's slot grid a leader
+//! AM46 / `AM46a` (superseding AM45's lift): on Profile 1's slot grid a leader
 //! with healthy commits finishes its whole tenure without a view timeout at
 //! chain 94's own timers (6000 / 30000, `base_eff = base`) once the view
-//! timer keeps AM46a's margin after the slot; armed at view entry instead
+//! timer keeps `AM46a`'s margin after the slot; armed at view entry instead
 //! (AM45's finding, no grid on the pacemaker) the same timers expire in
 //! every view.
 //!
@@ -14,7 +14,7 @@
 //! (`I` = 8000 ms); the votes and certificates take `d` (the commit latency)
 //! and are then delivered at once. At the proposal and again just before the
 //! commit the test checks that no engine's timer has expired. Anchored
-//! (AM46a), the deadline of a view entered at `S + d` is
+//! (`AM46a`), the deadline of a view entered at `S + d` is
 //! `max(S + d + base_eff, S + I + m(0))` with `m(0) = ceil(I / 2)` = 4000 ms,
 //! and the view commits at `S + I + d`: it holds for `d < m(0)`. Armed at
 //! entry it is `S + d + base_eff`.
@@ -175,7 +175,7 @@ fn run_tenures(base_ms: u64, max_ms: u64, anchored: bool, d: Duration) -> Vec<(u
     })
 }
 
-/// AM46a at chain 94's (8000, 6000, 30000): the effective timers are the
+/// `AM46a` at chain 94's (8000, 6000, 30000): the effective timers are the
 /// genesis's, and every view of a leader's tenure commits with no timer
 /// expiring, for commit latencies up to just under the margin
 /// `m(0) = ceil(I / 2)` (4 s; AM46's `anchor + base_eff` allowed up to just
@@ -198,7 +198,7 @@ fn chain94_tenure_commits_without_a_timeout_on_slot_anchored_timers() {
     assert_eq!(pm.timeout_duration(10), Duration::from_millis(30_000));
 }
 
-/// AM46a's bound: past a commit latency of `m(0)` (4 s) the anchored timer
+/// `AM46a`'s bound: past a commit latency of `m(0)` (4 s) the anchored timer
 /// expires in every view, the deadline `S + I + m(0)` passing before the view
 /// commits (AM46 held up to 6 s by arming `anchor + base_eff`).
 #[test]

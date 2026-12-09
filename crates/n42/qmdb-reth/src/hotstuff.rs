@@ -363,7 +363,7 @@ impl HotStuffGenesisConfig {
         })
     }
 
-    /// AM45 item 5 as amended by AM46 item 3 and AM46a item 4: logs the
+    /// AM45 item 5 as amended by AM46 item 3 and `AM46a` item 4: logs the
     /// start record once (the caller calls it once, at start), at info, on a
     /// profile-1 chain; does nothing elsewhere. The message and the five
     /// field names are the standard's, the effective values AM46's, plus

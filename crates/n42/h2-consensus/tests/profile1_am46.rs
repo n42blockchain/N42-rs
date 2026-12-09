@@ -9,9 +9,9 @@
 //! (`reset_anchored` with count 0) and on the unanchored arms
 //! (`reset_for_view` with count 0), read on an injected wall clock.
 //!
-//! The engine runs AM46a (the two anchored arms keep a margin `m(c)` after
+//! The engine runs `AM46a` (the two anchored arms keep a margin `m(c)` after
 //! the anchor, `max(entry + T, anchor + m(c))`), so its anchored deadlines
-//! are checked against the AM46a values (`am46aDeadlineMs`, the `am46a`
+//! are checked against the `AM46a` values (`am46aDeadlineMs`, the `am46a`
 //! section); AM46's `deadlineMs` stays in the file and is checked as
 //! arithmetic only.
 
@@ -49,7 +49,7 @@ fn number(value: &Value) -> u64 {
     value.as_u64().unwrap_or_else(|| panic!("a u64: {value}"))
 }
 
-/// Which side of AM46a's `max` gives the deadline, as the vector names it.
+/// Which side of `AM46a`'s `max` gives the deadline, as the vector names it.
 fn term(by_entry: u64, by_anchor: u64) -> &'static str {
     match by_entry.cmp(&by_anchor) {
         std::cmp::Ordering::Greater => "entry+timeout",
@@ -217,7 +217,7 @@ fn unanchored_arms() {
     }
 }
 
-/// AM46a (ruled 2026-12-09): the rows of the `am46a` section follow from
+/// `AM46a` (ruled 2026-12-09): the rows of the `am46a` section follow from
 /// their own inputs by the ruled integer arithmetic, independently of the
 /// engine (checked in `am46a_rows_on_the_engine`).
 #[test]
@@ -249,7 +249,7 @@ fn am46a_rows_follow_the_ruled_arithmetic() {
     }
 }
 
-/// AM46a's 75 rows on the engine: each row's own timers, committee and
+/// `AM46a`'s 75 rows on the engine: each row's own timers, committee and
 /// grid; the anchor, `timeout(c)`, the margin function, the deadline
 /// function, and the deadline a `Pacemaker` arms at view entry by a QC or a
 /// TC (`reset_anchored` with the count).
@@ -283,7 +283,7 @@ fn am46a_rows_on_the_engine() {
     }
 }
 
-/// AM46a's 15 restart rows on the engine: `max(now + base_eff, anchor + m(0))`
+/// `AM46a`'s 15 restart rows on the engine: `max(now + base_eff, anchor + m(0))`
 /// with entry = the restart time, the restart arm armed with count 0.
 #[test]
 fn am46a_restart_rows() {

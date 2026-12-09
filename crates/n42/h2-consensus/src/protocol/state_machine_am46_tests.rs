@@ -1,7 +1,7 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! AM46 item 2 as amended by AM46a on the engine: what each arm counts
+//! AM46 item 2 as amended by `AM46a` on the engine: what each arm counts
 //! from. Chain 94's timers (6000 / 30000, `base_eff = base`), n = 4 (g = 2),
 //! the grid of the AM46 vectors (G = 1700000000, I = 8000 ms) and an
 //! injected wall clock. `m(c) = min(T, ceil(T * I / (2 * base_eff)))`, so
@@ -92,7 +92,7 @@ fn a_view_entered_by_a_qc_arms_the_anchor_margin() {
 
 /// The anchor reads the header time of the block the highQC certifies, not
 /// the older lock's block nor the proposed one: three blocks with three
-/// different times, and only the highQC's gives row 1's AM46a deadline.
+/// different times, and only the highQC's gives row 1's `AM46a` deadline.
 #[test]
 fn the_anchor_reads_the_high_qc_block_time() {
     let (probe, ..) = engine(0);
@@ -121,7 +121,7 @@ fn the_anchor_reads_the_high_qc_block_time() {
 }
 
 /// Entered by a TC with `c = 2` (two timed-out views, g = 2): AM46 row 3's
-/// entry and anchor, AM46a's `max(entry + timeout(2), anchor + m(2))`. Each
+/// entry and anchor, `AM46a`'s `max(entry + timeout(2), anchor + m(2))`. Each
 /// Timeout this node sends re-arms `now + base_eff`, not on the slot.
 #[test]
 fn a_view_entered_by_a_tc_arms_the_backed_off_margin_and_a_timeout_rearms_now_plus_base() {

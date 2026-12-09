@@ -1558,7 +1558,7 @@ impl ConsensusEngine {
         self.block_times.get(&self.round_state.locked_qc().block_hash).copied()
     }
 
-    /// AM46 item 2 as amended by AM46a, restart: arms the current view's
+    /// AM46 item 2 as amended by `AM46a`, restart: arms the current view's
     /// timer at `max(now + base_eff, anchor + m(0))`, entry = now, whatever
     /// the restored count (which is kept for the later back-off arms). The
     /// service calls it once the view clock starts after a (re)start, and
@@ -2580,7 +2580,7 @@ impl ConsensusEngine {
 
     /// Starts `view`'s timer at `timeout(c)` with `c` as it stands, the
     /// backoff group taken from the validator set held now (AM33), counted
-    /// with AM46a's margin after AM46's slot anchor
+    /// with `AM46a`'s margin after AM46's slot anchor
     /// (`max(entry + timeout(c), anchor + m(c))`, the anchor read from the
     /// highQC's block time): for a view entered by a QC or a TC.
     ///

@@ -9,12 +9,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::profile1_tests::{key, outputs, prepare_qc, timeout, Keys};
+use super::profile1_tests::{follower_of, key, outputs, prepare_qc, proposal, timeout, Keys};
 use super::v14_wire_tests::{commit_qc, tc};
 use super::*;
 use crate::{QcAdoption, QcCarrier, ValidatorInfo, VoteRules};
 use alloy_primitives::Address;
-use n42_h2_primitives::consensus::{Decide, NewView};
+use n42_h2_primitives::consensus::{Decide, NewView, TimeoutCertificate};
 
 /// A vote log whose view entries can be made to fail, and that keeps each
 /// entry as `(view, certificate kind, c)`.
@@ -34,6 +34,10 @@ impl EntryLog {
 
     fn last(&self) -> Option<(u64, &'static str, u32)> {
         self.entries.lock().expect("entries").last().copied()
+    }
+
+    fn entered(&self, view: u64) -> bool {
+        self.entries.lock().expect("entries").iter().any(|(v, ..)| *v == view)
     }
 }
 
@@ -398,6 +402,10 @@ fn am48_1_7_a_join_ending_above_its_target_is_a_qc_entry() {
     e.process_event(timeout(&e, &sks, 9, other(0, 1), q10)).expect("2");
     assert_eq!(state(&e), (11, 10, 0), "a QC entry: hqc + 1, c reset");
     assert_eq!(log.last(), Some((11, "QC", 0)));
+    // The 1.7 branch itself: the join to 9 never happens (without it the
+    // node would journal a JC entry of 9 first, then jump on).
+    assert!(!log.entered(9), "no entry of the join target");
+    assert_eq!(log.entries.lock().expect("entries").iter().filter(|(v, ..)| *v > 6).count(), 1, "one entry: 11");
     assert_eq!(e.round_state.phase(), Phase::WaitingForProposal, "not timed out");
     let out = outputs(&mut rx);
     assert_eq!(timeouts_sent(&out, 11) + timeouts_sent(&out, 9), 0, "no immediate Timeout");
@@ -412,4 +420,116 @@ fn am48_1_1_no_road_leaves_the_lock_above_the_view() {
         let _ = e.process_event(timeout(&e, &sks, view, other(0, (high % 3) as usize), q));
         assert!(e.locked_qc().view <= e.current_view(), "L {} <= V {}", e.locked_qc().view, e.current_view());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Review of a4881a706: the remaining roads
+// ---------------------------------------------------------------------------
+
+/// A future Timeout whose own signature fails (finding 1): its QC is
+/// adopted as from a carrier at or below the view: QC(V) is raised in place
+/// and does not move the node; a QC above the view still enters after it.
+#[test]
+fn am48_a_bad_signature_future_timeout_never_moves_the_node_on_qc_v() {
+    fn bad(e: &ConsensusEngine, sks: &Keys, view: u64, high: QuorumCertificate) -> ConsensusEvent {
+        let ConsensusEvent::Message(ConsensusMessage::Timeout(mut t)) = timeout(e, sks, view, other(0, 0), high) else {
+            unreachable!("a Timeout")
+        };
+        t.signature = e.signing_profile.sign(&sks[0], b"not the timeout message");
+        ConsensusEvent::Message(ConsensusMessage::Timeout(t))
+    }
+    let (mut e, sks, vs, _rx, log) = at_view_timed_out(0, 6);
+    let q6 = qc(&e, &sks, &vs, 6);
+    assert!(e.process_event(bad(&e, &sks, 7, q6)).is_err(), "refused");
+    assert_eq!(state(&e), (6, 6, 1), "QC(V): in place, no view move");
+    assert!(!log.entered(7));
+
+    let (mut e, sks, vs, _rx, _log) = at_view_timed_out(0, 6);
+    let q9 = qc(&e, &sks, &vs, 9);
+    assert!(e.process_event(bad(&e, &sks, 7, q9)).is_err(), "refused");
+    assert_eq!(state(&e), (10, 9, 0), "a QC above the view still enters after it");
+}
+
+/// A stale TC in a `view_cert/1` reply (finding 2, 1.3 and the section-6
+/// vector): its HighQC is judged by the TC's own view: HighQC == V is raised
+/// in place, no move; HighQC > V enters `hqc + 1`. A fresh TC still moves.
+#[test]
+fn am48_a_stale_tc_in_a_view_cert_reply_moves_only_by_a_qc_above_the_view() {
+    use crate::protocol::view_cert::CertAdoption;
+    use n42_h2_wire::view_cert::ViewCertReply;
+    use n42_h2_wire::view_report::ViewReportCert;
+    let reply = |t: &TimeoutCertificate| {
+        let wire = crate::wire_bridge::tc_to_wire(t).expect("wire");
+        ViewCertReply::new(&ViewReportCert::Tc(wire), B256::ZERO).expect("reply").encode()
+    };
+
+    let (mut e, sks, vs, _rx, _log) = at_view_timed_out(0, 6);
+    let stale = tc(&e, &sks, 4, qc(&e, &sks, &vs, 6));
+    assert_eq!(e.process_view_cert(&reply(&stale)).expect("no fault"), CertAdoption::NotAhead);
+    assert_eq!(state(&e), (6, 6, 1), "HighQC == V: in place, no move");
+
+    let (mut e, sks, vs, _rx, _log) = at_view_timed_out(0, 6);
+    let stale = tc(&e, &sks, 4, qc(&e, &sks, &vs, 8));
+    assert_eq!(e.process_view_cert(&reply(&stale)).expect("no fault"), CertAdoption::Entered);
+    assert_eq!(state(&e), (9, 8, 0), "HighQC > V: hqc + 1 by the QC");
+
+    let (mut e, sks, vs, _rx, _log) = at_view_timed_out(0, 6);
+    let fresh = tc(&e, &sks, 6, qc(&e, &sks, &vs, 5));
+    assert_eq!(e.process_view_cert(&reply(&fresh)).expect("no fault"), CertAdoption::Entered);
+    assert_eq!(state(&e), (7, 5, 1), "a fresh TC: VAT by the TC, c kept");
+}
+
+/// A view report's QC (1.2): below the view in place; at the view the node
+/// enters V + 1 (a reply, not a message for a view <= V); above it, q + 1.
+#[test]
+fn am48_a_view_report_qc_follows_1_2() {
+    let (mut responder, sks, vs, _rrx, _rlog) = engine(1);
+    let q12 = qc(&responder, &sks, &vs, 12);
+    responder.advance_to_view(13).expect("view 13");
+    assert!(responder.adopt_verified_qc(&q12));
+    let nonce = B256::repeat_byte(0x48);
+    let body = responder.view_report(nonce).expect("a report");
+    for (view, expected, moved) in [(14u64, (14u64, 12u64, 1u32), false), (12, (13, 12, 0), true), (9, (13, 12, 0), true)] {
+        let (mut e, _sks, _vs, _rx, _log) = at_view_timed_out(0, view);
+        let counted = e.check_view_report(&body, nonce).expect("counts");
+        assert_eq!(e.adopt_view_report(&counted).expect("adopt"), moved, "view {view}");
+        assert_eq!(state(&e), expected, "view {view}");
+    }
+}
+
+/// A stale NewView (nv.view <= V) whose TC carries a HighQC above the view
+/// (1.3: a 1.2 source): the node enters `hqc + 1`.
+#[test]
+fn am48_a_stale_new_view_with_a_high_qc_above_the_view_enters_after_it() {
+    let (mut e, sks, vs, _rx, _log) = at_view_timed_out(0, 6);
+    let leader = e.leader_index_for_view(5);
+    let nv = NewView {
+        view: 5,
+        timeout_cert: tc(&e, &sks, 4, qc(&e, &sks, &vs, 8)),
+        leader,
+        signature: e.signing_profile.sign(&sks[leader as usize], &e.signing_profile.new_view_message(5)),
+    };
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::NewView(nv))).expect("the stale NewView");
+    assert_eq!(state(&e), (9, 8, 0));
+}
+
+/// A current-view proposal whose piggybacked PrepareQC is above the view
+/// (no honest leader sends one): the node enters `q + 1` and casts no vote
+/// for the proposal of the view it left.
+#[test]
+fn am48_a_piggybacked_prepare_qc_above_the_view_enters_after_it() {
+    let me = follower_of(&[6]);
+    let (mut e, sks, vs, mut rx, _log) = engine(me);
+    e.advance_to_view(6).expect("view 6");
+    let _ = outputs(&mut rx);
+    let block = B256::repeat_byte(0x61);
+    let mut p = proposal(&e, &sks, 6, block, QuorumCertificate::genesis());
+    p.prepare_qc = Some(qc(&e, &sks, &vs, 8));
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p))).expect("the proposal");
+    assert_eq!(state(&e), (9, 8, 0));
+    let votes = outputs(&mut rx)
+        .iter()
+        .filter(|o| matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) if v.view == 6))
+        .count();
+    assert_eq!(votes, 0, "no vote in the view it left");
 }

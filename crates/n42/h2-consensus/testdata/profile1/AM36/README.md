@@ -11,9 +11,10 @@ ruled row. Compare by SHA-256 of the raw bytes (`SHA256SUMS`, `sha256sum -c SHA2
     justify.view <  proposal.view  ->  not rejected by this rule
 
 AM38 item 6 remains the second barrier. A verified justify QC in a rejected proposal moves the node to
-justify view + 1 when that view is at or above the node's current view and changes nothing otherwise (no
-lock raised in place; n42-52 ruling A). That effect is deliberately not pinned here, so the rows assert
-"rejected, no vote" only.
+qc.view + 1 when qc.view > the current view; at or below it, raises the lock in place if above it, with no
+view move (n42-52 ruling A as amended, 2026-12-09). That effect is deliberately not pinned here, so the rows
+assert "rejected, no vote" only. (The vector's own `notes` entry still carries the pre-amendment wording;
+it is left as is so the pinned JSON bytes do not change.)
 
 ## File `proposal_justify_view.json`
 

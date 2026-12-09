@@ -331,20 +331,36 @@ impl ConsensusEngine {
     /// same block at the same view. Raising the lock only narrows what this
     /// node votes for, so it can cost liveness at worst, never safety.
     pub(super) fn adopt_timeout_qc(&mut self, timeout: &TimeoutMessage) {
-        if timeout.high_qc.view <= self.round_state.locked_qc().view {
-            return;
-        }
-        match self.verify_embedded_qc(&timeout.high_qc) {
-            Ok(()) => {
-                tracing::info!(target: "n42::cl::timeout",
-                    timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view,
-                    "a late timeout carries a higher lock; adopted");
-                self.round_state.update_locked_qc(&timeout.high_qc);
-            }
+        match self.raise_lock_in_place(&timeout.high_qc) {
+            Ok(false) => {}
+            Ok(true) => tracing::info!(target: "n42::cl::timeout",
+                timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view,
+                "a late timeout carries a higher lock; adopted"),
             Err(err) => tracing::debug!(target: "n42::cl::timeout",
                 timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view, %err,
                 "a late timeout's QC does not verify; ignored"),
         }
+    }
+
+    /// The lock-only adoption shared by a late Timeout's high QC
+    /// ([`Self::adopt_timeout_qc`]) and the justify QC of a refused
+    /// proposal at or below the current view
+    /// (`hand_refused_proposal_qc_to_standalone_path`): a QC not above the
+    /// lock is not verified and changes nothing (`Ok(false)`); one above it
+    /// is verified ([`Self::verify_embedded_qc`], either domain against its
+    /// view's set) and raises the lock (`Ok(true)`). Never moves the view,
+    /// never touches the consecutive-timeout counter, never votes. A QC that
+    /// does not verify is returned as the error, nothing changed.
+    pub(super) fn raise_lock_in_place(
+        &mut self,
+        qc: &n42_h2_primitives::consensus::QuorumCertificate,
+    ) -> ConsensusResult<bool> {
+        if qc.view <= self.round_state.locked_qc().view {
+            return Ok(false);
+        }
+        self.verify_embedded_qc(qc)?;
+        self.round_state.update_locked_qc(qc);
+        Ok(true)
     }
 
     /// AM38 item 1 for a QC that arrived outside a consensus message (the

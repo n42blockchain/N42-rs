@@ -8,10 +8,13 @@
 //! `justify.view == v` or `> v`, is refused with
 //! `JustifyViewNotBelowProposal` before any state change of its own -- no
 //! vote, no vote-journal entry, no lock raised in place, no buffering --
-//! and its justify QC, once verified, goes the standalone-QC road
-//! (`jump_by_carried_qc`): at or above the node's view it moves the node to
-//! `justify.view + 1`; below it, nothing. Tests that pin that second part
-//! are named after the policy (`standalone_qc_policy_*`).
+//! and its justify QC (amended ruling A): above the node's view it is
+//! verified and moves the node to `justify.view + 1` (the standalone-QC
+//! road, `jump_by_carried_qc`); at or below it, it is verified and raises
+//! the lock in place when above the lock (no view move, no change to the
+//! consecutive-timeout counter, no vote), and does nothing otherwise. Tests
+//! that pin that second part are named after the policy
+//! (`standalone_qc_policy_*`, `in_place_lock_*`).
 //!
 //! Every case drives the real engine through `process_event` and inspects
 //! every output and every journal write. The Profile-1 cases run with the
@@ -116,7 +119,7 @@ impl VoteLogWriter for Journal {
 }
 
 /// Everything a proposal could change, read off the engine.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Snapshot {
     view: u64,
     phase: String,
@@ -365,18 +368,22 @@ fn assert_rejected_no_vote(case: &str, o: &Outcome) {
     assert!(o.import_result.as_ref().is_none_or(Result::is_ok), "{case}: the import report is taken");
 }
 
-/// Ruling A's standalone-QC policy for the refused proposal's VERIFIED
-/// justify QC of view `qv` (the road of a Timeout's / NewView's high QC):
-/// at or above the view the node stood in, it ends in `qv + 1` with the
-/// lock at the QC (raised by the jump); below it nothing changes -- no
-/// lock raised in place.
+/// Amended ruling A's policy for the refused proposal's VERIFIED justify
+/// QC of view `qv`: above the view the node stood in, it ends in `qv + 1`
+/// with the lock at the QC (raised by the jump); at or below it and above
+/// the lock, only the lock is raised (in place); otherwise nothing changes.
 fn assert_standalone_qc_policy(case: &str, o: &Outcome, qv: u64) {
-    if qv >= o.before.view {
+    if qv > o.before.view {
         assert_eq!(o.after.view, qv + 1, "{case}: entered qc.view + 1");
         assert_eq!((o.after.lock_view, o.after.lock_block), (qv, X), "{case}: lock = the QC");
         assert!(!o.proposal_journal.is_empty(), "{case}: the entry is journalled");
+    } else if qv > o.before.lock_view {
+        let expected = Snapshot { lock_view: qv, lock_block: X, ..o.before.clone() };
+        assert_eq!(o.after, expected, "{case}: only the lock is raised, in place");
+        assert!(o.proposal_outputs.is_empty(), "{case}: {:?}", o.proposal_outputs);
+        assert!(o.proposal_journal.is_empty(), "{case}: {:?}", o.proposal_journal);
     } else {
-        assert_eq!(o.after, o.before, "{case}: a QC below the view changes nothing");
+        assert_eq!(o.after, o.before, "{case}: a QC not above the lock changes nothing");
         assert!(o.proposal_outputs.is_empty(), "{case}: {:?}", o.proposal_outputs);
         assert!(o.proposal_journal.is_empty(), "{case}: {:?}", o.proposal_journal);
     }
@@ -522,14 +529,14 @@ fn standalone_qc_policy_every_mode_qc_first_as_prepare_qc_then_the_proposal_is_r
 }
 
 /// Standalone-QC policy. A stale proposal (its view already left, the node
-/// at 60) with a justify QC at or above its own view: refused; a QC below
-/// the node's view is NOT raised into the lock in place, one at or above it
-/// moves the node to `justify.view + 1`. The control (`justify.view = view
+/// at 60) with a justify QC at or above its own view: refused; a QC at or
+/// below the node's view raises the lock in place (the view stays 60), one
+/// above it moves the node to `justify.view + 1`. The control (`justify.view = view
 /// - 1`, a valid stale proposal) still raises the lock (AM38 item 1).
 #[test]
 fn standalone_qc_policy_every_mode_stale_proposal() {
     for mode in ALL_MODES {
-        for (qv, refused) in [(5u64, false), (6, true), (7, true), (46, true), (70, true)] {
+        for (qv, refused) in [(5u64, false), (6, true), (7, true), (46, true), (60, true), (70, true)] {
             let pv = 6;
             let me = follower_of_views(pv, qv);
             let (mut e, sks, vs, mut rx, journal, _item6_off) = engine_for(mode, me);
@@ -546,10 +553,11 @@ fn standalone_qc_policy_every_mode_stale_proposal() {
                 let out = outputs(&mut rx);
                 assert!(out.iter().filter_map(vote_of).next().is_none(), "{case}");
                 let after = snapshot(&e, &journal);
-                if qv >= 60 {
+                if qv > 60 {
                     assert_eq!((after.view, after.lock_view), (qv + 1, qv), "{case}");
                 } else {
-                    assert_eq!(after, before, "{case}: nothing raised in place");
+                    let expected = Snapshot { lock_view: qv, lock_block: X, ..before };
+                    assert_eq!(after, expected, "{case}: the lock raised in place");
                     assert!(out.is_empty(), "{case}");
                 }
             } else {
@@ -588,28 +596,37 @@ fn every_mode_unverifiable_justify_qc_is_refused_and_not_adopted() {
                 assert!(e.unauthenticated.is_none(), "{case}: the flag is not left behind");
             }
         }
-        // A forged QC below the node's view is never verified (as for a
-        // standalone QC): plain refusal, nothing adopted.
-        let (pv, qv) = (6u64, 7u64);
-        let (mut e, sks, vs, mut rx, journal, _item6_off) = engine_for(mode, follower_of_views(pv, qv));
-        e.advance_to_view(60).expect("view 60");
-        let mut qc = prepare_qc(&e, &sks, &vs, qv, X);
-        qc.block_hash = Y;
-        let p = proposal(&e, &sks, pv, Y, qc);
-        let _ = outputs(&mut rx);
-        let before = snapshot(&e, &journal);
-        let r = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
-        let err = format!("{:?}", r.expect_err("stale forged"));
-        assert!(err.starts_with("JustifyViewNotBelowProposal"), "{mode:?} stale forged: {err}");
-        assert_eq!(snapshot(&e, &journal), before, "{mode:?} stale forged");
-        assert!(outputs(&mut rx).is_empty());
+        // A forged QC below the node's view but above its lock is verified
+        // for the in-place lock raise: `Unauthenticated`, nothing adopted.
+        // One not above the lock is never verified: plain refusal.
+        for (lock, expect) in [(0u64, "Unauthenticated"), (10, "JustifyViewNotBelowProposal")] {
+            let (pv, qv) = (6u64, 7u64);
+            let (mut e, sks, vs, mut rx, journal, _item6_off) = engine_for(mode, follower_of_views(pv, qv));
+            e.advance_to_view(60).expect("view 60");
+            if lock > 0 {
+                let lock_qc = prepare_qc(&e, &sks, &vs, lock, X);
+                assert!(e.raise_lock_in_place(&lock_qc).expect("lock QC"));
+            }
+            let mut qc = prepare_qc(&e, &sks, &vs, qv, X);
+            qc.block_hash = Y;
+            let p = proposal(&e, &sks, pv, Y, qc);
+            let _ = outputs(&mut rx);
+            let before = snapshot(&e, &journal);
+            let r = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
+            let err = format!("{:?}", r.expect_err("stale forged"));
+            assert!(err.starts_with(expect), "{mode:?} stale forged lock={lock}: {err}");
+            assert_eq!(snapshot(&e, &journal), before, "{mode:?} stale forged lock={lock}");
+            assert!(outputs(&mut rx).is_empty());
+            assert!(e.unauthenticated.is_none(), "{mode:?}: the flag is not left behind");
+        }
     }
 }
 
 /// The engine-internal entries that skip `process_message_checked`: a
 /// proposal put in the future buffer (by a path that did not check it) and
 /// replayed on entering its view, and `process_proposal` called directly.
-/// Both refuse it, no vote; the verified QC takes the standalone-QC road.
+/// Both refuse it, no vote; the verified QC moves the view when above it and
+/// raises the lock in place at it.
 #[test]
 fn standalone_qc_policy_every_mode_buffer_replay_and_direct_process_proposal_refuse() {
     for mode in ALL_MODES {
@@ -627,7 +644,9 @@ fn standalone_qc_policy_every_mode_buffer_replay_and_direct_process_proposal_ref
             let from = journal.len();
             let err = format!("{:?}", e.process_proposal(p).expect_err(&case));
             assert!(err.starts_with("JustifyViewNotBelowProposal"), "{case}: {err}");
-            assert_eq!((e.current_view(), e.round_state.locked_qc().view), (qv + 1, qv), "{case}: direct");
+            // Above the view: jump to qv + 1; at it: the lock raised in place.
+            let entered = if qv > v { qv + 1 } else { v };
+            assert_eq!((e.current_view(), e.round_state.locked_qc().view), (entered, qv), "{case}: direct");
             assert!(outputs(&mut rx).iter().filter_map(vote_of).next().is_none(), "{case}: direct");
             assert!(!journal.since(from).iter().any(|op| op.starts_with("vote@")), "{case}: direct");
             drop(_item6_off);
@@ -639,7 +658,7 @@ fn standalone_qc_policy_every_mode_buffer_replay_and_direct_process_proposal_ref
             e.future_msg_buffer.push((v, ConsensusMessage::Proposal(p)));
             e.advance_to_view(v).expect("view v");
             let out = outputs(&mut rx);
-            assert_eq!((e.current_view(), e.round_state.locked_qc().view), (qv + 1, qv), "{case}: replay");
+            assert_eq!((e.current_view(), e.round_state.locked_qc().view), (entered, qv), "{case}: replay");
             assert!(e.pending_proposal.is_none(), "{case}: replay");
             assert!(out.iter().filter_map(vote_of).next().is_none(), "{case}: replay voted");
             assert!(!journal.since(0).iter().any(|op| op.starts_with("vote@")), "{case}: replay journalled a vote");
@@ -698,5 +717,131 @@ fn the_am36_proposal_justify_view_vector_replays_against_the_engine() {
                 other => panic!("{case}: unknown expectation {other}"),
             }
         }
+    }
+}
+
+/// The node at view `node_view` with its lock at `lock` (0: genesis) and
+/// one local timeout of the view counted (c = 1), a refused proposal of
+/// view `pv` carrying a justify QC of view `qv` (forged: its signature
+/// covers another block). Returns the result, the snapshots, c before and
+/// after, and what the proposal emitted.
+fn in_place_case(
+    mode: Mode,
+    node_view: u64,
+    lock: u64,
+    pv: u64,
+    qv: u64,
+    forged: bool,
+) -> (Result<(), String>, Snapshot, Snapshot, (u32, u32), Vec<String>) {
+    let (mut e, sks, vs, mut rx, journal, _item6_off) = engine_for(mode, follower_of_views(pv, qv));
+    e.advance_to_view(node_view).expect("the member's view");
+    if lock > 0 {
+        let lock_qc = prepare_qc(&e, &sks, &vs, lock, B256::repeat_byte(0xB0));
+        assert!(e.raise_lock_in_place(&lock_qc).expect("lock QC"));
+    }
+    e.on_timeout().expect("a local timeout");
+    assert_eq!(e.current_view(), node_view, "a timeout does not move the view");
+    let mut qc = prepare_qc(&e, &sks, &vs, qv, X);
+    if forged {
+        qc.block_hash = Y;
+    }
+    let p = proposal(&e, &sks, pv, Y, qc);
+    let _ = outputs(&mut rx);
+    let before = snapshot(&e, &journal);
+    let c_before = e.consecutive_timeouts();
+    let r = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p))).map_err(|err| format!("{err:?}"));
+    let after = snapshot(&e, &journal);
+    let out = outputs(&mut rx).iter().map(kind).collect();
+    assert!(e.unauthenticated.is_none(), "the flag is not left behind");
+    (r, before, after, (c_before, e.consecutive_timeouts()), out)
+}
+
+/// Amended ruling A, (a) and (b): a valid justify QC of the current view V
+/// (proposal of V) or of V-1 (proposal of V-1), above the lock: refused, the
+/// lock raised to the QC in place; view, c, watermarks and journal
+/// unchanged, nothing emitted (no vote).
+#[test]
+fn in_place_lock_valid_qc_at_or_below_view_raises_the_lock_only() {
+    for mode in ALL_MODES {
+        for (pv, qv) in [(20u64, 20u64), (19, 19), (18, 19)] {
+            let case = format!("{mode:?} node=20 lock=10 proposal={pv} justify={qv}");
+            let (r, before, after, (c0, c1), out) = in_place_case(mode, 20, 10, pv, qv, false);
+            let err = r.expect_err(&case);
+            assert!(err.starts_with("JustifyViewNotBelowProposal"), "{case}: {err}");
+            assert_eq!(c0, 1, "{case}: c set up");
+            assert_eq!(c1, c0, "{case}: c unchanged");
+            assert_eq!(after, Snapshot { lock_view: qv, lock_block: X, ..before }, "{case}");
+            assert!(out.is_empty(), "{case}: {out:?}");
+        }
+    }
+}
+
+/// Amended ruling A, (c): a justify QC at or below the lock changes nothing
+/// (not even verified: a forged one is a plain refusal).
+#[test]
+fn in_place_lock_qc_not_above_the_lock_changes_nothing() {
+    for mode in ALL_MODES {
+        for (qv, forged) in [(10u64, false), (9, false), (10, true), (9, true)] {
+            let case = format!("{mode:?} node=20 lock=10 justify={qv} forged={forged}");
+            let (r, before, after, (c0, c1), out) = in_place_case(mode, 20, 10, qv, qv, forged);
+            let err = r.expect_err(&case);
+            assert!(err.starts_with("JustifyViewNotBelowProposal"), "{case}: {err}");
+            assert_eq!(c1, c0, "{case}");
+            assert_eq!(after, before, "{case}");
+            assert!(out.is_empty(), "{case}: {out:?}");
+        }
+    }
+}
+
+/// Amended ruling A, (d): a forged justify QC of the current view V above
+/// the lock is verified for the in-place raise and reported
+/// `Unauthenticated`; lock, view and c unchanged.
+#[test]
+fn in_place_lock_forged_qc_above_the_lock_is_unauthenticated() {
+    for mode in ALL_MODES {
+        for qv in [20u64, 15] {
+            let case = format!("{mode:?} node=20 lock=10 justify={qv} forged");
+            let (r, before, after, (c0, c1), out) = in_place_case(mode, 20, 10, qv, qv, true);
+            let err = r.expect_err(&case);
+            assert!(err.starts_with("Unauthenticated"), "{case}: {err}");
+            assert_eq!(c1, c0, "{case}");
+            assert_eq!(after, before, "{case}");
+            assert!(out.is_empty(), "{case}: {out:?}");
+        }
+    }
+}
+
+/// Amended ruling A, (e): a valid justify QC above the current view still
+/// moves the node to `qc.view + 1` (the jump resets c).
+#[test]
+fn in_place_lock_qc_above_the_view_still_jumps() {
+    for mode in ALL_MODES {
+        let case = format!("{mode:?} node=20 lock=10 proposal=21 justify=22");
+        let (r, _before, after, (_, c1), _out) = in_place_case(mode, 20, 10, 21, 22, false);
+        assert!(r.expect_err(&case).starts_with("JustifyViewNotBelowProposal"), "{case}");
+        assert_eq!((after.view, after.lock_view, after.lock_block), (23, 22, X), "{case}");
+        assert_eq!(c1, 0, "{case}: the jump resets c");
+    }
+}
+
+/// Scope guard: the split at the current view belongs to the refused
+/// proposal's hand-off only. Every other caller of `jump_by_carried_qc`
+/// keeps `qc.view >= V`: a Timeout of a view beyond the buffering window
+/// carrying QC(V) (`try_qc_view_jump`) still enters V + 1 with the lock at
+/// the QC.
+#[test]
+fn a_far_future_timeout_carrying_qc_of_the_current_view_still_jumps() {
+    for mode in ALL_MODES {
+        let v = 20u64;
+        let me = follower_of_views(v, v + 1);
+        let (mut e, sks, vs, mut rx, _journal, _item6_off) = engine_for(mode, me);
+        e.advance_to_view(v).expect("view v");
+        let qc = prepare_qc(&e, &sks, &vs, v, X);
+        let peer = (0..4u32).find(|i| *i != me).expect("a peer");
+        let far = v + FUTURE_VIEW_WINDOW + 5;
+        let _ = outputs(&mut rx);
+        let _ = e.process_event(timeout(&e, &sks, far, peer, qc));
+        assert_eq!(e.current_view(), v + 1, "{mode:?}: entered qc.view + 1");
+        assert_eq!((e.round_state.locked_qc().view, e.round_state.locked_qc().block_hash), (v, X), "{mode:?}");
     }
 }

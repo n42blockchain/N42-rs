@@ -1642,9 +1642,11 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   topic, and verifies the sender's BLS signature before any state change (dedup: see the rate limit below; amended
   2026-12-08 after gov5's review; ruled by n42-52). The result for given envelope bytes is identical on both paths. It never forwards them on gossip as a
   side effect beyond what AM36 already does for that message type.
-- Sender: used only for AM42 re-broadcasts. While backing off, it sends its last Timeout to each member at least
-  once per base timeout. It MAY also send the item-1 entry announce this way. A failure or an unsupported protocol
-  is ignored, and gossip stays the primary path.
+- Sender: used for AM42 re-broadcasts. While backing off, it sends its last Timeout to each member at least
+  once per base timeout. It MAY also send the item-1 entry announce this way, and it MAY send any of its own
+  Timeouts over rpc, including the first send of a view (sender-local policy, covered by the receivers' budget;
+  ruled by n42-52 on n42-26 #149, 2026-12-09). A failure or an unsupported protocol is ignored, and gossip stays the
+  primary path.
 - Rate limit, enforced by the receiver (amended 2026-12-08 after gov5's review; ruled by n42-52): at most one
   message per transport (libp2p) peer id, per message type, per view within any interval of `base_eff / 2` (the
   Profile-1 effective base timeout, AM45, halved: 6 s on the Profile-1 geneses, `base_eff` = 12 s on chain 94;

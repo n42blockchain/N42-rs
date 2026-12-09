@@ -45,12 +45,32 @@ Pin c603986c0 is not affected (n42-b2). Evidence: `/data/n42-build/mx7702b/rs-ru
 From the coordinator's review of the AM42 merge (`/rpc/consensus_msg/1/ssz_snappy`, branch `fix/am42-followups`).
 F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 
+- **A Timeout or TC whose high QC view is at or above its own view (held, 2026-12-09).** All three clients
+  accept it today (gossip accepts, the engine counts it and raises the lock to the verified QC, TC verification
+  accepts it). n42-52 is comparing this with the HotStuff-2 paper and other implementations of the family (at
+  least one enforces hqc_round < round on timeouts; our Timeout signature does not cover the high QC) before the
+  standard says anything; until then no client adds or removes a check and no vector pins it. If it stays valid,
+  note that the V14-1 view-report path neither offers nor takes such a TC, so it could only travel by NewView or
+  gossip (liveness, rare).
+- **Timeout dedup identity covers unsigned fields (n42-52 ruling 2026-12-09: next pin set, low priority).**
+  A Timeout's signature covers only (kind, view, sender), but rs's gossip message id (gov5's `MsgID`,
+  `n42_h2_net::message_id`) and the AM42 delivered-set key (`consensus_msgs::envelope_id`) hash the whole
+  envelope, including the unsigned `high_qc` and `high_tc`. A relay can re-send a peer's Timeout with a
+  different piggyback past duplicate suppression; the engine still counts each sender once per view, so the
+  cost is bandwidth and signature checks (on rpc also bounded by the per-peer (kind, view) rate limit). Ruled:
+  the dedup identity of a Timeout becomes its signed part (kind, view, sender). Same finding on n42-26.
+  Related ruling, no change: a piggyback that fails to decode or names view 2^64-1 makes the whole message
+  malformed (stateless AM36: gossip Reject, the forwarding peer penalised); "the carrying message is still
+  processed" applies to a well-formed piggyback whose aggregate is merely invalid or stale.
 - **F3: receiver pre-check vs the engine's set lookup.** The receiver builds its BLS check with
   `ConsensusEngine::timeout_signature_check`, which reads `validator_set_for_view` (falls back to the current set
   for a view it does not know exactly), while the engine's future-view path uses `known_validator_set_for_view`
   (refuses to aggregate without an exact set). Harmless while the Profile-1 set is static (AM5: the genesis set for
   every view). **Must be fixed before any epoch change exists**: the pre-check must use the exact set for the view,
-  and answer `0` without a state change (as the engine buffers) when it is not known.
+  and answer `0` without a state change (as the engine buffers) when it is not known. (Since 2026-12-09 the
+  receiver answers `2` before that check when the set is not known exactly; what remains is the same class one
+  step earlier: AM36's checks against the set use `ReceiveContext::validator_count`, the current set's size, not
+  the size of the view's committee. Same condition, same deadline.)
 - **Fresh peer ids buy BLS checks.** Each new libp2p identity gets its own 16-key budget, so a peer that
   reconnects under fresh ids buys 16 BLS checks per id, bounded only by the connection rate and caps
   (`N42_H2_MAX_INBOUND`, `N42_H2_MAX_OUTBOUND`, 32 checks in flight). A per-IP or a global per-window check budget
@@ -68,7 +88,7 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 - **Result 2 for a receiver that is not ready (n42-52 ruling, 2026-12-09): done; one gap stays open.** The rpc
   receiver (`crates/n42/h2-node/src/consensus_msgs.rs`, `ReceiveContext::{ready, committee_known}`) answers 2
   when the loop or engine is not started (i; before the rate limit and decode, no budget entry) or, after the
-  rate limit (the request counts as one request of its peer), decode and AM36 and before the signature check
+  rate limit (the request counts as one request of its peer), decode and the stateless AM36 checks and before the checks against a committee (sender index, bitmaps, signature)
   (the order n42-52 pinned on 2026-12-09), when the committee of the view a Timeout's header names is not known exactly (ii; other kinds keep their AM36 verdict;
   `known_validator_set_for_view(view) == None`, never the current set's fallback). V13's `receiver_not_ready` and
   `view_in_an_epoch_without_committee` steps are replayed by `the_v13_cases_give_their_results`. On Profile 1

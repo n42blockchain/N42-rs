@@ -153,7 +153,7 @@
     },
     {
       "name": "malformed_request_for_a_view_without_committee",
-      "note": "n42-52 ruling 2026-12-09, the order pinned for a ready receiver: rate limit by transport peer id, envelope decode and AM36 (a failure -> 1), committee lookup for the Timeout's view (absent -> 2), verify slot, BLS. A request that does not decode gets 1 whatever the view. (Where a not-ready receiver answers 2 is not pinned, and no case here combines malformed with not ready.)",
+      "note": "n42-52 ruling 2026-12-09, the order pinned for a ready receiver: rate limit by transport peer id, envelope decode and the stateless AM36 checks (a failure -> 1), committee lookup for the Timeout's view (absent -> 2), the checks against the committee, verify slot, BLS. A request that does not decode or names view 2^64-1 gets 1 whatever the view. (Where a not-ready receiver answers 2 is not pinned, and no case here combines malformed with not ready.)",
       "steps": [
         {
           "atMs": 0,
@@ -165,6 +165,77 @@
         {
           "atMs": 0,
           "committeeKnown": false,
+          "message": "timeout_view_max",
+          "peer": "B",
+          "result": 1
+        }
+      ]
+    },
+    {
+      "name": "malformed_message_of_another_kind",
+      "note": "n42-52 ruling 2026-12-09: rate limit, decode and stateless checks apply to every kind",
+      "steps": [
+        {
+          "atMs": 0,
+          "message": "vote_truncated",
+          "peer": "A",
+          "result": 1
+        }
+      ]
+    },
+    {
+      "name": "well_formed_message_of_another_kind_is_dropped",
+      "note": "n42-52 ruling 2026-12-09: only the committee-independent checks apply before the drop with 0; an out-of-range signer index of another kind is not judged",
+      "steps": [
+        {
+          "atMs": 0,
+          "message": "vote_voter_out_of_range",
+          "peer": "A",
+          "result": 0
+        },
+        {
+          "atMs": 0,
+          "message": "new_view_tc_bitmap_wrong_width",
+          "peer": "B",
+          "result": 0
+        }
+      ]
+    },
+    {
+      "name": "certificate_bitmap_width_is_a_committee_check",
+      "note": "n42-52 ruling 2026-12-09: committee-independent checks are stateless (every kind, fail -> 1; a signature length is one of them); committee-dependent checks come only after the committee lookup and only for Timeouts. Answers for malformed requests that cannot occur between conforming Profile-1 nodes are not pinned beyond the steps of this vector.",
+      "steps": [
+        {
+          "atMs": 0,
+          "committeeKnown": true,
+          "message": "timeout_high_qc_bitmap_wrong_width",
+          "peer": "A",
+          "result": 1
+        }
+      ]
+    },
+    {
+      "name": "sender_index_is_a_committee_check",
+      "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 whatever its sender index, 0xFFFFFFFF included; against a known committee the same message gets 1, also when no verify slot is free: the index check needs only the committee and comes before the slot",
+      "steps": [
+        {
+          "atMs": 0,
+          "committeeKnown": false,
+          "message": "timeout_sender_out_of_range",
+          "peer": "A",
+          "result": 2
+        },
+        {
+          "atMs": 0,
+          "committeeKnown": true,
+          "message": "timeout_sender_out_of_range",
+          "peer": "B",
+          "result": 1
+        },
+        {
+          "atMs": 7000,
+          "checksInFlight": 32,
+          "committeeKnown": true,
           "message": "timeout_sender_out_of_range",
           "peer": "B",
           "result": 1
@@ -204,6 +275,13 @@
   "generator": "crates/n42/h2-consensus/testdata/profile1/AM42/gen_consensus_msg.py",
   "genesisHash": "0xa2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be99",
   "messages": {
+    "new_view_tc_bitmap_wrong_width": {
+      "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be99000000000000000000000000000000000000000000000000000000000000000024010000061f0100005953e00000000000ab0000005853e0000000000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f0300000003000734000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f",
+      "framedRequest": "0xf702ff060000734e61507059017b0100fe23980a4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be99000000000000000000000000000000000000000000000000000000000000000024010000061f0100005953e00000000000ab0000005853e0000000000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f0300000003000734000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f",
+      "kind": 6,
+      "note": "a NewView that decodes; its TC's signer bitmap is 0x030007 (three signers wide). A bitmap width is a check against a committee and is not judged for a kind this transport does not carry: dropped with 0",
+      "view": 14701401
+    },
     "timeout": {
       "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac0000005953e0000000000034000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
       "framedRequest": "0x8402ff060000734e61507059010801009e25b66b4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac0000005953e0000000000034000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
@@ -223,11 +301,20 @@
       "signatureNote": "validator 1's signature over the preimage of view + 1: a valid point that does not verify",
       "view": 14701401
     },
+    "timeout_high_qc_bitmap_wrong_width": {
+      "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be99000000000000000000000000000000000000000000000000000000000000000014010000050f0100005953e00000000000970000005853e0000000000020000000000000000000000000000000000000000000000000000000000000000000000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f030000000300070100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "framedRequest": "0xe702ff060000734e61507059016b0100e6a7a9254e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be99000000000000000000000000000000000000000000000000000000000000000014010000050f0100005953e00000000000970000005853e0000000000020000000000000000000000000000000000000000000000000000000000000000000000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f030000000300070100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "highQc": "view VIEW - 1, zero hash, signer bitmap 0x030007 (three signers wide)",
+      "kind": 5,
+      "note": "decodes; the bitmap width is a check against the committee's size: 1 with the committee known, 2 without",
+      "sender": 1,
+      "view": 14701401
+    },
     "timeout_sender_out_of_range": {
       "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac0000005953e000000000003400000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff60000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
       "framedRequest": "0x8402ff060000734e6150705901080100235c1eb54e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac0000005953e000000000003400000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff60000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
       "kind": 5,
-      "note": "decodes; the sender index is out of range for every validator set (AM36, result 1 whatever the view)",
+      "note": "decodes; the sender index is a check against the committee of the view (there is no absolute sender bound): 2 without a committee, 1 against a known one",
       "sender": 4294967295,
       "view": 14701401
     },
@@ -237,13 +324,37 @@
       "kind": 5,
       "note": "the valid envelope without its last two bytes: it does not decode (a structural failure, result 1 whatever the view)",
       "view": 14701401
+    },
+    "timeout_view_max": {
+      "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac000000ffffffffffffffff34000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "framedRequest": "0x8402ff060000734e6150705901080100fdc04d794e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac000000ffffffffffffffff34000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "kind": 5,
+      "note": "decodes; names view 2^64-1, which no message may name (a stateless AM36 failure, result 1 whatever the view)",
+      "sender": 1,
+      "view": 18446744073709551615
+    },
+    "vote_truncated": {
+      "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000002ac0000005953e0000000000034000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f0000",
+      "framedRequest": "0x8202ff060000734e615070590106010016cb721a4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000002ac0000005953e0000000000034000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f0000",
+      "kind": 2,
+      "note": "timeout_truncated with the kind byte of a Vote: another kind, and it does not decode. The rate limit, the decode and the stateless checks apply to every kind (result 1 here); only a well-formed message of another kind is dropped with 0",
+      "view": 14701401
+    },
+    "vote_voter_out_of_range": {
+      "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be9900000000000000000000000000000000000000000000000000000000000000009d00000002980000005953e00000000000200000000000000000000000000000000000000000000000000000000000000000000000ffffffff60000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "framedRequest": "0xf001ff060000734e6150705901f400000a78338f4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be9900000000000000000000000000000000000000000000000000000000000000009d00000002980000005953e00000000000200000000000000000000000000000000000000000000000000000000000000000000000ffffffff60000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "kind": 2,
+      "note": "a Vote that decodes and passes the stateless checks; its voter index is outside any set. A signer index is a check against a committee and is not judged for a kind this transport does not carry: dropped with 0",
+      "view": 14701401,
+      "voter": 4294967295
     }
   },
   "protocol": "/rpc/consensus_msg/1/ssz_snappy",
   "receiverOrder": [
     "rate limit by transport peer id",
-    "decode and AM36",
+    "decode and stateless AM36",
     "committee lookup for the Timeout's view",
+    "signer index against that committee",
     "verify slot",
     "BLS verify",
     "delivered-set check and fill",

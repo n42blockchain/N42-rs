@@ -582,7 +582,11 @@ impl ConsensusEngine {
         }
         // (b)
         if let Some(block_hash) = self.standing_proposal_block() {
-            if self.imported_blocks.contains(&block_hash) && self.extends_justify(block_hash) {
+            // The same release rule as the import path (`round1_ready`): on
+            // profile 1 this node's own execution with a passed
+            // includability check, not import evidence alone (a check, or a
+            // block refused as not includable, is import evidence too).
+            if self.round1_ready(block_hash) && self.extends_justify(block_hash) {
                 tracing::info!(target: "n42::cl::timeout", view, %block_hash, "AM42: on entry, voting for the standing proposal");
                 self.send_vote(view, block_hash)?;
             } else {

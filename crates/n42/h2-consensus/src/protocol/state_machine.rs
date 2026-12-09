@@ -2588,8 +2588,13 @@ impl ConsensusEngine {
     /// journalled timeout view) is armed `now + base_eff`, not anchored,
     /// whatever `c` is (AM46 item 2, n42-52 ruling of 2026-12-08): the timer
     /// only paces the re-send, and the back-off governs the next views.
+    /// Profile 1 only (a slot grid installed); other chains keep their
+    /// pre-AM46 arm.
     pub(super) fn arm_view_timer(&mut self, view: ViewNumber) {
-        if self.round_state.last_voted_view() >= view && self.round_state.last_commit_voted_view() >= view {
+        if self.pacemaker.slot_grid().is_some()
+            && self.round_state.last_voted_view() >= view
+            && self.round_state.last_commit_voted_view() >= view
+        {
             self.arm_rebroadcast_timer(view);
             return;
         }

@@ -821,3 +821,45 @@ fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
     poke(&mut e);
     assert_eq!(commit_votes(&outputs(&mut rx)), 1, "retried on the next event");
 }
+
+/// Probe (not a rule): the proposer's signature covers (view, block,
+/// changes hash), not the justify, so a relay can swap in another genuine
+/// QC. A copy of view 3's proposal of `B` (parent `P`, honest justify
+/// QC(2, P)) whose justify was replaced by a real but stale QC(1, Q)
+/// arrives first, the genuine copy second, then the block executes.
+/// Records the Round-1 votes cast for `B`: with the forged copy first,
+/// with the genuine copy only (control), and with the forged copy first at
+/// a node already locked on QC(2, P).
+#[test]
+fn probe_swapped_justify_first_then_genuine() {
+    let (p, q, b) = (B256::repeat_byte(0x61), B256::repeat_byte(0x62), B256::repeat_byte(0x63));
+    let me = follower_of(&[3]);
+    let mut got = Vec::new();
+    for case in ["forged first", "genuine only", "forged first, locked on J"] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        e.advance_to_view(3).expect("view 3");
+        let genuine = prepare_qc(&e, &sks, &vs, 2, p);
+        let stale = prepare_qc(&e, &sks, &vs, 1, q);
+        if case == "forged first, locked on J" {
+            e.round_state.update_locked_qc(&genuine);
+        }
+        if case != "genuine only" {
+            let forged = propose(&mut e, &sks, 3, b, stale);
+            got.push(format!("{case}: forged copy -> {:?}", forged.map_err(|err| err.to_string())));
+        }
+        let taken = propose(&mut e, &sks, 3, b, genuine);
+        let pending = e.pending_proposal.as_ref().map(|pending| (pending.justify_view, pending.justify_block));
+        e.remember_test_block(b, p, 3);
+        e.process_event(ConsensusEvent::BlockImported(b)).expect("the import");
+        let _ = e.announce_view();
+        let votes = votes_for(&outputs(&mut rx), b);
+        got.push(format!("{case}: genuine copy -> {:?}, pending justify {pending:?}, lock view {}, votes {votes}",
+            taken.map_err(|err| err.to_string()), e.round_state.locked_qc().view));
+    }
+    for line in &got {
+        println!("PROBE {line}");
+    }
+    let votes: Vec<bool> = got.iter().filter(|l| l.contains("votes ")).map(|l| l.ends_with("votes 1")).collect();
+    // forged first: no vote (exposed); genuine only: vote; locked on J: vote.
+    assert_eq!(votes, vec![false, true, true], "{got:#?}");
+}

@@ -2568,3 +2568,27 @@ a1138061…761b, and the V-AM48 rows of section 6 as they are added). The accept
 5. "The CommitVote can be released now" replaces "holds q's block". Applied in 1.2, 6.
 6. gov5 precondition test before any 1.5b C refusal; until then fall back to the persisted view and log.
    Applied in 1.5b.
+
+## AM50: restore of a lock that cannot be checked (FINAL, 2026-12-09)
+
+Source: `/data/n42-build/audit-notes/rulings/AM50-FINAL-unverifiable-lock-restore.md`, sha256
+`a5fa0323db1efdea87fd799b790a24cd6ed31f412794aa85ad6b494b12a7f816` (text by n42-26, ruled by n42-52, checked by rs and
+gov5). It amends AM48 FINAL 1.5b. Implementations cite this sha. The text, verbatim below its title:
+
+Amends AM48 FINAL 1.5b (sha256 13651b86…8a86). Ruled by n42-52 on 2026-12-09 (option B); rs and gov5 to check.
+
+1. Scope. At restart a persisted lock L that cannot be CHECKED from restored state: the validator set of L.view is not known or staged (next epoch, non-fixed membership), or, on native, a commit-domain QC whose signature is over a non-zero changes hash with a well-formed bitmap. This is distinct from a lock that is checked and FAILS.
+1a. Note on item 1. Case 2 cannot arise where the commit domain signs a zero changes hash (gov5 H2-v4, interop_v4.go:131); such a client tests case 1 only and states case 2 not applicable. Any certificate cache must be bypassed by the marking in items 3 and 7a.
+2. View. The node enters max(V, lvv, lcvv, tv, highest journalled entry view, L.view + 1), journalling the entry before anything else and signing nothing. Raising the view on local data is safe; it is the same target as the verified repair (q + 1).
+3. Lock. The node KEEPS L as its lock for the vote rule (dropping it would loosen the rule). L is marked "unverified at restore": no adoption or gossip path treats it as a held or verified certificate (no "already verified" shortcut, no jump for other nodes on it). It is re-verified the first time its set becomes known; if that check FAILS, the node stops with an ERROR (corruption).
+3a. Re-verification trigger. L is re-verified when an epoch is staged or entered so that the set lookup for its view is no longer unknown, or, on native, when the changes-hash cache fills from an imported proposal for L's block; the re-check is keyed on the same lookup as 1.5b.
+4. Use. The node's own Timeout may carry L as high_qc (receivers verify). Its own proposals do not use L as justify until L is verified.
+5. Signals. A WARN with the reason and a counter. Tests: each of the two cases in 1; "set becomes known later → verified → mark cleared"; "→ fails → stop".
+6. Still refused at start: a bitmap that does not fit a KNOWN set; a failed signature under H2-v4 or gov5-legacy, where the set is always known.
+7. Not reachable under fixed membership (Profile 1, chain 94): the set lookup never returns unknown; each client asserts that by test.
+7a. Last committed QC C. An uncheckable C keeps AM48 1.5b as adopted: it does not set the view (the restart view is the max over V, lvv, lcvv, tv, entry view, and L per item 2), WARN. In addition, an uncheckable C is kept out of every adoption and gossip path until verified (never "already verified" or "held"), with the same marking as L. Asymmetry: L binds the vote rule, so the node must be at or above it (the invariant); C binds nothing the node signs, and a genuine C(c) implies a durable lock at c or above, so the view is already covered through L.
+8. Rationale. AM48 exists for the invariant lock.view <= current view; option A (start below the lock) breaks it, option C (refuse) would stop an honest node on data it wrote itself in normal operation.
+9. Applies to all three clients: rs open item a (native pin-written commit-domain lock above V refused at start) and gov5's 1.5b step take the same rule. Not for the cutover pins.
+
+rs status: open item a and c in `docs/OPEN_ISSUES.md` (AM48 step 3 follow-ups) are implemented by this rule; not yet
+implemented on main. Profile 1 / chain 94 never takes the path (item 7).

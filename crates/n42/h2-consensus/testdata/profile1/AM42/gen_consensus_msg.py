@@ -133,7 +133,7 @@ def main():
         "signatureDst": "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
         "baseEffMs": BASE_EFF_MS,
         "windowMs": WINDOW_MS,
-        "receiverOrder": ["rate limit by transport peer id", "decode", "committee lookup for the Timeout's view", "BLS verify", "delivered-set check and fill",
+        "receiverOrder": ["rate limit by transport peer id", "decode and AM36", "committee lookup for the Timeout's view", "verify slot", "BLS verify", "delivered-set check and fill",
                           "engine"],
         "verifySlots": VERIFY_SLOTS,
         "verifySlotsNote": "at most 32 signature checks in flight; with no free slot the request is answered 2 and "
@@ -207,11 +207,11 @@ def main():
                      "states the rule for a receiver whose set can change.)",
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "committeeKnown": False, "result": 2}]},
             {"name": "malformed_request_for_a_view_without_committee",
-             "note": "n42-52 ruling 2026-12-09 on the receiver order: rate limit by transport peer id, envelope "
-                     "decode and the structural checks, committee lookup for the Timeout's view (absent -> 2), verify "
-                     "slot, BLS. A request that does not decode gets 1 whatever the view, because that check does "
-                     "not depend on the committee; 1 only after verification against the governing committee "
-                     "applies to the signer-index, bitmap and signature checks.",
+             "note": "n42-52 ruling 2026-12-09, the order pinned for a ready receiver: rate limit by transport peer "
+                     "id, envelope decode and AM36 (a failure -> 1), committee lookup for the Timeout's view (absent "
+                     "-> 2), verify slot, BLS. A request that does not decode gets 1 whatever the view. (Where a "
+                     "not-ready receiver answers 2 is not pinned, and no case here combines malformed with not "
+                     "ready.)",
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout_truncated", "committeeKnown": False, "result": 1}]},
             {"name": "unknown_committee_counts_as_one_request",
              "note": "the unknown-committee answer comes after the rate limit: the request records the peer's "

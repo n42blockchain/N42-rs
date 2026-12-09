@@ -110,8 +110,15 @@ The proposer's signature covers (view, block, changes_hash), not the justify (rs
 the honest leader's Proposal(V) with its justify replaced by a valid stale QC makes the node keep that justify (R4d
 same_pending, proposal.rs:747; pin :641); the genuine copy raises the lock but does not replace it, extends_justify refuses,
 and no Round-1 vote is cast in V. Liveness only (a vote withheld, never a wrong one); pin c603986c0 and main both exposed
-(probes test/swapped-justify-pin 6efc8913b, -main 0ca4fda71); gov5's pin the same. Firewall-covered at the cutover. Fix on
-all three together under P2P-OPEN row 3, coordinated with gov5 54babd54 after n42-52's reviewer has judged it; not before.
+(probes test/swapped-justify-pin 6efc8913b, -main 0ca4fda71); gov5's pin the same. Firewall-covered at the cutover.
+RULED (n42-52, 2026-12-09, all three; gov5's version judged safe): the proposer's signature fixes (view, block); the justify
+is unsigned, so a node keeps, per (view, block), up to 4 VERIFIED justifies that each passed the full proposal rule on
+arrival (proposer + signature, justify verified against its view's set, justify.view < view, rank against the lock),
+preferring the highest justify view; it casts Round 1 with the one the block's parent matches; a swap happens only before
+any Round-1 vote in that view; extends, vote order, floor and has-voted are re-run at cast time; the Vote's signed and
+journalled bytes do not change. Buffer: at most 4 copies per (view, sender, block), evict the lowest justify view; drop a
+buffered Proposal whose justify view is below the current lock. Tests: "two stale alternatives, genuine last" and "32 stale
+copies then the genuine one". rs: implementing on main.
 
 ## POP on genesis validator keys (next-genesis hardening)
 

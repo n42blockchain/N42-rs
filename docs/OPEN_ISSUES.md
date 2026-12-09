@@ -61,9 +61,10 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 - **The engine's second BLS check on the loop is deferred.** An rpc Timeout verified on the blocking pool is
   verified again by the engine when handed over (`accept_envelope`), on the event loop. Passing the verified fact
   into the engine (or a verified-timeout entry point) would remove one pairing per rpc delivery from the loop.
-- **Flaky test.** `over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc` fails about 1
-  in 41 runs: an identify race (the member asks before identify has told it the peer speaks sync v1.1). Not an
-  AM42 regression; wait for identify in the test.
+- **Flaky test: fixed (2026-12-09).** `over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc`
+  failed about 1 in 41 runs: an identify race (the member pulled before identify had told it the peer speaks sync
+  v1.1, so `transport.rs` fell back to `/1`). The test now holds the member's drain until
+  `speaks_commit_qc(server)` is true; 300 of 300 runs passed. Test-only change.
 - **Result 2 for a receiver that is not ready (n42-52 ruling, 2026-12-09): done; one gap stays open.** The rpc
   receiver (`crates/n42/h2-node/src/consensus_msgs.rs`, `ReceiveContext::{ready, committee_known}`) answers 2
   when the loop or engine is not started (i; before the rate limit and decode, no budget entry) or, after the

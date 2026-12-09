@@ -1783,6 +1783,13 @@ async fn behind_a_server(held: u64, committed: u64, serve_v11: bool) -> (Rig, Ri
 async fn over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc() {
     let (mut a, mut b, blocks) = behind_a_server(5, 4, true).await;
     let mut a_events = Vec::new();
+    // A's pull starts on its first drain after the status exchange, and its
+    // transport picks `/2` and `commit_qc/1` only for a peer identify has
+    // already listed them for. Identify can land after the status, so hold
+    // A's drain until it has: otherwise the pull goes over `/1` (about one
+    // run in 41).
+    let server = peer_of(&b);
+    pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| a.svc.transport.speaks_commit_qc(&server)).await;
     pump(&mut a, &mut b, (true, true), &mut a_events, |_, _, events| {
         events.iter().any(|e| matches!(e, ServiceEvent::Synced { .. }))
     })

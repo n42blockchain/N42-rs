@@ -4077,6 +4077,42 @@ mod tests {
 
     #[test]
     fn test_engine_proposal_wrong_view() {
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        engine.advance_to_view(2).expect("view 2");
+        while rx.try_recv().is_ok() {}
+
+        // A valid view-1 proposal (genesis justify) received at view 2.
+        let view = 1;
+        let block_hash = B256::repeat_byte(0xCC);
+        let proposer = engine.leader_index_for_view(view);
+        let message = crate::protocol::quorum::proposal_signing_message(view, &block_hash, &None);
+        let proposal = n42_h2_primitives::consensus::Proposal {
+            view,
+            block_hash,
+            justify_qc: QuorumCertificate::genesis(),
+            proposer,
+            signature: sks[proposer as usize].sign(&message),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+
+        // Stale proposals are silently discarded by the pre-filter.
+        let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+            proposal,
+        )));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(engine.current_view(), 2);
+        assert_eq!(engine.last_voted_view(), 0);
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|o| !matches!(
+            o,
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
+                | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(_))
+        )));
+    }
+
+    #[test]
+    fn test_engine_proposal_view_zero_is_refused() {
         let (mut engine, sks, _, _rx) = make_engine(4, 0);
 
         use crate::protocol::quorum::signing_message;
@@ -4096,7 +4132,7 @@ mod tests {
         // A view-0 proposal justified by the genesis QC (view 0) is not a
         // stale proposal but an invalid one: no real flow proposes at view
         // 0 (the first proposal is view 1). AM36 item 5 in the engine
-        // (n42-52 ruling, 2026-12-09) refuses it before the stale filter.
+        // (n42-52 ruling A, 2026-12-09) refuses it before the stale filter.
         let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
             proposal,
         )));

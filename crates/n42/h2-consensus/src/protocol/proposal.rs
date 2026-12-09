@@ -31,7 +31,18 @@ impl ConsensusEngine {
         }
         tracing::debug!(target: "n42::cl::proposal", view = proposal.view, justify_view = proposal.justify_qc.view,
             proposer = proposal.proposer, "proposal refused: justify QC view not below the proposal view (AM36 item 5)");
-        self.hand_refused_proposal_qc_to_standalone_path(proposal)?;
+        // A forged justify QC is reported the way the standalone path
+        // reports one carried by a Timeout or NewView: as `Unauthenticated`
+        // (audit 2026-10 A-8), so the caller can count the sender. Only what
+        // this hand-off flagged is taken; an earlier flag (the future-buffer
+        // replay keeps the triggering message's) is left as it was.
+        let earlier = self.unauthenticated.take();
+        let handed = self.hand_refused_proposal_qc_to_standalone_path(proposal);
+        let forged = std::mem::replace(&mut self.unauthenticated, earlier);
+        handed?;
+        if let Some((view, what)) = forged {
+            return Err(ConsensusError::Unauthenticated { view, what });
+        }
         Err(ConsensusError::JustifyViewNotBelowProposal {
             view: proposal.view,
             justify_view: proposal.justify_qc.view,
@@ -41,13 +52,15 @@ impl ConsensusEngine {
     /// The single place that decides what the justify QC of a proposal
     /// refused by [`Self::refuse_justify_not_below_view`] does (n42-52
     /// ruling A, 2026-12-09): it takes the road a standalone QC carried by a
-    /// message takes (a Timeout's high QC or a NewView's at a future view,
-    /// AM38 item 1) -- [`Self::jump_by_carried_qc`]: verified in either
+    /// message takes (a Timeout's high QC or a NewView's at a future
+    /// view) -- [`Self::jump_by_carried_qc`]: verified in either
     /// domain against the set of its exact view, then, when `qc.view >=`
     /// the current view, the node enters `qc.view + 1` with the lock raised
     /// and the entry journalled. A QC below the current view changes
     /// nothing (no lock raised in place); one that does not verify is not
-    /// adopted (and, when its set is known, is counted as unauthenticated).
+    /// adopted, and when its set is known it is flagged unauthenticated
+    /// (`jump_by_carried_qc`), which [`Self::refuse_justify_not_below_view`]
+    /// returns as `ConsensusError::Unauthenticated` instead of the refusal.
     fn hand_refused_proposal_qc_to_standalone_path(&mut self, proposal: &Proposal) -> ConsensusResult<()> {
         self.jump_by_carried_qc(
             &proposal.justify_qc,

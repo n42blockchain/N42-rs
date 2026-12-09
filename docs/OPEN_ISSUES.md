@@ -39,3 +39,28 @@ Pin c603986c0 is not affected (n42-b2). Evidence: `/data/n42-build/mx7702b/rs-ru
   nearly empty (HEIGHT 153 and 552 carried 0-1 tx under load). Wait for the slot before sealing, or rebuild.
 - **Stall test shape (AM42).** "Late joiner collects the quorum over gossip" was not exercised; it becomes a required
   test with the `/rpc/consensus_msg/1` transport.
+
+## AM42 transport follow-ups (rs; recorded 2026-12-08)
+
+From the coordinator's review of the AM42 merge (`/rpc/consensus_msg/1/ssz_snappy`, branch `fix/am42-followups`).
+F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
+
+- **F3: receiver pre-check vs the engine's set lookup.** The receiver builds its BLS check with
+  `ConsensusEngine::timeout_signature_check`, which reads `validator_set_for_view` (falls back to the current set
+  for a view it does not know exactly), while the engine's future-view path uses `known_validator_set_for_view`
+  (refuses to aggregate without an exact set). Harmless while the Profile-1 set is static (AM5: the genesis set for
+  every view). **Must be fixed before any epoch change exists**: the pre-check must use the exact set for the view,
+  and answer `0` without a state change (as the engine buffers) when it is not known.
+- **Fresh peer ids buy BLS checks.** Each new libp2p identity gets its own 16-key budget, so a peer that
+  reconnects under fresh ids buys 16 BLS checks per id, bounded only by the connection rate and caps
+  (`N42_H2_MAX_INBOUND`, `N42_H2_MAX_OUTBOUND`, 32 checks in flight). A per-IP or a global per-window check budget
+  would close it.
+- **A departed peer's mark can be cleared by a late request.** `admit` removes a peer from `departed` on any
+  request; a request that the transport delivers after the disconnect event re-marks the entries as a connected
+  peer's, so they are no longer the first evicted under pressure. They still expire with the window.
+- **The engine's second BLS check on the loop is deferred.** An rpc Timeout verified on the blocking pool is
+  verified again by the engine when handed over (`accept_envelope`), on the event loop. Passing the verified fact
+  into the engine (or a verified-timeout entry point) would remove one pairing per rpc delivery from the loop.
+- **Flaky test.** `over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc` fails about 1
+  in 41 runs: an identify race (the member asks before identify has told it the peer speaks sync v1.1). Not an
+  AM42 regression; wait for identify in the test.

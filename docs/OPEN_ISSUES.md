@@ -22,6 +22,22 @@ gov5's own entry: branch docs/open-issue-gossip-bls-cost).
 | 6 | AM48 (no lock above the view) and the justify-view fixes | justify-view: done, gov5 main 4d1330c9 (engine and every ingress; rule A strict >; AM36 vector 8e2bfe34 24/24); AM48 held | justify-view: done, main 81b8dfe2e (AM36 vector sha256 8e2bfe34...0789); AM48 held (design review in: SOUND WITH CHANGES; F1 closed on rs pin and main by test, `reviews/rs-f1-vote-order-across-restarts-2026-12-09.md`) | justify-view: PR #162 (head 0a8eb751, integration c8a6a55f, review merge, CI running); AM48 held |
 | 7 | Adversarial cell: a non-member peer floods forged carriers / forged TCs / malformed piggybacks at a mixed committee under load; no stall beyond a stated bound, no state recorded from them | open | open | open |
 
+## Candidate AM49: leader wait at TC entry (hidden lock; n42-52 record 2026-12-09)
+
+OPEN, liveness only; not for the cutover pins; no code before the paper text (ePrint 2023/397) is read.
+All three clients propose at once after entering a view by TC, on max(own lock, TC HighQC); none waits the
+paper's ~Delta for the maximal lock (gov5 0d34b67b, n42-26 607328c0, rs c603986c0 = main fa0ba9c98). This is
+AM38 "Liveness risk D1" as adopted (Jolteon-style recovery instead of `P_pc + Delta`); AM49 would amend it.
+At n = 7, f = 2: if PrepareQC(w) reaches only honest H (and the 2 Byzantine), and the TC is built from the 2
+Byzantine plus 3 other honest Timeouts, its HighQC is below w; H refuses the proposal and with the Byzantine
+withholding only 4 votes remain, no QC. At most 2 such H; it needs Byzantine Timeouts or H's Timeout arriving
+late (with f merely crashed the TC includes H). Bound after GST: H's Timeout carries its lock and every member
+adopts late Timeouts' HighQC, so 1 lost view per occurrence (2 if H's Timeout loses the race), never forever.
+Jolteon/Aptos and Flow avoid it with a different vote rule (timeouts sign hqc_view; vote iff justify >= max of
+the TC's hqc views, no lock check); ours signs the view only, so that option is a wire change. Options:
+(a) Delta wait at TC entry, (b) Jolteon timeouts + TC vote rule. Full comparison and code references:
+`/data/n42-build/audit-notes/rulings/rulings-vs-paper-and-chains-20261209.md`.
+
 ## POP on genesis validator keys (next-genesis hardening)
 
 - Ruled 2026-12-06 by n42-b2, from the rs independent review of the light client proof v1 verifier.

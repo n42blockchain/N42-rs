@@ -248,3 +248,64 @@ fn am46a_rows_follow_the_ruled_arithmetic() {
         assert_eq!(n("deadlineMs"), (n("restartMs") + n("baseTimeoutMs")).max(n("anchorMs") + n("marginMs")), "{row}");
     }
 }
+
+/// AM46a's 75 rows on the engine: each row's own timers, committee and
+/// grid; the anchor, `timeout(c)`, the margin function, the deadline
+/// function, and the deadline a `Pacemaker` arms at view entry by a QC or a
+/// TC (`reset_anchored` with the count).
+#[test]
+fn am46a_rows_on_the_engine() {
+    let v = vector();
+    let rows = v["am46a"]["rows"].as_array().expect("am46a rows");
+    assert_eq!(rows.len(), 75);
+    let genesis = number(&v["constants"]["genesisTime"]);
+    for row in rows {
+        let n = |key: &str| number(&row[key]);
+        let (interval, base, max) = (n("blockIntervalMs"), n("baseTimeoutMs"), n("maxTimeoutMs"));
+        let g = SlotGrid { genesis_time: genesis, interval_ms: interval };
+        let (entry, c) = (n("entryMs"), n("c") as u32);
+        let anchor = g.view_timer_anchor_ms(parent_time(row), entry);
+        assert_eq!(anchor, n("anchorMs"), "anchor: {row}");
+        // The row's genesis timers are their own effective values.
+        let (base_eff, max_eff) = profile1_effective_timeouts_ms(base, max, interval);
+        assert_eq!((base_eff, max_eff), (base, max), "{row}");
+        let mut pm = pacemaker_with(g, base_eff, max_eff, n("n") as usize, entry);
+        assert_eq!(u64::from(pm.backoff_group()), n("g"), "g: {row}");
+        let timeout = pm.timeout_duration(c).as_millis() as u64;
+        assert_eq!(timeout, n("timeoutMs"), "timeout(c): {row}");
+        let margin = profile1_view_timer_margin_ms(timeout, interval, base_eff);
+        assert_eq!(margin, n("marginMs"), "m(c): {row}");
+        assert_eq!(profile1_view_timer_deadline_ms(entry, anchor, timeout, margin), n("deadlineMs"), "deadline fn: {row}");
+        pm.reset_anchored(1, c, parent_time(row));
+        assert_eq!(pm.armed_deadline_ms(), Some(n("deadlineMs")), "armed: {row}");
+        let term = term(entry + timeout, anchor + margin);
+        assert_eq!(term, row["term"].as_str().expect("term"), "term: {row}");
+    }
+}
+
+/// AM46a's 15 restart rows on the engine: `max(now + base_eff, anchor + m(0))`
+/// with entry = the restart time, the restart arm armed with count 0.
+#[test]
+fn am46a_restart_rows() {
+    let v = vector();
+    let rows = v["am46a"]["restart"].as_array().expect("am46a restart");
+    assert_eq!(rows.len(), 15, "five shapes, three entries");
+    let genesis = number(&v["constants"]["genesisTime"]);
+    for row in rows {
+        let n = |key: &str| number(&row[key]);
+        let (interval, base) = (n("blockIntervalMs"), n("baseTimeoutMs"));
+        let g = SlotGrid { genesis_time: genesis, interval_ms: interval };
+        let restart = n("restartMs");
+        let anchor = g.view_timer_anchor_ms(parent_time(row), restart);
+        assert_eq!(anchor, n("anchorMs"), "anchor: {row}");
+        let (base_eff, max_eff) = profile1_effective_timeouts_ms(base, 0, interval);
+        assert_eq!(base_eff, base);
+        let margin = profile1_view_timer_margin_ms(base_eff, interval, base_eff);
+        assert_eq!(margin, n("marginMs"), "m(0): {row}");
+        assert_eq!(profile1_view_timer_deadline_ms(restart, anchor, base_eff, margin), n("deadlineMs"), "deadline fn: {row}");
+        // n = 7 as in the rows; the count does not enter the restart arm.
+        let mut pm = pacemaker_with(g, base_eff, max_eff, 7, restart);
+        pm.reset_anchored(1, 0, parent_time(row));
+        assert_eq!(pm.armed_deadline_ms(), Some(n("deadlineMs")), "armed: {row}");
+    }
+}

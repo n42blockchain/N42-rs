@@ -1899,6 +1899,7 @@ impl ConsensusEngine {
                     if self.unauthenticated.is_some() {
                         return Ok(());
                     }
+                    let vote_key = Self::vote_drop_key(&msg);
                     if self.buffer_future_message(view, msg, authenticated_proof.is_some()) {
                         tracing::debug!(target: "n42::cl::engine",
                             current_view,
@@ -1906,6 +1907,9 @@ impl ConsensusEngine {
                             buffered = self.future_msg_buffer.len(),
                             "buffering future-view message"
                         );
+                    } else if let Some((kind, voter, block_hash)) = vote_key {
+                        tracing::debug!(target: "n42::cl::voting", view, current = current_view, voter, kind,
+                            %block_hash, "vote dropped: future view, not buffered (duplicate, bad signature or buffer cap)");
                     }
                     return Ok(());
                 }
@@ -1918,6 +1922,9 @@ impl ConsensusEngine {
                     } else if view > new_current && view <= new_current + FUTURE_VIEW_WINDOW {
                         self.buffer_future_message(view, msg, authenticated_proof.is_some());
                     }
+                } else if let Some((kind, voter, block_hash)) = Self::vote_drop_key(&msg) {
+                    tracing::debug!(target: "n42::cl::voting", view, current = current_view, voter, kind,
+                        %block_hash, "vote dropped: beyond the future-view window");
                 }
                 return Ok(());
             }
@@ -2015,6 +2022,16 @@ impl ConsensusEngine {
             ConsensusMessage::Timeout(t) => self.process_timeout(t),
             ConsensusMessage::NewView(nv) => self.process_new_view(nv),
             ConsensusMessage::Decide(d) => self.process_decide(d),
+        }
+    }
+
+    /// Kind label, voter and block hash of a vote or commit vote, for the
+    /// drop lines on the vote path; `None` for any other message.
+    const fn vote_drop_key(msg: &ConsensusMessage) -> Option<(&'static str, u32, B256)> {
+        match msg {
+            ConsensusMessage::Vote(v) => Some(("vote", v.voter, v.block_hash)),
+            ConsensusMessage::CommitVote(cv) => Some(("commit_vote", cv.voter, cv.block_hash)),
+            _ => None,
         }
     }
 

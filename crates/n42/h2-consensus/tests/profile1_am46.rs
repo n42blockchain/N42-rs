@@ -32,7 +32,7 @@ fn vector() -> Value {
     assert!(checked.iter().any(|n| n == "vectors.json"), "SHA256SUMS names vectors.json: {checked:?}");
     let raw = std::fs::read(dir().join("vectors.json")).expect("vectors.json");
     // The standard's SHA-256 of the vector.
-    assert_eq!(hex::encode(Sha256::digest(&raw)), "dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3");
+    assert_eq!(hex::encode(Sha256::digest(&raw)), "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad");
     serde_json::from_slice(&raw).expect("json")
 }
 
@@ -165,5 +165,37 @@ fn unanchored_arms() {
         // Contrast: the anchored arm with that count would be later.
         pm.reset_anchored(1, c, parent_time(row));
         assert_eq!(pm.armed_deadline_ms(), Some(number(&row["anchoredWouldBeMs"])), "{row}");
+    }
+}
+
+/// AM46a (ruled 2026-12-09, not yet implemented in the engine): the rows of
+/// the `am46a` section follow from their own inputs by the ruled integer
+/// arithmetic, so the file is self-consistent before any client arms by it.
+#[test]
+fn am46a_rows_follow_the_ruled_arithmetic() {
+    let v = vector();
+    let rows = v["am46a"]["rows"].as_array().expect("am46a rows");
+    assert_eq!(rows.len(), 75, "five shapes, three entries, five back-off steps");
+    let mut terms = std::collections::BTreeSet::new();
+    for row in rows {
+        let n = |key: &str| u128::from(number(&row[key]));
+        let (interval, base, timeout) = (n("blockIntervalMs"), n("baseTimeoutMs"), n("timeoutMs"));
+        let margin = timeout.min((timeout * interval).div_ceil(2 * base));
+        assert_eq!(margin, n("marginMs"), "{row}");
+        let (by_entry, by_anchor) = (n("entryMs") + timeout, n("anchorMs") + margin);
+        assert_eq!(by_entry.max(by_anchor), n("deadlineMs"), "{row}");
+        // Never earlier than an unanchored timer, never later than AM46.
+        assert!(by_entry <= n("deadlineMs") && n("deadlineMs") <= n("am46DeadlineMs"), "{row}");
+        // base >= 1.5 I: the AM45 timer, value for value.
+        if 2 * base >= 3 * interval {
+            assert_eq!(n("deadlineMs"), by_entry, "{row}");
+        }
+        terms.insert((row["shape"].as_str().expect("shape"), row["term"].as_str().expect("term")));
+    }
+    assert!(terms.contains(&("G6", "anchor+margin")) && terms.contains(&("G6", "entry+timeout")));
+    assert!(!terms.contains(&("G12", "anchor+margin")), "chain 94's shape never arms by the anchor");
+    for row in v["am46a"]["restart"].as_array().expect("am46a restart") {
+        let n = |key: &str| number(&row[key]);
+        assert_eq!(n("deadlineMs"), (n("restartMs") + n("baseTimeoutMs")).max(n("anchorMs") + n("marginMs")), "{row}");
     }
 }

@@ -18,6 +18,14 @@ Independent of every client's code. Integer milliseconds throughout, G in unix s
     deadline = now + base_eff (not anchored)
     view 1 on a fresh genesis: the same anchor rule with P = G (sP = 0), no special case
 
+AM46a (n42-52 ruling of 2026-12-09; replaces the two anchored arms above, everything else stands):
+
+    m(c)     = min(timeout(c), ceil(timeout(c) * I / (2 * base_eff)))
+    view entry by QC/TC:  deadline = max(entry + timeout(c), anchor + m(c))
+    restart:              deadline = max(now + base_eff, anchor + m(0))
+
+The AM46 values stay in `deadlineMs`; the AM46a values are the `am46a*` fields and sections.
+
 Writes vectors.json next to this file (2-space indent, trailing newline).
 """
 import json
@@ -65,6 +73,38 @@ def anchor(i, p, entry):
 
 def timeout(c, base_eff, max_eff, g):
     return min(sat(base_eff * 2 ** (c // g)), max_eff)
+
+
+def margin(c, i, base_eff, max_eff, g):
+    t = timeout(c, base_eff, max_eff, g)
+    return min(t, ceil_div(t * i, 2 * base_eff))
+
+
+def am46a(i, p, entry, c, base_eff, max_eff, g):
+    """(anchor, timeout, margin, deadline, which term of the max gives the deadline)."""
+    a, t, m = anchor(i, p, entry), timeout(c, base_eff, max_eff, g), margin(c, i, base_eff, max_eff, g)
+    by_entry, by_anchor = entry + t, a + m
+    term = "entry+timeout" if by_entry > by_anchor else "anchor+margin" if by_anchor > by_entry else "tie"
+    return a, t, m, max(by_entry, by_anchor), term
+
+
+# AM46a shapes: (name, I, base, max, n). G12 is chain 94's live shape, G6 the Profile-1 geneses'.
+SHAPES = [
+    ("G12", 8000, 12000, 60000, 7),
+    ("G6", 8000, 6000, 30000, 7),
+    ("ceil-7001", 7001, 6000, 30000, 7),
+    ("base-below-half-interval", 8000, 3000, 15000, 7),
+    ("interval-zero", 0, 6000, 30000, 7),
+]
+# Entries per shape: just after a commit at a slot start (parent in that slot), and by TC in mid-slot with an
+# old parent. Slot 100 of an 8000 ms grid starts at G*1000 + 800000.
+ENTRIES = [
+    ("after-commit-at-slot-start", G + 800, 1700000800500),
+    ("tc-mid-slot-old-parent", G + 700, 1700000804000),
+    # Inside the straddle guard (delta / 2 before the boundary of an 8000 ms grid): s is the FOLLOWING slot, and
+    # AM46's cap anchor <= entry + I applies before the max, so anchor - entry = I and never more.
+    ("inside-delta-before-boundary", G + 800, 1700000807500),
+]
 
 
 # (name, I, P, entry, c, anchor, deadline): the ruled table of AM46 draft 3 (rows 1-15), row 16
@@ -130,7 +170,40 @@ def main():
             "anchorMs": a,
             "timeoutMs": timeout(c, base_eff, max_eff, g),
             "deadlineMs": d,
+            "am46aMarginMs": margin(c, i, base_eff, max_eff, g),
+            "am46aDeadlineMs": am46a(i, p, entry, c, base_eff, max_eff, g)[3],
+            "am46aTerm": am46a(i, p, entry, c, base_eff, max_eff, g)[4],
         })
+    # AM46a: every back-off step of each shape, for both entries; then the restart arm.
+    a_rows, a_restart = [], []
+    for shape, i, base, mx, n in SHAPES:
+        be, me = effective(base, mx)
+        gg = group(n)
+        steps = 0
+        while timeout(steps * gg, be, me, gg) < me:
+            steps += 1
+        for ename, p, entry in ENTRIES:
+            for step in range(steps + 2):
+                c = step * gg
+                a, t, m, d, term = am46a(i, p, entry, c, be, me, gg)
+                assert a - entry <= i and m == min(t, (t * i + 2 * be - 1) // (2 * be)), (shape, ename, c)
+                assert entry + t <= d <= a + t, (shape, ename, c)
+                if 2 * base >= 3 * i:
+                    assert d == entry + t, (shape, ename, c)
+                a_rows.append({"shape": shape, "entry": ename, "blockIntervalMs": i, "baseTimeoutMs": base,
+                               "maxTimeoutMs": mx, "n": n, "g": gg, "parentTime": p, "entryMs": entry, "c": c,
+                               "anchorMs": a, "timeoutMs": t, "marginMs": m, "deadlineMs": d, "term": term,
+                               "am46DeadlineMs": a + t})
+            a = anchor(i, p, entry)
+            m0 = margin(0, i, be, me, gg)
+            a_restart.append({"shape": shape, "entry": ename, "blockIntervalMs": i, "baseTimeoutMs": base,
+                              "parentTime": p, "restartMs": entry, "anchorMs": a, "marginMs": m0,
+                              "deadlineMs": max(entry + be, a + m0), "am46DeadlineMs": a + be})
+    terms = lambda shape: {r["term"] for r in a_rows if r["shape"] == shape}
+    # G12 at c = 0 inside the guard: anchor - entry = I = timeout - m, a tie; the value is entry + timeout.
+    assert terms("G12") == {"entry+timeout", "tie"} and "anchor+margin" in terms("G6") and "entry+timeout" in terms("G6")
+    assert any(r["shape"] == "ceil-7001" and (r["timeoutMs"] * 7001) % 12000 != 0 for r in a_rows)
+    assert all(r["marginMs"] == r["timeoutMs"] for r in a_rows if r["shape"] == "base-below-half-interval")
     derivation = []
     for name, i, base, mx in DERIVATION:
         be, me = effective(base, mx)
@@ -194,6 +267,26 @@ def main():
         "derivation": derivation,
         "restart": restart,
         "unanchoredArms": unanchored,
+        "am46a": {
+            "ruling": "n42-52, 2026-12-09: AM46a replaces AM46's two anchored arms; timers only, no flag, liveness only. "
+                      "Not for the cutover pins.",
+            "rules": [
+                "m(c) = min(timeout(c), ceil(timeout(c) * I / (2 * base_eff))); I = 0 gives m = 0. Integer milliseconds: "
+                "with T = timeout(c), m = min(T, (T * I + 2 * base_eff - 1) / (2 * base_eff)) in integer division, the "
+                "product in at least 128 bits or saturating (no floats).",
+                "anchor is AM46's, cap included (anchor <= entry + I), and the cap applies before the max.",
+                "View entry by QC or TC (view not timed out in): deadline = max(entry + timeout(c), anchor + m(c)).",
+                "Restart: deadline = max(now + base_eff, anchor + m(0)), entry = restart time, whatever c is.",
+                "anchor, delta, base_eff, max_eff, timeout(c), the unanchored arms, M1 and Gap 2 are AM46's, unchanged.",
+                "If base >= ceil(3 * I / 2) the deadline is entry + timeout(c) at every c (the AM45 timer).",
+                "The start record's viewTimerAnchor value is slot-margin (log only).",
+            ],
+            "fields": "anchorRows carry am46aMarginMs / am46aDeadlineMs / am46aTerm beside AM46's deadlineMs; rows and "
+                      "restart below are AM46a values, am46DeadlineMs is AM46's for contrast; term names which side "
+                      "of the max gives the deadline.",
+            "rows": a_rows,
+            "restart": a_restart,
+        },
     }
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vectors.json")
     with open(out, "w", encoding="utf-8", newline="\n") as f:

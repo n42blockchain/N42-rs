@@ -8,15 +8,26 @@
 //! - `sign_rows`: against the engine itself (`ConsensusEngine`), restored at
 //!   the row's `node_view` with the row's watermarks; a Round-1 row delivers
 //!   a proposal, a commit row a PrepareQC, and the row's `signs` is whether a
-//!   new vote comes out. This client has no separate timeout watermark: E7a
-//!   (`RoundState::record_timeout`) raises both vote watermarks to the
-//!   timeout view, so a row's `timeout_view` is folded into both.
+//!   new vote comes out. A `timeout_view` equal to `node_view` is reached
+//!   through the engine itself (`on_timeout`, E7a's `record_timeout`). A
+//!   timeout view above `node_view` cannot be reached by a running engine
+//!   (it never times out a view it has not entered, and its view never goes
+//!   back), so for those rows the runner folds it into both watermarks, as
+//!   `record_timeout` and the vote log's `record_timeout` do.
 //! - `restart_rows`: through `ConsensusStore` (vote log + checkpoint) and
 //!   `load()`, the restart path `h2_validator` takes. The rows that need the
 //!   5b L/C re-verification repair are listed in [`PENDING_AM48`] and assert
 //!   nothing: that repair is held with the rest of the AM48 code.
 //! - `merge_rows`: this client's merges are the vote log's `advance` (a
 //!   per-field max) and `load()`'s reconciliation of checkpoint and log.
+//!   `restore_never_lowers_memory` has no in-memory counterpart here: a
+//!   running engine is never restored into (its `RoundState` is built only
+//!   at construction, and the in-memory watermarks only rise, apart from a
+//!   rollback of a raise whose vote-log write failed). The row runs as the
+//!   log and checkpoint/log merges.
+//!
+//! The table is parsed into typed rows that refuse unknown fields, and its
+//! SHA-256 is checked against the `SHA256SUMS` next to it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,10 +40,12 @@ use n42_h2_consensus::{
 use n42_h2_node::{ConsensusCheckpoint, ConsensusStore};
 use n42_h2_primitives::bls::BlsSecretKey;
 use n42_h2_primitives::consensus::{ConsensusMessage, H2V4ChainIdentity, PrepareQC, Proposal, QuorumCertificate};
-use serde_json::Value;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 const TABLE: &str = include_str!("../../h2-consensus/testdata/profile1/AM48/vote_order.json");
+const SUMS: &str = include_str!("../../h2-consensus/testdata/profile1/AM48/SHA256SUMS");
 const ID: H2V4ChainIdentity = H2V4ChainIdentity { chain_id: 1143, genesis_hash: B256::repeat_byte(0x48) };
 const BASE_TIMEOUT_MS: u64 = 60_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
@@ -50,19 +63,119 @@ const PENDING_AM48: &[&str] = &[
     "restart_lock_and_committed_above",
 ];
 
-fn table() -> Value {
-    serde_json::from_str(TABLE).expect("the AM48 table parses")
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Table {
+    amendment: String,
+    status: String,
+    #[serde(rename = "abstract")]
+    abstract_: String,
+    sign_rows: Vec<SignRow>,
+    restart_rows: Vec<RestartRow>,
+    merge_rows: Vec<MergeRow>,
+    readme: Vec<String>,
 }
 
-fn u(v: &Value, key: &str) -> u64 {
-    v[key].as_u64().unwrap_or_else(|| panic!("{key} in {v}"))
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Watermarks {
+    last_voted_view: u64,
+    last_commit_voted_view: u64,
+    timeout_view: u64,
 }
 
-/// `(last_voted_view, last_commit_voted_view)` with the timeout view folded
-/// into both, as `record_timeout` does.
-fn fold(w: &Value) -> (u64, u64) {
-    let tv = u(w, "timeout_view");
-    (u(w, "last_voted_view").max(tv), u(w, "last_commit_voted_view").max(tv))
+impl Watermarks {
+    /// `(last_voted_view, last_commit_voted_view)` with the timeout view
+    /// folded into both, as `record_timeout` does.
+    fn folded(&self) -> (u64, u64) {
+        let tv = self.timeout_view;
+        (self.last_voted_view.max(tv), self.last_commit_voted_view.max(tv))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Incoming {
+    kind: String,
+    view: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignRow {
+    name: String,
+    watermarks: Watermarks,
+    node_view: u64,
+    incoming: Incoming,
+    signs: bool,
+    note: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartRow {
+    name: String,
+    persisted_view: u64,
+    lock_view: u64,
+    committed_view: u64,
+    entry_view: u64,
+    watermarks: Watermarks,
+    #[serde(default)]
+    lock_verifies: Option<bool>,
+    #[serde(default)]
+    committed_verifies: Option<bool>,
+    restart_view: Option<u64>,
+    note: String,
+}
+
+/// One side of a merge row: watermarks, or a persisted view and entry view.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeSide {
+    last_voted_view: Option<u64>,
+    last_commit_voted_view: Option<u64>,
+    timeout_view: Option<u64>,
+    persisted_view: Option<u64>,
+    entry_view: Option<u64>,
+}
+
+impl MergeSide {
+    fn watermarks(&self) -> Option<Watermarks> {
+        Some(Watermarks {
+            last_voted_view: self.last_voted_view?,
+            last_commit_voted_view: self.last_commit_voted_view?,
+            timeout_view: self.timeout_view?,
+        })
+    }
+
+    /// `(persisted_view, entry_view)`.
+    fn views(&self) -> Option<(u64, u64)> {
+        Some((self.persisted_view?, self.entry_view?))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeRow {
+    name: String,
+    a: MergeSide,
+    b: MergeSide,
+    result: MergeSide,
+    note: String,
+}
+
+fn table() -> Table {
+    let digest = hex::encode(Sha256::digest(TABLE.as_bytes()));
+    let listed = SUMS
+        .lines()
+        .find_map(|line| line.strip_suffix("  vote_order.json"))
+        .expect("vote_order.json in SHA256SUMS");
+    assert_eq!(digest, listed, "vote_order.json does not match SHA256SUMS");
+    assert_eq!(digest, "a1138061a7e40e8f180648d56ee699747af4dfce9c5448aaaad4bf243b7f761b", "the AM48 draft-3 table");
+    let t: Table = serde_json::from_str(TABLE).expect("the AM48 table parses");
+    assert!(t.amendment.contains("AM48") && !t.status.is_empty() && !t.abstract_.is_empty() && !t.readme.is_empty());
+    assert_eq!((t.sign_rows.len(), t.restart_rows.len(), t.merge_rows.len()), (16, 10, 3), "row counts");
+    t
 }
 
 fn keys() -> (Vec<BlsSecretKey>, ValidatorSet) {
@@ -138,19 +251,28 @@ fn sent(o: &EngineOutput, round1: bool, view: u64) -> bool {
 fn am48_sign_rows_against_the_engine() {
     let t = table();
     let (keys, set) = keys();
-    let rows = t["sign_rows"].as_array().expect("sign_rows");
-    assert_eq!(rows.len(), 16);
-    for row in rows {
-        let name = row["name"].as_str().expect("name");
-        let node_view = u(row, "node_view");
-        let view = u(&row["incoming"], "view");
-        let round1 = match row["incoming"]["kind"].as_str() {
-            Some("round1") => true,
-            Some("commit") => false,
+    let (mut through_engine, mut folded) = (0, 0);
+    for row in &t.sign_rows {
+        let name = row.name.as_str();
+        let (node_view, view) = (row.node_view, row.incoming.view);
+        let round1 = match row.incoming.kind.as_str() {
+            "round1" => true,
+            "commit" => false,
             other => panic!("{name}: kind {other:?}"),
         };
-        let expected = row["signs"].as_bool().expect("signs");
-        let (lvv, lcvv) = fold(&row["watermarks"]);
+        let w = row.watermarks;
+        // A timeout in the node's own view goes through the engine; one
+        // above it is folded (see the module docs).
+        let engine_timeout = w.timeout_view != 0 && w.timeout_view == node_view;
+        let (lvv, lcvv) = if engine_timeout {
+            (w.last_voted_view, w.last_commit_voted_view)
+        } else {
+            assert!(w.timeout_view == 0 || w.timeout_view > node_view, "{name}: a timeout view below the node's view");
+            w.folded()
+        };
+        if w.timeout_view != 0 {
+            if engine_timeout { through_engine += 1 } else { folded += 1 }
+        }
         let me = follower(&keys, &set, &[view, node_view]);
         for rules in [VoteRules::TODAY, VoteRules::PROFILE1] {
             let (tx, mut rx) = mpsc::channel(4096);
@@ -172,6 +294,15 @@ fn am48_sign_rows_against_the_engine() {
             e.enable_h2_v4_signing(ID);
             e.set_vote_rules(rules);
             assert_eq!(e.current_view(), node_view, "{name}");
+            if engine_timeout {
+                e.on_timeout().expect("the view times out");
+                assert!(outputs(&mut rx).iter().any(|o| is_timeout(o, w.timeout_view)), "{name}: Timeout sent");
+                assert_eq!(
+                    (e.last_voted_view(), e.last_commit_voted_view()),
+                    w.folded(),
+                    "{name} ({rules:?}): E7a raised both watermarks"
+                );
+            }
             if round1 {
                 let message = proposal(&e, &keys, view);
                 let _ = e.process_event(ConsensusEvent::Message(message));
@@ -186,9 +317,20 @@ fn am48_sign_rows_against_the_engine() {
                 })));
             }
             let signed = outputs(&mut rx).iter().any(|o| sent(o, round1, view));
-            assert_eq!(signed, expected, "AM48 sign row {name} ({rules:?}): lvv {lvv}, lcvv {lcvv}, node view {node_view}");
+            assert_eq!(
+                signed, row.signs,
+                "AM48 sign row {name} ({rules:?}, {}): lvv {lvv}, lcvv {lcvv}, tv {}, node view {node_view}",
+                row.note, w.timeout_view
+            );
         }
     }
+    println!("AM48 sign rows: {} run, timeout view through the engine in {through_engine}, folded in {folded}", t.sign_rows.len());
+    assert_eq!((through_engine, folded), (2, 2));
+}
+
+fn is_timeout(o: &EngineOutput, view: u64) -> bool {
+    matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Timeout(t)) if t.view == view)
+        || matches!(o, EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) if t.view == view)
 }
 
 fn outputs(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<EngineOutput> {
@@ -219,134 +361,136 @@ fn qc_at(view: u64) -> QuorumCertificate {
 }
 
 /// Journals the watermarks in the vote log as the signing path does.
-fn journal(store: &ConsensusStore, w: &Value, lock: &QuorumCertificate) {
+fn journal(store: &ConsensusStore, w: Watermarks, lock: &QuorumCertificate) {
     let log = store.vote_log().expect("vote log");
-    let (lvv, lcvv, tv) = (u(w, "last_voted_view"), u(w, "last_commit_voted_view"), u(w, "timeout_view"));
-    if lvv > 0 {
-        log.record_vote(lvv, lock).expect("vote");
+    if w.last_voted_view > 0 {
+        log.record_vote(w.last_voted_view, lock).expect("vote");
     }
-    if lcvv > 0 {
-        log.record_commit_vote(lcvv, lock).expect("commit vote");
+    if w.last_commit_voted_view > 0 {
+        log.record_commit_vote(w.last_commit_voted_view, lock).expect("commit vote");
     }
-    if tv > 0 {
-        log.record_timeout(tv, lock).expect("timeout");
+    if w.timeout_view > 0 {
+        log.record_timeout(w.timeout_view, lock).expect("timeout");
+    }
+}
+
+fn checkpoint(view: u64, lock: QuorumCertificate, committed: QuorumCertificate, (lvv, lcvv): (u64, u64)) -> ConsensusCheckpoint {
+    ConsensusCheckpoint {
+        view,
+        locked_qc: lock,
+        last_committed_qc: committed,
+        consecutive_timeouts: 0,
+        last_voted_view: lvv,
+        last_commit_voted_view: lcvv,
     }
 }
 
 #[test]
 fn am48_restart_rows_through_the_store() {
     let t = table();
-    let rows = t["restart_rows"].as_array().expect("restart_rows");
-    assert_eq!(rows.len(), 10);
-    let mut ran = 0;
-    for row in rows {
-        let name = row["name"].as_str().expect("name");
+    // The rows needing the 5b repair are exactly those naming a re-verification.
+    let verifying: Vec<&str> = t
+        .restart_rows
+        .iter()
+        .filter(|r| r.lock_verifies.is_some() || r.committed_verifies.is_some())
+        .map(|r| r.name.as_str())
+        .collect();
+    assert_eq!(verifying, PENDING_AM48, "the pending set is the rows with lock_verifies / committed_verifies");
+    let (mut ran, mut pending) = (0, 0);
+    for row in &t.restart_rows {
+        let name = row.name.as_str();
         if PENDING_AM48.contains(&name) {
-            // Pending AM48: the 5b L/C re-verification repair.
+            // Pending AM48: the 5b L/C re-verification repair. Asserts nothing.
+            println!(
+                "AM48 restart row {name}: PENDING AM48 (5b repair; lock_verifies {:?}, committed_verifies {:?}, \
+                 restart_view {:?}), asserts nothing",
+                row.lock_verifies, row.committed_verifies, row.restart_view
+            );
+            pending += 1;
             continue;
         }
+        assert!(row.lock_view <= row.persisted_view && row.committed_view <= row.persisted_view, "{name}: no repair needed");
         let dir = TempDir::new(name);
         let store = ConsensusStore::open(&dir.0).expect("open");
-        let lock = qc_at(u(row, "lock_view"));
-        let persisted = u(row, "persisted_view");
-        journal(&store, &row["watermarks"], &lock);
-        store.vote_log().expect("vote log").record_view(u(row, "entry_view")).expect("entry");
+        let lock = qc_at(row.lock_view);
+        journal(&store, row.watermarks, &lock);
+        store.vote_log().expect("vote log").record_view(row.entry_view).expect("entry");
         // The checkpoint lags: it holds the watermarks only up to its view.
-        let (lvv, lcvv) = fold(&row["watermarks"]);
+        let (lvv, lcvv) = row.watermarks.folded();
+        let p = row.persisted_view;
         store
-            .save(&ConsensusCheckpoint {
-                view: persisted,
-                locked_qc: lock.clone(),
-                last_committed_qc: qc_at(u(row, "committed_view")),
-                consecutive_timeouts: 0,
-                last_voted_view: lvv.min(persisted),
-                last_commit_voted_view: lcvv.min(persisted),
-            })
+            .save(&checkpoint(p, lock.clone(), qc_at(row.committed_view), (lvv.min(p), lcvv.min(p))))
             .expect("checkpoint");
         drop(store);
         let loaded = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("a checkpoint");
-        let expected = row["restart_view"].as_u64().expect("a restart view");
-        assert_eq!(loaded.view, expected, "AM48 restart row {name}");
+        let expected = row.restart_view.expect("a restart view");
+        assert_eq!(loaded.view, expected, "AM48 restart row {name} ({})", row.note);
         assert_eq!((loaded.last_voted_view, loaded.last_commit_voted_view), (lvv, lcvv), "{name}: watermarks restored");
+        assert_eq!(loaded.locked_qc.view, row.lock_view, "{name}: lock");
+        assert_eq!(loaded.last_committed_qc.view, row.committed_view, "{name}: committed QC");
         ran += 1;
     }
-    assert_eq!(ran, rows.len() - PENDING_AM48.len());
+    println!("AM48 restart rows: {ran} run, {pending} pending AM48");
+    assert_eq!((ran, pending), (5, 5));
 }
 
 #[test]
 fn am48_merge_rows_never_lower() {
     let t = table();
-    let rows = t["merge_rows"].as_array().expect("merge_rows");
-    assert_eq!(rows.len(), 3);
-    for row in rows {
-        let name = row["name"].as_str().expect("name");
-        let (a, b, result) = (&row["a"], &row["b"], &row["result"]);
+    let mut ran = 0;
+    for row in &t.merge_rows {
+        let name = row.name.as_str();
+        let (a, b, result) = (row.a, row.b, row.result);
         for (first, second) in [(a, b), (b, a)] {
-            if result.get("entry_view").is_some() {
-                // The entry view: the log keeps the higher one; `load` takes
-                // the higher of the checkpoint's view and the entry view.
+            if let Some((want_view, want_entry)) = result.views() {
+                let (first_view, first_entry) = first.views().expect("views in a");
+                let (second_view, second_entry) = second.views().expect("views in b");
+                assert!(first.watermarks().is_none() && second.watermarks().is_none(), "{name}: one kind per row");
+                // The entry view: the log keeps the higher one.
                 let dir = TempDir::new(&format!("{name}-entry"));
                 let store = ConsensusStore::open(&dir.0).expect("open");
                 let log = store.vote_log().expect("vote log");
-                log.record_view(u(first, "entry_view")).expect("entry");
-                log.record_view(u(second, "entry_view")).expect("entry");
-                assert_eq!(log.read_record().expect("read").current_view, u(result, "entry_view"), "{name}: entry view");
-                store
-                    .save(&ConsensusCheckpoint {
-                        view: u(first, "persisted_view"),
-                        locked_qc: QuorumCertificate::genesis(),
-                        last_committed_qc: QuorumCertificate::genesis(),
-                        consecutive_timeouts: 0,
-                        last_voted_view: 0,
-                        last_commit_voted_view: 0,
-                    })
-                    .expect("checkpoint");
+                log.record_view(first_entry).expect("entry");
+                log.record_view(second_entry).expect("entry");
+                assert_eq!(log.read_record().expect("read").current_view, want_entry, "{name}: entry view ({})", row.note);
                 drop((log, store));
+                // `load` takes the higher of the checkpoint's view and the
+                // entry view; this client keeps one checkpoint, rewritten
+                // whole, so the two-store view merge is that one.
                 let dir2 = TempDir::new(&format!("{name}-view"));
                 let store2 = ConsensusStore::open(&dir2.0).expect("open");
-                store2.vote_log().expect("vote log").record_view(u(second, "entry_view")).expect("entry");
+                store2.vote_log().expect("vote log").record_view(second_entry.max(second_view)).expect("entry");
                 store2
-                    .save(&ConsensusCheckpoint {
-                        view: u(first, "persisted_view"),
-                        locked_qc: QuorumCertificate::genesis(),
-                        last_committed_qc: QuorumCertificate::genesis(),
-                        consecutive_timeouts: 0,
-                        last_voted_view: 0,
-                        last_commit_voted_view: 0,
-                    })
+                    .save(&checkpoint(first_view, QuorumCertificate::genesis(), QuorumCertificate::genesis(), (0, 0)))
                     .expect("checkpoint");
                 drop(store2);
                 let loaded = ConsensusStore::open(&dir2.0).expect("reopen").load().expect("load").expect("a checkpoint");
-                assert_eq!(loaded.view, u(result, "persisted_view"), "{name}: view from checkpoint and entry");
+                assert_eq!(loaded.view, want_view, "{name}: view from checkpoint and entry");
                 continue;
             }
-            let want = fold(result);
+            let want = result.watermarks().expect("watermarks in result").folded();
+            let (first, second) = (first.watermarks().expect("watermarks"), second.watermarks().expect("watermarks"));
             // The vote log alone: a later, lower record never lowers it.
             let dir = TempDir::new(&format!("{name}-log"));
             let store = ConsensusStore::open(&dir.0).expect("open");
             journal(&store, first, &QuorumCertificate::genesis());
             journal(&store, second, &QuorumCertificate::genesis());
-            assert_eq!(store.vote_log().expect("vote log").read().expect("read"), want, "{name}: vote log merge");
+            assert_eq!(store.vote_log().expect("vote log").read().expect("read"), want, "{name}: vote log merge ({})", row.note);
             drop(store);
             // Checkpoint holds one record, the log the other: `load` takes
             // the max of each watermark.
             let dir2 = TempDir::new(&format!("{name}-load"));
             let store2 = ConsensusStore::open(&dir2.0).expect("open");
             journal(&store2, second, &QuorumCertificate::genesis());
-            let (lvv, lcvv) = fold(first);
+            let (lvv, lcvv) = first.folded();
             store2
-                .save(&ConsensusCheckpoint {
-                    view: lvv.max(lcvv),
-                    locked_qc: QuorumCertificate::genesis(),
-                    last_committed_qc: QuorumCertificate::genesis(),
-                    consecutive_timeouts: 0,
-                    last_voted_view: lvv,
-                    last_commit_voted_view: lcvv,
-                })
+                .save(&checkpoint(lvv.max(lcvv), QuorumCertificate::genesis(), QuorumCertificate::genesis(), (lvv, lcvv)))
                 .expect("checkpoint");
             drop(store2);
             let loaded = ConsensusStore::open(&dir2.0).expect("reopen").load().expect("load").expect("a checkpoint");
             assert_eq!((loaded.last_voted_view, loaded.last_commit_voted_view), want, "{name}: checkpoint/log merge");
         }
+        ran += 1;
     }
+    assert_eq!(ran, 3);
 }

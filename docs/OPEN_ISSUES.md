@@ -85,11 +85,12 @@ Decide above V whose entry write fails leaving C > V in memory (step 3, 1.5b).
 Reviews: `/data/n42-build/audit-notes/reviews/am48-step3-review-2026-12-09.md` and
 `am48-step3-second-review-n42-52-2026-12-09.md` (both APPROVE WITH NOTES; no safety finding, no honest start refusal on
 H2-v4 / gov5-legacy / Profile 1; persistence format unchanged from c603986c0).
-**Step 3 does not count as done for any pin set until both pin-data items pass** (owner rs; gov5 and n42-26 owe the same
-for their step 3): (1) a byte-exact consensus-dir fixture written by the pin c603986c0 (state files only, no key or seed
-material) with a load + repair unit test; (2) a scripted mini-cell on a fresh 4-test-key genesis (pin members, SIGTERM /
-SIGKILL / a stop after CommitVote before the Decide, then the new code on a copy: votes again, nothing signed at or below
-the pin watermarks). Not the replay gate. Still open beyond it: a follower that becomes a member.
+Pin-data items PASS (n42-52, 2026-12-09): `/data/n42-build/am48s3-results/RESULTS.md` (fresh 4-test-key mini-cell,
+not the replay gate: SIGTERM, SIGKILL, SIGKILL right after the CommitVote before the Decide, planted L > V; nothing signed at
+or below the pin watermarks, 0 ERROR) and the pin-written fixture
+`crates/n42/h2-consensus/testdata/profile1/AM48/pin-c603986c0/` with `crates/n42/h2-node/tests/am48_pin_fixture.rs`
+(main ad46e6358). Step 3 counts as done for a future pin set. Still open: a follower that becomes a member; a pin-written
+checkpoint on disk with L = V (the fixture's L = V came from the vote log; its checkpoint held L = V - 1).
 Open items, owner rs, each with a test to write:
 a. Native profile: a pin-written commit-domain lock above V over a non-zero changes hash cannot be re-verified at start
    (cache empty), so the start is REFUSED. Not reachable on Profile 1. Fix or show unreachable before this code is deployed
@@ -102,6 +103,15 @@ c. Native only: a C that failed verification and fell back stays as last_committ
    treat an unverified stored C as held. Test: fallen-back C relayed back does not move the node without verification.
 d. A SAVE refusal skips that commit's forkchoice update. Test: the next successful save sends it.
 e. Add a direct test for max over L and C at restart (a "min" mutation is caught only by the vote-order table).
+
+## Swapped justify in a relayed proposal (known issue; P2P-OPEN row 3; 2026-12-09)
+
+The proposer's signature covers (view, block, changes_hash), not the justify (rs quorum.rs:38-57). A relay that first sends
+the honest leader's Proposal(V) with its justify replaced by a valid stale QC makes the node keep that justify (R4d
+same_pending, proposal.rs:747; pin :641); the genuine copy raises the lock but does not replace it, extends_justify refuses,
+and no Round-1 vote is cast in V. Liveness only (a vote withheld, never a wrong one); pin c603986c0 and main both exposed
+(probes test/swapped-justify-pin 6efc8913b, -main 0ca4fda71); gov5's pin the same. Firewall-covered at the cutover. Fix on
+all three together under P2P-OPEN row 3, coordinated with gov5 54babd54 after n42-52's reviewer has judged it; not before.
 
 ## POP on genesis validator keys (next-genesis hardening)
 

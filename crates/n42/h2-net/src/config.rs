@@ -231,6 +231,21 @@ fn gov5_gossipsub_config_with(
         .map_err(|_| "invalid gossipsub configuration")
 }
 
+/// Yamux 0.14 uses adaptive receive windows. libp2p-yamux 0.48 no longer
+/// exposes the fixed-window and buffer-cap setters from the legacy backend.
+/// An explicit legacy window setting is reported once rather than silently
+/// implying that the old performance tuning is still in effect.
+pub fn yamux_config() -> libp2p::yamux::Config {
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    NOTICE.call_once(|| {
+        if let Some(window) = std::env::var_os("N42_YAMUX_WINDOW_MB") {
+            tracing::warn!(target: "n42.h2.net", ?window,
+                "N42_YAMUX_WINDOW_MB is unsupported by libp2p 0.57; using adaptive Yamux flow control");
+        }
+    });
+    libp2p::yamux::Config::default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,19 +326,4 @@ mod tests {
             gossipsub::ValidationMode::Anonymous
         ));
     }
-}
-
-/// Yamux 0.14 uses adaptive receive windows. libp2p-yamux 0.48 no longer
-/// exposes the fixed-window and buffer-cap setters from the legacy backend.
-/// An explicit legacy window setting is reported once rather than silently
-/// implying that the old performance tuning is still in effect.
-pub fn yamux_config() -> libp2p::yamux::Config {
-    static NOTICE: std::sync::Once = std::sync::Once::new();
-    NOTICE.call_once(|| {
-        if let Some(window) = std::env::var_os("N42_YAMUX_WINDOW_MB") {
-            tracing::warn!(target: "n42.h2.net", ?window,
-                "N42_YAMUX_WINDOW_MB is unsupported by libp2p 0.57; using adaptive Yamux flow control");
-        }
-    });
-    libp2p::yamux::Config::default()
 }

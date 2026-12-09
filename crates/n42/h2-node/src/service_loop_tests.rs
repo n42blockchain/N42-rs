@@ -1386,7 +1386,7 @@ async fn a_leader_at_or_below_its_floor_builds_seals_publishes_and_imports_nothi
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let ahead = rig.el.calls().len() - before;
-        if view + 1 <= view + floor_above {
+        if view < view + floor_above {
             assert_eq!(ahead, 0, "no build ahead for view {} under the floor {}", view + 1, view + floor_above);
         } else {
             assert!(ahead > 0, "a build ahead for view {} above the floor (control)", view + 1);
@@ -1682,6 +1682,7 @@ async fn pump_rigs(
 /// `/n42/vote/1` fallback off, so nothing else can carry them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_member_gets_its_tc_within_one_base_eff_from_three_re_senders() {
+    set_profile1(true);
     let (keys, set) = keys(4);
     let mut senders = Vec::new();
     let mut timeouts = Vec::new();
@@ -1756,4 +1757,78 @@ async fn a_restarted_member_gets_its_tc_within_one_base_eff_from_three_re_sender
     assert!(requests >= 2, "{:?}", rigs[3].seen);
     assert!(!rigs[3].seen.contains(&"direct_vote"), "nothing came over the vote protocol");
     assert_eq!(rigs[3].svc.consensus_msgs.answered, [requests as u64, 0, 0], "every one taken");
+}
+
+/// F2 (coordinator, AM42 follow-ups): the AM42 transport is profile 1's
+/// only, as gov5 gates it. A node off profile 1 neither sends on
+/// `/rpc/consensus_msg/1` nor serves it, and its re-sent Timeout goes over
+/// the `/n42/vote/1` fallback exactly as before AM42. A profile-1 node's
+/// request to it fails with `UnsupportedProtocols`: the peer is skipped from
+/// then on (until it reconnects), with no penalty (still connected), and
+/// still gets the `/n42/vote/1` fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_profile1_consensus_msg_is_neither_sent_nor_served_and_the_vote_fallback_stays() {
+    use n42_h2_primitives::consensus::{QuorumCertificate, TimeoutMessage};
+    let (keys, set) = keys(4);
+    set_profile1(false);
+    let plain = node_in(&keys, &set, 1, None).await;
+    set_profile1(true);
+    let p1 = node_in(&keys, &set, 0, Some(plain.addr.clone())).await;
+    set_profile1(false);
+    assert!(!plain.svc.consensus_msg_on && !plain.svc.transport.speaks_consensus_msg());
+    assert!(p1.svc.consensus_msg_on && p1.svc.transport.speaks_consensus_msg());
+    let plain_id = *plain.svc.transport.local_peer_id();
+    let p1_id = *p1.svc.transport.local_peer_id();
+    let mut rigs = vec![p1, plain];
+    // Nothing consensus reaches the engines: only the transport paths count.
+    let quiet = |_: usize, event: &TransportEvent| {
+        !matches!(event, TransportEvent::Envelope { .. } | TransportEvent::Native { .. } | TransportEvent::DirectVote { .. })
+    };
+    pump_rigs("mesh", &mut rigs, 30, quiet, |rigs| {
+        rigs.iter().all(|r| r.svc.transport.mesh_size() > 0)
+            && rigs[0].svc.transport.connected_peer_ids().contains(&plain_id)
+    })
+    .await;
+    let timeout_of = |rig: &Rig, index: usize| {
+        let profile = rig.svc.engine.signing_profile();
+        let view = rig.svc.engine.current_view();
+        Msg::Timeout(TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: index as u32,
+            signature: profile.sign(&keys[index], &profile.timeout_message(view)),
+        })
+    };
+    let timeouts = [timeout_of(&rigs[0], 0), timeout_of(&rigs[1], 1)];
+    let mut events = Vec::new();
+    // A first send, then a re-send of the same Timeout: gossip refuses the
+    // second as a duplicate, which is what both paths act on.
+    for (rig, timeout) in rigs.iter_mut().zip(&timeouts) {
+        rig.svc.publish(timeout.clone(), &mut events);
+        rig.svc.publish(timeout.clone(), &mut events);
+    }
+    let direct_votes = |rig: &Rig| rig.seen.iter().filter(|kind| **kind == "direct_vote").count();
+    pump_rigs("re-sends", &mut rigs, 30, quiet, |rigs| {
+        rigs[0].seen.contains(&"consensus_msg_sent") && direct_votes(&rigs[0]) >= 1 && direct_votes(&rigs[1]) >= 1
+    })
+    .await;
+    assert_eq!(rigs[0].svc.consensus_msgs.sent, 1, "the profile-1 node tried it once");
+    assert_eq!(rigs[1].svc.consensus_msgs.sent, 0, "off profile 1 nothing is sent on it");
+    assert!(!rigs[1].seen.contains(&"consensus_msg_request"), "never served off profile 1");
+    assert!(!rigs[0].seen.contains(&"consensus_msg_request"), "never sent off profile 1");
+    let now = std::time::Instant::now();
+    assert!(rigs[0].svc.consensus_msgs.rpc_peers(&[plain_id], now).is_empty(), "skipped until it reconnects");
+    assert_eq!(rigs[0].svc.consensus_msgs.fallback_peers(&[plain_id]), vec![plain_id], "it keeps the vote fallback");
+    // The next re-send skips it on consensus_msg and still reaches it over
+    // `/n42/vote/1`; no penalty, the connection stays.
+    rigs[0].svc.publish(timeouts[0].clone(), &mut events);
+    pump_rigs("skipped", &mut rigs, 30, quiet, |rigs| direct_votes(&rigs[1]) >= 2).await;
+    assert_eq!(rigs[0].svc.consensus_msgs.sent, 1, "not tried again");
+    assert!(rigs[0].svc.transport.connected_peer_ids().contains(&plain_id));
+    assert!(rigs[1].svc.transport.connected_peer_ids().contains(&p1_id));
+    // Off profile 1 a gossip Timeout always reaches the engine path: the
+    // delivered set is not consulted.
+    let envelope = wire_bridge::to_wire(&timeouts[0], rigs[1].svc.identity, B256::ZERO).expect("wire");
+    assert!(!rigs[1].svc.gossip_timeout_delivered_by_rpc(&envelope));
+    assert!(!rigs[1].svc.gossip_timeout_delivered_by_rpc(&envelope));
 }

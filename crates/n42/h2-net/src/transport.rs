@@ -635,11 +635,16 @@ pub(crate) struct H2Behaviour {
     view_reports: crate::view_report::ViewReportBehaviour,
     /// The TC-gap rule: a member's highest QC or TC on request.
     view_certs: crate::view_cert::ViewCertBehaviour,
-    /// AM42 transport: one consensus message straight to a peer.
-    consensus_msgs: crate::consensus_msg::ConsensusMsgBehaviour,
+    /// AM42 transport: one consensus message straight to a peer. Profile 1
+    /// only: on any other chain it is off, so the protocol is neither
+    /// advertised nor served and nothing is sent on it (gov5 registers it
+    /// only on a profile-1 chain).
+    consensus_msgs: libp2p::swarm::behaviour::toggle::Toggle<crate::consensus_msg::ConsensusMsgBehaviour>,
     /// A cap on inbound connections ([`max_inbound_connections`]): peers are
     /// free to make, and each one may hold serve slots and gossip bodies
-    /// (audit 2026-10 B-3).
+    /// (audit 2026-10 B-3). Outbound ones are capped as well
+    /// ([`max_outbound_connections`]), so the peers connected at once stay
+    /// within [`H2V4Transport::max_connected_peers`].
     limits: libp2p::connection_limits::Behaviour,
 }
 
@@ -661,6 +666,35 @@ pub fn max_inbound_connections() -> u32 {
 
 fn max_inbound_from(value: Option<&str>) -> u32 {
     value.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(128)
+}
+
+/// Outbound connections this node holds at most, for a configured fleet of
+/// `fleet` members: `N42_H2_MAX_OUTBOUND`, default 128, and never below two
+/// per fleet member (a simultaneous dial), so the fleet is always dialled.
+///
+/// With it, the peers this node can be connected to at once are bounded by
+/// the inbound plus the outbound cap
+/// ([`H2V4Transport::max_connected_peers`]), the bound the AM42 receiver's
+/// rate-limit backstop is sized from. Without it, outbound dials (a request
+/// to a peer whose address libp2p learned) were not counted against it.
+pub fn max_outbound_connections(fleet: usize) -> u32 {
+    max_outbound_from(std::env::var("N42_H2_MAX_OUTBOUND").ok().as_deref(), fleet)
+}
+
+fn max_outbound_from(value: Option<&str>, fleet: usize) -> u32 {
+    let configured = value.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(128u32);
+    configured.max(u32::try_from(fleet.saturating_mul(2)).unwrap_or(u32::MAX))
+}
+
+/// The fleet members of `bootstrap_peers`: the addresses that name a peer.
+fn fleet_of(bootstrap_peers: &[Multiaddr]) -> Vec<(PeerId, Multiaddr)> {
+    bootstrap_peers
+        .iter()
+        .filter_map(|addr| match addr.iter().last() {
+            Some(libp2p::multiaddr::Protocol::P2p(peer)) => Some((peer, addr.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `N42_H2_IDENTIFY_PRIVATE=1`: identify neither announces this node's listen
@@ -775,10 +809,19 @@ impl TransportCore {
             votes: crate::rpc::vote_behaviour(),
             view_reports: crate::view_report::view_report_behaviour(),
             view_certs: crate::view_cert::view_cert_behaviour(),
-            consensus_msgs: crate::consensus_msg::consensus_msg_behaviour(),
+            consensus_msgs: config.profile1.is_some().then(crate::consensus_msg::consensus_msg_behaviour).into(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(max_inbound_connections()))
+                    // AM42 nit (a): the outbound cap sizes the consensus_msg
+                    // limiter's backstop, so it applies on Profile 1 only;
+                    // other chains keep their pre-AM42 connection limits.
+                    .with_max_established_outgoing(
+                        config
+                            .profile1
+                            .is_some()
+                            .then(|| max_outbound_connections(fleet_of(&config.bootstrap_peers).len())),
+                    )
                     .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER)),
             ),
         };
@@ -887,14 +930,7 @@ impl TransportCore {
             mobile_topics,
             identity: config.identity,
             mesh_peers: HashSet::new(),
-            fleet: config
-                .bootstrap_peers
-                .iter()
-                .filter_map(|addr| match addr.iter().last() {
-                    Some(libp2p::multiaddr::Protocol::P2p(peer)) => Some((peer, addr.clone())),
-                    _ => None,
-                })
-                .collect(),
+            fleet: fleet_of(&config.bootstrap_peers),
             redial_interval: config.redial_interval,
             redial: None,
             pending_events: dial_errors,
@@ -1326,12 +1362,17 @@ impl TransportCore {
     /// over the AM42 transport; the result arrives as
     /// [`TransportEvent::ConsensusMsgSent`].
     pub fn send_consensus_msg(&mut self, peer: PeerId, envelope: Vec<u8>) {
-        let _ = self.swarm.behaviour_mut().consensus_msgs.send_request(&peer, envelope);
+        // Off the protocol (not profile 1): nothing is sent.
+        if let Some(behaviour) = self.swarm.behaviour_mut().consensus_msgs.as_mut() {
+            let _ = behaviour.send_request(&peer, envelope);
+        }
     }
 
     /// Answers a [`TransportEvent::ConsensusMsgRequest`] with its result byte.
     pub fn respond_consensus_msg(&mut self, channel: crate::consensus_msg::ConsensusMsgChannel, code: u8) {
-        let _ = self.swarm.behaviour_mut().consensus_msgs.send_response(channel.0, code);
+        if let Some(behaviour) = self.swarm.behaviour_mut().consensus_msgs.as_mut() {
+            let _ = behaviour.send_response(channel.0, code);
+        }
     }
 
     /// A consensus-message event: a request goes up undecoded, a result or a
@@ -2203,6 +2244,15 @@ impl H2V4Transport {
         self.commit_view.clone()
     }
 
+    /// Whether this node speaks the AM42 transport
+    /// ([`crate::consensus_msg::CONSENSUS_MSG_PROTOCOL`]): on a profile-1
+    /// transport only ([`TransportConfig::profile1`]). Off, the protocol is
+    /// neither advertised nor served, and [`Self::send_consensus_msg`] sends
+    /// nothing.
+    pub const fn speaks_consensus_msg(&self) -> bool {
+        self.commit_view.is_some()
+    }
+
     /// Whether the swarm runs on its own task.
     pub const fn is_off_loop(&self) -> bool {
         matches!(self.inner, Inner::OffLoop(_))
@@ -2314,9 +2364,11 @@ impl H2V4Transport {
     }
 
     /// Peers this node can hold connections to at once: the inbound cap
-    /// ([`max_inbound_connections`]) plus the configured fleet it dials.
+    /// ([`max_inbound_connections`]) plus the outbound one
+    /// ([`max_outbound_connections`]); every connection is to one peer, so
+    /// the two caps bound the peers.
     pub fn max_connected_peers(&self) -> usize {
-        max_inbound_connections() as usize + self.fleet_peers.len()
+        max_inbound_connections() as usize + max_outbound_connections(self.fleet_peers.len()) as usize
     }
 
     /// Asks `peer` for its signed view report over `nonce` (v1.4 V14-1);
@@ -2692,6 +2744,15 @@ mod tests {
         assert_eq!(super::max_inbound_from(Some("32")), 32);
         assert_eq!(super::max_inbound_from(Some("0")), 128);
         assert_eq!(super::max_inbound_from(Some("lots")), 128);
+    }
+
+    #[test]
+    fn the_outbound_cap_defaults_to_128_and_always_covers_the_fleet() {
+        assert_eq!(super::max_outbound_from(None, 6), 128);
+        assert_eq!(super::max_outbound_from(Some("16"), 6), 16);
+        assert_eq!(super::max_outbound_from(Some("4"), 6), 12, "two per fleet member at least");
+        assert_eq!(super::max_outbound_from(Some("0"), 0), 128);
+        assert_eq!(super::max_outbound_from(None, 100), 200);
     }
 
     #[test]

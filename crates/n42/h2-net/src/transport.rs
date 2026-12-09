@@ -813,9 +813,15 @@ impl TransportCore {
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(max_inbound_connections()))
-                    .with_max_established_outgoing(Some(max_outbound_connections(
-                        fleet_of(&config.bootstrap_peers).len(),
-                    )))
+                    // AM42 nit (a): the outbound cap sizes the consensus_msg
+                    // limiter's backstop, so it applies on Profile 1 only;
+                    // other chains keep their pre-AM42 connection limits.
+                    .with_max_established_outgoing(
+                        config
+                            .profile1
+                            .is_some()
+                            .then(|| max_outbound_connections(fleet_of(&config.bootstrap_peers).len())),
+                    )
                     .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER)),
             ),
         };

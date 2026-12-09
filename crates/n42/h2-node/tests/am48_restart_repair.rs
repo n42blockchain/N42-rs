@@ -17,7 +17,7 @@ use n42_h2_consensus::{
     ConsensusEngine, ConsensusError, ConsensusEvent, ConsensusResult, EngineOutput, EpochManager, ValidatorInfo,
     ValidatorSet, VoteCollector, VoteLogWriter,
 };
-use n42_h2_node::{ConsensusCheckpoint, ConsensusStore, StoreError};
+use n42_h2_node::{ConsensusCheckpoint, ConsensusStore};
 use n42_h2_primitives::bls::BlsSecretKey;
 use n42_h2_primitives::consensus::{
     ConsensusMessage, Decide, EntryCertificate, H2V4ChainIdentity, QcDomain, QuorumCertificate,
@@ -214,32 +214,129 @@ fn an_unverifiable_qc_above_the_view_refuses_the_start() {
     }
 }
 
-/// The SAVE guard: a checkpoint whose lock is above its view is refused,
-/// with an ERROR and a counter; debug builds also assert.
+/// The SAVE guard in a release build: a checkpoint whose lock is above its
+/// view is reported (ERROR, the counter) and still written as it is; the
+/// next load's 1.5b repair re-verifies the lock and enters the view after it.
 #[cfg(not(debug_assertions))]
 #[test]
-fn the_save_guard_refuses_a_lock_above_the_view() {
+fn the_save_guard_writes_a_lock_above_the_view_and_the_restart_repairs_it() {
+    let (keys, set) = keys();
     let dir = TempDir::new("save-guard");
     let store = ConsensusStore::open(&dir.0).expect("open");
-    let before = n42_h2_node::persistence::checkpoint_lock_above_view_refusals();
-    let err = store.save(&checkpoint(5, fake(8), fake(4), 0, (5, 5))).expect_err("refused");
-    assert!(matches!(err, StoreError::LockAboveView { view: 5, lock_view: 8 }), "{err}");
-    assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_refusals(), before + 1);
-    assert!(!dir.0.join("consensus-checkpoint.json").exists(), "nothing written");
-    // A committed QC above the view is written (the Decide follow-up).
-    store.save(&checkpoint(5, fake(4), fake(8), 0, (5, 5))).expect("C above V is written");
+    store.vote_log().expect("vote log").record_view(5).expect("entry");
+    let before = n42_h2_node::persistence::checkpoint_lock_above_view_saves();
+    // A committed QC above the view is written without a report.
+    store.save(&checkpoint(5, fake(4), fake(8), 2, (5, 5))).expect("C above V is written");
+    assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_saves(), before);
+    store.save(&checkpoint(5, qc(&keys, &set, 8, false, true), fake(4), 2, (5, 5))).expect("written, not refused");
+    assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_saves(), before + 1, "counted");
+    assert_eq!(reload(&dir.0).locked_qc.view, 8, "written as it is: the lock is never lowered");
+    drop(store);
+    let (engine, loaded) = restart(&dir.0, &keys, &set);
+    let engine = engine.expect("the repair starts it");
+    assert_eq!(loaded.view, 5);
+    assert_eq!((engine.current_view(), engine.consecutive_timeouts(), engine.locked_qc().view), (9, 0, 8));
 }
 
-/// The SAVE guard in a debug build: the debug assertion fires.
+/// The SAVE guard in a debug build: the debug assertion fires (a committed
+/// QC above the view is written without one).
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "AM48 1.1")]
-fn the_save_guard_refuses_a_lock_above_the_view() {
+fn the_save_guard_writes_a_lock_above_the_view_and_the_restart_repairs_it() {
     let dir = TempDir::new("save-guard");
     let store = ConsensusStore::open(&dir.0).expect("open");
     store.save(&checkpoint(5, fake(4), fake(8), 0, (5, 5))).expect("C above V is written");
-    let _ = StoreError::LockAboveView { view: 0, lock_view: 0 };
     let _ = store.save(&checkpoint(5, fake(8), fake(4), 0, (5, 5)));
+}
+
+/// A native-profile engine restored from `dir` (its commit signatures
+/// cover the validator-changes hash, which is not persisted).
+fn restart_native(dir: &Path, keys: &[BlsSecretKey], set: &ValidatorSet) -> ConsensusResult<ConsensusEngine> {
+    let store = ConsensusStore::open(dir).expect("open");
+    let loaded = store.load().expect("load").expect("a checkpoint");
+    let (tx, _rx) = mpsc::channel(4096);
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        keys[0].clone(),
+        EpochManager::new(set.clone()),
+        BASE,
+        MAX,
+        tx,
+        loaded.view,
+        loaded.locked_qc.clone(),
+        loaded.last_committed_qc.clone(),
+        loaded.consecutive_timeouts,
+        loaded.last_voted_view,
+        loaded.last_commit_voted_view,
+        Arc::new(store.vote_log().expect("vote log")),
+    );
+    e.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("entries"));
+    e.repair_restart_view().map(|_| e)
+}
+
+/// A native-profile QC of `view`: Commit over `changes_hash`, or Vote when
+/// `changes_hash` is `None`.
+fn native_qc(keys: &[BlsSecretKey], set: &ValidatorSet, view: u64, changes_hash: Option<B256>) -> QuorumCertificate {
+    let (tx, _rx) = mpsc::channel(16);
+    let probe = ConsensusEngine::new(0, keys[0].clone(), set.clone(), BASE, MAX, tx);
+    let profile = probe.signing_profile();
+    let block = B256::repeat_byte(view as u8);
+    let message = match changes_hash {
+        Some(changes_hash) => profile.commit_message(view, block, changes_hash),
+        None => profile.vote_message(view, block),
+    };
+    let mut collector = VoteCollector::new(view, block, set.len());
+    for i in 1..4u32 {
+        collector.add_vote(i, profile.sign(&keys[i as usize], &message)).expect("a vote");
+    }
+    collector.build_qc_with_profile_message(set, &message, profile).expect("a QC")
+}
+
+/// C above V that cannot be re-checked because the data is missing (a
+/// native-profile chain whose commit signatures cover a changes hash that
+/// was not kept) falls back to the persisted view and starts; one that can
+/// be checked is used (verifies) or refuses the start (fails, the H2-v4
+/// tripwire above). The lock is unaffected by the fallback.
+#[test]
+fn c_above_v_without_the_data_falls_back_and_with_it_is_checked() {
+    let (keys, set) = keys();
+    // Data missing: the changes hash is non-zero and not cached.
+    let dir = TempDir::new("c-data-missing");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    store.vote_log().expect("vote log").record_view(5).expect("entry");
+    let missing = native_qc(&keys, &set, 9, Some(B256::repeat_byte(0xC4)));
+    write_raw(&dir.0, &checkpoint(5, fake(4), missing.clone(), 2, (5, 5)));
+    drop(store);
+    for attempt in 0..2 {
+        let engine = restart_native(&dir.0, &keys, &set).unwrap_or_else(|err| panic!("starts ({attempt}): {err}"));
+        assert_eq!((engine.current_view(), engine.consecutive_timeouts()), (5, 2), "the persisted view, c kept");
+    }
+    // Data missing for C, but a verifiable lock above V still repairs.
+    let dir = TempDir::new("c-data-missing-lock");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    store.vote_log().expect("vote log").record_view(5).expect("entry");
+    write_raw(&dir.0, &checkpoint(5, native_qc(&keys, &set, 7, None), missing, 2, (5, 5)));
+    drop(store);
+    let engine = restart_native(&dir.0, &keys, &set).expect("starts");
+    assert_eq!((engine.current_view(), engine.consecutive_timeouts()), (8, 0), "the lock sets it, not C");
+    // The data present (a zero changes hash): C is checked and used.
+    let dir = TempDir::new("c-native-verifies");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    store.vote_log().expect("vote log").record_view(5).expect("entry");
+    write_raw(&dir.0, &checkpoint(5, fake(4), native_qc(&keys, &set, 9, Some(B256::ZERO)), 2, (5, 5)));
+    drop(store);
+    let engine = restart_native(&dir.0, &keys, &set).expect("starts");
+    assert_eq!((engine.current_view(), engine.consecutive_timeouts()), (10, 0), "C sets it");
+    // Checkable and failing (H2-v4 needs no stored data): refused.
+    let dir = TempDir::new("c-h2v4-fails");
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    store.vote_log().expect("vote log").record_view(5).expect("entry");
+    write_raw(&dir.0, &checkpoint(5, fake(4), qc(&keys, &set, 9, true, false), 2, (5, 5)));
+    drop(store);
+    let (engine, _) = restart(&dir.0, &keys, &set);
+    let Err(err) = engine else { panic!("a checkable C that fails refuses the start") };
+    assert!(err.to_string().contains("1.5b"), "{err}");
 }
 
 /// A vote log whose view entries fail while `fail` is set.

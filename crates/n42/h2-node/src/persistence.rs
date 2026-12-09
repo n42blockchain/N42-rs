@@ -151,12 +151,12 @@ const VOTE_LOG_FILE: &str = "vote-log.bin";
 const CHECKPOINT_FILE: &str = "consensus-checkpoint.json";
 
 /// AM48 1.5b SAVE guard hits ([`ConsensusStore::save`]).
-static LOCK_ABOVE_VIEW_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOCK_ABOVE_VIEW_SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many checkpoints the AM48 SAVE guard refused in this process (a
-/// lock above the checkpoint's view). Non-zero is a bug.
-pub fn checkpoint_lock_above_view_refusals() -> u64 {
-    LOCK_ABOVE_VIEW_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+/// How many checkpoints with a lock above their view the AM48 SAVE guard
+/// saw (and still wrote) in this process. Non-zero is a bug.
+pub fn checkpoint_lock_above_view_saves() -> u64 {
+    LOCK_ABOVE_VIEW_SAVES.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// AM43: the vote floor of a node that started without its journal.
 const VOTE_FLOOR_FILE: &str = "vote-floor.bin";
@@ -214,16 +214,6 @@ pub enum StoreError {
     CorruptVoteFloor {
         /// The file that failed.
         path: PathBuf,
-    },
-    /// AM48 1.1 / 1.5b SAVE guard: a checkpoint whose lock is above its view
-    /// is never written (this binary never holds one; see
-    /// [`ConsensusStore::save`]).
-    #[error("refusing to write a checkpoint with its lock at view {lock_view} above its view {view} (AM48 1.1)")]
-    LockAboveView {
-        /// The checkpoint's view.
-        view: u64,
-        /// Its lock's view.
-        lock_view: u64,
     },
     /// The checkpoint could not be parsed. Unlike the vote log this is
     /// recoverable — the node resyncs — so it is reported and skipped.
@@ -490,23 +480,25 @@ impl ConsensusStore {
     /// a QC that was never whole.
     ///
     /// AM48 1.5b SAVE guard: a checkpoint with `locked_qc.view > view` is
-    /// refused (ERROR, [`checkpoint_lock_above_view_refusals`] counted, a
-    /// debug assertion; never a release panic). Step 2 keeps the lock at or
-    /// below the view on every road, so a hit is a bug. A last committed QC
+    /// reported (ERROR, [`checkpoint_lock_above_view_saves`] counted, a debug
+    /// assertion; never a release panic) and still written as it is: refusing
+    /// it would stall persistence and commits, and lowering the lock is never
+    /// allowed; the restart repair (1.5b) re-verifies it at the next load and
+    /// enters the view after it. Step 2 keeps the lock at or below the view on
+    /// every road, so a hit is a bug. A last committed QC
     /// above the view is written: a Decide above the view whose entry write
     /// failed leaves it in memory, and the restart repair (1.5b) re-verifies
     /// it and enters the view after it.
     pub fn save(&self, checkpoint: &ConsensusCheckpoint) -> Result<(), StoreError> {
         if checkpoint.locked_qc.view > checkpoint.view {
-            LOCK_ABOVE_VIEW_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LOCK_ABOVE_VIEW_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::error!(target: "n42.h2.store", view = checkpoint.view, lock_view = checkpoint.locked_qc.view,
-                "AM48 1.1: refusing to write a checkpoint whose lock is above its view");
+                "AM48 1.1: writing a checkpoint whose lock is above its view; the restart repair (1.5b) re-verifies it");
             debug_assert!(
                 false,
                 "AM48 1.1: a checkpoint with its lock at {} above its view {}",
                 checkpoint.locked_qc.view, checkpoint.view
             );
-            return Err(StoreError::LockAboveView { view: checkpoint.view, lock_view: checkpoint.locked_qc.view });
         }
         let path = self.dir.join(CHECKPOINT_FILE);
         let temp = path.with_extension("json.tmp");

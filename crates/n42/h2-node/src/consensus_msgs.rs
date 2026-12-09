@@ -617,7 +617,11 @@ mod tests {
                 // node has no not-ready answer on the rpc path yet (tracked in
                 // docs/OPEN_ISSUES.md), so the step is not replayed here; the
                 // case's later step (ready, after the window) is.
-                if step["receiverReady"].as_bool() == Some(false) {
+                // `committeeKnown: false` (refined ruling, (ii): 2, never 1):
+                // on Profile 1 the set never changes (AM5) and the rpc is
+                // on only there, so this receiver always has the committee;
+                // not replayed either.
+                if step["receiverReady"].as_bool() == Some(false) || step["committeeKnown"].as_bool() == Some(false) {
                     continue;
                 }
                 // `checksInFlight` at the slot limit: no free slot, so the

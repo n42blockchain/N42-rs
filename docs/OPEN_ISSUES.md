@@ -68,5 +68,10 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
   of result 2 (rate limit, no verify slot, receiver not ready: engine not started, still importing or syncing, no
   committee for the view), answered before decode and BLS. This node has no not-ready answer on the rpc path yet;
   V13's `receiver_not_ready` case is in the vector and its not-ready step is skipped by
-  `the_v13_cases_give_their_results`. Liveness only. To do: decide what "not ready" is here (before the view clock
-  starts; during catch-up), answer 2 there, and replay the step.
+  `the_v13_cases_give_their_results`. Liveness only. To do: answer 2 while the consensus loop or engine is not
+  started (refined ruling (i); a member catching up with a running loop keeps answering 0), and replay the step.
+  Refined ruling (ii), a view in an epoch whose committee is unknown -> 2, never 1: cannot arise here today,
+  because the rpc is on only on Profile 1 and its set is fixed (AM5). The verifier does use
+  `validator_set_for_view(timeout.view)`, which falls back to the CURRENT set for an unknown epoch, so if the rpc is
+  ever enabled on a chain with a changing set that path would answer 1 (or 0) against the wrong keys: answer 2
+  from `known_validator_set_for_view(view) == None` before that.

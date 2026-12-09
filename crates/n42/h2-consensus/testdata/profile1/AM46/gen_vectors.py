@@ -13,7 +13,8 @@ Independent of every client's code. Integer milliseconds throughout, G in unix s
     timeout(c) = min(base_eff * 2^floor(c / g), max_eff),  g = min(floor((n - 1) / 3) + 1, 3)
     view entry by QC/TC:  deadline = anchor + timeout(c)
     restart:              deadline = anchor + base_eff  (entry = restart time, any c)
-    re-broadcast arms and the return from catch-up: deadline = now + base_eff (not anchored)
+    re-broadcast arms, the return from catch-up, and entry by QC/TC into a view this member already
+    sent Timeout(v) in: deadline = now + base_eff (not anchored)
 
 Writes vectors.json next to this file (2-space indent, trailing newline).
 """
@@ -155,6 +156,11 @@ def main():
         unanchored.append({"arm": arm, "blockIntervalMs": 8000, "parentTime": G + 800, "nowMs": now,
                            "deadlineMs": now + base_eff,
                            "anchoredWouldBeMs": anchor(8000, G + 800, now) + base_eff})
+    # n42-52 ruling (2026-12-08): entering v by QC or TC after this member already sent Timeout(v) (e.g. the
+    # journalled highest timeout view above the restored view) arms now + base_eff, whatever c is.
+    unanchored.append({"arm": "entry-into-timed-out-view", "blockIntervalMs": 8000, "parentTime": G + 800,
+                       "nowMs": now, "c": 4, "deadlineMs": now + base_eff,
+                       "anchoredWouldBeMs": anchor(8000, G + 800, now) + timeout(4, base_eff, max_eff, g)})
     doc = {
         "vector": "AM46",
         "standard": "N42 mixed production standard, amendment AM46: Profile 1 slot-anchored view timer",
@@ -166,6 +172,7 @@ def main():
             "View entry by QC or TC (view not timed out in): deadline = anchor + timeout(c).",
             "Restart: deadline = anchor + base_eff, entry = restart time, in all three clients.",
             "Re-broadcast arms (AM42 item 2 rearmBase, catch-up arm after Timeout, announce (a) re-arm) and the return from catch-up: now + base_eff, not anchored.",
+            "Entry by QC or TC into a view this member already sent Timeout(v) in: now + base_eff, not anchored, whatever c is (n42-52 ruling).",
             "base_eff = base; max_eff = max(max, sat(5 * base_eff)); timeout(c) = min(base_eff * 2^floor(c / g), max_eff), g = min(floor((n - 1) / 3) + 1, 3).",
             "The leader's proposal rule (A17 / AM27a) is unchanged: not before entry, no delta.",
         ],

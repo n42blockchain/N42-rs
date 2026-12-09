@@ -64,6 +64,22 @@ verdict. Background: P1_INCLUDABILITY_DRAFT section 11. Answers:
 2. A refused leader waits for its timer; it could send its Timeout at once (`leader_cannot_build`, AM42 item 4).
 3. The parent map keeps one entry per refused block (small leak); drop it on refusal.
 
+## AM48 step 2 follow-ups (rs main 3706d0573; n42-52 second review, 2026-12-09)
+
+Review: `/data/n42-build/audit-notes/reviews/am48-step2-second-review-n42-52-2026-12-09.md` (APPROVE WITH NOTES; F1 keyless
+bad-carrier move and F2 Decide entry certificate fixed). The pin c603986c0 still moves V -> V+1 on a real QC(V) in a
+bad-signature future Proposal, a bad-signature Timeout beyond the window or a PrepareQC with a mismatched view, inside the
+window too (probe test/f1-keyless-carrier-pin 52728e5d4); liveness only, keyless, covered by the fleet firewall, no pin
+change (manual known issues). The same rule applies to gov5 and n42-26 step-2 branches.
+1. A wrong-proposer or bad-signature future Proposal carrying QC(V) is buffered without error or penalty and refused only
+   on replay: a forged future proposal costs its sender nothing and takes a buffer slot. Bound the buffer per sender or
+   penalise at ingress (P2P-OPEN row 2).
+2. An honest Timeout/Proposal for a view whose validator set is not known exactly no longer moves the node on QC(V) until
+   the set or another carrier arrives: epoch-boundary liveness edge; needs a test once sets can change.
+3. The PrepareQC carrier's `qc.view == view` check is redundant for movement (review M7); kept, with a comment saying why.
+Also deferred: the 1.2 SHOULDs on CommitVote(V) around leaving V and the AboveView carrier split (step 4, with B+); a
+Decide above V whose entry write fails leaving C > V in memory (step 3, 1.5b).
+
 ## POP on genesis validator keys (next-genesis hardening)
 
 - Ruled 2026-12-06 by n42-b2, from the rs independent review of the light client proof v1 verifier.

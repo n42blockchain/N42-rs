@@ -4604,10 +4604,29 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if trace_messages() {
                     info!(target: "n42.h2.trace", kind = message_kind(&message), view = message.view(), "recv");
                 }
+                // Where a vote stands between the transport and the engine
+                // (target `n42.h2.node.vote`, debug): handed on, or dropped
+                // here as the second copy. The engine's own drops are on
+                // `n42::cl::voting`.
+                let vote = match &message {
+                    n42_h2_primitives::consensus::ConsensusMessage::Vote(v) => Some(("vote", v.view, v.voter, v.block_hash)),
+                    n42_h2_primitives::consensus::ConsensusMessage::CommitVote(v) => Some(("commit_vote", v.view, v.voter, v.block_hash)),
+                    _ => None,
+                };
                 // A vote that came by both paths reaches the engine once
                 // (only while direct votes are in use; see `direct_votes`).
                 if !self.direct_votes.admit(&message) {
+                    if let Some((kind, view, voter, block_hash)) = vote {
+                        debug!(target: "n42.h2.node.vote", kind, view, voter, %block_hash,
+                            direct = self.arriving_direct,
+                            "vote dropped: duplicate of a copy already delivered by the other path");
+                    }
                     return;
+                }
+                if let Some((kind, view, voter, block_hash)) = vote {
+                    debug!(target: "n42.h2.node.vote", kind, view, voter, %block_hash,
+                        direct = self.arriving_direct, current = self.engine.current_view(),
+                        "vote handed to the engine");
                 }
                 // `N42_VOTE_AGGREGATE_VERIFY`: a vote waits for its batch,
                 // verified at the end of this drain (`flush_votes`). With the

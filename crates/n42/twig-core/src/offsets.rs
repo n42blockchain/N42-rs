@@ -422,14 +422,20 @@ mod tests {
             let (reader, done) = (reader.clone(), Arc::clone(&done));
             std::thread::spawn(move || {
                 let mut checked = 0u64;
-                while !done.load(Ordering::Acquire) {
+                // One pass after the writer finishes as well, so the reader
+                // checks at least once even when it is first scheduled only
+                // after the last write (a loaded host).
+                loop {
+                    let finished = done.load(Ordering::Acquire);
                     let len = reader.len();
-                    if len == 0 {
-                        continue;
+                    if len > 0 {
+                        for slot in [0, len / 2, len - 1] {
+                            assert_eq!(reader.get(slot), Some(slot * 8 + 1));
+                            checked += 1;
+                        }
                     }
-                    for slot in [0, len / 2, len - 1] {
-                        assert_eq!(reader.get(slot), Some(slot * 8 + 1));
-                        checked += 1;
+                    if finished {
+                        break;
                     }
                 }
                 checked

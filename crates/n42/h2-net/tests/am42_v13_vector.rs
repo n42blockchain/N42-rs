@@ -103,6 +103,7 @@ fn the_cases_follow_the_ruled_window_and_order() {
         "same_view_repeat_after_base_eff",
         "refused_request_consumes_the_budget",
         "no_free_verify_slot_consumes_the_budget",
+        "receiver_not_ready",
     ] {
         assert!(names.contains(&name), "{name}");
     }

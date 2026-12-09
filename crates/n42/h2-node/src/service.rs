@@ -4478,10 +4478,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                 let back = self.consensus_msg_verified.0.clone();
                 tokio::task::spawn_blocking(move || {
                     let valid = check.verify();
-                    // The slot is free once the check is done.
-                    drop(permit);
                     // A closed channel (shutdown) just ends it.
                     let _ = back.blocking_send(VerifiedConsensusMsg { peer, channel, envelope: *envelope, valid });
+                    // The slot is held until the result is handed back: a
+                    // worker waiting for room in the channel still counts,
+                    // so blocking-pool threads tied up by this path stay
+                    // within MAX_BLS_IN_FLIGHT.
+                    drop(permit);
                 });
             }
         }

@@ -95,6 +95,13 @@ Open items, owner rs, each with a test to write:
 a. Native profile: a pin-written commit-domain lock above V over a non-zero changes hash cannot be re-verified at start
    (cache empty), so the start is REFUSED. Not reachable on Profile 1. Fix or show unreachable before this code is deployed
    on any native-profile network. Test: native checkpoint with such a lock starts (or is shown unwritable).
+   RULED as AM50 (n42-52, 2026-12-09; text by n42-26): a persisted lock that cannot be CHECKED from restored state (set
+   unknown, or a native commit-domain signature over a non-zero changes hash with a well-formed bitmap), as opposed to
+   checked-and-failed, is restored: enter max(V, lvv, lcvv, tv, entry, L.view+1), entry journalled first, nothing signed;
+   keep L as the lock for the vote rule, marked unverified-at-restore (no adoption or gossip path treats it as verified;
+   re-verified when its set is known; a later failed check stops the node with an ERROR); it may ride in an own Timeout,
+   never as a proposal justify until verified; WARN + counter + tests. Checked-and-failed and a bitmap that does not fit a
+   known set still refuse. Profile 1 never takes this path. rs: implement on main (own sha); gov5 takes it in its 1.5b.
 b. A lock from a validator set other than the startup set (epochs are off in h2_validator) may be refused at start. No rs
    chain changes its set this way today (h2_validator runs with epoch_length 0); revisit with epoch support. Test: a lock
    signed by a previous set.
@@ -118,7 +125,15 @@ preferring the highest justify view; it casts Round 1 with the one the block's p
 any Round-1 vote in that view; extends, vote order, floor and has-voted are re-run at cast time; the Vote's signed and
 journalled bytes do not change. Buffer: at most 4 copies per (view, sender, block), evict the lowest justify view; drop a
 buffered Proposal whose justify view is below the current lock. Tests: "two stale alternatives, genuine last" and "32 stale
-copies then the genuine one". rs: implementing on main.
+copies then the genuine one". rs: MERGED c3f90959e (reviews: audit-notes/reviews/swapped-justify-review-2026-12-09.md,
+swapped-justify-second-review-n42-52-2026-12-09.md). Follow-ups, owner rs, a later small sha: (1) pin epoch_length 0 in
+the engine with a test that fails if it changes (h2_validator builds EpochManager::new; the chain-94 genesis epochLength
+200 reaches only view_after_tc), or return the current set from known_validator_set_for_view when membership is fixed;
+(2) a test that fails when an alternative justify is not verified (reviewer probe rv_forged_alternative_is_refused); the
+"swap after Round-1 vote" guard is an equivalent mutant, keep it with a comment; (3) P2P-OPEN row 2: a small cache keyed
+on (signed proposal, QC digest) checked before verifying, so byte-identical copies stop paying signature and aggregate
+verifications. Residual (open): an honest copy buffered while its set is unknown can be displaced; unreachable while the
+engine's epoch length is 0.
 
 ## POP on genesis validator keys (next-genesis hardening)
 

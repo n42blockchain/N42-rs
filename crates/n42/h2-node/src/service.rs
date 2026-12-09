@@ -503,6 +503,15 @@ pub struct H2Service<E> {
     /// that asked. Only the swarm can answer, and only this loop drives the
     /// swarm, so the *work* goes off the loop and the answer comes back.
     served_txns: (ServedTxnsTx, ServedTxnsRx),
+    /// AM42 receiver: Timeouts whose BLS check ran on the blocking pool,
+    /// back to the loop for the delivered set, the answer and the engine.
+    consensus_msg_verified: (
+        tokio::sync::mpsc::Sender<VerifiedConsensusMsg>,
+        tokio::sync::mpsc::Receiver<VerifiedConsensusMsg>,
+    ),
+    /// AM42 receiver: BLS checks in flight on the blocking pool, at most
+    /// [`crate::consensus_msgs::MAX_BLS_IN_FLIGHT`].
+    consensus_msg_bls: std::sync::Arc<tokio::sync::Semaphore>,
     /// Bodies a proposal named that this node has not seen, with when it
     /// first missed them: the request to peers goes out only after
     /// `body_grace`, because the leader's direct push is normally 30-40 ms
@@ -814,6 +823,15 @@ pub struct H2Service<E> {
     view_reports: crate::view_reports::ViewReports,
     /// `/rpc/view_cert/1` (the TC-gap rule): serving and asking.
     view_certs: crate::view_certs::ViewCerts,
+    /// AM42 transport (`/rpc/consensus_msg/1`): rate limit, the seen-cache
+    /// shared with gossip, and which peers speak it.
+    consensus_msgs: crate::consensus_msgs::ConsensusMsgs,
+    /// The view of this node's last own Timeout published to every peer:
+    /// another one for the same view is an AM42 item-2 re-send.
+    last_own_timeout_view: Option<u64>,
+    /// The view of an AM42 item-1 entry announce whose Timeout has not gone
+    /// out yet.
+    announce_timeout_view: Option<u64>,
 }
 
 /// How long a leader whose builder declined waits before asking it again.
@@ -1592,6 +1610,35 @@ type ServedTxnsRx = tokio::sync::mpsc::Receiver<Served>;
 /// requests) instead of collecting 128 MiB range replies without bound.
 const SERVED_REPLY_CAPACITY: usize = 8;
 
+/// AM42 requests whose signature check is done and waiting for the loop.
+/// In flight at once: at most the per-peer budget of each connected peer;
+/// a worker waits for room.
+const CONSENSUS_MSG_VERIFIED_CAPACITY: usize = 64;
+
+/// An AM42 request after the loop's steps.
+enum PreparedConsensusMsg {
+    /// Answer now.
+    Answer(u8),
+    /// No signature to check (not a Timeout of a set member): refused.
+    Refused(Box<H2V4Envelope>),
+    /// Check on the blocking pool, holding a BLS slot.
+    Check(Box<H2V4Envelope>, Box<n42_h2_consensus::protocol::TimeoutSignatureCheck>, tokio::sync::OwnedSemaphorePermit),
+}
+
+/// One AM42 request back from its BLS check.
+struct VerifiedConsensusMsg {
+    peer: PeerId,
+    channel: n42_h2_net::ConsensusMsgChannel,
+    envelope: H2V4Envelope,
+    valid: bool,
+}
+
+impl std::fmt::Debug for VerifiedConsensusMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedConsensusMsg").field("peer", &self.peer).field("valid", &self.valid).finish_non_exhaustive()
+    }
+}
+
 /// One block's fill rounds; see `fill_rounds` on the service.
 #[derive(Debug, Default)]
 struct FillRounds {
@@ -2170,6 +2217,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .map(|decoded| decoded.execution_data())
                 .map_err(|err| err.to_string())
         }));
+        let max_connected_peers = transport.max_connected_peers();
         let commit_view_hint = transport.commit_view_hint();
         Self {
             commit_view_hint,
@@ -2241,12 +2289,19 @@ impl<E: ExecutionLayer> H2Service<E> {
             pending_txns_requests: Vec::new(),
             loop_spend: LoopSpend::default(),
             served_txns: tokio::sync::mpsc::channel(SERVED_REPLY_CAPACITY),
+            consensus_msg_verified: tokio::sync::mpsc::channel(CONSENSUS_MSG_VERIFIED_CAPACITY),
+            consensus_msg_bls: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::consensus_msgs::MAX_BLS_IN_FLIGHT,
+            )),
             body_wait: std::collections::HashMap::new(),
             body_grace: body_request_grace(),
             direct_push: false,
             build_on_seal: n42_env::flag("N42_BUILD_ON_SEAL", false),
             view_reports: crate::view_reports::ViewReports::default(),
             view_certs: crate::view_certs::ViewCerts::default(),
+            consensus_msgs: crate::consensus_msgs::ConsensusMsgs::with_peer_limit(max_connected_peers),
+            last_own_timeout_view: None,
+            announce_timeout_view: None,
             first_on_output_view: None,
             last_proposal_sent_at: None,
             build_start_counts: [0; 4],
@@ -3397,6 +3452,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.respond_served(served);
                 }
             }
+            verified = self.consensus_msg_verified.1.recv() => {
+                if let Some(verified) = verified {
+                    self.finish_consensus_msg(verified);
+                }
+            }
             imported = async {
                 match own_imports {
                     Some(rx) => rx.recv().await,
@@ -3723,6 +3783,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::Envelope { envelope, .. } => {
                 if !self.arriving_direct {
                     self.gossiped_timeouts.note(&envelope.message);
+                    if self.gossip_timeout_delivered_by_rpc(&envelope) {
+                        return Ok(());
+                    }
                 }
                 self.accept_envelope(&envelope);
             }
@@ -3740,6 +3803,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     changes_hash: B256::ZERO,
                     message: *message,
                 };
+                if !self.arriving_direct && self.gossip_timeout_delivered_by_rpc(&envelope) {
+                    return Ok(());
+                }
                 self.accept_envelope(&envelope);
             }
             TransportEvent::Transactions { data, .. } => {
@@ -4260,6 +4326,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.peer_heights.remove(&peer);
                 self.fill_bytes.forget(&peer);
                 self.view_certs.forget_peer(&peer);
+                self.consensus_msgs.forget_peer(&peer);
             }
             TransportEvent::VoteHello { peer, index, signature } => {
                 if !self.direct_votes.hello_worth_verifying(index, peer) {
@@ -4316,6 +4383,23 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.transport.respond_view_cert(channel, reply);
                 }
             }
+            TransportEvent::ConsensusMsgRequest { peer, bytes, channel } => {
+                self.start_consensus_msg(peer, &bytes, channel);
+            }
+            TransportEvent::ConsensusMsgSent { peer, result, unsupported } => {
+                if unsupported {
+                    debug!(target: "n42.h2.node", %peer, "peer does not speak consensus_msg; skipped until it reconnects");
+                } else if let Err(err) = &result {
+                    debug!(target: "n42.h2.node", %peer, err, "consensus_msg not delivered");
+                } else if let Ok(code) = result
+                    && code != n42_h2_net::consensus_msg::RESULT_TAKEN
+                {
+                    debug!(target: "n42.h2.node", %peer, code, "consensus_msg refused");
+                }
+                // A peer left unanswered is tried again after 4 x base_eff.
+                let retry_after = self.engine.pacemaker().timeout_duration(0) * 4;
+                self.consensus_msgs.on_sent(peer, result.ok(), unsupported, std::time::Instant::now(), retry_after);
+            }
             TransportEvent::ViewCertFetched { peer, view, reply } => {
                 // The engine's outputs (ViewChanged, sync) are drained by the
                 // loop as for a gossip message.
@@ -4338,7 +4422,120 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
-    /// Feeds a decoded consensus message to the engine.
+    fn consensus_msg_context(&self) -> crate::consensus_msgs::ReceiveContext {
+        crate::consensus_msgs::ReceiveContext {
+            identity: self.identity,
+            validator_count: self.validator_count,
+            commit_view: self.commit_view_hint.as_ref().map(n42_h2_net::CommitViewHint::get),
+            // base_eff: the re-send interval (AM42 item 2), live.
+            window: crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0)),
+            current_view: self.engine.current_view(),
+        }
+    }
+
+    /// The owned inputs of a Timeout envelope's signature check, `None` when
+    /// it cannot be checked (not a Timeout, or a sender outside the set).
+    fn consensus_msg_signature_check(&self, envelope: &H2V4Envelope) -> Option<n42_h2_consensus::protocol::TimeoutSignatureCheck> {
+        match wire_bridge::to_engine(envelope, self.validator_count) {
+            Ok(n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout)) => {
+                self.engine.timeout_signature_check(&timeout)
+            }
+            _ => None,
+        }
+    }
+
+    /// AM42 transport receiver, first half on the loop: rate limit by
+    /// transport peer, decode, AM36 (cheap). The BLS pairing runs on the
+    /// blocking pool, never on this loop; its result comes back through
+    /// `consensus_msg_verified` to [`Self::finish_consensus_msg`].
+    fn start_consensus_msg(&mut self, peer: PeerId, bytes: &[u8], channel: n42_h2_net::ConsensusMsgChannel) {
+        match self.prepare_consensus_msg(peer, bytes, std::time::Instant::now()) {
+            PreparedConsensusMsg::Answer(code) => {
+                debug!(target: "n42.h2.node", %peer, code, "consensus_msg request");
+                self.transport.respond_consensus_msg(channel, code);
+            }
+            PreparedConsensusMsg::Refused(envelope) => {
+                self.finish_consensus_msg(VerifiedConsensusMsg { peer, channel, envelope: *envelope, valid: false });
+            }
+            PreparedConsensusMsg::Check(envelope, check, permit) => {
+                let back = self.consensus_msg_verified.0.clone();
+                tokio::task::spawn_blocking(move || {
+                    let valid = check.verify();
+                    // The slot is free once the check is done.
+                    drop(permit);
+                    // A closed channel (shutdown) just ends it.
+                    let _ = back.blocking_send(VerifiedConsensusMsg { peer, channel, envelope: *envelope, valid });
+                });
+            }
+        }
+    }
+
+    /// Everything of [`Self::start_consensus_msg`] before the spawn: the
+    /// ruled steps on the loop, the signature-check inputs, and a BLS slot
+    /// (none free: answered `2`, the budget entry kept, nothing spawned).
+    fn prepare_consensus_msg(&mut self, peer: PeerId, bytes: &[u8], now: std::time::Instant) -> PreparedConsensusMsg {
+        let ctx = self.consensus_msg_context();
+        let envelope = match self.consensus_msgs.admit_and_decode(peer, bytes, now, ctx) {
+            crate::consensus_msgs::Admitted::Answer(code) => return PreparedConsensusMsg::Answer(code),
+            crate::consensus_msgs::Admitted::Verify(envelope) => envelope,
+        };
+        let Some(check) = self.consensus_msg_signature_check(&envelope) else {
+            return PreparedConsensusMsg::Refused(envelope);
+        };
+        match self.consensus_msg_bls.clone().try_acquire_owned() {
+            Ok(permit) => PreparedConsensusMsg::Check(envelope, Box::new(check), permit),
+            Err(_) => {
+                debug!(target: "n42.h2.node", %peer, "consensus_msg: every BLS check slot busy; answered 2");
+                PreparedConsensusMsg::Answer(self.consensus_msgs.busy())
+            }
+        }
+    }
+
+    /// AM42 transport receiver, second half on the loop: the delivered set,
+    /// the answer, then the engine.
+    fn finish_consensus_msg(&mut self, verified: VerifiedConsensusMsg) {
+        let VerifiedConsensusMsg { peer, channel, envelope, valid } = verified;
+        let judged =
+            self.consensus_msgs.finish(envelope, valid, self.identity.genesis_hash, std::time::Instant::now());
+        debug!(target: "n42.h2.node", %peer, code = judged.code, "consensus_msg request");
+        self.transport.respond_consensus_msg(channel, judged.code);
+        if let Some(envelope) = judged.envelope {
+            // Not gossiped: not noted as a gossiped timeout, and never
+            // republished on gossip by this path.
+            self.accept_envelope(&envelope);
+        }
+    }
+
+    /// The whole receiver with the signature checked inline (tests).
+    #[cfg(test)]
+    pub(crate) fn receive_consensus_msg(
+        &mut self,
+        peer: PeerId,
+        bytes: &[u8],
+        now: std::time::Instant,
+    ) -> crate::consensus_msgs::Judged {
+        let ctx = self.consensus_msg_context();
+        match self.consensus_msgs.admit_and_decode(peer, bytes, now, ctx) {
+            crate::consensus_msgs::Admitted::Answer(code) => crate::consensus_msgs::Judged { code, envelope: None },
+            crate::consensus_msgs::Admitted::Verify(envelope) => {
+                let valid = self.consensus_msg_signature_check(&envelope).is_some_and(|check| check.verify());
+                self.consensus_msgs.finish(*envelope, valid, self.identity.genesis_hash, now)
+            }
+        }
+    }
+
+    /// The gossip side of the delivered-to-engine set, after the transport
+    /// gave the copy its verdict (and forwarded it on Accept): a Timeout the
+    /// rpc path already handed to the engine is not handed again (true).
+    fn gossip_timeout_delivered_by_rpc(&mut self, envelope: &H2V4Envelope) -> bool {
+        if !matches!(envelope.message, H2Message::Timeout(_)) {
+            return false;
+        }
+        self.consensus_msgs
+            .set_delivered_ttl(crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0)));
+        self.consensus_msgs.gossip_timeout(self.identity.genesis_hash, envelope, std::time::Instant::now())
+    }
+
     fn accept_envelope(&mut self, envelope: &H2V4Envelope) {
         // gov5's SyncInfo TC, before the message itself as gov5 orders it;
         // translated only when the view it leads to is ahead of this node
@@ -4433,6 +4630,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         while let Ok(served) = self.served_txns.1.try_recv() {
             self.respond_served(served);
+        }
+        while let Ok(verified) = self.consensus_msg_verified.1.try_recv() {
+            self.finish_consensus_msg(verified);
         }
         // The same for named transactions; the walk through the body runs
         // off the loop within the peer's share, as for a stored body.
@@ -4952,7 +5152,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let on_seal = on_seal && self.build_on_seal;
         info!(target: "n42.h2.node", ?parent, next, on_seal, chain = chain.is_some(), "build ahead requested");
         let started = if on_seal {
-            self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, Some(next).filter(|_| SEAL_AHEAD)).await
+            self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, SEAL_AHEAD.then_some(next)).await
         } else {
             self.driver.prepare_build_on(parent, attrs).await
         };
@@ -6072,6 +6272,21 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         self.attach_high_tc(&mut envelope);
 
+        // AM42 transport: a re-send, an entry announce or an item-6 answer
+        // also goes straight to the peers, gossip duplicate or not.
+        let rpc_peers = match self.consensus_msg_targets(&message, duplicate_timeout) {
+            Some(target) => {
+                let peers = duplicate_timeout_peers(
+                    target,
+                    |index| self.direct_votes.peer_of(index),
+                    self.transport.connected_peer_ids(),
+                );
+                self.send_consensus_msg(&envelope, &peers);
+                Some(peers)
+            }
+            None => None,
+        };
+
         let result = if self.native_wire {
             // What a Go member does: consensus on the native topic, and the
             // Decide proof additionally on the chain-bound v4 topic, where
@@ -6099,6 +6314,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                         |index| self.direct_votes.peer_of(index),
                         self.transport.connected_peer_ids(),
                     );
+                    // A peer that took it over the AM42 transport needs no
+                    // second copy; the others (older n42-rs pins) keep the
+                    // vote-protocol fallback during the roll-out.
+                    let peers = match &rpc_peers {
+                        Some(_) => self.consensus_msgs.fallback_peers(&peers),
+                        None => peers,
+                    };
                     debug!(target: "n42.h2.node", view, peers = peers.len(),
                            "duplicate timeout gossip; retransmitting directly");
                     // Bind RPC retries to the full chain identity even when
@@ -6118,6 +6340,50 @@ impl<E: ExecutionLayer> H2Service<E> {
             Err(err) => {
                 warn!(target: "n42.h2.node", %err, view, "publish failed");
             }
+        }
+    }
+
+    /// Where `message` goes over the AM42 transport, if anywhere: this
+    /// node's own Timeout when it is a re-send of the view's Timeout to every
+    /// peer (AM42 item 2), the view's entry announce (item 1), or an answer
+    /// addressed to one member (item 6). Nothing else uses it.
+    fn consensus_msg_targets(
+        &mut self,
+        message: &n42_h2_primitives::consensus::ConsensusMessage,
+        duplicate_timeout: DuplicateTimeout,
+    ) -> Option<DuplicateTimeout> {
+        let n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) = message else {
+            return None;
+        };
+        if timeout.sender != self.engine.my_index() {
+            return None;
+        }
+        match duplicate_timeout {
+            DuplicateTimeout::Drop => None,
+            DuplicateTimeout::Validator(_) => Some(duplicate_timeout),
+            DuplicateTimeout::AllPeers => {
+                let resend = self.last_own_timeout_view == Some(timeout.view);
+                let announce = self.announce_timeout_view == Some(timeout.view);
+                self.last_own_timeout_view = Some(timeout.view);
+                if announce {
+                    self.announce_timeout_view = None;
+                }
+                (resend || announce).then_some(DuplicateTimeout::AllPeers)
+            }
+        }
+    }
+
+    /// Sends `envelope` (uncompressed) over the AM42 transport to each of
+    /// `peers` that has not refused the protocol.
+    fn send_consensus_msg(&mut self, envelope: &H2V4Envelope, peers: &[PeerId]) {
+        let Ok(bytes) = n42_h2_wire::h2_v4::encode_envelope(envelope) else {
+            return;
+        };
+        let targets = self.consensus_msgs.rpc_peers(peers, std::time::Instant::now());
+        debug!(target: "n42.h2.node", peers = targets.len(), "consensus_msg send");
+        for peer in targets {
+            self.consensus_msgs.sent += 1;
+            self.transport.send_consensus_msg(peer, bytes.clone());
         }
     }
 
@@ -8477,7 +8743,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.imported_height = Some(self.imported_height.map_or(number, |tip| tip.max(number)));
     }
 
-    /// gov5's SyncInfo on a Timeout: the highest TC this node holds rides
+    /// gov5's `SyncInfo` on a Timeout: the highest TC this node holds rides
     /// with it, so a member behind the TC jumps on one message (AM42 item 1).
     /// A TC verifies on its own, whoever relays it.
     fn attach_high_tc(&self, envelope: &mut H2V4Envelope) {
@@ -8542,8 +8808,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         // R3(a) of view_cert is bound to the view announced in.
         self.view_certs.on_announce(self.engine.current_view());
         match self.engine.announce_view() {
-            // The Timeout's output opens R3(a) (`on_own_timeout`).
-            Ok(true) => {}
+            // The Timeout's output opens R3(a) (`on_own_timeout`); it also
+            // goes over the AM42 transport (`consensus_msg_targets`).
+            Ok(true) => self.announce_timeout_view = Some(self.engine.current_view()),
             // No Timeout (mxv2: a CP1 start below its floor, "already voted
             // in this view"): the peers already connected came up before
             // R3(a) could open, so they are asked now, once each.
@@ -10269,6 +10536,8 @@ const fn transport_event_kind(event: &TransportEvent) -> &'static str {
         TransportEvent::RangeRequest { .. } => "range_request",
         TransportEvent::RangeV2Request { .. } => "range_v2_request",
         TransportEvent::CommitQcRequest { .. } => "commit_qc_request",
+        TransportEvent::ConsensusMsgRequest { .. } => "consensus_msg_request",
+        TransportEvent::ConsensusMsgSent { .. } => "consensus_msg_sent",
         _ => "other",
     }
 }

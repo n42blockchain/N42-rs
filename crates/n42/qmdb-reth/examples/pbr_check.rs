@@ -255,7 +255,8 @@ fn run() -> Result<bool, String> {
         mismatches.iter().map(|(r, _)| r.line).chain(errors.iter().map(|(r, _)| r.line)).collect();
     let live_from = args.live_from.unwrap_or(u64::MAX);
     let boundary = ramp_blocks.saturating_sub(2)..=ramp_blocks.saturating_add(1);
-    let buckets: [(&str, Box<dyn Fn(u64) -> bool>); 4] = [
+    type Bucket<'a> = (&'a str, Box<dyn Fn(u64) -> bool + 'a>);
+    let buckets: [Bucket<'_>; 4] = [
         ("mid-ramp (parent < rampBlocks)", Box::new(|n| n < ramp_blocks)),
         ("ramp boundary (rampBlocks-2 ..= rampBlocks+1)", Box::new(|n| boundary.contains(&n))),
         ("post-ramp (rampBlocks <= parent < live-from)", Box::new(|n| n >= ramp_blocks && n < live_from)),

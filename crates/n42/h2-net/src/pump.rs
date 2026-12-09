@@ -104,6 +104,10 @@ pub(crate) enum Command {
     RequestViewCert(PeerId, u64),
     /// Answer a view-cert request.
     RespondViewCert(crate::view_cert::ViewCertChannel, crate::view_cert::ViewCertResponse),
+    /// Send one consensus message over the AM42 transport.
+    SendConsensusMsg(PeerId, Vec<u8>),
+    /// Answer a consensus-message request.
+    RespondConsensusMsg(crate::consensus_msg::ConsensusMsgChannel, u8),
 }
 
 /// What the loop reads of the task's state without asking it.
@@ -322,5 +326,7 @@ fn apply(core: &mut TransportCore, command: Command) {
         Command::RespondViewReport(channel, body) => core.respond_view_report(channel, body),
         Command::RequestViewCert(peer, view) => core.request_view_cert(peer, view),
         Command::RespondViewCert(channel, reply) => core.respond_view_cert(channel, reply),
+        Command::SendConsensusMsg(peer, envelope) => core.send_consensus_msg(peer, envelope),
+        Command::RespondConsensusMsg(channel, code) => core.respond_consensus_msg(channel, code),
     }
 }

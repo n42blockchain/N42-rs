@@ -16,7 +16,6 @@
 //! draft's order (3.3): the id reported is the first in that order, which
 //! is conforming whatever else the block violates.
 
-use alloy_consensus::Transaction as _;
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{map::AddressHashMap, Address, U256};
 #[cfg(test)]

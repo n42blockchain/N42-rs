@@ -1967,3 +1967,127 @@ fn a_duplicate_stale_timeout_answer_goes_to_the_asking_member() {
     assert_eq!(duplicate_timeout_peers(DuplicateTimeout::AllPeers, known, connected.clone()), connected);
     assert!(duplicate_timeout_peers(DuplicateTimeout::Drop, known, connected).is_empty());
 }
+
+/// AM42 transport, sender side: only this node's own Timeout goes over
+/// `consensus_msg` -- a re-send of the view's Timeout and the entry announce
+/// to every peer, an item-6 answer to the asking member; a first send, a
+/// relay and a vote do not.
+#[tokio::test]
+async fn consensus_msg_carries_re_sends_announces_and_item6_answers_only() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage, Vote};
+    let mut rig = node(4, 0, None).await;
+    let sig = BlsSecretKey::key_gen(&[1; 32]).expect("key").sign(b"any");
+    let timeout = |sender, view| {
+        ConsensusMessage::Timeout(TimeoutMessage { view, high_qc: QuorumCertificate::genesis(), sender, signature: sig.clone() })
+    };
+    let svc = &mut rig.svc;
+    assert_eq!(svc.consensus_msg_targets(&timeout(0, 7), DuplicateTimeout::AllPeers), None, "first send: gossip only");
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 7), DuplicateTimeout::AllPeers),
+        Some(DuplicateTimeout::AllPeers),
+        "a re-send"
+    );
+    assert_eq!(svc.consensus_msg_targets(&timeout(0, 8), DuplicateTimeout::AllPeers), None, "a new view's first send");
+    svc.announce_timeout_view = Some(9);
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 9), DuplicateTimeout::AllPeers),
+        Some(DuplicateTimeout::AllPeers),
+        "the entry announce"
+    );
+    assert_eq!(svc.announce_timeout_view, None);
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 5), DuplicateTimeout::Validator(3)),
+        Some(DuplicateTimeout::Validator(3)),
+        "an item-6 answer"
+    );
+    assert_eq!(svc.consensus_msg_targets(&timeout(2, 9), DuplicateTimeout::Drop), None, "a relay");
+    assert_eq!(svc.consensus_msg_targets(&timeout(2, 9), DuplicateTimeout::AllPeers), None, "not this node's");
+    let vote = ConsensusMessage::Vote(Vote { view: 9, block_hash: B256::ZERO, voter: 0, signature: sig.clone() });
+    assert_eq!(svc.consensus_msg_targets(&vote, DuplicateTimeout::AllPeers), None, "a vote");
+}
+
+/// Re-review #3: a member's stale Timeout that arrives over
+/// `/rpc/consensus_msg/1` goes through the ruled order to the engine like
+/// any other, and the engine answers it (AM42 item 6) with this node's own
+/// Timeout, addressed to that member.
+#[tokio::test]
+async fn a_stale_timeout_over_consensus_msg_reaches_the_engine_and_is_answered() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    let mut rig = node(4, 0, None).await;
+    let keys = rig.keys.clone();
+    let svc = &mut rig.svc;
+    let profile = svc.engine.signing_profile();
+    let timeout = |sender: usize, view: u64| {
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: sender as u32,
+            signature: profile.sign(&keys[sender], &profile.timeout_message(view)),
+        })
+    };
+    // This node times out its view and leaves it on a TC with members 1, 2.
+    let mut events = Vec::new();
+    svc.engine.on_timeout().expect("times out");
+    within(svc.drain_outputs(&mut events)).await.expect("drains");
+    let own_view = svc.engine.current_view();
+    for sender in [1, 2] {
+        let _ = svc.engine.process_event(ConsensusEvent::Message(timeout(sender, own_view)));
+        within(svc.drain_outputs(&mut events)).await.expect("drains");
+    }
+    assert!(svc.engine.current_view() > own_view, "the TC moved the view");
+    // Member 3, behind, sends its Timeout of an earlier view over rpc.
+    let stale_view = own_view.checked_sub(1).expect("a view below");
+    let envelope = wire_bridge::to_wire(&timeout(3, stale_view), svc.identity, B256::ZERO).expect("wire");
+    let bytes = n42_h2_wire::h2_v4::encode_envelope(&envelope).expect("encode");
+    let judged = svc.receive_consensus_msg(PeerId::random(), &bytes, std::time::Instant::now());
+    assert_eq!(judged.code, n42_h2_net::consensus_msg::RESULT_TAKEN);
+    let envelope = judged.envelope.expect("handed to the engine");
+    let queued = svc.outbox.len();
+    svc.accept_envelope(&envelope);
+    within(svc.drain_outputs(&mut events)).await.expect("drains");
+    let answer = svc.outbox[queued..].iter().find_map(|message| match message {
+        ConsensusMessage::Timeout(t) if t.sender == 0 => Some(t.view),
+        _ => None,
+    });
+    assert_eq!(answer, Some(own_view), "item 6: answered with this node's own Timeout");
+}
+
+/// Fifth review pass, #4: BLS checks of the rpc path in flight are bounded.
+/// With every slot taken, the next request is answered 2 and nothing is
+/// spawned; its rate-limit entry stays recorded.
+#[tokio::test]
+async fn a_consensus_msg_with_every_bls_slot_busy_is_answered_two_and_spawns_nothing() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    let mut rig = node(4, 0, None).await;
+    let keys = rig.keys.clone();
+    let svc = &mut rig.svc;
+    let profile = svc.engine.signing_profile();
+    let view = svc.engine.current_view();
+    let timeout = ConsensusMessage::Timeout(TimeoutMessage {
+        view,
+        high_qc: QuorumCertificate::genesis(),
+        sender: 1,
+        signature: profile.sign(&keys[1], &profile.timeout_message(view)),
+    });
+    let envelope = wire_bridge::to_wire(&timeout, svc.identity, B256::ZERO).expect("wire");
+    let bytes = n42_h2_wire::h2_v4::encode_envelope(&envelope).expect("encode");
+    let held = svc
+        .consensus_msg_bls
+        .clone()
+        .acquire_many_owned(crate::consensus_msgs::MAX_BLS_IN_FLIGHT as u32)
+        .await
+        .expect("every slot");
+    let now = std::time::Instant::now();
+    let prepared = svc.prepare_consensus_msg(PeerId::random(), &bytes, now);
+    assert!(matches!(prepared, PreparedConsensusMsg::Answer(n42_h2_net::consensus_msg::RESULT_RATE_LIMITED)));
+    assert_eq!(svc.consensus_msgs.answered[2], 1);
+    assert_eq!(svc.consensus_msgs.rate_limit_entries(), 1, "the budget entry stays recorded");
+    assert_eq!(svc.consensus_msg_bls.available_permits(), 0, "no check took a slot");
+    // A slot comes back: the next request is checked.
+    drop(held);
+    let prepared = svc.prepare_consensus_msg(PeerId::random(), &bytes, now);
+    assert!(matches!(prepared, PreparedConsensusMsg::Check(..)));
+    assert_eq!(svc.consensus_msg_bls.available_permits(), crate::consensus_msgs::MAX_BLS_IN_FLIGHT - 1);
+    drop(prepared);
+    assert_eq!(svc.consensus_msg_bls.available_permits(), crate::consensus_msgs::MAX_BLS_IN_FLIGHT, "released");
+}

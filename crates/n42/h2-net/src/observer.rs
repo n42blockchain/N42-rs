@@ -229,6 +229,10 @@ impl H2V4Observer {
             | TransportEvent::ViewReportFetched { peer, .. }
             | TransportEvent::ViewCertRequest { peer, .. }
             | TransportEvent::ViewCertFetched { peer, .. }
+            // A consensus message straight to this node is not a Decide
+            // proof; an observer's channel drops and the sender sees a no-reply.
+            | TransportEvent::ConsensusMsgRequest { peer, .. }
+            | TransportEvent::ConsensusMsgSent { peer, .. }
             // Direct votes and their hellos are for leaders, not observers.
             | TransportEvent::VoteHello { peer, .. }
             | TransportEvent::DirectVote { peer, .. } => {

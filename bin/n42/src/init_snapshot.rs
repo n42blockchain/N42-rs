@@ -150,7 +150,7 @@ struct InitArgs {
     /// With `--bundle`: the validator's consensus datadir (`h2_validator
     /// --datadir`). The bundle's checked `commit-qc.bin` is copied there as
     /// `cp1-anchor-qc.bin`; a validator with no consensus journal re-verifies
-    /// it at start, locks on its CommitQC and enters its view + 1
+    /// it at start, locks on its `CommitQC` and enters its view + 1
     /// (`crates/n42/h2-node/src/cp1_anchor.rs`).
     #[arg(long, value_name = "DIR", requires = "bundle")]
     consensus_datadir: Option<PathBuf>,

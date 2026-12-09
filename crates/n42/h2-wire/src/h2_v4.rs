@@ -14,6 +14,11 @@ pub use n42_h2_primitives::consensus::{
 const PREFIX: &[u8; 7] = b"N42H2V4";
 const MAX_WIRE_SIZE: usize = 8192;
 const HEADER_SIZE: usize = 7 + 8 + 32 + 32 + 4;
+/// The v4 decoder's bound on an uncompressed envelope (within G5): what a
+/// `/rpc/consensus_msg/1` request may declare before anything is decompressed.
+pub const MAX_ENVELOPE_LEN: usize = HEADER_SIZE + MAX_WIRE_SIZE;
+/// Bytes of the envelope header before the H2 wire message.
+pub const ENVELOPE_HEADER_LEN: usize = HEADER_SIZE;
 
 const _: () = assert!(
     HEADER_SIZE + MAX_WIRE_SIZE <= crate::h2_wire::MAX_CONSENSUS_MSG,

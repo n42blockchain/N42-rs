@@ -9,7 +9,52 @@ use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::validator::LeaderSelector;
 use crate::error::{ConsensusError, ConsensusResult};
 
+/// One Timeout's signature check, detached from the engine
+/// ([`ConsensusEngine::timeout_signature_check`]).
+#[derive(Clone)]
+pub struct TimeoutSignatureCheck {
+    profile: super::quorum::ConsensusSigningProfile,
+    public_key: n42_h2_primitives::bls::BlsPublicKey,
+    message: Vec<u8>,
+    signature: n42_h2_primitives::bls::BlsSignature,
+}
+
+impl std::fmt::Debug for TimeoutSignatureCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimeoutSignatureCheck").field("profile", &self.profile).finish_non_exhaustive()
+    }
+}
+
+impl TimeoutSignatureCheck {
+    /// The BLS verification itself: a pairing, so run it off the event loop.
+    pub fn verify(&self) -> bool {
+        self.profile.verify_single(&self.public_key, &self.message, &self.signature)
+    }
+}
+
 impl ConsensusEngine {
+    /// Whether `timeout`'s own signature is its sender's over the timeout
+    /// message of its view, under this engine's signing profile and the
+    /// validator set for that view. Changes nothing: the AM42 transport's
+    /// receiver (`/rpc/consensus_msg/1`) checks it before any state change.
+    pub fn verify_timeout_signature(&self, timeout: &TimeoutMessage) -> bool {
+        self.timeout_signature_check(timeout).is_some_and(|check| check.verify())
+    }
+
+    /// The inputs of [`Self::verify_timeout_signature`], owned, so the
+    /// pairing can run off the thread that holds the engine. `None` when
+    /// the sender is not in the validator set for the timeout's view.
+    pub fn timeout_signature_check(&self, timeout: &TimeoutMessage) -> Option<TimeoutSignatureCheck> {
+        let set = self.validator_set_for_view(timeout.view);
+        let public_key = set.get_public_key(timeout.sender).ok()?.clone();
+        Some(TimeoutSignatureCheck {
+            profile: self.signing_profile,
+            public_key,
+            message: self.signing_profile.timeout_message(timeout.view),
+            signature: timeout.signature.clone(),
+        })
+    }
+
     /// Verifies and collects a timeout vote for a bounded future view.
     ///
     /// A lone future timeout never changes the local view. Any receiver may aggregate a quorum of distinct, verified timeout

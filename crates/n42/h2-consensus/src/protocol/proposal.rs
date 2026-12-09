@@ -819,7 +819,7 @@ impl ConsensusEngine {
         if !wrote {
             // The hold that released this vote is gone; retried before the
             // next event (v1.3.1).
-            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::CommitVote(pqc.clone()));
+            self.vote_log_retry = Some(super::state_machine::VoteLogRetry::CommitVote(Box::new(pqc.clone())));
         }
         self.note_vote_log(logged)?;
         if wrote && self.vote_rules.commit_vote_needs_durable_block() {

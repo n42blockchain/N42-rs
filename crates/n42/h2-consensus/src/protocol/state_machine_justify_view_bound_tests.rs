@@ -845,3 +845,56 @@ fn a_far_future_timeout_carrying_qc_of_the_current_view_still_jumps() {
         assert_eq!((e.round_state.locked_qc().view, e.round_state.locked_qc().block_hash), (v, X), "{mode:?}");
     }
 }
+
+/// Review nit (1): a justify QC at or below the view and above the lock
+/// whose validator set this node does not know (epochs of 10 views from
+/// epoch 2: views below 20 have no set kept) cannot be checked: plain
+/// refusal, lock and view unchanged, never `Unauthenticated` (an unknown set
+/// is a gap in this node's history, not the sender's fault).
+#[test]
+fn in_place_lock_qc_with_an_unknown_set_is_a_plain_refusal() {
+    for mode in ALL_MODES {
+        for forged in [false, true] {
+            let (pv, qv) = (15u64, 15u64);
+            let (mut e, sks, vs, mut rx, journal, _item6_off) = engine_for(mode, follower_of_views(pv, qv));
+            let mut qc = prepare_qc(&e, &sks, &vs, qv, X);
+            if forged {
+                qc.block_hash = Y;
+            }
+            let p = proposal(&e, &sks, pv, Y, qc.clone());
+            e.epoch_manager = crate::EpochManager::from_epoch(vs.clone(), 10, 2);
+            e.advance_to_view(25).expect("view 25");
+            assert!(e.resolve_qc_validator_set(&qc).is_err(), "{mode:?}: the set of view {qv} is unknown");
+            let _ = outputs(&mut rx);
+            let before = snapshot(&e, &journal);
+            let case = format!("{mode:?} node=25 justify={qv} unknown set forged={forged}");
+            assert!(before.lock_view < qv, "{case}: the QC is above the lock");
+            let err = format!("{:?}", e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p))).expect_err(&case));
+            assert!(err.starts_with("JustifyViewNotBelowProposal"), "{case}: {err}");
+            assert_eq!(snapshot(&e, &journal), before, "{case}");
+            assert!(outputs(&mut rx).is_empty(), "{case}");
+            assert!(e.unauthenticated.is_none(), "{case}");
+        }
+    }
+}
+
+/// Review nit (2): the lock already at V and a justify QC of V (another
+/// block, and forged too, so a verification would show as
+/// `Unauthenticated`): not above the lock, so nothing is verified and
+/// nothing changes.
+#[test]
+fn in_place_lock_qc_of_the_view_with_the_lock_already_there_changes_nothing() {
+    for mode in ALL_MODES {
+        for forged in [false, true] {
+            let case = format!("{mode:?} node=20 lock=20 justify=20 forged={forged}");
+            let (r, before, after, (c0, c1), out) = in_place_case(mode, 20, 20, 20, 20, forged);
+            let err = r.expect_err(&case);
+            assert!(err.starts_with("JustifyViewNotBelowProposal"), "{case}: {err}");
+            assert_eq!(before.lock_view, 20, "{case}: lock set up at V");
+            assert_eq!(before.lock_block, B256::repeat_byte(0xB0), "{case}");
+            assert_eq!(after, before, "{case}");
+            assert_eq!(c1, c0, "{case}");
+            assert!(out.is_empty(), "{case}: {out:?}");
+        }
+    }
+}

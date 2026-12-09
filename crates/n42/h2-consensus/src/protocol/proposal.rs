@@ -7,89 +7,55 @@ use crate::error::{ConsensusError, ConsensusResult};
 
 const MAX_IMPORTED_BLOCKS: usize = 64;
 
-/// What the engine takes from the justify QC of a proposal it refuses for
-/// `justify.view >= view` ([`ConsensusEngine::refuse_justify_not_below_view`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RefusedProposalQc {
-    /// Nothing: no lock or high-QC raise, no view move. The node learns the
-    /// QC by the QC, TC and sync paths (n42-52 ruling, 2026-12-09).
-    Ignore,
-    /// Verify the QC and take it first (raise the lock; move the view when
-    /// it is at or above this node's view, as the future-view QC jump
-    /// does), then refuse the proposal.
-    AdoptThenRefuse,
-}
-
-/// THE single switch point for the embedded QC of such a refused proposal.
-/// The ruling's "not adopted" part is on hold pending a comparison with the
-/// other clients (n42-52, 2026-12-09): flipping it to "adopt the verified
-/// QC first, then reject the proposal" is changing this constant and
-/// nothing else. The refusal itself (no vote, no journal entry) does not
-/// depend on it.
-pub(super) const REFUSED_PROPOSAL_QC_POLICY: RefusedProposalQc = RefusedProposalQc::Ignore;
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only override of [`REFUSED_PROPOSAL_QC_POLICY`], per thread.
-    pub(super) static REFUSED_PROPOSAL_QC_POLICY_OVERRIDE: std::cell::Cell<Option<RefusedProposalQc>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// The policy in force ([`REFUSED_PROPOSAL_QC_POLICY`]; a test may override
-/// it on its thread).
-pub(super) fn refused_proposal_qc_policy() -> RefusedProposalQc {
-    #[cfg(test)]
-    if let Some(policy) = REFUSED_PROPOSAL_QC_POLICY_OVERRIDE.with(std::cell::Cell::get) {
-        return policy;
-    }
-    REFUSED_PROPOSAL_QC_POLICY
-}
-
 impl ConsensusEngine {
-    /// AM36 item 5 in the engine (n42-52 ruling, 2026-12-09, every mode): a
-    /// proposal whose justify QC view is not below its own view is invalid.
-    /// Stateless and checked before anything else a proposal can do -- no
-    /// buffering, no equivocation record, no vote-log entry, no vote. What
-    /// its QC may still do is [`refused_proposal_qc_policy`]'s alone
-    /// (default: nothing, no lock move, no view move). AM38 item 6 stays
-    /// the second barrier.
+    /// AM36 item 5 in the engine (n42-52 ruling A, 2026-12-09, every mode):
+    /// a proposal whose justify QC view is not below its own view is
+    /// invalid. Refused before any state change of its own -- no lock
+    /// raised in place, no buffering, no equivocation record, no
+    /// vote-journal entry, no vote. Its justify QC is then treated as a
+    /// standalone QC ([`Self::hand_refused_proposal_qc_to_standalone_path`]).
+    /// AM38 item 6 stays the second barrier.
     ///
     /// The gossip validator (`n42_h2_net::validate::check_consensus_fields`)
-    /// applies the same rule on ingress, but only on a profile-1 chain; a
-    /// chain without `n42Profile` accepts a proposal at gossip once it
-    /// decodes. This check is what holds there: every ingress (gossip v4
-    /// and native topics, `/rpc/consensus_msg/1`, direct streams, which
-    /// refuse proposals anyway) reaches the engine through
-    /// `process_message_checked`, which calls this first, and the
-    /// future-buffer replay goes through `process_proposal`, which calls it
-    /// again.
+    /// applies the stateless rule on ingress (dropping the whole message,
+    /// QC included), but only on a profile-1 chain; a chain without
+    /// `n42Profile` accepts a proposal at gossip once it decodes. This check
+    /// is what holds there: every ingress (gossip v4 and native topics,
+    /// `/rpc/consensus_msg/1`, direct streams, which refuse proposals
+    /// anyway) reaches the engine through `process_message_checked`, which
+    /// calls this first, and the future-buffer replay goes through
+    /// `process_proposal`, which calls it again.
     pub(super) fn refuse_justify_not_below_view(&mut self, proposal: &Proposal) -> ConsensusResult<()> {
         if proposal.justify_qc.view < proposal.view {
             return Ok(());
         }
-        let refusal = ConsensusError::JustifyViewNotBelowProposal {
-            view: proposal.view,
-            justify_view: proposal.justify_qc.view,
-        };
-        match refused_proposal_qc_policy() {
-            RefusedProposalQc::Ignore => {}
-            RefusedProposalQc::AdoptThenRefuse => {
-                let qc = &proposal.justify_qc;
-                if qc.view >= self.round_state.current_view() {
-                    self.jump_by_carried_qc(
-                        qc,
-                        super::view_cert::CarriedQc::AnyDomain,
-                        proposal.view,
-                        "QC carried by a proposal refused for its justify view",
-                    )?;
-                } else {
-                    self.adopt_qc(qc);
-                }
-            }
-        }
         tracing::debug!(target: "n42::cl::proposal", view = proposal.view, justify_view = proposal.justify_qc.view,
             proposer = proposal.proposer, "proposal refused: justify QC view not below the proposal view (AM36 item 5)");
-        Err(refusal)
+        self.hand_refused_proposal_qc_to_standalone_path(proposal)?;
+        Err(ConsensusError::JustifyViewNotBelowProposal {
+            view: proposal.view,
+            justify_view: proposal.justify_qc.view,
+        })
+    }
+
+    /// The single place that decides what the justify QC of a proposal
+    /// refused by [`Self::refuse_justify_not_below_view`] does (n42-52
+    /// ruling A, 2026-12-09): it takes the road a standalone QC carried by a
+    /// message takes (a Timeout's high QC or a NewView's at a future view,
+    /// AM38 item 1) -- [`Self::jump_by_carried_qc`]: verified in either
+    /// domain against the set of its exact view, then, when `qc.view >=`
+    /// the current view, the node enters `qc.view + 1` with the lock raised
+    /// and the entry journalled. A QC below the current view changes
+    /// nothing (no lock raised in place); one that does not verify is not
+    /// adopted (and, when its set is known, is counted as unauthenticated).
+    fn hand_refused_proposal_qc_to_standalone_path(&mut self, proposal: &Proposal) -> ConsensusResult<()> {
+        self.jump_by_carried_qc(
+            &proposal.justify_qc,
+            super::view_cert::CarriedQc::AnyDomain,
+            proposal.view,
+            "justify QC of a proposal refused for its justify view",
+        )?;
+        Ok(())
     }
     /// Recovers validator changes from a late Proposal whose block has already
     /// been committed by a Decide. GossipSub does not guarantee ordering, so a

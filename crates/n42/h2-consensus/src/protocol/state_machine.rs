@@ -1869,8 +1869,8 @@ impl ConsensusEngine {
         // AM36 item 5 (n42-52 ruling, 2026-12-09): a proposal whose justify
         // QC view is not below its view is refused here, before the future
         // path (QC view jump, buffering) and the stale path (QC adoption,
-        // late-proposal record) are reached; what its QC may still do is
-        // decided by `refused_proposal_qc_policy` alone.
+        // late-proposal record) are reached; its justify QC goes the
+        // standalone-QC road (`hand_refused_proposal_qc_to_standalone_path`).
         if let ConsensusMessage::Proposal(ref proposal) = msg {
             self.refuse_justify_not_below_view(proposal)?;
         }

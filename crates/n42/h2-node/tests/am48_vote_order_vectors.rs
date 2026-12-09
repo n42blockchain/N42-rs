@@ -407,8 +407,10 @@ fn signed_qc(keys: &[BlsSecretKey], set: &ValidatorSet, view: u64, block: B256, 
     qc
 }
 
-/// Writes a checkpoint file as a binary without the AM48 SAVE guard does
-/// (`ConsensusStore::save` refuses a lock above the view).
+/// Writes a checkpoint file as a pin binary without the AM48 SAVE guard
+/// does: `ConsensusStore::save` refuses (does not write) a lock above the
+/// view, per AM48 FINAL, so a lock above the view on disk comes only from such
+/// a binary or tampering.
 fn write_raw_checkpoint(dir: &std::path::Path, checkpoint: &ConsensusCheckpoint) {
     let raw = serde_json::to_vec_pretty(checkpoint).expect("encode");
     std::fs::write(dir.join("consensus-checkpoint.json"), raw).expect("write");

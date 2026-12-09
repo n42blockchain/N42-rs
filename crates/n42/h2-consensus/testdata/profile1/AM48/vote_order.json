@@ -1,0 +1,456 @@
+{
+ "amendment": "AM48 1.5a, 5a', 5b (draft 3)",
+ "status": "DRAFT for gov5 and n42-26; becomes final with AM48",
+ "abstract": "views abstract; no BLS; a client maps each row to its own watermark API",
+ "sign_rows": [
+  {
+   "name": "round1_fresh_view",
+   "watermarks": {
+    "last_voted_view": 14,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "round1",
+    "view": 15
+   },
+   "signs": true,
+   "note": "all watermarks below v"
+  },
+  {
+   "name": "round1_repeat_view",
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "round1",
+    "view": 15
+   },
+   "signs": false,
+   "note": "v == lvv: one Round-1 vote per view"
+  },
+  {
+   "name": "round1_after_commit_vote_same_view",
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 15,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "round1",
+    "view": 15
+   },
+   "signs": false,
+   "note": "v == lcvv"
+  },
+  {
+   "name": "round1_after_timeout_same_view",
+   "watermarks": {
+    "last_voted_view": 14,
+    "last_commit_voted_view": 14,
+    "timeout_view": 15
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "round1",
+    "view": 15
+   },
+   "signs": false,
+   "note": "E7a: v == tv"
+  },
+  {
+   "name": "round1_below_higher_vote",
+   "watermarks": {
+    "last_voted_view": 16,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "round1",
+    "view": 15
+   },
+   "signs": false,
+   "note": "v < lvv"
+  },
+  {
+   "name": "round1_below_higher_commit_vote",
+   "watermarks": {
+    "last_voted_view": 14,
+    "last_commit_voted_view": 16,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "round1",
+    "view": 15
+   },
+   "signs": false,
+   "note": "v < lcvv"
+  },
+  {
+   "name": "round1_below_higher_timeout",
+   "watermarks": {
+    "last_voted_view": 14,
+    "last_commit_voted_view": 14,
+    "timeout_view": 16
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "round1",
+    "view": 15
+   },
+   "signs": false,
+   "note": "v < tv"
+  },
+  {
+   "name": "commit_after_own_round1_same_view",
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "commit",
+    "view": 15
+   },
+   "signs": true,
+   "note": "normal two-phase flow: v == lvv allowed"
+  },
+  {
+   "name": "commit_without_round1",
+   "watermarks": {
+    "last_voted_view": 14,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "commit",
+    "view": 15
+   },
+   "signs": true,
+   "note": "v > lvv"
+  },
+  {
+   "name": "commit_repeat_view",
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 15,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "commit",
+    "view": 15
+   },
+   "signs": false,
+   "note": "v == lcvv: one CommitVote per view"
+  },
+  {
+   "name": "commit_after_timeout_same_view",
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 14,
+    "timeout_view": 15
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "commit",
+    "view": 15
+   },
+   "signs": false,
+   "note": "E7a: v == tv"
+  },
+  {
+   "name": "commit_below_higher_round1",
+   "watermarks": {
+    "last_voted_view": 16,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "commit",
+    "view": 15
+   },
+   "signs": false,
+   "note": "F1 / 1.5a: Round-1 vote in 16, then PrepareQC(15)"
+  },
+  {
+   "name": "commit_below_higher_timeout",
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 14,
+    "timeout_view": 16
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "commit",
+    "view": 15
+   },
+   "signs": false,
+   "note": "F1 / 1.5a: Timeout(16), then PrepareQC(15)"
+  },
+  {
+   "name": "commit_below_higher_commit_vote",
+   "watermarks": {
+    "last_voted_view": 14,
+    "last_commit_voted_view": 16,
+    "timeout_view": 0
+   },
+   "node_view": 15,
+   "incoming": {
+    "kind": "commit",
+    "view": 15
+   },
+   "signs": false,
+   "note": "v < lcvv"
+  },
+  {
+   "name": "round1_not_current_view",
+   "watermarks": {
+    "last_voted_view": 14,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "node_view": 16,
+   "incoming": {
+    "kind": "round1",
+    "view": 15
+   },
+   "signs": false,
+   "note": "property 2: a vote in v only while the node's view is v; no client relies on the watermarks alone"
+  },
+  {
+   "name": "commit_not_current_view",
+   "watermarks": {
+    "last_voted_view": 14,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "node_view": 16,
+   "incoming": {
+    "kind": "commit",
+    "view": 15
+   },
+   "signs": false,
+   "note": "property 2: a vote in v only while the node's view is v; no client relies on the watermarks alone"
+  }
+ ],
+ "restart_rows": [
+  {
+   "name": "restart_checkpoint_lags_vote",
+   "persisted_view": 15,
+   "lock_view": 14,
+   "committed_view": 13,
+   "entry_view": 15,
+   "watermarks": {
+    "last_voted_view": 16,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "restart_view": 16,
+   "note": "5b: max includes lvv"
+  },
+  {
+   "name": "restart_checkpoint_lags_timeout",
+   "persisted_view": 15,
+   "lock_view": 14,
+   "committed_view": 13,
+   "entry_view": 15,
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 14,
+    "timeout_view": 16
+   },
+   "restart_view": 16,
+   "note": "5b: max includes tv"
+  },
+  {
+   "name": "restart_entry_journal_ahead",
+   "persisted_view": 15,
+   "lock_view": 14,
+   "committed_view": 13,
+   "entry_view": 17,
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 15,
+    "timeout_view": 0
+   },
+   "restart_view": 17,
+   "note": "5b: max includes the journalled entry view"
+  },
+  {
+   "name": "restart_lock_above_view_verified",
+   "persisted_view": 5,
+   "lock_view": 8,
+   "committed_view": 4,
+   "entry_view": 5,
+   "watermarks": {
+    "last_voted_view": 5,
+    "last_commit_voted_view": 5,
+    "timeout_view": 0
+   },
+   "lock_verifies": true,
+   "restart_view": 9,
+   "note": "5b repair: L+1 after re-verification (n42-26 pin state)"
+  },
+  {
+   "name": "restart_lock_above_view_unverifiable",
+   "persisted_view": 5,
+   "lock_view": 8,
+   "committed_view": 4,
+   "entry_view": 5,
+   "watermarks": {
+    "last_voted_view": 5,
+    "last_commit_voted_view": 5,
+    "timeout_view": 0
+   },
+   "lock_verifies": false,
+   "restart_view": null,
+   "note": "refuse to start"
+  },
+  {
+   "name": "restart_no_repair_no_reverify",
+   "persisted_view": 15,
+   "lock_view": 14,
+   "committed_view": 13,
+   "entry_view": 15,
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "restart_view": 15,
+   "note": "L and C not above V: no re-verification (gov5 point 3)"
+  },
+  {
+   "name": "restart_commit_vote_highest",
+   "persisted_view": 15,
+   "lock_view": 14,
+   "committed_view": 13,
+   "entry_view": 15,
+   "watermarks": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 16,
+    "timeout_view": 0
+   },
+   "restart_view": 16,
+   "note": "5b: max includes lcvv"
+  },
+  {
+   "name": "restart_committed_above_view_verified",
+   "persisted_view": 5,
+   "lock_view": 4,
+   "committed_view": 8,
+   "entry_view": 5,
+   "watermarks": {
+    "last_voted_view": 5,
+    "last_commit_voted_view": 5,
+    "timeout_view": 0
+   },
+   "committed_verifies": true,
+   "restart_view": 9,
+   "note": "5b repair: C+1 after C re-verifies"
+  },
+  {
+   "name": "restart_committed_above_view_unverifiable",
+   "persisted_view": 5,
+   "lock_view": 4,
+   "committed_view": 8,
+   "entry_view": 5,
+   "watermarks": {
+    "last_voted_view": 5,
+    "last_commit_voted_view": 5,
+    "timeout_view": 0
+   },
+   "committed_verifies": false,
+   "restart_view": null,
+   "note": "F8: C does not verify -> refuse to start"
+  },
+  {
+   "name": "restart_lock_and_committed_above",
+   "persisted_view": 5,
+   "lock_view": 8,
+   "committed_view": 9,
+   "entry_view": 5,
+   "watermarks": {
+    "last_voted_view": 5,
+    "last_commit_voted_view": 5,
+    "timeout_view": 0
+   },
+   "lock_verifies": true,
+   "committed_verifies": true,
+   "restart_view": 10,
+   "note": "5b: max(L, C) + 1, both re-verified"
+  }
+ ],
+ "merge_rows": [
+  {
+   "name": "merge_takes_max_per_watermark",
+   "a": {
+    "last_voted_view": 16,
+    "last_commit_voted_view": 14,
+    "timeout_view": 0
+   },
+   "b": {
+    "last_voted_view": 15,
+    "last_commit_voted_view": 15,
+    "timeout_view": 16
+   },
+   "result": {
+    "last_voted_view": 16,
+    "last_commit_voted_view": 15,
+    "timeout_view": 16
+   },
+   "note": "5a': never below either input"
+  },
+  {
+   "name": "restore_never_lowers_memory",
+   "a": {
+    "last_voted_view": 20,
+    "last_commit_voted_view": 19,
+    "timeout_view": 18
+   },
+   "b": {
+    "last_voted_view": 10,
+    "last_commit_voted_view": 10,
+    "timeout_view": 0
+   },
+   "result": {
+    "last_voted_view": 20,
+    "last_commit_voted_view": 19,
+    "timeout_view": 18
+   },
+   "note": "5a': a stale record does not lower held watermarks"
+  },
+  {
+   "name": "merge_view_and_entry",
+   "a": {
+    "persisted_view": 14,
+    "entry_view": 14
+   },
+   "b": {
+    "persisted_view": 16,
+    "entry_view": 16
+   },
+   "result": {
+    "persisted_view": 16,
+    "entry_view": 16
+   },
+   "note": "a two-store merge (gov5) also takes the max of the persisted view and the entry view"
+  }
+ ],
+ "readme": [
+  "'signs' means a NEW signature. Re-sending an already journalled vote of the same view and block after a restart is not covered by these rows and stays allowed.",
+  "restart rows: a row with lock_verifies / committed_verifies names whether that QC re-verifies; re-verification happens only when it would move the view (5b repair). restart_view null = refuse to start.",
+  "views are abstract; no BLS; each client maps a row to its own watermark and restore API."
+ ]
+}

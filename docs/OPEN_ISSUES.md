@@ -38,6 +38,23 @@ the TC's hqc views, no lock check); ours signs the view only, so that option is 
 (a) Delta wait at TC entry, (b) Jolteon timeouts + TC vote rule. Full comparison and code references:
 `/data/n42-build/audit-notes/rulings/rulings-vs-paper-and-chains-20261209.md`.
 
+## P1 CommitVote gate vs the includability verdict; lock on a block that later fails execution (n42-52, 2026-12-09)
+
+(i) By design on all three: the includability check gates Round 1 only; the CommitVote waits for this node's own
+successful import/execution plus AM35 durability (P1_INCLUDABILITY_DRAFT 3.1: "The CommitVote stays gated on the node's
+own import (A13), as today"). gov5 commitVoteAttested (proposal.go ~771, main 0d34b67b); n42-26 BlockImportedWithParent +
+AM35 fsync (proposal.rs:540-549, state_machine.rs:1323-1366, main 607328c0 = pin 675a9448); rs own execution + durability
+(proposal.rs:866, main).
+(ii) OPEN, next-pin-set work: a PrepareQC on a block that later fails execution on some client (cross-client validity
+divergence). All three move the lock by rank only, never drop or refuse it, and withhold the CommitVote; gov5 clamps the
+persisted lock to durable blocks; children fail Round 1 there (liveness cost, not safety). n42-26 notes that a node whose own
+execution says Invalid while others commit has no E12 halt reason and would stall at that commit (reading, untested):
+candidate item "explicit halt with a reason on committed-but-Invalid". Needs a mixed-cell test with an injected divergent
+verdict. Background: P1_INCLUDABILITY_DRAFT section 11. Answers:
+`/data/n42-build/audit-notes/rulings/OPEN-r2-gate-and-divergent-lock-DRAFT.md`.
+(iii) Fixed on rs main c9f106796: the AM42 entry vote gated Round 1 on import instead of own execution + includability
+(never a block found invalid; the pin c603986c0 keeps it by ruling, prepared fallback 80456a057).
+
 ## POP on genesis validator keys (next-genesis hardening)
 
 - Ruled 2026-12-06 by n42-b2, from the rs independent review of the light client proof v1 verifier.

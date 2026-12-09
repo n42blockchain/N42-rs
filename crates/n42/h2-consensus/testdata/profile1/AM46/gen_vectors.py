@@ -24,7 +24,9 @@ AM46a (n42-52 ruling of 2026-12-09; replaces the two anchored arms above, everyt
     view entry by QC/TC:  deadline = max(entry + timeout(c), anchor + m(c))
     restart:              deadline = max(now + base_eff, anchor + m(0))
 
-The AM46 values stay in `deadlineMs`; the AM46a values are the `am46a*` fields and sections.
+Since all three mains run AM46a (2026-12-09) the file carries AM46a's deadlines only: the `am46a*` fields of
+the anchor rows and the `am46a` section. AM46's own deadlines (anchor + timeout(c), anchor + base_eff) are still
+asserted here for the ruled rows, and no longer written.
 
 Writes vectors.json next to this file (2-space indent, trailing newline).
 """
@@ -169,7 +171,6 @@ def main():
             "uncappedAnchorMs": uncapped,
             "anchorMs": a,
             "timeoutMs": timeout(c, base_eff, max_eff, g),
-            "deadlineMs": d,
             "am46aMarginMs": margin(c, i, base_eff, max_eff, g),
             "am46aDeadlineMs": am46a(i, p, entry, c, base_eff, max_eff, g)[3],
             "am46aTerm": am46a(i, p, entry, c, base_eff, max_eff, g)[4],
@@ -192,13 +193,12 @@ def main():
                     assert d == entry + t, (shape, ename, c)
                 a_rows.append({"shape": shape, "entry": ename, "blockIntervalMs": i, "baseTimeoutMs": base,
                                "maxTimeoutMs": mx, "n": n, "g": gg, "parentTime": p, "entryMs": entry, "c": c,
-                               "anchorMs": a, "timeoutMs": t, "marginMs": m, "deadlineMs": d, "term": term,
-                               "am46DeadlineMs": a + t})
+                               "anchorMs": a, "timeoutMs": t, "marginMs": m, "deadlineMs": d, "term": term})
             a = anchor(i, p, entry)
             m0 = margin(0, i, be, me, gg)
             a_restart.append({"shape": shape, "entry": ename, "blockIntervalMs": i, "baseTimeoutMs": base,
                               "parentTime": p, "restartMs": entry, "anchorMs": a, "marginMs": m0,
-                              "deadlineMs": max(entry + be, a + m0), "am46DeadlineMs": a + be})
+                              "deadlineMs": max(entry + be, a + m0)})
     terms = lambda shape: {r["term"] for r in a_rows if r["shape"] == shape}
     # G12 at c = 0 inside the guard: anchor - entry = I = timeout - m, a tie; the value is entry + timeout.
     assert terms("G12") == {"entry+timeout", "tie"} and "anchor+margin" in terms("G6") and "entry+timeout" in terms("G6")
@@ -219,41 +219,34 @@ def main():
             "am45EffectiveMaxMs": m45,
         })
     assert derivation[0]["effectiveBaseMs"] == 6000 and derivation[0]["effectiveMaxMs"] == 30000
-    # Restart: deadline = anchor + base_eff whatever c is (item 2); entry is the restart time.
-    restart = []
-    for c in (0, 2, 4, 8):
-        entry = 1700000801500
-        a = anchor(8000, G + 800, entry)
-        restart.append({"blockIntervalMs": 8000, "parentTime": G + 800, "restartMs": entry, "c": c,
-                        "anchorMs": a, "deadlineMs": a + base_eff})
-    # Arms that are not anchored: deadline = now + base_eff. anchoredWouldBeMs is for contrast only.
+    # Arms that are not anchored: deadline = now + base_eff. anchoredWouldBeMs is for contrast only: what the
+    # AM46a anchored arm would give at the same instant and c.
     now = 1700000801500
     unanchored = []
     for arm in ("rebroadcast-rearmBase", "catch-up-arm-after-timeout", "announce-a-rearm", "return-from-catch-up"):
         unanchored.append({"arm": arm, "blockIntervalMs": 8000, "parentTime": G + 800, "nowMs": now,
                            "deadlineMs": now + base_eff,
-                           "anchoredWouldBeMs": anchor(8000, G + 800, now) + base_eff})
+                           "anchoredWouldBeMs": am46a(8000, G + 800, now, 0, base_eff, max_eff, g)[3]})
     # n42-52 ruling (2026-12-08): entering v by QC or TC after this member already sent Timeout(v) (e.g. the
     # journalled highest timeout view above the restored view) arms now + base_eff, whatever c is.
     unanchored.append({"arm": "entry-into-timed-out-view", "blockIntervalMs": 8000, "parentTime": G + 800,
                        "nowMs": now, "c": 4, "deadlineMs": now + base_eff,
-                       "anchoredWouldBeMs": anchor(8000, G + 800, now) + timeout(4, base_eff, max_eff, g)})
+                       "anchoredWouldBeMs": am46a(8000, G + 800, now, 4, base_eff, max_eff, g)[3]})
     # n42-52 ruling "Gap 2" (2026-12-09): entry into v by f+1 Timeouts where the member signs its own Timeout(v)
     # on joining is the "has sent Timeout(v)" arm: now + base_eff, whatever c is. (An f+1 entry WITHOUT signing a
     # Timeout is anchored like any other entry.)
     unanchored.append({"arm": "entry-by-f+1-timeouts-own-timeout-signed", "blockIntervalMs": 8000,
                        "parentTime": G + 800, "nowMs": now, "c": 4, "deadlineMs": now + base_eff,
-                       "anchoredWouldBeMs": anchor(8000, G + 800, now) + timeout(4, base_eff, max_eff, g)})
+                       "anchoredWouldBeMs": am46a(8000, G + 800, now, 4, base_eff, max_eff, g)[3]})
     doc = {
         "vector": "AM46",
-        "standard": "N42 mixed production standard, amendment AM46: Profile 1 slot-anchored view timer",
+        "standard": "N42 mixed production standard, amendments AM46 and AM46a: Profile 1 slot-anchored view timer",
         "rules": [
             "sP = 0 if P <= G; floor((P - G) * 1000 / I) if I % 1000 == 0; ceil((P - G) * 1000 / I) otherwise (AM27a). Timestamp-derived only.",
             "delta = min(1000, floor(I / 4)); s = max(sP + 1, ceil((entry + delta - G * 1000) / I)).",
             "anchor = min(G * 1000 + s * I, entry + I); I = 0 gives anchor = entry.",
             "P is the header time (s) of the block certified by the highQC at entry; holding the QC without the header means P = 0, armed at once.",
-            "View entry by QC or TC (view not timed out in): deadline = anchor + timeout(c).",
-            "Restart: deadline = anchor + base_eff, entry = restart time, in all three clients.",
+            "View entry by QC or TC (view not timed out in) and restart: see am46a.rules (AM46's anchor + timeout(c) and anchor + base_eff are replaced).",
             "Re-broadcast arms (AM42 item 2 rearmBase, catch-up arm after Timeout, announce (a) re-arm) and the return from catch-up: now + base_eff, not anchored.",
             "Entry by QC or TC into a view this member already sent Timeout(v) in: now + base_eff, not anchored, whatever c is (n42-52 ruling).",
             "Entry into v by f+1 Timeouts where the member signs its own Timeout(v) on joining: now + base_eff, not anchored (n42-52 ruling, Gap 2); an f+1 entry without signing a Timeout is anchored.",
@@ -265,7 +258,6 @@ def main():
                       "effectiveBaseMs": base_eff, "effectiveMaxMs": max_eff},
         "anchorRows": rows,
         "derivation": derivation,
-        "restart": restart,
         "unanchoredArms": unanchored,
         "am46a": {
             "ruling": "n42-52, 2026-12-09: AM46a replaces AM46's two anchored arms; timers only, no flag, liveness only. "
@@ -281,9 +273,9 @@ def main():
                 "If base >= ceil(3 * I / 2) the deadline is entry + timeout(c) at every c (the AM45 timer).",
                 "The start record's viewTimerAnchor value is slot-margin (log only).",
             ],
-            "fields": "anchorRows carry am46aMarginMs / am46aDeadlineMs / am46aTerm beside AM46's deadlineMs; rows and "
-                      "restart below are AM46a values, am46DeadlineMs is AM46's for contrast; term names which side "
-                      "of the max gives the deadline.",
+            "fields": "anchorRows carry am46aMarginMs / am46aDeadlineMs / am46aTerm; rows and restart below are AM46a "
+                      "values; term names which side of the max gives the deadline. AM46's own deadlines were removed "
+                      "from the file once all three mains ran AM46a.",
             "rows": a_rows,
             "restart": a_restart,
         },

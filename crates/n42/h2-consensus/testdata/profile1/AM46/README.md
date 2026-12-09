@@ -35,6 +35,9 @@ V13 (`../AM42/consensus_msg.json`) is not regenerated: its `baseEffMs` / `window
     deadline = max(entry + timeout(c), anchor + m(c))                      view entry by QC or TC
              = max(now + base_eff, anchor + m(0))                          restart
 
-`deadlineMs` in `anchorRows` and `restart` stays AM46's. AM46a's values are `am46aMarginMs`, `am46aDeadlineMs` and
-`am46aTerm` on the anchor rows and the section `am46a` (`rows`, `restart`; `am46DeadlineMs` there is AM46's, for
-contrast). A client on AM46 checks `deadlineMs`; a client on AM46a checks the `am46a` values.
+All three mains run AM46a since 2026-12-09, and the file carries AM46a's deadlines only: `am46aMarginMs`,
+`am46aDeadlineMs` and `am46aTerm` on the anchor rows, and the section `am46a` (`rows`, `restart`). AM46's own
+deadlines (`deadlineMs` on the anchor rows, the top-level `restart`, `am46DeadlineMs`) were removed;
+`anchoredWouldBeMs` of the unanchored arms is the AM46a anchored deadline at the same instant and count. The AM46
+formulas above (`anchor + timeout(c)`, `anchor + base_eff`) are history; the generator still asserts them for the
+ruled rows.

@@ -1,13 +1,12 @@
 {
   "vector": "AM46",
-  "standard": "N42 mixed production standard, amendment AM46: Profile 1 slot-anchored view timer",
+  "standard": "N42 mixed production standard, amendments AM46 and AM46a: Profile 1 slot-anchored view timer",
   "rules": [
     "sP = 0 if P <= G; floor((P - G) * 1000 / I) if I % 1000 == 0; ceil((P - G) * 1000 / I) otherwise (AM27a). Timestamp-derived only.",
     "delta = min(1000, floor(I / 4)); s = max(sP + 1, ceil((entry + delta - G * 1000) / I)).",
     "anchor = min(G * 1000 + s * I, entry + I); I = 0 gives anchor = entry.",
     "P is the header time (s) of the block certified by the highQC at entry; holding the QC without the header means P = 0, armed at once.",
-    "View entry by QC or TC (view not timed out in): deadline = anchor + timeout(c).",
-    "Restart: deadline = anchor + base_eff, entry = restart time, in all three clients.",
+    "View entry by QC or TC (view not timed out in) and restart: see am46a.rules (AM46's anchor + timeout(c) and anchor + base_eff are replaced).",
     "Re-broadcast arms (AM42 item 2 rearmBase, catch-up arm after Timeout, announce (a) re-arm) and the return from catch-up: now + base_eff, not anchored.",
     "Entry by QC or TC into a view this member already sent Timeout(v) in: now + base_eff, not anchored, whatever c is (n42-52 ruling).",
     "Entry into v by f+1 Timeouts where the member signs its own Timeout(v) on joining: now + base_eff, not anchored (n42-52 ruling, Gap 2); an f+1 entry without signing a Timeout is anchored.",
@@ -37,7 +36,6 @@
       "uncappedAnchorMs": 1700000808000,
       "anchorMs": 1700000808000,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000814000,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000812000,
       "am46aTerm": "anchor+margin"
@@ -54,7 +52,6 @@
       "uncappedAnchorMs": 1700000816000,
       "anchorMs": 1700000816000,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000822000,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000820000,
       "am46aTerm": "anchor+margin"
@@ -71,7 +68,6 @@
       "uncappedAnchorMs": 1700000832000,
       "anchorMs": 1700000832000,
       "timeoutMs": 12000,
-      "deadlineMs": 1700000844000,
       "am46aMarginMs": 8000,
       "am46aDeadlineMs": 1700000842500,
       "am46aTerm": "entry+timeout"
@@ -88,7 +84,6 @@
       "uncappedAnchorMs": 1700000808000,
       "anchorMs": 1700000807000,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000813000,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000811000,
       "am46aTerm": "anchor+margin"
@@ -105,7 +100,6 @@
       "uncappedAnchorMs": 1700000808000,
       "anchorMs": 1700000808000,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000814000,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000812000,
       "am46aTerm": "anchor+margin"
@@ -122,7 +116,6 @@
       "uncappedAnchorMs": 1700000707101,
       "anchorMs": 1700000707101,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000713101,
       "am46aMarginMs": 3501,
       "am46aDeadlineMs": 1700000710602,
       "am46aTerm": "anchor+margin"
@@ -139,7 +132,6 @@
       "uncappedAnchorMs": null,
       "anchorMs": 1700000801500,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000807500,
       "am46aMarginMs": 0,
       "am46aDeadlineMs": 1700000807500,
       "am46aTerm": "entry+timeout"
@@ -156,7 +148,6 @@
       "uncappedAnchorMs": 1700000707101,
       "anchorMs": 1700000707051,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000713051,
       "am46aMarginMs": 3501,
       "am46aDeadlineMs": 1700000710552,
       "am46aTerm": "anchor+margin"
@@ -173,7 +164,6 @@
       "uncappedAnchorMs": 1700000800400,
       "anchorMs": 1700000800350,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000806350,
       "am46aMarginMs": 150,
       "am46aDeadlineMs": 1700000806050,
       "am46aTerm": "entry+timeout"
@@ -190,7 +180,6 @@
       "uncappedAnchorMs": 1700000800400,
       "anchorMs": 1700000800400,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000806400,
       "am46aMarginMs": 150,
       "am46aDeadlineMs": 1700000806120,
       "am46aTerm": "entry+timeout"
@@ -207,7 +196,6 @@
       "uncappedAnchorMs": 1700000816000,
       "anchorMs": 1700000815999,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000821999,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000819999,
       "am46aTerm": "anchor+margin"
@@ -224,7 +212,6 @@
       "uncappedAnchorMs": 1700000808000,
       "anchorMs": 1700000808000,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000814000,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000813000,
       "am46aTerm": "entry+timeout"
@@ -241,7 +228,6 @@
       "uncappedAnchorMs": 1700000808000,
       "anchorMs": 1700000808000,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000814000,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000812999,
       "am46aTerm": "entry+timeout"
@@ -258,7 +244,6 @@
       "uncappedAnchorMs": 1700000840000,
       "anchorMs": 1700000840000,
       "timeoutMs": 24000,
-      "deadlineMs": 1700000864000,
       "am46aMarginMs": 16000,
       "am46aDeadlineMs": 1700000856000,
       "am46aTerm": "tie"
@@ -275,7 +260,6 @@
       "uncappedAnchorMs": 1700000840000,
       "anchorMs": 1700000839999,
       "timeoutMs": 24000,
-      "deadlineMs": 1700000863999,
       "am46aMarginMs": 16000,
       "am46aDeadlineMs": 1700000855999,
       "am46aTerm": "tie"
@@ -292,7 +276,6 @@
       "uncappedAnchorMs": 1700000816000,
       "anchorMs": 1700000815001,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000821001,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000819001,
       "am46aTerm": "anchor+margin"
@@ -309,7 +292,6 @@
       "uncappedAnchorMs": 1700000008000,
       "anchorMs": 1700000008000,
       "timeoutMs": 6000,
-      "deadlineMs": 1700000014000,
       "am46aMarginMs": 4000,
       "am46aDeadlineMs": 1700000012000,
       "am46aTerm": "anchor+margin"
@@ -387,40 +369,6 @@
       "am45EffectiveMaxMs": 18446744073709551615
     }
   ],
-  "restart": [
-    {
-      "blockIntervalMs": 8000,
-      "parentTime": 1700000800,
-      "restartMs": 1700000801500,
-      "c": 0,
-      "anchorMs": 1700000808000,
-      "deadlineMs": 1700000814000
-    },
-    {
-      "blockIntervalMs": 8000,
-      "parentTime": 1700000800,
-      "restartMs": 1700000801500,
-      "c": 2,
-      "anchorMs": 1700000808000,
-      "deadlineMs": 1700000814000
-    },
-    {
-      "blockIntervalMs": 8000,
-      "parentTime": 1700000800,
-      "restartMs": 1700000801500,
-      "c": 4,
-      "anchorMs": 1700000808000,
-      "deadlineMs": 1700000814000
-    },
-    {
-      "blockIntervalMs": 8000,
-      "parentTime": 1700000800,
-      "restartMs": 1700000801500,
-      "c": 8,
-      "anchorMs": 1700000808000,
-      "deadlineMs": 1700000814000
-    }
-  ],
   "unanchoredArms": [
     {
       "arm": "rebroadcast-rearmBase",
@@ -428,7 +376,7 @@
       "parentTime": 1700000800,
       "nowMs": 1700000801500,
       "deadlineMs": 1700000807500,
-      "anchoredWouldBeMs": 1700000814000
+      "anchoredWouldBeMs": 1700000812000
     },
     {
       "arm": "catch-up-arm-after-timeout",
@@ -436,7 +384,7 @@
       "parentTime": 1700000800,
       "nowMs": 1700000801500,
       "deadlineMs": 1700000807500,
-      "anchoredWouldBeMs": 1700000814000
+      "anchoredWouldBeMs": 1700000812000
     },
     {
       "arm": "announce-a-rearm",
@@ -444,7 +392,7 @@
       "parentTime": 1700000800,
       "nowMs": 1700000801500,
       "deadlineMs": 1700000807500,
-      "anchoredWouldBeMs": 1700000814000
+      "anchoredWouldBeMs": 1700000812000
     },
     {
       "arm": "return-from-catch-up",
@@ -452,7 +400,7 @@
       "parentTime": 1700000800,
       "nowMs": 1700000801500,
       "deadlineMs": 1700000807500,
-      "anchoredWouldBeMs": 1700000814000
+      "anchoredWouldBeMs": 1700000812000
     },
     {
       "arm": "entry-into-timed-out-view",
@@ -461,7 +409,7 @@
       "nowMs": 1700000801500,
       "c": 4,
       "deadlineMs": 1700000807500,
-      "anchoredWouldBeMs": 1700000832000
+      "anchoredWouldBeMs": 1700000825500
     },
     {
       "arm": "entry-by-f+1-timeouts-own-timeout-signed",
@@ -470,7 +418,7 @@
       "nowMs": 1700000801500,
       "c": 4,
       "deadlineMs": 1700000807500,
-      "anchoredWouldBeMs": 1700000832000
+      "anchoredWouldBeMs": 1700000825500
     }
   ],
   "am46a": {
@@ -484,7 +432,7 @@
       "If base >= ceil(3 * I / 2) the deadline is entry + timeout(c) at every c (the AM45 timer).",
       "The start record's viewTimerAnchor value is slot-margin (log only)."
     ],
-    "fields": "anchorRows carry am46aMarginMs / am46aDeadlineMs / am46aTerm beside AM46's deadlineMs; rows and restart below are AM46a values, am46DeadlineMs is AM46's for contrast; term names which side of the max gives the deadline.",
+    "fields": "anchorRows carry am46aMarginMs / am46aDeadlineMs / am46aTerm; rows and restart below are AM46a values; term names which side of the max gives the deadline. AM46's own deadlines were removed from the file once all three mains ran AM46a.",
     "rows": [
       {
         "shape": "G12",
@@ -501,8 +449,7 @@
         "timeoutMs": 12000,
         "marginMs": 4000,
         "deadlineMs": 1700000812500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000820000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -519,8 +466,7 @@
         "timeoutMs": 24000,
         "marginMs": 8000,
         "deadlineMs": 1700000824500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000832000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -537,8 +483,7 @@
         "timeoutMs": 48000,
         "marginMs": 16000,
         "deadlineMs": 1700000848500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000856000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -555,8 +500,7 @@
         "timeoutMs": 60000,
         "marginMs": 20000,
         "deadlineMs": 1700000860500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000868000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -573,8 +517,7 @@
         "timeoutMs": 60000,
         "marginMs": 20000,
         "deadlineMs": 1700000860500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000868000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -591,8 +534,7 @@
         "timeoutMs": 12000,
         "marginMs": 4000,
         "deadlineMs": 1700000816000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000820000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -609,8 +551,7 @@
         "timeoutMs": 24000,
         "marginMs": 8000,
         "deadlineMs": 1700000828000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000832000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -627,8 +568,7 @@
         "timeoutMs": 48000,
         "marginMs": 16000,
         "deadlineMs": 1700000852000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000856000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -645,8 +585,7 @@
         "timeoutMs": 60000,
         "marginMs": 20000,
         "deadlineMs": 1700000864000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000868000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -663,8 +602,7 @@
         "timeoutMs": 60000,
         "marginMs": 20000,
         "deadlineMs": 1700000864000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000868000
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -681,8 +619,7 @@
         "timeoutMs": 12000,
         "marginMs": 4000,
         "deadlineMs": 1700000819500,
-        "term": "tie",
-        "am46DeadlineMs": 1700000827500
+        "term": "tie"
       },
       {
         "shape": "G12",
@@ -699,8 +636,7 @@
         "timeoutMs": 24000,
         "marginMs": 8000,
         "deadlineMs": 1700000831500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000839500
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -717,8 +653,7 @@
         "timeoutMs": 48000,
         "marginMs": 16000,
         "deadlineMs": 1700000855500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000863500
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -735,8 +670,7 @@
         "timeoutMs": 60000,
         "marginMs": 20000,
         "deadlineMs": 1700000867500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000875500
+        "term": "entry+timeout"
       },
       {
         "shape": "G12",
@@ -753,8 +687,7 @@
         "timeoutMs": 60000,
         "marginMs": 20000,
         "deadlineMs": 1700000867500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000875500
+        "term": "entry+timeout"
       },
       {
         "shape": "G6",
@@ -771,8 +704,7 @@
         "timeoutMs": 6000,
         "marginMs": 4000,
         "deadlineMs": 1700000812000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000814000
+        "term": "anchor+margin"
       },
       {
         "shape": "G6",
@@ -789,8 +721,7 @@
         "timeoutMs": 12000,
         "marginMs": 8000,
         "deadlineMs": 1700000816000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000820000
+        "term": "anchor+margin"
       },
       {
         "shape": "G6",
@@ -807,8 +738,7 @@
         "timeoutMs": 24000,
         "marginMs": 16000,
         "deadlineMs": 1700000824500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000832000
+        "term": "entry+timeout"
       },
       {
         "shape": "G6",
@@ -825,8 +755,7 @@
         "timeoutMs": 30000,
         "marginMs": 20000,
         "deadlineMs": 1700000830500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000838000
+        "term": "entry+timeout"
       },
       {
         "shape": "G6",
@@ -843,8 +772,7 @@
         "timeoutMs": 30000,
         "marginMs": 20000,
         "deadlineMs": 1700000830500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000838000
+        "term": "entry+timeout"
       },
       {
         "shape": "G6",
@@ -861,8 +789,7 @@
         "timeoutMs": 6000,
         "marginMs": 4000,
         "deadlineMs": 1700000812000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000814000
+        "term": "anchor+margin"
       },
       {
         "shape": "G6",
@@ -879,8 +806,7 @@
         "timeoutMs": 12000,
         "marginMs": 8000,
         "deadlineMs": 1700000816000,
-        "term": "tie",
-        "am46DeadlineMs": 1700000820000
+        "term": "tie"
       },
       {
         "shape": "G6",
@@ -897,8 +823,7 @@
         "timeoutMs": 24000,
         "marginMs": 16000,
         "deadlineMs": 1700000828000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000832000
+        "term": "entry+timeout"
       },
       {
         "shape": "G6",
@@ -915,8 +840,7 @@
         "timeoutMs": 30000,
         "marginMs": 20000,
         "deadlineMs": 1700000834000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000838000
+        "term": "entry+timeout"
       },
       {
         "shape": "G6",
@@ -933,8 +857,7 @@
         "timeoutMs": 30000,
         "marginMs": 20000,
         "deadlineMs": 1700000834000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000838000
+        "term": "entry+timeout"
       },
       {
         "shape": "G6",
@@ -951,8 +874,7 @@
         "timeoutMs": 6000,
         "marginMs": 4000,
         "deadlineMs": 1700000819500,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000821500
+        "term": "anchor+margin"
       },
       {
         "shape": "G6",
@@ -969,8 +891,7 @@
         "timeoutMs": 12000,
         "marginMs": 8000,
         "deadlineMs": 1700000823500,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000827500
+        "term": "anchor+margin"
       },
       {
         "shape": "G6",
@@ -987,8 +908,7 @@
         "timeoutMs": 24000,
         "marginMs": 16000,
         "deadlineMs": 1700000831500,
-        "term": "tie",
-        "am46DeadlineMs": 1700000839500
+        "term": "tie"
       },
       {
         "shape": "G6",
@@ -1005,8 +925,7 @@
         "timeoutMs": 30000,
         "marginMs": 20000,
         "deadlineMs": 1700000837500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000845500
+        "term": "entry+timeout"
       },
       {
         "shape": "G6",
@@ -1023,8 +942,7 @@
         "timeoutMs": 30000,
         "marginMs": 20000,
         "deadlineMs": 1700000837500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000845500
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1041,8 +959,7 @@
         "timeoutMs": 6000,
         "marginMs": 3501,
         "deadlineMs": 1700000811002,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000813501
+        "term": "anchor+margin"
       },
       {
         "shape": "ceil-7001",
@@ -1059,8 +976,7 @@
         "timeoutMs": 12000,
         "marginMs": 7001,
         "deadlineMs": 1700000814502,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000819501
+        "term": "anchor+margin"
       },
       {
         "shape": "ceil-7001",
@@ -1077,8 +993,7 @@
         "timeoutMs": 24000,
         "marginMs": 14002,
         "deadlineMs": 1700000824500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000831501
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1095,8 +1010,7 @@
         "timeoutMs": 30000,
         "marginMs": 17503,
         "deadlineMs": 1700000830500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000837501
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1113,8 +1027,7 @@
         "timeoutMs": 30000,
         "marginMs": 17503,
         "deadlineMs": 1700000830500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000837501
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1131,8 +1044,7 @@
         "timeoutMs": 6000,
         "marginMs": 3501,
         "deadlineMs": 1700000810000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000811115
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1149,8 +1061,7 @@
         "timeoutMs": 12000,
         "marginMs": 7001,
         "deadlineMs": 1700000816000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000817115
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1167,8 +1078,7 @@
         "timeoutMs": 24000,
         "marginMs": 14002,
         "deadlineMs": 1700000828000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000829115
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1185,8 +1095,7 @@
         "timeoutMs": 30000,
         "marginMs": 17503,
         "deadlineMs": 1700000834000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000835115
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1203,8 +1112,7 @@
         "timeoutMs": 30000,
         "marginMs": 17503,
         "deadlineMs": 1700000834000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000835115
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1221,8 +1129,7 @@
         "timeoutMs": 6000,
         "marginMs": 3501,
         "deadlineMs": 1700000815617,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000818116
+        "term": "anchor+margin"
       },
       {
         "shape": "ceil-7001",
@@ -1239,8 +1146,7 @@
         "timeoutMs": 12000,
         "marginMs": 7001,
         "deadlineMs": 1700000819500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000824116
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1257,8 +1163,7 @@
         "timeoutMs": 24000,
         "marginMs": 14002,
         "deadlineMs": 1700000831500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000836116
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1275,8 +1180,7 @@
         "timeoutMs": 30000,
         "marginMs": 17503,
         "deadlineMs": 1700000837500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000842116
+        "term": "entry+timeout"
       },
       {
         "shape": "ceil-7001",
@@ -1293,8 +1197,7 @@
         "timeoutMs": 30000,
         "marginMs": 17503,
         "deadlineMs": 1700000837500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000842116
+        "term": "entry+timeout"
       },
       {
         "shape": "base-below-half-interval",
@@ -1311,8 +1214,7 @@
         "timeoutMs": 3000,
         "marginMs": 3000,
         "deadlineMs": 1700000811000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000811000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1329,8 +1231,7 @@
         "timeoutMs": 6000,
         "marginMs": 6000,
         "deadlineMs": 1700000814000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000814000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1347,8 +1248,7 @@
         "timeoutMs": 12000,
         "marginMs": 12000,
         "deadlineMs": 1700000820000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000820000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1365,8 +1265,7 @@
         "timeoutMs": 15000,
         "marginMs": 15000,
         "deadlineMs": 1700000823000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000823000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1383,8 +1282,7 @@
         "timeoutMs": 15000,
         "marginMs": 15000,
         "deadlineMs": 1700000823000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000823000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1401,8 +1299,7 @@
         "timeoutMs": 3000,
         "marginMs": 3000,
         "deadlineMs": 1700000811000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000811000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1419,8 +1316,7 @@
         "timeoutMs": 6000,
         "marginMs": 6000,
         "deadlineMs": 1700000814000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000814000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1437,8 +1333,7 @@
         "timeoutMs": 12000,
         "marginMs": 12000,
         "deadlineMs": 1700000820000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000820000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1455,8 +1350,7 @@
         "timeoutMs": 15000,
         "marginMs": 15000,
         "deadlineMs": 1700000823000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000823000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1473,8 +1367,7 @@
         "timeoutMs": 15000,
         "marginMs": 15000,
         "deadlineMs": 1700000823000,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000823000
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1491,8 +1384,7 @@
         "timeoutMs": 3000,
         "marginMs": 3000,
         "deadlineMs": 1700000818500,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000818500
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1509,8 +1401,7 @@
         "timeoutMs": 6000,
         "marginMs": 6000,
         "deadlineMs": 1700000821500,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000821500
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1527,8 +1418,7 @@
         "timeoutMs": 12000,
         "marginMs": 12000,
         "deadlineMs": 1700000827500,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000827500
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1545,8 +1435,7 @@
         "timeoutMs": 15000,
         "marginMs": 15000,
         "deadlineMs": 1700000830500,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000830500
+        "term": "anchor+margin"
       },
       {
         "shape": "base-below-half-interval",
@@ -1563,8 +1452,7 @@
         "timeoutMs": 15000,
         "marginMs": 15000,
         "deadlineMs": 1700000830500,
-        "term": "anchor+margin",
-        "am46DeadlineMs": 1700000830500
+        "term": "anchor+margin"
       },
       {
         "shape": "interval-zero",
@@ -1581,8 +1469,7 @@
         "timeoutMs": 6000,
         "marginMs": 0,
         "deadlineMs": 1700000806500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000806500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1599,8 +1486,7 @@
         "timeoutMs": 12000,
         "marginMs": 0,
         "deadlineMs": 1700000812500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000812500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1617,8 +1503,7 @@
         "timeoutMs": 24000,
         "marginMs": 0,
         "deadlineMs": 1700000824500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000824500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1635,8 +1520,7 @@
         "timeoutMs": 30000,
         "marginMs": 0,
         "deadlineMs": 1700000830500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000830500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1653,8 +1537,7 @@
         "timeoutMs": 30000,
         "marginMs": 0,
         "deadlineMs": 1700000830500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000830500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1671,8 +1554,7 @@
         "timeoutMs": 6000,
         "marginMs": 0,
         "deadlineMs": 1700000810000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000810000
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1689,8 +1571,7 @@
         "timeoutMs": 12000,
         "marginMs": 0,
         "deadlineMs": 1700000816000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000816000
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1707,8 +1588,7 @@
         "timeoutMs": 24000,
         "marginMs": 0,
         "deadlineMs": 1700000828000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000828000
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1725,8 +1605,7 @@
         "timeoutMs": 30000,
         "marginMs": 0,
         "deadlineMs": 1700000834000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000834000
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1743,8 +1622,7 @@
         "timeoutMs": 30000,
         "marginMs": 0,
         "deadlineMs": 1700000834000,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000834000
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1761,8 +1639,7 @@
         "timeoutMs": 6000,
         "marginMs": 0,
         "deadlineMs": 1700000813500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000813500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1779,8 +1656,7 @@
         "timeoutMs": 12000,
         "marginMs": 0,
         "deadlineMs": 1700000819500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000819500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1797,8 +1673,7 @@
         "timeoutMs": 24000,
         "marginMs": 0,
         "deadlineMs": 1700000831500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000831500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1815,8 +1690,7 @@
         "timeoutMs": 30000,
         "marginMs": 0,
         "deadlineMs": 1700000837500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000837500
+        "term": "entry+timeout"
       },
       {
         "shape": "interval-zero",
@@ -1833,8 +1707,7 @@
         "timeoutMs": 30000,
         "marginMs": 0,
         "deadlineMs": 1700000837500,
-        "term": "entry+timeout",
-        "am46DeadlineMs": 1700000837500
+        "term": "entry+timeout"
       }
     ],
     "restart": [
@@ -1847,8 +1720,7 @@
         "restartMs": 1700000800500,
         "anchorMs": 1700000808000,
         "marginMs": 4000,
-        "deadlineMs": 1700000812500,
-        "am46DeadlineMs": 1700000820000
+        "deadlineMs": 1700000812500
       },
       {
         "shape": "G12",
@@ -1859,8 +1731,7 @@
         "restartMs": 1700000804000,
         "anchorMs": 1700000808000,
         "marginMs": 4000,
-        "deadlineMs": 1700000816000,
-        "am46DeadlineMs": 1700000820000
+        "deadlineMs": 1700000816000
       },
       {
         "shape": "G12",
@@ -1871,8 +1742,7 @@
         "restartMs": 1700000807500,
         "anchorMs": 1700000815500,
         "marginMs": 4000,
-        "deadlineMs": 1700000819500,
-        "am46DeadlineMs": 1700000827500
+        "deadlineMs": 1700000819500
       },
       {
         "shape": "G6",
@@ -1883,8 +1753,7 @@
         "restartMs": 1700000800500,
         "anchorMs": 1700000808000,
         "marginMs": 4000,
-        "deadlineMs": 1700000812000,
-        "am46DeadlineMs": 1700000814000
+        "deadlineMs": 1700000812000
       },
       {
         "shape": "G6",
@@ -1895,8 +1764,7 @@
         "restartMs": 1700000804000,
         "anchorMs": 1700000808000,
         "marginMs": 4000,
-        "deadlineMs": 1700000812000,
-        "am46DeadlineMs": 1700000814000
+        "deadlineMs": 1700000812000
       },
       {
         "shape": "G6",
@@ -1907,8 +1775,7 @@
         "restartMs": 1700000807500,
         "anchorMs": 1700000815500,
         "marginMs": 4000,
-        "deadlineMs": 1700000819500,
-        "am46DeadlineMs": 1700000821500
+        "deadlineMs": 1700000819500
       },
       {
         "shape": "ceil-7001",
@@ -1919,8 +1786,7 @@
         "restartMs": 1700000800500,
         "anchorMs": 1700000807501,
         "marginMs": 3501,
-        "deadlineMs": 1700000811002,
-        "am46DeadlineMs": 1700000813501
+        "deadlineMs": 1700000811002
       },
       {
         "shape": "ceil-7001",
@@ -1931,8 +1797,7 @@
         "restartMs": 1700000804000,
         "anchorMs": 1700000805115,
         "marginMs": 3501,
-        "deadlineMs": 1700000810000,
-        "am46DeadlineMs": 1700000811115
+        "deadlineMs": 1700000810000
       },
       {
         "shape": "ceil-7001",
@@ -1943,8 +1808,7 @@
         "restartMs": 1700000807500,
         "anchorMs": 1700000812116,
         "marginMs": 3501,
-        "deadlineMs": 1700000815617,
-        "am46DeadlineMs": 1700000818116
+        "deadlineMs": 1700000815617
       },
       {
         "shape": "base-below-half-interval",
@@ -1955,8 +1819,7 @@
         "restartMs": 1700000800500,
         "anchorMs": 1700000808000,
         "marginMs": 3000,
-        "deadlineMs": 1700000811000,
-        "am46DeadlineMs": 1700000811000
+        "deadlineMs": 1700000811000
       },
       {
         "shape": "base-below-half-interval",
@@ -1967,8 +1830,7 @@
         "restartMs": 1700000804000,
         "anchorMs": 1700000808000,
         "marginMs": 3000,
-        "deadlineMs": 1700000811000,
-        "am46DeadlineMs": 1700000811000
+        "deadlineMs": 1700000811000
       },
       {
         "shape": "base-below-half-interval",
@@ -1979,8 +1841,7 @@
         "restartMs": 1700000807500,
         "anchorMs": 1700000815500,
         "marginMs": 3000,
-        "deadlineMs": 1700000818500,
-        "am46DeadlineMs": 1700000818500
+        "deadlineMs": 1700000818500
       },
       {
         "shape": "interval-zero",
@@ -1991,8 +1852,7 @@
         "restartMs": 1700000800500,
         "anchorMs": 1700000800500,
         "marginMs": 0,
-        "deadlineMs": 1700000806500,
-        "am46DeadlineMs": 1700000806500
+        "deadlineMs": 1700000806500
       },
       {
         "shape": "interval-zero",
@@ -2003,8 +1863,7 @@
         "restartMs": 1700000804000,
         "anchorMs": 1700000804000,
         "marginMs": 0,
-        "deadlineMs": 1700000810000,
-        "am46DeadlineMs": 1700000810000
+        "deadlineMs": 1700000810000
       },
       {
         "shape": "interval-zero",
@@ -2015,8 +1874,7 @@
         "restartMs": 1700000807500,
         "anchorMs": 1700000807500,
         "marginMs": 0,
-        "deadlineMs": 1700000813500,
-        "am46DeadlineMs": 1700000813500
+        "deadlineMs": 1700000813500
       }
     ]
   }

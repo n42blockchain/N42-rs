@@ -1638,9 +1638,13 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
 - Response: one result byte and no body. 0 means taken or ignored (a duplicate, a stale view, or already seen
   through gossip), 1 means invalid (decode or AM36 validation failed), 2 means busy / not accepted now: the
   sender backs off and may retry (n42-52 ruling, 2026-12-09; the result was called "rate-limited" before). Three
-  causes give 2: the rate limit below, no free verify slot, and a receiver that is not ready (engine not started,
-  still importing or syncing, no committee for the view). A not-ready answer is given before decode and BLS and
-  consumes nothing of the peer's rate budget beyond the request itself. No wire change; the sender treats every 2
+  causes give 2: the rate limit below, no free verify slot, and a receiver that is not ready, which means it
+  cannot process the Timeout NOW (refined the same day): (i) its consensus loop or engine is not started; (ii) the
+  committee for the Timeout's view is not known to it (a future epoch): 2, never 1. Result 1 may only be given
+  after verification against the committee that actually governs that view, because a sender may treat 1 as
+  evidence about the message. A receiver that is catching up with a running loop that can verify and use the
+  Timeout answers 0 as before, not 2. A not-ready answer is given before decode and BLS and consumes nothing of
+  the peer's rate budget beyond the request itself. No wire change; the sender treats every 2
   alike; gossip is unaffected; liveness only. Then the stream closes.
 - Receiver: runs the bytes through the same decoder and AM36 validator as a gossip message on the consensus
   topic, and verifies the sender's BLS signature before any state change (dedup: see the rate limit below; amended
@@ -1973,7 +1977,7 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
      (3 s); the window is local policy.
    - Mixed AM45/AM46 period: an AM46 sender re-sends every 6 s into an AM45 receiver's 6 s window, so a copy may be
      answered 2; gossip still carries it; no action.
-   - V13 (`AM42/consensus_msg.json`, `dd107229…`) is not regenerated: `baseEffMs` 12000 and `windowMs` 6000 are
+   - V13 (`AM42/consensus_msg.json`, `0f4c9af7…`) is not regenerated: `baseEffMs` 12000 and `windowMs` 6000 are
      explicit inputs and its "chain 94" names the validator set. Receivers keep deriving the window from the live
      `base_eff`.
 4. **No flag (MUST).** The rule applies to every Profile-1 chain with `I > 0`, read from the raw genesis values.

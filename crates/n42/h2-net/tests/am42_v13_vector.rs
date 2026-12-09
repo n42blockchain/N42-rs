@@ -104,6 +104,7 @@ fn the_cases_follow_the_ruled_window_and_order() {
         "refused_request_consumes_the_budget",
         "no_free_verify_slot_consumes_the_budget",
         "receiver_not_ready",
+        "view_in_an_epoch_without_committee",
     ] {
         assert!(names.contains(&name), "{name}");
     }

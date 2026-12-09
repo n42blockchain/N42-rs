@@ -12,8 +12,9 @@
 //! not known to it ([`ReceiveContext::committee_known`]: a future epoch's set
 //! it does not have gets `2`, never `1`): answered after the rate limit (the
 //! request counts as one request of its peer) and after the envelope decode
-//! and AM36 (a failure there gets `1` whatever the view), before the verify
-//! slot and the signature check. Where a not-ready receiver answers is not
+//! and AM36's stateless checks (a failure there gets `1` whatever the view),
+//! before the checks against a committee: the sender index, the bitmap
+//! widths, the verify slot and the signature. Where a not-ready receiver answers is not
 //! pinned; this one answers at the earliest point it can.
 //! The order is fixed: rate limit by transport peer id, decode
 //! (with the AM36 verdict gossip gives the same bytes), BLS verify, the
@@ -50,7 +51,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use n42_h2_net::consensus_msg::{peek_kind_and_view, RESULT_INVALID, RESULT_RATE_LIMITED, RESULT_TAKEN};
-use n42_h2_net::validate::{consensus_verdict_for, envelope_error_verdict};
+use n42_h2_net::validate::{check_stateless_fields, consensus_verdict_for, envelope_error_verdict};
 use n42_h2_net::{GossipVerdict, PeerId};
 use n42_h2_wire::h2_v4::{decode_envelope, encode_envelope, H2V4ChainIdentity, H2V4Envelope};
 use n42_h2_wire::h2_wire::H2MessageKind;
@@ -124,7 +125,8 @@ pub struct ReceiveContext {
     pub ready: bool,
     /// Whether this node knows the committee that governs the view the
     /// request's header names (cause (ii)); see [`committee_known_for`].
-    /// False: a Timeout that decodes and passes AM36 is answered `2`, never
+    /// False: a Timeout that decodes and names views in range is answered
+    /// `2` whatever its sender index, never
     /// `1`, because a signature verdict may only follow a check against the
     /// committee that actually governs the view.
     pub committee_known: bool,
@@ -140,7 +142,7 @@ pub fn committee_known_for(bytes: &[u8], known: impl FnOnce(u64) -> bool) -> boo
 }
 
 /// What the receiver does next with a request that passed the rate limit,
-/// decode and AM36.
+/// decode and the stateless AM36 checks.
 #[derive(Debug)]
 pub enum Admitted {
     /// Answer now: nothing more to check, nothing for the engine.
@@ -450,6 +452,23 @@ impl ConsensusMsgs {
                 });
             }
         };
+        // 2a. AM36's stateless checks (views in range): `1` whatever the view.
+        if check_stateless_fields(&envelope.message).is_err() {
+            return Admitted::Answer(RESULT_INVALID);
+        }
+        // 2b. No committee for the Timeout's view (n42-52, 2026-12-09, the
+        // order pinned for a ready receiver: rate limit, decode and the
+        // stateless AM36 checks, committee lookup (absent -> `2`), verify
+        // slot, BLS). The request counted as one request of its peer. The
+        // sender index and the bitmap widths are checks against a committee
+        // (there is no absolute sender bound), so they come after this, and
+        // the signature is never checked against another epoch's set. Only
+        // a Timeout can have `committee_known` false.
+        if !ctx.committee_known {
+            self.not_ready += 1;
+            return Admitted::Answer(RESULT_RATE_LIMITED);
+        }
+        // 2c. AM36's checks against the set.
         if let Some(commit_view) = ctx.commit_view
             && let GossipVerdict::Reject(_) = consensus_verdict_for(&envelope.message, ctx.validator_count, commit_view)
         {
@@ -461,16 +480,6 @@ impl ConsensusMsgs {
             tracing::debug!(target: "n42.h2.node", %peer, kind = ?envelope.message.kind(),
                 "consensus_msg: not a Timeout; passed AM36, dropped");
             return Admitted::Answer(RESULT_TAKEN);
-        }
-        // 2a. No committee for the Timeout's view (n42-52, 2026-12-09, the
-        // order pinned for a ready receiver: rate limit, decode and AM36
-        // (a failure is `1` whatever the view), committee lookup (absent
-        // -> `2`), verify slot, BLS). The request counted as one request of
-        // its peer, and its signature is never checked against another
-        // epoch's set.
-        if !ctx.committee_known {
-            self.not_ready += 1;
-            return Admitted::Answer(RESULT_RATE_LIMITED);
         }
         // 3. The sender's signature, before any state change: the caller's.
         Admitted::Verify(Box::new(envelope))
@@ -685,7 +694,7 @@ mod tests {
                 // `receiverReady: false` and `committeeKnown: false` (n42-52
                 // ruling 2026-12-09, causes (i) and (ii)): the receiver's
                 // not-ready inputs; (i) is answered 2 before the rate limit,
-                // (ii) after it, the decode and AM36.
+                // (ii) after it, the decode and the stateless AM36 checks.
                 let mut step_ctx = ctx(identity, &engine);
                 step_ctx.ready = step["receiverReady"].as_bool().unwrap_or(true);
                 step_ctx.committee_known = step["committeeKnown"].as_bool().unwrap_or(true);
@@ -715,7 +724,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 21, "every step, the not-ready ones included");
+        assert_eq!(checked, 23, "every step, the not-ready ones included");
         assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 

@@ -72,9 +72,9 @@ def preimage(view):
     return b"N42H2V4" + bytes([4]) + u64(CHAIN_ID) + GENESIS_HASH + u64(view)
 
 
-def envelope(signature, sender=SENDER):
+def envelope(signature, sender=SENDER, view=VIEW):
     qc = u64(0) + lp(bytes(32)) + lp(b"") + lp(b"")
-    payload = u64(VIEW) + lp(qc) + u32(sender) + lp(signature) + lp(b"")
+    payload = u64(view) + lp(qc) + u32(sender) + lp(signature) + lp(b"")
     wire = bytes([5]) + lp(payload)
     return b"N42H2V4" + u64(CHAIN_ID) + GENESIS_HASH + bytes(32) + lp(wire)
 
@@ -123,8 +123,10 @@ def main():
     # Malformed: the valid envelope cut two bytes short, so the declared lengths no longer hold. The header still
     # names kind 5 and the view.
     cut_env = good_env[:-2]
-    # Decodes, fails AM36: a sender index no validator set has.
+    # Decodes; its sender index is outside a set of any size in use. A check against the committee.
     far_env = envelope(sig, 0xFFFFFFFF)
+    # Decodes, fails a stateless AM36 check: no message may name view 2^64-1.
+    max_env = envelope(sig, SENDER, 2**64 - 1)
     doc = {
         "vector": "V13",
         "standard": "N42 mixed production standard, AM42 transport (amended 2026-12-08 after gov5's review; ruled by n42-52)",
@@ -135,7 +137,7 @@ def main():
         "signatureDst": "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
         "baseEffMs": BASE_EFF_MS,
         "windowMs": WINDOW_MS,
-        "receiverOrder": ["rate limit by transport peer id", "decode and AM36", "committee lookup for the Timeout's view", "verify slot", "BLS verify", "delivered-set check and fill",
+        "receiverOrder": ["rate limit by transport peer id", "decode and stateless AM36", "committee lookup for the Timeout's view", "AM36 against the committee", "verify slot", "BLS verify", "delivered-set check and fill",
                           "engine"],
         "verifySlots": VERIFY_SLOTS,
         "verifySlotsNote": "at most 32 signature checks in flight; with no free slot the request is answered 2 and "
@@ -169,10 +171,19 @@ def main():
                 "kind": 5,
                 "view": VIEW,
                 "sender": 0xFFFFFFFF,
-                "note": "decodes; the sender index is out of range for every validator set (AM36, result 1 "
-                        "whatever the view)",
+                "note": "decodes; the sender index is a check against the committee of the view (there is no "
+                        "absolute sender bound): 2 without a committee, 1 against a known one",
                 "envelope": hx(far_env),
                 "framedRequest": hx(framed(far_env)),
+            },
+            "timeout_view_max": {
+                "kind": 5,
+                "view": 2**64 - 1,
+                "sender": SENDER,
+                "note": "decodes; names view 2^64-1, which no message may name (a stateless AM36 failure, result 1 "
+                        "whatever the view)",
+                "envelope": hx(max_env),
+                "framedRequest": hx(framed(max_env)),
             },
             "timeout_truncated": {
                 "kind": 5,
@@ -219,12 +230,20 @@ def main():
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "committeeKnown": False, "result": 2}]},
             {"name": "malformed_request_for_a_view_without_committee",
              "note": "n42-52 ruling 2026-12-09, the order pinned for a ready receiver: rate limit by transport peer "
-                     "id, envelope decode and AM36 (a failure -> 1), committee lookup for the Timeout's view (absent "
-                     "-> 2), verify slot, BLS. A request that does not decode gets 1 whatever the view. (Where a "
-                     "not-ready receiver answers 2 is not pinned, and no case here combines malformed with not "
-                     "ready.)",
+                     "id, envelope decode and the stateless AM36 checks (a failure -> 1), committee lookup for the "
+                     "Timeout's view (absent -> 2), the checks against the committee, verify slot, BLS. A request "
+                     "that does not decode or names view 2^64-1 gets 1 whatever the view. (Where a not-ready "
+                     "receiver answers 2 is not pinned, and no case here combines malformed with not ready.)",
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout_truncated", "committeeKnown": False, "result": 1},
-                       {"atMs": 0, "peer": "B", "message": "timeout_sender_out_of_range", "committeeKnown": False,
+                       {"atMs": 0, "peer": "B", "message": "timeout_view_max", "committeeKnown": False,
+                        "result": 1}]},
+            {"name": "sender_index_is_a_committee_check",
+             "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 "
+                     "whatever its sender index, 0xFFFFFFFF included; against a known committee the same message "
+                     "gets 1",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout_sender_out_of_range", "committeeKnown": False,
+                        "result": 2},
+                       {"atMs": 0, "peer": "B", "message": "timeout_sender_out_of_range", "committeeKnown": True,
                         "result": 1}]},
             {"name": "unknown_committee_counts_as_one_request",
              "note": "the unknown-committee answer comes after the rate limit: the request records the peer's "

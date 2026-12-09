@@ -153,7 +153,7 @@
     },
     {
       "name": "malformed_request_for_a_view_without_committee",
-      "note": "n42-52 ruling 2026-12-09, the order pinned for a ready receiver: rate limit by transport peer id, envelope decode and AM36 (a failure -> 1), committee lookup for the Timeout's view (absent -> 2), verify slot, BLS. A request that does not decode gets 1 whatever the view. (Where a not-ready receiver answers 2 is not pinned, and no case here combines malformed with not ready.)",
+      "note": "n42-52 ruling 2026-12-09, the order pinned for a ready receiver: rate limit by transport peer id, envelope decode and the stateless AM36 checks (a failure -> 1), committee lookup for the Timeout's view (absent -> 2), the checks against the committee, verify slot, BLS. A request that does not decode or names view 2^64-1 gets 1 whatever the view. (Where a not-ready receiver answers 2 is not pinned, and no case here combines malformed with not ready.)",
       "steps": [
         {
           "atMs": 0,
@@ -165,6 +165,26 @@
         {
           "atMs": 0,
           "committeeKnown": false,
+          "message": "timeout_view_max",
+          "peer": "B",
+          "result": 1
+        }
+      ]
+    },
+    {
+      "name": "sender_index_is_a_committee_check",
+      "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 whatever its sender index, 0xFFFFFFFF included; against a known committee the same message gets 1",
+      "steps": [
+        {
+          "atMs": 0,
+          "committeeKnown": false,
+          "message": "timeout_sender_out_of_range",
+          "peer": "A",
+          "result": 2
+        },
+        {
+          "atMs": 0,
+          "committeeKnown": true,
           "message": "timeout_sender_out_of_range",
           "peer": "B",
           "result": 1
@@ -227,7 +247,7 @@
       "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac0000005953e000000000003400000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff60000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
       "framedRequest": "0x8402ff060000734e6150705901080100235c1eb54e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac0000005953e000000000003400000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff60000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
       "kind": 5,
-      "note": "decodes; the sender index is out of range for every validator set (AM36, result 1 whatever the view)",
+      "note": "decodes; the sender index is a check against the committee of the view (there is no absolute sender bound): 2 without a committee, 1 against a known one",
       "sender": 4294967295,
       "view": 14701401
     },
@@ -237,13 +257,22 @@
       "kind": 5,
       "note": "the valid envelope without its last two bytes: it does not decode (a structural failure, result 1 whatever the view)",
       "view": 14701401
+    },
+    "timeout_view_max": {
+      "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac000000ffffffffffffffff34000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "framedRequest": "0x8402ff060000734e6150705901080100fdc04d794e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000005ac000000ffffffffffffffff34000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "kind": 5,
+      "note": "decodes; names view 2^64-1, which no message may name (a stateless AM36 failure, result 1 whatever the view)",
+      "sender": 1,
+      "view": 18446744073709551615
     }
   },
   "protocol": "/rpc/consensus_msg/1/ssz_snappy",
   "receiverOrder": [
     "rate limit by transport peer id",
-    "decode and AM36",
+    "decode and stateless AM36",
     "committee lookup for the Timeout's view",
+    "AM36 against the committee",
     "verify slot",
     "BLS verify",
     "delivered-set check and fill",

@@ -301,6 +301,44 @@ fn signer_in_range(index: u32, n: usize, what: &str) -> Result<(), String> {
     if (index as usize) < n { Ok(()) } else { Err(format!("{what} {index} outside the set of {n}")) }
 }
 
+/// The part of [`check_consensus_fields`] that needs no validator set
+/// (n42-52 ruling, 2026-12-09, the AM42 receiver order): every view below
+/// 2^64-1, a proposal's justify QC below the proposal's view, a Decide's
+/// commit QC at the Decide's view. A failure here is invalid whatever the
+/// view; signer indices and bitmap widths are checks against a committee
+/// and are only made when the committee of the view is known.
+pub fn check_stateless_fields(message: &H2Message) -> Result<(), String> {
+    view_in_range(message_view(message), "message")?;
+    match message {
+        H2Message::Proposal(p) => {
+            view_in_range(p.justify_qc.view, "justify QC")?;
+            if p.justify_qc.view >= p.view {
+                return Err(format!("justify QC view {} not below proposal view {}", p.justify_qc.view, p.view));
+            }
+            if let Some(qc) = &p.prepare_qc {
+                view_in_range(qc.view, "prepare QC")?;
+            }
+        }
+        H2Message::Vote(v) | H2Message::CommitVote(v) => piggybacked_tc_in_range(v.high_tc.as_ref())?,
+        H2Message::PrepareQc(m) => view_in_range(m.qc.view, "prepare QC")?,
+        H2Message::Timeout(t) => {
+            view_in_range(t.high_qc.view, "timeout high QC")?;
+            piggybacked_tc_in_range(t.high_tc.as_ref())?;
+        }
+        H2Message::NewView(m) => {
+            view_in_range(m.timeout_certificate.view, "new-view TC")?;
+            view_in_range(m.timeout_certificate.high_qc.view, "new-view TC")?;
+        }
+        H2Message::Decide(d) => {
+            view_in_range(d.commit_qc.view, "commit QC")?;
+            if d.commit_qc.view != d.view {
+                return Err(format!("decide view {} but commit QC view {}", d.view, d.commit_qc.view));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// AM36 item 5 for HotStuff and H2-v4: every view below 2^64-1, a proposal's
 /// justify QC below the proposal's view, a Decide's commit QC at the
 /// Decide's view, every certificate's bitmap the genesis set's width, every

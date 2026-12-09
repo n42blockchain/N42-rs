@@ -1,0 +1,163 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! AM46 item 2 on the engine: what each arm counts from. Chain 94's timers
+//! (6000 / 30000, `base_eff = base`), n = 4 (g = 2), the grid of the AM46
+//! vectors (G = 1700000000, I = 8000 ms) and an injected wall clock.
+//!
+//! - a view entered by a QC or a TC: `anchor + timeout(c)`;
+//! - the restart arm: `anchor + base_eff`, whatever the restored count;
+//! - a Timeout sent (and its re-sends), the return from catch-up:
+//!   `now + base_eff`.
+
+use super::profile1_tests::{prepare_qc, propose, timeout, Keys};
+use super::*;
+use crate::{SlotGrid, ValidatorInfo, VoteRules, WallClock};
+use alloy_primitives::Address;
+use n42_h2_primitives::consensus::H2V4ChainIdentity;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const G: u64 = 1_700_000_000;
+const GRID: SlotGrid = SlotGrid { genesis_time: G, interval_ms: 8_000 };
+const BASE_MS: u64 = 6_000;
+const MAX_MS: u64 = 30_000;
+
+fn keys() -> Keys {
+    (0..4).map(|i| n42_h2_primitives::BlsSecretKey::key_gen(&[0xA6 + i as u8; 32]).expect("key")).collect()
+}
+
+fn set_of(sks: &Keys) -> ValidatorSet {
+    let infos: Vec<_> = sks
+        .iter()
+        .enumerate()
+        .map(|(i, sk)| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: sk.public_key(), p2p_peer_id: None })
+        .collect();
+    ValidatorSet::new(&infos, 1)
+}
+
+/// Puts the grid and a clock reading `clock` on `e`.
+fn on_grid(e: &mut ConsensusEngine, clock: &Arc<AtomicU64>) {
+    e.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: 94, genesis_hash: B256::repeat_byte(0x94) });
+    e.set_vote_rules(VoteRules::PROFILE1);
+    let read = clock.clone();
+    e.pacemaker_mut().set_wall_clock(WallClock::new(move || read.load(Ordering::SeqCst)));
+    e.pacemaker_mut().set_slot_grid(Some(GRID));
+}
+
+/// Member `me` of four on chain 94's timers, at view 1.
+fn engine(me: u32) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>, Arc<AtomicU64>) {
+    let sks = keys();
+    let vs = set_of(&sks);
+    let (tx, rx) = mpsc::channel(4096);
+    let mut e = ConsensusEngine::new(me, sks[me as usize].clone(), vs.clone(), BASE_MS, MAX_MS, tx);
+    let clock = Arc::new(AtomicU64::new(G * 1000));
+    on_grid(&mut e, &clock);
+    (e, sks, vs, rx, clock)
+}
+
+fn armed(e: &ConsensusEngine) -> u64 {
+    e.pacemaker().armed_deadline_ms().expect("an armed timer")
+}
+
+/// A follower of view 2 (tenure 1).
+fn follower_of_2() -> u32 {
+    let (probe, ..) = engine(0);
+    let leader = probe.leader_index_for_view(2);
+    (0..4).find(|i| *i != leader).expect("a follower")
+}
+
+/// Entered by a QC: `anchor + timeout(0)`, the anchor read from the header
+/// time of the block the QC certifies. AM46 row 4 (a parent stamped in the
+/// local future, the `entry + I` cap) tells a held header from an unknown
+/// one: unknown, the anchor would be the next slot after entry (800000).
+#[test]
+fn a_view_entered_by_a_qc_arms_anchor_plus_timeout() {
+    let me = follower_of_2();
+    let (mut e, sks, vs, _rx, clock) = engine(me);
+    let parent = B256::repeat_byte(0xB1);
+    e.remember_test_block(parent, B256::ZERO, 1);
+    e.remember_block_time(parent, G + 800);
+    let qc = prepare_qc(&e, &sks, &vs, 1, parent);
+    clock.store(1_700_000_799_000, Ordering::SeqCst);
+    let _ = propose(&mut e, &sks, 2, B256::repeat_byte(0xB2), qc);
+    assert_eq!(e.current_view(), 2, "the QC moved the view");
+    assert_eq!(e.consecutive_timeouts(), 0);
+    assert_eq!(armed(&e), 1_700_000_807_000 + BASE_MS, "row 4: anchor = entry + I, deadline anchor + 6 s");
+}
+
+/// Entered by a TC with `c = 2` (two timed-out views, g = 2):
+/// `anchor + timeout(2)` = AM46 row 3. Each Timeout this node sends re-arms
+/// `now + base_eff`, not on the slot.
+#[test]
+fn a_view_entered_by_a_tc_arms_anchor_plus_backoff_and_a_timeout_rearms_now_plus_base() {
+    let (mut e, sks, _vs, mut rx, clock) = engine(0);
+    for view in [1, 2] {
+        let now = 1_700_000_801_500 + view * 10_000;
+        clock.store(now, Ordering::SeqCst);
+        e.on_timeout().expect("the timer");
+        assert_eq!(armed(&e), now + BASE_MS, "view {view}: the arm after the Timeout is now + base_eff");
+        clock.store(now + 3_000, Ordering::SeqCst);
+        e.on_timeout().expect("the re-send");
+        assert_eq!(armed(&e), now + 3_000 + BASE_MS, "view {view}: a re-send re-arms now + base_eff");
+        if view == 2 {
+            clock.store(1_700_000_830_500, Ordering::SeqCst);
+        }
+        for sender in 1..3 {
+            e.process_event(timeout(&e, &sks, view, sender, QuorumCertificate::genesis())).expect("a timeout");
+        }
+        assert_eq!(e.current_view(), view + 1, "the TC moved the view");
+    }
+    let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+    assert_eq!(e.consecutive_timeouts(), 2);
+    // P is the genesis's (no header held): sP = 0, s = ceil((entry + δ - G) / I).
+    assert_eq!(armed(&e), 1_700_000_832_000 + 12_000, "row 3: anchor + timeout(2)");
+}
+
+/// The restart arm: `anchor + base_eff` with entry = the restart time,
+/// whatever the restored count (AM46 `restart` rows), the count kept for
+/// the later arms. The return from catch-up arms `now + base_eff`.
+#[test]
+fn a_restart_arms_anchor_plus_base_and_the_return_from_catch_up_now_plus_base() {
+    let sks = keys();
+    let vs = set_of(&sks);
+    let parent = B256::repeat_byte(0xC1);
+    for restored_c in [0, 2, 4, 8] {
+        let (tx, _rx) = mpsc::channel(4096);
+        let lock = prepare_qc(&ConsensusEngine::new(0, sks[0].clone(), vs.clone(), BASE_MS, MAX_MS, mpsc::channel(1).0), &sks, &vs, 4, parent);
+        let mut e = ConsensusEngine::with_recovered_state(
+            0,
+            sks[0].clone(),
+            EpochManager::new(vs.clone()),
+            BASE_MS,
+            MAX_MS,
+            tx,
+            5,
+            lock,
+            QuorumCertificate::genesis(),
+            restored_c,
+            4,
+        );
+        let clock = Arc::new(AtomicU64::new(1_700_000_801_500));
+        on_grid(&mut e, &clock);
+        e.remember_block_time(parent, G + 800);
+        e.arm_restart_timer();
+        assert_eq!(armed(&e), 1_700_000_814_000, "c = {restored_c}: anchor + base_eff");
+        assert_eq!(e.consecutive_timeouts(), restored_c, "the count is kept");
+    }
+    // The return from catch-up (AM42 item 1 (a)): now + base_eff; the view
+    // is announced with a Timeout, which keeps that arm.
+    let (mut e, _, _, _rx, clock) = engine(0);
+    clock.store(1_700_000_801_500, Ordering::SeqCst);
+    e.announce_view().expect("the announce");
+    assert_eq!(armed(&e), 1_700_000_807_500, "now + base_eff");
+}
+
+/// The leader's proposal slot (A17 / AM27a) keeps no guard: entering at
+/// `S - 1 ms` it proposes at `S`, while the timer anchors at `S + I - 1 ms`
+/// (row 11).
+#[test]
+fn the_guard_is_the_timers_only() {
+    let entry = 1_700_000_807_999;
+    assert_eq!(GRID.slot_start_ms(GRID.proposal_slot(G + 800, entry)), 1_700_000_808_000);
+    assert_eq!(GRID.view_timer_anchor_ms(Some(G + 800), entry), 1_700_000_815_999);
+}

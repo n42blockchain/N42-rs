@@ -82,7 +82,7 @@ pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedV
 #[cfg(feature = "test-hooks")]
 pub use protocol::test_equivocation::twin_block_hash;
 pub use protocol::{ConsensusEngine, ConsensusEvent, EngineOutput, Pacemaker, Phase, profile1_effective_timeouts_ms, RoundState,
-    TimeoutCollector, ViewTiming, VoteCollector, VoteFloor};
+    TimeoutCollector, ViewTiming, VoteCollector, VoteFloor, WallClock};
 pub use validator::{
     EpochManager, LeaderSelector, ValidatorSet, DEFAULT_MAX_HISTORICAL_EPOCHS,
     MAX_HISTORICAL_EPOCHS_LIMIT,

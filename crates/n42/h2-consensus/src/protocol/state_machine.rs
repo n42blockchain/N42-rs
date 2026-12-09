@@ -632,6 +632,10 @@ pub struct ConsensusEngine {
     /// `N42H` extra data), recorded by the service with
     /// [`ConsensusEngine::remember_header_view`].
     pub(super) header_views: BoundedFifoMap<B256, ViewNumber>,
+    /// AM46: the header time (s) of each known block, recorded by the
+    /// service with [`ConsensusEngine::remember_block_time`]; the view timer
+    /// reads the one the highQC certifies (`P`).
+    pub(super) block_times: BoundedFifoMap<B256, u64>,
     /// Durable last-voted-view sink, fsync'd before every R1 vote (HotStuff-2
     /// safety invariant — see `crate::vote_log`). Defaults to `NoopVoteLog`
     /// for tests / single-validator dev mode; production builds inject a
@@ -790,6 +794,7 @@ impl ConsensusEngine {
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
             header_views: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
+            block_times: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
             vote_log,
             vote_log_fatal_after: DEFAULT_VOTE_LOG_FATAL_AFTER,
             vote_log_failures_in_a_row: 0,
@@ -938,6 +943,7 @@ impl ConsensusEngine {
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
             header_views: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
+            block_times: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
             vote_log,
             vote_log_fatal_after: DEFAULT_VOTE_LOG_FATAL_AFTER,
             vote_log_failures_in_a_row: 0,
@@ -1536,6 +1542,32 @@ impl ConsensusEngine {
     /// keeps its header (and hash), so equality is not required.
     pub fn remember_header_view(&mut self, block_hash: B256, view: ViewNumber) {
         self.header_views.insert(block_hash, view);
+    }
+
+    /// AM46: the header time (unix seconds) of `block_hash`, recorded by the
+    /// service once it holds the header. The view timer anchors on the slot
+    /// after the one of the block the highQC certifies; a block whose
+    /// header is not held counts as `P = 0` and is never waited for.
+    pub fn remember_block_time(&mut self, block_hash: B256, time: u64) {
+        self.block_times.insert(block_hash, time);
+    }
+
+    /// AM46: the header time of the block the highQC (the lock, AM38)
+    /// certifies, if this node holds that header.
+    fn high_qc_block_time(&self) -> Option<u64> {
+        self.block_times.get(&self.round_state.locked_qc().block_hash).copied()
+    }
+
+    /// AM46 item 2, restart: arms the current view's timer at
+    /// `anchor + base_eff`, entry = now, whatever the restored count (which
+    /// is kept for the later back-off arms). The service calls it once the
+    /// view clock starts after a (re)start, and the AM42 announce on a start
+    /// with a stored view does the same.
+    pub fn arm_restart_timer(&mut self) {
+        let view = self.round_state.current_view();
+        let parent_time = self.high_qc_block_time();
+        self.pacemaker.set_committee_size(self.validator_set().len() as usize);
+        self.pacemaker.reset_anchored(view, 0, parent_time);
     }
 
     /// Test harness: records a block's header view and its parent together,
@@ -2547,15 +2579,27 @@ impl ConsensusEngine {
     }
 
     /// Starts `view`'s timer at `timeout(c)` with `c` as it stands, the
-    /// backoff group taken from the validator set held now (AM33).
+    /// backoff group taken from the validator set held now (AM33), counted
+    /// from AM46's slot anchor (`anchor + timeout(c)`, the anchor read from
+    /// the highQC's block time): for a view entered by a QC or a TC.
     pub(super) fn arm_view_timer(&mut self, view: ViewNumber) {
+        let parent_time = self.high_qc_block_time();
+        self.pacemaker.set_committee_size(self.validator_set().len() as usize);
+        self.pacemaker.reset_anchored(view, self.round_state.consecutive_timeouts(), parent_time);
+    }
+
+    /// `view`'s timer at `now + timeout(c)`, not anchored: a view this node
+    /// has already timed out in (AM46 item 2 anchors only a view not timed
+    /// out in).
+    pub(super) fn arm_timed_out_view_timer(&mut self, view: ViewNumber) {
         self.pacemaker.set_committee_size(self.validator_set().len() as usize);
         self.pacemaker.reset_for_view(view, self.round_state.consecutive_timeouts());
     }
 
-    /// AM42 item 2 (in force with AM45's timers): once this node has sent
+    /// AM42 item 2 (in force with AM46's timers): once this node has sent
     /// Timeout(`view`), the timer only paces its re-sends, every `base_eff`
-    /// whatever the count is (gov5 `rearmBase`). The count is left as it is
+    /// whatever the count is (gov5 `rearmBase`), at `now + base_eff`, never
+    /// anchored on the slot (AM46 item 2). The count is left as it is
     /// (AM33), so the next view's timer still backs off.
     pub(super) fn arm_rebroadcast_timer(&mut self, view: ViewNumber) {
         self.pacemaker.set_committee_size(self.validator_set().len() as usize);
@@ -8219,6 +8263,9 @@ mod p1_effective_timer_tests;
 #[cfg(test)]
 #[path = "state_machine_rebroadcast_tests.rs"]
 mod rebroadcast_tests;
+#[cfg(test)]
+#[path = "state_machine_am46_tests.rs"]
+mod am46_tests;
 
 #[cfg(test)]
 #[path = "state_machine_view_cert_tests.rs"]

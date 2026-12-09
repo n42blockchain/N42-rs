@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! AM45's shared vectors (`testdata/profile1/AM45`, written by its
-//! independent `gen_vectors.py`) against this node's derivation
-//! (`profile1_effective_timeouts_ms`) and its back-off (`Pacemaker` built
-//! with the effective values).
+//! independent `gen_vectors.py`), a historical contract since AM46 replaced
+//! AM45 item 1's base lift (`base_eff = max(base, ceil(3I/2))`) with
+//! `base_eff = base`. No function computes AM45's derivation any more, so
+//! its rows are checked against AM46's (`profile1_effective_timeouts_ms`):
+//! equal wherever AM45 did not lift the base, and `(base, max(max, 5 base))`
+//! everywhere. The back-off rows state their effective values explicitly
+//! and still hold on the `Pacemaker` (AM45 item 2 stands under AM46).
 
 use alloy_primitives::hex;
 use n42_h2_consensus::{profile1_effective_timeouts_ms, Pacemaker};
@@ -39,18 +43,25 @@ fn rows<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 }
 
 #[test]
-fn effective_values_match_the_vectors() {
+fn am45_rows_under_the_am46_derivation() {
     let v = vector();
-    let mut seen = 0;
+    let (mut seen, mut unlifted) = (0, 0);
     for row in rows(&v, "gov5Cases").iter().chain(rows(&v, "cases")) {
         let (interval, base, max) =
             (number(&row["blockIntervalMs"]), number(&row["baseTimeoutMs"]), number(&row["maxTimeoutMs"]));
-        let want = (number(&row["effectiveBaseMs"]), number(&row["effectiveMaxMs"]));
-        assert_eq!(profile1_effective_timeouts_ms(base, max, interval), want, "{row}");
+        let am45 = (number(&row["effectiveBaseMs"]), number(&row["effectiveMaxMs"]));
+        let am46 = profile1_effective_timeouts_ms(base, max, interval);
+        let five_base = u64::try_from(5 * u128::from(base)).unwrap_or(u64::MAX);
+        assert_eq!(am46, (base, max.max(five_base)), "AM46 item 3: {row}");
+        if am45.0 == base {
+            assert_eq!(am46, am45, "no base lift under AM45, so AM46 agrees: {row}");
+            unlifted += 1;
+        }
         seen += 1;
     }
     assert_eq!(rows(&v, "gov5Cases").len(), 8, "gov5's eight cases");
     assert!(seen >= 20, "{seen} cases");
+    assert!(unlifted > 0 && unlifted < seen, "{unlifted} of {seen} rows unlifted");
 }
 
 #[test]

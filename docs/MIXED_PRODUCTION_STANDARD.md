@@ -1998,10 +1998,10 @@ Chain 94 takes AM46 in a binary upgrade after the freeze is lifted. The derived 
 cell measures a start from a timeout stall.
 
 Vectors: `crates/n42/h2-consensus/testdata/profile1/AM46/vectors.json` (SHA-256
-`a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad`), written by `gen_vectors.py` beside it, which
+`fd01b8b19d32e3330998273a36e96b36b25285fbc71899c49641c5da58fe1958`), written by `gen_vectors.py` beside it, which
 asserts the 15 ruled rows, row 16 (`entry = S - δ + 1`, the first entry the guard moves) and row 17 (M1: view 1 on
-a fresh genesis), the item-3 derivation beside AM45's, the restart arm, and the six unanchored arms (the sixth is
-Gap 2's f+1 entry).
+a fresh genesis), the item-3 derivation beside AM45's, and the six unanchored arms (the sixth is Gap 2's f+1 entry); the deadlines of the
+anchored arms and of the restart arm in the file are AM46a's (AM46a item 6).
 
 ## Amendment AM46a (2026-12-09, ruled by n42-52 on n42-rs's draft 1; comments of gov5 and n42-26 applied): the anchor only guarantees a margin
 
@@ -2042,7 +2042,9 @@ of the first pin set after the cutover.
    than an AM46 one; once f+1 members have expired the rest join (AM33 (b)), so a G12 fleet needs f+1 AM45 or AM46a
    members to fail over in 16 s. The repeat interval stays `now + base_eff`: on the Profile-1 geneses an AM45 member
    repeats every 12 s (its lift) and an AM46 or AM46a member every 6 s, as cell g6-M showed. Harmless.
-6. **Vectors.** `AM46/vectors.json` keeps AM46's values (`deadlineMs`) and adds AM46a's: `am46aMarginMs`,
+6. **Vectors.** `AM46/vectors.json` carries AM46a's deadlines only since all three mains run AM46a (2026-12-09; AM46's
+   `deadlineMs`, top-level `restart` and `am46DeadlineMs` were removed in one cleanup, same SHA-256 on all three
+   clients): `am46aMarginMs`,
    `am46aDeadlineMs`, `am46aTerm` on the 17 anchor rows, and the section `am46a` with 75 rows (five shapes: G12, G6,
    a non-integral ceil, `base < I / 2` where `m = timeout(c)`, `I = 0`; three entries: after a commit at a slot
    start, by TC in mid-slot, inside `δ` before a boundary; every back-off step to saturation and one past it) and

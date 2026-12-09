@@ -12,8 +12,8 @@
 //! The engine runs `AM46a` (the two anchored arms keep a margin `m(c)` after
 //! the anchor, `max(entry + T, anchor + m(c))`), so its anchored deadlines
 //! are checked against the `AM46a` values (`am46aDeadlineMs`, the `am46a`
-//! section); AM46's `deadlineMs` stays in the file and is checked as
-//! arithmetic only.
+//! section). AM46's own deadlines were removed from the file once all three
+//! mains ran `AM46a`.
 
 use alloy_primitives::hex;
 use n42_h2_consensus::{
@@ -41,7 +41,7 @@ fn vector() -> Value {
     assert!(checked.iter().any(|n| n == "vectors.json"), "SHA256SUMS names vectors.json: {checked:?}");
     let raw = std::fs::read(dir().join("vectors.json")).expect("vectors.json");
     // The standard's SHA-256 of the vector.
-    assert_eq!(hex::encode(Sha256::digest(&raw)), "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad");
+    assert_eq!(hex::encode(Sha256::digest(&raw)), "fd01b8b19d32e3330998273a36e96b36b25285fbc71899c49641c5da58fe1958");
     serde_json::from_slice(&raw).expect("json")
 }
 
@@ -121,8 +121,6 @@ fn anchor_rows() {
         let mut pm = pacemaker(&v, g, entry);
         let timeout = number(&row["timeoutMs"]);
         assert_eq!(pm.timeout_duration(c).as_millis() as u64, timeout, "timeout(c): {row}");
-        // AM46's deadline, kept in the file: arithmetic only.
-        assert_eq!(anchor + timeout, number(&row["deadlineMs"]), "AM46 deadline: {row}");
         // AM46a: the margin and the engine's arm.
         let base_eff = number(&v["constants"]["effectiveBaseMs"]);
         let margin = profile1_view_timer_margin_ms(timeout, interval, base_eff);
@@ -153,32 +151,6 @@ fn derivation_rows() {
 }
 
 #[test]
-fn restart_rows() {
-    let v = vector();
-    let rows = rows(&v, "restart");
-    assert_eq!(rows.len(), 4);
-    for row in rows {
-        let g = grid(&v, number(&row["blockIntervalMs"]));
-        let restart = number(&row["restartMs"]);
-        let anchor = g.view_timer_anchor_ms(parent_time(row), restart);
-        assert_eq!(anchor, number(&row["anchorMs"]), "{row}");
-        // AM46's restart deadline, kept in the file: `anchor + base_eff`,
-        // arithmetic only (the engine runs AM46a, see `am46a_restart_rows`).
-        let base_eff = number(&v["constants"]["effectiveBaseMs"]);
-        assert_eq!(anchor + base_eff, number(&row["deadlineMs"]), "{row}");
-        // Whatever `c` is, the engine's restart arm is count 0:
-        // `max(now + base_eff, anchor + m(0))`.
-        let mut pm = pacemaker(&v, g, restart);
-        pm.reset_anchored(1, 0, parent_time(row));
-        let margin = profile1_view_timer_margin_ms(base_eff, g.interval_ms, base_eff);
-        assert_eq!(pm.armed_deadline_ms(), Some((restart + base_eff).max(anchor + margin)), "{row}");
-        // The count does not enter: from c = 2 (g = 2) timeout(c) would differ.
-        let c = number(&row["c"]) as u32;
-        assert_eq!(pm.timeout_duration(c).as_millis() as u64 == base_eff, c < 2, "{row}");
-    }
-}
-
-#[test]
 fn unanchored_arms() {
     let v = vector();
     let rows = rows(&v, "unanchoredArms");
@@ -202,18 +174,17 @@ fn unanchored_arms() {
         let mut pm = pacemaker(&v, g, now);
         pm.reset_for_view(1, 0);
         assert_eq!(pm.armed_deadline_ms(), Some(number(&row["deadlineMs"])), "{row}");
-        // Contrast: the anchored arm with that count would be later. The
-        // vector's `anchoredWouldBeMs` is AM46's (`anchor + timeout(c)`);
-        // the engine's AM46a arm lies between `now + timeout(c)` and it.
+        // Contrast: the anchored arm with that count would be later; the
+        // vector's `anchoredWouldBeMs` is that arm's deadline.
         let anchor = g.view_timer_anchor_ms(parent_time(row), now);
         let timeout = pm.timeout_duration(c).as_millis() as u64;
-        assert_eq!(anchor + timeout, number(&row["anchoredWouldBeMs"]), "{row}");
         pm.reset_anchored(1, c, parent_time(row));
         let base_eff = number(&v["constants"]["effectiveBaseMs"]);
         let margin = profile1_view_timer_margin_ms(timeout, g.interval_ms, base_eff);
         let am46a = (now + timeout).max(anchor + margin);
         assert_eq!(pm.armed_deadline_ms(), Some(am46a), "{row}");
-        assert!(number(&row["deadlineMs"]) < am46a && am46a <= number(&row["anchoredWouldBeMs"]), "{row}");
+        assert_eq!(am46a, number(&row["anchoredWouldBeMs"]), "{row}");
+        assert!(number(&row["deadlineMs"]) < am46a && am46a <= anchor + timeout, "{row}");
     }
 }
 
@@ -233,8 +204,9 @@ fn am46a_rows_follow_the_ruled_arithmetic() {
         assert_eq!(margin, n("marginMs"), "{row}");
         let (by_entry, by_anchor) = (n("entryMs") + timeout, n("anchorMs") + margin);
         assert_eq!(by_entry.max(by_anchor), n("deadlineMs"), "{row}");
-        // Never earlier than an unanchored timer, never later than AM46.
-        assert!(by_entry <= n("deadlineMs") && n("deadlineMs") <= n("am46DeadlineMs"), "{row}");
+        // Never earlier than an unanchored timer, never later than AM46
+        // (`anchor + timeout(c)`).
+        assert!(by_entry <= n("deadlineMs") && n("deadlineMs") <= n("anchorMs") + timeout, "{row}");
         // base >= 1.5 I: the AM45 timer, value for value.
         if 2 * base >= 3 * interval {
             assert_eq!(n("deadlineMs"), by_entry, "{row}");

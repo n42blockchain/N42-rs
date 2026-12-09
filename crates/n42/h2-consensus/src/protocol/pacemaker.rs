@@ -308,6 +308,11 @@ impl Pacemaker {
             return;
         };
         let anchor_ms = grid.view_timer_anchor_ms(parent_time, now_ms);
+        // The same base `timeout_duration` scales, so `m(c) / timeout(c)` stays
+        // `I / (2 * base_eff)` at every back-off step. On Profile 1 it is the
+        // configured `base_eff` (AM46 item 3): nothing feeds the adaptive
+        // latency window there, which
+        // `nothing_outside_tests_feeds_commit_latency` guards.
         let base_eff_ms = self.effective_base_timeout().as_millis() as u64;
         let margin_ms = profile1_view_timer_margin_ms(timeout_ms, grid.interval_ms, base_eff_ms);
         let deadline_ms = profile1_view_timer_deadline_ms(now_ms, anchor_ms, timeout_ms, margin_ms);

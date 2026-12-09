@@ -198,13 +198,15 @@ fn chain94_tenure_commits_without_a_timeout_on_slot_anchored_timers() {
     assert_eq!(pm.timeout_duration(10), Duration::from_millis(30_000));
 }
 
-/// AM46a's bound: at a commit latency of `m(0)` (4 s) the anchored timer
-/// expires in every view, the deadline `S + I + m(0)` reached as the view
+/// AM46a's bound: past a commit latency of `m(0)` (4 s) the anchored timer
+/// expires in every view, the deadline `S + I + m(0)` passing before the view
 /// commits (AM46 held up to 6 s by arming `anchor + base_eff`).
 #[test]
 fn chain94_slot_anchored_timers_expire_at_the_margin() {
-    let window = run_tenures(BASE_MS, MAX_MS, true, Duration::from_millis(4_000));
-    assert!(window.iter().all(|(_, _, expired)| *expired), "d = m(0): the deadline is reached at the commit: {window:?}");
+    // One millisecond past the margin, so the result does not rest on how a
+    // deadline equal to the commit instant is compared.
+    let window = run_tenures(BASE_MS, MAX_MS, true, Duration::from_millis(4_001));
+    assert!(window.iter().all(|(_, _, expired)| *expired), "d > m(0): the deadline passes before the commit: {window:?}");
 }
 
 /// The control: the same timers armed at view entry (no grid on the

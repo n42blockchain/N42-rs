@@ -64,14 +64,16 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 - **Flaky test.** `over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc` fails about 1
   in 41 runs: an identify race (the member asks before identify has told it the peer speaks sync v1.1). Not an
   AM42 regression; wait for identify in the test.
-- **Result 2 for a receiver that is not ready (n42-52 ruling, 2026-12-09).** The standard now names three causes
-  of result 2 (rate limit, no verify slot, receiver not ready: engine not started, still importing or syncing, no
-  committee for the view), answered before decode and BLS. This node has no not-ready answer on the rpc path yet;
-  V13's `receiver_not_ready` case is in the vector and its not-ready step is skipped by
-  `the_v13_cases_give_their_results`. Liveness only. To do: answer 2 while the consensus loop or engine is not
-  started (refined ruling (i); a member catching up with a running loop keeps answering 0), and replay the step.
-  Refined ruling (ii), a view in an epoch whose committee is unknown -> 2, never 1: cannot arise here today,
-  because the rpc is on only on Profile 1 and its set is fixed (AM5). The verifier does use
-  `validator_set_for_view(timeout.view)`, which falls back to the CURRENT set for an unknown epoch, so if the rpc is
-  ever enabled on a chain with a changing set that path would answer 1 (or 0) against the wrong keys: answer 2
-  from `known_validator_set_for_view(view) == None` before that.
+- **Result 2 for a receiver that is not ready (n42-52 ruling, 2026-12-09): done; one gap stays open.** The rpc
+  receiver (`crates/n42/h2-node/src/consensus_msgs.rs`, `ReceiveContext::{ready, committee_known}`) answers 2,
+  before the rate limit, decode and BLS and without recording a budget entry, when the loop or engine is not
+  started (i) or when the committee of the view a Timeout's header names is not known exactly (ii; other kinds keep their AM36 verdict;
+  `known_validator_set_for_view(view) == None`, never the current set's fallback). V13's `receiver_not_ready` and
+  `view_in_an_epoch_without_committee` steps are replayed by `the_v13_cases_give_their_results`. On Profile 1
+  (ii) never fires (`epoch_length == 0`, every view known). (i) is always "ready" in the node today: every
+  transport event is handled inside `step`, after the engine is built and restored, and from then on it verifies
+  and uses a Timeout (also while the view clock waits for a mesh peer and while catching up, which answer 0).
+  Still open, liveness only: before the first `step` no answer is given at all. With the swarm on the loop
+  (default) it is not polled, so nothing connects; off the loop (`N42_GOSSIP_OFF_LOOP=1`) a request waits in the
+  pump's queue for the first step, and a sender whose request timed out meanwhile counts a send failure (three
+  in a row skip the peer for 4 x `base_eff`). Answering 2 there would need a readiness flag in the h2-net pump.

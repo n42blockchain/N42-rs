@@ -4448,7 +4448,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
-    fn consensus_msg_context(&self) -> crate::consensus_msgs::ReceiveContext {
+    /// The receiver's context for one request's `bytes`.
+    fn consensus_msg_context(&self, bytes: &[u8]) -> crate::consensus_msgs::ReceiveContext {
         crate::consensus_msgs::ReceiveContext {
             identity: self.identity,
             validator_count: self.validator_count,
@@ -4456,6 +4457,21 @@ impl<E: ExecutionLayer> H2Service<E> {
             // base_eff: the re-send interval (AM42 item 2), live.
             window: crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0)),
             current_view: self.engine.current_view(),
+            // Not-ready cause (i): a request is only handled inside `step`
+            // (every transport event is), after the engine was built and its
+            // stored state and block journal restored; before the first step
+            // the swarm is not polled (or, off the loop, its events wait in
+            // the queue for that step). From there the engine verifies and
+            // uses a Timeout, also while the view clock waits for a mesh peer
+            // and while catching up, so this node is ready whenever it can
+            // judge a request.
+            ready: true,
+            // Cause (ii): the set for the view exactly, never the current
+            // set's fallback (`validator_set_for_view`). With epochs off
+            // (Profile 1, `epoch_length == 0`) every view is known.
+            committee_known: crate::consensus_msgs::committee_known_for(bytes, |view| {
+                self.engine.epoch_manager().known_validator_set_for_view(view).is_some()
+            }),
         }
     }
 
@@ -4503,7 +4519,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// ruled steps on the loop, the signature-check inputs, and a BLS slot
     /// (none free: answered `2`, the budget entry kept, nothing spawned).
     fn prepare_consensus_msg(&mut self, peer: PeerId, bytes: &[u8], now: std::time::Instant) -> PreparedConsensusMsg {
-        let ctx = self.consensus_msg_context();
+        let ctx = self.consensus_msg_context(bytes);
         let envelope = match self.consensus_msgs.admit_and_decode(peer, bytes, now, ctx) {
             crate::consensus_msgs::Admitted::Answer(code) => return PreparedConsensusMsg::Answer(code),
             crate::consensus_msgs::Admitted::Verify(envelope) => envelope,
@@ -4543,7 +4559,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         bytes: &[u8],
         now: std::time::Instant,
     ) -> crate::consensus_msgs::Judged {
-        let ctx = self.consensus_msg_context();
+        let ctx = self.consensus_msg_context(bytes);
         match self.consensus_msgs.admit_and_decode(peer, bytes, now, ctx) {
             crate::consensus_msgs::Admitted::Answer(code) => crate::consensus_msgs::Judged { code, envelope: None },
             crate::consensus_msgs::Admitted::Verify(envelope) => {

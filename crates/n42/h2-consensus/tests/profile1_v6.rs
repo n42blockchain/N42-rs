@@ -419,6 +419,18 @@ fn refused(engine: &mut ConsensusEngine, message: ConsensusMessage) -> String {
     engine.process_event(ConsensusEvent::Message(message)).expect_err("refused").to_string()
 }
 
+/// Puts `engine` in proposal_v2's view by its (valid) justify QC, as the
+/// fleet's Decide or PrepareQC would: AM48 1.2 (second review, F1) no longer
+/// lets a refused future-view proposal carry the node there on QC(V), so a
+/// refusal is judged in the proposal's own view.
+fn in_proposal_view(v6: &V6, engine: &mut ConsensusEngine) {
+    let ConsensusMessage::Proposal(p) = v6.engine_message(v6.wire("proposal_v2")).expect("bridged") else {
+        panic!("a proposal")
+    };
+    engine.adopt_verified_qc_and_enter(&p.justify_qc, None).expect("entered");
+    assert_eq!(engine.current_view(), p.view);
+}
+
 /// `proposal_wrong_proposer`, `proposal_vote_domain_signature`,
 /// `proposal_justify_foreign_set`.
 #[test]
@@ -429,11 +441,13 @@ fn v6_proposal_refusals() {
     let vote_preimage = h2_v4::vote_signing_message(v6.identity, p.view, p.block_hash);
 
     let (mut engine, _rx) = v6.engine(0);
+    in_proposal_view(&v6, &mut engine);
     let err = refused(&mut engine, resigned_proposal(&v6, 3, &proposal_preimage, |_| {}));
     println!("proposal_wrong_proposer: {err}");
     assert!(err.to_lowercase().contains("proposer"), "{err}");
 
     let (mut engine, _rx) = v6.engine(0);
+    in_proposal_view(&v6, &mut engine);
     let err = refused(&mut engine, resigned_proposal(&v6, 2, &vote_preimage, |_| {}));
     println!("proposal_vote_domain_signature: {err}");
     assert!(err.to_lowercase().contains("signature"), "{err}");
@@ -441,6 +455,7 @@ fn v6_proposal_refusals() {
     let (mut engine, _rx) = v6.engine(0);
     let justify_preimage = h2_v4::vote_signing_message(v6.identity, p.justify_qc.view, p.justify_qc.block_hash);
     let foreign = v6.aggregate(&foreign_keys(), &justify_preimage);
+    in_proposal_view(&v6, &mut engine);
     let err = refused(&mut engine, resigned_proposal(&v6, 2, &proposal_preimage, |p| p.justify_qc.aggregate_signature = foreign.clone()));
     println!("proposal_justify_foreign_set: {err}");
     assert!(err.to_lowercase().contains("quorum") || err.to_lowercase().contains("qc"), "{err}");

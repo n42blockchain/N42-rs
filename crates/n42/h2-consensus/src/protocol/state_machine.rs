@@ -2300,6 +2300,30 @@ impl ConsensusEngine {
             Some(qc) if qc.view > 0 => qc.clone(),
             _ => return Ok(false),
         };
+        // AM48 1.2: only an authenticated higher-view carrier takes the node
+        // from V to V + 1 on QC(V). A PrepareQC carrier must name its own
+        // QC's view, and a Timeout or Proposal must carry a valid signature
+        // of its sender for its view; otherwise its QC is adopted as from a
+        // carrier at or below the view (QC(V) in place, a QC above the view
+        // still enters after it). A badly signed message never moves the
+        // node out of V on QC(V) (second review of a2665ad48, F1).
+        let mismatched_pqc = matches!(msg, ConsensusMessage::PrepareQC(pqc) if pqc.qc.view != pqc.view);
+        if mismatched_pqc
+            || (qc.view == self.round_state.current_view() && !self.carrier_signature_verifies(msg))
+        {
+            return Ok(match self.adopt_qc_by(&qc, QcCarrier::AtOrBelowView)? {
+                super::adoption::QcAdoption::Entered => true,
+                super::adoption::QcAdoption::Unverified => {
+                    // As `jump_by_carried_qc`: a forged QC of a known set is
+                    // the sender's, and the message takes no buffer slot.
+                    if self.resolve_qc_validator_set(&qc).is_ok() {
+                        self.unauthenticated = Some((qc.view, "QC carried for a view jump"));
+                    }
+                    false
+                }
+                _ => false,
+            });
+        }
         // Proposal/Timeout/NewView can carry either a prepare QC or a commit QC as
         // their justify/high QC, so the view-jump path must accept both domains.
         // For Decide we know the exact changes_hash from the message; for others
@@ -2315,6 +2339,34 @@ impl ConsensusEngine {
             ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => return Ok(false),
         };
         Ok(self.jump_by_carried_qc(&qc, carried, msg_view, "QC carried for a view jump")?.entered())
+    }
+
+    /// Whether a future-view carrier's own signature verifies: a Timeout's
+    /// sender over its view, a Proposal's proposer (the leader of its view)
+    /// over its view, block and changes, each against the set known exactly
+    /// for that view. Anything else, or an unknown set, is `false`.
+    fn carrier_signature_verifies(&self, msg: &ConsensusMessage) -> bool {
+        match msg {
+            ConsensusMessage::Timeout(t) => self
+                .epoch_manager
+                .known_validator_set_for_view(t.view)
+                .and_then(|set| set.get_public_key(t.sender).ok())
+                .is_some_and(|pk| {
+                    self.signing_profile.verify_single(pk, &self.signing_profile.timeout_message(t.view), &t.signature)
+                }),
+            ConsensusMessage::Proposal(p) => {
+                let Some(set) = self.epoch_manager.known_validator_set_for_view(p.view) else {
+                    return false;
+                };
+                if p.proposer != LeaderSelector::leader_for_view_with_tenure(p.view, self.leader_tenure, set) {
+                    return false;
+                }
+                let message = self.signing_profile.proposal_message(p.view, p.block_hash, &p.validator_changes);
+                set.get_public_key(p.proposer)
+                    .is_ok_and(|pk| self.signing_profile.verify_single(pk, &message, &p.signature))
+            }
+            _ => false,
+        }
     }
 
     /// The QC view jump for a QC carried by something that is not itself a

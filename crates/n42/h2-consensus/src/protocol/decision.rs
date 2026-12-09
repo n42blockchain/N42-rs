@@ -145,6 +145,10 @@ impl ConsensusEngine {
         // before this, so the commit is not left recorded without its
         // `BlockCommitted` and view advance (audit 2026-10 A-5).
         self.round_state.commit(decide.commit_qc.clone());
+        // AM48 1.2: this Decide's own commit QC is the entry's certificate
+        // and lock, not `last_committed_qc` (after a failed entry of a
+        // higher Decide that one can be above the view entered here).
+        let this_commit = decide.commit_qc.clone();
 
         // Clean up pending tx_root_hash for the committed block.
         self.pending_tx_roots.remove(&decide.block_hash);
@@ -161,9 +165,8 @@ impl ConsensusEngine {
         // AM48 1.2: the commit raised the lock only up to the view
         // (`RoundState::commit`); a Decide above it raises the lock with
         // the entry's write, never before. `c` was reset by the commit.
-        let committed = self.round_state.last_committed_qc().clone();
-        let entry = n42_h2_primitives::consensus::EntryCertificate::Qc(committed.clone());
-        self.advance_to_view_adopting(next_view, entry, Some(committed), false)?;
+        let entry = n42_h2_primitives::consensus::EntryCertificate::Qc(this_commit.clone());
+        self.advance_to_view_adopting(next_view, entry, Some(this_commit), false)?;
 
         // Notify the orchestrator that the view has advanced so the next leader
         // can start building immediately instead of waiting for a pacemaker timeout.

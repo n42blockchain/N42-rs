@@ -14,7 +14,7 @@ use super::v14_wire_tests::{commit_qc, tc};
 use super::*;
 use crate::{QcAdoption, QcCarrier, ValidatorInfo, VoteRules};
 use alloy_primitives::Address;
-use n42_h2_primitives::consensus::{Decide, NewView, TimeoutCertificate};
+use n42_h2_primitives::consensus::{Decide, NewView, PrepareQC, TimeoutCertificate};
 
 /// A vote log whose view entries can be made to fail, and that keeps each
 /// entry as `(view, certificate kind, c)`.
@@ -532,4 +532,109 @@ fn am48_a_piggybacked_prepare_qc_above_the_view_enters_after_it() {
         .filter(|o| matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) if v.view == 6))
         .count();
     assert_eq!(votes, 0, "no vote in the view it left");
+}
+
+// ---------------------------------------------------------------------------
+// Second review of a2665ad48: forged QCs, keyless carriers (F1), Decide (F2)
+// ---------------------------------------------------------------------------
+
+/// A QC whose aggregate signature does not match it: signed over another
+/// block, then relabelled.
+fn forged(e: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, view: u64) -> QuorumCertificate {
+    let mut q = prepare_qc(e, sks, vs, view, B256::repeat_byte(0xEE));
+    q.block_hash = B256::repeat_byte(view as u8);
+    q
+}
+
+/// A forged QC at or above the view is never adopted, whatever the carrier.
+#[test]
+fn am48_a_forged_qc_at_or_above_the_view_changes_nothing() {
+    let (mut e, sks, vs, _rx, log) = at_view_timed_out(0, 6);
+    for (view, carrier) in [(6u64, QcCarrier::AboveView), (6, QcCarrier::AtOrBelowView), (9, QcCarrier::AtOrBelowView), (9, QcCarrier::AboveView)] {
+        let q = forged(&e, &sks, &vs, view);
+        assert_eq!(e.adopt_qc_by(&q, carrier).expect("no local fault"), QcAdoption::Unverified, "{view} {carrier:?}");
+        assert_eq!(state(&e), (6, 0, 1));
+    }
+    let q9 = forged(&e, &sks, &vs, 9);
+    assert!(e.process_event(timeout(&e, &sks, 6, other(0, 0), q9)).is_err(), "refused");
+    assert_eq!(state(&e), (6, 0, 1));
+    assert!(!log.entered(7) && !log.entered(10));
+}
+
+/// F1: QC(V) wrapped in a higher-view carrier whose own authentication
+/// fails (a Proposal with a garbage signature, a badly signed Timeout
+/// beyond the window, a PrepareQC whose view is not its QC's) does not move
+/// the node; the QC is raised in place. A validly signed carrier still
+/// moves it to V + 1 (control).
+#[test]
+fn am48_f1_a_keyless_carrier_never_moves_the_node_on_qc_v() {
+    let me = follower_of(&[6, 7]);
+    let garbage = |e: &ConsensusEngine, sks: &Keys| e.signing_profile.sign(&sks[me as usize], b"garbage");
+
+    // (a) Proposal(7, justify QC(6)), garbage signature.
+    let (mut e, sks, vs, _rx, log) = at_view_timed_out(me, 6);
+    let mut p = proposal(&e, &sks, 7, B256::repeat_byte(0x71), qc(&e, &sks, &vs, 6));
+    p.signature = garbage(&e, &sks);
+    let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
+    assert_eq!(state(&e), (6, 6, 1), "(a) stays, lock raised in place");
+    assert!(!log.entered(7));
+
+    // (b) Timeout(66, hqc QC(6)), bad signature, beyond the window.
+    let (mut e, sks, vs, _rx, log) = at_view_timed_out(me, 6);
+    let ConsensusEvent::Message(ConsensusMessage::Timeout(mut t)) = timeout(&e, &sks, 66, other(me, 0), qc(&e, &sks, &vs, 6))
+    else {
+        unreachable!("a Timeout")
+    };
+    t.signature = garbage(&e, &sks);
+    let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(t)));
+    assert_eq!(state(&e), (6, 6, 1), "(b) stays");
+    assert!(!log.entered(7));
+
+    // (c) PrepareQC{view 7, qc QC(6)}.
+    let (mut e, sks, vs, _rx, log) = at_view_timed_out(me, 6);
+    let q6 = qc(&e, &sks, &vs, 6);
+    let pqc = PrepareQC { view: 7, block_hash: q6.block_hash, qc: q6 };
+    let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(pqc)));
+    assert_eq!(state(&e), (6, 6, 1), "(c) stays");
+    assert!(!log.entered(7));
+
+    // Controls: the same QC(6) in a validly signed Proposal(7) and Timeout(66).
+    let (mut e, sks, vs, _rx, _log) = at_view_timed_out(me, 6);
+    let p = proposal(&e, &sks, 7, B256::repeat_byte(0x71), qc(&e, &sks, &vs, 6));
+    let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
+    assert_eq!((e.current_view(), e.locked_qc().view), (7, 6), "a signed carrier moves it");
+    let (mut e, sks, vs, _rx, _log) = at_view_timed_out(me, 6);
+    let _ = e.process_event(timeout(&e, &sks, 66, other(me, 0), qc(&e, &sks, &vs, 6)));
+    assert_eq!((e.current_view(), e.locked_qc().view), (7, 6), "a signed Timeout moves it");
+
+    // A keyless carrier with a QC above the view still enters after it (1.2).
+    let (mut e, sks, vs, _rx, _log) = at_view_timed_out(me, 6);
+    let mut p = proposal(&e, &sks, 7, B256::repeat_byte(0x72), qc(&e, &sks, &vs, 8));
+    p.signature = garbage(&e, &sks);
+    let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
+    assert_eq!(state(&e), (9, 8, 0));
+}
+
+/// F2: after a Decide(9) whose entry write failed (C = 9 above the view), a
+/// valid Decide(7) enters 8 by its own commit QC and locks on it.
+#[test]
+fn am48_f2_a_lower_decide_after_a_failed_higher_one_enters_by_its_own_qc() {
+    let (mut e, sks, vs, _rx, log) = at_view_timed_out(0, 6);
+    let decide = |e: &ConsensusEngine, view: u64| {
+        let block = B256::repeat_byte(0x90 + view as u8);
+        ConsensusEvent::Message(ConsensusMessage::Decide(Decide {
+            view,
+            block_hash: block,
+            commit_qc: commit_qc(e, &sks, &vs, view, block, B256::ZERO),
+            validator_changes_hash: B256::ZERO,
+        }))
+    };
+    log.fail.store(true, Ordering::Relaxed);
+    assert!(e.process_event(decide(&e, 9)).is_err());
+    assert_eq!((e.current_view(), e.locked_qc().view, e.last_committed_qc().view), (6, 0, 9));
+    log.fail.store(false, Ordering::Relaxed);
+    e.process_event(decide(&e, 7)).expect("Decide(7)");
+    assert_eq!((e.current_view(), e.locked_qc().view), (8, 7));
+    assert_eq!(e.journalled_enter(), 8, "journalled by QC(7), not by C(9)");
+    assert_eq!(log.last().map(|(v, k, _)| (v, k)), Some((8, "QC")));
 }

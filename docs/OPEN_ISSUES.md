@@ -7,16 +7,17 @@ Items ruled open by the coordinator (n42-b2) that rs tracks. Each entry names it
 Chain 94 accepts NO external p2p peer (fleet firewall, RPC only) until a pin set that carries every item
 below has passed its acceptance cell. None of it is needed for the cutover behind the fleet firewall;
 all of it is needed before the network is opened. Each client fills its column: done / sha / n.a.
-/ open. rs keeps this list; gov5 and n42-26 send their column entries.
+/ open. rs keeps this list; gov5 and n42-26 send their column entries (gov5's column as of 2026-12-09;
+gov5's own entry: branch docs/open-issue-gossip-bls-cost).
 
 | # | Item | gov5 | rs | n42-26 |
 |---|------|------|----|--------|
-| 1 | No certificate is recorded, journalled, forwarded, served or counted as an entry certificate unless verified; nothing is taken from a carrier that is itself rejected | fix in work | clean (`rs-nonadvancing-tc-2026-12-09.md`); keep a test: open | clean; keep a test: open |
-| 2 | Individual-signature carriers (Vote, CommitVote, Timeout) on gossip: bounded verification (off the engine lock, bounded in flight, per-peer rate limit); a failed BLS check feeds back to the forwarding peer's score where attributable. Design choice verify-then-forward vs forward-then-verify: rs drafts (<= 1 page, pairings per hop, batch verification), n42-52 rules | open | draft in work | open |
-| 3 | Dedup identity of a carrier = its signed part (kind, view, sender), same on all three (the gossip id is shared); see the Timeout dedup entry below | open | open | open |
-| 4 | Routing state (gov5 learnValidatorPeer / rotor map, and equivalents) updated only from verified messages | open | open | open |
+| 1 | No certificate is recorded, journalled, forwarded, served or counted as an entry certificate unless verified; nothing is taken from a carrier that is itself rejected | in work: branch fix/verify-tc-before-record (verify before record, verify on restore, nothing taken from a rejected carrier) | clean (`rs-nonadvancing-tc-2026-12-09.md`); keep a test: open | clean; keep a test: open |
+| 2 | Individual-signature carriers (Vote, CommitVote, Timeout) on gossip: bounded verification (off the engine lock, bounded in flight, per-peer rate limit); a failed BLS check feeds back to the forwarding peer's score where attributable. Design choice verify-then-forward vs forward-then-verify: rs drafts (<= 1 page, pairings per hop, batch verification), n42-52 rules | waits for the rs draft | draft in work | open |
+| 3 | Dedup identity of a carrier = its signed part (kind, view, sender), same on all three (the gossip id is shared); see the Timeout dedup entry below | next pin set, with rs and n42-26 | open | open |
+| 4 | Routing state (gov5 learnValidatorPeer / rotor map, and equivalents) updated only from verified messages | open: learnValidatorPeer runs before verification today | open | open |
 | 5 | Inbound peer admission: explicit decision allowlist vs open with scoring, per role (validator, follower, external) | open | open | open |
-| 6 | AM48 (no lock above the view) and the justify-view fixes | open | AM48 held (adversarial review); justify-view: fix/proposal-justify-view-bound in CI | open |
+| 6 | AM48 (no lock above the view) and the justify-view fixes | justify-view: fix/p1-justify-below-view in final change; AM48 held (adversarial review) | AM48 held (adversarial review); justify-view: fix/proposal-justify-view-bound in CI | open |
 | 7 | Adversarial cell: a non-member peer floods forged carriers / forged TCs / malformed piggybacks at a mixed committee under load; no stall beyond a stated bound, no state recorded from them | open | open | open |
 
 ## POP on genesis validator keys (next-genesis hardening)

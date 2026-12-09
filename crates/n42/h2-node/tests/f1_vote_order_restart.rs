@@ -357,12 +357,9 @@ fn f1_no_commit_vote_15_after_vote_and_timeout_16_with_entry_record_lost() {
 /// above both watermarks). This checks whether the engine itself refuses a
 /// commit vote below its R1 watermark (AM48 F1's proposed rule 1.5a).
 ///
-/// F1: it does not. `may_commit_vote_in` compares only the commit
-/// watermark (and the AM43 floor), and `process_prepare_qc` only the
-/// current view; the guarantee rests on the restart view rule alone.
-/// Ignored until 1.5a lands; run with `--ignored` to see it fail.
+/// With 1.5a it does: `may_commit_vote_in` refuses a view below the R1
+/// watermark, so the restart view rule is no longer the only guard.
 #[test]
-#[ignore = "AM48 F1: no engine-level 1.5a check (CommitVote(v) with v < last_voted_view); the restart view rule is the only guard"]
 fn f1_engine_refuses_commit_vote_below_r1_watermark_without_restart_rule() {
     let (keys, set) = keys();
     let me = follower(&keys, &set);

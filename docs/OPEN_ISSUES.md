@@ -50,7 +50,10 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
   for a view it does not know exactly), while the engine's future-view path uses `known_validator_set_for_view`
   (refuses to aggregate without an exact set). Harmless while the Profile-1 set is static (AM5: the genesis set for
   every view). **Must be fixed before any epoch change exists**: the pre-check must use the exact set for the view,
-  and answer `0` without a state change (as the engine buffers) when it is not known.
+  and answer `0` without a state change (as the engine buffers) when it is not known. (Since 2026-12-09 the
+  receiver answers `2` before that check when the set is not known exactly; what remains is the same class one
+  step earlier: AM36's checks against the set use `ReceiveContext::validator_count`, the current set's size, not
+  the size of the view's committee. Same condition, same deadline.)
 - **Fresh peer ids buy BLS checks.** Each new libp2p identity gets its own 16-key budget, so a peer that
   reconnects under fresh ids buys 16 BLS checks per id, bounded only by the connection rate and caps
   (`N42_H2_MAX_INBOUND`, `N42_H2_MAX_OUTBOUND`, 32 checks in flight). A per-IP or a global per-window check budget

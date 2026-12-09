@@ -1990,7 +1990,7 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
      (3 s); the window is local policy.
    - Mixed AM45/AM46 period: an AM46 sender re-sends every 6 s into an AM45 receiver's 6 s window, so a copy may be
      answered 2; gossip still carries it; no action.
-   - V13 (`AM42/consensus_msg.json`, `21062e21…`) is not regenerated: `baseEffMs` 12000 and `windowMs` 6000 are
+   - V13 (`AM42/consensus_msg.json`, `21062e21…`) is not regenerated for AM46: `baseEffMs` 12000 and `windowMs` 6000 are
      explicit inputs and its "chain 94" names the validator set. Receivers keep deriving the window from the live
      `base_eff`.
 4. **No flag (MUST).** The rule applies to every Profile-1 chain with `I > 0`, read from the raw genesis values.

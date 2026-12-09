@@ -16,9 +16,10 @@
 //! before the checks against a committee: the sender index, the bitmap
 //! widths, the verify slot and the signature. Where a not-ready receiver answers is not
 //! pinned; this one answers at the earliest point it can.
-//! The order is fixed: rate limit by transport peer id, decode
-//! (with the AM36 verdict gossip gives the same bytes), BLS verify, the
-//! delivered-to-engine set, engine. The BLS check runs off the event loop
+//! The order is fixed: rate limit by transport peer id, decode and AM36's
+//! stateless checks, the committee lookup, AM36's checks against the set
+//! (together the AM36 verdict gossip gives the same bytes), a verify slot,
+//! BLS verify, the delivered-to-engine set, engine. The BLS check runs off the event loop
 //! ([`ConsensusMsgs::admit_and_decode`] then [`ConsensusMsgs::finish`]).
 //! - The rate limit's key is `(transport peer, message kind, view)`, read
 //!   from the envelope header alone; the window is `base_eff / 2`, the live
@@ -371,7 +372,7 @@ impl ConsensusMsgs {
     }
 
     /// The first half of the ruled order: readiness, rate limit, decode,
-    /// AM36, committee lookup. An answer given here is counted.
+    /// stateless AM36, committee lookup, AM36 against the set. An answer given here is counted.
     pub fn admit_and_decode(&mut self, peer: PeerId, bytes: &[u8], now: Instant, ctx: ReceiveContext) -> Admitted {
         let admitted = self.judge(peer, bytes, now, ctx);
         if let Admitted::Answer(code) = admitted {

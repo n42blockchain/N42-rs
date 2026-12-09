@@ -594,6 +594,29 @@ mod tests {
         assert_eq!(p.consensus_verdict(&first), GossipVerdict::Accept);
     }
 
+    /// The stateless checks are a subset of the full ones: whatever they
+    /// reject, the full check rejects for every set size, and they accept
+    /// what only a set can judge (a signer index, a bitmap width).
+    #[test]
+    fn the_stateless_checks_are_a_subset_that_needs_no_set() {
+        let stateless_failures = [vote(VIEW_MAX), proposal(VIEW_MAX, 1), proposal(5, 5), proposal(5, 6), decide(5, 4), decide(VIEW_MAX, VIEW_MAX)];
+        for message in &stateless_failures {
+            assert!(check_stateless_fields(message).is_err(), "{message:?}");
+            for n in [1, 4, 7, 500] {
+                assert!(check_consensus_fields(message, n).is_err(), "{message:?} n {n}");
+            }
+        }
+        for message in [vote(5), proposal(5, 4), decide(5, 5)] {
+            assert!(check_stateless_fields(&message).is_ok(), "{message:?}");
+        }
+        // A voter outside the set: only the set says so.
+        let H2Message::Vote(mut v) = vote(5) else { unreachable!() };
+        v.voter = u32::MAX;
+        let far = H2Message::Vote(v);
+        assert!(check_stateless_fields(&far).is_ok());
+        assert!(check_consensus_fields(&far, 4).is_err());
+    }
+
     #[test]
     fn a_piggybacked_tc_is_only_bound_checked() {
         let p = p1();

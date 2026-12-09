@@ -138,7 +138,7 @@ pub struct ReceiveContext {
 /// (they are answered `1` as not an envelope).
 pub fn committee_known_for(bytes: &[u8], known: impl FnOnce(u64) -> bool) -> bool {
     // Only a Timeout is a committee question (the ruling's "the Timeout's
-    // view"): any other kind keeps its AM36 verdict.
+    // view"): a well-formed message of another kind is dropped with `0`.
     peek_kind_and_view(bytes).is_none_or(|(kind, view)| kind != H2MessageKind::Timeout as u8 || known(view))
 }
 
@@ -457,14 +457,22 @@ impl ConsensusMsgs {
         if check_stateless_fields(&envelope.message).is_err() {
             return Admitted::Answer(RESULT_INVALID);
         }
+        // Only a Timeout goes on from here (n42-52, 2026-12-09): the rate
+        // limit, the decode and the stateless checks apply to every kind,
+        // and only then a well-formed message of another kind is dropped
+        // with `0`.
+        if envelope.message.kind() != H2MessageKind::Timeout {
+            tracing::debug!(target: "n42.h2.node", %peer, kind = ?envelope.message.kind(),
+                "consensus_msg: not a Timeout; well-formed, dropped");
+            return Admitted::Answer(RESULT_TAKEN);
+        }
         // 2b. No committee for the Timeout's view (n42-52, 2026-12-09, the
         // order pinned for a ready receiver: rate limit, decode and the
         // stateless AM36 checks, committee lookup (absent -> `2`), verify
         // slot, BLS). The request counted as one request of its peer. The
         // sender index and the bitmap widths are checks against a committee
         // (there is no absolute sender bound), so they come after this, and
-        // the signature is never checked against another epoch's set. Only
-        // a Timeout can have `committee_known` false.
+        // the signature is never checked against another epoch's set.
         if !ctx.committee_known {
             self.not_ready += 1;
             return Admitted::Answer(RESULT_RATE_LIMITED);
@@ -476,12 +484,7 @@ impl ConsensusMsgs {
             return Admitted::Answer(RESULT_INVALID);
         }
         // An Ignore (a stale view) still reaches the engine, as on gossip
-        // (AM34 item 6). Only a Timeout goes on from here.
-        if envelope.message.kind() != H2MessageKind::Timeout {
-            tracing::debug!(target: "n42.h2.node", %peer, kind = ?envelope.message.kind(),
-                "consensus_msg: not a Timeout; passed AM36, dropped");
-            return Admitted::Answer(RESULT_TAKEN);
-        }
+        // (AM34 item 6).
         // 3. The sender's signature, before any state change: the caller's.
         Admitted::Verify(Box::new(envelope))
     }
@@ -725,7 +728,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 23, "every step, the not-ready ones included");
+        assert_eq!(checked, 25, "every step, the not-ready ones included");
         assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 

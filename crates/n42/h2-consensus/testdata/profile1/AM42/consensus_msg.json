@@ -172,8 +172,20 @@
       ]
     },
     {
+      "name": "malformed_message_of_another_kind",
+      "note": "n42-52 ruling 2026-12-09: rate limit, decode and stateless checks apply to every kind",
+      "steps": [
+        {
+          "atMs": 0,
+          "message": "vote_truncated",
+          "peer": "A",
+          "result": 1
+        }
+      ]
+    },
+    {
       "name": "sender_index_is_a_committee_check",
-      "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 whatever its sender index, 0xFFFFFFFF included; against a known committee the same message gets 1",
+      "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 whatever its sender index, 0xFFFFFFFF included; against a known committee the same message gets 1, also when no verify slot is free: the index check needs only the committee and comes before the slot",
       "steps": [
         {
           "atMs": 0,
@@ -184,6 +196,14 @@
         },
         {
           "atMs": 0,
+          "committeeKnown": true,
+          "message": "timeout_sender_out_of_range",
+          "peer": "B",
+          "result": 1
+        },
+        {
+          "atMs": 7000,
+          "checksInFlight": 32,
           "committeeKnown": true,
           "message": "timeout_sender_out_of_range",
           "peer": "B",
@@ -265,6 +285,13 @@
       "note": "decodes; names view 2^64-1, which no message may name (a stateless AM36 failure, result 1 whatever the view)",
       "sender": 1,
       "view": 18446744073709551615
+    },
+    "vote_truncated": {
+      "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000002ac0000005953e0000000000034000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f0000",
+      "framedRequest": "0x8202ff060000734e615070590106010016cb721a4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be990000000000000000000000000000000000000000000000000000000000000000b100000002ac0000005953e0000000000034000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000060000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f0000",
+      "kind": 2,
+      "note": "timeout_truncated with the kind byte of a Vote: another kind, and it does not decode. The rate limit, the decode and the stateless checks apply to every kind (result 1 here); only a well-formed message of another kind is dropped with 0",
+      "view": 14701401
     }
   },
   "protocol": "/rpc/consensus_msg/1/ssz_snappy",
@@ -272,7 +299,7 @@
     "rate limit by transport peer id",
     "decode and stateless AM36",
     "committee lookup for the Timeout's view",
-    "AM36 against the committee",
+    "signer index against that committee",
     "verify slot",
     "BLS verify",
     "delivered-set check and fill",

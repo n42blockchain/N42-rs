@@ -108,6 +108,7 @@ fn the_cases_follow_the_ruled_window_and_order() {
         "malformed_request_for_a_view_without_committee",
         "unknown_committee_counts_as_one_request",
         "sender_index_is_a_committee_check",
+        "malformed_message_of_another_kind",
     ] {
         assert!(names.contains(&name), "{name}");
     }

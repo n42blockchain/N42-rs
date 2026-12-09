@@ -123,6 +123,11 @@ def main():
     # Malformed: the valid envelope cut two bytes short, so the declared lengths no longer hold. The header still
     # names kind 5 and the view.
     cut_env = good_env[:-2]
+    # Another kind, malformed: the truncated envelope with the kind byte of a Vote (2). The kind byte is the first
+    # byte of the wire message, after the envelope header and its u32 length.
+    kind_at = len(b"N42H2V4") + 8 + 32 + 32 + 4
+    assert cut_env[kind_at] == 5
+    cut_vote_env = cut_env[:kind_at] + bytes([2]) + cut_env[kind_at + 1:]
     # Decodes; its sender index is outside a set of any size in use. A check against the committee.
     far_env = envelope(sig, 0xFFFFFFFF)
     # Decodes, fails a stateless AM36 check: no message may name view 2^64-1.
@@ -137,7 +142,7 @@ def main():
         "signatureDst": "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
         "baseEffMs": BASE_EFF_MS,
         "windowMs": WINDOW_MS,
-        "receiverOrder": ["rate limit by transport peer id", "decode and stateless AM36", "committee lookup for the Timeout's view", "AM36 against the committee", "verify slot", "BLS verify", "delivered-set check and fill",
+        "receiverOrder": ["rate limit by transport peer id", "decode and stateless AM36", "committee lookup for the Timeout's view", "signer index against that committee", "verify slot", "BLS verify", "delivered-set check and fill",
                           "engine"],
         "verifySlots": VERIFY_SLOTS,
         "verifySlotsNote": "at most 32 signature checks in flight; with no free slot the request is answered 2 and "
@@ -184,6 +189,15 @@ def main():
                         "whatever the view)",
                 "envelope": hx(max_env),
                 "framedRequest": hx(framed(max_env)),
+            },
+            "vote_truncated": {
+                "kind": 2,
+                "view": VIEW,
+                "note": "timeout_truncated with the kind byte of a Vote: another kind, and it does not decode. The "
+                        "rate limit, the decode and the stateless checks apply to every kind (result 1 here); only "
+                        "a well-formed message of another kind is dropped with 0",
+                "envelope": hx(cut_vote_env),
+                "framedRequest": hx(framed(cut_vote_env)),
             },
             "timeout_truncated": {
                 "kind": 5,
@@ -237,14 +251,20 @@ def main():
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout_truncated", "committeeKnown": False, "result": 1},
                        {"atMs": 0, "peer": "B", "message": "timeout_view_max", "committeeKnown": False,
                         "result": 1}]},
+            {"name": "malformed_message_of_another_kind",
+             "note": "n42-52 ruling 2026-12-09: rate limit, decode and stateless checks apply to every kind",
+             "steps": [{"atMs": 0, "peer": "A", "message": "vote_truncated", "result": 1}]},
             {"name": "sender_index_is_a_committee_check",
              "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 "
                      "whatever its sender index, 0xFFFFFFFF included; against a known committee the same message "
-                     "gets 1",
+                     "gets 1, also when no verify slot is free: the index check needs only the committee and comes "
+                     "before the slot",
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout_sender_out_of_range", "committeeKnown": False,
                         "result": 2},
                        {"atMs": 0, "peer": "B", "message": "timeout_sender_out_of_range", "committeeKnown": True,
-                        "result": 1}]},
+                        "result": 1},
+                       {"atMs": WINDOW_MS + 1000, "peer": "B", "message": "timeout_sender_out_of_range", "committeeKnown": True,
+                        "checksInFlight": VERIFY_SLOTS, "result": 1}]},
             {"name": "unknown_committee_counts_as_one_request",
              "note": "the unknown-committee answer comes after the rate limit: the request records the peer's "
                      "budget entry like any other, so a repeat inside the window is refused by the limit even "

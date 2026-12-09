@@ -11,9 +11,11 @@ impl ConsensusEngine {
     /// AM36 item 5 in the engine (n42-52 ruling A, 2026-12-09, every mode):
     /// a proposal whose justify QC view is not below its own view is
     /// invalid. Refused before any state change of its own -- no lock
-    /// raised in place, no buffering, no equivocation record, no
-    /// vote-journal entry, no vote. Its justify QC is then treated as a
-    /// standalone QC ([`Self::hand_refused_proposal_qc_to_standalone_path`]).
+    /// raised in place, no buffering, no equivocation record, no vote or
+    /// commit-vote journal entry, no vote. Its justify QC, once verified,
+    /// moves the node to `qc.view + 1` when `qc.view` is at or above the
+    /// current view and changes nothing otherwise
+    /// ([`Self::hand_refused_proposal_qc_to_standalone_path`]).
     /// AM38 item 6 stays the second barrier.
     ///
     /// The gossip validator (`n42_h2_net::validate::check_consensus_fields`)
@@ -34,8 +36,8 @@ impl ConsensusEngine {
         // A forged justify QC is reported the way the standalone path
         // reports one carried by a Timeout or NewView: as `Unauthenticated`
         // (audit 2026-10 A-8), so the caller can count the sender. Only what
-        // this hand-off flagged is taken; an earlier flag (the future-buffer
-        // replay keeps the triggering message's) is left as it was.
+        // this hand-off flagged is taken; any flag set before it is put back
+        // unchanged (defensive: no caller sets one today).
         let earlier = self.unauthenticated.take();
         let handed = self.hand_refused_proposal_qc_to_standalone_path(proposal);
         let forged = std::mem::replace(&mut self.unauthenticated, earlier);

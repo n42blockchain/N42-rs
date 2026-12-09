@@ -124,8 +124,9 @@ pub struct ReceiveContext {
     pub ready: bool,
     /// Whether this node knows the committee that governs the view the
     /// request's header names (cause (ii)); see [`committee_known_for`].
-    /// False: answered `2`, never `1`, because `1` may only follow a check
-    /// against the committee that actually governs the view.
+    /// False: a Timeout that decodes and passes AM36 is answered `2`, never
+    /// `1`, because a signature verdict may only follow a check against the
+    /// committee that actually governs the view.
     pub committee_known: bool,
 }
 
@@ -368,7 +369,7 @@ impl ConsensusMsgs {
     }
 
     /// The first half of the ruled order: readiness, rate limit, decode,
-    /// AM36. An answer given here is counted.
+    /// AM36, committee lookup. An answer given here is counted.
     pub fn admit_and_decode(&mut self, peer: PeerId, bytes: &[u8], now: Instant, ctx: ReceiveContext) -> Admitted {
         let admitted = self.judge(peer, bytes, now, ctx);
         if let Admitted::Answer(code) = admitted {
@@ -714,7 +715,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 20, "every step, the not-ready ones included");
+        assert_eq!(checked, 21, "every step, the not-ready ones included");
         assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 

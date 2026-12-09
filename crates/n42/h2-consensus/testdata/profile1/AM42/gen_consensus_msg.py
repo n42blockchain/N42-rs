@@ -72,9 +72,9 @@ def preimage(view):
     return b"N42H2V4" + bytes([4]) + u64(CHAIN_ID) + GENESIS_HASH + u64(view)
 
 
-def envelope(signature):
+def envelope(signature, sender=SENDER):
     qc = u64(0) + lp(bytes(32)) + lp(b"") + lp(b"")
-    payload = u64(VIEW) + lp(qc) + u32(SENDER) + lp(signature) + lp(b"")
+    payload = u64(VIEW) + lp(qc) + u32(sender) + lp(signature) + lp(b"")
     wire = bytes([5]) + lp(payload)
     return b"N42H2V4" + u64(CHAIN_ID) + GENESIS_HASH + bytes(32) + lp(wire)
 
@@ -123,6 +123,8 @@ def main():
     # Malformed: the valid envelope cut two bytes short, so the declared lengths no longer hold. The header still
     # names kind 5 and the view.
     cut_env = good_env[:-2]
+    # Decodes, fails AM36: a sender index no validator set has.
+    far_env = envelope(sig, 0xFFFFFFFF)
     doc = {
         "vector": "V13",
         "standard": "N42 mixed production standard, AM42 transport (amended 2026-12-08 after gov5's review; ruled by n42-52)",
@@ -162,6 +164,15 @@ def main():
                 "signatureNote": "validator 1's signature over the preimage of view + 1: a valid point that does not verify",
                 "envelope": hx(bad_env),
                 "framedRequest": hx(framed(bad_env)),
+            },
+            "timeout_sender_out_of_range": {
+                "kind": 5,
+                "view": VIEW,
+                "sender": 0xFFFFFFFF,
+                "note": "decodes; the sender index is out of range for every validator set (AM36, result 1 "
+                        "whatever the view)",
+                "envelope": hx(far_env),
+                "framedRequest": hx(framed(far_env)),
             },
             "timeout_truncated": {
                 "kind": 5,
@@ -212,7 +223,9 @@ def main():
                      "-> 2), verify slot, BLS. A request that does not decode gets 1 whatever the view. (Where a "
                      "not-ready receiver answers 2 is not pinned, and no case here combines malformed with not "
                      "ready.)",
-             "steps": [{"atMs": 0, "peer": "A", "message": "timeout_truncated", "committeeKnown": False, "result": 1}]},
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout_truncated", "committeeKnown": False, "result": 1},
+                       {"atMs": 0, "peer": "B", "message": "timeout_sender_out_of_range", "committeeKnown": False,
+                        "result": 1}]},
             {"name": "unknown_committee_counts_as_one_request",
              "note": "the unknown-committee answer comes after the rate limit: the request records the peer's "
                      "budget entry like any other, so a repeat inside the window is refused by the limit even "

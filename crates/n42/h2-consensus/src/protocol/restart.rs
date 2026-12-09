@@ -13,7 +13,17 @@
 //! - only a QC above the view is re-verified, against the set of its view in
 //!   either signing domain; nothing is re-verified on a start without one;
 //! - one that does not verify refuses the start (fail closed: a planted record
-//!   cannot move the view);
+//!   cannot move the view). This is the only load-time refusal (the tamper
+//!   tripwire): pin binaries can write a lock above the view (raised in place
+//!   by a Timeout or a TC) and AM48 binaries a committed QC above it (a
+//!   Decide whose entry write failed), so neither state is refused as such;
+//!   only a QC that can be checked and fails is;
+//! - a committed QC that cannot be checked because the data is missing (its
+//!   view's set unknown, or on a native-profile chain the changes hash its
+//!   commit signatures cover was not kept) is not a refusal: its term falls
+//!   back to the persisted view, with a WARN and a reason id (as n42-52 ruled
+//!   for gov5: no 1.5b refusal without the data). The lock's repair and
+//!   refusal are not affected;
 //! - otherwise the node enters `max(L.view, C.view) + 1`, journalled with that
 //!   QC as its entry certificate before anything else is done (the repair is
 //!   durable: the next `load` takes the journalled entry view), with `c`
@@ -53,26 +63,54 @@ impl ConsensusEngine {
         if above.is_empty() {
             return Ok(None);
         }
+        let mut checked = Vec::new();
         for (what, qc) in &above {
-            if let Err(err) = self.reverify_restart_qc(qc) {
-                tracing::error!(target: "n42::cl::restart", view, qc_view = qc.view, what, %err,
-                    "AM48 1.5b: a persisted QC above the restart view does not re-verify; refusing to start");
-                return Err(ConsensusError::InvalidQC {
-                    view: qc.view,
-                    reason: format!("AM48 1.5b restart repair: the persisted {what} above view {view} does not re-verify: {err}"),
-                });
+            let is_commit = std::ptr::eq(*qc, &committed);
+            match self.reverify_restart_qc(qc) {
+                Ok(()) => checked.push(*qc),
+                Err(err) => {
+                    if is_commit && let Some(reason) = self.commit_check_data_missing(qc) {
+                        tracing::warn!(target: "n42::cl::restart", view, qc_view = qc.view, reason, %err,
+                            "AM48 1.5b: the last committed QC above the restart view cannot be re-checked \
+                             (data missing); its term falls back to the persisted view");
+                        continue;
+                    }
+                    tracing::error!(target: "n42::cl::restart", view, qc_view = qc.view, what, %err,
+                        "AM48 1.5b: a persisted QC above the restart view does not re-verify; refusing to start");
+                    return Err(ConsensusError::InvalidQC {
+                        view: qc.view,
+                        reason: format!(
+                            "AM48 1.5b restart repair: the persisted {what} above view {view} does not re-verify: {err}"
+                        ),
+                    });
+                }
             }
         }
-        let best = above.iter().map(|(_, qc)| *qc).max_by_key(|qc| qc.view).cloned().ok_or(ConsensusError::InvalidQC {
-            view,
-            reason: "AM48 1.5b restart repair: no QC above the view".into(),
-        })?;
+        let Some(best) = checked.into_iter().max_by_key(|qc| qc.view).cloned() else {
+            return Ok(None);
+        };
         let to = best.view.saturating_add(1);
         tracing::warn!(target: "n42::cl::restart", from = view, to, lock_view = lock.view, committed_view = committed.view,
             "AM48 1.5b: the persisted lock / committed QC is above the restart view; re-verified, entering the view after it");
         let lock_after = (lock.view > view).then(|| lock.clone());
         self.advance_to_view_adopting(to, EntryCertificate::Qc(best), lock_after, true)?;
         Ok(Some(RestartRepair { from: view, to, lock_view: lock.view, committed_view: committed.view }))
+    }
+
+    /// Why a committed QC that did not re-verify could not be checked at all
+    /// (a reason id), or `None` when the check was possible and failed: its
+    /// view's set is unknown, or on a native-profile chain (whose commit
+    /// signatures cover the validator-changes hash) no changes hash was kept
+    /// for its block. Under H2-v4 and gov5 legacy the commit domain needs no
+    /// stored data.
+    fn commit_check_data_missing(&self, qc: &QuorumCertificate) -> Option<&'static str> {
+        if self.resolve_qc_validator_set(qc).is_err() {
+            return Some("am48-1.5b-c-set-unknown");
+        }
+        if !self.signing_profile.is_gov5() && self.pending_changes_hashes.get(&qc.block_hash).is_none() {
+            return Some("am48-1.5b-c-changes-hash-missing");
+        }
+        None
     }
 
     /// Re-verifies a persisted QC against the set of its exact view, in

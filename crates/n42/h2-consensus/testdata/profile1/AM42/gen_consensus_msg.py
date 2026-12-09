@@ -136,7 +136,8 @@ def main():
         "verifySlotsNote": "at most 32 signature checks in flight; with no free slot the request is answered 2 and "
                            "its budget entry is consumed (amended 2026-12-08; ruled by n42-52). A step's "
                            "checksInFlight is how many checks are in flight when it arrives (0 when absent).",
-        "results": {"0": "taken or ignored", "1": "invalid", "2": "rate-limited"},
+        "results": {"0": "taken or ignored", "1": "invalid",
+                    "2": "busy / not accepted now (rate limit, no verify slot, or receiver not ready); the sender backs off and may retry"},
         "sender": {"index": SENDER, "blsPublicKey": TEST_PUBLIC_KEY, "blsSecretKey": TEST_SECRET_KEY,
                    "note": "vector V1/V6 test key, never a chain key"},
         "messages": {
@@ -180,6 +181,12 @@ def main():
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "checksInFlight": VERIFY_SLOTS, "result": 2},
                        {"atMs": 1000, "peer": "A", "message": "timeout", "checksInFlight": 0, "result": 2},
                        {"atMs": WINDOW_MS + 1000, "peer": "A", "message": "timeout", "checksInFlight": 0, "result": 0}]},
+            {"name": "receiver_not_ready",
+             "note": "n42-52 ruling 2026-12-09: a receiver that is not ready (engine not started, still importing or "
+                     "syncing, no committee for the view) answers 2 before decode and BLS; the sender backs off and "
+                     "may retry",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "receiverReady": False, "result": 2},
+                       {"atMs": WINDOW_MS + 1000, "peer": "A", "message": "timeout", "receiverReady": True, "result": 0}]},
         ],
         "framingNote": "framedRequest = varint(len(envelope)) || stream identifier || one data chunk. The varint and "
                        "the stream identifier are fixed; the chunk type is free: this file writes an uncompressed chunk "

@@ -64,3 +64,9 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 - **Flaky test.** `over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc` fails about 1
   in 41 runs: an identify race (the member asks before identify has told it the peer speaks sync v1.1). Not an
   AM42 regression; wait for identify in the test.
+- **Result 2 for a receiver that is not ready (n42-52 ruling, 2026-12-09).** The standard now names three causes
+  of result 2 (rate limit, no verify slot, receiver not ready: engine not started, still importing or syncing, no
+  committee for the view), answered before decode and BLS. This node has no not-ready answer on the rpc path yet;
+  V13's `receiver_not_ready` case is in the vector and its not-ready step is skipped by
+  `the_v13_cases_give_their_results`. Liveness only. To do: decide what "not ready" is here (before the view clock
+  starts; during catch-up), answer 2 there, and replay the step.

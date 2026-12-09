@@ -117,6 +117,26 @@
           "result": 0
         }
       ]
+    },
+    {
+      "name": "receiver_not_ready",
+      "note": "n42-52 ruling 2026-12-09: a receiver that is not ready (engine not started, still importing or syncing, no committee for the view) answers 2 before decode and BLS; the sender backs off and may retry",
+      "steps": [
+        {
+          "atMs": 0,
+          "message": "timeout",
+          "peer": "A",
+          "receiverReady": false,
+          "result": 2
+        },
+        {
+          "atMs": 7000,
+          "message": "timeout",
+          "peer": "A",
+          "receiverReady": true,
+          "result": 0
+        }
+      ]
     }
   ],
   "chainId": 94,
@@ -155,7 +175,7 @@
   "results": {
     "0": "taken or ignored",
     "1": "invalid",
-    "2": "rate-limited"
+    "2": "busy / not accepted now (rate limit, no verify slot, or receiver not ready); the sender backs off and may retry"
   },
   "sender": {
     "blsPublicKey": "0xa98e40d77c8b997e9b7bede8a65904cda7657f3192bb71748ad0379089c51d03848f320f2e1bf04fc81829a757171c0d",

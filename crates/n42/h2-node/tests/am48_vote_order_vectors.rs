@@ -17,7 +17,7 @@
 //! - `restart_rows`: through `ConsensusStore` (vote log + checkpoint) and
 //!   `load()`, the restart path `h2_validator` takes. The rows that need the
 //!   5b L/C re-verification repair are listed in [`PENDING_AM48`] and assert
-//!   nothing: that repair is held with the rest of the AM48 code.
+//!   nothing until that repair (AM48 step 3, 1.5b) lands.
 //! - `merge_rows`: this client's merges are the vote log's `advance` (a
 //!   per-field max) and `load()`'s reconciliation of checkpoint and log.
 //!   `restore_never_lowers_memory` has no in-memory counterpart here: a
@@ -53,8 +53,9 @@ const BLOCK: B256 = B256::repeat_byte(0xA4);
 
 /// Restart rows that need the 5b repair (resume at max(L, C) + 1 after
 /// re-verifying the lock / committed QC, or refuse to start when it does not
-/// verify). Not implemented in this client yet (AM48 code is held): these
-/// rows are skipped and assert nothing until it lands.
+/// verify). That is AM48 step 3 (1.5b, section 10 of the FINAL text); steps
+/// 1 (1.5a) and 2 (1.2 / 1.3 adoption, entry journalling) make none of
+/// these pass. They are skipped and assert nothing until 1.5b lands.
 const PENDING_AM48: &[&str] = &[
     "restart_lock_above_view_verified",
     "restart_lock_above_view_unverifiable",

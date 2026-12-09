@@ -168,8 +168,8 @@ impl Default for ConsensusMsgs {
 
 impl ConsensusMsgs {
     /// State whose backstop holds twice [`PER_PEER_KEYS`] for each of
-    /// `max_peers` peers: the transport's inbound cap plus the members it dials
-    /// ([`n42_h2_net::H2V4Transport::max_connected_peers`]).
+    /// `max_peers` peers: the transport's inbound plus its outbound
+    /// connection cap ([`n42_h2_net::H2V4Transport::max_connected_peers`]).
     pub fn with_peer_limit(max_peers: usize) -> Self {
         Self {
             // A 2x margin for churn, as gov5 sizes it: a departed peer's

@@ -730,6 +730,37 @@ mod tests {
         assert_eq!((judged.code, judged.envelope.is_some()), (RESULT_TAKEN, true), "the re-send reaches the engine");
     }
 
+    /// F1 (coordinator, AM42 follow-ups): the rpc copy was handed to the
+    /// engine, which discarded it (a future view outside its buffer, or
+    /// catching up). A gossip copy inside the delivered set's TTL
+    /// (`base_eff / 2`) is still not handed over -- n42-rs's documented
+    /// local policy -- but the gossip copy that arrives once the TTL has
+    /// passed is handed to the engine.
+    #[test]
+    fn a_gossip_copy_after_the_ttl_reaches_the_engine_when_the_rpc_copy_was_discarded() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let envelope = decode_envelope(&bytes, identity).expect("decode");
+        let ttl = rate_limit_window(engine.pacemaker().timeout_duration(0));
+        let now = Instant::now();
+        let mut msgs = ConsensusMsgs::default();
+        msgs.set_delivered_ttl(ttl);
+        // Over rpc first: handed to the engine (which then discards it).
+        let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
+        assert_eq!((judged.code, judged.envelope.is_some()), (RESULT_TAKEN, true), "the rpc copy reaches the engine");
+        // Gossip copies inside the TTL: suppressed, and they do not extend it.
+        assert!(msgs.gossip_timeout(identity.genesis_hash, &envelope, now + ttl / 2), "suppressed inside the TTL");
+        assert!(msgs.gossip_timeout(identity.genesis_hash, &envelope, now + ttl - Duration::from_millis(1)), "still inside");
+        assert_eq!(msgs.gossip_dropped, 2);
+        // At the TTL the gossip copy is handed to the engine.
+        assert!(!msgs.gossip_timeout(identity.genesis_hash, &envelope, now + ttl), "delivered after the TTL");
+        assert_eq!(msgs.gossip_dropped, 2);
+        // And that delivery starts a fresh TTL of its own.
+        assert!(msgs.gossip_timeout(identity.genesis_hash, &envelope, now + ttl + ttl / 2));
+    }
+
     /// The reverse: a Timeout gossip delivered first, then the same bytes over
     /// rpc. Answered `0` after the ruled order (the signature is still
     /// checked), and not handed to the engine twice.

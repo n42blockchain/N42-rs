@@ -561,7 +561,8 @@ fn standalone_qc_policy_every_mode_stale_proposal() {
 }
 
 /// An unverifiable justify QC (its signature does not cover the block it
-/// names) at or above the proposal's view: refused, nothing adopted, view
+/// names) at or above the proposal's view: refused and reported as
+/// `Unauthenticated` (as a forged standalone QC is), nothing adopted, view
 /// and lock unchanged, in every mode, current and future views.
 #[test]
 fn every_mode_unverifiable_justify_qc_is_refused_and_not_adopted() {
@@ -579,12 +580,29 @@ fn every_mode_unverifiable_justify_qc_is_refused_and_not_adopted() {
                 let before = snapshot(&e, &journal);
                 let r = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
                 let case = format!("{mode:?} node={node_view} v={v} justify={qv} forged");
+                // Reported as a standalone forged QC is (audit 2026-10 A-8).
                 let err = format!("{:?}", r.expect_err(&case));
-                assert!(err.starts_with("JustifyViewNotBelowProposal"), "{case}: {err}");
+                assert!(err.starts_with("Unauthenticated"), "{case}: {err}");
                 assert_eq!(snapshot(&e, &journal), before, "{case}");
                 assert!(outputs(&mut rx).is_empty(), "{case}");
+                assert!(e.unauthenticated.is_none(), "{case}: the flag is not left behind");
             }
         }
+        // A forged QC below the node's view is never verified (as for a
+        // standalone QC): plain refusal, nothing adopted.
+        let (pv, qv) = (6u64, 7u64);
+        let (mut e, sks, vs, mut rx, journal, _item6_off) = engine_for(mode, follower_of_views(pv, qv));
+        e.advance_to_view(60).expect("view 60");
+        let mut qc = prepare_qc(&e, &sks, &vs, qv, X);
+        qc.block_hash = Y;
+        let p = proposal(&e, &sks, pv, Y, qc);
+        let _ = outputs(&mut rx);
+        let before = snapshot(&e, &journal);
+        let r = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
+        let err = format!("{:?}", r.expect_err("stale forged"));
+        assert!(err.starts_with("JustifyViewNotBelowProposal"), "{mode:?} stale forged: {err}");
+        assert_eq!(snapshot(&e, &journal), before, "{mode:?} stale forged");
+        assert!(outputs(&mut rx).is_empty());
     }
 }
 
@@ -647,7 +665,7 @@ fn the_am36_proposal_justify_view_vector_replays_against_the_engine() {
     let raw = std::fs::read(dir.join("proposal_justify_view.json")).expect("the vector");
     assert_eq!(
         hex::encode(Sha256::digest(&raw)),
-        "36c66c3dcbe46a88dff82658d1939715556165c68ced282d36632a8dd61df053",
+        "8e2bfe34ae38f7f8772411dd0cef77dfc20165f252d97c84733d6b09d64c0789",
         "the vector's SHA-256"
     );
     let doc: serde_json::Value = serde_json::from_slice(&raw).expect("json");

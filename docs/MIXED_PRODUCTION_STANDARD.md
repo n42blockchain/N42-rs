@@ -1952,6 +1952,10 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
      Timeout(`v`) on joining: `now + base_eff`, not anchored. It is the "has sent Timeout(`v`)" arm above. A path
      that enters by f+1 Timeouts WITHOUT signing a Timeout is anchored like any other entry (n42-52 ruling
      "Gap 2", 2026-12-09).
+   - The arm after a FAILED Timeout journal write (in an f+1 join or elsewhere) is implementation-defined, bounded
+     by `max_eff`, and not covered by vectors: it is a local disk-fault path and liveness only. Recommended where
+     the member's in-memory E7a floor is already raised: `now + base_eff`, and retry the write (n42-52 refinement,
+     2026-12-09; n42-26 uses `now + base_eff`, gov5 may keep `anchor + timeout(c)`).
    - View 1 on a fresh genesis is anchored by the same rule with `P = G` (`sP = 0`); there is no special case
      (n42-52 ruling "M1", 2026-12-09).
 3. **Effective timers (MUST, replaces AM45 item 1's base lift).** `base_eff = base`,

@@ -2611,3 +2611,18 @@ Notes under 1b (n42-52, recorded here; the ruled text is unchanged):
 1. The title says "block journal", but the body's rule governs: the block journal OR the changes hash persisted beside L.
 2. On rs, fetching L's block by hash does not yield the changes hash (validator changes travel in the Proposal, not the
    block body). rs therefore persists the hash beside L, and 1b-ii does not arise on rs.
+
+### AM50 amendment 1c (FINAL, 2026-12-09): FAIL only on authoritative inputs
+
+Source: `/data/n42-build/audit-notes/rulings/AM50-1c-FINAL-authoritative-fail.md`, sha256
+`d97cc5d8fd9418bae8b75da33b19efe28d23f0428a46719044595c39440ee309` (text by n42-26, ruled by n42-52; rs OK, gov5 checked).
+The text, verbatim below its title:
+
+Amends AM50 FINAL (sha256 a5fa0323…f816) item 6 and AM50 1b (c905a263…625f). Ruled in principle by n42-52 on 2026-12-09 (from n42-26 #170 Delta 2: HIGH-2, MEDIUM-3); rs and gov5 to check.
+
+1c. A lock or commit certificate may be judged FAILED (start refused, corruption latch, durable marker) only when every input of the check is authoritative: (i) the validator set for its view is known exactly — fixed membership, or staged or derived from a committed change this node holds — not a set carried forward across an epoch boundary on the assumption that nothing changed; (ii) any changes hash comes from a verified Decide, is recomputed from the journalled block whose recomputed hash equals the certificate's block hash (1b-i), or was persisted in the same record as L — not taken from a proposal, a cache filled by gossip, or any unsigned field; (iii) the certificate bytes are the node's own durable record.
+If any input is not authoritative, a mismatch (signature, bitmap width or size) is "cannot be checked": mark, no refusal, no marker, and re-check when the authoritative input arrives (3a). The durable marker is written only on an authoritative FAIL. Item 6 "a bitmap that does not fit a KNOWN set" reads "a bitmap that does not fit a set known exactly as in (i)".
+Reason: with a durable marker a false FAIL is permanent; a Byzantine input (a forged-changes proposal for L's block) or a lagging one (a set carried forward past an uncommitted-here change) must not turn into a permanent stop of an honest node. Not reachable under fixed membership (item 7).
+
+rs note: rs writes no durable failure marker today (an authoritative FAIL refuses the start). On native, rs takes the
+changes hash only from the record that holds L ((ii), same record); anything else is "cannot be checked".

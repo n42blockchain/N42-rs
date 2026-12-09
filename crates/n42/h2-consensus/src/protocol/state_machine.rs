@@ -8326,6 +8326,10 @@ mod scale_tests;
 mod profile1_tests;
 
 #[cfg(test)]
+#[path = "state_machine_f1_probe_tests.rs"]
+mod f1_probe_tests;
+
+#[cfg(test)]
 #[path = "state_machine_am38_tests.rs"]
 mod am38_tests;
 

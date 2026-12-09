@@ -1,0 +1,390 @@
+{
+  "vector": "AM46",
+  "standard": "N42 mixed production standard, amendment AM46: Profile 1 slot-anchored view timer",
+  "rules": [
+    "sP = 0 if P <= G; floor((P - G) * 1000 / I) if I % 1000 == 0; ceil((P - G) * 1000 / I) otherwise (AM27a). Timestamp-derived only.",
+    "delta = min(1000, floor(I / 4)); s = max(sP + 1, ceil((entry + delta - G * 1000) / I)).",
+    "anchor = min(G * 1000 + s * I, entry + I); I = 0 gives anchor = entry.",
+    "P is the header time (s) of the block certified by the highQC at entry; holding the QC without the header means P = 0, armed at once.",
+    "View entry by QC or TC (view not timed out in): deadline = anchor + timeout(c).",
+    "Restart: deadline = anchor + base_eff, entry = restart time, in all three clients.",
+    "Re-broadcast arms (AM42 item 2 rearmBase, catch-up arm after Timeout, announce (a) re-arm) and the return from catch-up: now + base_eff, not anchored.",
+    "base_eff = base; max_eff = max(max, sat(5 * base_eff)); timeout(c) = min(base_eff * 2^floor(c / g), max_eff), g = min(floor((n - 1) / 3) + 1, 3).",
+    "The leader's proposal rule (A17 / AM27a) is unchanged: not before entry, no delta."
+  ],
+  "constants": {
+    "genesisTime": 1700000000,
+    "baseTimeoutMs": 6000,
+    "maxTimeoutMs": 30000,
+    "n": 4,
+    "g": 2,
+    "effectiveBaseMs": 6000,
+    "effectiveMaxMs": 30000
+  },
+  "anchorRows": [
+    {
+      "row": 1,
+      "name": "happy-mid-slot",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000801500,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000808000,
+      "anchorMs": 1700000808000,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000814000
+    },
+    {
+      "row": 2,
+      "name": "entry-on-boundary-guard-next-slot",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000808000,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000816000,
+      "anchorMs": 1700000816000,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000822000
+    },
+    {
+      "row": 3,
+      "name": "tc-path-old-parent",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000830500,
+      "c": 2,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000832000,
+      "anchorMs": 1700000832000,
+      "timeoutMs": 12000,
+      "deadlineMs": 1700000844000
+    },
+    {
+      "row": 4,
+      "name": "parent-in-local-future-cap",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000799000,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000808000,
+      "anchorMs": 1700000807000,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000813000
+    },
+    {
+      "row": 5,
+      "name": "parent-header-unknown",
+      "blockIntervalMs": 8000,
+      "parentTime": 0,
+      "entryMs": 1700000801500,
+      "c": 0,
+      "parentSlot": 0,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000808000,
+      "anchorMs": 1700000808000,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000814000
+    },
+    {
+      "row": 6,
+      "name": "non-whole-second-interval",
+      "blockIntervalMs": 7001,
+      "parentTime": 1700000700,
+      "entryMs": 1700000700500,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000707101,
+      "anchorMs": 1700000707101,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000713101
+    },
+    {
+      "row": 7,
+      "name": "interval-zero",
+      "blockIntervalMs": 0,
+      "parentTime": 1700000800,
+      "entryMs": 1700000801500,
+      "c": 0,
+      "parentSlot": null,
+      "deltaMs": null,
+      "uncappedAnchorMs": null,
+      "anchorMs": 1700000801500,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000807500
+    },
+    {
+      "row": 8,
+      "name": "am27a-ceil-sp-entry-before-parent-slot-cap",
+      "blockIntervalMs": 7001,
+      "parentTime": 1700000700,
+      "entryMs": 1700000700050,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000707101,
+      "anchorMs": 1700000707051,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000713051
+    },
+    {
+      "row": 9,
+      "name": "sub-second-several-slots-per-second-cap",
+      "blockIntervalMs": 300,
+      "parentTime": 1700000800,
+      "entryMs": 1700000800050,
+      "c": 0,
+      "parentSlot": 2667,
+      "deltaMs": 75,
+      "uncappedAnchorMs": 1700000800400,
+      "anchorMs": 1700000800350,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000806350
+    },
+    {
+      "row": 10,
+      "name": "sub-second-ceil-sp-no-cap",
+      "blockIntervalMs": 300,
+      "parentTime": 1700000800,
+      "entryMs": 1700000800120,
+      "c": 0,
+      "parentSlot": 2667,
+      "deltaMs": 75,
+      "uncappedAnchorMs": 1700000800400,
+      "anchorMs": 1700000800400,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000806400
+    },
+    {
+      "row": 11,
+      "name": "straddle-entry-S-minus-1ms",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000807999,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000816000,
+      "anchorMs": 1700000815999,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000821999
+    },
+    {
+      "row": 12,
+      "name": "entry-S-minus-delta",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000807000,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000808000,
+      "anchorMs": 1700000808000,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000814000
+    },
+    {
+      "row": 13,
+      "name": "entry-S-minus-delta-minus-1ms",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000806999,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000808000,
+      "anchorMs": 1700000808000,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000814000
+    },
+    {
+      "row": 14,
+      "name": "backoff-24s-tc-on-S",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000832000,
+      "c": 4,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000840000,
+      "anchorMs": 1700000840000,
+      "timeoutMs": 24000,
+      "deadlineMs": 1700000864000
+    },
+    {
+      "row": 15,
+      "name": "backoff-24s-entry-S-minus-1ms",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000831999,
+      "c": 4,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000840000,
+      "anchorMs": 1700000839999,
+      "timeoutMs": 24000,
+      "deadlineMs": 1700000863999
+    },
+    {
+      "row": 16,
+      "name": "entry-S-minus-delta-plus-1ms",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "entryMs": 1700000807001,
+      "c": 0,
+      "parentSlot": 100,
+      "deltaMs": 1000,
+      "uncappedAnchorMs": 1700000816000,
+      "anchorMs": 1700000815001,
+      "timeoutMs": 6000,
+      "deadlineMs": 1700000821001
+    }
+  ],
+  "derivation": [
+    {
+      "name": "chain-94",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 6000,
+      "effectiveMaxMs": 30000,
+      "am45EffectiveBaseMs": 12000,
+      "am45EffectiveMaxMs": 60000
+    },
+    {
+      "name": "next-replay-genesis",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 12000,
+      "maxTimeoutMs": 60000,
+      "effectiveBaseMs": 12000,
+      "effectiveMaxMs": 60000,
+      "am45EffectiveBaseMs": 12000,
+      "am45EffectiveMaxMs": 60000
+    },
+    {
+      "name": "base-large-max-low",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 20000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 20000,
+      "effectiveMaxMs": 100000,
+      "am45EffectiveBaseMs": 20000,
+      "am45EffectiveMaxMs": 100000
+    },
+    {
+      "name": "standard-8s",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 24000,
+      "maxTimeoutMs": 96000,
+      "effectiveBaseMs": 24000,
+      "effectiveMaxMs": 120000,
+      "am45EffectiveBaseMs": 24000,
+      "am45EffectiveMaxMs": 120000
+    },
+    {
+      "name": "interval-500",
+      "blockIntervalMs": 500,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 30000,
+      "effectiveBaseMs": 6000,
+      "effectiveMaxMs": 30000,
+      "am45EffectiveBaseMs": 6000,
+      "am45EffectiveMaxMs": 30000
+    },
+    {
+      "name": "interval-zero-low-max",
+      "blockIntervalMs": 0,
+      "baseTimeoutMs": 6000,
+      "maxTimeoutMs": 20000,
+      "effectiveBaseMs": 6000,
+      "effectiveMaxMs": 30000,
+      "am45EffectiveBaseMs": 6000,
+      "am45EffectiveMaxMs": 30000
+    },
+    {
+      "name": "base-saturates-5x",
+      "blockIntervalMs": 8000,
+      "baseTimeoutMs": 4611686018427387903,
+      "maxTimeoutMs": 1,
+      "effectiveBaseMs": 4611686018427387903,
+      "effectiveMaxMs": 18446744073709551615,
+      "am45EffectiveBaseMs": 4611686018427387903,
+      "am45EffectiveMaxMs": 18446744073709551615
+    }
+  ],
+  "restart": [
+    {
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "restartMs": 1700000801500,
+      "c": 0,
+      "anchorMs": 1700000808000,
+      "deadlineMs": 1700000814000
+    },
+    {
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "restartMs": 1700000801500,
+      "c": 2,
+      "anchorMs": 1700000808000,
+      "deadlineMs": 1700000814000
+    },
+    {
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "restartMs": 1700000801500,
+      "c": 4,
+      "anchorMs": 1700000808000,
+      "deadlineMs": 1700000814000
+    },
+    {
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "restartMs": 1700000801500,
+      "c": 8,
+      "anchorMs": 1700000808000,
+      "deadlineMs": 1700000814000
+    }
+  ],
+  "unanchoredArms": [
+    {
+      "arm": "rebroadcast-rearmBase",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "nowMs": 1700000801500,
+      "deadlineMs": 1700000807500,
+      "anchoredWouldBeMs": 1700000814000
+    },
+    {
+      "arm": "catch-up-arm-after-timeout",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "nowMs": 1700000801500,
+      "deadlineMs": 1700000807500,
+      "anchoredWouldBeMs": 1700000814000
+    },
+    {
+      "arm": "announce-a-rearm",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "nowMs": 1700000801500,
+      "deadlineMs": 1700000807500,
+      "anchoredWouldBeMs": 1700000814000
+    },
+    {
+      "arm": "return-from-catch-up",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "nowMs": 1700000801500,
+      "deadlineMs": 1700000807500,
+      "anchoredWouldBeMs": 1700000814000
+    }
+  ]
+}

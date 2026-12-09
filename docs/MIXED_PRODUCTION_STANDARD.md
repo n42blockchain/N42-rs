@@ -1895,3 +1895,70 @@ Tracked, not now:
   timer independent of the interval.
 - Genesis validation that warns when `base < 1.5 I` (a warning only; a refusal would change which genesis files
   load).
+
+## Amendment AM46 (2026-12-08, ruled by n42-52 on draft 3 `96410c09…4275`; drafted by gov5, reviewed by n42-rs and n42-26): slot-anchored view timer on Profile 1
+
+Finding: AM45 arms the view timer at view entry, but the leader of the entered view proposes at the next slot start
+of the AM27 grid, up to `I` later, so `base_eff` had to cover the slot wait too (AM45's lift to `ceil(3I/2)`, 12 s
+on chain 94). AM46 anchors the first arm of a view on the slot instead and drops the lift (AM45 "Tracked, not now"
+item 1).
+
+Notation: `G` is the genesis time in seconds, `I = blockIntervalMs`, `entry` the local unix time in ms when the
+member enters view `v`. `P` is the header time (s) of the block certified by the member's highQC at entry; a member
+that holds the QC but not that header uses `P = 0` and arms at once, without waiting for the header. `sP`, P's
+slot, is derived from the timestamp only (A17's `proposal_slot(P, entry)`; a slot a leader tracks locally never
+counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a) `sP = ceil((P - G) * 1000 / I)`;
+`P <= G` gives `sP = 0`.
+
+1. **Anchor (MUST, Profile 1, `I > 0`).**
+
+       δ      = min(1000, floor(I / 4))                       (ms; chain 94: 1000)
+       s      = max(sP + 1, ceil((entry + δ - G*1000) / I))
+       anchor = min(G*1000 + s*I, entry + I)
+
+   `s` is the first slot later than P's and not before `entry + δ`. The guard `δ` belongs to the timer only: the
+   leader's proposal rule (A17 / AM27a) is unchanged and still means "not before `entry`". The `entry + I` cap
+   bounds clock skew (a parent stamped in the local future) and the guard: `entry <= anchor <= entry + I`.
+   `I = 0` gives `anchor = entry`.
+2. **What is armed when (MUST).**
+   - View entry by QC or TC, for a view this member has not timed out in: `deadline = anchor + timeout(c)`.
+   - Restart: `deadline = anchor + base_eff` with `entry` = the restart time, in all three clients (n42-26's
+     `timeout(c)` exception of AM45 item 2 is dropped); `c` is kept for the later back-off arms.
+   - Re-broadcast pacing (AM42 item 2 `rearmBase`, the catch-up arm after a Timeout is sent, the announce (a)
+     re-arm): unchanged, `now + base_eff`.
+   - Return from catch-up to live (AM42 item 1): not anchored, item 1 (a)'s `now + base_eff`.
+3. **Effective timers (MUST, replaces AM45 item 1's base lift).** `base_eff = base`,
+   `max_eff = max(max, sat(5 * base_eff))`. Chain 94 (8000, 6000, 30000) gives (6000, 30000): the deadline is
+   `anchor + 6 s`, at worst `entry + 14 s`.
+   - AM45 items 2 and 3 stand: `timeout(c) = min(base_eff * 2^floor(c/g), max_eff)`; nothing in the genesis or the
+     digest.
+   - AM45 item 5's start record keeps its five fields, reporting the AM46 values, and adds `viewTimerAnchor` with
+     the value `slot`.
+   - AM42's re-broadcast cadence becomes `base_eff` (6 s on chain 94) and the receiver window `base_eff / 2`
+     (3 s); the window is local policy.
+   - Mixed AM45/AM46 period: an AM46 sender re-sends every 6 s into an AM45 receiver's 6 s window, so a copy may be
+     answered 2; gossip still carries it; no action.
+   - V13 (`AM42/consensus_msg.json`, `141e249e…`) is not regenerated: `baseEffMs` 12000 and `windowMs` 6000 are
+     explicit inputs and its "chain 94" names the validator set. Receivers keep deriving the window from the live
+     `base_eff`.
+4. **No flag (MUST).** The rule applies to every Profile-1 chain with `I > 0`, read from the raw genesis values.
+
+Safety: no safety rule reads time (vote rule, lock, commit, QC/TC validity, H2-v4 signing, the AM43 vote floor); the
+timer only decides when a member signs Timeout(v), and a member that sent Timeout(v) still does not vote in `v`.
+Members on AM45 and AM46 can share a chain.
+
+Liveness: honest members anchor on the same grid instant up to clock skew, so a view succeeds when the slot
+start → QC latency is below `base`. Measured before adoption (read-only log greps): rs chain 94 p99 170-175 ms
+(max 642 ms), n42-26 mx7702b p99 943 ms (6082 ms only in a fault cell), gov5 mx7702b p99 65 ms. Straddle guard: a
+follower entering in `(S - δ, S]` anchors at `min(S + I, entry + I) >= S + I - δ` and fires at least
+`base - δ` (5 s on chain 94) after an honest proposal at `S + I`; the cost is at most one slot of failover delay.
+A crashed leader's TC forms at most `I` later than under an entry-armed timer.
+
+Chain 94 takes AM46 in a binary upgrade after the freeze is lifted. The derived cutover bound is 104 s
+(`entry + I + base_eff` = 14 s plus `2 * max_eff + 30 s` = 90 s); the chain-94 manual keeps 174 s until a mixed AM46
+cell measures a start from a timeout stall.
+
+Vectors: `crates/n42/h2-consensus/testdata/profile1/AM46/vectors.json` (SHA-256
+`f469f71212b0dbf13fccfee45cedff5a06f7606eb11eb995c221579f3b5d94c0`), written by `gen_vectors.py` beside it, which
+asserts the 15 ruled rows and row 16 (`entry = S - δ + 1`, the first entry the guard moves), the item-3 derivation
+beside AM45's, the restart arm, and the four unanchored arms.

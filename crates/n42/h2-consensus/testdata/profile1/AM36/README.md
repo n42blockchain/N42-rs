@@ -7,12 +7,13 @@ ruled row. Compare by SHA-256 of the raw bytes (`SHA256SUMS`, `sha256sum -c SHA2
 ## Rule (`docs/MIXED_PRODUCTION_STANDARD.md`, AM36 item 5; n42-52 ruling A, 2026-12-09)
 
     justify.view >= proposal.view  ->  rejected by the engine, explicitly, in every mode, before voting
-                                       and before any vote-journal entry, on every ingress
+                                       and before any vote or commit-vote journal entry, on every ingress
     justify.view <  proposal.view  ->  not rejected by this rule
 
-AM38 item 6 remains the second barrier. A verified justify QC in a rejected proposal is treated as a
-standalone QC (AM38 item 1; n42-52 ruling A); what that does to the lock and the view is deliberately not
-pinned here, so the rows assert "rejected, no vote" only.
+AM38 item 6 remains the second barrier. A verified justify QC in a rejected proposal moves the node to
+justify view + 1 when that view is at or above the node's current view and changes nothing otherwise (no
+lock raised in place; n42-52 ruling A). That effect is deliberately not pinned here, so the rows assert
+"rejected, no vote" only.
 
 ## File `proposal_justify_view.json`
 

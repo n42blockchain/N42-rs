@@ -1164,8 +1164,9 @@ AM36 precisions (2026-11-27, after n42-26's implementation review, PR #58):
    committee size of that view, header view and slot, BLS) belong to the handler and may run before
    forwarding only under item 2. Beyond the network layer, the engine itself rejects a proposal whose justify
    QC view is not below the proposal's view explicitly, in every mode (with or without `n42Profile`), before
-   any vote or vote-journal entry; a verified justify QC in it is treated as a standalone QC (AM38 item 1);
-   AM38 item 6 remains the second barrier (n42-52 ruling A, 2026-12-09; vector
+   any vote or commit-vote journal entry; a verified justify QC in it moves the node to justify view + 1 when
+   that QC's view is at or above the node's current view, and changes nothing otherwise (no lock raised in
+   place); AM38 item 6 remains the second barrier (n42-52 ruling A, 2026-12-09; vector
    `crates/n42/h2-consensus/testdata/profile1/AM36/proposal_justify_view.json`).
 6. "A view the member has already left" means a view strictly below the view of the member's latest commit
    QC; the committed view itself is not stale (a member one view behind still needs its Decide and votes).

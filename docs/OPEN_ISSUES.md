@@ -79,3 +79,14 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
   (default) it is not polled, so nothing connects; off the loop (`N42_GOSSIP_OFF_LOOP=1`) a request waits in the
   pump's queue for the first step, and a sender whose request timed out meanwhile counts a send failure (three
   in a row skip the peer for 4 x `base_eff`). Answering 2 there would need a readiness flag in the h2-net pump.
+
+## Leader may propose with its lock at or above its own view (rs; recorded 2026-12-09)
+
+- From the independent review of `fix/proposal-justify-view-bound` (F4, low, pre-existing). `on_block_ready`
+  (`crates/n42/h2-consensus/src/protocol/proposal.rs`, `let justify_qc = self.round_state.locked_qc().clone()`)
+  signs a proposal justified by its lock without checking `locked_qc.view < view`. Since AM36 item 5 is enforced
+  in the engine (n42-52 ruling A, 2026-12-09) every peer refuses such a proposal, so the leader would sign (and
+  journal its self-vote for) a view that cannot be certified.
+- Not changed on that branch. Follow-up: guard proposing with `locked_qc.view >= view` (do not propose, report).
+  AM48 will make L > V impossible; whether L == V can occur at proposal time (e.g. a lock raised to the current
+  view by a late Timeout's high QC before the leader proposes) is to be examined.

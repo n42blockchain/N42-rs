@@ -5,11 +5,12 @@ Independent of every client's code. The rule (n42-52 ruling, 2026-12-09, every m
 `n42Profile`):
 
     justify.view >= proposal.view  ->  rejected by the engine, explicitly, before voting and before any
-                                       vote-journal entry, on every path a proposal reaches it by
+                                       vote or commit-vote journal entry, on every path a proposal reaches it by
     justify.view <  proposal.view  ->  not rejected by this rule (the other rules decide)
 
-A verified justify QC in a rejected proposal is treated as a standalone QC (AM38 item 1; n42-52 ruling A);
-what that does to the lock and the view is NOT pinned here. Rows assert "rejected, no vote" only.
+A verified justify QC in a rejected proposal moves the node to justify view + 1 when that view is at or
+above the node's current view and changes nothing otherwise (n42-52 ruling A); that effect is NOT pinned
+here. Rows assert "rejected, no vote" only.
 
 Inputs are abstract, no byte-exact signatures: n = 4 validators, the proposal is signed by the correct
 leader of its view, its justify QC is a VALID quorum QC (3 of 4 signers) for a block X, the proposed
@@ -67,12 +68,12 @@ def main():
         "standard": "N42 mixed production standard, AM36 item 5 in the engine (n42-52 ruling A, 2026-12-09)",
         "rules": [
             "A proposal with justify.view >= proposal.view is rejected by the engine explicitly, in every mode "
-            "(with or without n42Profile), before voting and before any vote-journal entry, on every path a "
+            "(with or without n42Profile), before voting and before any vote or commit-vote journal entry, on every path a "
             "proposal reaches it by (gossip, rpc, direct streams, future-buffer replay).",
             "A proposal with justify.view < proposal.view is not rejected by this rule.",
             "AM38 item 6 (header view in (justify.view, proposal.view]) remains the second barrier.",
-            "A verified justify QC in a rejected proposal is treated as a standalone QC (AM38 item 1); its effect "
-            "on lock and view is not pinned by this vector.",
+            "A verified justify QC in a rejected proposal moves the node to justify view + 1 when that view is at "
+            "or above the node's current view and changes nothing otherwise; that effect is not pinned by this vector.",
         ],
         "inputs": {
             "validators": 4,
@@ -83,7 +84,7 @@ def main():
             "nodeView": "the receiving member's view when the proposal arrives",
         },
         "expectations": {
-            "rejected": "the engine refuses the proposal and casts no Round-1 vote, no commit vote, and writes no vote-journal entry for it",
+            "rejected": "the engine refuses the proposal and casts no Round-1 vote, no commit vote, and writes no vote or commit-vote journal entry for it",
             "notRejectedByThisRule": "this rule does not refuse it",
         },
         "rows": table,

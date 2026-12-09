@@ -1,0 +1,94 @@
+{
+  "vector": "AM36-5-engine",
+  "standard": "N42 mixed production standard, AM36 item 5 in the engine (n42-52 ruling A, 2026-12-09)",
+  "rules": [
+    "A proposal with justify.view >= proposal.view is rejected by the engine explicitly, in every mode (with or without n42Profile), before voting and before any vote-journal entry, on every path a proposal reaches it by (gossip, rpc, direct streams, future-buffer replay).",
+    "A proposal with justify.view < proposal.view is not rejected by this rule.",
+    "AM38 item 6 (header view in (justify.view, proposal.view]) remains the second barrier.",
+    "A verified justify QC in a rejected proposal is treated as a standalone QC (AM38 item 1); its effect on lock and view is not pinned by this vector."
+  ],
+  "inputs": {
+    "validators": 4,
+    "quorum": 3,
+    "proposer": "the correct leader of proposalView",
+    "justifyQc": "a valid quorum QC (3 of 4 signers) of justifyView for block X",
+    "block": "Y, parent X; header known (header view = proposalView where recorded); import reported after the proposal",
+    "nodeView": "the receiving member's view when the proposal arrives"
+  },
+  "expectations": {
+    "rejected": "the engine refuses the proposal and casts no Round-1 vote, no commit vote, and writes no vote-journal entry for it",
+    "notRejectedByThisRule": "this rule does not refuse it"
+  },
+  "rows": [
+    {
+      "id": "current/view-1",
+      "position": "current",
+      "nodeView": 6,
+      "proposalView": 6,
+      "justifyView": 5,
+      "expected": "notRejectedByThisRule"
+    },
+    {
+      "id": "current/view",
+      "position": "current",
+      "nodeView": 6,
+      "proposalView": 6,
+      "justifyView": 6,
+      "expected": "rejected",
+      "vote": false
+    },
+    {
+      "id": "current/view+1",
+      "position": "current",
+      "nodeView": 6,
+      "proposalView": 6,
+      "justifyView": 7,
+      "expected": "rejected",
+      "vote": false
+    },
+    {
+      "id": "current/farAbove",
+      "position": "current",
+      "nodeView": 6,
+      "proposalView": 6,
+      "justifyView": 46,
+      "expected": "rejected",
+      "vote": false
+    },
+    {
+      "id": "future/view-1",
+      "position": "future",
+      "nodeView": 4,
+      "proposalView": 6,
+      "justifyView": 5,
+      "expected": "notRejectedByThisRule"
+    },
+    {
+      "id": "future/view",
+      "position": "future",
+      "nodeView": 4,
+      "proposalView": 6,
+      "justifyView": 6,
+      "expected": "rejected",
+      "vote": false
+    },
+    {
+      "id": "future/view+1",
+      "position": "future",
+      "nodeView": 4,
+      "proposalView": 6,
+      "justifyView": 7,
+      "expected": "rejected",
+      "vote": false
+    },
+    {
+      "id": "future/farAbove",
+      "position": "future",
+      "nodeView": 4,
+      "proposalView": 6,
+      "justifyView": 46,
+      "expected": "rejected",
+      "vote": false
+    }
+  ]
+}

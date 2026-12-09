@@ -2592,3 +2592,22 @@ Amends AM48 FINAL 1.5b (sha256 13651b86…8a86). Ruled by n42-52 on 2026-12-09 (
 
 rs status: open item a and c in `docs/OPEN_ISSUES.md` (AM48 step 3 follow-ups) are implemented by this rule; not yet
 implemented on main. Profile 1 / chain 94 never takes the path (item 7).
+
+### AM50 amendment 1b (FINAL, 2026-12-09): case 2 made checkable from a local durable record
+
+Source: `/data/n42-build/audit-notes/rulings/AM50-1b-FINAL-case2-checkable.md`, sha256
+`c905a263d95851a17bdfc1ad890b830474d6b70745aa08a2aaa4cb01900d625f` (text by n42-26, ruled by n42-52; rs OK, gov5 n/a).
+The text, verbatim below its title:
+
+Amends AM50 FINAL (sha256 a5fa0323…f816), item 1 case 2. Requested by n42-52 (second review of n42-26 #170, N1 + LOW-B); rs and gov5 to check.
+
+1b. At restore, before classifying L (and C), a node whose commit domain signs a non-zero changes hash fills the changes hash for L's block from a local durable record: the block journal, or the changes hash persisted beside L when L was adopted (the checkpoint or vote record). With it, L is CHECKABLE: it is verified, or it FAILS (item 6), like any other lock. Case 2 remains "cannot be checked" only when neither record supplies it; the marking (items 3, 3a, 4) then applies as written.
+1b-i. Binding. The journal entry is used only if it is bound to L: the block hash recomputed from the journalled block equals L.block_hash, and the changes hash is derived from that block. A journal record that does not match is treated as "not in the journal", never as a failure of L. A changes hash persisted in the same record as L is bound to L by that record and is used as is.
+1b-ii. Residual. Where neither record supplies it, the mark still applies and the node cannot accept carriers of L until its set or changes hash becomes known; such a node should fetch L's block by hash, after which re-verification trigger 3a fires. With more than f such nodes the halt risk remains; it is an operator matter (restore the block journal) and is recorded as open.
+Reason: under item 1 as adopted, a case-2 mark removed the path by which a restarted node accepted a proposal justified by its own CommitQC over validator changes, and the changes-hash cache never fills for L's old block; the marked node then refused every proposal, Timeout and TC carrying L, and with more than f marked nodes a native chain halts permanently.
+Not applicable where the commit domain signs a zero changes hash (gov5 H2-v4, note 1a). Not reachable under fixed membership (item 7).
+
+Notes under 1b (n42-52, recorded here; the ruled text is unchanged):
+1. The title says "block journal", but the body's rule governs: the block journal OR the changes hash persisted beside L.
+2. On rs, fetching L's block by hash does not yield the changes hash (validator changes travel in the Proposal, not the
+   block body). rs therefore persists the hash beside L, and 1b-ii does not arise on rs.

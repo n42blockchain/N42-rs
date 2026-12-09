@@ -104,8 +104,14 @@ impl ConsensusEngine {
     /// for its block. Under H2-v4 and gov5 legacy the commit domain needs no
     /// stored data.
     fn commit_check_data_missing(&self, qc: &QuorumCertificate) -> Option<&'static str> {
-        if self.resolve_qc_validator_set(qc).is_err() {
+        // Only a missing set is missing data: a signer bitmap whose length
+        // does not match a known set is a verification failure (refuse), on
+        // every profile.
+        let Some(set) = self.epoch_manager.known_validator_set_for_view(qc.view) else {
             return Some("am48-1.5b-c-set-unknown");
+        };
+        if set.len() as usize != qc.signers.len() {
+            return None;
         }
         if !self.signing_profile.is_gov5() && self.pending_changes_hashes.get(&qc.block_hash).is_none() {
             return Some("am48-1.5b-c-changes-hash-missing");

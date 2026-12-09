@@ -17,7 +17,7 @@ use n42_h2_consensus::{
     ConsensusEngine, ConsensusError, ConsensusEvent, ConsensusResult, EngineOutput, EpochManager, ValidatorInfo,
     ValidatorSet, VoteCollector, VoteLogWriter,
 };
-use n42_h2_node::{ConsensusCheckpoint, ConsensusStore};
+use n42_h2_node::{ConsensusCheckpoint, ConsensusStore, StoreError};
 use n42_h2_primitives::bls::BlsSecretKey;
 use n42_h2_primitives::consensus::{
     ConsensusMessage, Decide, EntryCertificate, H2V4ChainIdentity, QcDomain, QuorumCertificate,
@@ -89,7 +89,8 @@ fn checkpoint(view: u64, lock: QuorumCertificate, committed: QuorumCertificate, 
     }
 }
 
-/// As a binary without the AM48 SAVE guard writes it.
+/// As a binary without the AM48 SAVE guard writes it (`save` refuses a
+/// lock above the view).
 fn write_raw(dir: &Path, cp: &ConsensusCheckpoint) {
     std::fs::write(dir.join("consensus-checkpoint.json"), serde_json::to_vec_pretty(cp).expect("encode")).expect("write");
 }
@@ -214,28 +215,32 @@ fn an_unverifiable_qc_above_the_view_refuses_the_start() {
     }
 }
 
-/// The SAVE guard in a release build: a checkpoint whose lock is above its
-/// view is reported (ERROR, the counter) and still written as it is; the
-/// next load's 1.5b repair re-verifies the lock and enters the view after it.
+/// The SAVE guard in a release build (AM48 FINAL): a checkpoint whose lock
+/// is above its view is refused (ERROR, the counter, no panic); nothing is
+/// lowered (the previous checkpoint stays on disk) and the next save whose
+/// lock is at or below its view writes.
 #[cfg(not(debug_assertions))]
 #[test]
-fn the_save_guard_writes_a_lock_above_the_view_and_the_restart_repairs_it() {
+fn the_save_guard_refuses_a_lock_above_the_view() {
     let (keys, set) = keys();
     let dir = TempDir::new("save-guard");
     let store = ConsensusStore::open(&dir.0).expect("open");
     store.vote_log().expect("vote log").record_view(5).expect("entry");
-    let before = n42_h2_node::persistence::checkpoint_lock_above_view_saves();
-    // A committed QC above the view is written without a report.
+    let before = n42_h2_node::persistence::checkpoint_lock_above_view_refusals();
+    // A committed QC above the view is written, without a refusal.
     store.save(&checkpoint(5, fake(4), fake(8), 2, (5, 5))).expect("C above V is written");
-    assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_saves(), before);
-    store.save(&checkpoint(5, qc(&keys, &set, 8, false, true), fake(4), 2, (5, 5))).expect("written, not refused");
-    assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_saves(), before + 1, "counted");
-    assert_eq!(reload(&dir.0).locked_qc.view, 8, "written as it is: the lock is never lowered");
-    drop(store);
-    let (engine, loaded) = restart(&dir.0, &keys, &set);
-    let engine = engine.expect("the repair starts it");
-    assert_eq!(loaded.view, 5);
-    assert_eq!((engine.current_view(), engine.consecutive_timeouts(), engine.locked_qc().view), (9, 0, 8));
+    assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_refusals(), before);
+    let written = reload(&dir.0);
+    let lock = qc(&keys, &set, 8, false, true);
+    let err = store.save(&checkpoint(5, lock.clone(), fake(4), 2, (5, 5))).expect_err("refused");
+    assert!(matches!(err, StoreError::LockAboveView { view: 5, lock_view: 8 }), "{err}");
+    assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_refusals(), before + 1, "counted");
+    assert_eq!(reload(&dir.0), written, "the refused save changed nothing on disk");
+    // The next save with the lock at or below its view writes.
+    store.save(&checkpoint(9, lock, fake(4), 0, (8, 8))).expect("the next save writes");
+    let after = reload(&dir.0);
+    assert_eq!((after.view, after.locked_qc.view), (9, 8));
+    assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_refusals(), before + 1);
 }
 
 /// The SAVE guard in a debug build: the debug assertion fires (a committed
@@ -243,10 +248,11 @@ fn the_save_guard_writes_a_lock_above_the_view_and_the_restart_repairs_it() {
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "AM48 1.1")]
-fn the_save_guard_writes_a_lock_above_the_view_and_the_restart_repairs_it() {
+fn the_save_guard_refuses_a_lock_above_the_view() {
     let dir = TempDir::new("save-guard");
     let store = ConsensusStore::open(&dir.0).expect("open");
     store.save(&checkpoint(5, fake(4), fake(8), 0, (5, 5))).expect("C above V is written");
+    let _ = StoreError::LockAboveView { view: 0, lock_view: 0 };
     let _ = store.save(&checkpoint(5, fake(8), fake(4), 0, (5, 5)));
 }
 
@@ -337,6 +343,25 @@ fn c_above_v_without_the_data_falls_back_and_with_it_is_checked() {
     let (engine, _) = restart(&dir.0, &keys, &set);
     let Err(err) = engine else { panic!("a checkable C that fails refuses the start") };
     assert!(err.to_string().contains("1.5b"), "{err}");
+}
+
+/// A C above V whose signer bitmap does not match the known set's length is
+/// a verification failure, not missing data: refused on both profiles.
+#[test]
+fn a_c_with_a_wrong_bitmap_length_refuses_the_start() {
+    let (keys, set) = keys();
+    for native in [false, true] {
+        let dir = TempDir::new(&format!("c-bitmap-{native}"));
+        let store = ConsensusStore::open(&dir.0).expect("open");
+        store.vote_log().expect("vote log").record_view(5).expect("entry");
+        let mut bad = if native { native_qc(&keys, &set, 9, Some(B256::ZERO)) } else { qc(&keys, &set, 9, true, true) };
+        bad.signers.push(true);
+        write_raw(&dir.0, &checkpoint(5, fake(4), bad, 2, (5, 5)));
+        drop(store);
+        let result = if native { restart_native(&dir.0, &keys, &set) } else { restart(&dir.0, &keys, &set).0 };
+        let Err(err) = result else { panic!("native {native}: a malformed C refuses the start") };
+        assert!(err.to_string().contains("signer bitmap length"), "native {native}: {err}");
+    }
 }
 
 /// A vote log whose view entries fail while `fail` is set.

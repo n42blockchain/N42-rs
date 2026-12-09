@@ -1587,6 +1587,10 @@ impl ConsensusEngine {
         justify_view: ViewNumber,
         proposal_view: ViewNumber,
     ) -> Option<ViewNumber> {
+        #[cfg(test)]
+        if am38_item6_test_switch::is_off() {
+            return None;
+        }
         self.header_views
             .get(block_hash)
             .copied()
@@ -1603,6 +1607,10 @@ impl ConsensusEngine {
         block_hash: &B256,
         proposal_view: ViewNumber,
     ) -> Option<(ViewNumber, u32, u32)> {
+        #[cfg(test)]
+        if am38_item6_test_switch::is_off() {
+            return None;
+        }
         let header_view = self.header_views.get(block_hash).copied()?;
         let expected = self.leader_index_for_view(proposal_view);
         let block_leader = self.leader_index_for_view(header_view);
@@ -1858,6 +1866,14 @@ impl ConsensusEngine {
         msg: ConsensusMessage,
         authenticated_proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<()> {
+        // AM36 item 5 (n42-52 ruling, 2026-12-09): a proposal whose justify
+        // QC view is not below its view is refused here, before the future
+        // path (QC view jump, buffering) and the stale path (QC adoption,
+        // late-proposal record) are reached; what its QC may still do is
+        // decided by `refused_proposal_qc_policy` alone.
+        if let ConsensusMessage::Proposal(ref proposal) = msg {
+            self.refuse_justify_not_below_view(proposal)?;
+        }
         let msg_view = Self::message_view(&msg);
         let current_view = self.round_state.current_view();
 
@@ -4077,11 +4093,17 @@ mod tests {
             validator_changes: None,
         };
 
-        // Stale proposals are silently discarded by the pre-filter.
+        // A view-0 proposal justified by the genesis QC (view 0) is not a
+        // stale proposal but an invalid one: no real flow proposes at view
+        // 0 (the first proposal is view 1). AM36 item 5 in the engine
+        // (n42-52 ruling, 2026-12-09) refuses it before the stale filter.
         let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
             proposal,
         )));
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(ConsensusError::JustifyViewNotBelowProposal { view: 0, justify_view: 0 })),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -8286,6 +8308,41 @@ mod am46_tests;
 #[cfg(test)]
 #[path = "state_machine_view_cert_tests.rs"]
 mod view_cert_tests;
+
+/// Test-only mutation of the AM38 item 6 header-view gate (range check,
+/// proposer binding and the fail-closed "header view unknown" refusal), per
+/// test thread: lets a
+/// test show that another check refuses a proposal on its own. Compiled out
+/// of every non-test build.
+#[cfg(test)]
+pub(super) mod am38_item6_test_switch {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OFF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether the gate is switched off on this thread.
+    pub(in crate::protocol) fn is_off() -> bool {
+        OFF.with(Cell::get)
+    }
+
+    /// Switches the gate off on this thread until the guard drops.
+    pub(in crate::protocol) fn switch_off() -> Guard {
+        OFF.with(|off| off.set(true));
+        Guard
+    }
+
+    /// Restores the gate when dropped.
+    #[derive(Debug)]
+    pub(in crate::protocol) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OFF.with(|off| off.set(false));
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "state_machine_justify_view_bound_tests.rs"]

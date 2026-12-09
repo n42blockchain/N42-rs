@@ -645,13 +645,17 @@ fn a_lock_raised_before_a_crash_still_refuses_an_older_justification_after_it() 
         .expect_err("the restored lock must refuse it");
     assert!(matches!(error, ConsensusError::SafetyViolation { qc_view: 0, locked_view: 1 }), "{error:?}");
 
-    // View 1 again: no second R1 vote, even for a proposal the lock allows.
+    // View 1 again: no second R1 vote. With the lock at view 1 no valid
+    // proposal of view 1 exists any more: one justified by the lock has
+    // justify.view == view and is refused outright (AM36 item 5 in the
+    // engine, n42-52 ruling 2026-12-09); either way nothing is voted.
     let (tx, mut rx1) = mpsc::channel(1024);
     let mut engine = build(1, recovered_lock.clone(), last_voted, last_commit_voted, tx);
     let again = B256::repeat_byte(0x73);
     let proposal = proposal_for(&engine, &sks, 1, again, recovered_lock);
     engine.process_event(ConsensusEvent::BlockImported(again)).expect("import");
-    engine.process_event(ConsensusEvent::Message(proposal)).expect("handled");
+    let refused = engine.process_event(ConsensusEvent::Message(proposal)).expect_err("justify view 1 at view 1");
+    assert!(matches!(refused, ConsensusError::JustifyViewNotBelowProposal { view: 1, justify_view: 1 }), "{refused:?}");
     let outputs = drain(&mut rx1);
     assert!(
         !outputs.iter().any(|o| matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_)))),

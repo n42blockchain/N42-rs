@@ -536,7 +536,8 @@ mod tests {
             .collect()
     }
 
-    /// A chain-94 engine of the four test keys with AM45's base_eff (12 s).
+    /// A chain-94 engine of the four test keys with V13's explicit `base_eff`
+    /// (12 s, AM45's; AM46 derives 6 s, and V13 is not regenerated).
     fn engine(identity: H2V4ChainIdentity) -> ConsensusEngine {
         let keys = test_keys();
         let infos: Vec<ValidatorInfo> = keys
@@ -588,6 +589,9 @@ mod tests {
         assert_eq!(engine.pacemaker().timeout_duration(0), Duration::from_millis(12_000));
         assert_eq!(ctx(chain94(&v), &engine).window, Duration::from_millis(v["windowMs"].as_u64().expect("ms")));
         assert_eq!(rate_limit_window(Duration::from_millis(24_000)), Duration::from_secs(12), "derived, not a constant");
+        // AM46 item 3: chain 94's live base_eff is 6 s, so its window is 3 s.
+        let (base_eff, _) = n42_h2_consensus::profile1_effective_timeouts_ms(6_000, 30_000, 8_000);
+        assert_eq!(rate_limit_window(Duration::from_millis(base_eff)), Duration::from_secs(3));
     }
 
     /// Vector V13: every case's result bytes, each case from an empty receiver.

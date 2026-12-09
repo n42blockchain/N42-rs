@@ -13,8 +13,10 @@ Independent of every client's code. Integer milliseconds throughout, G in unix s
     timeout(c) = min(base_eff * 2^floor(c / g), max_eff),  g = min(floor((n - 1) / 3) + 1, 3)
     view entry by QC/TC:  deadline = anchor + timeout(c)
     restart:              deadline = anchor + base_eff  (entry = restart time, any c)
-    re-broadcast arms, the return from catch-up, and entry by QC/TC into a view this member already
-    sent Timeout(v) in: deadline = now + base_eff (not anchored)
+    re-broadcast arms, the return from catch-up, entry by QC/TC into a view this member already
+    sent Timeout(v) in, and entry by f+1 Timeouts where the member signs its own Timeout(v) on joining:
+    deadline = now + base_eff (not anchored)
+    view 1 on a fresh genesis: the same anchor rule with P = G (sP = 0), no special case
 
 Writes vectors.json next to this file (2-space indent, trailing newline).
 """
@@ -65,8 +67,9 @@ def timeout(c, base_eff, max_eff, g):
     return min(sat(base_eff * 2 ** (c // g)), max_eff)
 
 
-# (name, I, P, entry, c, anchor, deadline): the ruled table of AM46 draft 3 (rows 1-15) plus row 16
-# (entry = S - delta + 1, agreed by gov5 and n42-rs as a vector-only addition). Each row is asserted.
+# (name, I, P, entry, c, anchor, deadline): the ruled table of AM46 draft 3 (rows 1-15), row 16
+# (entry = S - delta + 1, agreed by gov5 and n42-rs as a vector-only addition) and row 17 (ruling M1 of
+# 2026-12-09: view 1 on a fresh genesis is anchored by the same rule with P = G). Each row is asserted.
 ROWS = [
     ("happy-mid-slot", 8000, G + 800, 1700000801500, 0, 1700000808000, 1700000814000),
     ("entry-on-boundary-guard-next-slot", 8000, G + 800, 1700000808000, 0, 1700000816000, 1700000822000),
@@ -84,6 +87,7 @@ ROWS = [
     ("backoff-24s-tc-on-S", 8000, G + 800, 1700000832000, 4, 1700000840000, 1700000864000),
     ("backoff-24s-entry-S-minus-1ms", 8000, G + 800, 1700000831999, 4, 1700000839999, 1700000863999),
     ("entry-S-minus-delta-plus-1ms", 8000, G + 800, 1700000807001, 0, 1700000815001, 1700000821001),
+    ("view-1-fresh-genesis-parent-is-genesis", 8000, G, 1700000002500, 0, 1700000008000, 1700000014000),
 ]
 
 # Item 3: (name, I, base, max) -> AM46 effective (base_eff = base) beside AM45's for contrast.
@@ -161,6 +165,12 @@ def main():
     unanchored.append({"arm": "entry-into-timed-out-view", "blockIntervalMs": 8000, "parentTime": G + 800,
                        "nowMs": now, "c": 4, "deadlineMs": now + base_eff,
                        "anchoredWouldBeMs": anchor(8000, G + 800, now) + timeout(4, base_eff, max_eff, g)})
+    # n42-52 ruling "Gap 2" (2026-12-09): entry into v by f+1 Timeouts where the member signs its own Timeout(v)
+    # on joining is the "has sent Timeout(v)" arm: now + base_eff, whatever c is. (An f+1 entry WITHOUT signing a
+    # Timeout is anchored like any other entry.)
+    unanchored.append({"arm": "entry-by-f+1-timeouts-own-timeout-signed", "blockIntervalMs": 8000,
+                       "parentTime": G + 800, "nowMs": now, "c": 4, "deadlineMs": now + base_eff,
+                       "anchoredWouldBeMs": anchor(8000, G + 800, now) + timeout(4, base_eff, max_eff, g)})
     doc = {
         "vector": "AM46",
         "standard": "N42 mixed production standard, amendment AM46: Profile 1 slot-anchored view timer",
@@ -173,6 +183,8 @@ def main():
             "Restart: deadline = anchor + base_eff, entry = restart time, in all three clients.",
             "Re-broadcast arms (AM42 item 2 rearmBase, catch-up arm after Timeout, announce (a) re-arm) and the return from catch-up: now + base_eff, not anchored.",
             "Entry by QC or TC into a view this member already sent Timeout(v) in: now + base_eff, not anchored, whatever c is (n42-52 ruling).",
+            "Entry into v by f+1 Timeouts where the member signs its own Timeout(v) on joining: now + base_eff, not anchored (n42-52 ruling, Gap 2); an f+1 entry without signing a Timeout is anchored.",
+            "View 1 on a fresh genesis is anchored by the same rule with P = G (sP = 0); no special case (n42-52 ruling M1).",
             "base_eff = base; max_eff = max(max, sat(5 * base_eff)); timeout(c) = min(base_eff * 2^floor(c / g), max_eff), g = min(floor((n - 1) / 3) + 1, 3).",
             "The leader's proposal rule (A17 / AM27a) is unchanged: not before entry, no delta.",
         ],

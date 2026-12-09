@@ -2582,7 +2582,17 @@ impl ConsensusEngine {
     /// backoff group taken from the validator set held now (AM33), counted
     /// from AM46's slot anchor (`anchor + timeout(c)`, the anchor read from
     /// the highQC's block time): for a view entered by a QC or a TC.
+    ///
+    /// A view this node already sent its Timeout in (E7a put both vote
+    /// watermarks at it, journalled; e.g. an engine restored below its
+    /// journalled timeout view) is armed `now + base_eff`, not anchored,
+    /// whatever `c` is (AM46 item 2, n42-52 ruling of 2026-12-08): the timer
+    /// only paces the re-send, and the back-off governs the next views.
     pub(super) fn arm_view_timer(&mut self, view: ViewNumber) {
+        if self.round_state.last_voted_view() >= view && self.round_state.last_commit_voted_view() >= view {
+            self.arm_rebroadcast_timer(view);
+            return;
+        }
         let parent_time = self.high_qc_block_time();
         self.pacemaker.set_committee_size(self.validator_set().len() as usize);
         self.pacemaker.reset_anchored(view, self.round_state.consecutive_timeouts(), parent_time);

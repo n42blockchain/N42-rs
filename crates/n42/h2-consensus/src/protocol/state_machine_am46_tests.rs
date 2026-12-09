@@ -152,6 +152,43 @@ fn a_restart_arms_anchor_plus_base_and_the_return_from_catch_up_now_plus_base() 
     assert_eq!(armed(&e), 1_700_000_807_500, "now + base_eff");
 }
 
+/// Entered by a QC into a view this node already sent its Timeout in (both
+/// watermarks at it, an engine restored below its journalled timeout view):
+/// `now + base_eff`, not anchored, whatever the count (vector row
+/// `entry-into-timed-out-view`).
+#[test]
+fn entry_into_a_view_already_timed_out_arms_now_plus_base() {
+    let sks = keys();
+    let vs = set_of(&sks);
+    let probe = ConsensusEngine::new(0, sks[0].clone(), vs.clone(), BASE_MS, MAX_MS, mpsc::channel(1).0);
+    let me = (0..4).find(|i| *i != probe.leader_index_for_view(5)).expect("a follower");
+    let (tx, _rx) = mpsc::channel(4096);
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        me,
+        sks[me as usize].clone(),
+        EpochManager::new(vs.clone()),
+        BASE_MS,
+        MAX_MS,
+        tx,
+        3,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        4,
+        5,
+        5,
+        Arc::new(crate::NoopVoteLog),
+    );
+    let clock = Arc::new(AtomicU64::new(1_700_000_801_500));
+    on_grid(&mut e, &clock);
+    let parent = B256::repeat_byte(0xD4);
+    e.remember_test_block(parent, B256::ZERO, 4);
+    e.remember_block_time(parent, G + 800);
+    let qc = prepare_qc(&e, &sks, &vs, 4, parent);
+    let _ = propose(&mut e, &sks, 5, B256::repeat_byte(0xD5), qc);
+    assert_eq!(e.current_view(), 5, "the QC moved the view");
+    assert_eq!(armed(&e), 1_700_000_801_500 + BASE_MS, "now + base_eff, not the anchor (808000)");
+}
+
 /// The leader's proposal slot (A17 / AM27a) keeps no guard: entering at
 /// `S - 1 ms` it proposes at `S`, while the timer anchors at `S + I - 1 ms`
 /// (row 11).

@@ -32,7 +32,7 @@ fn vector() -> Value {
     assert!(checked.iter().any(|n| n == "vectors.json"), "SHA256SUMS names vectors.json: {checked:?}");
     let raw = std::fs::read(dir().join("vectors.json")).expect("vectors.json");
     // The standard's SHA-256 of the vector.
-    assert_eq!(hex::encode(Sha256::digest(&raw)), "f469f71212b0dbf13fccfee45cedff5a06f7606eb11eb995c221579f3b5d94c0");
+    assert_eq!(hex::encode(Sha256::digest(&raw)), "dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba");
     serde_json::from_slice(&raw).expect("json")
 }
 
@@ -143,15 +143,20 @@ fn unanchored_arms() {
     let v = vector();
     let rows = rows(&v, "unanchoredArms");
     let arms: Vec<&str> = rows.iter().map(|r| r["arm"].as_str().expect("arm")).collect();
-    assert_eq!(arms, ["rebroadcast-rearmBase", "catch-up-arm-after-timeout", "announce-a-rearm", "return-from-catch-up"]);
+    assert_eq!(
+        arms,
+        ["rebroadcast-rearmBase", "catch-up-arm-after-timeout", "announce-a-rearm", "return-from-catch-up", "entry-into-timed-out-view"]
+    );
     for row in rows {
         let g = grid(&v, number(&row["blockIntervalMs"]));
         let now = number(&row["nowMs"]);
+        // The count the view is entered with; the arm ignores it.
+        let c = row.get("c").map_or(0, number) as u32;
         let mut pm = pacemaker(&v, g, now);
         pm.reset_for_view(1, 0);
         assert_eq!(pm.armed_deadline_ms(), Some(number(&row["deadlineMs"])), "{row}");
-        // Contrast: the anchored arm would be later.
-        pm.reset_anchored(1, 0, parent_time(row));
+        // Contrast: the anchored arm with that count would be later.
+        pm.reset_anchored(1, c, parent_time(row));
         assert_eq!(pm.armed_deadline_ms(), Some(number(&row["anchoredWouldBeMs"])), "{row}");
     }
 }

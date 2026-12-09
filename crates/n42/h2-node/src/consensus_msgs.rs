@@ -129,7 +129,9 @@ pub struct ReceiveContext {
 /// the view the envelope header names. True when the bytes name no view
 /// (they are answered `1` as not an envelope).
 pub fn committee_known_for(bytes: &[u8], known: impl FnOnce(u64) -> bool) -> bool {
-    peek_kind_and_view(bytes).is_none_or(|(_, view)| known(view))
+    // Only a Timeout is a committee question (the ruling's "the Timeout's
+    // view"): any other kind keeps its AM36 verdict.
+    peek_kind_and_view(bytes).is_none_or(|(kind, view)| kind != H2MessageKind::Timeout as u8 || known(view))
 }
 
 /// What the receiver does next with a request that passed the rate limit,
@@ -1352,5 +1354,25 @@ mod tests {
         assert_eq!(msgs.not_ready, 0);
         // Bytes that name no view are not a committee question either.
         assert!(committee_known_for(&[0xff; 3], |_| false));
+    }
+
+    /// Cause (ii) is about a Timeout's view only: the same header with
+    /// another kind byte is not answered `2` for an unknown committee, and
+    /// keeps the verdict it had.
+    #[test]
+    fn only_a_timeout_asks_for_its_committee() {
+        let identity = chain94(&v13());
+        let qc = quorum_qc(identity, 1, B256::repeat_byte(0x7a));
+        let (_, timeout) = timeout_envelope(identity, 21, 21, qc);
+        let (kind, view) = peek_kind_and_view(&timeout).expect("header");
+        assert_eq!((kind, view), (H2MessageKind::Timeout as u8, 21));
+        assert!(!committee_known_for(&timeout, |_| false));
+        // The kind byte is the first byte after the envelope header.
+        let at = n42_h2_wire::h2_v4::ENVELOPE_HEADER_LEN;
+        for other in (0..=u8::MAX).filter(|k| *k != H2MessageKind::Timeout as u8) {
+            let mut bytes = timeout.clone();
+            bytes[at] = other;
+            assert!(committee_known_for(&bytes, |_| false), "kind {other}");
+        }
     }
 }

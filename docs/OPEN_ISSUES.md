@@ -67,7 +67,7 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 - **Result 2 for a receiver that is not ready (n42-52 ruling, 2026-12-09): done; one gap stays open.** The rpc
   receiver (`crates/n42/h2-node/src/consensus_msgs.rs`, `ReceiveContext::{ready, committee_known}`) answers 2,
   before the rate limit, decode and BLS and without recording a budget entry, when the loop or engine is not
-  started (i) or when the committee of the view the header names is not known exactly (ii,
+  started (i) or when the committee of the view a Timeout's header names is not known exactly (ii; other kinds keep their AM36 verdict;
   `known_validator_set_for_view(view) == None`, never the current set's fallback). V13's `receiver_not_ready` and
   `view_in_an_epoch_without_committee` steps are replayed by `the_v13_cases_give_their_results`. On Profile 1
   (ii) never fires (`epoch_length == 0`, every view known). (i) is always "ready" in the node today: every

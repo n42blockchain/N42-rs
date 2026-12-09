@@ -1948,6 +1948,12 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
      highest timeout view above the restored view): `now + base_eff`, not anchored, whatever `c` is (n42-52 ruling,
      2026-12-08). The timer only paces re-sends (AM42 item 2: while `v` has no TC, re-send every `base_eff`); the
      back-off governs only the next views.
+   - Entry into view `v` by f+1 Timeouts (the weak synchronizer's join), where the member signs its own
+     Timeout(`v`) on joining: `now + base_eff`, not anchored. It is the "has sent Timeout(`v`)" arm above. A path
+     that enters by f+1 Timeouts WITHOUT signing a Timeout is anchored like any other entry (n42-52 ruling
+     "Gap 2", 2026-12-09).
+   - View 1 on a fresh genesis is anchored by the same rule with `P = G` (`sP = 0`); there is no special case
+     (n42-52 ruling "M1", 2026-12-09).
 3. **Effective timers (MUST, replaces AM45 item 1's base lift).** `base_eff = base`,
    `max_eff = max(max, sat(5 * base_eff))`. Chain 94 (8000, 6000, 30000) gives (6000, 30000): the deadline is
    `anchor + 6 s`, at worst `entry + 14 s`.
@@ -1980,6 +1986,7 @@ Chain 94 takes AM46 in a binary upgrade after the freeze is lifted. The derived 
 cell measures a start from a timeout stall.
 
 Vectors: `crates/n42/h2-consensus/testdata/profile1/AM46/vectors.json` (SHA-256
-`dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba`), written by `gen_vectors.py` beside it, which
-asserts the 15 ruled rows and row 16 (`entry = S - δ + 1`, the first entry the guard moves), the item-3 derivation
-beside AM45's, the restart arm, and the five unanchored arms.
+`dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3`), written by `gen_vectors.py` beside it, which
+asserts the 15 ruled rows, row 16 (`entry = S - δ + 1`, the first entry the guard moves) and row 17 (M1: view 1 on
+a fresh genesis), the item-3 derivation beside AM45's, the restart arm, and the six unanchored arms (the sixth is
+Gap 2's f+1 entry).

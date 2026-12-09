@@ -32,7 +32,7 @@ fn vector() -> Value {
     assert!(checked.iter().any(|n| n == "vectors.json"), "SHA256SUMS names vectors.json: {checked:?}");
     let raw = std::fs::read(dir().join("vectors.json")).expect("vectors.json");
     // The standard's SHA-256 of the vector.
-    assert_eq!(hex::encode(Sha256::digest(&raw)), "dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba");
+    assert_eq!(hex::encode(Sha256::digest(&raw)), "dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3");
     serde_json::from_slice(&raw).expect("json")
 }
 
@@ -79,7 +79,7 @@ fn constants_are_the_am46_derivation() {
 fn anchor_rows() {
     let v = vector();
     let rows = rows(&v, "anchorRows");
-    assert_eq!(rows.len(), 16, "rows 1-15 of the ruling and row 16");
+    assert_eq!(rows.len(), 17, "rows 1-15 of the ruling, row 16 and row 17 (M1)");
     for row in rows {
         let interval = number(&row["blockIntervalMs"]);
         let g = grid(&v, interval);
@@ -145,7 +145,14 @@ fn unanchored_arms() {
     let arms: Vec<&str> = rows.iter().map(|r| r["arm"].as_str().expect("arm")).collect();
     assert_eq!(
         arms,
-        ["rebroadcast-rearmBase", "catch-up-arm-after-timeout", "announce-a-rearm", "return-from-catch-up", "entry-into-timed-out-view"]
+        [
+            "rebroadcast-rearmBase",
+            "catch-up-arm-after-timeout",
+            "announce-a-rearm",
+            "return-from-catch-up",
+            "entry-into-timed-out-view",
+            "entry-by-f+1-timeouts-own-timeout-signed"
+        ]
     );
     for row in rows {
         let g = grid(&v, number(&row["blockIntervalMs"]));

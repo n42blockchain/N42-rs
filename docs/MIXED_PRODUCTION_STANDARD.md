@@ -1942,6 +1942,10 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
    - Re-broadcast pacing (AM42 item 2 `rearmBase`, the catch-up arm after a Timeout is sent, the announce (a)
      re-arm): unchanged, `now + base_eff`.
    - Return from catch-up to live (AM42 item 1): not anchored, item 1 (a)'s `now + base_eff`.
+   - Entry into view `v` by QC or TC after this member already sent Timeout(`v`) (for instance a journalled
+     highest timeout view above the restored view): `now + base_eff`, not anchored, whatever `c` is (n42-52 ruling,
+     2026-12-08). The timer only paces re-sends (AM42 item 2: while `v` has no TC, re-send every `base_eff`); the
+     back-off governs only the next views.
 3. **Effective timers (MUST, replaces AM45 item 1's base lift).** `base_eff = base`,
    `max_eff = max(max, sat(5 * base_eff))`. Chain 94 (8000, 6000, 30000) gives (6000, 30000): the deadline is
    `anchor + 6 s`, at worst `entry + 14 s`.
@@ -1974,6 +1978,6 @@ Chain 94 takes AM46 in a binary upgrade after the freeze is lifted. The derived 
 cell measures a start from a timeout stall.
 
 Vectors: `crates/n42/h2-consensus/testdata/profile1/AM46/vectors.json` (SHA-256
-`f469f71212b0dbf13fccfee45cedff5a06f7606eb11eb995c221579f3b5d94c0`), written by `gen_vectors.py` beside it, which
+`dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba`), written by `gen_vectors.py` beside it, which
 asserts the 15 ruled rows and row 16 (`entry = S - δ + 1`, the first entry the guard moves), the item-3 derivation
-beside AM45's, the restart arm, and the four unanchored arms.
+beside AM45's, the restart arm, and the five unanchored arms.

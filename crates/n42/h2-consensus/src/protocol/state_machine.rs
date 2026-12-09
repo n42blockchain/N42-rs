@@ -2459,9 +2459,6 @@ impl ConsensusEngine {
         // certificate it was entered by, in the same write.
         let logged = self.journal_view_entry(new_view, entry);
         self.note_vote_log(logged)?;
-        // AM48 1.2 (F8): the entry is journalled, so the lock it carries is
-        // raised now, before anything is done in the view.
-        self.apply_entry_lock(entry_lock, new_view);
 
         // Save current PrepareQC for piggybacking into the next Proposal (chained mode).
         self.previous_prepare_qc = self.prepare_qc.take();
@@ -2536,6 +2533,12 @@ impl ConsensusEngine {
         }
 
         self.round_state.advance_view(new_view);
+        // AM48 1.2 (F8): the entry is journalled and the view has moved, so
+        // the lock it carries is raised now: after every step above that can
+        // fail (the journal write, the epoch outputs), so no error leaves the
+        // lock above the view, and before anything is done in the view (the
+        // buffered replay below sees it).
+        self.apply_entry_lock(entry_lock, new_view);
         self.arm_view_timer(new_view);
         self.vote_collector = None;
         self.commit_collector = None;

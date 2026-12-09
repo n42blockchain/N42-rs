@@ -125,10 +125,13 @@ impl ConsensusEngine {
             .verify_single(pk, &msg, &timeout.signature)
         {
             // AM38 item 1 (v1.3.1 R4a): the Timeout is not counted, but its
-            // high QC authenticates itself and is still adopted, by AM48 1.2
-            // (a message for a view above this one: a QC at or above the
-            // view moves it).
-            self.adopt_qc_by(&timeout.high_qc, QcCarrier::AboveView)?;
+            // high QC authenticates itself and is still adopted by AM48 1.2.
+            // Its view is what the failed signature leaves unauthenticated,
+            // so it is not taken as a higher-view carrier: a QC above the
+            // view enters the view after it, one at the view is raised in
+            // place (an unauthenticated message never moves the node out of
+            // V on QC(V); review of a4881a706, finding 1).
+            self.adopt_qc_by(&timeout.high_qc, QcCarrier::AtOrBelowView)?;
             return Err(ConsensusError::InvalidSignature {
                 view: timeout.view,
                 validator_index: timeout.sender,

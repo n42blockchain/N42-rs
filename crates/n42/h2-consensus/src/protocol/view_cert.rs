@@ -185,11 +185,13 @@ impl ConsensusEngine {
                 let adoption = self.adopt_tc_certificate(&tc, Some(reply.changes_hash), "view_cert TC")?;
                 if adoption == CertAdoption::NotAhead {
                     // AM38 item 1: as a stale NewView's TC, its high QC may
-                    // still raise the lock. AM48 1.2 / 1.3: a stale TC's
-                    // HighQC is a 1.2 source; the view_cert reply is a
-                    // quorum-derived carrier, so a HighQC at or above the
-                    // view moves it.
-                    if self.adopt_qc_by(&tc.high_qc, super::adoption::QcCarrier::AboveView)?
+                    // still raise the lock. AM48 1.3: a stale TC (VAT <= V)
+                    // moves no view by itself; its HighQC is a 1.2 source
+                    // judged by the TC's own view (the TC's signature does
+                    // not cover the HighQC): in place at or below the view,
+                    // the view after it above. The reply moves the node only
+                    // by a fresh TC or a QC above the view.
+                    if self.adopt_qc_by(&tc.high_qc, super::adoption::QcCarrier::AtOrBelowView)?
                         == super::adoption::QcAdoption::Entered
                     {
                         return Ok(CertAdoption::Entered);

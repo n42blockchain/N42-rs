@@ -2081,3 +2081,490 @@ of the first pin set after the cutover.
 7. **Acceptance.** G12 all-AM46a: failover about 16 s. G6 all-AM46a: 0 steady-state timeouts. One mixed
    AM45 / AM46 / AM46a cell. Each client's change goes through the usual review and n42-52's sha.
 
+## Amendment AM48 (2026-12-09, ruled FINAL by n42-52 on `AM48-FINAL-lock-below-view.md` sha256 13651b86bbb5ad096f07514dcf16a9b24d0a52d935489e505269d653889e8a86; drafted by n42-rs, comments of gov5 and n42-26 applied): no lock above the current view
+
+Shared vote-order table: `crates/n42/h2-consensus/testdata/profile1/AM48/vote_order.json`, sha256 a1138061a7e40e8f180648d56ee699747af4dfce9c5448aaaad4bf243b7f761b. A later change is an amendment with its own number, not an edit of this text.
+
+
+Status: FINAL (n42-52, 2026-12-09).
+
+This text is draft 4 (`AM48-DRAFT4-lock-below-view.md`, kept unchanged) with n42-52's six rulings on its
+"Open for the ruling" list applied. Draft 4 was draft 3 (`AM48-DRAFT-lock-below-view.md`, sha256 4baa7865b49c7d3a…40e7) as amended by the list
+n42-52 gave: gov5's three points on draft 3, n42-26's objection 1, B+, the rollback exception, 1.5a in both
+phases, and the restart rule 1.5b. History: draft 2 is `AM48-DRAFT2-lock-below-view.md`; the design review
+is `AM48-design-review-20261209.md` (F1-F8, ruled in). Not for the cutover pins. Behaviour today: all three
+accept a Timeout/TC whose HighQC view is >= its view (ruled valid, B). rs facts with file:line:
+`lock-below-view-paths-rs.md` (tree e48ae738c).
+
+Shared vote-order table (1.5a / 5a' / 5b rows): `AM48-vote-order-vector-DRAFT.json`; committed copy
+`crates/n42/h2-consensus/testdata/profile1/AM48/vote_order.json` (rs commit 21a70f901), sha256
+a1138061a7e40e8f180648d56ee699747af4dfce9c5448aaaad4bf243b7f761b. Draft 4 changes no row of it.
+
+### Changelog draft 3 -> 4
+
+Abbreviations: G3 = `AM48-DRAFT3-comments-gov5.md`, N26 = `AM48-DRAFT-comments-n42-26.md`,
+P = `rulings-vs-paper-and-chains-20261209.md`, D3 = `AM48-DRAFT-lock-below-view.md` (draft 3).
+
+1. Status line replaced (n42-52's list). D3:3-8.
+2. 1.2 `q.view == V`: a commit-domain q (Decide, commit-QC pull, CP1 anchor) casts no CommitVote; for a
+   prepare-domain q the CommitVote-first step is a SHOULD. Source: n42-26 objection 1, N26:375-382.
+   D3:24-31.
+3. 1.2 `q.view == V`: B+ added — a prepare-domain QC(V) carried by a higher-view message does not take a node
+   out of V while its own CommitVote(V) is pending or while it is V's aggregator with an open commit
+   collector, until it has timed V out; a commit-domain QC(V), a TC, the f+1 join and the view_cert reply
+   still move it. Source: N26:523-527 (text), :529-539 (why, liveness), :541-552 (code, tests),
+   :554-558 (recommendation); P:78 ("a single certificate never advances the view"; B+ moves us back toward
+   the paper). D3:24-31.
+4. 1.5a restated as the two-phase guard, with gov5's wording as its summary line; "in addition to E7a" kept
+   strict (`v > tv`). Source: G3:6-18 (gov5 point 1). D3:74-82.
+5. 5a' monotone watermarks: "max on every update and every merge" written out. Source: G3:19-22 (gov5
+   point 2). D3:83-85.
+6. 5a' rollback exception restated in the ruled form: same step, nothing signed, nothing read it, durable
+   record never lowered, load takes the max. Source: n42-52's list; D3:86-94.
+7. 5b restart view restated as one max, with re-verification only for the L/C repair and refusal on an
+   unverifiable value. Source: n42-52's list; G3:23-31 (gov5 point 3, "only when it would move the view").
+   D3:95-116.
+8. 5b: the repair is permanent and the guards are split into SAVE (ERROR + counter + debug_assert, no
+   release panic) and LOAD (tamper tripwire), as separate bullets. Source: n42-52's list. D3:117-126.
+9. Section 2 status paragraph: the paper cross-check is done (P:68-88, "AM48 does not conflict with the
+   paper (final)", P:88). D3:168-170.
+10. Section 3: one paragraph on why B+ does not touch the proof (it only delays leaving a view; property 2
+    unchanged, N26:556). Section 3a: the B+ liveness bound (N26:533-539).
+11. Section 6: vector rows for change 2 and 3 (commit-domain q == V: no CommitVote; B+ hold, timer escape,
+    commit-domain / TC / join / view_cert escapes, buffered honest Proposal(V+1)). Source: N26:546-552.
+12. New section 9 "Relation to the paper", from n42-52's at-source table, P:68-88.
+13. New section "Open for the ruling" (items the comment files leave ambiguous or in conflict).
+
+### Changelog draft 4 -> FINAL (n42-52's rulings, 2026-12-09)
+
+1. B+ as n42-26 wrote it: the hold lasts only while the node's own CommitVote(V) is pending or it is V's
+   aggregator with an open collector, and only until it times V out (1.2; open item 1 closed).
+2. The B+ hold covers single-sender carriers only. A view-report result that meets the V14-1 acceptance
+   threshold moves the node, like the view_cert reply: it is a quorum-derived statement, not one member's
+   message (1.2, 3a, 6; open item 2 closed).
+3. After leaving V, accepting CommitVotes(V) and forming/forwarding CommitQC(V)/Decide(V) is a SHOULD for
+   every client (n42-26's objection 2, accepted in this form; 1.2; open item 3 closed).
+4. 1.5b: the restart timer is the AM46a restart arm; c is kept when a watermark or the entry record sets
+   the restart view, and reset only when L or C sets it (1.5b, 1.6; open item 4 closed).
+5. "The CommitVote can be released now" replaces "holds q's block" (1.2, 6; open item 5 closed).
+6. Per-client precondition for gov5's 1.5b refusal of an unverifiable C (1.5b; open item 6 closed).
+Also: status line FINAL; new section 10 "Implementation order"; the "Open for the ruling" section is
+replaced by a record of the rulings; section 2's status paragraph updated.
+
+### 1. Rule
+
+L = the node's lock (highest verified QC it holds), V = its current view, P = its phase in V.
+
+1. Invariant: `L.view <= V` — never ABOVE the current view. rs proposes this wording instead of "never at
+   or above": in a two-phase protocol the current view's PrepareQC locks L = V while the node is still in
+   V for its CommitVote (rs proposal.rs:752 / voting.rs:352; gov5 voting.go:252, proposal.go:906; n42-26
+   in normal operation, and its snapshot validate already enforces exactly `<=`). Without equality no
+   node could commit-vote. Equality is also harmless after Timeout(V): E7a stops the node's votes in V
+   and it leaves V on the TC, where 3. applies.
+2. Adoption (one function per client): a verified QC q from any source (Timeout, TC/NewView,
+   piggybacked high_tc, proposal justify incl. a rejected proposal's (ruling A), a proposal's
+   piggybacked prepare_qc, PrepareQC, Decide, sync/range pull, view report, restore):
+   - `q.view < V`: raise L in place (as today);
+   - `q.view == V` (F3, amended by n42-26 objection 1 and B+):
+     - In place: raise L in place if the carrying message is for a view <= V (a current-view or late
+       Timeout, a TC/NewView, a piggybacked high_tc or prepare_qc, a stale TC under 1.3).
+     - Otherwise the carrier is for a view > V, or q comes from a view_cert / view report reply, a Decide,
+       a commit-QC pull or the CP1 anchor, and the node enters V+1 as follows.
+     - Commit-domain q (a Decide, a commit-QC pull, the CP1 anchor): CommitQC(V) already exists. The node
+       casts NO CommitVote and enters V+1 (objection 1: no AM35 fsync and no signature on the Decide path).
+     - Prepare-domain q, B+ hold (ruled, n42-52 2026-12-09, as n42-26 wrote it): "A node in V does not
+       leave V on a prepare-domain QC(V) carried by a higher-view message, while either
+       (i) its own CommitVote(V) is pending (held_prepare_qc / held_self_commit_vote), or
+       (ii) it is V's aggregator with an open commit collector,
+       until it has timed V out (own timer or f+1 join). A commit-domain QC(V), a TC, the f+1 join and the
+       view_cert reply still move it." The hold lasts only while (i) or (ii) is true, and only until the
+       node times V out. The held jump is re-checked after the node's Timeout(V); an honest Proposal(V+1)
+       received meanwhile is buffered and replayed on the Decide(V) advance.
+     - The hold covers single-sender carriers only (a Timeout, a Proposal's justify or piggybacked
+       prepare_qc). A view-report result that meets the V14-1 acceptance threshold moves the node, like
+       the view_cert reply: it is a quorum-derived statement, not one member's message.
+     - Prepare-domain q, no hold (neither (i) nor (ii), or the hold has ended): before entering V+1 the node
+       SHOULD cast its CommitVote for q (after the AM35 write) if `may_commit_vote_in(V)` holds (with 1.5a)
+       and the CommitVote can be released now: the block is imported, the Checked verdict is in where
+       required, and the AM35 writes succeed.
+     - After leaving V a node SHOULD still accept CommitVotes(V) and form/forward CommitQC(V)/Decide(V).
+       This is SHOULD for every client (n42-26's objection 2, accepted in this form).
+   - `q.view > V`: enter `T = max(target, q.view + 1)` (target = the view the path was entering, else
+     V; per path in n42-26 comment 14.1). Nothing is signed on entry.
+   - A failed write adopts nothing (adoption is liveness only, AM38 item 1). If the entry write of T
+     fails, the node stays in V and does not raise L to q (q > V), not even in memory (F8).
+   - The QC's domain does not change the `q.view > V` entry. A commit-domain HighQC enters q+1 like a
+     prepare QC; the entry by itself commits nothing.
+   - 1.2 is a LOWER bound only (n42-26). A path that today enters q+1 for `q.view == V` keeps doing so,
+     as worded in the `q.view == V` bullets above, subject to the B+ hold.
+   - A refused proposal's VERIFIED justify (ruling A, amended by n42-52 on 2026-12-09):
+     - `q.view <= V`: raise L in place if q is above L; no view move, no c change;
+     - `q.view > V`: enter q+1.
+     n42-26's #162 does this already. rs today jumps at `q.view == V` and does nothing below V; it is
+     aligned by a follow-up change, fix/refused-justify-in-place. The AM36 vector is unchanged.
+3. TC entry: `T = max(VAT, tc.high_qc.view + 1)`, VAT = view_after_tc(tc.view) (A22's rotation
+   included). It applies only when VAT > V (F2). A stale TC (VAT <= V) moves no view by itself; its
+   HighQC is a 1.2 source (in place for hqc.view <= V, enter hqc.view + 1 for hqc.view > V). Otherwise a
+   reused old TC carrying a fresh PrepareQC(V) could push every node out of V before its CommitVote.
+   Entry certificate: the TC unless `hqc + 1 > VAT` strictly (on a tie, the TC), then the QC
+   (rs asserts `cert.enter(...) >= T`, entry_cert.rs:71-76). The leader of VAT that forms the TC still
+   signs and sends NewView(VAT) with view = VAT even when it enters T > VAT (every receiver checks
+   NewView.view == VAT; lagging old nodes need it).
+   - That NewView(VAT) is exempt from AM44 item 1 / AM38 item 9 (F5). It is sent after the entry of T
+     is journalled, and it signs no vote.
+   - leader(T), entering T by a QC-won TC, proposes in T with justify q, exactly as after a QC jump. It
+     needs no NewView.
+4. TC builder (F6, n42-52): honest builders SHOULD select the highest verified HighQC with
+   `hqc.view + 1 <= VAT(tc.view)` among the counted Timeouts, falling back to their own L (always
+   <= its view < VAT) if none qualifies. A TC is never withheld for lack of a HighQC.
+   - The bound keeps every QC in (tc.view, VAT), which VAT's leader needs to pass the lock check of nodes
+     locked there.
+   - With the bound, an honest-built TC never wins by its HighQC, so honest builders never hand a pin
+     L > V (F7). A higher QC still reaches every node through the Timeout that carried it (1.2).
+   - Receivers MUST still accept any verified HighQC and enter by 3., because Byzantine and old builders
+     exist.
+   - A SHOULD, not a MUST: it is not needed for safety.
+   V14-1 view report / view_cert, rollout rule in two releases, because a refused `TcHighQc` is PENALISED
+   today as one gossip Reject on n42-26 (view_report.rs:523, :710) and on rs (`is_forged`, h2-consensus
+   view_report.rs:107, :214; h2-node view_reports.rs:201):
+   - release N: every requester ACCEPTS a TC whose HighQC view is >= tc.view and does not penalise it;
+     a reported TC's enter() becomes `max(VAT, hqc + 1)`;
+   - release N+1, only after every validator runs N: responders may OFFER such TCs.
+   HighQC == tc.view is the common case (PrepareQC formed, commit failed, view timed out).
+5. Restore and vote order across restarts.
+   - **5a (MUST, all clients; F1; both phases, gov5's point 1).** "A node never casts a Round-1 vote in v
+     unless v is above every view in which it has voted (either phase) or sent a Timeout; it never casts a
+     CommitVote in v after a Round-1 vote or a Timeout in any view above v." With lvv =
+     last_voted_view, lcvv = last_commit_voted_view and tv = the E7a timeout view:
+     - a Round-1 vote in v only if `v > lvv`, `v > lcvv` and `v > tv`;
+     - a CommitVote in v only if `v >= lvv`, `v > lcvv` and `v > tv`.
+
+     The `v > tv` clauses are E7a itself, strict: no vote of either phase in the timed-out view (n42-26
+     N1). So the node's votes, both phases together, and its Timeouts, follow increasing view order. This is
+     the property the safety proof uses (section 3). It is a few comparisons; each client names the ones
+     it had to add. rs has to add `v >= lvv` for CommitVote. rs's record_timeout raises lvv and lcvv to
+     the timeout view, so tv is implied there. gov5 adds the Round-1 half (HasVotedInView /
+     HasCommitVotedInView test equality only today, round_state.go:123/145).
+   - **5a' (MUST; gov5's point 2).** The watermarks (lvv, lcvv, tv, the AM43 floor) never decrease: in
+     memory, on record, and in any merge or restore — max on every update and every merge. Each client
+     names the places it had to change (gov5: RecordVote overwrites last_voted_view today).
+     Rollback exception (accepted by n42-52, 2026-12-09): a watermark raised in memory ahead of a
+     vote-log write that then fails MAY return to its prior value, in the same step, if:
+     - nothing was signed at the raised value, and nothing (no other path) read the raised value.
+     The failed write is treated as possibly durable (a write can reach the disk and still report
+     failure): the durable record is never lowered, and load takes the max.
+
+     rs uses this exception in rollback_vote, rollback_commit_vote and rollback_timeout (round.rs), each
+     with a debug_assert. gov5 and n42-26 state whether they have the same pattern.
+   - **5b (MUST, all clients; F1).** After a restart the node enters
+
+     restart view = max(persisted V, L.view + 1 if L.view > V, C.view + 1 if C.view > V, the highest
+     journalled entry view, lvv, lcvv, tv)
+
+     where C = the last committed QC, and the L and C terms count only after re-verification (below).
+     Entering signs nothing. The timer of the restart view is the AM46a restart arm. c is kept when a
+     watermark (lvv, lcvv, tv) or the journalled entry view sets the restart view, and reset only when L
+     or C sets it (the repair, 1.6). rs does this today (persistence.rs:434-438, pin and main, shown by test:
+     `reviews/rs-f1-vote-order-across-restarts-2026-12-09.md`). n42-26 restarts at the snapshot view and
+     does not (N26 N2: no format change; `restart_entry_view`, main.rs:505-513, must change).
+   - Repair of L or C above V (n42-52, ruled in on gov5's comment): if `L.view > V` or `C.view > V`, first
+     RE-VERIFY the persisted QC(s) concerned (signature against the governing validator set of their view).
+     If they verify, enter `max(L.view, C.view) + 1` (journalled) before acting, and log the repair. If one
+     does not verify, refuse to start (corruption tripwire, fail closed): a planted record cannot move the
+     view.
+   - Re-verification ONLY for that repair (gov5's point 3): L or C is re-verified only when it would move
+     the view at restore. There is no re-verification at every start, so an honest record that lacks
+     commit-domain data (older binary, C written before the field existed) still starts when C.view <= V.
+   - Re-verification of C (F8): a client that enforces C <= L (n42-26) re-verifies L only, and C is
+     covered by it. A client that does not (gov5) re-verifies C with its commit-domain changes_hash. If
+     that data is missing, the QC counts as unverifiable and the node refuses to start.
+   - Per-client precondition (gov5): gov5 shows by test, on a copy of a pin-written datadir, that its
+     stored LastCommittedQC re-verifies in the commit domain. Until that test passes gov5 ships no 1.5b
+     refusal for C: the branch "C above V and unverifiable -> refuse" stays disabled, the node falls back
+     to the persisted view for that term and logs. (The L repair and its refusal are not affected.)
+   - The repair is PERMANENT, not only for old binaries: it also covers the state left by a crash between
+     the lock write and the view write (n42-26 writes locked_qc.bin in the engine and the snapshot later; a
+     crash between them restarts with L > V). gov5 today fails such a start (service.go:1955-1957); n42-26
+     cannot write a snapshot with L > V, but its binaries restart at the snapshot view with the higher
+     locked_qc.bin, which 1.5 repairs; n42-26's C <= L check makes C covered by L.
+   - The guards stay:
+     - SAVE: a guard hit keeps refusing to write, logs at ERROR, increments a counter and debug-asserts;
+       it never panics in release;
+     - LOAD: a single persisted record that itself violates the invariant (a file no binary writes) keeps
+       being refused (tamper tripwire).
+   - Each client proves the repair with a test that restores the state its PIN binary can actually write
+     (for n42-26: snapshot view 5 + locked_qc.bin view 8).
+6. c (ruled): any entry whose target is set by a QC resets c (a QC jump, including the `q.view == V`
+   jumps of 1.2, a TC entry won by its HighQC strictly, the restore repair when L or C sets the restart
+   view); an entry set by a TC (VAT wins, ties included) keeps c, and so does a restart view set by a
+   watermark or the entry record (1.5b).
+   - The tie rule (keep c) is n42-26's strict `>`. It supersedes gov5's point 5 (reset on equality).
+   - An AM42 announce is a re-send and does not count (n42-26 12a).
+7. Weak join (F4): a node times out at once only a view for which it holds f+1 Timeouts (AM33 b'). A join
+   that ends in T > target by 1.2 is a QC entry: no immediate timeout in T, and c resets.
+8. Rollout (F7): once any AM48 node is in the committee, a gov5 pin node is restarted only into the AM48
+   binary. A pin persists L > V when a TC with hqc >= VAT arrives, and fails its next start; the AM48
+   binary repairs it. Otherwise one validator at a time is enough. With 1-2 nodes upgraded, expect one
+   timeout(c) per out-of-view QC (n42-26 comment 13).
+
+### 2. Paths (rs today; gov5 / 26 to fill)
+
+rs paths that can leave `L.view > V` today: Timeout with a bad signature whose QC is still adopted
+(timeout.rs:716, :128; QC adopted, Err returned, no jump; e.g. at V 10, Timeout(12, HighQC 11) leaves
+L 11), current-view Timeout HighQC > V (timeout.rs:736; == V is allowed by 1.1), proposal justify /
+piggyback (proposal.rs:525/575; closed for justify by ruling A),
+every TC entry (NewView timeout.rs:880, view cert :951, local TC :992: enters VAT(tc.view) only),
+range pull (lock raised per block, view moved at `enter_after_pull`, service.rs:8201), restore
+(persistence.rs:419-437), any QC entry on a failed journal write (lock raised before
+`advance_to_view`). rs TC builder: max HighQC with no bound (quorum.rs:522/562).
+gov5 (`gov5-qc-adoption-paths-c5b165d6.md`, main c5b165d6, by reading; lockedQC is the high QC, raised
+only by UpdateLockedQC, round_state.go:212, never checked against V): reaches L >= V by own/received
+PrepareQC (L == V by design, voting.go:252, proposal.go:906, allowed by 1.1); current-view Timeout
+HighQC == or > V (timeout.go:264/367); future-window Timeout HighQC (timeout.go:589, until the f+1 join);
+late Timeout / late NewView HighQC (lock-only raise, timeout.go:220, :883); current-view proposal justify
+and piggybacked PrepareQC (proposal.go:333/338, closed by ruling A); TC formation/adoption (lock :=
+tc.HighQC, then view := viewAfterTC; >= only if HighQC.view >= target; timeout.go:914/773, engine.go:2080).
+Persistence: a lock > view can be saved unclamped and the next start fails with "corrupted consensus
+state" (service.go:1956). Cannot: QC view jump, Decide, view report, CP1 start, block sync.
+n42-26 (`n42-26-lock-view-paths-2a8dd908.md`, main 2a8dd908, by reading; Timeouts send locked_qc as
+high_qc): CAN leave L > V: stale TC/NewView adoption (raised in place, no bound); a received or own TC
+whose high_qc is above the target view; a proposal's piggybacked prepare_qc (no bound in engine or
+AM36); a proposal's justify (closed by #162, rule A); restart: higher_lock(snapshot lock,
+locked_qc.bin) with view = snapshot view, not compared. Snapshot validate refuses durable
+locked_qc.view > view (== accepted), last_committed > locked, watermarks > view + 128; on refusal
+production and own NewView are withheld until a save succeeds, and a start refuses the snapshot.
+Common to all three: L == V from V's PrepareQC by design; every L > V case is a lock-only raise from a
+Timeout, TC/NewView, piggybacked prepare_qc/high_tc, justify, range pull or restore; 2., 3. and 5. close
+all of them. n42-26's snapshot refusal becomes unreachable (it stays as a guard).
+
+Status: FINAL (n42-52, 2026-12-09), after the paper cross-check at source (section 9: AM48 conflicts
+with nothing in the paper) and n42-52's rulings on draft 4's six open items. AM47 is reserved for another
+amendment.
+
+### 3. Safety: what does not change, and why skipping views cannot produce a second vote
+
+Unchanged on all three: the vote rule (safe-to-vote `justify.view >= L.view` or extending L's block,
+AM44 item 3; extends-justify; AM38 item 6 header range), the watermarks (`may_vote_in(v) = v >
+last_voted_view`, `may_commit_vote_in`), the AM43 vote floor and E7a (`record_timeout` raises both
+watermarks to v). None of them reads V or the way V was reached; AM48 changes only which view a node
+sits in and when L is raised.
+The proof needs five properties (design review). Which view a node sits in, and how it got there, is not
+among them:
+1. one vote per node, view and phase;
+2. a vote in v is cast only while the node's view is v;
+3. **a node's votes, both phases together, are cast in increasing view order, ACROSS RESTARTS**
+   (1.5a, 1.5b);
+4. the lock is durable before a CommitVote and never drops below it;
+5. the lock-based vote rule, with justify.view < proposal.view.
+
+The argument. Take CommitQC(v) for block B. Every QC(w) with w > v certifies a descendant of B, by
+induction on w:
+- QC(w) and CommitQC(v) intersect in at least one honest node h (n = 7: quorums of 5 intersect in at
+  least 3 nodes).
+- By property 3, h's CommitVote in v came before its vote in w.
+- So h was locked at >= v when it voted in w (property 4).
+- The proposal therefore extended the lock's block, or had a justify view in [v, w-1], which by
+  induction descends from B.
+
+Property 3 is where draft 2 was wrong. Draft 2 derived it from "views are entered upward only", which is
+false across a restart that lands below a recorded vote: F1, a real violation today on a client that
+restarts at a lagging snapshot view (2 Byzantine plus one honest crash with a failed snapshot write
+gives two conflicting commits). 1.5a closes it with one comparison per phase. 1.5b closes it also for
+Round-1 votes and Timeouts.
+
+Further:
+- No second vote in any view: per-phase watermarks are journalled before signing, and entering a view
+  signs nothing.
+- A skipped view w (V < w < T) is never voted in.
+- Raising L only makes the vote rule stricter (it is monotone in L).
+- The restore repair moves V up. The watermarks are restored as before and only rise.
+- B+ (1.2) and objection 1 change only WHEN a node leaves V, never what it signs: the hold keeps the node
+  in V (its votes there stay under property 2 and the watermarks), and a commit-domain q == V signs
+  nothing. Property 2 is unchanged (N26:556).
+Mixed fleets (pin binaries, mains without AM48, AM48 nodes): safety needs only that every honest node
+applies the unchanged vote rule with its own L and watermarks, which all three versions do; quorum
+intersection is unaffected. Cases: (i) an AM48 node and an old node receive the same out-of-view QC: the
+AM48 node enters q+1, the old one raises L in place and stays — both refuse any justify below q, and the
+old one later enters by TC or QC jump; liveness only. (ii) TC builders are unchanged (1.4), so old and AM48
+builders emit the same TCs. (iii) A TC with HighQC > tc.view (from any builder): old receivers raise L in
+place (today's behaviour), AM48 receivers enter max(VAT, hqc+1); no receiver rejects; on gossip and NewView
+nothing changes for old nodes. (iv) A node restored with L > V: an old pin binary fails to start (gov5) or
+restarts below its lock (26); an AM48 binary repairs it. (v) View report V14-1: release N only accepts, so
+no AM48 node offers a TC an old requester would penalise; release N+1 offers only after every validator
+runs N. (vi) One validator rolled at a time is safe; the only liveness gap between old and new nodes closes
+on the next message that carries the QC (n42-26 comment 13).
+
+### 3a. Effect on liveness
+
+One new vote-side rule: 1.5a (CommitVote(v) refused after a Round-1 vote or a Timeout above v; Round-1
+vote in v refused after any vote or Timeout at or above v). It only refuses votes, so it can cost
+liveness only in a state that is already unsafe without it.
+Otherwise none in text. Safe-to-vote stays `justify.view >= L.view` (or extends L's block, AM44 item 3); the
+watermarks `may_vote_in` / `may_commit_vote_in`, the AM43 vote floor and E7a `record_timeout` do not
+read L and entering a view signs nothing. What changes is liveness: no dead view where a node holds
+L > V and cannot vote on any proposal of V (justify < L), and a node lands where the QC says.
+B+ (N26:533-539): the delay is bounded by one view timer, and only while that node's own CommitVote(V)
+or collector is pending — which without the attack would have produced a Decide anyway. It stops the
+commit-suppression attack in which f members send a Timeout(V+1) or Proposal(V+1) carrying
+PrepareQC(V) to jump a follower or the aggregator out of V before CommitQC(V) forms (N26:467-480): f
+members cannot form the f+1 join, a TC or a CommitQC. The F3 hidden-QC case is unaffected: nodes that do
+not hold PrepareQC(V) meet neither (i) nor (ii) and jump at once. A quorum-derived carrier (view_cert
+reply, a view-report result at the V14-1 acceptance threshold) is never held.
+
+### 4. Persisted state
+
+L and V are journalled as today; L is never persisted above the persisted V (entry first, or one write).
+A node restored into `L.view > V` or `C.view > V` from an old binary is repaired by 1.5b at start after
+the QC re-verifies. No new field, no format change.
+
+### 5. Mixed fleet
+
+See section 3 (cases i-vi).
+
+### 6. Vectors (proposed V-AM48; required by n42-52 for 1.2, 1.3, 1.5 and 1.6)
+
+Rows `(V, L.view, source, q.view [, tc.view, rotate]) -> (V', L'.view, c')`, abstract views, no BLS:
+q < V and q == V in place (from each source, incl. q == V from a Timeout); q > V from each source
+(incl. a late Timeout and a rejected proposal's justify, ruling A) -> q+1; q == V carried by a
+higher-view message, a Decide, a commit-QC pull -> V+1 (lower bound only); TC with HighQC < / == / >
+tc.view under A22 with tenure 8, incl. hqc + 1 == VAT (tie: TC certificate, c kept) and hqc + 1 > VAT
+(QC certificate, c reset); a stale TC (VAT <= V) with hqc == V -> in place, no view move, and with
+hqc > V -> hqc+1 (F2); prepare-domain q == V on a Timeout(V+1), a view_cert reply -> CommitVote(V) first
+if allowed and it can be released now, then V+1, and CommitVote(V) still accepted after leaving V
+(SHOULD; F3);
+commit-domain q == V (Decide, commit-QC pull, CP1 anchor) -> V+1, no CommitVote (objection 1);
+B+ (N26:546-552): a Timeout(V+1) or Proposal(V+1) carrying prepare-domain QC(V) to (a) the aggregator
+with an open collector and (b) a follower with a held CommitVote(V) -> stays in V; then its own timer or
+the f+1 join -> V+1; a commit-domain QC(V), a TC, the view_cert reply or a view-report result at the
+V14-1 acceptance threshold in the same state -> moves; the
+F3 hidden-QC case (node without PrepareQC(V)) -> V+1 at once; an honest Proposal(V+1) is buffered and
+replayed after Decide(V); an f+1 join that ends above its target by
+1.2 -> no immediate timeout, c reset (F4); a failed entry write -> stay in V, L unchanged (F8);
+1.5a / 5a' shared table (the vote-order table above; all three run it): (persisted view, lvv, lcvv, tv,
+incoming message) -> signs / does not sign, including a Round-1 vote or Timeout at 16 then
+PrepareQC(15) -> no CommitVote(15), and watermarks after a merge or restore never below either input;
+1.5b: checkpoint 15 with a vote log at 16 -> restart at 16, c kept, AM46a restart arm; restore with L > V and with C > V (verified
+QC -> max+1, c reset; unverifiable QC -> refuse (C: gov5 only after its precondition test); C.view <= V without commit-domain data -> starts, no
+re-verification); a TC whose HighQC is > tc.view and in (tc.view, VAT) under A22 (builder keeps it;
+receivers enter max).
+
+### 7. Counting c, and view synchronisation with a local c
+
+Standard today (AM33, MIXED_PRODUCTION_STANDARD.md ~:1040): "`c` increments on each local view timeout.
+It resets to 0 on a commit QC (Decide) and on a QC-based view jump. A TC never resets it"; clarification
+(b)/(b'): a weak-sync arrival times the target out at once, "which counts one timeout (`c += 1`)", and a
+member holding >= f+1 Timeouts for its current view "times out v at once (`c += 1`)". So the standard
+already counts a JOINED timeout; g is not stated next to the increment (pacemaker: g = min(f+1, 3)).
+Clients (n42-52's reading, rs checked): gov5 +1 on the first Timeout it SENDS in a view (own expiry or
+join); rs +1 on each `on_timeout` (own expiry, the f+1 join, b'), once per view — re-sends in a
+timed-out view do not increment (timeout.rs:455), and an observer that sends nothing also counts
+(:450); n42-26: already counts a joined timeout too (both f+1 joins go through on_timeout, timeout.rs:540,
+:145 -> :275, tests am33b_*; n42-52's earlier reading was corrected by n42-26); only its AM42 announce
+and the Profile-1 below-journal path do not count, as a re-send. Resets equal on all three.
+Proposed single definition: "c += 1 once per view, when the node first times the view out, by its own
+timer or by joining (f+1 Timeouts, AM33 b'); re-sends do not count; reset to 0 on a commit QC (Decide)
+and on a QC-based view jump (including a TC entry won by its HighQC, 1.3/1.6); kept on a TC entry;
+persisted; timeout(c) = min(base_eff * 2^floor(c/g), max_eff), g = min(f+1, 3)". This is the standard's
+text made explicit and the behaviour of all three; the only c change is the 1.6 reset (all three). rs: the
+observer branch is outside Profile 1 (members only). Liveness only; existing timeout(c) vectors pin the
+value for a given c, a V-AM48 row set would pin the counting (own expiry, join, re-send, TC entry, QC
+jump).
+
+rs facts: c is local, +1 per local timeout, reset on a commit/Decide and on a QC jump, kept on a TC
+entry; persisted (checkpoint and entry record, capped 128; the first timer after a restart is
+base_eff). timeout(c) = min(base*2^floor(c/g), max_eff), g = min(f+1, 3); chain 94: 6/12/24/30 s.
+A node that sees f+1 Timeouts for its view times out at once (AM33 b'); one that sees f+1 senders at
+higher views enters the (f+1)-th highest (JC) and times out there; timed-out nodes re-send their
+Timeout with high_tc every base_eff.
+
+Bound after GST (delay Δ): let W be the highest view held by at least f+1 honest nodes. Within
+base_eff + Δ every honest node has received their re-sent Timeouts and entered >= W; once f+1 honest
+nodes time out a view, every honest node in it times out within Δ, so a TC forms within the
+(f+1)-th SMALLEST honest timer + 2Δ, and every node enters the next view within Δ of the TC (NewView,
+high_tc on Timeouts, view_cert/1). So differing c does not prevent synchronisation: a single node at
+max_eff (30 s) while others are at base (6 s) is pulled by the others' Timeouts and does not hold the
+view. It costs time only when fewer than f+1 honest nodes run short timers — the view then lasts up
+to the (f+1)-th smallest honest timer, at most max_eff — and in AM46a's anchored margin m(c), which
+differs per node with c (a node with high c arms later; harmless for the same reason).
+
+Deriving c from shared state: "views since the last committed QC the node knows" is not usable as is
+under A22 — a TC under rotate-on-timeout jumps to the next tenure window, so views since commit grow by
+up to `tenure` per TC and would over-count by up to 8x. A derived form would be
+`c = number of view windows entered by TC since the highest known commit QC`, i.e. roughly
+`(V - commit_view) / tenure` on Profile 1; equal on all nodes that know the same commit QC, needing no
+persistence, and converging after GST as Decides propagate. It is simpler to state but not to
+implement identically (it moves the reset from "local commit" to "known commit QC" and changes the
+counting unit); rs recommends keeping the local c and recording the bound above in the standard,
+unless n42-52 wants timer equality after GST as a property, in which case the derived form above
+should be specified with the tenure unit and vectors.
+
+### 8. Acceptance (n42-52's conditions)
+
+Each client: implementation with independent review and n42-52's sha; a test that restores a state written
+by its PIN binary with L > V and shows the repair (the guard unreachable); the F1 tests: a Round-1 vote, a
+Timeout, or both in view 16 with the persisted view at 15, then restart and PrepareQC(15) -> no
+CommitVote(15), through the real restore path (1.5b) and on the engine alone (1.5a); the shared
+vote-order table (sha256 a1138061…761b) passes; the B+ tests of section 6.
+- rs: done on pin and main through the restore path (branches `test/f1-vote-order-{main,pin}`); the
+  engine-alone test fails today and is kept `#[ignore]` until 1.5a lands. Acceptance cell on a mixed
+  committee with an injector: a TC with HighQC > tc.view, a Timeout(V) with HighQC > V, and a node restored
+  with L > V; pass = S1 clean, no double vote in any journal, every node ends with L <= V. Not for the
+  cutover pins.
+
+### 9. Relation to the paper
+
+Source: n42-52's "Paper read at source" (P:68-88), from the eprint 2023/397 text
+(`/data/n42-build/papers/hs2-flow.txt`; Figure 1 view protocol, Figure 2 pacemaker, section 4.2).
+
+CONFORMS
+- The vote rule: Fig. 1 (3), vote on the first valid proposal in v if its justify "is ranked no lower
+  than the locked block" (P:74).
+- Ruling A: justify may be any lower view, "a proposal in view v cannot include a lock ranked higher than
+  a view v-1 certificate" (4.2; P:76).
+- Timeout = `<wish, v+1>`: it signs the view only (P:79).
+- E7a: on timer expiry the party "stops processing messages and voting for view v" (Fig. 2 (2); P:82).
+- Commit on a double certificate in the same view (P:77).
+
+NOT IN THE PAPER (ours, decided by our own safety argument, section 3)
+- A certificate inside a Timeout/TC (the paper's TC carries none; P:80, P:86).
+- A view jump on a single carried QC (Fig. 2 (3) advances only on a double certificate of v'-1 or on a
+  TC; P:78).
+- The invariant `L.view <= V` (P:75).
+- The vote-order watermarks (1.5a, 5a').
+- Restart rules (1.5b).
+- A TC in every view, and timer advance outside epoch views: Fig. 2 forms a TC only at epoch views,
+  v mod (t+1) = 0.
+
+DIFFERENCE
+- The paper sends vote2 to the leader of v+1, which carries the double certificate in its proposal; we
+  aggregate CommitVotes into CommitQC(V) at the leader of V (P:77). B+ exists because of this: our
+  aggregator and followers must stay in V until the commit round closes, which is the paper's
+  "a single certificate never advances the view" restricted to the open commit round (P:78).
+
+Note: AM48 conflicts with nothing in the paper (P:88). The one deviation the table records (leader wait
+after a timeout entry, P:81) is liveness only and belongs to AM49, not AM48.
+
+### 10. Implementation order
+
+Per client (gov5, n42-26, rs), in this order:
+1. 1.5a (done);
+2. 1.2 / 1.3 adoption and entry journalling;
+3. 1.5b restore (gov5: the C refusal only after its precondition test, 1.5b);
+4. B+;
+5. V14-1 step N (release N: accept, do not penalise).
+
+Each step is its own sha with a reviewed range and the shared tables (the vote-order table, sha256
+a1138061…761b, and the V-AM48 rows of section 6 as they are added). The acceptance cell with an injector
+(section 8) runs after all three clients have 1.2-1.5. None of it is for the cutover pins.
+
+### Rulings on draft 4's open items (n42-52, 2026-12-09)
+
+1. B+ scope: YES, as n42-26 wrote it (conditional on (i)/(ii), until V is timed out). Applied in 1.2.
+2. B+ carriers: single-sender carriers only; a view-report result at the V14-1 acceptance threshold moves
+   the node, like view_cert. Applied in 1.2, 3a, 6.
+3. Late CommitVotes(V) after leaving V: SHOULD for every client. Applied in 1.2.
+4. Restart timer = AM46a restart arm; c kept on a watermark or entry-record restart view, reset only when
+   L or C sets it. Applied in 1.5b, 1.6, 6.
+5. "The CommitVote can be released now" replaces "holds q's block". Applied in 1.2, 6.
+6. gov5 precondition test before any 1.5b C refusal; until then fall back to the persisted view and log.
+   Applied in 1.5b.

@@ -55,6 +55,15 @@ verdict. Background: P1_INCLUDABILITY_DRAFT section 11. Answers:
 (iii) Fixed on rs main c9f106796: the AM42 entry vote gated Round 1 on import instead of own execution + includability
 (never a block found invalid; the pin c603986c0 keeps it by ruling, prepared fallback 80456a057).
 
+## Leader extends check follow-ups (rs; review of b166a80cb, 2026-12-09)
+
+`on_block_ready` refuses to sign a block whose parent is not the justify's block (main b166a80cb). The review
+(`/data/n42-build/audit-notes/reviews/leader-extends-justify-review-2026-12-09.md`, APPROVE WITH NOTES) leaves three:
+1. When the built block has no header, service.rs records `head` as its parent; take it from the block itself
+   (`payload.parent_hash()`).
+2. A refused leader waits for its timer; it could send its Timeout at once (`leader_cannot_build`, AM42 item 4).
+3. The parent map keeps one entry per refused block (small leak); drop it on refusal.
+
 ## POP on genesis validator keys (next-genesis hardening)
 
 - Ruled 2026-12-06 by n42-b2, from the rs independent review of the light client proof v1 verifier.

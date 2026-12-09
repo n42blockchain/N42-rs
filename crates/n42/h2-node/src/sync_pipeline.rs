@@ -1113,7 +1113,7 @@ mod tests {
         let mut s = RangeScheduler::with_shape(1, 10, 2);
         let now = Instant::now();
         let asked = s.assign(1, &[(a, 100), (b, 100)], now);
-        let (first, second) = (asked[0].clone(), asked[1].clone());
+        let (first, second) = (asked[0], asked[1]);
         // The second range answers first: held.
         assert_eq!(s.on_reply(second.0, &second.1, chunks(10), now), ReplyOutcome::Buffered(10));
         assert!(s.pop_ready(1).is_none(), "block 1 has not arrived");
@@ -1130,8 +1130,8 @@ mod tests {
         let mut s = RangeScheduler::with_shape(1, 10, 2);
         let t0 = Instant::now();
         let asked = s.assign(1, &[(slow, 100), (fast, 100)], t0);
-        let slow_req = asked.iter().find(|(p, _)| *p == slow).expect("slow asked").1.clone();
-        let fast_req = asked.iter().find(|(p, _)| *p == fast).expect("fast asked").1.clone();
+        let slow_req = asked.iter().find(|(p, _)| *p == slow).expect("slow asked").1;
+        let fast_req = asked.iter().find(|(p, _)| *p == fast).expect("fast asked").1;
         assert_eq!(s.on_reply(fast, &fast_req, chunks(10), t0 + Duration::from_millis(100)), ReplyOutcome::Buffered(10));
         let missed = s.on_deadlines(t0 + UNKNOWN_DEADLINE + Duration::from_millis(1));
         assert_eq!(missed, vec![(slow, slow_req.start, 10)]);
@@ -1229,8 +1229,8 @@ mod tests {
         let mut s = RangeScheduler::with_shape(1, 10, 2);
         let now = Instant::now();
         let asked = s.assign(1, &[(forger, 100), (honest, 100)], now);
-        let forged = asked.iter().find(|(p, _)| *p == forger).expect("forger asked").1.clone();
-        let fair = asked.iter().find(|(p, _)| *p == honest).expect("honest asked").1.clone();
+        let forged = asked.iter().find(|(p, _)| *p == forger).expect("forger asked").1;
+        let fair = asked.iter().find(|(p, _)| *p == honest).expect("honest asked").1;
         assert_eq!(s.on_reply(forger, &forged, chunks(10), now), ReplyOutcome::Buffered(10));
         assert_eq!(s.on_reply(honest, &fair, chunks(10), now), ReplyOutcome::Buffered(10));
         // The forger's first range is screened; its block 4 fails.

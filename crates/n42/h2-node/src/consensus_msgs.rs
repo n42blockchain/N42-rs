@@ -168,8 +168,8 @@ impl Default for ConsensusMsgs {
 
 impl ConsensusMsgs {
     /// State whose backstop holds twice [`PER_PEER_KEYS`] for each of
-    /// `max_peers` peers: the transport's inbound cap plus the members it dials
-    /// ([`n42_h2_net::H2V4Transport::max_connected_peers`]).
+    /// `max_peers` peers: the transport's inbound plus its outbound
+    /// connection cap ([`n42_h2_net::H2V4Transport::max_connected_peers`]).
     pub fn with_peer_limit(max_peers: usize) -> Self {
         Self {
             // A 2x margin for churn, as gov5 sizes it: a departed peer's
@@ -711,7 +711,7 @@ mod tests {
 
     /// Fifth review pass, #6: the engine discarded the first gossip copy (a
     /// future view outside its buffer, or catching up). The delivered entry
-    /// lives base_eff / 2 only, so the next rpc re-send, one base_eff later,
+    /// lives `base_eff` / 2 only, so the next rpc re-send, one `base_eff` later,
     /// is handed to the engine again; a copy inside the window is not.
     #[test]
     fn a_re_send_after_a_discarded_gossip_copy_reaches_the_engine() {
@@ -732,6 +732,37 @@ mod tests {
         // The re-send, one base_eff later: handed to the engine.
         let judged = msgs.receive(PeerId::random(), &bytes, now + base_eff, ctx(identity, &engine), verifier(&engine));
         assert_eq!((judged.code, judged.envelope.is_some()), (RESULT_TAKEN, true), "the re-send reaches the engine");
+    }
+
+    /// F1 (coordinator, AM42 follow-ups): the rpc copy was handed to the
+    /// engine, which discarded it (a future view outside its buffer, or
+    /// catching up). A gossip copy inside the delivered set's TTL
+    /// (`base_eff / 2`) is still not handed over -- n42-rs's documented
+    /// local policy -- but the gossip copy that arrives once the TTL has
+    /// passed is handed to the engine.
+    #[test]
+    fn a_gossip_copy_after_the_ttl_reaches_the_engine_when_the_rpc_copy_was_discarded() {
+        let v = v13();
+        let identity = chain94(&v);
+        let engine = engine(identity);
+        let bytes = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let envelope = decode_envelope(&bytes, identity).expect("decode");
+        let ttl = rate_limit_window(engine.pacemaker().timeout_duration(0));
+        let now = Instant::now();
+        let mut msgs = ConsensusMsgs::default();
+        msgs.set_delivered_ttl(ttl);
+        // Over rpc first: handed to the engine (which then discards it).
+        let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
+        assert_eq!((judged.code, judged.envelope.is_some()), (RESULT_TAKEN, true), "the rpc copy reaches the engine");
+        // Gossip copies inside the TTL: suppressed, and they do not extend it.
+        assert!(msgs.gossip_timeout(identity.genesis_hash, &envelope, now + ttl / 2), "suppressed inside the TTL");
+        assert!(msgs.gossip_timeout(identity.genesis_hash, &envelope, now + ttl - Duration::from_millis(1)), "still inside");
+        assert_eq!(msgs.gossip_dropped, 2);
+        // At the TTL the gossip copy is handed to the engine.
+        assert!(!msgs.gossip_timeout(identity.genesis_hash, &envelope, now + ttl), "delivered after the TTL");
+        assert_eq!(msgs.gossip_dropped, 2);
+        // And that delivery starts a fresh TTL of its own.
+        assert!(msgs.gossip_timeout(identity.genesis_hash, &envelope, now + ttl + ttl / 2));
     }
 
     /// The reverse: a Timeout gossip delivered first, then the same bytes over
@@ -991,7 +1022,7 @@ mod tests {
         assert!(matches!(envelope_error_verdict(&err), GossipVerdict::Reject(_)));
     }
 
-    /// 4 x base_eff on chain 94.
+    /// 4 x `base_eff` on chain 94.
     const RETRY: Duration = Duration::from_secs(48);
 
     #[test]
@@ -1085,10 +1116,10 @@ mod tests {
         (envelope, bytes)
     }
 
-    /// Review #2: a Timeout with a bad signature but a valid HighQC. The rpc
+    /// Review #2: a Timeout with a bad signature but a valid `HighQC`. The rpc
     /// path answers 1 and changes nothing (ruling 1); gossip's validator
     /// accepts it (AM36 does not check signatures) and its engine refuses
-    /// the Timeout but raises its lock to the HighQC (AM38 item 1). Parity
+    /// the Timeout but raises its lock to the `HighQC` (AM38 item 1). Parity
     /// is in decode and the AM36 verdict, not in this lock raise.
     #[test]
     fn a_bad_signature_timeout_is_refused_on_rpc_and_raises_the_lock_on_gossip() {

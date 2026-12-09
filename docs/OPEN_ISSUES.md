@@ -52,6 +52,16 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
   standard says anything; until then no client adds or removes a check and no vector pins it. If it stays valid,
   note that the V14-1 view-report path neither offers nor takes such a TC, so it could only travel by NewView or
   gossip (liveness, rare).
+- **Timeout dedup identity covers unsigned fields (n42-52 ruling 2026-12-09: next pin set, low priority).**
+  A Timeout's signature covers only (kind, view, sender), but rs's gossip message id (gov5's `MsgID`,
+  `n42_h2_net::message_id`) and the AM42 delivered-set key (`consensus_msgs::envelope_id`) hash the whole
+  envelope, including the unsigned `high_qc` and `high_tc`. A relay can re-send a peer's Timeout with a
+  different piggyback past duplicate suppression; the engine still counts each sender once per view, so the
+  cost is bandwidth and signature checks (on rpc also bounded by the per-peer (kind, view) rate limit). Ruled:
+  the dedup identity of a Timeout becomes its signed part (kind, view, sender). Same finding on n42-26.
+  Related ruling, no change: a piggyback that fails to decode or names view 2^64-1 makes the whole message
+  malformed (stateless AM36: gossip Reject, the forwarding peer penalised); "the carrying message is still
+  processed" applies to a well-formed piggyback whose aggregate is merely invalid or stale.
 - **F3: receiver pre-check vs the engine's set lookup.** The receiver builds its BLS check with
   `ConsensusEngine::timeout_signature_check`, which reads `validator_set_for_view` (falls back to the current set
   for a view it does not know exactly), while the engine's future-view path uses `known_validator_set_for_view`

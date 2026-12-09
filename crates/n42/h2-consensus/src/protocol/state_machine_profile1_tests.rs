@@ -995,3 +995,48 @@ fn p2p3_a_copy_after_the_round1_vote_changes_nothing() {
     assert_eq!(e.pending_proposal.as_ref().expect("pending").candidates(), before, "nothing added");
     assert_eq!(e.last_voted_view(), 3);
 }
+
+/// Buffer side: copies of a future proposal are kept at most four per
+/// (view, proposer, block), the lowest justify view giving way to a higher
+/// one; a copy justified below the lock is not buffered. A node in view 5
+/// takes 32 stale copies (justify view 1) of view 6's proposal, then the
+/// genuine one (justify QC(4, parent)); the replay on entering view 6 votes.
+#[test]
+fn p2p3_future_copies_are_bounded_and_the_genuine_one_replays_to_a_vote() {
+    let me = follower_of(&[6]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(5).expect("view 5");
+    let copies = |e: &ConsensusEngine| {
+        e.future_msg_buffer
+            .iter()
+            .filter(|(view, m)| *view == 6 && matches!(m, ConsensusMessage::Proposal(p) if p.block_hash == SJ_B))
+            .count()
+    };
+    for i in 0..32 {
+        let stale = sj_stale(&e, &sks, &vs, i);
+        let _ = propose(&mut e, &sks, 6, SJ_B, stale);
+        assert!(copies(&e) <= super::MAX_JUSTIFIES_PER_PROPOSAL, "copy {i}");
+    }
+    assert_eq!(copies(&e), super::MAX_JUSTIFIES_PER_PROPOSAL);
+    let genuine = prepare_qc(&e, &sks, &vs, 4, SJ_P);
+    let _ = propose(&mut e, &sks, 6, SJ_B, genuine);
+    assert_eq!(e.current_view(), 5, "still in view 5: the copy is buffered");
+    assert_eq!(copies(&e), super::MAX_JUSTIFIES_PER_PROPOSAL, "the lowest copy gave way");
+    assert!(
+        e.future_msg_buffer.iter().any(|(_, m)| matches!(m, ConsensusMessage::Proposal(p) if p.justify_qc.view == 4)),
+        "the genuine copy is buffered"
+    );
+    e.remember_test_block(SJ_B, SJ_P, 6);
+    e.advance_to_view(6).expect("view 6");
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+
+    // Below the lock: not buffered.
+    let (mut e, sks, vs, _rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(5).expect("view 5");
+    let lock = prepare_qc(&e, &sks, &vs, 3, B256::repeat_byte(0x6E));
+    e.round_state.update_locked_qc(&lock);
+    let stale = sj_stale(&e, &sks, &vs, 0);
+    let _ = propose(&mut e, &sks, 6, SJ_B, stale);
+    assert_eq!(copies(&e), 0, "a copy justified below the lock is dropped");
+}

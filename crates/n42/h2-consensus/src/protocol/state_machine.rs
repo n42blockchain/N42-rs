@@ -2216,6 +2216,46 @@ impl ConsensusEngine {
                 self.unauthenticated = Some((view, "future-view proposal QC"));
                 return false;
             }
+            // P2P-OPEN row 3: a copy justified below the lock could never be
+            // voted on (its rank fails at replay); it is not kept.
+            if qc.view < self.round_state.locked_qc().view {
+                tracing::debug!(target: "n42::cl::engine", msg_view = view, qc_view = qc.view,
+                    locked_view = self.round_state.locked_qc().view,
+                    "dropping future-view proposal: its justify is below the lock");
+                return false;
+            }
+            // At most MAX_JUSTIFIES_PER_PROPOSAL copies per (view, proposer,
+            // block), each with another justify: the lowest justify view
+            // makes room for a higher one; one at or below them all is
+            // dropped. Stale copies cannot crowd out the genuine one.
+            let is_copy = |(buffered_view, buffered): &(ViewNumber, ConsensusMessage)| {
+                *buffered_view == view
+                    && matches!(buffered, ConsensusMessage::Proposal(b)
+                        if b.proposer == proposal.proposer && b.block_hash == proposal.block_hash)
+            };
+            let copies = self.future_msg_buffer.iter().filter(|&e| is_copy(e)).count();
+            if copies >= MAX_JUSTIFIES_PER_PROPOSAL {
+                let lowest = self
+                    .future_msg_buffer
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| is_copy(e))
+                    .filter_map(|(index, (_, buffered))| match buffered {
+                        ConsensusMessage::Proposal(b) => Some((index, b.justify_qc.view)),
+                        _ => None,
+                    })
+                    .min_by_key(|(_, justify_view)| *justify_view);
+                match lowest {
+                    Some((index, lowest_view)) if qc.view > lowest_view => {
+                        self.future_msg_buffer.remove(index);
+                    }
+                    _ => {
+                        tracing::debug!(target: "n42::cl::engine", msg_view = view, qc_view = qc.view,
+                            "dropping future-view proposal copy: its block's copies are full with higher justifies");
+                        return false;
+                    }
+                }
+            }
         }
 
         // Per-view cap: the messages of one view are equals, so a full view
@@ -5976,7 +6016,10 @@ mod tests {
             let view = current + 1;
             let leader = engine.leader_index_for_view(view);
             let block_hash = B256::repeat_byte(0xC7);
-            let genuine = signed_test_proposal(view, block_hash, leader, &sks[leader as usize]);
+            let mut genuine = signed_test_proposal(view, block_hash, leader, &sks[leader as usize]);
+            // Justified at the lock (P2P-OPEN row 3 drops a buffered copy
+            // whose justify is below it).
+            genuine.justify_qc = build_test_prepare_qc(current - 1, B256::repeat_byte(0xC2), &sks, &vs, &[0, 1, 2]);
             for i in 0..MAX_FUTURE_MESSAGES_PER_SENDER as u8 + 2 {
                 let mut forged = genuine.clone();
                 let mut qc =

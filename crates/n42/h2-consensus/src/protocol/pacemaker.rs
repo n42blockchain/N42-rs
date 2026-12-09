@@ -23,6 +23,43 @@ pub const fn profile1_effective_timeouts_ms(base_ms: u64, max_ms: u64, _interval
     (base_ms, max_eff)
 }
 
+/// AM46a item 1: the margin `m(c)` a view timer keeps after its slot
+/// anchor, in ms, for `timeout_ms = T = timeout(c)`:
+///
+/// ```text
+/// m(c) = min(T, ceil(T * I / (2 * base_eff)))
+///      = min(T, (T * I + 2 * base_eff - 1) / (2 * base_eff))
+/// ```
+///
+/// Integer arithmetic, the product exact in u128 (it cannot overflow:
+/// `(2^64 - 1)^2 + 2^65 < 2^128`). `I = 0` gives 0. A `base_eff` of 0
+/// (never a Profile-1 value) gives `T`, the limit of the ceiling.
+/// `m(0) = ceil(I / 2)` when `base_eff >= I / 2`: the margin AM45's base lift
+/// gave.
+pub const fn profile1_view_timer_margin_ms(timeout_ms: u64, interval_ms: u64, base_eff_ms: u64) -> u64 {
+    if interval_ms == 0 {
+        return 0;
+    }
+    if base_eff_ms == 0 {
+        return timeout_ms;
+    }
+    let ceil = (timeout_ms as u128 * interval_ms as u128).div_ceil(2 * base_eff_ms as u128);
+    if ceil < timeout_ms as u128 { ceil as u64 } else { timeout_ms }
+}
+
+/// AM46a item 1: the deadline (unix ms) of an anchored arm,
+/// `max(entry + T, anchor + m(c))`, both sums saturating. `anchor` is AM46's
+/// ([`crate::SlotGrid::view_timer_anchor_ms`], its `entry + I` cap applied
+/// before this max), `margin_ms` [`profile1_view_timer_margin_ms`] of `T`.
+/// With `entry <= anchor <= entry + I` and `m(c) <= T` it lies in
+/// `[entry + T, anchor + T]`: never earlier than an unanchored timer, never
+/// later than AM46's.
+pub const fn profile1_view_timer_deadline_ms(entry_ms: u64, anchor_ms: u64, timeout_ms: u64, margin_ms: u64) -> u64 {
+    let by_entry = entry_ms.saturating_add(timeout_ms);
+    let by_anchor = anchor_ms.saturating_add(margin_ms);
+    if by_entry > by_anchor { by_entry } else { by_anchor }
+}
+
 /// The wall clock a pacemaker reads unix milliseconds from (AM46 anchors a
 /// view timer on the slot grid, which is wall-clock time). The system clock
 /// by default; tests inject their own.
@@ -245,38 +282,59 @@ impl Pacemaker {
     /// Arms the timer at `now + timeout(consecutive_timeouts)`, not anchored
     /// on the grid: AM46 item 2's re-broadcast pacing (AM42 item 2
     /// `rearmBase`, the arm after a Timeout is sent, the announce re-arm)
-    /// and the return from catch-up, which pass `0` (`base_eff`).
+    /// and the return from catch-up, which pass `0` (`base_eff`). AM46a
+    /// leaves these arms as they are.
     pub fn reset_for_view(&mut self, view: ViewNumber, consecutive_timeouts: u32) {
         let now_ms = self.clock.now_ms();
-        self.arm_until(view, consecutive_timeouts, now_ms, now_ms, false);
+        let timeout_ms = self.timeout_duration(consecutive_timeouts).as_millis() as u64;
+        self.arm_until(view, consecutive_timeouts, now_ms, now_ms.saturating_add(timeout_ms), None);
     }
 
-    /// AM46 item 2: arms the timer at `anchor + timeout(consecutive_timeouts)`,
-    /// `anchor` = [`SlotGrid::view_timer_anchor_ms`] of `parent_time` (the
-    /// header time, s, of the block the highQC certifies; `None` when that
-    /// header is not held) at entry = now. For a view entered by a QC or a
-    /// TC and not timed out in (the count as it stands), and for the first
-    /// timer after a restart (count `0`: `base_eff`). Without a grid it is
+    /// AM46a item 1 (replacing AM46 item 2's two anchored arms): arms the
+    /// timer at `max(entry + T, anchor + m(c))` with `T` =
+    /// `timeout(consecutive_timeouts)`, entry = now, `anchor` =
+    /// [`SlotGrid::view_timer_anchor_ms`] of `parent_time` (the header time,
+    /// s, of the block the highQC certifies; `None` when that header is not
+    /// held) and `m(c)` = [`profile1_view_timer_margin_ms`]. For a view
+    /// entered by a QC or a TC and not timed out in (the count as it
+    /// stands), and for the first timer after a restart (count `0`:
+    /// `max(now + base_eff, anchor + m(0))`). Without a grid it is
     /// [`Self::reset_for_view`].
     pub fn reset_anchored(&mut self, view: ViewNumber, consecutive_timeouts: u32, parent_time: Option<u64>) {
         let now_ms = self.clock.now_ms();
-        let anchor_ms = match self.slot_grid {
-            Some(grid) => grid.view_timer_anchor_ms(parent_time, now_ms),
-            None => now_ms,
+        let timeout_ms = self.timeout_duration(consecutive_timeouts).as_millis() as u64;
+        let Some(grid) = self.slot_grid else {
+            self.arm_until(view, consecutive_timeouts, now_ms, now_ms.saturating_add(timeout_ms), None);
+            return;
         };
-        self.arm_until(view, consecutive_timeouts, now_ms, anchor_ms, self.slot_grid.is_some());
+        let anchor_ms = grid.view_timer_anchor_ms(parent_time, now_ms);
+        let base_eff_ms = self.effective_base_timeout().as_millis() as u64;
+        let margin_ms = profile1_view_timer_margin_ms(timeout_ms, grid.interval_ms, base_eff_ms);
+        let deadline_ms = profile1_view_timer_deadline_ms(now_ms, anchor_ms, timeout_ms, margin_ms);
+        self.arm_until(view, consecutive_timeouts, now_ms, deadline_ms, Some((anchor_ms, margin_ms)));
     }
 
-    fn arm_until(&mut self, view: ViewNumber, consecutive_timeouts: u32, now_ms: u64, anchor_ms: u64, anchored: bool) {
-        let duration = self.timeout_duration(consecutive_timeouts);
-        let deadline_ms = anchor_ms.saturating_add(duration.as_millis() as u64);
+    /// Arms the timer at `deadline_ms` (unix ms on [`Self::clock`]);
+    /// `anchored` carries the anchor and margin of an anchored arm, for the
+    /// log only.
+    fn arm_until(
+        &mut self,
+        view: ViewNumber,
+        consecutive_timeouts: u32,
+        now_ms: u64,
+        deadline_ms: u64,
+        anchored: Option<(u64, u64)>,
+    ) {
         self.deadline = Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now_ms));
         self.armed_deadline_ms = Some(deadline_ms);
+        let (anchor_ms, margin_ms) = anchored.unwrap_or((now_ms, 0));
         tracing::debug!(
             view,
-            timeout_ms = duration.as_millis() as u64,
-            anchored,
+            timeout_ms = self.timeout_duration(consecutive_timeouts).as_millis() as u64,
+            anchored = anchored.is_some(),
             wait_for_slot_ms = anchor_ms.saturating_sub(now_ms),
+            margin_ms,
+            armed_in_ms = deadline_ms.saturating_sub(now_ms),
             consecutive_timeouts,
             backoff_group = self.backoff_group(),
             "pacemaker timer reset"
@@ -424,5 +482,92 @@ mod tests {
         }
         // 2 × 8000 = 16000, but max = 10000.
         assert_eq!(pm.timeout_duration(0), Duration::from_millis(10000));
+    }
+
+    /// AM46a: `m(c)` rounds up, never down: `I = 7001`, `base = 6000` gives
+    /// `ceil(T * 7001 / 12000)` at each back-off step.
+    #[test]
+    fn am46a_margin_rounds_up() {
+        let by_t: Vec<u64> = [6_000, 12_000, 24_000, 30_000].iter().map(|&t| profile1_view_timer_margin_ms(t, 7_001, 6_000)).collect();
+        // 3500.5, 7001, 14002, 17502.5
+        assert_eq!(by_t, [3_501, 7_001, 14_002, 17_503]);
+        // Exact quotients are not raised: chain 94's shape (8000, 6000).
+        let by_t: Vec<u64> = [6_000, 12_000, 24_000, 30_000].iter().map(|&t| profile1_view_timer_margin_ms(t, 8_000, 6_000)).collect();
+        assert_eq!(by_t, [4_000, 8_000, 16_000, 20_000]);
+        // m(0) = ceil(I / 2) when base >= I / 2.
+        assert_eq!(profile1_view_timer_margin_ms(6_000, 7_001, 6_000), 7_001_u64.div_ceil(2));
+    }
+
+    /// AM46a: with `base < I / 2` the margin is the whole timeout.
+    #[test]
+    fn am46a_margin_is_capped_at_the_timeout() {
+        for t in [3_000, 6_000, 12_000, 15_000] {
+            assert_eq!(profile1_view_timer_margin_ms(t, 8_000, 3_000), t, "T = {t}");
+        }
+        // At exactly base = I / 2 the cap and the quotient meet.
+        assert_eq!(profile1_view_timer_margin_ms(4_000, 8_000, 4_000), 4_000);
+    }
+
+    /// AM46a: `I = 0` gives `m = 0`, so the deadline is `entry + T`.
+    #[test]
+    fn am46a_interval_zero_has_no_margin() {
+        for t in [0, 6_000, 30_000, u64::MAX] {
+            assert_eq!(profile1_view_timer_margin_ms(t, 0, 6_000), 0);
+        }
+        assert_eq!(profile1_view_timer_deadline_ms(1_000, 1_000, 6_000, 0), 7_000);
+    }
+
+    /// AM46a: no overflow near `u64::MAX`, in the margin's product or in the
+    /// deadline's sums, nor in a pacemaker armed on a clock that far out.
+    #[test]
+    fn am46a_saturates_near_u64_max() {
+        assert_eq!(profile1_view_timer_margin_ms(u64::MAX, u64::MAX, 1), u64::MAX);
+        assert_eq!(profile1_view_timer_margin_ms(u64::MAX, u64::MAX, u64::MAX), 1 << 63);
+        assert_eq!(profile1_view_timer_margin_ms(u64::MAX, 1, u64::MAX), 1);
+        assert_eq!(profile1_view_timer_margin_ms(5, u64::MAX, 0), 5);
+        assert_eq!(profile1_view_timer_deadline_ms(u64::MAX - 5, u64::MAX - 1, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(profile1_view_timer_deadline_ms(u64::MAX - 5, u64::MAX - 1, 3, 1), u64::MAX);
+        assert_eq!(profile1_view_timer_deadline_ms(u64::MAX - 10, u64::MAX - 8, 3, 2), u64::MAX - 6);
+
+        let now = u64::MAX - 1_000;
+        let mut pm = Pacemaker::with_committee_size(6_000, 30_000, 4);
+        pm.set_wall_clock(WallClock::new(move || now));
+        pm.set_slot_grid(SlotGrid::from_interval_ms(1_700_000_000, 8_000));
+        for c in [0, 2, 8, u32::MAX] {
+            pm.reset_anchored(1, c, Some(u64::MAX));
+            assert_eq!(pm.armed_deadline_ms(), Some(u64::MAX), "c = {c}");
+            assert!(pm.remaining() <= Duration::from_millis(1_000));
+        }
+    }
+
+    /// AM46a item 2: `entry + T <= deadline <= anchor + T` for every entry
+    /// across a few slots and every back-off step, on the pacemaker's own
+    /// arm; and with `base >= ceil(3I / 2)` the deadline is `entry + T`.
+    #[test]
+    fn am46a_deadline_lies_between_the_entry_and_the_am46_timer() {
+        const G: u64 = 1_700_000_000;
+        // (I, base, max): G6, G12, ceil 7001, base < I / 2.
+        for (interval, base, max) in [(8_000, 6_000, 30_000), (8_000, 12_000, 60_000), (7_001, 6_000, 30_000), (8_000, 3_000, 15_000)] {
+            let grid = SlotGrid { genesis_time: G, interval_ms: interval };
+            let mut entry = G * 1000 + 800_000 - interval;
+            while entry < G * 1000 + 800_000 + 2 * interval {
+                for parent in [None, Some(G + 790), Some(G + 800), Some(G + 900)] {
+                    let anchor = grid.view_timer_anchor_ms(parent, entry);
+                    let mut pm = Pacemaker::with_committee_size(base, max, 7);
+                    pm.set_wall_clock(WallClock::new(move || entry));
+                    pm.set_slot_grid(Some(grid));
+                    for c in 0..16 {
+                        let t = pm.timeout_duration(c).as_millis() as u64;
+                        pm.reset_anchored(1, c, parent);
+                        let deadline = pm.armed_deadline_ms().expect("armed");
+                        assert!(entry + t <= deadline && deadline <= anchor + t, "I {interval} base {base} entry {entry} c {c}");
+                        if 2 * base >= 3 * interval {
+                            assert_eq!(deadline, entry + t, "the AM45 timer: I {interval} base {base} entry {entry} c {c}");
+                        }
+                    }
+                }
+                entry += 250;
+            }
+        }
     }
 }

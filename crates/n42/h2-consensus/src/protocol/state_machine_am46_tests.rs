@@ -1,12 +1,15 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! AM46 item 2 on the engine: what each arm counts from. Chain 94's timers
-//! (6000 / 30000, `base_eff = base`), n = 4 (g = 2), the grid of the AM46
-//! vectors (G = 1700000000, I = 8000 ms) and an injected wall clock.
+//! AM46 item 2 as amended by AM46a on the engine: what each arm counts
+//! from. Chain 94's timers (6000 / 30000, `base_eff = base`), n = 4 (g = 2),
+//! the grid of the AM46 vectors (G = 1700000000, I = 8000 ms) and an
+//! injected wall clock. `m(c) = min(T, ceil(T * I / (2 * base_eff)))`, so
+//! `m` = 4000 at `T` = 6000 and 8000 at `T` = 12000.
 //!
-//! - a view entered by a QC or a TC: `anchor + timeout(c)`;
-//! - the restart arm: `anchor + base_eff`, whatever the restored count;
+//! - a view entered by a QC or a TC: `max(entry + timeout(c), anchor + m(c))`;
+//! - the restart arm: `max(now + base_eff, anchor + m(0))`, whatever the
+//!   restored count;
 //! - a Timeout sent (and its re-sends), the return from catch-up:
 //!   `now + base_eff`.
 
@@ -66,12 +69,13 @@ fn follower_of_2() -> u32 {
     (0..4).find(|i| *i != leader).expect("a follower")
 }
 
-/// Entered by a QC: `anchor + timeout(0)`, the anchor read from the header
-/// time of the block the QC certifies. AM46 row 4 (a parent stamped in the
-/// local future, the `entry + I` cap) tells a held header from an unknown
-/// one: unknown, the anchor would be the next slot after entry (800000).
+/// Entered by a QC: `max(entry + timeout(0), anchor + m(0))`, the anchor
+/// read from the header time of the block the QC certifies. AM46 row 4 (a
+/// parent stamped in the local future, the `entry + I` cap) tells a held
+/// header from an unknown one: unknown, the anchor would be the next slot
+/// after entry (800000) and the deadline 805000.
 #[test]
-fn a_view_entered_by_a_qc_arms_anchor_plus_timeout() {
+fn a_view_entered_by_a_qc_arms_the_anchor_margin() {
     let me = follower_of_2();
     let (mut e, sks, vs, _rx, clock) = engine(me);
     let parent = B256::repeat_byte(0xB1);
@@ -82,12 +86,13 @@ fn a_view_entered_by_a_qc_arms_anchor_plus_timeout() {
     let _ = propose(&mut e, &sks, 2, B256::repeat_byte(0xB2), qc);
     assert_eq!(e.current_view(), 2, "the QC moved the view");
     assert_eq!(e.consecutive_timeouts(), 0);
-    assert_eq!(armed(&e), 1_700_000_807_000 + BASE_MS, "row 4: anchor = entry + I, deadline anchor + 6 s");
+    // AM46 armed 813000 (anchor + 6 s); AM46a: max(805000, 807000 + 4 s).
+    assert_eq!(armed(&e), 1_700_000_807_000 + 4_000, "row 4: anchor = entry + I, deadline anchor + m(0)");
 }
 
 /// The anchor reads the header time of the block the highQC certifies, not
 /// the older lock's block nor the proposed one: three blocks with three
-/// different times, and only the highQC's gives AM46 row 1's deadline.
+/// different times, and only the highQC's gives row 1's AM46a deadline.
 #[test]
 fn the_anchor_reads_the_high_qc_block_time() {
     let (probe, ..) = engine(0);
@@ -111,14 +116,15 @@ fn the_anchor_reads_the_high_qc_block_time() {
     assert_eq!(e.current_view(), 3, "the QC moved the view");
     assert_eq!(e.locked_qc().block_hash, b, "the highQC certifies B");
     // B: anchor 808000 (row 1). A would give 832000 (capped 809500), C 848000 (capped 809500).
-    assert_eq!(armed(&e), 1_700_000_808_000 + BASE_MS);
+    // AM46 armed 814000 (anchor + 6 s); AM46a: max(807500, 808000 + 4 s).
+    assert_eq!(armed(&e), 1_700_000_808_000 + 4_000);
 }
 
-/// Entered by a TC with `c = 2` (two timed-out views, g = 2):
-/// `anchor + timeout(2)` = AM46 row 3. Each Timeout this node sends re-arms
-/// `now + base_eff`, not on the slot.
+/// Entered by a TC with `c = 2` (two timed-out views, g = 2): AM46 row 3's
+/// entry and anchor, AM46a's `max(entry + timeout(2), anchor + m(2))`. Each
+/// Timeout this node sends re-arms `now + base_eff`, not on the slot.
 #[test]
-fn a_view_entered_by_a_tc_arms_anchor_plus_backoff_and_a_timeout_rearms_now_plus_base() {
+fn a_view_entered_by_a_tc_arms_the_backed_off_margin_and_a_timeout_rearms_now_plus_base() {
     let (mut e, sks, _vs, mut rx, clock) = engine(0);
     for view in [1, 2] {
         let now = 1_700_000_801_500 + view * 10_000;
@@ -139,14 +145,16 @@ fn a_view_entered_by_a_tc_arms_anchor_plus_backoff_and_a_timeout_rearms_now_plus
     let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
     assert_eq!(e.consecutive_timeouts(), 2);
     // P is the genesis's (no header held): sP = 0, s = ceil((entry + δ - G) / I).
-    assert_eq!(armed(&e), 1_700_000_832_000 + 12_000, "row 3: anchor + timeout(2)");
+    // AM46 armed 844000 (anchor + 12 s); AM46a: max(830500 + 12 s, 832000 + 8 s).
+    assert_eq!(armed(&e), 1_700_000_830_500 + 12_000, "row 3: entry + timeout(2) wins");
 }
 
-/// The restart arm: `anchor + base_eff` with entry = the restart time,
-/// whatever the restored count (AM46 `restart` rows), the count kept for
-/// the later arms. The return from catch-up arms `now + base_eff`.
+/// The restart arm: `max(now + base_eff, anchor + m(0))` with entry = the
+/// restart time, whatever the restored count (AM46 `restart` rows'
+/// inputs), the count kept for the later arms. The return from catch-up
+/// arms `now + base_eff`.
 #[test]
-fn a_restart_arms_anchor_plus_base_and_the_return_from_catch_up_now_plus_base() {
+fn a_restart_arms_the_anchor_margin_and_the_return_from_catch_up_now_plus_base() {
     let sks = keys();
     let vs = set_of(&sks);
     let parent = B256::repeat_byte(0xC1);
@@ -170,7 +178,8 @@ fn a_restart_arms_anchor_plus_base_and_the_return_from_catch_up_now_plus_base() 
         on_grid(&mut e, &clock);
         e.remember_block_time(parent, G + 800);
         e.arm_restart_timer();
-        assert_eq!(armed(&e), 1_700_000_814_000, "c = {restored_c}: anchor + base_eff");
+        // AM46 armed 814000 (anchor + base_eff); AM46a: max(807500, 808000 + 4 s).
+        assert_eq!(armed(&e), 1_700_000_812_000, "c = {restored_c}: anchor + m(0)");
         assert_eq!(e.consecutive_timeouts(), restored_c, "the count is kept");
     }
     // The return from catch-up (AM42 item 1 (a)): now + base_eff; the view

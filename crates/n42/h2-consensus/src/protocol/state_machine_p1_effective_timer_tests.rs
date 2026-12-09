@@ -1,20 +1,23 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! AM46 (superseding AM45's lift): on Profile 1's slot grid a leader with
-//! healthy commits finishes its whole tenure without a view timeout at chain
-//! 94's own timers (6000 / 30000, `base_eff = base`) once the view timer is
-//! anchored on the slot; armed at view entry instead (AM45's finding, no
-//! grid on the pacemaker) the same timers expire in every view.
+//! AM46 / AM46a (superseding AM45's lift): on Profile 1's slot grid a leader
+//! with healthy commits finishes its whole tenure without a view timeout at
+//! chain 94's own timers (6000 / 30000, `base_eff = base`) once the view
+//! timer keeps AM46a's margin after the slot; armed at view entry instead
+//! (AM45's finding, no grid on the pacemaker) the same timers expire in
+//! every view.
 //!
 //! Four in-memory Profile 1 engines on a paused tokio clock, leader tenure 8,
 //! rotate-on-timeout from view 0. Each view: the fleet enters it when the
 //! previous one commits; its leader proposes at the next slot of the grid
 //! (`I` = 8000 ms); the votes and certificates take `d` (the commit latency)
 //! and are then delivered at once. At the proposal and again just before the
-//! commit the test checks that no engine's timer has expired. Anchored, the
-//! deadline of a view entered at `S + d` is `S + I + base_eff` and the view
-//! commits at `S + I + d`; armed at entry it is `S + d + base_eff`.
+//! commit the test checks that no engine's timer has expired. Anchored
+//! (AM46a), the deadline of a view entered at `S + d` is
+//! `max(S + d + base_eff, S + I + m(0))` with `m(0) = ceil(I / 2)` = 4000 ms,
+//! and the view commits at `S + I + d`: it holds for `d < m(0)`. Armed at
+//! entry it is `S + d + base_eff`.
 
 use super::*;
 use crate::{profile1_effective_timeouts_ms, SlotGrid, ValidatorInfo, VoteRules, WallClock};
@@ -172,15 +175,17 @@ fn run_tenures(base_ms: u64, max_ms: u64, anchored: bool, d: Duration) -> Vec<(u
     })
 }
 
-/// AM46 at chain 94's (8000, 6000, 30000): the effective timers are the
+/// AM46a at chain 94's (8000, 6000, 30000): the effective timers are the
 /// genesis's, and every view of a leader's tenure commits with no timer
-/// expiring, for commit latencies up to just under `base` (6 s); the cap is
-/// `max_eff`.
+/// expiring, for commit latencies up to just under the margin
+/// `m(0) = ceil(I / 2)` (4 s; AM46's `anchor + base_eff` allowed up to just
+/// under `base`, 6 s); the cap is `max_eff`.
 #[test]
 fn chain94_tenure_commits_without_a_timeout_on_slot_anchored_timers() {
     let (base_eff, max_eff) = profile1_effective_timeouts_ms(BASE_MS, MAX_MS, INTERVAL_MS);
     assert_eq!((base_eff, max_eff), (6_000, 30_000));
-    for d_ms in [0, 1_000, 2_500, 3_999, 5_999] {
+    assert_eq!(crate::profile1_view_timer_margin_ms(base_eff, INTERVAL_MS, base_eff), 4_000, "m(0)");
+    for d_ms in [0, 1_000, 2_500, 3_999] {
         let window = run_tenures(base_eff, max_eff, true, Duration::from_millis(d_ms));
         assert_eq!(window.len(), TENURE as usize);
         let leader = window[0].1;
@@ -191,6 +196,15 @@ fn chain94_tenure_commits_without_a_timeout_on_slot_anchored_timers() {
     assert_eq!(pm.timeout_duration(0), Duration::from_millis(6_000));
     assert_eq!(pm.timeout_duration(2), Duration::from_millis(12_000));
     assert_eq!(pm.timeout_duration(10), Duration::from_millis(30_000));
+}
+
+/// AM46a's bound: at a commit latency of `m(0)` (4 s) the anchored timer
+/// expires in every view, the deadline `S + I + m(0)` reached as the view
+/// commits (AM46 held up to 6 s by arming `anchor + base_eff`).
+#[test]
+fn chain94_slot_anchored_timers_expire_at_the_margin() {
+    let window = run_tenures(BASE_MS, MAX_MS, true, Duration::from_millis(4_000));
+    assert!(window.iter().all(|(_, _, expired)| *expired), "d = m(0): the deadline is reached at the commit: {window:?}");
 }
 
 /// The control: the same timers armed at view entry (no grid on the

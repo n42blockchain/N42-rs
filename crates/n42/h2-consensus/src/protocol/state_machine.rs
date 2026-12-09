@@ -1558,11 +1558,11 @@ impl ConsensusEngine {
         self.block_times.get(&self.round_state.locked_qc().block_hash).copied()
     }
 
-    /// AM46 item 2, restart: arms the current view's timer at
-    /// `anchor + base_eff`, entry = now, whatever the restored count (which
-    /// is kept for the later back-off arms). The service calls it once the
-    /// view clock starts after a (re)start, and the AM42 announce on a start
-    /// with a stored view does the same.
+    /// AM46 item 2 as amended by AM46a, restart: arms the current view's
+    /// timer at `max(now + base_eff, anchor + m(0))`, entry = now, whatever
+    /// the restored count (which is kept for the later back-off arms). The
+    /// service calls it once the view clock starts after a (re)start, and
+    /// the AM42 announce on a start with a stored view does the same.
     pub fn arm_restart_timer(&mut self) {
         let view = self.round_state.current_view();
         let parent_time = self.high_qc_block_time();
@@ -2580,8 +2580,9 @@ impl ConsensusEngine {
 
     /// Starts `view`'s timer at `timeout(c)` with `c` as it stands, the
     /// backoff group taken from the validator set held now (AM33), counted
-    /// from AM46's slot anchor (`anchor + timeout(c)`, the anchor read from
-    /// the highQC's block time): for a view entered by a QC or a TC.
+    /// with AM46a's margin after AM46's slot anchor
+    /// (`max(entry + timeout(c), anchor + m(c))`, the anchor read from the
+    /// highQC's block time): for a view entered by a QC or a TC.
     ///
     /// A view this node already sent its Timeout in (E7a put both vote
     /// watermarks at it, journalled; e.g. an engine restored below its

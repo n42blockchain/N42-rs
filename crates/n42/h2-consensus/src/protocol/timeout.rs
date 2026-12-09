@@ -608,7 +608,8 @@ impl ConsensusEngine {
     }
 
     /// [`Self::announce_view`] on a start with a stored view: (a) is AM46's
-    /// restart arm, `anchor + base_eff` with entry = now, unless the view is
+    /// restart arm (AM46a: `max(now + base_eff, anchor + m(0))`) with
+    /// entry = now, unless the view is
     /// already timed out here (then the arm only paces the re-send, `now +
     /// base_eff`). A Timeout this sends re-arms `now + base_eff` as every
     /// first send does.

@@ -5030,8 +5030,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let view = self.engine.current_view();
         if self.transport.mesh_size() > 0 {
             self.meshed = true;
-            // The first timer after a (re)start: AM46's restart arm,
-            // `anchor + base_eff` from now.
+            // The first timer after a (re)start: AM46's restart arm as
+            // AM46a amends it, `max(now + base_eff, anchor + m(0))`.
             self.engine.arm_restart_timer();
             debug!(target: "n42.h2.node", view, "mesh formed; view clock started");
             return;

@@ -1653,8 +1653,10 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   order pinned for a READY receiver is: (1) rate limit by transport peer id, (2) envelope decode and the
   stateless AM36 checks (undecodable, a view of 2^64-1, a proposal's justify QC view >= its view, a Decide's QC
   view != its view), a
-  failure -> 1, (3) committee lookup for the Timeout's view, absent -> 2, (4) signer index and bitmap widths against that
-  committee, out of range -> 1, (5) verify slot, none free -> 2, (6) BLS. The index check is O(1) and needs only
+  failure -> 1, (3) committee lookup for the Timeout's view, absent -> 2, (4) the sender index and the HighQC bitmap width against that
+  committee, out of range -> 1 (a piggybacked HighTC, and its inner HighQC, is checked in (2) for views and
+  decodability only, never for width: it is unsigned and relay-replaceable, and an honest signer's valid
+  Timeout must not get 1 for it; n42-52, 2026-12-09, withdrawing "a present HighTC's width != n -> 1"), (5) verify slot, none free -> 2, (6) BLS. The index check is O(1) and needs only
   the committee, so it precedes the slot: a bad index gets 1 also when no slot is free. A message of another kind passes (1) and (2) like a Timeout (rate-limited -> 2,
   malformed -> 1) and only then, well-formed, is dropped with 0: its signer index is a check against a committee
   and is not judged for a kind this transport does not carry (an out-of-range index -> 0; likewise a certificate

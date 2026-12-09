@@ -821,3 +821,270 @@ fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
     poke(&mut e);
     assert_eq!(commit_votes(&outputs(&mut rx)), 1, "retried on the next event");
 }
+
+// ── The extends rule under profile 1, every Round-1 vote trigger ──
+//
+// Audit 2026-12-09 (rs-extends-justify-vote): a profile-1 member never casts
+// a Round-1 vote for a block that does not extend its proposal's justify QC
+// block, whichever event releases the vote. View 3's proposal is justified
+// by a view-2 QC for `X`; the block is `B`.
+
+const EXTJ_X: B256 = B256::repeat_byte(0x5A);
+const EXTJ_X2: B256 = B256::repeat_byte(0x5B);
+const EXTJ_Y: B256 = B256::repeat_byte(0x5C);
+const EXTJ_B: B256 = B256::repeat_byte(0x5D);
+
+/// The vote triggers the engine has for a follower's deferred Round 1.
+const EXTJ_TRIGGERS: [&str; 6] = [
+    "import before the proposal",
+    "import after the proposal",
+    "check then import, two-phase gate on",
+    "AM42 entry, import evidence only",
+    "AM42 entry after the import",
+    "repeat of the proposal after the import",
+];
+
+/// Runs one trigger for a view-3 proposal of `EXTJ_B` (parent `parent`)
+/// justified by a view-2 QC for `justify_block`; returns the Round-1 votes
+/// for `EXTJ_B` across every output.
+fn extj_votes(trigger: &str, parent: B256, justify_block: B256) -> usize {
+    let me = follower_of(&[3]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.set_genesis_block(B256::repeat_byte(0x44));
+    e.advance_to_view(3).expect("view 3");
+    let justify = prepare_qc(&e, &sks, &vs, 2, justify_block);
+    let mut out = Vec::new();
+    match trigger {
+        "import before the proposal" => {
+            e.remember_test_block(EXTJ_B, parent, 3);
+            e.process_event(ConsensusEvent::BlockImported(EXTJ_B)).expect("the import");
+            propose(&mut e, &sks, 3, EXTJ_B, justify).expect("the proposal");
+        }
+        "import after the proposal" => {
+            propose(&mut e, &sks, 3, EXTJ_B, justify).expect("the proposal");
+            e.remember_test_block(EXTJ_B, parent, 3);
+            e.process_event(ConsensusEvent::BlockImported(EXTJ_B)).expect("the import");
+        }
+        "check then import, two-phase gate on" => {
+            e.set_two_phase_vote_gate(true);
+            propose(&mut e, &sks, 3, EXTJ_B, justify).expect("the proposal");
+            e.remember_header_view(EXTJ_B, 3);
+            e.header_known(EXTJ_B, parent).expect("the header");
+            e.process_event(ConsensusEvent::BlockChecked(EXTJ_B)).expect("the check");
+            e.process_event(ConsensusEvent::BlockImported(EXTJ_B)).expect("the import");
+        }
+        "AM42 entry, import evidence only" => {
+            // The import evidence without its event: only the entry can vote.
+            propose(&mut e, &sks, 3, EXTJ_B, justify).expect("the proposal");
+            e.remember_test_block(EXTJ_B, parent, 3);
+            e.imported_blocks.insert(EXTJ_B);
+            e.executed_blocks.insert(EXTJ_B);
+            out.extend(outputs(&mut rx));
+            let _ = e.announce_view().expect("the announcement");
+        }
+        "AM42 entry after the import" => {
+            propose(&mut e, &sks, 3, EXTJ_B, justify).expect("the proposal");
+            e.remember_test_block(EXTJ_B, parent, 3);
+            e.process_event(ConsensusEvent::BlockImported(EXTJ_B)).expect("the import");
+            let _ = e.announce_view().expect("the announcement");
+        }
+        "repeat of the proposal after the import" => {
+            propose(&mut e, &sks, 3, EXTJ_B, justify.clone()).expect("the proposal");
+            e.remember_test_block(EXTJ_B, parent, 3);
+            e.process_event(ConsensusEvent::BlockImported(EXTJ_B)).expect("the import");
+            let _ = propose(&mut e, &sks, 3, EXTJ_B, justify);
+        }
+        other => panic!("unknown trigger {other}"),
+    }
+    out.extend(outputs(&mut rx));
+    votes_for(&out, EXTJ_B)
+}
+
+/// Case (a): the block's parent is not the justify QC's block. No trigger
+/// votes; the control (parent = the justify block) votes once on each.
+#[test]
+fn p1_extends_justify_a_wrong_parent_gets_no_vote_on_any_trigger() {
+    let mut wrong = Vec::new();
+    for trigger in EXTJ_TRIGGERS {
+        let refused = extj_votes(trigger, EXTJ_Y, EXTJ_X);
+        let control = extj_votes(trigger, EXTJ_X, EXTJ_X);
+        if refused != 0 || control != 1 {
+            wrong.push((trigger, refused, control));
+        }
+    }
+    assert!(wrong.is_empty(), "(trigger, votes on a wrong parent, votes on the control): {wrong:?}");
+}
+
+/// Case (b): the parent is a block certified at view 2 (`X`), but the
+/// justify QC is a genuine view-2 QC for a different block (`X2`). No
+/// trigger votes; with the justify for `X` each votes once.
+#[test]
+fn p1_extends_justify_b_a_justify_for_a_sibling_at_the_parents_view_gets_no_vote() {
+    let mut wrong = Vec::new();
+    for trigger in EXTJ_TRIGGERS {
+        let refused = extj_votes(trigger, EXTJ_X, EXTJ_X2);
+        let control = extj_votes(trigger, EXTJ_X, EXTJ_X);
+        if refused != 0 || control != 1 {
+            wrong.push((trigger, refused, control));
+        }
+    }
+    assert!(wrong.is_empty(), "(trigger, votes on a sibling's justify, votes on the control): {wrong:?}");
+}
+
+/// Case (b) with the lock already on the parent: the follower holds the
+/// PrepareQC for `X` at view 2, and the proposal's justify is the
+/// equivocating view-2 QC for `X2` (it ranks equal to the lock, so the
+/// view-only safe-to-vote rule passes). The extends rule still refuses.
+#[test]
+fn p1_extends_justify_b_with_the_lock_on_the_parent_still_refuses() {
+    let me = follower_of(&[3]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(3).expect("view 3");
+    let lock = prepare_qc(&e, &sks, &vs, 2, EXTJ_X);
+    e.round_state.update_locked_qc(&lock);
+    let sibling = prepare_qc(&e, &sks, &vs, 2, EXTJ_X2);
+    propose(&mut e, &sks, 3, EXTJ_B, sibling).expect("the proposal");
+    e.remember_test_block(EXTJ_B, EXTJ_X, 3);
+    e.process_event(ConsensusEvent::BlockImported(EXTJ_B)).expect("the import");
+    let _ = e.announce_view();
+    assert_eq!(votes_for(&outputs(&mut rx), EXTJ_B), 0);
+}
+
+/// The vote-log retry re-applies the extends rule at cast time: a vote
+/// whose log write failed is not cast on the retry once the block no longer
+/// extends the pending justify (the parent record changed in between, which
+/// a real header cannot do; this proves the retry checks, not that it can
+/// happen). The unchanged control is cast on the retry.
+#[test]
+fn p1_extends_justify_the_vote_log_retry_rechecks_the_extends_rule() {
+    for (reparent, want) in [(false, 1), (true, 0)] {
+        let me = follower_of(&[3]);
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        let log = std::sync::Arc::new(FlakyLog::default());
+        e.vote_log = log.clone();
+        e.advance_to_view(3).expect("view 3");
+        let justify = prepare_qc(&e, &sks, &vs, 2, EXTJ_X);
+        propose(&mut e, &sks, 3, EXTJ_B, justify).expect("the proposal");
+        e.remember_test_block(EXTJ_B, EXTJ_X, 3);
+        log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = e.process_event(ConsensusEvent::BlockImported(EXTJ_B));
+        assert_eq!(votes_for(&outputs(&mut rx), EXTJ_B), 0, "the write failed");
+        assert!(e.vote_log_retry.is_some(), "a retry is pending");
+        log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+        if reparent {
+            e.remember_parent(EXTJ_B, EXTJ_Y);
+        }
+        let _ = e.process_event(ConsensusEvent::BlockImported(B256::repeat_byte(0x99)));
+        assert_eq!(votes_for(&outputs(&mut rx), EXTJ_B), want, "reparented {reparent}");
+    }
+}
+
+/// An equivocating second proposal for the same view (another block, a
+/// justify for another block) is reported and dropped: the pending
+/// proposal, and with it the justify the extends rule reads, stays the
+/// first one. The second block, whose parent matches only its own
+/// justify, gets no vote on its import; the first block still does.
+#[test]
+fn p1_extends_justify_an_equivocating_proposal_does_not_replace_the_pending_justify() {
+    let b2 = B256::repeat_byte(0x5E);
+    let me = follower_of(&[3]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(3).expect("view 3");
+    let qc_x = prepare_qc(&e, &sks, &vs, 2, EXTJ_X);
+    let qc_x2 = prepare_qc(&e, &sks, &vs, 2, EXTJ_X2);
+    propose(&mut e, &sks, 3, EXTJ_B, qc_x).expect("the first proposal");
+    let _ = propose(&mut e, &sks, 3, b2, qc_x2);
+    let out = outputs(&mut rx);
+    assert!(
+        out.iter().any(|o| matches!(o, EngineOutput::EquivocationDetected { .. })),
+        "the second proposal is reported as equivocation"
+    );
+    let pending = e.pending_proposal.as_ref().expect("pending");
+    assert_eq!((pending.block_hash, pending.justify_block), (EXTJ_B, EXTJ_X), "the first proposal stays");
+    e.remember_test_block(b2, EXTJ_X2, 3);
+    e.process_event(ConsensusEvent::BlockImported(b2)).expect("the second block's import");
+    let _ = e.announce_view();
+    assert_eq!(votes_for(&outputs(&mut rx), b2), 0, "no vote for the equivocating block");
+    e.remember_test_block(EXTJ_B, EXTJ_X, 3);
+    e.process_event(ConsensusEvent::BlockImported(EXTJ_B)).expect("the first block's import");
+    assert_eq!(votes_for(&outputs(&mut rx), EXTJ_B), 1, "the first block is voted for");
+}
+
+/// The ZERO-parent branch of `extends_justify` ("a zero parent is no
+/// parent"): reached only when `remember_parent` is handed `B256::ZERO`.
+/// The service always passes a held header's `parent_hash`, which is zero
+/// only for a genesis header (never proposed), so this is the harness's
+/// mock-block road. Recorded as the engine behaves: it passes the rule.
+#[test]
+fn p1_extends_justify_a_zero_parent_record_passes_the_engine_rule() {
+    assert_eq!(extj_votes("import after the proposal", B256::ZERO, EXTJ_X), 1);
+}
+
+/// The leader's own path: `on_block_ready` checks the header view against
+/// the justify it reads at signing, never the block's parent. A leader
+/// handed a block on a parent other than its lock's block proposes it and
+/// records its own vote (the service's guard, `certified_now != head`
+/// before `BlockReady`, is what keeps this from happening; it skips a
+/// genesis lock). A follower refuses that proposal.
+#[test]
+fn p1_extends_justify_the_leader_signs_a_non_extending_block_and_followers_refuse_it() {
+    let (probe, ..) = engine(0, true, VoteRules::PROFILE1);
+    let leader = probe.leader_index_for_view(3);
+    let (mut e, sks, vs, mut rx) = engine(leader, true, VoteRules::PROFILE1);
+    e.advance_to_view(3).expect("view 3");
+    let lock = prepare_qc(&e, &sks, &vs, 2, EXTJ_X);
+    e.round_state.update_locked_qc(&lock);
+    e.remember_test_block(EXTJ_B, EXTJ_Y, 3);
+    let _ = outputs(&mut rx);
+    e.process_event(ConsensusEvent::BlockReady(EXTJ_B, None)).expect("the leader's block");
+    let out = outputs(&mut rx);
+    assert_eq!(proposed_justify(&out), Some((2, EXTJ_X)), "the leader proposes the block on the lock's justify");
+    assert_eq!(e.last_voted_view(), 3, "and records its own vote");
+
+    let me = follower_of(&[3]);
+    let (mut f, _, _, mut frx) = engine(me, true, VoteRules::PROFILE1);
+    f.advance_to_view(3).expect("view 3");
+    let p = out
+        .iter()
+        .find_map(|o| match o {
+            EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("the proposal");
+    f.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p))).expect("taken");
+    f.remember_test_block(EXTJ_B, EXTJ_Y, 3);
+    f.process_event(ConsensusEvent::BlockImported(EXTJ_B)).expect("the import");
+    let _ = f.announce_view();
+    assert_eq!(votes_for(&outputs(&mut frx), EXTJ_B), 0, "the follower refuses it");
+}
+
+/// Side finding (not the extends rule): the AM42 entry votes on
+/// `imported_blocks`, not on `round1_ready`, so under profile 1 a block that
+/// was only checked (`BlockChecked`) or refused by the includability check
+/// (`BlockNotIncludable`) would be voted for on entry. Asserts the profile-1
+/// rule; `#[ignore]`d while it fails (run with `--ignored`).
+#[test]
+#[ignore = "AM42 entry bypasses vote_gate_executed; see the audit note"]
+fn p1_am42_entry_needs_own_execution_and_includability() {
+    let mut voted = Vec::new();
+    for event in ["checked", "not includable"] {
+        let me = follower_of(&[3]);
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        e.advance_to_view(3).expect("view 3");
+        let justify = prepare_qc(&e, &sks, &vs, 2, EXTJ_X);
+        propose(&mut e, &sks, 3, EXTJ_B, justify).expect("the proposal");
+        e.remember_test_block(EXTJ_B, EXTJ_X, 3);
+        let ev = if event == "checked" {
+            ConsensusEvent::BlockChecked(EXTJ_B)
+        } else {
+            ConsensusEvent::BlockNotIncludable(EXTJ_B)
+        };
+        e.process_event(ev).expect("the event");
+        assert_eq!(votes_for(&outputs(&mut rx), EXTJ_B), 0, "{event}: no vote on the event");
+        let _ = e.announce_view();
+        if votes_for(&outputs(&mut rx), EXTJ_B) != 0 {
+            voted.push(event);
+        }
+    }
+    assert!(voted.is_empty(), "voted on the AM42 entry after: {voted:?}");
+}

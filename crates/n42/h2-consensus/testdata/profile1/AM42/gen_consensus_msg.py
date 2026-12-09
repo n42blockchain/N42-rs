@@ -124,10 +124,14 @@ def main():
     # names kind 5 and the view.
     cut_env = good_env[:-2]
     # Another kind, malformed: the truncated envelope with the kind byte of a Vote (2). The kind byte is the first
-    # byte of the wire message, after the envelope header and its u32 length.
+    # byte of the wire message, after the envelope's magic, chain id, genesis hash, changes hash and the wire
+    # message's u32 length (offset 83).
     kind_at = len(b"N42H2V4") + 8 + 32 + 32 + 4
     assert cut_env[kind_at] == 5
     cut_vote_env = cut_env[:kind_at] + bytes([2]) + cut_env[kind_at + 1:]
+    # Another kind, well-formed but for its voter index: a Vote (kind 2) for the zero hash by voter 0xFFFFFFFF.
+    vote_payload = u64(VIEW) + lp(bytes(32)) + u32(0xFFFFFFFF) + lp(sig) + lp(b"")
+    far_vote_env = b"N42H2V4" + u64(CHAIN_ID) + GENESIS_HASH + bytes(32) + lp(bytes([2]) + lp(vote_payload))
     # Decodes; its sender index is outside a set of any size in use. A check against the committee.
     far_env = envelope(sig, 0xFFFFFFFF)
     # Decodes, fails a stateless AM36 check: no message may name view 2^64-1.
@@ -189,6 +193,16 @@ def main():
                         "whatever the view)",
                 "envelope": hx(max_env),
                 "framedRequest": hx(framed(max_env)),
+            },
+            "vote_voter_out_of_range": {
+                "kind": 2,
+                "view": VIEW,
+                "voter": 0xFFFFFFFF,
+                "note": "a Vote that decodes and passes the stateless checks; its voter index is outside any set. "
+                        "A signer index is a check against a committee and is not judged for a kind this "
+                        "transport does not carry: dropped with 0",
+                "envelope": hx(far_vote_env),
+                "framedRequest": hx(framed(far_vote_env)),
             },
             "vote_truncated": {
                 "kind": 2,
@@ -254,6 +268,10 @@ def main():
             {"name": "malformed_message_of_another_kind",
              "note": "n42-52 ruling 2026-12-09: rate limit, decode and stateless checks apply to every kind",
              "steps": [{"atMs": 0, "peer": "A", "message": "vote_truncated", "result": 1}]},
+            {"name": "well_formed_message_of_another_kind_is_dropped",
+             "note": "n42-52 ruling 2026-12-09: only the committee-independent checks apply before the drop with 0; "
+                     "an out-of-range signer index of another kind is not judged",
+             "steps": [{"atMs": 0, "peer": "A", "message": "vote_voter_out_of_range", "result": 0}]},
             {"name": "sender_index_is_a_committee_check",
              "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 "
                      "whatever its sender index, 0xFFFFFFFF included; against a known committee the same message "

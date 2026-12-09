@@ -184,6 +184,18 @@
       ]
     },
     {
+      "name": "well_formed_message_of_another_kind_is_dropped",
+      "note": "n42-52 ruling 2026-12-09: only the committee-independent checks apply before the drop with 0; an out-of-range signer index of another kind is not judged",
+      "steps": [
+        {
+          "atMs": 0,
+          "message": "vote_voter_out_of_range",
+          "peer": "A",
+          "result": 0
+        }
+      ]
+    },
+    {
       "name": "sender_index_is_a_committee_check",
       "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 whatever its sender index, 0xFFFFFFFF included; against a known committee the same message gets 1, also when no verify slot is free: the index check needs only the committee and comes before the slot",
       "steps": [
@@ -292,6 +304,14 @@
       "kind": 2,
       "note": "timeout_truncated with the kind byte of a Vote: another kind, and it does not decode. The rate limit, the decode and the stateless checks apply to every kind (result 1 here); only a well-formed message of another kind is dropped with 0",
       "view": 14701401
+    },
+    "vote_voter_out_of_range": {
+      "envelope": "0x4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be9900000000000000000000000000000000000000000000000000000000000000009d00000002980000005953e00000000000200000000000000000000000000000000000000000000000000000000000000000000000ffffffff60000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "framedRequest": "0xf001ff060000734e6150705901f400000a78338f4e3432483256345e00000000000000a2d2ff5d814552bb9a113b68ad7ed2b824fbb52caed42dbe573068845b57be9900000000000000000000000000000000000000000000000000000000000000009d00000002980000005953e00000000000200000000000000000000000000000000000000000000000000000000000000000000000ffffffff60000000a800b403721be513e9518c25e9ffcbe85add8ee4aa92228c248caf5d3137b74006023f69970fb6e6f264cd804cdbb6bf0f469a9dedc0cd1184c53c88fda8178a5f37ca004a32c42fa58a3c94117025a2ff57796d8a85aee638701a394eb89f7f00000000",
+      "kind": 2,
+      "note": "a Vote that decodes and passes the stateless checks; its voter index is outside any set. A signer index is a check against a committee and is not judged for a kind this transport does not carry: dropped with 0",
+      "view": 14701401,
+      "voter": 4294967295
     }
   },
   "protocol": "/rpc/consensus_msg/1/ssz_snappy",

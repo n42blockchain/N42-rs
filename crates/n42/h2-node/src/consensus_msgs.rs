@@ -17,8 +17,10 @@
 //! widths, the verify slot and the signature. Where a not-ready receiver answers is not
 //! pinned; this one answers at the earliest point it can.
 //! The order is fixed: rate limit by transport peer id, decode and AM36's
-//! stateless checks, the committee lookup, AM36's checks against the set
-//! (together the AM36 verdict gossip gives the same bytes), a verify slot,
+//! stateless checks (a well-formed message of a kind other than Timeout is
+//! dropped with `0` here), the committee lookup, AM36's checks against the
+//! set (for a Timeout, together the AM36 verdict gossip gives the same
+//! bytes), a verify slot,
 //! BLS verify, the delivered-to-engine set, engine. The BLS check runs off the event loop
 //! ([`ConsensusMsgs::admit_and_decode`] then [`ConsensusMsgs::finish`]).
 //! - The rate limit's key is `(transport peer, message kind, view)`, read
@@ -721,14 +723,15 @@ mod tests {
                 // answered 0 all the same).
                 let window = ctx(identity, &engine).window;
                 let due = handed.get(&bytes).is_none_or(|at| now.saturating_duration_since(*at) >= window);
-                assert_eq!(judged.envelope.is_some(), want == RESULT_TAKEN && due, "{name}: engine delivery");
+                let is_timeout = v["messages"][step["message"].as_str().expect("message")]["kind"].as_u64() == Some(5);
+                assert_eq!(judged.envelope.is_some(), want == RESULT_TAKEN && due && is_timeout, "{name}: engine delivery");
                 if judged.envelope.is_some() {
                     handed.insert(bytes.clone(), now);
                 }
                 checked += 1;
             }
         }
-        assert_eq!(checked, 25, "every step, the not-ready ones included");
+        assert_eq!(checked, 26, "every step, the not-ready ones included");
         assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 
@@ -1405,8 +1408,7 @@ mod tests {
     }
 
     /// Cause (ii) is about a Timeout's view only: the same header with
-    /// another kind byte is not answered `2` for an unknown committee, and
-    /// keeps the verdict it had.
+    /// another kind byte is not answered `2` for an unknown committee.
     #[test]
     fn only_a_timeout_asks_for_its_committee() {
         let identity = chain94(&v13());

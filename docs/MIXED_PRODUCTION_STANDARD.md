@@ -1160,7 +1160,10 @@ AM36 precisions (2026-11-27, after n42-26's implementation review, PR #58):
    the block byte limit, RLP decodes. HotStuff and H2-v4: the message decodes, the chain identity matches,
    the message view and every nested QC/TC view differ from 2^64-1, a proposal's justify QC view is below the
    proposal's view, a Decide's commit QC view equals its view, signer bitmaps have the committee's byte
-   length format. `transaction_v2`: every entry decodes. Checks that need state (signer index below the
+   length format. A Timeout's or TC's HighQC view is not bounded by the Timeout's view; receivers MUST NOT
+   reject on that ground (n42-52 ruling, 2026-12-09: on gossip, rpc, in the engine or in TC verification;
+   the QC must verify, locks only rise, advancing still needs 2f+1 Timeout signatures, and an honest member
+   can produce it when the view already has a QC). `transaction_v2`: every entry decodes. Checks that need state (signer index below the
    committee size of that view, header view and slot, BLS) belong to the handler and may run before
    forwarding only under item 2.
 6. "A view the member has already left" means a view strictly below the view of the member's latest commit
@@ -1635,8 +1638,8 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
 - Request: one v4 envelope, byte for byte as it would be published on the consensus gossip topic. It is framed as
   the status request is: unsigned-varint uncompressed length, then the snappy framed stream. The length is bounded
   by the v4 decoder's bound (G5).
-- Response: one result byte and no body. 0 means taken or ignored (a duplicate, a stale view, or already seen
-  through gossip), 1 means invalid (decode or AM36 validation failed), 2 means busy / not accepted now: the
+- Response: one result byte and no body. 0 means taken or ignored (a duplicate, a stale view, already seen
+  through gossip, or a well-formed message of a kind this transport does not carry), 1 means invalid (decode or AM36 validation failed), 2 means busy / not accepted now: the
   sender backs off and may retry (n42-52 ruling, 2026-12-09; the result was called "rate-limited" before). Three
   causes give 2: the rate limit below, no free verify slot, and a receiver that is not ready, which means it
   cannot process the Timeout NOW (refined the same day): (i) its consensus loop or engine is not started; (ii) the
@@ -1646,11 +1649,13 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   Timeout answers 0 as before, not 2. An unknown-committee answer consumes nothing of
   the peer's rate budget beyond the request itself; the request itself does count (n42-52, 2026-12-09). The
   order pinned for a READY receiver is: (1) rate limit by transport peer id, (2) envelope decode and the
-  stateless AM36 checks (undecodable, a view of 2^64-1, justify >= view, a Decide's QC view != its view), a
-  failure -> 1, (3) committee lookup for the Timeout's view, absent -> 2, (4) signer index against that
+  stateless AM36 checks (undecodable, a view of 2^64-1, a proposal's justify QC view >= its view, a Decide's QC
+  view != its view; nothing bounds a Timeout's HighQC view by the Timeout's view, see AM36 item 5), a
+  failure -> 1, (3) committee lookup for the Timeout's view, absent -> 2, (4) signer index and bitmap widths against that
   committee, out of range -> 1, (5) verify slot, none free -> 2, (6) BLS. The index check is O(1) and needs only
   the committee, so it precedes the slot: a bad index gets 1 also when no slot is free. A message of another kind passes (1) and (2) like a Timeout (rate-limited -> 2,
-  malformed -> 1) and only then, well-formed, is dropped with 0. There is no absolute sender
+  malformed -> 1) and only then, well-formed, is dropped with 0: its signer index is a check against a committee
+  and is not judged for a kind this transport does not carry (an out-of-range index -> 0). There is no absolute sender
   bound, so a well-formed Timeout for a view without a known committee gets 2 whatever its sender index,
   0xFFFFFFFF included, and 1 for an out-of-range index against a known one. So a request
   for a future epoch's view records its peer's budget entry like any other (a peer cannot send an unlimited
@@ -1663,7 +1668,7 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   alike; gossip is unaffected; liveness only. Then the stream closes.
 - Receiver: runs the bytes through the same decoder and AM36 validator as a gossip message on the consensus
   topic, and verifies the sender's BLS signature before any state change (dedup: see the rate limit below; amended
-  2026-12-08 after gov5's review; ruled by n42-52). The result for given envelope bytes is identical on both paths. It never forwards them on gossip as a
+  2026-12-08 after gov5's review; ruled by n42-52). For a Timeout the result for given envelope bytes is identical on both paths (a message of another kind is only decoded and checked statelessly here, then dropped with 0). It never forwards them on gossip as a
   side effect beyond what AM36 already does for that message type.
 - Sender: used for AM42 re-broadcasts. While backing off, it sends its last Timeout to each member at least
   once per base timeout. It MAY also send the item-1 entry announce this way, and it MAY send any of its own
@@ -1992,7 +1997,7 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
      (3 s); the window is local policy.
    - Mixed AM45/AM46 period: an AM46 sender re-sends every 6 s into an AM45 receiver's 6 s window, so a copy may be
      answered 2; gossip still carries it; no action.
-   - V13 (`AM42/consensus_msg.json`, `1da5192a…`) is not regenerated for AM46: `baseEffMs` 12000 and `windowMs` 6000 are
+   - V13 (`AM42/consensus_msg.json`, `c4084059…`) is not regenerated for AM46: `baseEffMs` 12000 and `windowMs` 6000 are
      explicit inputs and its "chain 94" names the validator set. Receivers keep deriving the window from the live
      `base_eff`.
 4. **No flag (MUST).** The rule applies to every Profile-1 chain with `I > 0`, read from the raw genesis values.

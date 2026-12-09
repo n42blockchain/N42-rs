@@ -862,3 +862,43 @@ fn p1_the_leader_refuses_to_propose_a_block_that_does_not_extend_the_justify() {
     }
     assert!(wrong.is_empty(), "(case, (proposal justify, last voted view, taken), wanted): {wrong:?}");
 }
+
+/// AM42 item 1 (b) under profile 1: the entry vote follows the import
+/// path's release rule (`round1_ready`, `vote_gate_executed`). A standing
+/// proposal whose block was only checked (`BlockChecked`, not executed
+/// here) or executed but refused by the includability check
+/// (`BlockNotIncludable`) gets no Round-1 vote on entry; an executed,
+/// includable, extending one does (the control).
+#[test]
+fn p1_am42_entry_needs_own_execution_and_includability() {
+    let block = B256::repeat_byte(0x5D);
+    let justify_block = B256::repeat_byte(0x5A);
+    let me = follower_of(&[3]);
+    let mut wrong = Vec::new();
+    for event in ["checked", "not includable", "executed and includable"] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        e.advance_to_view(3).expect("view 3");
+        let justify = prepare_qc(&e, &sks, &vs, 2, justify_block);
+        propose(&mut e, &sks, 3, block, justify).expect("the proposal");
+        e.remember_test_block(block, justify_block, 3);
+        let mut want = 0;
+        match event {
+            "checked" => e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check"),
+            "not includable" => e.process_event(ConsensusEvent::BlockNotIncludable(block)).expect("the refusal"),
+            _ => {
+                // The release without its event: only the entry can vote.
+                e.imported_blocks.insert(block);
+                e.executed_blocks.insert(block);
+                want = 1;
+            }
+        }
+        assert_eq!(votes_for(&outputs(&mut rx), block), 0, "{event}: no vote on the event");
+        assert_eq!(e.standing_proposal_block(), Some(block), "{event}: the proposal stands");
+        let _ = e.announce_view();
+        let got = votes_for(&outputs(&mut rx), block);
+        if got != want {
+            wrong.push((event, got, want));
+        }
+    }
+    assert!(wrong.is_empty(), "(event, entry votes, wanted): {wrong:?}");
+}

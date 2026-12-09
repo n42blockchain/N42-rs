@@ -120,6 +120,9 @@ def main():
     assert len(sig) == 96 and len(bad) == 96 and sig != bad
     good_env = envelope(sig)
     bad_env = envelope(bad)
+    # Malformed: the valid envelope cut two bytes short, so the declared lengths no longer hold. The header still
+    # names kind 5 and the view.
+    cut_env = good_env[:-2]
     doc = {
         "vector": "V13",
         "standard": "N42 mixed production standard, AM42 transport (amended 2026-12-08 after gov5's review; ruled by n42-52)",
@@ -130,7 +133,7 @@ def main():
         "signatureDst": "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
         "baseEffMs": BASE_EFF_MS,
         "windowMs": WINDOW_MS,
-        "receiverOrder": ["rate limit by transport peer id", "decode", "BLS verify", "delivered-set check and fill",
+        "receiverOrder": ["rate limit by transport peer id", "decode", "committee lookup for the Timeout's view", "BLS verify", "delivered-set check and fill",
                           "engine"],
         "verifySlots": VERIFY_SLOTS,
         "verifySlotsNote": "at most 32 signature checks in flight; with no free slot the request is answered 2 and "
@@ -159,6 +162,14 @@ def main():
                 "signatureNote": "validator 1's signature over the preimage of view + 1: a valid point that does not verify",
                 "envelope": hx(bad_env),
                 "framedRequest": hx(framed(bad_env)),
+            },
+            "timeout_truncated": {
+                "kind": 5,
+                "view": VIEW,
+                "note": "the valid envelope without its last two bytes: it does not decode (a structural failure, "
+                        "result 1 whatever the view)",
+                "envelope": hx(cut_env),
+                "framedRequest": hx(framed(cut_env)),
             },
         },
         "cases": [
@@ -195,6 +206,20 @@ def main():
                      "message. (On Profile 1 the set never changes, AM5, so this cannot arise there; the case "
                      "states the rule for a receiver whose set can change.)",
              "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "committeeKnown": False, "result": 2}]},
+            {"name": "malformed_request_for_a_view_without_committee",
+             "note": "n42-52 ruling 2026-12-09 on the receiver order: rate limit by transport peer id, envelope "
+                     "decode and the structural checks, committee lookup for the Timeout's view (absent -> 2), verify "
+                     "slot, BLS. A request that does not decode gets 1 whatever the view, because that check does "
+                     "not depend on the committee; 1 only after verification against the governing committee "
+                     "applies to the signer-index, bitmap and signature checks.",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout_truncated", "committeeKnown": False, "result": 1}]},
+            {"name": "unknown_committee_counts_as_one_request",
+             "note": "the unknown-committee answer comes after the rate limit: the request records the peer's "
+                     "budget entry like any other, so a repeat inside the window is refused by the limit even "
+                     "though the committee is known by then",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout", "committeeKnown": False, "result": 2},
+                       {"atMs": 1000, "peer": "A", "message": "timeout", "committeeKnown": True, "result": 2},
+                       {"atMs": WINDOW_MS + 1000, "peer": "A", "message": "timeout", "committeeKnown": True, "result": 0}]},
         ],
         "framingNote": "framedRequest = varint(len(envelope)) || stream identifier || one data chunk. The varint and "
                        "the stream identifier are fixed; the chunk type is free: this file writes an uncompressed chunk "

@@ -1644,10 +1644,15 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   after verification against the committee that actually governs that view, because a sender may treat 1 as
   evidence about the message. A receiver that is catching up with a running loop that can verify and use the
   Timeout answers 0 as before, not 2. A not-ready answer is given before decode and BLS and consumes nothing of
-  the peer's rate budget beyond the request itself. The request itself does count (n42-52, 2026-12-09): the
-  unknown-committee answer comes after the rate-limit check by transport peer id, the first step of the ruled
-  order, so that a peer cannot send an unlimited stream of future-epoch Timeouts; it adds no penalty, runs no BLS
-  check and is never checked against the current set. No wire change; the sender treats every 2
+  the peer's rate budget beyond the request itself. The request itself does count (n42-52, 2026-12-09). The
+  receiver order with the committee lookup is: (1) rate limit by transport peer id, (2) envelope decode and the
+  structural checks, (3) committee lookup for the Timeout's view, absent -> 2, (4) verify slot, (5) BLS. So a
+  request for a future epoch's view records its peer's budget entry like any other (a peer cannot send an
+  unlimited stream of them); a malformed request gets 1 whatever its view, because that check does not depend on
+  the committee; and a well-formed one for a view without a committee gets 2, with no extra penalty, no BLS check,
+  and no signer-index, bitmap or signature check against another epoch's set ("1 only after verification against
+  the governing committee" is about those checks). Cause (i) may be answered before the limiter (one byte, no
+  parse, no state). No wire change; the sender treats every 2
   alike; gossip is unaffected; liveness only. Then the stream closes.
 - Receiver: runs the bytes through the same decoder and AM36 validator as a gossip message on the consensus
   topic, and verifies the sender's BLS signature before any state change (dedup: see the rate limit below; amended
@@ -1980,7 +1985,7 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
      (3 s); the window is local policy.
    - Mixed AM45/AM46 period: an AM46 sender re-sends every 6 s into an AM45 receiver's 6 s window, so a copy may be
      answered 2; gossip still carries it; no action.
-   - V13 (`AM42/consensus_msg.json`, `0f4c9af7…`) is not regenerated: `baseEffMs` 12000 and `windowMs` 6000 are
+   - V13 (`AM42/consensus_msg.json`, `4336783d…`) is not regenerated: `baseEffMs` 12000 and `windowMs` 6000 are
      explicit inputs and its "chain 94" names the validator set. Receivers keep deriving the window from the live
      `base_eff`.
 4. **No flag (MUST).** The rule applies to every Profile-1 chain with `I > 0`, read from the raw genesis values.

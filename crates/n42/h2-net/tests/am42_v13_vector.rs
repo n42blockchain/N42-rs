@@ -105,8 +105,20 @@ fn the_cases_follow_the_ruled_window_and_order() {
         "no_free_verify_slot_consumes_the_budget",
         "receiver_not_ready",
         "view_in_an_epoch_without_committee",
+        "malformed_request_for_a_view_without_committee",
+        "unknown_committee_counts_as_one_request",
     ] {
         assert!(names.contains(&name), "{name}");
     }
     assert_eq!(v["verifySlots"].as_u64(), Some(32), "at most 32 signature checks in flight");
+    // The malformed message names kind 5 and the view in its header and does
+    // not decode: result 1 whatever the view.
+    let cut = hex_bytes(&v["messages"]["timeout_truncated"]["envelope"]);
+    let whole = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+    assert_eq!(cut, whole[..whole.len() - 2]);
+    assert_eq!(
+        n42_h2_net::consensus_msg::peek_kind_and_view(&cut),
+        Some((5, v["messages"]["timeout"]["view"].as_u64().expect("view")))
+    );
+    assert!(decode_envelope(&cut, identity(&v)).is_err());
 }

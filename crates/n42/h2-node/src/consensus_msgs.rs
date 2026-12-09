@@ -11,7 +11,10 @@
 //! first request. Or the committee of the view a Timeout's header names is
 //! not known to it ([`ReceiveContext::committee_known`]: a future epoch's set
 //! it does not have gets `2`, never `1`): answered after the rate limit (the
-//! request counts as one request of its peer) and before decode and BLS.
+//! request counts as one request of its peer) and after the envelope decode
+//! (a request that does not decode gets `1` whatever its view), before every
+//! check that needs the committee: AM36's signer-index and bitmap ranges and
+//! the signature.
 //! The order is fixed: rate limit by transport peer id, decode
 //! (with the AM36 verdict gossip gives the same bytes), BLS verify, the
 //! delivered-to-engine set, engine. The BLS check runs off the event loop
@@ -434,15 +437,6 @@ impl ConsensusMsgs {
         if !self.admit(peer, (kind, view), now, ctx.window) {
             return Admitted::Answer(RESULT_RATE_LIMITED);
         }
-        // No committee for the Timeout's view: after the rate limit, so the
-        // request counts as one request like any other (n42-52, 2026-12-09:
-        // the ruled order starts with the rate limit by peer id, and a peer
-        // must not get an unlimited stream of future-epoch requests), and
-        // before decode and BLS: never checked against another set.
-        if !ctx.committee_known {
-            self.not_ready += 1;
-            return Admitted::Answer(RESULT_RATE_LIMITED);
-        }
         self.decoded += 1;
         // 2. Decode, and the verdict gossip gives the same bytes (AM36).
         let envelope = match decode_envelope(bytes, ctx.identity) {
@@ -455,6 +449,16 @@ impl ConsensusMsgs {
                 });
             }
         };
+        // 2a. No committee for the Timeout's view (n42-52, 2026-12-09): after
+        // the rate limit, so the request counts as one request of its peer,
+        // and after the decode, whose failure is `1` whatever the view. It
+        // comes before every check that needs the committee (AM36's signer
+        // index and bitmap ranges below, the signature): those are never
+        // made against another epoch's set, and the answer is `2`.
+        if envelope.message.kind() == H2MessageKind::Timeout && !ctx.committee_known {
+            self.not_ready += 1;
+            return Admitted::Answer(RESULT_RATE_LIMITED);
+        }
         if let Some(commit_view) = ctx.commit_view
             && let GossipVerdict::Reject(_) = consensus_verdict_for(&envelope.message, ctx.validator_count, commit_view)
         {
@@ -680,7 +684,7 @@ mod tests {
                 // `receiverReady: false` and `committeeKnown: false` (n42-52
                 // ruling 2026-12-09, causes (i) and (ii)): the receiver's
                 // not-ready inputs; (i) is answered 2 before the rate limit,
-                // (ii) right after it.
+                // (ii) after it and after the decode.
                 let mut step_ctx = ctx(identity, &engine);
                 step_ctx.ready = step["receiverReady"].as_bool().unwrap_or(true);
                 step_ctx.committee_known = step["committeeKnown"].as_bool().unwrap_or(true);
@@ -710,7 +714,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 16, "every step, the not-ready ones included");
+        assert_eq!(checked, 20, "every step, the not-ready ones included");
         assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 
@@ -1332,9 +1336,9 @@ mod tests {
             let judged = msgs.receive(PeerId::random(), &bytes, t0, unknown, never);
             assert_eq!((judged.code, judged.envelope.is_none()), (RESULT_RATE_LIMITED, true));
         }
-        // Each request counted as one request of its peer: a budget entry,
-        // nothing decoded.
-        assert_eq!((msgs.decoded, msgs.rate_limit_entries(), msgs.not_ready), (0, 2, 2));
+        // Each request counted as one request of its peer (a budget entry)
+        // and was decoded, but never checked against a set.
+        assert_eq!((msgs.decoded, msgs.rate_limit_entries(), msgs.not_ready), (2, 2, 2));
         assert_eq!(msgs.answered, [0, 0, 2], "never 1");
 
         // The rate limit comes first: one peer repeating a future-epoch
@@ -1348,8 +1352,16 @@ mod tests {
             codes.push(msgs.receive(peer, &bytes, at, ctx_for(identity, &engine, &bytes), never).code);
         }
         assert_eq!(codes, [RESULT_RATE_LIMITED; 4]);
-        assert_eq!((msgs.decoded, msgs.not_ready), (0, 4), "the two repeats inside the window met the rate limit");
+        assert_eq!((msgs.decoded, msgs.not_ready), (4, 4), "the two repeats inside the window met the rate limit");
         assert_eq!(msgs.answered, [0, 0, 6], "never 1");
+
+        // A request that does not decode is `1` whatever its view: that
+        // check does not depend on the committee.
+        let cut = &bytes[..bytes.len() - 2];
+        assert!(!ctx_for(identity, &engine, cut).committee_known);
+        let judged = msgs.receive(PeerId::random(), cut, t0, ctx_for(identity, &engine, cut), never);
+        assert_eq!(judged.code, RESULT_INVALID);
+        assert_eq!(msgs.not_ready, 4);
 
         // A view of the current epoch is judged as before.
         let (_, bytes) = timeout_envelope(identity, view, view + 1, quorum_qc(identity, view, B256::repeat_byte(0x79)));

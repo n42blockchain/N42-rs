@@ -826,6 +826,13 @@ pub struct H2Service<E> {
     /// AM42 transport (`/rpc/consensus_msg/1`): rate limit, the seen-cache
     /// shared with gossip, and which peers speak it.
     consensus_msgs: crate::consensus_msgs::ConsensusMsgs,
+    /// Whether this node speaks the AM42 transport: on a profile-1 chain
+    /// only, as gov5 gates it (the transport's
+    /// [`n42_h2_net::H2V4Transport::speaks_consensus_msg`], which is on
+    /// exactly when it validates under profile 1). Off, the node sends
+    /// nothing on it, serves nothing of it, and a gossip Timeout is handed
+    /// to the engine as before AM42.
+    consensus_msg_on: bool,
     /// The view of this node's last own Timeout published to every peer:
     /// another one for the same view is an AM42 item-2 re-send.
     last_own_timeout_view: Option<u64>,
@@ -2218,6 +2225,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .map_err(|err| err.to_string())
         }));
         let max_connected_peers = transport.max_connected_peers();
+        let consensus_msg_on = transport.speaks_consensus_msg();
         let commit_view_hint = transport.commit_view_hint();
         Self {
             commit_view_hint,
@@ -2300,6 +2308,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             view_reports: crate::view_reports::ViewReports::default(),
             view_certs: crate::view_certs::ViewCerts::default(),
             consensus_msgs: crate::consensus_msgs::ConsensusMsgs::with_peer_limit(max_connected_peers),
+            consensus_msg_on,
             last_own_timeout_view: None,
             announce_timeout_view: None,
             first_on_output_view: None,
@@ -4383,9 +4392,17 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.transport.respond_view_cert(channel, reply);
                 }
             }
+            TransportEvent::ConsensusMsgRequest { peer, channel, .. } if !self.consensus_msg_on => {
+                // Not profile 1: never served. The transport does not
+                // negotiate the protocol then, so this is a guard only; the
+                // dropped channel is a no-reply.
+                debug!(target: "n42.h2.node", %peer, "consensus_msg request off profile 1; not served");
+                drop(channel);
+            }
             TransportEvent::ConsensusMsgRequest { peer, bytes, channel } => {
                 self.start_consensus_msg(peer, &bytes, channel);
             }
+            TransportEvent::ConsensusMsgSent { .. } if !self.consensus_msg_on => {}
             TransportEvent::ConsensusMsgSent { peer, result, unsupported } => {
                 if unsupported {
                     debug!(target: "n42.h2.node", %peer, "peer does not speak consensus_msg; skipped until it reconnects");
@@ -4528,7 +4545,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// gave the copy its verdict (and forwarded it on Accept): a Timeout the
     /// rpc path already handed to the engine is not handed again (true).
     fn gossip_timeout_delivered_by_rpc(&mut self, envelope: &H2V4Envelope) -> bool {
-        if !matches!(envelope.message, H2Message::Timeout(_)) {
+        if !self.consensus_msg_on || !matches!(envelope.message, H2Message::Timeout(_)) {
             return false;
         }
         self.consensus_msgs
@@ -6352,6 +6369,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         message: &n42_h2_primitives::consensus::ConsensusMessage,
         duplicate_timeout: DuplicateTimeout,
     ) -> Option<DuplicateTimeout> {
+        // Not profile 1: nothing goes over it, and the `/n42/vote/1`
+        // fallback below sees every peer, as before AM42.
+        if !self.consensus_msg_on {
+            return None;
+        }
         let n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) = message else {
             return None;
         };

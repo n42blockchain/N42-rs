@@ -72,6 +72,18 @@ fn set_sync_v11(client: bool, serve: bool) {
     SYNC_V11.with(|c| c.set((client, serve)));
 }
 
+thread_local! {
+    /// Whether the next rig built on this thread runs a profile-1 transport
+    /// (AM36 gossip validation, the AM42 transport); off unless a test says
+    /// otherwise.
+    static PROFILE1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets whether the rigs built next on this thread run a profile-1 transport.
+fn set_profile1(on: bool) {
+    PROFILE1.with(|c| c.set(on));
+}
+
 async fn node_in_with_vote_log(
     keys: &[BlsSecretKey],
     set: &ValidatorSet,
@@ -86,6 +98,9 @@ async fn node_in_with_vote_log(
         .with_sync_v11_serve(v11_serve);
     if let Some(addr) = dial {
         config = config.with_peer(addr);
+    }
+    if PROFILE1.with(std::cell::Cell::get) {
+        config = config.with_profile1(n42_h2_net::Profile1Gossip::new(keys.len(), n42_h2_net::HeaderProfile::default()));
     }
     let mut transport = H2V4Transport::new(config).expect("transport");
     let listen = tokio::time::timeout(Duration::from_secs(20), async {
@@ -1974,6 +1989,7 @@ fn a_duplicate_stale_timeout_answer_goes_to_the_asking_member() {
 /// relay and a vote do not.
 #[tokio::test]
 async fn consensus_msg_carries_re_sends_announces_and_item6_answers_only() {
+    set_profile1(true);
     use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage, Vote};
     let mut rig = node(4, 0, None).await;
     let sig = BlsSecretKey::key_gen(&[1; 32]).expect("key").sign(b"any");
@@ -2012,6 +2028,7 @@ async fn consensus_msg_carries_re_sends_announces_and_item6_answers_only() {
 /// Timeout, addressed to that member.
 #[tokio::test]
 async fn a_stale_timeout_over_consensus_msg_reaches_the_engine_and_is_answered() {
+    set_profile1(true);
     use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
     let mut rig = node(4, 0, None).await;
     let keys = rig.keys.clone();
@@ -2057,6 +2074,7 @@ async fn a_stale_timeout_over_consensus_msg_reaches_the_engine_and_is_answered()
 /// spawned; its rate-limit entry stays recorded.
 #[tokio::test]
 async fn a_consensus_msg_with_every_bls_slot_busy_is_answered_two_and_spawns_nothing() {
+    set_profile1(true);
     use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
     let mut rig = node(4, 0, None).await;
     let keys = rig.keys.clone();
@@ -2090,4 +2108,27 @@ async fn a_consensus_msg_with_every_bls_slot_busy_is_answered_two_and_spawns_not
     assert_eq!(svc.consensus_msg_bls.available_permits(), crate::consensus_msgs::MAX_BLS_IN_FLIGHT - 1);
     drop(prepared);
     assert_eq!(svc.consensus_msg_bls.available_permits(), crate::consensus_msgs::MAX_BLS_IN_FLIGHT, "released");
+}
+
+/// F2: off profile 1 no Timeout of this node goes over the AM42 transport,
+/// re-send, announce or item-6 answer alike, and the re-send bookkeeping is
+/// not touched.
+#[tokio::test]
+async fn off_profile1_nothing_goes_over_consensus_msg() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    set_profile1(false);
+    let mut rig = node(4, 0, None).await;
+    let sig = BlsSecretKey::key_gen(&[1; 32]).expect("key").sign(b"any");
+    let timeout = |view| {
+        ConsensusMessage::Timeout(TimeoutMessage { view, high_qc: QuorumCertificate::genesis(), sender: 0, signature: sig.clone() })
+    };
+    let svc = &mut rig.svc;
+    assert!(!svc.consensus_msg_on);
+    for _ in 0..2 {
+        assert_eq!(svc.consensus_msg_targets(&timeout(7), DuplicateTimeout::AllPeers), None);
+    }
+    svc.announce_timeout_view = Some(9);
+    assert_eq!(svc.consensus_msg_targets(&timeout(9), DuplicateTimeout::AllPeers), None);
+    assert_eq!(svc.consensus_msg_targets(&timeout(5), DuplicateTimeout::Validator(3)), None);
+    assert_eq!(svc.last_own_timeout_view, None, "as before AM42");
 }

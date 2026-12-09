@@ -635,8 +635,11 @@ pub(crate) struct H2Behaviour {
     view_reports: crate::view_report::ViewReportBehaviour,
     /// The TC-gap rule: a member's highest QC or TC on request.
     view_certs: crate::view_cert::ViewCertBehaviour,
-    /// AM42 transport: one consensus message straight to a peer.
-    consensus_msgs: crate::consensus_msg::ConsensusMsgBehaviour,
+    /// AM42 transport: one consensus message straight to a peer. Profile 1
+    /// only: on any other chain it is off, so the protocol is neither
+    /// advertised nor served and nothing is sent on it (gov5 registers it
+    /// only on a profile-1 chain).
+    consensus_msgs: libp2p::swarm::behaviour::toggle::Toggle<crate::consensus_msg::ConsensusMsgBehaviour>,
     /// A cap on inbound connections ([`max_inbound_connections`]): peers are
     /// free to make, and each one may hold serve slots and gossip bodies
     /// (audit 2026-10 B-3).
@@ -775,7 +778,7 @@ impl TransportCore {
             votes: crate::rpc::vote_behaviour(),
             view_reports: crate::view_report::view_report_behaviour(),
             view_certs: crate::view_cert::view_cert_behaviour(),
-            consensus_msgs: crate::consensus_msg::consensus_msg_behaviour(),
+            consensus_msgs: config.profile1.is_some().then(crate::consensus_msg::consensus_msg_behaviour).into(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(max_inbound_connections()))
@@ -1326,12 +1329,17 @@ impl TransportCore {
     /// over the AM42 transport; the result arrives as
     /// [`TransportEvent::ConsensusMsgSent`].
     pub fn send_consensus_msg(&mut self, peer: PeerId, envelope: Vec<u8>) {
-        let _ = self.swarm.behaviour_mut().consensus_msgs.send_request(&peer, envelope);
+        // Off the protocol (not profile 1): nothing is sent.
+        if let Some(behaviour) = self.swarm.behaviour_mut().consensus_msgs.as_mut() {
+            let _ = behaviour.send_request(&peer, envelope);
+        }
     }
 
     /// Answers a [`TransportEvent::ConsensusMsgRequest`] with its result byte.
     pub fn respond_consensus_msg(&mut self, channel: crate::consensus_msg::ConsensusMsgChannel, code: u8) {
-        let _ = self.swarm.behaviour_mut().consensus_msgs.send_response(channel.0, code);
+        if let Some(behaviour) = self.swarm.behaviour_mut().consensus_msgs.as_mut() {
+            let _ = behaviour.send_response(channel.0, code);
+        }
     }
 
     /// A consensus-message event: a request goes up undecoded, a result or a
@@ -2201,6 +2209,15 @@ impl H2V4Transport {
     /// `None` when the transport does not validate under profile 1.
     pub fn commit_view_hint(&self) -> Option<crate::validate::CommitViewHint> {
         self.commit_view.clone()
+    }
+
+    /// Whether this node speaks the AM42 transport
+    /// ([`crate::consensus_msg::CONSENSUS_MSG_PROTOCOL`]): on a profile-1
+    /// transport only ([`TransportConfig::profile1`]). Off, the protocol is
+    /// neither advertised nor served, and [`Self::send_consensus_msg`] sends
+    /// nothing.
+    pub const fn speaks_consensus_msg(&self) -> bool {
+        self.commit_view.is_some()
     }
 
     /// Whether the swarm runs on its own task.

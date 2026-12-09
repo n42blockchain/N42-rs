@@ -52,6 +52,22 @@ Pin c603986c0 is not affected (n42-b2). Evidence: `/data/n42-build/mx7702b/rs-ru
 - **Silent vote drops (with AM42 transport).** In VIEW 816 gov5 m0's gossip vote never reached the rs leader m2,
   and m2 logged nothing. Log the silent returns on the vote path (`voting.rs` not-leader and no-collector returns)
   and gossip vote delivery (message id, topic, source peer), so a lost vote can be placed.
+  *Logging added (branch `feat/vote-drop-logging`), all at debug, log-only:* each line names kind (`vote` /
+  `commit_vote`), view, voter and block hash.
+  - `n42.h2.net.vote` -- "gossip vote received": gossipsub message id, topic, propagation source peer and the
+    validation verdict (accept / ignore / reject), for every vote or commit vote that decoded on a consensus topic.
+  - `n42.h2.node.vote` -- "vote handed to the engine" (with `direct` and the current view) or "vote dropped:
+    duplicate of a copy already delivered by the other path".
+  - `n42::cl::voting` -- the engine's silent returns on a received vote: "not the leader for this view", "no collector for this
+    view (this leader has not proposed)", "stale, outside the late window or for a view this node did not lead",
+    "stale, voter not in the view's validator set", "future view, not buffered (duplicate, bad signature or buffer
+    cap)", "beyond the future-view window". Signature failures and view mismatches already surface as
+    "engine rejected a peer input" on `n42.h2.node` (debug); a stale vote therefore logs twice.
+    Still silent: the return for a vote kept unauthenticated and the branches after a QC view jump (a vote
+    rarely reaches them), and gossip bytes that do not decode (no "gossip vote received" line).
+  Turn on with `RUST_LOG=info,n42.h2.net.vote=debug,n42.h2.node.vote=debug,n42::cl::voting=debug` on
+  `h2_validator` (`RUST_LOG_V` in `scripts/devnet-fleet.sh`, whose default `n42=debug` already includes them).
+  Open: place the next lost vote with these lines.
 - **Log filters lost on EL restart.** `eth_getFilterChanges` answers -32000 "filter not found" after a restart.
 - **Abandoned block by hash.** rs answers null for a block that consensus abandoned; gov5 serves it. Align the
   behaviour (documented either way).

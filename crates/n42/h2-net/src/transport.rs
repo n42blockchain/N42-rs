@@ -279,6 +279,39 @@ impl std::fmt::Debug for ServeGuard {
 #[derive(Debug)]
 pub struct BlockTxnsChannel(request_response::ResponseChannel<BlockTxnsReply>, request_response::InboundRequestId);
 
+/// A debug line for a vote or commit vote that arrived over gossip, before
+/// it is handed on: message id, topic, the peer that delivered it
+/// (gossipsub's propagation source), view, voter and the validation verdict.
+/// With the engine's drop lines (`n42::cl::voting`) it tells a vote that
+/// never reached the transport from one the engine dropped. Nothing is
+/// formatted unless the target is enabled at debug.
+fn log_gossip_vote(
+    message_id: &gossipsub::MessageId,
+    topic: &gossipsub::TopicHash,
+    propagation_source: &PeerId,
+    event: Option<&TransportEvent>,
+    verdict: gossipsub::MessageAcceptance,
+) {
+    let message = match event {
+        Some(TransportEvent::Native { message, .. }) => &**message,
+        Some(TransportEvent::Envelope { envelope, .. }) => &envelope.message,
+        _ => return,
+    };
+    let (kind, vote) = match message {
+        H2Message::Vote(vote) => ("vote", vote),
+        H2Message::CommitVote(vote) => ("commit_vote", vote),
+        _ => return,
+    };
+    let verdict = match verdict {
+        gossipsub::MessageAcceptance::Accept => "accept",
+        gossipsub::MessageAcceptance::Reject => "reject",
+        gossipsub::MessageAcceptance::Ignore => "ignore",
+    };
+    tracing::debug!(target: "n42.h2.net.vote", %message_id, %topic, %propagation_source,
+        kind, view = vote.view, voter = vote.voter, block_hash = %vote.block_hash, verdict,
+        "gossip vote received");
+}
+
 /// What the transport saw.
 #[derive(Debug)]
 pub enum TransportEvent {
@@ -1540,6 +1573,7 @@ impl TransportCore {
             &propagation_source,
             verdict.acceptance(),
         );
+        log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), verdict.acceptance());
         match verdict {
             GossipVerdict::Accept => event,
             GossipVerdict::Reject(reason) => Some(rejected(reason)),
@@ -1636,6 +1670,7 @@ impl TransportCore {
                         Some(TransportEvent::Rejected { .. }) => gossipsub::MessageAcceptance::Reject,
                         Some(_) => gossipsub::MessageAcceptance::Accept,
                     };
+                    log_gossip_vote(&message_id, &message.topic, &propagation_source, event.as_ref(), verdict);
                     let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
                         &message_id,
                         &propagation_source,

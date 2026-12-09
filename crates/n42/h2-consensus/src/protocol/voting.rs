@@ -46,10 +46,19 @@ impl ConsensusEngine {
             && view - vote.view <= super::state_machine::VOTERS_SEEN_WINDOW as u64
             && self.is_leader_for_view(vote.view))
         {
+            tracing::debug!(target: "n42::cl::voting", view = vote.view, current = view,
+                voter = vote.voter, kind = "vote", block_hash = %vote.block_hash,
+                led = self.is_leader_for_view(vote.view),
+                "vote dropped: stale, outside the late window or for a view this node did not lead");
             return Ok(());
         }
         let view_set = self.validator_set_for_view(vote.view);
-        let Ok(pk) = view_set.get_public_key(vote.voter) else { return Ok(()) };
+        let Ok(pk) = view_set.get_public_key(vote.voter) else {
+            tracing::debug!(target: "n42::cl::voting", view = vote.view, current = view,
+                voter = vote.voter, kind = "vote", block_hash = %vote.block_hash,
+                "vote dropped: stale, voter not in the view's validator set");
+            return Ok(());
+        };
         let late = self.signing_profile.vote_message(vote.view, vote.block_hash);
         let progress = self.signing_profile.progress_vote_message(vote.view, vote.block_hash);
         let started = std::time::Instant::now();
@@ -145,6 +154,10 @@ impl ConsensusEngine {
             && view - cv.view <= super::equivocation::LATE_WINDOW
             && self.is_leader_for_view(cv.view))
         {
+            tracing::debug!(target: "n42::cl::voting", view = cv.view, current = view,
+                voter = cv.voter, kind = "commit_vote", block_hash = %cv.block_hash,
+                led = self.is_leader_for_view(cv.view),
+                "commit vote dropped: stale, outside the late window or for a view this node did not lead");
             return Ok(());
         }
         let profile = self.signing_profile;
@@ -232,6 +245,8 @@ impl ConsensusEngine {
         // unauthenticated peer from poisoning equivocation_tracker with forged
         // (voter, hash) pairs and starving the real voter's later vote.
         if !self.is_current_leader() {
+            tracing::debug!(target: "n42::cl::voting", view, voter = vote.voter, kind = "vote",
+                block_hash = %vote.block_hash, "vote dropped: not the leader for this view");
             return Ok(());
         }
 
@@ -269,7 +284,11 @@ impl ConsensusEngine {
         // detection depend on which vote arrived first.
         let expected_hash = match self.vote_collector.as_ref() {
             Some(c) => c.block_hash(),
-            None => return Ok(()),
+            None => {
+                tracing::debug!(target: "n42::cl::voting", view, voter = vote.voter, kind = "vote",
+                    block_hash = %vote.block_hash, "vote dropped: no collector for this view (this leader has not proposed)");
+                return Ok(());
+            }
         };
         if vote.block_hash != expected_hash {
             tracing::debug!(target: "n42::cl::voting", view, voter = vote.voter,
@@ -444,6 +463,8 @@ impl ConsensusEngine {
         }
 
         if !self.is_current_leader() {
+            tracing::debug!(target: "n42::cl::voting", view, voter = cv.voter, kind = "commit_vote",
+                block_hash = %cv.block_hash, "commit vote dropped: not the leader for this view");
             return Ok(());
         }
 
@@ -479,7 +500,11 @@ impl ConsensusEngine {
 
         let expected_hash = match self.commit_collector.as_ref() {
             Some(c) => c.block_hash(),
-            None => return Ok(()),
+            None => {
+                tracing::debug!(target: "n42::cl::voting", view, voter = cv.voter, kind = "commit_vote",
+                    block_hash = %cv.block_hash, "commit vote dropped: no collector for this view (this leader has not proposed)");
+                return Ok(());
+            }
         };
         if cv.block_hash != expected_hash {
             tracing::debug!(target: "n42::cl::voting", view, voter = cv.voter,

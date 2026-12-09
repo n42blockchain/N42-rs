@@ -3,3 +3,4 @@
 # produce phantom drift against the pinned SHA-256 values. Mirrors gov5's pin.
 crates/n42/*/testdata/*.json -text
 crates/n42/*/testdata/profile1/gov5/** -text
+crates/n42/*/testdata/profile1/AM48/pin-*/** -text

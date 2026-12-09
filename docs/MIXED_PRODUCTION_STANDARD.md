@@ -1998,7 +1998,55 @@ Chain 94 takes AM46 in a binary upgrade after the freeze is lifted. The derived 
 cell measures a start from a timeout stall.
 
 Vectors: `crates/n42/h2-consensus/testdata/profile1/AM46/vectors.json` (SHA-256
-`dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3`), written by `gen_vectors.py` beside it, which
+`a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad`), written by `gen_vectors.py` beside it, which
 asserts the 15 ruled rows, row 16 (`entry = S - δ + 1`, the first entry the guard moves) and row 17 (M1: view 1 on
 a fresh genesis), the item-3 derivation beside AM45's, the restart arm, and the six unanchored arms (the sixth is
 Gap 2's f+1 entry).
+
+## Amendment AM46a (2026-12-09, ruled by n42-52 on n42-rs's draft 1; comments of gov5 and n42-26 applied): the anchor only guarantees a margin
+
+Finding (mxam46, `/data/n42-build/mxam46/RESULTS.md` finding 1): AM46 adds the whole timeout after the slot
+boundary. With `base >= 1.5 * I` (chain 94 live: `I` 8000, base 12000) every QC- or TC-entered view then expires up
+to `I` later than under AM45 for no gain: a dead leader cost 24 s per view against 16 s (G12-B against G12-A), about
+a minute over a tenure. AM46 as specified is not activated on chain 94. AM46a replaces AM46 item 2's two anchored
+arms; everything else in AM46 stands. Timers only, no flag, liveness only. Not for the cutover pins: it is the timer
+of the first pin set after the cutover.
+
+1. **Rule (MUST, Profile 1).** With `T = timeout(c)`, in integer milliseconds:
+
+       m(c)     = min(T, ceil(T * I / (2 * base_eff)))     = min(T, (T*I + 2*base_eff - 1) / (2*base_eff))
+       deadline = max(entry + T, anchor + m(c))            view entry by QC or TC, view not timed out in
+       restart  = max(now + base_eff, anchor + m(0))       entry = the restart time, whatever c is
+
+   Integer division, the product `T * I` in at least 128 bits or saturating; no floating point. `I = 0` gives
+   `m = 0`. `anchor`, `δ`, `s`, `base_eff = base`, `max_eff` and `timeout(c)` are AM46's, unchanged, and AM46's cap
+   `anchor <= entry + I` applies before the `max` (an entry within `δ` before a boundary anchors on the following
+   slot, capped at `entry + I`). `m(0) = ceil(I / 2)` (when `base >= I / 2`) is the margin AM45's lift gave. `m`
+   grows in proportion to the back-off: the margin after the slot is the time the proposal round gets.
+2. **Properties** (every `c`, every entry time; asserted by the vector generator).
+   - `entry + timeout(c) <= deadline <= anchor + timeout(c)`: never earlier than an unanchored timer, never later
+     than AM46.
+   - If `base >= ceil(3I / 2)`: `deadline = entry + timeout(c)` exactly, the AM45 timer value for value, because
+     `timeout(c) - m(c) >= I >= anchor - entry`. Chain 94 live (8000, 12000, 60000): 12 / 24 / 48 / 60 s.
+   - If `base < 1.5 * I`: the proposal of the anchored slot has at least `m(c)` to arrive; no lift of `base_eff`.
+     The Profile-1 geneses (8000, 6000, 30000): `m` = 4 / 8 / 16 / 20 s for timeouts 6 / 12 / 24 / 30 s; the
+     anchor term can win only on the first two steps. A view entered at a slot start `t` after a commit expires at
+     `t + 12 s` (AM46 `t + 14`, AM45 `t + 12` by its lift); a dead leader costs 16 s on all three.
+3. **Unchanged.** The unanchored arms (`now + base_eff`: after an own Timeout(`v`), the f+1 join that signs, the
+   return from catch-up, re-broadcast pacing), M1, Gap 2 and the freedom of the arm after a failed Timeout journal
+   write keep their rulings; an arm that was anchored under them uses item 1's formula.
+4. **Start record.** `viewTimerAnchor` takes the value `slot-margin`. It is a log value only: no persisted or wire
+   format read by the pins changes, and no receiver may act on it.
+5. **Mixed fleets.** AM45, AM46 and AM46a members may run together: nothing on the wire, in the digest or in the
+   journal differs, and a deadline decides only when a member signs Timeout(`v`). An AM46a member expires no later
+   than an AM46 one; once f+1 members have expired the rest join (AM33 (b)), so a G12 fleet needs f+1 AM45 or AM46a
+   members to fail over in 16 s. The repeat interval stays `now + base_eff`: on the Profile-1 geneses an AM45 member
+   repeats every 12 s (its lift) and an AM46 or AM46a member every 6 s, as cell g6-M showed. Harmless.
+6. **Vectors.** `AM46/vectors.json` keeps AM46's values (`deadlineMs`) and adds AM46a's: `am46aMarginMs`,
+   `am46aDeadlineMs`, `am46aTerm` on the 17 anchor rows, and the section `am46a` with 75 rows (five shapes: G12, G6,
+   a non-integral ceil, `base < I / 2` where `m = timeout(c)`, `I = 0`; three entries: after a commit at a slot
+   start, by TC in mid-slot, inside `δ` before a boundary; every back-off step to saturation and one past it) and
+   15 restart rows. `term` names which side of the `max` gives the deadline.
+7. **Acceptance.** G12 all-AM46a: failover about 16 s. G6 all-AM46a: 0 steady-state timeouts. One mixed
+   AM45 / AM46 / AM46a cell. Each client's change goes through the usual review and n42-52's sha.
+

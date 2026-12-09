@@ -28,3 +28,13 @@ bytes (`SHA256SUMS`, `sha256sum -c SHA256SUMS`).
 | `unanchoredArms` | AM42 item 2 `rearmBase`, the catch-up arm after Timeout, the announce (a) re-arm, the return from catch-up, entry by QC/TC into a view this member already sent Timeout(v) in (c = 4), and entry by f+1 Timeouts where the member signs its own Timeout(v) on joining (ruling Gap 2, c = 4): `now + base_eff`; `anchoredWouldBeMs` is for contrast only |
 
 V13 (`../AM42/consensus_msg.json`) is not regenerated: its `baseEffMs` / `windowMs` are explicit inputs.
+
+## AM46a (n42-52 ruling, 2026-12-09)
+
+    m(c)     = min(timeout(c), ceil(timeout(c) * I / (2 * base_eff)))      integer ms, no floats
+    deadline = max(entry + timeout(c), anchor + m(c))                      view entry by QC or TC
+             = max(now + base_eff, anchor + m(0))                          restart
+
+`deadlineMs` in `anchorRows` and `restart` stays AM46's. AM46a's values are `am46aMarginMs`, `am46aDeadlineMs` and
+`am46aTerm` on the anchor rows and the section `am46a` (`rows`, `restart`; `am46DeadlineMs` there is AM46's, for
+contrast). A client on AM46 checks `deadlineMs`; a client on AM46a checks the `am46a` values.

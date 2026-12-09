@@ -1640,11 +1640,20 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   sender backs off and may retry (n42-52 ruling, 2026-12-09; the result was called "rate-limited" before). Three
   causes give 2: the rate limit below, no free verify slot, and a receiver that is not ready, which means it
   cannot process the Timeout NOW (refined the same day): (i) its consensus loop or engine is not started; (ii) the
-  committee for the Timeout's view is not known to it (a future epoch): 2, never 1. Result 1 may only be given
+  committee for the Timeout's view is not known to it (a future epoch): a well-formed Timeout for it gets 2, never 1. For the signature, result 1 may only be given
   after verification against the committee that actually governs that view, because a sender may treat 1 as
-  evidence about the message. A receiver that is catching up with a running loop that can verify and use the
-  Timeout answers 0 as before, not 2. A not-ready answer is given before decode and BLS and consumes nothing of
-  the peer's rate budget beyond the request itself. No wire change; the sender treats every 2
+  evidence about the message; a decode or AM36 failure is 1 whatever the view. A receiver that is catching up with a running loop that can verify and use the
+  Timeout answers 0 as before, not 2. An unknown-committee answer consumes nothing of
+  the peer's rate budget beyond the request itself; the request itself does count (n42-52, 2026-12-09). The
+  order pinned for a READY receiver is: (1) rate limit by transport peer id, (2) envelope decode and AM36, a
+  failure -> 1, (3) committee lookup for the Timeout's view, absent -> 2, (4) verify slot, (5) BLS. So a request
+  for a future epoch's view records its peer's budget entry like any other (a peer cannot send an unlimited
+  stream of them); a malformed request gets 1 whatever its view; and a well-formed one for a view without a
+  committee gets 2, with no extra penalty and no BLS check against another epoch's set. A request shorter than
+  the fixed header may be answered 1 before the limiter (O(1)). Where a NOT-ready receiver (cause (i)) answers
+  is not pinned: 2 at the earliest point the implementation can (before the limiter, before decode or after
+  decode all conform), a malformed request to it may get 1 or 2, and no budget rule applies to that answer; V13
+  has no malformed + not-ready step. No wire change; the sender treats every 2
   alike; gossip is unaffected; liveness only. Then the stream closes.
 - Receiver: runs the bytes through the same decoder and AM36 validator as a gossip message on the consensus
   topic, and verifies the sender's BLS signature before any state change (dedup: see the rate limit below; amended
@@ -1977,7 +1986,7 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
      (3 s); the window is local policy.
    - Mixed AM45/AM46 period: an AM46 sender re-sends every 6 s into an AM45 receiver's 6 s window, so a copy may be
      answered 2; gossip still carries it; no action.
-   - V13 (`AM42/consensus_msg.json`, `0f4c9af7…`) is not regenerated: `baseEffMs` 12000 and `windowMs` 6000 are
+   - V13 (`AM42/consensus_msg.json`, `3245a20c…`) is not regenerated: `baseEffMs` 12000 and `windowMs` 6000 are
      explicit inputs and its "chain 94" names the validator set. Receivers keep deriving the window from the live
      `base_eff`.
 4. **No flag (MUST).** The rule applies to every Profile-1 chain with `I > 0`, read from the raw genesis values.

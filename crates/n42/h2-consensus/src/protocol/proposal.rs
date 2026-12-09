@@ -740,24 +740,35 @@ impl ConsensusEngine {
         if (self.signing_profile.is_gov5() && !self.vote_before_import)
             || self.vote_rules.round1_needs_check()
         {
-            // v1.3.1 R4d: the proposer's signature does not cover the justify,
-            // so a relayed repeat of the same proposal may carry another
-            // (genuine) QC. The first justify taken for this view's block
-            // stays; a repeat never overwrites it (it would withhold the vote).
+            // P2P-OPEN row 3 (n42-52; replaces v1.3.1 R4d's "first justify
+            // kept"): the proposer's signature fixes (view, block), not the
+            // justify, so a relayed copy may carry another genuine QC. Every
+            // copy that passed the whole proposal rule above (proposer and
+            // signature, the justify verified against its view's set and
+            // below the view, its rank against the lock) adds its justify,
+            // up to MAX_JUSTIFIES_PER_PROPOSAL, and only before this node's
+            // Round-1 vote in the view. The vote is cast with the justify
+            // whose block is the block's parent (`extends_justify`), so a
+            // stale copy relayed first no longer withholds it.
             let same_pending = self
                 .pending_proposal
                 .as_ref()
                 .is_some_and(|pending| pending.view == view && pending.block_hash == proposal.block_hash);
             if same_pending {
+                let before_vote = self.round_state.may_vote_in(view) && self.round_state.phase() != Phase::TimedOut;
+                let kept = before_vote
+                    && self.pending_proposal.as_mut().is_some_and(|pending| {
+                        pending.add_justify(proposal.justify_qc.view, proposal.justify_qc.block_hash)
+                    });
                 tracing::debug!(target: "n42::cl::proposal", view, block_hash = %proposal.block_hash,
-                    justify_view = proposal.justify_qc.view, "a repeat of the pending proposal; its first justify is kept");
+                    justify_view = proposal.justify_qc.view, kept, "a copy of the pending proposal with another justify");
             } else {
-                self.pending_proposal = Some(super::state_machine::PendingProposal {
+                self.pending_proposal = Some(super::state_machine::PendingProposal::new(
                     view,
-                    block_hash: proposal.block_hash,
-                    justify_block: proposal.justify_qc.block_hash,
-                    justify_view: proposal.justify_qc.view,
-                });
+                    proposal.block_hash,
+                    proposal.justify_qc.view,
+                    proposal.justify_qc.block_hash,
+                ));
             }
             if self.round1_ready(proposal.block_hash) {
                 if !self.extends_justify(proposal.block_hash) {
@@ -1240,6 +1251,23 @@ impl ConsensusEngine {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };
+        // P2P-OPEN row 3: each verified justify kept for this (view, block),
+        // highest view first; the vote stands if one of them passes.
+        pending
+            .candidates()
+            .into_iter()
+            .any(|(justify_view, justify_block)| self.extends_one_justify(block_hash, pending, justify_view, justify_block))
+    }
+
+    /// [`Self::extends_justify`] for one kept justify of the pending
+    /// proposal.
+    fn extends_one_justify(
+        &self,
+        block_hash: B256,
+        pending: &super::state_machine::PendingProposal,
+        justify_view: ViewNumber,
+        justify_block: B256,
+    ) -> bool {
         // v1.3.1 R3 / AM44 item 3: the safe-to-vote rule is checked again
         // when the deferred vote is cast, not only when the proposal arrived:
         // the lock may have risen in between (a late QC adopted under AM38
@@ -1249,11 +1277,11 @@ impl ConsensusEngine {
         // PrepareQC arriving before its import moves the lock onto the very
         // block being voted (gov5 vector v6_round2_gate). Every deferred
         // Round-1 vote passes through here.
-        if pending.justify_view < self.round_state.locked_qc().view
-            && !self.extends_lock_block(block_hash, pending.justify_block)
+        if justify_view < self.round_state.locked_qc().view
+            && !self.extends_lock_block(block_hash, justify_block)
         {
             tracing::warn!(target: "n42::interop::h2v4",
-                view = pending.view, %block_hash, justify_view = pending.justify_view,
+                view = pending.view, %block_hash, justify_view,
                 locked_view = self.round_state.locked_qc().view,
                 "deferred vote REFUSED: the justify QC is now below the lock (safe-to-vote re-check)"
             );
@@ -1262,17 +1290,17 @@ impl ConsensusEngine {
         // AM38 item 6. On profile 1 it is applied before the genesis-justify
         // shortcut, so no profile-1 vote skips it; elsewhere where it was.
         let profile1 = self.vote_rules.round1_needs_check();
-        if profile1 && !self.header_view_admits_vote(block_hash, pending, true) {
+        if profile1 && !self.header_view_admits_vote(block_hash, pending.view, justify_view, true) {
             return false;
         }
-        let justify_block = if pending.justify_block != B256::ZERO {
-            pending.justify_block
+        let justify_block = if justify_block != B256::ZERO {
+            justify_block
         } else if self.vote_rules.genesis_justify_extends_genesis() && self.genesis_block != B256::ZERO {
             self.genesis_block
         } else {
             return true;
         };
-        if !profile1 && !self.header_view_admits_vote(block_hash, pending, false) {
+        if !profile1 && !self.header_view_admits_vote(block_hash, pending.view, justify_view, false) {
             return false;
         }
         let Some(parent) = self.imported_parents.get(&block_hash).copied() else {
@@ -1308,28 +1336,29 @@ impl ConsensusEngine {
     fn header_view_admits_vote(
         &self,
         block_hash: B256,
-        pending: &super::state_machine::PendingProposal,
+        view: ViewNumber,
+        justify_view: ViewNumber,
         fail_closed: bool,
     ) -> bool {
         #[cfg(test)]
         let fail_closed = fail_closed && !super::state_machine::am38_item6_test_switch::is_off();
         if fail_closed && self.header_views.get(&block_hash).is_none() {
             tracing::info!(target: "n42::interop::h2v4",
-                view = pending.view, %block_hash, justify_view = pending.justify_view,
+                view = view, %block_hash, justify_view,
                 "import-gated vote withheld: the block's header view is not known here (AM38 item 6, profile 1)"
             );
             return false;
         }
-        if let Some(header_view) = self.header_view_out_of_range(&block_hash, pending.justify_view, pending.view) {
+        if let Some(header_view) = self.header_view_out_of_range(&block_hash, justify_view, view) {
             tracing::warn!(target: "n42::interop::h2v4",
-                view = pending.view, %block_hash, header_view, justify_view = pending.justify_view,
+                view = view, %block_hash, header_view, justify_view,
                 "import-gated vote REFUSED: header view out of (justify view, proposal view] (AM38 item 6)"
             );
             return false;
         }
-        if let Some((header_view, _, block_leader)) = self.header_view_foreign_leader(&block_hash, pending.view) {
+        if let Some((header_view, _, block_leader)) = self.header_view_foreign_leader(&block_hash, view) {
             tracing::warn!(target: "n42::interop::h2v4",
-                view = pending.view, %block_hash, header_view, block_leader,
+                view = view, %block_hash, header_view, block_leader,
                 "import-gated vote REFUSED: not_proposer_block, the header view belongs to another leader (AM38 item 6)"
             );
             return false;

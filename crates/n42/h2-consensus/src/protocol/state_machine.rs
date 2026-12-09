@@ -411,6 +411,66 @@ pub(super) struct PendingProposal {
     /// The view of the proposal's `justify_qc`: the lower bound (exclusive)
     /// of the block header's view (AM38 item 6).
     pub(super) justify_view: ViewNumber,
+    /// P2P-OPEN row 3 (n42-52): every verified justify taken for this
+    /// `(view, block)` as `(justify view, justify block)`, at most
+    /// [`MAX_JUSTIFIES_PER_PROPOSAL`]. The proposer's signature does not
+    /// cover the justify, so a relayed copy may carry another genuine QC;
+    /// Round 1 is cast with the one whose block is the block's parent.
+    /// `justify_view` / `justify_block` are the highest view kept. Empty
+    /// means only those.
+    pub(super) justifies: Vec<(ViewNumber, B256)>,
+}
+
+/// P2P-OPEN row 3: verified justifies kept per pending `(view, block)`, and
+/// buffered copies of one future proposal per `(view, proposer, block)`.
+pub(super) const MAX_JUSTIFIES_PER_PROPOSAL: usize = 4;
+
+impl PendingProposal {
+    /// A pending proposal taken with its first justify.
+    pub(super) fn new(view: ViewNumber, block_hash: B256, justify_view: ViewNumber, justify_block: B256) -> Self {
+        Self { view, block_hash, justify_block, justify_view, justifies: vec![(justify_view, justify_block)] }
+    }
+
+    /// The justifies to try at cast time, highest view first.
+    pub(super) fn candidates(&self) -> Vec<(ViewNumber, B256)> {
+        let mut all = if self.justifies.is_empty() {
+            vec![(self.justify_view, self.justify_block)]
+        } else {
+            self.justifies.clone()
+        };
+        all.sort_by_key(|a| std::cmp::Reverse(a.0));
+        all
+    }
+
+    /// Keeps another verified justify for this `(view, block)`. A copy
+    /// already kept changes nothing; with the bound reached the lowest view
+    /// makes room for a higher one, and a justify at or below every kept
+    /// view is dropped. Returns whether it was kept.
+    pub(super) fn add_justify(&mut self, justify_view: ViewNumber, justify_block: B256) -> bool {
+        if self.justifies.is_empty() {
+            self.justifies.push((self.justify_view, self.justify_block));
+        }
+        if self.justifies.contains(&(justify_view, justify_block)) {
+            return false;
+        }
+        if self.justifies.len() >= MAX_JUSTIFIES_PER_PROPOSAL {
+            let Some((lowest_at, lowest)) =
+                self.justifies.iter().enumerate().min_by_key(|(_, (view, _))| *view).map(|(i, j)| (i, *j))
+            else {
+                return false;
+            };
+            if justify_view <= lowest.0 {
+                return false;
+            }
+            self.justifies.remove(lowest_at);
+        }
+        self.justifies.push((justify_view, justify_block));
+        if let Some(&(view, block)) = self.justifies.iter().max_by_key(|(view, _)| *view) {
+            self.justify_view = view;
+            self.justify_block = block;
+        }
+        true
+    }
 }
 
 /// Leader work a failed vote-log write left undone (audit 2026-10 R2-C7).
@@ -6712,12 +6772,7 @@ mod tests {
         engine
             .process_event(ConsensusEvent::BlockImported(awaited))
             .expect("BlockImported should succeed");
-        engine.pending_proposal = Some(PendingProposal {
-            view: engine.current_view(),
-            block_hash: awaited,
-            justify_block: B256::ZERO,
-            justify_view: 0,
-        });
+        engine.pending_proposal = Some(PendingProposal::new(engine.current_view(), awaited, 0, B256::ZERO));
 
         for index in 0..128u64 {
             let mut bytes = [0x7f; 32];

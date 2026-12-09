@@ -717,10 +717,11 @@ fn late_and_refused_messages_still_raise_the_lock_with_their_verified_qcs() {
     assert!(wrong.is_empty(), "the lock is wrong after: {wrong:?}");
 }
 
-/// v1.3.1 R4(d): a relayed repeat of the pending proposal, carrying another
-/// genuine QC as its justify (the proposer's signature does not cover it),
-/// does not replace the stored justify: the deferred vote still goes out when
-/// the block's check arrives.
+/// v1.3.1 R4(d) as replaced by P2P-OPEN row 3: a relayed repeat of the
+/// pending proposal, carrying another genuine QC as its justify (the
+/// proposer's signature does not cover it), does not displace the honest
+/// justify: both are kept, and the deferred vote goes out with the one the
+/// block's parent matches when the block's check arrives.
 #[test]
 fn a_relayed_repeat_does_not_overwrite_the_pending_justify() {
     let block = B256::repeat_byte(0xD1);
@@ -734,7 +735,8 @@ fn a_relayed_repeat_does_not_overwrite_the_pending_justify() {
     let other = prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0xDE));
     propose(&mut e, &sks, 3, block, other).expect("the repeat");
     let pending = e.pending_proposal.as_ref().expect("still pending");
-    assert_eq!(pending.justify_block, parent, "the first justify is kept");
+    assert!(pending.candidates().contains(&(2, parent)), "the honest justify is kept beside the repeat's");
+    assert_eq!(pending.candidates().len(), 2);
     e.remember_test_block(block, parent, 3);
     e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), block), 1, "the deferred vote goes out");
@@ -901,4 +903,95 @@ fn p1_am42_entry_needs_own_execution_and_includability() {
         }
     }
     assert!(wrong.is_empty(), "(event, entry votes, wanted): {wrong:?}");
+}
+
+// ── P2P-OPEN row 3: swapped justifies (n42-52) ──
+//
+// View 3's proposal of `SJ_B` (parent `SJ_P`) is signed over (view, block)
+// only; its honest justify is QC(2, SJ_P). Relays may send copies whose
+// justify is another genuine QC.
+
+const SJ_P: B256 = B256::repeat_byte(0x61);
+const SJ_B: B256 = B256::repeat_byte(0x63);
+
+/// A genuine but stale QC (view 1) for the `i`-th unrelated block.
+fn sj_stale(e: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, i: u8) -> QuorumCertificate {
+    prepare_qc(e, sks, vs, 1, B256::repeat_byte(0x70 + i))
+}
+
+fn sj_engine() -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>) {
+    let (mut e, sks, vs, rx) = engine(follower_of(&[3]), true, VoteRules::PROFILE1);
+    e.advance_to_view(3).expect("view 3");
+    (e, sks, vs, rx)
+}
+
+/// The probe's scenario: the stale copy first, the genuine copy second,
+/// then the block executes: one Round-1 vote (it was none under R4d).
+#[test]
+fn p2p3_a_stale_copy_first_then_the_genuine_one_still_votes() {
+    let (mut e, sks, vs, mut rx) = sj_engine();
+    let stale = sj_stale(&e, &sks, &vs, 0);
+    propose(&mut e, &sks, 3, SJ_B, stale).expect("the stale copy");
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    propose(&mut e, &sks, 3, SJ_B, genuine).expect("the genuine copy");
+    e.remember_test_block(SJ_B, SJ_P, 3);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+}
+
+/// The block already executed when the genuine copy arrives: the copy's
+/// own arrival casts the vote.
+#[test]
+fn p2p3_two_stale_alternatives_then_the_genuine_one_last_votes() {
+    let (mut e, sks, vs, mut rx) = sj_engine();
+    for i in 0..2 {
+        let stale = sj_stale(&e, &sks, &vs, i);
+        propose(&mut e, &sks, 3, SJ_B, stale).expect("a stale copy");
+    }
+    e.remember_test_block(SJ_B, SJ_P, 3);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 0, "no stale justify is extended");
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    propose(&mut e, &sks, 3, SJ_B, genuine).expect("the genuine copy");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+}
+
+/// 32 stale copies, then the genuine one: at most four justifies are kept
+/// at any time, and the genuine (highest) one gets in and is voted with.
+#[test]
+fn p2p3_thirty_two_stale_copies_then_the_genuine_one_votes_with_bounded_memory() {
+    let (mut e, sks, vs, mut rx) = sj_engine();
+    for i in 0..32 {
+        let stale = sj_stale(&e, &sks, &vs, i);
+        propose(&mut e, &sks, 3, SJ_B, stale).expect("a stale copy");
+        let kept = e.pending_proposal.as_ref().expect("pending").candidates().len();
+        assert!(kept <= super::MAX_JUSTIFIES_PER_PROPOSAL, "copy {i}: {kept} kept");
+    }
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    propose(&mut e, &sks, 3, SJ_B, genuine).expect("the genuine copy");
+    let candidates = e.pending_proposal.as_ref().expect("pending").candidates();
+    assert_eq!(candidates.len(), super::MAX_JUSTIFIES_PER_PROPOSAL);
+    assert_eq!(candidates[0], (2, SJ_P), "the highest justify is kept");
+    e.remember_test_block(SJ_B, SJ_P, 3);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+}
+
+/// A copy arriving after the Round-1 vote changes nothing: no justify is
+/// added, no second vote, the vote watermark stays.
+#[test]
+fn p2p3_a_copy_after_the_round1_vote_changes_nothing() {
+    let (mut e, sks, vs, mut rx) = sj_engine();
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    propose(&mut e, &sks, 3, SJ_B, genuine).expect("the proposal");
+    e.remember_test_block(SJ_B, SJ_P, 3);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+    let before = e.pending_proposal.as_ref().expect("pending").candidates();
+    let other = prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0x6F));
+    let _ = propose(&mut e, &sks, 3, SJ_B, other);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("a repeated import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 0, "no second vote");
+    assert_eq!(e.pending_proposal.as_ref().expect("pending").candidates(), before, "nothing added");
+    assert_eq!(e.last_voted_view(), 3);
 }

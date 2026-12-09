@@ -9,6 +9,7 @@
     "View entry by QC or TC (view not timed out in): deadline = anchor + timeout(c).",
     "Restart: deadline = anchor + base_eff, entry = restart time, in all three clients.",
     "Re-broadcast arms (AM42 item 2 rearmBase, catch-up arm after Timeout, announce (a) re-arm) and the return from catch-up: now + base_eff, not anchored.",
+    "Entry by QC or TC into a view this member already sent Timeout(v) in: now + base_eff, not anchored, whatever c is (n42-52 ruling).",
     "base_eff = base; max_eff = max(max, sat(5 * base_eff)); timeout(c) = min(base_eff * 2^floor(c / g), max_eff), g = min(floor((n - 1) / 3) + 1, 3).",
     "The leader's proposal rule (A17 / AM27a) is unchanged: not before entry, no delta."
   ],
@@ -385,6 +386,15 @@
       "nowMs": 1700000801500,
       "deadlineMs": 1700000807500,
       "anchoredWouldBeMs": 1700000814000
+    },
+    {
+      "arm": "entry-into-timed-out-view",
+      "blockIntervalMs": 8000,
+      "parentTime": 1700000800,
+      "nowMs": 1700000801500,
+      "c": 4,
+      "deadlineMs": 1700000807500,
+      "anchoredWouldBeMs": 1700000832000
     }
   ]
 }

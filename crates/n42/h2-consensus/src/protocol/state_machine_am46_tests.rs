@@ -85,6 +85,35 @@ fn a_view_entered_by_a_qc_arms_anchor_plus_timeout() {
     assert_eq!(armed(&e), 1_700_000_807_000 + BASE_MS, "row 4: anchor = entry + I, deadline anchor + 6 s");
 }
 
+/// The anchor reads the header time of the block the highQC certifies, not
+/// the older lock's block nor the proposed one: three blocks with three
+/// different times, and only the highQC's gives AM46 row 1's deadline.
+#[test]
+fn the_anchor_reads_the_high_qc_block_time() {
+    let (probe, ..) = engine(0);
+    let me = (0..4).find(|i| *i != probe.leader_index_for_view(2) && *i != probe.leader_index_for_view(3)).expect("a follower");
+    let (mut e, sks, vs, _rx, clock) = engine(me);
+    let (a, b, c) = (B256::repeat_byte(0xE1), B256::repeat_byte(0xE2), B256::repeat_byte(0xE3));
+    e.remember_test_block(a, B256::ZERO, 1);
+    e.remember_test_block(b, a, 2);
+    // A (the lock before entry) in slot 103, B (the highQC's) in slot 100,
+    // C (proposed in view 3) in slot 105: each would give another anchor.
+    e.remember_block_time(a, G + 824);
+    e.remember_block_time(b, G + 800);
+    e.remember_block_time(c, G + 840);
+    let qc_a = prepare_qc(&e, &sks, &vs, 1, a);
+    let _ = propose(&mut e, &sks, 2, b, qc_a);
+    assert_eq!(e.current_view(), 2);
+    assert_eq!(e.locked_qc().block_hash, a);
+    let qc_b = prepare_qc(&e, &sks, &vs, 2, b);
+    clock.store(1_700_000_801_500, Ordering::SeqCst);
+    let _ = propose(&mut e, &sks, 3, c, qc_b);
+    assert_eq!(e.current_view(), 3, "the QC moved the view");
+    assert_eq!(e.locked_qc().block_hash, b, "the highQC certifies B");
+    // B: anchor 808000 (row 1). A would give 832000 (capped 809500), C 848000 (capped 809500).
+    assert_eq!(armed(&e), 1_700_000_808_000 + BASE_MS);
+}
+
 /// Entered by a TC with `c = 2` (two timed-out views, g = 2):
 /// `anchor + timeout(2)` = AM46 row 3. Each Timeout this node sends re-arms
 /// `now + base_eff`, not on the slot.

@@ -80,6 +80,29 @@ change (manual known issues). The same rule applies to gov5 and n42-26 step-2 br
 Also deferred: the 1.2 SHOULDs on CommitVote(V) around leaving V and the AboveView carrier split (step 4, with B+); a
 Decide above V whose entry write fails leaving C > V in memory (step 3, 1.5b).
 
+## AM48 step 3 follow-ups (rs main 516e40184; reviews 2026-12-09)
+
+Reviews: `/data/n42-build/audit-notes/reviews/am48-step3-review-2026-12-09.md` and
+`am48-step3-second-review-n42-52-2026-12-09.md` (both APPROVE WITH NOTES; no safety finding, no honest start refusal on
+H2-v4 / gov5-legacy / Profile 1; persistence format unchanged from c603986c0).
+**Step 3 does not count as done for any pin set until both pin-data items pass** (owner rs; gov5 and n42-26 owe the same
+for their step 3): (1) a byte-exact consensus-dir fixture written by the pin c603986c0 (state files only, no key or seed
+material) with a load + repair unit test; (2) a scripted mini-cell on a fresh 4-test-key genesis (pin members, SIGTERM /
+SIGKILL / a stop after CommitVote before the Decide, then the new code on a copy: votes again, nothing signed at or below
+the pin watermarks). Not the replay gate. Still open beyond it: a follower that becomes a member.
+Open items, owner rs, each with a test to write:
+a. Native profile: a pin-written commit-domain lock above V over a non-zero changes hash cannot be re-verified at start
+   (cache empty), so the start is REFUSED. Not reachable on Profile 1. Fix or show unreachable before this code is deployed
+   on any native-profile network. Test: native checkpoint with such a lock starts (or is shown unwritable).
+b. A lock from a validator set other than the startup set (epochs are off in h2_validator) may be refused at start. No rs
+   chain changes its set this way today (h2_validator runs with epoch_length 0); revisit with epoch support. Test: a lock
+   signed by a previous set.
+c. Native only: a C that failed verification and fell back stays as last_committed_qc and is treated as already verified by
+   jump_by_carried_qc / adopt_qc_by, so a relay of that exact QC could enter C+1 unverified (corrupted-record class). Do not
+   treat an unverified stored C as held. Test: fallen-back C relayed back does not move the node without verification.
+d. A SAVE refusal skips that commit's forkchoice update. Test: the next successful save sends it.
+e. Add a direct test for max over L and C at restart (a "min" mutation is caught only by the vote-order table).
+
 ## POP on genesis validator keys (next-genesis hardening)
 
 - Ruled 2026-12-06 by n42-b2, from the rs independent review of the light client proof v1 verifier.

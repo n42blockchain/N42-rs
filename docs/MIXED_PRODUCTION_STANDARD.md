@@ -1644,7 +1644,10 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   after verification against the committee that actually governs that view, because a sender may treat 1 as
   evidence about the message. A receiver that is catching up with a running loop that can verify and use the
   Timeout answers 0 as before, not 2. A not-ready answer is given before decode and BLS and consumes nothing of
-  the peer's rate budget beyond the request itself. No wire change; the sender treats every 2
+  the peer's rate budget beyond the request itself. The request itself does count (n42-52, 2026-12-09): the
+  unknown-committee answer comes after the rate-limit check by transport peer id, the first step of the ruled
+  order, so that a peer cannot send an unlimited stream of future-epoch Timeouts; it adds no penalty, runs no BLS
+  check and is never checked against the current set. No wire change; the sender treats every 2
   alike; gossip is unaffected; liveness only. Then the stream closes.
 - Receiver: runs the bytes through the same decoder and AM36 validator as a gossip message on the consensus
   topic, and verifies the sender's BLS signature before any state change (dedup: see the rate limit below; amended

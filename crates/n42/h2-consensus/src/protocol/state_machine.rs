@@ -416,14 +416,20 @@ pub(super) struct PendingProposal {
     /// [`MAX_JUSTIFIES_PER_PROPOSAL`]. The proposer's signature does not
     /// cover the justify, so a relayed copy may carry another genuine QC;
     /// Round 1 is cast with the one whose block is the block's parent.
-    /// `justify_view` / `justify_block` are the highest view kept. Empty
-    /// means only those.
+    /// `justify_view` / `justify_block` are the highest view kept, ties
+    /// going to the latest copy (review N2); the vote reads `justifies`,
+    /// and those two only stand in when it is empty (never after `new`).
     pub(super) justifies: Vec<(ViewNumber, B256)>,
 }
 
 /// P2P-OPEN row 3: verified justifies kept per pending `(view, block)`, and
 /// buffered copies of one future proposal per `(view, proposer, block)`.
 pub(super) const MAX_JUSTIFIES_PER_PROPOSAL: usize = 4;
+
+/// P2P-OPEN row 3 (review N1): buffered copies of one future proposal
+/// whose justify QC could not be verified (its set unknown here), per
+/// `(view, proposer, block)`; within [`MAX_JUSTIFIES_PER_PROPOSAL`].
+pub(super) const MAX_UNVERIFIED_COPIES_PER_PROPOSAL: usize = 2;
 
 impl PendingProposal {
     /// A pending proposal taken with its first justify.
@@ -445,7 +451,9 @@ impl PendingProposal {
     /// Keeps another verified justify for this `(view, block)`. A copy
     /// already kept changes nothing; with the bound reached the lowest view
     /// makes room for a higher one, and a justify at or below every kept
-    /// view is dropped. Returns whether it was kept.
+    /// view is dropped: a tie never displaces a kept justify (the ruling's
+    /// "evict the lowest justify view", review N3). Returns whether it was
+    /// kept.
     pub(super) fn add_justify(&mut self, justify_view: ViewNumber, justify_block: B256) -> bool {
         if self.justifies.is_empty() {
             self.justifies.push((self.justify_view, self.justify_block));
@@ -641,6 +649,10 @@ pub struct ConsensusEngine {
     pub(super) vote_log_retrying: bool,
     /// Buffer for messages arriving for future views (within FUTURE_VIEW_WINDOW).
     pub(super) future_msg_buffer: Vec<(ViewNumber, ConsensusMessage)>,
+    /// P2P-OPEN row 3 (review N1): digests of buffered future proposals
+    /// whose justify QC could not be verified on arrival (its set is not
+    /// known here). Such a copy never evicts a verified one.
+    pub(super) future_unverified_proposals: HashSet<B256>,
     /// Which validators' Round 1 votes this node, as leader, has verified,
     /// per recent view -- including votes that arrive after the view's QC
     /// formed and after the view advanced, which the protocol otherwise
@@ -842,6 +854,7 @@ impl ConsensusEngine {
             vote_log_retry: None,
             vote_log_retrying: false,
             future_msg_buffer: Vec::new(),
+            future_unverified_proposals: HashSet::new(),
             voters_seen: HashMap::new(),
             cert_signers_seen: HashMap::new(),
             withheld_votes: VecDeque::new(),
@@ -991,6 +1004,7 @@ impl ConsensusEngine {
             vote_log_retry: None,
             vote_log_retrying: false,
             future_msg_buffer: Vec::new(),
+            future_unverified_proposals: HashSet::new(),
             voters_seen: HashMap::new(),
             cert_signers_seen: HashMap::new(),
             withheld_votes: VecDeque::new(),
@@ -2137,6 +2151,77 @@ impl ConsensusEngine {
         Some(B256::from(*blake3::hash(&encoded).as_bytes()))
     }
 
+    /// P2P-OPEN row 3: makes room among the buffered copies of
+    /// `(view, proposer, block_hash)` for a new copy justified at
+    /// `justify_view` (`verified`: its QC verified on arrival). Returns
+    /// whether the new copy may be buffered. See `buffer_future_message`.
+    fn make_room_for_proposal_copy(
+        &mut self,
+        view: ViewNumber,
+        proposer: u32,
+        block_hash: B256,
+        justify_view: ViewNumber,
+        verified: bool,
+    ) -> bool {
+        // Digests of buffered proposals that left the buffer by another road
+        // (caps, replay) are forgotten here, so the set stays bounded.
+        if self.future_unverified_proposals.len() > self.future_msg_buffer.len() {
+            let present: HashSet<B256> =
+                self.future_msg_buffer.iter().filter_map(|(_, m)| Self::future_message_digest(m)).collect();
+            self.future_unverified_proposals.retain(|d| present.contains(d));
+        }
+        // (index, justify view, unverified) of every buffered copy.
+        let copies: Vec<(usize, ViewNumber, bool)> = self
+            .future_msg_buffer
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (buffered_view, buffered))| match buffered {
+                ConsensusMessage::Proposal(b)
+                    if *buffered_view == view && b.proposer == proposer && b.block_hash == block_hash =>
+                {
+                    let unverified = Self::future_message_digest(buffered)
+                        .is_some_and(|d| self.future_unverified_proposals.contains(&d));
+                    Some((index, b.justify_qc.view, unverified))
+                }
+                _ => None,
+            })
+            .collect();
+        let lowest = |unverified_only: bool| {
+            copies
+                .iter()
+                .filter(|(_, _, unverified)| !unverified_only || *unverified)
+                .min_by_key(|(_, justify_view, _)| *justify_view)
+                .copied()
+        };
+        let unverified_count = copies.iter().filter(|(_, _, unverified)| *unverified).count();
+        let evict = if !verified && unverified_count >= MAX_UNVERIFIED_COPIES_PER_PROPOSAL {
+            // An unverified copy competes with unverified copies only.
+            match lowest(true) {
+                Some((index, lowest_view, _)) if justify_view > lowest_view => Some(index),
+                _ => return false,
+            }
+        } else if copies.len() >= MAX_JUSTIFIES_PER_PROPOSAL {
+            match (verified, lowest(true), lowest(false)) {
+                // A verified copy evicts an unverified one first, whatever
+                // its view.
+                (true, Some((index, ..)), _) => Some(index),
+                (true, None, Some((index, lowest_view, _))) if justify_view > lowest_view => Some(index),
+                (false, Some((index, lowest_view, _)), _) if justify_view > lowest_view => Some(index),
+                _ => return false,
+            }
+        } else {
+            None
+        };
+        if let Some(index) = evict {
+            // `remove`, not `swap_remove`: the buffer keeps arrival order.
+            let (_, removed) = self.future_msg_buffer.remove(index);
+            if let Some(digest) = Self::future_message_digest(&removed) {
+                self.future_unverified_proposals.remove(&digest);
+            }
+        }
+        true
+    }
+
     /// Buffers a message for a future view inside the window, bounded and
     /// deduplicated. Returns whether the message was buffered.
     ///
@@ -2227,34 +2312,20 @@ impl ConsensusEngine {
             // At most MAX_JUSTIFIES_PER_PROPOSAL copies per (view, proposer,
             // block), each with another justify: the lowest justify view
             // makes room for a higher one; one at or below them all is
-            // dropped. Stale copies cannot crowd out the genuine one.
-            let is_copy = |(buffered_view, buffered): &(ViewNumber, ConsensusMessage)| {
-                *buffered_view == view
-                    && matches!(buffered, ConsensusMessage::Proposal(b)
-                        if b.proposer == proposal.proposer && b.block_hash == proposal.block_hash)
-            };
-            let copies = self.future_msg_buffer.iter().filter(|&e| is_copy(e)).count();
-            if copies >= MAX_JUSTIFIES_PER_PROPOSAL {
-                let lowest = self
-                    .future_msg_buffer
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| is_copy(e))
-                    .filter_map(|(index, (_, buffered))| match buffered {
-                        ConsensusMessage::Proposal(b) => Some((index, b.justify_qc.view)),
-                        _ => None,
-                    })
-                    .min_by_key(|(_, justify_view)| *justify_view);
-                match lowest {
-                    Some((index, lowest_view)) if qc.view > lowest_view => {
-                        self.future_msg_buffer.remove(index);
-                    }
-                    _ => {
-                        tracing::debug!(target: "n42::cl::engine", msg_view = view, qc_view = qc.view,
-                            "dropping future-view proposal copy: its block's copies are full with higher justifies");
-                        return false;
-                    }
-                }
+            // dropped (a tie never displaces a kept copy). Stale copies
+            // cannot crowd out the genuine one. A copy whose QC could not be
+            // verified (set unknown here) never evicts a verified copy, and
+            // at most MAX_UNVERIFIED_COPIES_PER_PROPOSAL of them are kept;
+            // a verified copy evicts an unverified one first (review N1).
+            let verified = qc.view == 0 || self.resolve_qc_validator_set(qc).is_ok();
+            let (proposer, block_hash, justify_view) = (proposal.proposer, proposal.block_hash, qc.view);
+            if !self.make_room_for_proposal_copy(view, proposer, block_hash, justify_view, verified) {
+                tracing::debug!(target: "n42::cl::engine", msg_view = view, qc_view = justify_view, verified,
+                    "dropping future-view proposal copy: its block's copies are full with higher or verified justifies");
+                return false;
+            }
+            if !verified && let Some(digest) = digest {
+                self.future_unverified_proposals.insert(digest);
             }
         }
 

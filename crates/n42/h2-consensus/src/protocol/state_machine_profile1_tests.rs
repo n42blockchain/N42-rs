@@ -1040,3 +1040,42 @@ fn p2p3_future_copies_are_bounded_and_the_genuine_one_replays_to_a_vote() {
     let _ = propose(&mut e, &sks, 6, SJ_B, stale);
     assert_eq!(copies(&e), 0, "a copy justified below the lock is dropped");
 }
+
+/// Review N1: a copy whose justify QC cannot be checked here (its set does
+/// not resolve: an unknown epoch, or a signer bitmap of the wrong length)
+/// is buffered unverified, and never evicts a verified copy. A verified
+/// genuine copy (justify QC(2, parent)) is buffered first; six copies with
+/// unresolvable QCs at higher views follow. At most two of them are kept,
+/// the genuine one survives, and its replay votes.
+#[test]
+fn p2p3_unverified_copies_never_evict_a_verified_buffered_proposal() {
+    let me = follower_of(&[6]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(5).expect("view 5");
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    let _ = propose(&mut e, &sks, 6, SJ_B, genuine);
+    let buffered = |e: &ConsensusEngine| -> Vec<u64> {
+        e.future_msg_buffer
+            .iter()
+            .filter_map(|(view, m)| match m {
+                ConsensusMessage::Proposal(p) if *view == 6 && p.block_hash == SJ_B => Some(p.justify_qc.view),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(buffered(&e), vec![2], "the genuine copy is buffered");
+    for i in 0..6u8 {
+        let mut forged = prepare_qc(&e, &sks, &vs, 3 + u64::from(i % 2), B256::repeat_byte(0x80 + i));
+        forged.signers.push(true); // one bit too many: the set does not resolve
+        let _ = propose(&mut e, &sks, 6, SJ_B, forged);
+        let kept = buffered(&e);
+        assert!(kept.contains(&2), "forged copy {i}: the genuine copy was evicted ({kept:?})");
+        assert!(kept.len() <= 1 + super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL, "forged copy {i}: {kept:?}");
+    }
+    assert_eq!(buffered(&e).len(), 1 + super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL, "forged copies were buffered, bounded");
+    assert!(e.future_unverified_proposals.len() <= super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL);
+    e.remember_test_block(SJ_B, SJ_P, 6);
+    e.advance_to_view(6).expect("view 6");
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1, "the genuine copy replays to a vote");
+}

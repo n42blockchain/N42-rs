@@ -1041,14 +1041,13 @@ fn p2p3_future_copies_are_bounded_and_the_genuine_one_replays_to_a_vote() {
     assert_eq!(copies(&e), 0, "a copy justified below the lock is dropped");
 }
 
-/// Review N1: a copy whose justify QC cannot be checked here (its set does
-/// not resolve: an unknown epoch, or a signer bitmap of the wrong length)
-/// is buffered unverified, and never evicts a verified copy. A verified
-/// genuine copy (justify QC(2, parent)) is buffered first; six copies with
-/// unresolvable QCs at higher views follow. At most two of them are kept,
-/// the genuine one survives, and its replay votes.
+/// Review D1: with the justify's set known here, a QC whose signer bitmap
+/// has the wrong length is malformed, not unverifiable: each such copy is
+/// refused as unauthenticated and never enters the buffer. A verified
+/// genuine copy (justify QC(2, parent)) buffered first stays and replays to
+/// a vote.
 #[test]
-fn p2p3_unverified_copies_never_evict_a_verified_buffered_proposal() {
+fn p2p3_wrong_bitmap_copies_are_refused_and_the_buffered_genuine_one_votes() {
     let me = follower_of(&[6]);
     let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
     e.advance_to_view(5).expect("view 5");
@@ -1066,16 +1065,65 @@ fn p2p3_unverified_copies_never_evict_a_verified_buffered_proposal() {
     assert_eq!(buffered(&e), vec![2], "the genuine copy is buffered");
     for i in 0..6u8 {
         let mut forged = prepare_qc(&e, &sks, &vs, 3 + u64::from(i % 2), B256::repeat_byte(0x80 + i));
-        forged.signers.push(true); // one bit too many: the set does not resolve
-        let _ = propose(&mut e, &sks, 6, SJ_B, forged);
-        let kept = buffered(&e);
-        assert!(kept.contains(&2), "forged copy {i}: the genuine copy was evicted ({kept:?})");
-        assert!(kept.len() <= 1 + super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL, "forged copy {i}: {kept:?}");
+        forged.signers.push(true); // one bit too many for the known set
+        let refused = propose(&mut e, &sks, 6, SJ_B, forged);
+        assert!(matches!(refused, Err(ConsensusError::Unauthenticated { .. })), "forged copy {i}: {refused:?}");
+        assert_eq!(buffered(&e), vec![2], "forged copy {i}: nothing buffered, nothing evicted");
     }
-    assert_eq!(buffered(&e).len(), 1 + super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL, "forged copies were buffered, bounded");
-    assert!(e.future_unverified_proposals.len() <= super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL);
+    assert!(e.future_unverified_proposals.is_empty());
     e.remember_test_block(SJ_B, SJ_P, 6);
     e.advance_to_view(6).expect("view 6");
     e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
     assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1, "the genuine copy replays to a vote");
+}
+
+/// Review N1, at the eviction rule itself (a QC whose set is truly unknown
+/// needs an epoch gap the harness does not build): copies taken unverified
+/// never evict a verified copy, at most MAX_UNVERIFIED_COPIES_PER_PROPOSAL
+/// of them are kept, and a verified copy evicts an unverified one first.
+#[test]
+fn p2p3_unverified_copies_never_evict_a_verified_buffered_proposal() {
+    let me = follower_of(&[6]);
+    let (mut e, sks, vs, _rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(5).expect("view 5");
+    let copy = |e: &ConsensusEngine, justify: QuorumCertificate| ConsensusMessage::Proposal(proposal(e, &sks, 6, SJ_B, justify));
+    let take = |e: &mut ConsensusEngine, msg: ConsensusMessage, verified: bool| -> bool {
+        let ConsensusMessage::Proposal(p) = &msg else { unreachable!() };
+        let (proposer, justify_view) = (p.proposer, p.justify_qc.view);
+        if !e.make_room_for_proposal_copy(6, proposer, SJ_B, justify_view, verified) {
+            return false;
+        }
+        if !verified {
+            e.future_unverified_proposals.insert(ConsensusEngine::future_message_digest(&msg).expect("a digest"));
+        }
+        e.future_msg_buffer.push((6, msg));
+        true
+    };
+    let views = |e: &ConsensusEngine| -> Vec<u64> {
+        e.future_msg_buffer
+            .iter()
+            .filter_map(|(_, m)| match m {
+                ConsensusMessage::Proposal(p) => Some(p.justify_qc.view),
+                _ => None,
+            })
+            .collect()
+    };
+    let genuine = copy(&e, prepare_qc(&e, &sks, &vs, 2, SJ_P));
+    assert!(take(&mut e, genuine, true));
+    for i in 0..6u8 {
+        let msg = copy(&e, prepare_qc(&e, &sks, &vs, 3 + u64::from(i % 2), B256::repeat_byte(0x80 + i)));
+        let _ = take(&mut e, msg, false);
+        let kept = views(&e);
+        assert!(kept.contains(&2), "unverified copy {i} evicted the verified one: {kept:?}");
+        assert!(kept.len() <= 1 + super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL, "unverified copy {i}: {kept:?}");
+    }
+    assert_eq!(views(&e).len(), 1 + super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL);
+    // Two more verified copies fill the four; a fourth verified one then
+    // evicts an unverified copy, whatever its view.
+    for (i, v) in [(0u8, 3u64), (1, 4)] {
+        let msg = copy(&e, prepare_qc(&e, &sks, &vs, v, B256::repeat_byte(0x90 + i)));
+        assert!(take(&mut e, msg, true), "verified copy {i}");
+    }
+    assert_eq!(views(&e).len(), super::MAX_JUSTIFIES_PER_PROPOSAL);
+    assert!(views(&e).contains(&2), "the genuine copy stays");
 }

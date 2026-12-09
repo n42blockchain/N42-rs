@@ -2289,9 +2289,21 @@ impl ConsensusEngine {
         // aggregate verification per buffered future proposal.
         if let ConsensusMessage::Proposal(proposal) = &msg {
             let qc = &proposal.justify_qc;
-            if qc.view > 0
-                && self.resolve_qc_validator_set(qc).is_ok()
-                && self.verify_qc_any_domain_or_known(qc).is_err()
+            // A QC whose view's set is known here but which does not resolve
+            // against it (a signer bitmap of the wrong length) is malformed,
+            // not unverifiable: dropped like a QC that does not verify
+            // (review D1). So is a view-0 QC that is not the genesis QC (D2).
+            // Only a QC whose set is truly unknown is buffered unverified.
+            let set_known = self.epoch_manager.known_validator_set_for_view(qc.view).is_some();
+            let malformed = if qc.view == 0 {
+                !crate::wire_bridge::is_engine_genesis_qc(qc)
+            } else {
+                set_known && self.resolve_qc_validator_set(qc).is_err()
+            };
+            if malformed
+                || (qc.view > 0
+                    && self.resolve_qc_validator_set(qc).is_ok()
+                    && self.verify_qc_any_domain_or_known(qc).is_err())
             {
                 tracing::debug!(target: "n42::cl::engine",
                     msg_view = view,
@@ -2317,6 +2329,7 @@ impl ConsensusEngine {
             // verified (set unknown here) never evicts a verified copy, and
             // at most MAX_UNVERIFIED_COPIES_PER_PROPOSAL of them are kept;
             // a verified copy evicts an unverified one first (review N1).
+            // Verified above: the genesis QC, or a QC whose set resolves.
             let verified = qc.view == 0 || self.resolve_qc_validator_set(qc).is_ok();
             let (proposer, block_hash, justify_view) = (proposal.proposer, proposal.block_hash, qc.view);
             if !self.make_room_for_proposal_copy(view, proposer, block_hash, justify_view, verified) {
@@ -2324,8 +2337,15 @@ impl ConsensusEngine {
                     "dropping future-view proposal copy: its block's copies are full with higher or verified justifies");
                 return false;
             }
-            if !verified && let Some(digest) = digest {
-                self.future_unverified_proposals.insert(digest);
+            // The digest follows this copy's status: a copy buffered
+            // verified clears a leftover digest of the same bytes taken
+            // unverified earlier (review D2).
+            if let Some(digest) = digest {
+                if verified {
+                    self.future_unverified_proposals.remove(&digest);
+                } else {
+                    self.future_unverified_proposals.insert(digest);
+                }
             }
         }
 

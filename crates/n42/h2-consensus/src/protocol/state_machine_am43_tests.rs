@@ -235,8 +235,9 @@ fn an_abstaining_node_s_timeout_completes_a_tc() {
     let qc = qc_by(&w, &sks, &vs, view - 1, x, &live.iter().copied().chain([d_idx]).collect::<Vec<_>>());
 
     let (mut a, _, _, _arx) = engine(a_idx, true, VoteRules::PROFILE1);
-    assert!(a.adopt_qc(&qc));
+    // AM48 1.1: the lock is raised once the node is above it.
     a.advance_to_view(view).expect("view");
+    assert!(a.adopt_qc(&qc));
     a.on_timeout().expect("A's timer");
     a.process_event(timeout(&a, &sks, view, b_idx, qc)).expect("B's timeout");
     assert_eq!(a.current_view(), view, "A and B alone form no TC");

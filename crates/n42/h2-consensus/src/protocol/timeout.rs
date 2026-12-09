@@ -5,6 +5,7 @@ use n42_h2_primitives::consensus::{
 use alloy_primitives::B256;
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
+use super::adoption::{QcAdoption, QcCarrier};
 use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::validator::LeaderSelector;
 use crate::error::{ConsensusError, ConsensusResult};
@@ -124,16 +125,26 @@ impl ConsensusEngine {
             .verify_single(pk, &msg, &timeout.signature)
         {
             // AM38 item 1 (v1.3.1 R4a): the Timeout is not counted, but its
-            // high QC authenticates itself and still raises the lock.
-            self.adopt_qc(&timeout.high_qc);
+            // high QC authenticates itself and is still adopted, by AM48 1.2
+            // (a message for a view above this one: a QC at or above the
+            // view moves it).
+            self.adopt_qc_by(&timeout.high_qc, QcCarrier::AboveView)?;
             return Err(ConsensusError::InvalidSignature {
                 view: timeout.view,
                 validator_index: timeout.sender,
             });
         }
         self.verify_embedded_qc(&timeout.high_qc)?;
-        // AM38 item 1: a verified Timeout QC raises the lock (never lowers it).
-        self.round_state.update_locked_qc(&timeout.high_qc);
+        // AM38 item 1: a verified Timeout QC raises the lock (never lowers
+        // it). AM48 1.2: in place only below the view; one at or above it
+        // moves the view -- by the TC this Timeout completes (1.3), or by the
+        // QC jump the caller takes when this returns `false`
+        // (`try_qc_view_jump`), which also covers a weak-sync join the QC
+        // would end above (1.7).
+        let carried_qc = timeout.high_qc.clone();
+        if carried_qc.view < current_view {
+            self.round_state.update_locked_qc(&carried_qc);
+        }
 
         // From the set this branch just established is known exactly, not
         // from the engine's fallback resolver; the tenure is the only thing
@@ -191,6 +202,12 @@ impl ConsensusEngine {
             let Some(target) = self.weak_sync_target(current_view, threshold) else {
                 return Ok(false);
             };
+            // AM48 1.7: a join this Timeout's QC would end above its target
+            // (1.2: enter `hqc + 1`) is a QC entry: the caller's QC jump
+            // enters `hqc + 1`, resets `c` and times nothing out at once.
+            if carried_qc.view.saturating_add(1) > target {
+                return Ok(false);
+            }
             // v1.4 V14-1: the join is entered by the JC of the f + 1
             // Timeouts it joined on, journalled with the view before the
             // E7a Timeout record of the view. When a signature is no longer
@@ -206,6 +223,8 @@ impl ConsensusEngine {
                     self.advance_to_view(target)?;
                 }
             }
+            // AM48 1.2: the QC is below the joined view now, so in place.
+            self.adopt_verified_qc_by(&carried_qc, QcCarrier::AboveView)?;
             // Buffered certificates may already have advanced beyond the
             // target. Do not time out that newer view on this older report.
             if self.current_view() != target {
@@ -330,16 +349,24 @@ impl ConsensusEngine {
     /// PrepareQC (honest members commit-vote only for it), so it locks the
     /// same block at the same view. Raising the lock only narrows what this
     /// node votes for, so it can cost liveness at worst, never safety.
-    pub(super) fn adopt_timeout_qc(&mut self, timeout: &TimeoutMessage) {
-        match self.raise_lock_in_place(&timeout.high_qc) {
-            Ok(false) => {}
-            Ok(true) => tracing::info!(target: "n42::cl::timeout",
+    ///
+    /// AM48 1.2: the late Timeout is a message for a view below this one, so
+    /// a QC at or below the view is raised in place and one above it enters
+    /// `qc.view + 1` (a relay can attach a newer QC to an old Timeout).
+    pub(super) fn adopt_timeout_qc(&mut self, timeout: &TimeoutMessage) -> ConsensusResult<()> {
+        match self.adopt_qc_by(&timeout.high_qc, QcCarrier::AtOrBelowView)? {
+            QcAdoption::Unchanged => {}
+            QcAdoption::RaisedInPlace => tracing::info!(target: "n42::cl::timeout",
                 timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view,
                 "a late timeout carries a higher lock; adopted"),
-            Err(err) => tracing::debug!(target: "n42::cl::timeout",
-                timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view, %err,
+            QcAdoption::Entered => tracing::info!(target: "n42::cl::timeout",
+                timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view,
+                "a late timeout carries a QC above the view; entered the view after it (AM48 1.2)"),
+            QcAdoption::Unverified => tracing::debug!(target: "n42::cl::timeout",
+                timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view,
                 "a late timeout's QC does not verify; ignored"),
         }
+        Ok(())
     }
 
     /// The lock-only adoption shared by a late Timeout's high QC
@@ -355,7 +382,9 @@ impl ConsensusEngine {
         &mut self,
         qc: &n42_h2_primitives::consensus::QuorumCertificate,
     ) -> ConsensusResult<bool> {
-        if qc.view <= self.round_state.locked_qc().view {
+        // AM48 1.1: never above the view; a QC above it is an entry, not an
+        // in-place raise (the callers route it to the QC jump).
+        if qc.view <= self.round_state.locked_qc().view || qc.view > self.round_state.current_view() {
             return Ok(false);
         }
         self.verify_embedded_qc(qc)?;
@@ -369,8 +398,11 @@ impl ConsensusEngine {
     /// against its view's set. Returns whether the lock moved. Never moves
     /// the view, commits nothing, and (AM35) a lock on a block not durable
     /// here is not what [`ConsensusEngine::persistable_lock`] writes.
+    /// AM48 1.1: a QC above the current view is not adopted here (it would
+    /// leave the lock above the view); it takes a road that enters the view
+    /// after it ([`Self::adopt_qc_by`]).
     pub fn adopt_qc(&mut self, qc: &n42_h2_primitives::consensus::QuorumCertificate) -> bool {
-        if qc.view == 0 || qc.view <= self.round_state.locked_qc().view {
+        if qc.view == 0 || qc.view <= self.round_state.locked_qc().view || qc.view > self.round_state.current_view() {
             return false;
         }
         if let Err(err) = self.verify_qc_any_domain_or_known(qc) {
@@ -384,10 +416,23 @@ impl ConsensusEngine {
 
     /// [`Self::adopt_qc`] for a QC the caller verified with this engine
     /// ([`Self::verify_sync_anchor_qc`], [`Self::verify_header_qc`]): no
-    /// second BLS check on the catch-up path. Returns whether the lock moved.
+    /// second BLS check on the catch-up path (a range pull's QCs).
+    ///
+    /// AM48 1.2: a QC at or below the view raises the lock in place; one
+    /// above it is held, not locked, until the pull ends and
+    /// [`Self::enter_after_lock`] enters by the highest one held. Returns
+    /// whether the QC was taken (raised the lock, or is now the highest
+    /// held).
     pub fn adopt_verified_qc(&mut self, qc: &n42_h2_primitives::consensus::QuorumCertificate) -> bool {
         if qc.view == 0 || qc.view <= self.round_state.locked_qc().view {
             return false;
+        }
+        if qc.view > self.round_state.current_view() {
+            if self.entry.pulled_qc.as_ref().is_some_and(|held| held.view >= qc.view) {
+                return false;
+            }
+            self.entry.pulled_qc = Some(qc.clone());
+            return true;
         }
         self.note_certificate_signers(qc.view, &qc.signers);
         self.round_state.update_locked_qc(qc);
@@ -429,9 +474,10 @@ impl ConsensusEngine {
         if let Some(domain) = domain {
             self.note_verified_qc_domain(qc, domain);
         }
-        let lock_raised = self.adopt_verified_qc(qc);
-        let entered = self.enter_after_verified_qc(qc)?;
-        Ok((lock_raised, entered))
+        // AM48 1.2: a commit-QC pull or the CP1 anchor -- a QC at the view
+        // moves it, like one above; the lock follows the entry's write.
+        let adoption = self.adopt_verified_qc_by(qc, QcCarrier::AboveView)?;
+        Ok((adoption.lock_moved(), adoption == QcAdoption::Entered))
     }
 
     /// The QC view jump by the lock, for a pull that raised it block by
@@ -442,9 +488,28 @@ impl ConsensusEngine {
     /// would slow the pull, and a view that moves every block keeps the
     /// service's step from yielding between batches. Returns whether the
     /// view moved.
+    ///
+    /// AM48 1.2: the pull's QCs above the view were held, not locked
+    /// ([`Self::adopt_verified_qc`]); the highest held one (or the lock, when
+    /// it is higher) is adopted here, entering the view after it with the
+    /// lock raised only after the entry's write. A failed write keeps the
+    /// held QC for the next try and changes nothing else.
     pub fn enter_after_lock(&mut self) -> ConsensusResult<bool> {
+        let held = self.entry.pulled_qc.take();
         let lock = self.round_state.locked_qc().clone();
-        self.enter_after_verified_qc(&lock)
+        let best = match held {
+            Some(held) if held.view > lock.view => held,
+            _ => lock,
+        };
+        match self.adopt_verified_qc_by(&best, QcCarrier::AboveView) {
+            Ok(adoption) => Ok(adoption == QcAdoption::Entered),
+            Err(err) => {
+                if best.view >= self.round_state.current_view() && best != *self.round_state.locked_qc() {
+                    self.entry.pulled_qc = Some(best);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Handles a view timeout triggered by the pacemaker.
@@ -564,7 +629,7 @@ impl ConsensusEngine {
     }
 
     /// Keeps the highest TC this node formed or verified (AM42 item 1).
-    fn note_high_tc(&mut self, tc: &TimeoutCertificate) {
+    pub(super) fn note_high_tc(&mut self, tc: &TimeoutCertificate) {
         if self.high_tc.as_ref().is_none_or(|known| tc.view > known.view) {
             self.high_tc = Some(tc.clone());
         }
@@ -697,7 +762,7 @@ impl ConsensusEngine {
             // AM38 item 1: a timeout for a view this node has left (the TC
             // formed without it) still carries its sender's lock. Only its QC
             // is evidence; the timeout's own signature adds nothing to it.
-            self.adopt_timeout_qc(&timeout);
+            self.adopt_timeout_qc(&timeout)?;
             return Ok(());
         }
 
@@ -732,8 +797,10 @@ impl ConsensusEngine {
             .verify_single(pk, &msg, &timeout.signature)
         {
             // AM38 item 1 (v1.3.1 R4a): the Timeout is not counted, but its
-            // high QC authenticates itself and still raises the lock.
-            self.adopt_qc(&timeout.high_qc);
+            // high QC authenticates itself and is still adopted (AM48 1.2: a
+            // current-view carrier, so in place at or below the view, an
+            // entry above it).
+            self.adopt_qc_by(&timeout.high_qc, QcCarrier::AtOrBelowView)?;
             return Err(ConsensusError::InvalidSignature {
                 view,
                 validator_index: timeout.sender,
@@ -752,8 +819,13 @@ impl ConsensusEngine {
         let quorum_size = view_set.quorum_size();
         let weak_sync_threshold = view_set.fault_tolerance() as usize + 1;
         // AM38 item 1: adopted at once, not only through a TC: a lock the
-        // TC's 2f+1 timeouts did not carry still reaches this node.
-        self.round_state.update_locked_qc(&timeout.high_qc);
+        // TC's 2f+1 timeouts did not carry still reaches this node. AM48
+        // 1.2: in place at or below the view (a current-view carrier); a QC
+        // above it moves the view below, after the Timeout is counted.
+        let qc_above_view = (timeout.high_qc.view > view).then(|| timeout.high_qc.clone());
+        if qc_above_view.is_none() {
+            self.round_state.update_locked_qc(&timeout.high_qc);
+        }
         // The view a TC for this one leads to, and so the leader that will
         // sign its NewView (rotate-on-timeout aware).
         let next_view = self.view_after_tc(view);
@@ -812,7 +884,11 @@ impl ConsensusEngine {
         let should_form_tc = has_quorum;
 
         if should_form_tc {
+            // The TC's HighQC is at least this Timeout's: 1.3 enters by it.
             self.try_form_tc_and_advance(view, next_view)?;
+        } else if let Some(qc) = qc_above_view {
+            // AM48 1.2: a verified QC above the view enters `qc.view + 1`.
+            self.adopt_verified_qc_by(&qc, QcCarrier::AtOrBelowView)?;
         } else if timeout_count >= weak_sync_threshold
             && self.round_state.phase() != Phase::TimedOut
             && self.is_local_validator_active_for_view(view)
@@ -836,8 +912,10 @@ impl ConsensusEngine {
         let view = self.round_state.current_view();
 
         if nv.view <= view {
-            // AM38 item 1 (v1.3.1 R4a): the TC's high QC still raises the lock.
-            self.adopt_qc(&nv.timeout_cert.high_qc);
+            // AM38 item 1 (v1.3.1 R4a): the TC's high QC is still adopted.
+            // AM48 1.3: a stale TC moves no view by itself; its HighQC is a
+            // 1.2 source (in place at or below the view, an entry above it).
+            self.adopt_qc_by(&nv.timeout_cert.high_qc, QcCarrier::AtOrBelowView)?;
             return Ok(());
         }
 
@@ -897,12 +975,10 @@ impl ConsensusEngine {
         self.note_certificate_signers(nv.timeout_cert.view, &nv.timeout_cert.signers);
         self.note_certificate_signers(nv.timeout_cert.high_qc.view, &nv.timeout_cert.high_qc.signers);
 
-        self.round_state.update_locked_qc(&nv.timeout_cert.high_qc);
-        self.note_high_tc(&nv.timeout_cert);
-
         tracing::info!(target: "n42::cl::timeout", old_view = view, new_view = nv.view, "received NewView, advancing");
 
-        self.advance_to_view_by(nv.view, EntryCertificate::Tc(nv.timeout_cert.clone()))?;
+        // AM48 1.3: `max(VAT, hqc + 1)`, VAT = nv.view (checked above).
+        self.enter_by_tc(&nv.timeout_cert)?;
         // Use actual view after advance: buffered-message replay may push view beyond nv.view.
         let actual_view = self.round_state.current_view();
         self.emit(EngineOutput::ViewChanged {
@@ -918,8 +994,18 @@ impl ConsensusEngine {
     /// verified -- against the set for its exact view, with its high QC --
     /// and one that does not verify is ignored, not an error: the message
     /// carrying it is judged on its own. `Ok(true)` when the node moved.
+    ///
+    /// AM48 1.3: a stale TC (`VAT <= V`) moves no view by itself; its HighQC
+    /// is a 1.2 source, verified only when it would act. `Ok(true)` also
+    /// when that HighQC moved the node.
     pub fn adopt_embedded_tc(&mut self, tc: &TimeoutCertificate) -> ConsensusResult<bool> {
-        Ok(self.adopt_tc_certificate(tc, None, "piggybacked TC")?.entered())
+        match self.adopt_tc_certificate(tc, None, "piggybacked TC")? {
+            super::view_cert::CertAdoption::Entered => Ok(true),
+            super::view_cert::CertAdoption::NotAhead => {
+                Ok(self.adopt_qc_by(&tc.high_qc, QcCarrier::AtOrBelowView)? == QcAdoption::Entered)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// The one road a TC received outside a NewView takes (gov5's
@@ -967,12 +1053,10 @@ impl ConsensusEngine {
             return Ok(CertAdoption::Forged(format!("TC high QC: {err}")));
         }
         tracing::info!(target: "n42::cl::timeout", current_view, target_view, source, "TC ahead of this node: catching up to the fleet");
-        self.note_certificate_signers(tc.view, &tc.signers);
-        self.round_state.update_locked_qc(&tc.high_qc);
-        self.note_high_tc(tc);
         // AM33: a TC never resets the consecutive-timeout count, one adopted
-        // from a piggyback included (gov5 dropped its SyncInfo reset).
-        self.advance_to_view_by(target_view, EntryCertificate::Tc(tc.clone()))?;
+        // from a piggyback included (gov5 dropped its SyncInfo reset). AM48
+        // 1.3 / 1.6: unless its HighQC wins the entry strictly.
+        self.enter_by_tc(tc)?;
         let actual_view = self.round_state.current_view();
         self.emit(EngineOutput::ViewChanged { new_view: actual_view })?;
         Ok(CertAdoption::Entered)
@@ -1007,18 +1091,16 @@ impl ConsensusEngine {
             view = tc.view,
             "TC formed, advancing to view {}", next_view
         );
-        self.note_certificate_signers(tc.view, &tc.signers);
-
-        self.round_state.update_locked_qc(&tc.high_qc);
-        self.note_high_tc(&tc);
-
         // A verified timeout quorum advances locally even if the next leader
         // is offline. Only that leader may sign and announce NewView.
         // AM38 item 9 / AM44: the NewView is a message of the new view, so it
         // goes out only after the view is journalled (advance_to_view writes
         // it first and returns an error, changing nothing, if the write
         // fails). It is signed before, since signing changes no state.
-        let entry = EntryCertificate::Tc(tc.clone());
+        // AM48 1.3: the node enters `T = max(VAT, hqc + 1)`; the leader of
+        // VAT still signs and sends NewView(VAT), after T is journalled
+        // (exempt from journal-before-sign: it signs no vote, F5).
+        let entered_tc = tc.clone();
         let new_view = if self.is_leader_for_view(next_view) {
             let nv_message = self.signing_profile.new_view_message(next_view);
             let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
@@ -1039,9 +1121,9 @@ impl ConsensusEngine {
             None
         };
 
-        // v1.4 V14-1: the TC is journalled with the view, and the NewView
-        // goes out only after that write.
-        self.advance_to_view_by(next_view, entry)?;
+        // v1.4 V14-1: the TC (or its winning HighQC) is journalled with the
+        // view, and the NewView goes out only after that write.
+        self.enter_by_tc(&entered_tc)?;
         if let Some(new_view) = new_view {
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
                 new_view,

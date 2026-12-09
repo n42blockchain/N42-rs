@@ -104,9 +104,11 @@ pub enum AnchorSeed {
     /// The anchor does not decode, verify or belong to this node's
     /// snapshot; nothing changed.
     Refused(String),
-    /// The anchor verified and the lock was raised to it in memory, but the
-    /// view entry could not be journalled: the view did not move, so the
-    /// node is not seeded (it starts at its view with the raised lock).
+    /// The anchor verified, but the view entry could not be journalled (or
+    /// the view is already past the anchor): the view did not move, so the
+    /// node is not seeded. AM48 F8: on a failed write the lock is not raised
+    /// either (it follows the entry's write); a view already past the anchor
+    /// raises it in place.
     LockedNotEntered {
         /// The anchor QC's view.
         qc_view: u64,

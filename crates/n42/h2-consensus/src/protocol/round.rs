@@ -256,9 +256,13 @@ impl RoundState {
     }
 
     /// Marks the current view as committed and updates QC state.
+    ///
+    /// AM48 1.1: the lock is raised only up to the current view; a commit QC
+    /// above it (a Decide for a later view) is locked by the entry of the
+    /// view after it, once that entry is journalled.
     pub fn commit(&mut self, commit_qc: QuorumCertificate) {
         self.phase = Phase::Committed;
-        if commit_qc.view > self.locked_qc.view {
+        if commit_qc.view > self.locked_qc.view && commit_qc.view <= self.current_view {
             self.locked_qc = commit_qc.clone();
         }
         // Enforce monotonicity: last_committed_qc should never regress.
@@ -287,6 +291,12 @@ impl RoundState {
     /// Resets the consecutive timeout counter after a QC-based view jump.
     pub fn reset_consecutive_timeouts(&mut self) {
         self.consecutive_timeouts = 0;
+    }
+
+    /// Puts back the counter a view entry reset, when the entry's journal
+    /// write failed (AM48 F8: a failed entry changes nothing).
+    pub(crate) const fn restore_consecutive_timeouts(&mut self, consecutive_timeouts: u32) {
+        self.consecutive_timeouts = consecutive_timeouts;
     }
 
     /// Updates the locked QC if the given QC has a higher view.
@@ -416,6 +426,7 @@ mod tests {
     #[test]
     fn test_commit_updates_locked_qc() {
         let mut state = RoundState::new();
+        state.advance_view(7);
 
         state.commit(make_qc(5));
         assert_eq!(state.locked_qc().view, 5);
@@ -430,6 +441,19 @@ mod tests {
         state.commit(make_qc(7));
         assert_eq!(state.locked_qc().view, 7);
         assert_eq!(state.last_committed_qc().view, 7);
+    }
+
+    /// AM48 1.1: a commit QC above the current view (a Decide for a later
+    /// view) is recorded as committed but does not raise the lock; the
+    /// entry of the view after it does, once journalled.
+    #[test]
+    fn test_commit_above_the_view_does_not_lock() {
+        let mut state = RoundState::new();
+        state.advance_view(3);
+        state.commit(make_qc(5));
+        assert_eq!(state.locked_qc().view, 0, "the lock stays at or below the view");
+        assert_eq!(state.last_committed_qc().view, 5);
+        assert_eq!(state.consecutive_timeouts(), 0);
     }
 
     #[test]

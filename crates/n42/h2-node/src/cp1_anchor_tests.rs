@@ -320,8 +320,9 @@ impl VoteLogWriter for EntryDown {
     }
 }
 
-/// An entry write that fails is reported as what it is: the lock raised in
-/// memory, the view not entered, not seeded.
+/// An entry write that fails is reported as what it is: the view not
+/// entered, not seeded. AM48 F8: the lock is not raised either (it follows
+/// the entry's journal write, never precedes it).
 #[test]
 fn a_failed_entry_write_is_reported_as_locked_not_entered() {
     let (keys, set) = keys();
@@ -332,7 +333,7 @@ fn a_failed_entry_write_is_reported_as_locked_not_entered() {
     e.enable_h2_v4_signing(ID);
     let outcome = seed_from_anchor(&mut e, Some(&payload), false, Some(head));
     assert!(matches!(outcome, AnchorSeed::LockedNotEntered { qc_view: V, ref reason } if reason.contains("entry write failed")), "{outcome:?}");
-    assert_eq!((e.current_view(), e.locked_qc().view), (1, V), "lock raised in memory, view not entered");
+    assert_eq!((e.current_view(), e.locked_qc().view), (1, 0), "view not entered, lock not raised (AM48 F8)");
 }
 
 /// Seeds a fresh engine from `payload` bound to `head` and returns the

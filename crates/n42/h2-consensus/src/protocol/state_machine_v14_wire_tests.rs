@@ -221,8 +221,8 @@ fn each_held_certificate_is_reported_under_its_kind() {
     let nonce = B256::repeat_byte(0x21);
     let qc = prepare_qc(&es[2], &sks, &vs, 5, B256::repeat_byte(0x55));
     es[2].verify_qc_any_domain_or_known(&qc).expect("verifies");
-    assert!(es[2].adopt_verified_qc(&qc));
     es[2].advance_to_view(9).expect("view 9");
+    assert!(es[2].adopt_verified_qc(&qc), "below the view: in place (AM48 1.2)");
     let body = es[2].view_report(nonce).expect("a report");
     assert_eq!(kind_and_v_m(&body), (CERT_KIND_VOTE_QC, 6), "v_m = min(view, enter)");
     assert_eq!(es[0].check_view_report(&body, nonce).expect("counts").cert_view, 5);
@@ -307,8 +307,8 @@ fn a_journal_less_member_takes_its_floor_from_its_peers() {
     let (mut es, sks, vs, _rxs) = engines();
     let qc = prepare_qc(&es[1], &sks, &vs, 12, B256::repeat_byte(0x77));
     es[1].verify_qc_any_domain_or_known(&qc).expect("verifies");
-    assert!(es[1].adopt_verified_qc(&qc));
     es[1].advance_to_view(13).expect("view 13");
+    assert!(es[1].adopt_verified_qc(&qc), "below the view: in place (AM48 1.2)");
     es[0].abstain_without_floor();
     assert!(es[0].vote_floor().is_abstaining());
 
@@ -354,8 +354,8 @@ fn v14_1_view_report_qc_above_the_view_jumps_and_locks() {
 
     let block = B256::repeat_byte(0x99);
     let qc = prepare_qc(&es[1], &sks, &vs, 12, block);
-    assert!(es[1].adopt_verified_qc(&qc));
     es[1].advance_to_view(13).expect("view 13");
+    assert!(es[1].adopt_verified_qc(&qc), "below the view: in place (AM48 1.2)");
     let nonce = B256::repeat_byte(0x41);
     let body = es[1].view_report(nonce).expect("a report");
     let counted = me.check_view_report(&body, nonce).expect("counts");
@@ -407,10 +407,10 @@ fn a_tc_embedding_a_qc_of_no_known_domain_is_not_served() {
     let (mut es, sks, vs, _rxs) = engines();
     let qc = prepare_qc(&es[2], &sks, &vs, 5, B256::repeat_byte(0x55));
     es[2].verify_qc_any_domain_or_known(&qc).expect("verifies");
-    assert!(es[2].adopt_verified_qc(&qc));
     let high = no_domain_qc(&es[2], &sks, &vs, 6, B256::repeat_byte(0x56));
     es[2].high_tc = Some(tc(&es[2], &sks, 8, high));
     es[2].advance_to_view(9).expect("view 9");
+    assert!(es[2].adopt_verified_qc(&qc), "below the view: in place (AM48 1.2)");
     let nonce = B256::repeat_byte(0x61);
     let body = es[2].view_report(nonce).expect("a report");
     assert_eq!(kind_and_v_m(&body), (CERT_KIND_VOTE_QC, 6), "QC(5), not TC(8)");
@@ -426,8 +426,8 @@ fn the_responder_falls_back_and_records_only_what_it_sent() {
     let (mut es, sks, vs, _rxs) = engines();
     let qc = prepare_qc(&es[2], &sks, &vs, 5, B256::repeat_byte(0x55));
     es[2].verify_qc_any_domain_or_known(&qc).expect("verifies");
-    assert!(es[2].adopt_verified_qc(&qc));
     es[2].advance_to_view(9).expect("view 9");
+    assert!(es[2].adopt_verified_qc(&qc), "below the view: in place (AM48 1.2)");
     es[2].prepare_qc = Some(no_domain_qc(&es[2], &sks, &vs, 7, B256::repeat_byte(0x57)));
     let nonce = B256::repeat_byte(0x62);
     let body = es[2].view_report(nonce).expect("falls back, still replies");

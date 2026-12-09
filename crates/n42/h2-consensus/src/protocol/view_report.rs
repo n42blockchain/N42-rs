@@ -428,15 +428,16 @@ impl ConsensusEngine {
             return Ok(false);
         }
         self.note_qc_domain(&qc, report.qc_domain);
-        self.adopt_verified_qc(&qc);
         let current_view = self.round_state.current_view();
         let target_view = qc.view.saturating_add(1);
-        if target_view <= current_view {
-            return Ok(false);
+        if target_view > current_view {
+            tracing::info!(target: "n42::cl::view_report", current_view, target_view, qc_view = qc.view,
+                member = report.member, "a view report's QC is at or above the view: QC jump");
         }
-        tracing::info!(target: "n42::cl::view_report", current_view, target_view, qc_view = qc.view,
-            member = report.member, "a view report's QC is above the view: QC jump");
-        self.enter_after_verified_qc(&qc)
+        // AM48 1.2: a view-report result is a quorum-derived carrier: a QC
+        // at the view moves it, like one above; below it, in place.
+        let adoption = self.adopt_verified_qc_by(&qc, super::adoption::QcCarrier::AboveView)?;
+        Ok(adoption == super::adoption::QcAdoption::Entered)
     }
 }
 

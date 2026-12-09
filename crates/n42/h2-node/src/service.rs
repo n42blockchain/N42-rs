@@ -7921,8 +7921,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// A range reply's verified anchor raises the lock (AM38 item 1), in the
-    /// domain it verified in; the view follows when the pull ends
-    /// ([`Self::enter_after_pull`]).
+    /// domain it verified in, when it is at or below the view; one above it
+    /// is held by the engine (AM48 1.1) and the view, with the lock, follows
+    /// when the pull ends ([`Self::enter_after_pull`]).
     fn adopt_pulled_qc(&mut self, qc: &QuorumCertificate) {
         self.engine.note_verified_qc_domain(qc, SYNC_ANCHOR_DOMAIN);
         if self.engine.adopt_verified_qc(qc) {

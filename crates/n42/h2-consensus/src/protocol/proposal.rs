@@ -669,8 +669,16 @@ impl ConsensusEngine {
                         "accepted piggybacked PrepareQC from proposal"
                     );
                     self.note_qc_domain(piggybacked_qc, n42_h2_primitives::consensus::QcDomain::Vote);
-                    self.note_certificate_signers(piggybacked_qc.view, &piggybacked_qc.signers);
-                    self.round_state.update_locked_qc(piggybacked_qc);
+                    // AM48 1.2: a piggybacked prepare_qc on a current-view
+                    // proposal is raised in place at or below the view; one
+                    // above it (no honest leader sends one) enters the view
+                    // after it, and this proposal's view is then left.
+                    let adoption = self.adopt_verified_qc_by(piggybacked_qc, super::adoption::QcCarrier::AtOrBelowView)?;
+                    if adoption == super::adoption::QcAdoption::Entered {
+                        tracing::warn!(target: "n42::cl::proposal", view, qc_view = piggybacked_qc.view,
+                            "a proposal's piggybacked PrepareQC is above its view: entered the view after it (AM48 1.2)");
+                        return Ok(());
+                    }
                 }
                 Err(e) => {
                     // Invalid piggybacked QC is not fatal — the proposal itself is valid.

@@ -33,7 +33,7 @@
 //! verified), `v_m = min(current view, enter(cert))`, and never reports a
 //! lower one later.
 
-use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, ViewNumber};
+use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate, ViewNumber};
 
 use super::state_machine::ConsensusEngine;
 
@@ -48,10 +48,29 @@ pub struct EntryState {
     pending: Option<EntryCertificate>,
     /// The maximal certificate reported so far: reports never go down.
     reported: Option<EntryCertificate>,
+    /// AM48 1.2: the lock an entry in progress raises once its journal write
+    /// succeeded (`advance_to_view` takes it with `pending`).
+    pending_lock: Option<QuorumCertificate>,
+    /// AM48 1.2 for a range pull: the highest pulled QC at or above the view,
+    /// held (not the lock) until the pull ends and enters by it.
+    pub(super) pulled_qc: Option<QuorumCertificate>,
     /// The signing domains of the QCs this engine formed, verified or
     /// restored ([`super::qc_domain`]). Behind a lock so the `&self`
     /// verification paths can record what they found.
     pub(super) domains: std::sync::Mutex<super::qc_domain::QcDomains>,
+}
+
+impl EntryState {
+    /// Sets (or clears) the lock the next view entry raises after its
+    /// journal write.
+    pub(super) fn set_pending_lock(&mut self, lock: Option<QuorumCertificate>) {
+        self.pending_lock = lock;
+    }
+
+    /// Takes the lock of the view entry in progress.
+    pub(super) fn take_pending_lock(&mut self) -> Option<QuorumCertificate> {
+        self.pending_lock.take()
+    }
 }
 
 impl ConsensusEngine {

@@ -13,8 +13,9 @@ impl ConsensusEngine {
         let current_view = self.round_state.current_view();
 
         if decide.view < current_view {
-            // AM38 item 1 (v1.3.1 R4a): its CommitQC still raises the lock.
-            self.adopt_qc(&decide.commit_qc);
+            // AM38 item 1 (v1.3.1 R4a): its CommitQC still raises the lock
+            // (AM48 1.2: below the view, so in place).
+            self.adopt_qc_by(&decide.commit_qc, super::adoption::QcCarrier::AboveView)?;
             tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
             return Ok(());
         }
@@ -90,8 +91,6 @@ impl ConsensusEngine {
         // log to show stale data from this node's last leader view.
         self.view_timing.commit_qc_formed = Some(std::time::Instant::now());
 
-        self.round_state.update_locked_qc(&decide.commit_qc);
-
         // Commit-then-Activate: only commit/stage validator changes when the decided
         // block actually carried them (hash != ZERO).  Gating on the Decide hash
         // prevents a node that has locally-queued pending_adds (from an RPC call)
@@ -159,8 +158,12 @@ impl ConsensusEngine {
 
         let next_view = decide.view.saturating_add(1);
         // v1.4 V14-1: entered by the commit QC, journalled with the view.
-        let entry = n42_h2_primitives::consensus::EntryCertificate::Qc(self.round_state.last_committed_qc().clone());
-        self.advance_to_view_by(next_view, entry)?;
+        // AM48 1.2: the commit raised the lock only up to the view
+        // (`RoundState::commit`); a Decide above it raises the lock with
+        // the entry's write, never before. `c` was reset by the commit.
+        let committed = self.round_state.last_committed_qc().clone();
+        let entry = n42_h2_primitives::consensus::EntryCertificate::Qc(committed.clone());
+        self.advance_to_view_adopting(next_view, entry, Some(committed), false)?;
 
         // Notify the orchestrator that the view has advanced so the next leader
         // can start building immediately instead of waiting for a pacemaker timeout.

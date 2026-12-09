@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+use super::adoption::QcCarrier;
 use super::bounded_fifo::BoundedFifoMap;
 use super::view_cert::CarriedQc;
 use super::pacemaker::Pacemaker;
@@ -1963,14 +1964,17 @@ impl ConsensusEngine {
             // AM38 item 1 (v1.3.1 R4a): a late message's QCs still raise the
             // lock. A QC authenticates itself, whoever relays it; verified only
             // when it is above the lock, so stale relays cost no BLS work.
+            // AM48 1.2: a late carrier, so a QC at or below the view is
+            // raised in place and one above it (a relay's newer QC) enters
+            // the view after it.
             match msg {
                 ConsensusMessage::PrepareQC(ref pqc) => {
-                    self.adopt_qc(&pqc.qc);
+                    self.adopt_qc_by(&pqc.qc, QcCarrier::AtOrBelowView)?;
                 }
                 ConsensusMessage::Proposal(ref proposal) => {
-                    self.adopt_qc(&proposal.justify_qc);
+                    self.adopt_qc_by(&proposal.justify_qc, QcCarrier::AtOrBelowView)?;
                     if let Some(ref piggybacked) = proposal.prepare_qc {
-                        self.adopt_qc(piggybacked);
+                        self.adopt_qc_by(piggybacked, QcCarrier::AtOrBelowView)?;
                     }
                 }
                 _ => {}
@@ -1995,7 +1999,7 @@ impl ConsensusEngine {
             // AM38 item 1: a late timeout still carries its sender's lock --
             // the hidden lock a TC formed without it did not.
             if let ConsensusMessage::Timeout(ref timeout) = msg {
-                self.adopt_timeout_qc(timeout);
+                self.adopt_timeout_qc(timeout)?;
                 self.answer_stale_timeout(timeout)?;
             }
             tracing::trace!(target: "n42::cl::engine", current_view, msg_view = view, "discarding stale consensus message");
@@ -2397,9 +2401,10 @@ impl ConsensusEngine {
     /// The QC view jump shared by every road that holds a QC this engine
     /// verified (a carried QC, a counted view report, a QC fetched or pulled
     /// by catch-up): enters exactly `qc.view + 1` when that is above the
-    /// current view. The lock is raised, the entry is journalled with the
-    /// QC (V14-1, through [`Self::advance_to_view_by`]) before anything is
-    /// done in the view, and sync is asked for. Entering is not signing:
+    /// current view. The entry is journalled with the QC (V14-1, through
+    /// [`Self::advance_to_view_by`]), then the lock is raised and `c` reset
+    /// (AM48 1.2, 1.6) before anything is done in the view; sync is asked
+    /// for. A failed write raises nothing (F8). Entering is not signing:
     /// the vote floor and the watermarks still decide every vote and
     /// proposal. Returns whether the view moved.
     pub(super) fn enter_after_verified_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<bool> {
@@ -2410,14 +2415,13 @@ impl ConsensusEngine {
         }
 
         self.note_certificate_signers(qc.view, &qc.signers);
-        self.round_state.update_locked_qc(qc);
-        self.round_state.reset_consecutive_timeouts();
-
         self.emit(EngineOutput::SyncRequired {
             local_view: current_view,
             target_view,
         })?;
-        self.advance_to_view_by(target_view, EntryCertificate::Qc(qc.clone()))?;
+        // AM48 1.2 / 1.6: `c` resets and the lock is raised, both only with
+        // the entry's journal write; a failed write leaves them as they were.
+        self.advance_to_view_adopting(target_view, EntryCertificate::Qc(qc.clone()), Some(qc.clone()), true)?;
 
         // Use actual view after advance: buffered-message replay may push view beyond target_view.
         let actual_view = self.round_state.current_view();
@@ -2435,9 +2439,15 @@ impl ConsensusEngine {
         // caller came through `advance_to_view_by`. Taken first, so it never
         // outlives this call (nor attaches to a nested replayed entry).
         let entry = self.take_pending_entry();
+        // AM48 1.2: the lock this entry carries, raised only after the write.
+        let entry_lock = self.entry.take_pending_lock();
         // Monotonicity guard: never regress the view. This can happen when buffered-message
         // replay triggers a nested advance_to_view (e.g., a replayed Decide).
         if new_view <= self.round_state.current_view() {
+            // Already at or past the view: the lock, when not above it, is
+            // an in-place raise (AM48 1.2).
+            let current = self.round_state.current_view();
+            self.apply_entry_lock(entry_lock.filter(|lock| lock.view <= current), current);
             return Ok(());
         }
         let closing_view = self.round_state.current_view();
@@ -2449,6 +2459,9 @@ impl ConsensusEngine {
         // certificate it was entered by, in the same write.
         let logged = self.journal_view_entry(new_view, entry);
         self.note_vote_log(logged)?;
+        // AM48 1.2 (F8): the entry is journalled, so the lock it carries is
+        // raised now, before anything is done in the view.
+        self.apply_entry_lock(entry_lock, new_view);
 
         // Save current PrepareQC for piggybacking into the next Proposal (chained mode).
         self.previous_prepare_qc = self.prepare_qc.take();

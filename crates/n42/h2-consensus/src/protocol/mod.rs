@@ -1,3 +1,4 @@
+pub mod adoption;
 mod bounded_fifo;
 mod decision;
 mod entry_cert;

@@ -886,7 +886,7 @@ mod tests {
                     ("blockIntervalMs".to_string(), "8000".to_string()),
                     ("baseTimeoutMs".to_string(), "6000".to_string()),
                     ("maxTimeoutMs".to_string(), "30000".to_string()),
-                    ("viewTimerAnchor".to_string(), "slot".to_string()),
+                    ("viewTimerAnchor".to_string(), "slot-margin".to_string()),
                 ],
             )]
         );

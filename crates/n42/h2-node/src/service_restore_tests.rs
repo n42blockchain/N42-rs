@@ -384,7 +384,6 @@ async fn a_journalled_block_the_layer_persisted_is_admitted_and_its_child_replay
 /// `rlp` (a four-item gov5 body) with its verifiers list payload replaced by
 /// `verifiers` and `slot5` appended as a fifth item when given.
 fn reshaped_body(rlp: &[u8], verifiers: &[u8], slot5: Option<&[u8]>) -> alloy_primitives::Bytes {
-    use alloy_rlp::{Decodable as _, Encodable as _};
     let mut payload = rlp;
     let outer = alloy_rlp::Header::decode(&mut payload).expect("a list");
     assert!(outer.list);
@@ -545,7 +544,7 @@ async fn p1_rig(verdict: Option<Result<(), String>>) -> (Rig, B256, Header) {
 }
 
 /// Finding (1): a block some other road already imported (`imported`, no
-/// verdict asked) answers the engine's ExecuteBlock through the driver: on
+/// verdict asked) answers the engine's `ExecuteBlock` through the driver: on
 /// profile 1 Round 1 is released only by a passed includability verdict.
 #[tokio::test]
 async fn an_already_imported_block_releases_round1_only_with_a_passed_verdict() {

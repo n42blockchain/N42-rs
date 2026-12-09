@@ -408,7 +408,7 @@ mod tests {
     }
 
     /// AM21/AM23: without a mobileverify service today's rules name no root
-    /// (the build then fails on a MobileAnchor chain); profile 1 repeats the
+    /// (the build then fails on a `MobileAnchor` chain); profile 1 repeats the
     /// parent's, zero for a parent without one. A service's root wins on
     /// both roads, and an unknown parent names nothing.
     #[test]

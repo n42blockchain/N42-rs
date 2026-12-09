@@ -246,8 +246,7 @@ mod tests {
         let dir = scratch("roundtrip");
         let path = evidence_path(&dir);
         assert_eq!(load(&path), None);
-        let mut header = N42Header::default();
-        header.number = 4;
+        let header = N42Header::from(alloy_consensus::Header { number: 4, ..Default::default() });
         let evidence = SafetyEvidence::new(&halt(), "live-commit", None, |h| (*h == B256::repeat_byte(1)).then(|| header.clone()));
         assert_eq!((evidence.height, evidence.first.origin.as_str(), evidence.second.origin.as_str()), (Some(4), "committed", "anchor"));
         assert_eq!(evidence.first.header.as_ref().map(|h| h.number), Some(4));

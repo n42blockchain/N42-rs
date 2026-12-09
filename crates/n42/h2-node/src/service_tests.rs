@@ -135,7 +135,7 @@ async fn node_in_with_vote_log(
 /// A block of the mock's shape and the gov5 RLP it travels as.
 fn block(number: u64, parent: B256) -> (B256, Header, alloy_primitives::Bytes) {
     let built = MockExecutionLayer::built_block_on(number, parent);
-    let header = n42_h2_consensus::N42Header::from(built.execution_data.clone().into_block_raw().expect("raw block").header);
+    let header = n42_h2_consensus::N42Header::from(built.execution_data.into_block_raw().expect("raw block").header);
     let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
     (header.hash_slow(), header, alloy_primitives::Bytes::from(rlp))
 }

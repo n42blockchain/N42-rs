@@ -1386,7 +1386,7 @@ async fn a_leader_at_or_below_its_floor_builds_seals_publishes_and_imports_nothi
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let ahead = rig.el.calls().len() - before;
-        if view + 1 <= view + floor_above {
+        if view < view + floor_above {
             assert_eq!(ahead, 0, "no build ahead for view {} under the floor {}", view + 1, view + floor_above);
         } else {
             assert!(ahead > 0, "a build ahead for view {} above the floor (control)", view + 1);

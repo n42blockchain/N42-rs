@@ -536,7 +536,7 @@ mod tests {
             .collect()
     }
 
-    /// A chain-94 engine of the four test keys with AM45's base_eff (12 s).
+    /// A chain-94 engine of the four test keys with AM45's `base_eff` (12 s).
     fn engine(identity: H2V4ChainIdentity) -> ConsensusEngine {
         let keys = test_keys();
         let infos: Vec<ValidatorInfo> = keys
@@ -707,7 +707,7 @@ mod tests {
 
     /// Fifth review pass, #6: the engine discarded the first gossip copy (a
     /// future view outside its buffer, or catching up). The delivered entry
-    /// lives base_eff / 2 only, so the next rpc re-send, one base_eff later,
+    /// lives `base_eff` / 2 only, so the next rpc re-send, one `base_eff` later,
     /// is handed to the engine again; a copy inside the window is not.
     #[test]
     fn a_re_send_after_a_discarded_gossip_copy_reaches_the_engine() {
@@ -1018,7 +1018,7 @@ mod tests {
         assert!(matches!(envelope_error_verdict(&err), GossipVerdict::Reject(_)));
     }
 
-    /// 4 x base_eff on chain 94.
+    /// 4 x `base_eff` on chain 94.
     const RETRY: Duration = Duration::from_secs(48);
 
     #[test]
@@ -1112,10 +1112,10 @@ mod tests {
         (envelope, bytes)
     }
 
-    /// Review #2: a Timeout with a bad signature but a valid HighQC. The rpc
+    /// Review #2: a Timeout with a bad signature but a valid `HighQC`. The rpc
     /// path answers 1 and changes nothing (ruling 1); gossip's validator
     /// accepts it (AM36 does not check signatures) and its engine refuses
-    /// the Timeout but raises its lock to the HighQC (AM38 item 1). Parity
+    /// the Timeout but raises its lock to the `HighQC` (AM38 item 1). Parity
     /// is in decode and the AM36 verdict, not in this lock raise.
     #[test]
     fn a_bad_signature_timeout_is_refused_on_rpc_and_raises_the_lock_on_gossip() {

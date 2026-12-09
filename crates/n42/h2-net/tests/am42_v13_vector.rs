@@ -110,6 +110,7 @@ fn the_cases_follow_the_ruled_window_and_order() {
         "sender_index_is_a_committee_check",
         "malformed_message_of_another_kind",
         "well_formed_message_of_another_kind_is_dropped",
+        "certificate_bitmap_width_is_a_committee_check",
     ] {
         assert!(names.contains(&name), "{name}");
     }

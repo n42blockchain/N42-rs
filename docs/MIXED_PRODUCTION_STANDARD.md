@@ -1655,7 +1655,11 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   committee, out of range -> 1, (5) verify slot, none free -> 2, (6) BLS. The index check is O(1) and needs only
   the committee, so it precedes the slot: a bad index gets 1 also when no slot is free. A message of another kind passes (1) and (2) like a Timeout (rate-limited -> 2,
   malformed -> 1) and only then, well-formed, is dropped with 0: its signer index is a check against a committee
-  and is not judged for a kind this transport does not carry (an out-of-range index -> 0). There is no absolute sender
+  and is not judged for a kind this transport does not carry (an out-of-range index -> 0; likewise a certificate
+  bitmap of the wrong width, e.g. a NewView's TC -> 0, while a Timeout's HighQC bitmap of the wrong width is 1
+  with the committee known and 2 without; a signature length is committee-independent and stays in (2) for every
+  kind). Stop line (n42-52, 2026-12-09): beyond the steps of V13, answers for malformed requests that cannot
+  occur between conforming Profile-1 nodes are not pinned. There is no absolute sender
   bound, so a well-formed Timeout for a view without a known committee gets 2 whatever its sender index,
   0xFFFFFFFF included, and 1 for an out-of-range index against a known one. So a request
   for a future epoch's view records its peer's budget entry like any other (a peer cannot send an unlimited
@@ -1997,7 +2001,7 @@ counts): `sP = floor((P - G) * 1000 / I)` when `I % 1000 == 0`, otherwise (AM27a
      (3 s); the window is local policy.
    - Mixed AM45/AM46 period: an AM46 sender re-sends every 6 s into an AM45 receiver's 6 s window, so a copy may be
      answered 2; gossip still carries it; no action.
-   - V13 (`AM42/consensus_msg.json`, `c4084059…`) is not regenerated for AM46: `baseEffMs` 12000 and `windowMs` 6000 are
+   - V13 (`AM42/consensus_msg.json`, `c1cdf775…`) is not regenerated for AM46: `baseEffMs` 12000 and `windowMs` 6000 are
      explicit inputs and its "chain 94" names the validator set. Receivers keep deriving the window from the live
      `base_eff`.
 4. **No flag (MUST).** The rule applies to every Profile-1 chain with `I > 0`, read from the raw genesis values.

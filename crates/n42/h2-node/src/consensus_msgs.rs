@@ -731,7 +731,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 26, "every step, the not-ready ones included");
+        assert_eq!(checked, 28, "every step, the not-ready ones included");
         assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 

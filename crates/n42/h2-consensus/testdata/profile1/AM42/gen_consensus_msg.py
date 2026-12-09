@@ -132,6 +132,18 @@ def main():
     # Another kind, well-formed but for its voter index: a Vote (kind 2) for the zero hash by voter 0xFFFFFFFF.
     vote_payload = u64(VIEW) + lp(bytes(32)) + u32(0xFFFFFFFF) + lp(sig) + lp(b"")
     far_vote_env = b"N42H2V4" + u64(CHAIN_ID) + GENESIS_HASH + bytes(32) + lp(bytes([2]) + lp(vote_payload))
+    # A certificate bitmap that is well-formed in itself (u16 LE count, then ceil(count / 8) bytes, no bit past the
+    # count) but three signers wide: the wrong width for the set of this vector and for any set in use.
+    narrow = struct.pack("<H", 3) + bytes([0x07])
+    narrow_qc = u64(VIEW - 1) + lp(bytes(32)) + lp(sig) + lp(narrow)
+    genesis_qc = u64(0) + lp(bytes(32)) + lp(b"") + lp(b"")
+    # A Timeout whose HighQC has that bitmap: a check against the committee.
+    narrow_timeout_env = (b"N42H2V4" + u64(CHAIN_ID) + GENESIS_HASH + bytes(32)
+                          + lp(bytes([5]) + lp(u64(VIEW) + lp(narrow_qc) + u32(SENDER) + lp(sig) + lp(b""))))
+    # A NewView (kind 6) whose TC has that bitmap: another kind, not judged.
+    narrow_tc = u64(VIEW - 1) + lp(sig) + lp(narrow) + lp(genesis_qc)
+    narrow_new_view_env = (b"N42H2V4" + u64(CHAIN_ID) + GENESIS_HASH + bytes(32)
+                           + lp(bytes([6]) + lp(u64(VIEW) + lp(narrow_tc) + u32(SENDER) + lp(sig))))
     # Decodes; its sender index is outside a set of any size in use. A check against the committee.
     far_env = envelope(sig, 0xFFFFFFFF)
     # Decodes, fails a stateless AM36 check: no message may name view 2^64-1.
@@ -193,6 +205,25 @@ def main():
                         "whatever the view)",
                 "envelope": hx(max_env),
                 "framedRequest": hx(framed(max_env)),
+            },
+            "timeout_high_qc_bitmap_wrong_width": {
+                "kind": 5,
+                "view": VIEW,
+                "sender": SENDER,
+                "highQc": "view VIEW - 1, zero hash, signer bitmap 0x030007 (three signers wide)",
+                "note": "decodes; the bitmap width is a check against the committee's size: 1 with the committee "
+                        "known, 2 without",
+                "envelope": hx(narrow_timeout_env),
+                "framedRequest": hx(framed(narrow_timeout_env)),
+            },
+            "new_view_tc_bitmap_wrong_width": {
+                "kind": 6,
+                "view": VIEW,
+                "note": "a NewView that decodes; its TC's signer bitmap is 0x030007 (three signers wide). A bitmap "
+                        "width is a check against a committee and is not judged for a kind this transport does "
+                        "not carry: dropped with 0",
+                "envelope": hx(narrow_new_view_env),
+                "framedRequest": hx(framed(narrow_new_view_env)),
             },
             "vote_voter_out_of_range": {
                 "kind": 2,
@@ -271,7 +302,15 @@ def main():
             {"name": "well_formed_message_of_another_kind_is_dropped",
              "note": "n42-52 ruling 2026-12-09: only the committee-independent checks apply before the drop with 0; "
                      "an out-of-range signer index of another kind is not judged",
-             "steps": [{"atMs": 0, "peer": "A", "message": "vote_voter_out_of_range", "result": 0}]},
+             "steps": [{"atMs": 0, "peer": "A", "message": "vote_voter_out_of_range", "result": 0},
+                       {"atMs": 0, "peer": "B", "message": "new_view_tc_bitmap_wrong_width", "result": 0}]},
+            {"name": "certificate_bitmap_width_is_a_committee_check",
+             "note": "n42-52 ruling 2026-12-09: committee-independent checks are stateless (every kind, fail -> 1; "
+                     "a signature length is one of them); committee-dependent checks come only after the committee "
+                     "lookup and only for Timeouts. Answers for malformed requests that cannot occur between "
+                     "conforming Profile-1 nodes are not pinned beyond the steps of this vector.",
+             "steps": [{"atMs": 0, "peer": "A", "message": "timeout_high_qc_bitmap_wrong_width", "committeeKnown": True,
+                        "result": 1}]},
             {"name": "sender_index_is_a_committee_check",
              "note": "n42-52 ruling 2026-12-09: a well-formed Timeout for a view without a known committee gets 2 "
                      "whatever its sender index, 0xFFFFFFFF included; against a known committee the same message "

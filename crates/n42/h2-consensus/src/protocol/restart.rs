@@ -1,0 +1,89 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! AM48 1.5b (`AM48-FINAL-lock-below-view.md`): the restart view, the L / C
+//! repair half.
+//!
+//! The store's `load` already takes the restart view as
+//! `max(persisted V, journalled entry view, lvv, lcvv, tv)` (a Timeout raises
+//! both watermarks, so `tv` is inside them). What is left is the repair of a
+//! lock `L` or a last committed QC `C` above that view, which an older binary
+//! (a lock raised in place by a Timeout or a TC) or a failed entry write after
+//! a Decide above the view (`C > V` in memory, checkpointed) can leave:
+//! - only a QC above the view is re-verified, against the set of its view in
+//!   either signing domain; nothing is re-verified on a start without one;
+//! - one that does not verify refuses the start (fail closed: a planted record
+//!   cannot move the view);
+//! - otherwise the node enters `max(L.view, C.view) + 1`, journalled with that
+//!   QC as its entry certificate before anything else is done (the repair is
+//!   durable: the next `load` takes the journalled entry view), with `c`
+//!   reset (1.6: L or C set the restart view). Nothing is signed.
+
+use n42_h2_primitives::consensus::{EntryCertificate, QuorumCertificate, ViewNumber};
+
+use super::state_machine::ConsensusEngine;
+use crate::error::{ConsensusError, ConsensusResult};
+
+/// A restart repair that moved the view (AM48 1.5b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartRepair {
+    /// The view restored from the store.
+    pub from: ViewNumber,
+    /// The view entered: `max(L.view, C.view) + 1`.
+    pub to: ViewNumber,
+    /// The lock's view at the restart.
+    pub lock_view: ViewNumber,
+    /// The last committed QC's view at the restart.
+    pub committed_view: ViewNumber,
+}
+
+impl ConsensusEngine {
+    /// AM48 1.5b, the L / C repair: call once after the engine is restored
+    /// and configured (signing profile, tenure, rotation, entry
+    /// certificates), before it handles anything. `Ok(None)`: neither QC is
+    /// above the view, nothing was checked. `Err(InvalidQC)`: a QC above the
+    /// view does not re-verify; the node must not start. An error from the
+    /// entry write also stops the start (nothing moved).
+    pub fn repair_restart_view(&mut self) -> ConsensusResult<Option<RestartRepair>> {
+        let view = self.round_state.current_view();
+        let lock = self.round_state.locked_qc().clone();
+        let committed = self.round_state.last_committed_qc().clone();
+        let above: Vec<(&'static str, &QuorumCertificate)> =
+            [("lock", &lock), ("last committed QC", &committed)].into_iter().filter(|(_, qc)| qc.view > view).collect();
+        if above.is_empty() {
+            return Ok(None);
+        }
+        for (what, qc) in &above {
+            if let Err(err) = self.reverify_restart_qc(qc) {
+                tracing::error!(target: "n42::cl::restart", view, qc_view = qc.view, what, %err,
+                    "AM48 1.5b: a persisted QC above the restart view does not re-verify; refusing to start");
+                return Err(ConsensusError::InvalidQC {
+                    view: qc.view,
+                    reason: format!("AM48 1.5b restart repair: the persisted {what} above view {view} does not re-verify: {err}"),
+                });
+            }
+        }
+        let best = above.iter().map(|(_, qc)| *qc).max_by_key(|qc| qc.view).cloned().ok_or(ConsensusError::InvalidQC {
+            view,
+            reason: "AM48 1.5b restart repair: no QC above the view".into(),
+        })?;
+        let to = best.view.saturating_add(1);
+        tracing::warn!(target: "n42::cl::restart", from = view, to, lock_view = lock.view, committed_view = committed.view,
+            "AM48 1.5b: the persisted lock / committed QC is above the restart view; re-verified, entering the view after it");
+        let lock_after = (lock.view > view).then(|| lock.clone());
+        self.advance_to_view_adopting(to, EntryCertificate::Qc(best), lock_after, true)?;
+        Ok(Some(RestartRepair { from: view, to, lock_view: lock.view, committed_view: committed.view }))
+    }
+
+    /// Re-verifies a persisted QC against the set of its exact view, in
+    /// either signing domain (the Commit domain over the cached changes
+    /// hash, else zero). Unlike the gossip check it does not take the held
+    /// lock or commit as already verified: they are what is being checked.
+    fn reverify_restart_qc(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {
+        let set = self.resolve_qc_validator_set(qc)?;
+        let changes_hash = self.cached_changes_hash(&qc.block_hash);
+        let domain = super::quorum::verify_qc_domain_with_profile(qc, set, &changes_hash, self.signing_profile)?;
+        self.note_qc_domain(qc, domain);
+        Ok(())
+    }
+}

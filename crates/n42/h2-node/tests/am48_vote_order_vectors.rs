@@ -14,10 +14,14 @@
 //!   (it never times out a view it has not entered, and its view never goes
 //!   back), so for those rows the runner folds it into both watermarks, as
 //!   `record_timeout` and the vote log's `record_timeout` do.
-//! - `restart_rows`: through `ConsensusStore` (vote log + checkpoint) and
-//!   `load()`, the restart path `h2_validator` takes. The rows that need the
-//!   5b L/C re-verification repair are listed in [`PENDING_AM48`] and assert
-//!   nothing until that repair (AM48 step 3, 1.5b) lands.
+//! - `restart_rows`: through `ConsensusStore` (vote log + checkpoint),
+//!   `load()` and, for the rows naming a re-verification, the engine's
+//!   1.5b repair (`repair_restart_view`), the restart path `h2_validator`
+//!   takes. A repair row's checkpoint is written as a binary without the
+//!   AM48 SAVE guard writes it (an n42-26 / pin-style L or C above the view);
+//!   a QC that verifies is signed by the set, one that does not carries a
+//!   signature over another message. After a repair the store is loaded
+//!   again: the repaired view is durable.
 //! - `merge_rows`: this client's merges are the vote log's `advance` (a
 //!   per-field max) and `load()`'s reconciliation of checkpoint and log.
 //!   `restore_never_lowers_memory` has no in-memory counterpart here: a
@@ -53,10 +57,8 @@ const BLOCK: B256 = B256::repeat_byte(0xA4);
 
 /// Restart rows that need the 5b repair (resume at max(L, C) + 1 after
 /// re-verifying the lock / committed QC, or refuse to start when it does not
-/// verify). That is AM48 step 3 (1.5b, section 10 of the FINAL text); steps
-/// 1 (1.5a) and 2 (1.2 / 1.3 adoption, entry journalling) make none of
-/// these pass. They are skipped and assert nothing until 1.5b lands.
-const PENDING_AM48: &[&str] = &[
+/// verify). Run through the engine's repair since AM48 step 3.
+const REPAIR_ROWS: &[&str] = &[
     "restart_lock_above_view_verified",
     "restart_lock_above_view_unverifiable",
     "restart_committed_above_view_verified",
@@ -386,9 +388,63 @@ fn checkpoint(view: u64, lock: QuorumCertificate, committed: QuorumCertificate, 
     }
 }
 
+/// A QC of `view` on `block`, in the Vote domain (`commit` false) or the
+/// H2-v4 Commit domain (zero changes hash), signed by validators 1-3; when
+/// `verifies` is false the signature is over another block.
+fn signed_qc(keys: &[BlsSecretKey], set: &ValidatorSet, view: u64, block: B256, commit: bool, verifies: bool) -> QuorumCertificate {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut probe = ConsensusEngine::new(0, keys[0].clone(), set.clone(), BASE_TIMEOUT_MS, MAX_TIMEOUT_MS, tx);
+    probe.enable_h2_v4_signing(ID);
+    let profile = probe.signing_profile();
+    let signed_block = if verifies { block } else { B256::repeat_byte(0xEE) };
+    let message = if commit { profile.commit_message(view, signed_block, B256::ZERO) } else { profile.vote_message(view, signed_block) };
+    let mut collector = VoteCollector::new(view, signed_block, set.len());
+    for i in 1..4u32 {
+        collector.add_vote(i, profile.sign(&keys[i as usize], &message)).expect("a vote");
+    }
+    let mut qc = collector.build_qc_with_profile_message(set, &message, profile).expect("a QC");
+    qc.block_hash = block;
+    qc
+}
+
+/// Writes a checkpoint file as a binary without the AM48 SAVE guard does
+/// (`ConsensusStore::save` refuses a lock above the view).
+fn write_raw_checkpoint(dir: &std::path::Path, checkpoint: &ConsensusCheckpoint) {
+    let raw = serde_json::to_vec_pretty(checkpoint).expect("encode");
+    std::fs::write(dir.join("consensus-checkpoint.json"), raw).expect("write");
+}
+
+/// The restart `h2_validator` takes: load, restore the engine, H2-v4
+/// signing, the entry certificates, then the 1.5b repair.
+fn restart(dir: &std::path::Path, keys: &[BlsSecretKey], set: &ValidatorSet) -> (Result<ConsensusEngine, String>, ConsensusCheckpoint) {
+    let store = ConsensusStore::open(dir).expect("reopen");
+    let loaded = store.load().expect("load").expect("a checkpoint");
+    let (tx, _rx) = mpsc::channel(4096);
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        keys[0].clone(),
+        EpochManager::new(set.clone()),
+        BASE_TIMEOUT_MS,
+        MAX_TIMEOUT_MS,
+        tx,
+        loaded.view,
+        loaded.locked_qc.clone(),
+        loaded.last_committed_qc.clone(),
+        loaded.consecutive_timeouts,
+        loaded.last_voted_view,
+        loaded.last_commit_voted_view,
+        Arc::new(store.vote_log().expect("vote log")),
+    );
+    e.enable_h2_v4_signing(ID);
+    e.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("entries"));
+    let repaired = e.repair_restart_view().map(|_| e).map_err(|err| err.to_string());
+    (repaired, loaded)
+}
+
 #[test]
 fn am48_restart_rows_through_the_store() {
     let t = table();
+    let (keys, set) = keys();
     // The rows needing the 5b repair are exactly those naming a re-verification.
     let verifying: Vec<&str> = t
         .restart_rows
@@ -396,43 +452,77 @@ fn am48_restart_rows_through_the_store() {
         .filter(|r| r.lock_verifies.is_some() || r.committed_verifies.is_some())
         .map(|r| r.name.as_str())
         .collect();
-    assert_eq!(verifying, PENDING_AM48, "the pending set is the rows with lock_verifies / committed_verifies");
-    let (mut ran, mut pending) = (0, 0);
+    assert_eq!(verifying, REPAIR_ROWS, "the repair rows are the rows with lock_verifies / committed_verifies");
+    let (mut ran, mut repaired, mut refused) = (0, 0, 0);
     for row in &t.restart_rows {
         let name = row.name.as_str();
-        if PENDING_AM48.contains(&name) {
-            // Pending AM48: the 5b L/C re-verification repair. Asserts nothing.
-            println!(
-                "AM48 restart row {name}: PENDING AM48 (5b repair; lock_verifies {:?}, committed_verifies {:?}, \
-                 restart_view {:?}), asserts nothing",
-                row.lock_verifies, row.committed_verifies, row.restart_view
-            );
-            pending += 1;
-            continue;
-        }
-        assert!(row.lock_view <= row.persisted_view && row.committed_view <= row.persisted_view, "{name}: no repair needed");
         let dir = TempDir::new(name);
         let store = ConsensusStore::open(&dir.0).expect("open");
-        let lock = qc_at(row.lock_view);
-        journal(&store, row.watermarks, &lock);
-        store.vote_log().expect("vote log").record_view(row.entry_view).expect("entry");
-        // The checkpoint lags: it holds the watermarks only up to its view.
         let (lvv, lcvv) = row.watermarks.folded();
         let p = row.persisted_view;
-        store
-            .save(&checkpoint(p, lock.clone(), qc_at(row.committed_view), (lvv.min(p), lcvv.min(p))))
-            .expect("checkpoint");
+        if !REPAIR_ROWS.contains(&name) {
+            assert!(row.lock_view <= row.persisted_view && row.committed_view <= row.persisted_view, "{name}: no repair needed");
+            let lock = qc_at(row.lock_view);
+            journal(&store, row.watermarks, &lock);
+            store.vote_log().expect("vote log").record_view(row.entry_view).expect("entry");
+            // The checkpoint lags: it holds the watermarks only up to its view.
+            store
+                .save(&checkpoint(p, lock.clone(), qc_at(row.committed_view), (lvv.min(p), lcvv.min(p))))
+                .expect("checkpoint");
+            drop(store);
+            let loaded = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("a checkpoint");
+            let expected = row.restart_view.expect("a restart view");
+            assert_eq!(loaded.view, expected, "AM48 restart row {name} ({})", row.note);
+            assert_eq!((loaded.last_voted_view, loaded.last_commit_voted_view), (lvv, lcvv), "{name}: watermarks restored");
+            assert_eq!(loaded.locked_qc.view, row.lock_view, "{name}: lock");
+            assert_eq!(loaded.last_committed_qc.view, row.committed_view, "{name}: committed QC");
+            // No repair, nothing re-verified: the engine does not move.
+            let (engine, _) = restart(&dir.0, &keys, &set);
+            assert_eq!(engine.expect("starts").current_view(), expected, "{name}: no repair");
+            ran += 1;
+            continue;
+        }
+        // A pin-style state: L or C above the persisted view.
+        let lock = if row.lock_view > p {
+            signed_qc(&keys, &set, row.lock_view, B256::repeat_byte(0xA8), false, row.lock_verifies.unwrap_or(true))
+        } else {
+            qc_at(row.lock_view)
+        };
+        let committed = if row.committed_view > p {
+            signed_qc(&keys, &set, row.committed_view, B256::repeat_byte(0xC9), true, row.committed_verifies.unwrap_or(true))
+        } else {
+            qc_at(row.committed_view)
+        };
+        journal(&store, row.watermarks, &qc_at(row.lock_view.min(p)));
+        store.vote_log().expect("vote log").record_view(row.entry_view).expect("entry");
+        write_raw_checkpoint(&dir.0, &checkpoint(p, lock, committed, (lvv.min(p), lcvv.min(p))));
         drop(store);
-        let loaded = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("a checkpoint");
-        let expected = row.restart_view.expect("a restart view");
-        assert_eq!(loaded.view, expected, "AM48 restart row {name} ({})", row.note);
-        assert_eq!((loaded.last_voted_view, loaded.last_commit_voted_view), (lvv, lcvv), "{name}: watermarks restored");
-        assert_eq!(loaded.locked_qc.view, row.lock_view, "{name}: lock");
-        assert_eq!(loaded.last_committed_qc.view, row.committed_view, "{name}: committed QC");
+        let (engine, loaded) = restart(&dir.0, &keys, &set);
+        assert_eq!(loaded.view, p, "{name}: load alone does not repair");
+        match row.restart_view {
+            None => {
+                let err = engine.expect_err("refuses to start");
+                assert!(err.contains("1.5b"), "AM48 restart row {name} ({}): {err}", row.note);
+                // Fail closed every time: nothing was journalled.
+                let (again, reloaded) = restart(&dir.0, &keys, &set);
+                assert!(again.is_err() && reloaded.view == p, "{name}: still refused, view not moved");
+                refused += 1;
+            }
+            Some(expected) => {
+                let engine = engine.expect("starts");
+                assert_eq!(engine.current_view(), expected, "AM48 restart row {name} ({})", row.note);
+                assert_eq!(engine.consecutive_timeouts(), 0, "{name}: L or C set the view: c reset (1.6)");
+                drop(engine);
+                // Durable: the next load takes the journalled entry.
+                let reloaded = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("a checkpoint");
+                assert_eq!((reloaded.view, reloaded.consecutive_timeouts), (expected, 0), "{name}: the repair is persisted");
+                repaired += 1;
+            }
+        }
         ran += 1;
     }
-    println!("AM48 restart rows: {ran} run, {pending} pending AM48");
-    assert_eq!((ran, pending), (5, 5));
+    println!("AM48 restart rows: {ran} run ({repaired} repaired, {refused} refused), 0 pending");
+    assert_eq!((ran, repaired, refused), (10, 3, 2));
 }
 
 #[test]

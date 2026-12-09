@@ -79,6 +79,7 @@ pub use protocol::state_machine::{
     SyncQcJob, SyncQcVerdict, VOTERS_SEEN_WINDOW,
 };
 pub use protocol::adoption::{QcAdoption, QcCarrier};
+pub use protocol::RestartRepair;
 pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};
 #[cfg(feature = "test-hooks")]
 pub use protocol::test_equivocation::twin_block_hash;

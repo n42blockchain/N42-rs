@@ -710,6 +710,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 engine.highest_signed_view(),
                 if engine.view_report_silenced() { " (E < S: no view-report replies until an entry reaches S)" } else { "" },
             );
+            // AM48 1.5b: a lock or last committed QC above the restored view
+            // (an older binary's checkpoint, or a Decide whose entry write
+            // failed) is re-verified and the node enters the view after it,
+            // journalled; one that does not verify stops the start here.
+            if let Some(repair) = engine.repair_restart_view()? {
+                println!(
+                    "restart      : view {} -> {} (lock {}, committed {} above it, re-verified; AM48 1.5b)",
+                    repair.from, repair.to, repair.lock_view, repair.committed_view
+                );
+            }
         }
         // CP1: decided here, with the journal as restored; the anchor is
         // read and bound once the execution layer's head is known (below).

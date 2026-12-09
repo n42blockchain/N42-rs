@@ -7,6 +7,7 @@ mod pacemaker;
 mod proposal;
 pub mod qc_domain;
 pub mod quorum;
+mod restart;
 mod round;
 pub mod state_machine;
 #[cfg(feature = "test-hooks")]
@@ -25,6 +26,7 @@ pub use pacemaker::{
     profile1_effective_timeouts_ms, profile1_view_timer_deadline_ms, profile1_view_timer_margin_ms, Pacemaker, WallClock,
 };
 pub use quorum::{TimeoutCollector, VoteCollector};
+pub use restart::RestartRepair;
 pub use round::{Phase, RoundState};
 pub use vote_floor::VoteFloor;
 pub use state_machine::{ConsensusEngine, ConsensusEvent, EngineOutput, ViewTiming};

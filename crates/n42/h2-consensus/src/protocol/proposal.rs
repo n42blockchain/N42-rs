@@ -8,6 +8,70 @@ use crate::error::{ConsensusError, ConsensusResult};
 const MAX_IMPORTED_BLOCKS: usize = 64;
 
 impl ConsensusEngine {
+    /// AM36 item 5 in the engine (n42-52 ruling A, 2026-12-09, every mode):
+    /// a proposal whose justify QC view is not below its own view is
+    /// invalid. Refused before any state change of its own -- no lock
+    /// raised in place, no buffering, no equivocation record, no vote or
+    /// commit-vote journal entry, no vote. Its justify QC, once verified,
+    /// moves the node to `qc.view + 1` when `qc.view` is at or above the
+    /// current view and changes nothing otherwise
+    /// ([`Self::hand_refused_proposal_qc_to_standalone_path`]).
+    /// AM38 item 6 stays the second barrier.
+    ///
+    /// The gossip validator (`n42_h2_net::validate::check_consensus_fields`)
+    /// applies the stateless rule on ingress (dropping the whole message,
+    /// QC included), but only on a profile-1 chain; a chain without
+    /// `n42Profile` accepts a proposal at gossip once it decodes. This check
+    /// is what holds there: every ingress (gossip v4 and native topics,
+    /// `/rpc/consensus_msg/1`, direct streams, which refuse proposals
+    /// anyway) reaches the engine through `process_message_checked`, which
+    /// calls this first, and the future-buffer replay goes through
+    /// `process_proposal`, which calls it again.
+    pub(super) fn refuse_justify_not_below_view(&mut self, proposal: &Proposal) -> ConsensusResult<()> {
+        if proposal.justify_qc.view < proposal.view {
+            return Ok(());
+        }
+        tracing::debug!(target: "n42::cl::proposal", view = proposal.view, justify_view = proposal.justify_qc.view,
+            proposer = proposal.proposer, "proposal refused: justify QC view not below the proposal view (AM36 item 5)");
+        // A forged justify QC is reported the way the standalone path
+        // reports one carried by a Timeout or NewView: as `Unauthenticated`
+        // (audit 2026-10 A-8), so the caller can count the sender. Only what
+        // this hand-off flagged is taken; any flag set before it is put back
+        // unchanged (defensive: no caller sets one today).
+        let earlier = self.unauthenticated.take();
+        let handed = self.hand_refused_proposal_qc_to_standalone_path(proposal);
+        let forged = std::mem::replace(&mut self.unauthenticated, earlier);
+        handed?;
+        if let Some((view, what)) = forged {
+            return Err(ConsensusError::Unauthenticated { view, what });
+        }
+        Err(ConsensusError::JustifyViewNotBelowProposal {
+            view: proposal.view,
+            justify_view: proposal.justify_qc.view,
+        })
+    }
+
+    /// The single place that decides what the justify QC of a proposal
+    /// refused by [`Self::refuse_justify_not_below_view`] does (n42-52
+    /// ruling A, 2026-12-09): it takes the road a standalone QC carried by a
+    /// message takes (a Timeout's high QC or a NewView's at a future
+    /// view) -- [`Self::jump_by_carried_qc`]: verified in either
+    /// domain against the set of its exact view, then, when `qc.view >=`
+    /// the current view, the node enters `qc.view + 1` with the lock raised
+    /// and the entry journalled. A QC below the current view changes
+    /// nothing (no lock raised in place); one that does not verify is not
+    /// adopted, and when its set is known it is flagged unauthenticated
+    /// (`jump_by_carried_qc`), which [`Self::refuse_justify_not_below_view`]
+    /// returns as `ConsensusError::Unauthenticated` instead of the refusal.
+    fn hand_refused_proposal_qc_to_standalone_path(&mut self, proposal: &Proposal) -> ConsensusResult<()> {
+        self.jump_by_carried_qc(
+            &proposal.justify_qc,
+            super::view_cert::CarriedQc::AnyDomain,
+            proposal.view,
+            "justify QC of a proposal refused for its justify view",
+        )?;
+        Ok(())
+    }
     /// Recovers validator changes from a late Proposal whose block has already
     /// been committed by a Decide. GossipSub does not guarantee ordering, so a
     /// follower can observe Decide first and Proposal second for the same view.
@@ -403,6 +467,8 @@ impl ConsensusEngine {
 
     /// Processes a proposal from the leader.
     pub(super) fn process_proposal(&mut self, proposal: Proposal) -> ConsensusResult<()> {
+        // Before every other check and every effect (see the function).
+        self.refuse_justify_not_below_view(&proposal)?;
         let view = self.round_state.current_view();
 
         if proposal.view != view {
@@ -1176,6 +1242,8 @@ impl ConsensusEngine {
         pending: &super::state_machine::PendingProposal,
         fail_closed: bool,
     ) -> bool {
+        #[cfg(test)]
+        let fail_closed = fail_closed && !super::state_machine::am38_item6_test_switch::is_off();
         if fail_closed && self.header_views.get(&block_hash).is_none() {
             tracing::info!(target: "n42::interop::h2v4",
                 view = pending.view, %block_hash, justify_view = pending.justify_view,

@@ -72,6 +72,15 @@ pub enum ConsensusError {
         justify_view: ViewNumber,
     },
 
+    /// AM36 item 5 in the engine (n42-52 ruling, 2026-12-09): a proposal
+    /// whose justify QC view is not below its own view. Invalid in every
+    /// mode, refused before any state change; its QC is not adopted.
+    #[error("proposal for view {view}: justify QC view {justify_view} is not below the proposal view")]
+    JustifyViewNotBelowProposal {
+        view: ViewNumber,
+        justify_view: ViewNumber,
+    },
+
     /// AM38 item 6, proposer binding: the leader of `view` proposed a block
     /// whose header view belongs to another leader's tenure, i.e. a block
     /// that leader did not build. A re-proposal by the same leader of its own

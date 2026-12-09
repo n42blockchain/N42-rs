@@ -2,6 +2,26 @@
 
 Items ruled open by the coordinator (n42-b2) that rs tracks. Each entry names its ruling and when it must close.
 
+## Gate P2P-OPEN (n42-52 ruling 2026-12-09)
+
+Chain 94 accepts NO external p2p peer (fleet firewall, RPC only) until a pin set that carries every item
+below has passed its acceptance cell. None of it is needed for the cutover behind the fleet firewall;
+all of it is needed before the network is opened. Priority (n42-52, main only, none for the cutover pins): justify-view fixes; gov5 verify-TC-before-record;
+AM48 after its design review; then rows 2-3, 2a, 4, 5, 7. Each client fills its column: done / sha / n.a.
+/ open. rs keeps this list; gov5 and n42-26 send their column entries (gov5's column as of 2026-12-09;
+gov5's own entry: branch docs/open-issue-gossip-bls-cost).
+
+| # | Item | gov5 | rs | n42-26 |
+|---|------|------|----|--------|
+| 1 | No certificate is recorded, journalled, forwarded, served or counted as an entry certificate unless verified; nothing is taken from a carrier that is itself rejected | in work: branch fix/verify-tc-before-record (verify before record, verify on restore, nothing taken from a rejected carrier) | clean (`rs-nonadvancing-tc-2026-12-09.md`); keep a test: open | done on main ba52533e and pin 104df49c (`n42-26-nonadvancing-tc-audit-20261209.md`); regression test open |
+| 2 | Individual-signature carriers (Vote, CommitVote, Timeout) on gossip: bounded verification (off the engine lock, bounded in flight, per-peer rate limit); a failed BLS check feeds back to the forwarding peer's score where attributable. RULED (n42-52, 2026-12-09, rows 2-3 text = `rulings/P2P-OPEN-item2-gossip-verify-DRAFT.md` R1-R5; non-members forward nothing; implementation sha only after AM48 is final). Was in principle: verify-then-forward for Timeout / Vote / CommitVote on members, pre-BLS bounds in a fixed order, verification off the engine lock with bounded in-flight work, same-message batching; release N verifies before forwarding and before recording, release N+1 (all on N) penalises a forwarder of an invalid carrier. Draft: `rulings/P2P-OPEN-item2-gossip-verify-DRAFT.md` | waits for the rs draft | open: forward-then-verify on main and pin (Accept after stateless checks; BLS inline on the service loop; no peer scoring, gossip rate limit, failure memo or verify slots; a BLS failure is only logged), `reviews/rs-gossip-bls-cost-2026-12-09.md`; design draft `rulings/P2P-OPEN-item2-gossip-verify-DRAFT.md` (verify-then-forward recommended) | open: forward-then-verify; BLS on the consensus loop, no pool/batch/in-flight bound; no per-peer gossip limit; no score feedback on a BLS failure; Profile-1 topics may lack score params (to confirm). `n42-26-consensus-gossip-validation-ba52533e.md` |
+| 2a | Gossip peer scoring exists on every client (prerequisite of item 2's penalty); score parameters for the Profile-1 topics | open | open: rs runs no peer scoring (no `with_peer_score`) | to confirm: Profile-1 topics may lack score params |
+| 3 | Dedup identity of a carrier = its signed part (kind, view, sender), same on all three (the gossip id is shared); MUST (n42-52): the signed-identity dedup entry is recorded only AFTER the signature verified, so a forger cannot pre-empt an honest signer's message; see the Timeout dedup entry below | next pin set, with rs and n42-26 | open | open (message id and AM42 dedup hash the whole carrier incl. the unsigned high_tc) |
+| 4 | Routing state (gov5 learnValidatorPeer / rotor map, and equivalents) updated only from verified messages | open: learnValidatorPeer runs before verification today | open | partly: proposer PeerId bound only after the proposal signature verifies (orchestrator/mod.rs ~6407); full audit open |
+| 5 | Inbound peer admission: explicit decision allowlist vs open with scoring, per role (validator, follower, external) | open | open | open (static peers + firewall today) |
+| 6 | AM48 (no lock above the view) and the justify-view fixes | justify-view: fix/p1-justify-below-view in final change; AM48 held (adversarial review) | justify-view: done, main 81b8dfe2e (AM36 vector sha256 8e2bfe34...0789); AM48 held (design review in: SOUND WITH CHANGES; F1 closed on rs pin and main by test, `reviews/rs-f1-vote-order-across-restarts-2026-12-09.md`) | justify-view: PR #162 (head 0a8eb751, integration c8a6a55f, review merge, CI running); AM48 held |
+| 7 | Adversarial cell: a non-member peer floods forged carriers / forged TCs / malformed piggybacks at a mixed committee under load; no stall beyond a stated bound, no state recorded from them | open | open | open |
+
 ## POP on genesis validator keys (next-genesis hardening)
 
 - Ruled 2026-12-06 by n42-b2, from the rs independent review of the light client proof v1 verifier.
@@ -61,12 +81,32 @@ Pin c603986c0 is not affected (n42-b2). Evidence: `/data/n42-build/mx7702b/rs-ru
 From the coordinator's review of the AM42 merge (`/rpc/consensus_msg/1/ssz_snappy`, branch `fix/am42-followups`).
 F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 
+- **A Timeout or TC whose high QC view is at or above its own view (held, 2026-12-09).** All three clients
+  accept it today (gossip accepts, the engine counts it and raises the lock to the verified QC, TC verification
+  accepts it). n42-52 is comparing this with the HotStuff-2 paper and other implementations of the family (at
+  least one enforces hqc_round < round on timeouts; our Timeout signature does not cover the high QC) before the
+  standard says anything; until then no client adds or removes a check and no vector pins it. If it stays valid,
+  note that the V14-1 view-report path neither offers nor takes such a TC, so it could only travel by NewView or
+  gossip (liveness, rare).
+- **Timeout dedup identity covers unsigned fields (n42-52 ruling 2026-12-09: next pin set, low priority).**
+  A Timeout's signature covers only (kind, view, sender), but rs's gossip message id (gov5's `MsgID`,
+  `n42_h2_net::message_id`) and the AM42 delivered-set key (`consensus_msgs::envelope_id`) hash the whole
+  envelope, including the unsigned `high_qc` and `high_tc`. A relay can re-send a peer's Timeout with a
+  different piggyback past duplicate suppression; the engine still counts each sender once per view, so the
+  cost is bandwidth and signature checks (on rpc also bounded by the per-peer (kind, view) rate limit). Ruled:
+  the dedup identity of a Timeout becomes its signed part (kind, view, sender). Same finding on n42-26.
+  Related ruling, no change: a piggyback that fails to decode or names view 2^64-1 makes the whole message
+  malformed (stateless AM36: gossip Reject, the forwarding peer penalised); "the carrying message is still
+  processed" applies to a well-formed piggyback whose aggregate is merely invalid or stale.
 - **F3: receiver pre-check vs the engine's set lookup.** The receiver builds its BLS check with
   `ConsensusEngine::timeout_signature_check`, which reads `validator_set_for_view` (falls back to the current set
   for a view it does not know exactly), while the engine's future-view path uses `known_validator_set_for_view`
   (refuses to aggregate without an exact set). Harmless while the Profile-1 set is static (AM5: the genesis set for
   every view). **Must be fixed before any epoch change exists**: the pre-check must use the exact set for the view,
-  and answer `0` without a state change (as the engine buffers) when it is not known.
+  and answer `0` without a state change (as the engine buffers) when it is not known. (Since 2026-12-09 the
+  receiver answers `2` before that check when the set is not known exactly; what remains is the same class one
+  step earlier: AM36's checks against the set use `ReceiveContext::validator_count`, the current set's size, not
+  the size of the view's committee. Same condition, same deadline.)
 - **Fresh peer ids buy BLS checks.** Each new libp2p identity gets its own 16-key budget, so a peer that
   reconnects under fresh ids buys 16 BLS checks per id, bounded only by the connection rate and caps
   (`N42_H2_MAX_INBOUND`, `N42_H2_MAX_OUTBOUND`, 32 checks in flight). A per-IP or a global per-window check budget
@@ -77,13 +117,14 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 - **The engine's second BLS check on the loop is deferred.** An rpc Timeout verified on the blocking pool is
   verified again by the engine when handed over (`accept_envelope`), on the event loop. Passing the verified fact
   into the engine (or a verified-timeout entry point) would remove one pairing per rpc delivery from the loop.
-- **Flaky test.** `over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc` fails about 1
-  in 41 runs: an identify race (the member asks before identify has told it the peer speaks sync v1.1). Not an
-  AM42 regression; wait for identify in the test.
+- **Flaky test: fixed (2026-12-09).** `over_sync_v11_a_member_behind_pulls_the_gap_and_its_top_is_anchored_by_commit_qc`
+  failed about 1 in 41 runs: an identify race (the member pulled before identify had told it the peer speaks sync
+  v1.1, so `transport.rs` fell back to `/1`). The test now holds the member's drain until
+  `speaks_commit_qc(server)` is true; 300 of 300 runs passed. Test-only change.
 - **Result 2 for a receiver that is not ready (n42-52 ruling, 2026-12-09): done; one gap stays open.** The rpc
   receiver (`crates/n42/h2-node/src/consensus_msgs.rs`, `ReceiveContext::{ready, committee_known}`) answers 2
   when the loop or engine is not started (i; before the rate limit and decode, no budget entry) or, after the
-  rate limit (the request counts as one request of its peer), decode and AM36 and before the signature check
+  rate limit (the request counts as one request of its peer), decode and the stateless AM36 checks and before the checks against a committee (sender index, bitmaps, signature)
   (the order n42-52 pinned on 2026-12-09), when the committee of the view a Timeout's header names is not known exactly (ii; other kinds keep their AM36 verdict;
   `known_validator_set_for_view(view) == None`, never the current set's fallback). V13's `receiver_not_ready` and
   `view_in_an_epoch_without_committee` steps are replayed by `the_v13_cases_give_their_results`. On Profile 1
@@ -94,3 +135,14 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
   (default) it is not polled, so nothing connects; off the loop (`N42_GOSSIP_OFF_LOOP=1`) a request waits in the
   pump's queue for the first step, and a sender whose request timed out meanwhile counts a send failure (three
   in a row skip the peer for 4 x `base_eff`). Answering 2 there would need a readiness flag in the h2-net pump.
+
+## Leader may propose with its lock at or above its own view (rs; recorded 2026-12-09)
+
+- From the independent review of `fix/proposal-justify-view-bound` (F4, low, pre-existing). `on_block_ready`
+  (`crates/n42/h2-consensus/src/protocol/proposal.rs`, `let justify_qc = self.round_state.locked_qc().clone()`)
+  signs a proposal justified by its lock without checking `locked_qc.view < view`. Since AM36 item 5 is enforced
+  in the engine (n42-52 ruling A, 2026-12-09) every peer refuses such a proposal, so the leader would sign (and
+  journal its self-vote for) a view that cannot be certified.
+- Not changed on that branch. Follow-up: guard proposing with `locked_qc.view >= view` (do not propose, report).
+  AM48 will make L > V impossible; whether L == V can occur at proposal time (e.g. a lock raised to the current
+  view by a late Timeout's high QC before the leader proposes) is to be examined.

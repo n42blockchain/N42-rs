@@ -12,12 +12,16 @@
 //! not known to it ([`ReceiveContext::committee_known`]: a future epoch's set
 //! it does not have gets `2`, never `1`): answered after the rate limit (the
 //! request counts as one request of its peer) and after the envelope decode
-//! and AM36 (a failure there gets `1` whatever the view), before the verify
-//! slot and the signature check. Where a not-ready receiver answers is not
+//! and AM36's stateless checks (a failure there gets `1` whatever the view),
+//! before the checks against a committee: the sender index, the bitmap
+//! widths, the verify slot and the signature. Where a not-ready receiver answers is not
 //! pinned; this one answers at the earliest point it can.
-//! The order is fixed: rate limit by transport peer id, decode
-//! (with the AM36 verdict gossip gives the same bytes), BLS verify, the
-//! delivered-to-engine set, engine. The BLS check runs off the event loop
+//! The order is fixed: rate limit by transport peer id, decode and AM36's
+//! stateless checks (a well-formed message of a kind other than Timeout is
+//! dropped with `0` here), the committee lookup, AM36's checks against the
+//! set (for a Timeout, together the AM36 verdict gossip gives the same
+//! bytes), a verify slot,
+//! BLS verify, the delivered-to-engine set, engine. The BLS check runs off the event loop
 //! ([`ConsensusMsgs::admit_and_decode`] then [`ConsensusMsgs::finish`]).
 //! - The rate limit's key is `(transport peer, message kind, view)`, read
 //!   from the envelope header alone; the window is `base_eff / 2`, the live
@@ -50,7 +54,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use n42_h2_net::consensus_msg::{peek_kind_and_view, RESULT_INVALID, RESULT_RATE_LIMITED, RESULT_TAKEN};
-use n42_h2_net::validate::{consensus_verdict_for, envelope_error_verdict};
+use n42_h2_net::validate::{check_stateless_fields, consensus_verdict_for, envelope_error_verdict};
 use n42_h2_net::{GossipVerdict, PeerId};
 use n42_h2_wire::h2_v4::{decode_envelope, encode_envelope, H2V4ChainIdentity, H2V4Envelope};
 use n42_h2_wire::h2_wire::H2MessageKind;
@@ -124,7 +128,8 @@ pub struct ReceiveContext {
     pub ready: bool,
     /// Whether this node knows the committee that governs the view the
     /// request's header names (cause (ii)); see [`committee_known_for`].
-    /// False: a Timeout that decodes and passes AM36 is answered `2`, never
+    /// False: a Timeout that decodes and names views in range is answered
+    /// `2` whatever its sender index, never
     /// `1`, because a signature verdict may only follow a check against the
     /// committee that actually governs the view.
     pub committee_known: bool,
@@ -135,12 +140,12 @@ pub struct ReceiveContext {
 /// (they are answered `1` as not an envelope).
 pub fn committee_known_for(bytes: &[u8], known: impl FnOnce(u64) -> bool) -> bool {
     // Only a Timeout is a committee question (the ruling's "the Timeout's
-    // view"): any other kind keeps its AM36 verdict.
+    // view"): a well-formed message of another kind is dropped with `0`.
     peek_kind_and_view(bytes).is_none_or(|(kind, view)| kind != H2MessageKind::Timeout as u8 || known(view))
 }
 
 /// What the receiver does next with a request that passed the rate limit,
-/// decode and AM36.
+/// decode and the stateless AM36 checks.
 #[derive(Debug)]
 pub enum Admitted {
     /// Answer now: nothing more to check, nothing for the engine.
@@ -369,7 +374,7 @@ impl ConsensusMsgs {
     }
 
     /// The first half of the ruled order: readiness, rate limit, decode,
-    /// AM36, committee lookup. An answer given here is counted.
+    /// stateless AM36, committee lookup, AM36 against the set. An answer given here is counted.
     pub fn admit_and_decode(&mut self, peer: PeerId, bytes: &[u8], now: Instant, ctx: ReceiveContext) -> Admitted {
         let admitted = self.judge(peer, bytes, now, ctx);
         if let Admitted::Answer(code) = admitted {
@@ -450,28 +455,38 @@ impl ConsensusMsgs {
                 });
             }
         };
+        // 2a. AM36's stateless checks (views in range): `1` whatever the view.
+        if check_stateless_fields(&envelope.message).is_err() {
+            return Admitted::Answer(RESULT_INVALID);
+        }
+        // Only a Timeout goes on from here (n42-52, 2026-12-09): the rate
+        // limit, the decode and the stateless checks apply to every kind,
+        // and only then a well-formed message of another kind is dropped
+        // with `0`.
+        if envelope.message.kind() != H2MessageKind::Timeout {
+            tracing::debug!(target: "n42.h2.node", %peer, kind = ?envelope.message.kind(),
+                "consensus_msg: not a Timeout; well-formed, dropped");
+            return Admitted::Answer(RESULT_TAKEN);
+        }
+        // 2b. No committee for the Timeout's view (n42-52, 2026-12-09, the
+        // order pinned for a ready receiver: rate limit, decode and the
+        // stateless AM36 checks, committee lookup (absent -> `2`), verify
+        // slot, BLS). The request counted as one request of its peer. The
+        // sender index and the bitmap widths are checks against a committee
+        // (there is no absolute sender bound), so they come after this, and
+        // the signature is never checked against another epoch's set.
+        if !ctx.committee_known {
+            self.not_ready += 1;
+            return Admitted::Answer(RESULT_RATE_LIMITED);
+        }
+        // 2c. AM36's checks against the set.
         if let Some(commit_view) = ctx.commit_view
             && let GossipVerdict::Reject(_) = consensus_verdict_for(&envelope.message, ctx.validator_count, commit_view)
         {
             return Admitted::Answer(RESULT_INVALID);
         }
         // An Ignore (a stale view) still reaches the engine, as on gossip
-        // (AM34 item 6). Only a Timeout goes on from here.
-        if envelope.message.kind() != H2MessageKind::Timeout {
-            tracing::debug!(target: "n42.h2.node", %peer, kind = ?envelope.message.kind(),
-                "consensus_msg: not a Timeout; passed AM36, dropped");
-            return Admitted::Answer(RESULT_TAKEN);
-        }
-        // 2a. No committee for the Timeout's view (n42-52, 2026-12-09, the
-        // order pinned for a ready receiver: rate limit, decode and AM36
-        // (a failure is `1` whatever the view), committee lookup (absent
-        // -> `2`), verify slot, BLS). The request counted as one request of
-        // its peer, and its signature is never checked against another
-        // epoch's set.
-        if !ctx.committee_known {
-            self.not_ready += 1;
-            return Admitted::Answer(RESULT_RATE_LIMITED);
-        }
+        // (AM34 item 6).
         // 3. The sender's signature, before any state change: the caller's.
         Admitted::Verify(Box::new(envelope))
     }
@@ -685,7 +700,7 @@ mod tests {
                 // `receiverReady: false` and `committeeKnown: false` (n42-52
                 // ruling 2026-12-09, causes (i) and (ii)): the receiver's
                 // not-ready inputs; (i) is answered 2 before the rate limit,
-                // (ii) after it, the decode and AM36.
+                // (ii) after it, the decode and the stateless AM36 checks.
                 let mut step_ctx = ctx(identity, &engine);
                 step_ctx.ready = step["receiverReady"].as_bool().unwrap_or(true);
                 step_ctx.committee_known = step["committeeKnown"].as_bool().unwrap_or(true);
@@ -708,14 +723,15 @@ mod tests {
                 // answered 0 all the same).
                 let window = ctx(identity, &engine).window;
                 let due = handed.get(&bytes).is_none_or(|at| now.saturating_duration_since(*at) >= window);
-                assert_eq!(judged.envelope.is_some(), want == RESULT_TAKEN && due, "{name}: engine delivery");
+                let is_timeout = v["messages"][step["message"].as_str().expect("message")]["kind"].as_u64() == Some(5);
+                assert_eq!(judged.envelope.is_some(), want == RESULT_TAKEN && due && is_timeout, "{name}: engine delivery");
                 if judged.envelope.is_some() {
                     handed.insert(bytes.clone(), now);
                 }
                 checked += 1;
             }
         }
-        assert_eq!(checked, 21, "every step, the not-ready ones included");
+        assert_eq!(checked, 28, "every step, the not-ready ones included");
         assert_eq!(v["verifySlots"].as_u64(), Some(MAX_BLS_IN_FLIGHT as u64), "the standard's 32 slots");
     }
 
@@ -1392,8 +1408,7 @@ mod tests {
     }
 
     /// Cause (ii) is about a Timeout's view only: the same header with
-    /// another kind byte is not answered `2` for an unknown committee, and
-    /// keeps the verdict it had.
+    /// another kind byte is not answered `2` for an unknown committee.
     #[test]
     fn only_a_timeout_asks_for_its_committee() {
         let identity = chain94(&v13());

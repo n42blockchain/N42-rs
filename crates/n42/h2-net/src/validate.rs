@@ -301,6 +301,44 @@ fn signer_in_range(index: u32, n: usize, what: &str) -> Result<(), String> {
     if (index as usize) < n { Ok(()) } else { Err(format!("{what} {index} outside the set of {n}")) }
 }
 
+/// The part of [`check_consensus_fields`] that needs no validator set
+/// (n42-52 ruling, 2026-12-09, the AM42 receiver order): every view below
+/// 2^64-1, a proposal's justify QC below the proposal's view, a Decide's
+/// commit QC at the Decide's view. A failure here is invalid whatever the
+/// view; signer indices and bitmap widths are checks against a committee
+/// and are only made when the committee of the view is known.
+pub fn check_stateless_fields(message: &H2Message) -> Result<(), String> {
+    view_in_range(message_view(message), "message")?;
+    match message {
+        H2Message::Proposal(p) => {
+            view_in_range(p.justify_qc.view, "justify QC")?;
+            if p.justify_qc.view >= p.view {
+                return Err(format!("justify QC view {} not below proposal view {}", p.justify_qc.view, p.view));
+            }
+            if let Some(qc) = &p.prepare_qc {
+                view_in_range(qc.view, "prepare QC")?;
+            }
+        }
+        H2Message::Vote(v) | H2Message::CommitVote(v) => piggybacked_tc_in_range(v.high_tc.as_ref())?,
+        H2Message::PrepareQc(m) => view_in_range(m.qc.view, "prepare QC")?,
+        H2Message::Timeout(t) => {
+            view_in_range(t.high_qc.view, "timeout high QC")?;
+            piggybacked_tc_in_range(t.high_tc.as_ref())?;
+        }
+        H2Message::NewView(m) => {
+            view_in_range(m.timeout_certificate.view, "new-view TC")?;
+            view_in_range(m.timeout_certificate.high_qc.view, "new-view TC")?;
+        }
+        H2Message::Decide(d) => {
+            view_in_range(d.commit_qc.view, "commit QC")?;
+            if d.commit_qc.view != d.view {
+                return Err(format!("decide view {} but commit QC view {}", d.view, d.commit_qc.view));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// AM36 item 5 for HotStuff and H2-v4: every view below 2^64-1, a proposal's
 /// justify QC below the proposal's view, a Decide's commit QC at the
 /// Decide's view, every certificate's bitmap the genesis set's width, every
@@ -554,6 +592,29 @@ mod tests {
             tx_root_hash: B256::ZERO,
         });
         assert_eq!(p.consensus_verdict(&first), GossipVerdict::Accept);
+    }
+
+    /// The stateless checks are a subset of the full ones: whatever they
+    /// reject, the full check rejects for every set size, and they accept
+    /// what only a set can judge (a signer index, a bitmap width).
+    #[test]
+    fn the_stateless_checks_are_a_subset_that_needs_no_set() {
+        let stateless_failures = [vote(VIEW_MAX), proposal(VIEW_MAX, 1), proposal(5, 5), proposal(5, 6), decide(5, 4), decide(VIEW_MAX, VIEW_MAX)];
+        for message in &stateless_failures {
+            assert!(check_stateless_fields(message).is_err(), "{message:?}");
+            for n in [1, 4, 7, 500] {
+                assert!(check_consensus_fields(message, n).is_err(), "{message:?} n {n}");
+            }
+        }
+        for message in [vote(5), proposal(5, 4), decide(5, 5)] {
+            assert!(check_stateless_fields(&message).is_ok(), "{message:?}");
+        }
+        // A voter outside the set: only the set says so.
+        let H2Message::Vote(mut v) = vote(5) else { unreachable!() };
+        v.voter = u32::MAX;
+        let far = H2Message::Vote(v);
+        assert!(check_stateless_fields(&far).is_ok());
+        assert!(check_consensus_fields(&far, 4).is_err());
     }
 
     #[test]

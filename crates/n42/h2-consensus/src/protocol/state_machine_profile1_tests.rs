@@ -348,6 +348,7 @@ fn after_a_tc_the_leader_proposes_on_the_highest_qc() {
     }
     assert_eq!(e.current_view(), 2, "the TC moved the leader on");
     let _ = outputs(&mut rx);
+    e.remember_parent(B256::repeat_byte(0xC2), e.proposal_parent());
     e.process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xC2), None)).expect("the block");
     assert_eq!(proposed_justify(&outputs(&mut rx)), Some((1, x)), "justified by the TC's highest QC");
 
@@ -361,6 +362,7 @@ fn after_a_tc_the_leader_proposes_on_the_highest_qc() {
     }
     assert_eq!(e.current_view(), 2);
     let _ = outputs(&mut rx);
+    e.remember_parent(B256::repeat_byte(0xC3), e.proposal_parent());
     e.process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xC3), None)).expect("the block");
     assert_eq!(proposed_justify(&outputs(&mut rx)), Some((1, x)), "its own, higher lock");
 }
@@ -423,6 +425,7 @@ fn after_a_genesis_tc_the_leader_builds_on_genesis() {
     assert_eq!(e.current_view(), probe.view_after_tc(2), "the TC moved the leader on");
     assert_eq!(e.proposal_parent(), genesis, "the genesis QC certifies genesis, not block 1");
     let _ = outputs(&mut rx);
+    e.remember_parent(B256::repeat_byte(0xD3), e.proposal_parent());
     e.process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xD3), None)).expect("the block");
     assert_eq!(proposed_justify(&outputs(&mut rx)), Some((0, B256::ZERO)), "justified by the genesis QC");
 
@@ -820,4 +823,42 @@ fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
     log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
     poke(&mut e);
     assert_eq!(commit_votes(&outputs(&mut rx)), 1, "retried on the next event");
+}
+
+/// The extends rule on the leader's own block (`on_block_ready`): with its
+/// lock (the justify it would send) a view-2 QC for `X`, a leader handed a
+/// block whose parent is not `X` -- another block, a zero parent, or none
+/// recorded -- signs neither the proposal nor its own vote; a block on `X`
+/// is proposed (the control).
+#[test]
+fn p1_the_leader_refuses_to_propose_a_block_that_does_not_extend_the_justify() {
+    let x = B256::repeat_byte(0x5A);
+    let block = B256::repeat_byte(0x5D);
+    let (probe, ..) = engine(0, true, VoteRules::PROFILE1);
+    let leader = probe.leader_index_for_view(3);
+    let mut wrong = Vec::new();
+    for (case, parent, proposed) in [
+        ("parent is the justify block", Some(x), true),
+        ("parent is another block", Some(B256::repeat_byte(0x5C)), false),
+        ("parent recorded as zero", Some(B256::ZERO), false),
+        ("parent unknown", None, false),
+    ] {
+        let (mut e, sks, vs, mut rx) = engine(leader, true, VoteRules::PROFILE1);
+        e.advance_to_view(3).expect("view 3");
+        let lock = prepare_qc(&e, &sks, &vs, 2, x);
+        e.round_state.update_locked_qc(&lock);
+        e.remember_header_view(block, 3);
+        if let Some(parent) = parent {
+            e.remember_parent(block, parent);
+        }
+        let _ = outputs(&mut rx);
+        e.process_event(ConsensusEvent::BlockReady(block, None)).expect("the leader's block");
+        let out = outputs(&mut rx);
+        let got = (proposed_justify(&out), e.last_voted_view(), e.own_block_taken(3, block));
+        let want = if proposed { (Some((2, x)), 3, true) } else { (None, 0, false) };
+        if got != want {
+            wrong.push((case, got, want));
+        }
+    }
+    assert!(wrong.is_empty(), "(case, (proposal justify, last voted view, taken), wanted): {wrong:?}");
 }

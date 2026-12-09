@@ -151,6 +151,8 @@ impl Fleet {
         let mut hash = [0u8; 32];
         hash[..8].copy_from_slice(&view.to_be_bytes());
         hash[31] = 0xE5;
+        let parent = self.engines[leader].proposal_parent();
+        self.engines[leader].remember_parent(B256::new(hash), parent);
         self.engines[leader].process_event(ConsensusEvent::BlockReady(B256::new(hash), None)).expect("the proposal");
         tokio::time::advance(d).await;
         expired |= self.any_timed_out();

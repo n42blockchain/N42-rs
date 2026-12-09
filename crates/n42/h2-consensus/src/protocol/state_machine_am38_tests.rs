@@ -50,6 +50,7 @@ fn a_hidden_lock_reported_after_the_tc_justifies_the_next_proposal() {
     assert_eq!(l.persistable_lock().view, 0, "a lock on a block not durable here is not persisted");
     assert_eq!(l.proposal_parent(), x, "the leader builds on (and so fetches) the locked block");
     let _ = outputs(&mut lrx);
+    l.remember_parent(y, l.proposal_parent());
     l.process_event(ConsensusEvent::BlockReady(y, None)).expect("the block");
     let out = outputs(&mut lrx);
     assert_eq!(proposed_justify(&out), Some((1, x)), "justified by the hidden lock");
@@ -274,6 +275,7 @@ fn the_leader_checks_the_header_range_against_the_justify_it_sends() {
     // The fresh block on the justify's block, header view = the view.
     assert_eq!(l.proposal_parent(), x, "the fresh block is built on the justify's block");
     l.remember_header_view(y, next);
+    l.remember_parent(y, l.proposal_parent());
     l.process_event(ConsensusEvent::BlockReady(y, None)).expect("the fresh block");
     let proposal = proposal_out(&outputs(&mut lrx)).expect("a proposal");
     assert_eq!((proposal.view, proposal.block_hash), (next, y));

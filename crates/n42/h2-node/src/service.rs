@@ -5795,6 +5795,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                         Err(err) => debug!(target: "n42.h2.node", %err, "built payload has no header to remember"),
                     }
                 }
+                // The engine checks the block's parent against the justify it
+                // signs (the extends rule on the leader's own block); the
+                // build's parent is `head`, the block the build was asked on.
+                let parent = built.header.as_ref().map_or(head, |header| header.parent_hash);
+                self.engine.remember_parent(built.hash, parent);
                 // The engine takes the block before anything of it leaves the
                 // node. The sealed header is this key's signature at `view`:
                 // a block the engine refuses, or one AM38 item 6 rebuilds,

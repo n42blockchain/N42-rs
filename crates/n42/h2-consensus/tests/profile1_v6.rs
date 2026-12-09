@@ -637,6 +637,9 @@ fn v6_timeout_certificate_verdicts() {
     let (mut engine, mut rx) = v6.engine(after.proposer);
     assert_eq!((nv.view % 4) as u32, after.proposer);
     engine.process_event(ConsensusEvent::Message(new_view_with(&v6, |_| {}))).expect("the NewView");
+    // The service records the built block's parent, the block it was asked
+    // on, before `BlockReady`; the engine checks it extends the justify.
+    engine.remember_parent(after.block_hash, engine.proposal_parent());
     engine.process_event(ConsensusEvent::BlockReady(after.block_hash, None)).expect("block ready");
     let proposed: Vec<_> = outputs(&mut rx)
         .into_iter()

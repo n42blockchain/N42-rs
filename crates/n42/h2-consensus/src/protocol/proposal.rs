@@ -1,5 +1,5 @@
 use alloy_primitives::B256;
-use n42_h2_primitives::consensus::{ConsensusMessage, PrepareQC, Proposal, ViewNumber};
+use n42_h2_primitives::consensus::{ConsensusMessage, PrepareQC, Proposal, QuorumCertificate, ViewNumber};
 
 use super::round::Phase;
 use super::state_machine::{ConsensusEngine, EngineOutput};
@@ -316,6 +316,18 @@ impl ConsensusEngine {
                 justify_view = justify_qc.view,
                 "own block's header view is outside (justify view, view]; not proposing it (AM38 item 6)");
             return Err(ConsensusError::HeaderViewOutOfRange { view, header_view, justify_view: justify_qc.view });
+        }
+        // The extends rule on the leader's own block, against the same
+        // justify: every voter refuses a block whose parent is not the
+        // justify QC's block (`extends_justify`), so neither the proposal
+        // nor the leader's own vote is signed for one. Fail closed: the
+        // view is left to a rebuild or its timeout.
+        if let Some(reason) = self.own_block_extends_justify_refusal(block_hash, &justify_qc) {
+            tracing::warn!(target: "n42::cl::proposal", view, %block_hash,
+                parent = ?self.imported_parents.get(&block_hash), justify_view = justify_qc.view,
+                justify_block = %justify_qc.block_hash, reason,
+                "own block does not extend the justify QC's block; not proposing it");
+            return Ok(());
         }
 
         // Include any pending validator changes so all nodes apply the same
@@ -1185,6 +1197,35 @@ impl ConsensusEngine {
             }
         }
         false
+    }
+
+    /// The leader's side of the extends rule: why `block_hash` must not be
+    /// proposed with `justify`, or `None` when it may. The justify's block
+    /// is the genesis block for a genesis justify under profile 1 (as for
+    /// the voters); with no block named the rule does not apply. A parent
+    /// that is not recorded, or recorded as zero, refuses on profile 1 and
+    /// passes elsewhere (as before); a recorded parent other than the
+    /// justify's block refuses everywhere.
+    pub(super) fn own_block_extends_justify_refusal(
+        &self,
+        block_hash: B256,
+        justify: &QuorumCertificate,
+    ) -> Option<&'static str> {
+        let justify_block = if justify.block_hash != B256::ZERO {
+            justify.block_hash
+        } else if self.vote_rules.genesis_justify_extends_genesis() && self.genesis_block != B256::ZERO {
+            self.genesis_block
+        } else {
+            return None;
+        };
+        match self.imported_parents.get(&block_hash).copied() {
+            Some(parent) if parent != B256::ZERO => {
+                (parent != justify_block).then_some("own_block_parent_not_justify_block")
+            }
+            Some(_) if self.vote_rules.round1_needs_check() => Some("own_block_parent_zero"),
+            None if self.vote_rules.round1_needs_check() => Some("own_block_parent_unknown"),
+            _ => None,
+        }
     }
 
     pub(super) fn extends_justify(&self, block_hash: B256) -> bool {

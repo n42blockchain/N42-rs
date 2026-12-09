@@ -156,7 +156,13 @@ impl RoundState {
 
     /// Restores the R1 watermark returned by [`Self::record_vote`] when the
     /// vote log write failed and no signature was produced.
+    ///
+    /// The one place a watermark goes down (AM48 5a' exception): it undoes
+    /// an in-memory raise whose vote-log write failed, in the same step; no
+    /// signature at the raised value was produced and nothing else read it,
+    /// and the durable record is never lowered.
     pub fn rollback_vote(&mut self, previous: ViewNumber) {
+        debug_assert!(previous <= self.last_voted_view, "rollback_vote would raise the watermark");
         self.last_voted_view = previous;
     }
 
@@ -193,7 +199,13 @@ impl RoundState {
     }
 
     /// Restores the R2 watermark returned by [`Self::record_commit_vote`].
+    ///
+    /// The one place a watermark goes down (AM48 5a' exception): it undoes
+    /// an in-memory raise whose vote-log write failed, in the same step; no
+    /// signature at the raised value was produced and nothing else read it,
+    /// and the durable record is never lowered.
     pub fn rollback_commit_vote(&mut self, previous: ViewNumber) {
+        debug_assert!(previous <= self.last_commit_voted_view, "rollback_commit_vote would raise the watermark");
         self.last_commit_voted_view = previous;
     }
 
@@ -210,7 +222,16 @@ impl RoundState {
 
     /// Restores the watermarks [`Self::record_timeout`] returned, when the
     /// vote log write failed and the timeout was not sent.
+    ///
+    /// The one place a watermark goes down (AM48 5a' exception): it undoes
+    /// an in-memory raise whose vote-log write failed, in the same step; no
+    /// signature at the raised value was produced and nothing else read it,
+    /// and the durable record is never lowered.
     pub fn rollback_timeout(&mut self, previous: (ViewNumber, ViewNumber)) {
+        debug_assert!(
+            previous.0 <= self.last_voted_view && previous.1 <= self.last_commit_voted_view,
+            "rollback_timeout would raise a watermark"
+        );
         (self.last_voted_view, self.last_commit_voted_view) = previous;
     }
 

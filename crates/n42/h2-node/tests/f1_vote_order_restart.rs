@@ -358,13 +358,24 @@ fn f1_no_commit_vote_15_after_vote_and_timeout_16_with_entry_record_lost() {
 /// commit vote below its R1 watermark (AM48 F1's proposed rule 1.5a).
 ///
 /// With 1.5a it does: `may_commit_vote_in` refuses a view below the R1
-/// watermark, so the restart view rule is no longer the only guard.
+/// watermark, so the restart view rule is no longer the only guard. The
+/// positive control (R1 watermark at 15, the node's own Round-1 vote in the
+/// view) runs the same harness and must CommitVote once, so the refusal is
+/// not the harness failing to produce a vote at all.
 #[test]
 fn f1_engine_refuses_commit_vote_below_r1_watermark_without_restart_rule() {
+    assert_eq!(engine_alone_commit_votes(V), [1, 1], "control: R1 vote in 15 then PrepareQC(15) commit-votes");
+    assert_eq!(engine_alone_commit_votes(16), [0, 0], "R1 vote in 16 then PrepareQC(15): no CommitVote(15)");
+}
+
+/// CommitVote(15)s out of an engine restored at view 15 with the R1
+/// watermark at `w` and the commit watermark at 0, then given PrepareQC(15),
+/// for TODAY and PROFILE1.
+fn engine_alone_commit_votes(w: u64) -> [usize; 2] {
     let (keys, set) = keys();
     let me = follower(&keys, &set);
-    let w = 16;
-    for rules in [VoteRules::TODAY, VoteRules::PROFILE1] {
+    let mut counts = [0; 2];
+    for (slot, rules) in [VoteRules::TODAY, VoteRules::PROFILE1].into_iter().enumerate() {
         let (tx, mut rx) = mpsc::channel(4096);
         let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
             me,
@@ -388,6 +399,7 @@ fn f1_engine_refuses_commit_vote_below_r1_watermark_without_restart_rule() {
         let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: V, block_hash: B, qc: pqc })));
         let commit_votes = outputs(&mut rx).iter().filter(|o| is_commit_vote(o, V)).count();
         println!("F1 engine-only {rules:?}: view {V}, lvv {w}, lcvv 0: CommitVote(15) x{commit_votes}");
-        assert_eq!(commit_votes, 0, "{rules:?}: CommitVote(15) below the R1 watermark {w}");
+        counts[slot] = commit_votes;
     }
+    counts
 }

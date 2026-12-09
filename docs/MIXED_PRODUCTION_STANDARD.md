@@ -1160,10 +1160,7 @@ AM36 precisions (2026-11-27, after n42-26's implementation review, PR #58):
    the block byte limit, RLP decodes. HotStuff and H2-v4: the message decodes, the chain identity matches,
    the message view and every nested QC/TC view differ from 2^64-1, a proposal's justify QC view is below the
    proposal's view, a Decide's commit QC view equals its view, signer bitmaps have the committee's byte
-   length format. A Timeout's or TC's HighQC view is not bounded by the Timeout's view; receivers MUST NOT
-   reject on that ground (n42-52 ruling, 2026-12-09: on gossip, rpc, in the engine or in TC verification;
-   the QC must verify, locks only rise, advancing still needs 2f+1 Timeout signatures, and an honest member
-   can produce it when the view already has a QC). `transaction_v2`: every entry decodes. Checks that need state (signer index below the
+   length format. `transaction_v2`: every entry decodes. Checks that need state (signer index below the
    committee size of that view, header view and slot, BLS) belong to the handler and may run before
    forwarding only under item 2.
 6. "A view the member has already left" means a view strictly below the view of the member's latest commit
@@ -1650,7 +1647,7 @@ additive request/response protocol in the same style as `/rpc/status/1/ssz_snapp
   the peer's rate budget beyond the request itself; the request itself does count (n42-52, 2026-12-09). The
   order pinned for a READY receiver is: (1) rate limit by transport peer id, (2) envelope decode and the
   stateless AM36 checks (undecodable, a view of 2^64-1, a proposal's justify QC view >= its view, a Decide's QC
-  view != its view; nothing bounds a Timeout's HighQC view by the Timeout's view, see AM36 item 5), a
+  view != its view), a
   failure -> 1, (3) committee lookup for the Timeout's view, absent -> 2, (4) signer index and bitmap widths against that
   committee, out of range -> 1, (5) verify slot, none free -> 2, (6) BLS. The index check is O(1) and needs only
   the committee, so it precedes the slot: a bad index gets 1 also when no slot is free. A message of another kind passes (1) and (2) like a Timeout (rate-limited -> 2,

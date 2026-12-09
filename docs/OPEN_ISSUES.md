@@ -45,10 +45,13 @@ Pin c603986c0 is not affected (n42-b2). Evidence: `/data/n42-build/mx7702b/rs-ru
 From the coordinator's review of the AM42 merge (`/rpc/consensus_msg/1/ssz_snappy`, branch `fix/am42-followups`).
 F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 
-- **A TC whose high QC view is at or above its own view cannot travel by view report.** Such a TC is valid
-  (n42-52 ruling, 2026-12-09; standard AM36 item 5), but the V14-1 view-report path neither offers nor takes it
-  (`view_report.rs`, the same on all three clients, and it stays). It can then only travel by NewView or gossip.
-  Liveness only, rare. No action; recorded so that a stalled catch-up through view reports is recognised.
+- **A Timeout or TC whose high QC view is at or above its own view (held, 2026-12-09).** All three clients
+  accept it today (gossip accepts, the engine counts it and raises the lock to the verified QC, TC verification
+  accepts it). n42-52 is comparing this with the HotStuff-2 paper and other implementations of the family (at
+  least one enforces hqc_round < round on timeouts; our Timeout signature does not cover the high QC) before the
+  standard says anything; until then no client adds or removes a check and no vector pins it. If it stays valid,
+  note that the V14-1 view-report path neither offers nor takes such a TC, so it could only travel by NewView or
+  gossip (liveness, rare).
 - **F3: receiver pre-check vs the engine's set lookup.** The receiver builds its BLS check with
   `ConsensusEngine::timeout_signature_check`, which reads `validator_set_for_view` (falls back to the current set
   for a view it does not know exactly), while the engine's future-view path uses `known_validator_set_for_view`

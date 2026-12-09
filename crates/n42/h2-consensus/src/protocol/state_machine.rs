@@ -8286,3 +8286,7 @@ mod am46_tests;
 #[cfg(test)]
 #[path = "state_machine_view_cert_tests.rs"]
 mod view_cert_tests;
+
+#[cfg(test)]
+#[path = "state_machine_justify_view_bound_tests.rs"]
+mod justify_view_bound_tests;

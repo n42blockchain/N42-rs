@@ -848,8 +848,8 @@ mod tests {
         events.lock().expect("lock").clone()
     }
 
-    /// AM45 item 3: the effective timers live only in the pacemaker's
-    /// fields. The AM39 digest and the genesis hash read the raw genesis
+    /// AM45 item 3 (kept by AM46): the effective timers live only in the
+    /// pacemaker's fields. The AM39 digest and the genesis hash read the raw genesis
     /// values, on a chain-94-shaped genesis (where both timers change) and
     /// on mxa1-am39 (where `max` changes, 96000 -> 120000).
     #[test]
@@ -868,7 +868,8 @@ mod tests {
         assert_ne!(config_digest(&effective).expect("a digest").0, digest);
 
         let hotstuff = crate::HotStuffGenesisConfig::from_genesis(&spec.genesis).expect("a hotstuff block");
-        assert_eq!((hotstuff.base_timeout, hotstuff.max_timeout), (12_000, 60_000), "the timers are AM45's");
+        // AM46 item 3: base_eff = base; max_eff = max(max, 5 * base).
+        assert_eq!((hotstuff.base_timeout, hotstuff.max_timeout), (6_000, 30_000), "the timers are AM46's");
         let p1 = hotstuff.profile1().expect("a profile-1 genesis");
         assert_eq!((p1.block_interval_ms, p1.base_timeout_ms, p1.max_timeout_ms), (8_000, 6_000, 30_000), "genesis values");
         // AM45 item 5: one info record, the standard's message and fields.
@@ -883,8 +884,9 @@ mod tests {
                     ("genesisBaseTimeoutMs".to_string(), "6000".to_string()),
                     ("genesisMaxTimeoutMs".to_string(), "30000".to_string()),
                     ("blockIntervalMs".to_string(), "8000".to_string()),
-                    ("baseTimeoutMs".to_string(), "12000".to_string()),
-                    ("maxTimeoutMs".to_string(), "60000".to_string()),
+                    ("baseTimeoutMs".to_string(), "6000".to_string()),
+                    ("maxTimeoutMs".to_string(), "30000".to_string()),
+                    ("viewTimerAnchor".to_string(), "slot".to_string()),
                 ],
             )]
         );

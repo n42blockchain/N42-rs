@@ -190,6 +190,43 @@ impl SlotGrid {
     pub const fn proposal_time(&self, parent_time: u64, now_ms: u64) -> u64 {
         self.slot_start(self.proposal_slot(parent_time, now_ms))
     }
+
+    /// AM46 item 1: the view timer's guard `δ = min(1000, floor(I / 4))` ms.
+    /// It belongs to the timer only; the leader's proposal slot
+    /// ([`Self::proposal_slot`]) has none.
+    pub const fn view_timer_guard_ms(&self) -> u64 {
+        let quarter = self.interval_ms / 4;
+        if quarter < 1000 { quarter } else { 1000 }
+    }
+
+    /// AM46 item 1: the instant (unix ms) a view timer entered at `entry_ms`
+    /// counts from. `parent_time` is the header time (s) of the block the
+    /// highQC certifies; `None` (the header is not held) counts as `P = 0`
+    /// and arms at once. With `sP` read from the timestamp only
+    /// ([`Self::parent_slot`]):
+    ///
+    /// ```text
+    /// s      = max(sP + 1, ceil((entry + δ - G * 1000) / I))
+    /// anchor = min(G * 1000 + s * I, entry + I)          I = 0: entry
+    /// ```
+    ///
+    /// so `entry <= anchor <= entry + I`.
+    pub const fn view_timer_anchor_ms(&self, parent_time: Option<u64>, entry_ms: u64) -> u64 {
+        if self.interval_ms == 0 {
+            return entry_ms;
+        }
+        let parent_slot = self.parent_slot(match parent_time {
+            Some(time) => time,
+            None => 0,
+        });
+        let since_ms = entry_ms.saturating_add(self.view_timer_guard_ms()).saturating_sub(self.genesis_ms());
+        let guard_slot = since_ms.div_ceil(self.interval_ms);
+        let next = parent_slot.saturating_add(1);
+        let slot = if guard_slot > next { guard_slot } else { next };
+        let start = self.slot_start_ms(slot);
+        let cap = entry_ms.saturating_add(self.interval_ms);
+        if start < cap { start } else { cap }
+    }
 }
 
 /// Who proposes which view on a profile-1 chain: the genesis validator set

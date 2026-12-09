@@ -448,7 +448,7 @@ impl ConsensusEngine {
                 "observer (or stale my_index): skipping timeout broadcast"
             );
             self.round_state.timeout();
-            self.arm_view_timer(view);
+            self.arm_timed_out_view_timer(view);
             return Ok(());
         }
 
@@ -599,15 +599,35 @@ impl ConsensusEngine {
     /// It enters a later view only on a certificate (a QC, or a TC -- the one
     /// a stale-Timeout answer carries included) or the f+1 future-Timeout
     /// rule, never on one peer's Timeout. Returns whether a Timeout was sent.
+    ///
+    /// This is the return from catch-up: (a) arms `now + base_eff`, not
+    /// anchored on the slot (AM46 item 2). A start with a stored view uses
+    /// [`Self::announce_view_after_restart`].
     pub fn announce_view(&mut self) -> ConsensusResult<bool> {
+        self.announce_view_with(false)
+    }
+
+    /// [`Self::announce_view`] on a start with a stored view: (a) is AM46's
+    /// restart arm, `anchor + base_eff` with entry = now, unless the view is
+    /// already timed out here (then the arm only paces the re-send, `now +
+    /// base_eff`). A Timeout this sends re-arms `now + base_eff` as every
+    /// first send does.
+    pub fn announce_view_after_restart(&mut self) -> ConsensusResult<bool> {
+        self.announce_view_with(true)
+    }
+
+    fn announce_view_with(&mut self, restart: bool) -> ConsensusResult<bool> {
         let view = self.round_state.current_view();
         if !self.is_local_validator_active_for_view(view) {
             return Ok(false);
         }
         // (a)
-        self.pacemaker.set_committee_size(self.validator_set().len() as usize);
-        self.pacemaker.reset_for_view(view, 0);
         let timed_out = self.round_state.phase() == Phase::TimedOut;
+        if restart && !timed_out {
+            self.arm_restart_timer();
+        } else {
+            self.arm_rebroadcast_timer(view);
+        }
         if timed_out {
             tracing::info!(target: "n42::cl::timeout", view, "AM42: on entry, this view is already timed out; waiting for its TC");
             let timeout = self.own_timeout_message(view);

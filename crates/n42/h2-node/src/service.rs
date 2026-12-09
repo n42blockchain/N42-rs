@@ -570,6 +570,10 @@ pub struct H2Service<E> {
     /// out of catch-up -- set on start with a stored view and when a pull
     /// that reached its peers' heads ends.
     announce_due: bool,
+    /// The pending announce is the one of a start with a stored view (AM46:
+    /// its arm is the restart arm, anchored on the slot), not the return
+    /// from a pull.
+    announce_after_restart: bool,
     /// When the layer's height was last read for a held block; one forced
     /// read every [`HELD_TOO_LONG`] at most.
     last_forced_layer_read: Option<std::time::Instant>,
@@ -2320,6 +2324,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             unproven_from: None,
             unproven_checked: false,
             announce_due: restored_view,
+            announce_after_restart: restored_view,
             last_forced_layer_read: None,
             silent_keys: SilentKeys::default(),
             silent_checked_view: None,
@@ -2779,6 +2784,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             warn!(target: "n42.h2.node", existing, wanted = rules.max_block_bytes, "the block size bound was already set; it stays");
         }
+        // AM46: a Profile-1 chain anchors its view timers on the slot grid
+        // (none when `blockIntervalMs` is 0: the timer is then armed at
+        // entry, which is the rule's `anchor = entry`).
+        self.engine.pacemaker_mut().set_slot_grid(if rules.is_profile1() { rules.slot_grid } else { None });
         self.header_rules = rules;
         self
     }
@@ -5021,7 +5030,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         let view = self.engine.current_view();
         if self.transport.mesh_size() > 0 {
             self.meshed = true;
-            self.engine.pacemaker_mut().reset_for_view(view, 0);
+            // The first timer after a (re)start: AM46's restart arm,
+            // `anchor + base_eff` from now.
+            self.engine.arm_restart_timer();
             debug!(target: "n42.h2.node", view, "mesh formed; view clock started");
             return;
         }
@@ -8229,6 +8240,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         if complete {
             self.announce_due = true;
+            self.announce_after_restart = false;
         }
         events.push(ServiceEvent::Synced { height, complete });
     }
@@ -8832,7 +8844,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.announce_due = false;
         // R3(a) of view_cert is bound to the view announced in.
         self.view_certs.on_announce(self.engine.current_view());
-        match self.engine.announce_view() {
+        let announced = if std::mem::take(&mut self.announce_after_restart) {
+            self.engine.announce_view_after_restart()
+        } else {
+            self.engine.announce_view()
+        };
+        match announced {
             // The Timeout's output opens R3(a) (`on_own_timeout`); it also
             // goes over the AM42 transport (`consensus_msg_targets`).
             Ok(true) => self.announce_timeout_view = Some(self.engine.current_view()),
@@ -9539,6 +9556,8 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     fn remember_block(&mut self, block_hash: B256, header: &Header) {
         if self.block_timestamps.insert(block_hash, header.timestamp).is_none() {
+            // AM46: the view timer's `P` when this block is the highQC's.
+            self.engine.remember_block_time(block_hash, header.timestamp);
             self.block_numbers.insert(block_hash, header.number);
             self.block_headers.insert(block_hash, header.clone());
             // AM38 item 6: the engine checks the header view against the

@@ -363,9 +363,11 @@ impl HotStuffGenesisConfig {
         })
     }
 
-    /// AM45 item 5: logs the start record once (the caller calls it once,
-    /// at start), at info, on a profile-1 chain; does nothing elsewhere.
-    /// The message and the five field names are the standard's.
+    /// AM45 item 5 as amended by AM46 item 3: logs the start record once
+    /// (the caller calls it once, at start), at info, on a profile-1 chain;
+    /// does nothing elsewhere. The message and the five field names are the
+    /// standard's, the effective values AM46's, plus `viewTimerAnchor` =
+    /// `slot`.
     pub fn log_profile1_timers(&self) {
         if let Some(t) = self.profile1_timers() {
             tracing::info!(
@@ -375,6 +377,7 @@ impl HotStuffGenesisConfig {
                 blockIntervalMs = t.block_interval_ms,
                 baseTimeoutMs = t.base_timeout_ms,
                 maxTimeoutMs = t.max_timeout_ms,
+                viewTimerAnchor = "slot",
                 "HotStuff Profile-1 view timer"
             );
         }
@@ -422,8 +425,9 @@ impl HotStuffGenesisConfig {
         if let Some(max) = self.max_timeout_ms {
             self.max_timeout = max;
         }
-        // AM45: the timers run on the effective values, never the raw ones
-        // (the genesis, its AM39 digest and its hash keep those). Every
+        // AM45 / AM46: the timers run on the effective values, never the raw
+        // ones (the genesis, its AM39 digest and its hash keep those); AM46
+        // takes AM45's base lift away (`base_eff = base`). Every
         // consumer (view timer, back-off and cap, the first timer after a
         // restart, the restored timeout count) reads these two fields.
         (self.base_timeout, self.max_timeout) = n42_h2_consensus::profile1_effective_timeouts_ms(

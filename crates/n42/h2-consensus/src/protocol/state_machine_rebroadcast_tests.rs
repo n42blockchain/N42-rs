@@ -5,13 +5,16 @@
 //! view has no TC, a member re-sends its Timeout every `base_eff` from its
 //! first send; the back-off (AM33) governs only the next views' timers.
 //! Replayed against `testdata/profile1/AM45/rebroadcast.json` on one engine
-//! at chain 94's effective timers (12000 / 60000), n = 4 and n = 7, on a
-//! paused tokio clock: for each `c = 0..10` on entry the test waits out the
-//! view's timer and five re-sends, then delivers the other members'
-//! Timeouts so a TC forms, and checks the next view's timer.
+//! at the vector's explicit effective timers (12000 / 60000, chain 94 under
+//! AM45; AM46 derives 6000 / 30000 there, but the cadence is the same rule
+//! for any `base_eff`), n = 4 and n = 7, on a paused tokio clock with no
+//! slot grid (entry-armed timers, as the vector assumes): for each
+//! `c = 0..10` on entry the test waits out the view's timer and five
+//! re-sends, then delivers the other members' Timeouts so a TC forms, and
+//! checks the next view's timer.
 
 use super::*;
-use crate::{profile1_effective_timeouts_ms, ValidatorInfo, VoteRules};
+use crate::{ValidatorInfo, VoteRules};
 use alloy_primitives::{hex, Address};
 use n42_h2_primitives::consensus::{H2V4ChainIdentity, TimeoutMessage};
 use serde_json::Value;
@@ -37,7 +40,11 @@ fn list(value: &Value) -> Vec<u64> {
 
 use super::profile1_tests::Keys;
 
-/// `n` validators, chain 94's effective timers; this engine is member 0.
+/// The vector's effective timers, explicit inputs (AM45's values at
+/// chain 94; AM46's derivation is checked in `tests/profile1_am46.rs`).
+const AM45_TIMERS: (u64, u64) = (12_000, 60_000);
+
+/// `n` validators, the vector's effective timers; this engine is member 0.
 fn engine(n: usize) -> (ConsensusEngine, Keys, mpsc::Receiver<EngineOutput>) {
     let sks: Keys = (0..n).map(|i| n42_h2_primitives::BlsSecretKey::key_gen(&[0x70 + i as u8; 32]).expect("key")).collect();
     let infos: Vec<_> = sks
@@ -46,7 +53,7 @@ fn engine(n: usize) -> (ConsensusEngine, Keys, mpsc::Receiver<EngineOutput>) {
         .map(|(i, sk)| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: sk.public_key(), p2p_peer_id: None })
         .collect();
     let vs = ValidatorSet::new(&infos, ((n - 1) / 3) as u32);
-    let (base, max) = profile1_effective_timeouts_ms(6_000, 30_000, 8_000);
+    let (base, max) = AM45_TIMERS;
     let (tx, rx) = mpsc::channel(4096);
     let mut e = ConsensusEngine::new(0, sks[0].clone(), vs, base, max, tx);
     e.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: 94, genesis_hash: B256::repeat_byte(0x94) });
@@ -168,7 +175,7 @@ fn after_a_restart_the_cadence_is_base_from_the_first_send() {
         paused(async {
             let (live, sks, _) = engine(4);
             let (tx, mut rx) = mpsc::channel(4096);
-            let (base, max) = profile1_effective_timeouts_ms(6_000, 30_000, 8_000);
+            let (base, max) = AM45_TIMERS;
             let mut e = ConsensusEngine::with_recovered_state(
                 0,
                 sks[0].clone(),
@@ -209,7 +216,7 @@ fn a_restart_into_a_timed_out_view_sends_at_once() {
         paused(async {
             let (live, sks, _) = engine(4);
             let (tx, mut rx) = mpsc::channel(4096);
-            let (base, max) = profile1_effective_timeouts_ms(6_000, 30_000, 8_000);
+            let (base, max) = AM45_TIMERS;
             let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
                 0,
                 sks[0].clone(),

@@ -1,6 +1,67 @@
 use n42_h2_primitives::consensus::ViewNumber;
+use crate::SlotGrid;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, Sleep};
+
+/// Profile 1's effective pacemaker timers from the genesis's
+/// `baseTimeoutMs`, `maxTimeoutMs` and `blockIntervalMs`, all in ms.
+///
+/// AM46 item 3 (replaces AM45 item 1's base lift): `base_eff = base` and
+/// `max_eff = max(max, sat(5 * base_eff))`, the product exact in u128 and
+/// saturated to `u64::MAX`. The slot wait AM45 covered with
+/// `ceil(3I/2)` is now covered by anchoring the view timer on the slot grid
+/// ([`crate::SlotGrid::view_timer_anchor_ms`]), so the interval no longer
+/// enters the derivation; it stays a parameter so every caller keeps reading
+/// the three genesis values. Chain 94 (8000, 6000, 30000) gives
+/// (6000, 30000). The genesis, its AM39 digest and its hash keep the raw
+/// values; only the timers read these (vectors: `testdata/profile1/AM46`).
+pub const fn profile1_effective_timeouts_ms(base_ms: u64, max_ms: u64, _interval_ms: u64) -> (u64, u64) {
+    let five_base = 5 * base_ms as u128;
+    let max_floor = if five_base > u64::MAX as u128 { u64::MAX } else { five_base as u64 };
+    let max_eff = if max_ms > max_floor { max_ms } else { max_floor };
+    (base_ms, max_eff)
+}
+
+/// The wall clock a pacemaker reads unix milliseconds from (AM46 anchors a
+/// view timer on the slot grid, which is wall-clock time). The system clock
+/// by default; tests inject their own.
+#[derive(Clone)]
+pub struct WallClock(Arc<dyn Fn() -> u64 + Send + Sync>);
+
+impl WallClock {
+    /// The system clock, unix milliseconds.
+    pub fn system() -> Self {
+        Self(Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default()
+        }))
+    }
+
+    /// A clock reading `now_ms`.
+    pub fn new(now_ms: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        Self(Arc::new(now_ms))
+    }
+
+    /// Now, unix milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for WallClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WallClock")
+    }
+}
+
+impl Default for WallClock {
+    fn default() -> Self {
+        Self::system()
+    }
+}
 
 /// Active Pacemaker for the HotStuff-2 consensus protocol.
 ///
@@ -25,25 +86,6 @@ use tokio::time::{Instant, Sleep};
 ///
 /// Ensures liveness: if the current leader is faulty or the network is slow,
 /// validators will eventually time out and trigger a view change.
-/// AM45: Profile 1's effective pacemaker timers from the genesis's
-/// `baseTimeoutMs`, `maxTimeoutMs` and `blockIntervalMs`, all in ms:
-/// `base_eff = max(base, ceil(3 * I / 2))` and
-/// `max_eff = max(max, 5 * base_eff)`. Both products are exact in u128 and
-/// saturate to `u64::MAX`; `I = 0` keeps `base`. The genesis, its AM39
-/// digest and its hash keep the raw values; only the timers read these
-/// (vectors: `testdata/profile1/AM45`, gov5's
-/// `params.Profile1EffectiveTimeoutsMs`).
-pub const fn profile1_effective_timeouts_ms(base_ms: u64, max_ms: u64, interval_ms: u64) -> (u64, u64) {
-    const fn saturate(x: u128) -> u64 {
-        if x > u64::MAX as u128 { u64::MAX } else { x as u64 }
-    }
-    let slot_floor = saturate((3 * interval_ms as u128).div_ceil(2));
-    let base_eff = if base_ms > slot_floor { base_ms } else { slot_floor };
-    let max_floor = saturate(5 * base_eff as u128);
-    let max_eff = if max_ms > max_floor { max_ms } else { max_floor };
-    (base_eff, max_eff)
-}
-
 #[derive(Debug)]
 pub struct Pacemaker {
     base_timeout: Duration,
@@ -56,6 +98,13 @@ pub struct Pacemaker {
     latency_cursor: usize,
     /// Validator-set size the backoff group is derived from; 0 = unknown.
     committee_size: usize,
+    /// AM46: the slot grid a view timer is anchored on at view entry and on
+    /// restart ([`Self::reset_anchored`]); `None` arms at entry, as before.
+    slot_grid: Option<SlotGrid>,
+    /// The wall clock the anchor and [`Self::armed_deadline_ms`] read.
+    clock: WallClock,
+    /// The deadline of the last arm, unix milliseconds on [`Self::clock`].
+    armed_deadline_ms: Option<u64>,
 }
 
 impl Pacemaker {
@@ -74,7 +123,33 @@ impl Pacemaker {
             recent_latencies: Vec::with_capacity(Self::LATENCY_WINDOW),
             latency_cursor: 0,
             committee_size: 0,
+            slot_grid: None,
+            clock: WallClock::system(),
+            armed_deadline_ms: None,
         }
+    }
+
+    /// AM46: anchors the timer of an entered view (and the first one after
+    /// a restart) on `grid` from now on; `None` arms every timer at entry.
+    /// Set on a Profile-1 chain with `blockIntervalMs > 0`; no flag.
+    pub fn set_slot_grid(&mut self, grid: Option<SlotGrid>) {
+        self.slot_grid = grid;
+    }
+
+    /// The slot grid view timers are anchored on, if any.
+    pub const fn slot_grid(&self) -> Option<SlotGrid> {
+        self.slot_grid
+    }
+
+    /// Replaces the wall clock (tests).
+    pub fn set_wall_clock(&mut self, clock: WallClock) {
+        self.clock = clock;
+    }
+
+    /// The deadline of the last arm in unix milliseconds on this
+    /// pacemaker's wall clock; `None` before the first arm.
+    pub const fn armed_deadline_ms(&self) -> Option<u64> {
+        self.armed_deadline_ms
     }
 
     /// A pacemaker whose backoff group is derived from a validator set of
@@ -167,13 +242,41 @@ impl Pacemaker {
         Duration::from_millis(timeout_ms.min(self.max_timeout.as_millis() as u64))
     }
 
-    /// Resets the timer for a new view with the appropriate backoff duration.
+    /// Arms the timer at `now + timeout(consecutive_timeouts)`, not anchored
+    /// on the grid: AM46 item 2's re-broadcast pacing (AM42 item 2
+    /// `rearmBase`, the arm after a Timeout is sent, the announce re-arm)
+    /// and the return from catch-up, which pass `0` (`base_eff`).
     pub fn reset_for_view(&mut self, view: ViewNumber, consecutive_timeouts: u32) {
+        let now_ms = self.clock.now_ms();
+        self.arm_until(view, consecutive_timeouts, now_ms, now_ms, false);
+    }
+
+    /// AM46 item 2: arms the timer at `anchor + timeout(consecutive_timeouts)`,
+    /// `anchor` = [`SlotGrid::view_timer_anchor_ms`] of `parent_time` (the
+    /// header time, s, of the block the highQC certifies; `None` when that
+    /// header is not held) at entry = now. For a view entered by a QC or a
+    /// TC and not timed out in (the count as it stands), and for the first
+    /// timer after a restart (count `0`: `base_eff`). Without a grid it is
+    /// [`Self::reset_for_view`].
+    pub fn reset_anchored(&mut self, view: ViewNumber, consecutive_timeouts: u32, parent_time: Option<u64>) {
+        let now_ms = self.clock.now_ms();
+        let anchor_ms = match self.slot_grid {
+            Some(grid) => grid.view_timer_anchor_ms(parent_time, now_ms),
+            None => now_ms,
+        };
+        self.arm_until(view, consecutive_timeouts, now_ms, anchor_ms, self.slot_grid.is_some());
+    }
+
+    fn arm_until(&mut self, view: ViewNumber, consecutive_timeouts: u32, now_ms: u64, anchor_ms: u64, anchored: bool) {
         let duration = self.timeout_duration(consecutive_timeouts);
-        self.deadline = Instant::now() + duration;
+        let deadline_ms = anchor_ms.saturating_add(duration.as_millis() as u64);
+        self.deadline = Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now_ms));
+        self.armed_deadline_ms = Some(deadline_ms);
         tracing::debug!(
             view,
             timeout_ms = duration.as_millis() as u64,
+            anchored,
+            wait_for_slot_ms = anchor_ms.saturating_sub(now_ms),
             consecutive_timeouts,
             backoff_group = self.backoff_group(),
             "pacemaker timer reset"
@@ -201,6 +304,7 @@ impl Pacemaker {
     /// before the first proposal.
     pub fn extend_deadline(&mut self, extra: Duration) {
         self.deadline += extra;
+        self.armed_deadline_ms = self.armed_deadline_ms.map(|ms| ms.saturating_add(extra.as_millis() as u64));
     }
 }
 

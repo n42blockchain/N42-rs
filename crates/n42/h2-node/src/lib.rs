@@ -43,5 +43,7 @@ pub mod view_reports;
 
 pub mod block_journal;
 pub mod body_channel;
+#[cfg(test)]
+mod view1_restart_tests;
 pub use persistence::{ConsensusCheckpoint, ConsensusStore, FileVoteLog, FloorStart, StoreError, VoteFloorRecord, VoteRecord};
 pub use service::{H2Service, ServiceError, ServiceEvent, ProposalContext};

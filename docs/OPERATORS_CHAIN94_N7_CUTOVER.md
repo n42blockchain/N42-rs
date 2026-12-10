@@ -48,7 +48,7 @@
 1. 在每台主机上核对程序和启动脚本的 sha256（第 3 节）。
 2. 读 `KEY-VIEWS.md`：`MAX_SIGNED_VIEW` 应为 14743490，F_live = 14743496。
 3. 每台主机确认没有进程持有 n7 密钥（书面），`N7_TEST_FLOOR_MIN` 没有设置。
-4. t-final 只读核对大小和修改时间。
+4. t-final-nowit 只读核对大小和修改时间（回退时核对 t-final，第 6 节第 4 项）。
 5. 跨主机冒烟测试（测试密钥、测试 genesis）。
 6. 生成对端标识：rs `node.key` 两行命令，n42-26 `p2pid`，gov5 在 G1 `init`（只发节点 0、1 的行）；互发对端行，配好对端文件。
 7. 不启动检查：rs `check <i> 14743496` / `14743490`；n42-26 `dry`（先 `p2pid`）；gov5 `check all 14743496` / `14743490`，`init` 之后再跑一次 `check all`。
@@ -62,7 +62,9 @@
 **上线什么**
 - 链 94，7 个验证者，HotStuff-2。法定数量 5（n = 7，容忍 2 个出错）。
 - 三个独立客户端：gov5（Go）占位置 0、1，另有一个不带密钥的跟随节点；rs 占位置 2、3、4；n42-26 占位置 5、6。
-- 起点数据：gov5 对旧主链的回放输出 `/data/blockchain/gov5-work/replayp1/n7h/t-final`。119 GB，链头 **HEIGHT 14,741,720**，genesis 哈希 0x359df452…9670。出块间隔 8000 毫秒，超时 12000 / 60000 毫秒，任期 8。
+- 起点数据：gov5 对旧主链的回放输出去掉 BlockWitness 表后的副本 `/data/blockchain/gov5-work/replayp1/n7h/t-final-nowit`（负责人 2026-12-10 决定；n42-52 技术验收）。53 GiB（`mdbx.dat` 56,908,316,672 字节），链头 **HEIGHT 14,741,720**，genesis 哈希 0x359df452…9670。出块间隔 8000 毫秒，超时 12000 / 60000 毫秒，任期 8。
+- **去掉见证表的起点（2026-12-10）**：t-final-nowit 与 t-final 只差 BlockWitness 表（14,741,720 行 → 0 行，表还在、为空）。其余 80 张表逐表行数和内容哈希相同，共识记录（VIEW 14,741,721，锁定和提交的 QC 14,741,720）、链头哈希和状态根相同；上线版本 3fc75ccb 运行时不读也不写这张表。证据：`/data/n42-build/release-chain94/nowit/`（文件哈希 `nowit-evidence.sha256`）。上线前**没有**在 t-final-nowit 上演练过 G4 导出状态包和成员出块（N7 是在完整的 t-final 副本上通过的）；做过的是不带密钥的上线版本启动和重启（RPC 链头 14,741,720，0 个错误）和启动脚本的不启动检查（`check all 14743496` 35 PASS、7 SKIPPED、0 FAIL；`check all 14743490` 拒绝；输出 `nowit/nostart-check-nowit.txt`）。
+- **回退**：完整的 t-final 在上线期间留在原处不动。如果 gov5 成员在 t-final-nowit 上启动、出块或 G4 导出出现任何异常：用启动脚本的 `stop` 停掉 gov5 成员（第 3 节，核对过的停止），删掉它们的数据目录前先按惯例归档日志，然后用同一个启动脚本、只把 `SRC` 换回 `/data/blockchain/gov5-work/replayp1/n7h/t-final`，从 `init` 重新做 gov5 部分；下限规则不变（已签过的 VIEW 都在 KEY-VIEWS.md 里，`check` 会按新的 MAX_SIGNED_VIEW 拒绝过低的下限）。
 - 计时就是 genesis 里的值：基础超时 12000 ≥ 1.5 × 8000，所以有效计时等于 genesis 值，没有任何抬高。
 
 **版本（最终版本）**
@@ -219,8 +221,8 @@ sha256sum /data/n42-build/release-chain94/rs-n7-launcher.sh \
 ```
 - 三个启动脚本都不打印任何密钥内容。“一把密钥一个进程” 的检查比对的是密钥**内容**，不是路径：另一个进程用了这把密钥的副本也会被拒绝。但它们只看得到**同一台主机**上的进程，也看不到经 JSON 列表、标准输入或环境变量交给进程的密钥（gov5 预备阶段的密钥 2–6 就是经 JSON 列表交的）。即使在同一台主机上，三家的门槛也互相看不全（gov5 的门槛没看到 n42-26 正在运行的密钥副本）。所以第 0 节的四条规则必须由人遵守。
 - **gov5 启动脚本**（节点 0–6 和跟随节点）。从演练的 `cut.sh` 改来，启动行与演练相同（另加 `--p2p.identify-private`）。
-  - 测试状态：在启动脚本演练里从头到尾跑过（`init`、`start`、`export`、`stop`、`seal`、`maxviews`、`follower-init`、`follower-start`、`restart`、`refloor`），修了 G1–G10 十个问题。之后加了 `check`，在正式输入上跑过（第 6 节第 0c 项）。没跑过：plain（非 reflink）复制 118 GiB；127.0.0.1 以外的地址。
-  - 环境变量：`ROOT`（放 `node<i>/` 数据目录的空目录，0700），`SRC`（未动过的 t-final，只复制不打开），`GENESIS`（原地读；链号也从这里读），`KEYS`（7 把 BLS 私钥的 JSON 列表）或 `KEYDIR`（放 `member<i>.key` 的目录，带不带 `0x` 都行），`KEYVIEWS`（`KEY-VIEWS.md`），`PEERS`（其他运维的成员地址，每行一个多地址），`IDX`（这次操作的节点序号，例如 `IDX="0 1 2 3 4 5 6"`），`IP`（监听地址，默认 127.0.0.1，上线设成主机地址），`COPY`（`reflink`，默认；或 `plain`）。`BIN`、`DUMP` 默认是上表的两个文件。`FORCE_INIT=1` 只用于测试链或负责人决定之后（第 12 节）。
+  - 测试状态：在启动脚本演练里从头到尾跑过（`init`、`start`、`export`、`stop`、`seal`、`maxviews`、`follower-init`、`follower-start`、`restart`、`refloor`），修了 G1–G10 十个问题。之后加了 `check`，在正式输入上跑过（第 6 节第 0c 项）。没跑过：plain（非 reflink）复制 53 GiB；127.0.0.1 以外的地址。
+  - 环境变量：`ROOT`（放 `node<i>/` 数据目录的空目录，0700），`SRC`（未动过的 t-final-nowit，只复制不打开；回退时是 t-final），`GENESIS`（原地读；链号也从这里读），`KEYS`（7 把 BLS 私钥的 JSON 列表）或 `KEYDIR`（放 `member<i>.key` 的目录，带不带 `0x` 都行），`KEYVIEWS`（`KEY-VIEWS.md`），`PEERS`（其他运维的成员地址，每行一个多地址），`IDX`（这次操作的节点序号，例如 `IDX="0 1 2 3 4 5 6"`），`IP`（监听地址，默认 127.0.0.1，上线设成主机地址），`COPY`（`reflink`，默认；或 `plain`）。`BIN`、`DUMP` 默认是上表的两个文件。`FORCE_INIT=1` 只用于测试链或负责人决定之后（第 12 节）。
   - 子命令：
     - `check <i> <F>` / `check all <F>`：跑第一次启动之前的全部门槛，不 `init`、不启动、不写文件（设了 `CHECK_LOG` 才追加日志）。门槛：F 高于 `MAX_SIGNED_VIEW`；节点程序和导出工具的 sha256；genesis 链号和 7 个验证者；`SRC` 存在且没被占用；对端文件；每个节点的密钥格式和文件权限、密钥不在用（比对内容）、端口空闲、验证者地址。要已初始化数据目录才能查的门槛打印 `SKIPPED (needs init)`。没有门槛失败才退出 0。`init` 之前跑一次，`init` 之后再跑一次（那时跳过的门槛也会查）。
     - `init`：从 `SRC` 复制每个 `IDX` 的数据目录，写网络密钥和验证者密钥。目录已存在、密钥文件缺失、密钥在别的进程里，都拒绝。它在 `ROOT` 的上级目录里记一份 `.n7-roots`；以前的某个 `ROOT` 里已有提交的块，就拒绝新的 `init`（第 12 节）。
@@ -412,13 +414,13 @@ M=5 DIR=<成员根目录> bash /data/n42-build/release-chain94/manual-inputs-n7/
 1. **程序**：第 3 节的 sha256（包括启动脚本）在每台主机上核对一致。
 2. **下限**：读 `KEY-VIEWS.md` 的 `MAX_SIGNED_VIEW=` 一行。应为 14743490。如果更高，F_live 改为比它大的最小的 8 的倍数，并通知三家；rs 的 `N7_MAXV` 文件和 n42-26 的 `MAX_SIGNED_VIEW` 同时改。
 3. **没有任何进程持有 n7 密钥**：每个运维在自己的主机上 `pgrep -af n42` 和 `pgrep -af h2_validator`，并给出书面确认。
-4. **起点数据没被动过**：t-final 的 `chaindata/mdbx.dat` 大小 126701535232 字节，修改时间 2026-12-04 19:04:07（`record.txt` 演练前后都是这个值）。只读检查，`ls -l` 或 `stat`，不要打开数据库。
+4. **起点数据没被动过**：t-final-nowit 的 `chaindata/mdbx.dat` 大小 56908316672 字节，修改时间 2026-12-10 03:14:16.206912029 -0500，sha256 c29bd90ef4418bcbdf0b6aec306f1b21a3de37a16486c6e1f47541b81361f0d1。回退源 t-final 的 `chaindata/mdbx.dat` 大小 126701535232 字节，修改时间 2026-12-04 19:04:07（`record.txt` 演练前后都是这个值），上线期间保留不动。只读检查，`ls -l` 或 `stat`（sha256 只对 t-final-nowit 做），不要打开数据库。
 5. **充值账户（funder）nonce**，见第 6.1 节。
 6. **演练数据已删除**，见第 6.2 节。
 7. **磁盘和内存**：
-   - gov5：G 阶段 7 个进程各一份 t-final 副本（`mdbx.dat` 126,701,535,232 字节 = 118 GiB，加 `network.json`）。
-     - `COPY=reflink`（默认，`cp --reflink=always`）：要 XFS 或 Btrfs 的 reflink，而且 `ROOT` 和 t-final 在同一个文件系统上。演练机（XFS）上 7 份不到 10 秒；额外空间只随新块增长。参考：演练的 mxrp 和 mx7 gov5 数据目录 `du` 合计约 2.9 TB，删除后实际释放 261 GB。
-     - `COPY=plain`：7 × 118 GiB = 826 GiB 实际空间，复制用时没测过。
+   - gov5：G 阶段 7 个进程各一份 t-final-nowit 副本（`mdbx.dat` 56,908,316,672 字节 = 53 GiB，加 `network.json`；回退到 t-final 时是 126,701,535,232 字节 = 118 GiB）。
+     - `COPY=reflink`（默认，`cp --reflink=always`）：要 XFS 或 Btrfs 的 reflink，而且 `ROOT` 和 t-final-nowit（回退时 t-final）在同一个文件系统上。演练机（XFS）上 7 份不到 10 秒；额外空间只随新块增长。参考：演练的 mxrp 和 mx7 gov5 数据目录 `du` 合计约 2.9 TB，删除后实际释放 261 GB。
+     - `COPY=plain`：7 × 53 GiB = 371 GiB 实际空间（回退到 t-final 时 7 × 118 GiB = 826 GiB），复制用时没测过。
      - 每个节点从启动到 RPC 可用约 2–4 分钟（加载索引）；演练里节点间隔 3 秒启动。
      - 导出的状态包约 6.2 GB（qmdb.bin 5.5 GB，state.jsonl 0.6 GB）。
      - 每个 gov5 进程的内存：演练里没测。
@@ -524,7 +526,7 @@ pgrep -af h2_validator
 
 ### G1. gov5 初始化 7 个数据目录（每个一把密钥）
 
-- 每个都从**未动过的 t-final** 做新的写时复制副本。不得用演练留下的任何数据目录。
+- 每个都从**未动过的 t-final-nowit** 做新的写时复制副本（回退时从未动过的 t-final）。不得用演练留下的任何数据目录。
 - 演练命令（演练脚本，路径和端口是演练的）：
 
 ```
@@ -535,7 +537,7 @@ IDX="0 1" cut.sh p2 init ; IDX="2 3 4 5 6" cut.sh p2 init
 - 上线命令（数据目录位置 `ROOT` 【运维填写】）：
 
 ```
-ROOT=<数据根目录> SRC=/data/blockchain/gov5-work/replayp1/n7h/t-final GENESIS=<genesis> KEYS=<7 把密钥的 JSON> \
+ROOT=<数据根目录> SRC=/data/blockchain/gov5-work/replayp1/n7h/t-final-nowit GENESIS=<genesis> KEYS=<7 把密钥的 JSON> \
 KEYVIEWS=/data/n42-build/mxrp/KEY-VIEWS.md PEERS=<rs 和 n42-26 成员的地址文件> IP=<主机地址> \
 IDX="0 1 2 3 4 5 6" /data/n42-build/release-chain94/manual-inputs-n7/gov5-n7-launcher.sh init
 # 每个节点：node <i> initialised from … (reflink copy)；最后打出 gov5 peer lines: …（发给 rs 和 n42-26）
@@ -974,7 +976,7 @@ FLOOR=<F> … bash /data/n42-build/release-chain94/manual-inputs-n7/n7-cutover-2
 3. **使用 `--p1-tail-bundle`。**
 4. **不带下限恢复一份旧副本**（旧数据目录、冷备份、换机复制的目录）。全新或恢复的目录没有可靠的投票记录，必须带高于这把密钥最高签名 VIEW 的下限。
 5. **把演练的数据目录或状态包复制到生产。** 演练数据不离开构建机。
-6. 用演练留下的 `cut-p2` 目录或状态包 B2 做上线的起点。起点只能是未动过的 t-final。
+6. 用演练留下的 `cut-p2` 目录或状态包 B2 做上线的起点。起点只能是未动过的 t-final-nowit，或回退时未动过的 t-final。
 7. 停任何验证者之前不确认其余成员都在投票；同时重启两个以上。
 8. 在 7 个全部运行、验收通过之前对外开放。
 
@@ -1026,7 +1028,7 @@ grep -a 'recovering persisted state' <目录>/log/n42.log | tail -1  # 投票记
 - 上线版本还有第二个只影响 RPC 应答的缺陷（n42-26 2026-12-09 评审发现）：“区块低于快照就回 -32010” 的检查可以被绕过——用服务器接受但检查读不懂的区块号写法（`0X5`、`Earliest`、补零到 64 位的十六进制数），或者用按名字传参的 JSON-RPC 请求。结果是读快照以下的区块不报错，回的是不完整或空的数据。不影响状态和共识。
 - **n42-26 的 `consensus_state.json` 绝不在链之间、genesis 之间、成员之间复制，也不手工编辑**（n42-26 2026-12-09 评审发现，上线版本 675a9448 也有）：节点启动时把这个文件里的验证者集合当作验签集合，不与 genesis 的集合比对，文件也没有完整性校验。放错文件的后果是这一个节点用错的集合验签、拒绝正常的消息（区块头的检查仍按 genesis 集合，不会因此接受错的区块）。上线时每个成员都从全新的数据目录启动，脚本已保证；恢复或迁移一个成员时只用它自己的数据目录。修复随后续版本到来。
 - n42-26 日志里出现 ERROR `failed to save consensus state` / `failed to persist the view change` / `failed to persist final consensus state on shutdown`，原因写着 `locked_qc.view (w) > current_view (N)` 时：**不需要任何恢复操作，也不要做任何操作**。这表示快照暂时没有重写（上线版本 675a9448 的已知情形，在 675a9448 上未经运行验证（N7 中未出现）；按代码：保存前校验，不合格则不写，磁盘上保留上一个合格快照，重启时不会被拒绝。来源 /data/n42-build/mxpin2/launcher-check-final/manual-claims-675a9448.txt，sha256 ec50948a687863d50c6c1b26166cd39c0c8570296fcc9740e1cbf266b3a8eab7）；节点随时可以重启，重启不会被拒绝；视图越过 w 之后这些行自己停止。期间这个节点不出块。不要复制或编辑 `consensus_state.json`，不要删除 `vote_log.bin` 或 `locked_qc.bin`。如果链在前进而这些行持续好几个视图，按连接问题排查。
-- gov5 有同类问题（上线版本 3fc75ccb）：数据库里若被写入一条 “当前验证者集合” 记录，启动时会照它恢复，不与 genesis 比对。2026-12-09 核实：t-final 里**没有**这种记录（当前和待生效的都没有），上线版本在本链上不会自己写入，状态包也不带它；所以只有改动数据目录才会出现。规定相同：gov5 成员的数据目录只来自 t-final 和它自己的运行，不从别的链或别的成员复制数据库文件。rs 不落盘验证者集合，没有这个问题。
+- gov5 有同类问题（上线版本 3fc75ccb）：数据库里若被写入一条 “当前验证者集合” 记录，启动时会照它恢复，不与 genesis 比对。2026-12-09 核实：t-final 里**没有**这种记录（当前和待生效的都没有），上线版本在本链上不会自己写入，状态包也不带它；所以只有改动数据目录才会出现。规定相同：gov5 成员的数据目录只来自 t-final-nowit（回退时 t-final）和它自己的运行，不从别的链或别的成员复制数据库文件。rs 不落盘验证者集合，没有这个问题。
 - **解除 “n42-26 不对外提供 RPC” 的条件**：升级到的版本必须同时包含 #151 和这个检查的修复（在 n42-26 PR #155 里）。只有 #151 不够。
 - 上线后第一次升级到包含 #151 的版本时，每个 n42-26 成员：
   1. SIGTERM 停节点（`touch $DIR/stop`）；
@@ -1060,7 +1062,8 @@ grep -a 'recovering persisted state' <目录>/log/n42.log | tail -1  # 投票记
 ## 15. 没有实测过的部分
 
 - 所有演练都在一台机器上，所有端口都在本地地址上。跨主机运行从没测过，跨地域网络延迟下的走下限和交接也没有测过。窗口之前必须做跨主机冒烟测试（第 6 节第 0 项）；它只覆盖连通、出块和重启，不覆盖走下限和交接。
-- 启动脚本演练（第 6 节第 0b 项）没覆盖：链 94 大小的状态包（由 mxrp 覆盖）；分开的主机；127.0.0.1 以外的地址；gov5 plain 复制 118 GiB。冻结版本的启动脚本只在构建机上对正式输入做过不启动的检查（第 0c 项）。
+- 启动脚本演练（第 6 节第 0b 项）没覆盖：链 94 大小的状态包（由 mxrp 覆盖）；分开的主机；127.0.0.1 以外的地址；gov5 plain 复制 53 GiB。冻结版本的启动脚本只在构建机上对正式输入做过不启动的检查（第 0c 项）。
+- gov5 成员从 t-final-nowit 起点：G4 导出状态包和成员用正式密钥出块都没有在这个起点上演练过（N7 用的是完整的 t-final 副本）；做过的是不带密钥的上线版本启动和重启、逐表核对和不启动检查（第 0 节）。出问题按第 0 节的回退做。
 - 把密钥和数据目录搬到其他主机后启动。
 - 状态包经网络私有渠道传输。
 - 做法 A 中链停几个小时后再交接（演练里交接紧接着导出）。

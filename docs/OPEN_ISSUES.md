@@ -102,6 +102,13 @@ a. Native profile: a pin-written commit-domain lock above V over a non-zero chan
    re-verified when its set is known; a later failed check stops the node with an ERROR); it may ride in an own Timeout,
    never as a proposal justify until verified; WARN + counter + tests. Checked-and-failed and a bitmap that does not fit a
    known set still refuse. Profile 1 never takes this path. rs: implement on main (own sha); gov5 takes it in its 1.5b.
+   Design inputs for the rs implementation (n42-52, from the second review of n42-26 #170,
+   `/data/n42-build/audit-notes/n42-26-pr170-second-review-n42-52-2026-12-09.md`): (1) persist the unverified-at-restore
+   mark in the same record as L, so a second restart does not forget it; (2) a Decide for L's own block arrives as a stale
+   view after entering L.view+1, so the re-verification must not depend on it (rs uses the hash persisted beside L, 1b);
+   (3) node-level guard: a Profile-1 node that restores any unverified mark refuses the start (item 7 as code); (4) any
+   stop latch gates every signing path, not only the event loop; (5) a FAIL verdict needs every input authoritative
+   (AM50 1c d97cc5d8...e309).
 b. A lock from a validator set other than the startup set (epochs are off in h2_validator) may be refused at start. No rs
    chain changes its set this way today (h2_validator runs with epoch_length 0); revisit with epoch support. Test: a lock
    signed by a previous set.

@@ -266,3 +266,29 @@ F1, F2 and nits (a)-(c) are fixed on that branch; these stay open.
 - Not changed on that branch. Follow-up: guard proposing with `locked_qc.view >= view` (do not propose, report).
   AM48 will make L > V impossible; whether L == V can occur at proposal time (e.g. a lock raised to the current
   view by a late Timeout's high QC before the leader proposes) is to be examined.
+
+## Queued after N7 (rs; recorded 2026-12-10, n42-52 checklist before the switch to feature work)
+
+None of these blocks feature work. Each is main work that runs beside it.
+
+- **Cross-client validity-divergence cell (next pin set).** A mixed cell where one client accepts a block that another
+  refuses (validity divergence, not a signing fault). It must show that the refusing members withhold the vote
+  without dropping or refusing the lock, and that the chain resumes when the block is re-proposed or timed out.
+  Same rules as the "P1 CommitVote gate vs the includability verdict" section. It runs at the next pin set, on a fresh
+  genesis, never on live keys.
+- **Follower-to-member restart coverage (AM48 step 3).** Step 3 was proven on members only. Open: a node that ran
+  as a follower restarts as a member with that same datadir. Test: the restore takes no lock from follower-observed
+  QCs as its own, the first Vote / CommitVote is above every watermark, and a node with no signing history starts with
+  a floor only. Owner rs; mini-cell plus a unit test in `h2-node`.
+- **Next wire version (not reachable on the H2-v4 pins; recorded so the next wire draft carries them).**
+  1. The proposer signature covers the whole Proposal (justify_qc, prepare_qc, tx_root_hash, validator_changes and
+     proposer, besides view, block and changes hash). This retires the swapped-justify buffer (section above) and the
+     4-alternatives rule.
+  2. The block hash commits to the validator changes, so a relay cannot attach a different change set to a signed
+     block. Today `validator_changes` is rejected on H2-v4, and Profile 1 runs a fixed set.
+- **Small follow-up sha (owner rs).** Three items, listed in the swapped-justify section: (1) pin epoch_length 0 with
+  a test; (2) the forged-alternative test `rv_forged_alternative_is_refused`; (3) a dedup cache before verification
+  (P2P-OPEN row 2). Also: the Timeout dedup identity becomes the signed part, kind, view and sender (AM42 transport
+  follow-ups; P2P-OPEN row 3).
+- **AM50 / 1b / 1c on native** with n42-52's five design inputs (AM50 section above); **AM48 steps 4-5**; **V14-1**
+  next steps (Q4 QC domain tag, Q5 view-report rebase).

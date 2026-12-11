@@ -269,6 +269,16 @@ fn main() {
     // move this thread (and any the allocator already has) to the background
     // set, so tokio, reth's rayon pools, persistence and the engine inherit
     // it. The critical pools pin their own threads. Logged once tracing is up.
+    // rayon's global pool is started here, before the split, so the sweep
+    // puts its workers on the background set whatever the chain: started
+    // lazily later, its workers inherit the mask of whichever thread uses it
+    // first (a pinned build or critical thread) and compete with that set.
+    // The genesis root used to start it during the parse above; a small
+    // genesis root now stays on the calling thread (`small_apply_ops`), and
+    // the E=1 bench lost 15% when it did.
+    if n42_core_layout::layout().is_some() {
+        let _ = rayon::current_num_threads();
+    }
     let _ = n42_core_layout::init();
     // `N42_THP_DISABLE=1`: no transparent huge pages for this process. With
     // the box's THP at `always`, a fleet allocating ~45 GB of anonymous

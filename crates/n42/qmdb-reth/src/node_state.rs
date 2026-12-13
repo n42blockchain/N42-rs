@@ -1048,6 +1048,9 @@ pub fn sort_operations(ops: &mut QmdbOps) {
     if !ops.is_sorted() {
         ops.sort();
     }
+    // `N42_QMDB_APPLY_FAST`: the apply's operation-only work, here before
+    // the gate (nothing with the knob off).
+    ops.prepare_apply();
 }
 
 /// The leader's options for [`QmdbNodeState::compute_operations_with`].
@@ -1103,6 +1106,9 @@ pub fn sort_and_hash_leaves(ops: &mut QmdbOps) -> Option<n42_twig_core::qmdb_com
     if !ops.is_sorted() {
         ops.sort();
     }
+    // `N42_QMDB_APPLY_FAST`: the apply's operation-only work, here before
+    // the gate (nothing with the knob off).
+    ops.prepare_apply();
     n42_twig_core::qmdb_compat::parallel_apply().then(|| n42_twig_core::qmdb_compat::LeafHashes::of(ops))
 }
 
@@ -1129,6 +1135,8 @@ const fn fill_split(forest: &QmdbForest, split: &mut RootSplit, publish_us: u64)
     (split.note_us, split.delta_us, split.apply_total_us) = forest.last_compute_tail();
     split.undo_us = phases.undo_us;
     split.leaf_hashes_us = phases.leaf_hashes_us;
+    (split.apply_fast, split.prep_ahead, split.prep_us, split.fast_bucket_us) =
+        (phases.apply_fast, phases.prep_ahead, phases.prep_us, phases.fast_bucket_us);
 }
 
 /// Where one QMDB root spent its time ([`QmdbNodeState::take_root_split`]).
@@ -1229,6 +1237,17 @@ pub struct RootSplit {
     /// it hashed beside its slot lookups (`ComputeOptions::hash_in_apply`)
     /// or on the locked path.
     pub leaves_ahead: bool,
+    /// `N42_QMDB_APPLY_FAST`: the apply took the fast path.
+    pub apply_fast: bool,
+    /// See `apply_fast`: its operation-only prep was built before the lease
+    /// ([`sort_operations`], [`sort_and_hash_leaves`]).
+    pub prep_ahead: bool,
+    /// See `apply_fast`: the prep's build, microseconds (inside `sort_us`
+    /// when not `prep_ahead`).
+    pub prep_us: u64,
+    /// See `apply_fast`: the bucketed retirement inside `retire_us`,
+    /// microseconds.
+    pub fast_bucket_us: u64,
 }
 
 /// The counters a [`RootSplit`] is the difference of.
@@ -2587,6 +2606,8 @@ impl QmdbNodeState {
                 ops.sort();
             }
             leaves = Some(n42_twig_core::qmdb_compat::LeafHashes::of(&ops));
+            // `N42_QMDB_APPLY_FAST`: the apply's operation-only work too.
+            ops.prepare_apply();
             guard = self.lock_as(label);
             split.lock_wait_ms += guard.waited_ms;
             let held_again = held(guard.as_ref().ok_or(NodeStateError::Uninitialised)?);

@@ -4434,6 +4434,13 @@ where
                     root_undo_us = root_split.undo_us,
                     root_leaf_hashes_us = root_split.leaf_hashes_us,
                     root_leaves_ahead = root_split.leaves_ahead,
+                    // `N42_QMDB_APPLY_FAST`: the fast apply, whether its
+                    // prep was built before the gate, the prep's build and
+                    // the bucketed retirement (us).
+                    root_apply_fast = root_split.apply_fast,
+                    root_prep_ahead = root_split.prep_ahead,
+                    root_prep_us = root_split.prep_us,
+                    root_fast_bucket_us = root_split.fast_bucket_us,
                     root_apply_gap_us = root_split.apply_total_us.saturating_sub(
                         root_split.sort_us
                             + root_split.leaves_us

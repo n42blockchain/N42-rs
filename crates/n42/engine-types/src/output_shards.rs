@@ -2502,6 +2502,26 @@ impl FrozenShards {
     }
 }
 
+#[cfg(test)]
+impl FrozenShards {
+    /// Tests (fault injection, `parallel_build/tests/merge_faults.rs`): every
+    /// map an account of the output lives in, open for writing after the
+    /// freeze -- the v4 shards' maps, or in index mode each batch's map (held
+    /// alone: no early output shares it) then each shard's conflicts map.
+    /// Production code never writes a frozen output.
+    pub(crate) fn source_maps_mut_for_test(&mut self) -> Vec<&mut AddressHashMap<BundleAccount>> {
+        let mut maps: Vec<&mut AddressHashMap<BundleAccount>> = self.shards.iter_mut().map(|shard| &mut shard.state).collect();
+        if let Some(indexed) = self.indexed.as_mut() {
+            let Indexed { batches, conflicts, .. } = &mut **indexed;
+            for batch in batches.iter_mut() {
+                maps.push(Arc::get_mut(&mut batch.accounts).expect("a frozen batch map held alone"));
+            }
+            maps.extend(conflicts.iter_mut());
+        }
+        maps
+    }
+}
+
 /// An account the batches wrote and the executor changed again: the newer
 /// value, against the parent's original the shard carries, with the storage
 /// of both (the newer slots winning).

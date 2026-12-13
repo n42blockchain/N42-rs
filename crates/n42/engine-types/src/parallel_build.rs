@@ -3418,4 +3418,8 @@ mod tests {
             cpu[cpu.len() / 2] * 1000 / keys.len() as u128,
         );
     }
+
+    /// Injected faults on the merge path: refused, or caught by the root
+    /// (`parallel_build/tests/merge_faults.rs`).
+    mod merge_faults;
 }

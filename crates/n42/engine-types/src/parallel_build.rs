@@ -3218,4 +3218,8 @@ mod tests {
     /// Constructor-written slots in the QMDB write set, on every execution
     /// path (`parallel_build/tests/constructor_slots.rs`).
     mod constructor_slots;
+
+    /// Injected faults on the merge path: refused, or caught by the root
+    /// (`parallel_build/tests/merge_faults.rs`).
+    mod merge_faults;
 }

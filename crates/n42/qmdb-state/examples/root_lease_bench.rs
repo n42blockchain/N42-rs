@@ -18,6 +18,9 @@
 //!
 //! `--mode alternate` computes even blocks serially and odd ones with
 //! `N42_QMDB_PARALLEL_APPLY` on, and prints a median table for each.
+//! `--mode fastalt` computes every block with the parallel apply, the odd
+//! ones with `N42_QMDB_APPLY_FAST` too (its prep built before the lease, in
+//! `prehash`), and prints a median table for each.
 
 use alloy_primitives::B256;
 use n42_qmdb_state::QmdbForest;
@@ -131,11 +134,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for block in 1..=args.blocks {
         let parallel = match args.mode.as_str() {
             "serial" => false,
-            "parallel" => true,
+            "parallel" | "fastalt" => true,
             "alternate" => block % 2 == 1,
             _ => n42_twig_core::qmdb_compat::parallel_apply_env(),
         };
+        let fast = args.mode == "fastalt" && block % 2 == 1;
         n42_twig_core::qmdb_compat::set_parallel_apply_on_this_thread(Some(parallel));
+        if args.mode == "fastalt" {
+            n42_twig_core::qmdb_compat::set_apply_fast_on_this_thread(Some(fast));
+        }
+        // The median table a block counts in: serial / parallel, or current
+        // / fast.
+        let table = usize::from(if args.mode == "fastalt" { fast } else { parallel });
         let existing = args.ops - args.new.min(args.ops);
         let mut picked = std::collections::HashSet::with_capacity(existing as usize);
         while (picked.len() as u64) < existing {
@@ -150,6 +160,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // the lease (`NodeState::with_leased_root`); so does the bench.
         let prehash_at = std::time::Instant::now();
         let leaves = parallel.then(|| n42_twig_core::qmdb_compat::LeafHashes::of(&ops));
+        // `N42_QMDB_APPLY_FAST`: the prep before the lease, as the root job
+        // builds it before the gate.
+        ops.prepare_apply();
         let prehash_us = prehash_at.elapsed().as_micros() as u64;
         let leased_at = std::time::Instant::now();
         let mut lease = forest.lease_tree(parent)?;
@@ -165,8 +178,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         forest.set_canonical(hash)?;
         parent = hash;
         println!(
-            "block {block} {}: prehash {:.1} hold {:.1} ms compute {:.1} apply {:.1} | sort {} leaf_hashes {} lookups {} undo {} retire {} | writes {} (pairs {} undo {} twigs {} entries {} remove {}) index {} rehash {} root {} | delta {} note {} us",
+            "block {block} {}{}: prehash {:.1} hold {:.1} ms compute {:.1} apply {:.1} | sort {} leaf_hashes {} lookups {} undo {} retire {} | writes {} (pairs {} undo {} twigs {} entries {} remove {}) index {} rehash {} root {} | delta {} note {} us",
             if parallel { "P" } else { "S" },
+            if p.apply_fast { "F" } else { "" },
             prehash_us as f64 / 1e3,
             hold_us as f64 / 1e3,
             compute_us as f64 / 1e3,
@@ -190,7 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         // The first two blocks warm the scratch and the pools.
         if block > 2 {
-            let (holds, computes, applies, rows) = &mut stats[usize::from(parallel)];
+            let (holds, computes, applies, rows) = &mut stats[table];
             holds.push(hold_us);
             applies.push(apply_us);
             computes.push(compute_us);
@@ -224,7 +238,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!(
             "median {} ({} blocks): hold {:.1} ms compute {:.1} apply {:.1}",
-            if mode == 1 { "parallel" } else { "serial" },
+            match (args.mode.as_str(), mode) {
+                ("fastalt", 1) => "fast",
+                ("fastalt", _) => "current",
+                (_, 1) => "parallel",
+                _ => "serial",
+            },
             holds.len(),
             median(holds) as f64 / 1e3,
             median(computes) as f64 / 1e3,

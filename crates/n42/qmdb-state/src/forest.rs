@@ -684,14 +684,20 @@ impl TreeLease {
         let (root, undo, phases) = self.tree.apply_ops_recorded_phased_with(&ops, leaves)?;
         let apply_us = applied_at.elapsed().as_micros() as u64;
         let delta_at = std::time::Instant::now();
+        // `N42_QMDB_APPLY_FAST`: the sorted retirements and the appended
+        // offsets the apply produced for this very block, when it did.
+        let (fast_changed, fast_offsets) = self.tree.take_fast_delta_parts(&undo);
         let tree = &self.tree;
         let offsets = || {
+            if let Some(offsets) = fast_offsets.filter(|_| tree.entry_file().is_some()) {
+                return Some(Arc::from(offsets));
+            }
             tree.entry_file().is_some().then(|| appended_offsets(tree, undo.prev_next_slot)).flatten()
         };
         let (delta, offsets) = if n42_twig_core::qmdb_compat::parallel_apply() {
-            rayon::join(|| delta_of_applied(tree, &undo), offsets)
+            rayon::join(|| delta_of_applied_with(tree, &undo, fast_changed), offsets)
         } else {
-            (delta_of_applied(tree, &undo), offsets())
+            (delta_of_applied_with(tree, &undo, fast_changed), offsets())
         };
         let delta_us = delta_at.elapsed().as_micros() as u64;
         Ok(LeasedRoot { root: B256::from(root), ops, undo, delta, offsets, phases, apply_us, delta_us })
@@ -848,6 +854,13 @@ fn appended_offsets(tree: &QmdbCompatTree, from: u64) -> Option<Arc<[u64]>> {
 /// The delta from the parent to the block just applied on `tree`; see
 /// [`QmdbForest::delta_of_applied`].
 fn delta_of_applied(tree: &QmdbCompatTree, undo: &BlockUndo) -> ForestDelta {
+    delta_of_applied_with(tree, undo, None)
+}
+
+/// [`delta_of_applied`], with the sorted `changed` list the apply built
+/// when it built one (`N42_QMDB_APPLY_FAST`,
+/// `QmdbCompatTree::take_fast_delta_parts`): the list below, already made.
+fn delta_of_applied_with(tree: &QmdbCompatTree, undo: &BlockUndo, fast_changed: Option<Vec<(u64, bool)>>) -> ForestDelta {
     use rayon::prelude::*;
     let base_next_slot = undo.prev_next_slot;
     let next_slot = tree.next_slot();
@@ -878,24 +891,28 @@ fn delta_of_applied(tree: &QmdbCompatTree, undo: &BlockUndo) -> ForestDelta {
     let presorted = tree
         .retired_sorted(base_next_slot)
         .filter(|sorted| sorted.len() == undo.retired_len() && sorted.last().is_none_or(|last| *last < base_next_slot));
-    let changed: Vec<(u64, bool)> = match presorted {
-        Some(sorted) => sorted.par_iter().with_min_len(4096).map(|slot| (*slot, false)).collect(),
-        None if !pooled => {
-            let mut slots: Vec<u64> = undo.retired_slots().filter(|slot| *slot < base_next_slot).collect();
-            slots.sort_unstable();
-            slots.dedup();
-            slots.into_iter().map(|slot| (slot, false)).collect()
-        }
-        None => {
-            let mut slots: Vec<u64> = Vec::with_capacity(undo.retired_len());
-            slots.extend(undo.retired_slots().filter(|slot| *slot < base_next_slot));
-            // Sorted on the worker pool: one thread sorting a full block's
-            // ~190,000 retired slots was 2.4 ms of the leader's root, under the
-            // forest's lock (`docs/SHARED_EXECUTION_SCOPE.md` 13). The same
-            // order either way.
-            slots.par_sort_unstable();
-            slots.dedup();
-            slots.into_par_iter().map(|slot| (slot, false)).collect()
+    let changed: Vec<(u64, bool)> = if let Some(changed) = fast_changed {
+        changed
+    } else {
+        match presorted {
+            Some(sorted) => sorted.par_iter().with_min_len(4096).map(|slot| (*slot, false)).collect(),
+            None if !pooled => {
+                let mut slots: Vec<u64> = undo.retired_slots().filter(|slot| *slot < base_next_slot).collect();
+                slots.sort_unstable();
+                slots.dedup();
+                slots.into_iter().map(|slot| (slot, false)).collect()
+            }
+            None => {
+                let mut slots: Vec<u64> = Vec::with_capacity(undo.retired_len());
+                slots.extend(undo.retired_slots().filter(|slot| *slot < base_next_slot));
+                // Sorted on the worker pool: one thread sorting a full block's
+                // ~190,000 retired slots was 2.4 ms of the leader's root, under the
+                // forest's lock (`docs/SHARED_EXECUTION_SCOPE.md` 13). The same
+                // order either way.
+                slots.par_sort_unstable();
+                slots.dedup();
+                slots.into_par_iter().map(|slot| (slot, false)).collect()
+            }
         }
     };
     ForestDelta {
@@ -1292,9 +1309,24 @@ impl QmdbForest {
     /// Records what a move touched: the slots the undo names, and how far back
     /// it left the append cursor.
     fn note_move(&mut self, undo: &BlockUndo) {
-        self.dirty_slots.extend(undo.retired_slots());
+        // `N42_QMDB_APPLY_FAST`: a block-sized record's slots appended and
+        // the list sorted on the worker pool (the same list in the same
+        // order: the slots in the record's order, then a total sort of
+        // integers); the serial pass otherwise.
+        let pooled = n42_twig_core::qmdb_compat::apply_fast() && n42_twig_core::qmdb_compat::pooled(undo.retired_len());
+        if pooled && undo.entries.is_empty() {
+            use rayon::prelude::*;
+            self.dirty_slots.par_extend(undo.slots.par_iter().with_min_len(8192).copied());
+        } else {
+            self.dirty_slots.extend(undo.retired_slots());
+        }
         if self.dirty_slots.len() > 2 * self.dirty_slots_deduped.max(1 << 20) {
-            self.dirty_slots.sort_unstable();
+            if pooled {
+                use rayon::prelude::*;
+                self.dirty_slots.par_sort_unstable();
+            } else {
+                self.dirty_slots.sort_unstable();
+            }
             self.dirty_slots.dedup();
             self.dirty_slots_deduped = self.dirty_slots.len();
         }
@@ -1642,7 +1674,9 @@ impl QmdbForest {
         self.note_move(&undo);
         let note_us = noted_at.elapsed().as_micros() as u64;
         let delta_at = std::time::Instant::now();
-        let delta = self.delta_of_applied(&undo);
+        // `N42_QMDB_APPLY_FAST`: the apply's sorted retirements for it.
+        let (fast_changed, _) = self.tree.take_fast_delta_parts(&undo);
+        let delta = delta_of_applied_with(&self.tree, &undo, fast_changed);
         self.last_tail = (note_us, delta_at.elapsed().as_micros() as u64, apply_us);
         self.pending = Some((parent, undo));
         self.pending_root = B256::from(root);
@@ -3553,6 +3587,115 @@ mod tests {
         assert_eq!(serial.root(), parallel.root());
         let _ = std::fs::remove_dir_all(&dir_s);
         let _ = std::fs::remove_dir_all(&dir_p);
+    }
+
+    /// `N42_QMDB_APPLY_FAST`: block after block the tree is leased on the
+    /// parent, the fast apply computed on it and the tree handed back and
+    /// filed, so the next block's lease (the gate) opens; every root, delta
+    /// and offset list equals the current apply's on a second forest, over
+    /// blocks fed with their prep built ahead (as `sort_operations` before
+    /// the gate) or not, an empty block, a sibling computed first on the same
+    /// parent (the lease reverts it), and a lease back on an older block
+    /// (several reverts) with the chain replayed from there.
+    #[test]
+    fn fast_apply_leases_block_to_block_and_equals_the_current_one() {
+        use n42_twig_core::qmdb_compat::{apply_fast_runs, set_apply_fast_on_this_thread, set_parallel_apply_on_this_thread, QmdbOperation};
+        let (dir_c, _, mut current) = entry_file_forest("fast-current");
+        let (dir_f, _, mut fast) = entry_file_forest("fast-fast");
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let key_of = |n: u64| {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&n.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
+            key[24..].copy_from_slice(&n.to_be_bytes());
+            key
+        };
+        let mut block_ops = |count: usize, first: bool| {
+            let mut seen = std::collections::HashSet::new();
+            let mut operations = Vec::new();
+            while operations.len() < count {
+                let r = next();
+                let key = key_of(r % 80_000);
+                if !seen.insert(key) {
+                    continue;
+                }
+                let value = (r % 9 != 0 || first).then(|| (0..(r % 70) as usize).map(|i| (r as u8) ^ (i as u8)).collect());
+                operations.push(QmdbOperation { key, value });
+            }
+            let mut ops = QmdbOps::from(operations);
+            ops.sort();
+            ops
+        };
+        let runs_before = apply_fast_runs();
+        let mut blocks: Vec<(u8, QmdbOps)> = Vec::new();
+        for block in 2..14u8 {
+            let count = match block {
+                2 => 60_000,
+                6 => 0,
+                _ => 9_000 + (block as usize % 3) * 4_000,
+            };
+            blocks.push((block, block_ops(count, block == 2)));
+        }
+        let sibling = block_ops(12_000, false);
+        // Runs `blocks` from `parent` on both forests, numbering them from
+        // `number_base`; checks every block against the other forest.
+        let run = |current: &mut QmdbForest, fast: &mut QmdbForest, parent: B256, chain: &[(u8, QmdbOps)], tag: u8| {
+            let mut parent = parent;
+            for (i, (block, ops)) in chain.iter().enumerate() {
+                let hash = h(tag.wrapping_add(*block));
+                let mut computed = Vec::new();
+                for (forest, on) in [(&mut *current, false), (&mut *fast, true)] {
+                    set_parallel_apply_on_this_thread(Some(true));
+                    set_apply_fast_on_this_thread(Some(on));
+                    if *block == 9 {
+                        // A sibling first, on the same parent: the block's
+                        // lease reverts it.
+                        let mut lease = forest.lease_tree(parent).unwrap();
+                        let result = lease.compute(sibling.clone());
+                        let (prepared, _) = forest.return_tree(lease, result).unwrap();
+                        forest.insert(h(tag.wrapping_add(100 + block)), u64::from(*block), prepared).unwrap();
+                    }
+                    let ops = ops.clone();
+                    // Every other block gets its prep before the gate.
+                    if i % 2 == 0 {
+                        ops.prepare_apply();
+                    }
+                    let mut lease = forest.lease_tree(parent).expect("the gate opens: the parent's tree was filed");
+                    let result = lease.compute(ops);
+                    let (prepared, _) = forest.return_tree(lease, result).unwrap();
+                    set_apply_fast_on_this_thread(None);
+                    set_parallel_apply_on_this_thread(None);
+                    assert!(!forest.is_leased(), "block {block}: the tree is back");
+                    let delta = prepared.delta.as_ref().map(|delta| {
+                        (delta.version, delta.base_next_slot, delta.next_slot, delta.appended.clone(), delta.changed.clone())
+                    });
+                    computed.push((prepared.root, delta, prepared.offsets.clone(), forest.last_compute().1.apply_fast));
+                    forest.insert(hash, u64::from(*block), prepared).unwrap();
+                    forest.set_canonical(hash).unwrap();
+                }
+                assert_eq!(computed[0].0, computed[1].0, "root at block {block} (tag {tag})");
+                assert_eq!(computed[0].1, computed[1].1, "delta at block {block} (tag {tag})");
+                assert_eq!(computed[0].2, computed[1].2, "offsets at block {block} (tag {tag})");
+                assert!(!computed[0].3, "block {block}: the current forest never takes the fast path");
+                assert_eq!(computed[1].3, !ops.is_empty(), "block {block}: the fast forest takes it");
+                assert_eq!(current.next_slot(), fast.next_slot(), "cursor at block {block}");
+                parent = hash;
+            }
+        };
+        run(&mut current, &mut fast, h(1), &blocks, 0);
+        assert!(apply_fast_runs() > runs_before);
+        // Back to block 7 (six reverts), and the chain replayed from there
+        // under new hashes.
+        run(&mut current, &mut fast, h(7), &blocks[6..], 50);
+        assert_eq!(current.root(), fast.root());
+        assert!(current.poisoned().is_none() && fast.poisoned().is_none());
+        let _ = std::fs::remove_dir_all(&dir_c);
+        let _ = std::fs::remove_dir_all(&dir_f);
     }
 
     /// An entry-file write that fails part way through a block's apply

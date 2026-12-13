@@ -1301,7 +1301,7 @@ mod tests {
                 let mut keys: Vec<Hash> = Vec::new();
                 let mut seen = std::collections::HashSet::new();
                 while keys.len() < size {
-                    let key = if stream.next() % 10 == 0 {
+                    let key = if stream.next().is_multiple_of(10) {
                         next_new += 1;
                         key_of(next_new, None)
                     } else {

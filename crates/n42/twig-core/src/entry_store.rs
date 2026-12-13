@@ -202,6 +202,9 @@ fn refused(message: String) -> io::Error {
 /// The record layout in the file: the key, the value's length, the value.
 const KEY_LEN: usize = 32;
 const LEN_LEN: usize = 4;
+/// A main-file record's bytes before its value: the key and the length.
+#[cfg(feature = "rayon")]
+pub(crate) const RECORD_HEAD: usize = KEY_LEN + LEN_LEN;
 /// The length field of a hash-only record in `entries.log`: the key field
 /// holds the slot's leaf hash and no value follows. Written for a dead slot
 /// imported from a portable tombstone (kind 2) outside a full twig, which a
@@ -1595,6 +1598,103 @@ impl FileEntries {
         Ok(())
     }
 
+    /// [`Self::push_batch_parallel`] with the records laid out ahead
+    /// (`N42_QMDB_APPLY_FAST`): `starts[k]` is the `k`-th record's first byte
+    /// relative to the first record's, `starts[count]` their bytes. The runs
+    /// are cut where `push` would seal the tail (a search on `starts`, no
+    /// pass over the records), each run's bytes copied in pieces beside each
+    /// other and its offsets written from `starts`; `out` gets every offset
+    /// written, in slot order. The same file, tail, offsets and bits as
+    /// [`Self::push_batch_parallel`] (and so as one `push` a record); a
+    /// failed seal keeps the runs copied before it, whole.
+    #[cfg(feature = "rayon")]
+    fn push_batch_prepared<'a>(
+        &mut self,
+        count: usize,
+        starts: &[u64],
+        record: &(impl Fn(usize) -> (&'a Hash, &'a [u8]) + Sync),
+        out: &mut Vec<u64>,
+    ) -> io::Result<()> {
+        use rayon::prelude::*;
+        self.main.writable()?;
+        debug_assert!(starts.len() > count);
+        out.clear();
+        out.reserve_exact(count);
+        let mut from = 0usize;
+        while from < count {
+            let main = &mut self.main;
+            // The run that fits in the tail before `push` would seal it: the
+            // records whose end stays within the room (`starts` is strictly
+            // increasing), or the first record alone into an empty tail.
+            let room = CHUNK_BYTES.saturating_sub(main.tail.len()) as u64;
+            let base = starts[from];
+            let fit = starts[from + 1..=count].partition_point(|end| end - base <= room);
+            let mut to = from + fit;
+            if to == from && main.tail.is_empty() {
+                to = from + 1;
+            }
+            if to == from {
+                main.seal_tail()?;
+                continue;
+            }
+            let bytes = (starts[to] - base) as usize;
+            self.offsets.reserve(self.offsets.len() + (to - from))?;
+            main.before_grow(CHUNK_BYTES.max(main.tail.len() + bytes));
+            if main.tail.capacity() < CHUNK_BYTES {
+                main.tail.reserve_exact(CHUNK_BYTES.max(main.tail.len() + bytes) - main.tail.len());
+            }
+            main.tail.reserve(bytes);
+            main.populate_ahead();
+            crate::prefault::note_append(main.populate_epoch, main.tail.len() + bytes);
+            const PIECE: usize = 2048;
+            let tail_at = main.tail.len();
+            {
+                let mut spare = &mut main.tail.spare_capacity_mut()[..bytes];
+                let mut pieces = Vec::with_capacity((to - from).div_ceil(PIECE));
+                let mut first = from;
+                while first < to {
+                    let last = (first + PIECE).min(to);
+                    let piece_bytes = (starts[last] - starts[first]) as usize;
+                    let (head, rest) = std::mem::take(&mut spare).split_at_mut(piece_bytes);
+                    pieces.push((first, last, head));
+                    spare = rest;
+                    first = last;
+                }
+                pieces.into_par_iter().for_each(|(first, last, out)| {
+                    let mut at = 0usize;
+                    for k in first..last {
+                        let (key, value) = record(k);
+                        out[at..at + KEY_LEN].write_copy_of_slice(key);
+                        at += KEY_LEN;
+                        out[at..at + LEN_LEN].write_copy_of_slice(&(value.len() as u32).to_le_bytes());
+                        at += LEN_LEN;
+                        out[at..at + value.len()].write_copy_of_slice(value);
+                        at += value.len();
+                    }
+                    debug_assert_eq!(at, out.len(), "a record's length is not the one laid out");
+                });
+            }
+            // SAFETY: `reserve` above made room for `bytes` past the length,
+            // and the pieces cover `[tail_at, tail_at + bytes)` exactly --
+            // each piece is its records' laid-out bytes, cut in order -- and
+            // every byte of a piece was written by the loop that owned it (a
+            // record writes its key, its length and its value, the
+            // `starts[k + 1] - starts[k]` bytes laid out for it). A panic in
+            // a piece propagates out of `for_each` before this line, leaving
+            // the length where it was.
+            unsafe { main.tail.set_len(tail_at + bytes) };
+            let first_slot = self.offsets.len();
+            let first_byte = main.len_bytes;
+            let run_at = out.len();
+            out.par_extend((from..to).into_par_iter().with_min_len(8192).map(|k| first_byte + (starts[k] - base)));
+            main.len_bytes += bytes as u64;
+            self.offsets.extend_from_slice(&out[run_at..])?;
+            self.set_active_run(first_slot, first_slot + (to - from));
+            from = to;
+        }
+        Ok(())
+    }
+
     /// Marks slots `[from, to)` live, a word at a time, growing the bits as
     /// `push` does.
     #[cfg(feature = "rayon")]
@@ -2323,6 +2423,35 @@ impl Entries {
                     return Err(failpoints::injected());
                 }
                 file.push_batch_parallel(count, record)
+            }
+        }
+    }
+
+    /// [`Self::push_batch_parallel`] for `count` records laid out by
+    /// `starts` (`N42_QMDB_APPLY_FAST`; [`FileEntries::push_batch_prepared`]):
+    /// the same entries in the same order, and, in a file store, the offset
+    /// each record was written at into `out` (left empty in the heap).
+    #[cfg(feature = "rayon")]
+    pub(crate) fn push_batch_prepared<'a>(
+        &mut self,
+        count: usize,
+        starts: &[u64],
+        record: &(impl Fn(usize) -> (&'a Hash, &'a [u8]) + Sync),
+        out: &mut Vec<u64>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Heap(_) => {
+                out.clear();
+                self.push_batch_parallel(count, record)
+            }
+            Self::File(file) => {
+                #[cfg(feature = "failpoints")]
+                if let Some(keep) = failpoints::take(&file.main.path) {
+                    let keep = count.min(keep);
+                    file.push_batch_prepared(keep, &starts[..=keep], record, out)?;
+                    return Err(failpoints::injected());
+                }
+                file.push_batch_prepared(count, starts, record, out)
             }
         }
     }

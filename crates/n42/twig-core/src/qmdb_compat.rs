@@ -23,6 +23,9 @@ const PORTABLE_SNAPSHOT_HEADER_SIZE: usize = 8 + 8 + 32 + 8 + 32 + 32 + 8 + 8;
 const PORTABLE_SNAPSHOT_ENTRY_SIZE: usize = 8 + 1 + 32 + 4;
 const MAX_PORTABLE_VALUE_SIZE: usize = 16 << 20;
 
+mod apply_fast;
+pub use apply_fast::{apply_fast, apply_fast_runs, set_apply_fast_on_this_thread};
+pub(crate) use apply_fast::ApplyPrep;
 mod portable_v2;
 pub use portable_v2::{
     PortableFormat, QmdbPortableTree, PORTABLE_KIND_DEAD, PORTABLE_KIND_DEAD_TWIG, PORTABLE_KIND_LIVE,
@@ -1646,6 +1649,16 @@ pub struct ApplyPhases {
     pub writes_entries_us: u64,
     /// See `writes_pairs_us`: the index removals of deleted keys.
     pub writes_remove_us: u64,
+    /// `N42_QMDB_APPLY_FAST`: the apply took the fast path.
+    pub apply_fast: bool,
+    /// The fast path's operation-only prep was built before the lease.
+    pub prep_ahead: bool,
+    /// Microseconds the prep took to build (before the lease when
+    /// `prep_ahead`, else inside `sort_us`).
+    pub prep_us: u64,
+    /// The fast path's bucketed retirement (sort, bits, the delta's sorted
+    /// list), inside `retire_us`.
+    pub fast_bucket_us: u64,
 }
 
 /// Rehashes every twig marked in `dirty`, each independently of the others.
@@ -2118,6 +2131,10 @@ pub struct QmdbCompatTree {
     /// tree as the first block apply under the knob found it; every root
     /// after it is a stand-in derived from these ([`ceiling_skip_root`]).
     ceiling_base: Option<(u64, Hash)>,
+    /// `N42_QMDB_APPLY_FAST`: the last block apply's parts of its delta,
+    /// for the forest to take ([`Self::take_fast_delta_parts`]); cleared by
+    /// every apply.
+    fast_parts: Option<apply_fast::FastParts>,
 }
 
 /// The most evicted leaf trees a tree keeps for reuse: 128 MiB. A head move
@@ -2186,6 +2203,7 @@ impl QmdbCompatTree {
             spare_twig_nodes: Vec::new(),
             retired_sorted: (0, Vec::new()),
             ceiling_base: self.ceiling_base,
+            fast_parts: None,
         })
     }
 }
@@ -2204,6 +2222,7 @@ impl QmdbCompatTree {
             spare_twig_nodes: Vec::new(),
             retired_sorted: (0, Vec::new()),
             ceiling_base: None,
+            fast_parts: None,
         }
     }
 
@@ -2391,6 +2410,7 @@ impl QmdbCompatTree {
             spare_twig_nodes: Vec::new(),
             retired_sorted: (0, Vec::new()),
             ceiling_base: None,
+            fast_parts: None,
         };
         for slot in 0..n {
             if tree.entries.is_active(slot) && tree.entries.is_hash_only(slot) {
@@ -2910,12 +2930,24 @@ impl QmdbCompatTree {
         let old_twigs = self.twigs.len();
         let faults_at = crate::prefault::thread_faults();
         let at = std::time::Instant::now();
-        if let Some(i) = first_duplicate(operations) {
+        // `N42_QMDB_APPLY_FAST`: the last apply's delta parts never outlive
+        // it; this apply's prep, built ahead or here (`apply_fast`), when the
+        // fast path takes the block -- its duplicate check done with it.
+        self.fast_parts = None;
+        let mut fast = self.fast_prep(operations, ceiling, cfg!(feature = "rayon") && parallel_apply() && pooled(operations.op_count()));
+        if fast.is_none()
+            && let Some(i) = first_duplicate(operations)
+        {
             return Err(QmdbOperationError::DuplicateKey(*operations.op_key(i - 1)));
         }
         let count = operations.op_count();
         phases.ops = count;
         phases.sort_us = at.elapsed().as_micros() as u64;
+        if let Some(prep) = fast.as_deref() {
+            phases.apply_fast = true;
+            phases.prep_ahead = prep.ahead;
+            phases.prep_us = prep.build_us;
+        }
         // The same mutations as `set`/`delete` one after another, with the
         // hashing taken out of the sequence. Per operation those hash a leaf,
         // walk eleven nodes to the twig root, rehash the twig's whole bit set,
@@ -2977,35 +3009,11 @@ impl QmdbCompatTree {
         let at = std::time::Instant::now();
         // The undo record's entries -- what every retired slot held -- built
         // on the worker pool rather than cloned one at a time in the loop.
-        if let Some(slots_only) = self.recording.as_ref().map(|record| record.slots_only) {
-            // The record's lists at their final size in one allocation each,
-            // not grown by doubling through the block: every doubling is a
-            // copy into fresh pages, faulted on this thread.
-            if let Some(record) = self.recording.as_mut() {
-                // Lists a released record gave back, or ones the prefault
-                // thread wrote through: their pages are in already.
-                let (slots, keys) = crate::prefault::take_undo_lists(count);
-                if let Some(keys) = keys.filter(|_| record.appended_keys.is_empty()) {
-                    record.appended_keys = keys;
-                }
-                if let Some(slots) = slots.filter(|_| slots_only && record.slots.is_empty()) {
-                    record.slots = slots;
-                }
-                record.appended_keys.reserve_exact(count);
-            }
-            if slots_only {
-                if let Some(record) = self.recording.as_mut() {
-                    record.slots.reserve_exact(held.iter().flatten().count());
-                    record.slots.extend(held.iter().flatten().copied());
-                }
-            } else {
-                let retired = undo_entries(&self.entries, held);
-                if let Some(record) = self.recording.as_mut() {
-                    record.entries.extend(retired);
-                }
-            }
+        // (`N42_QMDB_APPLY_FAST`: with the retirement, below.)
+        if fast.is_none() {
+            self.record_undo_lists(count, held);
+            phases.undo_us = at.elapsed().as_micros() as u64;
         }
-        phases.undo_us = at.elapsed().as_micros() as u64;
         // Room for the block's appends up front: a rehash of a multi-million
         // entry index in the middle of the block was part of the 75 ms the
         // structural writes took at 147,000 operations.
@@ -3016,7 +3024,27 @@ impl QmdbCompatTree {
         // entry and every twig checks its own against a bitmap, instead of
         // 133,000 random writes in sequence.
         self.retired_sorted.1.clear();
-        if parallel {
+        // `N42_QMDB_APPLY_FAST`: the undo record's slots, the retirement and
+        // the delta's sorted list in one bucketed pass; a declined one
+        // (nothing changed) leaves the block to the current code.
+        #[cfg(feature = "rayon")]
+        let fast_retired = match fast.as_deref_mut() {
+            Some(prep) => self.fast_undo_and_retire(prep, held, &mut dirty, &mut phases).ok(),
+            None => None,
+        };
+        #[cfg(not(feature = "rayon"))]
+        let fast_retired: Option<Option<Vec<(u64, bool)>>> = None;
+        if fast_retired.is_none()
+            && let Some(prep) = fast.take()
+        {
+            phases.apply_fast = false;
+            (*prep).recycle();
+            self.record_undo_lists(count, held);
+            phases.undo_us = at.elapsed().as_micros() as u64;
+        }
+        if fast_retired.is_some() {
+            // Retired above.
+        } else if parallel {
             // The entries' bits and the twigs' are disjoint: beside each other.
             #[cfg(feature = "rayon")]
             {
@@ -3059,8 +3087,19 @@ impl QmdbCompatTree {
         // The appends' index entries, inserted per shard afterwards; the
         // block's keys are distinct, so no operation reads one.
         let first_slot = self.next_slot;
+        // `N42_QMDB_APPLY_FAST`: the writes from the prep, keeping the
+        // offsets they wrote for the delta.
+        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))]
+        let mut fast_offsets = None;
         let pushed_in_parallel = if parallel {
-            self.parallel_apply_writes(operations, leaves, appended, &mut dirty, &mut phases)
+            match fast.as_deref_mut() {
+                #[cfg(feature = "rayon")]
+                Some(prep) => self.fast_apply_writes(operations, leaves, appended, &mut dirty, &mut phases, prep).map(|(pushed, offsets)| {
+                    fast_offsets = Some(offsets);
+                    pushed
+                }),
+                _ => self.parallel_apply_writes(operations, leaves, appended, &mut dirty, &mut phases),
+            }
         } else {
             None
         };
@@ -3215,7 +3254,46 @@ impl QmdbCompatTree {
         phases.root_us = at.elapsed().as_micros() as u64;
         phases.hash_faults = crate::prefault::thread_faults().saturating_sub(faults_hash);
         crate::prefault::recycle_apply_scratch(scratch);
+        if fast.is_some() {
+            let retired_len = self.recording.as_ref().map_or(0, BlockUndo::retired_len);
+            self.fast_parts =
+                Some(apply_fast::FastParts { base: first_slot, retired_len, changed: fast_retired.flatten(), offsets: fast_offsets });
+        }
         Ok((root, phases))
+    }
+
+    /// The undo record's lists for a block of `count` operations whose keys
+    /// held `held`: the retired slots (or, in the heap, the entries they
+    /// held) and room for the appended keys.
+    fn record_undo_lists(&mut self, count: usize, held: &[Option<u64>]) {
+        if let Some(slots_only) = self.recording.as_ref().map(|record| record.slots_only) {
+            // The record's lists at their final size in one allocation each,
+            // not grown by doubling through the block: every doubling is a
+            // copy into fresh pages, faulted on this thread.
+            if let Some(record) = self.recording.as_mut() {
+                // Lists a released record gave back, or ones the prefault
+                // thread wrote through: their pages are in already.
+                let (slots, keys) = crate::prefault::take_undo_lists(count);
+                if let Some(keys) = keys.filter(|_| record.appended_keys.is_empty()) {
+                    record.appended_keys = keys;
+                }
+                if let Some(slots) = slots.filter(|_| slots_only && record.slots.is_empty()) {
+                    record.slots = slots;
+                }
+                record.appended_keys.reserve_exact(count);
+            }
+            if slots_only {
+                if let Some(record) = self.recording.as_mut() {
+                    record.slots.reserve_exact(held.iter().flatten().count());
+                    record.slots.extend(held.iter().flatten().copied());
+                }
+            } else {
+                let retired = undo_entries(&self.entries, held);
+                if let Some(record) = self.recording.as_mut() {
+                    record.entries.extend(retired);
+                }
+            }
+        }
     }
 
     /// `N42_QMDB_PARALLEL_WRITES=1`: the block apply's three structural

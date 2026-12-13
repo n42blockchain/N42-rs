@@ -12,7 +12,7 @@
 //! the value's span per operation -- so building a block's operations is a
 //! handful of allocations and dropping them is two `free`s.
 
-use crate::qmdb_compat::QmdbOperation;
+use crate::qmdb_compat::{ApplyPrep, QmdbOperation};
 use crate::Hash;
 use std::sync::{Arc, OnceLock};
 
@@ -43,22 +43,65 @@ pub struct QmdbOps {
     /// Identity of this immutable version, allocated only when hashes are
     /// cached. Clones share it until either copy is changed.
     identity: OnceLock<Arc<()>>,
+    /// `N42_QMDB_APPLY_FAST`: what the block apply needs from these
+    /// operations alone, built ahead ([`Self::prepare_apply`]) and taken by
+    /// the first apply; tied to `identity`. Not cloned.
+    prep: PrepSlot,
+}
+
+/// [`QmdbOps::prep`]: one prep, taken once; a clone starts empty.
+#[derive(Default)]
+struct PrepSlot(std::sync::Mutex<Option<Box<ApplyPrep>>>);
+
+impl PrepSlot {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
+
+impl Clone for PrepSlot {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
 }
 
 impl QmdbOps {
     /// No operations.
     pub const fn new() -> Self {
-        Self { ops: Vec::new(), values: Vec::new(), sorted: false, identity: OnceLock::new() }
+        Self { ops: Vec::new(), values: Vec::new(), sorted: false, identity: OnceLock::new(), prep: PrepSlot::new() }
     }
 
     /// Room for `ops` operations whose values total `value_bytes`.
     pub fn with_capacity(ops: usize, value_bytes: usize) -> Self {
-        Self { ops: Vec::with_capacity(ops), values: Vec::with_capacity(value_bytes), sorted: false, identity: OnceLock::new() }
+        Self {
+            ops: Vec::with_capacity(ops),
+            values: Vec::with_capacity(value_bytes),
+            sorted: false,
+            identity: OnceLock::new(),
+            prep: PrepSlot::new(),
+        }
     }
 
     /// The retained identity of this immutable version for leaf-hash caches.
     pub(crate) fn identity(&self) -> &Arc<()> {
         self.identity.get_or_init(|| Arc::new(()))
+    }
+
+    /// Keeps `prep` for this version's first fast apply.
+    pub(crate) fn set_apply_prep(&self, prep: Box<ApplyPrep>) {
+        *self.prep.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(prep);
+    }
+
+    /// The prep built ahead for exactly this version, taken; a stale one
+    /// (built before a change) is dropped.
+    fn take_valid_prep(&self) -> Option<Box<ApplyPrep>> {
+        let prep = self.prep.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
+        if prep.belongs_to(self) {
+            Some(prep)
+        } else {
+            (*prep).recycle();
+            None
+        }
     }
 
     /// How many operations.
@@ -532,6 +575,11 @@ pub(crate) trait LeafOps: Sync {
     fn op_count(&self) -> usize;
     fn op_key(&self, index: usize) -> &Hash;
     fn op_value(&self, index: usize) -> Option<&[u8]>;
+    /// The apply prep built ahead for exactly these operations, taken
+    /// (`N42_QMDB_APPLY_FAST`); `None` for a form that keeps none.
+    fn take_apply_prep(&self) -> Option<Box<ApplyPrep>> {
+        None
+    }
 }
 
 impl LeafOps for [QmdbOperation] {
@@ -559,6 +607,10 @@ impl LeafOps for QmdbOps {
 
     fn op_value(&self, index: usize) -> Option<&[u8]> {
         self.value_of(&self.ops[index])
+    }
+
+    fn take_apply_prep(&self) -> Option<Box<ApplyPrep>> {
+        self.take_valid_prep()
     }
 }
 

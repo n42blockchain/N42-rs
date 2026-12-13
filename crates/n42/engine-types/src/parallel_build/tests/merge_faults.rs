@@ -450,3 +450,215 @@ fn a_shard_altered_after_the_freeze_is_caught_by_the_root() {
         }
     }
 }
+
+/// The W2 workload's hand-assembled ERC-20 runtime
+/// (`/data/n42-build/perf/W2/runtime.hex`, 221 bytes, Shanghai or later for
+/// `PUSH0`): `balances` a mapping at slot 0, `transfer(address,uint256)`
+/// (`0xa9059cbb`) debits the caller's slot, then credits the recipient's.
+const W2_RUNTIME: &str = "346100325760043610610032575f3560e01c8063a9059cbb1461003657806370a08231146100ad576318160ddd146100d3575b5f5ffd5b5060443610610032576004358060a01c61003257602435335f525f60205260405f208054808311610032578290039055815f5260405f2080548201808311610032579055805f5281337fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60205fa360015f5260205ff35b5060243610610032576004358060a01c610032575f525f60205260405f20545f5260205ff35b6002545f5260205ff3";
+
+/// The W2 token 0's address.
+fn token() -> Address {
+    let mut bytes = [0x42u8; 20];
+    bytes[18] = 0;
+    bytes[19] = 0;
+    Address::from(bytes)
+}
+
+/// The two ERC-20 senders (funded with ether by [`parent`]), the plain
+/// transfer's sender, and the recipient both senders credit.
+const TOKEN_A: u64 = 30;
+const TOKEN_B: u64 = 31;
+const PLAIN_SENDER: u64 = 32;
+const TOKEN_RECIPIENT: u64 = 33;
+/// Each ERC-20 sender's token balance in the parent.
+const TOKEN_FUND: u64 = 1_000_000;
+
+/// A holder's balance slot: `keccak256(pad32(holder) ++ pad32(0))`.
+fn balance_slot(holder: Address) -> U256 {
+    let mut preimage = [0u8; 64];
+    preimage[12..32].copy_from_slice(holder.as_slice());
+    U256::from_be_bytes(alloy_primitives::keccak256(preimage).0)
+}
+
+/// [`parent`] with the token deployed and senders A and B each holding
+/// [`TOKEN_FUND`] of it.
+fn token_parent() -> CacheDB<EmptyDB> {
+    let mut db = parent();
+    let code = alloy_primitives::hex::decode(W2_RUNTIME).expect("the runtime's hex");
+    let code = evm2::bytecode::Bytecode::new_raw(alloy_primitives::Bytes::from(code));
+    db.insert_account_info(&token(), AccountInfo { nonce: 1, ..AccountInfo::default().with_code(code) });
+    for sender in [TOKEN_A, TOKEN_B] {
+        db.insert_account_storage(&token(), &balance_slot(addr(sender)), &U256::from(TOKEN_FUND));
+    }
+    db
+}
+
+/// `from`'s `transfer(recipient, value)` on the token, at the W2 gas limit.
+fn erc20(from: u64, nonce: u64, recipient: Address, value: u64) -> Recovered<N42TxEnvelope> {
+    let mut input = vec![0xa9, 0x05, 0x9c, 0xbb];
+    input.extend_from_slice(B256::left_padding_from(recipient.as_slice()).as_slice());
+    input.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
+    tx(from, nonce, token(), 0, 60_000, alloy_primitives::Bytes::from(input))
+}
+
+/// The block: a plain transfer, then A's and B's ERC-20 transfers, both
+/// crediting the same recipient (one token, one recipient slot).
+fn erc20_block() -> Vec<Recovered<N42TxEnvelope>> {
+    vec![
+        transfer(PLAIN_SENDER, 0, addr(2), 100),
+        erc20(TOKEN_A, 0, addr(TOKEN_RECIPIENT), 7),
+        erc20(TOKEN_B, 0, addr(TOKEN_RECIPIENT), 11),
+    ]
+}
+
+/// (a) Selection: an ERC-20 transfer carries calldata, so the follower's
+/// import key refuses it (a plain transfer has one). The leader's
+/// `transfer_key` / `plain_transfer_key` (payload.rs) apply the same
+/// `input().is_empty()` test on a pool transaction; they are private to
+/// `payload`, out of reach here.
+#[test]
+fn an_erc20_transfer_is_not_a_batch_candidate() {
+    let code = alloy_primitives::hex::decode(W2_RUNTIME).expect("the runtime's hex");
+    assert_eq!(code.len(), 221, "the W2 runtime's size");
+    assert_eq!(
+        alloy_primitives::keccak256(&code),
+        "0xa9c228dafeb76d30b60402d750edc29af0b18801b0b86304ea5faa25c333ceaf".parse::<B256>().expect("hash"),
+        "the W2 runtime's code hash"
+    );
+    for t in [erc20(TOKEN_A, 0, addr(TOKEN_RECIPIENT), 7), erc20(TOKEN_B, 0, addr(TOKEN_RECIPIENT), 11)] {
+        assert_eq!(import_key(t.inner(), t.signer()), None, "an ERC-20 call is not an import candidate");
+    }
+    let plain = transfer(PLAIN_SENDER, 0, addr(2), 100);
+    assert_eq!(import_key(plain.inner(), plain.signer()), Some((addr(PLAIN_SENDER), addr(2))));
+}
+
+/// The builder on [`erc20_block`], the ERC-20 transfers forced into the
+/// batches as if they were transfer keys, on a block that did not seal at
+/// the step's end (the serial loop runs after it): the batches, with
+/// `shards` (`Some(index)`) each batch's bundle in the output shards, frozen
+/// and merged back with the beneficiary's bundles into one merge, as
+/// payload.rs does for such a block; the run's receipts and merge through
+/// [`commit_run`] with every merged account cached; the skipped
+/// candidates through the stock executor in order; the block's end. Hands
+/// back the run's skipped set, every bundle a batch produced, and the
+/// block's output.
+fn erc20_builder(shards: Option<bool>) -> (Vec<usize>, Vec<BundleState>, Output) {
+    use alloy_consensus::Typed2718 as _;
+    let txs = erc20_block();
+    let keys: Vec<(Address, Address)> =
+        txs.iter().map(|t| (t.signer(), alloy_consensus::Transaction::to(t.inner()).expect("a call"))).collect();
+    assert_eq!(keys[1].1, token());
+    assert_eq!(keys[2].1, token());
+    let beneficiary = addr(BENEFICIARY);
+    let c = config();
+    let convert = |i: usize| txs[i].clone().map(evm2::ethereum::TxEnvelope::from);
+    let output = shards.map(|index| OutputShards::with_index_live(beneficiary, keys.len(), 4, index, false));
+    let sunk = std::sync::Mutex::new(Vec::new());
+    let sink = |bundle: BundleState| {
+        sunk.lock().expect("the sink").push(bundle.clone());
+        if let Some(output) = &output {
+            output.add(bundle);
+        }
+    };
+    let run = execute_batches_into(
+        &c,
+        &env(),
+        &keys,
+        None,
+        &convert,
+        &|| Some(token_parent()),
+        None,
+        beneficiary,
+        Dispatch::LargestFirst(4),
+        shards.is_some().then_some(&sink as &(dyn Fn(BundleState) + Sync)),
+        &[],
+        None,
+        None,
+    )
+    .expect("the batches run");
+    assert_eq!(run.batches, 3, "one batch per sender");
+    assert!(run.groups.iter().all(|g| g.len() == 1), "A and B in different batches: {:?}", run.groups);
+    assert_eq!(run.executed.iter().map(|e| e.index).collect::<Vec<_>>(), vec![0]);
+    let mut merged = run.merged;
+    let mut bundles = sunk.into_inner().expect("the sink");
+    if let Some(output) = output {
+        let frozen = output.freeze();
+        let mut whole = vec![frozen.merged(&BundleState::default())];
+        whole.extend(run.split.iter().cloned());
+        merged = merge_batches(whole).expect("the shards merged back");
+        bundles.extend(run.split);
+    }
+    let w = withdrawals();
+    let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(token_parent(), env()), ctx(&w));
+    let results = run.executed.into_iter().map(|e| {
+        let tx_type = n42_tx_types::N42TxType::try_from(txs[e.index].ty()).expect("a type");
+        (e.result, tx_type)
+    });
+    commit_run(&mut ex, results, merged, CacheScope::All).expect("the cache half");
+    for &i in &run.skipped {
+        ex.execute_transaction(txs[i].clone()).expect("the skipped transaction executes serially");
+    }
+    (run.skipped, bundles, ex.finish().expect("the block finishes with the fold"))
+}
+
+/// (b) Forced path: two ERC-20 transfers, A and B in batches of their own,
+/// both crediting one recipient slot of one token. Each uses more than the
+/// intrinsic gas, so each is skipped before its batch commits it: no batch
+/// bundle holds the token, a skipped sender or any storage. The builder's
+/// way on (graft, and the output shards merged back, v4 and index mode)
+/// equals the plain serial execution of the block: receipts, gas, bundle,
+/// QMDB root, the token's slots (recipient 7 + 11, senders debited) and
+/// the nonces. A block sealed at the step's end runs no serial loop: its
+/// skipped candidates go back to the pool, so the block holds neither.
+#[test]
+fn erc20_credits_to_one_recipient_from_two_batches_equal_serial() {
+    let serial = plain(&erc20_block(), token_parent);
+    let root = bundle_root(&serial.state).expect("the serial root");
+    for shards in [None, Some(false), Some(true)] {
+        let what = format!("shards {shards:?}");
+        let (skipped, bundles, ours) = erc20_builder(shards);
+        assert_eq!(skipped, vec![1, 2], "{what}: both ERC-20 calls skipped to the serial loop");
+        if shards.is_some() {
+            assert_eq!(bundles.len(), 6, "{what}: three sunk bundles and three beneficiary splits");
+        }
+        for bundle in &bundles {
+            assert!(!bundle.state.contains_key(&token()), "{what}: a batch holds the token");
+            assert!(bundle.state.values().all(|a| a.storage.is_empty()), "{what}: a batch holds storage");
+            for sender in [TOKEN_A, TOKEN_B] {
+                assert!(!bundle.state.contains_key(&addr(sender)), "{what}: skipped sender {sender} in a batch");
+            }
+        }
+        assert_eq!(ours.result.receipts, serial.result.receipts, "{what}: receipts");
+        assert_eq!(ours.result.gas_used, serial.result.gas_used, "{what}: gas used");
+        assert_eq!(ours.state.state, serial.state.state, "{what}: state");
+        assert_eq!(ours.state.contracts, serial.state.contracts, "{what}: contracts");
+        assert_eq!(bundle_root(&ours.state), Ok(root), "{what}: the QMDB root");
+    }
+    assert!(serial.result.receipts.iter().all(|r| r.success), "every transaction succeeds");
+    let t = serial.state.state.get(&token()).expect("the token changed");
+    assert_eq!(t.storage_slot(balance_slot(addr(TOKEN_RECIPIENT))), Some(U256::from(18u64)), "the recipient's slot: 7 + 11");
+    assert_eq!(t.storage_slot(balance_slot(addr(TOKEN_A))), Some(U256::from(TOKEN_FUND - 7)));
+    assert_eq!(t.storage_slot(balance_slot(addr(TOKEN_B))), Some(U256::from(TOKEN_FUND - 11)));
+    for sender in [TOKEN_A, TOKEN_B, PLAIN_SENDER] {
+        let nonce = serial.state.state.get(&addr(sender)).and_then(|a| a.info.as_ref()).map(|i| i.nonce);
+        assert_eq!(nonce, Some(1), "sender {sender}'s nonce");
+    }
+}
+
+/// (c) A batch state refuses a storage change outright: the ERC-20
+/// transfer's pending state committed straight into a [`BatchState`] is
+/// `Unsupported`, naming the token.
+#[test]
+fn a_batch_state_refuses_an_erc20_storage_change() {
+    let c = config();
+    let mut evm = c.evm_with_env(token_parent(), env());
+    let t = erc20(TOKEN_A, 0, addr(TOKEN_RECIPIENT), 7).map(evm2::ethereum::TxEnvelope::from);
+    let out = reth_evm::Evm::transact(&mut evm, &t).expect("the ERC-20 transfer executes");
+    let token_changes = out.pending_state.account_changes().find(|changes| changes.address == token()).expect("the token changed");
+    assert!(token_changes.storage.is_changed(), "the transfer wrote the token's storage");
+    let mut state = BatchState::with_capacity(4);
+    assert_eq!(state.commit(&out.pending_state), Err(crate::batch_state::Unsupported(token())));
+    let mut state = BatchState::with_capacity(4);
+    assert_eq!(state.commit_account(token_changes), Err(crate::batch_state::Unsupported(token())));
+}

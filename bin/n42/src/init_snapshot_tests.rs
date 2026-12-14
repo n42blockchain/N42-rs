@@ -379,6 +379,21 @@ fn write_snapshot_files_on(
     number: u64,
     parent_hash: B256,
 ) -> n42_header::N42Header {
+    write_snapshot_files_with(scratch, alice, bob, code, registry_root, number, parent_hash, &[(EMPTY, vec![0])])
+}
+
+/// [`write_snapshot_files_on`] with `extra` as the account leaves beside alice's and bob's.
+#[allow(clippy::too_many_arguments)]
+fn write_snapshot_files_with(
+    scratch: &Scratch,
+    alice: Address,
+    bob: Address,
+    code: &[u8],
+    registry_root: Option<B256>,
+    number: u64,
+    parent_hash: B256,
+    extra: &[(Address, Vec<u8>)],
+) -> n42_header::N42Header {
     use n42_twig_core::qmdb_compat::{
         encode_gov5_account_value, gov5_account_key, gov5_storage_key, QmdbCompatTree, QmdbPortableSnapshot,
         QmdbSlotEntry, QmdbSlotSnapshot,
@@ -393,7 +408,9 @@ fn write_snapshot_files_on(
         let key = gov5_storage_key(&bob.0 .0, &B256::with_last_byte(slot).0);
         tree.set(key, B256::with_last_byte(value).to_vec()).unwrap();
     }
-    tree.set(gov5_account_key(&EMPTY.0 .0), vec![0]).unwrap();
+    for (address, leaf) in extra {
+        tree.set(gov5_account_key(&address.0 .0), leaf.clone()).unwrap();
+    }
     let header = n42_header::N42Header {
         inner: Header {
             number,
@@ -1188,15 +1205,22 @@ fn an_empty_account_with_a_row_is_deleted_by_a_zero_value_touch() {
 
 /// A bundle manifest's counts must be what `init` counted: `accounts`,
 /// `storage_slots` and `qmdb_live_leaves` always (absent is refused, as every
-/// bundle carries them); the empty-account counts only under
+/// bundle carries them); gov5's empty-account counters only under
 /// `empty_counts_complete: true`, which then requires all three of them.
 #[test]
 fn the_manifests_counts_must_be_inits() {
-    let counts = InitCounts { accounts: 13, storage_slots: 13, qmdb_live_leaves: 26, retained_empty: 2 };
+    let counts = InitCounts {
+        accounts: 13,
+        storage_slots: 13,
+        qmdb_live_leaves: 26,
+        empty_accounts: 3,
+        empty_accounts_with_storage: 1,
+        retained_empty: 0,
+    };
     let manifest = |pairs: &[(&str, serde_json::Value)]| -> ManifestCounts {
         pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect()
     };
-    // gov5's vector (cp1_next_block_vector_v2.json): no empty counts.
+    // gov5's vector (cp1_next_block_vector_v2.json): no empty counters.
     let current = manifest(&[
         ("accounts", 13.into()),
         ("storage_slots", 13.into()),
@@ -1204,7 +1228,7 @@ fn the_manifests_counts_must_be_inits() {
         ("qmdb_next_slot", 42.into()),
         ("root_label", "post_state_root is ...".into()),
     ]);
-    check_manifest_counts(&current, counts).expect("no empty counts: not counted, accepted");
+    check_manifest_counts(&current, counts).expect("no empty counters: not counted, accepted");
     let mut flag_false = current.clone();
     flag_false.insert("empty_counts_complete".to_owned(), false.into());
     check_manifest_counts(&flag_false, counts).expect("flag false is flag absent");
@@ -1223,21 +1247,90 @@ fn the_manifests_counts_must_be_inits() {
 
     let mut complete = current;
     complete.insert("empty_counts_complete".to_owned(), true.into());
-    complete.insert("empty_accounts".to_owned(), 5.into());
-    complete.insert("empty_accounts_with_storage".to_owned(), 3.into());
-    complete.insert("retained_empty".to_owned(), 2.into());
+    complete.insert("empty_accounts".to_owned(), 3.into());
+    complete.insert("empty_accounts_with_storage".to_owned(), 1.into());
+    complete.insert("retained_empty".to_owned(), 0.into());
     check_manifest_counts(&complete, counts).expect("complete and equal");
-    let mut off = complete.clone();
-    off.insert("retained_empty".to_owned(), 1.into());
-    let err = check_manifest_counts(&off, counts).unwrap_err();
-    assert!(err.to_string().contains("retained_empty is 1, init counted 2"), "{err}");
-    for key in ["empty_accounts", "empty_accounts_with_storage", "retained_empty"] {
-        let mut missing = complete.clone();
-        missing.remove(key);
-        let err = check_manifest_counts(&missing, counts).unwrap_err();
-        assert!(err.to_string().contains(&format!("empty_counts_complete without {key:?}")), "{key}: {err}");
+    for (key, wrong) in [("empty_accounts", 2u64), ("empty_accounts_with_storage", 0), ("retained_empty", 1)] {
+        let mut off = complete.clone();
+        off.insert(key.to_owned(), wrong.into());
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("{key} is {wrong}, init counted")), "{key}: {err}");
+        off.remove(key);
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("no {key:?}; empty_counts_complete requires it")), "{key}: {err}");
     }
     let mut bad_flag = complete;
     bad_flag.insert("empty_counts_complete".to_owned(), "yes".into());
     assert!(check_manifest_counts(&bad_flag, counts).unwrap_err().to_string().contains("not a boolean"));
+}
+
+/// `export` writes a row for every `[0]` leaf it can name -- one the plain
+/// state carries and the Prague system caller, which reth's state drops --
+/// so `init` takes what `export` wrote; a leaf it cannot name fails the
+/// dump with `init`'s words.
+#[test]
+fn export_names_every_empty_leaf_and_init_takes_the_result() {
+    use n42_qmdb_reth::changes::PRAGUE_SYSTEM_CALLER;
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    FILE_MODE.set(Some(false));
+    let source = Scratch::new();
+    // The genesis allocation's account is in the node's state, so in its
+    // snapshot too.
+    let allocated = Address::with_last_byte(1);
+    let allocated_leaf = encode_gov5_account_value(0, &U256::from(0x64).to_be_bytes::<32>(), &alloy_primitives::KECCAK256_EMPTY.0);
+    let extra = [(allocated, allocated_leaf), (EMPTY, vec![0]), (PRAGUE_SYSTEM_CALLER, vec![0])];
+    let header = write_snapshot_files_with(&source, alice, bob, &code, None, 2, B256::ZERO, &extra);
+    let dump = format!(
+        "{}{}\n{}\n{}\n{}\n{}\n",
+        root_line(header.state_root),
+        serde_json::json!({ "address": allocated, "balance": "0x64" }),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY),
+        empty_line(PRAGUE_SYSTEM_CALLER)
+    );
+    fs::write(source.path("state.jsonl"), dump).unwrap();
+    run_init(&source).expect("the source datadir");
+    // The source node's state lacks the system caller, as reth's does.
+    {
+        let factory = open_factory!(source);
+        let provider_rw = factory.database_provider_rw().unwrap();
+        provider_rw.tx_ref().delete::<tables::HashedAccounts>(keccak256(PRAGUE_SYSTEM_CALLER), None).unwrap();
+        provider_rw.commit().unwrap();
+    }
+
+    let target = Scratch::new();
+    let args = ExportArgs::parse_from([
+        "export".to_owned(),
+        "--chain".to_owned(),
+        source.path("genesis.json").display().to_string(),
+        "--datadir".to_owned(),
+        source.path("datadir").display().to_string(),
+        "--out".to_owned(),
+        target.path("state.jsonl").display().to_string(),
+        "--qmdb-out".to_owned(),
+        target.path("snapshot.bin").display().to_string(),
+    ]);
+    export(args, reth_tasks::Runtime::test()).expect("export");
+    let written = fs::read_to_string(target.path("state.jsonl")).unwrap();
+    for address in [EMPTY, PRAGUE_SYSTEM_CALLER] {
+        assert!(written.to_lowercase().contains(&format!("{address:x}")), "a row for {address}: {written}");
+    }
+    fs::rename(target.path("state.jsonl.header.rlp"), target.path("header.rlp")).unwrap();
+    run_init(&target).expect("init takes what export wrote");
+    let factory = open_factory!(target);
+    let row = factory.provider().unwrap().tx_ref().get::<tables::HashedAccounts>(keccak256(PRAGUE_SYSTEM_CALLER)).unwrap();
+    assert_eq!(row, Some(Account::default()), "the system caller's plain row");
+
+    // A `[0]` leaf no candidate address names fails the dump.
+    let factory = open_factory!(source);
+    let provider = factory.provider().unwrap();
+    let chain = init_args(&source, Some("qmdb")).env.chain;
+    let unnamed = std::collections::HashSet::from([gov5_account_key(&EMPTY.0 .0), [0x77; 32]]);
+    let err = write_state_dump(&provider, &factory.latest().unwrap(), &chain.genesis, 2, header.state_root, &unnamed, &source.path("x.jsonl"))
+        .unwrap_err();
+    assert!(err.to_string().contains(&format!("the snapshot holds 1 {UNROWED}")), "{err}");
+    FILE_MODE.set(None);
 }

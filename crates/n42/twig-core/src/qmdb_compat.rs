@@ -385,6 +385,18 @@ pub fn verify_portable_stream<R: Read>(
     expected_chain_id: u64,
     expected_genesis_hash: &Hash,
 ) -> Result<QmdbPortableVerification, QmdbPortableError> {
+    verify_portable_stream_with(reader, expected_chain_id, expected_genesis_hash, |_, _| {})
+}
+
+/// [`verify_portable_stream`], handing every live slot's key and value to
+/// `on_live` as it is read (before the stream is authenticated: a caller
+/// uses what it collected only once this returns `Ok`).
+pub fn verify_portable_stream_with<R: Read>(
+    reader: R,
+    expected_chain_id: u64,
+    expected_genesis_hash: &Hash,
+    mut on_live: impl FnMut(&Hash, &[u8]),
+) -> Result<QmdbPortableVerification, QmdbPortableError> {
     let mut reader = PortableHashingReader::new(reader);
     let format = PortableFormat::of_magic(&reader.array::<8>()?).ok_or(QmdbPortableError::UnsupportedVersion)?;
     let chain_id = u64::from_le_bytes(reader.array()?);
@@ -446,6 +458,9 @@ pub fn verify_portable_stream<R: Read>(
                     });
                 }
                 reader.fill_vec(&mut value, value_len)?;
+                if kind == PORTABLE_KIND_LIVE {
+                    on_live(&key, &value);
+                }
                 (hash_leaf(&key, &value), kind == PORTABLE_KIND_LIVE)
             }
             (PortableFormat::V2, PORTABLE_KIND_TOMBSTONE) => {

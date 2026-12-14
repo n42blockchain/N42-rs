@@ -31,7 +31,7 @@ use n42_engine_types::N42Node;
 use n42_qmdb_reth::{state_scheme, N42ChainSpecParser, QmdbNodeState, StateScheme};
 use n42_twig_core::qmdb_compat::{
     encode_gov5_account_value, gov5_account_key, gov5_storage_key, import_portable_stream, remove_entry_files,
-    PortableFormat, QmdbCompatTree, QmdbPortableTree, verify_portable_stream,
+    PortableFormat, QmdbCompatTree, QmdbPortableTree, verify_portable_stream, verify_portable_stream_with,
 };
 use reth_chainspec::EthChainSpec;
 use reth_cli_commands::{
@@ -406,7 +406,7 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         if let Some(manifest) = &manifest_counts {
             check_manifest_counts(
                 manifest,
-                InitCounts { accounts, storage_slots: slots, qmdb_live_leaves: live, retained_empty: empty.retained },
+                InitCounts::new(accounts, slots, live, empty),
             )?;
         }
         // The forest, from the portable snapshot, checked against the header.
@@ -557,7 +557,7 @@ where
     if let Some(manifest) = manifest_counts {
         check_manifest_counts(
             manifest,
-            InitCounts { accounts, storage_slots: slots, qmdb_live_leaves: tree.len() as u64, retained_empty: empty.retained },
+            InitCounts::new(accounts, slots, tree.len() as u64, empty),
         )?;
     }
     qmdb.initialize_from_imported_tree(tree, head, root)?;
@@ -674,15 +674,36 @@ fn bundle_anchor(
 /// A bundle manifest's descriptive fields (`Manifest::extra`).
 type ManifestCounts = std::collections::BTreeMap<String, serde_json::Value>;
 
-/// What `init` counted: the dump's rows and slots, the snapshot's live
-/// leaves and its empty-account leaves, under the manifest's names for them
-/// (gov5's exporter and `anchor` write the first three on every bundle).
+/// What `init` counted, under the manifest's names for it (gov5's
+/// exporter and `anchor` write the first three on every bundle; gov5
+/// `docs/REPLAY_V2_PROFILE1.md` "Empty-account counters in bundle.json").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InitCounts {
+    /// Dump rows written.
     accounts: u64,
+    /// Storage slots written.
     storage_slots: u64,
+    /// The snapshot's live leaves.
     qmdb_live_leaves: u64,
+    /// Rows that are empty accounts (leaf `[0]`).
+    empty_accounts: u64,
+    /// Those of them with storage.
+    empty_accounts_with_storage: u64,
+    /// Live empty-account leaves without a row (0 once init got this far).
     retained_empty: u64,
+}
+
+impl InitCounts {
+    const fn new(accounts: u64, storage_slots: u64, qmdb_live_leaves: u64, empty: EmptyLeaves) -> Self {
+        Self {
+            accounts,
+            storage_slots,
+            qmdb_live_leaves,
+            empty_accounts: empty.rows,
+            empty_accounts_with_storage: empty.rows_with_storage,
+            retained_empty: empty.retained - empty.rows,
+        }
+    }
 }
 
 /// A count of a bundle manifest, `None` when absent; one that is present
@@ -697,22 +718,22 @@ fn manifest_count(manifest: &ManifestCounts, key: &str) -> eyre::Result<Option<u
 /// Compares `counts` with a bundle manifest's. `accounts`, `storage_slots`
 /// and `qmdb_live_leaves` must be present and equal. When the manifest says
 /// `empty_counts_complete: true` it must also carry `empty_accounts`,
-/// `empty_accounts_with_storage` and `retained_empty`, and `retained_empty`
-/// must be `init`'s; without the flag (or with it false) the exporter did not
-/// count them, and that is said.
+/// `empty_accounts_with_storage` and `retained_empty`, each equal to
+/// `init`'s; without the flag (or with it false) the exporter did not count
+/// them, and that is said.
 fn check_manifest_counts(manifest: &ManifestCounts, counts: InitCounts) -> eyre::Result<()> {
-    for (key, ours) in [
-        ("accounts", counts.accounts),
-        ("storage_slots", counts.storage_slots),
-        ("qmdb_live_leaves", counts.qmdb_live_leaves),
-    ] {
+    let compare = |key: &str, ours: u64, required: &str| -> eyre::Result<()> {
         let Some(theirs) = manifest_count(manifest, key)? else {
-            bail!("bundle manifest: no {key:?}; every bundle carries it");
+            bail!("bundle manifest: no {key:?}; {required}");
         };
         if theirs != ours {
             bail!("bundle manifest: {key} is {theirs}, init counted {ours}");
         }
-    }
+        Ok(())
+    };
+    compare("accounts", counts.accounts, "every bundle carries it")?;
+    compare("storage_slots", counts.storage_slots, "every bundle carries it")?;
+    compare("qmdb_live_leaves", counts.qmdb_live_leaves, "every bundle carries it")?;
     let complete = match manifest.get("empty_counts_complete") {
         None => false,
         Some(value) => value
@@ -723,23 +744,14 @@ fn check_manifest_counts(manifest: &ManifestCounts, counts: InitCounts) -> eyre:
         println!("retained empty accounts: not counted by the exporter");
         return Ok(());
     }
-    let mut retained = None;
-    for key in ["empty_accounts", "empty_accounts_with_storage", "retained_empty"] {
-        let Some(count) = manifest_count(manifest, key)? else {
-            bail!("bundle manifest: empty_counts_complete without {key:?}");
-        };
-        if key == "retained_empty" {
-            retained = Some(count);
-        }
-    }
-    if retained != Some(counts.retained_empty) {
-        bail!(
-            "bundle manifest: retained_empty is {}, init counted {}",
-            retained.unwrap_or_default(),
-            counts.retained_empty
-        );
-    }
-    println!("bundle manifest: counts match, retained_empty {}", counts.retained_empty);
+    let required = "empty_counts_complete requires it";
+    compare("empty_accounts", counts.empty_accounts, required)?;
+    compare("empty_accounts_with_storage", counts.empty_accounts_with_storage, required)?;
+    compare("retained_empty", counts.retained_empty, required)?;
+    println!(
+        "bundle manifest: counts match ({} empty accounts, {} with storage, {} retained)",
+        counts.empty_accounts, counts.empty_accounts_with_storage, counts.retained_empty
+    );
     Ok(())
 }
 
@@ -991,10 +1003,20 @@ struct DumpCheck<'a> {
     matched: u64,
     /// Rows that were empty accounts (leaf value `[0]`).
     empty_rows: u64,
+    /// Those of them with storage.
+    empty_rows_with_storage: u64,
 }
 
 /// gov5's leaf for an account with no nonce, balance or code.
 const EMPTY_ACCOUNT_LEAF: [u8; 1] = [0];
+
+/// Why a snapshot with `unrowed` empty-account leaves no dump row names is
+/// refused, by `init` and, before it writes one, by `export`.
+fn unrowed_empty_leaves(unrowed: u64) -> String {
+    format!(
+        "the snapshot holds {unrowed} empty-account leaves that the plain state does not carry; clients may compute different roots when one is touched — do not start; call the coordinator"
+    )
+}
 
 /// The empty-account leaves of a snapshot an init accepted: every one has a
 /// dump row (so a plain-state row), none is left without.
@@ -1004,6 +1026,8 @@ struct EmptyLeaves {
     retained: u64,
     /// Dump rows that were empty accounts.
     rows: u64,
+    /// Those of them with storage.
+    rows_with_storage: u64,
 }
 
 impl EmptyLeaves {
@@ -1019,7 +1043,7 @@ impl EmptyLeaves {
 
 impl<'a> DumpCheck<'a> {
     const fn new(tree: &'a QmdbCompatTree, retained_empty: u64) -> Self {
-        Self { tree, retained_empty, last: None, matched: 0, empty_rows: 0 }
+        Self { tree, retained_empty, last: None, matched: 0, empty_rows: 0, empty_rows_with_storage: 0 }
     }
 
     fn row(&mut self, address: &Address, account: &GenesisAccount) -> eyre::Result<()> {
@@ -1039,6 +1063,7 @@ impl<'a> DumpCheck<'a> {
         self.matched += 1;
         if leaf == EMPTY_ACCOUNT_LEAF {
             self.empty_rows += 1;
+            self.empty_rows_with_storage += u64::from(account.storage.as_ref().is_some_and(|s| !s.is_empty()));
         }
         for (slot, value) in account.storage.iter().flatten() {
             // A zero slot has no leaf, so it matched nothing, yet it was
@@ -1071,11 +1096,9 @@ impl<'a> DumpCheck<'a> {
         }
         let unrowed = retained_empty - self.empty_rows;
         if unrowed > 0 {
-            bail!(
-                "the snapshot holds {unrowed} empty-account leaves that the plain state does not carry; clients may compute different roots when one is touched — do not start; call the coordinator"
-            );
+            bail!("{}", unrowed_empty_leaves(unrowed));
         }
-        Ok(EmptyLeaves { retained: retained_empty, rows: self.empty_rows })
+        Ok(EmptyLeaves { retained: retained_empty, rows: self.empty_rows, rows_with_storage: self.empty_rows_with_storage })
     }
 }
 
@@ -1243,8 +1266,13 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     // The forest's persisted head must be the database's: the snapshot and
     // the state rows describe one block. A running node's forest settles
     // ahead of its database; export from a stopped one.
-    let verified = verify_portable_stream(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0)
-        .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    let mut empty_leaves = std::collections::HashSet::new();
+    let verified = verify_portable_stream_with(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0, |key, value| {
+        if value == EMPTY_ACCOUNT_LEAF {
+            empty_leaves.insert(*key);
+        }
+    })
+    .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
     if (verified.block_number, B256::from(verified.block_hash)) != (number, hash) {
         bail!(
             "the QMDB forest is at block {} {}, the database at {number} {hash}: export from a stopped node",
@@ -1254,8 +1282,19 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     }
     let root = B256::from(verified.root);
     fs::write(&qmdb_out, &portable)?;
-    let (accounts, slots) = write_state_dump(&provider, &provider_factory.latest()?, &chain.genesis, number, root, &out)?;
+    let dump = write_state_dump(&provider, &provider_factory.latest()?, &chain.genesis, number, root, &empty_leaves, &out);
+    let (accounts, slots, empty_rows) = match dump {
+        Ok(counts) => counts,
+        Err(err) => {
+            // Nothing `init` would refuse is left behind.
+            for path in [&out, &qmdb_out, &header_path] {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+    };
     println!("state: {accounts} accounts, {slots} slots at block {number} (root {root}) -> {}", out.display());
+    println!("empty-account leaves: {}, every one a dump row ({empty_rows} empty-account rows)", empty_leaves.len());
     if let Some(dir) = &args.bundle {
         // Block P in gov5's form, which gov5's importer stores as its head.
         let block = reth_provider::BlockReader::block_by_number(&provider, number)?
@@ -1317,13 +1356,25 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     fs::write(dir.join(bundle::COMMIT_QC), bundle::encode_commit_qc_payload(&qc, &descending)?)?;
 
     let portable = fs::read(dir.join(bundle::QMDB))?;
-    let verified = verify_portable_stream(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0)
-        .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
-    let (mut accounts, mut slots) = (0u64, 0u64);
+    let mut empty_leaves = 0_u64;
+    let verified = verify_portable_stream_with(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0, |_, value| {
+        empty_leaves += u64::from(value == EMPTY_ACCOUNT_LEAF);
+    })
+    .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    let (mut accounts, mut slots, mut empty_accounts, mut empty_with_storage) = (0u64, 0u64, 0u64, 0u64);
     for line in BufReader::new(fs::File::open(dir.join(bundle::STATE))?).lines().skip(1) {
         let row: DumpLine = serde_json::from_str(&line?)?;
         accounts += 1;
-        slots += row.account.storage.map_or(0, |s| s.len() as u64);
+        let account_slots = row.account.storage.map_or(0, |s| s.len() as u64);
+        slots += account_slots;
+        // gov5's definition: nonce 0, balance 0, empty code (leaf `[0]`).
+        if row.account.nonce.unwrap_or_default() == 0
+            && row.account.balance.is_zero()
+            && row.account.code.as_ref().is_none_or(|code| code.is_empty())
+        {
+            empty_accounts += 1;
+            empty_with_storage += u64::from(account_slots > 0);
+        }
     }
     let mut files_sha256 = std::collections::BTreeMap::new();
     for name in [bundle::STATE, bundle::HEADER, bundle::QMDB, bundle::NEXT_HEADER, bundle::COMMIT_QC, bundle::BLOCK] {
@@ -1338,6 +1389,12 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     extra.insert("storage_slots".to_owned(), serde_json::json!(slots));
     extra.insert("qmdb_live_leaves".to_owned(), serde_json::json!(verified.live_count));
     extra.insert("qmdb_next_slot".to_owned(), serde_json::json!(verified.next_slot));
+    // gov5's empty-account counters (written together with the flag); a
+    // dump from `export` has a row for every `[0]` leaf, so retained is 0.
+    extra.insert("empty_counts_complete".to_owned(), serde_json::json!(true));
+    extra.insert("empty_accounts".to_owned(), serde_json::json!(empty_accounts));
+    extra.insert("empty_accounts_with_storage".to_owned(), serde_json::json!(empty_with_storage));
+    extra.insert("retained_empty".to_owned(), serde_json::json!(empty_leaves.saturating_sub(empty_accounts)));
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.to_owned(),
         chain_id: chain.chain().id(),
@@ -1405,15 +1462,20 @@ struct DumpRow<'a> {
 /// address and plain slot key ever written (a snapshot-initialised node has
 /// one changeset entry per account and slot at its snapshot block); the
 /// values from the state at `block`. `init` proves each row against the
-/// portable snapshot and refuses a dump that misses a live key.
+/// portable snapshot and refuses a dump that misses a live key. Every
+/// `[0]` leaf of `empty_leaves` whose address a candidate's Blake3 key
+/// matches (the Prague system caller included) gets an empty row; one left
+/// unnamed refuses the dump, with `init`'s words. Returns the rows, the
+/// slots and the empty-account rows.
 fn write_state_dump<P>(
     provider: &P,
     state: &dyn reth_provider::StateProvider,
     genesis: &alloy_genesis::Genesis,
     block: u64,
     root: B256,
+    empty_leaves: &std::collections::HashSet<[u8; 32]>,
     out: &std::path::Path,
-) -> eyre::Result<(u64, u64)>
+) -> eyre::Result<(u64, u64, u64)>
 where
     P: reth_provider::ChangeSetReader + reth_provider::StorageChangeSetReader,
 {
@@ -1431,11 +1493,23 @@ where
             keys.entry(key.address()).or_default().insert(entry.key);
         }
     }
+    // The Prague system caller's leaf is QMDB's alone (gov5 writes it on
+    // every Prague block; reth's state drops the caller), so no changeset
+    // names it: it is a candidate, and a row only if its key is a `[0]` leaf.
+    keys.entry(n42_qmdb_reth::changes::PRAGUE_SYSTEM_CALLER).or_default();
     let mut file = std::io::BufWriter::new(fs::File::create(out).wrap_err("state file")?);
     writeln!(file, "{}", serde_json::json!({ "root": root }))?;
-    let (mut accounts, mut slots) = (0u64, 0u64);
+    let (mut accounts, mut slots, mut empty_rows) = (0u64, 0u64, 0u64);
     for (address, slot_keys) in keys {
-        let Some(account) = state.basic_account(&address)? else { continue };
+        // An empty account whose `[0]` leaf QMDB keeps gets a row even when
+        // the plain state dropped it (EIP-161) or never had it: `init`
+        // refuses a leaf without one.
+        let empty_leaf = empty_leaves.contains(&gov5_account_key(&address.0 .0));
+        let account = match state.basic_account(&address)? {
+            Some(account) => account,
+            None if empty_leaf => Account::default(),
+            None => continue,
+        };
         let code = match account.bytecode_hash {
             Some(hash) if hash != alloy_primitives::KECCAK256_EMPTY => Some(
                 state
@@ -1451,14 +1525,25 @@ where
                 storage.insert(slot, B256::from(value.to_be_bytes::<32>()));
             }
         }
-        let Some(account) = dump_account(account.nonce, account.balance, code, storage) else { continue };
+        let is_empty = account.nonce == 0 && account.balance.is_zero() && code.is_none();
+        let account = match dump_account(account.nonce, account.balance, code, storage) {
+            Some(account) => account,
+            None if empty_leaf => GenesisAccount { nonce: Some(0), ..Default::default() },
+            None => continue,
+        };
+        empty_rows += u64::from(is_empty && empty_leaf);
         slots += account.storage.as_ref().map_or(0, |s| s.len() as u64);
         serde_json::to_writer(&mut file, &DumpRow { address, account: &account })?;
         writeln!(file)?;
         accounts += 1;
     }
     file.flush()?;
-    Ok((accounts, slots))
+    // A `[0]` leaf no row names: `init` would refuse the bundle.
+    let unnamed = (empty_leaves.len() as u64).saturating_sub(empty_rows);
+    if unnamed > 0 {
+        bail!("{}; export cannot name them", unrowed_empty_leaves(unnamed));
+    }
+    Ok((accounts, slots, empty_rows))
 }
 
 #[cfg(test)]

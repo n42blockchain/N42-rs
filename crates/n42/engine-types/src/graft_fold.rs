@@ -99,9 +99,15 @@ pub fn refused_count() -> u64 {
 }
 
 fn refuse<T>(err: FoldRefused) -> Result<T, FoldRefused> {
+    note_refused(err);
+    Err(err)
+}
+
+/// One refusal counted and logged: [`refuse`]'s record, for a fold that
+/// refuses outside this module (the output shards' freeze).
+pub(crate) fn note_refused(err: FoldRefused) {
     REFUSED.fetch_add(1, Ordering::Relaxed);
     tracing::warn!(target: "n42::graft", reason = %err, "parallel graft refused, the block goes to the serial path");
-    Err(err)
 }
 
 /// One account across the batches.
@@ -124,7 +130,9 @@ pub struct MergedBatches {
     accounts: AddressMap<Merged>,
 }
 
-fn debits(original: Option<&AccountInfo>, info: &AccountInfo) -> bool {
+/// Whether `info` debits the account against `original`: its balance down
+/// or its nonce moved.
+pub(crate) fn debits(original: Option<&AccountInfo>, info: &AccountInfo) -> bool {
     let (balance, nonce) = original.map_or((U256::ZERO, 0), |o| (o.balance, o.nonce));
     info.balance < balance || info.nonce != nonce
 }

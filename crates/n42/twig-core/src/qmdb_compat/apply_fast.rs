@@ -860,6 +860,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The delta parts a fast apply leaves describe that apply only: a
+    /// `set`, a `delete`, an undo or a new recording between the apply and
+    /// `take_fast_delta_parts` drops them.
+    #[test]
+    fn delta_parts_do_not_outlive_their_apply() {
+        let dir = std::env::temp_dir().join(format!("n42-twig-apply-fast-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tree = file_tree(&dir, "tree.log");
+        let mut rng = Rng(23);
+        set_parallel_apply_on_this_thread(Some(true));
+        set_apply_fast_on_this_thread(Some(true));
+        tree.apply_ops_recorded_phased(&block(&mut rng, 5_000, 20_000, 0, &[])).unwrap();
+        type Mutate = fn(&mut QmdbCompatTree, &BlockUndo);
+        let mutations: [(&str, Mutate); 4] = [
+            ("set", |tree, _| tree.set(key_of(9_000_001), vec![1]).unwrap()),
+            ("delete", |tree, _| assert!(tree.delete(&key_of(3)) || tree.delete(&key_of(4)))),
+            ("apply_undo", |tree, undo| tree.apply_undo(undo).unwrap()),
+            ("start_undo_recording", |tree, _| {
+                tree.start_undo_recording();
+                tree.stop_undo_recording();
+            }),
+        ];
+        for (what, mutate) in mutations {
+            let (_, undo, phases) = tree.apply_ops_recorded_phased(&block(&mut rng, 3_000, 20_000, 7, &[])).unwrap();
+            assert!(phases.apply_fast, "{what}: the block took the fast path");
+            mutate(&mut tree, &undo);
+            assert_eq!(tree.take_fast_delta_parts(&undo), (None, None), "{what}: the parts were dropped");
+        }
+        // Untouched, they are handed out (once).
+        let (_, undo, phases) = tree.apply_ops_recorded_phased(&block(&mut rng, 3_000, 20_000, 7, &[])).unwrap();
+        assert!(phases.apply_fast);
+        assert!(tree.take_fast_delta_parts(&undo).0.is_some());
+        assert_eq!(tree.take_fast_delta_parts(&undo), (None, None), "taken once");
+        set_apply_fast_on_this_thread(None);
+        set_parallel_apply_on_this_thread(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A duplicate key is refused by the fast-path knob exactly as by the
     /// current apply (the current check runs), and a prep built for other
     /// operations is never used.

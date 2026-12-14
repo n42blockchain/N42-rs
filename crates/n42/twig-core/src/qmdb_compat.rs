@@ -2236,6 +2236,7 @@ impl QmdbCompatTree {
     /// record, and its twig as a relocated group that holds the hash, so the
     /// file tree reads the same leaves.
     pub fn set_entry_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.fast_parts = None;
         let mut file = crate::entry_store::FileEntries::create(path)?;
         file.reserve(self.entries.len());
         let mut hash_only_twigs = std::collections::BTreeSet::new();
@@ -2540,6 +2541,7 @@ impl QmdbCompatTree {
     /// and must not be used for another root.
     pub fn set(&mut self, key: Hash, value: Vec<u8>) -> Result<(), QmdbOperationError> {
         self.upper_stale();
+        self.fast_parts = None;
         if let Some(old_slot) = self.index.get(&key, |slot| self.entries.key(slot as usize)) {
             self.record_deactivation(old_slot);
             self.deactivate(old_slot);
@@ -2566,6 +2568,7 @@ impl QmdbCompatTree {
     /// Deactivate a key without erasing its frozen leaf.
     pub fn delete(&mut self, key: &Hash) -> bool {
         self.upper_stale();
+        self.fast_parts = None;
         let Some(slot) = self.index.remove(key, |slot| self.entries.key(slot as usize)) else {
             return false;
         };
@@ -2577,6 +2580,7 @@ impl QmdbCompatTree {
     /// Begins capturing an undo record for the operations that follow — one
     /// block's worth. A record already being captured is discarded.
     pub fn start_undo_recording(&mut self) {
+        self.fast_parts = None;
         self.recording = Some(BlockUndo {
             prev_next_slot: self.next_slot,
             entries: Vec::new(),
@@ -2660,6 +2664,9 @@ impl QmdbCompatTree {
     /// leaves the tree exactly as it was.
     pub fn apply_undo(&mut self, undo: &BlockUndo) -> Result<(), QmdbUndoError> {
         self.upper_stale();
+        // `N42_QMDB_APPLY_FAST`: the delta parts describe only the apply
+        // just made; any other change to the tree drops them.
+        self.fast_parts = None;
         if self.recording.is_some() {
             return Err(QmdbUndoError::RecordingActive);
         }
@@ -3897,6 +3904,8 @@ impl QmdbCompatTree {
         from: usize,
         max_scan: usize,
     ) -> Result<CompactReport, QmdbCompactError> {
+        // Moved records leave the delta parts' offsets behind.
+        self.fast_parts = None;
         let mut report = CompactReport::default();
         let Entries::File(file) = &mut self.entries else {
             return Ok(report);

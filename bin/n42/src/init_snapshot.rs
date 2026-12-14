@@ -392,25 +392,29 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
             return Err(err);
         }
     } else {
-        let portable = fs::read(&qmdb_path).wrap_err("portable snapshot")?;
-        let tree = authenticated_tree(&portable, &chain, (number, hash), root)?;
-        let mut check = DumpCheck::new(&tree, retained_empty_accounts(&tree));
-        let (accounts, slots) = write_state_v2(&provider_factory, number, lines, |address, account| {
-            check.row(address, account)
-        })?;
-        let empty = check.finish()?;
-        let live = tree.len() as u64;
-        drop(tree);
-        println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
-        empty.print();
-        if let Some(manifest) = &manifest_counts {
-            check_manifest_counts(
-                manifest,
-                InitCounts::new(accounts, slots, live, empty),
-            )?;
+        let heap = || -> eyre::Result<()> {
+            let portable = fs::read(&qmdb_path).wrap_err("portable snapshot")?;
+            let tree = authenticated_tree(&portable, &chain, (number, hash), root)?;
+            let mut check = DumpCheck::new(&tree, retained_empty_accounts(&tree));
+            let (accounts, slots) =
+                write_state_v2(&provider_factory, number, lines, |address, account| check.row(address, account))?;
+            let empty = check.finish()?;
+            let live = tree.len() as u64;
+            drop(tree);
+            println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
+            empty.print();
+            if let Some(manifest) = &manifest_counts {
+                check_manifest_counts(manifest, InitCounts::new(accounts, slots, live, empty))?;
+            }
+            // The forest, from the portable snapshot, checked against the header.
+            qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
+            Ok(())
+        };
+        // As the streamed path: a refusal leaves no forest and its reason.
+        if let Err(err) = heap() {
+            refuse_datadir(&qmdb, &err);
+            return Err(err);
         }
-        // The forest, from the portable snapshot, checked against the header.
-        qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
     }
     if let Some(anchor) = anchor {
         let mut rlp = Vec::new();
@@ -573,6 +577,8 @@ fn refuse_datadir(qmdb: &QmdbNodeState, err: &eyre::Report) {
     }
     let _ = fs::remove_file(qmdb.ckpt_path());
     if let Some(dir) = entry_path.parent() {
+        // A heap-mode refusal may come before the QMDB directory exists.
+        let _ = fs::create_dir_all(dir);
         let marker = dir.join(REFUSED_MARKER);
         let text = format!("n42-init-snapshot init refused this datadir: {err:#}\nwipe it before another init\n");
         if fs::write(&marker, text).is_ok() {

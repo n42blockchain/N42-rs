@@ -1106,7 +1106,7 @@ fn init_refuses_an_empty_account_leaf_without_a_row() {
         let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), dir.clone(), file_mode);
         let head = (header.number, n42_header::N42Header::from(header).hash_slow());
         assert!(qmdb.initialize(head).is_err(), "file mode {file_mode}: a QMDB a node could start from");
-        assert_eq!(dir.join(REFUSED_MARKER).exists(), file_mode, "the streamed init leaves its reason");
+        assert!(dir.join(REFUSED_MARKER).exists(), "file mode {file_mode}: the refusal leaves its reason");
     }
     FILE_MODE.set(None);
 }

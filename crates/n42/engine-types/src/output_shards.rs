@@ -63,6 +63,8 @@ use reth_trie::{
 };
 use reth_trie::bundle_state::{AccountRevert, BundleAccount, BundleState};
 
+use crate::graft_fold::FoldRefused;
+
 /// The most shards a block's output is split into.
 const MAX_SHARDS: usize = 256;
 
@@ -425,6 +427,55 @@ fn add_delta(staged: &mut evm2::evm::AccountInfo, account: &BundleAccount) {
     staged.nonce += new_nonce - old_nonce;
 }
 
+/// The fold's checks on an account several batches wrote, with
+/// [`crate::graft_fold::merge_batches`]'s rules: every batch loaded it with
+/// the same original, and at most one of them debited it. Summing the
+/// batches' deltas is right only then; without them a broken sender
+/// partition (a sender in two batches) would fold into a wrong account that
+/// only the root could catch. Only the accounts several batches wrote are
+/// looked at: one compare and one debit flag each.
+#[derive(Debug, Default)]
+struct FoldCheck {
+    /// Per account written by several batches: whether a batch debited it.
+    debited: AddressHashMap<bool>,
+    /// The first refusal met.
+    refused: Option<FoldRefused>,
+}
+
+impl FoldCheck {
+    /// `account`, one more batch's occurrence of `address`, checked against
+    /// `first`, the account as the first batch that wrote it left it.
+    /// `first` must still be that batch's own (no delta added) the first
+    /// time an address comes here: its debit is read then.
+    fn again(&mut self, address: Address, first: &BundleAccount, account: &BundleAccount) {
+        if self.refused.is_some() {
+            return;
+        }
+        if first.original_info != account.original_info {
+            self.refused = Some(FoldRefused::Originals(address));
+            return;
+        }
+        let Some(info) = account.info.as_ref() else { return };
+        let this = crate::graft_fold::debits(account.original_info.as_ref(), info);
+        let earlier = self.debited.entry(address).or_insert_with(|| {
+            first.info.as_ref().is_some_and(|info| crate::graft_fold::debits(first.original_info.as_ref(), info))
+        });
+        if *earlier && this {
+            self.refused = Some(FoldRefused::TwoDebits(address));
+            return;
+        }
+        *earlier |= this;
+    }
+}
+
+/// A freeze's refusal counted and logged once ([`crate::graft_fold::refused_count`]).
+fn noted(refused: Option<FoldRefused>) -> Option<FoldRefused> {
+    if let Some(err) = refused {
+        crate::graft_fold::note_refused(err);
+    }
+    refused
+}
+
 /// `N42_SHARD_MIX=1` (off by default): the shard layout reads a mix of the
 /// whole address ([`address_mix`]) instead of its top sixteen bits. Hashed
 /// addresses fill the shards evenly either way, but the bench flood's
@@ -502,11 +553,15 @@ impl Shard {
     /// The batch's map is read in place, shared with the other ranges'
     /// tasks: an account is cloned once, into its slot of this range's map,
     /// and only when it is new here (a repeated one adds its delta).
+    ///
+    /// A repeated account is checked first ([`FoldCheck`]); a refusal is
+    /// left in `check` and the fold goes on (the block is refused whole).
     fn add<'a>(
         &mut self,
         beneficiary: Address,
         run: impl Iterator<Item = (&'a Address, &'a BundleAccount)>,
         reverts: impl Iterator<Item = &'a (Address, AccountRevert)>,
+        check: &mut FoldCheck,
     ) {
         let mut repeated: AddressHashSet = Default::default();
         for (&address, account) in run {
@@ -526,6 +581,7 @@ impl Shard {
             match self.state.entry(address) {
                 alloy_primitives::map::hash_map::Entry::Occupied(mut held) => {
                     repeated.insert(address);
+                    check.again(address, held.get(), account);
                     if let Some(staged) = held.get_mut().info.as_mut() {
                         staged.balance = if new_balance >= old_balance {
                             staged.balance.saturating_add(new_balance - old_balance)
@@ -676,6 +732,8 @@ impl Indexed {
 /// What one index task built for its shard.
 #[derive(Debug, Default)]
 struct IndexPart {
+    /// The fold's first refusal in this shard ([`FoldCheck`]).
+    refused: Option<FoldRefused>,
     index: AddressHashMap<u16>,
     conflicts: AddressHashMap<BundleAccount>,
     kept: Vec<(u16, u32)>,
@@ -1018,16 +1076,18 @@ impl OutputShards {
             let wanted: usize = batches_ref.iter().map(|batch| batch.addresses[index].len()).sum();
             shard.state.reserve(wanted);
             shard.reverts.reserve(batches_ref.iter().map(|batch| batch.revert_at[index].len()).sum());
+            let mut check = FoldCheck::default();
             for batch in batches_ref {
                 shard.add(
                     beneficiary,
                     batch.addresses[index].iter().filter_map(|address| batch.accounts.get_key_value(address)),
                     batch.revert_at[index].iter().filter_map(|at| batch.reverts.get(*at as usize)),
+                    &mut check,
                 );
             }
-            (shard, probe.finish())
+            (shard, probe.finish(), check.refused)
         };
-        let folded: Vec<(Shard, TaskCost)> = {
+        let folded: Vec<(Shard, TaskCost, Option<FoldRefused>)> = {
             use rayon::prelude::*;
             pool.install(|| (0..count).into_par_iter().map(fold).collect())
         };
@@ -1036,11 +1096,13 @@ impl OutputShards {
         for batch in batches {
             pool.spawn(move || drop(batch));
         }
-        let split = fold_split(folded.iter().map(|(_, cost)| cost), at, transposed, done);
-        let shards: Vec<Shard> = folded.into_iter().map(|(shard, _)| shard).collect();
+        let split = fold_split(folded.iter().map(|(_, cost, _)| cost), at, transposed, done);
+        let refused = noted(folded.iter().find_map(|(_, _, refused)| *refused));
+        let shards: Vec<Shard> = folded.into_iter().map(|(shard, _, _)| shard).collect();
         let fold_ns = at.elapsed().as_nanos() as u64;
         log_folded(fold_ns, &split, None, false);
         FrozenShards {
+            refused,
             shards,
             indexed: None,
             contracts: self.contracts.into_inner().unwrap_or_else(|p| crate::built_executions::recover_poisoned("output_shards", p)),
@@ -1344,6 +1406,7 @@ fn freeze_indexed(
             kept: Vec::with_capacity(batches_ref.iter().map(|batch| batch.revert_at[shard].len()).sum()),
             ..Default::default()
         };
+        let mut check = FoldCheck::default();
         for (id, batch) in batches_ref.iter().enumerate() {
             let id = id as u16;
             let mut repeated: AddressHashSet = Default::default();
@@ -1365,8 +1428,11 @@ fn freeze_indexed(
                             held.insert(CONFLICT);
                         }
                         part.drops.push((id, *address));
-                        if let Some(staged) = part.conflicts.get_mut(address).and_then(|a| a.info.as_mut()) {
-                            add_delta(staged, account);
+                        if let Some(held) = part.conflicts.get_mut(address) {
+                            check.again(*address, held, account);
+                            if let Some(staged) = held.info.as_mut() {
+                                add_delta(staged, account);
+                            }
                         }
                     }
                 }
@@ -1378,6 +1444,7 @@ fn freeze_indexed(
                 }
             }
         }
+        part.refused = check.refused;
         (part, probe.finish())
     };
     let built: Vec<(IndexPart, TaskCost)> = {
@@ -1455,10 +1522,12 @@ fn freeze_live(
         }
         let pending_us = probe.start.elapsed().as_micros() as u64;
         let drops = part.drops.len() as u64;
+        let mut check = FoldCheck::default();
         for (id, address) in &part.drops {
             let Some(account) = batches_ref.get(*id as usize).and_then(|b| b.accounts.get(address)) else { continue };
             match part.conflicts.get_mut(address) {
                 Some(staged) => {
+                    check.again(*address, staged, account);
                     if let Some(info) = staged.info.as_mut() {
                         add_delta(info, account);
                     }
@@ -1468,6 +1537,7 @@ fn freeze_live(
                 }
             }
         }
+        part.refused = check.refused;
         (part, probe.finish(), (entries, pending_us, drops))
     };
     let summed: Vec<(IndexPart, TaskCost, (u64, u64, u64))> = {
@@ -1555,6 +1625,8 @@ struct SubPart {
     size_less: usize,
     /// The conflicting accounts' sums of this sub-range.
     conflicts: AddressHashMap<BundleAccount>,
+    /// The sums' first refusal ([`FoldCheck`]).
+    refused: Option<FoldRefused>,
     /// The entry pass's wall, us.
     pending_us: u64,
 }
@@ -1622,10 +1694,12 @@ fn sum_split(
             out.pending_us = at.elapsed().as_micros() as u64;
             let ours = live_drops.iter().filter(|(_, address)| sub_range(address, split) == sub).chain(out.drops.iter());
             let mut conflicts: AddressHashMap<BundleAccount> = Default::default();
+            let mut check = FoldCheck::default();
             for (id, address) in ours {
                 let Some(account) = batches.get(*id as usize).and_then(|b| b.accounts.get(address)) else { continue };
                 match conflicts.get_mut(address) {
                     Some(staged) => {
+                        check.again(*address, staged, account);
                         if let Some(info) = staged.info.as_mut() {
                             add_delta(info, account);
                         }
@@ -1636,6 +1710,7 @@ fn sum_split(
                 }
             }
             out.conflicts = conflicts;
+            out.refused = check.refused;
             out
         })
         .collect();
@@ -1649,6 +1724,7 @@ fn sum_split(
         part.kept.extend(sub.kept);
         part.size_less += sub.size_less;
         part.conflicts.extend(sub.conflicts);
+        part.refused = part.refused.or(sub.refused);
     }
     let drops = part.drops.len() as u64;
     (part, probe.finish(), (pending.len() as u64, pending_us, drops))
@@ -1681,6 +1757,7 @@ fn finish_indexed(
         (split.heavy_shard, split.heavy_work, split.split_tasks) = (heavy_shard, heavy_work, split_tasks);
     }
     let live = live.is_some();
+    let refused = noted(built.iter().find_map(|(part, _)| part.refused));
     let mut state_size = 0usize;
     let mut beneficiary_delta = U256::ZERO;
     let mut kept_batches = Vec::with_capacity(batches.len());
@@ -1736,6 +1813,7 @@ fn finish_indexed(
     let fold_ns = at.elapsed().as_nanos() as u64;
     log_folded(fold_ns, &split, Some((index_build_ns, conflict_count)), live);
     FrozenShards {
+        refused,
         shards: Vec::new(),
         indexed: Some(Box::new(Indexed {
             batches: kept_batches,
@@ -1816,6 +1894,10 @@ impl Drop for FrozenShards {
 /// The block's output after the batches: the shard set, read without locks.
 #[derive(Debug, Default)]
 pub struct FrozenShards {
+    /// The fold refused the block ([`FoldCheck`]): an account several
+    /// batches wrote had two originals or two debits. The shards are not
+    /// the block's output then; the caller refuses the parallel step.
+    refused: Option<FoldRefused>,
     /// v4: the shard maps the accounts were copied into (empty in index mode).
     shards: Vec<Shard>,
     /// Index mode: the batches' maps and the index over them.
@@ -1964,6 +2046,13 @@ fn thread_counters() -> (u64, u64, u64, i32) {
 }
 
 impl FrozenShards {
+    /// Why the fold refused the block (two originals or two debits of an
+    /// account several batches wrote), `None` when it did not: refused
+    /// shards are not the block's output.
+    pub const fn refused(&self) -> Option<FoldRefused> {
+        self.refused
+    }
+
     /// The fold's wall time taken apart.
     pub const fn fold_split(&self) -> FoldSplit {
         self.split

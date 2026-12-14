@@ -161,3 +161,15 @@ fn vector_v2_decodes_under_profile1() {
     assert_eq!(p2.header.receipts_root, b256(&want["receipts_root"]), "and its receipts root");
     assert_eq!(p2.header.gas_used, want["gas_used"].as_u64().expect("gas"), "and its gas used");
 }
+
+/// SHA-256 of vector v3 (gov5 feat/export-empty-account-count @ a3f845273):
+/// v2's chain and bundle, its manifest carrying `empty_counts_complete` and
+/// the three empty-account counters (all 0). Read by
+/// `bin/n42/tests/init_snapshot_cp1_vectors.rs`.
+const VECTOR_V3_SHA256: &str = "d39d234f468d3dabba6ae52012940079c702b8bf1650195f8d45917eae0c5015";
+
+#[test]
+fn vector_v3_is_the_file_gov5_published() {
+    let raw = include_bytes!("testdata/cp1_next_block_vector_v3.json");
+    assert_eq!(hex::encode(Sha256::digest(raw)), VECTOR_V3_SHA256, "vector v3 bytes");
+}

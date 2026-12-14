@@ -276,6 +276,21 @@ pub(crate) fn inject_twig_fault_on_this_thread(offset: Option<usize>) {
     FAULT_TWIG.with(|fault| fault.set(offset));
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Tests: make the next fast retirement on this thread decline, once.
+    static DECLINE_RETIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: the next [`QmdbCompatTree::fast_undo_and_retire`] on this thread
+/// returns `Err` before it changes anything (the fallback that recycles the
+/// prep and runs the current code), once. Returns whether an armed decline
+/// was left unused.
+#[cfg(test)]
+pub(crate) fn inject_retire_decline_on_this_thread(on: bool) -> bool {
+    DECLINE_RETIRE.with(|decline| decline.replace(on))
+}
+
 impl QmdbCompatTree {
     /// The prep for this apply when the fast path applies to it: the knob
     /// on, a recorded block apply of a file store on the pooled path, no
@@ -318,6 +333,10 @@ impl QmdbCompatTree {
     ) -> Result<Option<Vec<(u64, bool)>>, ()> {
         use rayon::prelude::*;
         const WORDS: usize = TWIG_SIZE / 64;
+        #[cfg(test)]
+        if DECLINE_RETIRE.with(|decline| decline.replace(false)) {
+            return Err(());
+        }
         let at = std::time::Instant::now();
         let twigs_len = self.twigs.len();
         let cursor = self.entries.len() as u64;
@@ -478,7 +497,14 @@ impl QmdbCompatTree {
     /// keys become the undo record's appended keys. The same structures as
     /// the current writes. Returns the entries' result and the offsets they
     /// wrote, or `None` (nothing written) in the current writes' cases:
-    /// nothing appended, or a twig in the range evicted.
+    /// nothing appended, or a twig in the range evicted. The second does not
+    /// follow a block apply: the range starts in the cursor's twig, which
+    /// eviction (below the cursor's twig), trimming (full twigs below the
+    /// retention cursor), a snapshot's dead twigs (full) and an undo (it
+    /// hydrates the twig it cuts into, drops those past it) never leave
+    /// without its nodes, and the twigs past it are made here; were it
+    /// reached, the current writes' serial fallback would panic on the
+    /// unhydrated twig (`Twig::nodes_mut`) on either path.
     #[cfg(feature = "rayon")]
     pub(super) fn fast_apply_writes<O: LeafOps + ?Sized>(
         &mut self,
@@ -857,6 +883,173 @@ mod tests {
         for (i, ops) in replay.iter().enumerate() {
             pair.apply(ops, feeds[i % 3], &format!("deep replay {i}"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sorted operations: updates of the existing keys `updates` and fresh
+    /// keys `fresh..fresh + fresh_n`, every one with a `len`-byte value, so
+    /// every operation appends a record of `RECORD_HEAD + len` bytes.
+    fn appends(updates: std::ops::Range<u64>, fresh: u64, fresh_n: u64, len: usize, byte: u8) -> QmdbOps {
+        let keys = updates.chain(fresh..fresh + fresh_n);
+        let mut ops = QmdbOps::from(keys.map(|n| QmdbOperation { key: key_of(n), value: Some(vec![byte; len]) }).collect::<Vec<_>>());
+        ops.sort();
+        ops
+    }
+
+    /// Blocks whose appends end exactly on a twig's last slot (from inside
+    /// a twig and from a twig's first slot) and blocks that cross one twig
+    /// boundary and several, each sized from the tree's cursor and mixing
+    /// updates (retirements) with fresh keys, then reverted and replayed:
+    /// the fast apply equals the current one at every step (`Pair::apply`).
+    #[test]
+    fn twig_edges_equal_the_current_apply() {
+        let dir = std::env::temp_dir().join(format!("n42-twig-apply-fast-edges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pair = Pair { current: file_tree(&dir, "current.log"), fast: file_tree(&dir, "fast.log"), undos: Vec::new() };
+        let mut rng = Rng(31);
+        let twig = TWIG_SIZE as u64;
+        assert!(pair.apply(&block(&mut rng, 20_000, 20_000, 0, &[]), Feed::Ahead, "fill"));
+        assert_ne!(pair.current.next_slot() % twig, 0, "the fill leaves the cursor inside a twig");
+        let mut blocks = Vec::new();
+        let mut fresh = 1_000_000u64;
+        let mut updated = 0u64;
+        // `n` appends: 300 updates, the rest fresh.
+        let mut sized = |n: u64, byte: u8| {
+            let ops = appends(updated..updated + 300, fresh, n - 300, 40, byte);
+            updated += 300;
+            fresh += n;
+            ops
+        };
+        let room = |pair: &Pair| twig - pair.current.next_slot() % twig;
+        // From inside a twig to its last slot (a whole twig more when the
+        // room is too small for a pooled block).
+        let n = room(&pair) + if room(&pair) < 600 { twig } else { 0 };
+        let ops = sized(n, 1);
+        assert!(pair.apply(&ops, Feed::Ahead, "inside to a twig's end"));
+        assert_eq!(pair.current.next_slot() % twig, 0, "ended on a twig's last slot");
+        blocks.push(ops);
+        // A twig's first slot to its last.
+        let ops = sized(twig, 2);
+        assert!(pair.apply(&ops, Feed::PrepOnly, "a whole twig"));
+        assert_eq!(pair.current.next_slot() % twig, 0, "ended on a twig's last slot");
+        blocks.push(ops);
+        // Into a twig, then across one boundary, then across several.
+        let ops = sized(700, 3);
+        assert!(pair.apply(&ops, Feed::Inline, "into a twig"));
+        blocks.push(ops);
+        for (what, extra, feed) in [("across one boundary", 500, Feed::Ahead), ("across three boundaries", 2 * twig + 1, Feed::PrepOnly)] {
+            let first = pair.current.next_slot();
+            let ops = sized(room(&pair) + extra, 4);
+            assert!(pair.apply(&ops, feed, what));
+            let last = pair.current.next_slot() - 1;
+            assert!(last / twig > first / twig, "{what}: the appends crossed a twig boundary");
+            assert_eq!(last % twig, (extra - 1) % twig, "{what}: the appends ended where sized");
+            blocks.push(ops);
+        }
+        pair.revert(blocks.len(), "twig edges");
+        for (i, ops) in blocks.iter().enumerate() {
+            assert!(pair.apply(ops, [Feed::Inline, Feed::Ahead, Feed::PrepOnly][i % 3], &format!("twig edges replay {i}")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Records that end exactly at a (test-sized) entry chunk's last byte:
+    /// a block whose last record does, then blocks in which a record in the
+    /// middle does -- with the tail empty and with the tail part full at the
+    /// block's start. The chunks are sealed where the current apply seals
+    /// them, and every structure agrees (`Pair::apply`).
+    #[test]
+    fn a_record_ending_on_a_chunk_edge_equals_the_current_apply() {
+        let dir = std::env::temp_dir().join(format!("n42-twig-apply-fast-chunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pair = Pair { current: file_tree(&dir, "current.log"), fast: file_tree(&dir, "fast.log"), undos: Vec::new() };
+        const CHUNK: u64 = 1 << 20;
+        // 256-byte records: 4096 to a chunk.
+        let (len, record) = (220usize, 256u64);
+        assert_eq!((crate::entry_store::RECORD_HEAD + len) as u64, record);
+        let check = |pair: &Pair, what: &str, bytes: u64, chunks: Option<u64>| {
+            let (fast, current) = (pair.fast.entry_stats(), pair.current.entry_stats());
+            assert_eq!(current.file_bytes, bytes, "{what}: record bytes");
+            if let Some(chunks) = chunks {
+                assert_eq!(current.chunks, chunks, "{what}: sealed chunks");
+            }
+            assert_eq!((fast.file_bytes, fast.chunks), (current.file_bytes, current.chunks), "{what}: the fast file");
+        };
+        assert!(pair.apply(&appends(0..0, 0, 1_000, len, 1), Feed::Ahead, "a quarter chunk"));
+        check(&pair, "a quarter chunk", 1_000 * record, Some(0));
+        // The block's last record ends on the chunk's last byte.
+        let n = (CHUNK - 1_000 * record) / record;
+        assert!(pair.apply(&appends(0..0, 1_000, n, len, 2), Feed::PrepOnly, "to the chunk's end"));
+        check(&pair, "to the chunk's end", CHUNK, Some(0));
+        // A full tail at the start (sealed first), a record ending on the
+        // next chunk's last byte inside the block, 300 past it.
+        assert!(pair.apply(&appends(0..1_000, 5_000, 4_096 + 300 - 1_000, len, 3), Feed::Inline, "through a chunk"));
+        check(&pair, "through a chunk", 2 * CHUNK + 300 * record, Some(2));
+        // From a part-full tail: a record ending on the chunk's last byte
+        // inside the block.
+        let n = (CHUNK - 300 * record) / record + 50;
+        assert!(pair.apply(&appends(1_000..1_500, 10_000, n - 500, len, 4), Feed::Ahead, "from a part-full tail"));
+        check(&pair, "from a part-full tail", 3 * CHUNK + 50 * record, Some(3));
+        pair.revert(2, "chunk edges");
+        // (A truncation may take sealed chunks back into the tail.)
+        check(&pair, "chunk edges reverted", CHUNK, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fast retirement that declines (forced here; in the code a slot past
+    /// the twigs or the active words) leaves the block to the current code
+    /// with the prep's lists recycled -- built ahead or inline -- and the
+    /// block still equals the current apply, as do the fast blocks after it.
+    #[test]
+    fn a_declined_fast_retirement_falls_back_to_the_current_apply() {
+        let dir = std::env::temp_dir().join(format!("n42-twig-apply-fast-decline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pair = Pair { current: file_tree(&dir, "current.log"), fast: file_tree(&dir, "fast.log"), undos: Vec::new() };
+        let mut rng = Rng(41);
+        assert!(pair.apply(&block(&mut rng, 20_000, 20_000, 0, &[]), Feed::Ahead, "fill"));
+        for feed in [Feed::Inline, Feed::Ahead, Feed::PrepOnly] {
+            let what = format!("declined {feed:?}");
+            assert!(!inject_retire_decline_on_this_thread(true));
+            let fast = pair.apply(&block(&mut rng, 6_000, 30_000, 7, &[]), feed, &what);
+            assert!(!inject_retire_decline_on_this_thread(false), "{what}: the decline was reached");
+            assert!(!fast, "{what}: the block fell back to the current apply");
+            assert!(pair.apply(&block(&mut rng, 6_000, 30_000, 7, &[]), feed, &format!("after {what}")), "the next block is fast again");
+        }
+        pair.revert(4, "declined");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fast writes decline after a fast retirement when the block
+    /// appends nothing (deletions only): the retirement stays the fast one,
+    /// the writes are the current code's (none), and the block equals the
+    /// current apply. (Their other decline, a twig of the append range
+    /// evicted, cannot follow a block apply: see `fast_apply_writes`.)
+    #[test]
+    fn a_block_without_appends_after_a_fast_retirement() {
+        let dir = std::env::temp_dir().join(format!("n42-twig-apply-fast-noappend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pair = Pair { current: file_tree(&dir, "current.log"), fast: file_tree(&dir, "fast.log"), undos: Vec::new() };
+        let mut rng = Rng(43);
+        assert!(pair.apply(&block(&mut rng, 20_000, 20_000, 0, &[]), Feed::Ahead, "fill"));
+        for (i, feed) in [Feed::Ahead, Feed::Inline].into_iter().enumerate() {
+            let what = format!("deletions only {feed:?}");
+            let mut ops = QmdbOps::new();
+            for n in (i as u64 * 3_000)..(i as u64 * 3_000 + 2_000) {
+                ops.push(key_of(n), None);
+            }
+            ops.sort();
+            let before = pair.current.next_slot();
+            assert!(pair.apply(&ops, feed, &what), "{what}: the fast path");
+            let undo = &pair.undos.last().unwrap().0;
+            assert_eq!(undo.retired_len(), 2_000, "{what}: retired");
+            assert!(undo.appended_keys.is_empty() && pair.current.next_slot() == before, "{what}: nothing appended");
+            assert!(pair.apply(&block(&mut rng, 4_000, 30_000, 0, &[]), feed, &format!("after {what}")));
+        }
+        pair.revert(4, "deletions only");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

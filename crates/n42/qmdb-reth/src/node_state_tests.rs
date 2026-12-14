@@ -2307,3 +2307,75 @@ fn the_mislabel_injector_stops_the_node_before_persisting_and_a_restart_rebuilds
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Submits a producer's root the way the leader's root job does with its
+/// apply pool on (`N42_LEADER_ROOT_POOL`): only the apply on the pool. (The
+/// job used to run the whole call there, `pool.install(|| ..)`, which wedges
+/// the test below on its timeout.)
+fn submit_on_apply_pool(
+    state: &QmdbNodeState,
+    pool: &'static rayon::ThreadPool,
+    parent: B256,
+    ops: QmdbOps,
+) -> Result<PreparedBlock, NodeStateError> {
+    state.compute_operations_on_pool(parent, ops, None, Some(pool))
+}
+
+/// FVJb's freeze: two sibling producer roots on the leader's apply pool
+/// (`N42_LEADER_ROOT_POOL`). The first leases the tree and its apply joins
+/// on the pool; a worker waiting in that join runs whatever the pool was
+/// handed meanwhile -- the sibling's whole root call -- which waits for the
+/// tree the lease holds, under the apply that would return it. The lease
+/// never comes back. The apply's join is modelled by the hook: its second
+/// half is held on the other worker until the sibling is waiting for the
+/// tree. Both roots must finish; a wedge fails the test on its own timeout.
+#[test]
+fn a_sibling_root_on_the_apply_pool_never_waits_under_the_lease() {
+    let (state, _view, genesis) = switched("sibling-on-apply-pool", true, false);
+    let pool: &'static rayon::ThreadPool =
+        Box::leak(Box::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool")));
+    let (done, finished) = std::sync::mpsc::channel();
+    let runner_state = state.clone();
+    std::thread::spawn(move || {
+        let state = runner_state;
+        let sibling_slot: Arc<Mutex<Option<std::thread::JoinHandle<Result<PreparedBlock, NodeStateError>>>>> =
+            Arc::new(Mutex::new(None));
+        let hook_state = state.clone();
+        let hook_slot = Arc::clone(&sibling_slot);
+        state.set_during_lease(Box::new(move || {
+            let both_halves = std::sync::Barrier::new(2);
+            rayon::join(
+                || {
+                    both_halves.wait();
+                },
+                || {
+                    // On the other worker: the first half has returned and
+                    // its worker waits in the join for this one.
+                    both_halves.wait();
+                    let waits = hook_state.offlock_counters().tree_waits;
+                    let sibling_state = hook_state.clone();
+                    let sibling = std::thread::spawn(move || {
+                        submit_on_apply_pool(&sibling_state, pool, genesis, changes_for(102).ops())
+                    });
+                    *hook_slot.lock().expect("slot") = Some(sibling);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while hook_state.offlock_counters().tree_waits == waits && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                },
+            );
+        }));
+        let first = submit_on_apply_pool(&state, pool, genesis, changes_for(101).ops());
+        let sibling = sibling_slot.lock().expect("slot").take().expect("the sibling was submitted inside the lease");
+        let second = sibling.join().expect("the sibling's thread");
+        let _ = done.send((first.map(|prepared| prepared.root), second.map(|prepared| prepared.root)));
+    });
+    let (first, second) = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("both sibling roots finish: the leased tree came back (no wait under the lease's apply)");
+    let (first, second) = (first.expect("first root"), second.expect("sibling root"));
+    assert_ne!(first, second, "two different siblings");
+    let (plain, _plain_view, _) = switched("sibling-on-apply-pool-plain", true, false);
+    assert_eq!(plain.compute_operations(genesis, changes_for(101).ops()).expect("plain").root, first);
+    assert_eq!(plain.compute_operations(genesis, changes_for(102).ops()).expect("plain").root, second);
+}

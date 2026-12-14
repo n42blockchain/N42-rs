@@ -821,6 +821,10 @@ struct Inner {
     compaction_phases: Mutex<[u64; 5]>,
     /// Signalled (with the forest's mutex) when a leased tree comes back.
     tree_back: std::sync::Condvar,
+    /// Run once inside the next lease, just before its computation, on the
+    /// computing thread: a test's way to act while the tree is out.
+    #[cfg(test)]
+    during_lease: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `N42_QMDB_COMPUTE_OFFLOCK`, or `set_compute_offlock`.
     compute_offlock: std::sync::atomic::AtomicBool,
     /// Whether a build on an ancestor of the canonical head is refused
@@ -919,6 +923,14 @@ fn remove_file_logged(path: impl AsRef<Path>) {
 /// A forest-lock wait or hold longer than this is logged at WARN
 /// (`forest lock waited` / `forest lock held`, with the holder's label).
 pub const FOREST_LOCK_WARN_MS: u64 = 20;
+
+/// Runs a root's apply on `pool` when one is given, else here.
+fn on_apply_pool<R: Send>(pool: Option<&rayon::ThreadPool>, apply: impl FnOnce() -> R + Send) -> R {
+    match pool {
+        Some(pool) => pool.install(apply),
+        None => apply(),
+    }
+}
 
 /// How many roots' splits [`QmdbNodeState::take_root_split`] can still find.
 const ROOT_SPLITS_KEPT: usize = 32;
@@ -1328,6 +1340,8 @@ impl QmdbNodeState {
                 compaction_ms_total: std::sync::atomic::AtomicU64::new(0),
                 compaction_phases: Mutex::new([0; 5]),
                 tree_back: std::sync::Condvar::new(),
+                #[cfg(test)]
+                during_lease: Mutex::new(None),
                 compute_offlock: std::sync::atomic::AtomicBool::new(compute_offlock_env()),
                 refuse_stale_builds: std::sync::atomic::AtomicBool::new(false),
                 committed_source: std::sync::RwLock::new(None),
@@ -2349,6 +2363,7 @@ impl QmdbNodeState {
         parent: B256,
         ops: QmdbOps,
         pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
+        apply_pool: Option<&rayon::ThreadPool>,
         held: impl Fn(&QmdbForest) -> Option<T>,
         file: impl FnOnce(&mut QmdbForest, PreparedBlock) -> Result<T, StateError>,
     ) -> Result<T, NodeStateError> {
@@ -2391,7 +2406,15 @@ impl QmdbNodeState {
         let mut lease = forest.lease_tree(parent)?;
         let leased_at = std::time::Instant::now();
         drop(guard);
-        let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lease.compute_with_leaves(ops, leaves.as_ref())));
+        // Only the apply goes to `apply_pool`: nothing that waits for the
+        // tree or the lock runs there (`compute_operations_on_pool`).
+        let computed = on_apply_pool(apply_pool, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                self.run_during_lease();
+                lease.compute_with_leaves(ops, leaves.as_ref())
+            }))
+        });
         let mut guard = self.lock_as("lease_return");
         self.inner.occupancy.hold("tree_lease", leased_at.elapsed());
         split.lock_wait_ms += guard.waited_ms;
@@ -2437,6 +2460,22 @@ impl QmdbNodeState {
         before.finish(&mut split);
         self.keep_split(key, split);
         Ok(value)
+    }
+
+    /// Runs the hook [`Self::set_during_lease`] left, once.
+    #[cfg(test)]
+    fn run_during_lease(&self) {
+        let hook = self.inner.during_lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Runs `hook` inside the next lease, on the computing thread, just
+    /// before its computation.
+    #[cfg(test)]
+    pub(crate) fn set_during_lease(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.inner.during_lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Where the root last computed under `key` spent its time: the block's
@@ -3376,6 +3415,25 @@ impl QmdbNodeState {
         ops: impl Into<QmdbOps>,
         pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
     ) -> Result<PreparedBlock, NodeStateError> {
+        self.compute_operations_on_pool(parent, ops, pre_leaves, None)
+    }
+
+    /// [`Self::compute_operations_with_leaves`] with the tree's apply run on
+    /// `apply_pool` (`N42_LEADER_ROOT_POOL`); `None` runs it on the calling
+    /// thread, which hands its parallel work to the pool it is on. Only the
+    /// apply runs there: the lock, the wait for a leased tree and the filing
+    /// stay on the calling thread. The whole call must never be run on such a
+    /// pool (`pool.install(|| compute_operations_with_leaves(..))`): a worker
+    /// waiting in the leased apply's join runs whatever the pool was handed
+    /// meanwhile, and a sibling root's call run there waits for the tree under
+    /// the very apply that would return it -- the lease never comes back.
+    pub fn compute_operations_on_pool(
+        &self,
+        parent: B256,
+        ops: impl Into<QmdbOps>,
+        pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
+        apply_pool: Option<&rayon::ThreadPool>,
+    ) -> Result<PreparedBlock, NodeStateError> {
         let ops = ops.into();
         if self.compute_offlock() {
             return self.with_leased_root(
@@ -3384,6 +3442,7 @@ impl QmdbNodeState {
                 parent,
                 ops,
                 pre_leaves,
+                apply_pool,
                 |forest| self.check_build_parent(forest, &parent).err().map(Err),
                 |_, prepared| Ok(Ok(prepared)),
             )?
@@ -3391,7 +3450,7 @@ impl QmdbNodeState {
         }
         self.with_forest_root("compute_operations", parent, |forest| {
             self.check_build_parent(forest, &parent)?;
-            forest.compute_operations(parent, ops).map(|prepared| (prepared, Some(0)))
+            on_apply_pool(apply_pool, || forest.compute_operations(parent, ops)).map(|prepared| (prepared, Some(0)))
         })
     }
 
@@ -3411,6 +3470,7 @@ impl QmdbNodeState {
                 block_hash,
                 parent,
                 ops,
+                None,
                 None,
                 |forest| forest.root_of(&block_hash),
                 |forest, prepared| {
@@ -3471,6 +3531,7 @@ impl QmdbNodeState {
                 block_hash,
                 parent,
                 ops,
+                None,
                 None,
                 |forest| forest.root_of(&block_hash),
                 |forest, prepared| {

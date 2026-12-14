@@ -73,6 +73,11 @@ fn sample_header() -> Header {
     Header { number: 7, gas_limit: 30_000_000, timestamp: 1_234, ..Default::default() }
 }
 
+/// Each test datadir's MDBX map: reth's default reserves 8 TB of address
+/// space per open environment, and the tests running in parallel opened
+/// enough of them at once to fail an open with ENOMEM.
+const TEST_DB_MAX_SIZE: &str = "4GB";
+
 fn init_args(scratch: &Scratch, scheme: Option<&str>) -> InitArgs {
     let genesis = scratch.path("genesis.json");
     fs::write(&genesis, genesis_json(scheme)).unwrap();
@@ -82,6 +87,8 @@ fn init_args(scratch: &Scratch, scheme: Option<&str>) -> InitArgs {
         genesis.display().to_string(),
         "--datadir".to_owned(),
         scratch.path("datadir").display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
         "--state".to_owned(),
         scratch.path("state.jsonl").display().to_string(),
         "--header".to_owned(),
@@ -1308,6 +1315,8 @@ fn export_names_every_empty_leaf_and_init_takes_the_result() {
         source.path("genesis.json").display().to_string(),
         "--datadir".to_owned(),
         source.path("datadir").display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
         "--out".to_owned(),
         target.path("state.jsonl").display().to_string(),
         "--qmdb-out".to_owned(),
@@ -1353,6 +1362,8 @@ fn init_bundle(genesis: &std::path::Path, datadir: &std::path::Path, bundle_dir:
         genesis.display().to_string(),
         "--datadir".to_owned(),
         datadir.display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
         "--bundle".to_owned(),
         bundle_dir.display().to_string(),
     ]);
@@ -1386,6 +1397,8 @@ fn a_bundle_round_trips_through_export_anchor_and_init() {
             genesis.display().to_string(),
             "--datadir".to_owned(),
             scratch.path("datadir-1").display().to_string(),
+            "--db.max-size".to_owned(),
+            TEST_DB_MAX_SIZE.to_owned(),
             "--bundle".to_owned(),
             dir.display().to_string(),
         ]);

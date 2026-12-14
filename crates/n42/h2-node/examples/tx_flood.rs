@@ -2403,6 +2403,39 @@ mod tests {
         assert_eq!(w2_token(15), "0x424242424242424242424242424242424242000f".parse::<Address>().expect("token 15"));
     }
 
+    /// The cross-client W2 rule vector (`/data/n42-build/perf/W2/README.md`
+    /// "Transaction rules", `w2rules.py --lines` prints the same lines): the
+    /// rs set's arguments (`--pertx 32000`), each transaction built by the
+    /// pregen path (`sign_batch`) and decoded back, so every field printed is
+    /// what the generator signs.
+    #[test]
+    fn w2_rule_vector() {
+        use alloy_consensus::Transaction as _;
+        use alloy_eips::eip2718::Decodable2718 as _;
+        let args = Args { per_tx: 32_000, ..w2_args() };
+        let mut tokens = Vec::new();
+        for global in (0..16u64).chain([1_000_000]) {
+            let (sender_index, nonce) = (global / args.per_tx, global % args.per_tx);
+            let key = derive(args.offset, sender_index as usize, false);
+            let mut batch = Vec::new();
+            sign_batch(&key, 0, sender_index as usize, nonce, nonce + 1, &args, &mut batch);
+            assert_eq!(batch.len(), 1);
+            let envelope = TxEnvelope::decode_2718(&mut batch[0].as_slice()).expect("an EIP-2718 transaction");
+            let signed = envelope.as_eip1559().expect("an EIP-1559 transaction");
+            let tx = signed.tx();
+            assert_eq!((tx.chain_id, tx.gas_limit, tx.value), (1143, 60_000, U256::ZERO));
+            assert_eq!(tx.nonce, nonce);
+            let token = tx.to.to().copied().expect("a call");
+            let n = u16::from_be_bytes([token[18], token[19]]);
+            tokens.push(n);
+            let input = tx.input();
+            let to = Address::from_slice(&input[16..36]);
+            let sender = signed.signature().recover_address_from_prehash(&tx.signature_hash()).expect("recover");
+            println!("W2RULE {global} {n} {token} {sender_index} {sender} {} {to} {input}", tx.nonce);
+        }
+        assert_eq!(tokens[..12], [11, 0, 0, 4, 14, 9, 3, 0, 0, 0, 2, 4]);
+    }
+
     /// A pre-generated set records its workload, so a W2 set is never
     /// replayed as transfers (or the other way round); a set written before
     /// the byte existed (zero) reads as transfers.

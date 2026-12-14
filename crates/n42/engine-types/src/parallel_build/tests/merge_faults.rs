@@ -130,6 +130,10 @@ fn sharded(
     let merged = merge_batches(own).map_err(Refused::Fold)?;
     let mut frozen = shards.freeze();
     assert_eq!(frozen.is_indexed(), index);
+    // The fold's own checks, as payload.rs reads them.
+    if let Some(err) = frozen.refused() {
+        return Err(Refused::Fold(err));
+    }
     tamper(&mut frozen);
     let c = config();
     let w = withdrawals();
@@ -262,13 +266,12 @@ fn a_dropped_transaction_is_caught_by_the_root() {
 }
 
 /// Fault 2, a transaction covered twice: batch C replayed, its bundle (and
-/// its beneficiary credit) handed over a second time. The shards sum the
-/// second copy's deltas (sender 8 at nonce 2, recipient 9 credited twice):
-/// no refusal, the root differs. The graft's merge refuses it: two batches
-/// debited sender 8.
+/// its beneficiary credit) handed over a second time. Both paths refuse it:
+/// two batches debited sender 8 (the shard fold's own check; without it the
+/// shards summed the second copy's deltas, sender 8 at nonce 2, and only the
+/// root differed).
 #[test]
-fn a_transaction_covered_twice_is_caught_by_the_root_or_refused() {
-    let (plain_root, _) = reference(&block(), parent);
+fn a_transaction_covered_twice_is_refused() {
     let replayed = || {
         let (results, mut bundles) = parts(honest());
         let again = bundles[2].clone();
@@ -277,10 +280,11 @@ fn a_transaction_covered_twice_is_caught_by_the_root_or_refused() {
     };
     for index in [false, true] {
         let (results, bundles) = replayed();
-        let run = sharded(bundles, results, index, parent, |_| {}).expect("the shard path takes it");
-        assert_caught(&format!("replayed, index {index}"), &run, plain_root);
-        let eight = run.merged.state.get(&addr(8)).and_then(|a| a.info.as_ref()).map(|i| i.nonce);
-        assert_eq!(eight, Some(2), "index {index}: sender 8's one transfer counted twice");
+        let run = sharded(bundles, results, index, parent, |_| {});
+        assert!(
+            matches!(run, Err(Refused::Fold(FoldRefused::TwoDebits(a))) if a == addr(8)),
+            "replayed, index {index}: the shard fold refuses two debits of sender 8, got {run:?}"
+        );
     }
     // The same transaction in two batches: batch C's transfer run again in B.
     for index in [false, true] {
@@ -288,8 +292,11 @@ fn a_transaction_covered_twice_is_caught_by_the_root_or_refused() {
         let mut both = batches()[1].clone();
         both.extend(batches()[2].clone());
         bundles[1] = run_batch(&both, parent, None).bundle;
-        let run = sharded(bundles, results, index, parent, |_| {}).expect("the shard path takes it");
-        assert_caught(&format!("in two batches, index {index}"), &run, plain_root);
+        let run = sharded(bundles, results, index, parent, |_| {});
+        assert!(
+            matches!(run, Err(Refused::Fold(FoldRefused::TwoDebits(a))) if a == addr(8)),
+            "in two batches, index {index}: the shard fold refuses two debits of sender 8, got {run:?}"
+        );
     }
     let (results, bundles) = replayed();
     assert!(
@@ -340,18 +347,14 @@ fn stale_parent() -> CacheDB<EmptyDB> {
 
 /// Fault 3, a stale read across batches: one sender split over two batches
 /// (the partition by sender broken), the second batch reading the sender
-/// without the first batch's debit. The graft's merge refuses it (the two
-/// batches loaded the sender with different originals). The shards take it
-/// and sum the deltas, so the outcome depends on the order the batches
-/// handed their bundles over: with the stale batch first its original
-/// (nonce 1) is kept and the first batch's delta pushes the nonce to 3 --
-/// the root differs; with it second, the deltas sum to the plain build's
-/// state -- nothing to catch, the read was harmless (a transfer's debit is a
-/// delta whatever balance it read, as long as the balance covered it).
+/// without the first batch's debit. Both paths refuse it, whichever batch
+/// handed its bundle over first: the two batches loaded the sender with
+/// different originals. (Before the shard fold checked originals it summed
+/// the deltas: with the stale batch first the nonce went to 3 and only the
+/// root caught it; with it second the sum happened to equal the plain
+/// build's state.)
 #[test]
-fn a_stale_read_across_batches_is_refused_by_the_graft_or_caught_by_the_root() {
-    let txs: Vec<_> = split_sender().into_iter().flatten().collect();
-    let (plain_root, plain_state) = reference(&txs, parent);
+fn a_stale_read_across_batches_is_refused() {
     let both = || {
         let blocks = split_sender();
         vec![run_batch(&blocks[0], parent, None), run_batch(&blocks[1], stale_parent, None)]
@@ -362,19 +365,106 @@ fn a_stale_read_across_batches_is_refused_by_the_graft_or_caught_by_the_root() {
         "the graft refuses the two originals of sender 20"
     );
     for index in [false, true] {
-        // The stale batch handed over first.
-        let (results, mut bundles) = parts(both());
-        bundles.reverse();
-        let run = sharded(bundles, results, index, parent, |_| {}).expect("the shard path takes it");
-        assert_caught(&format!("stale batch first, index {index}"), &run, plain_root);
-        let twenty = run.merged.state.get(&addr(20)).and_then(|a| a.info.as_ref()).map(|i| i.nonce);
-        assert_eq!(twenty, Some(3), "index {index}: the stale original's nonce plus both deltas");
-        // The stale batch second: the deltas sum to the plain state.
-        let (results, bundles) = parts(both());
-        let run = sharded(bundles, results, index, parent, |_| {}).expect("the shard path takes it");
-        assert_eq!(run.view_root.as_ref(), Ok(&plain_root), "index {index}: harmless in this order");
-        assert_eq!(run.merged.state, plain_state.state, "index {index}: harmless in this order");
+        for stale_first in [true, false] {
+            let (results, mut bundles) = parts(both());
+            if stale_first {
+                bundles.reverse();
+            }
+            let run = sharded(bundles, results, index, parent, |_| {});
+            assert!(
+                matches!(run, Err(Refused::Fold(FoldRefused::Originals(a))) if a == addr(20)),
+                "index {index}, stale first {stale_first}: the shard fold refuses the two originals of sender 20, got {run:?}"
+            );
+        }
     }
+    // Every fold mode, the live index's included.
+    for mode in FoldMode::ALL {
+        for stale_first in [true, false] {
+            let (_, mut bundles) = parts(both());
+            if stale_first {
+                bundles.reverse();
+            }
+            assert_eq!(
+                fold_refusal(bundles, mode),
+                Some(FoldRefused::Originals(addr(20))),
+                "{mode:?}, stale first {stale_first}"
+            );
+        }
+    }
+}
+
+/// A shard fold's mode: v4, the index, the live index (x22), the live index
+/// with every other shard left to the freeze, and the live index with every
+/// shard's freeze work split.
+#[derive(Debug, Clone, Copy)]
+enum FoldMode {
+    V4,
+    Index,
+    Live,
+    LiveDeferred,
+    LiveSplit,
+}
+
+impl FoldMode {
+    const ALL: [Self; 5] = [Self::V4, Self::Index, Self::Live, Self::LiveDeferred, Self::LiveSplit];
+}
+
+/// `bundles` handed to the output shards in `mode`, in the order given, and
+/// frozen: the freeze's refusal, if any.
+fn fold_refusal(bundles: Vec<BundleState>, mode: FoldMode) -> Option<FoldRefused> {
+    let index = !matches!(mode, FoldMode::V4);
+    let live = matches!(mode, FoldMode::Live | FoldMode::LiveDeferred | FoldMode::LiveSplit);
+    let mut shards = OutputShards::with_index_live(addr(BENEFICIARY), 16, 4, index, live);
+    shards.set_live_defer(false, matches!(mode, FoldMode::LiveDeferred));
+    if matches!(mode, FoldMode::LiveSplit) {
+        shards.set_freeze_split(2, true);
+    }
+    for bundle in bundles {
+        shards.add(bundle);
+    }
+    let frozen = shards.freeze();
+    assert_eq!(frozen.is_indexed(), index, "{mode:?}");
+    frozen.refused()
+}
+
+/// The honest batches fold without a refusal in every mode, in either order:
+/// the checks only refuse what `merge_batches` refuses.
+#[test]
+fn the_honest_batches_fold_unrefused_in_every_mode() {
+    for mode in FoldMode::ALL {
+        let (_, bundles) = parts(honest());
+        assert_eq!(fold_refusal(bundles, mode), None, "{mode:?}");
+        let (_, mut bundles) = parts(honest());
+        bundles.reverse();
+        assert_eq!(fold_refusal(bundles, mode), None, "{mode:?}, reversed");
+    }
+}
+
+/// Two batches debiting one account, both reading it at the parent's value
+/// (the same original): sender 20's first transfer in one batch and its
+/// first again, to another recipient, in a second -- the partition by
+/// sender broken without a stale read. Every fold mode refuses it, in
+/// either order; so does the graft's merge.
+#[test]
+fn two_batches_debiting_one_account_are_refused_by_the_shard_fold() {
+    let two = || {
+        let txs = [vec![transfer(20, 0, addr(21), 1_000)], vec![transfer(20, 0, addr(22), 2_000)]];
+        parts(txs.iter().map(|txs| run_batch(txs, parent, None)).collect())
+    };
+    for mode in FoldMode::ALL {
+        for reversed in [false, true] {
+            let (_, mut bundles) = two();
+            if reversed {
+                bundles.reverse();
+            }
+            assert_eq!(fold_refusal(bundles, mode), Some(FoldRefused::TwoDebits(addr(20))), "{mode:?}, reversed {reversed}");
+        }
+    }
+    let (results, bundles) = two();
+    assert!(
+        matches!(grafted(bundles, results, parent), Err(Refused::Fold(FoldRefused::TwoDebits(a))) if a == addr(20)),
+        "the graft refuses two debits of sender 20"
+    );
 }
 
 /// `account` (recipient 13's, `bump` added to its balance) written after the

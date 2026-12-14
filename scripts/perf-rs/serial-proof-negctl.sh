@@ -5,9 +5,13 @@
 # exit-code plumbing, nothing about execution or the root. These two replay a chain that really disagrees with plain
 # serial execution, produced by a bench-only shortcut, and the tool must catch it:
 #   exec  a chain produced with N42_CEILING_SKIP_EXEC=1 on every node: the batches' direct transfers read stand-in
-#         balances instead of the parent's state (engine-types direct_transfer.rs, ceiling_skip_exec). Expected: every
-#         block before the first loaded block (txs >= SP_NEG_LOADED_TXS, default 1) matches, and the first loaded block
-#         is reported as a state-root mismatch (first_mismatch = that block).
+#         balances instead of the parent's state (engine-types direct_transfer.rs, ceiling_skip_exec). The knob acts
+#         ONLY on the parallel path: a block built serially under the knob is executed normally and is not a control
+#         case. Expected (rule of 2026-12-14, coordinator; derived from the NODE LOG only, never from the tool's
+#         output): the first block whose kept el.log line "parallel step number=N parallel=true" shows
+#         direct_hits_total > 0 (the counter is cumulative, so this is the first block with direct hits) is reported
+#         as a state-root mismatch, and every earlier block matches. The first rule ("first block with txs >= 1")
+#         was wrong: setup blocks with transactions are built serially (CTRL slot, BISECT.md "Slot CTRL").
 #   root  a chain produced with N42_CEILING_SKIP_ROOT=1 on every node: every block apply's root is a stand-in
 #         (twig-core qmdb_compat.rs, ceiling_stand_in), empty blocks included (the reward account is rewritten).
 #         Expected: a state-root mismatch at block 1, the first block whose result a header carries.
@@ -53,8 +57,17 @@ f=$(echo "$line" | /usr/bin/grep -oE 'first_mismatch=[0-9a-z]+' | cut -d= -f2)
 sm=$(echo "$line" | /usr/bin/grep -oE 'state_mismatches=[0-9]+' | cut -d= -f2)
 # Expected block, from the tool's own per-block table: root -> the first compared block; exec -> the first compared
 # block with >= LOADED transactions. Every row before the mismatch must have matched on every column.
-read -r exp first_bad <<< "$(awk -F'\t' -v mode="$MODE" -v t="$LOADED" 'NR>1 {
-    if (want == "" && (mode == "root" || $2 >= t)) want = $1
+# exec: the expected block comes from the kept node log, not from the tool (rule of 2026-12-14).
+LOGEXP=""
+if [ "$MODE" = exec ]; then
+  LOGEXP=$(/usr/bin/grep -aoE 'parallel step number=[0-9]+ parallel=true .*direct_hits_total=[0-9]+' "$K/el.log" 2>/dev/null \
+    | awk '{n=$3; sub("number=","",n); h=$NF; sub(".*direct_hits_total=","",h); if (h+0 > 0) {print n; exit}}')
+  [ -n "$LOGEXP" ] || notrun "no 'parallel step ... parallel=true' line with direct hits in $K/el.log"
+  say "expected block from el.log (first parallel=true with direct hits): $LOGEXP"
+fi
+read -r exp first_bad <<< "$(awk -F'\t' -v mode="$MODE" -v t="$LOADED" -v logexp="$LOGEXP" 'NR>1 {
+    if (want == "" && mode == "root") want = $1
+    if (want == "" && mode == "exec") want = logexp
     ok = ($6 == 1 && $7 == 1 && $8 == 1 && $9 == 1 && $12 != "MISMATCH" && $13 == 1 && $14 == 1 && $15 == 1)
     if (!ok && bad == "") bad = $1
   } END { printf "%s %s", (want == "" ? "none" : want), (bad == "" ? "none" : bad) }' "$T.tsv" 2>/dev/null)"

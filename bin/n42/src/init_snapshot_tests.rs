@@ -1466,3 +1466,209 @@ fn a_bundle_round_trips_through_export_anchor_and_init() {
         assert!(!bad.join(name).exists(), "anchor wrote {name}");
     }
 }
+
+/// A profile-1 chain of this test's own: gov5's vector genesis with four
+/// validators whose BLS keys are `[i; 32]` (so this test can seal headers and
+/// sign a `CommitQC`) and the config digest recomputed for them.
+fn own_profile1_genesis(path: &std::path::Path) -> Vec<n42_h2_primitives::BlsSecretKey> {
+    let keys: Vec<_> = (1u8..=4).map(|i| n42_h2_primitives::BlsSecretKey::from_bytes(&[i; 32]).unwrap()).collect();
+    let mut genesis = gov5_bundle_vector()["genesis"].clone();
+    genesis["config"]["hotstuff"]["validators"] = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            serde_json::json!({
+                "address": Address::repeat_byte(0x10 + i as u8),
+                "blsKey": format!("0x{}", hex::encode(key.public_key().to_bytes())),
+            })
+        })
+        .collect();
+    let parsed: alloy_genesis::Genesis = serde_json::from_value(genesis.clone()).unwrap();
+    let (digest, _) = n42_qmdb_reth::profile1_digest::genesis_config_digest(&parsed).unwrap();
+    genesis["extraData"] = serde_json::json!(digest);
+    fs::write(path, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    keys
+}
+
+/// An export-layout bundle at block 2 of the chain in `genesis`, without its
+/// manifest: the genesis allocation and `empties` (`[0]` leaves) in a v2
+/// portable snapshot, a dump with a row for each of them, and the headers
+/// `anchor` reads (1..=4: block 3 sealed by its proposer, block 4 embedding a
+/// `CommitQC` on block 3) in `headers.hex` beside `dir`.
+fn own_profile1_bundle(
+    genesis: &std::path::Path,
+    keys: &[n42_h2_primitives::BlsSecretKey],
+    dir: &std::path::Path,
+    empties: &[Address],
+) {
+    use n42_twig_core::qmdb_compat::{QmdbPortableTree, PortableFormat};
+    let chain = <SnapshotChainSpecParser as reth_cli::chainspec::ChainSpecParser>::parse(genesis.to_str().unwrap()).unwrap();
+    let mut rows: BTreeMap<Address, GenesisAccount> = chain.genesis.alloc.clone().into_iter().collect();
+    for empty in empties {
+        rows.insert(*empty, GenesisAccount { nonce: Some(0), ..Default::default() });
+    }
+    let mut tree = QmdbCompatTree::new();
+    for (address, account) in &mut rows {
+        let code_hash = account.code.as_ref().map_or(alloy_primitives::KECCAK256_EMPTY, keccak256);
+        let leaf = encode_gov5_account_value(account.nonce.unwrap_or_default(), &account.balance.to_be_bytes::<32>(), &code_hash.0);
+        tree.set(gov5_account_key(&address.0 .0), leaf).unwrap();
+        if let Some(storage) = &mut account.storage {
+            storage.retain(|_, value| *value != B256::ZERO);
+            for (slot, value) in storage.iter() {
+                tree.set(gov5_storage_key(&address.0 .0, &slot.0), value.to_vec()).unwrap();
+            }
+        }
+        account.nonce.get_or_insert(0);
+    }
+    let root = B256::from(tree.root());
+
+    let rules = n42_engine_types::hotstuff_consensus::chain_header_rules(&*chain);
+    let schedule = rules.proposers.clone().unwrap();
+    let start = chain.genesis.timestamp;
+    let plain = |number: u64, parent: B256| {
+        n42_header::N42Header::from(Header { number, parent_hash: parent, timestamp: start + 8 * number, ..Default::default() })
+    };
+    let h1 = plain(1, chain.genesis_hash());
+    let h2 = n42_header::N42Header::from(Header { state_root: root, ..plain(2, h1.hash_slow()).inner });
+    // Block 3 certifies the state after block 2 (deferred depth 1): a
+    // profile-1 header sealed by its view's proposer.
+    let view = 3;
+    let proposer = schedule.proposer(view).unwrap();
+    let signer = keys.iter().position(|key| key.public_key() == proposer.bls_public_key).unwrap();
+    let mut h3 = n42_header::N42Header {
+        inner: Header {
+            number: 3,
+            parent_hash: h2.hash_slow(),
+            timestamp: start + 24,
+            beneficiary: proposer.address,
+            state_root: root,
+            gas_limit: rules.gas_limit,
+            ommers_hash: B256::ZERO,
+            withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+            parent_beacon_block_root: Some(B256::ZERO),
+            requests_hash: Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            base_fee_per_gas: Some(1_000_000_000),
+            slot_number: Some(3),
+            extra_data: n42_h2_consensus::HeaderExtra::for_view(view).encode(),
+            ..Default::default()
+        },
+        mobile_registry_root: Some(B256::ZERO),
+    };
+    let seal = keys[signer].sign_h2_v4(n42_h2_consensus::header_profile::seal_hash(&h3).as_slice()).to_bytes();
+    let mut extra = h3.inner.extra_data.to_vec();
+    let at = extra.len() - seal.len();
+    extra[at..].copy_from_slice(&seal);
+    h3.inner.extra_data = extra.into();
+    let qc = commit_qc(&rules, keys, view, h3.hash_slow(), &[0, 1, 2]);
+    let h4 = n42_header::N42Header::from(Header {
+        extra_data: n42_h2_consensus::HeaderExtra::with_committed_qc(view + 1, qc).encode(),
+        ..plain(4, h3.hash_slow()).inner
+    });
+
+    fs::create_dir_all(dir).unwrap();
+    let mut header_rlp = Vec::new();
+    alloy_rlp::Encodable::encode(&h2, &mut header_rlp);
+    fs::write(dir.join(bundle::HEADER), header_rlp).unwrap();
+    let mut state = root_line(root);
+    for (address, account) in &rows {
+        state.push_str(&serde_json::to_string(&DumpRow { address: *address, account }).unwrap());
+        state.push('\n');
+    }
+    fs::write(dir.join(bundle::STATE), state).unwrap();
+    let portable = QmdbPortableTree {
+        chain_id: chain.chain().id(),
+        genesis_hash: chain.genesis_hash().0,
+        block_number: 2,
+        block_hash: h2.hash_slow().0,
+        root: root.0,
+        slots: tree.snapshot(),
+    };
+    fs::write(dir.join(bundle::QMDB), portable.encode(PortableFormat::V2).unwrap()).unwrap();
+    let headers: String = [&h1, &h2, &h3, &h4]
+        .iter()
+        .map(|h| {
+            let mut rlp = Vec::new();
+            alloy_rlp::Encodable::encode(*h, &mut rlp);
+            format!("{}\n", hex::encode(rlp))
+        })
+        .collect();
+    fs::write(dir.with_extension("headers.hex"), headers).unwrap();
+}
+
+/// `anchor` on `dir` with the headers [`own_profile1_bundle`] wrote.
+fn anchor_dir(genesis: &std::path::Path, dir: &std::path::Path, headers: &std::path::Path) -> eyre::Result<()> {
+    anchor(AnchorArgs::parse_from([
+        "anchor".to_owned(),
+        "--chain".to_owned(),
+        genesis.display().to_string(),
+        "--bundle".to_owned(),
+        dir.display().to_string(),
+        "--headers".to_owned(),
+        headers.display().to_string(),
+    ]))
+}
+
+/// The CP1 round on a snapshot that really keeps an empty-account `[0]`
+/// leaf, with its row: the planted bundle imports, `export --bundle` writes
+/// the row again, `anchor` counts it (`empty_accounts` 1, `retained_empty`
+/// 0, flag true) and `init --bundle` takes the result, checking those
+/// counters. Without the row, `anchor` refuses and writes no bundle file.
+#[test]
+fn an_empty_leaf_with_its_row_round_trips_and_one_without_is_not_anchored() {
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    let keys = own_profile1_genesis(&genesis);
+    let planted = scratch.path("planted");
+    own_profile1_bundle(&genesis, &keys, &planted, &[EMPTY]);
+    let headers = planted.with_extension("headers.hex");
+    anchor_dir(&genesis, &planted, &headers).expect("anchor the planted bundle");
+    init_bundle(&genesis, &scratch.path("datadir-1"), &planted).expect("the planted bundle imports");
+
+    let export_into = |dir: &std::path::Path| {
+        export(
+            ExportArgs::parse_from([
+                "export".to_owned(),
+                "--chain".to_owned(),
+                genesis.display().to_string(),
+                "--datadir".to_owned(),
+                scratch.path("datadir-1").display().to_string(),
+                "--db.max-size".to_owned(),
+                TEST_DB_MAX_SIZE.to_owned(),
+                "--bundle".to_owned(),
+                dir.display().to_string(),
+            ]),
+            reth_tasks::Runtime::test(),
+        )
+        .expect("export --bundle");
+    };
+    let ours = scratch.path("exported");
+    export_into(&ours);
+    let state = fs::read_to_string(ours.join(bundle::STATE)).unwrap();
+    assert!(state.to_lowercase().contains(&format!("{EMPTY:x}")), "export wrote the empty account's row: {state}");
+    anchor_dir(&genesis, &ours, &headers).expect("anchor");
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(ours.join(bundle::MANIFEST)).unwrap()).unwrap();
+    assert_eq!(manifest["empty_counts_complete"], serde_json::json!(true), "{manifest}");
+    assert_eq!(manifest["empty_accounts"], serde_json::json!(1), "{manifest}");
+    assert_eq!(manifest["empty_accounts_with_storage"], serde_json::json!(0), "{manifest}");
+    assert_eq!(manifest["retained_empty"], serde_json::json!(0), "{manifest}");
+    init_bundle(&genesis, &scratch.path("datadir-2"), &ours).expect("init takes the exported bundle");
+
+    // The same export without the empty account's row: a `[0]` leaf no row
+    // carries, which anchor refuses before writing anything.
+    let bad = scratch.path("exported-bad");
+    export_into(&bad);
+    let state: String = fs::read_to_string(bad.join(bundle::STATE))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.to_lowercase().contains(&format!("{EMPTY:x}")))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(bad.join(bundle::STATE), state).unwrap();
+    let err = anchor_dir(&genesis, &bad, &headers).unwrap_err();
+    assert!(err.to_string().contains(&format!("the snapshot holds 1 {UNROWED}")), "{err}");
+    for name in [bundle::MANIFEST, bundle::NEXT_HEADER, bundle::COMMIT_QC] {
+        assert!(!bad.join(name).exists(), "anchor wrote {name}");
+    }
+}

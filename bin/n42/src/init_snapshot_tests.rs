@@ -1334,3 +1334,122 @@ fn export_names_every_empty_leaf_and_init_takes_the_result() {
     assert!(err.to_string().contains(&format!("the snapshot holds 1 {UNROWED}")), "{err}");
     FILE_MODE.set(None);
 }
+
+/// gov5's CP1 vector v2: a profile-1 genesis and gov5's complete bundle at P.
+fn gov5_bundle_vector() -> serde_json::Value {
+    serde_json::from_slice(include_bytes!("../../../crates/n42/h2-net/tests/testdata/cp1_next_block_vector_v2.json"))
+        .expect("the vector")
+}
+
+fn vector_bytes(value: &serde_json::Value) -> Vec<u8> {
+    hex::decode(value.as_str().expect("hex")).expect("hex")
+}
+
+/// `init --bundle` into `datadir`.
+fn init_bundle(genesis: &std::path::Path, datadir: &std::path::Path, bundle_dir: &std::path::Path) -> eyre::Result<()> {
+    let args = InitArgs::parse_from([
+        "init".to_owned(),
+        "--chain".to_owned(),
+        genesis.display().to_string(),
+        "--datadir".to_owned(),
+        datadir.display().to_string(),
+        "--bundle".to_owned(),
+        bundle_dir.display().to_string(),
+    ]);
+    init(args, reth_tasks::Runtime::test())
+}
+
+/// The CP1 round: gov5's bundle is imported, the node's state exported
+/// (`export --bundle`), anchored on gov5's headers (`anchor`, which writes the
+/// empty-account counters only when every `[0]` leaf has its row) and
+/// imported again (`init --bundle`), which checks every manifest count --
+/// the empty counters too, so a wrong one is refused. An anchor whose dump
+/// and leaves disagree writes nothing. Profile 1 takes only the streamed
+/// (file) mode, so this round has no heap leg.
+#[test]
+fn a_bundle_round_trips_through_export_anchor_and_init() {
+    let vector = gov5_bundle_vector();
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    fs::write(&genesis, serde_json::to_vec(&vector["genesis"]).unwrap()).unwrap();
+    let gov5 = scratch.path("gov5-bundle");
+    fs::create_dir_all(&gov5).unwrap();
+    for (name, bytes) in vector["bundle_files_hex"].as_object().unwrap() {
+        fs::write(gov5.join(name), vector_bytes(bytes)).unwrap();
+    }
+    init_bundle(&genesis, &scratch.path("datadir-1"), &gov5).expect("gov5's bundle imports");
+
+    let export_into = |dir: &std::path::Path| {
+        let args = ExportArgs::parse_from([
+            "export".to_owned(),
+            "--chain".to_owned(),
+            genesis.display().to_string(),
+            "--datadir".to_owned(),
+            scratch.path("datadir-1").display().to_string(),
+            "--bundle".to_owned(),
+            dir.display().to_string(),
+        ]);
+        export(args, reth_tasks::Runtime::test()).expect("export --bundle");
+    };
+    // The headers `anchor` reads: gov5's commit-qc.bin window (P+1 down to
+    // max(P-255, 1)) and P+2, whose embedded QC certifies P+1.
+    let (_, descending) = bundle::decode_commit_qc_payload(&fs::read(gov5.join(bundle::COMMIT_QC)).unwrap()).unwrap();
+    let block_p2 = vector_bytes(&vector["block_p2_rlp"]);
+    let mut body = block_p2.as_slice();
+    alloy_rlp::Header::decode(&mut body).unwrap();
+    let p2 = <n42_header::N42Header as alloy_rlp::Decodable>::decode(&mut body).unwrap();
+    let headers: String = descending
+        .iter()
+        .chain(std::iter::once(&p2))
+        .map(|h| {
+            let mut rlp = Vec::new();
+            alloy_rlp::Encodable::encode(h, &mut rlp);
+            format!("{}\n", hex::encode(rlp))
+        })
+        .collect();
+    fs::write(scratch.path("headers.hex"), headers).unwrap();
+    let anchor_on = |dir: &std::path::Path| {
+        let args = AnchorArgs::parse_from([
+            "anchor".to_owned(),
+            "--chain".to_owned(),
+            genesis.display().to_string(),
+            "--bundle".to_owned(),
+            dir.display().to_string(),
+            "--headers".to_owned(),
+            scratch.path("headers.hex").display().to_string(),
+        ]);
+        anchor(args)
+    };
+
+    let ours = scratch.path("rs-bundle");
+    export_into(&ours);
+    anchor_on(&ours).expect("anchor");
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(ours.join(bundle::MANIFEST)).unwrap()).unwrap();
+    assert_eq!(manifest["empty_counts_complete"], serde_json::json!(true), "{manifest}");
+    assert_eq!(manifest["retained_empty"], serde_json::json!(0), "{manifest}");
+    for key in ["accounts", "storage_slots", "qmdb_live_leaves", "empty_accounts", "empty_accounts_with_storage"] {
+        assert!(manifest[key].is_u64(), "{key}: {manifest}");
+    }
+    init_bundle(&genesis, &scratch.path("datadir-2"), &ours).expect("init takes the rs bundle");
+
+    // The counters are checked: one off by one is refused.
+    let mut wrong = manifest.clone();
+    wrong["empty_accounts"] = serde_json::json!(manifest["empty_accounts"].as_u64().unwrap() + 1);
+    fs::write(ours.join(bundle::MANIFEST), serde_json::to_vec_pretty(&wrong).unwrap()).unwrap();
+    let err = init_bundle(&genesis, &scratch.path("datadir-3"), &ours).unwrap_err();
+    assert!(format!("{err:#}").contains("bundle manifest: empty_accounts is"), "{err:#}");
+
+    // A dump row for an empty account no leaf backs: anchor refuses and
+    // writes none of its files.
+    let bad = scratch.path("rs-bundle-bad");
+    export_into(&bad);
+    let mut state = fs::read_to_string(bad.join(bundle::STATE)).unwrap();
+    state.push_str(&empty_line(Address::repeat_byte(0xFF)));
+    state.push('\n');
+    fs::write(bad.join(bundle::STATE), state).unwrap();
+    let err = anchor_on(&bad).unwrap_err();
+    assert!(err.to_string().contains("empty-account rows for"), "{err}");
+    for name in [bundle::MANIFEST, bundle::NEXT_HEADER, bundle::COMMIT_QC] {
+        assert!(!bad.join(name).exists(), "anchor wrote {name}");
+    }
+}

@@ -1355,12 +1355,6 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     if descending.iter().find(|h| h.number == head.0).map(|h| h.hash_slow()) != Some(head.1) {
         bail!("--headers' block {} is not the bundle's header", head.0);
     }
-    let next = above[0].clone();
-    let mut rlp = Vec::new();
-    alloy_rlp::Encodable::encode(&next, &mut rlp);
-    fs::write(dir.join(bundle::NEXT_HEADER), rlp)?;
-    fs::write(dir.join(bundle::COMMIT_QC), bundle::encode_commit_qc_payload(&qc, &descending)?)?;
-
     let portable = fs::read(dir.join(bundle::QMDB))?;
     let mut empty_leaves = 0_u64;
     let verified = verify_portable_stream_with(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0, |_, value| {
@@ -1382,6 +1376,20 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
             empty_with_storage += u64::from(account_slots > 0);
         }
     }
+    // `empty_counts_complete` means counted and covered (gov5): every `[0]`
+    // leaf has its row. A bundle that is not covered is not written.
+    if empty_leaves != empty_accounts {
+        if empty_leaves > empty_accounts {
+            bail!("{}; anchor writes no bundle", unrowed_empty_leaves(empty_leaves - empty_accounts));
+        }
+        bail!("the dump has {empty_accounts} empty-account rows for {empty_leaves} empty-account leaves; anchor writes no bundle");
+    }
+    let next = above[0].clone();
+    let mut rlp = Vec::new();
+    alloy_rlp::Encodable::encode(&next, &mut rlp);
+    fs::write(dir.join(bundle::NEXT_HEADER), rlp)?;
+    fs::write(dir.join(bundle::COMMIT_QC), bundle::encode_commit_qc_payload(&qc, &descending)?)?;
+
     let mut files_sha256 = std::collections::BTreeMap::new();
     for name in [bundle::STATE, bundle::HEADER, bundle::QMDB, bundle::NEXT_HEADER, bundle::COMMIT_QC, bundle::BLOCK] {
         if dir.join(name).exists() {
@@ -1395,12 +1403,12 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     extra.insert("storage_slots".to_owned(), serde_json::json!(slots));
     extra.insert("qmdb_live_leaves".to_owned(), serde_json::json!(verified.live_count));
     extra.insert("qmdb_next_slot".to_owned(), serde_json::json!(verified.next_slot));
-    // gov5's empty-account counters (written together with the flag); a
-    // dump from `export` has a row for every `[0]` leaf, so retained is 0.
+    // gov5's empty-account counters, written together with the flag once
+    // every `[0]` leaf has its row (checked above), so retained is 0.
     extra.insert("empty_counts_complete".to_owned(), serde_json::json!(true));
     extra.insert("empty_accounts".to_owned(), serde_json::json!(empty_accounts));
     extra.insert("empty_accounts_with_storage".to_owned(), serde_json::json!(empty_with_storage));
-    extra.insert("retained_empty".to_owned(), serde_json::json!(empty_leaves.saturating_sub(empty_accounts)));
+    extra.insert("retained_empty".to_owned(), serde_json::json!(empty_leaves - empty_accounts));
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.to_owned(),
         chain_id: chain.chain().id(),

@@ -277,10 +277,12 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     // The bundle's `commit-qc.bin` exactly as `bundle_anchor` checked it:
     // what the validator's copy is written from.
     let mut checked_commit_qc = None;
+    let mut manifest_counts = None;
     let (anchor, ancestors) = match &args.bundle {
         Some(dir) => {
-            let (anchor, ancestors, commit_qc) = bundle_anchor(&chain, dir, &header)?;
+            let (anchor, ancestors, commit_qc, counts) = bundle_anchor(&chain, dir, &header)?;
             checked_commit_qc = Some(commit_qc);
+            manifest_counts = Some(counts);
             (Some(anchor), ancestors)
         }
         None => (
@@ -383,7 +385,9 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         // checked against it, neither held whole. A refusal removes what
         // the QMDB side wrote and leaves a marker; without a checkpoint the
         // node refuses this datadir anyway.
-        if let Err(err) = init_streamed(&provider_factory, &qmdb, &qmdb_path, &chain, (number, hash), root, lines) {
+        if let Err(err) =
+            init_streamed(&provider_factory, &qmdb, &qmdb_path, &chain, (number, hash), root, lines, manifest_counts.as_ref())
+        {
             refuse_datadir(&qmdb, &err);
             return Err(err);
         }
@@ -395,9 +399,16 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
             check.row(address, account)
         })?;
         let empty = check.finish()?;
+        let live = tree.len() as u64;
         drop(tree);
         println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
         empty.print();
+        if let Some(manifest) = &manifest_counts {
+            check_manifest_counts(
+                manifest,
+                InitCounts { accounts, storage_slots: slots, qmdb_live_leaves: live, retained_empty: empty.retained },
+            )?;
+        }
         // The forest, from the portable snapshot, checked against the header.
         qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
     }
@@ -487,6 +498,7 @@ const REFUSED_MARKER: &str = "INIT-REFUSED";
 /// Peak memory is a twig's leaf tree, the upper roots, the key index and
 /// the entry store's per-slot offsets and bits (what the node holds for the
 /// same state) and reth's write buffers, never either file.
+#[allow(clippy::too_many_arguments)]
 fn init_streamed<PF>(
     provider_factory: &PF,
     qmdb: &QmdbNodeState,
@@ -495,6 +507,7 @@ fn init_streamed<PF>(
     head: (u64, B256),
     root: B256,
     lines: impl Iterator<Item = std::io::Result<String>>,
+    manifest_counts: Option<&ManifestCounts>,
 ) -> eyre::Result<()>
 where
     PF: DatabaseProviderFactory<
@@ -541,6 +554,12 @@ where
     let empty = check.finish()?;
     println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
     empty.print();
+    if let Some(manifest) = manifest_counts {
+        check_manifest_counts(
+            manifest,
+            InitCounts { accounts, storage_slots: slots, qmdb_live_leaves: tree.len() as u64, retained_empty: empty.retained },
+        )?;
+    }
     qmdb.initialize_from_imported_tree(tree, head, root)?;
     Ok(())
 }
@@ -609,7 +628,7 @@ fn bundle_anchor(
     chain: &n42_header::N42ChainSpec,
     dir: &std::path::Path,
     header: &n42_header::N42Header,
-) -> eyre::Result<(n42_header::N42Header, Vec<n42_header::N42Header>, Vec<u8>)> {
+) -> eyre::Result<(n42_header::N42Header, Vec<n42_header::N42Header>, Vec<u8>, ManifestCounts)> {
     let genesis = chain.genesis();
     if !reth_chainspec::qmdb::deferred_execution_active_at(genesis, header.timestamp)
         || reth_chainspec::qmdb::deferred_execution_depth_at(genesis, header.timestamp) != 1
@@ -649,7 +668,79 @@ fn bundle_anchor(
         );
     }
     println!("bundle: pivot {} certified by a CommitQC on block {named}", header.number);
-    Ok((next, ancestors, commit_qc_bytes))
+    Ok((next, ancestors, commit_qc_bytes, manifest.extra))
+}
+
+/// A bundle manifest's descriptive fields (`Manifest::extra`).
+type ManifestCounts = std::collections::BTreeMap<String, serde_json::Value>;
+
+/// What `init` counted: the dump's rows and slots, the snapshot's live
+/// leaves and its empty-account leaves, under the manifest's names for them
+/// (gov5's exporter and `anchor` write the first three on every bundle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InitCounts {
+    accounts: u64,
+    storage_slots: u64,
+    qmdb_live_leaves: u64,
+    retained_empty: u64,
+}
+
+/// A count of a bundle manifest, `None` when absent; one that is present
+/// but not a count is refused.
+fn manifest_count(manifest: &ManifestCounts, key: &str) -> eyre::Result<Option<u64>> {
+    match manifest.get(key) {
+        None => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| eyre::eyre!("bundle manifest: {key} is {value}, not a count")),
+    }
+}
+
+/// Compares `counts` with a bundle manifest's. `accounts`, `storage_slots`
+/// and `qmdb_live_leaves` must be present and equal. When the manifest says
+/// `empty_counts_complete: true` it must also carry `empty_accounts`,
+/// `empty_accounts_with_storage` and `retained_empty`, and `retained_empty`
+/// must be `init`'s; without the flag (or with it false) the exporter did not
+/// count them, and that is said.
+fn check_manifest_counts(manifest: &ManifestCounts, counts: InitCounts) -> eyre::Result<()> {
+    for (key, ours) in [
+        ("accounts", counts.accounts),
+        ("storage_slots", counts.storage_slots),
+        ("qmdb_live_leaves", counts.qmdb_live_leaves),
+    ] {
+        let Some(theirs) = manifest_count(manifest, key)? else {
+            bail!("bundle manifest: no {key:?}; every bundle carries it");
+        };
+        if theirs != ours {
+            bail!("bundle manifest: {key} is {theirs}, init counted {ours}");
+        }
+    }
+    let complete = match manifest.get("empty_counts_complete") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| eyre::eyre!("bundle manifest: empty_counts_complete is {value}, not a boolean"))?,
+    };
+    if !complete {
+        println!("retained empty accounts: not counted by the exporter");
+        return Ok(());
+    }
+    let mut retained = None;
+    for key in ["empty_accounts", "empty_accounts_with_storage", "retained_empty"] {
+        let Some(count) = manifest_count(manifest, key)? else {
+            bail!("bundle manifest: empty_counts_complete without {key:?}");
+        };
+        if key == "retained_empty" {
+            retained = Some(count);
+        }
+    }
+    if retained != Some(counts.retained_empty) {
+        bail!(
+            "bundle manifest: retained_empty is {}, init counted {}",
+            retained.unwrap_or_default(),
+            counts.retained_empty
+        );
+    }
+    println!("bundle manifest: counts match, retained_empty {}", counts.retained_empty);
+    Ok(())
 }
 
 /// The headers below and at a bundle's pivot that `BLOCKHASH` can read.

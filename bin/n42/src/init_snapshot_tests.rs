@@ -1185,3 +1185,59 @@ fn an_empty_account_with_a_row_is_deleted_by_a_zero_value_touch() {
     kept.push(gov5_account_key(&alice.0 .0), Some(alice_leaf.as_slice()));
     assert_ne!(root, tree().apply_sorted_ops(kept.to_operations()).unwrap(), "the deletion moves the root");
 }
+
+/// A bundle manifest's counts must be what `init` counted: `accounts`,
+/// `storage_slots` and `qmdb_live_leaves` always (absent is refused, as every
+/// bundle carries them); the empty-account counts only under
+/// `empty_counts_complete: true`, which then requires all three of them.
+#[test]
+fn the_manifests_counts_must_be_inits() {
+    let counts = InitCounts { accounts: 13, storage_slots: 13, qmdb_live_leaves: 26, retained_empty: 2 };
+    let manifest = |pairs: &[(&str, serde_json::Value)]| -> ManifestCounts {
+        pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect()
+    };
+    // gov5's vector (cp1_next_block_vector_v2.json): no empty counts.
+    let current = manifest(&[
+        ("accounts", 13.into()),
+        ("storage_slots", 13.into()),
+        ("qmdb_live_leaves", 26.into()),
+        ("qmdb_next_slot", 42.into()),
+        ("root_label", "post_state_root is ...".into()),
+    ]);
+    check_manifest_counts(&current, counts).expect("no empty counts: not counted, accepted");
+    let mut flag_false = current.clone();
+    flag_false.insert("empty_counts_complete".to_owned(), false.into());
+    check_manifest_counts(&flag_false, counts).expect("flag false is flag absent");
+    for key in ["accounts", "storage_slots", "qmdb_live_leaves"] {
+        let mut off = current.clone();
+        off.insert(key.to_owned(), 12.into());
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("{key} is 12, init counted")), "{key}: {err}");
+        off.insert(key.to_owned(), "13".into());
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains("not a count"), "{key}: {err}");
+        off.remove(key);
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("no {key:?}")), "{key} absent: {err}");
+    }
+
+    let mut complete = current;
+    complete.insert("empty_counts_complete".to_owned(), true.into());
+    complete.insert("empty_accounts".to_owned(), 5.into());
+    complete.insert("empty_accounts_with_storage".to_owned(), 3.into());
+    complete.insert("retained_empty".to_owned(), 2.into());
+    check_manifest_counts(&complete, counts).expect("complete and equal");
+    let mut off = complete.clone();
+    off.insert("retained_empty".to_owned(), 1.into());
+    let err = check_manifest_counts(&off, counts).unwrap_err();
+    assert!(err.to_string().contains("retained_empty is 1, init counted 2"), "{err}");
+    for key in ["empty_accounts", "empty_accounts_with_storage", "retained_empty"] {
+        let mut missing = complete.clone();
+        missing.remove(key);
+        let err = check_manifest_counts(&missing, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("empty_counts_complete without {key:?}")), "{key}: {err}");
+    }
+    let mut bad_flag = complete;
+    bad_flag.insert("empty_counts_complete".to_owned(), "yes".into());
+    assert!(check_manifest_counts(&bad_flag, counts).unwrap_err().to_string().contains("not a boolean"));
+}

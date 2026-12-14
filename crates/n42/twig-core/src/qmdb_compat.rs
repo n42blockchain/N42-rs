@@ -3044,7 +3044,9 @@ impl QmdbCompatTree {
         if fast_retired.is_none()
             && let Some(prep) = fast.take()
         {
-            phases.apply_fast = false;
+            // No fast path, so no prep of one (its build time stays in
+            // `prep_us`: the duplicate check used it).
+            (phases.apply_fast, phases.prep_ahead) = (false, false);
             (*prep).recycle();
             self.record_undo_lists(count, held);
             phases.undo_us = at.elapsed().as_micros() as u64;

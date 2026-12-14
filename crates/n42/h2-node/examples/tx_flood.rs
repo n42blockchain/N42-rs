@@ -1345,7 +1345,10 @@ fn fund(
 fn default_args() -> Args {
     Args {
         alg: "secp256k1".into(),
-        w2: false,
+        // `N42_FLOOD_WORKLOAD=w2` is `--workload w2` for a flood started by a
+        // script that does not pass the flag (fleet7-bench.sh), as
+        // `N42_FLOOD_CLAIM_SENDER` is for `--claim-sender`.
+        w2: std::env::var("N42_FLOOD_WORKLOAD").is_ok_and(|v| v == "w2"),
         rpcs: vec!["http://127.0.0.1:8700".into()],
         chain_id: 1143,
         // hardhat account 0, which this chain's genesis funds; tests/e2e.sh uses it too.
@@ -1468,7 +1471,7 @@ tx_flood — fund a derived sender set and flood the fleet with transfers
   --legacy-recipients     ingest path: recipients by the worker-local sender index (the
                           pre-round-43 shape, ~13,000 accounts a full block), for comparison
   --alg <secp256k1|ed25519>  signature scheme of the senders (default secp256k1; ed25519 sends 0x50 transactions)
-  --workload <transfer|w2>   transfer (default): 1 wei to the recipient. w2: transfer(recipient, 1)
+  --workload <transfer|w2>   (N42_FLOOD_WORKLOAD) transfer (default): 1 wei to the recipient. w2: transfer(recipient, 1)
                           on one of the 16 W2 ERC-20 tokens at 0x4242..4242_0000+NN (token 0 for 30 %,
                           tokens 1-15 uniform; /data/n42-build/perf/W2/README.md), value 0; needs --gas 60000
                           and a genesis carrying the tokens and the senders' token balances

@@ -2825,6 +2825,12 @@ where
                                     crate::parallel_common::NotParallel::NoState,
                                 ));
                             }
+                            // The fold's checks refused the block (two
+                            // originals or two debits of an account several
+                            // batches wrote): as a refused merge.
+                            Some(shards) if shards.refused().is_some() => {
+                                refused = shards.refused().map(crate::parallel_build::Refused::Fold);
+                            }
                             Some(shards) if sealed_here => frozen = Some(shards),
                             Some(shards) => {
                                 let mut whole = vec![shards.merged(&reth_trie::bundle_state::BundleState::default())];
@@ -3231,6 +3237,14 @@ where
                     PayloadBuilderError::other(std::io::Error::other("the shards' freeze behind the early output panicked"))
                 })?;
                 freeze_join_wait_us += join_at.elapsed().as_micros() as u64;
+                if let Some(err) = frozen.refused() {
+                    return Err(failed_after_seal(
+                        sealed_ahead_id,
+                        PayloadBuilderError::other(std::io::Error::other(format!(
+                            "the shards' freeze behind the seal refused the block: {err}"
+                        ))),
+                    ));
+                }
                 index_ms = took.as_millis() as u64;
                 out_shards = frozen.shard_count();
                 shard_append_ms = frozen.append_ms();

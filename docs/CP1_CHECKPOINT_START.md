@@ -91,8 +91,10 @@ operator-supplied number, the v1.3 transitional vote floor, is bounded from belo
    authenticated against the rebuilt tree (`DumpCheck`, `:641`). Each account leaf must equal
    `encode_gov5_account_value(nonce, balance, keccak(code))`, which binds the code. Every non-zero slot must be
    the tree's leaf, and a zero slot must be absent. Addresses must be strictly ascending. At the end, every live
-   leaf must be covered except the EIP-161 empty accounts that QMDB keeps (`finish`). The dump's own root line
-   must also equal the anchor root (`:309`). **[exists]**
+   leaf must be covered, the EIP-161 empty accounts that QMDB keeps (leaf `[0]`) included: an empty-account leaf
+   without a dump row is refused (`finish`, 2026-12-14), because the plain state execution reads would not carry
+   it and a later 0-value touch would delete it on gov5 only. The dump's own root line must also equal the
+   anchor root (`:309`). **[exists]**
 4. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
    forest root equals the header's: gov5 `n42-qmdb-export`, `n42-init-snapshot export` `:821`.
 

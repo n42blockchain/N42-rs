@@ -394,9 +394,10 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         let (accounts, slots) = write_state_v2(&provider_factory, number, lines, |address, account| {
             check.row(address, account)
         })?;
-        check.finish()?;
+        let empty = check.finish()?;
         drop(tree);
         println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
+        empty.print();
         // The forest, from the portable snapshot, checked against the header.
         qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
     }
@@ -537,8 +538,9 @@ where
     let tree = import.tree;
     let mut check = DumpCheck::new(&tree, retained_empty);
     let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, |address, account| check.row(address, account))?;
-    check.finish()?;
+    let empty = check.finish()?;
     println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
+    empty.print();
     qmdb.initialize_from_imported_tree(tree, head, root)?;
     Ok(())
 }
@@ -887,8 +889,8 @@ fn authenticated_tree(
 /// Checks a state dump row by row against the snapshot's tree: each account
 /// and non-zero slot must be the tree's leaf, addresses strictly ascending
 /// (so no row is counted twice), and at the end every live leaf must have
-/// been a row but for the EIP-161 empty accounts QMDB keeps and the plain
-/// state, which the dump is read from, drops.
+/// been a row. An empty-account leaf (`[0]`) without a row is counted apart
+/// and refused in [`DumpCheck::finish`]: the plain state would not carry it.
 struct DumpCheck<'a> {
     tree: &'a QmdbCompatTree,
     /// Live leaves that are empty accounts ([`retained_empty_accounts`]).
@@ -902,6 +904,27 @@ struct DumpCheck<'a> {
 
 /// gov5's leaf for an account with no nonce, balance or code.
 const EMPTY_ACCOUNT_LEAF: [u8; 1] = [0];
+
+/// The empty-account leaves of a snapshot an init accepted: every one has a
+/// dump row (so a plain-state row), none is left without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EmptyLeaves {
+    /// Live leaves that are empty accounts.
+    retained: u64,
+    /// Dump rows that were empty accounts.
+    rows: u64,
+}
+
+impl EmptyLeaves {
+    fn print(self) {
+        println!(
+            "retained empty accounts: {} (dump rows: {}, without a row: {})",
+            self.retained,
+            self.rows,
+            self.retained - self.rows
+        );
+    }
+}
 
 impl<'a> DumpCheck<'a> {
     const fn new(tree: &'a QmdbCompatTree, retained_empty: u64) -> Self {
@@ -927,17 +950,26 @@ impl<'a> DumpCheck<'a> {
             self.empty_rows += 1;
         }
         for (slot, value) in account.storage.iter().flatten() {
+            // A zero slot has no leaf, so it matched nothing, yet it was
+            // written and counted: it could stand in for a missing row in
+            // the slot total a manifest is compared with.
+            if *value == B256::ZERO {
+                bail!("storage {address} {slot} is a zero-value row; a state dump carries only non-zero slots");
+            }
             let committed = self.tree.get(&gov5_storage_key(&address.0 .0, &slot.0));
-            let expected = (*value != B256::ZERO).then_some(value.as_slice());
-            if committed != expected {
+            if committed != Some(value.as_slice()) {
                 bail!("storage {address} {slot} is not authenticated by the QMDB root");
             }
-            self.matched += u64::from(expected.is_some());
+            self.matched += 1;
         }
         Ok(())
     }
 
-    fn finish(self) -> eyre::Result<()> {
+    /// Refuses an incomplete dump, and one that leaves an empty-account
+    /// leaf without a row: execution reads the plain state, so a later touch
+    /// of such an account (a 0-value transfer) finds nothing to delete while
+    /// gov5 deletes the leaf (EIP-161), and the roots part.
+    fn finish(self) -> eyre::Result<EmptyLeaves> {
         let retained_empty = self.retained_empty;
         let live = self.tree.len() as u64;
         if self.empty_rows > retained_empty || self.matched != live - retained_empty + self.empty_rows {
@@ -946,7 +978,13 @@ impl<'a> DumpCheck<'a> {
                 self.matched
             );
         }
-        Ok(())
+        let unrowed = retained_empty - self.empty_rows;
+        if unrowed > 0 {
+            bail!(
+                "the snapshot holds {unrowed} empty-account leaves that the plain state does not carry; clients may compute different roots when one is touched — do not start; call the coordinator"
+            );
+        }
+        Ok(EmptyLeaves { retained: retained_empty, rows: self.empty_rows })
     }
 }
 
@@ -1239,7 +1277,8 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
 /// balance, code or storage): the plain state gov5 dumps from drops those,
 /// and QMDB holds none for a zero-balance genesis entry, which reth's hashed
 /// state keeps (devnet-fleet `LATE_SNAPSHOT` on `n42_devnet.json`). `init`
-/// accepts a dump without the empty leaves QMDB does retain.
+/// refuses a dump without a row for an empty leaf QMDB does retain, so an
+/// export of such a state is refused at init.
 fn dump_account(
     nonce: u64,
     balance: U256,

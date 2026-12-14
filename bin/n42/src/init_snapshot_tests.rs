@@ -250,6 +250,18 @@ fn account_line(address: Address, balance: u64, code: Option<&[u8]>, slots: &[(u
     account.to_string()
 }
 
+/// The empty account (nonce 0, balance 0, no code) [`write_snapshot_files`]
+/// keeps as a live `[0]` leaf.
+const EMPTY: Address = Address::repeat_byte(0xEE);
+
+/// What an exporter that emits empty accounts writes for one.
+fn empty_line(address: Address) -> String {
+    serde_json::json!({ "address": address, "balance": "0x0" }).to_string()
+}
+
+/// The words `init` refuses an empty-account leaf without a dump row with.
+const UNROWED: &str = "empty-account leaves that the plain state does not carry; clients may compute different roots when one is touched — do not start; call the coordinator";
+
 /// A provider factory over a fresh temporary datadir, genesis-initialised.
 macro_rules! open_factory {
     ($scratch:expr) => {
@@ -338,8 +350,9 @@ fn write_state_v2_commits_in_chunks_without_losing_accounts() {
 }
 
 /// The portable snapshot of a tree holding `alice` (nonce 1, 1,000 wei),
-/// `bob` (nonce 1, 5 wei, `code`, slots 1 = 11 and 2 = 22) and an EIP-161
-/// empty account gov5's dump leaves out, at block 1 under `header`.
+/// `bob` (nonce 1, 5 wei, `code`, slots 1 = 11 and 2 = 22) and the EIP-161
+/// empty account [`EMPTY`] (leaf `[0]`; its dump row is [`empty_line`]), at
+/// block 2 under `header`.
 fn write_snapshot_files(scratch: &Scratch, alice: Address, bob: Address, code: &[u8]) -> Header {
     write_snapshot_files_at(scratch, alice, bob, code, None).inner
 }
@@ -380,7 +393,7 @@ fn write_snapshot_files_on(
         let key = gov5_storage_key(&bob.0 .0, &B256::with_last_byte(slot).0);
         tree.set(key, B256::with_last_byte(value).to_vec()).unwrap();
     }
-    tree.set(gov5_account_key(&Address::repeat_byte(0xEE).0 .0), vec![0]).unwrap();
+    tree.set(gov5_account_key(&EMPTY.0 .0), vec![0]).unwrap();
     let header = n42_header::N42Header {
         inner: Header {
             number,
@@ -473,16 +486,22 @@ fn refuses_a_dump_the_snapshot_does_not_authenticate(file_mode: bool) {
         result
     };
     let honest_bob = account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]);
-    run(&[account_line(alice, 1_000, None, &[]), honest_bob.clone()]).expect("the honest dump");
+    let empty = empty_line(EMPTY);
+    run(&[account_line(alice, 1_000, None, &[]), honest_bob.clone(), empty.clone()]).expect("the honest dump");
 
-    let err = run(&[account_line(alice, 1_001, None, &[]), honest_bob.clone()]).unwrap_err();
+    let err = run(&[account_line(alice, 1_001, None, &[]), honest_bob.clone(), empty.clone()]).unwrap_err();
     assert!(format!("{err:#}").contains("not authenticated"), "inflated balance: {err:#}");
     let err = run(&[account_line(alice, 1_000, None, &[]), account_line(bob, 5, Some(&code), &[(1, 11), (2, 23)])])
         .unwrap_err();
     assert!(format!("{err:#}").contains("not authenticated"), "changed slot: {err:#}");
     let err = run(&[account_line(alice, 1_000, None, &[]), account_line(bob, 5, Some(&code), &[(1, 11)])]).unwrap_err();
     assert!(format!("{err:#}").contains("incomplete"), "missing slot: {err:#}");
-    let err = run(std::slice::from_ref(&honest_bob)).unwrap_err();
+    // A zero-value slot row has no leaf to match but was written and counted.
+    let zero_slot = account_line(bob, 5, Some(&code), &[(1, 11), (2, 22), (3, 0)]);
+    let err = run(&[account_line(alice, 1_000, None, &[]), zero_slot, empty.clone()]).unwrap_err();
+    assert!(format!("{err:#}").contains("is a zero-value row"), "zero slot: {err:#}");
+    assert!(format!("{err:#}").contains(&format!("storage {bob} {}", B256::with_last_byte(3))), "names it: {err:#}");
+    let err = run(&[honest_bob.clone(), empty]).unwrap_err();
     assert!(format!("{err:#}").contains("incomplete"), "missing account: {err:#}");
     // A repeated row cannot stand in for a missing one.
     let err = run(&[honest_bob.clone(), honest_bob]).unwrap_err();
@@ -515,10 +534,11 @@ fn init_starts_at_a_head_that_carries_a_registry_root() {
     );
 
     let dump = format!(
-        "{}{}\n{}\n",
+        "{}{}\n{}\n{}\n",
         root_line(header.state_root),
         account_line(alice, 1_000, None, &[]),
-        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
     );
     fs::write(scratch.path("state.jsonl"), dump).unwrap();
     run_init(&scratch).expect("init at a root-carrying head");
@@ -551,10 +571,11 @@ fn init_refuses_a_snapshot_below_block_2() {
         let good = write_snapshot_files(&scratch, alice, bob, &code);
         let good_rlp = fs::read(scratch.path("header.rlp")).unwrap();
         let dump = format!(
-            "{}{}\n{}\n",
+            "{}{}\n{}\n{}\n",
             root_line(good.state_root),
             account_line(alice, 1_000, None, &[]),
-            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+            empty_line(EMPTY)
         );
         fs::write(scratch.path("state.jsonl"), &dump).unwrap();
         write_header(&scratch, number, good.state_root);
@@ -748,10 +769,11 @@ fn init_writes_the_real_ancestor_headers_so_blockhash_reads_them() {
         .collect();
     let header = write_snapshot_files_on(&scratch, alice, bob, &code, None, 5, parent);
     let dump = format!(
-        "{}{}\n{}\n",
+        "{}{}\n{}\n{}\n",
         root_line(header.state_root),
         account_line(alice, 1_000, None, &[]),
-        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
     );
     fs::write(scratch.path("state.jsonl"), dump).unwrap();
     let hex: String = chain[1..]
@@ -816,10 +838,11 @@ fn the_streamed_init_refuses_a_damaged_snapshot_and_leaves_nothing_usable() {
         let scratch = Scratch::new();
         let header = write_snapshot_files(&scratch, alice, bob, &code);
         let dump = format!(
-            "{}{}\n{}\n",
+            "{}{}\n{}\n{}\n",
             root_line(header.state_root),
             account_line(alice, 1_000, None, &[]),
-            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+            empty_line(EMPTY)
         );
         fs::write(scratch.path("state.jsonl"), dump).unwrap();
         let mut snapshot = fs::read(scratch.path("snapshot.bin")).unwrap();
@@ -887,10 +910,11 @@ fn the_streamed_init_refuses_a_root_other_than_the_headers() {
     snapshot.extend_from_slice(digest.as_bytes());
     fs::write(scratch.path("snapshot.bin"), snapshot).unwrap();
     let dump = format!(
-        "{}{}\n{}\n",
+        "{}{}\n{}\n{}\n",
         root_line(other.state_root),
         account_line(alice, 1_000, None, &[]),
-        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
     );
     fs::write(scratch.path("state.jsonl"), dump).unwrap();
     let err = run_init(&scratch).unwrap_err();
@@ -968,10 +992,11 @@ fn init_refuses_a_datadir_already_at_the_head() {
     let scratch = Scratch::new();
     let header = write_snapshot_files(&scratch, alice, bob, &code);
     let dump = format!(
-        "{}{}\n{}\n",
+        "{}{}\n{}\n{}\n",
         root_line(header.state_root),
         account_line(alice, 1_000, None, &[]),
-        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
     );
     fs::write(scratch.path("state.jsonl"), dump).unwrap();
     run_init(&scratch).expect("the first init");
@@ -1007,10 +1032,11 @@ fn a_bundle_pivot_is_restored_as_safe_and_finalized() {
     let scratch = Scratch::new();
     let header = write_snapshot_files(&scratch, alice, bob, &code);
     let dump = format!(
-        "{}{}\n{}\n",
+        "{}{}\n{}\n{}\n",
         root_line(header.state_root),
         account_line(alice, 1_000, None, &[]),
-        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
     );
     fs::write(scratch.path("state.jsonl"), dump).unwrap();
     run_init(&scratch).expect("init");
@@ -1035,4 +1061,127 @@ fn a_bundle_pivot_is_restored_as_safe_and_finalized() {
     let safe = state.get_safe_header().map(|h| (h.number, h.hash()));
     let finalized = state.get_finalized_header().map(|h| (h.number, h.hash()));
     assert_eq!((safe, finalized), (Some(pivot), Some(pivot)), "safe = finalized = the pivot at start");
+}
+
+/// An empty-account leaf (`[0]`, kept by gov5's QMDB since before EIP-161)
+/// without a dump row would be in QMDB but not in the plain state execution
+/// reads, so a later touch deletes it on gov5 and nowhere here: init refuses
+/// it in both storage modes and leaves nothing a node starts from.
+#[test]
+fn init_refuses_an_empty_account_leaf_without_a_row() {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    for file_mode in [false, true] {
+        FILE_MODE.set(Some(file_mode));
+        let scratch = Scratch::new();
+        let header = write_snapshot_files(&scratch, alice, bob, &code);
+        let dump = format!(
+            "{}{}\n{}\n",
+            root_line(header.state_root),
+            account_line(alice, 1_000, None, &[]),
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        );
+        fs::write(scratch.path("state.jsonl"), dump).unwrap();
+        let err = run_init(&scratch).unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("the snapshot holds 1 {UNROWED}")), "file mode {file_mode}: {err:#}");
+        let chain = init_args(&scratch, Some("qmdb")).env.chain;
+        let dir = scratch.path("datadir").join("qmdb");
+        let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), dir.clone(), file_mode);
+        let head = (header.number, n42_header::N42Header::from(header).hash_slow());
+        assert!(qmdb.initialize(head).is_err(), "file mode {file_mode}: a QMDB a node could start from");
+        assert_eq!(dir.join(REFUSED_MARKER).exists(), file_mode, "the streamed init leaves its reason");
+    }
+    FILE_MODE.set(None);
+}
+
+/// An empty-account leaf with a dump row becomes a plain-state row
+/// (`Account { 0, 0, None }`), so the node's execution of a 0-value transfer
+/// touching it finds the account and, under EIP-161, deletes it: the write
+/// set deletes the leaf and the QMDB root is the snapshot's with the leaf
+/// removed, as gov5 computes it.
+#[test]
+fn an_empty_account_with_a_row_is_deleted_by_a_zero_value_touch() {
+    use n42_twig_core::qmdb_compat::QmdbOps;
+    use reth_evm::{execute::Executor as _, ConfigureEvm as _};
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    FILE_MODE.set(Some(false));
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    let dump = format!(
+        "{}{}\n{}\n{}\n",
+        root_line(header.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    run_init(&scratch).expect("init with the empty account's row");
+    FILE_MODE.set(None);
+
+    let args = init_args(&scratch, Some("qmdb"));
+    let chain = args.env.chain.clone();
+    let Environment { provider_factory, .. } =
+        args.env.init::<N42Node>(AccessRights::RO, reth_tasks::Runtime::test()).unwrap();
+    let row = provider_factory.provider().unwrap().tx_ref().get::<tables::HashedAccounts>(keccak256(EMPTY)).unwrap();
+    assert_eq!(row, Some(Account { nonce: 0, balance: U256::ZERO, bytecode_hash: None }), "the plain-state row");
+
+    // Block 3: alice sends 0 wei to the empty account, at no fee.
+    let head_hash = n42_header::N42Header::from(header.clone()).hash_slow();
+    let tx = alloy_consensus::TxEip1559 {
+        chain_id: 1143,
+        nonce: 1,
+        gas_limit: 21_000,
+        to: alloy_primitives::TxKind::Call(EMPTY),
+        ..Default::default()
+    };
+    let signed = reth_ethereum_primitives::TransactionSigned::from(alloy_consensus::Signed::new_unchecked(
+        tx,
+        alloy_primitives::Signature::test_signature(),
+        B256::ZERO,
+    ));
+    let block = n42_tx_types::Block {
+        header: n42_header::N42Header::from(Header {
+            number: 3,
+            parent_hash: head_hash,
+            timestamp: 1,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        }),
+        body: alloy_consensus::BlockBody {
+            transactions: vec![n42_tx_types::N42TxEnvelope::from(signed)],
+            ommers: Vec::new(),
+            withdrawals: Some(Default::default()),
+        },
+    };
+    let block = reth_primitives_traits::RecoveredBlock::new_unhashed(block, vec![alice]);
+    let state = provider_factory.latest().unwrap();
+    let db = reth_evm::database::StateProviderDatabase::new(reth_provider::StateProvider::into_evm_state_provider(&state));
+    let evm_config = n42_engine_types::n42_evm::N42EvmConfig::new(chain.clone());
+    let output = evm_config.executor(db).execute(&block).expect("the block executes");
+    let ops = n42_qmdb_reth::sorted_operations_from_execution(&output.state, false);
+
+    // gov5's write set: alice's nonce bumped, the empty account deleted.
+    let alice_leaf = encode_gov5_account_value(2, &U256::from(1_000).to_be_bytes::<32>(), &alloy_primitives::KECCAK256_EMPTY.0);
+    let mut expected = QmdbOps::default();
+    expected.push(gov5_account_key(&alice.0 .0), Some(alice_leaf.as_slice()));
+    expected.push(gov5_account_key(&EMPTY.0 .0), None);
+    expected.sort();
+    let written: Vec<_> = ops.iter().map(|(key, value)| (*key, value.map(<[u8]>::to_vec))).collect();
+    let wanted: Vec<_> = expected.iter().map(|(key, value)| (*key, value.map(<[u8]>::to_vec))).collect();
+    assert_eq!(written, wanted, "the write set");
+
+    let portable = fs::read(scratch.path("snapshot.bin")).unwrap();
+    let tree = || authenticated_tree(&portable, &chain, (header.number, head_hash), header.state_root).unwrap();
+    let root = tree().apply_sorted_ops(ops.to_operations()).expect("the node's operations apply");
+    let gov5_root = tree().apply_sorted_ops(expected.to_operations()).expect("gov5's operations apply");
+    assert_eq!(root, gov5_root, "the root with the empty account's leaf removed");
+    let mut kept = QmdbOps::default();
+    kept.push(gov5_account_key(&alice.0 .0), Some(alice_leaf.as_slice()));
+    assert_ne!(root, tree().apply_sorted_ops(kept.to_operations()).unwrap(), "the deletion moves the root");
 }

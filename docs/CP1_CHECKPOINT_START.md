@@ -95,6 +95,16 @@ operator-supplied number, the v1.3 transitional vote floor, is bounded from belo
    without a dump row is refused (`finish`, 2026-12-14), because the plain state execution reads would not carry
    it and a later 0-value touch would delete it on gov5 only. The dump's own root line must also equal the
    anchor root (`:309`). **[exists]**
+
+   Since `810826244` rs's `export` writes a row for every `[0]` leaf it can name (an empty account in its
+   state, the Prague system caller) and fails rather than write a dump `init` would refuse; `anchor` writes
+   gov5's empty-account counters with `empty_counts_complete: true` only when every `[0]` leaf has its row,
+   and refuses otherwise. A snapshot rs exported before `810826244` -- a devnet `LATE_SNAPSHOT` directory
+   included -- has no rows for those leaves and is refused by `init`: export it again.
+
+   An empty row that carries `"code": "0x"` is stored with bytecode hash `KECCAK_EMPTY` rather than none
+   (`write_state_v2` hashes whatever code a row names). Both read as an account without code, so execution
+   is the same; it is left as is.
 4. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
    forest root equals the header's: gov5 `n42-qmdb-export`, `n42-init-snapshot export` `:821`.
 

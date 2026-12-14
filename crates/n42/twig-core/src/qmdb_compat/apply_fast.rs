@@ -362,7 +362,9 @@ impl QmdbCompatTree {
             }
         }
         group_start.push(running);
-        debug_assert_eq!(running, held_total);
+        // The runs below are exposed by `set_len(held_total)`: they must
+        // cover exactly the slots counted.
+        assert_eq!(running, held_total, "the group runs do not cover the held slots");
         let Some(record) = self.recording.as_mut() else { return Err(()) };
         let mut slots = prep.undo_slots.take().unwrap_or_default();
         slots.clear();

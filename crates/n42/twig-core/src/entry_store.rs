@@ -1617,7 +1617,7 @@ impl FileEntries {
     ) -> io::Result<()> {
         use rayon::prelude::*;
         self.main.writable()?;
-        debug_assert!(starts.len() > count);
+        assert!(starts.len() > count, "the layout has no end for its records");
         out.clear();
         out.reserve_exact(count);
         let mut from = 0usize;
@@ -1671,7 +1671,10 @@ impl FileEntries {
                         out[at..at + value.len()].write_copy_of_slice(value);
                         at += value.len();
                     }
-                    debug_assert_eq!(at, out.len(), "a record's length is not the one laid out");
+                    // A real check: the `set_len` below exposes every byte of the
+                    // piece, so a record shorter than its laid-out length
+                    // must stop here, not flush uninitialised bytes.
+                    assert_eq!(at, out.len(), "a record's length is not the one laid out");
                 });
             }
             // SAFETY: `reserve` above made room for `bytes` past the length,

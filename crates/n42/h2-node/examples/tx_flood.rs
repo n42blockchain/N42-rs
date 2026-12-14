@@ -90,6 +90,77 @@ fn recipient(spread: u32, index: u64) -> Address {
     Address::new(bytes)
 }
 const TRANSFER_GAS: u64 = 21_000;
+
+/// The W2 contract workload (`--workload w2`, `/data/n42-build/perf/W2/README.md`):
+/// every transaction is `transfer(recipient, 1)` on one of 16 predeployed
+/// copies of a minimal ERC-20, at this gas limit on every client (the
+/// coordinator's ruling: the limit decides how many transactions a block
+/// admits before execution, and the dearest successful call uses 50,591).
+const W2_GAS: u64 = 60_000;
+/// How many token clones the W2 genesis predeploys: token `NN` lives at
+/// `0x4242...4242_0000 + NN`.
+const W2_TOKENS: u64 = 16;
+/// `transfer(address,uint256)`.
+const W2_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+/// The token choice draws from this many buckets: [`W2_HOT_BUCKETS`] of
+/// them are token 0 (30 %), the other 210 are tokens 1-15, 14 each (4.67 %
+/// each), so the split is exact rather than rounded.
+const W2_TOKEN_BUCKETS: u64 = 300;
+const W2_HOT_BUCKETS: u64 = 90;
+
+/// `SplitMix64`'s finaliser: the token choice's hash of a transaction's
+/// global index. A separate hash from [`recipient`]'s, so the token a
+/// transaction pays in is independent of the recipient it pays (the same
+/// Knuth hash for both would tie a recipient to a token class).
+const fn splitmix64(index: u64) -> u64 {
+    let mut z = index.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The W2 token (0..16) of the transaction with global index `index` (the
+/// index [`recipient`] takes): token 0 for 90 of 300 buckets, else tokens
+/// 1-15 uniformly.
+const fn w2_token_index(index: u64) -> u64 {
+    let bucket = splitmix64(index) % W2_TOKEN_BUCKETS;
+    if bucket < W2_HOT_BUCKETS {
+        0
+    } else {
+        1 + (bucket - W2_HOT_BUCKETS) % (W2_TOKENS - 1)
+    }
+}
+
+/// Token `token`'s address: `0x4242...4242_0000 + token`.
+fn w2_token(token: u64) -> Address {
+    let mut bytes = [0x42u8; 20];
+    bytes[18..].copy_from_slice(&(token as u16).to_be_bytes());
+    Address::new(bytes)
+}
+
+/// `transfer(to, value)` calldata: selector, then the two ABI words (68 bytes).
+fn w2_calldata(to: Address, value: u64) -> Bytes {
+    let mut input = Vec::with_capacity(68);
+    input.extend_from_slice(&W2_TRANSFER_SELECTOR);
+    input.extend_from_slice(B256::left_padding_from(to.as_slice()).as_slice());
+    input.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
+    Bytes::from(input)
+}
+
+/// The flood's transaction for global index `index` at `nonce`: a plain
+/// 1-wei transfer to [`recipient`], or under `--workload w2` the token
+/// call that moves 1 unit of [`w2_token_index`]'s token to the same
+/// recipient. Every path that signs (the RPC flood, the ingest flood, a
+/// pre-generated set) builds its transactions here.
+fn flood_tx_raw(key: &Signer, index: u64, nonce: u64, args: &Args) -> Vec<u8> {
+    let to = recipient(args.recipients, index);
+    if args.w2 {
+        let token = w2_token(w2_token_index(index));
+        signed_call_raw(key, nonce, args.chain_id, args.gas_price, args.gas, 0, token, w2_calldata(to, 1))
+    } else {
+        signed_raw(key, nonce, args.chain_id, args.gas_price, args.gas, 1, to)
+    }
+}
 /// gov5 caps a batch here; beyond it the JSON body itself becomes the cost.
 // Over the ingest a frame may carry up to 10,000 transactions and a bigger
 // frame amortises the node's per-frame hand-off (~24 ms a frame at 100 on a
@@ -100,6 +171,10 @@ const MAX_RPC_BATCH: usize = 2000;
 struct Args {
     /// `secp256k1` (EIP-1559 transfers) or `ed25519` (0x50 transfers).
     alg: String,
+    /// `--workload w2`: every transaction is an ERC-20 `transfer` on the W2
+    /// tokens ([`flood_tx_raw`]) instead of a plain transfer
+    /// (`--workload transfer`, the default).
+    w2: bool,
     rpcs: Vec<String>,
     chain_id: u64,
     faucet: String,
@@ -233,6 +308,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let keys: Vec<Signer> = (0..args.senders).map(|i| derive(args.offset, i, ed25519)).collect();
     println!("algorithm    : {}", args.alg);
+    println!(
+        "workload     : {}",
+        if args.w2 {
+            format!(
+                "w2: transfer(recipient, 1) on {W2_TOKENS} tokens {}..{} (token 0 {W2_HOT_BUCKETS}/{W2_TOKEN_BUCKETS}), value 0, gas {}",
+                w2_token(0),
+                w2_token(W2_TOKENS - 1),
+                args.gas
+            )
+        } else {
+            "transfer: 1 wei to the recipient".to_string()
+        }
+    );
     println!(
         "senders      : {} derived at offset {} (first {})",
         keys.len(),
@@ -418,8 +506,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         batch.extend(
                             (from..upto)
                                 .map(|n| {
-                                    let to = recipient(args.recipients, (worker * chunk + index) as u64 * args.per_tx + n);
-                                    signed(key, n, args.chain_id, args.gas_price, args.gas, 1, to)
+                                    let global = (worker * chunk + index) as u64 * args.per_tx + n;
+                                    alloy_primitives::hex::encode_prefixed(flood_tx_raw(key, global, n, args))
                                 }),
                         );
                         // Wait for the bucket before the batch leaves, not
@@ -569,10 +657,6 @@ fn derive(offset: u64, index: usize, ed25519: bool) -> Signer {
             Err(_) => seed = keccak256(seed),
         }
     }
-}
-
-fn signed(key: &Signer, nonce: u64, chain_id: u64, gas_price: u128, gas: u64, value: u64, to: Address) -> String {
-    alloy_primitives::hex::encode_prefixed(signed_raw(key, nonce, chain_id, gas_price, gas, value, to))
 }
 
 /// Time all workers spent signing, sending frames, and waiting for answers,
@@ -901,8 +985,23 @@ impl Ingest {
     }
 }
 
-/// The same transaction as [`signed`], as bytes rather than as a hex string.
+/// A plain transfer of `value` wei to `to`, as EIP-2718 bytes.
 fn signed_raw(key: &Signer, nonce: u64, chain_id: u64, gas_price: u128, gas: u64, value: u64, to: Address) -> Vec<u8> {
+    signed_call_raw(key, nonce, chain_id, gas_price, gas, value, to, Bytes::new())
+}
+
+/// [`signed_raw`] with calldata.
+#[allow(clippy::too_many_arguments)] // example helper; the argument list is kept
+fn signed_call_raw(
+    key: &Signer,
+    nonce: u64,
+    chain_id: u64,
+    gas_price: u128,
+    gas: u64,
+    value: u64,
+    to: Address,
+    input: Bytes,
+) -> Vec<u8> {
     match key {
         Signer::Secp(key) => {
             let tx = TxEip1559 {
@@ -913,6 +1012,7 @@ fn signed_raw(key: &Signer, nonce: u64, chain_id: u64, gas_price: u128, gas: u64
                 max_priority_fee_per_gas: gas_price / 10,
                 to: TxKind::Call(to),
                 value: U256::from(value),
+                input,
                 ..Default::default()
             };
             let signature = sign_hash(key, &tx.signature_hash());
@@ -928,7 +1028,7 @@ fn signed_raw(key: &Signer, nonce: u64, chain_id: u64, gas_price: u128, gas: u64
                 gas_limit: gas,
                 to,
                 value: U256::from(value),
-                input: Bytes::new(),
+                input,
                 access_list: Default::default(),
                 alg_type: ALG_ED25519,
                 pubkey: pubkey.clone(),
@@ -1245,6 +1345,7 @@ fn fund(
 fn default_args() -> Args {
     Args {
         alg: "secp256k1".into(),
+        w2: false,
         rpcs: vec!["http://127.0.0.1:8700".into()],
         chain_id: 1143,
         // hardhat account 0, which this chain's genesis funds; tests/e2e.sh uses it too.
@@ -1282,6 +1383,13 @@ fn parse() -> Result<Args, Box<dyn std::error::Error>> {
         match arg.as_str() {
             "--rpc" => args.rpcs = next()?.split(',').map(str::to_owned).collect(),
             "--alg" => args.alg = next()?,
+            "--workload" => {
+                args.w2 = match next()?.as_str() {
+                    "transfer" => false,
+                    "w2" => true,
+                    other => return Err(format!("--workload {other}: transfer or w2").into()),
+                }
+            }
             "--chain-id" => args.chain_id = next()?.parse()?,
             "--key" => args.faucet = next()?,
             "--senders" => args.senders = next()?.parse()?,
@@ -1336,6 +1444,9 @@ fn parse() -> Result<Args, Box<dyn std::error::Error>> {
     if args.replay.is_some() && args.ingest.is_empty() {
         return Err("--replay sends ingest frames; it needs --ingest".into());
     }
+    if args.w2 && args.gas != W2_GAS {
+        return Err(format!("--workload w2 needs --gas {W2_GAS} (the W2 ruling: one limit on every client)").into());
+    }
     Ok(args)
 }
 
@@ -1357,6 +1468,10 @@ tx_flood — fund a derived sender set and flood the fleet with transfers
   --legacy-recipients     ingest path: recipients by the worker-local sender index (the
                           pre-round-43 shape, ~13,000 accounts a full block), for comparison
   --alg <secp256k1|ed25519>  signature scheme of the senders (default secp256k1; ed25519 sends 0x50 transactions)
+  --workload <transfer|w2>   transfer (default): 1 wei to the recipient. w2: transfer(recipient, 1)
+                          on one of the 16 W2 ERC-20 tokens at 0x4242..4242_0000+NN (token 0 for 30 %,
+                          tokens 1-15 uniform; /data/n42-build/perf/W2/README.md), value 0; needs --gas 60000
+                          and a genesis carrying the tokens and the senders' token balances
   --ingest-timeout <s>    seconds to wait for a node's answer to a frame before giving
                           up on the connection and opening it again (default 10, 0 never)
   --claim-sender          ingest frames carry the sender that signed each transaction, for a
@@ -1368,7 +1483,7 @@ tx_flood — fund a derived sender set and flood the fleet with transfers
   --pregen-out <dir>  sign nothing live: write --pregen-txs transactions, framed exactly as
   --pregen-txs <n>    the ingest path sends them, one file per worker, and exit. The set is
                       bound to --alg --chain-id --senders --pertx --offset --gas --gasprice
-                      --recipients --rpcbatch --conc --claim-sender (and --legacy-recipients),
+                      --recipients --rpcbatch --conc --claim-sender --workload (and --legacy-recipients),
                       and is valid only on a chain where those senders start at nonce 0
   --replay <dir>      send a pre-generated set (same arguments, --ingest required) instead of
                       signing; funding works as without it
@@ -1403,10 +1518,7 @@ fn sign_batch(
     // round through 42 had measured that shape).
     let base = if args.legacy_recipients { 0 } else { first_sender };
     batch.clear();
-    batch.extend((from..upto).map(|n| {
-        let to = recipient(args.recipients, (base + index) as u64 * args.per_tx + n);
-        signed_raw(key, n, args.chain_id, args.gas_price, args.gas, 1, to)
-    }));
+    batch.extend((from..upto).map(|n| flood_tx_raw(key, (base + index) as u64 * args.per_tx + n, n, args)));
 }
 
 /// The frame the live ingest path sends for sender `index` at nonce `from`
@@ -1470,7 +1582,8 @@ fn frame_suffix(frame: &[u8], skip: usize, gateway: Option<(&ed25519_dalek::Sign
 //     (0 secp256k1, 1 ed25519), u8 claim-sender, u8 legacy-recipients, u8 0,
 //     u64 chain id, u64 senders, u64 offset, u64 per_tx, u32 rpcbatch,
 //     u32 workers, u32 worker, u32 senders in this worker, u64 its first
-//     sender, u64 gas, u128 gas price, u32 recipients, u32 0, u64 transactions,
+//     sender, u64 gas, u128 gas price, u32 recipients, u8 workload
+//     (0 transfer, 1 w2; zero in older sets), 3 bytes 0, u64 transactions,
 //     u64 frames, 8 bytes: the gateway's public key's first 8 bytes (zero
 //     when unattested); byte 15 is 1 when the frames are attested
 //     (`--gateway-key`, version 2; a version-1 set reads as unattested);
@@ -1505,6 +1618,9 @@ static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PregenHeader {
     alg: u8,
+    /// `--workload w2` (byte 100; zero in every set written before it, which
+    /// therefore reads as the transfer workload).
+    w2: bool,
     claim_sender: bool,
     legacy_recipients: bool,
     chain_id: u64,
@@ -1532,6 +1648,7 @@ impl PregenHeader {
     fn for_args(args: &Args, workers: usize, worker: usize, first_sender: usize, part_len: usize) -> Self {
         Self {
             alg: u8::from(args.alg == "ed25519"),
+            w2: args.w2,
             claim_sender: args.claim_sender,
             legacy_recipients: args.legacy_recipients,
             chain_id: args.chain_id,
@@ -1575,6 +1692,7 @@ impl PregenHeader {
         out[72..80].copy_from_slice(&self.gas.to_le_bytes());
         out[80..96].copy_from_slice(&self.gas_price.to_le_bytes());
         out[96..100].copy_from_slice(&self.recipients.to_le_bytes());
+        out[100] = u8::from(self.w2);
         out[104..112].copy_from_slice(&self.txs.to_le_bytes());
         out[112..120].copy_from_slice(&self.frames.to_le_bytes());
         if let Some(prefix) = self.gateway {
@@ -1609,6 +1727,7 @@ impl PregenHeader {
         price.copy_from_slice(&raw[80..96]);
         Ok(Self {
             alg: raw[12],
+            w2: raw[100] != 0,
             claim_sender: raw[13] != 0,
             legacy_recipients: raw[14] != 0,
             chain_id: u64_at(16),
@@ -1639,6 +1758,7 @@ impl PregenHeader {
             }
         };
         compare("--alg (0 secp256k1, 1 ed25519)", self.alg.to_string(), want.alg.to_string());
+        compare("--workload (false transfer, true w2)", self.w2.to_string(), want.w2.to_string());
         compare("--claim-sender", self.claim_sender.to_string(), want.claim_sender.to_string());
         compare("--legacy-recipients", self.legacy_recipients.to_string(), want.legacy_recipients.to_string());
         compare("--chain-id", self.chain_id.to_string(), want.chain_id.to_string());
@@ -2192,6 +2312,145 @@ fn replay_over_ingest<S: FrameSink, R: std::io::Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The W2 bench's arguments (`/data/n42-build/perf/W2/README.md`): the
+    /// secp256k1 set at offset 900,000, chain 1143, 2,000,000 recipients.
+    fn w2_args() -> Args {
+        let mut args = default_args();
+        args.w2 = true;
+        args.gas = W2_GAS;
+        args.chain_id = 1143;
+        args.senders = 18_750;
+        args.offset = 900_000;
+        args.per_tx = 2_000;
+        args.recipients = 2_000_000;
+        args.gas_price = 1_000_000_000_000_000_000_000_000;
+        args
+    }
+
+    /// A generated W2 transaction decodes to exactly the ruled token call:
+    /// an EIP-1559 transaction on chain 1143 from the set's first sender
+    /// (`w2senders.py`: offset 900,000 index 0), to a W2 token, value 0,
+    /// gas 60,000, the given nonce, `transfer(recipient, 1)` calldata whose
+    /// address word is the transfer set's recipient for that index.
+    #[test]
+    fn a_w2_transaction_decodes_to_the_token_call() {
+        use alloy_consensus::Transaction as _;
+        use alloy_eips::eip2718::Decodable2718 as _;
+        let args = w2_args();
+        let key = derive(args.offset, 0, false);
+        let first: Address = "0x1A611332564b28369D201802A8E1E8d5107B7cBf".parse().expect("address");
+        assert_eq!(key.address(), first, "w2senders.py's first secp256k1 sender at offset 900000");
+        let mut tokens_seen = std::collections::BTreeSet::new();
+        for (sender_index, nonce) in [(0u64, 0u64), (0, 7), (0, 1_999)] {
+            let global = sender_index * args.per_tx + nonce;
+            let raw = flood_tx_raw(&key, global, nonce, &args);
+            let envelope = TxEnvelope::decode_2718(&mut raw.as_slice()).expect("an EIP-2718 transaction");
+            let signed = envelope.as_eip1559().expect("an EIP-1559 transaction");
+            let tx = signed.tx();
+            assert_eq!(tx.chain_id, 1143, "chain id");
+            assert_eq!(tx.nonce, nonce, "nonce");
+            assert_eq!(tx.gas_limit, 60_000, "gas limit");
+            assert_eq!(tx.value, U256::ZERO, "a token call moves no ether");
+            assert!(tx.access_list.is_empty(), "no access list");
+            let token = tx.to.to().copied().expect("a call");
+            assert_eq!(&token.as_slice()[..18], &[0x42u8; 18], "a W2 token address");
+            let n = u16::from_be_bytes([token[18], token[19]]);
+            assert!(n < 16, "token {n} out of range");
+            assert_eq!(token, w2_token(w2_token_index(global)), "the token the rule picks");
+            tokens_seen.insert(n);
+            let input = tx.input();
+            assert_eq!(input.len(), 68, "selector and two words");
+            assert_eq!(&input[..4], &[0xa9, 0x05, 0x9c, 0xbb], "transfer(address,uint256)");
+            assert_eq!(&input[4..16], &[0u8; 12], "clean upper bits of the address word");
+            assert_eq!(Address::from_slice(&input[16..36]), recipient(args.recipients, global), "recipient word");
+            assert_eq!(U256::from_be_slice(&input[36..68]), U256::from(1u64), "amount 1");
+            let sender = signed.signature().recover_address_from_prehash(&tx.signature_hash()).expect("recover");
+            assert_eq!(sender, first, "the signer");
+            // The transfer workload is unchanged: same recipient, 1 wei, no calldata.
+            let plain = TxEnvelope::decode_2718(&mut flood_tx_raw(&key, global, nonce, &Args { w2: false, ..w2_args() }).as_slice())
+                .expect("a transfer");
+            assert_eq!(plain.to(), Some(recipient(args.recipients, global)));
+            assert_eq!(plain.value(), U256::from(1u64));
+            assert!(plain.input().is_empty());
+        }
+        eprintln!("tokens of the three samples: {tokens_seen:?}");
+    }
+
+    /// The token rule: token 0 takes 90 of 300 buckets (30 %), tokens 1-15
+    /// 14 each (4.67 %); over 300,000 consecutive indices every share is
+    /// within 0.3 points of that. Also pins the first indices' tokens, the
+    /// vector another client's generator can check its rule against.
+    #[test]
+    fn w2_tokens_are_thirty_percent_hot_and_uniform_otherwise() {
+        let n = 300_000u64;
+        let mut counts = [0u64; 16];
+        for i in 0..n {
+            counts[w2_token_index(i) as usize] += 1;
+        }
+        let share = |c: u64| c as f64 * 100.0 / n as f64;
+        assert!((share(counts[0]) - 30.0).abs() < 0.3, "token 0: {:.2} %", share(counts[0]));
+        for (token, &c) in counts.iter().enumerate().skip(1) {
+            assert!((share(c) - 70.0 / 15.0).abs() < 0.3, "token {token}: {:.2} %", share(c));
+        }
+        assert_eq!(splitmix64(0), 0xe220_a839_7b1d_cdaf, "SplitMix64's published first output for seed 0");
+        let first: Vec<u64> = (0..12).map(w2_token_index).collect();
+        assert_eq!(first, vec![11, 0, 0, 4, 14, 9, 3, 0, 0, 0, 2, 4], "the cross-client vector: tokens of global index 0..12");
+        assert_eq!(w2_token(0), "0x4242424242424242424242424242424242420000".parse::<Address>().expect("token 0"));
+        assert_eq!(w2_token(15), "0x424242424242424242424242424242424242000f".parse::<Address>().expect("token 15"));
+    }
+
+    /// A pre-generated set records its workload, so a W2 set is never
+    /// replayed as transfers (or the other way round); a set written before
+    /// the byte existed (zero) reads as transfers.
+    #[test]
+    fn a_pregen_header_records_the_workload() {
+        let w2 = w2_args();
+        let header = PregenHeader::for_args(&w2, 64, 3, 879, 293);
+        let raw = header.encode();
+        assert_eq!(raw[100], 1);
+        let back = PregenHeader::decode(&raw).expect("decode");
+        assert_eq!(back, header);
+        assert!(back.w2);
+        let transfer = PregenHeader::for_args(&Args { w2: false, ..w2_args() }, 64, 3, 879, 293);
+        assert!(!PregenHeader::decode(&transfer.encode()).expect("decode").w2);
+        let found = back.mismatches(&transfer);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("--workload"), "{found:?}");
+    }
+
+    /// The W2 workload's frames: a set written with `--workload w2` replays
+    /// as the live W2 flood, byte for byte.
+    #[test]
+    fn a_replayed_w2_set_is_the_live_w2_flood() {
+        let mut args = tiny_args("secp256k1", 3, false);
+        args.w2 = true;
+        args.gas = W2_GAS;
+        let keys: Vec<Signer> = (0..args.senders).map(|i| derive(args.offset, i, false)).collect();
+        let dir = scratch_dir("pregen-w2");
+        let mut made = tiny_args("secp256k1", 3, false);
+        made.w2 = true;
+        made.gas = W2_GAS;
+        made.pregen_txs = 24;
+        pregen(&made, &keys, &dir).expect("generate");
+        let replayed = replay_all(&args, &dir, None);
+        let chunk = args.senders.div_ceil(args.conc);
+        for (worker, frames) in replayed.iter().enumerate() {
+            let first = worker * chunk;
+            let mut want = Vec::new();
+            for from in (0..args.per_tx).step_by(3) {
+                for index in 0..chunk {
+                    want.push((index, live_frame(&keys[first + index], first, index, from, &args).0));
+                }
+            }
+            assert_eq!(frames, &want, "worker {worker}'s frames");
+        }
+        // The same set refuses to open as transfers.
+        let transfer = tiny_args("secp256k1", 3, false);
+        let err = open_replay_set(&dir, &Args { gas: W2_GAS, ..transfer }, chunk).err().expect("refused");
+        assert!(err.to_string().contains("--workload"), "{err}");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 
     #[test]
     fn libsecp_signs_what_k256_signs() {

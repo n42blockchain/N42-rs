@@ -83,6 +83,9 @@ pub struct ParallelRun<C: ConfigureEvm> {
     /// transaction is hot, so that nothing O(transactions) runs between the
     /// execution's end and the seal. `None` without one.
     pub fees: Option<alloy_primitives::U256>,
+    /// The contract path's counts ([`execute_batches_keyed`]); zero without
+    /// a contract call.
+    pub contracts: crate::parallel_contracts::ContractStats,
 }
 
 /// The evm2 batches' time by part, microseconds summed over every batch
@@ -197,6 +200,16 @@ impl<T> ScatterSlots<T> {
         // SAFETY: the flag's swap made this thread the slot's only writer,
         // and no reader runs before the writers are joined.
         unsafe { (*self.data[i].get()).write(value) };
+    }
+
+    /// Drops slot `i`'s value, if written: a transaction the contract path's
+    /// validation took out of the parallel prefix.
+    fn clear(&mut self, i: usize) {
+        if std::mem::replace(self.filled[i].get_mut(), false) {
+            // SAFETY: the slot was written (its flag was set) and its flag is
+            // cleared here, so it is dropped once.
+            unsafe { self.data[i].get_mut().assume_init_drop() };
+        }
     }
 
     /// The written slots' values in slot order. Every slot written (a run
@@ -396,11 +409,26 @@ fn install_entries<X>(
                 return Err(address);
             }
         }
+        // A slot the batches changed that the overlay already holds must be
+        // held at the parent's value the batches started from.
+        if let (Some(slots), Some(held)) = (merged.storage(&address), overlay.cache.storage.get(&address))
+            && slots.iter().any(|(slot, value)| held.slots.get(slot).is_some_and(|v| *v != value.previous_or_original_value))
+        {
+            return Err(address);
+        }
     }
     let mut written = 0;
     for address in addresses {
         if let Some(info) = merged.get(&address) {
             overlay.insert_account_info(&address, info.clone());
+            // The batches' slots at their post-batch values, so that the
+            // serial part reads what the batches left (none without
+            // `N42_PARALLEL_CONTRACTS`).
+            if let Some(slots) = merged.storage(&address) {
+                for (slot, value) in slots {
+                    overlay.insert_account_storage(&address, slot, &value.present_value);
+                }
+            }
             written += 1;
         }
     }
@@ -421,14 +449,6 @@ pub struct AmsterdamRules {
     block_gas_limit: u64,
 }
 
-            // The batches' slots at their post-batch values, so that the
-            // serial part reads what the batches left (none without
-            // `N42_PARALLEL_CONTRACTS`).
-            if let Some(slots) = merged.storage(&address) {
-                for (slot, value) in slots {
-                    overlay.insert_account_storage(&address, slot, &value.present_value);
-                }
-            }
 impl AmsterdamRules {
     /// The rules for a block on `version` with `block_gas_limit`, or `None`
     /// when the version has neither EIP-2780 nor EIP-8037.
@@ -720,20 +740,72 @@ where
     evm2::TxResult<TypesOf<C>>: Send + Default,
     EvmTxOf<C>: alloy_consensus::Transaction,
 {
+    execute_batches_keyed(config, env, keys, groups, convert, open, worst_case, beneficiary, dispatch, sink, kept, direct, tip_of, None)
+}
+
+/// [`execute_batches_into`] with contract calls among the candidates
+/// (`N42_PARALLEL_CONTRACTS`, [`crate::parallel_contracts`]): `contracts`
+/// names them and their keys (`keys[i].1` the token). The groups are then
+/// the union-find's over sender and slot keys (`groups` is ignored), the
+/// cap's overflow goes to `skipped`; a group holding a contract call runs
+/// on an EVM and a batch state of its own, its accesses recorded, and its
+/// bundle is held back until the validation after the wave has cut the
+/// losers' suffixes (to `skipped`, the serial tail) and rebuilt their
+/// bundles. `None`, or a plan without a contract call, is
+/// [`execute_batches_into`] exactly.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_batches_keyed<C, D>(
+    config: &C,
+    env: &EvmEnvFor<C>,
+    keys: &[(Address, Address)],
+    groups: Option<Vec<Vec<usize>>>,
+    convert: &(dyn Fn(usize) -> Recovered<EvmTxOf<C>> + Sync),
+    open: &(dyn Fn() -> Option<D> + Sync),
+    worst_case: Option<&(dyn Fn(usize) -> alloy_primitives::U256 + Sync)>,
+    beneficiary: Address,
+    dispatch: Dispatch,
+    sink: Option<&(dyn Fn(reth_trie::bundle_state::BundleState) + Sync)>,
+    kept: &[Address],
+    direct: Option<&DirectTransfers<EvmTxOf<C>>>,
+    tip_of: Option<&(dyn Fn(usize) -> u128 + Sync)>,
+    contracts: Option<&crate::parallel_contracts::ContractPlan>,
+) -> Result<ParallelRun<C>, Refused>
+where
+    C: ConfigureEvm + Sync,
+    EvmEnvFor<C>: Sync,
+    D: evm2::evm::Database + Send + 'static,
+    evm2::TxResult<TypesOf<C>>: Send + Default,
+    EvmTxOf<C>: alloy_consensus::Transaction,
+{
     use alloy_primitives::U256;
+    use crate::parallel_contracts::{ContractStats, UnitAccess};
     use reth_evm::EvmEnv as _;
     let before_at = std::time::Instant::now();
     // gov5's Amsterdam execution (`docs/AMSTERDAM_PARALLEL_STEP.md`): the
     // "ran no code" check on the intrinsic, the accounts each batch created,
     // and the inclusion check over what the batches kept.
     let amsterdam = AmsterdamRules::of(env.version(), env.block_env().gas_limit.saturating_to::<u64>());
-    let groups = match groups {
-        Some(groups) => groups,
-        None => partition_by_sender(keys, beneficiary).map_err(Refused::NotParallel)?,
-    };
+    // The contract path: a plan with a contract call, off Amsterdam (whose
+    // intrinsic check the contract groups do not make).
+    let plan = contracts.filter(|plan| plan.any() && amsterdam.is_none());
     let pool = build_pool();
     log_pool_once(pool);
     let workers = pool.current_num_threads().max(1);
+    let mut stats = ContractStats::default();
+    let (groups, overflow) = match (plan, groups) {
+        (Some(plan), _) => {
+            let batches = match dispatch {
+                Dispatch::LargestFirst(n) => n.max(1),
+                Dispatch::OneWave | Dispatch::Halves => workers,
+            };
+            let cap = crate::parallel_contracts::component_cap(keys.len(), batches);
+            crate::parallel_contracts::partition_keyed(keys, plan, beneficiary, cap).map_err(Refused::NotParallel)?
+        }
+        (None, Some(groups)) => (groups, Vec::new()),
+        (None, None) => (partition_by_sender(keys, beneficiary).map_err(Refused::NotParallel)?, Vec::new()),
+    };
+    stats.serial_tail_txs += overflow.len();
+    let is_contract = |i: usize| plan.is_some_and(|plan| plan.is_contract(i));
     let batches = match dispatch {
         Dispatch::OneWave => batch_groups_one_wave(&groups, keys.len(), workers),
         Dispatch::LargestFirst(n) => batch_groups_one_wave(&groups, keys.len(), n.max(1)),
@@ -757,9 +829,72 @@ where
             }
         }
     }
-    type BatchOut =
-        Result<(Vec<usize>, reth_trie::bundle_state::BundleState, crate::parallel_common::BatchSpan, BatchInside, Vec<Address>, Counted), Refused>;
-    let executed_slots: ScatterSlots<Executed<C>> = ScatterSlots::new(keys.len());
+    /// A group with a contract call, run on its own ([`execute_batches_keyed`]).
+    struct GroupOut {
+        /// The group's root (its lowest index).
+        id: usize,
+        /// The group's candidates, in order.
+        members: Vec<usize>,
+        /// Those it executed, in order (a prefix of `members`).
+        executed: Vec<usize>,
+        /// Its bundle.
+        bundle: reth_trie::bundle_state::BundleState,
+        /// What its contract calls touched.
+        access: UnitAccess,
+        counted: Counted,
+    }
+    type BatchOut = Result<
+        (Vec<usize>, reth_trie::bundle_state::BundleState, crate::parallel_common::BatchSpan, BatchInside, Vec<Address>, Counted, Vec<GroupOut>),
+        Refused,
+    >;
+    let mut executed_slots: ScatterSlots<Executed<C>> = ScatterSlots::new(keys.len());
+    // A group with a contract call: its candidates in order on an EVM of its
+    // own over `db` (the parent), into a batch state of its own, every
+    // contract call's loaded accounts and slots recorded. A plain transfer
+    // in it is checked as the batches check one; a refusal ends the group
+    // there. `put`: the results go into the executed set (not on a rebuild,
+    // whose results are the first run's).
+    let run_group = |db: &mut TimedDb<D>, members: &[usize], put: bool| -> Result<GroupOut, Refused> {
+        let mut evm = config.evm_with_env(db, env.clone());
+        let mut state = BatchState::with_capacity(members.len() * 2 + 4).with_storage(true);
+        let mut ledger = crate::includability::RunLedger::new();
+        let mut access = UnitAccess::default();
+        let mut counted = Counted::default();
+        let mut executed = Vec::with_capacity(members.len());
+        let mut first = true;
+        for &i in members {
+            let tx = convert(i);
+            let Ok(out) = evm.transact(&tx) else { break };
+            let contract = is_contract(i);
+            if !contract && out.result.tx_gas_used() != TRANSFER_GAS {
+                break;
+            }
+            if let Some(cost) = worst_case {
+                let sender = keys[i].0;
+                let before = out
+                    .pending_state
+                    .account_changes()
+                    .find(|changes| changes.address == sender)
+                    .and_then(|changes| changes.original.map(|info| info.balance))
+                    .unwrap_or_default();
+                if !ledger.admit(sender, first, before, cost(i)) {
+                    break;
+                }
+            }
+            first = false;
+            if contract {
+                access.record(i, out.pending_state.account_changes());
+            }
+            state.commit(&out.pending_state).map_err(Refused::Unsupported)?;
+            evm.commit_state(&out.pending_state);
+            counted.add(tip_of, i, out.result.tx_gas_used());
+            if put {
+                executed_slots.put(i, Executed { index: i, result: out.result });
+            }
+            executed.push(i);
+        }
+        Ok(GroupOut { id: members.first().copied().unwrap_or_default(), members: members.to_vec(), executed, bundle: state.take_bundle(), access, counted })
+    };
     let batches_at = std::time::Instant::now();
     let before_us = before_at.elapsed().as_micros() as u64;
     let split_off: Vec<Address> = std::iter::once(beneficiary).chain(kept.iter().copied().filter(|a| *a != beneficiary)).collect();
@@ -792,7 +927,20 @@ where
         let mut skipped = Vec::new();
         let mut ledger = crate::includability::RunLedger::new();
         let mut counted = Counted::default();
+        let mut contract_groups = Vec::new();
+        // The parent for the contract groups when the batch's own EVM has
+        // taken the batch's (opened again then).
+        let mut contract_db: Option<TimedDb<D>> = None;
         for group in members {
+            if plan.is_some() && group.iter().any(|&i| is_contract(i)) {
+                if parent.is_none() && contract_db.is_none() {
+                    contract_db = Some(TimedDb(open().ok_or(Refused::NotParallel(NotParallel::NoState))?, None));
+                }
+                let Some(db) = parent.as_mut().or(contract_db.as_mut()) else { return Err(Refused::NotParallel(NotParallel::NoState)) };
+                seen += group.len();
+                contract_groups.push(run_group(db, group.as_slice(), true)?);
+                continue;
+            }
             // A sender's transfers in nonce order; once one is refused the
             // rest of the group cannot execute here either.
             let mut broken = false;
@@ -942,6 +1090,9 @@ where
             Vec::new()
         };
         let own = match sink {
+            // A batch whose state holds nothing (every group a contract
+            // group's) hands the sink nothing.
+            Some(_) if plan.is_some() && bundle.state.is_empty() && bundle.reverts.iter().all(Vec::is_empty) => bundle,
             Some(sink) => {
                 let add_at = std::time::Instant::now();
                 let mut bundle = bundle;
@@ -953,7 +1104,7 @@ where
             None => bundle,
         };
         let span = crate::parallel_common::BatchSpan::close(start_us, mark, seen, batches_at).with_open_us(open_us);
-        Ok((skipped, own, span, inside, created, counted))
+        Ok((skipped, own, span, inside, created, counted, contract_groups))
     };
     let slots: Vec<std::sync::OnceLock<BatchOut>> = (0..batches.len()).map(|_| std::sync::OnceLock::new()).collect();
     pool.scope(|scope| {
@@ -974,8 +1125,10 @@ where
     let mut inside = BatchInside::default();
     let mut created_by: alloy_primitives::map::AddressMap<usize> = Default::default();
     let mut total = Counted::default();
+    let mut contract_groups: Vec<GroupOut> = Vec::new();
     for (b, slot) in slots.into_iter().enumerate() {
-        let (s, bundle, span, part, created, counted) = slot.into_inner().unwrap_or(Err(Refused::NotParallel(NotParallel::NoState)))?;
+        let (s, bundle, span, part, created, counted, groups_out) = slot.into_inner().unwrap_or(Err(Refused::NotParallel(NotParallel::NoState)))?;
+        contract_groups.extend(groups_out);
         for address in created {
             if created_by.insert(address, b).is_some() {
                 return Err(Refused::Amsterdam(AmsterdamRefusal::CreatedAcrossBatches(address)));
@@ -1008,17 +1161,104 @@ where
             }
         }
     }
+    if plan.is_some() {
+        // The groups in root order: the verdicts, the rebuilds and the
+        // bundles' order are the candidates', not the batches'.
+        contract_groups.sort_unstable_by_key(|g| g.id);
+        let validate_at = std::time::Instant::now();
+        // Every candidate's sender is debited by its group.
+        let mut group_of = vec![usize::MAX; keys.len()];
+        for group in &groups {
+            let id = group.first().copied().unwrap_or_default();
+            for &i in group {
+                group_of[i] = id;
+            }
+        }
+        let mut senders: alloy_primitives::map::AddressMap<Vec<usize>> = Default::default();
+        for (i, (sender, _)) in keys.iter().enumerate() {
+            if group_of[i] != usize::MAX {
+                let by = senders.entry(*sender).or_default();
+                if !by.contains(&group_of[i]) {
+                    by.push(group_of[i]);
+                }
+            }
+        }
+        let debited_by = |address: &Address| senders.get(address).cloned().unwrap_or_default();
+        let units: Vec<crate::parallel_contracts::Unit<'_>> =
+            contract_groups.iter().map(|g| crate::parallel_contracts::Unit { id: g.id, access: &g.access }).collect();
+        let verdict = crate::parallel_contracts::validate(&units, &debited_by, Some(pool));
+        drop(units);
+        stats.conflicts = verdict.conflicts;
+        let lost_suffix: usize =
+            verdict.cuts.iter().map(|&(u, at)| contract_groups[u].executed.iter().filter(|&&i| i >= at).count()).sum();
+        stats.lost_suffix_txs = lost_suffix;
+        // Every contract group's candidates it did not execute (a refusal
+        // ended it there): the serial tail's, as a batch's are.
+        for g in &contract_groups {
+            skipped.extend(g.members[g.executed.len()..].iter().copied());
+        }
+        let mut lost: Vec<usize> = Vec::new();
+        if crate::parallel_contracts::guard_trips(lost_suffix, keys.len()) {
+            // Too much lost: no contract group stays in the batches.
+            stats.guard_trips = 1;
+            lost = contract_groups.iter().flat_map(|g| g.executed.iter().copied()).collect();
+            contract_groups.clear();
+        } else {
+            // The losers rebuilt from their kept prefix: the same results
+            // (an EVM of their own over the parent, the same transactions),
+            // the bundle without the suffix.
+            for &(u, at) in &verdict.cuts {
+                lost.extend(contract_groups[u].executed.iter().copied().filter(|&i| i >= at));
+                let prefix: Vec<usize> = contract_groups[u].members.iter().copied().filter(|&i| i < at).collect();
+                let mut db = TimedDb(open().ok_or(Refused::NotParallel(NotParallel::NoState))?, None);
+                let rebuilt = run_group(&mut db, &prefix, false)?;
+                if rebuilt.executed.len() != prefix.len() {
+                    // Never: the prefix ran before on the same parent.
+                    return Err(Refused::NotParallel(NotParallel::Failed(at, "a contract group's prefix did not rebuild".into())));
+                }
+                contract_groups[u] = rebuilt;
+            }
+        }
+        for &i in &lost {
+            executed_slots.clear(i);
+        }
+        stats.serial_tail_txs += lost.len();
+        skipped.extend(lost);
+        skipped.extend(overflow.iter().copied());
+        if crate::parallel_contracts::ceiling_skip_contract_exec() {
+            crate::parallel_contracts::corrupt_one_slot(contract_groups.iter_mut().map(|g| &mut g.bundle));
+        }
+        for g in contract_groups {
+            stats.contract_txs_batched += g.executed.iter().filter(|&&i| is_contract(i)).count();
+            total.gas += g.counted.gas;
+            total.fees += g.counted.fees;
+            let mut bundle = g.bundle;
+            match sink {
+                Some(sink) => {
+                    bundles.push(split_accounts(&mut bundle, &split_off));
+                    sink(bundle);
+                }
+                None => bundles.push(bundle),
+            }
+        }
+        inside.gather_us += validate_at.elapsed().as_micros() as u64;
+    }
     let executed = executed_slots.into_ordered();
     skipped.sort_unstable();
+    skipped.dedup();
     inside.gather_us = gather_at.elapsed().as_micros() as u64;
     let merge_at = std::time::Instant::now();
     let split = if sink.is_some() { bundles.clone() } else { Vec::new() };
-    let merged = merge_batches(bundles).map_err(Refused::Fold)?;
+    let merged = if plan.is_some() {
+        crate::graft_fold::merge_batches_with(bundles, true).map_err(Refused::Fold)?
+    } else {
+        merge_batches(bundles).map_err(Refused::Fold)?
+    };
     inside.merge_us = merge_at.elapsed().as_micros() as u64;
     let count = batches.len();
     drop(batches);
     let fees = tip_of.map(|_| total.fees);
-    Ok(ParallelRun { executed, skipped, merged, batches: count, groups, split, spans, inside, gas: total.gas, fees })
+    Ok(ParallelRun { executed, skipped, merged, batches: count, groups, split, spans, inside, gas: total.gas, fees, contracts: stats })
 }
 
 /// `addresses`' accounts and reverts taken out of `bundle` into a bundle of

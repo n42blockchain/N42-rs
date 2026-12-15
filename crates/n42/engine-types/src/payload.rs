@@ -4650,6 +4650,9 @@ where
     // root comes from the forest, over the bundle execution left behind, and
     // replaces the zero in the header below. The block hash follows from the
     // sealed header, so the tree is filed under it only once that is known.
+    // `N42_BUILD_SPLIT=1`: the finish's own points (crate::build_split).
+    let _ = crate::build_split::take();
+    let split_f0 = crate::build_split::now();
     let (
         BlockBuilderOutcome {
             execution_result,
@@ -4693,6 +4696,8 @@ where
         }
     };
     let finished_at = build_started.elapsed();
+    let split_f1 = crate::build_split::now();
+    let split_marks = crate::build_split::take();
 
     // Profile 1, section 3.1.1: the leader never proposes a block that fails
     // the includability check. The admission below keeps the rules; this is
@@ -4742,6 +4747,7 @@ where
     let (created, updated) = execution_output.state.state.values().fold((0u64, 0u64), |(c, u), account| {
         if account.original_info.is_none() { (c + 1, u) } else { (c, u + 1) }
     });
+    let split_post = crate::build_split::now();
 
     // Blob sidecars, in whichever variant the pool holds them. Kept as the
     // variant and not flattened to EIP-4844: the Osaka `getPayload` envelope
@@ -4765,6 +4771,7 @@ where
         }
     }
 
+    let split_blobs = crate::build_split::now();
     // This block's own execution, as its child's header will carry it
     // under deferred execution, or as its own header carries it before the
     // fork.
@@ -4777,6 +4784,7 @@ where
     } else {
         (block.header().receipts_root, block.header().logs_bloom)
     };
+    let split_receipts = crate::build_split::now();
     let own_gas_used = block.header().gas_used;
     let deferred = reth_chainspec::qmdb::deferred_execution_active_at(chain_spec.genesis(), attributes.timestamp);
     // The carried ancestor's requests hash: what the header carries on a
@@ -4842,6 +4850,7 @@ where
         crate::hotstuff_consensus::executed_requests_hash(chain_spec.genesis(), requests)
     });
 
+    let split_fields = crate::build_split::now();
     header.timestamp = attributes.timestamp;
     header.mix_hash = attributes.prev_randao;
     header.parent_beacon_block_root = attributes.parent_beacon_block_root;
@@ -4851,8 +4860,10 @@ where
 
     // seal
     build_stage.at(5);
+    let split_tail = crate::build_split::now();
     cons.seal(&mut header)
         .map_err(|err| PayloadBuilderError::Internal(err.into()))?;
+    let split_sealed = crate::build_split::now();
 
     // Keep the recovered senders: EthBuiltPayload now takes a RecoveredBlock, and
     // re-recovering them from signatures here would be pure waste.
@@ -4871,6 +4882,7 @@ where
             requests_hash: own_requests_hash,
         },
     );
+    let split_hashed = crate::build_split::now();
     if let (Some(state), Some(prepared)) = (&qmdb, qmdb_prepared) {
         // Now the hash is known, the tree can be filed. Validation of this same
         // block, moments from now, finds it there and agrees by construction.
@@ -4878,11 +4890,13 @@ where
             .insert(block_hash, block_number, prepared)
             .map_err(PayloadBuilderError::other)?;
     }
+    let split_inserted = crate::build_split::now();
     let _ = cons.set_cached_reads(block_hash, cached_reads.clone());
 
     let recovered: Arc<reth_primitives_traits::RecoveredBlock<n42_tx_types::Block>> =
         Arc::new(reth_primitives_traits::RecoveredBlock::new_sealed(sealed_block, senders));
     build_stage.at(6);
+    let split_recovered = crate::build_split::now();
     crate::built_executions::remember(
         block_hash,
         crate::built_executions::BuiltExecution {
@@ -4893,6 +4907,7 @@ where
         },
     );
 
+    let split_remembered = crate::build_split::now();
     // The EIP-7928 access list, RLP-encoded, when the builder made one.
     //
     // This used to be `None` with a comment saying APoS does not produce one,
@@ -4984,6 +4999,35 @@ where
             total_ms = total.as_millis() as u64,
             core_layout = n42_core_layout::label(),
             "payload build phases"
+        );
+    }
+    if tx_count >= 1000 && crate::build_split::on() {
+        use crate::build_split::us;
+        let split_end = crate::build_split::now();
+        let [exec_start, exec_end, assemble_start, assemble_end] = split_marks;
+        tracing::info!(
+            target: "payload_builder",
+            number = block_number,
+            txs = tx_count,
+            fin_enter_us = us(split_f0, exec_start),
+            fin_exec_us = us(exec_start, exec_end),
+            fin_hashed_us = us(exec_end, assemble_start),
+            fin_assemble_us = us(assemble_start, assemble_end),
+            fin_after_us = us(assemble_end, split_f1),
+            fin_total_us = us(split_f0, split_f1),
+            post_us = us(split_f1, split_post),
+            blobs_us = us(split_post, split_blobs),
+            receipts_us = us(split_blobs, split_receipts),
+            fields_us = us(split_receipts, split_fields),
+            tail_us = us(split_fields, split_tail),
+            seal_us = us(split_tail, split_sealed),
+            hash_us = us(split_sealed, split_hashed),
+            insert_us = us(split_hashed, split_inserted),
+            recovered_us = us(split_inserted, split_recovered),
+            remember_us = us(split_recovered, split_remembered),
+            log_us = us(split_remembered, split_end),
+            asm_total_us = us(split_f1, split_end),
+            "payload build split"
         );
     }
     build_stage.at(7);

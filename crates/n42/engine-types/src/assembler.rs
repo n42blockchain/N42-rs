@@ -421,6 +421,7 @@ where
         &self,
         input: BlockAssemblerInput<'_, '_, F, N42Header>,
     ) -> Result<Self::Block, BlockExecutionError> {
+        crate::build_split::mark(crate::build_split::Mark::AssembleStart);
         let receipts = &input.output.receipts;
         let hotstuff = self.hotstuff;
         let bundle = input.execution_state;
@@ -517,6 +518,7 @@ where
                 "assembly phases"
             );
         }
+        crate::build_split::mark(crate::build_split::Mark::AssembleEnd);
         block
     }
 }

@@ -57,6 +57,7 @@ pub mod batch_state;
 pub mod graft_fold;
 pub mod parallel_build;
 pub mod parallel_common;
+pub mod build_split;
 /// [`parallel_common`] under the module's older path, which callers still use.
 pub mod parallel_transfer {
     pub use crate::parallel_common::*;

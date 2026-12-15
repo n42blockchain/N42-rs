@@ -22,14 +22,34 @@
 //! into the block's bundle relies on exactly these refusals: a batch account
 //! carries no storage, no code and no selfdestruct.
 //!
+//! With `N42_PARALLEL_CONTRACTS=1` ([`parallel_contracts`], perf track, off
+//! by default) a storage write on an account that was neither created nor
+//! destroyed is modelled too, by the accumulator's slot rule: a slot's first
+//! change keeps the parent's value as its original, a later one moves its
+//! present value, and a slot changed back to its original leaves the
+//! transition. The storage goes into the bundle account and its revert as
+//! `BlockState::into_bundle` puts it there. Creation, destruction, a wipe and
+//! new code stay refused.
+//!
 //! Unlike the revm-era batch state (removed in F6a) this is not the batch's
 //! database: an evm2 `Evm` owns
 //! and caches its database, so the read side is the batch's read layers and
 //! this is only the accumulator.
 
 use alloy_primitives::{map::AddressMap, Address};
-use evm2::evm::{AccountChanges, AccountInfo, Database, PendingState};
-use reth_trie::bundle_state::{AccountStatus, BundleAccount, BundleState, TransitionAccount};
+use evm2::evm::{AccountChanges, AccountInfo, Database, PendingState, StorageOverlay};
+use reth_trie::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot, TransitionAccount};
+
+/// `N42_PARALLEL_CONTRACTS=1`: the parallel paths' merge layers (the batch
+/// state, `merge_batches`, the output shards' fold) carry storage changes of
+/// accounts that were neither created nor destroyed (perf track, stage 1 of
+/// parallel contract execution). Off by default, and refused on a profile-1
+/// chain (`n42_qmdb_reth::profile1::FORBIDDEN_ENV`). Off, every layer refuses
+/// or drops storage exactly as before. Read once.
+pub fn parallel_contracts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_PARALLEL_CONTRACTS", false))
+}
 
 /// A change [`BatchState::commit`] does not model: the transfer path never
 /// makes one, and a batch that meets one sends the block to the serial
@@ -46,13 +66,23 @@ impl std::fmt::Display for Unsupported {
 impl std::error::Error for Unsupported {}
 
 /// A build or import batch's account transitions against the parent's state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BatchState {
     /// Each changed account as the bundle will hold it: its info now, its
     /// info at the batch's start (`original_info`, the transition's
-    /// `previous_info`) and its status. [`Self::take_bundle`] turns this map
-    /// into the bundle's in place, without a second map to fill.
+    /// `previous_info`), its changed slots and its status.
+    /// [`Self::take_bundle`] turns this map into the bundle's in place,
+    /// without a second map to fill.
     accounts: AddressMap<BundleAccount>,
+    /// Whether a storage change is modelled ([`parallel_contracts`]) rather
+    /// than refused.
+    storage: bool,
+}
+
+impl Default for BatchState {
+    fn default() -> Self {
+        Self { accounts: AddressMap::default(), storage: parallel_contracts() }
+    }
 }
 
 /// The status of an account as it was loaded, before its first change
@@ -83,7 +113,19 @@ fn without_code(info: &AccountInfo) -> AccountInfo {
 impl BatchState {
     /// A batch with room for `accounts` transitions without regrowing.
     pub fn with_capacity(accounts: usize) -> Self {
-        Self { accounts: AddressMap::with_capacity_and_hasher(accounts, Default::default()) }
+        Self { accounts: AddressMap::with_capacity_and_hasher(accounts, Default::default()), storage: parallel_contracts() }
+    }
+
+    /// This batch with storage changes modelled (`true`) or refused
+    /// (`false`), whatever [`parallel_contracts`] says.
+    pub fn with_storage(mut self, on: bool) -> Self {
+        self.storage = on;
+        self
+    }
+
+    /// Whether this batch models storage changes.
+    pub const fn models_storage(&self) -> bool {
+        self.storage
     }
 
     /// Accounts the batch has changed so far.
@@ -180,24 +222,53 @@ impl BatchState {
 
     /// Folds one account's transaction changes into the batch, as
     /// `BlockState::commit_account_changes` folds them into the block, or
-    /// refuses a change the transfer path never makes.
+    /// refuses a change the transfer path never makes (with storage
+    /// modelled: one the contract path never makes either).
     pub fn commit_account(&mut self, changes: AccountChanges<'_>) -> Result<(), Unsupported> {
         if !changes.is_changed() {
             return Ok(());
         }
         let address = changes.address;
         let Some(current) = changes.current else { return Err(Unsupported(address)) };
+        let storage_changed = changes.storage.is_changed();
         if changes.created
             || changes.selfdestructed
             || changes.code.is_some()
             || changes.storage.wiped
-            || changes.storage.is_changed()
+            || (storage_changed && !self.storage)
             || current.is_empty()
         {
             return Err(Unsupported(address));
         }
         self.commit_info(address, changes.original, current);
+        if storage_changed {
+            self.commit_storage(address, changes.storage);
+        }
         Ok(())
+    }
+
+    /// The changed slots of one transaction folded into `address`'s entry
+    /// (just committed), by `BlockState::commit_account`'s rule for a
+    /// lifetime that was not wiped: a slot new to the batch keeps the
+    /// transaction's original (the parent's value: the batch's first change
+    /// of it), a known one takes the new present value, and one changed back
+    /// to its original leaves the transition.
+    fn commit_storage(&mut self, address: Address, storage: &StorageOverlay) {
+        let Some(account) = self.accounts.get_mut(&address) else { return };
+        for (&key, value) in storage.changed_slots() {
+            match account.storage.entry(key) {
+                alloy_primitives::map::Entry::Vacant(slot) => {
+                    slot.insert(StorageSlot::new_changed(value.original, value.current));
+                }
+                alloy_primitives::map::Entry::Occupied(mut slot) => {
+                    if slot.get().original_value() == value.current {
+                        slot.remove();
+                    } else {
+                        slot.get_mut().present_value = value.current;
+                    }
+                }
+            }
+        }
     }
 
     /// Folds one account's change from `original` (its info at the
@@ -250,7 +321,8 @@ impl BatchState {
                 status: entry.status,
                 previous_info: entry.original_info.clone(),
                 previous_status: loaded_status(entry.original_info.as_ref()),
-                storage: Default::default(),
+                // Only a batch that models storage holds any.
+                storage: if entry.storage.is_empty() { Default::default() } else { entry.storage.clone() },
                 storage_was_destroyed: false,
             };
             if let Some((hash, code)) = transition.has_new_contract() {
@@ -345,10 +417,15 @@ mod tests {
     /// Runs `txs` on one EVM over the parent, every transaction's changes
     /// folded into both reth's block accumulator and a batch state.
     fn run(txs: &[Recovered<N42TxEnvelope>]) -> (BundleState, Result<BundleState, Unsupported>) {
+        run_with(txs, false)
+    }
+
+    /// [`run`] with the batch state modelling storage (`storage`) or not.
+    fn run_with(txs: &[Recovered<N42TxEnvelope>], storage: bool) -> (BundleState, Result<BundleState, Unsupported>) {
         let c = config();
         let env = c.evm_env(&header()).expect("env");
         let mut evm = c.evm_with_env(parent(), env);
-        let (mut block, mut batch) = (BlockState::new(), BatchState::with_capacity(8));
+        let (mut block, mut batch) = (BlockState::new(), BatchState::with_capacity(8).with_storage(storage));
         let mut refused = None;
         for t in txs {
             let t = t.clone().map(evm2::ethereum::TxEnvelope::from);
@@ -460,13 +537,86 @@ mod tests {
     }
 
     /// A storage write is not the transfer path's: refused, naming the
-    /// contract.
+    /// contract -- by a batch state that does not model storage
+    /// (`N42_PARALLEL_CONTRACTS` off), as before the knob existed.
     #[test]
     fn a_storage_write_is_refused() {
         let word = Bytes::from(U256::from(7u64).to_be_bytes::<32>().to_vec());
         let txs = vec![tx(1, 0, addr(2), 1, Bytes::new()), tx(3, 0, addr(STORE), 0, word)];
-        let (_, ours) = run(&txs);
+        let (_, ours) = run_with(&txs, false);
         assert_eq!(ours.unwrap_err(), Unsupported(addr(STORE)));
+        let (_, ours) = run(&txs);
+        assert_eq!(ours.unwrap_err(), Unsupported(addr(STORE)), "the default reads the knob, off here");
+        assert!(!BatchState::with_capacity(1).with_storage(false).models_storage());
+    }
+
+    fn word(value: u64) -> Bytes {
+        Bytes::from(U256::from(value).to_be_bytes::<32>().to_vec())
+    }
+
+    /// With storage modelled, writes to an existing contract fold as the
+    /// block accumulator folds them, field for field: one write; a write
+    /// then another to the same slot (the original kept, the present moved);
+    /// beside transfers and a contract call that also carries value.
+    #[test]
+    fn storage_writes_fold_as_the_block_accumulators() {
+        let shapes = [
+            vec![tx(3, 0, addr(STORE), 0, word(7))],
+            vec![tx(3, 0, addr(STORE), 0, word(7)), tx(4, 0, addr(STORE), 0, word(9))],
+            vec![tx(1, 0, addr(2), 1, Bytes::new()), tx(3, 0, addr(STORE), 5, word(7)), tx(3, 1, addr(STORE), 0, word(8))],
+        ];
+        for txs in shapes {
+            let (theirs, ours) = run_with(&txs, true);
+            let ours = ours.expect("a storage write on an existing contract is modelled");
+            assert_same(&ours, &theirs);
+            let store = &ours.state[&addr(STORE)];
+            assert_eq!(store.storage.len(), 1, "one slot written");
+            assert_eq!(store.storage[&U256::ZERO].original_value(), U256::ZERO, "the parent's value is the original");
+            let revert = ours.reverts[0].iter().find(|(a, _)| *a == addr(STORE)).expect("the contract's revert");
+            assert_eq!(revert.1.storage.len(), 1, "the slot's revert");
+        }
+    }
+
+    /// A slot written and written back to the parent's value in one batch
+    /// leaves the transition, and the contract (its info unchanged) leaves
+    /// the bundle, as the accumulator leaves it.
+    #[test]
+    fn a_slot_written_back_leaves_the_bundle_as_the_accumulators() {
+        let txs = vec![tx(3, 0, addr(STORE), 0, word(7)), tx(4, 0, addr(STORE), 0, word(0))];
+        let (theirs, ours) = run_with(&txs, true);
+        let ours = ours.expect("modelled");
+        assert_same(&ours, &theirs);
+        assert!(!ours.state.contains_key(&addr(STORE)), "nothing left to change");
+    }
+
+    /// Creation (with or without code), and a contract destroyed in the
+    /// transaction that created it, stay refused with storage modelled.
+    #[test]
+    fn creation_and_destruction_stay_refused_with_storage_modelled() {
+        let create = |input: &'static [u8], nonce: u64, from: u64| {
+            let tx = TxEip1559 {
+                chain_id: 1143,
+                nonce,
+                gas_limit: 100_000,
+                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: 3,
+                to: TxKind::Create,
+                input: Bytes::from_static(input),
+                ..Default::default()
+            };
+            let signed = Signed::new_unchecked(tx, Signature::test_signature(), B256::with_last_byte(0xc0 + from as u8));
+            Recovered::new_unchecked(N42TxEnvelope::from(reth_ethereum_primitives::TransactionSigned::from(signed)), addr(from))
+        };
+        // Deploys one byte of code (STOP): new code.
+        let deploy: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3];
+        // Stores 1 at slot 0, then returns empty code: a created account with storage.
+        let store_on_create: &[u8] = &[0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xf3];
+        // SELFDESTRUCT to address 0 in the creating transaction.
+        let destroy: &[u8] = &[0x60, 0x00, 0xff];
+        for (input, what) in [(deploy, "deploy"), (store_on_create, "store on create"), (destroy, "create and destroy")] {
+            let (_, ours) = run_with(&[create(input, 0, 6)], true);
+            assert!(ours.is_err(), "{what} must be refused");
+        }
     }
 
     /// A contract creation is refused.

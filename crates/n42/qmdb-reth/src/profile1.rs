@@ -708,6 +708,7 @@ pub const FORBIDDEN_ENV: &[Rule] = &[
     Rule { name: "N42_SETTLEMENT_TAGS", when: When::NotOneOf(&["", "split"]), reason: "safe and finalized are the split tags; legacy reports uncertified blocks as finalized (E14, AM19)" },
     Rule { name: "N42_DEFERRED_DEPTH*", when: When::Set, reason: "the depth is config.hotstuff.deferredExecutionDepth (A10; gov5's name)" },
     Rule { name: "N42_ROCKSDB_NOSYNC", when: When::NotOneOf(OFF), reason: "no profile-1 mode may defer or skip the durable write (AM35)" },
+    Rule { name: "N42_PARALLEL_CONTRACTS", when: When::NotOneOf(OFF), reason: "parallel contract execution is a perf-track builder path, not in profile 1" },
     Rule { name: "RETH_DB_SYNC_MODE", when: When::NotOneOf(&["", "durable"]), reason: "safe-no-sync skips the durable write (AM35)" },
     Rule { name: "RETH_ENGINE_PERSISTENCE_THRESHOLD", when: When::NotOneOf(&["", "0"]), reason: "every canonical block is persisted at once on profile 1; a threshold defers the durable write (AM35)" },
 ];
@@ -1126,6 +1127,7 @@ mod tests {
             ("N42_DEFERRED_DEPTH_K", "2"),
             ("N42_SETTLEMENT_TAGS", "legacy"),
             ("N42_ROCKSDB_NOSYNC", "1"),
+            ("N42_PARALLEL_CONTRACTS", "1"),
             ("RETH_DB_SYNC_MODE", "safe-no-sync"),
             ("RETH_ENGINE_PERSISTENCE_THRESHOLD", "8"),
         ] {
@@ -1177,6 +1179,7 @@ mod tests {
                 ("N42_BENCH_UNSAFE", ""),
                 ("N42_INGEST_VERIFY", "all"),
                 ("N42_PARALLEL_BUILD", "1"),
+                ("N42_PARALLEL_CONTRACTS", "0"),
                 ("MALLOC_CONF", "thp:always"),
             ]),
             args(&[

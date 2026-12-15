@@ -19,6 +19,7 @@ libc.workspace = true
 n42-tx-queue.workspace = true
 n42-core-layout.workspace = true
 n42-tx-types.workspace = true
+n42-secp256k1-x8 = { path = "../secp256k1-x8" }
 n42-sharded-output.workspace = true
 reth-primitives-traits.workspace = true
 reth-evm.workspace = true

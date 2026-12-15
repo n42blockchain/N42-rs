@@ -1128,6 +1128,15 @@ fn spawn_stats_reporter() {
                     last_road = road;
                 }
             }
+            if secp_x8_enabled() {
+                info!(
+                    target: "n42.tx_ingest",
+                    batches = STATS.secp_x8_batches.load(Ordering::Relaxed),
+                    items = STATS.secp_x8_items.load(Ordering::Relaxed),
+                    fallback_items = STATS.secp_x8_fallback_items.load(Ordering::Relaxed),
+                    "secp_x8"
+                );
+            }
             last = (now, frames, txs, recover, pool, busy);
         }
     });
@@ -1702,6 +1711,12 @@ struct IngestStats {
     /// unauthenticated cost of an invalid signature
     /// (`docs/SIGNATURE_AND_BATCH_TX_SURVEY.md` section 5).
     altsig_batches_failed: AtomicU64,
+    /// `N42_SECP_X8`: kernel calls of the batched secp256k1 recovery, the
+    /// signatures sent through it, and those of them that took the
+    /// reference (libsecp256k1) path instead of the kernel.
+    secp_x8_batches: AtomicU64,
+    secp_x8_items: AtomicU64,
+    secp_x8_fallback_items: AtomicU64,
     dropped_altsig_disabled: AtomicU64,
     /// Blob (type-3) transactions refused on an N42-native chain.
     dropped_blob_native: AtomicU64,
@@ -1742,6 +1757,9 @@ static STATS: IngestStats = IngestStats {
     dropped_signature: AtomicU64::new(0),
     dropped_altsig: AtomicU64::new(0),
     altsig_batches_failed: AtomicU64::new(0),
+    secp_x8_batches: AtomicU64::new(0),
+    secp_x8_items: AtomicU64::new(0),
+    secp_x8_fallback_items: AtomicU64::new(0),
     dropped_altsig_disabled: AtomicU64::new(0),
     dropped_blob_native: AtomicU64::new(0),
     dropped_altsig_claim: AtomicU64::new(0),
@@ -2196,8 +2214,82 @@ where
     P: TransactionPool,
     P::Transaction: PoolTransaction<Pooled = N42PooledTxEnvelope>,
 {
+    recover_decoded_with::<P>(pooled, claims, cache, shard, attested, secp_x8_enabled())
+}
+
+/// `N42_SECP_X8` (default off; refused on profile 1): recover the secp256k1
+/// senders a frame verifies here in batches of up to 64 through the
+/// AVX-512 IFMA kernel (`n42-secp256k1-x8`, libsecp256k1 for the lanes it
+/// does not handle and on CPUs without it). Off, every sender is recovered
+/// by the call it always was.
+fn secp_x8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_SECP_X8", false))
+}
+
+/// The senders of the frame's Ethereum transactions that will be verified
+/// here (not claimed, not already in `cache`), recovered in one batch with
+/// `recover_signer`'s rule (EIP-2 low s); `None` for every other position.
+fn secp_x8_presenders(
+    pooled: &[N42PooledTxEnvelope],
+    claimed: bool,
+    shard: Option<(u64, u64)>,
+    cache: Option<&reth_evm::SenderRecoveryCache>,
+) -> Vec<Option<Result<Address, reth_primitives_traits::transaction::signed::RecoveryError>>> {
+    let mut at = Vec::with_capacity(pooled.len());
+    let mut inputs = Vec::with_capacity(pooled.len());
+    for (i, tx) in pooled.iter().enumerate() {
+        let N42PooledTxEnvelope::Eth(eth) = tx else { continue };
+        // The loop below verifies an Ethereum transaction unless the frame
+        // claims it and it is not in this node's shard.
+        let verify_mine = shard.is_some_and(|shard| in_my_shard(tx.hash(), shard));
+        if claimed && !verify_mine {
+            continue;
+        }
+        if cache.is_some_and(|cache| cache.get(tx.hash()).is_some()) {
+            continue;
+        }
+        let sig = eth.signature();
+        inputs.push(n42_secp256k1_x8::RecoverInput::new(
+            eth.signature_hash().0,
+            sig.r().to_be_bytes::<32>(),
+            sig.s().to_be_bytes::<32>(),
+            u8::from(sig.v()),
+        ));
+        at.push(i);
+    }
+    let mut out: Vec<Option<_>> = (0..pooled.len()).map(|_| None).collect();
+    if inputs.is_empty() {
+        return out;
+    }
+    let mut stats = n42_secp256k1_x8::BatchStats::default();
+    let senders = n42_secp256k1_x8::recover_addresses_eip2_with_stats(&inputs, &mut stats);
+    for (i, sender) in at.into_iter().zip(senders) {
+        out[i] = Some(sender.map_err(|_| reth_primitives_traits::transaction::signed::RecoveryError::new()));
+    }
+    STATS.secp_x8_batches.fetch_add(stats.kernel_calls, Ordering::Relaxed);
+    STATS.secp_x8_items.fetch_add(stats.items, Ordering::Relaxed);
+    STATS.secp_x8_fallback_items.fetch_add(stats.fallback_items, Ordering::Relaxed);
+    out
+}
+
+/// [`recover_decoded_in`] with `N42_SECP_X8` given.
+fn recover_decoded_with<P>(
+    pooled: Vec<PooledOf<P>>,
+    claims: Vec<Address>,
+    cache: Option<&reth_evm::SenderRecoveryCache>,
+    shard: Option<(u64, u64)>,
+    attested: bool,
+    secp_x8: bool,
+) -> Vec<P::Transaction>
+where
+    P: TransactionPool,
+    P::Transaction: PoolTransaction<Pooled = N42PooledTxEnvelope>,
+{
     let claimed = claims.len() == pooled.len() && !claims.is_empty();
     let shard = if claimed { shard } else { None };
+    let mut presenders =
+        if secp_x8 { secp_x8_presenders(&pooled, claimed, shard, cache) } else { Vec::new() };
     let mut shard_claimed_here = 0u64;
     let mut shard_verified_here = 0u64;
     let mut recovered = Vec::with_capacity(pooled.len());
@@ -2293,9 +2385,24 @@ where
             alt.push((tx, verify_mine));
             continue;
         }
-        let result = match cache {
-            Some(cache) => <P::Transaction as PoolTransaction>::try_recover_with_cache(tx, cache),
-            None => <P::Transaction as PoolTransaction>::try_recover(tx),
+        let result = match presenders.get_mut(at).and_then(Option::take) {
+            // `N42_SECP_X8`: the sender the batch recovered, taken the way
+            // `try_recover_with_cache` / `try_recover` take theirs (a cached
+            // sender still wins; a failed recovery is not cached).
+            Some(sender) => {
+                let sender = match cache {
+                    Some(cache) => cache.recover_with(&tx, |_| sender),
+                    None => sender,
+                };
+                match sender {
+                    Ok(sender) => Ok(P::Transaction::from_pooled(Recovered::new_unchecked(tx, sender))),
+                    Err(_) => Err(tx),
+                }
+            }
+            None => match cache {
+                Some(cache) => <P::Transaction as PoolTransaction>::try_recover_with_cache(tx, cache),
+                None => <P::Transaction as PoolTransaction>::try_recover(tx),
+            },
         };
         match result {
             Ok(tx) => {
@@ -2945,3 +3052,6 @@ mod tests {
 
 #[cfg(test)]
 mod coverage_tests;
+
+#[cfg(test)]
+mod secp_x8_tests;

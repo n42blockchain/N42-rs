@@ -7907,6 +7907,7 @@ dependencies = [
  "n42-core-layout",
  "n42-engine-types",
  "n42-env",
+ "n42-secp256k1-x8",
  "n42-sharded-output",
  "n42-tx-queue",
  "n42-tx-types",

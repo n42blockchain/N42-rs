@@ -2059,11 +2059,49 @@ mod tests {
     /// Random chains with forks (siblings, abandoned branches, a lineage
     /// restarted on an old block): every answer the table gives is the
     /// state's at the anchor, and the table does answer.
+    ///
+    /// The walk is single-threaded and its RNG seeded; what varied between
+    /// runs was the table's address-hash keys (`random_keys`, a fresh
+    /// `RandomState` per table). On `addr`'s accounts, which differ only in
+    /// their last bytes, some keys put the 96 of them into as few as 6 of
+    /// the 32 buckets, and the hit share fell to 5-25% (below the bound in
+    /// about one key set in six). The accounts now have full-entropy
+    /// (keccak-derived) addresses, as on a chain, and the keys are pinned to
+    /// eight fixed sets, so every counter is a function of the code alone.
+    /// Each set must answer more than a quarter of the reads (64 key sets
+    /// read 29-36% when this was written, so the bound is not tuned to the
+    /// eight), and walking a set twice must give the same counts.
     #[test]
     fn random_chains_with_forks_answer_as_the_state() {
-        let table = FlatTable::new(64);
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut splitmix = move || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) | 1
+        };
+        for set in 0..8 {
+            let keys = [splitmix(), splitmix(), splitmix(), splitmix()];
+            let (hits, checked) = random_chains_walk(keys);
+            assert!(checked > 3_000 && hits > checked / 4, "key set {set}: {hits} hits of {checked}");
+            assert_eq!(random_chains_walk(keys), (hits, checked), "key set {set}: the walk is deterministic");
+        }
+    }
+
+    /// Account `i` with an address of full entropy, as a keccak-derived one
+    /// is on a chain (`addr`'s are 20 bytes that differ in their last few).
+    fn spread_addr(i: u64) -> Address {
+        Address::from_slice(&alloy_primitives::keccak256(i.to_be_bytes())[12..])
+    }
+
+    /// One walk of [`random_chains_with_forks_answer_as_the_state`] on a
+    /// table hashing with `keys`: its hits and the reads checked.
+    fn random_chains_walk(keys: [u64; 4]) -> (u64, u64) {
+        let mut table = FlatTable::new(64);
+        table.keys = keys;
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let accounts: Vec<Address> = (0..96).map(addr).collect();
+        let accounts: Vec<Address> = (0..96).map(spread_addr).collect();
         let mut states: States = HashMap::new();
         let mut blocks: Vec<(u64, B256)> = vec![(0, h(0))];
         states.insert(h(0), Arc::new(accounts.iter().map(|a| (*a, Some(info(0, 1_000)))).collect()));
@@ -2115,7 +2153,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 3_000 && hits > checked / 4, "{hits} hits of {checked}");
+        (hits, checked)
     }
 
     /// Reads `k` random accounts through a [`Shadow`] in `mode` at `anchor`

@@ -23,6 +23,7 @@ pub mod direct_votes;
 pub mod equivocations;
 pub mod mobile;
 pub mod ops;
+pub mod p1_args;
 pub mod persistence;
 pub mod safety_halt;
 pub mod secret_file;

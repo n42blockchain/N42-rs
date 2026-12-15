@@ -49,7 +49,9 @@
 //!   (the view and seal the validator stamps after the build) and, when the
 //!   bodies are equal, the original's transactions root (the frame-tree root,
 //!   whose layout comes from the leader's queue and is not stored), hashes to
-//!   the original block hash. Otherwise `orig_diff=` names the fields.
+//!   the original block hash, the withdrawals root also taken as gov5's
+//!   rewards commitment of the built withdrawals when the original carries
+//!   that. Otherwise `orig_diff=` names the fields.
 //! - `step=` the builder's own "parallel step" log fields for the build
 //!   (parallel, txs, batches, refused, the contract counters where the binary
 //!   logs them, fold refusals and serial rebuilds, process totals).
@@ -742,6 +744,11 @@ fn main() -> Result<()> {
             let built_hash = built.hash();
             let built_header = built.header().clone();
             let built_hashes: Vec<B256> = built.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
+            // gov5's rewards commitment of the built withdrawals: what the chain's
+            // header carries in place of the withdrawals trie root the builder assembled.
+            let built_rewards_root = built.body().withdrawals.as_ref().map(|withdrawals| {
+                n42_h2_consensus::gov5_rewards_root(n42_h2_consensus::withdrawals_to_rewards(withdrawals.as_slice()))
+            });
             drop(payload);
             let Some((_, execution)) = built_executions::take_by_hash(built_hash) else {
                 failure = Some(format!("block {number}: the built execution {built_hash} was not filed"));
@@ -759,7 +766,7 @@ fn main() -> Result<()> {
             };
             drop(ops);
             drop(execution);
-            line = Some((built_hash, built_header, built_hashes, built_exec, refusals.load(Ordering::Relaxed), build_ms, steps));
+            line = Some((built_hash, built_header, built_hashes, built_rewards_root, built_exec, refusals.load(Ordering::Relaxed), build_ms, steps));
             built_blocks += 1;
         }
 
@@ -798,13 +805,16 @@ fn main() -> Result<()> {
         }
         drop(output);
 
-        if let Some((built_hash, mut built_header, built_hashes, built_exec, refusals, build_ms, steps)) = line {
+        if let Some((built_hash, mut built_header, built_hashes, built_rewards_root, built_exec, refusals, build_ms, steps)) = line {
             let orig_hashes: Vec<B256> = sealed.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
             let body_eq = built_hashes == orig_hashes;
             let exec_eq = built_exec == orig_exec;
             built_header.inner.extra_data = sealed.header().inner.extra_data.clone();
             if body_eq {
                 built_header.inner.transactions_root = sealed.header().inner.transactions_root;
+            }
+            if built_rewards_root.is_some() && sealed.header().inner.withdrawals_root == built_rewards_root {
+                built_header.inner.withdrawals_root = built_rewards_root;
             }
             let repro = SealedHeader::seal_slow(built_header.clone()).hash() == sealed.hash();
             body_eq_n += u64::from(body_eq);

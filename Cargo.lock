@@ -7045,6 +7045,7 @@ dependencies = [
  "pubsub-mem",
  "rayon",
  "reqwest",
+ "reth-basic-payload-builder",
  "reth-chainspec",
  "reth-cli",
  "reth-cli-commands",
@@ -7082,6 +7083,7 @@ dependencies = [
  "reth-rpc-server-types",
  "reth-stages-types",
  "reth-static-file-types",
+ "reth-storage-api",
  "reth-tasks",
  "reth-tokio-util",
  "reth-tracing",
@@ -7094,6 +7096,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

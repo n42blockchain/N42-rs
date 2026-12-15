@@ -68,6 +68,9 @@ pub use consensus::{is_hotstuff_chain, N42Consensus, N42ConsensusBuilder, N42Ful
 pub use engine_validator::{header_profile_for, N42EngineValidator, N42EngineValidatorBuilder};
 pub use hotstuff_consensus::{gov5_receipt_root_bloom, HotStuffConsensus};
 pub use payload::{N42PayloadServiceBuilder, BUILD_STAGE, BUILD_STAGES};
+/// The leader's block builder itself, for offline replays of kept chains
+/// (`bin/n42/examples/builder_replay.rs`).
+pub use payload::default_n42_payload;
 pub use engine_types::{N42BuiltPayload, N42EngineTypes};
 pub use n42_evm::{N42EvmConfig, N42ReceiptBuilder};
 pub use pool::{N42PooledTransaction, N42TransactionPool};

@@ -39,13 +39,24 @@
 //!   post-batch value: its serial original equals the batches' final info.
 //!   This is what the cache half guarantees, and what catches a withdrawal
 //!   recipient or a beneficiary the cache half missed.
+//!
+//! With `N42_PARALLEL_CONTRACTS=1` ([`crate::batch_state::parallel_contracts`],
+//! [`merge_batches_with`]) a batch account may carry storage and keep the
+//! code it had in the parent: the batches' slots of one account are united
+//! (two batches holding one slot is [`FoldRefused::DuplicateSlot`]: a slot's
+//! gas and value depend on the order of its writes, so a slot is never
+//! summed), and an account several batches changed gets its revert made
+//! from the united slots, so every batch's slot reverts are in it. New code,
+//! creation and destruction stay refused.
 
 use alloy_primitives::{
     map::{AddressMap, Entry},
     Address, U256,
 };
 use evm2::evm::AccountInfo;
-use reth_trie::bundle_state::{AccountRevert, AccountStatus, BundleAccount, BundleState, TransitionAccount};
+use reth_trie::bundle_state::{
+    AccountRevert, AccountStatus, BundleAccount, BundleState, StorageWithOriginalValues, TransitionAccount,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Why the bundle half refused a block.
@@ -66,6 +77,8 @@ pub enum FoldRefused {
     Stale(Address),
     /// The serial part changed the storage of an account the batches changed.
     SerialStorage(Address),
+    /// Two batches changed the same storage slot of an account.
+    DuplicateSlot(Address, U256),
 }
 
 impl std::fmt::Display for FoldRefused {
@@ -78,6 +91,7 @@ impl std::fmt::Display for FoldRefused {
             Self::TwoDebits(a) => write!(f, "two batches debited {a}"),
             Self::Stale(a) => write!(f, "the serial part read {a} at a value other than the batches' result"),
             Self::SerialStorage(a) => write!(f, "the serial part changed the storage of batch account {a}"),
+            Self::DuplicateSlot(a, slot) => write!(f, "two batches changed slot {slot:#x} of {a}"),
         }
     }
 }
@@ -121,6 +135,9 @@ struct Merged {
     debited: bool,
     /// The batch's own account and revert while only one batch changed it.
     single: Option<(BundleAccount, Option<AccountRevert>)>,
+    /// The batches' slots united, once several batches changed it (with
+    /// one, they are `single`'s).
+    storage: StorageWithOriginalValues,
 }
 
 /// The batches' bundles merged and checked: what the cache half writes and
@@ -137,11 +154,38 @@ pub(crate) fn debits(original: Option<&AccountInfo>, info: &AccountInfo) -> bool
     info.balance < balance || info.nonce != nonce
 }
 
+/// `from`'s slots added to `into`, none of them there already: the slot two
+/// batches changed when one is ([`FoldRefused::DuplicateSlot`] names it),
+/// `into` then left part-way. A bundle account's storage holds only slots
+/// its batch changed, so a slot in both is a write in both; their originals
+/// (the parent's value) are never compared, a shared slot being refused
+/// whatever they are.
+pub(crate) fn unite_slots(into: &mut StorageWithOriginalValues, from: &StorageWithOriginalValues) -> Result<usize, U256> {
+    into.reserve(from.len());
+    for (slot, value) in from {
+        match into.entry(*slot) {
+            Entry::Vacant(entry) => {
+                entry.insert(*value);
+            }
+            Entry::Occupied(_) => return Err(*slot),
+        }
+    }
+    Ok(from.len())
+}
+
 /// Merges the batches' bundles, each built against the same parent with
 /// [`crate::batch_state::BatchState`], refusing anything the fold cannot
 /// model. An account two batches changed gets every batch's change added
-/// together.
+/// together. Storage is merged as `N42_PARALLEL_CONTRACTS` says
+/// ([`merge_batches_with`]).
 pub fn merge_batches(batches: Vec<BundleState>) -> Result<MergedBatches, FoldRefused> {
+    merge_batches_with(batches, crate::batch_state::parallel_contracts())
+}
+
+/// [`merge_batches`] with storage changes refused (`storage` false: the
+/// transfer path's merge, byte for byte) or merged (true: see the module
+/// docs), whatever the environment says.
+pub fn merge_batches_with(batches: Vec<BundleState>, storage: bool) -> Result<MergedBatches, FoldRefused> {
     let mut merged = MergedBatches {
         accounts: AddressMap::with_capacity_and_hasher(batches.iter().map(|b| b.state.len()).sum(), Default::default()),
     };
@@ -160,14 +204,20 @@ pub fn merge_batches(batches: Vec<BundleState>) -> Result<MergedBatches, FoldRef
             .flatten()
             .collect();
         for (address, account) in bundle.state {
-            if !account.storage.is_empty() {
+            if !storage && !account.storage.is_empty() {
                 return refuse(FoldRefused::Storage(address));
             }
             if account.status.was_destroyed() {
                 return refuse(FoldRefused::Destroyed(address));
             }
             let Some(info) = account.info.clone() else { return refuse(FoldRefused::Destroyed(address)) };
-            if !info.is_empty_code_hash() || account.original_info.as_ref().is_some_and(|o| !o.is_empty_code_hash()) {
+            let code = if storage {
+                // The code the parent gave it is kept; any other is new code.
+                account.original_info.as_ref().is_none_or(|o| o.code_hash != info.code_hash) && !info.is_empty_code_hash()
+            } else {
+                !info.is_empty_code_hash() || account.original_info.as_ref().is_some_and(|o| !o.is_empty_code_hash())
+            };
+            if code {
                 return refuse(FoldRefused::Code(address));
             }
             let debited = debits(account.original_info.as_ref(), &info);
@@ -179,6 +229,7 @@ pub fn merge_batches(batches: Vec<BundleState>) -> Result<MergedBatches, FoldRef
                         info,
                         debited,
                         single: Some((account, revert)),
+                        storage: Default::default(),
                     });
                 }
                 Entry::Occupied(mut entry) => {
@@ -195,7 +246,12 @@ pub fn merge_batches(batches: Vec<BundleState>) -> Result<MergedBatches, FoldRef
                     m.info.balance = m.info.balance + info.balance - balance;
                     m.info.nonce += info.nonce - nonce;
                     m.debited |= debited;
-                    m.single = None;
+                    if let Some((first, _)) = m.single.take() {
+                        m.storage = first.storage;
+                    }
+                    if let Err(slot) = unite_slots(&mut m.storage, &account.storage) {
+                        return refuse(FoldRefused::DuplicateSlot(address, slot));
+                    }
                 }
             }
         }
@@ -244,7 +300,19 @@ fn loaded_status(original: Option<&AccountInfo>) -> AccountStatus {
 /// The bundle account and revert of one transition from `original` (the
 /// parent's) to `info`, as reth's accumulator makes them: the status from
 /// the pair, never copied from either side.
+#[cfg(test)]
 fn transition(original: Option<AccountInfo>, info: AccountInfo) -> (BundleAccount, Option<AccountRevert>) {
+    transition_with(original, info, Default::default())
+}
+
+/// [`transition`] with the slots `storage` changed (each against the
+/// parent's value) in it: the bundle account holds them and the revert
+/// restores each.
+fn transition_with(
+    original: Option<AccountInfo>,
+    info: AccountInfo,
+    storage: StorageWithOriginalValues,
+) -> (BundleAccount, Option<AccountRevert>) {
     let previous_status = loaded_status(original.as_ref());
     let had_no_nonce_and_code = original.as_ref().is_none_or(|o| o.nonce == 0 && o.is_empty_code_hash());
     let t = TransitionAccount {
@@ -252,10 +320,20 @@ fn transition(original: Option<AccountInfo>, info: AccountInfo) -> (BundleAccoun
         status: previous_status.on_changed(had_no_nonce_and_code),
         previous_info: original,
         previous_status,
-        storage: Default::default(),
+        storage,
         storage_was_destroyed: false,
     };
     (t.present_bundle_account(), t.create_revert())
+}
+
+/// The revert reth's accumulator makes for `account`'s block-level
+/// transition from its original to its info with its slots: the revert of
+/// an account several batches changed, made from their sum and their united
+/// slots (the output shards' fold, `N42_PARALLEL_CONTRACTS`). `None` for an
+/// account without an info, or with nothing to revert.
+pub(crate) fn revert_of(account: &BundleAccount) -> Option<AccountRevert> {
+    let info = account.info.clone()?;
+    transition_with(account.original_info.clone(), info, account.storage.clone()).1
 }
 
 /// What [`fold_into`] did.
@@ -293,12 +371,19 @@ pub fn fold_into(block: &mut BundleState, merged: MergedBatches) -> Result<FoldS
     let mut unchanged = Vec::new();
     block.state.reserve(merged.accounts.len());
     for (address, m) in merged.accounts {
-        let (account, revert) = match (block.state.remove(&address), m.single) {
-            (Some(serial), _) => {
+        let Merged { original, info: batch_info, single, storage, .. } = m;
+        let (account, revert) = match (block.state.remove(&address), single) {
+            (Some(serial), single) => {
                 stats.overlapped += 1;
                 block.state_size -= serial.size_hint();
+                // The batches' slots (the serial part changed none of this
+                // account's, checked above).
+                let storage = match single {
+                    Some((account, _)) => account.storage,
+                    None => storage,
+                };
                 match serial.info {
-                    Some(info) => transition(m.original, info),
+                    Some(info) => transition_with(original, info, storage),
                     // The serial part removed it (an empty account touched):
                     // nothing of it is left to fold.
                     None => {
@@ -309,7 +394,7 @@ pub fn fold_into(block: &mut BundleState, merged: MergedBatches) -> Result<FoldS
                 }
             }
             (None, Some(single)) => single,
-            (None, None) => transition(m.original, m.info),
+            (None, None) => transition_with(original, batch_info, storage),
         };
         match revert {
             Some(revert) => {
@@ -570,13 +655,15 @@ mod tests {
         assert!(refused_count() > count);
     }
 
-    /// The merge's own refusals: storage, two debits, different originals.
+    /// The merge's own refusals: storage (with `N42_PARALLEL_CONTRACTS`
+    /// off, as before the knob), two debits, different originals.
     #[test]
     fn the_merge_refuses_what_it_cannot_model() {
         let x = addr(0xc7);
         let mut with_storage = one_account_bundle(x, Some(info(1, 0)), info(2, 0), AccountStatus::Changed);
         with_storage.state.get_mut(&x).expect("x").storage.insert(U256::from(1), StorageSlot::new_changed(U256::ZERO, U256::from(1)));
-        assert_eq!(merge_batches(vec![with_storage]).unwrap_err(), FoldRefused::Storage(x));
+        assert_eq!(merge_batches_with(vec![with_storage.clone()], false).unwrap_err(), FoldRefused::Storage(x));
+        assert_eq!(merge_batches(vec![with_storage]).unwrap_err(), FoldRefused::Storage(x), "the knob is off here");
 
         let debit = || one_account_bundle(x, Some(info(10, 0)), info(5, 1), AccountStatus::Changed);
         assert_eq!(merge_batches(vec![debit(), debit()]).unwrap_err(), FoldRefused::TwoDebits(x));
@@ -590,5 +677,67 @@ mod tests {
         let b = one_account_bundle(x, Some(info(10, 0)), info(17, 0), AccountStatus::Changed);
         let merged = merge_batches(vec![a, b]).expect("mergeable");
         assert_eq!(merged.get(&x), Some(&info(12, 1)));
+    }
+
+    fn contract(balance: u64) -> AccountInfo {
+        AccountInfo {
+            balance: U256::from(balance),
+            nonce: 1,
+            code_hash: B256::repeat_byte(0xcc),
+            ..Default::default()
+        }
+    }
+
+    /// `x`'s bundle with `slots` written (`(slot, parent value, new value)`)
+    /// and the revert of each, its info moved from `original` to `now`.
+    fn storage_bundle(x: Address, original: AccountInfo, now: AccountInfo, slots: &[(u64, u64, u64)]) -> BundleState {
+        let storage: StorageWithOriginalValues = slots
+            .iter()
+            .map(|(k, o, n)| (U256::from(*k), StorageSlot::new_changed(U256::from(*o), U256::from(*n))))
+            .collect();
+        let (account, revert) = transition_with(Some(original), now, storage);
+        let state_size = account.size_hint();
+        let mut bundle = BundleState { state_size, ..Default::default() };
+        bundle.state.insert(x, account);
+        bundle.reverts.push(revert.into_iter().map(|r| (x, r)).collect());
+        bundle
+    }
+
+    /// With storage merged: a contract several batches wrote on disjoint
+    /// slots (one also crediting it) folds into one account with every slot
+    /// and a revert restoring every slot and the info; a slot two batches
+    /// hold is refused; new code is refused, the parent's code is not.
+    #[test]
+    fn the_merge_unites_disjoint_slots_and_refuses_a_shared_one() {
+        let x = addr(0xcc);
+        let a = storage_bundle(x, contract(10), contract(10), &[(1, 0, 5), (2, 7, 3)]);
+        let b = storage_bundle(x, contract(10), contract(15), &[(3, 0, 9)]);
+        let merged = merge_batches_with(vec![a.clone(), b.clone()], true).expect("disjoint slots merge");
+        assert_eq!(merged.get(&x), Some(&contract(15)));
+        let mut block = BundleState::default();
+        fold_into(&mut block, merged).expect("foldable");
+        let account = &block.state[&x];
+        assert_eq!(account.storage.len(), 3, "every batch's slots");
+        assert_eq!(account.storage_slot(U256::from(2)), Some(U256::from(3)));
+        assert_eq!(account.status, AccountStatus::Changed);
+        let (_, revert) = &block.reverts[0][0];
+        assert_eq!(revert.account, AccountInfoRevert::RevertTo(contract(10)));
+        assert_eq!(revert.storage.len(), 3, "every batch's slot reverts");
+        assert_eq!(revert.storage[&U256::from(2)], reth_trie::bundle_state::RevertToSlot::Some(U256::from(7)));
+
+        // One batch alone: its own account and revert, unchanged.
+        let mut block = BundleState::default();
+        fold_into(&mut block, merge_batches_with(vec![a.clone()], true).expect("one batch")).expect("foldable");
+        assert_eq!(block.state[&x], a.state[&x]);
+        assert_eq!(block.reverts[0], a.reverts[0]);
+
+        let c = storage_bundle(x, contract(10), contract(10), &[(1, 0, 6)]);
+        assert_eq!(merge_batches_with(vec![a.clone(), c], true).unwrap_err(), FoldRefused::DuplicateSlot(x, U256::from(1)));
+
+        let mut new_code = contract(10);
+        new_code.code_hash = B256::repeat_byte(0xdd);
+        let d = storage_bundle(x, contract(10), new_code, &[(4, 0, 1)]);
+        assert_eq!(merge_batches_with(vec![d], true).unwrap_err(), FoldRefused::Code(x));
+        assert_eq!(merge_batches_with(vec![a], false).unwrap_err(), FoldRefused::Storage(x));
     }
 }

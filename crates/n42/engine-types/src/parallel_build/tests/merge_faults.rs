@@ -1217,7 +1217,7 @@ fn plan_of(txs: &[Recovered<N42TxEnvelope>], mispredict: &[usize]) -> ContractPl
             })
         })
         .collect();
-    ContractPlan { slots }
+    ContractPlan { slots, cap: crate::parallel_contracts::DEFAULT_COMPONENT_CAP }
 }
 
 /// Twenty plain transfers from senders 10..=29 to one recipient: the
@@ -1546,14 +1546,17 @@ fn determinism_block() -> (Vec<Recovered<N42TxEnvelope>>, Vec<usize>) {
 }
 
 /// Test 12 and the determinism check: the same block in 8, 32 and 64
-/// batches (and 1 and 3) is byte-identical (its groups under every cap: the
-/// cap, four mean batches, is the one input that depends on the count) -- the executed set, the serial
+/// batches (and 1 and 3) is byte-identical -- the executed set, the serial
 /// tail, the counts, the state, reverts and receipts -- on the graft and
 /// the shards, and equals serial.
 #[test]
 fn the_same_block_in_any_number_of_batches_is_byte_identical() {
-    let (txs, mispredict) = determinism_block();
-    let plan = plan_of(&txs, &mispredict);
+    let (mut txs, mispredict) = determinism_block();
+    // Sender 34's chain made a group of 10, over a cap of 6: its last four
+    // go to the serial tail whatever the batch count.
+    txs.extend((3..10).map(|n| erc20(34, n, token_holder(60 + n), 1)));
+    let mut plan = plan_of(&txs, &mispredict);
+    plan.cap = 6;
     for path in KEYED_PATHS {
         let mut dumps = Vec::new();
         for batches in [8, 32, 64, 1, 3] {
@@ -1561,6 +1564,8 @@ fn the_same_block_in_any_number_of_batches_is_byte_identical() {
             let built = keyed(&txs, Some(&plan), contract_parent, batches, path).unwrap_or_else(|err| panic!("{what}: {err:?}"));
             assert_keyed_serial(&what, &txs, &built, contract_parent);
             assert!(built.stats.conflicts > 0 && built.stats.contract_txs_batched > 0, "{what}: {:?}", built.stats);
+            let over: Vec<usize> = (txs.len() - 4..txs.len()).collect();
+            assert!(over.iter().all(|i| built.skipped.contains(i)), "{what}: the over-cap suffix in the serial tail: {:?}", built.skipped);
             let reverts: Vec<_> = revert_list(&built.run.state)
                 .into_iter()
                 .map(|(address, revert)| {
@@ -1602,12 +1607,12 @@ fn lost_suffixes_over_a_tenth_trip_the_guard() {
 /// serial tail, and the block equals serial.
 #[test]
 fn a_group_over_the_cap_sends_its_suffix_to_the_serial_tail() {
-    // Sender 34's chain of 12 calls in a block of 14: in 8 batches the cap
-    // is 4 x 2 = 8.
+    // Sender 34's chain of 12 calls in a block of 14, a cap of 8.
     let mut txs: Vec<_> = (0..12).map(|n| erc20(34, n, token_holder(20 + n), 1)).collect();
     txs.push(erc20(36, 0, token_holder(2), 1));
     txs.push(transfer(10, 0, addr(40), 1));
-    let plan = plan_of(&txs, &[]);
+    let mut plan = plan_of(&txs, &[]);
+    plan.cap = 8;
     let built = keyed(&txs, Some(&plan), contract_parent, 8, None).expect("the batches run");
     assert_eq!(built.skipped, (8..12).collect::<Vec<_>>());
     assert_eq!((built.stats.serial_tail_txs, built.stats.contract_txs_batched), (4, 9), "{:?}", built.stats);

@@ -1095,7 +1095,7 @@ fn candidate_keys_contracts<P: PoolTransaction<Consensus = TransactionSigned>>(
         keys.push(key);
         slots.push(Some(s));
     }
-    let plan = slots.iter().any(Option::is_some).then_some(crate::parallel_contracts::ContractPlan { slots });
+    let plan = slots.iter().any(Option::is_some).then(|| crate::parallel_contracts::ContractPlan::new(slots));
     Some((keys, plan))
 }
 

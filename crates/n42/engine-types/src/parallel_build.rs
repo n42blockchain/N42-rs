@@ -793,14 +793,9 @@ where
     let workers = pool.current_num_threads().max(1);
     let mut stats = ContractStats::default();
     let (groups, overflow) = match (plan, groups) {
-        (Some(plan), _) => {
-            let batches = match dispatch {
-                Dispatch::LargestFirst(n) => n.max(1),
-                Dispatch::OneWave | Dispatch::Halves => workers,
-            };
-            let cap = crate::parallel_contracts::component_cap(keys.len(), batches);
-            crate::parallel_contracts::partition_keyed(keys, plan, beneficiary, cap).map_err(Refused::NotParallel)?
-        }
+        // The cap is the plan's fixed number: nothing on the contract path
+        // reads the thread or batch count.
+        (Some(plan), _) => crate::parallel_contracts::partition_keyed(keys, plan, beneficiary, plan.cap).map_err(Refused::NotParallel)?,
         (None, Some(groups)) => (groups, Vec::new()),
         (None, None) => (partition_by_sender(keys, beneficiary).map_err(Refused::NotParallel)?, Vec::new()),
     };

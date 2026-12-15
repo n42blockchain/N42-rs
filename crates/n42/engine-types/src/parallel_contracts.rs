@@ -76,14 +76,24 @@ pub fn ceiling_skip_contract_exec() -> bool {
 
 /// The contract calls among a step's candidates: for each candidate, the two
 /// slots of the token (`keys[i].1`) it is keyed by, `None` for a plain
-/// transfer.
+/// transfer -- and the largest group the batches take.
 #[derive(Debug, Clone, Default)]
 pub struct ContractPlan {
     /// Per candidate, in candidate order.
     pub slots: Vec<Option<[U256; 2]>>,
+    /// The component cap ([`partition_keyed`]): a fixed number of
+    /// transactions, never derived from the thread or batch count, so the
+    /// block does not depend on either.
+    pub cap: usize,
 }
 
 impl ContractPlan {
+    /// A plan over `slots` with the cap `N42_PARALLEL_CONTRACTS_CAP` sets
+    /// ([`component_cap`]).
+    pub fn new(slots: Vec<Option<[U256; 2]>>) -> Self {
+        Self { slots, cap: component_cap() }
+    }
+
     /// Whether candidate `i` is a contract call.
     #[inline]
     pub fn is_contract(&self, i: usize) -> bool {
@@ -96,11 +106,19 @@ impl ContractPlan {
     }
 }
 
-/// The largest group the batches take: four times the mean batch (`len`
-/// candidates over `batches` batches), at least one.
-pub fn component_cap(len: usize, batches: usize) -> usize {
-    4 * len.div_ceil(batches.max(1)).max(1)
+/// `N42_PARALLEL_CONTRACTS_CAP` (default [`DEFAULT_COMPONENT_CAP`]): the
+/// largest group the batches take, in transactions, at least one. A fixed
+/// number rather than a multiple of the mean batch: the batch count follows
+/// the thread count, and the block must not.
+pub fn component_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("N42_PARALLEL_CONTRACTS_CAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_COMPONENT_CAP).max(1)
+    })
 }
+
+/// [`component_cap`]'s default.
+pub const DEFAULT_COMPONENT_CAP: usize = 4096;
 
 /// The groups of a step with contract calls: a union-find over each
 /// candidate's sender and, for a contract call, its two `(token, slot)` keys,
@@ -411,6 +429,7 @@ mod tests {
         let token = addr(0x4242);
         let keys = vec![(addr(1), token), (addr(2), token), (addr(1), addr(50)), (addr(3), token), (addr(8), token)];
         let plan = ContractPlan {
+            cap: DEFAULT_COMPONENT_CAP,
             slots: vec![
                 contract_slots(&addr(1), &calldata(addr(7), 1)),
                 contract_slots(&addr(2), &calldata(addr(7), 1)),

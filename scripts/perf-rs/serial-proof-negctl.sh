@@ -1,5 +1,5 @@
 #!/bin/bash
-# serial-proof-negctl.sh <exec|root> <kept dir | leg tag>
+# serial-proof-negctl.sh <exec|root|cexec> <kept dir | leg tag>
 # The real negative controls of serial_replay (doc: bin/n42/examples/serial_replay.rs on perf/serial-proof).
 # `--tamper-at` (serial-proof.sh step 2) only flips a byte of the tool's own result: it proves the comparison and
 # exit-code plumbing, nothing about execution or the root. These two replay a chain that really disagrees with plain
@@ -12,6 +12,11 @@
 #         direct_hits_total > 0 (the counter is cumulative, so this is the first block with direct hits) is reported
 #         as a state-root mismatch, and every earlier block matches. The first rule ("first block with txs >= 1")
 #         was wrong: setup blocks with transactions are built serially (CTRL slot, BISECT.md "Slot CTRL").
+#   cexec a chain produced with N42_PARALLEL_CONTRACTS=1 N42_CEILING_SKIP_CONTRACT_EXEC=1 on every node (perf/parallel-
+#         contracts, parallel_contracts.rs): in a parallel step's contract groups one contract call's storage write is
+#         corrupted. Expected (same rule: from the NODE LOG only): the first block whose kept el.log line "parallel step
+#         number=N parallel=true" shows contract_txs_batched > 0 (a per-block count; parallel=true because a refused
+#         step rebuilds the block serially) is reported as a state-root mismatch, and every earlier block matches.
 #   root  a chain produced with N42_CEILING_SKIP_ROOT=1 on every node: every block apply's root is a stand-in
 #         (twig-core qmdb_compat.rs, ceiling_stand_in), empty blocks included (the reward account is rewritten).
 #         Expected: a state-root mismatch at block 1, the first block whose result a header carries.
@@ -28,8 +33,9 @@
 # Last line: serial-proof-negctl <mode> CAUGHT|MISSED first_mismatch=<n> expected=<n> ...; exit 0 only when CAUGHT.
 set -u
 BOUNDARY='-- proves parallel-only code against the shared serial core; EVM, receipts root, QMDB key/value encoding and tree core are shared and are covered only by gov5 vectors and mixed production'
-MODE=${1:?exec|root}; ARG=${2:?kept dir or leg tag}
-case $MODE in exec) KNOB=N42_CEILING_SKIP_EXEC ;; root) KNOB=N42_CEILING_SKIP_ROOT ;; *) echo "mode exec|root, not $MODE"; exit 2 ;; esac
+MODE=${1:?exec|root|cexec}; ARG=${2:?kept dir or leg tag}
+case $MODE in exec) KNOB=N42_CEILING_SKIP_EXEC ;; root) KNOB=N42_CEILING_SKIP_ROOT ;;
+  cexec) KNOB=N42_CEILING_SKIP_CONTRACT_EXEC ;; *) echo "mode exec|root|cexec, not $MODE"; exit 2 ;; esac
 case $ARG in /*) K=$ARG ;; *) K=/data/blockchain/rust-serialproof/$ARG ;; esac
 SP=${SP_BIN:-$(ls -td /data/n42-build/perf/rs/bins/serialproof-*/serial_replay 2>/dev/null | head -1)}
 N42=${SP_N42:-/data/n42-build/perf/rs/bins/41ca44106/n42}
@@ -39,6 +45,7 @@ notrun() { say "$* $BOUNDARY"; echo "serial-proof-negctl $MODE NOT RUN: $* $BOUN
 [ -f "$K/OK" ] && [ ! -e "$K/RACE" ] || notrun "$K has no OK marker, or RACE"
 [ -d "$K/el/db" ] && [ -d "$K/el/static_files" ] && [ -f "$K/genesis.json" ] || notrun "$K lacks el/db, el/static_files or genesis.json"
 /usr/bin/grep -qE "^${KNOB}=1\$" "$K/el.env" 2>/dev/null || notrun "$K/el.env does not record ${KNOB}=1: not a $MODE control chain"
+[ "$MODE" != cexec ] || /usr/bin/grep -qE '^N42_PARALLEL_CONTRACTS=1$' "$K/el.env" 2>/dev/null || notrun "$K/el.env does not record N42_PARALLEL_CONTRACTS=1"
 [ -n "$SP" ] && [ -x "$SP" ] || notrun "no serial_replay at $SP"
 [ -x "$N42" ] || notrun "no n42 at $N42"
 [ -n "$(ps -eo args= | K_EL="$K/el" awk 'index($0, ENVIRON["K_EL"])')" ] && notrun "a process has $K/el on its command line"
@@ -64,10 +71,15 @@ if [ "$MODE" = exec ]; then
     | awk '{n=$3; sub("number=","",n); h=$NF; sub(".*direct_hits_total=","",h); if (h+0 > 0) {print n; exit}}')
   [ -n "$LOGEXP" ] || notrun "no 'parallel step ... parallel=true' line with direct hits in $K/el.log"
   say "expected block from el.log (first parallel=true with direct hits): $LOGEXP"
+elif [ "$MODE" = cexec ]; then
+  LOGEXP=$(/usr/bin/grep -aoE 'parallel step number=[0-9]+ parallel=true .*contract_txs_batched=[0-9]+' "$K/el.log" 2>/dev/null \
+    | awk '{n=$3; sub("number=","",n); c=$NF; sub(".*contract_txs_batched=","",c); if (c+0 > 0) {print n; exit}}')
+  [ -n "$LOGEXP" ] || notrun "no 'parallel step ... parallel=true' line with contract_txs_batched > 0 in $K/el.log"
+  say "expected block from el.log (first parallel=true with contract_txs_batched > 0): $LOGEXP"
 fi
 read -r exp first_bad <<< "$(awk -F'\t' -v mode="$MODE" -v t="$LOADED" -v logexp="$LOGEXP" 'NR>1 {
     if (want == "" && mode == "root") want = $1
-    if (want == "" && mode == "exec") want = logexp
+    if (want == "" && (mode == "exec" || mode == "cexec")) want = logexp
     ok = ($6 == 1 && $7 == 1 && $8 == 1 && $9 == 1 && $12 != "MISMATCH" && $13 == 1 && $14 == 1 && $15 == 1)
     if (!ok && bad == "") bad = $1
   } END { printf "%s %s", (want == "" ? "none" : want), (bad == "" ? "none" : bad) }' "$T.tsv" 2>/dev/null)"

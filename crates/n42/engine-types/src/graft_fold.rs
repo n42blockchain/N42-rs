@@ -55,7 +55,7 @@ use alloy_primitives::{
 };
 use evm2::evm::AccountInfo;
 use reth_trie::bundle_state::{
-    AccountRevert, AccountStatus, BundleAccount, BundleState, StorageWithOriginalValues, TransitionAccount,
+    AccountRevert, AccountStatus, BundleAccount, BundleState, StorageSlot, StorageWithOriginalValues, TransitionAccount,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -145,6 +145,9 @@ struct Merged {
 #[derive(Debug, Default)]
 pub struct MergedBatches {
     accounts: AddressMap<Merged>,
+    /// Whether the merge took storage (`N42_PARALLEL_CONTRACTS`): the fold
+    /// then also takes the serial part's slots of a batch account.
+    storage: bool,
 }
 
 /// Whether `info` debits the account against `original`: its balance down
@@ -188,6 +191,7 @@ pub fn merge_batches(batches: Vec<BundleState>) -> Result<MergedBatches, FoldRef
 pub fn merge_batches_with(batches: Vec<BundleState>, storage: bool) -> Result<MergedBatches, FoldRefused> {
     let mut merged = MergedBatches {
         accounts: AddressMap::with_capacity_and_hasher(batches.iter().map(|b| b.state.len()).sum(), Default::default()),
+        storage,
     };
     for mut bundle in batches {
         if let Some(hash) = bundle.contracts.keys().next() {
@@ -286,6 +290,14 @@ impl MergedBatches {
     pub fn accounts(&self) -> impl Iterator<Item = (&Address, &AccountInfo)> {
         self.accounts.iter().map(|(address, m)| (address, &m.info))
     }
+
+    /// The slots the batches changed of `address` (each with the parent's
+    /// value and the post-batch one): what the cache half writes beside its
+    /// info. Empty without storage (`N42_PARALLEL_CONTRACTS` off).
+    pub fn storage(&self, address: &Address) -> Option<&StorageWithOriginalValues> {
+        let m = self.accounts.get(address)?;
+        Some(m.single.as_ref().map_or(&m.storage, |(account, _)| &account.storage))
+    }
 }
 
 /// The status reth's accumulator gives an account loaded as `original`.
@@ -354,9 +366,13 @@ pub fn fold_into(block: &mut BundleState, merged: MergedBatches) -> Result<FoldS
         return refuse(FoldRefused::Stale(Address::ZERO));
     }
     // Checks first: the block is left as it was on a refusal.
+    let storage_merged = merged.storage;
     for (address, m) in &merged.accounts {
         if let Some(serial) = block.state.get(address) {
-            if !serial.storage.is_empty() || serial.status.was_destroyed() {
+            // With storage merged the serial part may go on writing a batch
+            // account's slots (it read them at their post-batch values, the
+            // cache half wrote them there); it never destroys one.
+            if (!storage_merged && !serial.storage.is_empty()) || serial.status.was_destroyed() {
                 return refuse(FoldRefused::SerialStorage(*address));
             }
             if serial.original_info.as_ref() != Some(&m.info) {
@@ -376,12 +392,23 @@ pub fn fold_into(block: &mut BundleState, merged: MergedBatches) -> Result<FoldS
             (Some(serial), single) => {
                 stats.overlapped += 1;
                 block.state_size -= serial.size_hint();
-                // The batches' slots (the serial part changed none of this
-                // account's, checked above).
-                let storage = match single {
+                // The batches' slots, with the serial part's laid over them
+                // (with storage merged; none otherwise, checked above): a
+                // slot both wrote keeps the parent's value as its original
+                // and the serial part's as its present one, and one written
+                // back to the parent's value leaves the transition, as in
+                // reth's accumulator.
+                let mut storage = match single {
                     Some((account, _)) => account.storage,
                     None => storage,
                 };
+                if !serial.storage.is_empty() {
+                    for (slot, value) in &serial.storage {
+                        let original = storage.get(slot).map_or(value.previous_or_original_value, |s| s.previous_or_original_value);
+                        storage.insert(*slot, StorageSlot::new_changed(original, value.present_value));
+                    }
+                    storage.retain(|_, slot| slot.previous_or_original_value != slot.present_value);
+                }
                 match serial.info {
                     Some(info) => transition_with(original, info, storage),
                     // The serial part removed it (an empty account touched):
@@ -431,7 +458,7 @@ mod tests {
     use reth_evm::ConfigureEvm as _;
     use reth_execution_types::BlockState;
     use reth_primitives_traits::Recovered;
-    use reth_trie::bundle_state::{AccountInfoRevert, StorageSlot};
+    use reth_trie::bundle_state::AccountInfoRevert;
     use std::sync::Arc;
 
     type Config = N42EvmConfig<n42_header::N42ChainSpec>;

@@ -421,6 +421,14 @@ pub struct AmsterdamRules {
     block_gas_limit: u64,
 }
 
+            // The batches' slots at their post-batch values, so that the
+            // serial part reads what the batches left (none without
+            // `N42_PARALLEL_CONTRACTS`).
+            if let Some(slots) = merged.storage(&address) {
+                for (slot, value) in slots {
+                    overlay.insert_account_storage(&address, slot, &value.present_value);
+                }
+            }
 impl AmsterdamRules {
     /// The rules for a block on `version` with `block_gas_limit`, or `None`
     /// when the version has neither EIP-2780 nor EIP-8037.

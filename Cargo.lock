@@ -7777,6 +7777,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "n42-secp256k1-x8"
+version = "2.1.5"
+dependencies = [
+ "alloy-consensus",
+ "alloy-primitives",
+ "cc",
+ "k256 0.13.4",
+ "proptest",
+ "secp256k1 0.30.0",
+]
+
+[[package]]
 name = "n42-sharded-output"
 version = "2.1.5"
 dependencies = [

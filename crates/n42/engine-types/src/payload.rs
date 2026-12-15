@@ -1046,6 +1046,58 @@ fn plain_transfer_key<P: PoolTransaction<Consensus = TransactionSigned>>(
     .then(|| (tx.sender(), inner.to().unwrap_or_default()))
 }
 
+/// A candidate's (sender, token) and the two balance slots it is predicted
+/// to touch when it is a `transfer(address,uint256)` call with no value, no
+/// access list, no blob and no authorization
+/// ([`crate::parallel_contracts::contract_slots`]); whether the token's code
+/// is on the allowlist is the caller's check (it needs the state).
+fn contract_key<P: PoolTransaction<Consensus = TransactionSigned>>(
+    tx: &reth_transaction_pool::ValidPoolTransaction<P>,
+) -> Option<((alloy_primitives::Address, alloy_primitives::Address), [U256; 2])> {
+    let inner = &tx.transaction;
+    if inner.is_create()
+        || inner.is_eip4844()
+        || inner.is_eip7702()
+        || inner.access_list().is_some_and(|list| !list.is_empty())
+        || !inner.value().is_zero()
+    {
+        return None;
+    }
+    let to = inner.to()?;
+    let slots = crate::parallel_contracts::contract_slots(&tx.sender(), inner.input())?;
+    Some(((tx.sender(), to), slots))
+}
+
+/// The candidates' keys with contract calls (`N42_PARALLEL_CONTRACTS`): a
+/// plain transfer's [`transfer_key`], or a call's [`contract_key`] on a
+/// token `allowlisted` says runs allowlisted code (asked once a token);
+/// `None` when a candidate is neither (the step's "not all keyed"). The plan
+/// is `None` when no candidate is a call: the step is then the transfers'
+/// exactly.
+#[allow(clippy::type_complexity)]
+fn candidate_keys_contracts<P: PoolTransaction<Consensus = TransactionSigned>>(
+    cands: &[Arc<reth_transaction_pool::ValidPoolTransaction<P>>],
+    allowlisted: &mut dyn FnMut(alloy_primitives::Address) -> bool,
+) -> Option<(Vec<(alloy_primitives::Address, alloy_primitives::Address)>, Option<crate::parallel_contracts::ContractPlan>)> {
+    let mut keys = Vec::with_capacity(cands.len());
+    let mut slots = Vec::with_capacity(cands.len());
+    let mut known: alloy_primitives::map::AddressMap<bool> = Default::default();
+    for tx in cands {
+        if let Some(key) = transfer_key(tx) {
+            keys.push(key);
+            slots.push(None);
+            continue;
+        }
+        let (key, s) = contract_key(tx)?;
+        if !*known.entry(key.1).or_insert_with(|| allowlisted(key.1)) {
+            return None;
+        }
+        keys.push(key);
+        slots.push(Some(s));
+    }
+    let plan = slots.iter().any(Option::is_some).then_some(crate::parallel_contracts::ContractPlan { slots });
+    Some((keys, plan))
+}
 
 /// `N42_LATE_KEYS_PARALLEL=1` (default off): a build that makes its own
 /// transfer keys -- no plan body, or the body was late -- makes them on the
@@ -2540,6 +2592,9 @@ where
         #[allow(clippy::type_complexity)]
         let mut prepared_body: Option<(Vec<TransactionSigned>, Vec<alloy_primitives::Address>, Vec<B256>, Option<crate::frame_blocks::RootAhead>)> =
             None;
+        // The contract calls among the candidates and their keys
+        // (`N42_PARALLEL_CONTRACTS`); `None` on a step of transfers only.
+        let mut contract_plan: Option<crate::parallel_contracts::ContractPlan> = None;
         let (keys, groups) = match prepared {
             Some(mut made) => {
                 plan_body_phases = made.phases;
@@ -2562,7 +2617,23 @@ where
                 // `N42_LATE_KEYS_PARALLEL=1`: on the build pool when there
                 // are enough of them (the late-body build's 26 ms pass).
                 evm2_keys_parallel = late_keys_parallel() && cands.len() >= LATE_KEYS_PARALLEL_MIN;
-                let keys = candidate_keys(&cands, amsterdam_rules.is_some(), evm2_keys_parallel);
+                let keys = if crate::batch_state::parallel_contracts() && amsterdam_rules.is_none() {
+                    // A call's token must run allowlisted code in the parent.
+                    let state = open_parent_state().ok();
+                    let mut allowlisted = |token: alloy_primitives::Address| {
+                        state
+                            .as_ref()
+                            .and_then(|state| reth_storage_api::AccountReader::basic_account(&**state, &token).ok().flatten())
+                            .and_then(|account| account.bytecode_hash)
+                            .is_some_and(|hash| crate::parallel_contracts::allowlisted(&hash))
+                    };
+                    candidate_keys_contracts(&cands, &mut allowlisted).map(|(keys, plan)| {
+                        contract_plan = plan;
+                        keys
+                    })
+                } else {
+                    candidate_keys(&cands, amsterdam_rules.is_some(), evm2_keys_parallel)
+                };
                 evm2_keys_us = keys_at.elapsed().as_micros() as u64;
                 (keys, None)
             }
@@ -2574,11 +2645,12 @@ where
         } else if !builder.transactions.is_empty() {
             Some("transactions-before")
         } else if keys.is_none() {
-            Some("not-all-transfers")
+            Some(if crate::batch_state::parallel_contracts() { "not-all-keyed" } else { "not-all-transfers" })
         } else {
             None
         };
         let mut line = (0usize, 0usize, 0usize, refused);
+        let mut par_contracts = crate::parallel_contracts::ContractStats::default();
         if refused.is_none() {
             let keys = keys.unwrap_or_default();
             let exec_at = std::time::Instant::now();
@@ -2634,7 +2706,7 @@ where
             // set between the execution's end and the seal.
             let tip_of = |i: usize| pooled_consensus(&cands[i]).effective_tip_per_gas(base_fee).unwrap_or_default();
             evm2_pre_exec_us = par_at.elapsed().as_micros() as u64;
-            let run = crate::parallel_build::execute_batches_into(
+            let run = crate::parallel_build::execute_batches_keyed(
                 &evm_config,
                 &group_env,
                 &keys,
@@ -2648,6 +2720,7 @@ where
                 &kept,
                 direct.as_ref(),
                 Some(&tip_of),
+                contract_plan.as_ref(),
             );
             par_exec_ms = exec_at.elapsed().as_millis() as u64;
             let exec_end = std::time::Instant::now();
@@ -2659,8 +2732,9 @@ where
                 }
                 Ok(run) => {
                     let crate::parallel_build::ParallelRun {
-                        mut executed, skipped, merged, batches, groups, split, spans, inside, gas, fees,
+                        mut executed, skipped, merged, batches, groups, split, spans, inside, gas, fees, contracts,
                     } = run;
+                    par_contracts = contracts;
                     par_batch_spans = spans;
                     evm2_inside = inside;
                     // The fees and gas were summed on the batches (`tip_of`);
@@ -2996,6 +3070,11 @@ where
             skipped,
             batches,
             refused = why.unwrap_or(""),
+            contract_txs_batched = par_contracts.contract_txs_batched,
+            conflicts = par_contracts.conflicts,
+            lost_suffix_txs = par_contracts.lost_suffix_txs,
+            serial_tail_txs = par_contracts.serial_tail_txs,
+            guard_trips = par_contracts.guard_trips,
             fold_refused_total = crate::graft_fold::refused_count(),
             serial_rebuilds_total = crate::parallel_build::serial_rebuilds(),
             sharded_total = crate::parallel_build::sharded_runs(),

@@ -1490,6 +1490,58 @@ mod tests {
         }
     }
 
+    /// The perf branches' knobs. A perf binary must never run a profile-1
+    /// genesis (chain 94) with one of them on: the start-up gate and the
+    /// check on the parsed chain both refuse each, on the draft and on gov5's
+    /// V1 profile-1 genesis, while the four allowlisted values still start.
+    #[test]
+    fn perf_knobs_are_refused_on_a_profile_1_start() {
+        const PERF_KNOBS: &[&str] = &[
+            "N42_PARALLEL_BUILD",
+            "N42_PARALLEL_CONTRACTS",
+            "N42_SECP_X8",
+            "N42_QMDB_APPLY_FAST",
+            "N42_OUTPUT_SHARDS",
+            "N42_PROFILE",
+            "N42_CEILING_SKIP_EXEC",
+            "N42_CEILING_SKIP_ROOT",
+            "N42_CEILING_SKIP_APPLY",
+            "N42_CEILING_SKIP_CONTRACT_EXEC",
+            "N42_FLAT_TABLE",
+        ];
+        let v1 = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/gov5/V1/genesis_8s.json");
+        let allowed: Vec<(&str, &str)> = ALLOWED_ENV.to_vec();
+        assert_eq!(allowed.len(), 4, "the allowlist this test pins");
+        for path in [draft_path(), v1] {
+            let spec = parse(&path).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            assert!(is_profile1(&spec.genesis), "{}", path.display());
+            let start = args(&["node", "--chain", path.to_str().expect("utf-8")]);
+            // The four allowlisted values, together, start.
+            refuse_start(&env(&allowed), &start).expect("the allowlist at the gate");
+            refuse_overrides(&spec.genesis, &env(&allowed), &start).expect("the allowlist on the chain");
+            for knob in PERF_KNOBS {
+                for value in ["1", "0", "on", ""] {
+                    let mut vars = allowed.clone();
+                    vars.push((knob, value));
+                    for err in [
+                        refuse_start(&env(&vars), &start).expect_err(knob),
+                        refuse_overrides(&spec.genesis, &env(&vars), &start).expect_err(knob),
+                    ] {
+                        assert!(
+                            matches!(&err, Profile1Error::EnvNotAllowed { name, .. } if name == knob),
+                            "{knob}={value:?}: {err:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Off profile 1 the knobs pass: the perf fleets keep running them.
+        let bench = genesis_dir().join("n42_fleet7_bench.json");
+        let start = args(&["node", "--chain", bench.to_str().expect("utf-8")]);
+        let all: Vec<(&str, &str)> = PERF_KNOBS.iter().map(|knob| (*knob, "1")).collect();
+        refuse_start(&env(&all), &start).expect("perf knobs off profile 1");
+    }
+
     #[test]
     fn n42_profile_is_refused_on_profile_1_before_it_is_applied() {
         let draft = draft_path();

@@ -84,7 +84,7 @@ impl MemoryDefaults {
         if !n42_env::flag(MEMORY_KNOB, true) {
             return None;
         }
-        let host = std::thread::available_parallelism().map_or(DEFAULT_CORES, |n| n.get());
+        let host = host_cores();
         let cores = match n42_env::parse(CORES_KNOB, DEFAULT_CORES) {
             0 => None,
             n => Some(n.min(host)),
@@ -110,6 +110,19 @@ impl MemoryDefaults {
 /// arena's next allocation. `None` when the pools follow the host's cores.
 pub fn malloc_conf(defaults: &MemoryDefaults) -> Option<String> {
     defaults.cores.map(|cores| format!("narenas:{cores},background_thread:true"))
+}
+
+/// The host's cores, as the defaults read them.
+fn host_cores() -> usize {
+    std::thread::available_parallelism().map_or(DEFAULT_CORES, |n| n.get())
+}
+
+/// The exact `MALLOC_CONF` a profile-1 member restarts itself with when it
+/// was started with the defaults -- the only start profile 1 accepts, since
+/// it refuses every `N42_P1_*` knob and any other `MALLOC_CONF`
+/// (`crate::profile1::refuse_env`): `narenas:<min(8, host cores)>,background_thread:true`.
+pub fn profile1_malloc_conf() -> String {
+    format!("narenas:{},background_thread:true", DEFAULT_CORES.min(host_cores()))
 }
 
 /// The `MALLOC_CONF` a profile-1 member restarts with, given the one it was
@@ -314,6 +327,17 @@ mod tests {
         assert_eq!(malloc_conf_to_apply(&defaults, Some(ours)), None);
         let host = MemoryDefaults { cores: None, ..defaults };
         assert_eq!(malloc_conf_to_apply(&host, None), None);
+    }
+
+    #[test]
+    fn the_own_malloc_conf_is_what_the_default_start_restarts_with() {
+        let defaults = MemoryDefaults {
+            cores: Some(DEFAULT_CORES.min(host_cores())),
+            cross_block_cache_mb: DEFAULT_CROSS_BLOCK_CACHE_MB,
+            rocksdb_cache_mb: DEFAULT_ROCKSDB_CACHE_MB,
+            rpc_cache_mb: DEFAULT_RPC_CACHE_MB,
+        };
+        assert_eq!(malloc_conf_to_apply(&defaults, None), Some(profile1_malloc_conf()));
     }
 
     #[test]

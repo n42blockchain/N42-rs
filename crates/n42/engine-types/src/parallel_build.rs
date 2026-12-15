@@ -1270,6 +1270,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    mod flat_root_chain;
+
     use super::*;
     use crate::n42_evm::N42EvmConfig;
     use alloy_consensus::{Signed, TxEip1559};

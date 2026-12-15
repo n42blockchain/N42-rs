@@ -2419,7 +2419,7 @@ impl FrozenShards {
         let mut contracts = self.contracts.clone();
         contracts.extend(residual.contracts.iter().map(|(hash, code)| (*hash, code.clone())));
         let block_reverts = residual.reverts.clone();
-        let reverts_size = block_reverts.iter().map(Vec::len).sum();
+        let reverts_size = crate::parallel_common::reverts_size(&block_reverts);
         let state_size = usize::try_from(size.max(0)).unwrap_or(usize::MAX);
         let mut bundle = BundleState { state, contracts, reverts: block_reverts, state_size, reverts_size };
         let append_at = std::time::Instant::now();
@@ -2461,7 +2461,7 @@ impl FrozenShards {
             let mut contracts = self.contracts.clone();
             contracts.extend(residual.contracts.iter().map(|(hash, code)| (*hash, code.clone())));
             let block_reverts = residual.reverts.clone();
-            let reverts_size = block_reverts.iter().map(Vec::len).sum();
+            let reverts_size = crate::parallel_common::reverts_size(&block_reverts);
             let state_size = usize::try_from(size.max(0)).unwrap_or(usize::MAX);
             let mut bundle = BundleState { state, contracts, reverts: block_reverts, state_size, reverts_size };
             let append_at = std::time::Instant::now();
@@ -2531,7 +2531,7 @@ impl FrozenShards {
         let mut contracts = self.contracts.clone();
         contracts.extend(residual.contracts.iter().map(|(hash, code)| (*hash, code.clone())));
         let reverts = residual.reverts.clone();
-        let reverts_size = reverts.iter().map(Vec::len).sum();
+        let reverts_size = crate::parallel_common::reverts_size(&reverts);
         let state_size = usize::try_from(size.max(0)).unwrap_or(usize::MAX);
         BundleState { state, contracts, reverts, state_size, reverts_size }
     }
@@ -2552,7 +2552,7 @@ impl FrozenShards {
             Some(pool) => pool.install(|| self.merged_reverts_parallel()),
             None => self.merged_reverts(),
         };
-        let reverts_size = block_reverts.iter().map(Vec::len).sum();
+        let reverts_size = crate::parallel_common::reverts_size(&block_reverts);
         let mut carrier = BundleState { reverts: block_reverts, reverts_size, ..Default::default() };
         crate::parallel_transfer::append_sorted_reverts(&mut carrier, shards);
         crate::parallel_transfer::append_reverts(&mut carrier, graft);

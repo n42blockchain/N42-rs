@@ -746,7 +746,16 @@ pub(crate) fn append_sorted_reverts(bundle: &mut BundleState, reverts: Vec<(Addr
         }
         *merged = reverts;
     }
-    bundle.reverts_size = bundle.reverts.iter().map(Vec::len).sum();
+    bundle.reverts_size = reverts_size(&bundle.reverts);
+}
+
+/// A block's revert set's size as reth's accumulator counts it
+/// (`AccountRevert::size_hint`: one an account and one a slot), which
+/// `BundleState::revert_latest` takes from. A revert of the transfer path
+/// carries no slot, so without storage (`N42_PARALLEL_CONTRACTS` off) this is
+/// the entry count it always was.
+pub fn reverts_size(reverts: &[Vec<(Address, AccountRevert)>]) -> usize {
+    reverts.iter().flatten().map(|(_, revert)| revert.size_hint()).sum()
 }
 
 

@@ -414,7 +414,7 @@ pub fn fold_into(block: &mut BundleState, merged: MergedBatches) -> Result<FoldS
         if let Some(last) = block.reverts.last_mut() {
             last.retain(|(address, _)| unchanged.binary_search(address).is_err());
         }
-        block.reverts_size = block.reverts.iter().map(Vec::len).sum();
+        block.reverts_size = crate::parallel_common::reverts_size(&block.reverts);
     }
     crate::parallel_common::append_reverts(block, reverts);
     Ok(stats)

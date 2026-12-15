@@ -939,11 +939,13 @@ fn assert_unwinds_to_parent(what: &str, bundle: &BundleState, pre: fn() -> Cache
     let parent = pre();
     let before = bundle.clone();
     let mut reverted = bundle.clone();
-    // The sizes `revert_latest` takes from, as reth's accumulator counts
-    // them (the merged bundles count a revert as one entry: their sizes are
-    // hints, not what this check is about).
-    reverted.state_size = reverted.state.values().map(BundleAccount::size_hint).sum();
-    reverted.reverts_size = reverted.reverts.iter().flatten().map(|(_, r)| r.size_hint()).sum();
+    // The sizes `revert_latest` takes from, as the merged bundles count
+    // them: as reth's accumulator does, so the unwind does not underflow.
+    assert_eq!(
+        reverted.reverts_size,
+        reverted.reverts.iter().flatten().map(|(_, r)| r.size_hint()).sum::<usize>(),
+        "{what}: the reverts' size"
+    );
     assert!(reverted.revert_latest(), "{what}: a revert to apply");
     let mut slots = 0;
     for (address, changed) in &before.state {

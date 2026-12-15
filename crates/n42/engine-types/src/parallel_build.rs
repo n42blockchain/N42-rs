@@ -1038,8 +1038,8 @@ fn split_accounts(bundle: &mut reth_trie::bundle_state::BundleState, addresses: 
             !moved
         });
     }
-    bundle.reverts_size = bundle.reverts.iter().map(Vec::len).sum();
-    own.reverts_size = reverts.len();
+    bundle.reverts_size = crate::parallel_common::reverts_size(&bundle.reverts);
+    own.reverts_size = reverts.iter().map(|(_, revert)| revert.size_hint()).sum();
     own.reverts.push(reverts);
     own
 }

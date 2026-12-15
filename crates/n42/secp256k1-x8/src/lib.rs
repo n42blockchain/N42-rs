@@ -240,19 +240,43 @@ pub fn recover_pubkeys_fallback(items: &[RecoverInput]) -> Vec<Result<Pubkey, Re
 /// (and every input when it cannot run) with [`recover_pubkey_reference`].
 /// Any length is accepted. High `s` is accepted.
 pub fn recover_pubkeys(items: &[RecoverInput]) -> Vec<Result<Pubkey, RecoverError>> {
+    recover_pubkeys_with_stats(items, &mut BatchStats::default())
+}
+
+/// What a batch recovery did, added to by the `*_with_stats` functions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchStats {
+    /// Kernel calls (each up to [`KERNEL_BATCH`] inputs).
+    pub kernel_calls: u64,
+    /// Inputs recovered.
+    pub items: u64,
+    /// Inputs that took the reference path: the lanes the kernel did not
+    /// handle, and every input when it cannot run.
+    pub fallback_items: u64,
+}
+
+/// [`recover_pubkeys`], adding what it did to `stats`.
+pub fn recover_pubkeys_with_stats(
+    items: &[RecoverInput],
+    stats: &mut BatchStats,
+) -> Vec<Result<Pubkey, RecoverError>> {
     let mut out = Vec::with_capacity(items.len());
+    stats.items += items.len() as u64;
     if !kernel_ready() {
         out.extend(items.iter().map(recover_pubkey_reference));
+        stats.fallback_items += items.len() as u64;
         return out;
     }
     for chunk in items.chunks(KERNEL_BATCH) {
-        recover_chunk(chunk, &mut out);
+        stats.kernel_calls += 1;
+        stats.fallback_items += recover_chunk(chunk, &mut out);
     }
     out
 }
 
 /// One kernel call over up to [`KERNEL_BATCH`] inputs, results appended.
-fn recover_chunk(chunk: &[RecoverInput], out: &mut Vec<Result<Pubkey, RecoverError>>) {
+/// Returns how many inputs took the reference path.
+fn recover_chunk(chunk: &[RecoverInput], out: &mut Vec<Result<Pubkey, RecoverError>>) -> u64 {
     let n = chunk.len();
     debug_assert!(n <= KERNEL_BATCH);
     let mut msgs = [0u8; KERNEL_BATCH * 32];
@@ -264,6 +288,7 @@ fn recover_chunk(chunk: &[RecoverInput], out: &mut Vec<Result<Pubkey, RecoverErr
         sigs[65 * i..65 * i + 65].copy_from_slice(&item.sig65());
     }
     let ran = kernel_raw(&msgs[..32 * n], &sigs[..65 * n], &mut pubs[..65 * n], &mut ok[..n]);
+    let mut fallback = 0;
     for (i, item) in chunk.iter().enumerate() {
         let lane = &pubs[65 * i..65 * i + 65];
         if ran && ok[i] == 1 && lane[0] == 4 {
@@ -272,8 +297,10 @@ fn recover_chunk(chunk: &[RecoverInput], out: &mut Vec<Result<Pubkey, RecoverErr
             out.push(Ok(key));
         } else {
             out.push(recover_pubkey_reference(item));
+            fallback += 1;
         }
     }
+    fallback
 }
 
 /// The Ethereum address of a public key: the last 20 bytes of its Keccak-256.
@@ -293,7 +320,18 @@ pub fn recover_addresses(items: &[RecoverInput]) -> Vec<Result<Address, RecoverE
 /// is above `secp256k1n / 2` is [`RecoverError::HighS`], whether or not it
 /// would recover.
 pub fn recover_addresses_eip2(items: &[RecoverInput]) -> Vec<Result<Address, RecoverError>> {
-    let mut out = recover_addresses(items);
+    recover_addresses_eip2_with_stats(items, &mut BatchStats::default())
+}
+
+/// [`recover_addresses_eip2`], adding what it did to `stats`.
+pub fn recover_addresses_eip2_with_stats(
+    items: &[RecoverInput],
+    stats: &mut BatchStats,
+) -> Vec<Result<Address, RecoverError>> {
+    let mut out: Vec<_> = recover_pubkeys_with_stats(items, stats)
+        .into_iter()
+        .map(|r| r.map(|key| pubkey_to_address(&key)))
+        .collect();
     for (res, item) in out.iter_mut().zip(items) {
         if item.is_high_s() {
             *res = Err(RecoverError::HighS);

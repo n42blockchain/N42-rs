@@ -146,3 +146,23 @@ fn empty_batches() {
     let ran = kernel_raw(&[], &[], &mut [], &mut []);
     assert_eq!(ran, x8_supported());
 }
+
+#[test]
+fn batch_stats_count_calls_items_and_fallbacks() {
+    use n42_secp256k1_x8::{BatchStats, recover_addresses_eip2, recover_addresses_eip2_with_stats};
+    let mut rng = Rng(0x5EED_0009);
+    let mut items: Vec<_> = (0..130).map(|_| common::sign(&common::random_key(&mut rng), rng.b32())).collect();
+    // Two inputs the kernel never handles: recovery id 2, and s = 0.
+    items[3].recid = 2;
+    items[70].s = [0u8; 32];
+    let mut stats = BatchStats::default();
+    let got = recover_addresses_eip2_with_stats(&items, &mut stats);
+    assert_eq!(got, recover_addresses_eip2(&items));
+    assert_eq!(stats.items, 130);
+    if x8_supported() {
+        assert_eq!(stats.kernel_calls, 3);
+        assert!(stats.fallback_items >= 2 && stats.fallback_items < 10, "{stats:?}");
+    } else {
+        assert_eq!((stats.kernel_calls, stats.fallback_items), (0, 130));
+    }
+}

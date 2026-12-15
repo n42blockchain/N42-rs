@@ -193,16 +193,20 @@ impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send
         (reth_evm::BlockExecutionOutput<Self::Receipt>, Option<alloy_eip7928::BlockAccessList>),
         reth_evm::BlockExecutionError,
     > {
+        crate::build_split::mark(crate::build_split::Mark::ExecFinishStart);
         let (mut output, bal) = self.inner.finish_with_block_access_list()?;
         Self::fold(self.pending_fold, &mut output.state)?;
+        crate::build_split::mark(crate::build_split::Mark::ExecFinishEnd);
         Ok((output, bal))
     }
     fn finish_with_prepared_block_access_list(
         self,
     ) -> Result<(reth_evm::BlockExecutionOutput<Self::Receipt>, Option<evm2::evm::Bal>), reth_evm::BlockExecutionError>
     {
+        crate::build_split::mark(crate::build_split::Mark::ExecFinishStart);
         let (mut output, bal) = self.inner.finish_with_prepared_block_access_list()?;
         Self::fold(self.pending_fold, &mut output.state)?;
+        crate::build_split::mark(crate::build_split::Mark::ExecFinishEnd);
         Ok((output, bal))
     }
 }

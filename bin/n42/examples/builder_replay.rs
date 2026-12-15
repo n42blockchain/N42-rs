@@ -422,10 +422,15 @@ struct Args {
     from: u64,
     to: u64,
     out: Option<PathBuf>,
+    /// `--path leader --qmdb-dir <new dir>`: the leader's finish (QMDB node
+    /// state, early seal, output shards, root job) instead of the plain finish.
+    leader: bool,
+    qmdb_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { datadir: PathBuf::new(), genesis: PathBuf::new(), from: 0, to: 0, out: None };
+    let mut args =
+        Args { datadir: PathBuf::new(), genesis: PathBuf::new(), from: 0, to: 0, out: None, leader: false, qmdb_dir: None };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| eyre!("{flag} needs a value"));
@@ -435,12 +440,21 @@ fn parse_args() -> Result<Args> {
             "--from" => args.from = value()?.parse()?,
             "--to" => args.to = value()?.parse()?,
             "--out" => args.out = Some(PathBuf::from(value()?)),
+            "--qmdb-dir" => args.qmdb_dir = Some(PathBuf::from(value()?)),
+            "--path" => {
+                args.leader = match value()?.as_str() {
+                    "plain" => false,
+                    "leader" => true,
+                    other => return Err(eyre!("--path plain|leader, not {other}")),
+                }
+            }
             other => return Err(eyre!("unknown argument {other}")),
         }
     }
     ensure!(!args.datadir.as_os_str().is_empty(), "--datadir is required");
     ensure!(!args.genesis.as_os_str().is_empty(), "--genesis is required");
     ensure!(args.from >= 1 && args.from <= args.to, "--from N --to M with 1 <= N <= M");
+    ensure!(args.leader == args.qmdb_dir.is_some(), "--path leader needs --qmdb-dir <new dir>, and only it");
     Ok(args)
 }
 
@@ -475,7 +489,11 @@ fn ops_digest(ops: &n42_twig_core::qmdb_ops::QmdbOps) -> B256 {
 /// A block's execution as the chain commits to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Exec {
+    /// The sorted leaf operations' digest (plain path), else zero.
     ops: B256,
+    /// The QMDB root (leader path: the root job's, and the node state's for
+    /// the original), else zero.
+    root: B256,
     receipts_root: B256,
     logs_bloom: Bloom,
     gas_used: u64,
@@ -486,6 +504,7 @@ impl Exec {
     fn digest(&self) -> B256 {
         let mut hasher = Keccak256::new();
         hasher.update(self.ops);
+        hasher.update(self.root);
         hasher.update(self.receipts_root);
         hasher.update(self.logs_bloom);
         hasher.update(self.gas_used.to_be_bytes());
@@ -597,6 +616,25 @@ fn main() -> Result<()> {
     let mut plain = Arc::new(Plain::from_genesis(&genesis, block0.hash()));
     let client = reth_provider::test_utils::MockEthProvider::default().with_chain_spec((*chain).clone());
     let cons = Arc::new(HotStuffConsensus::new(chain.clone()));
+    // The leader path: a QMDB node state of its own, seeded at genesis and
+    // advanced by the original blocks through the node's own insert and
+    // canonical calls (the kept datadir's forest stands at its durable head
+    // and keeps only its last blocks, so it cannot serve an old parent).
+    let qmdb = match &args.qmdb_dir {
+        Some(dir) => {
+            ensure!(!dir.exists(), "--qmdb-dir {} exists; give a new directory", dir.display());
+            let spec = n42_qmdb_reth::with_declared_state_scheme(reth_chainspec::ChainSpec::from(genesis.clone()))
+                .map_err(|err| eyre!("state scheme: {err}"))?;
+            let state = n42_qmdb_reth::QmdbNodeState::new(Arc::new(spec), dir.clone());
+            state.initialize((0, block0.hash())).map_err(|err| eyre!("QMDB initialise: {err}"))?;
+            ensure!(state.root_of(&block0.hash()) == Some(genesis_root), "the node state's genesis root is not the alloc's");
+            Some(state)
+        }
+        None => None,
+    };
+    // The root job's results of the built blocks: what the next headers carry.
+    let mut built_fields: std::collections::BTreeMap<u64, executed_fields::ExecutedFields> = Default::default();
+    let (mut sealed_early_n, mut built_root_eq_n) = (0u64, 0u64);
     let mut sender_ids: AddressMap<u64> = AddressMap::default();
     let mut out: Box<dyn std::io::Write> = match &args.out {
         Some(path) => Box::new(std::io::BufWriter::new(std::fs::File::create(path)?)),
@@ -636,7 +674,11 @@ fn main() -> Result<()> {
         let carried = executed_fields::fields_from_child_header_deferring_requests(&sealed.header().inner, profile1);
         if number > depth {
             let of = number - depth;
-            executed_fields::remember(Plain::hash_at(&plain, of)?, carried);
+            // On the leader path a built block's own results (the root job's
+            // root, its receipts) are what its descendants' headers carry:
+            // nothing of the original's header is substituted for them.
+            let filed = built_fields.remove(&of).unwrap_or(carried);
+            executed_fields::remember(Plain::hash_at(&plain, of)?, filed);
             if let Some(ours) = pending.remove(&of) {
                 let root = roots.remove(&of).unwrap_or_default();
                 checked += 1;
@@ -713,32 +755,69 @@ fn main() -> Result<()> {
                 Arc::new(move || Ok(Box::new(view.clone()) as StateProviderBox));
             let _ = take_steps();
             let at = Instant::now();
-            let outcome = default_n42_payload(
-                evm_config.clone(),
-                client.clone(),
-                NoopTransactionPool::<N42PooledTransaction>::new(),
-                EthereumBuilderConfig::new().with_gas_limit(header.gas_limit),
-                build_args,
-                move |_| Box::new(listed) as Box<dyn BestTransactions<Item = Candidate>>,
-                cons.clone(),
-                None,
-                Some(opener),
-                None,
-            );
+            let gas_limit = header.gas_limit;
+            let select = move |_| Box::new(listed) as Box<dyn BestTransactions<Item = Candidate>>;
+            // The leader path runs as `build_on_own` does: the build on a
+            // thread of its own with an early seal whose hook takes the sealed
+            // payload; the thread finishes the block behind the seal (merge,
+            // root job, filing) and is joined before anything is read.
+            let (hooked, outcome) = if let Some(state) = &qmdb {
+                let (sealed_tx, sealed_rx) = std::sync::mpsc::sync_channel::<n42_engine_types::N42BuiltPayload>(1);
+                let early = n42_engine_types::EarlySeal {
+                    hook: Box::new(move |payload| {
+                        let _ = sealed_tx.send(payload);
+                    }),
+                    parent_built: None,
+                };
+                let (evm_config, client, cons, state) = (evm_config.clone(), client.clone(), cons.clone(), state.clone());
+                let worker = std::thread::Builder::new().name("build-on-own".into()).spawn(move || {
+                    default_n42_payload(
+                        evm_config,
+                        client,
+                        NoopTransactionPool::<N42PooledTransaction>::new(),
+                        EthereumBuilderConfig::new().with_gas_limit(gas_limit),
+                        build_args,
+                        select,
+                        cons,
+                        Some(state),
+                        Some(opener),
+                        Some(early),
+                    )
+                })?;
+                let outcome = worker.join().map_err(|_| eyre!("block {number}: the build thread panicked"))?;
+                (sealed_rx.try_recv().ok(), outcome)
+            } else {
+                let outcome = default_n42_payload(
+                    evm_config.clone(),
+                    client.clone(),
+                    NoopTransactionPool::<N42PooledTransaction>::new(),
+                    EthereumBuilderConfig::new().with_gas_limit(gas_limit),
+                    build_args,
+                    select,
+                    cons.clone(),
+                    None,
+                    Some(opener),
+                    None,
+                );
+                (None, outcome)
+            };
             let build_ms = at.elapsed().as_millis();
             let steps = take_steps();
-            let payload = match outcome {
-                Ok(outcome) => match outcome.into_payload() {
+            let sealed_early = hooked.is_some();
+            sealed_early_n += u64::from(sealed_early);
+            let payload = match (hooked, outcome) {
+                (_, Err(err)) => {
+                    failure = Some(format!("block {number}: build: {err}"));
+                    break 'blocks;
+                }
+                (Some(payload), Ok(_)) => payload,
+                (None, Ok(outcome)) => match outcome.into_payload() {
                     Some(payload) => payload,
                     None => {
                         failure = Some(format!("block {number}: the build produced no payload"));
                         break 'blocks;
                     }
                 },
-                Err(err) => {
-                    failure = Some(format!("block {number}: build: {err}"));
-                    break 'blocks;
-                }
             };
             let built = payload.recovered_block();
             let built_hash = built.hash();
@@ -754,19 +833,38 @@ fn main() -> Result<()> {
                 failure = Some(format!("block {number}: the built execution {built_hash} was not filed"));
                 break 'blocks;
             };
-            let mut ops = n42_qmdb_reth::changes_from_execution(&execution.execution_output.state, prague).ops();
-            ops.sort();
-            let (receipts_root, logs_bloom) = gov5_receipt_root_bloom(&execution.execution_output.result.receipts);
-            let built_exec = Exec {
-                ops: ops_digest(&ops),
-                receipts_root,
-                logs_bloom,
-                gas_used: execution.execution_output.result.gas_used,
-                requests_hash: hotstuff_consensus::executed_requests_hash(&genesis, &execution.execution_output.result.requests),
+            let built_exec = if qmdb.is_some() {
+                // What the leader's finish filed: the root job's root and the
+                // receipts' fields, under the built hash. The output itself may
+                // be the shards' (a merge elided), so it is not re-read here.
+                let Some(fields) = executed_fields::wait_for(&built_hash, Duration::from_secs(60)) else {
+                    failure = Some(format!("block {number}: no executed fields filed for the built block {built_hash}"));
+                    break 'blocks;
+                };
+                built_fields.insert(number, fields);
+                Exec {
+                    ops: B256::ZERO,
+                    root: fields.state_root,
+                    receipts_root: fields.receipts_root,
+                    logs_bloom: fields.logs_bloom,
+                    gas_used: fields.gas_used,
+                    requests_hash: fields.requests_hash,
+                }
+            } else {
+                let mut ops = n42_qmdb_reth::changes_from_execution(&execution.execution_output.state, prague).ops();
+                ops.sort();
+                let (receipts_root, logs_bloom) = gov5_receipt_root_bloom(&execution.execution_output.result.receipts);
+                Exec {
+                    ops: ops_digest(&ops),
+                    root: B256::ZERO,
+                    receipts_root,
+                    logs_bloom,
+                    gas_used: execution.execution_output.result.gas_used,
+                    requests_hash: hotstuff_consensus::executed_requests_hash(&genesis, &execution.execution_output.result.requests),
+                }
             };
-            drop(ops);
             drop(execution);
-            line = Some((built_hash, built_header, built_hashes, built_rewards_root, built_exec, refusals.load(Ordering::Relaxed), build_ms, steps));
+            line = Some((built_hash, built_header, built_hashes, built_rewards_root, built_exec, refusals.load(Ordering::Relaxed), build_ms, steps, sealed_early));
             built_blocks += 1;
         }
 
@@ -786,10 +884,22 @@ fn main() -> Result<()> {
         };
         let mut ops = n42_qmdb_reth::changes_from_execution(&output.state, prague).ops();
         ops.sort();
-        let root = B256::from(tree.apply_ops_phased(&ops).map_err(|err| eyre!("block {number}: QMDB apply: {err}"))?.0);
+        let leader = qmdb.is_some();
+        let root = match &qmdb {
+            // The node's own path for a block it imports: root, file, canonical.
+            Some(state) => {
+                let root = state
+                    .insert_block_operations(parent.hash(), sealed.hash(), number, ops.clone())
+                    .map_err(|err| eyre!("block {number}: QMDB insert: {err}"))?;
+                state.on_canonical(sealed.hash()).map_err(|err| eyre!("block {number}: QMDB canonical: {err}"))?;
+                root
+            }
+            None => B256::from(tree.apply_ops_phased(&ops).map_err(|err| eyre!("block {number}: QMDB apply: {err}"))?.0),
+        };
         let (receipts_root, logs_bloom) = gov5_receipt_root_bloom(&output.result.receipts);
         let orig_exec = Exec {
-            ops: ops_digest(&ops),
+            ops: if leader { B256::ZERO } else { ops_digest(&ops) },
+            root: if leader { root } else { B256::ZERO },
             receipts_root,
             logs_bloom,
             gas_used: output.result.gas_used,
@@ -805,7 +915,10 @@ fn main() -> Result<()> {
         }
         drop(output);
 
-        if let Some((built_hash, mut built_header, built_hashes, built_rewards_root, built_exec, refusals, build_ms, steps)) = line {
+        if let Some((built_hash, mut built_header, built_hashes, built_rewards_root, built_exec, refusals, build_ms, steps, sealed_early)) =
+            line
+        {
+            built_root_eq_n += u64::from(leader && built_exec.root == root);
             let orig_hashes: Vec<B256> = sealed.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
             let body_eq = built_hashes == orig_hashes;
             let exec_eq = built_exec == orig_exec;
@@ -822,16 +935,18 @@ fn main() -> Result<()> {
             repro_n += u64::from(repro);
             writeln!(
                 out,
-                "block={number} txs={} built_txs={} built={built_hash} exec={} orig={} orig_exec={} body_eq={} exec_eq={} orig_repro={}{} refused={refusals} build_ms={build_ms} step={steps}",
+                "block={number} txs={} built_txs={} built={built_hash} exec={} root={} orig={} orig_exec={} body_eq={} exec_eq={} orig_repro={}{} sealed_early={} refused={refusals} build_ms={build_ms} step={steps}",
                 orig_hashes.len(),
                 built_hashes.len(),
                 built_exec.digest(),
+                built_exec.root,
                 sealed.hash(),
                 orig_exec.digest(),
                 u8::from(body_eq),
                 u8::from(exec_eq),
                 u8::from(repro),
                 if repro { String::new() } else { format!(" orig_diff={}", header_diff(&built_header, sealed.header())) },
+                u8::from(sealed_early),
             )?;
             out.flush()?;
         }
@@ -839,7 +954,8 @@ fn main() -> Result<()> {
     }
     out.flush()?;
     let summary = format!(
-        "builder-replay built={built_blocks} of {} body_eq={body_eq_n} exec_eq={exec_eq_n} orig_repro={repro_n} state_checked={checked} state_copies={copies} secs={:.0}",
+        "builder-replay path={} built={built_blocks} of {} body_eq={body_eq_n} exec_eq={exec_eq_n} orig_repro={repro_n} sealed_early={sealed_early_n} root_job_eq={built_root_eq_n} state_checked={checked} state_copies={copies} secs={:.0}",
+        if qmdb.is_some() { "leader" } else { "plain" },
         args.to - args.from + 1,
         started.elapsed().as_secs_f64()
     );

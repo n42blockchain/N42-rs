@@ -1,0 +1,466 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Contract calls in the leader's parallel step (`N42_PARALLEL_CONTRACTS`,
+//! stage 1: `/data/n42-build/perf/rs/PARALLEL-CONTRACTS-DESIGN.md` sections
+//! 1, 3 and 4).
+//!
+//! - **Keys.** A call of `transfer(address,uint256)` on code on the
+//!   allowlist (stage 1: the W2 token runtime, [`W2_CODE_HASH`]) is keyed by
+//!   the two balance slots it is predicted to touch, `keccak(pad(sender)‖0)`
+//!   and `keccak(pad(to)‖0)` ([`contract_slots`]). A union-find over the
+//!   sender and slot keys in candidate order makes the groups, each rooted
+//!   at its lowest index ([`partition_keyed`]); a group larger than the cap
+//!   keeps its first `cap` transactions and the rest go to the serial tail.
+//!   The keys are only a schedule: correctness rests on the validation.
+//! - **Capture.** A group holding a contract call runs on an EVM and a batch
+//!   state of its own (never seeing another group's writes, so what it does
+//!   is a function of the parent and its own transactions, whatever batch
+//!   it shares a thread with), and every contract call's loaded accounts and
+//!   slots are recorded with the index of the first transaction that touched
+//!   them ([`UnitAccess`]). A reverted call's reads count and its writes do
+//!   not: its slots come back unchanged.
+//! - **Validation**, once after the wave ([`validate`]): a slot touched by
+//!   two groups and written by one is a conflict; so is an account a call
+//!   read that another group debits. Of two groups on one slot, the one that
+//!   touched it at the higher index loses everything from that transaction
+//!   on; on an account, the reader loses. The verdicts are a function of the
+//!   groups' access sets, so the block does not depend on the thread count.
+
+use crate::parallel_common::NotParallel;
+use alloy_primitives::{
+    map::{AddressMap, HashMap},
+    Address, B256, U256,
+};
+
+/// The W2 token runtime's code hash (`/data/n42-build/perf/W2/code_hash.txt`):
+/// the stage-1 allowlist.
+pub const W2_CODE_HASH: B256 = alloy_primitives::b256!("a9c228dafeb76d30b60402d750edc29af0b18801b0b86304ea5faa25c333ceaf");
+
+/// `transfer(address,uint256)`'s selector.
+pub const TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+
+/// Whether code with `hash` is on the stage-1 allowlist.
+pub fn allowlisted(hash: &B256) -> bool {
+    *hash == W2_CODE_HASH
+}
+
+/// A balance slot of the W2 layout: `keccak256(pad32(holder) ‖ pad32(0))`.
+pub fn balance_slot(holder: &Address) -> U256 {
+    let mut preimage = [0u8; 64];
+    preimage[12..32].copy_from_slice(holder.as_slice());
+    U256::from_be_bytes(alloy_primitives::keccak256(preimage).0)
+}
+
+/// The two slots a `transfer(to, value)` call from `sender` with `input` is
+/// predicted to touch (the sender's balance, then the recipient's), or
+/// `None` when `input` is not that call with a clean address word.
+pub fn contract_slots(sender: &Address, input: &[u8]) -> Option<[U256; 2]> {
+    if input.len() != 68 || input[..4] != TRANSFER_SELECTOR || input[4..16].iter().any(|b| *b != 0) {
+        return None;
+    }
+    let to = Address::from_slice(&input[16..36]);
+    Some([balance_slot(sender), balance_slot(&to)])
+}
+
+/// `N42_CEILING_SKIP_CONTRACT_EXEC=1` (perf-only negative control, off by
+/// default; legs refuse it unless their TAG starts with CTRL,
+/// `/data/n42-build/perf/rs/leg-guard.sh`): one batched contract call's
+/// storage write per block is corrupted (its present value plus one) before
+/// the merge, so the block's post-state is wrong and the offline serial
+/// replay must catch it.
+pub fn ceiling_skip_contract_exec() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_CEILING_SKIP_CONTRACT_EXEC", false))
+}
+
+/// The contract calls among a step's candidates: for each candidate, the two
+/// slots of the token (`keys[i].1`) it is keyed by, `None` for a plain
+/// transfer.
+#[derive(Debug, Clone, Default)]
+pub struct ContractPlan {
+    /// Per candidate, in candidate order.
+    pub slots: Vec<Option<[U256; 2]>>,
+}
+
+impl ContractPlan {
+    /// Whether candidate `i` is a contract call.
+    #[inline]
+    pub fn is_contract(&self, i: usize) -> bool {
+        self.slots.get(i).is_some_and(Option::is_some)
+    }
+
+    /// Whether any candidate is.
+    pub fn any(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
+}
+
+/// The largest group the batches take: four times the mean batch (`len`
+/// candidates over `batches` batches), at least one.
+pub fn component_cap(len: usize, batches: usize) -> usize {
+    4 * len.div_ceil(batches.max(1)).max(1)
+}
+
+/// The groups of a step with contract calls: a union-find over each
+/// candidate's sender and, for a contract call, its two `(token, slot)` keys,
+/// in candidate order, every root the group's lowest index; the groups in
+/// root order, each in candidate order. A group over `cap` keeps its first
+/// `cap` candidates; the rest are handed back (sorted) for the serial tail
+/// -- a suffix of the group, so every sender's kept transactions are a
+/// prefix of its chain. Refused as [`crate::parallel_common::partition_by_sender`]
+/// refuses a candidate that touches the beneficiary.
+pub fn partition_keyed(
+    keys: &[(Address, Address)],
+    plan: &ContractPlan,
+    beneficiary: Address,
+    cap: usize,
+) -> Result<(Vec<Vec<usize>>, Vec<usize>), NotParallel> {
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let up = parent[parent[x as usize] as usize];
+            parent[x as usize] = up;
+            x = up;
+        }
+        x
+    }
+    fn union(parent: &mut [u32], a: u32, b: u32) {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        if ra != rb {
+            let (low, high) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[high as usize] = low;
+        }
+    }
+    let n = keys.len();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    let mut by_sender: AddressMap<u32> = AddressMap::with_capacity_and_hasher(n, Default::default());
+    let mut by_slot: HashMap<(Address, U256), u32> = HashMap::default();
+    for (i, &(sender, to)) in keys.iter().enumerate() {
+        if sender == beneficiary || to == beneficiary {
+            return Err(NotParallel::TouchesBeneficiary(i));
+        }
+        let at = i as u32;
+        match by_sender.entry(sender) {
+            alloy_primitives::map::Entry::Occupied(first) => union(&mut parent, *first.get(), at),
+            alloy_primitives::map::Entry::Vacant(entry) => {
+                entry.insert(at);
+            }
+        }
+        if let Some(slots) = plan.slots.get(i).copied().flatten() {
+            for slot in slots {
+                match by_slot.entry((to, slot)) {
+                    alloy_primitives::map::Entry::Occupied(first) => union(&mut parent, *first.get(), at),
+                    alloy_primitives::map::Entry::Vacant(entry) => {
+                        entry.insert(at);
+                    }
+                }
+            }
+        }
+    }
+    let mut group_of = vec![u32::MAX; n];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in 0..n {
+        let root = find(&mut parent, i as u32) as usize;
+        if group_of[root] == u32::MAX {
+            group_of[root] = groups.len() as u32;
+            groups.push(Vec::new());
+        }
+        groups[group_of[root] as usize].push(i);
+    }
+    let mut overflow = Vec::new();
+    for group in &mut groups {
+        if group.len() > cap {
+            overflow.extend(group.drain(cap..));
+        }
+    }
+    overflow.sort_unstable();
+    Ok((groups, overflow))
+}
+
+/// What one group's contract calls touched: every location at the index of
+/// the first call that touched it.
+#[derive(Debug, Default, Clone)]
+pub struct UnitAccess {
+    /// `(address, slot)` -> (first index, written by some call).
+    pub slots: HashMap<(Address, U256), (u32, bool)>,
+    /// Accounts a call loaded -> first index.
+    pub reads: AddressMap<u32>,
+    /// Accounts a call debited (balance down, nonce or code changed) ->
+    /// first index.
+    pub debits: AddressMap<u32>,
+}
+
+impl UnitAccess {
+    /// Candidate `i`'s loaded accounts and slots. A slot counts as written
+    /// when the transaction left it changed: a reverted call's writes are
+    /// undone by then, and only its reads remain.
+    pub fn record<'a>(&mut self, i: usize, changes: impl Iterator<Item = evm2::evm::AccountChanges<'a>>) {
+        let i = i as u32;
+        for account in changes {
+            let address = account.address;
+            self.reads.entry(address).or_insert(i);
+            let debited = match account.current {
+                Some(current) => {
+                    crate::graft_fold::debits(account.original, current)
+                        || account.original.is_some_and(|o| o.code_hash != current.code_hash)
+                }
+                None => account.original.is_some(),
+            };
+            if debited {
+                self.debits.entry(address).or_insert(i);
+            }
+            for (slot, value) in &account.storage.slots {
+                let wrote = value.value.original != value.value.current;
+                let entry = self.slots.entry((address, *slot)).or_insert((i, false));
+                entry.1 |= wrote;
+            }
+        }
+    }
+}
+
+/// One group with contract calls, as [`validate`] reads it.
+#[derive(Debug)]
+pub struct Unit<'a> {
+    /// The group's root: its lowest candidate index.
+    pub id: usize,
+    /// What its calls touched.
+    pub access: &'a UnitAccess,
+}
+
+/// What [`validate`] decided: per losing unit (its position in the units
+/// given), the index from which its transactions are lost; and how many
+/// conflicts there were (one a location and losing unit).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Verdict {
+    /// `(unit position, first lost index)`, sorted by position.
+    pub cuts: Vec<(usize, usize)>,
+    /// Conflicts found.
+    pub conflicts: usize,
+}
+
+/// One slot access in a validation shard: (location, unit position, first
+/// index, written).
+type SlotEntry = ((Address, U256), usize, u32, bool);
+
+/// The shards the slot map is checked in.
+const SHARDS: usize = 16;
+
+/// The conflicts among `units` (the groups with contract calls) and the
+/// rest of the step: `debited_by(address)` names the groups whose
+/// transactions debit `address` outside the units' records (the senders of
+/// every candidate), by group root.
+///
+/// - A slot touched by two units and written by either: of the units on it
+///   in order of their first touch, one loses at its first touch when it
+///   writes the slot or an earlier one does. The lowest keeps it.
+/// - An account a unit's call read and another group debits (a sender of
+///   theirs, or a debit in another unit's calls): the reader loses at its
+///   read.
+///
+/// The slot map is sharded by location and checked on `pool` when given.
+pub fn validate(
+    units: &[Unit<'_>],
+    debited_by: &(dyn Fn(&Address) -> Vec<usize> + Sync),
+    pool: Option<&rayon::ThreadPool>,
+) -> Verdict {
+    // Slots: every (location, unit position, first, wrote) in its shard.
+    let mut shards: Vec<Vec<SlotEntry>> = (0..SHARDS).map(|_| Vec::new()).collect();
+    for (u, unit) in units.iter().enumerate() {
+        for (location, &(first, wrote)) in &unit.access.slots {
+            let shard = (location.1.as_limbs()[0] as usize ^ location.0[19] as usize) % SHARDS;
+            shards[shard].push((*location, u, first, wrote));
+        }
+    }
+    let check = |mut shard: Vec<SlotEntry>| -> (Vec<(usize, usize)>, usize) {
+        shard.sort_unstable_by_key(|a| (a.0, a.2, a.1));
+        let (mut cuts, mut conflicts) = (Vec::new(), 0);
+        let mut start = 0;
+        while start < shard.len() {
+            let mut end = start + 1;
+            while end < shard.len() && shard[end].0 == shard[start].0 {
+                end += 1;
+            }
+            let mut written = shard[start].3;
+            for entry in &shard[start + 1..end] {
+                if entry.3 || written {
+                    cuts.push((entry.1, entry.2 as usize));
+                    conflicts += 1;
+                }
+                written |= entry.3;
+            }
+            start = end;
+        }
+        (cuts, conflicts)
+    };
+    let checked: Vec<(Vec<(usize, usize)>, usize)> = match pool {
+        Some(pool) => {
+            use rayon::prelude::*;
+            pool.install(|| shards.into_par_iter().map(check).collect())
+        }
+        None => shards.into_iter().map(check).collect(),
+    };
+    let mut cut: Vec<Option<usize>> = vec![None; units.len()];
+    let mut conflicts = 0;
+    let mut lose = |u: usize, at: usize| {
+        cut[u] = Some(cut[u].map_or(at, |c| c.min(at)));
+    };
+    for (cuts, n) in checked {
+        conflicts += n;
+        for (u, at) in cuts {
+            lose(u, at);
+        }
+    }
+    // Accounts: a read against another group's debit.
+    let mut debits_in_units: AddressMap<Vec<usize>> = AddressMap::default();
+    for unit in units {
+        for address in unit.access.debits.keys() {
+            debits_in_units.entry(*address).or_default().push(unit.id);
+        }
+    }
+    for (u, unit) in units.iter().enumerate() {
+        let mut reads: Vec<(&Address, &u32)> = unit.access.reads.iter().collect();
+        reads.sort_unstable();
+        for (address, &at) in reads {
+            let other = |by: &usize| *by != unit.id;
+            if debited_by(address).iter().any(other) || debits_in_units.get(address).is_some_and(|by| by.iter().any(other)) {
+                lose(u, at as usize);
+                conflicts += 1;
+            }
+        }
+    }
+    let cuts = cut.into_iter().enumerate().filter_map(|(u, c)| c.map(|c| (u, c))).collect();
+    Verdict { cuts, conflicts }
+}
+
+/// `N42_CEILING_SKIP_CONTRACT_EXEC`'s fault: in the first of `bundles` that
+/// holds a slot, its lowest account's lowest slot written one higher than
+/// the call left it. Whether one was found.
+pub fn corrupt_one_slot<'a>(bundles: impl Iterator<Item = &'a mut reth_trie::bundle_state::BundleState>) -> bool {
+    for bundle in bundles {
+        let Some(address) = bundle.state.iter().filter(|(_, a)| !a.storage.is_empty()).map(|(address, _)| *address).min() else {
+            continue;
+        };
+        let Some(account) = bundle.state.get_mut(&address) else { continue };
+        let Some(slot) = account.storage.keys().min().copied() else { continue };
+        if let Some(value) = account.storage.get_mut(&slot) {
+            value.present_value = value.present_value.wrapping_add(U256::from(1u64));
+            tracing::warn!(target: "n42::parallel_build", %address, %slot, "N42_CEILING_SKIP_CONTRACT_EXEC: one contract call's storage write corrupted");
+            return true;
+        }
+    }
+    false
+}
+
+/// The contract path's counts for one step, on the build's log line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ContractStats {
+    /// Contract calls the parallel prefix kept.
+    pub contract_txs_batched: usize,
+    /// Conflicts the validation found.
+    pub conflicts: usize,
+    /// Transactions lost from a losing group's suffix.
+    pub lost_suffix_txs: usize,
+    /// Transactions the contract path sent to the serial tail: the cap's
+    /// overflow, the lost suffixes and, on a guard trip, every group with a
+    /// contract call.
+    pub serial_tail_txs: usize,
+    /// 1 when the lost suffixes passed a tenth of the step and the contract
+    /// calls were taken out of the batches.
+    pub guard_trips: usize,
+}
+
+/// Whether the lost suffixes (`lost` of `len` candidates) trip the guard:
+/// more than a tenth of the step.
+pub fn guard_trips(lost: usize, len: usize) -> bool {
+    lost * 10 > len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(i: u64) -> Address {
+        Address::left_padding_from(&i.to_be_bytes())
+    }
+
+    fn calldata(to: Address, value: u64) -> Vec<u8> {
+        let mut input = TRANSFER_SELECTOR.to_vec();
+        input.extend_from_slice(B256::left_padding_from(to.as_slice()).as_slice());
+        input.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
+        input
+    }
+
+    #[test]
+    fn the_slots_come_from_the_calldata() {
+        let input = calldata(addr(9), 5);
+        assert_eq!(contract_slots(&addr(1), &input), Some([balance_slot(&addr(1)), balance_slot(&addr(9))]));
+        let mut dirty = input.clone();
+        dirty[4] = 1;
+        assert_eq!(contract_slots(&addr(1), &dirty), None, "a dirty address word");
+        assert_eq!(contract_slots(&addr(1), &input[..67]), None, "short calldata");
+        let mut other = input;
+        other[0] = 0x70;
+        assert_eq!(contract_slots(&addr(1), &other), None, "another selector");
+    }
+
+    /// Senders 1..: tx 0 (1 -> h7), tx 1 (2 -> h7) share the recipient's
+    /// slot; tx 2 a plain transfer of sender 1; tx 3 (3 -> h8) alone; tx 4
+    /// (8 -> h3): sender 8's own slot is h8, tx 3's recipient's.
+    #[test]
+    fn the_union_find_roots_groups_at_their_lowest_index() {
+        let token = addr(0x4242);
+        let keys = vec![(addr(1), token), (addr(2), token), (addr(1), addr(50)), (addr(3), token), (addr(8), token)];
+        let plan = ContractPlan {
+            slots: vec![
+                contract_slots(&addr(1), &calldata(addr(7), 1)),
+                contract_slots(&addr(2), &calldata(addr(7), 1)),
+                None,
+                contract_slots(&addr(3), &calldata(addr(8), 1)),
+                contract_slots(&addr(8), &calldata(addr(3), 1)),
+            ],
+        };
+        let (groups, overflow) = partition_keyed(&keys, &plan, addr(0xbe), 100).expect("no beneficiary");
+        assert_eq!(groups, vec![vec![0, 1, 2], vec![3, 4]]);
+        assert!(overflow.is_empty());
+        let (groups, overflow) = partition_keyed(&keys, &plan, addr(0xbe), 2).expect("no beneficiary");
+        assert_eq!(groups, vec![vec![0, 1], vec![3, 4]]);
+        assert_eq!(overflow, vec![2]);
+        assert!(matches!(partition_keyed(&keys, &plan, addr(3), 100), Err(NotParallel::TouchesBeneficiary(3))));
+    }
+
+    fn access(slots: &[(u64, u32, bool)], reads: &[(u64, u32)], debits: &[(u64, u32)]) -> UnitAccess {
+        UnitAccess {
+            slots: slots.iter().map(|&(s, i, w)| ((addr(0x4242), U256::from(s)), (i, w))).collect(),
+            reads: reads.iter().map(|&(a, i)| (addr(a), i)).collect(),
+            debits: debits.iter().map(|&(a, i)| (addr(a), i)).collect(),
+        }
+    }
+
+    #[test]
+    fn the_later_toucher_of_a_written_slot_loses_and_readers_share() {
+        // Unit 0 reads s1 at 2, unit 1 writes it at 5, unit 2 reads it at 9:
+        // unit 1 loses at 5 (an earlier unit touched it), unit 2 at 9.
+        let a = access(&[(1, 2, false)], &[], &[]);
+        let b = access(&[(1, 5, true)], &[], &[]);
+        let c = access(&[(1, 9, false), (2, 9, false)], &[], &[]);
+        let d = access(&[(2, 11, false)], &[], &[]);
+        let units = [Unit { id: 0, access: &a }, Unit { id: 3, access: &b }, Unit { id: 6, access: &c }, Unit { id: 10, access: &d }];
+        let none = |_: &Address| Vec::new();
+        let verdict = validate(&units, &none, None);
+        assert_eq!(verdict, Verdict { cuts: vec![(1, 5), (2, 9)], conflicts: 2 });
+        // Readers alone never conflict.
+        let units = [Unit { id: 0, access: &a }, Unit { id: 6, access: &c }];
+        assert_eq!(validate(&units, &none, None), Verdict::default());
+    }
+
+    #[test]
+    fn a_read_of_an_account_another_group_debits_loses() {
+        let a = access(&[], &[(20, 4), (21, 4)], &[(21, 4)]);
+        let b = access(&[], &[(21, 7)], &[]);
+        let units = [Unit { id: 4, access: &a }, Unit { id: 7, access: &b }];
+        // Sender 20 is debited by group 1 (a transfer group).
+        let debited_by = |address: &Address| if *address == addr(20) { vec![1] } else { Vec::new() };
+        let verdict = validate(&units, &debited_by, None);
+        assert_eq!(verdict, Verdict { cuts: vec![(0, 4), (1, 7)], conflicts: 2 });
+    }
+}

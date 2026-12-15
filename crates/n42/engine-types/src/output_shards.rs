@@ -434,15 +434,53 @@ fn add_delta(staged: &mut evm2::evm::AccountInfo, account: &BundleAccount) {
 /// partition (a sender in two batches) would fold into a wrong account that
 /// only the root could catch. Only the accounts several batches wrote are
 /// looked at: one compare and one debit flag each.
+///
+/// With storage merged (`N42_PARALLEL_CONTRACTS`, [`FoldCheck::new`]) the
+/// slots of an account several batches wrote are united into its sum
+/// ([`FoldCheck::unite`]), a slot two batches hold refused
+/// ([`FoldRefused::DuplicateSlot`]), and the account is listed so that its
+/// kept revert is remade from the sum ([`remade_reverts`]): the first
+/// batch's revert alone would lose every later batch's slot reverts.
 #[derive(Debug, Default)]
 struct FoldCheck {
     /// Per account written by several batches: whether a batch debited it.
     debited: AddressHashMap<bool>,
     /// The first refusal met.
     refused: Option<FoldRefused>,
+    /// Whether storage is merged (off: a later batch's slots are not looked
+    /// at, as before the knob).
+    storage: bool,
+    /// Accounts several batches wrote with storage in any of them: their
+    /// kept revert is remade from the sum. May repeat an address.
+    stored: Vec<Address>,
 }
 
 impl FoldCheck {
+    /// A check that merges storage when `storage` is set.
+    fn new(storage: bool) -> Self {
+        Self { storage, ..Default::default() }
+    }
+
+    /// With storage merged: `account`'s slots (one more batch's occurrence
+    /// of `address`) united into `staged`, the sum so far. Returns how many
+    /// slots it added (the sum's size grows by that). Does nothing with
+    /// storage not merged.
+    fn unite(&mut self, address: Address, staged: &mut BundleAccount, account: &BundleAccount) -> usize {
+        if !self.storage || (staged.storage.is_empty() && account.storage.is_empty()) {
+            return 0;
+        }
+        if self.stored.last() != Some(&address) {
+            self.stored.push(address);
+        }
+        match crate::graft_fold::unite_slots(&mut staged.storage, &account.storage) {
+            Ok(added) => added,
+            Err(slot) => {
+                self.refused.get_or_insert(FoldRefused::DuplicateSlot(address, slot));
+                0
+            }
+        }
+    }
+
     /// `account`, one more batch's occurrence of `address`, checked against
     /// `first`, the account as the first batch that wrote it left it.
     /// `first` must still be that batch's own (no delta added) the first
@@ -465,6 +503,25 @@ impl FoldCheck {
             return;
         }
         *earlier |= this;
+    }
+}
+
+/// `reverts` (a fold's kept reverts) with each of `stored`'s remade from the
+/// account `sum` gives for it ([`crate::graft_fold::revert_of`]): every
+/// batch's slot reverts in it, and its info revert the sum's. Nothing to do
+/// (and nothing done) when `stored` is empty, as it always is with storage
+/// not merged.
+fn remade_reverts(stored: &[Address], reverts: &mut [(Address, AccountRevert)], sums: &AddressHashMap<BundleAccount>) {
+    if stored.is_empty() {
+        return;
+    }
+    let stored: AddressHashSet = stored.iter().copied().collect();
+    for (address, revert) in reverts {
+        if stored.contains(address)
+            && let Some(remade) = sums.get(address).and_then(crate::graft_fold::revert_of)
+        {
+            *revert = remade;
+        }
     }
 }
 
@@ -582,6 +639,7 @@ impl Shard {
                 alloy_primitives::map::hash_map::Entry::Occupied(mut held) => {
                     repeated.insert(address);
                     check.again(address, held.get(), account);
+                    self.state_size += check.unite(address, held.get_mut(), account);
                     if let Some(staged) = held.get_mut().info.as_mut() {
                         staged.balance = if new_balance >= old_balance {
                             staged.balance.saturating_add(new_balance - old_balance)
@@ -742,6 +800,11 @@ struct IndexPart {
     drops: Vec<(u16, Address)>,
     /// The size of the repeated occurrences (counted once, at the first).
     size_less: usize,
+    /// The slots the sums took from repeated occurrences
+    /// ([`FoldCheck::unite`]): the sums' size beyond their first account's.
+    size_more: usize,
+    /// The sums whose kept revert is remade ([`FoldCheck::stored`]).
+    stored: Vec<Address>,
 }
 
 impl std::fmt::Debug for BatchOut {
@@ -784,6 +847,9 @@ pub struct OutputShards {
     /// Whether [`Self::early_view`] took the early index's parts out (a
     /// second view rebuilds them from the batches).
     early_taken: std::sync::atomic::AtomicBool,
+    /// Whether the fold merges storage (`N42_PARALLEL_CONTRACTS`,
+    /// [`FoldCheck::unite`]).
+    storage: bool,
 }
 
 impl OutputShards {
@@ -833,7 +899,15 @@ impl OutputShards {
             freeze_split_all: false,
             early_index,
             early_taken: std::sync::atomic::AtomicBool::new(false),
+            storage: crate::batch_state::parallel_contracts(),
         }
+    }
+
+    /// Tests: whether the fold merges storage (`N42_PARALLEL_CONTRACTS`'s
+    /// rule), whatever the environment says. Call before the freeze.
+    #[doc(hidden)]
+    pub fn set_parallel_contracts(&mut self, on: bool) {
+        self.storage = on;
     }
 
     /// Tests: whether the batches fill the early index as they end
@@ -1052,6 +1126,7 @@ impl OutputShards {
         let beneficiary = self.beneficiary;
         let count = self.count;
         let batches = self.batches.into_inner().unwrap_or_else(|p| crate::built_executions::recover_poisoned("output_shards", p));
+        let storage = self.storage;
         if self.index && batches.len() < CONFLICT as usize {
             let contracts = self.contracts.into_inner().unwrap_or_else(|p| crate::built_executions::recover_poisoned("output_shards", p));
             let mut batches = batches;
@@ -1061,9 +1136,9 @@ impl OutputShards {
             if let (Some(live), true) = (self.live, entered) {
                 let parts = live.into_iter().map(|part| part.into_inner().unwrap_or_else(|p| crate::built_executions::recover_poisoned("output_shards", p))).collect();
                 let split = (self.freeze_split, self.freeze_split_all);
-                return freeze_live(pool, at, count, batches, contracts, self.append_ns.into_inner(), parts, split);
+                return freeze_live(pool, at, count, batches, contracts, self.append_ns.into_inner(), parts, split, storage);
             }
-            return freeze_indexed(pool, at, count, batches, contracts, self.append_ns.into_inner());
+            return freeze_indexed(pool, at, count, batches, contracts, self.append_ns.into_inner(), storage);
         }
         let transposed = std::time::Instant::now();
         let batches_ref = &batches;
@@ -1076,7 +1151,7 @@ impl OutputShards {
             let wanted: usize = batches_ref.iter().map(|batch| batch.addresses[index].len()).sum();
             shard.state.reserve(wanted);
             shard.reverts.reserve(batches_ref.iter().map(|batch| batch.revert_at[index].len()).sum());
-            let mut check = FoldCheck::default();
+            let mut check = FoldCheck::new(storage);
             for batch in batches_ref {
                 shard.add(
                     beneficiary,
@@ -1085,6 +1160,7 @@ impl OutputShards {
                     &mut check,
                 );
             }
+            remade_reverts(&check.stored, &mut shard.reverts, &shard.state);
             (shard, probe.finish(), check.refused)
         };
         let folded: Vec<(Shard, TaskCost, Option<FoldRefused>)> = {
@@ -1198,7 +1274,7 @@ impl OutputShards {
             part.settle();
         }
         let contracts = self.contracts.lock().unwrap_or_else(|p| crate::built_executions::recover_poisoned("output_shards", p)).clone();
-        Some(EarlyOutput { batches: maps, parts, contracts, beneficiary_delta })
+        Some(EarlyOutput { batches: maps, parts, contracts, beneficiary_delta, storage: self.storage })
     }
 
     /// [`Self::freeze_on_thread`] that first hands over [`Self::early_view`]
@@ -1234,6 +1310,9 @@ pub struct EarlyOutput {
     parts: Vec<EarlyPart>,
     contracts: B256HashMap<RevmBytecode>,
     beneficiary_delta: U256,
+    /// Whether a sum unites its writers' slots, as the freeze does
+    /// (`N42_PARALLEL_CONTRACTS`).
+    storage: bool,
 }
 
 impl EarlyOutput {
@@ -1263,7 +1342,19 @@ impl EarlyOutput {
                 }
                 let mut holders = ids.iter().filter_map(|&id| self.batches.get(id as usize)?.get(address));
                 let mut first = holders.next()?.clone();
-                if let Some(info) = first.info.as_mut() {
+                if self.storage {
+                    // The freeze's sum: deltas added, slots united (a slot
+                    // two writers hold, which the freeze refuses, is the
+                    // first's here).
+                    for account in holders {
+                        if let Some(info) = first.info.as_mut() {
+                            add_delta(info, account);
+                        }
+                        for (slot, value) in &account.storage {
+                            first.storage.entry(*slot).or_insert(*value);
+                        }
+                    }
+                } else if let Some(info) = first.info.as_mut() {
                     for account in holders {
                         add_delta(info, account);
                     }
@@ -1395,6 +1486,7 @@ fn freeze_indexed(
     batches: Vec<BatchOut>,
     contracts: B256HashMap<RevmBytecode>,
     append_ns: u64,
+    storage: bool,
 ) -> FrozenShards {
     let transposed = std::time::Instant::now();
     let batches_ref = &batches;
@@ -1406,7 +1498,7 @@ fn freeze_indexed(
             kept: Vec::with_capacity(batches_ref.iter().map(|batch| batch.revert_at[shard].len()).sum()),
             ..Default::default()
         };
-        let mut check = FoldCheck::default();
+        let mut check = FoldCheck::new(storage);
         for (id, batch) in batches_ref.iter().enumerate() {
             let id = id as u16;
             let mut repeated: AddressHashSet = Default::default();
@@ -1430,6 +1522,7 @@ fn freeze_indexed(
                         part.drops.push((id, *address));
                         if let Some(held) = part.conflicts.get_mut(address) {
                             check.again(*address, held, account);
+                            part.size_more += check.unite(*address, held, account);
                             if let Some(staged) = held.info.as_mut() {
                                 add_delta(staged, account);
                             }
@@ -1445,6 +1538,7 @@ fn freeze_indexed(
             }
         }
         part.refused = check.refused;
+        part.stored = check.stored;
         (part, probe.finish())
     };
     let built: Vec<(IndexPart, TaskCost)> = {
@@ -1469,6 +1563,7 @@ fn freeze_live(
     append_ns: u64,
     parts: Vec<IndexPart>,
     (split, split_all): (usize, bool),
+    storage: bool,
 ) -> FrozenShards {
     let transposed = std::time::Instant::now();
     let batches_ref = &batches;
@@ -1505,7 +1600,7 @@ fn freeze_live(
         work.iter().enumerate().max_by_key(|(_, work)| **work).map_or((0, 0), |(shard, work)| (shard, *work));
     let sum = move |(mut part, pending): (IndexPart, Vec<u16>), shard: usize| {
         if heavy.get(shard).copied().unwrap_or(false) {
-            return sum_split(part, &pending, shard, split, batches_ref);
+            return sum_split(part, &pending, shard, split, batches_ref, storage);
         }
         let probe = TaskProbe::start();
         let entries = pending.len() as u64;
@@ -1522,12 +1617,13 @@ fn freeze_live(
         }
         let pending_us = probe.start.elapsed().as_micros() as u64;
         let drops = part.drops.len() as u64;
-        let mut check = FoldCheck::default();
+        let mut check = FoldCheck::new(storage);
         for (id, address) in &part.drops {
             let Some(account) = batches_ref.get(*id as usize).and_then(|b| b.accounts.get(address)) else { continue };
             match part.conflicts.get_mut(address) {
                 Some(staged) => {
                     check.again(*address, staged, account);
+                    part.size_more += check.unite(*address, staged, account);
                     if let Some(info) = staged.info.as_mut() {
                         add_delta(info, account);
                     }
@@ -1538,6 +1634,7 @@ fn freeze_live(
             }
         }
         part.refused = check.refused;
+        part.stored = check.stored;
         (part, probe.finish(), (entries, pending_us, drops))
     };
     let summed: Vec<(IndexPart, TaskCost, (u64, u64, u64))> = {
@@ -1627,6 +1724,10 @@ struct SubPart {
     conflicts: AddressHashMap<BundleAccount>,
     /// The sums' first refusal ([`FoldCheck`]).
     refused: Option<FoldRefused>,
+    /// The slots the sums took from repeated occurrences ([`IndexPart::size_more`]).
+    size_more: usize,
+    /// The sums whose kept revert is remade ([`IndexPart::stored`]).
+    stored: Vec<Address>,
     /// The entry pass's wall, us.
     pending_us: u64,
 }
@@ -1644,6 +1745,7 @@ fn sum_split(
     shard: usize,
     split: usize,
     batches: &[BatchOut],
+    storage: bool,
 ) -> (IndexPart, TaskCost, (u64, u64, u64)) {
     use rayon::prelude::*;
     let probe = TaskProbe::start();
@@ -1694,12 +1796,13 @@ fn sum_split(
             out.pending_us = at.elapsed().as_micros() as u64;
             let ours = live_drops.iter().filter(|(_, address)| sub_range(address, split) == sub).chain(out.drops.iter());
             let mut conflicts: AddressHashMap<BundleAccount> = Default::default();
-            let mut check = FoldCheck::default();
+            let mut check = FoldCheck::new(storage);
             for (id, address) in ours {
                 let Some(account) = batches.get(*id as usize).and_then(|b| b.accounts.get(address)) else { continue };
                 match conflicts.get_mut(address) {
                     Some(staged) => {
                         check.again(*address, staged, account);
+                        out.size_more += check.unite(*address, staged, account);
                         if let Some(info) = staged.info.as_mut() {
                             add_delta(info, account);
                         }
@@ -1711,6 +1814,7 @@ fn sum_split(
             }
             out.conflicts = conflicts;
             out.refused = check.refused;
+            out.stored = check.stored;
             out
         })
         .collect();
@@ -1723,6 +1827,8 @@ fn sum_split(
         part.drops.extend(sub.drops);
         part.kept.extend(sub.kept);
         part.size_less += sub.size_less;
+        part.size_more += sub.size_more;
+        part.stored.extend(sub.stored);
         part.conflicts.extend(sub.conflicts);
         part.refused = part.refused.or(sub.refused);
     }
@@ -1768,6 +1874,22 @@ fn finish_indexed(
         kept_batches.push(IndexedBatch { accounts: batch.accounts, removed: Default::default(), reverts: batch.reverts });
         lists.push((batch.addresses, batch.revert_at));
     }
+    // With storage merged: a sum's kept revert (its first batch's) remade
+    // from the sum, in the batch's own list.
+    for (part, _) in &built {
+        if part.stored.is_empty() {
+            continue;
+        }
+        let stored: AddressHashSet = part.stored.iter().copied().collect();
+        for &(id, pos) in &part.kept {
+            let Some((address, revert)) = kept_batches.get_mut(id as usize).and_then(|b| b.reverts.get_mut(pos as usize)) else { continue };
+            if stored.contains(address)
+                && let Some(remade) = part.conflicts.get(address).and_then(crate::graft_fold::revert_of)
+            {
+                *revert = remade;
+            }
+        }
+    }
     // The address lists are done with: freed on the pool.
     pool.spawn(move || drop(lists));
     let (mut index, mut conflicts, mut kept) =
@@ -1804,7 +1926,7 @@ fn finish_indexed(
         }
     }
     for (part, _) in built {
-        state_size = state_size.saturating_sub(part.size_less);
+        state_size = state_size.saturating_sub(part.size_less).saturating_add(part.size_more);
         conflict_count += part.conflicts.len();
         index.push(part.index);
         conflicts.push(part.conflicts);

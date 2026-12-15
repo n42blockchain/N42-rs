@@ -867,6 +867,18 @@ fn contract_sharded(
     mode: FoldMode,
     shards: usize,
 ) -> Result<ContractRun, Refused> {
+    contract_sharded_with(bundles, results, mode, shards, |_| {})
+}
+
+/// [`contract_sharded`] with `tamper` applied to the frozen shards before
+/// the root and the merge read them.
+fn contract_sharded_with(
+    bundles: Vec<BundleState>,
+    results: Vec<evm2::TxResult<TypesOf<Config>>>,
+    mode: FoldMode,
+    shards: usize,
+    tamper: impl FnOnce(&mut FrozenShards),
+) -> Result<ContractRun, Refused> {
     let beneficiary = addr(BENEFICIARY);
     let output = contract_output(mode, shards);
     let mut own = Vec::with_capacity(bundles.len());
@@ -875,10 +887,11 @@ fn contract_sharded(
         output.add(bundle);
     }
     let merged = crate::graft_fold::merge_batches_with(own, true).map_err(Refused::Fold)?;
-    let frozen = output.freeze();
+    let mut frozen = output.freeze();
     if let Some(err) = frozen.refused() {
         return Err(Refused::Fold(err));
     }
+    tamper(&mut frozen);
     let c = config();
     let w = withdrawals();
     let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(contract_parent(), env()), ctx(&w));
@@ -1178,5 +1191,443 @@ fn with_the_knob_off_storage_is_handled_as_before() {
         let merged = frozen.merged(&BundleState::default());
         let kept = merged.state[&token()].storage.len();
         assert!(per_batch.contains(&kept) && kept < united, "{mode:?}: one batch's slots kept, as before: {kept} of {per_batch:?}");
+    }
+}
+
+// ---- Step 2: the contract path through `execute_batches_keyed` ----------
+
+use crate::parallel_contracts::{ContractPlan, ContractStats};
+
+/// The plan of `txs`: each token `transfer` call's two slots from its
+/// calldata, except at `mispredict`, whose keys are made up (slots nothing
+/// touches): a call the keys place apart from what it really touches.
+fn plan_of(txs: &[Recovered<N42TxEnvelope>], mispredict: &[usize]) -> ContractPlan {
+    let slots = txs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let input = alloy_consensus::Transaction::input(t.inner());
+            crate::parallel_contracts::contract_slots(&t.signer(), input).map(|slots| {
+                if mispredict.contains(&i) {
+                    let made_up = 0xdead_0000u64 + 2 * i as u64;
+                    [U256::from(made_up), U256::from(made_up + 1)]
+                } else {
+                    slots
+                }
+            })
+        })
+        .collect();
+    ContractPlan { slots }
+}
+
+/// Twenty plain transfers from senders 10..=29 to one recipient: the
+/// block's bulk, so that a lost suffix stays under the guard's tenth.
+fn filler() -> Vec<Recovered<N42TxEnvelope>> {
+    (10..30).map(|i| transfer(i, 0, addr(40), 1 + i)).collect()
+}
+
+/// A keyed block built: which candidates the batches executed (in block
+/// order) and which went to the serial tail, the contract path's counts,
+/// and the block after the serial tail and the finish.
+struct Keyed {
+    executed: Vec<usize>,
+    skipped: Vec<usize>,
+    stats: ContractStats,
+    run: ContractRun,
+}
+
+/// `txs` through [`execute_batches_keyed`] with `plan` over `pre` in
+/// `batches` batches, on a block that did not seal at the step's end: with
+/// `shards` each batch's bundle in the output shards (merged back with the
+/// split-off bundles, as payload.rs does for such a block), else the
+/// graft's merge; the cache half over every merged account, the executed
+/// receipts, the serial tail (the skipped candidates through the stock
+/// executor, in order), the finish.
+fn keyed(
+    txs: &[Recovered<N42TxEnvelope>],
+    plan: Option<&ContractPlan>,
+    pre: fn() -> CacheDB<EmptyDB>,
+    batches: usize,
+    shards: Option<FoldMode>,
+) -> Result<Keyed, Refused> {
+    use alloy_consensus::Typed2718 as _;
+    let keys: Vec<(Address, Address)> =
+        txs.iter().map(|t| (t.signer(), alloy_consensus::Transaction::to(t.inner()).expect("a call"))).collect();
+    let beneficiary = addr(BENEFICIARY);
+    let c = config();
+    let convert = |i: usize| txs[i].clone().map(evm2::ethereum::TxEnvelope::from);
+    let output = shards.map(|mode| contract_output(mode, 4));
+    let sink = |bundle: BundleState| {
+        if let Some(output) = &output {
+            output.add(bundle);
+        }
+    };
+    let run = execute_batches_keyed(
+        &c,
+        &env(),
+        &keys,
+        None,
+        &convert,
+        &|| Some(pre()),
+        None,
+        beneficiary,
+        Dispatch::LargestFirst(batches),
+        shards.is_some().then_some(&sink as &(dyn Fn(BundleState) + Sync)),
+        &[],
+        None,
+        None,
+        plan,
+    )?;
+    let mut merged = run.merged;
+    if let Some(output) = output {
+        let frozen = output.freeze();
+        if let Some(err) = frozen.refused() {
+            return Err(Refused::Fold(err));
+        }
+        let mut whole = vec![frozen.merged(&BundleState::default())];
+        whole.extend(run.split.iter().cloned());
+        merged = crate::graft_fold::merge_batches_with(whole, true).map_err(Refused::Fold)?;
+    }
+    let executed: Vec<usize> = run.executed.iter().map(|e| e.index).collect();
+    let w = withdrawals();
+    let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(pre(), env()), ctx(&w));
+    let results = run.executed.into_iter().map(|e| {
+        let tx_type = n42_tx_types::N42TxType::try_from(txs[e.index].ty()).expect("a type");
+        (e.result, tx_type)
+    });
+    commit_run(&mut ex, results, merged, CacheScope::All)?;
+    for &i in &run.skipped {
+        ex.execute_transaction(txs[i].clone()).map_err(|error| Refused::Commit(error.to_string()))?;
+    }
+    let out = ex.finish().map_err(|error| Refused::Commit(error.to_string()))?;
+    let run_out = ContractRun { state: out.state, receipts: out.result.receipts, gas_used: out.result.gas_used, view_root: None };
+    Ok(Keyed { executed, skipped: run.skipped, stats: run.contracts, run: run_out })
+}
+
+/// The block in the order a keyed build gave it: the executed candidates,
+/// then the serial tail.
+fn keyed_order(txs: &[Recovered<N42TxEnvelope>], built: &Keyed) -> Vec<Recovered<N42TxEnvelope>> {
+    built.executed.iter().chain(&built.skipped).map(|&i| txs[i].clone()).collect()
+}
+
+/// `built` equals the serial execution of its block over `pre`: receipts,
+/// gas, state, reverts and the QMDB root, a root over something; and it
+/// unwinds to the parent.
+fn assert_keyed_serial(what: &str, txs: &[Recovered<N42TxEnvelope>], built: &Keyed, pre: fn() -> CacheDB<EmptyDB>) {
+    let serial = plain(&keyed_order(txs, built), pre);
+    let root = bundle_root(&serial.state).expect("the serial root");
+    assert_eq!(built.run.receipts, serial.result.receipts, "{what}: receipts");
+    assert_eq!(built.run.gas_used, serial.result.gas_used, "{what}: gas used");
+    assert_eq!(sorted_state(&built.run.state), sorted_state(&serial.state), "{what}: state");
+    assert_eq!(revert_list(&built.run.state), revert_list(&serial.state), "{what}: reverts");
+    assert_eq!(bundle_root(&built.run.state), Ok(root), "{what}: the QMDB root");
+    assert_ne!(Ok(root), bundle_root(&BundleState::default()), "{what}: a root over something");
+    assert!(built.run.state.state.get(&token()).is_some_and(|a| !a.storage.is_empty()), "{what}: the token's slots changed");
+    assert_unwinds_to_parent(what, &built.run.state, pre);
+}
+
+/// Every path a keyed block takes: the graft and the shards, v4 and index.
+const KEYED_PATHS: [Option<FoldMode>; 3] = [None, Some(FoldMode::V4), Some(FoldMode::Index)];
+
+/// Builds `txs` keyed with `mispredict` on every path and checks it against
+/// serial; the counts, the same on every path, handed back with the serial
+/// tail.
+fn keyed_on_every_path(
+    txs: &[Recovered<N42TxEnvelope>],
+    mispredict: &[usize],
+    pre: fn() -> CacheDB<EmptyDB>,
+) -> (Vec<usize>, ContractStats) {
+    let plan = plan_of(txs, mispredict);
+    let mut seen: Option<(Vec<usize>, ContractStats)> = None;
+    for path in KEYED_PATHS {
+        let what = format!("{path:?}");
+        let built = keyed(txs, Some(&plan), pre, 8, path).unwrap_or_else(|err| panic!("{what}: refused: {err:?}"));
+        assert_keyed_serial(&what, txs, &built, pre);
+        let got = (built.skipped.clone(), built.stats);
+        if let Some(first) = &seen {
+            assert_eq!(&got, first, "{what}: the same verdicts on every path");
+        }
+        seen = Some(got);
+    }
+    seen.expect("a path")
+}
+
+/// Test 2: a stale storage read across groups (the keys mispredicted, so
+/// the union-find left them apart). (a) The lower index writes a slot the
+/// higher reads: sender 34 credits sender 35's slot, then 35 spends from it
+/// twice. (b) The lower reads a slot the higher writes: 35's zero-value
+/// call reads its own slot (written back unchanged), then 34 credits it.
+/// Either way the higher group loses its whole suffix to the serial tail,
+/// which runs it over the batches' state (the cache half wrote the slot),
+/// and the block equals serial.
+#[test]
+fn a_stale_storage_read_across_groups_loses_the_suffix_and_equals_serial() {
+    let mut a = vec![erc20(34, 0, addr(35), 5), erc20(35, 0, token_holder(1), 7), erc20(35, 1, token_holder(2), 8)];
+    a.extend(filler());
+    let (skipped, stats) = keyed_on_every_path(&a, &[1, 2], contract_parent);
+    assert_eq!(skipped, vec![1, 2], "(a): 35's suffix to the serial tail");
+    assert_eq!((stats.conflicts, stats.lost_suffix_txs, stats.serial_tail_txs, stats.guard_trips), (1, 2, 2, 0), "(a): {stats:?}");
+    assert_eq!(stats.contract_txs_batched, 1, "(a): 34's call stays in the batches");
+
+    let mut b = vec![erc20(35, 0, token_holder(1), 0), erc20(34, 0, addr(35), 5)];
+    b.extend(filler());
+    let (skipped, stats) = keyed_on_every_path(&b, &[1], contract_parent);
+    assert_eq!(skipped, vec![1], "(b): 34's call to the serial tail");
+    assert_eq!((stats.conflicts, stats.lost_suffix_txs, stats.contract_txs_batched), (1, 1, 1), "(b): {stats:?}");
+}
+
+/// Test 5: a contract call's storage write dropped from a frozen shard (the
+/// token's slot removed after the freeze): the root over the view differs
+/// from serial's.
+#[test]
+fn a_storage_write_dropped_after_the_freeze_is_caught_by_the_root() {
+    let batches = contract_batches();
+    let serial = plain(&flat(&batches), contract_parent);
+    let root = bundle_root(&serial.state).expect("the serial root");
+    for mode in [FoldMode::V4, FoldMode::Index] {
+        let (results, bundles) = contract_parts(&batches);
+        let run = contract_sharded_with(bundles, results, mode, 4, |frozen| {
+            let owner = holder(frozen, &token());
+            let mut maps = frozen.source_maps_mut_for_test();
+            let account = maps[owner].get_mut(&token()).expect("held");
+            let slot = *account.storage.keys().min().expect("a slot");
+            account.storage.remove(&slot);
+        })
+        .expect("the shard path takes it");
+        let view_root = run.view_root.expect("a view root");
+        assert_ne!(view_root.as_ref().ok(), Some(&root), "{mode:?}: the root over the view");
+    }
+}
+
+/// The parent with token holder 7 a unit short of the largest balance: a
+/// credit to it overflows and the call reverts (after it wrote the
+/// sender's slot, undone by the revert).
+fn overflow_parent() -> CacheDB<EmptyDB> {
+    let mut db = contract_parent();
+    db.insert_account_storage(&token(), &balance_slot(token_holder(7)), &(U256::MAX - U256::from(1u64)));
+    db
+}
+
+/// Test 6: a reverted call's reads count and its writes do not. 34's call
+/// to holder 7 reverts, having written and lost 34's slot. (a) 35 then
+/// credits 34's slot from another group: a conflict on the reverted call's
+/// read, 35 loses. (b) 35's zero credit to 34 only reads 34's slot: two
+/// reads, no conflict, nothing lost. Both equal serial (the reverted call's
+/// receipt a failure).
+#[test]
+fn a_reverted_calls_reads_count_and_its_writes_do_not() {
+    let mut a = vec![erc20(34, 0, token_holder(7), 5), erc20(35, 0, addr(34), 5)];
+    a.extend(filler());
+    let (skipped, stats) = keyed_on_every_path(&a, &[1], overflow_parent);
+    assert_eq!(skipped, vec![1], "(a): the credit after the reverted read goes to the serial tail");
+    assert_eq!((stats.conflicts, stats.lost_suffix_txs), (1, 1), "(a): {stats:?}");
+    let serial = plain(&a, overflow_parent);
+    assert!(!serial.result.receipts[0].success, "the call reverts");
+
+    let mut b = vec![erc20(34, 0, token_holder(7), 5), erc20(35, 0, addr(34), 0), erc20(36, 0, token_holder(3), 4)];
+    b.extend(filler());
+    let (skipped, stats) = keyed_on_every_path(&b, &[1], overflow_parent);
+    assert!(skipped.is_empty(), "(b): nothing lost: {skipped:?}");
+    assert_eq!((stats.conflicts, stats.lost_suffix_txs, stats.contract_txs_batched), (0, 0, 3), "(b): {stats:?}");
+}
+
+/// A contract not on the allowlist at [`COUNTER`]: `slot0 += 1` whatever the
+/// calldata (`PUSH0 SLOAD PUSH1 1 ADD PUSH0 SSTORE STOP`).
+const COUNTER: u64 = 0xc0c0;
+
+fn counter_parent() -> CacheDB<EmptyDB> {
+    let mut db = contract_parent();
+    let code = evm2::bytecode::Bytecode::new_raw(alloy_primitives::Bytes::from_static(&[0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00]));
+    db.insert_account_info(&addr(COUNTER), AccountInfo { nonce: 1, ..AccountInfo::default().with_code(code) });
+    db
+}
+
+/// A transfer-shaped call to the counter: its keys name the two holders'
+/// slots, never the slot it writes.
+fn counter_call(from: u64, nonce: u64, recipient: Address) -> Recovered<N42TxEnvelope> {
+    let mut input = vec![0xa9, 0x05, 0x9c, 0xbb];
+    input.extend_from_slice(B256::left_padding_from(recipient.as_slice()).as_slice());
+    input.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+    tx(from, nonce, addr(COUNTER), 0, 60_000, alloy_primitives::Bytes::from(input))
+}
+
+/// Test 7: a mispredicted key. (a) The calldata's recipient is not the slot
+/// the call touches (made-up keys): 34 and 35 both pay holder 4, a slot zero
+/// in the parent; 35 loses and the serial tail pays the reset after the
+/// set, as serial does. (b) Code not on the allowlist, keyed anyway: two
+/// counter calls whose keys never name slot 0 both write it; the second
+/// loses. Validation catches both; the blocks equal serial.
+#[test]
+fn a_mispredicted_key_is_caught_by_validation() {
+    let mut a = vec![erc20(34, 0, token_holder(4), 5), erc20(35, 0, token_holder(4), 6)];
+    a.extend(filler());
+    let (skipped, stats) = keyed_on_every_path(&a, &[1], contract_parent);
+    assert_eq!(skipped, vec![1], "(a)");
+    assert_eq!((stats.conflicts, stats.lost_suffix_txs), (1, 1), "(a): {stats:?}");
+
+    let mut b = vec![counter_call(34, 0, token_holder(5)), counter_call(35, 0, token_holder(6)), erc20(36, 0, token_holder(3), 4)];
+    b.extend(filler());
+    let plan = plan_of(&b, &[]);
+    for path in KEYED_PATHS {
+        let what = format!("(b) {path:?}");
+        let built = keyed(&b, Some(&plan), counter_parent, 8, path).unwrap_or_else(|err| panic!("{what}: refused: {err:?}"));
+        assert_eq!(built.skipped, vec![1], "{what}");
+        assert_eq!((built.stats.conflicts, built.stats.lost_suffix_txs), (1, 1), "{what}: {:?}", built.stats);
+        assert_keyed_serial(&what, &b, &built, counter_parent);
+        let counter = built.run.state.state.get(&addr(COUNTER)).expect("the counter changed");
+        assert_eq!(counter.storage.get(&U256::ZERO).map(|s| s.present_value), Some(U256::from(2u64)), "{what}: two increments");
+    }
+}
+
+/// Test 8: a sender's own token slot credited by another group: 34 spends
+/// from its slot, then 35 (keys made up) credits it. 35 loses; the serial
+/// tail credits the slot 34 left.
+#[test]
+fn a_senders_own_slot_credited_by_another_group_is_caught() {
+    let mut txs = vec![erc20(34, 0, token_holder(1), 3), erc20(35, 0, addr(34), 5)];
+    txs.extend(filler());
+    let (skipped, stats) = keyed_on_every_path(&txs, &[1], contract_parent);
+    assert_eq!(skipped, vec![1]);
+    assert_eq!((stats.conflicts, stats.lost_suffix_txs, stats.contract_txs_batched), (1, 1, 1), "{stats:?}");
+}
+
+/// The parent as a second batch of sender 34 reads it: its nonce past its
+/// first call, its ether and its token slot the parent's (the first batch's
+/// debit missing).
+fn stale_contract_parent() -> CacheDB<EmptyDB> {
+    let mut db = contract_parent();
+    db.insert_account_info(&addr(34), AccountInfo { balance: U256::from(FUND), nonce: 1, ..Default::default() });
+    db
+}
+
+/// Test 11: fault 3b with storage modelled -- one sender's two calls in two
+/// batches, the second over a parent without the first's debit: every fold
+/// mode and the graft refuse it (two originals of the sender, or the
+/// sender's slot written by both).
+#[test]
+fn a_stale_contract_sender_across_batches_is_refused_with_storage() {
+    let both = || {
+        let first = try_contract_batch(&[erc20(34, 0, token_holder(0), 5)], contract_parent).expect("modelled");
+        let second = try_contract_batch(&[erc20(34, 1, token_holder(1), 6)], stale_contract_parent).expect("modelled");
+        parts(vec![first, second])
+    };
+    let (results, bundles) = both();
+    assert!(matches!(contract_grafted(bundles, results), Err(Refused::Fold(_))), "the graft refuses");
+    for mode in FoldMode::ALL {
+        for reversed in [false, true] {
+            let (_, mut bundles) = both();
+            if reversed {
+                bundles.reverse();
+            }
+            let refused = contract_fold_refusal(bundles, mode);
+            assert!(
+                matches!(refused, Some(FoldRefused::Originals(a)) if a == addr(34))
+                    || matches!(refused, Some(FoldRefused::DuplicateSlot(a, _)) if a == token()),
+                "{mode:?}, reversed {reversed}: {refused:?}"
+            );
+        }
+    }
+}
+
+/// A block of many groups: the senders' calls in chains, credits to fresh
+/// holders, a mispredicted call that conflicts, and the filler.
+fn determinism_block() -> (Vec<Recovered<N42TxEnvelope>>, Vec<usize>) {
+    let mut txs = Vec::new();
+    for (k, sender) in [34u64, 36, 37, 38, 39].into_iter().enumerate() {
+        for nonce in 0..3 {
+            txs.push(erc20(sender, nonce, token_holder(10 + 3 * k as u64 + nonce), 1 + nonce));
+        }
+    }
+    // 35 credits 36's slot, keys made up: a conflict with 36's chain.
+    txs.push(erc20(35, 0, addr(36), 9));
+    let mispredict = vec![txs.len() - 1];
+    txs.extend(filler());
+    (txs, mispredict)
+}
+
+/// Test 12 and the determinism check: the same block in 8, 32 and 64
+/// batches (and 1 and 3) is byte-identical (its groups under every cap: the
+/// cap, four mean batches, is the one input that depends on the count) -- the executed set, the serial
+/// tail, the counts, the state, reverts and receipts -- on the graft and
+/// the shards, and equals serial.
+#[test]
+fn the_same_block_in_any_number_of_batches_is_byte_identical() {
+    let (txs, mispredict) = determinism_block();
+    let plan = plan_of(&txs, &mispredict);
+    for path in KEYED_PATHS {
+        let mut dumps = Vec::new();
+        for batches in [8, 32, 64, 1, 3] {
+            let what = format!("{path:?} in {batches}");
+            let built = keyed(&txs, Some(&plan), contract_parent, batches, path).unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            assert_keyed_serial(&what, &txs, &built, contract_parent);
+            assert!(built.stats.conflicts > 0 && built.stats.contract_txs_batched > 0, "{what}: {:?}", built.stats);
+            let reverts: Vec<_> = revert_list(&built.run.state)
+                .into_iter()
+                .map(|(address, revert)| {
+                    let mut slots: Vec<_> = revert.storage.iter().map(|(k, v)| (*k, format!("{v:?}"))).collect();
+                    slots.sort_unstable();
+                    (address, format!("{:?} {:?} {}", revert.account, revert.previous_status, revert.wipe_storage), slots)
+                })
+                .collect();
+            let dump = format!(
+                "{:?}",
+                (&built.executed, &built.skipped, built.stats, sorted_state(&built.run.state), reverts, &built.run.receipts, built.run.gas_used)
+            );
+            dumps.push((what, dump));
+        }
+        let (first, dump) = &dumps[0];
+        for (what, other) in &dumps[1..] {
+            assert_eq!(other, dump, "{what} against {first}");
+        }
+    }
+}
+
+/// The guard: lost suffixes over a tenth of the step take every contract
+/// call out of the batches (to the serial tail); the block equals serial.
+#[test]
+fn lost_suffixes_over_a_tenth_trip_the_guard() {
+    let txs = vec![erc20(34, 0, addr(35), 5), erc20(35, 0, token_holder(1), 7), erc20(36, 0, token_holder(2), 1), transfer(10, 0, addr(40), 1)];
+    let plan = plan_of(&txs, &[1]);
+    for path in KEYED_PATHS {
+        let what = format!("{path:?}");
+        let built = keyed(&txs, Some(&plan), contract_parent, 8, path).unwrap_or_else(|err| panic!("{what}: {err:?}"));
+        assert_eq!(built.stats.guard_trips, 1, "{what}: {:?}", built.stats);
+        assert_eq!(built.skipped, vec![0, 1, 2], "{what}");
+        assert_eq!(built.stats.contract_txs_batched, 0, "{what}");
+        assert_keyed_serial(&what, &txs, &built, contract_parent);
+    }
+}
+
+/// A group over the cap keeps its first candidates; the rest go to the
+/// serial tail, and the block equals serial.
+#[test]
+fn a_group_over_the_cap_sends_its_suffix_to_the_serial_tail() {
+    // Sender 34's chain of 12 calls in a block of 14: in 8 batches the cap
+    // is 4 x 2 = 8.
+    let mut txs: Vec<_> = (0..12).map(|n| erc20(34, n, token_holder(20 + n), 1)).collect();
+    txs.push(erc20(36, 0, token_holder(2), 1));
+    txs.push(transfer(10, 0, addr(40), 1));
+    let plan = plan_of(&txs, &[]);
+    let built = keyed(&txs, Some(&plan), contract_parent, 8, None).expect("the batches run");
+    assert_eq!(built.skipped, (8..12).collect::<Vec<_>>());
+    assert_eq!((built.stats.serial_tail_txs, built.stats.contract_txs_batched), (4, 9), "{:?}", built.stats);
+    assert_keyed_serial("cap", &txs, &built, contract_parent);
+}
+
+/// Knob off, byte for byte: a block of transfers only takes the transfer
+/// path whether or not a plan is given (a plan with no call is none), in
+/// any number of batches; the executed set, the merge and the block equal
+/// [`execute_batches_into`]'s.
+#[test]
+fn a_transfer_only_build_is_byte_identical_with_or_without_a_plan() {
+    let txs = block();
+    let empty = plan_of(&txs, &[]);
+    assert!(!empty.any(), "no call in the transfer block");
+    let dump = |b: &Keyed| format!("{:?}", (&b.executed, &b.skipped, b.stats, sorted_state(&b.run.state), revert_list(&b.run.state), &b.run.receipts));
+    for batches in [1, 3, 8] {
+        let without = keyed(&txs, None, parent, batches, None).expect("the transfer path");
+        let with = keyed(&txs, Some(&empty), parent, batches, None).expect("the transfer path");
+        assert_eq!(dump(&with), dump(&without), "{batches} batches");
+        assert_eq!(without.stats, ContractStats::default());
     }
 }

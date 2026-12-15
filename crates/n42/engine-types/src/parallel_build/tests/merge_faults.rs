@@ -752,3 +752,429 @@ fn a_batch_state_refuses_an_erc20_storage_change() {
     let mut state = BatchState::with_capacity(4);
     assert_eq!(state.commit_account(token_changes), Err(crate::batch_state::Unsupported(token())));
 }
+
+// ---------------------------------------------------------------------------
+// Storage in the merge layers (`N42_PARALLEL_CONTRACTS`, perf track, stage 1
+// step 1; `PARALLEL-CONTRACTS-DESIGN.md` section 6, tests 1, 3, 4, 9, 10, 13
+// and 14). The batches here hold ERC-20 transfers committed into batch
+// states that model storage; no scheduler places them yet, so the tests
+// place them by hand. Every path is driven: the graft, and the output
+// shards in every fold mode.
+// ---------------------------------------------------------------------------
+
+/// The ERC-20 senders of the contract block, each holding [`TOKEN_FUND`] of
+/// the token in [`contract_parent`] (funded with ether by [`parent`]).
+const CONTRACT_SENDERS: [u64; 6] = [34, 35, 36, 37, 38, 39];
+
+/// [`token_parent`] with every [`CONTRACT_SENDERS`] holding the token.
+fn contract_parent() -> CacheDB<EmptyDB> {
+    let mut db = token_parent();
+    for sender in CONTRACT_SENDERS {
+        db.insert_account_storage(&token(), &balance_slot(addr(sender)), &U256::from(TOKEN_FUND));
+    }
+    db
+}
+
+/// A token holder that has no balance in the parent (its slot is zero).
+fn token_holder(i: u64) -> Address {
+    addr(0x600 + i)
+}
+
+/// `txs` run as [`run_batch`] runs a batch, into a batch state that models
+/// storage: the batch's refusal, if it makes a change even that does not
+/// model.
+fn try_contract_batch(txs: &[Recovered<N42TxEnvelope>], pre: fn() -> CacheDB<EmptyDB>) -> Result<Batch, crate::batch_state::Unsupported> {
+    let c = config();
+    let mut evm = c.evm_with_env(pre(), env());
+    let mut state = BatchState::with_capacity(16).with_storage(true);
+    let mut results = Vec::with_capacity(txs.len());
+    for t in txs {
+        let tx = t.clone().map(evm2::ethereum::TxEnvelope::from);
+        let out = reth_evm::Evm::transact(&mut evm, &tx).expect("the transaction executes");
+        state.commit(&out.pending_state)?;
+        reth_evm::Evm::commit_state(&mut evm, &out.pending_state);
+        results.push(out.result);
+    }
+    Ok(Batch { results, bundle: state.take_bundle() })
+}
+
+fn contract_batch(txs: &[Recovered<N42TxEnvelope>]) -> Batch {
+    try_contract_batch(txs, contract_parent).expect("a modelled batch")
+}
+
+/// The contract block's batches: the token in five of them, each on slots
+/// of its own -- a sender paying two fresh holders in turn (its nonce chain
+/// and its own slot within one batch), a sender's ERC-20 call and then a
+/// plain transfer, three single calls -- and a batch of a plain transfer.
+fn contract_batches() -> Vec<Vec<Recovered<N42TxEnvelope>>> {
+    vec![
+        vec![erc20(34, 0, token_holder(0), 5), erc20(34, 1, token_holder(1), 6)],
+        vec![erc20(35, 0, token_holder(2), 7), transfer(35, 1, addr(2), 100)],
+        vec![erc20(36, 0, token_holder(3), 8)],
+        vec![transfer(8, 0, addr(9), 1)],
+        vec![erc20(37, 0, token_holder(4), 9)],
+        vec![erc20(38, 0, token_holder(5), 10)],
+    ]
+}
+
+fn flat(batches: &[Vec<Recovered<N42TxEnvelope>>]) -> Vec<Recovered<N42TxEnvelope>> {
+    batches.iter().flatten().cloned().collect()
+}
+
+fn contract_parts(batches: &[Vec<Recovered<N42TxEnvelope>>]) -> (Vec<evm2::TxResult<TypesOf<Config>>>, Vec<BundleState>) {
+    parts(batches.iter().map(|txs| contract_batch(txs)).collect())
+}
+
+/// The output shards of `mode` over `shards` ranges, merging storage.
+fn contract_output(mode: FoldMode, shards: usize) -> OutputShards {
+    let index = !matches!(mode, FoldMode::V4);
+    let live = matches!(mode, FoldMode::Live | FoldMode::LiveDeferred | FoldMode::LiveSplit);
+    let mut output = OutputShards::with_index_live(addr(BENEFICIARY), 16, shards, index, live);
+    output.set_live_defer(false, matches!(mode, FoldMode::LiveDeferred));
+    if matches!(mode, FoldMode::LiveSplit) {
+        output.set_freeze_split(2, true);
+    }
+    output.set_parallel_contracts(true);
+    output
+}
+
+/// A contract block's run on one path: the block's bundle (the graft's, or
+/// the shards' merged one), its receipts and gas, and (shards) the root over
+/// the view.
+struct ContractRun {
+    state: BundleState,
+    receipts: Vec<n42_tx_types::Receipt>,
+    gas_used: u64,
+    view_root: Option<Result<B256, String>>,
+}
+
+/// The graft, merging storage.
+fn contract_grafted(bundles: Vec<BundleState>, results: Vec<evm2::TxResult<TypesOf<Config>>>) -> Result<ContractRun, Refused> {
+    let merged = crate::graft_fold::merge_batches_with(bundles, true).map_err(Refused::Fold)?;
+    let c = config();
+    let w = withdrawals();
+    let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(contract_parent(), env()), ctx(&w));
+    commit_run(&mut ex, typed(results), merged, CacheScope::All)?;
+    let out = ex.finish().map_err(|error| Refused::Commit(error.to_string()))?;
+    Ok(ContractRun { state: out.state, receipts: out.result.receipts, gas_used: out.result.gas_used, view_root: None })
+}
+
+/// The output shards in `mode` over `shards` ranges, merging storage, as
+/// [`sharded`] runs them.
+fn contract_sharded(
+    bundles: Vec<BundleState>,
+    results: Vec<evm2::TxResult<TypesOf<Config>>>,
+    mode: FoldMode,
+    shards: usize,
+) -> Result<ContractRun, Refused> {
+    let beneficiary = addr(BENEFICIARY);
+    let output = contract_output(mode, shards);
+    let mut own = Vec::with_capacity(bundles.len());
+    for mut bundle in bundles {
+        own.push(split_accounts(&mut bundle, &[beneficiary]));
+        output.add(bundle);
+    }
+    let merged = crate::graft_fold::merge_batches_with(own, true).map_err(Refused::Fold)?;
+    let frozen = output.freeze();
+    if let Some(err) = frozen.refused() {
+        return Err(Refused::Fold(err));
+    }
+    let c = config();
+    let w = withdrawals();
+    let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(contract_parent(), env()), ctx(&w));
+    commit_run(&mut ex, typed(results), merged, CacheScope::Only(&[beneficiary]))?;
+    let out = ex.finish().map_err(|error| Refused::Commit(error.to_string()))?;
+    let overlaps = frozen.overlaps(&out.state);
+    let view_root = root_of(&frozen.view(&out.state, &overlaps));
+    let state = frozen.merged(&out.state);
+    Ok(ContractRun { state, receipts: out.result.receipts, gas_used: out.result.gas_used, view_root: Some(view_root) })
+}
+
+/// Every path of a contract block: the graft, then the shards in every mode
+/// over one, four and sixteen ranges.
+fn contract_runs(batches: &[Vec<Recovered<N42TxEnvelope>>]) -> Vec<(String, Result<ContractRun, Refused>)> {
+    let mut runs = Vec::new();
+    let (results, bundles) = contract_parts(batches);
+    runs.push(("graft".to_owned(), contract_grafted(bundles, results)));
+    for shards in [1, 4, 16] {
+        for mode in FoldMode::ALL {
+            let (results, bundles) = contract_parts(batches);
+            runs.push((format!("{mode:?} over {shards}"), contract_sharded(bundles, results, mode, shards)));
+        }
+    }
+    runs
+}
+
+/// A bundle's reverts, every block's, sorted by address.
+fn revert_list(bundle: &BundleState) -> Vec<(Address, reth_trie::bundle_state::AccountRevert)> {
+    let mut list: Vec<_> = bundle.reverts.iter().flatten().cloned().collect();
+    list.sort_by_key(|(address, _)| *address);
+    list
+}
+
+/// `ours` is the serial execution's: state, reverts, receipts, gas and the
+/// QMDB root (over the view too, for the shards) -- and not trivially so:
+/// the token's slots and slot reverts are there.
+fn assert_contract_serial(what: &str, ours: &ContractRun, serial: &Output, slots: usize) {
+    let root = bundle_root(&serial.state).expect("the serial root");
+    assert_eq!(ours.receipts, serial.result.receipts, "{what}: receipts");
+    assert_eq!(ours.gas_used, serial.result.gas_used, "{what}: gas used");
+    assert_eq!(ours.state.state, serial.state.state, "{what}: state");
+    assert_eq!(revert_list(&ours.state), revert_list(&serial.state), "{what}: reverts");
+    assert_eq!(bundle_root(&ours.state), Ok(root), "{what}: the QMDB root over the bundle");
+    if let Some(view_root) = &ours.view_root {
+        assert_eq!(view_root.as_ref(), Ok(&root), "{what}: the QMDB root over the view");
+    }
+    let token_account = ours.state.state.get(&token()).expect("the token changed");
+    assert_eq!(token_account.storage.len(), slots, "{what}: the token's slots");
+    let (_, token_revert) = revert_list(&ours.state).into_iter().find(|(a, _)| *a == token()).expect("the token's revert");
+    assert_eq!(token_revert.storage.len(), slots, "{what}: the token's slot reverts");
+    assert_ne!(Ok(root), bundle_root(&BundleState::default()), "{what}: a root over something");
+}
+
+/// Test 14: `bundle` unwound through its reverts is the parent: every
+/// account it changed is back at the parent's info (or left the bundle),
+/// and every slot it changed at the parent's value.
+fn assert_unwinds_to_parent(what: &str, bundle: &BundleState, pre: fn() -> CacheDB<EmptyDB>) {
+    let parent = pre();
+    let before = bundle.clone();
+    let mut reverted = bundle.clone();
+    // The sizes `revert_latest` takes from, as reth's accumulator counts
+    // them (the merged bundles count a revert as one entry: their sizes are
+    // hints, not what this check is about).
+    reverted.state_size = reverted.state.values().map(BundleAccount::size_hint).sum();
+    reverted.reverts_size = reverted.reverts.iter().flatten().map(|(_, r)| r.size_hint()).sum();
+    assert!(reverted.revert_latest(), "{what}: a revert to apply");
+    let mut slots = 0;
+    for (address, changed) in &before.state {
+        let Some(now) = reverted.state.get(address) else { continue };
+        let want = parent.cache.accounts.get(address).cloned().flatten();
+        let have = now.info.clone();
+        let key = |i: Option<AccountInfo>| i.map(|i| (i.balance, i.nonce, i.code_hash));
+        assert!(
+            key(have.clone()) == key(want.clone()) || (have.is_none() && want.as_ref().is_none_or(|w| w.is_empty())),
+            "{what}: {address} unwound to {have:?}, the parent has {want:?}"
+        );
+        for slot in changed.storage.keys() {
+            let want = parent.cache.storage.get(address).and_then(|s| s.slots.get(slot)).copied().unwrap_or_default();
+            assert_eq!(now.storage_slot(*slot).unwrap_or_default(), want, "{what}: {address} slot {slot:#x}");
+            slots += 1;
+        }
+    }
+    assert!(slots > 0, "{what}: no slot was unwound");
+}
+
+/// Tests 4 and 13 (and 14): the token in five batches on disjoint slots.
+/// Every path unites its slots and slot reverts -- the shard fold used to
+/// keep only the first batch's -- and the block equals the serial
+/// execution's, bundle, reverts, receipts, gas and root, whatever the fold
+/// mode and however many ranges (one fold task or sixteen). Unwound through
+/// its reverts, it is the parent.
+#[test]
+fn the_token_in_many_batches_unites_its_slots_and_equals_serial() {
+    let batches = contract_batches();
+    let serial = plain(&flat(&batches), contract_parent);
+    assert!(serial.result.receipts.iter().all(|r| r.success), "every transaction succeeds");
+    // Six holders credited, five senders debited.
+    let slots = 11;
+    let mut dumps = Vec::new();
+    for (what, run) in contract_runs(&batches) {
+        let run = run.unwrap_or_else(|err| panic!("{what}: refused: {err:?}"));
+        assert_contract_serial(&what, &run, &serial, slots);
+        assert_unwinds_to_parent(&what, &run.state, contract_parent);
+        let reverts: Vec<_> = revert_list(&run.state)
+            .into_iter()
+            .map(|(address, revert)| {
+                let mut slots: Vec<_> = revert.storage.iter().map(|(k, v)| (*k, format!("{v:?}"))).collect();
+                slots.sort_unstable();
+                (address, format!("{:?} {:?} {}", revert.account, revert.previous_status, revert.wipe_storage), slots)
+            })
+            .collect();
+        dumps.push((what, format!("{:?}", (sorted_state(&run.state), reverts))));
+    }
+    let (first, dump) = &dumps[0];
+    for (what, other) in &dumps[1..] {
+        assert_eq!(other, dump, "{what} against {first}: the same dump");
+    }
+}
+
+/// One account of [`sorted_state`]: its address, its info, original and
+/// status printed, and its slots (key, original, present) in key order.
+type SortedAccount = (Address, String, Vec<(U256, U256, U256)>);
+
+/// The state of a bundle in address order, its slots in slot order.
+fn sorted_state(bundle: &BundleState) -> Vec<SortedAccount> {
+    let mut list: Vec<_> = bundle
+        .state
+        .iter()
+        .map(|(address, account)| {
+            let mut slots: Vec<_> =
+                account.storage.iter().map(|(k, v)| (*k, v.previous_or_original_value, v.present_value)).collect();
+            slots.sort_unstable();
+            (*address, format!("{:?} {:?} {:?}", account.info, account.original_info, account.status), slots)
+        })
+        .collect();
+    list.sort_by_key(|(address, _, _)| *address);
+    list
+}
+
+/// `bundles` frozen in the output shards of `mode` merging storage: the
+/// fold's refusal.
+fn contract_fold_refusal(bundles: Vec<BundleState>, mode: FoldMode) -> Option<FoldRefused> {
+    let output = contract_output(mode, 4);
+    for bundle in bundles {
+        output.add(bundle);
+    }
+    output.freeze().refused()
+}
+
+/// Tests 1 and 3: two batches crediting one holder's slot, zero in the
+/// parent (the partition forced apart): every path refuses the slot, in
+/// either order -- the graft's merge and the shard fold in every mode.
+/// Placed in one batch (what a key on the slot would do), the two credits
+/// run in order there, the first paying the slot's set and the second its
+/// reset, and the block equals the serial execution's on every path.
+#[test]
+fn two_batches_writing_one_slot_are_refused_and_one_batch_equals_serial() {
+    let slot = balance_slot(token_holder(9));
+    let apart = || vec![vec![erc20(34, 0, token_holder(9), 5)], vec![erc20(35, 0, token_holder(9), 7)]];
+    for reversed in [false, true] {
+        let ordered = || {
+            let mut batches = apart();
+            if reversed {
+                batches.reverse();
+            }
+            batches
+        };
+        let (results, bundles) = contract_parts(&ordered());
+        assert!(
+            matches!(contract_grafted(bundles, results), Err(Refused::Fold(FoldRefused::DuplicateSlot(a, s))) if a == token() && s == slot),
+            "the graft, reversed {reversed}"
+        );
+        for mode in FoldMode::ALL {
+            let (_, bundles) = contract_parts(&ordered());
+            assert_eq!(
+                contract_fold_refusal(bundles, mode),
+                Some(FoldRefused::DuplicateSlot(token(), slot)),
+                "{mode:?}, reversed {reversed}"
+            );
+        }
+    }
+    let together = vec![vec![erc20(34, 0, token_holder(9), 5), erc20(35, 0, token_holder(9), 7)], vec![erc20(36, 0, token_holder(3), 8)]];
+    let serial = plain(&flat(&together), contract_parent);
+    let gas: Vec<u64> = serial.result.receipts.iter().map(|r| r.cumulative_gas_used).collect();
+    assert!(gas[0] > gas[1] - gas[0], "the first credit sets the slot, the second resets it: {gas:?}");
+    // Two holders credited, three senders debited.
+    for (what, run) in contract_runs(&together) {
+        let run = run.unwrap_or_else(|err| panic!("{what}: refused: {err:?}"));
+        assert_contract_serial(&what, &run, &serial, 5);
+    }
+}
+
+/// Test 9: a creation, a creation with storage and a contract destroyed in
+/// the transaction that created it, in a batch that models storage: the
+/// batch state still refuses each (`Unsupported`), so none reaches the graft
+/// or the shards.
+#[test]
+fn creation_and_destruction_stay_unsupported_with_storage_modelled() {
+    let create = |from: u64, input: &'static [u8]| {
+        let tx = alloy_consensus::TxEip1559 {
+            chain_id: 1,
+            nonce: 0,
+            gas_limit: 100_000,
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 3,
+            to: alloy_primitives::TxKind::Create,
+            input: alloy_primitives::Bytes::from_static(input),
+            ..Default::default()
+        };
+        let signed = alloy_consensus::Signed::new_unchecked(
+            tx,
+            alloy_primitives::Signature::test_signature(),
+            B256::left_padding_from(&(from * 1000 + 999).to_be_bytes()),
+        );
+        Recovered::new_unchecked(N42TxEnvelope::from(reth_ethereum_primitives::TransactionSigned::from(signed)), addr(from))
+    };
+    for (input, what) in [
+        (&[0x60u8, 0x00, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3][..], "a deployment"),
+        (&[0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xf3][..], "a creation that stores"),
+        (&[0x60, 0x00, 0xff][..], "a creation that destroys itself"),
+    ] {
+        let batch = [erc20(34, 0, token_holder(0), 5), create(36, input)];
+        assert!(try_contract_batch(&batch, contract_parent).is_err(), "{what} is modelled");
+    }
+}
+
+/// Test 10: the token's info changed by two batches (its nonce moved in
+/// both: two debits), or loaded by them at different originals: refused by
+/// the graft and by the shard fold in every mode, with storage merged.
+#[test]
+fn the_tokens_info_changed_by_two_batches_is_refused() {
+    let bundles = || {
+        let (_, bundles) = contract_parts(&[vec![erc20(34, 0, token_holder(0), 5)], vec![erc20(35, 0, token_holder(1), 7)]]);
+        bundles
+    };
+    let debited = || {
+        let mut bundles = bundles();
+        for bundle in &mut bundles {
+            let account = bundle.state.get_mut(&token()).expect("the token");
+            if let Some(info) = account.info.as_mut() {
+                info.nonce += 1;
+            }
+        }
+        bundles
+    };
+    let moved = || {
+        let mut bundles = bundles();
+        let account = bundles[1].state.get_mut(&token()).expect("the token");
+        if let Some(original) = account.original_info.as_mut() {
+            original.balance += U256::from(1u64);
+        }
+        bundles
+    };
+    let graft = |bundles| crate::graft_fold::merge_batches_with(bundles, true).map(|_| ()).unwrap_err();
+    assert_eq!(graft(debited()), FoldRefused::TwoDebits(token()));
+    assert_eq!(graft(moved()), FoldRefused::Originals(token()));
+    for mode in FoldMode::ALL {
+        assert_eq!(contract_fold_refusal(debited(), mode), Some(FoldRefused::TwoDebits(token())), "{mode:?}");
+        assert_eq!(contract_fold_refusal(moved(), mode), Some(FoldRefused::Originals(token())), "{mode:?}");
+    }
+}
+
+/// With `N42_PARALLEL_CONTRACTS` off, storage is handled exactly as before
+/// the knob: the batch state refuses an ERC-20 transfer, the graft's merge
+/// refuses a batch bundle with storage (`Storage`), and the shard fold
+/// neither refuses nor unites -- an account several batches wrote keeps the
+/// first batch's slots only, in every mode (what the shards did before; no
+/// batch state that does not model storage can give them any).
+#[test]
+fn with_the_knob_off_storage_is_handled_as_before() {
+    let c = config();
+    let mut evm = c.evm_with_env(contract_parent(), env());
+    let t = erc20(34, 0, token_holder(0), 5).map(evm2::ethereum::TxEnvelope::from);
+    let out = reth_evm::Evm::transact(&mut evm, &t).expect("the ERC-20 transfer executes");
+    let mut state = BatchState::with_capacity(4).with_storage(false);
+    assert_eq!(state.commit(&out.pending_state), Err(crate::batch_state::Unsupported(token())));
+
+    let (_, bundles) = contract_parts(&contract_batches());
+    assert_eq!(crate::graft_fold::merge_batches_with(bundles, false).map(|_| ()).unwrap_err(), FoldRefused::Storage(token()));
+
+    for mode in FoldMode::ALL {
+        let (_, bundles) = contract_parts(&contract_batches());
+        let mut output = contract_output(mode, 4);
+        output.set_parallel_contracts(false);
+        // Which batch is first for the token depends on the mode (a
+        // deferred shard enters later); one batch's slots are kept.
+        let per_batch: Vec<usize> =
+            bundles.iter().filter_map(|b| b.state.get(&token())).map(|account| account.storage.len()).collect();
+        let united: usize = per_batch.iter().sum();
+        for bundle in bundles {
+            output.add(bundle);
+        }
+        let frozen = output.freeze();
+        assert_eq!(frozen.refused(), None, "{mode:?}: no refusal, as before");
+        let merged = frozen.merged(&BundleState::default());
+        let kept = merged.state[&token()].storage.len();
+        assert!(per_batch.contains(&kept) && kept < united, "{mode:?}: one batch's slots kept, as before: {kept} of {per_batch:?}");
+    }
+}

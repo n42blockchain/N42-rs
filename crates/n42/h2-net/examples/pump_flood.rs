@@ -48,6 +48,8 @@ pump_flood -- TEST ONLY consensus-message flood for a devnet
   --kinds <list>        timeout,vote (default both)
   --view-span <n>       views head..head+n receive messages (default 3)
   --sigs <n>            pre-made signatures (default 1024)
+  --node-key <path>     libp2p secp256k1 identity (hex file), e.g. a stopped member's node.key: the
+                        flood then arrives over a MEMBER connection (the Byzantine-member case)
 ";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -70,6 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut kinds = vec!["timeout".to_string(), "vote".to_string()];
     let mut view_span: u64 = 3;
     let mut n_sigs: usize = 1024;
+    let mut node_key: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -85,6 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--kinds" => kinds = value()?.split(',').map(str::to_string).collect(),
             "--view-span" => view_span = value()?.parse()?,
             "--sigs" => n_sigs = value()?.parse()?,
+            "--node-key" => node_key = Some(value()?),
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 return Ok(());
@@ -146,7 +150,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     runtime.block_on(async move {
-        let mut transport = H2V4Transport::new(config)?;
+        let mut transport = match &node_key {
+            Some(path) => {
+                let mut bytes = hex::decode(std::fs::read_to_string(path)?.trim().trim_start_matches("0x"))?;
+                let secret = libp2p::identity::secp256k1::SecretKey::try_from_bytes(&mut bytes)?;
+                H2V4Transport::with_keypair(config, libp2p::identity::secp256k1::Keypair::from(secret).into())?
+            }
+            None => H2V4Transport::new(config)?,
+        };
         println!("flood: peer id {}", transport.local_peer_id());
         let t0 = Instant::now();
         let mut connected_at: Option<Instant> = None;

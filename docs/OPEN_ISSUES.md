@@ -337,7 +337,18 @@ Fix (owner rs, main; design note to the coordinator first): verify before forwar
 in-flight bounds with disconnect, an outbound queue that never drops own proposals / votes for relayed traffic,
 and refusing consensus gossip from non-members when the genesis carries the member list. P2P-OPEN rows 2 / 2a / 7.
 
-## A lagging follower can refuse a committed block: carried execution fields of an out-of-order execution (rs; recorded 2026-12-16; BENCH-ONLY: N42_FOLLOWER_DIRECT_IMPORT=1)
+## A lagging follower can refuse a committed frame block: its layout was evicted (rs; recorded 2026-12-16; BENCH-ONLY: N42_FRAME_BLOCKS)
+
+Cause found (2026-12-16, traced bench run, branch perf/carried-fields-fix): the refused header differs from the canonical
+one in transactionsRoot only; the carried execution fields were canonical. A member more than 64 blocks behind converts a
+frame block whose frame-layout claim is no longer in memory (frame_blocks.rs:708, LAYOUTS_KEPT = 64 newest), falls back
+to an MPT transactions root, and no header variant matches; a restart empties the table, hence the post-restart refusal.
+The executed_fields / exec-on-parent-output explanation below was the first hypothesis and is superseded. Frame blocks
+are refused on Profile 1 (N42_FRAME_BLOCKS), so chain 94 is not exposed; main's
+profile_1_refuses_the_follower_direct_import_knobs guards the follower knobs (it covers three knobs; the race path itself
+needs N42_FOLLOWER_DIRECT_IMPORT, default off -- N42_FOLLOWER_EXEC_ON_PARENT_OUTPUT defaults on and only cannot be set).
+Fix (perf queue): keep a layout until its block is canonical or below finalized, under a hard cap, and re-request a
+missing layout instead of rooting a frame block by MPT.
 
 Seen once (perf leg SP7A, 7 rs members each with its own EL, deferred execution depth 2, perf knobs; perf/rs/BISECT.md):
 no chain split -- canonical hashes agree on all seven ELs at every height -- but one lagging member's EL refused

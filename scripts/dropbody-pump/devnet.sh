@@ -11,6 +11,9 @@
 #   DB_ROOT   run directory (required); member i: $DB_ROOT/m<i>/{el,consensus,bls.key,node.key,peer-id}
 #   DB_BIN    flat binary directory with n42, h2_validator, h2_keygen (required)
 #   DB_CPUS   taskset list (default 0-98,100-226,228-255: cores 99/227 are faulty on this host)
+#   DB_VARIANT=offloop  NOT profile 1: the native devnet genesis (n42_devnet.json, chain 1143, keys from
+#             h2_keygen --seed n42-devnet-validator) with period 8 s / baseTimeout 12 s, and every validator
+#             with N42_GOSSIP_OFF_LOOP=1 (the inbound pump of h2-net/src/pump.rs; profile 1 refuses it)
 #   Ports: libp2p 36100+i, EL HTTP 36200+i, authrpc 36300+i, EL p2p 36400+i, proxy 36600 + 10*i + j.
 # Processes are started with setsid and stopped by their own process group (pid files); nothing
 # else is touched.
@@ -18,6 +21,8 @@ set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 R=${DB_ROOT:?DB_ROOT}; B=${DB_BIN:?DB_BIN}; CPUS=${DB_CPUS:-0-98,100-226,228-255}
 BASE_GENESIS=$REPO/crates/n42/qmdb-reth/testdata/profile1/gov5/V1/genesis_8s.json
+VARIANT=${DB_VARIANT:-p1}; VENV=()
+[ $VARIANT = offloop ] && { BASE_GENESIS=$REPO/crates/chainspec/res/genesis/n42_devnet.json; VENV=(N42_GOSSIP_OFF_LOOP=1); }
 N=4; G=$R/genesis.json; NF=$REPO/scripts/netfault/netfault.py
 p2p() { echo $((36100 + $1)); }; http() { echo $((36200 + $1)); }; auth() { echo $((36300 + $1)); }; elp() { echo $((36400 + $1)); }
 proxy() { echo $((36600 + 10 * $1 + $2)); }
@@ -33,14 +38,23 @@ cmd_init() {
   python3 -I - "$BASE_GENESIS" "$G" <<'PY' || exit 1
 import json, sys, time
 g = json.load(open(sys.argv[1]))
-g["config"]["hotstuff"]["baseTimeoutMs"] = 12000
+h = g["config"]["hotstuff"]
+if "baseTimeoutMs" in h:
+    h["baseTimeoutMs"] = 12000
+else:  # the native devnet's field names
+    h["baseTimeout"] = 12000
+    h["period"] = 8
 g["timestamp"] = hex(int(time.time()) // 8 * 8)
 json.dump(g, open(sys.argv[2], "w"), indent=2)
 PY
   openssl rand -hex 32 > $R/jwt.hex
   for i in $(seq 0 $((N - 1))); do
     m=$R/m$i; mkdir -p $m; chmod 700 $m
-    (umask 077; secret_of $i | tr -d '\n' > $m/bls.key
+    if [ $VARIANT = offloop ]; then
+      [ -d $R/keys ] || $B/h2_keygen --count 4 --seed n42-devnet-validator --out-dir $R/keys > /dev/null
+      (umask 077; tr -d '\n' < $R/keys/validator-$i.key > $m/bls.key)
+    fi
+    (umask 077; [ $VARIANT = offloop ] || secret_of $i | tr -d '\n' > $m/bls.key
      python3 -I -c "import hashlib,sys;print(hashlib.sha256(f'dropbody-node-key-{sys.argv[1]}'.encode()).hexdigest(),end='')" $i > $m/node.key)
     $B/h2_keygen --libp2p-peer-id "$(cat $m/node.key)" > $m/peer-id || exit 1
     taskset -c $CPUS $B/n42 init --datadir $m/el --chain $G > $m/init.log 2>&1 || { echo "init $i failed" >&2; exit 1; }
@@ -80,12 +94,12 @@ start_v() {
   local i=$1 m=$R/m$1 peers=() j
   for j in $(seq 0 $((N - 1))); do [ $j = $i ] || peers+=(--peer /ip4/127.0.0.1/tcp/$(proxy $i $j)/p2p/$(cat $R/m$j/peer-id)); done
   local fl=(); [ -s $m/consensus/vote-log.bin ] || fl=(--consensus.vote-floor 0)
-  env -i PATH=/usr/bin:/bin HOME=$HOME RUST_LOG=info,n42=debug N42_H2_IDENTIFY_PRIVATE=1 setsid taskset -c $CPUS \
+  env -i PATH=/usr/bin:/bin HOME=$HOME RUST_LOG=info,n42=debug N42_H2_IDENTIFY_PRIVATE=1 "${VENV[@]}" setsid taskset -c $CPUS \
     $B/h2_validator --datadir $m/consensus --chain $G --index $i --bls-key-file $m/bls.key --node-key $m/node.key \
     --el http://127.0.0.1:$(auth $i) --el-rpc http://127.0.0.1:$(http $i) --jwt $R/jwt.hex \
     --listen /ip4/127.0.0.1/tcp/$(p2p $i) --propose "${peers[@]}" "${fl[@]}" >> $m/v.log 2>&1 < /dev/null &
   echo $! > $m/v.pid
-  log "m$i validator started pid $(cat $m/v.pid) ${fl[*]}"
+  log "m$i validator started pid $(cat $m/v.pid) ${fl[*]} ${VENV[*]}"
 }
 
 stop_pidfile() {  # SIGTERM the process group of the pid in $1, wait up to 60 s, then SIGKILL

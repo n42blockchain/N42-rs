@@ -28,7 +28,7 @@ use reth_evm::{
     BlockExecutorFactory, EvmEnv as _,
 };
 use reth_evm_ethereum::{EthBlockAssembler, EthBlockExecutionCtx};
-use reth_primitives_traits::{logs_bloom, Receipt, SignedTransaction};
+use reth_primitives_traits::{Receipt, SignedTransaction};
 use std::sync::{Arc, Mutex};
 
 /// The QMDB root, computed while the transactions trie is.
@@ -474,7 +474,11 @@ where
                 },
                 || {
                     let at = std::time::Instant::now();
-                    let bloom = logs_bloom(receipts.iter().flat_map(|r| r.logs()));
+                    // Chunked on the pool: on a 70k-receipt contract block
+                    // the serial bloom was the join's longest leg (64 ms).
+                    // The payload builder reads it back from the header
+                    // instead of computing it again.
+                    let bloom = crate::receipt_roots::parallel_logs_bloom(receipts);
                     bloom_ms.store(at.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                     // Replaced by gov5's keccak-of-receipts in the payload builder;
                     // a placeholder here is never seen by anyone.
@@ -531,6 +535,17 @@ mod tests {
     /// says `config`, through the EVM configuration's assembler path with
     /// `root` named in the attributes.
     fn assemble_with(config: &str, root: Option<B256>) -> Result<N42Header, BlockExecutionError> {
+        assemble_receipts(config, root, Vec::new(), false)
+    }
+
+    /// [`assemble_with`] for a block whose execution produced `receipts`,
+    /// on a chain whose profile is gov5's (`hotstuff`) or not.
+    fn assemble_receipts(
+        config: &str,
+        root: Option<B256>,
+        receipts: Vec<reth_ethereum_primitives::Receipt>,
+        hotstuff: bool,
+    ) -> Result<N42Header, BlockExecutionError> {
         type Factory = <reth_evm_ethereum::EthEvmConfig as reth_evm::ConfigureEvm>::BlockExecutorFactory;
         let genesis: alloy_genesis::Genesis =
             serde_json::from_str(&format!(r#"{{"config":{{"chainId":1143{config}}},"alloc":{{}}}}"#)).expect("genesis");
@@ -548,16 +563,47 @@ mod tests {
             tx_count_hint: None,
             slot_number: None,
         };
-        let output = reth_execution_types::BlockExecutionResult::<reth_ethereum_primitives::Receipt>::default();
+        let output =
+            reth_execution_types::BlockExecutionResult::<reth_ethereum_primitives::Receipt> { receipts, ..Default::default() };
         let bundle = reth_evm::BundleState::default();
         let provider = reth_storage_api::noop::NoopProvider::default();
         let input = BlockAssemblerInput::<Factory, N42Header>::new(
             evm_env, ctx, &parent, Vec::new(), &output, &bundle, &provider, B256::ZERO, None,
         );
-        N42BlockAssembler::new(EthBlockAssembler::new(spec), false)
+        N42BlockAssembler::new(EthBlockAssembler::new(spec), hotstuff)
             .with_mobile_registry_root(root)
             .assemble_block(input)
             .map(|block| block.header)
+    }
+
+    /// The header's bloom is the serial bloom of the receipts, and the
+    /// builder's own fields (gov5's root plus that header bloom) are what
+    /// `gov5_receipt_root_bloom` computed serially before: for a block with
+    /// tens of thousands of logs, one just past a chunk, and an empty one.
+    /// Off the gov5 profile the receipts root is still alloy's trie root.
+    #[test]
+    fn header_bloom_and_receipts_root_equal_the_serial_path() {
+        use crate::receipt_roots::tests::{receipts_with_logs, serial_bloom, serial_root};
+        for n in [0usize, 1, 1_025, 30_000] {
+            let receipts = receipts_with_logs::<alloy_consensus::TxType>(n);
+            for hotstuff in [true, false] {
+                let header = assemble_receipts("", None, receipts.clone(), hotstuff).expect("builds");
+                assert_eq!(header.logs_bloom, serial_bloom(&receipts), "bloom, {n} receipts, hotstuff {hotstuff}");
+                if hotstuff {
+                    let own = crate::receipt_roots::gov5_root_with_assembled_bloom(&receipts, header.logs_bloom);
+                    assert_eq!(own, (serial_root(&receipts), serial_bloom(&receipts)), "{n} receipts");
+                } else {
+                    let want = calculate_receipt_root(&receipts.iter().map(|r| r.with_bloom_ref()).collect::<Vec<_>>());
+                    assert_eq!(header.receipts_root, want, "trie root, {n} receipts");
+                }
+            }
+        }
+        let n42_receipts = receipts_with_logs::<n42_tx_types::N42TxType>(30_000);
+        assert_eq!(
+            crate::hotstuff_consensus::gov5_receipt_root_bloom(&n42_receipts),
+            (serial_root(&n42_receipts), serial_bloom(&n42_receipts))
+        );
+        assert_eq!(crate::hotstuff_consensus::gov5_receipt_root_bloom(&[]), (alloy_primitives::keccak256([]), alloy_primitives::Bloom::ZERO));
     }
 
     /// gov5 `worker.go`: under MobileAnchor + Glamsterdam the leader stamps

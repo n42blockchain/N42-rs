@@ -5153,8 +5153,10 @@ where
         Some(prepared) => prepared.root,
         None => block.header().state_root,
     };
+    // The bloom is the assembler's, over these same receipts
+    // (`receipt_roots::gov5_root_with_assembled_bloom`); only gov5's root is computed here.
     let (own_receipts_root, own_logs_bloom) = if hotstuff {
-        crate::hotstuff_consensus::gov5_receipt_root_bloom(&execution_output.result.receipts)
+        crate::receipt_roots::gov5_root_with_assembled_bloom(&execution_output.result.receipts, block.header().logs_bloom)
     } else {
         (block.header().receipts_root, block.header().logs_bloom)
     };

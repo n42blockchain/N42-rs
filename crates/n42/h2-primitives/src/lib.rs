@@ -1,5 +1,6 @@
 pub mod bls;
 pub mod consensus;
+pub mod log_gate;
 
 pub use bls::{BlsPublicKey, BlsSecretKey, BlsSignature};
 pub use consensus::{

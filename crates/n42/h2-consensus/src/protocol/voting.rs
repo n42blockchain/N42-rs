@@ -202,7 +202,7 @@ impl ConsensusEngine {
             return Ok(false);
         }
         if !second_verified && !second.verify(profile, &pk) {
-            tracing::debug!(target: "n42::cl::voting", view, validator, kind = kind.label(),
+            n42_h2_primitives::refusal_debug!(target: "n42::cl::voting", view, validator, kind = kind.label(),
                 "late conflicting message does not verify; ignored");
             return Ok(false);
         }

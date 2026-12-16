@@ -1106,7 +1106,7 @@ impl ConsensusEngine {
                     .signing_profile
                     .verify_single(pk, &sig_msg, &proposal.signature)
                 {
-                    tracing::debug!(target: "n42::consensus", view = proposal.view, proposer = proposal.proposer, "proposal signature verification failed");
+                    n42_h2_primitives::refusal_debug!(target: "n42::consensus", view = proposal.view, proposer = proposal.proposer, "proposal signature verification failed");
                     return None;
                 }
                 Some(proposal.proposer)
@@ -1123,7 +1123,7 @@ impl ConsensusEngine {
                     .signing_profile
                     .verify_single(pk, &sig_msg, &vote.signature)
                 {
-                    tracing::debug!(target: "n42::consensus", view = vote.view, voter = vote.voter, "vote signature verification failed");
+                    n42_h2_primitives::refusal_debug!(target: "n42::consensus", view = vote.view, voter = vote.voter, "vote signature verification failed");
                     return None;
                 }
                 Some(vote.voter)
@@ -1147,7 +1147,7 @@ impl ConsensusEngine {
                     .signing_profile
                     .verify_single(pk, &sig_msg, &commit_vote.signature)
                 {
-                    tracing::debug!(target: "n42::consensus", view = commit_vote.view, voter = commit_vote.voter, "commit_vote signature verification failed");
+                    n42_h2_primitives::refusal_debug!(target: "n42::consensus", view = commit_vote.view, voter = commit_vote.voter, "commit_vote signature verification failed");
                     return None;
                 }
                 Some(commit_vote.voter)
@@ -1162,7 +1162,7 @@ impl ConsensusEngine {
                     .signing_profile
                     .verify_single(pk, &sig_msg, &timeout.signature)
                 {
-                    tracing::debug!(target: "n42::consensus", view = timeout.view, sender = timeout.sender, "timeout signature verification failed");
+                    n42_h2_primitives::refusal_debug!(target: "n42::consensus", view = timeout.view, sender = timeout.sender, "timeout signature verification failed");
                     return None;
                 }
                 Some(timeout.sender)
@@ -1177,7 +1177,7 @@ impl ConsensusEngine {
                     .signing_profile
                     .verify_single(pk, &sig_msg, &new_view.signature)
                 {
-                    tracing::debug!(target: "n42::consensus", view = new_view.view, leader = new_view.leader, "new_view signature verification failed");
+                    n42_h2_primitives::refusal_debug!(target: "n42::consensus", view = new_view.view, leader = new_view.leader, "new_view signature verification failed");
                     return None;
                 }
                 Some(new_view.leader)
@@ -2271,7 +2271,7 @@ impl ConsensusEngine {
             && self.epoch_manager.known_validator_set_for_view(view).is_some()
             && self.authenticated_signer(&msg) != sender
         {
-            tracing::debug!(target: "n42::cl::engine",
+            n42_h2_primitives::refusal_debug!(target: "n42::cl::engine",
                 msg_view = view,
                 ?sender,
                 "dropping future-view message: signature does not verify"

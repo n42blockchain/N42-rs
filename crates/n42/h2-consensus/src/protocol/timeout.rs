@@ -409,7 +409,7 @@ impl ConsensusEngine {
             return false;
         }
         if let Err(err) = self.verify_qc_any_domain_or_known(qc) {
-            tracing::debug!(target: "n42::cl::timeout", qc_view = qc.view, %err, "a carried QC does not verify; not adopted");
+            n42_h2_primitives::refusal_debug!(target: "n42::cl::timeout", qc_view = qc.view, %err, "a carried QC does not verify; not adopted");
             return false;
         }
         self.note_certificate_signers(qc.view, &qc.signers);
@@ -1041,7 +1041,7 @@ impl ConsensusEngine {
             return Ok(CertAdoption::UnknownSet);
         };
         if let Err(err) = super::quorum::verify_tc_with_profile(tc, tc_set, self.signing_profile) {
-            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC does not verify; ignored");
+            n42_h2_primitives::refusal_debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC does not verify; ignored");
             return Ok(CertAdoption::Forged(format!("TC: {err}")));
         }
         // A HighQC of a view whose set this node does not know cannot be
@@ -1052,7 +1052,7 @@ impl ConsensusEngine {
             return Ok(CertAdoption::UnknownSet);
         }
         if let Err(err) = self.verify_embedded_qc_with(&tc.high_qc, changes_hash) {
-            tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC's high QC does not verify; ignored");
+            n42_h2_primitives::refusal_debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC's high QC does not verify; ignored");
             return Ok(CertAdoption::Forged(format!("TC high QC: {err}")));
         }
         tracing::info!(target: "n42::cl::timeout", current_view, target_view, source, "TC ahead of this node: catching up to the fleet");

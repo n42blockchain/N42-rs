@@ -288,7 +288,7 @@ impl ConsensusEngine {
             let good = self.verify_group(view, &message, &signers);
             for (vote, ok) in votes.into_iter().zip(good) {
                 if !ok {
-                    tracing::debug!(target: "n42::cl::voting", view, voter = vote.voter,
+                    n42_h2_primitives::refusal_debug!(target: "n42::cl::voting", view, voter = vote.voter,
                         "vote signature verification failed (batch)");
                     continue;
                 }
@@ -333,7 +333,7 @@ impl ConsensusEngine {
             let good = self.verify_group(view, &message, &signers);
             for (cv, ok) in votes.into_iter().zip(good) {
                 if !ok {
-                    tracing::debug!(target: "n42::cl::voting", view, voter = cv.voter,
+                    n42_h2_primitives::refusal_debug!(target: "n42::cl::voting", view, voter = cv.voter,
                         "commit vote signature verification failed (batch)");
                     continue;
                 }

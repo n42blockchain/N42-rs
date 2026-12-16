@@ -351,5 +351,11 @@ kept no datadirs). Effect is liveness of that member only: it refuses, it never 
 Paths (follower_import.rs exec-on-parent-output, payload_serve.rs direct import, executed_fields) are byte-identical
 on main and the pin c603986c0. Profile 1 headers carry deferred execution fields (depth from
 config.hotstuff.deferredExecutionDepth, mandatory on Profile 1), so the reconstruction path is live on chain 94.
+Exposure on chain 94: the path is live (Profile 1 depth is the constant PROFILE1_DEFERRED_EXECUTION_DEPTH = 1, every header
+carries its parent's execution); never seen in any rehearsal (0 hits over every rs EL log of N7, mx7702b, mxrp, mxcp1 and the
+devnet rounds). It needs a member whose parent is not inserted within the direct import's parent wait (PARENT_WAIT = 3 s,
+bin/n42/src/follower_import.rs:685) while the child's execution on the parent's output runs first. No operator mitigation
+on the pin: Profile 1's environment allowlist holds only N42_SYNC_ANCHOR=enforce and N42_SETTLEMENT_TAGS=split, so
+N42_FOLLOWER_EXEC_ON_PARENT_OUTPUT=0 refuses the start.
 Next: deterministic repro (test/carried-fields-race, N42_FIELDS_TRACE) on main and the pin, including whether the member
 recovers alone or needs a restart and whether a restart clears executed_fields; then the fix on main.

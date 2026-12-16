@@ -292,3 +292,34 @@ None of these blocks feature work. Each is main work that runs beside it.
   follow-ups; P2P-OPEN row 3).
 - **AM50 / 1b / 1c on native** with n42-52's five design inputs (AM50 section above); **AM48 steps 4-5**; **V14-1**
   next steps (Q4 QC domain tag, Q5 view-report rebase).
+
+## Committed block without a body: no standing re-fetch (rs; recorded 2026-12-16, cross-client check of an n42-26 finding)
+
+Source: n42-26 lost a block body when a bounded inbound queue overflowed under an empty-block storm; consensus kept
+committing by Decide while its execution-layer head stayed stuck until restart. Reading of rs main (cc2b5d4fe) and
+the chain-94 pin c603986c0 (same behaviour on both; code reading only, not tested):
+
+1. **No drop on the inbound gossip path; back-pressure instead.** Every gossip event (bodies and consensus messages)
+   goes through one bounded channel, `INBOUND_CAPACITY` 4096, filled with `send().await` (`h2-net/src/pump.rs`:50,
+   :261 main / :257 pin); while it waits the swarm is not polled. The TCP body channel's inbound sink (8) also blocks;
+   only its outbound per-peer queue (4) drops. The body store is bounded and evicts the oldest body.
+2. **A committed block whose body is not held can stay unexecuted until something new is heard.** On commit,
+   `handle_output` keeps the commit (`commit_when_imported`) and imports the lowest unimported ancestor whose body is
+   here; it does not fetch (`h2-node/src/service.rs` ~4867-4894 main). Fetch-by-hash (`block_by_hash`, all peers,
+   at most once per 750 ms per hash; a failed reply is only logged, no retry) is triggered by a driver
+   `PayloadMissing`, a body past its grace (asked once, the entry is removed first), a held child with a missing
+   parent, or the current view's proposal. Range sync (`consider_catch_up`) pulls only when the (f+1)-th highest
+   peer height is above the EL head; peer heights come from the connect-time status and from headers heard, and
+   the commit feeds the pull's anchor only when the block's number is already known. So with no new header and no
+   reconnect, nothing re-triggers a fetch; in a live chain the next gossiped block re-triggers a pull and a parent
+   fetch. Fix (owner rs, main): a periodic re-fetch while committed height > EL head (by hash for a known commit,
+   by range otherwise), with backoff, plus a test that drops one committed body and expects the EL head to catch up
+   without a new block.
+3. **One peer can stall the shared inbound pump.** Before the 4096 queue only decode, field/index and view-staleness
+   checks run (stale messages are still queued); signatures are checked in the engine; no per-peer gossip limit and
+   no peer scoring (P2P-OPEN rows 2 / 2a / 7). A single peer sending distinct message ids can fill the queue; under
+   back-pressure that stalls the pump for everyone rather than dropping. Covered by P2P-OPEN (gate before the network
+   is opened).
+
+Operator line (n7 runbook, rs): a member whose EL head stays below the committed height for more than 60 s while
+the chain commits is restarted under the restart rules in force (R5, R6).

@@ -2146,22 +2146,22 @@ async fn members_are_the_configured_peer_ids_and_a_hello_admits_nobody() {
     let listed = some_peer();
     let addr: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/9/p2p/{listed}").parse().expect("addr");
     let mut rig = node_in(&keys, &set, 0, Some(addr)).await;
-    assert!(rig.svc.transport.member_gate_active());
-    assert_eq!(rig.svc.transport.is_member(&listed), Some(true), "a static peer id is a member, no hello needed");
+    assert!(rig.svc.transport.membership_configured());
+    assert!(rig.svc.transport.is_member(&listed), "a static peer id is a member, no hello needed");
     let stranger = some_peer();
-    assert_eq!(rig.svc.transport.is_member(&stranger), Some(false));
+    assert!(!rig.svc.transport.is_member(&stranger));
     let signature = keys[1].sign(&n42_h2_net::vote_hello_message(ID.genesis_hash, &stranger)).to_bytes();
     rig.svc.handle_transport_event(TransportEvent::VoteHello { peer: stranger, index: 1, signature }).expect("handled");
-    assert_eq!(rig.svc.transport.is_member(&stranger), Some(false), "a hello is phase 2: it admits nobody here");
+    assert!(!rig.svc.transport.is_member(&stranger), "a hello is phase 2: it admits nobody here");
 }
 
-/// Without a configured member the gate is off (an open devnet keeps its
-/// gossip as before).
+/// Without a configured member nobody can be told from a member, so nobody
+/// is cut (an open devnet).
 #[tokio::test]
-async fn without_a_configured_member_the_gate_is_off() {
+async fn without_a_configured_member_nobody_is_cut() {
     let (keys, set) = keys(4);
     let rig = node_in(&keys, &set, 0, None).await;
-    assert!(!rig.svc.transport.member_gate_active());
+    assert!(!rig.svc.transport.membership_configured());
 }
 
 /// A validator set whose genesis names peer ids makes them members.
@@ -2180,20 +2180,196 @@ async fn peer_ids_the_genesis_set_names_are_members() {
         .collect();
     let set = ValidatorSet::new(&infos, 1);
     let rig = node_in(&keys, &set, 0, None).await;
-    assert!(rig.svc.transport.member_gate_active());
-    assert_eq!(rig.svc.transport.is_member(&named), Some(true));
-    assert_eq!(rig.svc.transport.is_member(&some_peer()), Some(false));
+    assert!(rig.svc.transport.membership_configured());
+    assert!(rig.svc.transport.is_member(&named));
+    assert!(!rig.svc.transport.is_member(&some_peer()));
 }
 
 /// A profile-1 member with no member peer id starts (it is not refused): the
-/// gate is off, the start-up logs its one error line and the member-list
-/// gauge reads 0.
+/// start-up logs its one error line and the member-list gauge reads 0.
 #[tokio::test]
-async fn a_profile1_member_without_member_ids_starts_with_the_gate_off() {
+async fn a_profile1_member_without_member_ids_starts() {
     set_profile1(true);
     let rig = node(4, 0, None).await;
     set_profile1(false);
     assert!(rig.svc.transport.speaks_consensus_msg());
     assert_eq!(rig.svc.transport.configured_member_count(), 0);
-    assert!(!rig.svc.transport.member_gate_active());
+    assert!(!rig.svc.transport.membership_configured());
+}
+
+// ---------------------------------------------------------------------------
+// Verify before forward (phase 1)
+// ---------------------------------------------------------------------------
+
+/// A gossiped vote from `source` as the transport hands it up: unreported,
+/// signed by `signer` (a forgery when that is not the voter's key).
+fn unvalidated_vote(svc: &H2Service<MockExecutionLayer>, keys: &[BlsSecretKey], voter: u32, signer: usize, nonce: u64, source: PeerId) -> TransportEvent {
+    let profile = svc.engine.signing_profile();
+    let view = svc.engine.current_view();
+    let block_hash = B256::left_padding_from(&nonce.to_be_bytes());
+    let vote = n42_h2_primitives::consensus::ConsensusMessage::Vote(n42_h2_primitives::consensus::Vote {
+        view,
+        block_hash,
+        voter,
+        signature: profile.sign(&keys[signer], &profile.vote_message(view, block_hash)),
+    });
+    let envelope = wire_bridge::to_wire(&vote, svc.identity, B256::ZERO).expect("wire");
+    TransportEvent::Unvalidated {
+        message_id: n42_h2_net::MessageId::new(&nonce.to_be_bytes()),
+        source,
+        event: Box::new(TransportEvent::Envelope { from: None, envelope: Box::new(envelope) }),
+        reported: false,
+    }
+}
+
+/// Waits for every pool answer in flight and applies it.
+async fn settle_gossip_verify(svc: &mut H2Service<MockExecutionLayer>) {
+    for _ in 0..2_000 {
+        svc.drain_gossip_verify().expect("drained");
+        if svc.gossip_verify.pending() == 0 || (svc.gossip_verify.in_flight() == 0 && svc.gossip_verify.queued_checks() == 0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("the verify pool did not settle: {:?}", svc.gossip_verify.stats());
+}
+
+/// A non-member flooding forged votes at 5,000 a second (here: as fast as
+/// the loop takes them) is cut within the bound of the design note: at most
+/// 32 failures + 64 pending = 96 pairings; nothing of it reaches the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_member_flooding_forgeries_is_cut_within_96_verifies() {
+    let (keys, set) = keys(4);
+    let listed = some_peer();
+    let addr: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/9/p2p/{listed}").parse().expect("addr");
+    let mut rig = node_in(&keys, &set, 0, Some(addr)).await;
+    let svc = &mut rig.svc;
+    let flooder = some_peer();
+    let mut nonce = 0;
+    // 5,000 messages in 1 s: 50 every 10 ms.
+    for _ in 0..100 {
+        for _ in 0..50 {
+            nonce += 1;
+            // Voter 1's slot, signed with key 2: a forgery.
+            let event = unvalidated_vote(svc, &keys, 1, 2, nonce, flooder);
+            svc.handle_transport_event(event).expect("handled");
+        }
+        svc.drain_gossip_verify().expect("drained");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    settle_gossip_verify(svc).await;
+    let stats = svc.gossip_verify.stats();
+    assert_eq!(stats.cut, 1, "the flooder was cut: {stats:?}");
+    assert_eq!(stats.valid, 0, "nothing of it was accepted: {stats:?}");
+    assert!(stats.verified <= 96, "at most 32 + 64 pairings before the cut: {stats:?}");
+    assert_eq!(svc.transport.guard_stats().map(|g| g.cut), Some(1));
+    assert_eq!(svc.gossip_verify.pending_of(&flooder), 0, "its pending dropped at the cut");
+}
+
+/// A member relaying forgeries (a gov5 / n42-26 member relays what it cannot
+/// verify) is never cut; none is accepted (so none forwarded); its own 64
+/// slots saturate (capacity drops, counted apart), and a genuine vote another
+/// member relays meanwhile is still accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_relaying_forgeries_is_never_cut_and_an_honest_vote_still_gets_through() {
+    let (keys, set) = keys(4);
+    let relay = some_peer();
+    let honest = some_peer();
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    rig.svc.transport.add_configured_members(vec![relay, honest]);
+    let svc = &mut rig.svc;
+    let mut nonce = 0;
+    for round in 0..100 {
+        for _ in 0..50 {
+            nonce += 1;
+            let event = unvalidated_vote(svc, &keys, 1, 2, nonce, relay);
+            svc.handle_transport_event(event).expect("handled");
+        }
+        assert!(svc.gossip_verify.pending_of(&relay) <= crate::gossip_verify::MAX_PENDING_PER_HOP);
+        if round == 50 {
+            let event = unvalidated_vote(svc, &keys, 2, 2, 9_000_000, honest);
+            svc.handle_transport_event(event).expect("handled");
+        }
+        svc.drain_gossip_verify().expect("drained");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    settle_gossip_verify(svc).await;
+    let stats = svc.gossip_verify.stats();
+    assert_eq!(stats.cut, 0, "a member is never cut: {stats:?}");
+    assert_eq!(svc.transport.guard_stats().map(|g| g.cut), Some(0));
+    assert_eq!(stats.valid, 1, "only the honest vote was accepted: {stats:?}");
+    assert!(stats.invalid > 32, "the member's forgeries were counted: {stats:?}");
+    assert!(stats.capacity > 0, "its own slots saturated: {stats:?}");
+    assert_eq!(stats.invalid + stats.capacity + stats.valid, nonce + 1, "every message answered: {stats:?}");
+}
+
+/// No attack: a genuine vote relayed by a non-member subscriber is accepted
+/// (forwarded) like any other; nothing is lost or counted as a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn honest_votes_relayed_by_a_non_member_are_all_accepted() {
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    rig.svc.transport.add_configured_members(vec![some_peer()]);
+    let svc = &mut rig.svc;
+    let relay = some_peer();
+    for nonce in 0..200u64 {
+        let voter = 1 + (nonce % 3) as u32;
+        let event = unvalidated_vote(svc, &keys, voter, voter as usize, nonce, relay);
+        svc.handle_transport_event(event).expect("handled");
+        if nonce % 20 == 0 {
+            settle_gossip_verify(svc).await;
+        }
+    }
+    settle_gossip_verify(svc).await;
+    let stats = svc.gossip_verify.stats();
+    assert_eq!(stats.valid + stats.capacity, 200, "{stats:?}");
+    assert_eq!(stats.valid, 200, "no honest message lost: {stats:?}");
+    assert_eq!(stats.invalid, 0);
+    assert_eq!(stats.cut, 0);
+}
+
+/// A lagging node: a timeout for a view in an epoch whose validator set it
+/// does not know yet is held (no pairing, no verdict), and verified and
+/// accepted as soon as the set is staged; one never resolvable is reported
+/// at its deadline (not forwarded) and still handed to the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_future_epoch_message_is_held_then_delivered_when_its_set_is_known() {
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    rig.svc.transport.add_configured_members(vec![some_peer()]);
+    let svc = &mut rig.svc;
+    *svc.engine.epoch_manager_mut() = n42_h2_consensus::EpochManager::with_epoch_length(set.clone(), 10);
+    let profile = svc.engine.signing_profile();
+    let view = 15; // epoch 1, not staged
+    assert!(svc.engine.epoch_manager().known_validator_set_for_view(view).is_none());
+    let timeout = n42_h2_primitives::consensus::ConsensusMessage::Timeout(n42_h2_primitives::consensus::TimeoutMessage {
+        view,
+        high_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+        sender: 1,
+        signature: profile.sign(&keys[1], &profile.timeout_message(view)),
+    });
+    let envelope = wire_bridge::to_wire(&timeout, svc.identity, B256::ZERO).expect("wire");
+    let relay = some_peer();
+    svc.handle_transport_event(TransportEvent::Unvalidated {
+        message_id: n42_h2_net::MessageId::new(b"future"),
+        source: relay,
+        event: Box::new(TransportEvent::Envelope { from: None, envelope: Box::new(envelope) }),
+        reported: false,
+    })
+    .expect("handled");
+    for _ in 0..5 {
+        svc.drain_gossip_verify().expect("drained");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stats = svc.gossip_verify.stats();
+    assert!(svc.gossip_verify.has_held(), "held, not ignored: {stats:?}");
+    assert_eq!((stats.verified, stats.invalid, stats.expired), (0, 0, 0));
+    // The set becomes known (the epoch is staged).
+    let infos: Vec<ValidatorInfo> = (0..4).map(|i| set.validator_infos()[i].clone()).collect();
+    svc.engine.epoch_manager_mut().stage_next_epoch(&infos, 1).expect("staged");
+    svc.drain_gossip_verify().expect("drained");
+    settle_gossip_verify(svc).await;
+    let stats = svc.gossip_verify.stats();
+    assert!(!svc.gossip_verify.has_held());
+    assert_eq!((stats.verified, stats.valid, stats.invalid), (1, 1, 0), "delivered once verifiable: {stats:?}");
 }

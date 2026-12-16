@@ -164,6 +164,20 @@ impl H2V4Observer {
                 TransportEvent::BlockFetched { .. }
                 | TransportEvent::BlockFetchFailed { .. }
                 | TransportEvent::RangeFetched { .. } => {}
+                // Verify before forward: an observer forwards only a Decide
+                // whose finality proof verifies.
+                TransportEvent::Unvalidated { message_id, source, event, reported } => {
+                    let classified = self.classify(*event);
+                    if !reported {
+                        let acceptance = if matches!(classified, ObserverEvent::Finality { .. }) {
+                            libp2p::gossipsub::MessageAcceptance::Accept
+                        } else {
+                            libp2p::gossipsub::MessageAcceptance::Ignore
+                        };
+                        self.transport.report_validation(&message_id, &source, acceptance, None, None);
+                    }
+                    return Some(classified);
+                }
                 other => break other,
             }
         };
@@ -214,6 +228,7 @@ impl H2V4Observer {
             // Native-topic traffic is not chain-bound; an observer trusts
             // only the v4 Decide proofs.
             TransportEvent::Native { from, .. } => ObserverEvent::NonDecide { from },
+            TransportEvent::Unvalidated { event, .. } => self.classify(*event),
             TransportEvent::BlockRequest { peer, .. }
             | TransportEvent::BlockFetched { peer, .. }
             | TransportEvent::BlockFetchFailed { peer, .. }

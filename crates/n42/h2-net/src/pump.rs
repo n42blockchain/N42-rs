@@ -110,8 +110,15 @@ pub(crate) enum Command {
     RespondConsensusMsg(crate::consensus_msg::ConsensusMsgChannel, u8),
     /// The flood guard's configured members, added to.
     AddConfiguredMembers(Vec<PeerId>),
-    /// The committee size the flood guard scales with.
-    SetGuardValidators(usize),
+    /// The verdict on an unvalidated consensus message.
+    ReportValidation(
+        libp2p::gossipsub::MessageId,
+        PeerId,
+        libp2p::gossipsub::MessageAcceptance,
+        Option<crate::flood_guard::Refusal>,
+    ),
+    /// Cut a non-member.
+    CutPeer(PeerId),
 }
 
 /// What the loop reads of the task's state without asking it.
@@ -333,6 +340,11 @@ fn apply(core: &mut TransportCore, command: Command) {
         Command::SendConsensusMsg(peer, envelope) => core.send_consensus_msg(peer, envelope),
         Command::RespondConsensusMsg(channel, code) => core.respond_consensus_msg(channel, code),
         Command::AddConfiguredMembers(peers) => core.add_configured_members(peers),
-        Command::SetGuardValidators(validators) => core.set_guard_validators(validators),
+        Command::ReportValidation(id, source, acceptance, refusal) => {
+            core.report_validation(&id, &source, acceptance, refusal, None);
+        }
+        Command::CutPeer(peer) => {
+            let _ = core.cut_peer(peer);
+        }
     }
 }

@@ -355,6 +355,9 @@ pub struct H2Service<E> {
     /// (it may reach this node only through a relay; see
     /// [`Self::check_members`]).
     member_relay_only: u64,
+    /// Verify before forward on the consensus topics (see
+    /// [`crate::gossip_verify`]).
+    gossip_verify: crate::gossip_verify::GossipVerifier,
     /// The leader's build throttle (see [`crate::build_throttle`] and
     /// [`Self::with_build_throttle`]). `None`: off, the default.
     build_throttle: Option<crate::build_throttle::BuildThrottle>,
@@ -2239,12 +2242,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .map(|decoded| decoded.execution_data())
                 .map_err(|err| err.to_string())
         }));
-        // The flood guard: its bucket and forward budget scale with the
-        // committee; peer ids the genesis's validator set names (when it
-        // carries any; chain 94 does not) are members as the static
-        // `--peer` list's are.
+        // Configured members (who may never be cut): the static `--peer`
+        // list's peer ids and those the genesis's validator set names (when
+        // it carries any; chain 94 does not).
         let mut transport = transport;
-        transport.set_guard_validators(validator_count);
         transport.add_configured_members(
             engine
                 .epoch_manager()
@@ -2258,8 +2259,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         metrics::gauge!(crate::ops::METRIC_MEMBER_LIST_SIZE).set(members as f64);
         if transport.speaks_consensus_msg() && members == 0 {
             // Profile 1 with no member peer id (no `--peer` entry carrying
-            // `/p2p/<id>`): the members-only gate is off. Not refused: the
-            // fleet firewall (R7) is what holds then.
+            // `/p2p/<id>`): every message is still verified before it is
+            // forwarded, but no flooder can be told from a member, so none
+            // is cut. Not refused: the fleet firewall (R7) is what holds.
             error!(target: "n42.h2.net.guard", members_configured = 0,
                 "consensus input accepted from any peer; R7 must hold");
         }
@@ -2297,6 +2299,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             vote_hello: None,
             member_check_at: None,
             member_relay_only: 0,
+            gossip_verify: crate::gossip_verify::GossipVerifier::new(),
             build_throttle: None,
             last_drain: (0, 0, 0, ""),
             proposed_view: None,
@@ -3513,6 +3516,14 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.finish_consensus_msg(verified);
                 }
             }
+            done = self.gossip_verify.done_rx.recv() => {
+                if let Some(done) = done {
+                    self.finish_gossip_verify(done)?;
+                }
+            }
+            () = tokio::time::sleep(crate::gossip_verify::HELD_RECHECK), if self.gossip_verify.has_held() => {
+                // A held message's deadline; looked at in the drain below.
+            }
             imported = async {
                 match own_imports {
                     Some(rx) => rx.recv().await,
@@ -3827,6 +3838,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::CommitQcRequest { .. } | TransportEvent::CommitQcFetched { .. } => "commit_qc",
             TransportEvent::Transactions { .. } => "tx_gossip",
             TransportEvent::Native { .. } | TransportEvent::Rejected { .. } => "consensus_msg",
+            TransportEvent::Unvalidated { .. } => "gossip_verify",
             _ => "transport_other",
         };
         let answer = self.handle_transport_event_inner(event);
@@ -4416,8 +4428,25 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::MobileRegistration { data, .. } => {
                 self.forward_mobile(n42_h2_net::MobileTopic::Registration, data);
             }
-            TransportEvent::Rejected { reason, .. } => {
+            TransportEvent::Rejected { reason, from } => {
                 n42_h2_primitives::refusal_debug!(target: "n42.h2.node", reason, "dropped a gossip payload");
+                // A payload that does not decode is a failure of its last hop.
+                if let Some(source) = from {
+                    let transport = &self.transport;
+                    let cut = self.gossip_verify.failed(source, std::time::Instant::now(), |p| transport.is_member(p));
+                    if cut {
+                        self.cut_gossip_peer(source)?;
+                    }
+                }
+            }
+            TransportEvent::Unvalidated { message_id, source, event, reported } => {
+                self.admit_unvalidated(crate::gossip_verify::Pending {
+                    message_id,
+                    source,
+                    event: *event,
+                    arrived: std::time::Instant::now(),
+                    reported,
+                })?;
             }
             TransportEvent::DialFailed { reason, .. } => {
                 warn!(target: "n42.h2.node", reason, "dial failed");
@@ -4511,6 +4540,170 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.engine.epoch_manager().known_validator_set_for_view(view).is_some()
             }),
         }
+    }
+
+    /// The engine-side message of an unvalidated consensus event, as
+    /// [`Self::handle_transport_event_inner`] would hand it to the engine.
+    fn unvalidated_message(&self, event: &TransportEvent) -> Option<n42_h2_primitives::consensus::ConsensusMessage> {
+        match event {
+            TransportEvent::Envelope { envelope, .. } => wire_bridge::to_engine(envelope, self.validator_count).ok(),
+            TransportEvent::Native { message, .. } => {
+                let envelope =
+                    H2V4Envelope { identity: self.identity, changes_hash: B256::ZERO, message: (**message).clone() };
+                wire_bridge::to_engine(&envelope, self.validator_count).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Verify before forward, first half on the loop: what the engine says
+    /// about checking it, then queued (or held) per last hop.
+    fn admit_unvalidated(&mut self, pending: crate::gossip_verify::Pending) -> Result<(), ServiceError> {
+        use n42_h2_consensus::protocol::GossipCheck;
+        let check = match self.unvalidated_message(&pending.event) {
+            Some(message) => self.engine.gossip_check(&message),
+            None => GossipCheck::Bad("does not convert to an engine message"),
+        };
+        match check {
+            GossipCheck::Verify(check) => {
+                let dropped = self.gossip_verify.admit(pending, Some(check));
+                self.apply_gossip_verdicts(dropped)?;
+            }
+            GossipCheck::NotYet(_) => {
+                let dropped = self.gossip_verify.admit(pending, None);
+                self.apply_gossip_verdicts(dropped)?;
+            }
+            GossipCheck::Bad(why) => {
+                n42_h2_primitives::refusal_debug!(target: "n42.h2.net.guard", source = %pending.source, why,
+                    "consensus gossip refused without a pairing");
+                let source = pending.source;
+                let transport = &self.transport;
+                let cut = self.gossip_verify.failed(source, std::time::Instant::now(), |p| transport.is_member(p));
+                self.apply_gossip_verdicts(vec![crate::gossip_verify::Verdict {
+                    pending,
+                    outcome: crate::gossip_verify::Outcome::Invalid,
+                }])?;
+                if cut {
+                    self.cut_gossip_peer(source)?;
+                }
+            }
+        }
+        self.gossip_verify.dispatch();
+        Ok(())
+    }
+
+    /// One answer from the verify pool.
+    fn finish_gossip_verify(&mut self, done: crate::gossip_verify::Done) -> Result<(), ServiceError> {
+        let transport = &self.transport;
+        if let Some((verdict, cut)) =
+            self.gossip_verify.finish(done, std::time::Instant::now(), |p| transport.is_member(p))
+        {
+            let source = verdict.pending.source;
+            self.apply_gossip_verdicts(vec![verdict])?;
+            if cut {
+                self.cut_gossip_peer(source)?;
+            }
+        }
+        self.gossip_verify.dispatch();
+        Ok(())
+    }
+
+    /// Everything the pool has answered, the held messages looked at again,
+    /// and the verify rate when its line is due.
+    fn drain_gossip_verify(&mut self) -> Result<(), ServiceError> {
+        while let Ok(done) = self.gossip_verify.done_rx.try_recv() {
+            self.finish_gossip_verify(done)?;
+        }
+        if self.gossip_verify.has_held() {
+            let now = std::time::Instant::now();
+            let engine = &self.engine;
+            let identity = self.identity;
+            let validator_count = self.validator_count;
+            let resolved = self.gossip_verify.recheck_held(now, |pending| {
+                use crate::gossip_verify::HeldAnswer;
+                use n42_h2_consensus::protocol::GossipCheck;
+                let message = match &pending.event {
+                    TransportEvent::Envelope { envelope, .. } => wire_bridge::to_engine(envelope, validator_count).ok(),
+                    TransportEvent::Native { message, .. } => wire_bridge::to_engine(
+                        &H2V4Envelope { identity, changes_hash: B256::ZERO, message: (**message).clone() },
+                        validator_count,
+                    )
+                    .ok(),
+                    _ => None,
+                };
+                match message.map(|m| engine.gossip_check(&m)) {
+                    // A provisional check failed once already: only a firm
+                    // one (its proposal seen) is worth another pairing.
+                    Some(GossipCheck::Verify(check)) if !check.is_provisional() => HeldAnswer::Verify(check),
+                    Some(GossipCheck::Verify(_) | GossipCheck::NotYet(_)) => HeldAnswer::NotYet,
+                    Some(GossipCheck::Bad(_)) | None => HeldAnswer::Bad,
+                }
+            });
+            self.apply_gossip_verdicts(resolved)?;
+            self.gossip_verify.dispatch();
+        }
+        if let Some((rate, stats)) = self.gossip_verify.report_due(std::time::Instant::now()) {
+            for (outcome, total) in [
+                ("valid", stats.valid),
+                ("invalid", stats.invalid),
+                ("capacity", stats.capacity),
+                ("expired", stats.expired),
+                ("cut", stats.cut),
+            ] {
+                metrics::counter!(crate::ops::METRIC_GOSSIP_VERIFY_TOTAL, "outcome" => outcome).absolute(total);
+            }
+            metrics::counter!(crate::ops::METRIC_GOSSIP_CAPACITY_DROPS_TOTAL).absolute(stats.capacity);
+            if stats.verified > 0 {
+                info!(target: "n42.h2.net.guard", verifies_per_sec = format!("{rate:.0}"),
+                    verified = stats.verified, valid = stats.valid, invalid = stats.invalid,
+                    capacity_drops = stats.capacity, expired = stats.expired, cut = stats.cut,
+                    pending = self.gossip_verify.pending(), "consensus gossip verify");
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports verdicts to GossipSub and hands what the engine should see to
+    /// it: a verified message, and one still unverifiable at its deadline
+    /// (not forwarded; the engine checks it on its own path).
+    fn apply_gossip_verdicts(&mut self, verdicts: Vec<crate::gossip_verify::Verdict>) -> Result<(), ServiceError> {
+        use crate::gossip_verify::Outcome;
+        use n42_h2_net::{MessageAcceptance, Refusal};
+        for verdict in verdicts {
+            let pending = verdict.pending;
+            let (acceptance, refusal, to_engine) = match verdict.outcome {
+                Outcome::Valid => (MessageAcceptance::Accept, None, true),
+                Outcome::Invalid => (MessageAcceptance::Ignore, Some(Refusal::Invalid), false),
+                Outcome::Capacity | Outcome::Cut => (MessageAcceptance::Ignore, Some(Refusal::Capacity), false),
+                Outcome::Expired => (MessageAcceptance::Ignore, Some(Refusal::Expired), true),
+            };
+            if !pending.reported {
+                self.transport.report_validation(
+                    &pending.message_id,
+                    &pending.source,
+                    acceptance,
+                    refusal,
+                    Some(&pending.event),
+                );
+            }
+            if to_engine {
+                let at = std::time::Instant::now();
+                let handled = self.handle_transport_event_inner(pending.event);
+                self.loop_spend.note("consensus_msg", at);
+                handled?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A non-member over its failure budget: cut at the transport, and its
+    /// pending messages dropped.
+    fn cut_gossip_peer(&mut self, source: PeerId) -> Result<(), ServiceError> {
+        if self.transport.cut_peer(source) {
+            let dropped = self.gossip_verify.cut(&source);
+            self.apply_gossip_verdicts(dropped)?;
+        }
+        Ok(())
     }
 
     /// The owned inputs of a Timeout envelope's signature check, `None` when
@@ -4736,6 +4929,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         while let Ok(verified) = self.consensus_msg_verified.1.try_recv() {
             self.finish_consensus_msg(verified);
         }
+        self.drain_gossip_verify()?;
         // The same for named transactions; the walk through the body runs
         // off the loop within the peer's share, as for a stored body.
         for (peer, request, channel) in std::mem::take(&mut self.pending_txns_requests) {
@@ -6272,11 +6466,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.member_check_at = Some(now);
         if let Some(totals) = self.transport.refusal_totals() {
-            for (reason, total) in ["not_member", "over_budget", "ignored", "rejected"].into_iter().zip(totals) {
+            for (reason, total) in ["invalid", "capacity", "expired", "ignored", "rejected"].into_iter().zip(totals) {
                 metrics::counter!(crate::ops::METRIC_GOSSIP_REFUSED_TOTAL, "reason" => reason).absolute(total);
             }
         }
-        if !self.transport.member_gate_active() {
+        if !self.transport.membership_configured() {
             return;
         }
         let qc = self.engine.last_committed_qc();

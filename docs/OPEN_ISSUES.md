@@ -337,7 +337,7 @@ Fix (owner rs, main; design note to the coordinator first): verify before forwar
 in-flight bounds with disconnect, an outbound queue that never drops own proposals / votes for relayed traffic,
 and refusing consensus gossip from non-members when the genesis carries the member list. P2P-OPEN rows 2 / 2a / 7.
 
-## A lagging follower can refuse a committed block: carried execution fields of an out-of-order execution (rs; recorded 2026-12-16; cause suspected, not proven)
+## A lagging follower can refuse a committed block: carried execution fields of an out-of-order execution (rs; recorded 2026-12-16; BENCH-ONLY: N42_FOLLOWER_DIRECT_IMPORT=1)
 
 Seen once (perf leg SP7A, 7 rs members each with its own EL, deferred execution depth 2, perf knobs; perf/rs/BISECT.md):
 no chain split -- canonical hashes agree on all seven ELs at every height -- but one lagging member's EL refused
@@ -351,11 +351,14 @@ kept no datadirs). Effect is liveness of that member only: it refuses, it never 
 Paths (follower_import.rs exec-on-parent-output, payload_serve.rs direct import, executed_fields) are byte-identical
 on main and the pin c603986c0. Profile 1 headers carry deferred execution fields (depth from
 config.hotstuff.deferredExecutionDepth, mandatory on Profile 1), so the reconstruction path is live on chain 94.
-Exposure on chain 94: the path is live (Profile 1 depth is the constant PROFILE1_DEFERRED_EXECUTION_DEPTH = 1, every header
-carries its parent's execution); never seen in any rehearsal (0 hits over every rs EL log of N7, mx7702b, mxrp, mxcp1 and the
-devnet rounds). It needs a member whose parent is not inserted within the direct import's parent wait (PARENT_WAIT = 3 s,
-bin/n42/src/follower_import.rs:685) while the child's execution on the parent's output runs first. No operator mitigation
-on the pin: Profile 1's environment allowlist holds only N42_SYNC_ANCHOR=enforce and N42_SETTLEMENT_TAGS=split, so
-N42_FOLLOWER_EXEC_ON_PARENT_OUTPUT=0 refuses the start.
-Next: deterministic repro (test/carried-fields-race, N42_FIELDS_TRACE) on main and the pin, including whether the member
+Scope (corrected 2026-12-16, coordinator ruling): BENCH-ONLY. The racing path (import_foreign_block, with its 3 s
+PARENT_WAIT and the execution on the parent's output) is wired only under N42_FOLLOWER_DIRECT_IMPORT=1
+(bin/n42/src/main.rs:1399, default off), which a Profile-1 start refuses (crates/n42/qmdb-reth/src/profile1.rs
+ALLOWED_ENV); an earlier version of this entry called the path live on chain 94, which was wrong. Evidence on a fresh
+Profile-1 cell with the pin binary c603986c0: 6/6 clean restarts after log-carrying blocks recovered and voted above
+their journals, and 10/10 forced lags (an EL stopped 5-30 s under load) produced no refusal. On a bench cell (pin binary,
+perf env, depth 2) the race reproduced and the member stayed stuck even after a restart (perf/rs/cfrace-report.txt);
+the on-disk record of the carried block was canonical, so that post-restart refusal sits in the restore or
+reconstruction path of the bench configuration. Never seen in any rehearsal. The fix belongs to the perf queue.
+Next (perf queue): name the field with the traced build (test/carried-fields-race, N42_FIELDS_TRACE), including whether the member
 recovers alone or needs a restart and whether a restart clears executed_fields; then the fix on main.

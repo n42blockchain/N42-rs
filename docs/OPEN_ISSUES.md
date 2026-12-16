@@ -336,3 +336,20 @@ R7 (consensus ports reachable only from the members' addresses) is load-bearing 
 Fix (owner rs, main; design note to the coordinator first): verify before forward, per-peer inbound rate and
 in-flight bounds with disconnect, an outbound queue that never drops own proposals / votes for relayed traffic,
 and refusing consensus gossip from non-members when the genesis carries the member list. P2P-OPEN rows 2 / 2a / 7.
+
+## A lagging follower can refuse a committed block: carried execution fields of an out-of-order execution (rs; recorded 2026-12-16; cause suspected, not proven)
+
+Seen once (perf leg SP7A, 7 rs members each with its own EL, deferred execution depth 2, perf knobs; perf/rs/BISECT.md):
+no chain split -- canonical hashes agree on all seven ELs at every height -- but one lagging member's EL refused
+committed block 1040 with "execution payload cannot reconstruct a block: no gov5 header variant hashes to the payload's
+block hash", on every retry. 1040 carries 1038's execution. On that member 1037's direct import timed out waiting for its
+parent and 1037 landed by the ordinary engine path; 1038's execution on its parent's output (follower_import.rs,
+N42_FOLLOWER_EXEC_ON_PARENT_OUTPUT, default on) had already run before 1037 landed, and 1038 was executed again by the
+ordinary path. 1039 (carrying 1037, executed once) passed. Suspected cause: executed_fields keeps the last write per half
+(state root / receipts), so one stale half of the early execution can survive. The differing field is not named (the leg
+kept no datadirs). Effect is liveness of that member only: it refuses, it never accepts a wrong block.
+Paths (follower_import.rs exec-on-parent-output, payload_serve.rs direct import, executed_fields) are byte-identical
+on main and the pin c603986c0. Profile 1 headers carry deferred execution fields (depth from
+config.hotstuff.deferredExecutionDepth, mandatory on Profile 1), so the reconstruction path is live on chain 94.
+Next: deterministic repro (test/carried-fields-race, N42_FIELDS_TRACE) on main and the pin, including whether the member
+recovers alone or needs a restart and whether a restart clears executed_fields; then the fix on main.

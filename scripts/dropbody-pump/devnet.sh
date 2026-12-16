@@ -57,7 +57,14 @@ PY
     (umask 077; [ $VARIANT = offloop ] || secret_of $i | tr -d '\n' > $m/bls.key
      python3 -I -c "import hashlib,sys;print(hashlib.sha256(f'dropbody-node-key-{sys.argv[1]}'.encode()).hexdigest(),end='')" $i > $m/node.key)
     $B/h2_keygen --libp2p-peer-id "$(cat $m/node.key)" > $m/peer-id || exit 1
-    taskset -c $CPUS $B/n42 init --datadir $m/el --chain $G > $m/init.log 2>&1 || { echo "init $i failed" >&2; exit 1; }
+    if ! taskset -c $CPUS $B/n42 init --datadir $m/el --chain $G > $m/init.log 2>&1; then
+      # Profile 1 (AM39): extraData must be the config digest, which the refusal names; a changed
+      # timer changes it. Write it in once and retry.
+      dg=$(/usr/bin/grep -aoE 'configDigest 0x[0-9a-f]{64}' $m/init.log | awk '{print $2}')
+      [ -n "$dg" ] && [ $i = 0 ] || { echo "init $i failed: $m/init.log" >&2; exit 1; }
+      python3 -I -c "import json,sys;g=json.load(open(sys.argv[1]));g['extraData']=sys.argv[2];json.dump(g,open(sys.argv[1],'w'),indent=2)" $G $dg
+      rm -rf $m/el; taskset -c $CPUS $B/n42 init --datadir $m/el --chain $G > $m/init.log 2>&1 || { echo "init $i failed" >&2; exit 1; }
+    fi
   done
   python3 -I - $R <<'PY'
 import json, sys

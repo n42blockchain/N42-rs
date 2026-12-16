@@ -21,6 +21,7 @@ pub mod block_gossip;
 pub mod tx_gossip;
 pub mod config;
 pub mod consensus_msg;
+pub mod flood_guard;
 pub mod message_id;
 pub mod observer;
 mod pump;
@@ -57,6 +58,7 @@ pub use transport::{
     MOBILEVERIFY_REGISTRATION_KIND,
 };
 pub use consensus_msg::{ConsensusMsgChannel, CONSENSUS_MSG_PROTOCOL};
+pub use flood_guard::{FloodGuard, FloodGuardStats};
 pub use view_cert::{ViewCertChannel, ViewCertResponse, VIEW_CERT_PROTOCOL};
 pub use view_report::{ViewReportChannel, VIEW_REPORT_PROTOCOL};
 pub use validate::{CommitViewHint, GossipVerdict, MobilePacketCheck, MobilePacketGate, Profile1Gossip};

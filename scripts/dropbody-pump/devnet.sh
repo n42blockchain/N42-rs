@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# A four-member all-Rust profile-1 devnet for the drop-body / pump-flood correctness tests
+# (docs/OPEN_ISSUES.md "Committed block without a body: no standing re-fetch").
+# Every member runs its own execution layer; every member dials every other through the
+# netfault proxy (scripts/netfault), so a member's inbound bytes can be cut without code changes.
+# TEST CHAIN ONLY: the V1 profile-1 test genesis (chain 1144, public test keys) with
+# baseTimeoutMs 12000 (chain 94's timer) and timestamp = now.
+#
+#   devnet.sh init | up | down | stop <i> | start <i> | status | heights
+#
+#   DB_ROOT   run directory (required); member i: $DB_ROOT/m<i>/{el,consensus,bls.key,node.key,peer-id}
+#   DB_BIN    flat binary directory with n42, h2_validator, h2_keygen (required)
+#   DB_CPUS   taskset list (default 0-98,100-226,228-255: cores 99/227 are faulty on this host)
+#   Ports: libp2p 36100+i, EL HTTP 36200+i, authrpc 36300+i, EL p2p 36400+i, proxy 36600 + 10*i + j.
+# Processes are started with setsid and stopped by their own process group (pid files); nothing
+# else is touched.
+set -u
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+R=${DB_ROOT:?DB_ROOT}; B=${DB_BIN:?DB_BIN}; CPUS=${DB_CPUS:-0-98,100-226,228-255}
+BASE_GENESIS=$REPO/crates/n42/qmdb-reth/testdata/profile1/gov5/V1/genesis_8s.json
+N=4; G=$R/genesis.json; NF=$REPO/scripts/netfault/netfault.py
+p2p() { echo $((36100 + $1)); }; http() { echo $((36200 + $1)); }; auth() { echo $((36300 + $1)); }; elp() { echo $((36400 + $1)); }
+proxy() { echo $((36600 + 10 * $1 + $2)); }
+log() { echo "$(date -u +%FT%T.%3NZ) $*" | tee -a $R/devnet.log; }
+alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+secret_of() { python3 -I -c "import hashlib,sys;print('0x00'+hashlib.sha256(f'n42-profile1-test-validator-{sys.argv[1]}'.encode()).hexdigest()[2:])" "$1"; }
+rpc() { curl -s -m 2 -H 'content-type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$2\",\"params\":$3}" http://127.0.0.1:$1; }
+height() { rpc $(http $1) eth_blockNumber '[]' | python3 -I -c 'import sys,json;print(int(json.load(sys.stdin)["result"],16))' 2>/dev/null || echo -; }
+
+cmd_init() {
+  [ -e $R/m0 ] && { echo "$R/m0 exists; use a fresh DB_ROOT" >&2; exit 1; }
+  mkdir -p $R; (cd $B && sha256sum n42 h2_validator h2_keygen) > $R/bin.sha256
+  python3 -I - "$BASE_GENESIS" "$G" <<'PY' || exit 1
+import json, sys, time
+g = json.load(open(sys.argv[1]))
+g["config"]["hotstuff"]["baseTimeoutMs"] = 12000
+g["timestamp"] = hex(int(time.time()) // 8 * 8)
+json.dump(g, open(sys.argv[2], "w"), indent=2)
+PY
+  openssl rand -hex 32 > $R/jwt.hex
+  for i in $(seq 0 $((N - 1))); do
+    m=$R/m$i; mkdir -p $m; chmod 700 $m
+    (umask 077; secret_of $i | tr -d '\n' > $m/bls.key
+     python3 -I -c "import hashlib,sys;print(hashlib.sha256(f'dropbody-node-key-{sys.argv[1]}'.encode()).hexdigest(),end='')" $i > $m/node.key)
+    $B/h2_keygen --libp2p-peer-id "$(cat $m/node.key)" > $m/peer-id || exit 1
+    taskset -c $CPUS $B/n42 init --datadir $m/el --chain $G > $m/init.log 2>&1 || { echo "init $i failed" >&2; exit 1; }
+  done
+  python3 -I - $R <<'PY'
+import json, sys
+r = sys.argv[1]
+members = [{"id": i, "client": "rs", "host": "127.0.0.1", "p2p_port": 36100 + i,
+            "peer_id": open(f"{r}/m{i}/peer-id").read().strip()} for i in range(4)]
+json.dump({"port_base": 36600, "port_stride": 10, "listen_host": "127.0.0.1", "log_dir": f"{r}/netfault",
+           "counter_interval_s": 5, "members": members}, open(f"{r}/netfault.json", "w"), indent=1)
+PY
+  log "init: $(sed 's/\x1b\[[0-9;]*m//g' $R/m0/init.log | /usr/bin/grep -aoE 'hash=0x[0-9a-f]{64}' | tail -1) bin $(cut -c1-16 $R/bin.sha256 | tr '\n' ' ')"
+}
+
+start_proxy() {
+  alive "$(cat $R/proxy.pid 2>/dev/null)" && return 0
+  mkdir -p $R/netfault
+  python3 -I $NF ports --config $R/netfault.json > $R/netfault/ports.txt || { echo "proxy ports busy" >&2; exit 1; }
+  setsid python3 -I $NF run --config $R/netfault.json --log-dir $R/netfault > $R/netfault/proxy.out 2>&1 < /dev/null &
+  echo $! > $R/proxy.pid; sleep 1
+}
+
+start_el() {
+  local i=$1 m=$R/m$1
+  env -i PATH=/usr/bin:/bin HOME=$HOME setsid taskset -c $CPUS $B/n42 node --datadir $m/el --chain $G \
+    --authrpc.addr 127.0.0.1 --authrpc.port $(auth $i) --authrpc.jwtsecret $R/jwt.hex \
+    --http --http.addr 127.0.0.1 --http.port $(http $i) --http.api eth,net,web3,txpool \
+    --addr 127.0.0.1 --port $(elp $i) --discovery.port $(elp $i) --disable-discovery --max-inbound-peers 0 --max-outbound-peers 0 \
+    --disable-tx-gossip --ipcdisable --color never >> $m/el.log 2>&1 < /dev/null &
+  echo $! > $m/el.pid
+  for _ in $(seq 1 120); do ss -Hltn "sport = :$(auth $i)" | /usr/bin/grep -q . && return 0; sleep 0.5; done
+  echo "EL $i did not open authrpc" >&2; return 1
+}
+
+start_v() {
+  local i=$1 m=$R/m$1 peers=() j
+  for j in $(seq 0 $((N - 1))); do [ $j = $i ] || peers+=(--peer /ip4/127.0.0.1/tcp/$(proxy $i $j)/p2p/$(cat $R/m$j/peer-id)); done
+  local fl=(); [ -s $m/consensus/vote-log.bin ] || fl=(--consensus.vote-floor 0)
+  env -i PATH=/usr/bin:/bin HOME=$HOME RUST_LOG=info,n42=debug N42_H2_IDENTIFY_PRIVATE=1 setsid taskset -c $CPUS \
+    $B/h2_validator --datadir $m/consensus --chain $G --index $i --bls-key-file $m/bls.key --node-key $m/node.key \
+    --el http://127.0.0.1:$(auth $i) --el-rpc http://127.0.0.1:$(http $i) --jwt $R/jwt.hex \
+    --listen /ip4/127.0.0.1/tcp/$(p2p $i) --propose "${peers[@]}" "${fl[@]}" >> $m/v.log 2>&1 < /dev/null &
+  echo $! > $m/v.pid
+  log "m$i validator started pid $(cat $m/v.pid) ${fl[*]}"
+}
+
+stop_pidfile() {  # SIGTERM the process group of the pid in $1, wait up to 60 s, then SIGKILL
+  local p; p=$(cat $1 2>/dev/null) || return 0; alive $p || return 0
+  kill -TERM -- -$p 2>/dev/null || kill -TERM $p
+  for _ in $(seq 1 120); do alive $p || return 0; sleep 0.5; done
+  kill -KILL -- -$p 2>/dev/null || kill -KILL $p; log "forced SIGKILL $1"
+}
+
+case ${1:-} in
+  init) cmd_init ;;
+  up)
+    start_proxy
+    for i in $(seq 0 $((N - 1))); do start_el $i || exit 1; done
+    for i in $(seq 0 $((N - 1))); do start_v $i; done ;;
+  start) start_el $2 && start_v $2 ;;
+  stop) stop_pidfile $R/m$2/v.pid; stop_pidfile $R/m$2/el.pid; log "m$2 stopped" ;;
+  down)
+    for i in $(seq 0 $((N - 1))); do stop_pidfile $R/m$i/v.pid; done
+    for i in $(seq 0 $((N - 1))); do stop_pidfile $R/m$i/el.pid; done
+    stop_pidfile $R/proxy.pid; log "down" ;;
+  heights) echo "$(height 0) $(height 1) $(height 2) $(height 3)" ;;
+  status)
+    for i in $(seq 0 $((N - 1))); do m=$R/m$i
+      echo "m$i el=$(alive $(cat $m/el.pid 2>/dev/null) && echo up || echo down) v=$(alive $(cat $m/v.pid 2>/dev/null) && echo up || echo down) height=$(height $i) commits=$(sed 's/\x1b\[[0-9;]*m//g' $m/v.log 2>/dev/null | /usr/bin/grep -ac '^COMMIT') timeouts=$(sed 's/\x1b\[[0-9;]*m//g' $m/v.log 2>/dev/null | /usr/bin/grep -ac 'view timed out')"
+    done ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
+esac

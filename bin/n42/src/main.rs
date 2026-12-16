@@ -420,6 +420,8 @@ fn main() {
                 }
                 None => None,
             };
+            // Frame blocks' layout sidecar (`frame_blocks::open_sidecar`), opened below once the mode is known.
+            let frame_layouts_path = builder.config().datadir().data_dir().join("frame-layouts.log");
             let qmdb = match state_scheme(&chain.genesis) {
                 StateScheme::Qmdb => {
                     let dir = builder.config().datadir().data_dir().join("qmdb");
@@ -1001,6 +1003,24 @@ fn main() {
                 .map_err(|err| eyre::eyre!(err))?
             {
                 info!(target: "reth::cli", "frame blocks on: the builder pulls whole frames and roots are frame trees");
+                // Layouts are kept until their block is persisted here (and in
+                // a sidecar across restarts): a node far behind, or restarted
+                // while behind, still roots the blocks it has yet to import.
+                let settled = node.provider.canonical_in_memory_state();
+                n42_engine_types::frame_blocks::set_settled_reader(move || match settled.get_persisted_num_hash() {
+                    Some(persisted) => persisted.number,
+                    None => settled.get_canonical_block_number().saturating_sub(settled.canonical_chain().count() as u64),
+                });
+                match n42_engine_types::frame_blocks::open_sidecar(&frame_layouts_path) {
+                    Ok((reloaded, torn_bytes)) => info!(
+                        target: "reth::cli", path = %frame_layouts_path.display(), reloaded, torn_bytes,
+                        cap = n42_engine_types::frame_blocks::layouts_cap(), "frame-layout sidecar opened"
+                    ),
+                    Err(err) => warn!(
+                        target: "reth::cli", path = %frame_layouts_path.display(), %err,
+                        "frame-layout sidecar unavailable; layouts are kept in memory only"
+                    ),
+                }
             }
 
             // Get the stored consensus instance

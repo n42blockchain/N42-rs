@@ -701,14 +701,88 @@ pub fn take_plan() -> Option<FramePlan> {
 /// The frame layouts of the blocks this node built last, by transactions
 /// root: what the execution layer hands its validator with the block, for
 /// the frame description.
-/// Frame layouts by transactions root, oldest first, [`LAYOUTS_KEPT`] at most.
-type LayoutTable = Mutex<VecDeque<(B256, Vec<(B256, u32)>)>>;
+///
+/// Retention (perf/carried-fields-fix, 12-16): every table below used to keep
+/// the newest 64 entries by count. A node more than 64 blocks behind (CFRACE
+/// TP3: 265) had the layout of the block it was importing evicted, rooted the
+/// body by MPT and refused a valid block ("no gov5 header variant hashes to
+/// the payload's block hash"); a restart emptied the tables and refused the
+/// next block for good. Now an entry that names its block number is kept
+/// until that block is at or below this node's persisted block
+/// ([`set_settled_reader`]), under a hard cap ([`layouts_cap`],
+/// `N42_FRAME_LAYOUTS_CAP`, default 4096 blocks) so a node lagging without
+/// end cannot grow them unbounded; entries without a number (this node's own
+/// build layouts) keep the old newest-[`LAYOUTS_KEPT`] rule. Claims and
+/// verified roots are also appended to a sidecar file ([`open_sidecar`]) and
+/// reloaded at start, so a node restarted while behind still holds them.
+/// A block whose layout is not held is answered "pending", never refused
+/// ([`LAYOUT_MISSING`]).
+type LayoutTable = Mutex<VecDeque<(B256, Vec<(B256, u32)>, Option<u64>)>>;
 
 static LAYOUTS: LayoutTable = Mutex::new(VecDeque::new());
+/// Unnumbered entries (own builds) kept, newest first.
 const LAYOUTS_KEPT: usize = 64;
 
+/// The hard cap on numbered entries per table (claims: per root, times
+/// [`CLAIMS_PER_ROOT`]): `N42_FRAME_LAYOUTS_CAP`, default 4096 blocks.
+pub fn layouts_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("N42_FRAME_LAYOUTS_CAP").ok().and_then(|v| v.trim().parse().ok()).filter(|v| *v > 0).unwrap_or(4096)
+    })
+}
+
+type SettledReader = dyn Fn() -> u64 + Send + Sync;
+static SETTLED: Mutex<Option<std::sync::Arc<SettledReader>>> = Mutex::new(None);
+
+/// Installs the reader of this node's persisted block number: a numbered
+/// entry at or below it is let go (its block is canonical and on disk, and
+/// nothing converts it again).
+pub fn set_settled_reader(reader: impl Fn() -> u64 + Send + Sync + 'static) {
+    *SETTLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(reader));
+}
+
+fn settled() -> Option<u64> {
+    let reader = SETTLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
+    Some(reader())
+}
+
+/// Whether a numbered entry is still wanted.
+fn unsettled(number: Option<u64>, settled: Option<u64>) -> bool {
+    match (number, settled) {
+        (Some(number), Some(settled)) => number > settled,
+        _ => true,
+    }
+}
+
+/// Lets go of what `settled` covers, then trims to the caps: unnumbered
+/// entries to [`LAYOUTS_KEPT`], all entries to `cap` (oldest first).
+fn trim<T>(kept: &mut VecDeque<T>, number: impl Fn(&T) -> Option<u64>, cap: usize) {
+    let settled = settled();
+    if settled.is_some() {
+        kept.retain(|entry| unsettled(number(entry), settled));
+    }
+    while kept.iter().filter(|entry| number(entry).is_none()).count() > LAYOUTS_KEPT {
+        match kept.iter().position(|entry| number(entry).is_none()) {
+            Some(oldest) => {
+                kept.remove(oldest);
+            }
+            None => break,
+        }
+    }
+    while kept.len() > cap {
+        kept.pop_front();
+        LAYOUTS_CAPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Entries let go by the cap rather than by settling: a node that far behind
+/// may meet a block whose layout it no longer holds (then pending, see
+/// [`LAYOUT_MISSING`]).
+pub static LAYOUTS_CAPPED: AtomicU64 = AtomicU64::new(0);
+
 fn remember_layout(root: B256, layout: Vec<(B256, u32)>) {
-    file_layout(&LAYOUTS, root, layout);
+    file_layout(&LAYOUTS, root, layout, None);
 }
 
 /// Who claimed a layout: a stable 8-byte identifier of the peer whose
@@ -721,12 +795,14 @@ pub type ClaimSource = [u8; 8];
 pub const OWN_CLAIM_SOURCE: ClaimSource = [0; 8];
 
 /// One claimed layout: the root it was claimed for, who claimed it (`None`
-/// for a caller that did not say), and the layout.
+/// for a caller that did not say), the layout, and the block number when the
+/// caller knew it.
 #[derive(Debug)]
 struct Claim {
     root: B256,
     source: Option<ClaimSource>,
     layout: Vec<(B256, u32)>,
+    number: Option<u64>,
 }
 
 /// Layouts a peer's description *claimed* for a root, unchecked (see
@@ -736,15 +812,13 @@ struct Claim {
 static CLAIMED_LAYOUTS: Mutex<VecDeque<Claim>> = Mutex::new(VecDeque::new());
 
 /// Files `layout` under `root` in `table`, keeping the first filing.
-fn file_layout(table: &LayoutTable, root: B256, layout: Vec<(B256, u32)>) {
+fn file_layout(table: &LayoutTable, root: B256, layout: Vec<(B256, u32)>, number: Option<u64>) {
     let mut kept = table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if kept.iter().any(|(known, _)| *known == root) {
+    if kept.iter().any(|(known, _, _)| *known == root) {
         return;
     }
-    kept.push_back((root, layout));
-    while kept.len() > LAYOUTS_KEPT {
-        kept.pop_front();
-    }
+    kept.push_back((root, layout, number));
+    trim(&mut kept, |(_, _, number)| *number, layouts_cap());
 }
 
 /// Claims kept per root, one per source. The layout is not in the header, so
@@ -761,19 +835,20 @@ fn file_layout(table: &LayoutTable, root: B256, layout: Vec<(B256, u32)>) {
 pub const CLAIMS_PER_ROOT: usize = 4;
 
 /// Files a claimed `layout` under `root` for `source`, beside other
-/// sources' claims for it.
-fn file_claim(root: B256, source: Option<ClaimSource>, layout: Vec<(B256, u32)>) {
+/// sources' claims for it. Returns whether anything was filed.
+fn file_claim(root: B256, source: Option<ClaimSource>, layout: Vec<(B256, u32)>, number: Option<u64>) -> bool {
     let mut kept = CLAIMED_LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // The same layout once is enough, whoever claimed it: each kept layout
     // costs a frame tree on the whole-body fallback.
     if kept.iter().any(|claim| claim.root == root && claim.layout == layout) {
-        return;
+        return false;
     }
     if let Some(source) = source
         && let Some(own) = kept.iter_mut().find(|claim| claim.root == root && claim.source == Some(source))
     {
         own.layout = layout;
-        return;
+        own.number = own.number.or(number);
+        return true;
     }
     if kept.iter().filter(|claim| claim.root == root).count() >= CLAIMS_PER_ROOT {
         let evictable = |claim: &Claim| claim.root == root && claim.source != Some(OWN_CLAIM_SOURCE);
@@ -783,14 +858,13 @@ fn file_claim(root: B256, source: Option<ClaimSource>, layout: Vec<(B256, u32)>)
             }
             // Only this node's own claims are held for the root: a foreign
             // one never displaces them.
-            None if source != Some(OWN_CLAIM_SOURCE) => return,
+            None if source != Some(OWN_CLAIM_SOURCE) => return false,
             None => {}
         }
     }
-    kept.push_back(Claim { root, source, layout });
-    while kept.len() > LAYOUTS_KEPT * CLAIMS_PER_ROOT {
-        kept.pop_front();
-    }
+    kept.push_back(Claim { root, source, layout, number });
+    trim(&mut kept, |claim| claim.number, layouts_cap() * CLAIMS_PER_ROOT);
+    true
 }
 
 /// The layouts descriptions claimed for `root`, newest first.
@@ -807,13 +881,18 @@ fn claimed_layouts(root: &B256) -> Vec<Vec<(B256, u32)>> {
 
 /// The frame layout of a block this node built, by its transactions root.
 pub fn layout_by_root(root: &B256) -> Option<Vec<(B256, u32)>> {
-    LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(known, _)| known == root).map(|(_, layout)| layout.clone())
+    LAYOUTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(known, _, _)| known == root)
+        .map(|(_, layout, _)| layout.clone())
 }
 
 /// The transactions roots of blocks whose frame layout this node verified,
 /// by block hash: what the engine's conversion, which has the payload but
 /// not the header's root, looks up.
-static BLOCK_ROOTS: Mutex<VecDeque<(B256, B256)>> = Mutex::new(VecDeque::new());
+static BLOCK_ROOTS: Mutex<VecDeque<(B256, B256, Option<u64>)>> = Mutex::new(VecDeque::new());
 
 /// Remembers that block `block`'s root `root` was checked as the frame tree
 /// of `layout` (a version-2 description this node verified), so a later
@@ -821,8 +900,15 @@ static BLOCK_ROOTS: Mutex<VecDeque<(B256, B256)>> = Mutex::new(VecDeque::new());
 /// check -- can verify it again from the body's hashes without this node's
 /// frame index.
 pub fn remember_verified(block: B256, root: B256, layout: &[(B256, u32)]) {
-    remember_layout(root, layout.to_vec());
-    remember_block_root(block, root);
+    remember_verified_at(block, None, root, layout);
+}
+
+/// [`remember_verified`] for block number `number`: kept until that block is
+/// settled ([`set_settled_reader`]) and written to the sidecar.
+pub fn remember_verified_at(block: B256, number: Option<u64>, root: B256, layout: &[(B256, u32)]) {
+    file_layout(&LAYOUTS, root, layout.to_vec(), number);
+    remember_block_root(block, root, number);
+    sidecar_append(SidecarRecord { block, number, root, source: None, layout: layout.to_vec() });
 }
 
 /// Files `root` as the transactions root of the own block `block` (its
@@ -838,20 +924,18 @@ pub fn file_own_block_root(block: B256, root: B256) -> bool {
     if layout_by_root(&root).is_none() {
         return false;
     }
-    remember_block_root(block, root);
+    remember_block_root(block, root, None);
     true
 }
 
 /// Records `root` as block `block`'s transactions root, keeping the first.
-fn remember_block_root(block: B256, root: B256) {
+fn remember_block_root(block: B256, root: B256, number: Option<u64>) {
     let mut kept = BLOCK_ROOTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if kept.iter().any(|(known, _)| *known == block) {
-        return;
+    match kept.iter_mut().find(|(known, _, _)| *known == block) {
+        Some(entry) => entry.2 = entry.2.or(number),
+        None => kept.push_back((block, root, number)),
     }
-    kept.push_back((block, root));
-    while kept.len() > LAYOUTS_KEPT {
-        kept.pop_front();
-    }
+    trim(&mut kept, |(_, _, number)| *number, layouts_cap());
 }
 
 /// Remembers the transactions root and frame layout a block's description
@@ -876,11 +960,26 @@ pub fn remember_claimed(block: B256, root: B256, layout: &[(B256, u32)]) {
 /// source sending several layouts replaces only its own (audit 2026-10
 /// round 2, R2-X4).
 pub fn remember_claimed_from(block: B256, root: B256, layout: &[(B256, u32)], source: Option<ClaimSource>) {
+    remember_claimed_from_at(block, None, root, layout, source);
+}
+
+/// [`remember_claimed_from`] for block number `number`: kept until that
+/// block is settled and written to the sidecar.
+pub fn remember_claimed_from_at(
+    block: B256,
+    number: Option<u64>,
+    root: B256,
+    layout: &[(B256, u32)],
+    source: Option<ClaimSource>,
+) {
     if layout.is_empty() {
         return;
     }
-    file_claim(root, source, layout.to_vec());
-    remember_block_root(block, root);
+    let filed = file_claim(root, source, layout.to_vec(), number);
+    remember_block_root(block, root, number);
+    if filed {
+        sidecar_append(SidecarRecord { block, number, root, source: Some(source), layout: layout.to_vec() });
+    }
 }
 
 /// The transactions root [`remember_verified`] recorded for `block`.
@@ -889,8 +988,262 @@ pub fn root_of_block(block: &B256) -> Option<B256> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .find(|(known, _)| known == block)
-        .map(|(_, root)| *root)
+        .find(|(known, _, _)| known == block)
+        .map(|(_, root, _)| *root)
+}
+
+/// The marker a conversion's error starts with when the block's frame layout
+/// is not held here (no claim, no verified root, nothing in the frame index
+/// that reproduces the header): the block cannot be rooted *yet*. The
+/// execution layer answers such a payload SYNCING -- pending, no verdict --
+/// instead of INVALID; the validator retries it on its backoff and asks for
+/// it again, and a later description (claim) of the block converts it.
+pub const LAYOUT_MISSING: &str = "frame layout not held";
+
+/// Conversions answered pending for a missing layout ([`LAYOUT_MISSING`]).
+pub static LAYOUT_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Records a conversion that found no layout for `block` and returns the
+/// error text, beginning with [`LAYOUT_MISSING`].
+pub fn note_layout_miss(block: B256, number: u64, detail: &str) -> String {
+    let misses = LAYOUT_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+    let claimed = root_of_block(&block);
+    tracing::warn!(
+        target: "n42::frame_blocks",
+        number, %block, ?claimed, misses, capped = LAYOUTS_CAPPED.load(Ordering::Relaxed),
+        "frame block pending: its frame layout is not held here (a later description of the block converts it; \
+         a node that never receives one -- range sync, a late join, gossip missed beyond the cap -- cannot import it)"
+    );
+    format!("{LAYOUT_MISSING} for block {number} ({block}): {detail}")
+}
+
+/// Whether an error text is a [`LAYOUT_MISSING`] conversion.
+pub fn is_layout_missing(error: &str) -> bool {
+    error.contains(LAYOUT_MISSING)
+}
+
+// ------------------------------------------------------------------ sidecar
+//
+// `<datadir>/frame-layouts.log`: one record per claim or verified root, so a
+// node restarted while behind still holds the layouts of the blocks it has
+// yet to import. Record: u32 LE payload length, 4 bytes of keccak256(payload),
+// payload = kind (1 verified, 2 claimed) | block 32 | number u64 LE (u64::MAX:
+// none) | root 32 | source flag u8 + 8 | frames u32 LE | frames x (id 32,
+// count u32 LE). A torn or corrupt tail is skipped (the file is cut there on
+// the next rewrite); nothing read from it is trusted: a reloaded claim is a
+// claim, checked against the body's own hashes and the block hash at use, so
+// a bad record can only leave a block pending. Rewritten at open (only what
+// is unsettled) and whenever it holds more than twice the cap.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidecarRecord {
+    block: B256,
+    number: Option<u64>,
+    root: B256,
+    /// `None`: a verified layout; `Some(source)`: a claim.
+    source: Option<Option<ClaimSource>>,
+    layout: Vec<(B256, u32)>,
+}
+
+struct Sidecar {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    records: usize,
+}
+
+static SIDECAR: Mutex<Option<Sidecar>> = Mutex::new(None);
+
+/// Frame layouts this node will not keep more of in one record.
+const SIDECAR_MAX_FRAMES: usize = 1 << 20;
+
+impl SidecarRecord {
+    fn encode(&self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(1 + 32 + 8 + 32 + 9 + 4 + self.layout.len() * 36);
+        payload.push(if self.source.is_some() { 2 } else { 1 });
+        payload.extend_from_slice(self.block.as_slice());
+        payload.extend_from_slice(&self.number.unwrap_or(u64::MAX).to_le_bytes());
+        payload.extend_from_slice(self.root.as_slice());
+        match self.source.flatten() {
+            Some(source) => {
+                payload.push(1);
+                payload.extend_from_slice(&source);
+            }
+            None => {
+                payload.push(0);
+                payload.extend_from_slice(&[0; 8]);
+            }
+        }
+        payload.extend_from_slice(&(self.layout.len() as u32).to_le_bytes());
+        for (id, count) in &self.layout {
+            payload.extend_from_slice(id.as_slice());
+            payload.extend_from_slice(&count.to_le_bytes());
+        }
+        let mut record = Vec::with_capacity(8 + payload.len());
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        record.extend_from_slice(&alloy_primitives::keccak256(&payload)[..4]);
+        record.extend_from_slice(&payload);
+        record
+    }
+
+    /// One record from the front of `bytes` and its length, or `None` for a
+    /// torn or corrupt record (the rest of the file is not read).
+    fn decode(bytes: &[u8]) -> Option<(Self, usize)> {
+        let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+        let check = bytes.get(4..8)?;
+        let payload = bytes.get(8..8usize.checked_add(len)?)?;
+        if &alloy_primitives::keccak256(payload)[..4] != check {
+            return None;
+        }
+        let kind = *payload.first()?;
+        let b32 = |at: usize| payload.get(at..at + 32).map(B256::from_slice);
+        let block = b32(1)?;
+        let number = u64::from_le_bytes(payload.get(33..41)?.try_into().ok()?);
+        let root = b32(41)?;
+        let flag = *payload.get(73)?;
+        let source: ClaimSource = payload.get(74..82)?.try_into().ok()?;
+        let frames = u32::from_le_bytes(payload.get(82..86)?.try_into().ok()?) as usize;
+        if frames == 0 || frames > SIDECAR_MAX_FRAMES || payload.len() != 86 + frames * 36 {
+            return None;
+        }
+        let layout = (0..frames)
+            .map(|k| {
+                let at = 86 + k * 36;
+                Some((b32(at)?, u32::from_le_bytes(payload.get(at + 32..at + 36)?.try_into().ok()?)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let source = match kind {
+            1 => None,
+            2 => Some((flag == 1).then_some(source)),
+            _ => return None,
+        };
+        Some((Self { block, number: (number != u64::MAX).then_some(number), root, source, layout }, 8 + len))
+    }
+
+    fn file(&self) {
+        match self.source {
+            None => {
+                file_layout(&LAYOUTS, self.root, self.layout.clone(), self.number);
+                remember_block_root(self.block, self.root, self.number);
+            }
+            Some(source) => {
+                file_claim(self.root, source, self.layout.clone(), self.number);
+                remember_block_root(self.block, self.root, self.number);
+            }
+        }
+    }
+}
+
+/// Every whole record at the front of `bytes`, stopping at the first torn or
+/// corrupt one; and how many bytes were good.
+fn sidecar_records(bytes: &[u8]) -> (Vec<SidecarRecord>, usize) {
+    let mut records = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match SidecarRecord::decode(&bytes[at..]) {
+            Some((record, len)) => {
+                records.push(record);
+                at += len;
+            }
+            None => break,
+        }
+    }
+    (records, at)
+}
+
+/// Opens (creating) the sidecar at `path`, files every unsettled record it
+/// holds into the tables, and rewrites it with only those. Returns how many
+/// records were reloaded and how many bytes of torn or corrupt tail were
+/// dropped. Call after [`set_settled_reader`]; a failure leaves the node
+/// without the sidecar (layouts then live in memory only), never refuses.
+pub fn open_sidecar(path: &std::path::Path) -> std::io::Result<(usize, usize)> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err),
+    };
+    let (records, good) = sidecar_records(&bytes);
+    let settled = settled();
+    let live: Vec<SidecarRecord> = records.into_iter().filter(|record| unsettled(record.number, settled)).collect();
+    for record in &live {
+        record.file();
+    }
+    let kept = rewrite_sidecar(path, &live)?;
+    *SIDECAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kept);
+    Ok((live.len(), bytes.len() - good))
+}
+
+fn rewrite_sidecar(path: &std::path::Path, records: &[SidecarRecord]) -> std::io::Result<Sidecar> {
+    use std::io::Write as _;
+    let tmp = path.with_extension("log.tmp");
+    {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        for record in records {
+            out.write_all(&record.encode())?;
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    let file = std::fs::OpenOptions::new().append(true).open(path)?;
+    Ok(Sidecar { path: path.to_path_buf(), file, records: records.len() })
+}
+
+/// Appends `record` (numbered records only: an unnumbered one could never be
+/// let go). A write failure is logged and the sidecar dropped; the tables
+/// keep working in memory.
+fn sidecar_append(record: SidecarRecord) {
+    use std::io::Write as _;
+    if record.number.is_none() {
+        return;
+    }
+    let mut guard = SIDECAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(sidecar) = guard.as_mut() else { return };
+    if let Err(err) = sidecar.file.write_all(&record.encode()) {
+        tracing::warn!(target: "n42::frame_blocks", %err, path = %sidecar.path.display(), "frame-layout sidecar write failed; layouts kept in memory only");
+        *guard = None;
+        return;
+    }
+    sidecar.records += 1;
+    if sidecar.records > 2 * layouts_cap() * CLAIMS_PER_ROOT {
+        let path = sidecar.path.clone();
+        let live = live_records();
+        match rewrite_sidecar(&path, &live) {
+            Ok(fresh) => *sidecar = fresh,
+            Err(err) => {
+                tracing::warn!(target: "n42::frame_blocks", %err, path = %path.display(), "frame-layout sidecar rewrite failed; layouts kept in memory only");
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// What the tables hold that a sidecar rewrite keeps: every numbered claim
+/// and verified layout still unsettled.
+fn live_records() -> Vec<SidecarRecord> {
+    let roots: Vec<(B256, B256, Option<u64>)> =
+        BLOCK_ROOTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().copied().collect();
+    let block_of = |root: &B256| roots.iter().rev().find(|(_, known, _)| known == root).map(|(block, _, _)| *block);
+    let mut out = Vec::new();
+    for (root, layout, number) in LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        if let (Some(number), Some(block)) = (number, block_of(root)) {
+            out.push(SidecarRecord { block, number: Some(*number), root: *root, source: None, layout: layout.clone() });
+        }
+    }
+    for claim in CLAIMED_LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        if let (Some(number), Some(block)) = (claim.number, block_of(&claim.root)) {
+            out.push(SidecarRecord { block, number: Some(number), root: claim.root, source: Some(claim.source), layout: claim.layout.clone() });
+        }
+    }
+    out
+}
+
+/// Empties every table (a restart, in tests).
+#[doc(hidden)]
+pub fn forget_all_layouts() {
+    LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    CLAIMED_LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    BLOCK_ROOTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    *SIDECAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// `N42_PLAN_AHEAD_PARTS=1`: the plan-ahead hook also finds the body's
@@ -1818,5 +2171,134 @@ mod frame_root_tests {
         remember_layout(root, sealed.clone());
         assert_eq!(layout_by_root(&root), Some(sealed));
         assert_eq!(root_of_block(&B256::repeat_byte(0x83)), Some(root), "the claim still roots the whole body");
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    //! perf/carried-fields-fix (CFRACE, 12-16): a node far behind, or restarted while behind, still roots the frame
+    //! blocks it has yet to import; a block whose layout is not held is pending, never refused.
+    use super::*;
+
+    /// The retention tests share the settled reader and the sidecar, process-wide.
+    static RETENTION: Mutex<()> = Mutex::new(());
+
+    fn layout_of(counts: &[usize], tag: u8) -> Vec<(B256, u32)> {
+        counts.iter().zip(0u8..).map(|(count, k)| (B256::repeat_byte(tag.wrapping_add(k)), *count as u32)).collect()
+    }
+
+    fn body(first: u8, len: u8) -> Vec<B256> {
+        (0..len)
+            .map(|i| {
+                let mut bytes = [0xc5u8; 32];
+                bytes[1] = first;
+                bytes[31] = first.wrapping_add(i);
+                B256::from(bytes)
+            })
+            .collect()
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("n42-frame-layouts-{name}-{}-{nanos}.log", std::process::id()))
+    }
+
+    /// TP3: node3 imported block 863 when it was 265 blocks behind; the newest-64 tables had let its layout go and
+    /// the valid block was refused. Kept now until the block is settled (persisted here), under the cap.
+    #[test]
+    fn a_layout_far_behind_is_kept_until_its_block_is_settled() {
+        let _serial = RETENTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_settled_reader(|| 10_000);
+        let hashes = body(0x01, 7);
+        let counts = [3usize, 2, 2];
+        let root = root_of_hashes(&hashes, &counts).expect("the layout covers the body");
+        let target = B256::repeat_byte(0xd1);
+        let mpt = B256::repeat_byte(0x13);
+        remember_claimed_from_at(target, Some(10_863), root, &layout_of(&counts, 0xa0), Some([7; 8]));
+        // 300 later blocks' claims (more than four times the old 64).
+        for n in 0..300u64 {
+            let mut fake = [0xd2u8; 32];
+            fake[24..].copy_from_slice(&n.to_be_bytes());
+            let block = B256::from(fake);
+            fake[0] = 0xd3;
+            remember_claimed_from_at(block, Some(10_864 + n), B256::from(fake), &layout_of(&[1], 0xe0), Some([7; 8]));
+        }
+        assert_eq!(root_for_body(root_of_block(&target), &hashes, || mpt), (root, true), "still held 300 blocks later");
+        // Once the block is persisted here it is let go.
+        set_settled_reader(|| 10_863);
+        remember_claimed_from_at(B256::repeat_byte(0xda), Some(20_000), B256::repeat_byte(0xdb), &layout_of(&[1], 0xe8), None);
+        assert_eq!(root_of_block(&target), None, "settled: let go");
+        set_settled_reader(|| 0);
+    }
+
+    /// A restart empties the tables (PIN 807, TP1 1212 were refused for good). The sidecar brings back every unsettled
+    /// claim; a torn tail is skipped; a corrupt record is dropped and its block stays pending, never refused.
+    #[test]
+    fn a_restart_while_behind_reloads_the_sidecar_and_a_bad_record_leaves_the_block_pending() {
+        let _serial = RETENTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_settled_reader(|| 0);
+        let hashes = body(0x21, 5);
+        let counts = [2usize, 3];
+        let root = root_of_hashes(&hashes, &counts).expect("the layout covers the body");
+        let block = B256::repeat_byte(0xd6);
+        let mpt = B256::repeat_byte(0x14);
+        let good = SidecarRecord { block, number: Some(30_001), root, source: Some(Some([9; 8])), layout: layout_of(&counts, 0xa8) };
+        let other_hashes = body(0x41, 4);
+        let other_root = root_of_hashes(&other_hashes, &[4]).expect("one frame");
+        let other = B256::repeat_byte(0xd7);
+        let mut corrupt = SidecarRecord { block: other, number: Some(30_002), root: other_root, source: None, layout: layout_of(&[4], 0xb8) }.encode();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        // The fresh process: nothing held for either block.
+        assert_eq!(root_of_block(&block), None);
+        assert_eq!(root_of_block(&other), None);
+        let path = scratch("reload");
+        let mut bytes = good.encode();
+        let good_len = bytes.len();
+        bytes.extend_from_slice(&corrupt);
+        bytes.extend_from_slice(&good.encode()[..9]); // a torn tail
+        std::fs::write(&path, &bytes).expect("scratch file");
+        let (reloaded, dropped) = open_sidecar(&path).expect("sidecar opens");
+        assert_eq!((reloaded, dropped), (1, bytes.len() - good_len), "the good record back, the rest skipped");
+        assert_eq!(root_for_body(root_of_block(&block), &hashes, || mpt), (root, true), "converts after the restart");
+        // The corrupt record's block: nothing filed, so its conversion is a layout miss -- pending.
+        assert_eq!(root_of_block(&other), None);
+        let before = LAYOUT_MISSES.load(Ordering::Relaxed);
+        let error = note_layout_miss(other, 30_002, "no gov5 header variant hashes to the payload's block hash");
+        assert!(is_layout_missing(&error) && LAYOUT_MISSES.load(Ordering::Relaxed) > before);
+        // The rewrite kept only what is whole; a later claim is appended after it and reloads too.
+        assert_eq!(std::fs::read(&path).expect("rewritten").len(), good_len);
+        remember_claimed_from_at(other, Some(30_002), other_root, &layout_of(&[4], 0xb8), Some([9; 8]));
+        let (records, good_bytes) = sidecar_records(&std::fs::read(&path).expect("appended"));
+        assert_eq!((records.len(), good_bytes), (2, std::fs::read(&path).expect("appended").len()));
+        assert_eq!(root_for_body(root_of_block(&other), &other_hashes, || mpt), (other_root, true), "the late claim converts it");
+        *SIDECAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A frame block whose layout never arrives stays pending: every conversion is a layout miss (counted), never a
+    /// different error a caller would take for a verdict.
+    #[test]
+    fn a_frame_block_whose_layout_never_arrives_stays_pending() {
+        let block = B256::repeat_byte(0xd8);
+        for _ in 0..3 {
+            let error = note_layout_miss(block, 40_000, "no gov5 header variant hashes to the payload's block hash");
+            assert!(error.starts_with(LAYOUT_MISSING), "{error}");
+        }
+        assert!(!is_layout_missing("no gov5 header variant hashes to the payload's block hash"));
+    }
+
+    #[test]
+    fn sidecar_records_round_trip() {
+        let record = SidecarRecord {
+            block: B256::repeat_byte(1),
+            number: None,
+            root: B256::repeat_byte(2),
+            source: Some(None),
+            layout: vec![(B256::repeat_byte(3), 500), (B256::repeat_byte(4), 1)],
+        };
+        let bytes = record.encode();
+        assert_eq!(SidecarRecord::decode(&bytes), Some((record, bytes.len())));
+        assert_eq!(SidecarRecord::decode(&bytes[..bytes.len() - 1]), None);
     }
 }

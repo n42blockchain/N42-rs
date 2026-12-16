@@ -861,12 +861,25 @@ where
         // difficulty restored, hash confirmed -- header arithmetic on the
         // block already decoded.
         let checked = started.elapsed();
+        let number = ethereum_shaped.number;
         let block = n42_h2_consensus::reconstruct_gov5_h2_block_from_or_tx_root(
             n42_header::engine::block_with_payload_root(ethereum_shaped.into_block(), &payload.payload),
             &payload,
             mpt_alternate,
         )
-        .map_err(|err| NewPayloadError::Other(err.into()))?;
+        .map_err(|err| {
+            // A frame chain's payload does not carry the header's transactions
+            // root: with no layout here that reproduces it (none claimed or
+            // verified for the block, or one let go -- a node far behind, a
+            // restart) the body cannot be rooted *yet*. Pending, not refused:
+            // the execution layer answers SYNCING and the block converts once
+            // a description of it arrives (`frame_blocks::LAYOUT_MISSING`).
+            if frame_blocks {
+                NewPayloadError::Other(crate::frame_blocks::note_layout_miss(expected_hash, number, &err.to_string()).into())
+            } else {
+                NewPayloadError::Other(err.into())
+            }
+        })?;
 
         let sealed = SealedBlock::seal_slow(block);
         n42_qmdb_reth::engine_steps::note_convert_road(

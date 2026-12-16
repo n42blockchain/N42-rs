@@ -442,7 +442,7 @@ where
         let Some(frames) = body.frames.as_deref() else {
             return Err("not a frame description: no layout to claim".to_owned());
         };
-        crate::frame_blocks::remember_claimed_from(body.block_hash, body.header.transactions_root, frames, source);
+        crate::frame_blocks::remember_claimed_from_at(body.block_hash, Some(body.header.number), body.header.transactions_root, frames, source);
         Ok(())
     }
 
@@ -486,8 +486,9 @@ where
         // Before any refusal below: a body this node cannot fill here is
         // fetched whole, and that payload's conversion roots it by this claim
         // (checked there against the body's own hashes).
-        crate::frame_blocks::remember_claimed_from(
+        crate::frame_blocks::remember_claimed_from_at(
             body.block_hash,
+            Some(body.header.number),
             body.header.transactions_root,
             body.frames.as_deref().unwrap_or_default(),
             source,
@@ -697,7 +698,7 @@ where
         // Verified from the layout and the body's own hashes, whatever this
         // node's frame index holds (a supplied frame's transactions included):
         // kept so a later whole-body check of the block verifies it the same way.
-        crate::frame_blocks::remember_verified(body.block_hash, transactions_root, body.frames.as_deref().unwrap_or_default());
+        crate::frame_blocks::remember_verified_at(body.block_hash, Some(body.header.number), transactions_root, body.frames.as_deref().unwrap_or_default());
         // `N42_FOLLOWER_FRAME_SCAN=1`: which positions are a frame's own
         // transactions, taken whole from the index (a known leaf), for the
         // includability check to read those frames' summaries.

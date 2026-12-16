@@ -48,6 +48,8 @@ pump_flood -- TEST ONLY consensus-message flood for a devnet
   --kinds <list>        timeout,vote (default both)
   --view-span <n>       views head..head+n receive messages (default 3)
   --sigs <n>            pre-made signatures (default 1024)
+  --relay               forward every consensus message it receives (a non-member relay; with
+                        --rate 0 it floods nothing: the mixed-mesh case)
   --node-key <path>     libp2p secp256k1 identity (hex file), e.g. a stopped member's node.key: the
                         flood then arrives over a MEMBER connection (the Byzantine-member case)
 ";
@@ -73,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut view_span: u64 = 3;
     let mut n_sigs: usize = 1024;
     let mut node_key: Option<String> = None;
+    let mut relay = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -89,6 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--view-span" => view_span = value()?.parse()?,
             "--sigs" => n_sigs = value()?.parse()?,
             "--node-key" => node_key = Some(value()?),
+            "--relay" => relay = true,
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 return Ok(());
@@ -169,6 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut owed = 0f64;
         let mut last_tick = Instant::now();
         let mut k = 0u64;
+        let mut relayed = 0u64;
         loop {
             // Drive the swarm: a short poll so publishes go out.
             while let Ok(event) = tokio::time::timeout(Duration::from_micros(200), transport.next_event()).await {
@@ -179,6 +184,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Some(n42_h2_net::TransportEvent::PeerDisconnected(peer)) => {
                         println!("flood: +{:.1}s disconnected {peer}", t0.elapsed().as_secs_f64());
+                    }
+                    // A relay forwards whatever it gets, unverified; a
+                    // flooder only leaves it in its mcache.
+                    Some(n42_h2_net::TransportEvent::Unvalidated { message_id, source, reported: false, .. })
+                        if relay =>
+                    {
+                        transport.report_validation(
+                            &message_id,
+                            &source,
+                            n42_h2_net::MessageAcceptance::Accept,
+                            None,
+                            None,
+                        );
+                        relayed += 1;
                     }
                     Some(_) => {}
                     None => return Err::<(), Box<dyn std::error::Error>>("transport ended".into()),
@@ -209,7 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             if start.elapsed() >= Duration::from_secs(duration) {
                 println!(
-                    "FLOOD END unix_ms={} sent={sent_total} refused={refused_total} over {:.1}s",
+                    "FLOOD END unix_ms={} sent={sent_total} refused={refused_total} relayed={relayed} over {:.1}s",
                     unix_ms(),
                     start.elapsed().as_secs_f64()
                 );

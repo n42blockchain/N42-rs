@@ -6,6 +6,8 @@ Usage: python3 -I test2_flood.py <DB_ROOT> <pump_flood binary> [rate=5000] [floo
 DB_FLOOD_MODE=member: the Byzantine-member case. After warm-up member 3 (validator and EL) is stopped
 and the flooder runs with member 3's node key (`--node-key m3/node.key`), so the flood arrives over a
 MEMBER connection at members 0-2, as a gov5 / n42-26 member relaying what it cannot verify would.
+DB_FLOOD_MODE=relay (rate 0): the mixed-mesh case, a non-member subscriber that relays everything and
+attacks nothing; honest traffic must lose nothing (no verify failure, commits as baseline).
 DB_FLOOD_WINDOWS=flood: the flood window only (rate sweeps); default baseline,flood,after.
 
 Flood-guard metrics per window (all members): "Send Queue full" lines split into own publishes
@@ -148,11 +150,11 @@ def window(name, secs, during=None):
                 flood_accept += 1
             if "slow peer: gossip could not be queued" in l and "member=true" in l:
                 slow_member += 1
-            if flooder and "disconnected and blocked" in l and flooder in l and i not in cut:
+            if flooder and "disconnected, blacklisted and blocked" in l and flooder in l and i not in cut:
                 at = unix_ms_of(l)
                 cut[i] = None if at is None or fstart is None else round((at - fstart) / 1000, 2)
-            if "consensus gossip flood guard" in l:
-                guard_last[i] = l.split("consensus gossip flood guard", 1)[-1].strip()
+            if "consensus gossip verify" in l:
+                guard_last[i] = l.split("consensus gossip verify", 1)[-1].strip()
             if i == 0 and l.startswith("COMMIT view="):
                 commits += 1
             if "view timed out" in l:
@@ -220,6 +222,10 @@ def start_flood():
            "--warmup", "0", "--kinds", KINDS]
     if MODE == "member":
         cmd += ["--node-key", os.path.join(R, "m3", "node.key")]
+    if MODE == "relay":
+        # Mixed mesh, no attack: a non-member subscriber that forwards what
+        # it gets; it floods nothing (run with rate 0).
+        cmd += ["--relay"]
     log(f"flood: {' '.join(cmd)}")
     f = open(os.path.join(R, "flood.out"), "a")
     return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)

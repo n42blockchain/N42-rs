@@ -30,6 +30,7 @@ RATE = int(sys.argv[3]) if len(sys.argv) > 3 else 5000
 SECS = int(sys.argv[4]) if len(sys.argv) > 4 else 60
 KINDS = sys.argv[5] if len(sys.argv) > 5 else "timeout,vote"
 MODE = os.environ.get("DB_FLOOD_MODE", "nonmember")
+O = int(os.environ.get("DB_PORT_OFFSET", "0"))
 WINDOWS = os.environ.get("DB_FLOOD_WINDOWS", "baseline,flood,after").split(",")
 DEVNET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "devnet.sh")
 TS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z")
@@ -46,7 +47,7 @@ def log(msg):
 
 
 def rpc(i, method, params):
-    req = urllib.request.Request(f"http://127.0.0.1:{36200 + i}",
+    req = urllib.request.Request(f"http://127.0.0.1:{36200 + O + i}",
                                  json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
                                  {"content-type": "application/json"})
     return json.load(urllib.request.urlopen(req, timeout=2))["result"]
@@ -213,12 +214,12 @@ chain_id = str(json.load(open(os.path.join(R, "genesis.json")))["config"]["chain
 peers = []
 for i in MEMBERS:
     pid = open(os.path.join(R, f"m{i}", "peer-id")).read().strip()
-    peers += ["--peer", f"/ip4/127.0.0.1/tcp/{36100 + i}/p2p/{pid}"]
+    peers += ["--peer", f"/ip4/127.0.0.1/tcp/{36100 + O + i}/p2p/{pid}"]
 
 
 def start_flood():
     cmd = ["taskset", "-c", CPUS, FLOOD, "--chain-id", chain_id, "--genesis", genesis, "--validators", "4",
-           *peers, "--rpc", "127.0.0.1:36200", "--rate", str(RATE), "--duration", str(SECS),
+           *peers, "--rpc", f"127.0.0.1:{36200 + O}", "--rate", str(RATE), "--duration", str(SECS),
            "--warmup", "0", "--kinds", KINDS]
     if MODE == "member":
         cmd += ["--node-key", os.path.join(R, "m3", "node.key")]

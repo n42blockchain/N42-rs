@@ -24,8 +24,10 @@ BASE_GENESIS=$REPO/crates/n42/qmdb-reth/testdata/profile1/gov5/V1/genesis_8s.jso
 VARIANT=${DB_VARIANT:-p1}; VENV=()
 [ $VARIANT = offloop ] && { BASE_GENESIS=$REPO/crates/chainspec/res/genesis/n42_devnet.json; VENV=(N42_GOSSIP_OFF_LOOP=1); }
 N=4; G=$R/genesis.json; NF=$REPO/scripts/netfault/netfault.py
-p2p() { echo $((36100 + $1)); }; http() { echo $((36200 + $1)); }; auth() { echo $((36300 + $1)); }; elp() { echo $((36400 + $1)); }
-proxy() { echo $((36600 + 10 * $1 + $2)); }
+# DB_PORT_OFFSET (default 0) moves every port, for a box where 361xx-366xx are taken.
+O=${DB_PORT_OFFSET:-0}
+p2p() { echo $((36100 + O + $1)); }; http() { echo $((36200 + O + $1)); }; auth() { echo $((36300 + O + $1)); }; elp() { echo $((36400 + O + $1)); }
+proxy() { echo $((36600 + O + 10 * $1 + $2)); }
 log() { echo "$(date -u +%FT%T.%3NZ) $*" | tee -a $R/devnet.log; }
 alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
 secret_of() { python3 -I -c "import hashlib,sys;print('0x00'+hashlib.sha256(f'n42-profile1-test-validator-{sys.argv[1]}'.encode()).hexdigest()[2:])" "$1"; }
@@ -66,12 +68,12 @@ PY
       rm -rf $m/el; taskset -c $CPUS $B/n42 init --datadir $m/el --chain $G > $m/init.log 2>&1 || { echo "init $i failed" >&2; exit 1; }
     fi
   done
-  python3 -I - $R <<'PY'
+  python3 -I - $R $O <<'PY'
 import json, sys
-r = sys.argv[1]
-members = [{"id": i, "client": "rs", "host": "127.0.0.1", "p2p_port": 36100 + i,
+r, o = sys.argv[1], int(sys.argv[2])
+members = [{"id": i, "client": "rs", "host": "127.0.0.1", "p2p_port": 36100 + o + i,
             "peer_id": open(f"{r}/m{i}/peer-id").read().strip()} for i in range(4)]
-json.dump({"port_base": 36600, "port_stride": 10, "listen_host": "127.0.0.1", "log_dir": f"{r}/netfault",
+json.dump({"port_base": 36600 + o, "port_stride": 10, "listen_host": "127.0.0.1", "log_dir": f"{r}/netfault",
            "counter_interval_s": 5, "members": members}, open(f"{r}/netfault.json", "w"), indent=1)
 PY
   log "init: $(sed 's/\x1b\[[0-9;]*m//g' $R/m0/init.log | /usr/bin/grep -aoE 'hash=0x[0-9a-f]{64}' | tail -1) bin $(cut -c1-16 $R/bin.sha256 | tr '\n' ' ')"

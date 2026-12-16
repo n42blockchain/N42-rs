@@ -97,6 +97,9 @@ def unix_ms_of(line):
         tzinfo=datetime.timezone.utc).timestamp() * 1000)
 
 
+MEMBERS_OF_WINDOW = range(3) if MODE == "member" else range(4)
+
+
 def window(name, secs, during=None):
     pos = [size(i) for i in range(4)]
     h0 = heights()
@@ -115,6 +118,9 @@ def window(name, secs, during=None):
         samples.append((round(now - t0, 2), hs))
     longest = max(longest, time.time() - last_change)
     h1 = heights()
+    end_sizes = [size(i) for i in range(4)]
+    minutes = (time.time() - t0) / 60
+    growth = [round((end_sizes[i] - pos[i]) / 1e6 / minutes, 3) for i in range(4)]
     if proc is not None:
         try:
             proc.wait(timeout=30)
@@ -176,7 +182,8 @@ def window(name, secs, during=None):
         flood_60 = (inside[-1] - inside[0]) if len(inside) > 1 else None
     log(f"GUARD {name}: mode {MODE}; flooder {flooder}; Send Queue full own-publish {q_publish} forward {q_forward}; "
         f"slow-peer warnings towards members {slow_member}; flood messages accepted/forwarded by members {flood_accept}; "
-        f"flooder disconnected after (s, per member) {cut}; lowest-layer blocks in the first 60 s of the flood {flood_60}")
+        f"flooder disconnected after (s, per member) {cut}; lowest-layer blocks in the first 60 s of the flood {flood_60}; "
+        f"log growth MB/min per member {growth} (limit 1.0: {'ok' if max(growth[i] for i in MEMBERS_OF_WINDOW) < 1.0 else 'OVER'})")
     for i, g in sorted(guard_last.items()):
         log(f"  m{i} guard: {g}")
     with open(os.path.join(R, f"test2-{name}.samples.json"), "w") as f:

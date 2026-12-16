@@ -2184,3 +2184,16 @@ async fn peer_ids_the_genesis_set_names_are_members() {
     assert_eq!(rig.svc.transport.is_member(&named), Some(true));
     assert_eq!(rig.svc.transport.is_member(&some_peer()), Some(false));
 }
+
+/// A profile-1 member with no member peer id starts (it is not refused): the
+/// gate is off, the start-up logs its one error line and the member-list
+/// gauge reads 0.
+#[tokio::test]
+async fn a_profile1_member_without_member_ids_starts_with_the_gate_off() {
+    set_profile1(true);
+    let rig = node(4, 0, None).await;
+    set_profile1(false);
+    assert!(rig.svc.transport.speaks_consensus_msg());
+    assert_eq!(rig.svc.transport.configured_member_count(), 0);
+    assert!(!rig.svc.transport.member_gate_active());
+}

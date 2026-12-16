@@ -136,7 +136,7 @@ fn report_engine_error(
         let total = LOCAL_ENGINE_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         error!(target: "n42.h2.node", %err, what, local_errors = total, "local consensus engine fault");
     } else {
-        debug!(target: "n42.h2.node", %err, what, "engine rejected a peer input");
+        n42_h2_primitives::refusal_debug!(target: "n42.h2.node", %err, what, "engine rejected a peer input");
     }
 }
 
@@ -2254,6 +2254,15 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .filter_map(|info| info.p2p_peer_id.as_deref()?.parse().ok())
                 .collect(),
         );
+        let members = transport.configured_member_count();
+        metrics::gauge!(crate::ops::METRIC_MEMBER_LIST_SIZE).set(members as f64);
+        if transport.speaks_consensus_msg() && members == 0 {
+            // Profile 1 with no member peer id (no `--peer` entry carrying
+            // `/p2p/<id>`): the members-only gate is off. Not refused: the
+            // fleet firewall (R7) is what holds then.
+            error!(target: "n42.h2.net.guard", members_configured = 0,
+                "consensus input accepted from any peer; R7 must hold");
+        }
         let max_connected_peers = transport.max_connected_peers();
         let consensus_msg_on = transport.speaks_consensus_msg();
         let commit_view_hint = transport.commit_view_hint();
@@ -4408,7 +4417,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.forward_mobile(n42_h2_net::MobileTopic::Registration, data);
             }
             TransportEvent::Rejected { reason, .. } => {
-                debug!(target: "n42.h2.node", reason, "dropped a gossip payload");
+                n42_h2_primitives::refusal_debug!(target: "n42.h2.node", reason, "dropped a gossip payload");
             }
             TransportEvent::DialFailed { reason, .. } => {
                 warn!(target: "n42.h2.node", reason, "dial failed");
@@ -4685,7 +4694,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 );
             }
             Err(err) => {
-                debug!(target: "n42.h2.node", %err, "undecodable consensus message");
+                n42_h2_primitives::refusal_debug!(target: "n42.h2.node", %err, "undecodable consensus message");
             }
         }
     }
@@ -6262,6 +6271,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         self.member_check_at = Some(now);
+        if let Some(totals) = self.transport.refusal_totals() {
+            for (reason, total) in ["not_member", "over_budget", "ignored", "rejected"].into_iter().zip(totals) {
+                metrics::counter!(crate::ops::METRIC_GOSSIP_REFUSED_TOTAL, "reason" => reason).absolute(total);
+            }
+        }
         if !self.transport.member_gate_active() {
             return;
         }

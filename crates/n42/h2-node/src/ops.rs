@@ -26,6 +26,12 @@ use tokio::net::TcpListener;
 
 /// J2: the number of the block at the head of this node's chain.
 pub const METRIC_HEAD_NUMBER: &str = "n42_head_number";
+/// Configured member peer ids of the consensus-gossip flood guard (0: the
+/// gate is off and consensus input is accepted from any peer).
+pub const METRIC_MEMBER_LIST_SIZE: &str = "n42_h2_member_list_size";
+/// Refused inbound gossip by reason (`not_member`, `over_budget`, `ignored`,
+/// `rejected`), from the flood guard's counters.
+pub const METRIC_GOSSIP_REFUSED_TOTAL: &str = "n42_h2_gossip_refused_total";
 /// J2: the view of the last block this node saw committed.
 pub const METRIC_COMMITTED_VIEW: &str = "n42_committed_view";
 /// J2: the number of the last block this node saw committed.

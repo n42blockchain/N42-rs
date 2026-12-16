@@ -163,10 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
         .with_writer(std::io::stderr)
         .init();
 
@@ -1357,6 +1354,22 @@ fn load_or_create_identity(
     let mut bytes = hex::decode(hex_secret.trim().trim_start_matches("0x"))?;
     let secret = libp2p::identity::secp256k1::SecretKey::try_from_bytes(&mut bytes)?;
     Ok(libp2p::identity::secp256k1::Keypair::from(secret).into())
+}
+
+/// The log filter: `RUST_LOG`, default `info`. GossipSub's own per-message
+/// lines ("Send Queue full. Could not send Rpc", one per message it could
+/// not queue: 95-441 MB a minute per member under a 5,000 msg/s flood on the
+/// pin) are kept out at `libp2p_gossipsub::behaviour=error` unless `RUST_LOG`
+/// names `libp2p_gossipsub` itself; the transport counts them instead
+/// (GossipSub's SlowPeer, one line per peer per 10 s, target
+/// `n42.h2.net.guard`).
+fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let spec = rust_log.filter(|v| !v.trim().is_empty()).unwrap_or("info");
+    let mut filter = tracing_subscriber::EnvFilter::try_new(spec).unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if !spec.contains("libp2p_gossipsub") {
+        filter = filter.add_directive("libp2p_gossipsub::behaviour=error".parse().expect("a valid directive"));
+    }
+    filter
 }
 
 const USAGE: &str = "\

@@ -121,6 +121,7 @@ while not (all(h is not None and h >= 6 for h in hs) and max(hs) - min(hs) <= 1)
     hs = heights()
 log(f"warm: {hs}")
 genesis = rpc(0, "eth_getBlockByNumber", ["0x0", False])["hash"]
+chain_id = str(json.load(open(os.path.join(R, "genesis.json")))["config"]["chainId"])
 peers = []
 for i in range(4):
     pid = open(os.path.join(R, f"m{i}", "peer-id")).read().strip()
@@ -128,7 +129,7 @@ for i in range(4):
 
 
 def start_flood():
-    cmd = ["taskset", "-c", CPUS, FLOOD, "--chain-id", "1144", "--genesis", genesis, "--validators", "4",
+    cmd = ["taskset", "-c", CPUS, FLOOD, "--chain-id", chain_id, "--genesis", genesis, "--validators", "4",
            *peers, "--rpc", "127.0.0.1:36200", "--rate", str(RATE), "--duration", str(SECS),
            "--warmup", "0", "--kinds", KINDS]
     log(f"flood: {' '.join(cmd)}")

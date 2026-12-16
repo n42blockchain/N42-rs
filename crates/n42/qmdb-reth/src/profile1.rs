@@ -1363,6 +1363,26 @@ mod tests {
         "MALLOC_CONF",
     ];
 
+    /// The follower's direct import (and with it the execution of a child on
+    /// its parent's output) is a bench path: a profile-1 start refuses every
+    /// value of both knobs, which is what keeps the carried-fields race of
+    /// docs/OPEN_ISSUES.md off chain 94.
+    #[test]
+    fn profile_1_refuses_the_follower_direct_import_knobs() {
+        let own = Some(crate::profile1_memory::profile1_malloc_conf());
+        for name in ["N42_FOLLOWER_DIRECT_IMPORT", "N42_FOLLOWER_EXEC_ON_PARENT_OUTPUT", "N42_FOLLOWER_EXEC_EARLY"] {
+            for value in ["1", "0", "true", ""] {
+                let vars = env(&[(name, value)]).with_own_malloc_conf(own.clone());
+                let err = refuse_env(true, &vars).expect_err(name);
+                assert!(
+                    matches!(&err, Profile1Error::EnvNotAllowed { name: refused, .. } if refused == name),
+                    "{name}={value}: {err:?}"
+                );
+                refuse_env(false, &vars).unwrap_or_else(|err| panic!("{name}={value} off profile 1: {err}"));
+            }
+        }
+    }
+
     #[test]
     fn every_refused_env_class_is_refused_on_profile_1_only() {
         let own = Some(crate::profile1_memory::profile1_malloc_conf());

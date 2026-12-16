@@ -123,13 +123,80 @@ fn entry_mut(registry: &mut Registry, hash: B256) -> &mut Partial {
     registry.by_hash.entry(hash).or_default()
 }
 
+/// `N42_FIELDS_TRACE=1` (test/carried-fields-race, logging only): one line per write and per distinct read of the
+/// registry, naming the block, the half, the value, the value it replaced and the caller.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_FIELDS_TRACE").is_ok_and(|v| v == "1"))
+}
+
+/// Reads already logged, so a polling reader logs a value once per caller.
+static TRACED_READS: Mutex<Option<(std::collections::HashSet<(B256, &'static str, u32, B256)>, VecDeque<(B256, &'static str, u32, B256)>)>> =
+    Mutex::new(None);
+
+fn trace_write(block_hash: B256, half: &'static str, value: &str, before: &str, caller: &'static std::panic::Location<'static>) {
+    tracing::info!(
+        target: "n42.executed_fields",
+        block = %block_hash,
+        half,
+        value,
+        before,
+        changed = before != "none" && before != value,
+        caller = %format_args!("{}:{}", caller.file(), caller.line()),
+        "executed_fields write"
+    );
+}
+
+fn trace_read(block_hash: &B256, fields: Option<&ExecutedFields>, via: &'static str, caller: &'static std::panic::Location<'static>) {
+    let Some(f) = fields else { return };
+    let key = (*block_hash, caller.file(), caller.line(), f.state_root ^ f.receipts_root);
+    {
+        let mut guard = TRACED_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (seen, order) = guard.get_or_insert_with(Default::default);
+        if !seen.insert(key) {
+            return;
+        }
+        order.push_back(key);
+        while order.len() > 4 * KEEP {
+            if let Some(old) = order.pop_front() {
+                seen.remove(&old);
+            }
+        }
+    }
+    tracing::info!(
+        target: "n42.executed_fields",
+        block = %block_hash,
+        via,
+        state_root = %f.state_root,
+        receipts_root = %f.receipts_root,
+        gas_used = f.gas_used,
+        logs_bloom = %alloy_primitives::keccak256(f.logs_bloom),
+        requests_hash = %f.requests_hash,
+        caller = %format_args!("{}:{}", caller.file(), caller.line()),
+        "executed_fields read"
+    );
+}
+
+fn receipts_str(r: Option<(B256, Bloom, u64, B256)>) -> String {
+    r.map_or_else(
+        || "none".to_string(),
+        |(root, bloom, gas, req)| format!("receipts_root={root} gas_used={gas} bloom_hash={} requests={req}", alloy_primitives::keccak256(bloom)),
+    )
+}
+
 /// Records the state root a block's execution produced.
+#[track_caller]
 pub fn remember_state_root(block_hash: B256, state_root: B256) {
-    with_registry(|registry| entry_mut(registry, block_hash).state_root = Some(state_root));
+    let caller = std::panic::Location::caller();
+    let before = with_registry(|registry| entry_mut(registry, block_hash).state_root.replace(state_root));
+    if trace_on() {
+        trace_write(block_hash, "state_root", &state_root.to_string(), &before.map_or_else(|| "none".to_string(), |b| b.to_string()), caller);
+    }
 }
 
 /// Records the receipt side of a block's execution, with the neutral
 /// requests hash (a chain whose requests hash is not deferred).
+#[track_caller]
 pub fn remember_receipts(block_hash: B256, receipts_root: B256, logs_bloom: Bloom, gas_used: u64) {
     remember_receipts_with_requests(block_hash, receipts_root, logs_bloom, gas_used, NO_REQUESTS_HASH);
 }
@@ -137,32 +204,51 @@ pub fn remember_receipts(block_hash: B256, receipts_root: B256, logs_bloom: Bloo
 /// Records the receipt side of a block's execution with its requests hash:
 /// on a profile-1 chain the EIP-7685 hash of the requests the execution
 /// produced (AM25), [`NO_REQUESTS_HASH`] elsewhere.
+#[track_caller]
 pub fn remember_receipts_with_requests(block_hash: B256, receipts_root: B256, logs_bloom: Bloom, gas_used: u64, requests_hash: B256) {
-    with_registry(|registry| {
-        entry_mut(registry, block_hash).receipts = Some((receipts_root, logs_bloom, gas_used, requests_hash));
-    });
+    let caller = std::panic::Location::caller();
+    let new = (receipts_root, logs_bloom, gas_used, requests_hash);
+    let before = with_registry(|registry| entry_mut(registry, block_hash).receipts.replace(new));
+    if trace_on() {
+        trace_write(block_hash, "receipts", &receipts_str(Some(new)), &receipts_str(before), caller);
+    }
 }
 
 /// Records a block's whole result at once.
+#[track_caller]
 pub fn remember(block_hash: B256, fields: ExecutedFields) {
-    with_registry(|registry| {
+    let caller = std::panic::Location::caller();
+    let new = (fields.receipts_root, fields.logs_bloom, fields.gas_used, fields.requests_hash);
+    let (root_before, receipts_before) = with_registry(|registry| {
         let entry = entry_mut(registry, block_hash);
-        entry.state_root = Some(fields.state_root);
-        entry.receipts = Some((fields.receipts_root, fields.logs_bloom, fields.gas_used, fields.requests_hash));
+        (entry.state_root.replace(fields.state_root), entry.receipts.replace(new))
     });
+    if trace_on() {
+        trace_write(block_hash, "state_root", &fields.state_root.to_string(), &root_before.map_or_else(|| "none".to_string(), |b| b.to_string()), caller);
+        trace_write(block_hash, "receipts", &receipts_str(Some(new)), &receipts_str(receipts_before), caller);
+    }
 }
 
 /// A block's execution result, once both halves are in: under `block_hash`,
 /// or under the builder hash `block_hash` was noted as an alias of
 /// ([`note_built`]).
+#[track_caller]
 pub fn get(block_hash: &B256) -> Option<ExecutedFields> {
+    let caller = std::panic::Location::caller();
     if let Some(fields) = with_registry(|registry| registry.complete(block_hash)) {
+        if trace_on() {
+            trace_read(block_hash, Some(&fields), "registry", caller);
+        }
         return Some(fields);
     }
     let reader = HISTORICAL_READER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
     // Cold catch-up must not fill/evict the live result window with old blocks.
     // Invoke outside both locks: the reader may open a database transaction.
-    reader(block_hash)
+    let fields = reader(block_hash);
+    if trace_on() {
+        trace_read(block_hash, fields.as_ref(), "historical", caller);
+    }
+    fields
 }
 
 /// Installs a reader for already validated, persisted canonical ancestry.
@@ -251,12 +337,18 @@ pub fn missing_half(block_hash: &B256) -> &'static str {
 /// [`get`], waiting up to `timeout` for the fields to be recorded: a parent
 /// sealed before its finish (`docs/PHASE_D_DEFERRED_EXECUTION.md` section 13)
 /// records them a moment after its child's build has started.
+#[track_caller]
 pub fn wait_for(block_hash: &B256, timeout: std::time::Duration) -> Option<ExecutedFields> {
+    let caller = std::panic::Location::caller();
     if let Some(fields) = get(block_hash) { return Some(fields); }
     let deadline = std::time::Instant::now() + timeout;
     let mut guard = REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
         if let Some(found) = guard.as_ref().and_then(|registry| registry.complete(block_hash)) {
+            drop(guard);
+            if trace_on() {
+                trace_read(block_hash, Some(&found), "wait_for", caller);
+            }
             return Some(found);
         }
         let now = std::time::Instant::now();

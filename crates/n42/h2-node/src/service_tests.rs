@@ -2134,108 +2134,53 @@ async fn off_profile1_nothing_goes_over_consensus_msg() {
 }
 
 // ---------------------------------------------------------------------------
-// Flood guard: members by a verified member hello (condition (a))
+// Flood guard, phase 1: members are the configured peer ids only
 // ---------------------------------------------------------------------------
 
-/// A rig whose transport has a configured member (a static `--peer` with a
-/// peer id), so the members-only gate is on.
-async fn gated_node(keys: &[BlsSecretKey], set: &ValidatorSet, index: usize) -> (Rig, PeerId) {
-    let configured = some_peer();
-    let addr: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/9/p2p/{configured}").parse().expect("addr");
-    let rig = node_in(keys, set, index, Some(addr)).await;
+/// A static `--peer` entry with a peer id makes that id a member with no
+/// hello (a gov5 / n42-26 member sends none); a peer not listed is not one,
+/// and a genuine vote hello admits nobody in this phase.
+#[tokio::test]
+async fn members_are_the_configured_peer_ids_and_a_hello_admits_nobody() {
+    let (keys, set) = keys(4);
+    let listed = some_peer();
+    let addr: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/9/p2p/{listed}").parse().expect("addr");
+    let mut rig = node_in(&keys, &set, 0, Some(addr)).await;
     assert!(rig.svc.transport.member_gate_active());
-    assert_eq!(rig.svc.transport.is_member(&configured), Some(true), "a static peer id is a member");
-    (rig, configured)
+    assert_eq!(rig.svc.transport.is_member(&listed), Some(true), "a static peer id is a member, no hello needed");
+    let stranger = some_peer();
+    assert_eq!(rig.svc.transport.is_member(&stranger), Some(false));
+    let signature = keys[1].sign(&n42_h2_net::vote_hello_message(ID.genesis_hash, &stranger)).to_bytes();
+    rig.svc.handle_transport_event(TransportEvent::VoteHello { peer: stranger, index: 1, signature }).expect("handled");
+    assert_eq!(rig.svc.transport.is_member(&stranger), Some(false), "a hello is phase 2: it admits nobody here");
 }
 
-fn hello(key: &BlsSecretKey, genesis: B256, peer: &PeerId) -> [u8; 96] {
-    key.sign(&n42_h2_net::vote_hello_message(genesis, peer)).to_bytes()
-}
-
-/// A hello admits its own peer id only when it is a current validator key's
-/// signature over (that peer id, this chain's genesis hash): a wrong key, a
-/// hello replayed by another peer, and one signed for another chain admit
-/// nothing; a rebuilt member's new peer id replaces its old one.
-#[tokio::test]
-async fn a_member_hello_admits_only_its_own_peer_on_this_chain_under_a_current_key() {
-    let (keys, set) = keys(4);
-    let (mut rig, _) = gated_node(&keys, &set, 0).await;
-    let peer = some_peer();
-    let other = some_peer();
-    let member = |rig: &Rig, p: &PeerId| rig.svc.transport.is_member(p).expect("inline");
-
-    // Validator 3's key cannot speak for validator 2.
-    let forged = hello(&keys[3], ID.genesis_hash, &peer);
-    rig.svc.handle_transport_event(TransportEvent::VoteHello { peer, index: 2, signature: forged }).expect("handled");
-    assert!(!member(&rig, &peer), "a wrong key admits nothing");
-
-    // Another chain's hello (its genesis hash) does not replay here.
-    let foreign = hello(&keys[1], B256::repeat_byte(0x43), &peer);
-    rig.svc.handle_transport_event(TransportEvent::VoteHello { peer, index: 1, signature: foreign }).expect("handled");
-    assert!(!member(&rig, &peer), "a hello from another chain admits nothing");
-
-    // Validator 1's genuine hello for `peer`, replayed by `other`.
-    let genuine = hello(&keys[1], ID.genesis_hash, &peer);
-    rig.svc
-        .handle_transport_event(TransportEvent::VoteHello { peer: other, index: 1, signature: genuine })
-        .expect("handled");
-    assert!(!member(&rig, &other), "a hello replayed by another peer admits nothing");
-    assert!(!member(&rig, &peer), "nor the peer it names: it did not send it");
-
-    // From `peer` itself: admitted.
-    rig.svc.handle_transport_event(TransportEvent::VoteHello { peer, index: 1, signature: genuine }).expect("handled");
-    assert!(member(&rig, &peer));
-
-    // Rebuilt under a new peer id (R5): a new hello by the same key gets it
-    // back in, and the old id is no longer a member.
-    let rebuilt = some_peer();
-    let again = hello(&keys[1], ID.genesis_hash, &rebuilt);
-    rig.svc.handle_transport_event(TransportEvent::VoteHello { peer: rebuilt, index: 1, signature: again }).expect("handled");
-    assert!(member(&rig, &rebuilt));
-    assert!(!member(&rig, &peer), "the old peer id of a rebuilt member is dropped");
-}
-
-/// A validator-set change drops the peer ids whose key left the committed
-/// head's set; a configured (static) member stays.
-#[tokio::test]
-async fn a_validator_set_change_revokes_hello_members_whose_key_left() {
-    let (keys, set) = keys(4);
-    let (mut rig, configured) = gated_node(&keys, &set, 0).await;
-    let (stays, leaves) = (some_peer(), some_peer());
-    for (peer, index) in [(stays, 1u32), (leaves, 2u32)] {
-        let signature = hello(&keys[index as usize], ID.genesis_hash, &peer);
-        rig.svc.handle_transport_event(TransportEvent::VoteHello { peer, index, signature }).expect("handled");
-        assert_eq!(rig.svc.transport.is_member(&peer), Some(true));
-    }
-
-    // The committed head's set becomes validators 0, 1, 3 (2 removed).
-    let infos: Vec<ValidatorInfo> = set.validator_infos().into_iter().enumerate().filter(|(i, _)| *i != 2).map(|(_, v)| v).collect();
-    let manager = rig.svc.engine.epoch_manager_mut();
-    manager.stage_next_epoch(&infos, 0).expect("staged");
-    assert!(manager.advance_epoch());
-    rig.svc.member_check_at = None;
-    rig.svc.check_members();
-
-    assert_eq!(rig.svc.transport.is_member(&leaves), Some(false), "its key left the set");
-    assert_eq!(rig.svc.transport.is_member(&stays), Some(true));
-    assert_eq!(rig.svc.transport.is_member(&configured), Some(true), "a static member is not revoked");
-
-    // A hello by the removed key no longer admits anyone.
-    let fresh = some_peer();
-    let signature = hello(&keys[2], ID.genesis_hash, &fresh);
-    rig.svc.handle_transport_event(TransportEvent::VoteHello { peer: fresh, index: 2, signature }).expect("handled");
-    assert_eq!(rig.svc.transport.is_member(&fresh), Some(false));
-}
-
-/// Without a configured member the gate is off and hellos are not verified
-/// for membership (an open devnet keeps its gossip as before).
+/// Without a configured member the gate is off (an open devnet keeps its
+/// gossip as before).
 #[tokio::test]
 async fn without_a_configured_member_the_gate_is_off() {
     let (keys, set) = keys(4);
-    let mut rig = node_in(&keys, &set, 0, None).await;
+    let rig = node_in(&keys, &set, 0, None).await;
     assert!(!rig.svc.transport.member_gate_active());
-    let peer = some_peer();
-    let signature = hello(&keys[1], ID.genesis_hash, &peer);
-    rig.svc.handle_transport_event(TransportEvent::VoteHello { peer, index: 1, signature }).expect("handled");
-    assert!(rig.svc.member_hellos.peers().is_empty());
+}
+
+/// A validator set whose genesis names peer ids makes them members.
+#[tokio::test]
+async fn peer_ids_the_genesis_set_names_are_members() {
+    let (keys, _) = keys(4);
+    let named = some_peer();
+    let infos: Vec<ValidatorInfo> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| ValidatorInfo {
+            address: Address::with_last_byte(i as u8 + 1),
+            bls_public_key: key.public_key(),
+            p2p_peer_id: (i == 1).then(|| named.to_string()),
+        })
+        .collect();
+    let set = ValidatorSet::new(&infos, 1);
+    let rig = node_in(&keys, &set, 0, None).await;
+    assert!(rig.svc.transport.member_gate_active());
+    assert_eq!(rig.svc.transport.is_member(&named), Some(true));
+    assert_eq!(rig.svc.transport.is_member(&some_peer()), Some(false));
 }

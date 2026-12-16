@@ -108,8 +108,6 @@ pub(crate) enum Command {
     SendConsensusMsg(PeerId, Vec<u8>),
     /// Answer a consensus-message request.
     RespondConsensusMsg(crate::consensus_msg::ConsensusMsgChannel, u8),
-    /// The flood guard's hello-admitted members.
-    SetMemberHellos(Vec<PeerId>),
     /// The flood guard's configured members, added to.
     AddConfiguredMembers(Vec<PeerId>),
     /// The committee size the flood guard scales with.
@@ -334,7 +332,6 @@ fn apply(core: &mut TransportCore, command: Command) {
         Command::RespondViewCert(channel, reply) => core.respond_view_cert(channel, reply),
         Command::SendConsensusMsg(peer, envelope) => core.send_consensus_msg(peer, envelope),
         Command::RespondConsensusMsg(channel, code) => core.respond_consensus_msg(channel, code),
-        Command::SetMemberHellos(peers) => core.set_member_hellos(peers),
         Command::AddConfiguredMembers(peers) => core.add_configured_members(peers),
         Command::SetGuardValidators(validators) => core.set_guard_validators(validators),
     }

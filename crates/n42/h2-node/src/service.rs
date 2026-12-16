@@ -348,9 +348,6 @@ pub struct H2Service<E> {
     vote_rules: n42_h2_consensus::VoteRules,
     /// This validator's hello, signed once.
     vote_hello: Option<[u8; 96]>,
-    /// The flood guard's members by a verified member hello
-    /// ([`crate::member_hellos`]), pushed to the transport on change.
-    member_hellos: crate::member_hellos::MemberHellos,
     /// When the flood guard's membership was last checked
     /// ([`Self::check_members`]).
     member_check_at: Option<std::time::Instant>,
@@ -2243,8 +2240,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .map_err(|err| err.to_string())
         }));
         // The flood guard: its bucket and forward budget scale with the
-        // committee; the peer ids the validator set names are members as the
-        // static `--peer` list's are.
+        // committee; peer ids the genesis's validator set names (when it
+        // carries any; chain 94 does not) are members as the static
+        // `--peer` list's are.
         let mut transport = transport;
         transport.set_guard_validators(validator_count);
         transport.add_configured_members(
@@ -2288,7 +2286,6 @@ impl<E: ExecutionLayer> H2Service<E> {
             direct_votes: crate::direct_votes::DirectVotes::new(crate::direct_votes::VoteTransport::from_env()),
             vote_rules: n42_h2_consensus::VoteRules::TODAY,
             vote_hello: None,
-            member_hellos: crate::member_hellos::MemberHellos::default(),
             member_check_at: None,
             member_relay_only: 0,
             build_throttle: None,
@@ -4377,10 +4374,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.fill_bytes.forget(&peer);
                 self.view_certs.forget_peer(&peer);
                 self.consensus_msgs.forget_peer(&peer);
-                self.member_hellos.forget_connection(&peer);
             }
             TransportEvent::VoteHello { peer, index, signature } => {
-                self.member_hello(peer, index, &signature);
                 if !self.direct_votes.hello_worth_verifying(index, peer) {
                     return Ok(());
                 }
@@ -6231,12 +6226,8 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Announces this validator to `peer` for direct votes, when this node
     /// uses them (see [`crate::direct_votes`]).
-    /// Also this validator's member hello for the flood guard: sent while the
-    /// members-only gate is on, whatever the vote transport (the same signed
-    /// bytes, on the same protocol; a peer that does not speak it fails the
-    /// request and nothing else changes).
     fn send_vote_hello(&mut self, peer: PeerId) {
-        if !self.direct_votes.announces() && !self.transport.member_gate_active() {
+        if !self.direct_votes.announces() {
             return;
         }
         let index = self.engine.my_index();
@@ -6257,34 +6248,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.transport.send_vote(peer, n42_h2_net::VoteRequest::Hello { index, signature });
     }
 
-    /// The flood guard: a hello from `peer` naming validator `index` admits
-    /// `peer` as a member when it verifies against the committed head's set
-    /// ([`crate::member_hellos`]). Only while the members-only gate is on.
-    fn member_hello(&mut self, peer: PeerId, index: u32, signature: &[u8; 96]) {
-        if !self.transport.member_gate_active() || !self.member_hellos.worth_verifying(peer) {
-            return;
-        }
-        let key = n42_h2_primitives::BlsSignature::from_bytes(signature).ok().and_then(|signature| {
-            self.engine.verify_member_hello(index, self.identity.genesis_hash, &peer.to_bytes(), &signature)
-        });
-        let Some(key) = key else {
-            debug!(target: "n42.h2.net.guard", %peer, index, "member hello did not verify; not a member");
-            return;
-        };
-        if let Some(old) = self.member_hellos.admit(key, peer) {
-            info!(target: "n42.h2.net.guard", %peer, %old, index, "member hello: a validator's peer id changed; the old one is no longer a member");
-        } else {
-            info!(target: "n42.h2.net.guard", %peer, index, "member hello verified; consensus gossip from this peer is accepted");
-        }
-        self.transport.set_member_hellos(self.member_hellos.peers());
-    }
-
-    /// The flood guard's membership upkeep, at most every
-    /// [`MEMBER_CHECK_INTERVAL`]: drops hello members whose key left the
-    /// committed head's validator set, and warns when a validator that signed
-    /// the last commit QC has no direct member connection here (it may reach
-    /// this node only through a relay, whose consensus gossip the gate
-    /// ignores when the relay is not a member).
+    /// The flood guard's membership check, at most every
+    /// [`MEMBER_CHECK_INTERVAL`]: warns when fewer configured members are
+    /// directly connected than there are other signers of the last commit
+    /// QC -- a validator may then reach this node only through a relay, whose
+    /// consensus gossip the gate ignores when the relay is not a member.
+    /// Phase 1: members are the configured peer ids only (static `--peer`
+    /// entries with `/p2p/<id>`, and the genesis's peer ids when it names
+    /// any); no peer becomes a member by a hello or by what it relays.
     fn check_members(&mut self) {
         let now = std::time::Instant::now();
         if self.member_check_at.is_some_and(|at| now.saturating_duration_since(at) < MEMBER_CHECK_INTERVAL) {
@@ -6294,46 +6265,17 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.transport.member_gate_active() {
             return;
         }
-        let Some(set) = self.engine.committed_validator_set() else {
-            return;
-        };
-        let dropped = self.member_hellos.retain_keys(|key| set.index_of_public_key(key).is_some());
-        if !dropped.is_empty() {
-            for peer in &dropped {
-                info!(target: "n42.h2.net.guard", %peer, "member hello revoked: its key left the committed validator set");
-            }
-            self.transport.set_member_hellos(self.member_hellos.peers());
-        }
-        // Who signed the last commit QC, against who is directly connected.
         let qc = self.engine.last_committed_qc();
-        let signers: Vec<u32> = qc.signers.iter_ones().map(|i| i as u32).collect();
         let me = self.engine.my_index();
+        let others = qc.signers.iter_ones().filter(|i| *i as u32 != me).count();
         let connected: HashSet<PeerId> = self.transport.connected_peer_ids().into_iter().collect();
-        let fleet: Vec<PeerId> = self.transport.fleet_peer_ids().to_vec();
-        let fleet_connected = fleet.iter().filter(|p| connected.contains(p)).count();
-        let hello_connected: HashSet<PeerId> =
-            self.member_hellos.peers().into_iter().filter(|p| connected.contains(p)).collect();
-        let mut unreached = Vec::new();
-        for index in signers.iter().copied().filter(|i| *i != me) {
-            let Ok(key) = set.get_public_key(index) else { continue };
-            // Known peer id (a hello) and not connected: relay only.
-            if let Some(peer) = self.member_hellos.peer_of(key)
-                && !connected.contains(&peer)
-            {
-                unreached.push(index);
-            }
-        }
-        // Without a hello (a gov5 or n42-26 member) the key's peer id is not
-        // known here: count members instead. Every other signer needs a
-        // direct member connection of its own.
-        let others = signers.iter().filter(|i| **i != me).count();
-        let direct_members = fleet_connected + hello_connected.iter().filter(|p| !fleet.contains(p)).count();
-        if !unreached.is_empty() || (others > 0 && direct_members < others) {
+        let direct_members = self.transport.fleet_peer_ids().iter().filter(|p| connected.contains(p)).count();
+        if others > 0 && direct_members < others {
             self.member_relay_only += 1;
             warn!(target: "n42.h2.net.guard",
-                commit_view = qc.view, signers = others, direct_members, unreached = ?unreached,
+                commit_view = qc.view, signers = others, direct_members,
                 count = self.member_relay_only,
-                "a validator signing commits has no direct member connection here; its consensus gossip may only arrive through a relay");
+                "fewer configured members are directly connected than validators signing commits; one may only arrive through a relay");
         }
     }
 

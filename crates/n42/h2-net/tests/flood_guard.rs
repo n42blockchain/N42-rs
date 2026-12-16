@@ -83,6 +83,87 @@ struct Outcome {
     f_disconnected: Option<Duration>,
 }
 
+fn gossiper(key: libp2p::identity::Keypair) -> libp2p::Swarm<FlooderBehaviour> {
+    SwarmBuilder::with_existing_identity(key)
+        .with_tokio()
+        .with_tcp(Default::default(), libp2p::noise::Config::new, libp2p::yamux::Config::default)
+        .expect("tcp")
+        .with_behaviour(|_| FlooderBehaviour {
+            gossipsub: gossipsub::Behaviour::new(
+                MessageAuthenticity::Anonymous,
+                gov5_gossipsub_config(ID.genesis_hash).expect("config"),
+            )
+            .expect("gossipsub"),
+        })
+        .expect("behaviour")
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build()
+}
+
+/// Phase 1 membership: G, a gov5 / n42-26-like member (its peer id in M's
+/// static list, no hello, plain GossipSub), publishes votes at an honest
+/// rate; N, a peer not listed, does the same. M hands G's votes up and
+/// forwards them to P; N's go nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_member_without_a_hello_is_accepted_and_forwarded_and_an_unlisted_peer_is_not() {
+    const G_VOTER: u32 = 2;
+    const N_VOTER: u32 = 3;
+    let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().expect("addr");
+    let mut p = H2V4Transport::new(TransportConfig::new(ID).with_listen_addr(loopback.clone())).expect("P");
+    let p_addr = tokio::time::timeout(Duration::from_secs(20), listening(&mut p)).await.expect("P listens");
+    let g_key = libp2p::identity::Keypair::generate_ed25519();
+    let g_id = g_key.public().to_peer_id();
+    let mut m = H2V4Transport::new(
+        TransportConfig::new(ID)
+            .with_listen_addr(loopback)
+            .with_peer(p_addr)
+            .with_peer(format!("/ip4/127.0.0.1/tcp/9/p2p/{g_id}").parse().expect("addr")),
+    )
+    .expect("M");
+    m.set_guard_validators(4);
+    let m_addr = tokio::time::timeout(Duration::from_secs(20), listening(&mut m)).await.expect("M listens");
+    assert_eq!(m.is_member(&g_id), Some(true));
+    let mut g = gossiper(g_key);
+    let mut n = gossiper(libp2p::identity::Keypair::generate_ed25519());
+    assert_eq!(m.is_member(n.local_peer_id()), Some(false));
+    let topic = fork_scoped_topic(ID.genesis_hash, "hotstuff_consensus");
+    for s in [&mut g, &mut n] {
+        s.behaviour_mut().gossipsub.subscribe(&topic).expect("subscribe");
+        s.dial(m_addr.clone()).expect("dial M");
+    }
+    let (mut m_g, mut m_n, mut p_g, mut p_n) = (0u32, 0u32, 0u32, 0u32);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut nonce = 0u64;
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end {
+        tokio::select! {
+            event = p.next_event() => match event.as_ref().and_then(voter_of) {
+                Some(G_VOTER) => p_g += 1,
+                Some(N_VOTER) => p_n += 1,
+                _ => {}
+            },
+            event = m.next_event() => match event.as_ref().and_then(voter_of) {
+                Some(G_VOTER) => m_g += 1,
+                Some(N_VOTER) => m_n += 1,
+                _ => {}
+            },
+            _ = g.select_next_some() => {}
+            _ = n.select_next_some() => {}
+            _ = tick.tick() => {
+                nonce += 1;
+                let gv = encode_gov5_gossip_message(&vote(G_VOTER, nonce)).expect("encode");
+                let nv = encode_gov5_gossip_message(&vote(N_VOTER, 10_000 + nonce)).expect("encode");
+                let _ = g.behaviour_mut().gossipsub.publish(topic.clone(), gv);
+                let _ = n.behaviour_mut().gossipsub.publish(topic.clone(), nv);
+            }
+        }
+    }
+    assert!(m_g >= 20, "M took the listed member's votes: {m_g}");
+    assert!(p_g >= 20, "M forwarded the listed member's votes to P: {p_g}");
+    assert_eq!(m_n, 0, "M took none of the unlisted peer's votes");
+    assert_eq!(p_n, 0, "M forwarded none of the unlisted peer's votes");
+}
+
 async fn run(flooder_is_member: bool) -> Outcome {
     let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().expect("addr");
     let mut p = H2V4Transport::new(TransportConfig::new(ID).with_listen_addr(loopback.clone())).expect("P");

@@ -23,7 +23,6 @@ pub mod consensus_msgs;
 pub mod cp1_anchor;
 pub mod direct_votes;
 pub mod equivocations;
-pub mod member_hellos;
 pub mod mobile;
 pub mod ops;
 pub mod p1_args;

@@ -1051,16 +1051,6 @@ impl TransportCore {
         }
     }
 
-    /// Replaces the members admitted by verified member hellos.
-    pub fn set_member_hellos(&mut self, peers: Vec<PeerId>) {
-        for peer in self.guard.set_admitted(peers.iter().copied()) {
-            tracing::info!(target: "n42.h2.net.guard", %peer, "member hello revoked; consensus gossip from it is ignored");
-        }
-        for peer in peers {
-            self.swarm.behaviour_mut().blocked.unblock_peer(peer);
-        }
-    }
-
     /// Adds configured members (the peer ids the validator set names).
     pub fn add_configured_members(&mut self, peers: Vec<PeerId>) {
         self.guard.add_configured(peers.iter().copied());
@@ -2727,15 +2717,6 @@ impl H2V4Transport {
         reply: crate::sync_v11::commit_qc::CommitQcReply,
     ) {
         self.v11_command(crate::sync_v11::peers::V11Command::RespondCommitQc(channel, reply));
-    }
-
-    /// The flood guard: replaces the peers admitted as members by a verified
-    /// member hello (the node layer verifies; see [`crate::flood_guard`]).
-    pub fn set_member_hellos(&mut self, peers: Vec<PeerId>) {
-        match &mut self.inner {
-            Inner::Inline(core) => core.set_member_hellos(peers),
-            Inner::OffLoop(off) => off.command(crate::pump::Command::SetMemberHellos(peers)),
-        }
     }
 
     /// The flood guard: adds configured members (the peer ids the validator

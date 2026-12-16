@@ -49,34 +49,6 @@ impl ConsensusEngine {
     }
 }
 
-impl ConsensusEngine {
-    /// The validator set of the committed head: the set of the epoch that
-    /// holds the last committed QC's view, when it is known exactly.
-    pub fn committed_validator_set(&self) -> Option<&crate::validator::ValidatorSet> {
-        self.epoch_manager.known_validator_set_for_view(self.last_committed_qc().view)
-    }
-
-    /// A member hello (the consensus-gossip flood guard): when `signature` is
-    /// validator `index`'s hello for `peer_id` on the chain `genesis_hash`,
-    /// checked against the validator set of the committed head, the key that
-    /// signed it. The signed bytes bind the peer id (which the Noise handshake
-    /// authenticates as the sender's) and the genesis hash, so a hello does
-    /// not replay from another peer or another chain.
-    pub fn verify_member_hello(
-        &self,
-        index: u32,
-        genesis_hash: B256,
-        peer_id: &[u8],
-        signature: &BlsSignature,
-    ) -> Option<n42_h2_primitives::BlsPublicKey> {
-        let set = self.committed_validator_set()?;
-        let key = set.get_public_key(index).ok()?;
-        key.verify_prevalidated(&vote_hello_signing_message(genesis_hash, peer_id), signature)
-            .is_ok()
-            .then(|| key.clone())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

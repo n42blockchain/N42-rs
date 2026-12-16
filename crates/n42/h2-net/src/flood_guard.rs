@@ -13,9 +13,10 @@
 //!    `--peer` list's peer ids, plus any peer ids the validator set names), a
 //!    consensus message whose *propagation source* (the peer that delivered it,
 //!    not its anonymous author) is not a member is Ignored: one set lookup, no
-//!    decode, no engine hand-off, never forwarded. A peer becomes a member only
-//!    by its peer id in that configuration or by a verified member hello the
-//!    node layer admits ([`FloodGuard::set_admitted`]); never by what it relays.
+//!    decode, no engine hand-off, never forwarded. Phase 1 (cross-client
+//!    ruling 2026-12-16): a peer is a member only by its peer id in that
+//!    configuration (never by IP, never by a hello, never by what it relays);
+//!    admission by a signed hello is phase 2, under a cross-client spec.
 //!    Non-members still *receive* consensus gossip: only what they deliver is
 //!    refused. With no configured member the gate is off (an open devnet).
 //! 2. **Per-peer token bucket.** Every peer's consensus messages draw from its
@@ -139,8 +140,6 @@ struct Bucket {
 pub struct FloodGuard {
     /// Members by configuration: static `--peer` ids and validator-set ids.
     configured: HashSet<PeerId>,
-    /// Members by a verified member hello (set by the node layer).
-    admitted: HashSet<PeerId>,
     validators: usize,
     buckets: HashMap<PeerId, Bucket>,
     banned: HashMap<PeerId, Instant>,
@@ -156,7 +155,6 @@ impl FloodGuard {
     pub fn new(configured: impl IntoIterator<Item = PeerId>) -> Self {
         Self {
             configured: configured.into_iter().collect(),
-            admitted: HashSet::new(),
             validators: 0,
             buckets: HashMap::new(),
             banned: HashMap::new(),
@@ -181,21 +179,9 @@ impl FloodGuard {
         }
     }
 
-    /// Replaces the members admitted by verified hellos. Returns the peers
-    /// that stopped being members (revoked), for the caller to log.
-    pub fn set_admitted(&mut self, peers: impl IntoIterator<Item = PeerId>) -> Vec<PeerId> {
-        let next: HashSet<PeerId> = peers.into_iter().collect();
-        let revoked = self.admitted.difference(&next).copied().collect();
-        for peer in &next {
-            self.unban(peer);
-        }
-        self.admitted = next;
-        revoked
-    }
-
-    /// Whether `peer` is a member (configured or admitted).
+    /// Whether `peer` is a member.
     pub fn is_member(&self, peer: &PeerId) -> bool {
-        self.configured.contains(peer) || self.admitted.contains(peer)
+        self.configured.contains(peer)
     }
 
     /// The committee size the bucket and the forward budget scale with.
@@ -347,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_is_off_without_configured_members_and_admits_hello_members() {
+    fn the_gate_is_off_without_configured_members_and_admits_configured_ids() {
         let member = peer();
         let stranger = peer();
         let now = Instant::now();
@@ -361,13 +347,10 @@ mod tests {
         assert_eq!(guard.inbound(&stranger, now), Inbound::NotMember);
         assert_eq!(guard.stats().non_member_ignored, 1);
 
-        let hello = peer();
-        assert_eq!(guard.inbound(&hello, now), Inbound::NotMember);
-        assert!(guard.set_admitted([hello]).is_empty());
-        assert_eq!(guard.inbound(&hello, now), Inbound::Pass, "a verified hello admits its peer");
-        assert_eq!(guard.set_admitted([]), vec![hello], "a revoked hello member is reported");
-        assert_eq!(guard.inbound(&hello, now), Inbound::NotMember);
-        assert_eq!(guard.inbound(&member, now), Inbound::Pass, "a configured member is never revoked");
+        let named = peer();
+        assert_eq!(guard.inbound(&named, now), Inbound::NotMember);
+        guard.add_configured([named]);
+        assert_eq!(guard.inbound(&named, now), Inbound::Pass, "a peer id the genesis names is a member");
     }
 
     #[test]
@@ -524,7 +507,7 @@ mod tests {
         let mut guard = FloodGuard::new([peer()]);
         let now = Instant::now();
         assert!(guard.ban(flooder, now));
-        guard.set_admitted([flooder]);
+        guard.add_configured([flooder]);
         assert!(!guard.is_banned(&flooder, now));
         assert!(guard.banned_members().is_empty());
     }

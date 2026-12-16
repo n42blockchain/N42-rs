@@ -27,14 +27,14 @@
 //! [`prepare`]: reth_consensus::Consensus::prepare
 //! [`seal`]: reth_consensus::Consensus::seal
 
-use alloy_consensus::{BlockHeader as _, Header as AlloyHeader, TxReceipt};
+use alloy_consensus::{BlockHeader as _, Header as AlloyHeader};
 use n42_header::N42Header as Header;
-use alloy_primitives::{logs_bloom, Address, B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use n42_consensus_traits::{AposError, AposResult, SignerManager};
 use n42_h2_consensus::{
-    gov5_receipts_root, gov5_rewards_root, validate_gov5_h2_header, validate_gov5_header_tail, HeaderTailRules,
+    gov5_rewards_root, validate_gov5_h2_header, validate_gov5_header_tail, HeaderTailRules,
     withdrawals_to_rewards, HeaderRules,
-    HeaderExtra, ReceiptView, SimulatedCommitteePool,
+    HeaderExtra, SimulatedCommitteePool,
 };
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
@@ -390,14 +390,13 @@ pub fn ancestor_executed_fields_or_built(
     Some(fields)
 }
 
+/// gov5's receipts root and the block's logs bloom, both chunked on the
+/// rayon pool and computed side by side (`crate::receipt_roots`).
 pub fn gov5_receipt_root_bloom(receipts: &[Receipt]) -> ReceiptRootBloom {
-    let root = gov5_receipts_root(receipts.iter().map(|receipt| ReceiptView {
-        success: receipt.success,
-        cumulative_gas_used: receipt.cumulative_gas_used,
-        logs: &receipt.logs,
-    }));
-    let bloom = logs_bloom(receipts.iter().flat_map(|receipt| receipt.logs().iter()));
-    (root, bloom)
+    rayon::join(
+        || crate::receipt_roots::parallel_gov5_receipts_root(receipts),
+        || crate::receipt_roots::parallel_logs_bloom(receipts),
+    )
 }
 
 /// Which trailing header fields the chain's schedule asks for at `timestamp`:

@@ -63,6 +63,7 @@ pub mod parallel_transfer {
 pub mod output_shards;
 pub mod flat_table;
 pub mod hotstuff_consensus;
+pub mod receipt_roots;
 mod network;
 
 pub use consensus::{is_hotstuff_chain, N42Consensus, N42ConsensusBuilder, N42FullConsensus};

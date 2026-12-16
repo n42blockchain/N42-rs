@@ -323,3 +323,16 @@ the chain-94 pin c603986c0 (same behaviour on both; code reading only, not teste
 
 Operator line (n7 runbook, rs): a member whose EL head stays below the committed height for more than 60 s while
 the chain commits is restarted under the restart rules in force (R5, R6).
+
+## One unauthenticated peer can halt the chain while it floods (rs; recorded 2026-12-16, measured)
+
+Measured (perf/rs/DROPBODY-PUMP-RESULTS.md; test branch test/drop-body-pump-flood d289613e7): one unauthenticated
+peer at 5000 msg/s (invalid-signature Timeouts and Votes) halts the chain in chain-94 mode (Profile 1, swarm inline in
+the consensus loop) for as long as it floods: 0 commits over 72 s, 42 timeouts, on the pin c603986c0 and on main
+c64e91ad5. The chain resumes 6.5-7.7 s after the flood stops. No safety effect. Mechanism: a member's loop handles
+~3k msg/s; members re-forward the flood, their outbound gossip queues overflow and real proposals and votes are
+dropped. At 500 / 1500 msg/s (main) the chain keeps committing, with up to 0.35 / 0.94 s per view on signature checks.
+R7 (consensus ports reachable only from the members' addresses) is load-bearing until the fix below runs.
+Fix (owner rs, main; design note to the coordinator first): verify before forward, per-peer inbound rate and
+in-flight bounds with disconnect, an outbound queue that never drops own proposals / votes for relayed traffic,
+and refusing consensus gossip from non-members when the genesis carries the member list. P2P-OPEN rows 2 / 2a / 7.

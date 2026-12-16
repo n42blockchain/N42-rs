@@ -817,6 +817,7 @@ fn file_layout(table: &LayoutTable, root: B256, layout: Vec<(B256, u32)>, number
     if kept.iter().any(|(known, _, _)| *known == root) {
         return;
     }
+    note_frame_len(&layout);
     kept.push_back((root, layout, number));
     trim(&mut kept, |(_, _, number)| *number, layouts_cap());
 }
@@ -862,6 +863,7 @@ fn file_claim(root: B256, source: Option<ClaimSource>, layout: Vec<(B256, u32)>,
             None => {}
         }
     }
+    note_frame_len(&layout);
     kept.push_back(Claim { root, source, layout, number });
     trim(&mut kept, |claim| claim.number, layouts_cap() * CLAIMS_PER_ROOT);
     true
@@ -1690,8 +1692,63 @@ pub fn root_for_body_counted(claimed: Option<B256>, hashes: &[B256], mpt: impl F
         CHECKED_FRAME_ROOT.fetch_add(1, Ordering::Relaxed);
         return BodyRoot { root: tree.root, frame: true, indexed: tree.indexed, hashed: tree.hashed };
     }
+    // No layout held for the body (a block fetched whole -- by hash or by
+    // range -- whose description this node never received: it was down, or
+    // behind beyond every cache): the bench's gateways cut frames of one
+    // length, so the layout of whole frames of the length seen last, the
+    // last one cut, is tried. Safe as every candidate here: accepted only
+    // when it reproduces the claimed root, or (no claim) when the block hash
+    // then confirms it -- a wrong guess falls back to the MPT root.
+    if active()
+        && let Some(counts) = uniform_counts(hashes.len())
+        && let Some(root) = root_of_hashes(hashes, &counts)
+        && claimed.is_none_or(|claimed| claimed == root)
+        && !refuses(root)
+    {
+        UNIFORM_GUESSES.fetch_add(1, Ordering::Relaxed);
+        CHECKED_FRAME_ROOT.fetch_add(1, Ordering::Relaxed);
+        return BodyRoot { root, frame: true, indexed: 0, hashed: counts.len() };
+    }
     CHECKED_MPT_ROOT.fetch_add(1, Ordering::Relaxed);
     BodyRoot { root: mpt(), frame: false, indexed: 0, hashed: 0 }
+}
+
+/// The frame length of the layouts filed last (claims, verified, own
+/// builds, a reloaded sidecar): the first frame's count. 0 until one is.
+static FRAME_LEN_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+std::thread_local! {
+    /// The frame length [`uniform_counts`] reads on this test thread (the shared one moves under parallel tests).
+    static FRAME_LEN_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bodies rooted by the uniform-length guess ([`root_for_body_counted`]).
+pub static UNIFORM_GUESSES: AtomicU64 = AtomicU64::new(0);
+
+fn note_frame_len(layout: &[(B256, u32)]) {
+    if layout.len() > 1
+        && let Some((_, count)) = layout.first()
+        && *count > 0
+    {
+        FRAME_LEN_SEEN.store(*count, Ordering::Relaxed);
+    }
+}
+
+/// Whole frames of the length seen last covering `total`, the last cut.
+fn uniform_counts(total: usize) -> Option<Vec<usize>> {
+    #[cfg(test)]
+    let len = FRAME_LEN_TEST.with(std::cell::Cell::get).unwrap_or_else(|| FRAME_LEN_SEEN.load(Ordering::Relaxed)) as usize;
+    #[cfg(not(test))]
+    let len = FRAME_LEN_SEEN.load(Ordering::Relaxed) as usize;
+    if len == 0 || total <= len {
+        return None;
+    }
+    let mut counts = vec![len; total / len];
+    if total % len != 0 {
+        counts.push(total % len);
+    }
+    Some(counts)
 }
 
 /// The frame-tree root over a body's hashes laid out as `counts`, every
@@ -2300,5 +2357,24 @@ mod retention_tests {
         let bytes = record.encode();
         assert_eq!(SidecarRecord::decode(&bytes), Some((record, bytes.len())));
         assert_eq!(SidecarRecord::decode(&bytes[..bytes.len() - 1]), None);
+    }
+
+    /// A block fetched whole whose description never reached this node (down during its gossip, FIX1): the layout of
+    /// whole frames of the length seen last is tried, accepted only when it reproduces the root.
+    #[test]
+    fn a_body_with_no_layout_is_rooted_by_whole_frames_of_the_length_seen() {
+        let _serial = RETENTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        with_active(true, || {
+            let hashes = body(0x61, 11);
+            let root = root_of_hashes(&hashes, &[4, 4, 3]).expect("covers");
+            let mpt = B256::repeat_byte(0x15);
+            FRAME_LEN_TEST.with(|len| len.set(Some(4)));
+            assert_eq!(root_for_body(Some(root), &hashes, || mpt), (root, true));
+            assert_eq!(root_for_body(None, &hashes, || mpt), (root, true), "no claim: the hash check confirms it");
+            // A body cut otherwise is not reproduced: the claimed root is not met, the MPT root comes back.
+            let other = root_of_hashes(&hashes, &[3, 4, 4]).expect("covers");
+            assert_eq!(root_for_body(Some(other), &hashes, || mpt), (mpt, false));
+            FRAME_LEN_TEST.with(|len| len.set(None));
+        });
     }
 }

@@ -96,6 +96,7 @@ fn timeout_envelope(view: u64) -> n42_h2_wire::h2_v4::H2V4Envelope {
 
 fn timeout_view(event: &TransportEvent) -> Option<u64> {
     match event {
+        TransportEvent::Unvalidated { event, .. } => timeout_view(event),
         TransportEvent::Envelope { envelope, .. } => match &envelope.message {
             n42_h2_wire::h2_wire::H2Message::Timeout(t) => Some(t.view),
             _ => None,
@@ -161,6 +162,11 @@ async fn an_rpc_delivery_does_not_stop_gossip_reaching_two_hops_away() {
                     event => {
                         if let Some(v) = timeout_view(&event) {
                             b_gossip.insert(v);
+                        }
+                        // B's node: the Timeout verifies (verify before
+                        // forward), so B forwards it.
+                        if let TransportEvent::Unvalidated { message_id, source, reported: false, .. } = &event {
+                            b.report_validation(message_id, source, libp2p::gossipsub::MessageAcceptance::Accept, None, None);
                         }
                     }
                 },

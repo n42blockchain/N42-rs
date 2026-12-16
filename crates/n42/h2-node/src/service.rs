@@ -4566,7 +4566,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         match check {
             GossipCheck::Verify(check) => {
-                let dropped = self.gossip_verify.admit(pending, Some(check));
+                let dropped = self.gossip_verify.admit(pending, Some(*check));
                 self.apply_gossip_verdicts(dropped)?;
             }
             GossipCheck::NotYet(_) => {
@@ -4663,7 +4663,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         Ok(())
     }
 
-    /// Reports verdicts to GossipSub and hands what the engine should see to
+    /// Reports verdicts to gossipsub and hands what the engine should see to
     /// it: a verified message, and one still unverifiable at its deadline
     /// (not forwarded; the engine checks it on its own path).
     fn apply_gossip_verdicts(&mut self, verdicts: Vec<crate::gossip_verify::Verdict>) -> Result<(), ServiceError> {
@@ -10880,6 +10880,9 @@ const fn message_kind(message: &n42_h2_primitives::consensus::ConsensusMessage) 
 
 const fn transport_event_kind(event: &TransportEvent) -> &'static str {
     match event {
+        // A consensus message on its way through verify before forward:
+        // named by what it carries.
+        TransportEvent::Unvalidated { event, .. } => transport_event_kind(event),
         TransportEvent::Envelope { .. } => "envelope",
         TransportEvent::Native { .. } => "native",
         TransportEvent::DirectVote { .. } => "direct_vote",

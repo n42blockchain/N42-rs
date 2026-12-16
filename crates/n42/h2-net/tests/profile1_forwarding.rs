@@ -50,6 +50,7 @@ fn view_of(event: &TransportEvent) -> Option<u64> {
             H2Message::Vote(v) => Some(v.view),
             _ => None,
         },
+        TransportEvent::Unvalidated { event, .. } => view_of(event),
         _ => None,
     }
 }
@@ -102,6 +103,11 @@ async fn junk_is_not_relayed_and_a_stale_vote_reaches_the_engine_only() {
                 event = b.next_event() => match event {
                     Some(TransportEvent::Rejected { .. }) => b_rejected += 1,
                     Some(event) if view_of(&event) == Some(STALE_VIEW) => b_stale += 1,
+                    // B's node finds the current vote good (verify before
+                    // forward); the stale one was already reported Ignore.
+                    Some(TransportEvent::Unvalidated { message_id, source, reported: false, .. }) => {
+                        b.report_validation(&message_id, &source, gossipsub::MessageAcceptance::Accept, None, None);
+                    }
                     _ => {}
                 },
                 event = c.next_event() => match event {

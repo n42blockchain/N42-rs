@@ -32,7 +32,7 @@ use crate::validator::ValidatorSet;
 #[derive(Debug)]
 pub enum GossipCheck {
     /// Check this (a pairing; run it off the loop).
-    Verify(GossipSignatureCheck),
+    Verify(Box<GossipSignatureCheck>),
     /// Not checkable yet; hold it and ask again.
     NotYet(&'static str),
     /// Bad without a pairing.
@@ -94,11 +94,11 @@ impl ConsensusEngine {
                 return GossipCheck::NotYet("no validator set for the view yet");
             };
             match set.get_public_key(index) {
-                Ok(public_key) => GossipCheck::Verify(GossipSignatureCheck {
+                Ok(public_key) => GossipCheck::Verify(Box::new(GossipSignatureCheck {
                     profile,
                     kind: CheckKind::Single { public_key: public_key.clone(), message, signature: signature.clone() },
                     provisional,
-                }),
+                })),
                 Err(_) => GossipCheck::Bad("signer not in the validator set"),
             }
         };
@@ -131,19 +131,19 @@ impl ConsensusEngine {
                 single(n.view, n.leader, profile.new_view_message(n.view), &n.signature, false)
             }
             ConsensusMessage::PrepareQC(p) => match self.epoch_manager.known_validator_set_for_view(p.qc.view) {
-                Some(set) => GossipCheck::Verify(GossipSignatureCheck {
+                Some(set) => GossipCheck::Verify(Box::new(GossipSignatureCheck {
                     profile,
                     kind: CheckKind::Prepare { qc: p.qc.clone(), set: set.clone() },
                     provisional: false,
-                }),
+                })),
                 None => GossipCheck::NotYet("no validator set for the QC's view yet"),
             },
             ConsensusMessage::Decide(d) => match self.epoch_manager.known_validator_set_for_view(d.commit_qc.view) {
-                Some(set) => GossipCheck::Verify(GossipSignatureCheck {
+                Some(set) => GossipCheck::Verify(Box::new(GossipSignatureCheck {
                     profile,
                     kind: CheckKind::Commit { qc: d.commit_qc.clone(), set: set.clone(), changes_hash: d.validator_changes_hash },
                     provisional: false,
-                }),
+                })),
                 None => GossipCheck::NotYet("no validator set for the QC's view yet"),
             },
         }

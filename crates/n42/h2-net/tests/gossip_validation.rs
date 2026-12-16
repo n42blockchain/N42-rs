@@ -85,17 +85,20 @@ async fn a_payload_that_does_not_decode_is_not_forwarded() {
     let outcome = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             tokio::select! {
-                event = b.next_event() => {
-                    if let Some(TransportEvent::Rejected { .. }) = event {
-                        b_rejected += 1;
+                event = b.next_event() => match event {
+                    Some(TransportEvent::Rejected { .. }) => b_rejected += 1,
+                    // B's node finds the proof good (verify before forward).
+                    Some(TransportEvent::Unvalidated { message_id, source, reported: false, .. }) => {
+                        b.report_validation(&message_id, &source, gossipsub::MessageAcceptance::Accept, None, None);
                     }
-                }
+                    _ => {}
+                },
                 event = c.next_event() => match event {
                     Some(TransportEvent::Rejected { reason, .. }) => {
                         c_rejected += 1;
                         panic!("C was forwarded a payload B could not decode: {reason}");
                     }
-                    Some(TransportEvent::Envelope { .. }) => c_heard_proof = true,
+                    Some(TransportEvent::Envelope { .. } | TransportEvent::Unvalidated { .. }) => c_heard_proof = true,
                     _ => {}
                 },
                 _ = a.select_next_some() => {}

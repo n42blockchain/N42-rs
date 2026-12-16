@@ -36,7 +36,7 @@ pub const METRIC_GOSSIP_REFUSED_TOTAL: &str = "n42_h2_gossip_refused_total";
 /// (valid, invalid, capacity, expired, cut).
 pub const METRIC_GOSSIP_VERIFY_TOTAL: &str = "n42_h2_gossip_verify_total";
 /// Consensus gossip messages dropped for the pending caps before any check
-/// (an Ignore that leaves the id in GossipSub's duplicate cache).
+/// (an Ignore that leaves the id in gossipsub's duplicate cache).
 pub const METRIC_GOSSIP_CAPACITY_DROPS_TOTAL: &str = "n42_h2_gossip_capacity_drops_total";
 /// J2: the view of the last block this node saw committed.
 pub const METRIC_COMMITTED_VIEW: &str = "n42_committed_view";

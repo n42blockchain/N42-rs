@@ -43,7 +43,7 @@ pub const MAX_IN_FLIGHT: usize = 8;
 pub const FAILURE_WINDOW: Duration = Duration::from_secs(10);
 /// Failures a non-member may cause per window; one more and it is cut.
 pub const MAX_FAILURES_NON_MEMBER: u32 = 32;
-/// How long a message that cannot be checked yet is held: inside GossipSub's
+/// How long a message that cannot be checked yet is held: inside gossipsub's
 /// mcache window (6 heartbeats of 700 ms = 4.2 s), after which a report
 /// forwards nothing.
 pub const HOLD_DEADLINE: Duration = Duration::from_millis(4_000);
@@ -56,7 +56,7 @@ pub const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// The gossip identity of a pending message: what the transport reports on.
 #[derive(Debug)]
 pub struct Pending {
-    /// GossipSub's message id.
+    /// gossipsub's message id.
     pub message_id: n42_h2_net::MessageId,
     /// The peer that delivered it (the last hop, not the signer).
     pub source: PeerId,
@@ -64,7 +64,7 @@ pub struct Pending {
     pub event: TransportEvent,
     /// When it arrived.
     pub arrived: Instant,
-    /// Already reported to GossipSub by the stateless checks.
+    /// Already reported to gossipsub by the stateless checks.
     pub reported: bool,
 }
 
@@ -383,7 +383,7 @@ impl GossipVerifier {
                 }
                 match check(&queued.pending) {
                     HeldAnswer::Verify(c) => {
-                        kept.push_back(Queued { pending: queued.pending, check: Some(c) });
+                        kept.push_back(Queued { pending: queued.pending, check: Some(*c) });
                         requeue.push(*source);
                     }
                     HeldAnswer::Bad => out.push(Verdict { pending: queued.pending, outcome: Outcome::Invalid }),
@@ -443,7 +443,7 @@ impl GossipVerifier {
 #[derive(Debug)]
 pub enum HeldAnswer {
     /// Checkable now.
-    Verify(GossipSignatureCheck),
+    Verify(Box<GossipSignatureCheck>),
     /// Still not.
     NotYet,
     /// Bad.

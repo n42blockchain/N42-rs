@@ -1076,7 +1076,7 @@ impl TransportCore {
             Some(TransportEvent::Native { .. }) => self.native_topic.hash(),
             _ => self.topic.hash(),
         };
-        log_gossip_vote(message_id, &topic, source, logged, acceptance.clone());
+        log_gossip_vote(message_id, &topic, source, logged, acceptance);
         let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(message_id, source, acceptance);
         if let Some(refusal) = refusal {
             self.refused(*source, refusal);
@@ -1732,7 +1732,7 @@ impl TransportCore {
             &propagation_source,
             acceptance,
         );
-        log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), acceptance.clone());
+        log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), acceptance);
         self.note_verdict(propagation_source, acceptance);
         match verdict {
             GossipVerdict::Accept => event,
@@ -1849,7 +1849,7 @@ impl TransportCore {
                             reported: false,
                         });
                     }
-                    log_gossip_vote(&message_id, &message.topic, &propagation_source, event.as_ref(), verdict.clone());
+                    log_gossip_vote(&message_id, &message.topic, &propagation_source, event.as_ref(), verdict);
                     self.note_verdict(propagation_source, verdict);
                     let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
                         &message_id,
@@ -2850,7 +2850,7 @@ impl H2V4Transport {
         match &mut self.inner {
             Inner::Inline(core) => core.report_validation(message_id, source, acceptance, refusal, logged),
             Inner::OffLoop(off) => {
-                log_gossip_vote(message_id, &"consensus", source, logged, acceptance.clone());
+                log_gossip_vote(message_id, &"consensus", source, logged, acceptance);
                 off.command(crate::pump::Command::ReportValidation(message_id.clone(), *source, acceptance, refusal));
             }
         }
@@ -3127,7 +3127,7 @@ mod tests {
         let with_id: libp2p::Multiaddr = format!("/ip4/10.0.0.1/tcp/30303/p2p/{named}").parse().expect("addr");
         let ip_only: libp2p::Multiaddr = "/ip4/10.0.0.2/tcp/30303".parse().expect("addr");
 
-        let fleet = super::fleet_of(&[ip_only.clone()]);
+        let fleet = super::fleet_of(std::slice::from_ref(&ip_only));
         assert!(fleet.is_empty(), "an address without a peer id names no member");
         let guard = crate::flood_guard::FloodGuard::new(fleet.into_iter().map(|(peer, _)| peer));
         assert!(!guard.membership_configured());

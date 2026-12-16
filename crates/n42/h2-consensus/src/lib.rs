@@ -49,7 +49,7 @@ pub use n42_header::engine as header_engine;
 pub use committee_pool::{CommitteePoolConfig, CommitteePoolError, ConsensusEvidence, SimulatedCommitteePool};
 pub use error::{ConsensusError, ConsensusResult};
 pub use header_profile::{
-    block_for_header, block_for_header_with_rewards, execution_data_for_block, gov5_receipts_root,
+    block_for_header, block_for_header_with_rewards, encode_gov5_receipt, execution_data_for_block, gov5_receipts_root,
     gov5_h2_header_for_view, gov5_h2_header_for_view_with_qc, gov5_rewards_root, header_view,
     normalize_to_gov5_h2,
     normalize_to_gov5_h2_with_header, normalize_to_gov5_h2_with_header_with_qc,

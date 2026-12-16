@@ -379,6 +379,9 @@ pub struct ReceiptView<'a> {
     pub logs: &'a [Log],
 }
 
+/// The derived encoding gov5's receipts root was first written with: the
+/// reference [`encode_gov5_receipt`] is tested against.
+#[cfg(test)]
 #[derive(RlpEncodable)]
 struct StoredLog {
     address: Address,
@@ -386,11 +389,49 @@ struct StoredLog {
     data: Bytes,
 }
 
+#[cfg(test)]
 #[derive(RlpEncodable)]
 struct StoredReceipt {
     status: u64,
     cumulative_gas_used: u64,
     logs: Vec<StoredLog>,
+}
+
+/// The RLP payload length of one log: `[address, topics, data]`.
+fn stored_log_payload_length(log: &Log) -> usize {
+    log.address.length() + alloy_rlp::list_length::<B256, B256>(log.data.topics()) + log.data.data.length()
+}
+
+/// The RLP payload length of the receipt's log list.
+fn stored_logs_payload_length(logs: &[Log]) -> usize {
+    logs.iter()
+        .map(|log| {
+            let payload = stored_log_payload_length(log);
+            payload + alloy_rlp::length_of_length(payload)
+        })
+        .sum()
+}
+
+/// One receipt as gov5's receipts root hashes it:
+/// `rlp([status, cumulativeGasUsed, [[address, topics, data]…]])`, written
+/// straight from the borrowed logs (no copy of topics or data).
+pub fn encode_gov5_receipt(receipt: ReceiptView<'_>, out: &mut dyn alloy_rlp::BufMut) {
+    let status = u64::from(receipt.success);
+    let logs_payload = stored_logs_payload_length(receipt.logs);
+    let payload = status.length()
+        + receipt.cumulative_gas_used.length()
+        + logs_payload
+        + alloy_rlp::length_of_length(logs_payload);
+    alloy_rlp::Header { list: true, payload_length: payload }.encode(out);
+    status.encode(out);
+    receipt.cumulative_gas_used.encode(out);
+    alloy_rlp::Header { list: true, payload_length: logs_payload }.encode(out);
+    for log in receipt.logs {
+        alloy_rlp::Header { list: true, payload_length: stored_log_payload_length(log) }.encode(out);
+        log.address.encode(out);
+        alloy_rlp::encode_list::<B256, B256>(log.data.topics(), out);
+        log.data.data.encode(out);
+    }
 }
 
 /// gov5's receipts root: `hash.DeriveSha(receipts)` — keccak over the
@@ -400,20 +441,7 @@ struct StoredReceipt {
 pub fn gov5_receipts_root<'a>(receipts: impl IntoIterator<Item = ReceiptView<'a>>) -> B256 {
     let mut concatenated = Vec::new();
     for receipt in receipts {
-        StoredReceipt {
-            status: u64::from(receipt.success),
-            cumulative_gas_used: receipt.cumulative_gas_used,
-            logs: receipt
-                .logs
-                .iter()
-                .map(|log| StoredLog {
-                    address: log.address,
-                    topics: log.data.topics().to_vec(),
-                    data: log.data.data.clone(),
-                })
-                .collect(),
-        }
-        .encode(&mut concatenated);
+        encode_gov5_receipt(receipt, &mut concatenated);
     }
     keccak256(&concatenated)
 }
@@ -1255,6 +1283,49 @@ mod tests {
             },
         ]);
         assert_eq!(root, GOV5_RECEIPTS_TWO);
+    }
+
+    /// The clone-free encoder writes the bytes the derived one wrote, for
+    /// every length class: no logs, short and long data (one- and
+    /// multi-byte RLP headers), zero to four topics, and log lists past 55
+    /// bytes.
+    #[test]
+    fn gov5_receipt_encoding_matches_the_derived_form() {
+        for n_logs in [0usize, 1, 2, 7] {
+            for data_len in [0usize, 1, 31, 55, 56, 300, 70_000] {
+                for n_topics in 0..=4usize {
+                    let logs: Vec<Log> = (0..n_logs)
+                        .map(|i| Log {
+                            address: Address::repeat_byte(i as u8 + 1),
+                            data: LogData::new_unchecked(
+                                (0..n_topics).map(|t| B256::repeat_byte((i * 5 + t) as u8)).collect(),
+                                Bytes::from(vec![0x80u8.wrapping_add(i as u8); data_len]),
+                            ),
+                        })
+                        .collect();
+                    for (success, gas) in [(true, 0u64), (false, 1), (true, 0x7f), (true, 21_000_000_000)] {
+                        let view = ReceiptView { success, cumulative_gas_used: gas, logs: &logs };
+                        let mut fast = Vec::new();
+                        encode_gov5_receipt(view, &mut fast);
+                        let mut derived = Vec::new();
+                        StoredReceipt {
+                            status: u64::from(success),
+                            cumulative_gas_used: gas,
+                            logs: logs
+                                .iter()
+                                .map(|log| StoredLog {
+                                    address: log.address,
+                                    topics: log.data.topics().to_vec(),
+                                    data: log.data.data.clone(),
+                                })
+                                .collect(),
+                        }
+                        .encode(&mut derived);
+                        assert_eq!(fast, derived, "logs {n_logs} data {data_len} topics {n_topics} gas {gas}");
+                    }
+                }
+            }
+        }
     }
 
     fn fixture_header() -> N42Header {

@@ -110,6 +110,61 @@ pub enum Inbound {
     Disconnect,
 }
 
+/// Why an inbound consensus message was not accepted, for the per-peer
+/// refusal log ([`RefusalLog`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The gate: not a member.
+    NotMember = 0,
+    /// Over the peer's bucket.
+    OverBudget = 1,
+    /// Judged Ignore after decode (stale, unknown topic, forward budget).
+    Ignored = 2,
+    /// Judged Reject after decode (undecodable, out of range).
+    Rejected = 3,
+}
+
+/// How many [`Refusal`] kinds there are.
+pub const REFUSAL_KINDS: usize = 4;
+
+/// Refused inbound messages per peer, logged at most once per peer per
+/// [`n42_h2_primitives::log_gate::LOG_GATE_INTERVAL`] with the counts per
+/// reason since its last line -- never one line per message.
+#[derive(Debug, Default)]
+pub struct RefusalLog {
+    peers: HashMap<PeerId, (Option<Instant>, [u64; REFUSAL_KINDS])>,
+    totals: [u64; REFUSAL_KINDS],
+}
+
+impl RefusalLog {
+    /// Counts one refusal of `reason` from `peer` at `now`; `Some(counts)`
+    /// (per reason, since the peer's last line, this one included) when a
+    /// line for the peer is due.
+    pub fn note(&mut self, peer: PeerId, reason: Refusal, now: Instant) -> Option<[u64; REFUSAL_KINDS]> {
+        self.totals[reason as usize] += 1;
+        let (last, counts) = self.peers.entry(peer).or_insert((None, [0; REFUSAL_KINDS]));
+        counts[reason as usize] += 1;
+        let due = last.is_none_or(|at| {
+            now.saturating_duration_since(at) >= n42_h2_primitives::log_gate::LOG_GATE_INTERVAL
+        });
+        if !due {
+            return None;
+        }
+        *last = Some(now);
+        Some(std::mem::take(counts))
+    }
+
+    /// Forgets `peer` (its last connection closed).
+    pub fn forget(&mut self, peer: &PeerId) {
+        self.peers.remove(peer);
+    }
+
+    /// Refusals per reason since start.
+    pub const fn totals(&self) -> [u64; REFUSAL_KINDS] {
+        self.totals
+    }
+}
+
 /// The guard's counters since start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FloodGuardStats {
@@ -455,6 +510,27 @@ mod tests {
                 assert_ne!(verdict, Inbound::Disconnect, "leg {leg} message {i}");
             }
         }
+    }
+
+    #[test]
+    fn ten_thousand_refusals_from_one_peer_make_one_line_per_interval() {
+        let mut log = RefusalLog::default();
+        let (flooder, other) = (peer(), peer());
+        let t0 = Instant::now();
+        let mut lines = 0;
+        for i in 0..10_000u64 {
+            let reason = if i % 2 == 0 { Refusal::NotMember } else { Refusal::OverBudget };
+            if log.note(flooder, reason, t0 + Duration::from_micros(i * 200)).is_some() {
+                lines += 1;
+            }
+        }
+        assert_eq!(lines, 1, "10,000 refusals in 2 s: one line");
+        // Another peer has its own line.
+        assert_eq!(log.note(other, Refusal::Rejected, t0), Some([0, 0, 0, 1]));
+        // The next interval's line carries what was held back, per reason.
+        let next = log.note(flooder, Refusal::Ignored, t0 + Duration::from_secs(10)).expect("due");
+        assert_eq!(next, [4_999, 5_000, 1, 0]);
+        assert_eq!(log.totals(), [5_000, 5_000, 1, 1]);
     }
 
     #[test]

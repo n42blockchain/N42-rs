@@ -304,10 +304,11 @@ fn log_gossip_vote(
         H2Message::Timeout(timeout) => ("timeout", timeout.view, timeout.sender, timeout.high_qc.block_hash),
         _ => return,
     };
+    // Accepted ones only: a refusal is counted and logged per peer at most
+    // once an interval ([`crate::flood_guard::RefusalLog`]), never per message.
     let verdict = match verdict {
         gossipsub::MessageAcceptance::Accept => "accept",
-        gossipsub::MessageAcceptance::Reject => "reject",
-        gossipsub::MessageAcceptance::Ignore => "ignore",
+        gossipsub::MessageAcceptance::Reject | gossipsub::MessageAcceptance::Ignore => return,
     };
     tracing::debug!(target: "n42.h2.net.vote", %message_id, %topic, %propagation_source,
         kind, view, voter, %block_hash, verdict,
@@ -813,6 +814,12 @@ pub(crate) struct TransportCore {
     view_certs: crate::view_cert::ViewCertState,
     /// Members-only consensus gossip, per-peer buckets, the forward budget.
     guard: crate::flood_guard::FloodGuard,
+    /// Refused inbound gossip, counted per reason, one line per peer per
+    /// interval.
+    refusals: crate::flood_guard::RefusalLog,
+    /// GossipSub's SlowPeer reports per peer: the last line and the failed
+    /// (priority, non-priority) counts since.
+    slow_peers: HashMap<PeerId, (Option<std::time::Instant>, usize, usize)>,
 }
 
 impl TransportCore {
@@ -991,6 +998,8 @@ impl TransportCore {
             view_reports: crate::view_report::ViewReportState::default(),
             view_certs: crate::view_cert::ViewCertState::default(),
             guard: crate::flood_guard::FloodGuard::new(fleet_of(&config.bootstrap_peers).into_iter().map(|(peer, _)| peer)),
+            refusals: crate::flood_guard::RefusalLog::default(),
+            slow_peers: HashMap::new(),
         })
     }
 
@@ -1017,6 +1026,14 @@ impl TransportCore {
         if verdict == Inbound::Pass {
             return false;
         }
+        self.refused(
+            propagation_source,
+            if verdict == Inbound::NotMember {
+                crate::flood_guard::Refusal::NotMember
+            } else {
+                crate::flood_guard::Refusal::OverBudget
+            },
+        );
         let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
             message_id,
             &propagation_source,
@@ -1031,6 +1048,31 @@ impl TransportCore {
             let _ = self.swarm.disconnect_peer_id(propagation_source);
         }
         true
+    }
+
+    /// Counts one refused message from `peer`; one line per peer per interval
+    /// with the counts per reason since its last line.
+    fn refused(&mut self, peer: PeerId, reason: crate::flood_guard::Refusal) {
+        if let Some(counts) = self.refusals.note(peer, reason, std::time::Instant::now()) {
+            tracing::info!(target: "n42.h2.net.guard", %peer, member = self.guard.is_member(&peer),
+                not_member = counts[0], over_budget = counts[1], ignored = counts[2], rejected = counts[3],
+                "refused gossip from a peer (counts since its last line)");
+        }
+    }
+
+    /// Counts a verdict other than Accept for the per-peer refusal log.
+    fn note_verdict(&mut self, peer: PeerId, acceptance: gossipsub::MessageAcceptance) {
+        match acceptance {
+            gossipsub::MessageAcceptance::Accept => {}
+            gossipsub::MessageAcceptance::Ignore => self.refused(peer, crate::flood_guard::Refusal::Ignored),
+            gossipsub::MessageAcceptance::Reject => self.refused(peer, crate::flood_guard::Refusal::Rejected),
+        }
+    }
+
+    /// The flood guard's refusals per reason since start (not member, over
+    /// budget, ignored, rejected).
+    pub const fn refusal_totals(&self) -> [u64; crate::flood_guard::REFUSAL_KINDS] {
+        self.refusals.totals()
     }
 
     /// The forward budget for a consensus message judged Accept: Accept while
@@ -1680,6 +1722,7 @@ impl TransportCore {
             acceptance,
         );
         log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), acceptance);
+        self.note_verdict(propagation_source, acceptance);
         match verdict {
             GossipVerdict::Accept => event,
             GossipVerdict::Reject(reason) => Some(rejected(reason)),
@@ -1789,6 +1832,7 @@ impl TransportCore {
                     };
                     let verdict = self.forward_or_ignore(&propagation_source, &message.topic, verdict);
                     log_gossip_vote(&message_id, &message.topic, &propagation_source, event.as_ref(), verdict);
+                    self.note_verdict(propagation_source, verdict);
                     let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
                         &message_id,
                         &propagation_source,
@@ -1825,15 +1869,27 @@ impl TransportCore {
                     // What GossipSub could not queue for a peer in the last
                     // heartbeat ("Send Queue full"): towards a member, own
                     // publishes may be among them.
+                    // Summed per peer, one line per interval (GossipSub's
+                    // own per-message "Send Queue full" lines are kept out
+                    // of the log by h2_validator's default filter).
                     let member = self.guard.is_member(&peer_id);
-                    if member {
-                        tracing::warn!(target: "n42.h2.net.guard", %peer_id, member,
-                            priority = failed_messages.priority, non_priority = failed_messages.non_priority,
-                            "slow peer: gossip could not be queued");
-                    } else {
-                        tracing::debug!(target: "n42.h2.net.guard", %peer_id, member,
-                            priority = failed_messages.priority, non_priority = failed_messages.non_priority,
-                            "slow peer: gossip could not be queued");
+                    let now = std::time::Instant::now();
+                    let entry = self.slow_peers.entry(peer_id).or_insert((None, 0, 0));
+                    entry.1 += failed_messages.priority;
+                    entry.2 += failed_messages.non_priority;
+                    let due = entry.0.is_none_or(|at| {
+                        now.saturating_duration_since(at) >= n42_h2_primitives::log_gate::LOG_GATE_INTERVAL
+                    });
+                    if due {
+                        let (priority, non_priority) = (entry.1, entry.2);
+                        *entry = (Some(now), 0, 0);
+                        if member {
+                            tracing::warn!(target: "n42.h2.net.guard", %peer_id, member, priority, non_priority,
+                                "slow peer: gossip could not be queued (counts since its last line)");
+                        } else {
+                            tracing::info!(target: "n42.h2.net.guard", %peer_id, member, priority, non_priority,
+                                "slow peer: gossip could not be queued (counts since its last line)");
+                        }
                     }
                 }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Identify(
@@ -2088,6 +2144,8 @@ impl TransportCore {
                     self.statused.remove(&peer_id);
                     self.v11.forget(&peer_id);
                     self.guard.forget(&peer_id);
+                    self.refusals.forget(&peer_id);
+                    self.slow_peers.remove(&peer_id);
                     if self.mesh_peers.remove(&peer_id) {
                         return Some(TransportEvent::PeerDisconnected(peer_id));
                     }
@@ -2358,8 +2416,9 @@ pub struct H2V4Transport {
     commit_view: Option<crate::validate::CommitViewHint>,
     /// The configured fleet members' peer ids (static).
     fleet_peers: Vec<PeerId>,
-    /// Whether the flood guard's members-only gate is on (a configured member).
-    gate_active: bool,
+    /// The flood guard's configured member peer ids (static `--peer` ids and
+    /// the genesis's); with any, the members-only gate is on.
+    configured_members: HashSet<PeerId>,
 }
 
 enum Inner {
@@ -2385,7 +2444,7 @@ impl H2V4Transport {
             commit_qc_peers: core.v11.commit_qc_peers(),
             commit_view,
             fleet_peers: core.fleet_peer_ids(),
-            gate_active: core.member_gate_active(),
+            configured_members: core.fleet_peer_ids().into_iter().collect(),
             inner: Inner::Inline(Box::new(core)),
         })
     }
@@ -2407,7 +2466,7 @@ impl H2V4Transport {
             commit_qc_peers: core.v11.commit_qc_peers(),
             commit_view,
             fleet_peers: core.fleet_peer_ids(),
-            gate_active: core.member_gate_active(),
+            configured_members: core.fleet_peer_ids().into_iter().collect(),
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
     }
@@ -2725,7 +2784,7 @@ impl H2V4Transport {
         if peers.is_empty() {
             return;
         }
-        self.gate_active = true;
+        self.configured_members.extend(peers.iter().copied());
         match &mut self.inner {
             Inner::Inline(core) => core.add_configured_members(peers),
             Inner::OffLoop(off) => off.command(crate::pump::Command::AddConfiguredMembers(peers)),
@@ -2744,8 +2803,23 @@ impl H2V4Transport {
     /// Whether the flood guard's members-only gate is on: this node has a
     /// configured member (a static `--peer` with a peer id, or a peer id the
     /// validator set names).
-    pub const fn member_gate_active(&self) -> bool {
-        self.gate_active
+    pub fn member_gate_active(&self) -> bool {
+        !self.configured_members.is_empty()
+    }
+
+    /// How many member peer ids are configured (0: the gate is off and
+    /// consensus input is accepted from any peer).
+    pub fn configured_member_count(&self) -> usize {
+        self.configured_members.len()
+    }
+
+    /// The flood guard's refusals per reason since start (not member, over
+    /// budget, ignored, rejected); inline only.
+    pub fn refusal_totals(&self) -> Option<[u64; crate::flood_guard::REFUSAL_KINDS]> {
+        match &self.inner {
+            Inner::Inline(core) => Some(core.refusal_totals()),
+            Inner::OffLoop(_) => None,
+        }
     }
 
     /// Whether the flood guard counts `peer` as a member (inline only).

@@ -7487,6 +7487,7 @@ dependencies = [
  "futures",
  "hex",
  "libp2p",
+ "metrics",
  "n42-h2-consensus",
  "n42-h2-primitives",
  "n42-h2-wire",

@@ -183,6 +183,10 @@ pub struct TransportConfig {
     /// consensus message is forwarded once it decodes, a body, a transaction
     /// batch or a mobile message unread.
     pub profile1: Option<crate::validate::Profile1Gossip>,
+    /// Flood fix phase 1: hold connections only with the fleet's peer ids
+    /// and [`crate::allowlist::AllowlistConfig::extra`] ones (a Profile-1
+    /// validator). `None`: any peer may connect, as before.
+    pub connection_allowlist: Option<crate::allowlist::AllowlistConfig>,
 }
 
 impl TransportConfig {
@@ -198,7 +202,15 @@ impl TransportConfig {
             sync_v11_client: None,
             sync_v11_serve: true,
             profile1: None,
+            connection_allowlist: None,
         }
+    }
+
+    /// Holds connections only with the fleet's peer ids plus `allowlist.extra`
+    /// (see [`Self::connection_allowlist`]).
+    pub fn with_connection_allowlist(mut self, allowlist: crate::allowlist::AllowlistConfig) -> Self {
+        self.connection_allowlist = Some(allowlist);
+        self
     }
 
     /// Validates gossip before forwarding it, under profile 1's rules
@@ -628,6 +640,12 @@ pub const IDENTIFY_PROTOCOL_VERSION: &str = "/n42/h2/1.0.0";
 
 #[derive(NetworkBehaviour)]
 pub(crate) struct H2Behaviour {
+    /// Flood fix phase 1: the connection allowlist of a Profile-1 validator
+    /// ([`crate::allowlist`]). First, so a refused connection stops here and
+    /// no behaviour below makes a handler or sees a stream for it.
+    allow: libp2p::swarm::behaviour::toggle::Toggle<
+        libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>,
+    >,
     gossipsub: gossipsub::Behaviour,
     /// gov5 drops peers that cannot answer a status request, so this is not
     /// optional decoration — without it the connection dies within seconds.
@@ -805,6 +823,20 @@ pub(crate) struct TransportCore {
     view_reports: crate::view_report::ViewReportState,
     /// The TC-gap rule: the views asked in flight.
     view_certs: crate::view_cert::ViewCertState,
+    /// The connection allowlist's checks, when it is configured.
+    allowlist: Option<crate::allowlist::AllowlistWatch>,
+    /// Made on the first poll, like `redial`.
+    allowlist_tick: Option<tokio::time::Interval>,
+}
+
+/// Waits for the next tick of `interval`, or forever without one.
+async fn tick_or_never(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 impl TransportCore {
@@ -821,7 +853,19 @@ impl TransportCore {
         // Anonymous authorship is required, not preferred: gov5 runs
         // StrictNoSign + NoAuthor, so a signed message from this node would be
         // rejected outright by every fleet member.
+        let fleet_ids: Vec<PeerId> = fleet_of(&config.bootstrap_peers).iter().map(|(peer, _)| *peer).collect();
+        let (allow, allowlist) = match &config.connection_allowlist {
+            Some(allowlist) => {
+                let allowed = crate::allowlist::allowed_set(&fleet_ids, &allowlist.extra);
+                (
+                    crate::allowlist::behaviour(&allowed),
+                    Some(crate::allowlist::AllowlistWatch::new(allowlist.clone(), fleet_ids.clone(), allowed.len())),
+                )
+            }
+            None => (None, None),
+        };
         let behaviour = H2Behaviour {
+            allow: allow.into(),
             gossipsub: gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, gossipsub_config)
                 .map_err(|e| TransportError::Behaviour(e.to_string()))?,
             status: status_behaviour(),
@@ -981,7 +1025,23 @@ impl TransportCore {
             profile1: config.profile1,
             view_reports: crate::view_report::ViewReportState::default(),
             view_certs: crate::view_cert::ViewCertState::default(),
+            allowlist,
+            allowlist_tick: None,
         })
+    }
+
+    /// The connection allowlist's counters, when it is configured.
+    pub(crate) fn allowlist_stats(&self) -> Option<std::sync::Arc<crate::allowlist::AllowlistStats>> {
+        self.allowlist.as_ref().map(crate::allowlist::AllowlistWatch::stats)
+    }
+
+    /// Whether a refused connection was the allowlist's doing, and counts it.
+    fn note_denied(&self, inbound: bool, cause: &libp2p::swarm::ConnectionDenied) {
+        if let Some(watch) = &self.allowlist
+            && cause.downcast_ref::<libp2p::allow_block_list::NotAllowed>().is_some()
+        {
+            watch.refused(inbound);
+        }
     }
 
     /// Dials every configured fleet member this node is neither connected to
@@ -1040,7 +1100,11 @@ impl TransportCore {
 
     /// Dials an additional fleet member.
     pub fn dial(&mut self, addr: Multiaddr) -> Result<(), libp2p::swarm::DialError> {
-        self.swarm.dial(addr)
+        let result = self.swarm.dial(addr);
+        if let Err(libp2p::swarm::DialError::Denied { cause }) = &result {
+            self.note_denied(false, cause);
+        }
+        result
     }
 
     /// Sets the head height advertised to peers.
@@ -1603,11 +1667,25 @@ impl TransportCore {
             redial.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             self.redial = Some(redial);
         }
+        if self.allowlist_tick.is_none()
+            && let Some(watch) = &self.allowlist
+        {
+            let mut tick = tokio::time::interval(watch.tick_every());
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            self.allowlist_tick = Some(tick);
+        }
         loop {
             let event = tokio::select! {
                 event = self.swarm.select_next_some() => event,
                 _ = self.redial.as_mut().expect("made above").tick() => {
                     self.redial_fleet();
+                    continue;
+                }
+                () = tick_or_never(&mut self.allowlist_tick) => {
+                    if let Some(watch) = &mut self.allowlist {
+                        let connected = &self.mesh_peers;
+                        watch.tick(|peer| connected.contains(peer));
+                    }
                     continue;
                 }
             };
@@ -1959,7 +2037,16 @@ impl TransportCore {
                 SwarmEvent::NewListenAddr { address, .. } => {
                     return Some(TransportEvent::Listening(address));
                 }
+                SwarmEvent::IncomingConnectionError {
+                    error: libp2p::swarm::ListenError::Denied { cause },
+                    ..
+                } => {
+                    self.note_denied(true, &cause);
+                }
                 SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                    if let libp2p::swarm::DialError::Denied { cause } = &error {
+                        self.note_denied(false, cause);
+                    }
                     return Some(TransportEvent::DialFailed {
                         peer: peer_id,
                         reason: error.to_string(),
@@ -2222,6 +2309,8 @@ pub struct H2V4Transport {
     commit_view: Option<crate::validate::CommitViewHint>,
     /// The configured fleet members' peer ids (static).
     fleet_peers: Vec<PeerId>,
+    /// The connection allowlist's counters, when it is configured.
+    allowlist_stats: Option<std::sync::Arc<crate::allowlist::AllowlistStats>>,
 }
 
 enum Inner {
@@ -2247,6 +2336,7 @@ impl H2V4Transport {
             commit_qc_peers: core.v11.commit_qc_peers(),
             commit_view,
             fleet_peers: core.fleet_peer_ids(),
+            allowlist_stats: core.allowlist_stats(),
             inner: Inner::Inline(Box::new(core)),
         })
     }
@@ -2268,6 +2358,7 @@ impl H2V4Transport {
             commit_qc_peers: core.v11.commit_qc_peers(),
             commit_view,
             fleet_peers: core.fleet_peer_ids(),
+            allowlist_stats: core.allowlist_stats(),
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
     }
@@ -2286,6 +2377,12 @@ impl H2V4Transport {
     /// nothing.
     pub const fn speaks_consensus_msg(&self) -> bool {
         self.commit_view.is_some()
+    }
+
+    /// The connection allowlist's counters (flood fix phase 1), when the
+    /// transport was built with one ([`TransportConfig::connection_allowlist`]).
+    pub fn allowlist_stats(&self) -> Option<std::sync::Arc<crate::allowlist::AllowlistStats>> {
+        self.allowlist_stats.clone()
     }
 
     /// Whether the swarm runs on its own task.

@@ -33,6 +33,7 @@ hex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tracing.workspace = true
+metrics.workspace = true
 
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 

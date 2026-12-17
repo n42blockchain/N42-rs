@@ -1410,7 +1410,20 @@ impl ConsensusEngine {
         self.committed_head.head()
     }
 
-    /// Verified commits not yet placed against C (votes wait while any is).
+    /// The verified CommitQC that placed C (none at genesis or unavailable):
+    /// what the committed-head marker is written from.
+    pub fn committed_head_qc(&self) -> Option<&QuorumCertificate> {
+        self.committed_head.head_qc()
+    }
+
+    /// The verified commits the committed-head rule could not place yet
+    /// (a link missing): the block and its height when known.
+    pub fn committed_head_pending_commits(&self) -> Vec<(B256, Option<u64>)> {
+        self.committed_head.pending_commits()
+    }
+
+    /// The number of pending commits (see
+    /// [`Self::committed_head_pending_commits`]).
     pub fn committed_head_pending(&self) -> usize {
         self.committed_head.pending_len()
     }
@@ -1450,8 +1463,14 @@ impl ConsensusEngine {
         self.recheck_committed_head_hold()
     }
 
-    /// Fail closed on the marker: while the service's last marker write
-    /// failed every endorsement waits.
+    /// Whether the service's last marker write failed: while it did,
+    /// every endorsement waits (fail closed).
+    pub const fn committed_head_write_blocked(&self) -> bool {
+        self.committed_head.write_blocked
+    }
+
+    /// Sets whether the last marker write failed (see
+    /// [`Self::committed_head_write_blocked`]).
     pub fn set_committed_head_write_blocked(&mut self, blocked: bool) -> ConsensusResult<()> {
         self.committed_head.write_blocked = blocked;
         if blocked { Ok(()) } else { self.recheck_committed_head_hold() }

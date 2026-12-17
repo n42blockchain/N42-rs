@@ -157,6 +157,17 @@ impl CommittedHeadRule {
         self.conflict.as_ref()
     }
 
+    /// The CommitQC that placed C (none at genesis or unavailable).
+    pub(super) const fn head_qc(&self) -> Option<&QuorumCertificate> {
+        self.head_qc.as_ref()
+    }
+
+    /// The pending commits (not yet placed against C): the block and its
+    /// height when its header link is known.
+    pub(super) fn pending_commits(&self) -> Vec<(B256, Option<u64>)> {
+        self.pending.iter().map(|(hash, _)| (*hash, self.links.get(hash).map(|(height, _)| *height))).collect()
+    }
+
     pub(super) fn pending_len(&self) -> usize {
         self.pending.len()
     }

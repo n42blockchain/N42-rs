@@ -425,6 +425,7 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     }
     if let (Some(bytes), Some(consensus)) = (&checked_commit_qc, &args.consensus_datadir) {
         write_consensus_anchor(bytes, consensus)?;
+        write_committed_head_marker(bytes, consensus)?;
     }
     println!("QMDB forest restored at block {number}; the node can start");
     Ok(())
@@ -463,6 +464,24 @@ fn write_consensus_anchor(bytes: &[u8], consensus: &std::path::Path) -> eyre::Re
     fs::rename(&tmp, &path).wrap_err("anchor QC file")?;
     fs::File::open(consensus).and_then(|dir| dir.sync_all()).wrap_err("consensus datadir fsync")?;
     println!("consensus anchor: {} ({} bytes)", path.display(), bytes.len());
+    Ok(())
+}
+
+/// Writes the validator's committed-head marker
+/// (`n42_h2_consensus::committed_head_marker`) from the bundle's anchor
+/// CommitQC, which [`bundle_anchor`] verified in full on the commit domain
+/// against the genesis set (the check the validator repeats at start): the
+/// block it certifies, its height from the anchor's hash-linked headers, the
+/// QC. One of the marker's two writers (the other is the validator's commit
+/// step); tmp file, fsync, rename, directory fsync.
+fn write_committed_head_marker(bytes: &[u8], consensus: &std::path::Path) -> eyre::Result<()> {
+    let (qc, descending) = bundle::decode_commit_qc_payload(bytes)?;
+    let wire = n42_h2_wire::h2_wire::decode_h2_qc(&qc).map_err(|e| eyre::eyre!("CommitQC: {e}"))?;
+    let height = descending.iter().find(|h| h.hash_slow() == wire.block_hash).map(|h| h.number);
+    let marker = n42_h2_consensus::committed_head_marker::Marker { hash: wire.block_hash, height, qc };
+    let path = n42_h2_consensus::committed_head_marker::marker_path(consensus);
+    n42_h2_consensus::committed_head_marker::write(&path, &marker).wrap_err("committed-head marker")?;
+    println!("committed head: {} (block {:?} {})", path.display(), height, wire.block_hash);
     Ok(())
 }
 

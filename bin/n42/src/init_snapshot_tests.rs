@@ -1672,3 +1672,44 @@ fn an_empty_leaf_with_its_row_round_trips_and_one_without_is_not_anchored() {
         assert!(!bad.join(name).exists(), "anchor wrote {name}");
     }
 }
+
+/// The committed-head rule's second marker writer: `init --bundle
+/// --consensus-datadir` writes `committed-head.bin` from the bundle's anchor
+/// CommitQC it verified (gov5's vector: a real commit-domain QC of the
+/// genesis set) -- the QC's block, its height from the anchor's headers,
+/// the QC bytes as the bundle holds them -- beside the anchor copy.
+#[test]
+fn a_bundle_init_writes_the_committed_head_marker_from_the_verified_anchor() {
+    let vector = gov5_bundle_vector();
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    fs::write(&genesis, serde_json::to_vec(&vector["genesis"]).unwrap()).unwrap();
+    let gov5 = scratch.path("gov5-bundle");
+    fs::create_dir_all(&gov5).unwrap();
+    for (name, bytes) in vector["bundle_files_hex"].as_object().unwrap() {
+        fs::write(gov5.join(name), vector_bytes(bytes)).unwrap();
+    }
+    let consensus = scratch.path("consensus");
+    let args = InitArgs::parse_from([
+        "init".to_owned(),
+        "--chain".to_owned(),
+        genesis.display().to_string(),
+        "--datadir".to_owned(),
+        scratch.path("datadir").display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
+        "--bundle".to_owned(),
+        gov5.display().to_string(),
+        "--consensus-datadir".to_owned(),
+        consensus.display().to_string(),
+    ]);
+    init(args, reth_tasks::Runtime::test()).expect("gov5's bundle imports");
+    let (qc, descending) = bundle::decode_commit_qc_payload(&fs::read(gov5.join(bundle::COMMIT_QC)).unwrap()).unwrap();
+    let named = n42_h2_wire::h2_wire::decode_h2_qc(&qc).unwrap().block_hash;
+    let height = descending.iter().find(|h| h.hash_slow() == named).map(|h| h.number);
+    assert!(height.is_some(), "the anchor's headers hold the QC's block");
+    let path = n42_h2_consensus::committed_head_marker::marker_path(&consensus);
+    let marker = n42_h2_consensus::committed_head_marker::read(&path).expect("readable").expect("written");
+    assert_eq!((marker.hash, marker.height, marker.qc), (named, height, qc));
+    assert!(consensus.join(CONSENSUS_ANCHOR_FILE).exists());
+}

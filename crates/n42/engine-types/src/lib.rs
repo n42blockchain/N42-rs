@@ -144,3 +144,5 @@ mod p1_shared_vectors;
 mod profile1_no_0302;
 #[cfg(test)]
 mod profile1_fused_ops;
+#[cfg(test)]
+mod ecrecover_state_corpus;

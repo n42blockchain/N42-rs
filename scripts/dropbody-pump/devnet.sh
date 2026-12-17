@@ -17,6 +17,7 @@
 #   DB_RELAY=1  also an operator relay r4 and a follower f5 (both `h2_validator --observer`, each with its
 #             own EL): the relay dials every member's real port and is on every member's allowlist
 #             (--allow-peer); the follower dials the relay only. `relay-up` / `heights` include them.
+#   DB_ALLOWLIST=0  members run without --p2p.allowlist (default 1: with it)
 #   DB_STALE=i:j  member i's --peer entry for member j carries a stale peer id (flood fix phase 1:
 #             member i refuses j, logs the stale-member ERROR; the others commit)
 #   Ports: libp2p 36100+i, EL HTTP 36200+i, authrpc 36300+i, EL p2p 36400+i, proxy 36600 + 10*i + j.
@@ -125,7 +126,9 @@ start_v() {
     [ "${DB_STALE:-}" = "$i:$j" ] && id=$(stale_id)
     peers+=(--peer /ip4/127.0.0.1/tcp/$(proxy $i $j)/p2p/$id)
   done
-  [ -s $R/r4/peer-id ] && peers+=(--allow-peer $(cat $R/r4/peer-id))
+  # Flood fix phase 1: the allowlist is an operator opt-in; DB_ALLOWLIST=0 runs without it.
+  [ "${DB_ALLOWLIST:-1}" = 1 ] && peers+=(--p2p.allowlist)
+  [ "${DB_ALLOWLIST:-1}" = 1 ] && [ -s $R/r4/peer-id ] && peers+=(--allow-peer $(cat $R/r4/peer-id))
   local fl=(); [ -s $m/consensus/vote-log.bin ] || fl=(--consensus.vote-floor 0)
   env -i PATH=/usr/bin:/bin HOME=$HOME RUST_LOG=info,n42=debug N42_H2_IDENTIFY_PRIVATE=1 "${VENV[@]}" setsid taskset -c $CPUS \
     $B/h2_validator --datadir $m/consensus --chain $G --index $i --bls-key-file $m/bls.key --node-key $m/node.key \

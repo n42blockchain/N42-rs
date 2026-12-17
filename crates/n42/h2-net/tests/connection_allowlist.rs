@@ -45,7 +45,16 @@ impl Node {
     }
 
     fn transport(&self, peers: &[Multiaddr], allowlist: Option<AllowlistConfig>) -> H2V4Transport {
-        let mut config = TransportConfig::new(IDENTITY)
+        self.transport_with(TransportConfig::new(IDENTITY), peers, allowlist)
+    }
+
+    fn transport_with(
+        &self,
+        config: TransportConfig,
+        peers: &[Multiaddr],
+        allowlist: Option<AllowlistConfig>,
+    ) -> H2V4Transport {
+        let mut config = config
             .with_listen_addr(self.listen.clone())
             .with_redial_interval(Duration::from_millis(300));
         for peer in peers {
@@ -183,4 +192,18 @@ async fn connected_members_raise_no_stale_error() {
     let events = run_for(&mut [&mut validator, &mut member], Duration::from_secs(2)).await;
     assert!(connected(&events, 0, m.id));
     assert_eq!(stats.stale_errors.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile1_validator_without_the_opt_in_accepts_an_outsider() {
+    // A frozen launcher: profile 1, --peer members, no --p2p.allowlist. Nothing changes.
+    let (v, m, o) = (Node::new(), Node::new(), Node::new());
+    let profile1 = n42_h2_net::Profile1Gossip::new(4, n42_h2_net::HeaderProfile::default());
+    let mut validator = v.transport_with(TransportConfig::new(IDENTITY).with_profile1(profile1), &[m.addr()], None);
+    let mut member = m.transport(&[v.addr()], None);
+    let mut outsider = o.transport(&[v.addr()], None);
+    assert!(validator.allowlist_stats().is_none(), "no allowlist, no ERROR line");
+    let events = run_for(&mut [&mut validator, &mut member, &mut outsider], Duration::from_secs(3)).await;
+    assert!(connected(&events, 0, m.id));
+    assert!(connected(&events, 0, o.id), "the outsider connects as before");
 }

@@ -720,8 +720,16 @@ pub fn reconstruct_gov5_h2_block_from_or_tx_root<T>(
     // instead of only that one is.
     Err(HeaderProfileError::Reconstruction(format!(
         "no gov5 header variant hashes to the payload's block hash {expected}: number {} slot {:?} \
-         bal hash candidates {:?} withdrawals roots {:?} requests hash {:?}",
-        block.header.number, block.header.slot_number, bal_hashes, withdrawals_roots, block.header.requests_hash
+         bal hash candidates {:?} withdrawals roots {:?} requests hash {:?} \
+         [rebuilt: transactions_root {} txs {} state_root {} receipts_root {} gas_used {} logs_bloom {} parent {} \
+         parent_beacon_root {:?} extra_data {} beneficiary {} timestamp {} gas_limit {} base_fee {:?} mix_hash {} \
+         blob_gas {:?} excess_blob_gas {:?}]",
+        block.header.number, block.header.slot_number, bal_hashes, withdrawals_roots, block.header.requests_hash,
+        block.header.transactions_root, block.body.transactions.len(), block.header.state_root, block.header.receipts_root,
+        block.header.gas_used, alloy_primitives::keccak256(block.header.logs_bloom), block.header.parent_hash,
+        block.header.parent_beacon_block_root, alloy_primitives::hex::encode(&block.header.extra_data), block.header.beneficiary,
+        block.header.timestamp, block.header.gas_limit, block.header.base_fee_per_gas, block.header.mix_hash,
+        block.header.blob_gas_used, block.header.excess_blob_gas
     )))
 }
 

@@ -8592,6 +8592,26 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         self.remember_block(block_hash, &header);
+        let source = from.map(|peer| n42_h2_execution::raw_engine::claim_source_of(&peer.to_bytes()));
+        // The frame layout is not in the header and travels only in this
+        // description: its claim goes to the execution layer now, filed under
+        // the block's number and kept there (and in its sidecar) until the
+        // block is persisted. A node far behind imports the block minutes
+        // later, after this cache and the queue's frame index have let go of
+        // it, from a body fetched whole by hash -- which converts only by
+        // this claim (CFRACE FIX1, block 861 at a lag of 263: "frame block
+        // pending" with no claim ever filed).
+        if n42_h2_consensus::is_compact_frame_body(&bytes) {
+            self.driver.forward_claim(n42_h2_execution::ForeignBody {
+                block_hash,
+                number: header.number,
+                timestamp: header.timestamp,
+                profile: self.header_profile,
+                rlp: bytes.clone(),
+                compact: true,
+                source,
+            });
+        }
         self.driver.cache_body(n42_h2_execution::ForeignBody {
             block_hash,
             number: header.number,
@@ -8599,7 +8619,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             profile: self.header_profile,
             rlp: bytes,
             compact: true,
-            source: from.map(|peer| n42_h2_execution::raw_engine::claim_source_of(&peer.to_bytes())),
+            source,
         });
         Ok((block_hash, header, true))
     }

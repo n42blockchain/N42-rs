@@ -1016,7 +1016,7 @@ where
         );
         return Ok((status, header.number, handoff_ms, payload_ms));
     }
-    let status = engine.new_payload(data).await.map_err(|e| format!("engine: {e}"))?;
+    let status = engine.new_payload(data).await.map(pending_for_missing_layout).map_err(|e| format!("engine: {e}"))?;
     drop(stage);
     if !status.status.is_valid() {
         return Err(format!("engine answered {:?} to the header-only payload", status.status));
@@ -2506,7 +2506,7 @@ where
     let listing_ms = listing_at.elapsed().as_millis() as u64;
     let new_payload_at = std::time::Instant::now();
     let handed_hash = data.payload.block_hash();
-    let new_payload = engine.new_payload(data).await;
+    let new_payload = engine.new_payload(data).await.map(pending_for_missing_layout);
     let new_payload_ms = new_payload_at.elapsed().as_millis() as u64;
     // A block this node executed and the engine now holds: a child's hand-off
     // waiting for it under `N42_HANDOFF_ON_LANDED=1` goes now, before this
@@ -2802,6 +2802,24 @@ fn check_only_answer(
         return Ok((hash, "registry"));
     }
     Err("not checked here".to_owned())
+}
+
+/// A frame block the engine could not root because its frame layout is not
+/// held here (`frame_blocks::LAYOUT_MISSING`: none claimed or verified, or let
+/// go -- a node far behind, a restart) is answered SYNCING, not INVALID: no
+/// verdict, so the validator neither votes on it nor marks it executed; its
+/// driver executes it again on its retry backoff (`OWN_IMPORT_BACKOFF`, about
+/// eight seconds over five tries) and then asks peers for the block again,
+/// and a description of the block that arrives meanwhile files the layout.
+fn pending_for_missing_layout(status: alloy_rpc_types_engine::PayloadStatus) -> alloy_rpc_types_engine::PayloadStatus {
+    match &status.status {
+        alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error }
+            if n42_engine_types::frame_blocks::is_layout_missing(validation_error) =>
+        {
+            alloy_rpc_types_engine::PayloadStatus::from_status(alloy_rpc_types_engine::PayloadStatusEnum::Syncing)
+        }
+        _ => status,
+    }
 }
 
 /// The answer to a layout claim (`request::CLAIM_LAYOUT`, audit 2026-10

@@ -162,11 +162,13 @@ case ${1:-} in
   up)
     start_proxy
     for i in $(seq 0 $((N - 1))); do start_el $i || exit 1; done
-    for i in $(seq 0 $((N - 1))); do start_v $i; done
+    # The relay and the follower bind their ports before the members start dialling: a member's
+    # (or the proxy's) outbound connection can take 36104/36105 from the ephemeral range.
     if [ -s $R/r4/peer-id ]; then
       start_el 4 r4 && start_el 5 f5 || exit 1
       start_observer 4 r4; start_observer 5 f5
-    fi ;;
+    fi
+    for i in $(seq 0 $((N - 1))); do start_v $i; done ;;
   start) start_el $2 && start_v $2 ;;
   stop) stop_pidfile $R/m$2/v.pid; stop_pidfile $R/m$2/el.pid; log "m$2 stopped" ;;
   down)

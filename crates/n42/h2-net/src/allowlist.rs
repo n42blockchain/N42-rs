@@ -1,8 +1,10 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Flood fix phase 1 (cross-client ruling 2026-12-16): a Profile-1
-//! validator holds connections only with configured peer ids.
+//! Flood fix phase 1 (cross-client ruling 2026-12-16): a validator holds
+//! connections only with configured peer ids. It is an operator opt-in
+//! (`h2_validator --p2p.allowlist`) that works on any chain when set, not
+//! only on profile 1.
 //!
 //! The list is the peer ids of the configured fleet (`--peer
 //! .../p2p/<id>`) plus the operator's own relay and follower nodes
@@ -22,6 +24,13 @@
 //! and sets [`METRIC_ALLOWLIST_EMPTY`]. A configured fleet member not connected
 //! for longer than [`AllowlistConfig::stale_after`] logs an ERROR line, since a
 //! stale peer id is the expected operator mistake.
+//!
+//! `--peer` is for consensus members only; followers, relays and observers
+//! go under `--allow-peer`. Consensus members missing from the list are
+//! counted, not named (the validator set holds BLS keys, not peer ids): the
+//! count is the set size - 1 - the distinct `--peer` ids
+//! ([`AllowlistConfig::other_members`]), so a non-member listed under
+//! `--peer` hides a missing member from it.
 
 use libp2p::PeerId;
 use std::collections::{HashMap, HashSet};

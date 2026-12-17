@@ -1395,7 +1395,9 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             the command line); not together with --bls-key-file; refused on profile 1
   --el <url>                Engine API auth endpoint (reth --authrpc.port, 8551)
   --jwt <path>              the execution layer's JWT secret file
-  --peer <multiaddr>        fleet member to dial (repeatable)
+  --peer <multiaddr>        fleet member to dial (repeatable); consensus members only:
+                            with --p2p.allowlist, followers, relays and observers go
+                            under --allow-peer, never --peer
   --body-port-offset <n>    plain TCP body channel on each member's libp2p port + n (default 1000; 0 = off;
                             refused on profile 1)
   --listen <multiaddr>      address to listen on (repeatable)
@@ -1403,9 +1405,10 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --observer                follow and verify only; --bls-key must not be in the set
   --p2p.allowlist           connection allowlist (flood fix phase 1), off by default: hold
                             connections only with the --peer members' ids and --allow-peer
-                            ids. Not on an observer; what it refuses is listed below
-  --allow-peer <peer id>    with --p2p.allowlist: also accept this peer id (own relay or
-                            follower); repeatable
+                            ids. An opt-in that works on any chain when set, not only on
+                            profile 1. Not on an observer; what it refuses is listed below
+  --allow-peer <peer id>    with --p2p.allowlist: also accept this peer id; the place for
+                            every non-member (own relay, follower, observer); repeatable
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)
   --rpc.http <addr>         serve the validator's JSON-RPC (n42_equivocations) at http://<addr>/
   --mobileverify.http <addr>

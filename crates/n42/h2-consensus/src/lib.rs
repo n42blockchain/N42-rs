@@ -20,6 +20,7 @@
 //! the reth-version wall actually is. See `docs/N42_26_PORT.md`.
 
 pub mod commit_qc_chain;
+pub mod committed_head_marker;
 pub mod error;
 pub mod h2_finality;
 pub mod header_profile;
@@ -79,6 +80,7 @@ pub use protocol::state_machine::{
     SyncQcJob, SyncQcVerdict, VOTERS_SEEN_WINDOW,
 };
 pub use protocol::adoption::{QcAdoption, QcCarrier};
+pub use protocol::committed_head::{ChConflict, ChVerdict, CommittedHead};
 pub use protocol::RestartRepair;
 pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};
 #[cfg(feature = "test-hooks")]

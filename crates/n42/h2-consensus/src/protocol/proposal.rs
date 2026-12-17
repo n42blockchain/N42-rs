@@ -264,6 +264,17 @@ impl ConsensusEngine {
         if !self.is_current_leader() || !self.may_propose_in(view) {
             return Ok(false);
         }
+        // The committed-head rule (Profile 1) on the block to be built: its
+        // parent is the lock's block, so the child extends C only when that
+        // block is C or extends it. Nothing is recorded or sealed otherwise.
+        let parent = self.round_state.locked_qc().block_hash;
+        match self.committed_head_child_verdict(parent) {
+            super::committed_head::ChVerdict::Allow => {}
+            verdict => {
+                tracing::info!(target: "n42::cl::committed_head", view, %parent, ?verdict, "committed-head rule: no proposal on this parent");
+                return Ok(false);
+            }
+        }
         let previous = self.round_state.record_vote(view);
         let lock = self.lock_for_log();
         let logged = self
@@ -327,6 +338,15 @@ impl ConsensusEngine {
                 parent = ?self.imported_parents.get(&block_hash), justify_view = justify_qc.view,
                 justify_block = %justify_qc.block_hash, reason,
                 "own block does not extend the justify QC's block; not proposing it");
+            return Ok(());
+        }
+        // The committed-head rule (Profile 1) on the leader's own block,
+        // before its self-vote record and the proposal's signature.
+        if !self.committed_head_gate(
+            block_hash,
+            "proposal",
+            super::committed_head::ChHold::OwnBlock { view, block_hash, tx_root_hash },
+        ) {
             return Ok(());
         }
 
@@ -923,6 +943,11 @@ impl ConsensusEngine {
             self.held_prepare_qc = Some(pqc);
             return self.emit(EngineOutput::DurabilityWanted(block_hash));
         }
+        // The committed-head rule (Profile 1), before the record and the
+        // signature.
+        if !self.committed_head_gate(pqc.block_hash, "commit_vote", super::committed_head::ChHold::CommitVote(Box::new(pqc.clone()))) {
+            return Ok(());
+        }
         // Persist before signing for the same crash-safety reason as R1.
         let previous = self.round_state.record_commit_vote(view);
         // A failed log write must not leave the watermark advanced: the
@@ -992,6 +1017,11 @@ impl ConsensusEngine {
                 abstaining = self.round_state.vote_floor().is_abstaining(),
                 "suppressed vote (already voted in this view, or under the AM43 vote floor)"
             );
+            return Ok(());
+        }
+        // The committed-head rule (Profile 1): before the record and the
+        // signature, so a refused or waiting vote leaves no trace.
+        if !self.committed_head_gate(block_hash, "round1_vote", super::committed_head::ChHold::Round1 { view, block_hash }) {
             return Ok(());
         }
         // Record BEFORE signing/sending so a crash between record and send is safe

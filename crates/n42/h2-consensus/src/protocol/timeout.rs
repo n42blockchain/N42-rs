@@ -551,7 +551,13 @@ impl ConsensusEngine {
             // missed it forms no QC. Not to ourselves as the leader (gov5
             // `timeout.go`; audit 2026-10 round 3, R3-C3).
             let leader = self.leader_index_for_view(view);
-            if let Some(vote) = self.last_vote.as_ref().filter(|vote| vote.view == view && leader != self.my_index) {
+            // Re-sent only while the committed-head rule still allows its
+            // block (the Timeout above is never gated).
+            if let Some(vote) = self.last_vote.as_ref().filter(|vote| {
+                vote.view == view
+                    && leader != self.my_index
+                    && self.committed_head_verdict(vote.block_hash) == super::committed_head::ChVerdict::Allow
+            }) {
                 let vote = vote.clone();
                 self.emit(EngineOutput::SendToValidator(leader, ConsensusMessage::Vote(vote)))?;
             }

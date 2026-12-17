@@ -1,5 +1,6 @@
 pub mod adoption;
 mod bounded_fifo;
+pub mod committed_head;
 mod decision;
 mod entry_cert;
 pub mod equivocation;

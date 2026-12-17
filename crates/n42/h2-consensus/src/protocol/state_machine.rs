@@ -644,6 +644,8 @@ pub struct ConsensusEngine {
     /// Leader work a failed vote-log write left undone, retried before the
     /// next event (audit 2026-10 R2-C7).
     pub(super) vote_log_retry: Option<VoteLogRetry>,
+    /// The committed-head vote rule (Profile 1; [`super::committed_head`]).
+    pub(super) committed_head: super::committed_head::CommittedHeadRule,
     /// Set while [`Self::retry_vote_log_work`] runs: its failures do not
     /// lengthen the run that halts voting.
     pub(super) vote_log_retrying: bool,
@@ -852,6 +854,7 @@ impl ConsensusEngine {
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
+            committed_head: Default::default(),
             vote_log_retrying: false,
             future_msg_buffer: Vec::new(),
             future_unverified_proposals: HashSet::new(),
@@ -1002,6 +1005,7 @@ impl ConsensusEngine {
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
+            committed_head: Default::default(),
             vote_log_retrying: false,
             future_msg_buffer: Vec::new(),
             future_unverified_proposals: HashSet::new(),
@@ -1385,6 +1389,173 @@ impl ConsensusEngine {
     /// ([`crate::VoteRules::genesis_justify_extends_genesis`]).
     pub fn set_genesis_block(&mut self, genesis: B256) {
         self.genesis_block = genesis;
+    }
+
+    /// Turns the committed-head vote rule on ([`super::committed_head`];
+    /// Profile 1 only, set by the service). C starts `Unavailable`: every
+    /// endorsement waits until the service seeds C from a verified source
+    /// ([`Self::note_verified_commit`]) or names the empty-store start
+    /// ([`Self::set_committed_head_genesis`]).
+    pub fn enable_committed_head_rule(&mut self) {
+        self.committed_head.active = true;
+    }
+
+    /// Whether the committed-head vote rule is on.
+    pub const fn committed_head_rule_active(&self) -> bool {
+        self.committed_head.active
+    }
+
+    /// The committed head C (see [`super::committed_head::CommittedHead`]).
+    pub const fn committed_head(&self) -> super::committed_head::CommittedHead {
+        self.committed_head.head()
+    }
+
+    /// Verified commits not yet placed against C (votes wait while any is).
+    pub fn committed_head_pending(&self) -> usize {
+        self.committed_head.pending_len()
+    }
+
+    /// Two verified commits on different chains, if the rule found them:
+    /// the service enters the safety halt on it.
+    pub const fn committed_head_conflict(&self) -> Option<&super::committed_head::ChConflict> {
+        self.committed_head.conflict()
+    }
+
+    /// The empty-store start: C = genesis (only height-1 children of the
+    /// genesis block until the first commit). Ignored once any verified
+    /// commit is known.
+    pub fn set_committed_head_genesis(&mut self) -> ConsensusResult<()> {
+        self.committed_head.set_genesis();
+        self.recheck_committed_head_hold()
+    }
+
+    /// A header link (`hash` at `height`, child of `parent`) whose hash the
+    /// caller checked against the header's bytes. Heights and ancestry the
+    /// rule reads come only from these.
+    pub fn note_header_link(&mut self, hash: B256, height: u64, parent: B256) -> ConsensusResult<()> {
+        if !self.committed_head.active {
+            return Ok(());
+        }
+        self.committed_head.note_link(hash, height, parent);
+        self.recheck_committed_head_hold()
+    }
+
+    /// A commit of `hash` verified on the commit domain by the caller
+    /// (`qc` names `hash`, or a descendant hash-linked down to it).
+    pub fn note_verified_commit(&mut self, hash: B256, qc: QuorumCertificate) -> ConsensusResult<()> {
+        if !self.committed_head.active || hash == B256::ZERO {
+            return Ok(());
+        }
+        self.committed_head.note_commit(hash, qc);
+        self.recheck_committed_head_hold()
+    }
+
+    /// Fail closed on the marker: while the service's last marker write
+    /// failed every endorsement waits.
+    pub fn set_committed_head_write_blocked(&mut self, blocked: bool) -> ConsensusResult<()> {
+        self.committed_head.write_blocked = blocked;
+        if blocked { Ok(()) } else { self.recheck_committed_head_hold() }
+    }
+
+    /// The rule's verdict for endorsing `block_hash` now.
+    pub fn committed_head_verdict(&self, block_hash: B256) -> super::committed_head::ChVerdict {
+        self.committed_head.verdict(block_hash, self.genesis_block, &self.imported_parents)
+    }
+
+    /// The rule's verdict for a block still to be built on `parent`.
+    pub fn committed_head_child_verdict(&self, parent: B256) -> super::committed_head::ChVerdict {
+        self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents)
+    }
+
+    /// This engine's own commit (a CommitQC it formed, a Decide it
+    /// verified): C moves to it in memory at once, so no vote of this
+    /// process is judged against an older head. The marker is the
+    /// service's to write.
+    pub(super) fn note_own_commit(&mut self, qc: &QuorumCertificate) {
+        if self.committed_head.active && qc.view != 0 {
+            self.committed_head.note_commit(qc.block_hash, qc.clone());
+        }
+    }
+
+    /// The committed-head gate before a block-endorsing signature (and its
+    /// vote-log write): `true` lets it go; a Wait keeps `hold` in the rule's
+    /// one slot (re-checked, dropped on a view change), a Refuse drops it.
+    pub(super) fn committed_head_gate(
+        &mut self,
+        block_hash: B256,
+        what: &'static str,
+        hold: super::committed_head::ChHold,
+    ) -> bool {
+        use super::committed_head::ChVerdict;
+        match self.committed_head_verdict(block_hash) {
+            ChVerdict::Allow => true,
+            ChVerdict::Refuse(reason) => {
+                tracing::warn!(target: "n42::cl::committed_head", view = self.round_state.current_view(), %block_hash, what, reason,
+                    head = ?self.committed_head.head(), "committed-head rule: REFUSED, not signed");
+                false
+            }
+            ChVerdict::Wait(reason) => {
+                tracing::info!(target: "n42::cl::committed_head", view = self.round_state.current_view(), %block_hash, what, reason,
+                    head = ?self.committed_head.head(), "committed-head rule: waiting, not signed yet");
+                self.committed_head.hold = Some(hold);
+                false
+            }
+        }
+    }
+
+    /// Re-runs the signature the committed-head rule holds when its view is
+    /// still current and the verdict is now Allow; a Refuse drops it, a
+    /// Wait keeps it.
+    pub(super) fn recheck_committed_head_hold(&mut self) -> ConsensusResult<()> {
+        use super::committed_head::{ChHold, ChVerdict};
+        let Some(hold) = self.committed_head.hold.as_ref() else {
+            return Ok(());
+        };
+        if hold.view() != self.round_state.current_view() {
+            self.committed_head.hold = None;
+            return Ok(());
+        }
+        let block = match hold {
+            ChHold::Round1 { block_hash, .. } | ChHold::LeaderCommitVote { block_hash, .. } | ChHold::OwnBlock { block_hash, .. } => *block_hash,
+            ChHold::CommitVote(pqc) => pqc.block_hash,
+        };
+        match self.committed_head_verdict(block) {
+            ChVerdict::Wait(_) => return Ok(()),
+            ChVerdict::Refuse(reason) => {
+                tracing::warn!(target: "n42::cl::committed_head", %block, reason, "held signature refused by the committed-head rule");
+                self.committed_head.hold = None;
+                return Ok(());
+            }
+            ChVerdict::Allow => {}
+        }
+        let Some(hold) = self.committed_head.hold.take() else {
+            return Ok(());
+        };
+        let current_view = self.round_state.current_view();
+        tracing::info!(target: "n42::cl::committed_head", view = current_view, %block, "committed-head rule: held signature released");
+        match hold {
+            // The same re-checks as the vote-log retry: E7a (no vote after
+            // this node's Timeout), the floor, the cast-time extends rule.
+            ChHold::Round1 { view, block_hash }
+                if self.round_state.phase() != Phase::TimedOut
+                    && self.round_state.may_vote_in(view)
+                    && self.extends_justify(block_hash) =>
+            {
+                self.send_vote(view, block_hash)
+            }
+            ChHold::CommitVote(pqc) if self.round_state.may_commit_vote_in(pqc.view) => self.process_prepare_qc(*pqc),
+            ChHold::LeaderCommitVote { view, block_hash }
+                if self.prepare_qc.as_ref().is_some_and(|qc| qc.block_hash == block_hash) =>
+            {
+                if self.cast_leader_commit_vote(view, block_hash)? {
+                    self.try_form_commit_qc()
+                } else {
+                    Ok(())
+                }
+            }
+            ChHold::OwnBlock { block_hash, tx_root_hash, .. } => self.on_block_ready(block_hash, tx_root_hash),
+            _ => Ok(()),
+        }
     }
 
     /// The vote rules in force; see [`Self::set_vote_rules`].
@@ -1868,6 +2039,7 @@ impl ConsensusEngine {
         if self.vote_log_retry.is_some() {
             self.retry_vote_log_work()?;
         }
+        self.recheck_committed_head_hold()?;
         let kind = match &event {
             ConsensusEvent::Message(_) => "message",
             ConsensusEvent::BlockReady(..) => "block_ready",
@@ -1912,6 +2084,7 @@ impl ConsensusEngine {
         if self.vote_log_retry.is_some() {
             self.retry_vote_log_work()?;
         }
+        self.recheck_committed_head_hold()?;
         self.process_message_inner(authenticated.message, Some(authenticated.proof))
     }
 
@@ -2820,6 +2993,8 @@ impl ConsensusEngine {
         self.processed_proposal = None;
         self.held_prepare_qc = None;
         self.held_leader_commit = None;
+        // A signature the committed-head rule held never crosses a view.
+        self.committed_head.hold = None;
 
         // Defense-in-depth: re-derive my_index from the current set on every view
         // advance. The epoch-boundary branch above only fires for live consensus
@@ -3091,6 +3266,34 @@ impl ConsensusEngine {
     /// QC), here; the BLS checks, in [`SyncQcJob::verify`], which needs only
     /// the job and can run on any thread -- so a caller can check a range's
     /// QCs in parallel.
+    /// A CommitQC checked in full: the commit domain over the zero changes
+    /// hash, the set of its exact view (the genesis set on profile 1), the
+    /// BLS aggregate -- no shortcut for a QC this engine already holds.
+    /// What every committed-head source passes (the start check of
+    /// `committed-head.bin`, the checkpoint, the anchor, a header QC).
+    pub fn verify_commit_qc_strict(&self, qc: &QuorumCertificate) -> Result<(), String> {
+        if qc.view == 0 {
+            return Err("the genesis QC commits nothing".to_owned());
+        }
+        let set = self
+            .epoch_manager
+            .known_validator_set_for_view(qc.view)
+            .ok_or_else(|| format!("no validator set is known for view {}", qc.view))?;
+        super::quorum::verify_commit_qc_with_profile(qc, set, &B256::ZERO, self.signing_profile).map_err(|err| err.to_string())
+    }
+
+    /// [`Self::verify_commit_qc_strict`] of a QC in gov5's H2 wire encoding.
+    pub fn decode_commit_qc_strict(&self, bytes: &[u8]) -> Result<QuorumCertificate, String> {
+        let wire = n42_h2_wire::h2_wire::decode_h2_qc(bytes).map_err(|err| format!("does not decode: {err}"))?;
+        let set = self
+            .epoch_manager
+            .known_validator_set_for_view(wire.view)
+            .ok_or_else(|| format!("no validator set is known for view {}", wire.view))?;
+        let qc = crate::wire_bridge::qc_to_engine(&wire, set.len() as usize, "committed head QC").map_err(|err| err.to_string())?;
+        self.verify_commit_qc_strict(&qc)?;
+        Ok(qc)
+    }
+
     pub fn sync_anchor_qc_job(&self, wire: &n42_h2_wire::h2_wire::H2QuorumCertificate) -> SyncQcJob<'_> {
         if wire.view == 0 {
             return SyncQcJob::Done(SyncQcVerdict::Genesis);
@@ -8661,3 +8864,7 @@ pub(super) mod am38_item6_test_switch {
 #[cfg(test)]
 #[path = "state_machine_justify_view_bound_tests.rs"]
 mod justify_view_bound_tests;
+
+#[cfg(test)]
+#[path = "state_machine_committed_head_tests.rs"]
+mod committed_head_tests;

@@ -145,6 +145,7 @@ impl ConsensusEngine {
         // before this, so the commit is not left recorded without its
         // `BlockCommitted` and view advance (audit 2026-10 A-5).
         self.round_state.commit(decide.commit_qc.clone());
+        self.note_own_commit(&decide.commit_qc);
         // AM48 1.2: this Decide's own commit QC is the entry's certificate
         // and lock, not `last_committed_qc` (after a failed entry of a
         // higher Decide that one can be above the view entered here).

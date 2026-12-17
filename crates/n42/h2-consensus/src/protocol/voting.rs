@@ -406,6 +406,11 @@ impl ConsensusEngine {
                 "leader already cast a commit vote in this view; suppressing R2 self-vote");
             return Ok(false);
         }
+        // The committed-head rule (Profile 1), before the record and the
+        // signature.
+        if !self.committed_head_gate(block_hash, "leader_commit_vote", super::committed_head::ChHold::LeaderCommitVote { view, block_hash }) {
+            return Ok(false);
+        }
         let previous = self.round_state.record_commit_vote(view);
         // A failed log write must not leave the watermark advanced: the
         // retry after the disk recovers would otherwise be refused.
@@ -611,6 +616,7 @@ impl ConsensusEngine {
         // before this, so the commit is not left recorded without its Decide,
         // `BlockCommitted` and view advance (audit 2026-10 A-5).
         self.round_state.commit(commit_qc.clone());
+        self.note_own_commit(&commit_qc);
 
         let decide = n42_h2_primitives::consensus::Decide {
             view,

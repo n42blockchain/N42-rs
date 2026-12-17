@@ -6,13 +6,13 @@
 //! C, hands the engine only verified commits and hash-checked header links,
 //! writes the marker at the commit step, and halts on a proven conflict.
 //!
-//! Sources of C, each a CommitQC verified in full on the commit domain
+//! Sources of C, each a `CommitQC` verified in full on the commit domain
 //! against the set of its exact view (`verify_commit_qc_strict`):
 //! - the engine's own commit (in memory), written to
 //!   `<datadir>/committed-head.bin` here before the checkpoint;
 //! - at start: that marker, the checkpoint's `last_committed_qc`, the CP1
 //!   anchor the node was seeded from (with its hash-chained headers);
-//! - at start, only when none of those exists: the CommitQC embedded in the
+//! - at start, only when none of those exists: the `CommitQC` embedded in the
 //!   execution layer's head header (the block it certifies, reached by
 //!   hash-checked parent links; the head itself is only the transport);
 //! - while pulling: a block authenticated below a verified sync anchor.
@@ -53,7 +53,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// The CP1 anchor this node was seeded from at start (verified and bound
-    /// to its snapshot by `cp1_anchor::seed_from_anchor`): its CommitQC and
+    /// to its snapshot by `cp1_anchor::seed_from_anchor`): its `CommitQC` and
     /// headers, a committed-head source.
     #[must_use]
     pub fn with_start_anchor(mut self, qc: QuorumCertificate, headers: Vec<(B256, Header)>) -> Self {

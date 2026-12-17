@@ -235,7 +235,7 @@ pub fn seed_from_anchor(
     }
 }
 
-/// The anchor's CommitQC and its hash-chained headers, for the
+/// The anchor's `CommitQC` and its hash-chained headers, for the
 /// committed-head rule (which re-verifies the QC in full): `None` when the
 /// payload does not decode or the QC is not a commit anchor here. Call it
 /// only for an anchor [`seed_from_anchor`] took (seeded or locked).

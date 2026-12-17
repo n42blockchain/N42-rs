@@ -469,7 +469,7 @@ fn write_consensus_anchor(bytes: &[u8], consensus: &std::path::Path) -> eyre::Re
 
 /// Writes the validator's committed-head marker
 /// (`n42_h2_consensus::committed_head_marker`) from the bundle's anchor
-/// CommitQC, which [`bundle_anchor`] verified in full on the commit domain
+/// `CommitQC`, which [`bundle_anchor`] verified in full on the commit domain
 /// against the genesis set (the check the validator repeats at start): the
 /// block it certifies, its height from the anchor's hash-linked headers, the
 /// QC. One of the marker's two writers (the other is the validator's commit

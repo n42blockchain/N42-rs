@@ -1675,7 +1675,7 @@ fn an_empty_leaf_with_its_row_round_trips_and_one_without_is_not_anchored() {
 
 /// The committed-head rule's second marker writer: `init --bundle
 /// --consensus-datadir` writes `committed-head.bin` from the bundle's anchor
-/// CommitQC it verified (gov5's vector: a real commit-domain QC of the
+/// `CommitQC` it verified (gov5's vector: a real commit-domain QC of the
 /// genesis set) -- the QC's block, its height from the anchor's headers,
 /// the QC bytes as the bundle holds them -- beside the anchor copy.
 #[test]

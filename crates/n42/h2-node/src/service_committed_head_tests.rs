@@ -34,7 +34,7 @@ fn hold(rig: &Rig, header: &Header) {
     rig.el.hold_block(ChainBlock { header: header.clone(), transactions: Vec::new(), withdrawals: None });
 }
 
-/// A commit-domain CommitQC on `block` signed by three of four keys (the
+/// A commit-domain `CommitQC` on `block` signed by three of four keys (the
 /// gov5 wire bytes and the engine form).
 fn commit_qc(rig: &Rig, view: u64, block: B256) -> (Vec<u8>, QuorumCertificate) {
     let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, block, block);
@@ -148,7 +148,7 @@ async fn ch_start_rejects_unverified_sources_and_waits_never_halts() {
 }
 
 /// Condition 2 / design f.1 (R2): with no marker, checkpoint or anchor, the
-/// CommitQC embedded in the execution layer's head gives C = the block it
+/// `CommitQC` embedded in the execution layer's head gives C = the block it
 /// certifies (hash-linked below the head); a prepare-domain one does not.
 #[tokio::test]
 async fn ch_start_takes_c_from_the_head_headers_verified_commit_qc_only() {

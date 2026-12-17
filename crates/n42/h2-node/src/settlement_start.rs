@@ -117,7 +117,7 @@ pub struct StartDecision {
     pub anchor_read_error: Option<String>,
     /// The anchor seed's outcome; `None` without a datadir.
     pub seed: Option<AnchorSeed>,
-    /// The anchor's CommitQC and headers when it was taken (seeded or
+    /// The anchor's `CommitQC` and headers when it was taken (seeded or
     /// locked): a committed-head source (`H2Service::with_start_anchor`).
     pub anchor_commit: Option<(n42_h2_primitives::consensus::QuorumCertificate, Vec<(B256, n42_h2_consensus::N42Header)>)>,
 }

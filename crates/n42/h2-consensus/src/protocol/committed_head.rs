@@ -335,6 +335,41 @@ impl CommittedHeadRule {
         }
     }
 
+    /// The first block whose header link the rule lacks on the way from
+    /// `from` down to C's height (or `from` itself when C is not known):
+    /// what the service fetches from the execution layer so a wait can end.
+    fn missing_below(&self, from: B256, imported_parents: Option<&HashMap<B256, B256>>) -> Option<B256> {
+        let floor = match self.head {
+            CommittedHead::Known { height, .. } => height,
+            _ => u64::MAX,
+        };
+        let mut cursor = from;
+        for _ in 0..=VOTE_WALK_BOUND {
+            let (height, parent) = match self.step(cursor, imported_parents) {
+                Some(step) => step,
+                None => return Some(cursor),
+            };
+            if height <= floor.saturating_add(1) || floor == u64::MAX {
+                return None;
+            }
+            cursor = parent;
+        }
+        None
+    }
+
+    /// See [`Self::missing_below`]: for every pending commit, then `block`.
+    pub(super) fn missing_link(&self, block: Option<B256>, imported_parents: &HashMap<B256, B256>) -> Option<B256> {
+        if !self.active {
+            return None;
+        }
+        for (hash, _) in &self.pending {
+            if let Some(missing) = self.missing_below(*hash, None) {
+                return Some(missing);
+            }
+        }
+        block.and_then(|block| self.missing_below(block, Some(imported_parents)))
+    }
+
     /// The verdict for endorsing `block` (`genesis`: the genesis block's
     /// hash; `imported_parents`: the parents the import recorded).
     pub(super) fn verdict(&self, block: B256, genesis: B256, imported_parents: &HashMap<B256, B256>) -> ChVerdict {

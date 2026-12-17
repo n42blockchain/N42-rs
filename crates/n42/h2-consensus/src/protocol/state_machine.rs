@@ -1467,6 +1467,22 @@ impl ConsensusEngine {
         self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents)
     }
 
+    /// A block whose hash-checked header link the committed-head rule lacks
+    /// to place a pending commit or to judge the held signature (the hold's
+    /// block, or the lock's block a leader would build on): the service
+    /// looks it up in the execution layer.
+    pub fn committed_head_missing_link(&self) -> Option<B256> {
+        use super::committed_head::ChHold;
+        let block = match self.committed_head.hold.as_ref() {
+            Some(ChHold::Round1 { block_hash, .. } | ChHold::LeaderCommitVote { block_hash, .. } | ChHold::OwnBlock { block_hash, .. }) => {
+                Some(*block_hash)
+            }
+            Some(ChHold::CommitVote(pqc)) => Some(pqc.block_hash),
+            None => Some(self.round_state.locked_qc().block_hash).filter(|hash| *hash != B256::ZERO),
+        };
+        self.committed_head.missing_link(block, &self.imported_parents)
+    }
+
     /// This engine's own commit (a CommitQC it formed, a Decide it
     /// verified): C moves to it in memory at once, so no vote of this
     /// process is judged against an older head. The marker is the

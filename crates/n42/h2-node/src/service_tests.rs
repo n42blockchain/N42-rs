@@ -1300,6 +1300,9 @@ mod mesh_tests;
 #[path = "service_halt_tests.rs"]
 mod halt_tests;
 
+#[path = "service_committed_head_tests.rs"]
+mod committed_head_tests;
+
 #[path = "service_restore_tests.rs"]
 mod restore_tests;
 

@@ -117,7 +117,11 @@ pub const ALLOWLIST_REFUSES: &str = "\
   turning it on is a recorded runbook step. Every other consensus member needs a
   --peer <addr>/p2p/<id> entry (a shortfall and a --peer entry without /p2p/<id> are
   ERROR lines). Outside the gate: the plain TCP body channel (--direct-block-push,
-  --body-port-offset) and --mobileverify.http, both off on n7.";
+  --body-port-offset) and --mobileverify.http, both off on n7.
+  Non-members (followers, relays, observers) go under --allow-peer only: the missing-
+  member count is the set size - 1 - the distinct --peer ids, so a non-member listed
+  under --peer hides a missing member from it. The flag works on any chain when set
+  (an opt-in, not tied to profile 1).";
 
 /// The connection allowlist `h2_validator` runs with (flood fix phase 1,
 /// cross-client ruling 2026-12-16), an explicit operator opt-in:

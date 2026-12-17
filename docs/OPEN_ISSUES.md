@@ -380,9 +380,10 @@ Non-blocking; the rule itself is on that branch (`/data/n42-build/audit-notes/n4
 - FIXED (branch `fix/committed-head-followups-1-2`): start passed the checkpoint's `last_committed_qc` to
   `sync_safety` unverified (`learn_restored_commit`), so a corrupt checkpoint QC could halt through sync_safety.
   It is now checked once at load in full (commit domain, the epoch manager's set, BLS;
-  `H2Service::check_restored_commit`). One that fails is logged at ERROR, is no committed-head source, never
-  reaches sync_safety, and the engine stops trusting it (`distrust_restored_commit`); the node starts from its
-  other verified sources or waits, never halts on it.
+  `ConsensusEngine::check_restored_commit`, run by `h2_validator` before the AM48 repair, one ERROR naming the
+  checkpoint file). One that fails is treated as absent everywhere: no committed-head source, no sync_safety
+  record, no committed height advertised or served, no commit QC served, no QC in sealed headers, no held
+  certificate, no start head; the node learns its committed height from verified sources or waits, never halts on it.
 - FIXED (branch `fix/committed-head-followups-1-2`): cannot persist the safety halt, so refuse to run.
   `safety_halt::persist` returns every error, the directory fsync's included; a halt whose evidence cannot be
   persisted halts in memory and ends the process (`ServiceError::Fatal` "safety_halt_persist", exit 3). At

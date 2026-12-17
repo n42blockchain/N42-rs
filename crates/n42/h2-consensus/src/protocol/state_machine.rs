@@ -581,6 +581,10 @@ pub struct ConsensusEngine {
     /// it to drain cannot work; nothing is dropped instead, and the consumer
     /// moves these on with [`Self::release_outputs`] as it drains.
     output_overflow: std::sync::Mutex<VecDeque<EngineOutput>>,
+    /// The restored `last_committed_qc` when the node found at load that it
+    /// does not verify (a corrupt checkpoint): no shortcut trusts it as
+    /// already verified. `None`: the committed QC is trusted as before.
+    unverified_committed_qc: Option<QuorumCertificate>,
     pub(super) round_state: RoundState,
     pub(super) pacemaker: Pacemaker,
     pub(super) vote_collector: Option<VoteCollector>,
@@ -831,6 +835,7 @@ impl ConsensusEngine {
             held_leader_commit: None,
             durable_lock: QuorumCertificate::genesis(),
             output_overflow: std::sync::Mutex::new(VecDeque::new()),
+            unverified_committed_qc: None,
             round_state: RoundState::new(),
             pacemaker: Pacemaker::with_committee_size(base_timeout_ms, max_timeout_ms, committee_size),
             vote_collector: None,
@@ -975,6 +980,7 @@ impl ConsensusEngine {
             held_leader_commit: None,
             durable_lock: locked_qc.clone(),
             output_overflow: std::sync::Mutex::new(VecDeque::new()),
+            unverified_committed_qc: None,
             round_state: RoundState::from_snapshot(
                 recovered_view,
                 locked_qc,
@@ -2006,6 +2012,20 @@ impl ConsensusEngine {
         self.round_state.last_committed_qc()
     }
 
+    /// Marks the restored `last_committed_qc` as one that failed the full
+    /// commit-domain check at load: the shortcuts that take a QC equal to
+    /// it as already verified stop doing so, and such a QC is checked like
+    /// any other. Changes no state, no signing and no wire bytes.
+    pub fn distrust_restored_commit(&mut self) {
+        self.unverified_committed_qc = Some(self.round_state.last_committed_qc().clone());
+    }
+
+    /// Whether `qc` is this engine's last committed QC and that QC is
+    /// trusted (not the restored one found not to verify).
+    pub(super) fn is_trusted_committed_qc(&self, qc: &QuorumCertificate) -> bool {
+        qc == self.round_state.last_committed_qc() && self.unverified_committed_qc.as_ref() != Some(qc)
+    }
+
     pub fn consecutive_timeouts(&self) -> u32 {
         self.round_state.consecutive_timeouts()
     }
@@ -2795,7 +2815,7 @@ impl ConsensusEngine {
         }
 
         let already_verified =
-            qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc();
+            qc == self.round_state.locked_qc() || self.is_trusted_committed_qc(qc);
 
         // Every arm resolves the set authorized for the QC's exact view and
         // refuses the jump when it is unknown, never a guessed set.
@@ -3209,7 +3229,7 @@ impl ConsensusEngine {
         qc: &QuorumCertificate,
         changes_hash: Option<B256>,
     ) -> ConsensusResult<()> {
-        if qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc() {
+        if qc == self.round_state.locked_qc() || self.is_trusted_committed_qc(qc) {
             return Ok(());
         }
 
@@ -3340,7 +3360,7 @@ impl ConsensusEngine {
             Ok(qc) => qc,
             Err(err) => return SyncQcJob::Done(SyncQcVerdict::Invalid(err.to_string())),
         };
-        if &qc == self.round_state.last_committed_qc() {
+        if self.is_trusted_committed_qc(&qc) {
             return SyncQcJob::Done(SyncQcVerdict::Anchor(Box::new(qc)));
         }
         SyncQcJob::Verify { qc: Box::new(qc), set, profile: self.signing_profile }

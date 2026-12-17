@@ -80,7 +80,7 @@ impl ConsensusEngine {
         if qc.view == 0 || !self.qc_would_act(qc, carrier) {
             return Ok(QcAdoption::Unchanged);
         }
-        let held = qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc();
+        let held = qc == self.round_state.locked_qc() || self.is_trusted_committed_qc(qc);
         if !held && let Err(err) = self.verify_qc_any_domain_or_known(qc) {
             tracing::debug!(target: "n42::cl::adopt", qc_view = qc.view, ?carrier, %err,
                 "a carried QC does not verify; not adopted");

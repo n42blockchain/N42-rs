@@ -377,14 +377,19 @@ recovers alone or needs a restart and whether a restart clears executed_fields; 
 ## Committed-head vote rule follow-ups (rs; recorded 2026-12-17, review of fix/committed-head-vote-rule)
 
 Non-blocking; the rule itself is on that branch (`/data/n42-build/audit-notes/n42-rs-committed-head-vote-rule-review-opus-2026-12-17.md`).
-- Start passes the checkpoint's `last_committed_qc` to `sync_safety` unverified (`learn_restored_commit`,
-  service.rs ~8225): a corrupt checkpoint QC could halt through sync_safety. Verify it at load.
-- Cannot persist the safety halt, so refuse to run: `safety_halt::persist` ignores a failed directory fsync
-  (safety_halt.rs:215), and an unwritable halt file leaves a memory-only halt that a restart forgets.
+- FIXED (branch `fix/committed-head-followups-1-2`): start passed the checkpoint's `last_committed_qc` to
+  `sync_safety` unverified (`learn_restored_commit`), so a corrupt checkpoint QC could halt through sync_safety.
+  It is now checked once at load in full (commit domain, the epoch manager's set, BLS;
+  `H2Service::check_restored_commit`). One that fails is logged at ERROR, is no committed-head source, never
+  reaches sync_safety, and the engine stops trusting it (`distrust_restored_commit`); the node starts from its
+  other verified sources or waits, never halts on it.
+- FIXED (branch `fix/committed-head-followups-1-2`): cannot persist the safety halt, so refuse to run.
+  `safety_halt::persist` returns every error, the directory fsync's included; a halt whose evidence cannot be
+  persisted halts in memory and ends the process (`ServiceError::Fatal` "safety_halt_persist", exit 3). At
+  start, with no evidence file, `safety_halt::check_writable` must pass or `h2_validator` refuses to start
+  (the service's first step is a fatal "safety_halt_unwritable"). An evidence file present at start still blocks.
 - Sync-placed commits do not advance committed-head.bin (two-writer rule, L2): after a long catch-up and a restart
   before the first live commit, C falls back to the older marker on the same chain until the pull re-places it.
-- `safety_halt::persist` ignores a failed directory fsync (safety_halt.rs:215), and an unwritable halt file leaves
-  a memory-only halt that a restart forgets.
 - The leader retry on a waiting reservation (service.rs ~5724) keys only on the rule's verdict and ignores other
   refusal reasons (`may_propose_in`), so it re-runs the preamble each step instead of noting the refusal.
 - `fill_committed_head_links` takes a header from `block_headers` first; when that one fails the hash check the

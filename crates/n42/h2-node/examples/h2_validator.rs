@@ -496,7 +496,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Flood fix phase 1: the connection allowlist is an explicit operator
     // opt-in (--p2p.allowlist); without it nothing changes, on profile 1 too.
-    if let Some(allowlist) = n42_h2_node::p1_args::connection_allowlist(observer, p2p_allowlist, &allow_peers)? {
+    if let Some(allowlist) = n42_h2_node::p1_args::connection_allowlist(observer, p2p_allowlist, &allow_peers, validator_count)? {
         println!(
             "allowlist    : --peer ids + {} --allow-peer id(s), enforced at the connection",
             allowlist.extra.len()

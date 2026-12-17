@@ -748,6 +748,15 @@ fn fleet_of(bootstrap_peers: &[Multiaddr]) -> Vec<(PeerId, Multiaddr)> {
         .collect()
 }
 
+/// The `bootstrap_peers` entries that name no peer id.
+fn bare_peers_of(bootstrap_peers: &[Multiaddr]) -> Vec<String> {
+    bootstrap_peers
+        .iter()
+        .filter(|addr| !matches!(addr.iter().last(), Some(libp2p::multiaddr::Protocol::P2p(_))))
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// `N42_H2_IDENTIFY_PRIVATE=1`: identify neither announces this node's listen
 /// addresses nor remembers the ones peers announce. Off by default.
 ///
@@ -859,7 +868,12 @@ impl TransportCore {
                 let allowed = crate::allowlist::allowed_set(&fleet_ids, &allowlist.extra);
                 (
                     crate::allowlist::behaviour(&allowed),
-                    Some(crate::allowlist::AllowlistWatch::new(allowlist.clone(), fleet_ids.clone(), allowed.len())),
+                    Some(crate::allowlist::AllowlistWatch::new(
+                        allowlist.clone(),
+                        fleet_ids.iter().copied().collect::<HashSet<_>>().into_iter().collect(),
+                        &bare_peers_of(&config.bootstrap_peers),
+                        allowed.len(),
+                    )),
                 )
             }
             None => (None, None),

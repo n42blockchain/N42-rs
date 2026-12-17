@@ -7488,6 +7488,7 @@ dependencies = [
  "hex",
  "libp2p",
  "metrics",
+ "metrics-exporter-prometheus",
  "n42-h2-consensus",
  "n42-h2-primitives",
  "n42-h2-wire",

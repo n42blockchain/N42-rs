@@ -37,6 +37,9 @@ pub const METRIC_ALLOWLIST_PEERS: &str = "n42_p2p_allowlist_peers";
 /// Gauge: configured fleet members not connected for longer than the stale
 /// threshold.
 pub const METRIC_ALLOWLIST_MEMBERS_UNCONNECTED: &str = "n42_p2p_allowlist_members_unconnected";
+/// Gauge: consensus members the allowlist cannot account for: the other
+/// members of the validator set minus the distinct `--peer` ids.
+pub const METRIC_ALLOWLIST_MEMBERS_MISSING: &str = "n42_p2p_allowlist_members_missing";
 /// Counter: connections refused by the allowlist, by `direction`
 /// (`inbound` / `outbound`).
 pub const METRIC_ALLOWLIST_REFUSED_TOTAL: &str = "n42_p2p_allowlist_refused_total";
@@ -51,12 +54,22 @@ pub struct AllowlistConfig {
     pub stale_after: Duration,
     /// How often an empty list is reported.
     pub empty_log_every: Duration,
+    /// The other consensus members of the validator set (its size minus
+    /// this node). Each one needs a `--peer .../p2p/<id>` entry: the set
+    /// holds BLS keys, not peer ids, so a member missing from `--peer` is
+    /// refused and can only be counted, not named. `None`: not checked.
+    pub other_members: Option<usize>,
 }
 
 impl AllowlistConfig {
     /// The ruling's defaults: 60 s for both.
     pub fn new(extra: Vec<PeerId>) -> Self {
-        Self { extra, stale_after: Duration::from_secs(60), empty_log_every: Duration::from_secs(60) }
+        Self {
+            extra,
+            stale_after: Duration::from_secs(60),
+            empty_log_every: Duration::from_secs(60),
+            other_members: None,
+        }
     }
 }
 
@@ -73,6 +86,11 @@ pub struct AllowlistStats {
     pub empty_errors: AtomicU64,
     /// ERROR lines logged for a configured member left unconnected.
     pub stale_errors: AtomicU64,
+    /// ERROR lines logged for consensus members without a `--peer` id.
+    pub missing_member_errors: AtomicU64,
+    /// `--peer` entries without `/p2p/<id>`, reported at start: they are
+    /// dialled but not on the list, so their connection is refused.
+    pub bare_peers: AtomicU64,
 }
 
 impl AllowlistStats {
@@ -113,18 +131,27 @@ pub(crate) struct AllowlistWatch {
     /// When each member's last stale ERROR was logged.
     last_stale_error: HashMap<PeerId, Instant>,
     last_empty_error: Option<Instant>,
+    last_missing_error: Option<Instant>,
     /// Refusals at the last summary line, and when it was logged.
     summarised: (u64, u64),
     last_summary: Instant,
 }
 
 impl AllowlistWatch {
-    pub(crate) fn new(config: AllowlistConfig, members: Vec<PeerId>, allowed: usize) -> Self {
+    /// `members`: the distinct peer ids of the `--peer` entries; `bare`:
+    /// the `--peer` entries that name no peer id.
+    pub(crate) fn new(config: AllowlistConfig, members: Vec<PeerId>, bare: &[String], allowed: usize) -> Self {
         let now = Instant::now();
         let stats = Arc::new(AllowlistStats::default());
         stats.allowed.store(allowed as u64, Ordering::Relaxed);
-        metrics::gauge!(METRIC_ALLOWLIST_PEERS).set(allowed as f64);
-        metrics::gauge!(METRIC_ALLOWLIST_EMPTY).set(if allowed == 0 { 1.0 } else { 0.0 });
+        for addr in bare {
+            stats.bare_peers.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                target: "n42.h2.net",
+                %addr,
+                "--peer entry without /p2p/<id>: it is not on the connection allowlist and its connection is refused"
+            );
+        }
         if allowed > 0 {
             tracing::info!(
                 target: "n42.h2.net",
@@ -141,11 +168,55 @@ impl AllowlistWatch {
             last_connected,
             last_stale_error: HashMap::new(),
             last_empty_error: None,
+            last_missing_error: None,
             summarised: (0, 0),
             last_summary: now,
         };
         watch.check_empty(now);
+        watch.check_missing(now);
+        watch.set_gauges();
         watch
+    }
+
+    /// The list's gauges. Set on every tick, not once at start: the node
+    /// builds its transport before it installs the metrics recorder.
+    fn set_gauges(&self) {
+        let allowed = self.stats.allowed.load(Ordering::Relaxed);
+        metrics::gauge!(METRIC_ALLOWLIST_PEERS).set(allowed as f64);
+        metrics::gauge!(METRIC_ALLOWLIST_EMPTY).set(if allowed == 0 { 1.0 } else { 0.0 });
+        metrics::gauge!(METRIC_ALLOWLIST_MEMBERS_MISSING).set(self.missing_members() as f64);
+    }
+
+    /// Consensus members with no `--peer` id (counted; see
+    /// [`AllowlistConfig::other_members`]).
+    fn missing_members(&self) -> usize {
+        self.config.other_members.map_or(0, |other| other.saturating_sub(self.members.len()))
+    }
+
+    fn check_missing(&mut self, now: Instant) {
+        let missing = self.missing_members();
+        if missing == 0 || !self.stats.enforced() {
+            return;
+        }
+        if self.last_missing_error.is_some_and(|at| now.duration_since(at) < self.config.empty_log_every) {
+            return;
+        }
+        self.last_missing_error = Some(now);
+        for _ in 0..missing {
+            self.stats.missing_member_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        // One line per missing member: the set names BLS keys, not peer ids,
+        // so the member is named by its position in the shortfall only.
+        for nth in 1..=missing {
+            tracing::error!(
+                target: "n42.h2.net",
+                nth,
+                missing,
+                other_members = self.config.other_members.unwrap_or(0),
+                listed = self.members.len(),
+                "consensus member without a --peer <addr>/p2p/<id> entry: it is not on the connection allowlist and is refused"
+            );
+        }
     }
 
     pub(crate) fn stats(&self) -> Arc<AllowlistStats> {
@@ -188,6 +259,8 @@ impl AllowlistWatch {
     pub(crate) fn tick(&mut self, connected: impl Fn(&PeerId) -> bool) {
         let now = Instant::now();
         self.check_empty(now);
+        self.check_missing(now);
+        self.set_gauges();
         let mut unconnected = 0u64;
         for peer in &self.members {
             if connected(peer) {
@@ -241,7 +314,7 @@ mod tests {
         assert!(behaviour(&HashSet::new()).is_none());
         let mut config = AllowlistConfig::new(Vec::new());
         config.empty_log_every = Duration::from_millis(40);
-        let mut watch = AllowlistWatch::new(config, Vec::new(), 0);
+        let mut watch = AllowlistWatch::new(config, Vec::new(), &[], 0);
         let stats = watch.stats();
         assert!(!stats.enforced());
         assert_eq!(stats.empty_errors.load(Ordering::Relaxed), 1, "one ERROR at start");
@@ -258,7 +331,7 @@ mod tests {
         let present = PeerId::random();
         let mut config = AllowlistConfig::new(Vec::new());
         config.stale_after = Duration::from_millis(40);
-        let mut watch = AllowlistWatch::new(config, vec![member, present], 2);
+        let mut watch = AllowlistWatch::new(config, vec![member, present], &[], 2);
         let stats = watch.stats();
         assert!(stats.enforced());
         assert_eq!(stats.empty_errors.load(Ordering::Relaxed), 0);
@@ -273,6 +346,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         watch.tick(|p| *p == present);
         assert_eq!(stats.stale_errors.load(Ordering::Relaxed), 1, "reconnected: the clock restarts");
+    }
+
+    #[test]
+    fn members_without_a_peer_id_and_bare_entries_are_errors() {
+        let mut config = AllowlistConfig::new(Vec::new());
+        config.other_members = Some(6);
+        config.empty_log_every = Duration::from_millis(40);
+        let listed = vec![PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random()];
+        let mut watch = AllowlistWatch::new(config, listed, &["/ip4/10.0.0.9/tcp/30303".to_owned()], 4);
+        let stats = watch.stats();
+        assert_eq!(stats.bare_peers.load(Ordering::Relaxed), 1, "the bare entry is reported at start");
+        assert_eq!(stats.missing_member_errors.load(Ordering::Relaxed), 2, "one ERROR per missing member");
+        watch.tick(|_| true);
+        assert_eq!(stats.missing_member_errors.load(Ordering::Relaxed), 2, "not again within the interval");
+        std::thread::sleep(Duration::from_millis(60));
+        watch.tick(|_| true);
+        assert_eq!(stats.missing_member_errors.load(Ordering::Relaxed), 4);
+        // Every member listed: nothing.
+        let mut config = AllowlistConfig::new(Vec::new());
+        config.other_members = Some(2);
+        let watch = AllowlistWatch::new(config, vec![PeerId::random(), PeerId::random()], &[], 2);
+        assert_eq!(watch.stats().missing_member_errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_gauges_reach_a_recorder_installed_after_the_transport() {
+        // As in h2_validator: the watch is built first, the recorder later.
+        let mut watch = AllowlistWatch::new(AllowlistConfig::new(Vec::new()), Vec::new(), &[], 0);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || watch.tick(|_| false));
+        let text = handle.render();
+        assert!(text.contains("n42_p2p_allowlist_empty 1"), "{text}");
+        assert!(text.contains("n42_p2p_allowlist_peers 0"), "{text}");
     }
 
     #[test]

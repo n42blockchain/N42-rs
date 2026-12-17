@@ -235,6 +235,21 @@ pub fn seed_from_anchor(
     }
 }
 
+/// The anchor's CommitQC and its hash-chained headers, for the
+/// committed-head rule (which re-verifies the QC in full): `None` when the
+/// payload does not decode or the QC is not a commit anchor here. Call it
+/// only for an anchor [`seed_from_anchor`] took (seeded or locked).
+pub fn anchor_commit(
+    engine: &ConsensusEngine,
+    payload: &[u8],
+) -> Option<(n42_h2_primitives::consensus::QuorumCertificate, Vec<(B256, N42Header)>)> {
+    let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, payload, MAX_BUNDLE_ANCHOR_HEADERS).ok()?;
+    match engine.verify_sync_anchor_qc(&checked.qc) {
+        SyncQcVerdict::Anchor(qc) => Some((*qc, checked.headers)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "cp1_anchor_tests.rs"]
 mod tests;

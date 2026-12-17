@@ -737,6 +737,18 @@ pub struct H2Service<E> {
     /// Commits decided before this node held their block's header: checked
     /// against the committed chain once the header arrives (bounded).
     unchecked_commits: std::collections::HashMap<B256, QuorumCertificate>,
+    /// The committed-head marker (`<datadir>/committed-head.bin`), written
+    /// at every commit before the checkpoint (Profile 1).
+    committed_head_file: Option<std::path::PathBuf>,
+    /// Whether the committed head was seeded at start (first step).
+    committed_head_started: bool,
+    /// The last link the committed-head rule lacked that the execution
+    /// layer did not serve, and when it was asked (asked again after a
+    /// second).
+    committed_head_link_miss: Option<(B256, std::time::Instant)>,
+    /// The CP1 anchor this node was seeded from at start: verified and bound
+    /// to the snapshot; its QC and headers, a committed-head source.
+    start_anchor: Option<(QuorumCertificate, Vec<(B256, Header)>)>,
     /// The highest pulled block the anchored import released for execution:
     /// with the committed head, where the next pull starts.
     sync_head: Option<(u64, B256)>,
@@ -2380,6 +2392,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             durability_pending: Vec::new(),
             durability_warned: false,
             unchecked_commits: std::collections::HashMap::new(),
+            committed_head_file: None,
+            committed_head_started: false,
+            committed_head_link_miss: None,
+            start_anchor: None,
             sync_head: None,
             range_buckets: std::collections::HashMap::new(),
             range_rate: (RANGE_RATE_BYTES, RANGE_BURST_BYTES),
@@ -3024,6 +3040,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.vote_rules = rules;
         self.engine.set_vote_rules(rules);
         self.driver.set_vote_rules(rules);
+        // The committed-head vote rule: Profile 1 only. C is unavailable
+        // (every endorsement waits) until the first step seeds it.
+        if rules.profile1 {
+            self.engine.enable_committed_head_rule();
+        }
         // Gate 5 of the standard (section 6, AM22) needs batched vote
         // verification in every client before 100 validators: on profile 1
         // it is the default, `N42_VOTE_AGGREGATE_VERIFY=0` still turns it off.
@@ -3251,6 +3272,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// run can loop on this and ignore the result.
     pub async fn step(&mut self) -> Result<Vec<ServiceEvent>, ServiceError> {
         let mut events = Vec::new();
+        if !self.committed_head_started {
+            self.start_committed_head().await;
+        }
+        self.fill_committed_head_links().await;
         self.hold_view_clock_until_meshed();
 
         // Drain, then propose, then drain again — before waiting, not after.
@@ -4827,6 +4852,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             // Refused before the checkpoint, the header QC and the
             // forkchoice: nothing of the conflicting commit is written.
+            return Ok(());
+        }
+        // The committed-head marker: after the conflict checks, before the
+        // checkpoint and the forkchoice. A failed write stops every
+        // endorsement and finalises nothing (fail closed).
+        if let EngineOutput::BlockCommitted { block_hash, commit_qc, .. } = &output
+            && !self.commit_committed_head(*block_hash, commit_qc)
+        {
             return Ok(());
         }
         // AM35: a commit vote waits for this block's durable write.
@@ -7119,6 +7152,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.halt_sync(halt, events);
                     return false;
                 }
+                // Authenticated below a verified anchor: committed, a
+                // committed-head source on the hash-linked chain.
+                self.note_committed_head_sync(ready.hash, &ready.item.0.header, qc);
             }
             let Some(c) = self.catch_up.as_mut() else {
                 return false;
@@ -9601,6 +9637,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.engine.remember_block_time(block_hash, header.timestamp);
             self.block_numbers.insert(block_hash, header.number);
             self.block_headers.insert(block_hash, header.clone());
+            self.note_committed_head_link(block_hash, header);
             // AM38 item 6: the engine checks the header view against the
             // proposal's (justify view, view]; only gov5's `N42H` layout
             // carries one. A Profile-1 rule: gov5 and n42-26 apply it only on
@@ -10864,3 +10901,6 @@ mod tests {
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod service_tests;
+
+#[path = "service_committed_head.rs"]
+mod committed_head;

@@ -117,6 +117,9 @@ pub struct StartDecision {
     pub anchor_read_error: Option<String>,
     /// The anchor seed's outcome; `None` without a datadir.
     pub seed: Option<AnchorSeed>,
+    /// The anchor's CommitQC and headers when it was taken (seeded or
+    /// locked): a committed-head source (`H2Service::with_start_anchor`).
+    pub anchor_commit: Option<(n42_h2_primitives::consensus::QuorumCertificate, Vec<(B256, n42_h2_consensus::N42Header)>)>,
 }
 
 /// How often [`decide_start`] asks the execution layer before giving up.
@@ -208,6 +211,7 @@ pub async fn decide_start<E: ExecutionLayer>(
     let mut anchor_read_error = None;
     let mut seed = None;
     let mut bundle_pivot = None;
+    let mut anchor_commit = None;
     if let Some(dir) = datadir {
         let anchor = match read_anchor(dir) {
             Ok(anchor) => anchor,
@@ -224,6 +228,7 @@ pub async fn decide_start<E: ExecutionLayer>(
         let outcome = seed_from_anchor(engine, anchor.as_deref(), journal_present, snapshot_head);
         if matches!(outcome, AnchorSeed::Seeded { .. } | AnchorSeed::LockedNotEntered { .. }) {
             bundle_pivot = snapshot_head;
+            anchor_commit = anchor.as_deref().and_then(|payload| crate::cp1_anchor::anchor_commit(engine, payload));
         }
         seed = Some(outcome);
     }
@@ -235,6 +240,7 @@ pub async fn decide_start<E: ExecutionLayer>(
         anchor_present,
         anchor_read_error,
         seed,
+        anchor_commit,
     })
 }
 

@@ -871,6 +871,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut service = H2Service::new(transport, engine, driver, output_rx, validator_count);
+        if let Some((qc, headers)) = start.anchor_commit.clone() {
+            service = service.with_start_anchor(qc, headers);
+        }
         // The chain's vote rules (profile 1: `VoteRules::PROFILE1`, from the
         // genesis's `n42Profile`; today's otherwise).
         let vote_rules = hotstuff_config
@@ -913,6 +916,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // stays halted until the operator moves the file away.
             let path = n42_h2_node::safety_halt::evidence_path(std::path::Path::new(dir));
             service = service.with_safety_halt_file(path.clone());
+            // The committed-head marker (Profile 1's committed-head vote
+            // rule): read at start, written at every commit.
+            service = service.with_committed_head_file(n42_h2_consensus::committed_head_marker::marker_path(std::path::Path::new(dir)));
             if service.safety_halt().is_some() {
                 println!("SAFETY HALT  : {} present; this node will not vote, propose or import (move it away to resume)", path.display());
             }

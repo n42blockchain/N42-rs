@@ -12,7 +12,7 @@
 //! correctness test (`scripts/dropbody-pump/`); never point it at a live chain.
 //!
 //! ```text
-//! cargo run --release -p n42-h2-net --example pump_flood -- \
+//! cargo run --release -p n42-h2-net --features test-tools --example pump_flood -- \
 //!     --chain-id 1144 --genesis 0x<hash> --validators 4 \
 //!     --peer /ip4/127.0.0.1/tcp/<port>/p2p/<id> --rpc 127.0.0.1:<el http port> \
 //!     --rate 5000 --duration 60 --kinds timeout,vote

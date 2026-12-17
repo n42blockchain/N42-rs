@@ -50,6 +50,13 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 name = "h2_observer"
 path = "examples/h2_observer.rs"
 
+# TEST ONLY: a consensus-message flooder for the flood devnet; built only
+# with `--features test-tools`.
 [[example]]
 name = "pump_flood"
 path = "examples/pump_flood.rs"
+required-features = ["test-tools"]
+
+[features]
+# Test tooling that must not ship with the crate's ordinary examples.
+test-tools = []

@@ -373,3 +373,20 @@ the on-disk record of the carried block was canonical, so that post-restart refu
 reconstruction path of the bench configuration. Never seen in any rehearsal. The fix belongs to the perf queue.
 Next (perf queue): name the field with the traced build (test/carried-fields-race, N42_FIELDS_TRACE), including whether the member
 recovers alone or needs a restart and whether a restart clears executed_fields; then the fix on main.
+
+## Committed-head vote rule follow-ups (rs; recorded 2026-12-17, review of fix/committed-head-vote-rule)
+
+Non-blocking; the rule itself is on that branch (`/data/n42-build/audit-notes/n42-rs-committed-head-vote-rule-review-opus-2026-12-17.md`).
+- Sync-placed commits do not advance committed-head.bin (two-writer rule, L2): after a long catch-up and a restart
+  before the first live commit, C falls back to the older marker on the same chain until the pull re-places it.
+- M2: the link fill stops VOTE_WALK_BOUND (1280) below a pending commit; with `N42_SYNC_ANCHOR=observe|off` a
+  commit more than 1280 above a placed C with the links between not held is never placed in that process. Fill
+  down to C's height (bound MAX_LINKS).
+- Start passes the checkpoint's `last_committed_qc` to `sync_safety` unverified (`learn_restored_commit`,
+  service.rs ~8225): a corrupt checkpoint QC could halt through sync_safety. Verify it at load.
+- `safety_halt::persist` ignores a failed directory fsync (safety_halt.rs:215), and an unwritable halt file leaves
+  a memory-only halt that a restart forgets.
+- The leader retry on a waiting reservation (service.rs ~5724) keys only on the rule's verdict and ignores other
+  refusal reasons (`may_propose_in`), so it re-runs the preamble each step instead of noting the refusal.
+- `fill_committed_head_links` takes a header from `block_headers` first; when that one fails the hash check the
+  execution layer is never asked and the backoff repeats.

@@ -48,3 +48,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 [[example]]
 name = "h2_observer"
 path = "examples/h2_observer.rs"
+
+[[example]]
+name = "pump_flood"
+path = "examples/pump_flood.rs"

@@ -183,6 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut jwt_path: Option<String> = None;
     let mut peers: Vec<String> = Vec::new();
     let mut allow_peers: Vec<String> = Vec::new();
+    let mut p2p_allowlist = false;
     let mut listen: Vec<String> = Vec::new();
     let mut fault_tolerance: Option<u32> = None;
     let mut propose = false;
@@ -228,6 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--jwt" => jwt_path = Some(args.next().ok_or("--jwt needs a path")?),
             "--peer" => peers.push(args.next().ok_or("--peer needs a multiaddr")?),
             "--allow-peer" => allow_peers.push(args.next().ok_or("--allow-peer needs a peer id")?),
+            "--p2p.allowlist" => p2p_allowlist = true,
             "--body-port-offset" => body_port_offset = args.next().ok_or("--body-port-offset needs a number")?.parse()?,
             "--listen" => listen.push(args.next().ok_or("--listen needs a multiaddr")?),
             "--fault-tolerance" => {
@@ -276,7 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--test-equivocate" => test_equivocate_flag = true,
             "--observer" => observer = true,
             "--help" | "-h" => {
-                eprintln!("{USAGE}");
+                eprintln!("{USAGE}\n{}", n42_h2_node::p1_args::ALLOWLIST_REFUSES);
                 return Ok(());
             }
             other => return Err(format!("unknown argument {other}\n\n{USAGE}").into()),
@@ -491,21 +493,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gossip.mobile_packets = mobile_packet_gate.clone();
         config = config.with_profile1(gossip);
         println!("gossip       : validated before forwarding (profile 1, AM36)");
-        // Flood fix phase 1: a Profile-1 validator connects only with the
-        // --peer members' ids and the operator's own relays and followers
-        // (--allow-peer). An observer is not a validator: it is a follower,
-        // where outsiders attach, and keeps an open door.
-        if !observer {
-            let extra = allow_peers
-                .iter()
-                .map(|id| id.parse::<n42_h2_net::PeerId>().map_err(|e| format!("--allow-peer {id}: {e}")))
-                .collect::<Result<Vec<_>, _>>()?;
-            println!("allowlist    : --peer ids + {} --allow-peer id(s), enforced at the connection", extra.len());
-            config = config.with_connection_allowlist(n42_h2_net::AllowlistConfig::new(extra));
-        }
     }
-    if !allow_peers.is_empty() && (observer || !header_rules.is_profile1()) {
-        eprintln!("h2_validator: WARN: --allow-peer applies to a profile-1 validator only; ignored");
+    // Flood fix phase 1: the connection allowlist is an explicit operator
+    // opt-in (--p2p.allowlist); without it nothing changes, on profile 1 too.
+    if let Some(allowlist) = n42_h2_node::p1_args::connection_allowlist(observer, p2p_allowlist, &allow_peers)? {
+        println!(
+            "allowlist    : --peer ids + {} --allow-peer id(s), enforced at the connection",
+            allowlist.extra.len()
+        );
+        config = config.with_connection_allowlist(allowlist);
     }
     config.idle_connection_timeout = Duration::from_secs(600);
     for addr in &peers {
@@ -1399,9 +1395,11 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --listen <multiaddr>      address to listen on (repeatable)
   --propose                 build blocks when leader (default: vote only)
   --observer                follow and verify only; --bls-key must not be in the set
-  --allow-peer <peer id>    profile-1 validator: also accept this peer id (own relay or
-                            follower) beside the --peer members; repeatable. Any other
-                            peer is refused at the connection.
+  --p2p.allowlist           connection allowlist (flood fix phase 1), off by default: hold
+                            connections only with the --peer members' ids and --allow-peer
+                            ids. Not on an observer; what it refuses is listed below
+  --allow-peer <peer id>    with --p2p.allowlist: also accept this peer id (own relay or
+                            follower); repeatable
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)
   --rpc.http <addr>         serve the validator's JSON-RPC (n42_equivocations) at http://<addr>/
   --mobileverify.http <addr>

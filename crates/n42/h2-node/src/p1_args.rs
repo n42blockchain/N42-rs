@@ -107,6 +107,60 @@ pub fn require_chain(args: &[String]) -> Result<(), String> {
         .to_owned())
 }
 
+/// What `--p2p.allowlist` refuses when an operator turns it on (flood fix
+/// phase 1), for the usage text and the runbook step that records it.
+pub const ALLOWLIST_REFUSES: &str = "\
+  with --p2p.allowlist on, every peer outside --peer / --allow-peer is refused at the
+  connection, among them: a gov5 follower; observers and relays not listed; sync or
+  snapshot-bundle sources that dial in; any peer without a fixed identity (a node key
+  that changes on restart). List each with --allow-peer <id> before turning it on;
+  turning it on is a recorded runbook step.";
+
+/// The connection allowlist `h2_validator` runs with (flood fix phase 1,
+/// cross-client ruling 2026-12-16), an explicit operator opt-in:
+/// `--p2p.allowlist` (`enabled`) turns it on, and the allowed ids are then
+/// the `--peer` members' plus `--allow-peer` ones. Without the flag nothing
+/// changes, on profile 1 too: no refusal, no ERROR line. Refused on an
+/// observer (a follower is where outsiders attach), and `--allow-peer`
+/// without the flag is refused rather than silently ignored.
+pub fn connection_allowlist(
+    observer: bool,
+    enabled: bool,
+    allow_peers: &[String],
+) -> Result<Option<n42_h2_net::AllowlistConfig>, String> {
+    if !enabled {
+        if allow_peers.is_empty() {
+            return Ok(None);
+        }
+        return Err("--allow-peer needs --p2p.allowlist".to_owned());
+    }
+    if observer {
+        return Err("--p2p.allowlist is for a validator; an observer is where outsiders attach".to_owned());
+    }
+    let extra = allow_peers
+        .iter()
+        .map(|id| id.parse::<n42_h2_net::PeerId>().map_err(|e| format!("--allow-peer {id}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(n42_h2_net::AllowlistConfig::new(extra)))
+}
+
+#[cfg(test)]
+mod allowlist_tests {
+    use super::connection_allowlist;
+
+    #[test]
+    fn the_allowlist_is_off_unless_the_operator_turns_it_on() {
+        // A frozen launcher: --peer entries, no flag. Nothing changes.
+        assert!(connection_allowlist(false, false, &[]).expect("ok").is_none());
+        assert!(connection_allowlist(false, false, &["x".to_owned()]).is_err(), "--allow-peer alone is refused");
+        let relay = n42_h2_net::PeerId::random().to_string();
+        let on = connection_allowlist(false, true, std::slice::from_ref(&relay)).expect("ok").expect("on");
+        assert_eq!(on.extra.len(), 1);
+        assert!(connection_allowlist(false, true, &["not-a-peer-id".to_owned()]).is_err());
+        assert!(connection_allowlist(true, true, &[]).is_err(), "not on an observer");
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

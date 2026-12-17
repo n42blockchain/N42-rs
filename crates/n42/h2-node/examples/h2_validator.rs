@@ -715,6 +715,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // rotation rules, which enter() reads). With E < S the node keeps
         // signing by its vote record and answers no view request until an
         // entry reaches S; a fresh store restores nothing.
+        // The checkpoint's last committed QC, checked in full once the
+        // signing profile and the validator set are configured: one that
+        // does not verify is treated as absent everywhere (no start head, no
+        // committed height, never sent to a peer), never a halt.
+        if let Some(store) = &store
+            && let Err(err) = engine.check_restored_commit()
+        {
+            let file = store.checkpoint_path();
+            let qc = engine.last_committed_qc();
+            tracing::error!(target: "n42.h2.node", file = %file.display(), view = qc.view, block = %qc.block_hash, %err,
+                "the checkpoint's last committed QC does not verify: treated as absent; the node learns its committed height from verified sources");
+            eprintln!("checkpoint   : last committed QC in {} does not verify ({err}); treated as absent", file.display());
+            recovered_head = None;
+        }
         if let Some(store) = &store {
             engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains()?);
             println!(

@@ -1110,6 +1110,12 @@ fn restore_commit(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, bloc
     let wire = header_qc(&rig.svc, keys, &signers, view, block_hash, block_hash);
     let decoded = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
     let qc = wire_bridge::qc_to_engine(&decoded, keys.len(), "test").expect("an engine QC");
+    restore_commit_qc(rig, keys, set, qc);
+}
+
+/// [`restore_commit`] with the restored commit QC given as it is.
+fn restore_commit_qc(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, qc: n42_h2_primitives::consensus::QuorumCertificate) {
+    let view = qc.view;
     let (tx, rx) = mpsc::channel::<EngineOutput>(256);
     let mut engine = ConsensusEngine::with_recovered_state(
         0,
@@ -1127,6 +1133,48 @@ fn restore_commit(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, bloc
     engine.enable_h2_v4_signing(ID);
     rig.svc.engine = engine;
     rig.svc.outputs = rx;
+}
+
+/// Committed-head follow-up 1 (coordinator ruling): a restored commit QC
+/// that fails its load check is absent from everything a peer sees. The
+/// node starts as on a fresh consensus state: no committed height (status
+/// advertises 0), ranges served up to genesis only, no unproven range, no
+/// commit QC to serve, and headers it seals embed no QC.
+#[tokio::test]
+async fn a_restored_commit_qc_that_fails_its_check_is_never_advertised_or_served() {
+    let (keys, set) = keys(1);
+    let mut b = node_in(&keys, &set, 0, None).await;
+    let held = hold_chain(&b, 4).await;
+    let wire = header_qc(&b.svc, &keys, &[0], 5, held[1].0, held[1].0);
+    let decoded = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
+    let mut corrupt = wire_bridge::qc_to_engine(&decoded, 1, "test").expect("an engine QC");
+    corrupt.view = 6; // the signature no longer matches
+    restore_commit_qc(&mut b, &keys, &set, corrupt.clone());
+    // As a launcher that sealed headers before the first step would have.
+    b.svc.refresh_header_qc();
+    assert!(!b.svc.header_qc.lock().expect("held").current.is_empty(), "embedded before the check");
+    let mut ignored = Vec::new();
+    within(b.svc.drain_outputs(&mut ignored)).await.expect("drains");
+    b.svc.check_restored_commit();
+    within(b.svc.consider_catch_up(&mut ignored)).await;
+    assert_eq!(b.svc.committed_height, None, "no committed height from it");
+    assert_eq!(b.svc.restored_committed, None);
+    assert_eq!(b.svc.serve_ceiling(), ServeCeiling::Height(0), "ranges stop at genesis");
+    assert_eq!(b.svc.unproven_from, None);
+    assert_eq!(b.svc.engine.trusted_last_committed_qc(), None, "no commit QC to serve");
+    assert!(b.svc.header_qc.lock().expect("held").current.is_empty(), "sealed headers carry no QC");
+    // A learn from a served range of its block changes nothing either.
+    b.svc.learn_restored_commit((corrupt.block_hash, 2));
+    assert_eq!((b.svc.committed_height, b.svc.restored_committed), (None, None));
+
+    let target = peer_of(&b);
+    let mut c = node(1, 0, Some(b.addr.clone())).await;
+    let mut c_events = Vec::new();
+    pump(&mut c, &mut b, (false, false), &mut c_events, |c, _, _| {
+        c.svc.pending_status.iter().any(|(peer, _)| *peer == target)
+    })
+    .await;
+    assert!(c.svc.pending_status.contains(&(target, 0)), "status advertises no committed height: {:?}", c.svc.pending_status);
 }
 
 /// Blocks 1..=`count` in `rig`'s execution layer.

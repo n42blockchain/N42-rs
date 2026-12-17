@@ -359,6 +359,11 @@ impl ConsensusStore {
         FileVoteLog::open(self.dir.join(VOTE_LOG_FILE))
     }
 
+    /// The checkpoint file (`consensus-checkpoint.json`), for log lines.
+    pub fn checkpoint_path(&self) -> PathBuf {
+        self.dir.join(CHECKPOINT_FILE)
+    }
+
     /// Reads the recovery state, if this node has run here before.
     ///
     /// Returns `None` for a fresh directory (no checkpoint and an empty vote

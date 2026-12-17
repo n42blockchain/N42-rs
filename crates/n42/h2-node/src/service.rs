@@ -2916,14 +2916,14 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// nil)`. A certificate that does not encode keeps the previous bytes.
     #[allow(clippy::needless_pass_by_ref_mut)] // hot-path method; the receiver is kept
     fn refresh_header_qc(&mut self) {
-        let qc = self.engine.last_committed_qc();
         let mut held = self.header_qc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if held.view == qc.view && qc.view != 0 {
-            return;
-        }
-        if qc.view == 0 {
+        // A restored QC that failed its check embeds nothing, as genesis.
+        let Some(qc) = self.engine.trusted_last_committed_qc() else {
             held.view = 0;
             held.current = Vec::new();
+            return;
+        };
+        if held.view == qc.view {
             return;
         }
         match wire_bridge::qc_to_wire(qc)
@@ -3312,8 +3312,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Profile 1: tells the transport the latest commit QC's view (AM36
     /// item 6). One relaxed atomic store; nothing without profile 1.
     fn raise_commit_view_hint(&self) {
-        if let Some(hint) = &self.commit_view_hint {
-            hint.raise(self.engine.last_committed_qc().view);
+        if let Some(hint) = &self.commit_view_hint
+            && let Some(qc) = self.engine.trusted_last_committed_qc()
+        {
+            hint.raise(qc.view);
         }
     }
 
@@ -4357,8 +4359,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     let el = self.driver.execution_layer_arc();
                     let back = self.served_txns.0.clone();
                     let ceiling = self.serve_ceiling();
-                    let last = self.engine.last_committed_qc();
-                    let last = (last.view > 0).then(|| wire_bridge::qc_to_wire(last).ok()).flatten();
+                    // A restored QC that failed its check is never served.
+                    let last = self.engine.trusted_last_committed_qc().and_then(|last| wire_bridge::qc_to_wire(last).ok());
                     tokio::spawn(async move {
                         let (head, restored) = resolve_serve_ceiling(&*el, ceiling).await;
                         let source = ElCommitQcSource { el: &*el, head, last };
@@ -8229,10 +8231,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// started on a snapshot has nothing to measure from) or when the layer
     /// is not ahead.
     async fn unproven_after_restart(&mut self) -> Option<u64> {
-        let qc = self.engine.last_committed_qc();
-        if qc.view == 0 {
-            return None;
-        }
+        self.check_restored_commit();
+        // A restored QC that failed its check is absent: a fresh state.
+        let qc = self.engine.trusted_last_committed_qc()?;
         let el = self.driver.execution_layer_arc();
         let committed = el.block_by_hash(qc.block_hash).await.ok().flatten()?.header.number;
         self.learn_restored_commit((qc.block_hash, committed));
@@ -8253,10 +8254,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some(height) = self.committed_height {
             return ServeCeiling::Height(height);
         }
-        let qc = self.engine.last_committed_qc();
-        if qc.view == 0 {
+        // Nothing committed, or only a restored QC that failed its check
+        // (absent): genesis only.
+        let Some(qc) = self.engine.trusted_last_committed_qc() else {
             return ServeCeiling::Height(0);
-        }
+        };
         if let Some((hash, number)) = self.restored_committed
             && hash == qc.block_hash
         {
@@ -8274,6 +8276,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// certified base a pull starts on and is checked against (§3.3).
     fn learn_restored_commit(&mut self, restored: (B256, u64)) {
         if self.restored_committed == Some(restored) {
+            return;
+        }
+        // A restored QC that failed its check is absent: its block is no
+        // committed height, advertised or served.
+        let current = self.engine.last_committed_qc().clone();
+        if current.block_hash == restored.0 && self.committed_qc_verdict(&current).is_err() {
             return;
         }
         self.restored_committed = Some(restored);
@@ -8304,10 +8312,17 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// `last_committed_qc` at load) once, in full: the commit domain against
     /// the epoch manager's set for its view, the BLS aggregate, the same
     /// check every other committed-head source gets. One that fails is
-    /// logged, never a halt (a corrupt checkpoint must not stop the node):
-    /// it is not a committed-head source, not recorded with sync safety, and
-    /// the engine no longer takes a QC equal to it as already verified. The
-    /// node starts from its other verified sources, or waits.
+    /// logged, never a halt (a corrupt checkpoint must not stop the node),
+    /// and treated as absent everywhere: not a committed-head source, not
+    /// recorded with sync safety, not advertised or served as a committed
+    /// height, not served as a commit QC, not embedded in a sealed header,
+    /// and the engine no longer takes a QC equal to it as already verified
+    /// or offers it as a held certificate. The node learns its committed
+    /// height from verified sources, or waits.
+    ///
+    /// A launcher that already ran the engine's check
+    /// (`ConsensusEngine::check_restored_commit`, which `h2_validator` logs
+    /// with the checkpoint file's path) is not logged twice.
     pub(crate) fn check_restored_commit(&mut self) {
         if self.restored_commit_check.is_some() {
             return;
@@ -8318,13 +8333,22 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.restored_commit_check = Some(None);
             return;
         }
-        let verdict = self.engine.verify_commit_qc_strict(&qc);
-        if let Err(err) = &verdict {
-            error!(target: "n42.h2.node", view = qc.view, block = %qc.block_hash, %err,
-                "the checkpoint's last committed QC does not verify: not a committed-head source and not recorded with sync safety; the node goes on with its other verified sources");
-            self.engine.distrust_restored_commit();
-        }
+        let verdict = if self.engine.restored_commit_distrusted() {
+            Err("the restored commit QC failed its load check".to_owned())
+        } else {
+            let verdict = self.engine.check_restored_commit();
+            if let Err(err) = &verdict {
+                error!(target: "n42.h2.node", view = qc.view, block = %qc.block_hash, %err,
+                    "the checkpoint's last committed QC does not verify: treated as absent (no committed-head source, no sync-safety record, no committed height advertised or served); the node goes on with its other verified sources");
+            }
+            verdict
+        };
+        let absent = verdict.is_err();
         self.restored_commit_check = Some(Some((qc, verdict)));
+        if absent {
+            // Headers sealed from here on carry no QC rather than this one.
+            self.refresh_header_qc();
+        }
     }
 
     /// Whether `qc`, the engine's last committed QC, may be relied on: the
@@ -8868,6 +8892,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// A block that does not import stops the replay: those above it
     /// descend from it.
     pub async fn restore_block_journal(&mut self) -> Result<usize, ServiceError> {
+        self.check_restored_commit();
         let Some(journal) = self.block_journal.as_ref() else { return Ok(0) };
         let entries = journal
             .entries()
@@ -8884,7 +8909,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         // left the committed sibling at its height looking like a fork the
         // node never imported, and the node stalled until a range pull
         // reorganised it (AM37, run am35-am37rs4 kill 2).
-        let committed_chain = journal_committed_chain(&entries, self.engine.last_committed_qc().block_hash);
+        // A restored commit QC that failed its check is absent: no journalled
+        // block is taken as committed by it.
+        let committed_block = self.engine.trusted_last_committed_qc().map_or(B256::ZERO, |qc| qc.block_hash);
+        let committed_chain = journal_committed_chain(&entries, committed_block);
         let mut imported = 0;
         let mut restored = Vec::new();
         for entry in entries {
@@ -8938,7 +8966,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The restored lock's and commit's blocks, matched against the layer
         // by hash: one the layer holds is imported for the engine's gates
         // (its durability is settled on demand by `make_durable`).
-        for hash in [self.engine.locked_qc().block_hash, self.engine.last_committed_qc().block_hash] {
+        for hash in [self.engine.locked_qc().block_hash, committed_block] {
             if hash != B256::ZERO
                 && !restored.contains(&hash)
                 && matches!(self.driver.execution_layer().block_by_hash(hash).await, Ok(Some(_)))

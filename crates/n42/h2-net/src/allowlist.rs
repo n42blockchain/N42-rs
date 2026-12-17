@@ -22,6 +22,15 @@
 //! and sets [`METRIC_ALLOWLIST_EMPTY`]. A configured fleet member not connected
 //! for longer than [`AllowlistConfig::stale_after`] logs an ERROR line, since a
 //! stale peer id is the expected operator mistake.
+//!
+//! The gate is an operator opt-in (`h2_validator --p2p.allowlist`); turning
+//! it on is a recorded runbook step. On n7 it refuses, among others: a gov5
+//! follower, observers and relays not in `--peer` / `--allow-peer`, sync or
+//! snapshot-bundle sources that dial in, and peers without a fixed identity
+//! (a node key that changes on restart). It covers the libp2p swarm only:
+//! the plain TCP block-body channel (`--direct-block-push`,
+//! `--body-port-offset`) and `--mobileverify.http` are outside it (both off
+//! on n7).
 
 use libp2p::PeerId;
 use std::collections::{HashMap, HashSet};

@@ -1397,7 +1397,11 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --observer                follow and verify only; --bls-key must not be in the set
   --p2p.allowlist           connection allowlist (flood fix phase 1), off by default: hold
                             connections only with the --peer members' ids and --allow-peer
-                            ids. Not on an observer; what it refuses is listed below
+                            ids. Not on an observer. Enabling it is a recorded runbook step;
+                            on n7 it refuses a gov5 follower, observers not in --peer,
+                            sync/bundle sources dialing in and non-fixed identities. The
+                            body channel and --mobileverify.http are outside it (both off
+                            on n7). Details below
   --allow-peer <peer id>    with --p2p.allowlist: also accept this peer id (own relay or
                             follower); repeatable
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)

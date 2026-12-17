@@ -5721,6 +5721,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         match self.engine.reserve_proposal() {
             Ok(true) => {}
             Ok(false) => {
+                // The committed-head rule waits (a link or a commit not
+                // here yet): not this view's last word, the next step asks
+                // again. Nothing was recorded or sealed.
+                if self.engine.committed_head() != n42_h2_consensus::CommittedHead::Unavailable
+                    && matches!(
+                        self.engine.committed_head_child_verdict(self.engine.locked_qc().block_hash),
+                        n42_h2_consensus::ChVerdict::Wait(_)
+                    )
+                {
+                    self.proposed_view = None;
+                    return Ok(());
+                }
                 self.note_proposal_refused(view, "no reservation");
                 return Ok(());
             }

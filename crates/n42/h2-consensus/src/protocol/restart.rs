@@ -58,8 +58,13 @@ impl ConsensusEngine {
         let view = self.round_state.current_view();
         let lock = self.round_state.locked_qc().clone();
         let committed = self.round_state.last_committed_qc().clone();
-        let above: Vec<(&'static str, &QuorumCertificate)> =
-            [("lock", &lock), ("last committed QC", &committed)].into_iter().filter(|(_, qc)| qc.view > view).collect();
+        // A restored commit QC that failed its load check is absent: it
+        // neither moves the view nor stops the start.
+        let committed_absent = self.restored_commit_distrusted();
+        let above: Vec<(&'static str, &QuorumCertificate)> = [("lock", &lock), ("last committed QC", &committed)]
+            .into_iter()
+            .filter(|(what, qc)| qc.view > view && !(committed_absent && *what == "last committed QC"))
+            .collect();
         if above.is_empty() {
             return Ok(None);
         }

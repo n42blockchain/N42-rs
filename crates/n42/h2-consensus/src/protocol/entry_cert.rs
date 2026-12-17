@@ -258,7 +258,8 @@ impl ConsensusEngine {
             self.entry.reported.clone(),
             self.high_tc.clone().map(EntryCertificate::Tc),
             Some(EntryCertificate::Qc(self.round_state.locked_qc().clone())),
-            Some(EntryCertificate::Qc(self.round_state.last_committed_qc().clone())),
+            // A restored commit QC that failed its check is absent.
+            self.trusted_last_committed_qc().cloned().map(EntryCertificate::Qc),
             self.prepare_qc.clone().map(EntryCertificate::Qc),
             self.previous_prepare_qc.clone().map(EntryCertificate::Qc),
             Some(genesis),

@@ -638,3 +638,66 @@ fn am48_f2_a_lower_decide_after_a_failed_higher_one_enters_by_its_own_qc() {
     assert_eq!(e.journalled_enter(), 8, "journalled by QC(7), not by C(9)");
     assert_eq!(log.last().map(|(v, k, _)| (v, k)), Some((8, "QC")));
 }
+
+/// An engine restored (as a restart does) at `view` with `committed` as its
+/// last committed QC; the lock is genesis.
+fn restored_with_commit(view: u64, committed: QuorumCertificate) -> (ConsensusEngine, Keys, ValidatorSet, Arc<EntryLog>) {
+    let (probe, sks, vs, _rx, _) = engine(0);
+    let (tx, _rx) = mpsc::channel(4096);
+    let log = Arc::new(EntryLog::default());
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        sks[0].clone(),
+        EpochManager::new(vs.clone()),
+        60_000,
+        120_000,
+        tx,
+        view,
+        QuorumCertificate::genesis(),
+        committed,
+        0,
+        0,
+        0,
+        log.clone(),
+    );
+    e.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) });
+    e.set_vote_rules(VoteRules::PROFILE1);
+    drop(probe);
+    (e, sks, vs, log)
+}
+
+/// Whether `qc` is among the certificates `e` would offer a peer.
+fn holds(e: &ConsensusEngine, qc: &QuorumCertificate) -> bool {
+    e.held_certificates().iter().any(|cert| matches!(cert, EntryCertificate::Qc(held) if held == qc))
+}
+
+/// Committed-head follow-up 1: a restored commit QC that fails its load
+/// check is absent -- not offered as a held certificate (what view-cert and
+/// view-report replies choose from), not a trusted committed QC, not an
+/// anchor without the check -- and above the restart view it neither moves
+/// the view nor stops the start. A valid one is kept as before.
+#[test]
+fn a_restored_commit_qc_that_fails_its_check_is_absent() {
+    let (probe, sks, vs, _rx, _) = engine(0);
+    let block = B256::repeat_byte(6);
+    let mut corrupt = commit_qc(&probe, &sks, &vs, 6, block, B256::ZERO);
+    corrupt.view = 7; // the signature no longer matches
+    let (mut e, _, _, log) = restored_with_commit(3, corrupt.clone());
+    assert!(e.check_restored_commit().is_err());
+    assert!(e.restored_commit_distrusted());
+    assert_eq!(e.trusted_last_committed_qc(), None);
+    assert!(!holds(&e, &corrupt), "never offered to a peer");
+    let wire = crate::wire_bridge::qc_to_wire(&corrupt).expect("wire");
+    assert!(!matches!(e.verify_sync_anchor_qc(&wire), SyncQcVerdict::Anchor(_)));
+    assert_eq!(e.repair_restart_view().expect("not a refusal to start"), None, "absent: no repair from it");
+    assert_eq!(e.current_view(), 3);
+    assert!(!log.entered(8));
+
+    let valid = commit_qc(&probe, &sks, &vs, 6, block, B256::ZERO);
+    let (mut e, _, _, _) = restored_with_commit(3, valid.clone());
+    assert!(e.check_restored_commit().is_ok());
+    assert!(!e.restored_commit_distrusted());
+    assert_eq!(e.trusted_last_committed_qc(), Some(&valid));
+    assert!(holds(&e, &valid));
+    assert!(e.repair_restart_view().expect("repaired").is_some(), "a valid QC above the view still moves it");
+}

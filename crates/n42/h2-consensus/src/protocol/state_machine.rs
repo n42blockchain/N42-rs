@@ -2020,6 +2020,39 @@ impl ConsensusEngine {
         self.unverified_committed_qc = Some(self.round_state.last_committed_qc().clone());
     }
 
+    /// The load check of the restored `last_committed_qc` (a checkpoint's):
+    /// [`Self::verify_commit_qc_strict`]; one that fails is distrusted
+    /// ([`Self::distrust_restored_commit`]) and treated as absent from then
+    /// on. The genesis sentinel passes (it claims nothing). Call once after
+    /// the engine is restored and its signing profile and validator set
+    /// are configured, before anything else reads the committed QC.
+    pub fn check_restored_commit(&mut self) -> Result<(), String> {
+        let qc = self.round_state.last_committed_qc().clone();
+        if qc.view == 0 {
+            return Ok(());
+        }
+        let verdict = self.verify_commit_qc_strict(&qc);
+        if verdict.is_err() {
+            self.distrust_restored_commit();
+        }
+        verdict
+    }
+
+    /// Whether the restored `last_committed_qc` was found not to verify and
+    /// is still the engine's last committed QC.
+    pub fn restored_commit_distrusted(&self) -> bool {
+        self.unverified_committed_qc.as_ref() == Some(self.round_state.last_committed_qc())
+    }
+
+    /// The last committed QC when it is one to rely on: `None` for the
+    /// genesis sentinel and for a restored QC found not to verify
+    /// ([`Self::distrust_restored_commit`]), which is treated as absent --
+    /// never offered to a peer, never a committed height.
+    pub fn trusted_last_committed_qc(&self) -> Option<&QuorumCertificate> {
+        let qc = self.round_state.last_committed_qc();
+        (qc.view > 0 && self.unverified_committed_qc.as_ref() != Some(qc)).then_some(qc)
+    }
+
     /// Whether `qc` is this engine's last committed QC and that QC is
     /// trusted (not the restored one found not to verify).
     pub(super) fn is_trusted_committed_qc(&self, qc: &QuorumCertificate) -> bool {

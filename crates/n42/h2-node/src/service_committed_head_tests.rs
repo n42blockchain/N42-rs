@@ -466,3 +466,113 @@ async fn ch_a_long_wait_on_the_committed_head_is_reported_once_a_minute() {
     assert!(rig.svc.report_committed_head_wait(t0 + CH_WAIT_ALERT + second));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A profile-1 rig whose engine is restored from a checkpoint with `qc` as
+/// its `last_committed_qc` and lock, as a restart builds it.
+async fn restored_from_checkpoint(keys: &[BlsSecretKey], set: &ValidatorSet, qc: QuorumCertificate) -> Rig {
+    let mut rig = node_in(keys, set, 0, None).await;
+    let (tx, rx) = mpsc::channel::<EngineOutput>(256);
+    let view = qc.view;
+    let mut engine = ConsensusEngine::with_recovered_state(
+        0,
+        keys[0].clone(),
+        n42_h2_consensus::EpochManager::new(set.clone()),
+        1_000,
+        4_000,
+        tx,
+        view + 1,
+        qc.clone(),
+        qc,
+        0,
+        view,
+    );
+    engine.enable_h2_v4_signing(ID);
+    rig.svc.engine = engine;
+    rig.svc.outputs = rx;
+    rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+    rig
+}
+
+/// Follow-up 1 (review condition 1 residual): the checkpoint's
+/// `last_committed_qc` is checked in full at load. One that does not verify
+/// (a corrupt checkpoint) is no committed-head source, never reaches sync
+/// safety -- a contradicting anchor already recorded does not halt the
+/// node -- and the engine no longer takes a QC equal to it as an anchor
+/// without the check; the node starts from its other verified source.
+#[tokio::test]
+async fn ch_a_corrupt_checkpoint_commit_qc_is_not_used_and_never_halts() {
+    let (keys, set) = keys(4);
+    let dir = scratch("corrupt-checkpoint");
+    let marker = committed_head_marker::marker_path(&dir);
+    let halt = crate::safety_halt::evidence_path(&dir);
+    let blocks = super::net_tests::chain(2);
+    let probe = ruled_in(&keys, &set).await;
+    // A valid commit QC on block 2, made corrupt: its view changed, so its
+    // aggregate signature no longer verifies.
+    let mut corrupt = commit_qc(&probe, 2, blocks[1].0).1;
+    corrupt.view = 3;
+    let marker_qc = commit_qc(&probe, 1, blocks[0].0).0;
+    drop(probe);
+
+    let mut rig = restored_from_checkpoint(&keys, &set, corrupt.clone()).await;
+    for (_, header, _) in &blocks {
+        hold(&rig, header);
+    }
+    write_marker(&marker, blocks[0].0, marker_qc);
+    rig.svc = rig.svc.with_committed_head_file(marker).with_safety_halt_file(halt.clone());
+    // A verified anchor of another block at height 2, recorded before the
+    // restored commit's number is known.
+    let (other, _) = sibling(2, blocks[0].0);
+    let anchor = commit_qc(&rig, 5, other).1;
+    rig.svc.sync_safety.note_anchor(Some(2), other, &anchor).expect("recorded");
+
+    rig.svc.check_restored_commit();
+    assert!(rig.svc.committed_qc_verdict(&corrupt).is_err(), "the corrupt checkpoint QC fails its check");
+    rig.svc.start_committed_head().await;
+    assert_eq!(
+        rig.svc.committed_head(),
+        CommittedHead::Known { hash: blocks[0].0, height: 1 },
+        "C comes from the other verified source (the marker), not the checkpoint"
+    );
+    rig.svc.learn_restored_commit((corrupt.block_hash, 2));
+    assert!(rig.svc.sync_halt().is_none(), "not recorded with sync safety: no sync halt");
+    assert!(rig.svc.safety_halt().is_none(), "a corrupt checkpoint never halts the node");
+    assert!(crate::safety_halt::load(&halt).is_none(), "no evidence written");
+    let wire = wire_bridge::qc_to_wire(&corrupt).expect("wire");
+    assert!(
+        !matches!(rig.svc.engine.verify_sync_anchor_qc(&wire), n42_h2_consensus::SyncQcVerdict::Anchor(_)),
+        "the engine no longer takes a QC equal to it as an anchor unchecked"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Follow-up 1, the valid case: a checkpoint QC that verifies is a
+/// committed-head source and is recorded with sync safety, so a verified
+/// anchor that contradicts it is a proven conflict and halts.
+#[tokio::test]
+async fn ch_a_valid_checkpoint_commit_qc_is_a_source_and_reaches_sync_safety() {
+    let (keys, set) = keys(4);
+    let dir = scratch("valid-checkpoint");
+    let halt = crate::safety_halt::evidence_path(&dir);
+    let blocks = super::net_tests::chain(2);
+    let probe = ruled_in(&keys, &set).await;
+    let valid = commit_qc(&probe, 2, blocks[1].0).1;
+    drop(probe);
+
+    let mut rig = restored_from_checkpoint(&keys, &set, valid.clone()).await;
+    for (_, header, _) in &blocks {
+        hold(&rig, header);
+    }
+    rig.svc = rig.svc.with_safety_halt_file(halt.clone());
+    rig.svc.check_restored_commit();
+    assert!(rig.svc.committed_qc_verdict(&valid).is_ok());
+    rig.svc.start_committed_head().await;
+    assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: blocks[1].0, height: 2 }, "C from the checkpoint");
+    let wire = wire_bridge::qc_to_wire(&valid).expect("wire");
+    assert!(matches!(rig.svc.engine.verify_sync_anchor_qc(&wire), n42_h2_consensus::SyncQcVerdict::Anchor(_)));
+    // A verified anchor of another block at height 2 now contradicts it.
+    let (other, _) = sibling(2, blocks[0].0);
+    let anchor = commit_qc(&rig, 5, other).1;
+    assert!(rig.svc.sync_safety.note_anchor(Some(2), other, &anchor).is_err(), "the checkpoint commit was recorded");
+    let _ = std::fs::remove_dir_all(&dir);
+}

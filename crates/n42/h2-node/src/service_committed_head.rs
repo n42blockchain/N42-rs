@@ -318,7 +318,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         let checkpoint = self.engine.last_committed_qc().clone();
         if checkpoint.view > 0 {
-            match self.engine.verify_commit_qc_strict(&checkpoint) {
+            // Checked once at load (`check_restored_commit`); a checkpoint
+            // QC that failed is no source and never reaches sync safety.
+            self.check_restored_commit();
+            let verdict = match &self.restored_commit_check {
+                Some(Some((checked, verdict))) if *checked == checkpoint => verdict.clone(),
+                _ => self.engine.verify_commit_qc_strict(&checkpoint),
+            };
+            match verdict {
                 Ok(()) => sources.push(("checkpoint", checkpoint)),
                 Err(err) => error!(target: "n42.h2.node", view = checkpoint.view, %err,
                     "the checkpoint's last committed QC does not verify; not a committed-head source"),

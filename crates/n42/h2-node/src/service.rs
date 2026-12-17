@@ -412,6 +412,12 @@ pub struct H2Service<E> {
     /// what is known committed before the first live commit. Read for range
     /// serving ([`Self::serve_ceiling`]) and the status height.
     restored_committed: Option<(B256, u64)>,
+    /// The restored `last_committed_qc` and the outcome of its full
+    /// commit-domain check at load ([`Self::check_restored_commit`]). One
+    /// that failed is neither a committed-head source nor recorded with
+    /// sync safety; the engine stops trusting it as already verified.
+    /// `Some(None)`: checked, nothing was restored (genesis).
+    restored_commit_check: Option<Option<(QuorumCertificate, Result<(), String>)>>,
     /// Whether to start a build before this node is leader. Off by default:
     /// it is a change to when the execution layer is asked for a payload, and
     /// the first measurement of it was a fourfold regression rather than the
@@ -2298,6 +2304,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             prepare_on: None,
             committed_height: None,
             restored_committed: None,
+            restored_commit_check: None,
             prepare_ahead: false,
             defer_reason: None,
             header_profile: HeaderProfile::Ethereum,
@@ -3279,6 +3286,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// run can loop on this and ignore the result.
     pub async fn step(&mut self) -> Result<Vec<ServiceEvent>, ServiceError> {
         let mut events = Vec::new();
+        self.check_restored_commit();
         if !self.committed_head_started {
             self.start_committed_head().await;
         }
@@ -8231,13 +8239,60 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.committed_height = Some(restored.1);
         }
         let qc = self.engine.last_committed_qc().clone();
-        if qc.block_hash == restored.0
-            && let Err(halt) = self.sync_safety.note_committed(Some(restored.1), &qc)
-        {
+        if qc.block_hash != restored.0 {
+            return;
+        }
+        // Only a verified commit is recorded: a corrupt checkpoint QC must
+        // not halt the node through sync safety.
+        if let Err(err) = self.committed_qc_verdict(&qc) {
+            warn!(target: "n42.h2.node", view = qc.view, block = %qc.block_hash, %err,
+                "the restored commit's QC does not verify; not recorded with sync safety");
+            return;
+        }
+        if let Err(halt) = self.sync_safety.note_committed(Some(restored.1), &qc) {
             // Only an anchor recorded before the restored commit's number
             // was known can contradict it; there is no pull to end yet.
             let mut events = Vec::new();
             self.halt_sync(halt, &mut events);
+        }
+    }
+
+    /// Checks the commit restored from the checkpoint (the engine's
+    /// `last_committed_qc` at load) once, in full: the commit domain against
+    /// the epoch manager's set for its view, the BLS aggregate, the same
+    /// check every other committed-head source gets. One that fails is
+    /// logged, never a halt (a corrupt checkpoint must not stop the node):
+    /// it is not a committed-head source, not recorded with sync safety, and
+    /// the engine no longer takes a QC equal to it as already verified. The
+    /// node starts from its other verified sources, or waits.
+    pub(crate) fn check_restored_commit(&mut self) {
+        if self.restored_commit_check.is_some() {
+            return;
+        }
+        let qc = self.engine.last_committed_qc().clone();
+        if qc.view == 0 {
+            // Nothing restored: every later committed QC is a live one.
+            self.restored_commit_check = Some(None);
+            return;
+        }
+        let verdict = self.engine.verify_commit_qc_strict(&qc);
+        if let Err(err) = &verdict {
+            error!(target: "n42.h2.node", view = qc.view, block = %qc.block_hash, %err,
+                "the checkpoint's last committed QC does not verify: not a committed-head source and not recorded with sync safety; the node goes on with its other verified sources");
+            self.engine.distrust_restored_commit();
+        }
+        self.restored_commit_check = Some(Some((qc, verdict)));
+    }
+
+    /// Whether `qc`, the engine's last committed QC, may be relied on: the
+    /// restored one by its check at load, a later one because the engine
+    /// sets it only from a commit it verified.
+    pub(crate) fn committed_qc_verdict(&mut self, qc: &QuorumCertificate) -> Result<(), String> {
+        self.check_restored_commit();
+        match &self.restored_commit_check {
+            Some(Some((checked, verdict))) if checked == qc => verdict.clone(),
+            _ if qc.view == 0 => Err("the genesis QC commits nothing".to_owned()),
+            _ => Ok(()),
         }
     }
 

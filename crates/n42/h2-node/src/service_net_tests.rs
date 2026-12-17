@@ -1103,10 +1103,13 @@ async fn a_pull_asks_on_after_a_prefix_and_ends_without_blame_where_the_peer_sto
 
 /// Replaces `rig`'s engine with one restored from a persisted commit of
 /// `block_hash` at `view`, as a restart does: nothing committed live yet.
+/// The commit QC is signed by every key (a checkpoint's QC is checked in
+/// full at load; one that does not verify is never relied on).
 fn restore_commit(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, block_hash: B256, view: u64) {
-    let mut qc = n42_h2_primitives::consensus::QuorumCertificate::genesis();
-    qc.view = view;
-    qc.block_hash = block_hash;
+    let signers: Vec<usize> = (0..keys.len()).collect();
+    let wire = header_qc(&rig.svc, keys, &signers, view, block_hash, block_hash);
+    let decoded = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
+    let qc = wire_bridge::qc_to_engine(&decoded, keys.len(), "test").expect("an engine QC");
     let (tx, rx) = mpsc::channel::<EngineOutput>(256);
     let mut engine = ConsensusEngine::with_recovered_state(
         0,

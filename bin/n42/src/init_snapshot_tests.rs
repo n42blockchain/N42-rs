@@ -1713,3 +1713,57 @@ fn a_bundle_init_writes_the_committed_head_marker_from_the_verified_anchor() {
     assert_eq!((marker.hash, marker.height, marker.qc), (named, height, qc));
     assert!(consensus.join(CONSENSUS_ANCHOR_FILE).exists());
 }
+
+/// Review (b): `init --bundle --consensus-datadir` refuses to overwrite a
+/// committed-head marker that is neither the anchor's block nor one of its
+/// ancestors in the anchor's headers (higher, or another chain), before
+/// writing anything; an ancestor's marker is replaced by the anchor's.
+#[test]
+fn a_bundle_init_refuses_to_overwrite_a_marker_that_is_not_an_ancestor_of_its_anchor() {
+    use n42_h2_consensus::committed_head_marker::{self, Marker};
+    let vector = gov5_bundle_vector();
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    fs::write(&genesis, serde_json::to_vec(&vector["genesis"]).unwrap()).unwrap();
+    let gov5 = scratch.path("gov5-bundle");
+    fs::create_dir_all(&gov5).unwrap();
+    for (name, bytes) in vector["bundle_files_hex"].as_object().unwrap() {
+        fs::write(gov5.join(name), vector_bytes(bytes)).unwrap();
+    }
+    let (qc, descending) = bundle::decode_commit_qc_payload(&fs::read(gov5.join(bundle::COMMIT_QC)).unwrap()).unwrap();
+    let named = n42_h2_wire::h2_wire::decode_h2_qc(&qc).unwrap().block_hash;
+    let top = descending.iter().find(|h| h.hash_slow() == named).map(|h| h.number).expect("anchor height");
+    let parent = descending.iter().find(|h| h.number + 1 == top).expect("the anchor's parent");
+    let run = |name: &str, existing: Marker| {
+        let consensus = scratch.path(&format!("consensus-{name}"));
+        let path = committed_head_marker::marker_path(&consensus);
+        fs::create_dir_all(&consensus).unwrap();
+        committed_head_marker::write(&path, &existing).unwrap();
+        let args = InitArgs::parse_from([
+            "init".to_owned(),
+            "--chain".to_owned(),
+            genesis.display().to_string(),
+            "--datadir".to_owned(),
+            scratch.path(&format!("datadir-{name}")).display().to_string(),
+            "--db.max-size".to_owned(),
+            TEST_DB_MAX_SIZE.to_owned(),
+            "--bundle".to_owned(),
+            gov5.display().to_string(),
+            "--consensus-datadir".to_owned(),
+            consensus.display().to_string(),
+        ]);
+        let result = init(args, reth_tasks::Runtime::test());
+        (result, committed_head_marker::read(&path).unwrap().unwrap(), consensus)
+    };
+    for (name, hash, height) in [("higher", B256::repeat_byte(0x77), Some(top + 5)), ("other-chain", B256::repeat_byte(0x78), Some(top - 1))] {
+        let existing = Marker { hash, height, qc: vec![1, 2, 3] };
+        let (result, kept, consensus) = run(name, existing.clone());
+        let err = result.expect_err("refused").to_string();
+        assert!(err.contains("refusing to overwrite"), "{name}: {err}");
+        assert_eq!(kept, existing, "{name}: the marker is untouched");
+        assert!(!consensus.join(CONSENSUS_ANCHOR_FILE).exists(), "{name}: nothing written");
+    }
+    let (result, written, _) = run("ancestor", Marker { hash: parent.hash_slow(), height: Some(parent.number), qc: vec![1] });
+    result.expect("an ancestor's marker is replaced");
+    assert_eq!((written.hash, written.height, written.qc), (named, Some(top), qc));
+}

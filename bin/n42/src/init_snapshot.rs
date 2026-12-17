@@ -281,6 +281,9 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let (anchor, ancestors) = match &args.bundle {
         Some(dir) => {
             let (anchor, ancestors, commit_qc, counts) = bundle_anchor(&chain, dir, &header)?;
+            if let Some(consensus) = &args.consensus_datadir {
+                check_existing_committed_head_marker(&commit_qc, consensus)?;
+            }
             checked_commit_qc = Some(commit_qc);
             manifest_counts = Some(counts);
             (Some(anchor), ancestors)
@@ -464,6 +467,38 @@ fn write_consensus_anchor(bytes: &[u8], consensus: &std::path::Path) -> eyre::Re
     fs::rename(&tmp, &path).wrap_err("anchor QC file")?;
     fs::File::open(consensus).and_then(|dir| dir.sync_all()).wrap_err("consensus datadir fsync")?;
     println!("consensus anchor: {} ({} bytes)", path.display(), bytes.len());
+    Ok(())
+}
+
+/// Refuses, before anything is written, a consensus datadir whose
+/// committed-head marker names a block that is neither the bundle anchor's
+/// block nor one of its ancestors in the anchor's headers: a marker higher
+/// than the anchor, or on another chain, or unreadable. Overwriting it would
+/// move this validator's committed head back or sideways; the operator
+/// removes it deliberately if the bundle is meant to replace it.
+fn check_existing_committed_head_marker(bytes: &[u8], consensus: &std::path::Path) -> eyre::Result<()> {
+    let path = n42_h2_consensus::committed_head_marker::marker_path(consensus);
+    let existing = match n42_h2_consensus::committed_head_marker::read(&path) {
+        Ok(None) => return Ok(()),
+        Ok(Some(marker)) => marker,
+        Err(err) => bail!(
+            "{}: an existing committed-head marker is unreadable ({err}); refusing to overwrite it (remove it only if this bundle is meant to replace the validator's committed head)",
+            path.display()
+        ),
+    };
+    let (qc, descending) = bundle::decode_commit_qc_payload(bytes)?;
+    let anchor = n42_h2_wire::h2_wire::decode_h2_qc(&qc).map_err(|e| eyre::eyre!("CommitQC: {e}"))?.block_hash;
+    let anchor_height = descending.iter().find(|h| h.hash_slow() == anchor).map(|h| h.number);
+    let ancestor = existing.hash == anchor
+        || descending.iter().any(|h| h.hash_slow() == existing.hash && anchor_height.is_some_and(|top| h.number <= top));
+    if !ancestor {
+        bail!(
+            "{}: the validator's committed head is block {} (height {:?}), which is not the bundle anchor {anchor} (height {anchor_height:?}) or one of its ancestors in the anchor's headers -- higher than the anchor or on another chain; refusing to overwrite it (remove it only if this bundle is meant to replace the validator's committed head)",
+            path.display(),
+            existing.hash,
+            existing.height
+        );
+    }
     Ok(())
 }
 

@@ -40,8 +40,8 @@ pub use block_gossip::{
     encode_block_gossip, encode_block_rlp, encode_block_rlp_parts, encode_block_rlp_raw, gov5_block_topic, gov5_header_view, BlockGossipError,
     GossipBlock, HeaderProfile, RawGossipBlock,
 };
-/// The peer identity type, so consumers need not depend on libp2p.
 pub use allowlist::{AllowlistConfig, AllowlistStats};
+/// The peer identity type, so consumers need not depend on libp2p.
 pub use libp2p::PeerId;
 pub use rpc::{
     BlockChunk, BlockReply, BlockTxnsReply, BlockTxnsRequest, RangeReply, RangeRequest,

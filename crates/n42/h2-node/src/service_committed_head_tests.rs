@@ -576,3 +576,39 @@ async fn ch_a_valid_checkpoint_commit_qc_is_a_source_and_reaches_sync_safety() {
     assert!(rig.svc.sync_safety.note_anchor(Some(2), other, &anchor).is_err(), "the checkpoint commit was recorded");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Upgrade in place: a healthy checkpoint written by the store (the format
+/// is unchanged since the pin c603986c0: same `ConsensusCheckpoint` JSON,
+/// same `QuorumCertificate` serde) holds a commit QC that passes the load
+/// check after a reload, so it is a committed-head source and not absent.
+#[tokio::test]
+async fn a_healthy_checkpoint_written_by_the_store_verifies_at_load() {
+    let (keys, set) = keys(4);
+    let dir = scratch("healthy-checkpoint");
+    let blocks = super::net_tests::chain(2);
+    let probe = ruled_in(&keys, &set).await;
+    let valid = commit_qc(&probe, 2, blocks[1].0).1;
+    drop(probe);
+    let writer = restored_from_checkpoint(&keys, &set, valid.clone()).await;
+    {
+        let store = crate::persistence::ConsensusStore::open(&dir).expect("store");
+        let _log = store.vote_log().expect("vote log");
+        let mut checkpoint = crate::persistence::checkpoint_from(&writer.svc.engine);
+        // The vote counters are the vote log's business (empty here).
+        checkpoint.last_voted_view = 0;
+        checkpoint.last_commit_voted_view = 0;
+        store.save(&checkpoint).expect("saved");
+    }
+    let store = crate::persistence::ConsensusStore::open(&dir).expect("store");
+    let loaded = store.load().expect("readable").expect("a checkpoint");
+    assert_eq!(loaded.last_committed_qc, valid, "the QC round-trips byte for byte");
+    let mut rig = restored_from_checkpoint(&keys, &set, loaded.last_committed_qc.clone()).await;
+    assert!(rig.svc.engine.check_restored_commit().is_ok(), "verifies at load");
+    assert_eq!(rig.svc.engine.trusted_last_committed_qc(), Some(&valid));
+    for (_, header, _) in &blocks {
+        hold(&rig, header);
+    }
+    rig.svc.start_committed_head().await;
+    assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: blocks[1].0, height: 2 }, "a committed-head source");
+    let _ = std::fs::remove_dir_all(&dir);
+}

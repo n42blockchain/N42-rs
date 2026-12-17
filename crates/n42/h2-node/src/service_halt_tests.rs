@@ -227,6 +227,63 @@ async fn the_halt_survives_a_restart_and_only_moving_the_evidence_away_resumes()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Follow-up 2: a halt this node cannot persist (the evidence write or a
+/// sync of it fails, the directory's included) halts it in memory at once
+/// and ends the process with a fatal fault: a restart must never find a
+/// node that forgot its halt still signing.
+#[tokio::test]
+async fn a_safety_halt_that_cannot_be_persisted_stops_the_node_fatally() {
+    fn failing_persist(_: &std::path::Path, _: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected: directory fsync failed"))
+    }
+    let (mut rig, _) = committed_rig().await;
+    let dir = scratch("unpersisted");
+    let path = crate::safety_halt::evidence_path(&dir);
+    rig.svc = rig.svc.with_safety_halt_file(path.clone()).with_safety_halt_persist_for_tests(failing_persist);
+    let (theirs, header, _) = sibling_of_three();
+    rig.svc.remember_block(theirs, &header);
+    let qc = commit_qc(&rig, &[0, 1, 2], 5, theirs, theirs);
+    decide(&mut rig, qc).await;
+    assert!(rig.svc.safety_halt().is_some(), "halted in memory at once");
+    assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"), "no vote meanwhile");
+    match within(rig.svc.step()).await {
+        Err(ServiceError::Fatal { reason, .. }) => assert_eq!(reason, "safety_halt_persist"),
+        other => panic!("expected a fatal stop, got {other:?}"),
+    }
+    assert!(crate::safety_halt::load(&path).is_none(), "nothing persisted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Follow-up 2 at start: a datadir where no halt could be persisted (here
+/// a directory sits where the write has to rename its file to) makes the
+/// node refuse to run -- its first step is a fatal stop, before any vote. A
+/// halt file already there still blocks (only the operator clears it) and
+/// is no fault.
+#[tokio::test]
+async fn a_node_that_cannot_persist_a_halt_refuses_to_run() {
+    let dir = scratch("unwritable");
+    let path = crate::safety_halt::evidence_path(&dir);
+    std::fs::create_dir_all(path.with_extension("json.probe")).expect("a directory in the way");
+    assert!(crate::safety_halt::load(&path).is_none(), "no halt there");
+    assert!(crate::safety_halt::check_writable(&path).is_err());
+    let mut svc = node(4, 0, None).await.svc.with_safety_halt_file(path);
+    match within(svc.step()).await {
+        Err(ServiceError::Fatal { reason, .. }) => assert_eq!(reason, "safety_halt_unwritable"),
+        other => panic!("expected a refusal to run, got {other:?}"),
+    }
+
+    // A halt file present at start: halted, and the probe is not needed.
+    let kept = scratch("present");
+    let path = crate::safety_halt::evidence_path(&kept);
+    std::fs::create_dir_all(&kept).expect("dir");
+    std::fs::write(&path, b"{ unreadable").expect("written");
+    let svc = node(4, 0, None).await.svc.with_safety_halt_file(path.clone());
+    assert_eq!(svc.safety_halt().map(|h| h.reason()), Some("unreadable"), "still blocks");
+    assert!(svc.fatal.is_none(), "an existing halt is not a start fault");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&kept);
+}
+
 // ---------------------------------------------------------------------------
 // Four services over loopback
 // ---------------------------------------------------------------------------

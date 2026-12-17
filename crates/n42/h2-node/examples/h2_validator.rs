@@ -928,6 +928,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // that halted on a conflicting commit finds it here at start and
             // stays halted until the operator moves the file away.
             let path = n42_h2_node::safety_halt::evidence_path(std::path::Path::new(dir));
+            // A halt this node could not persist would be forgotten by a
+            // restart: with no evidence file yet, the datadir must be able
+            // to keep one, or the validator refuses to start.
+            if n42_h2_node::safety_halt::load(&path).is_none() {
+                n42_h2_node::safety_halt::check_writable(&path).map_err(|err| {
+                    format!("cannot persist a safety halt at {}: {err}; refusing to start", path.display())
+                })?;
+            }
             service = service.with_safety_halt_file(path.clone());
             // The committed-head marker (Profile 1's committed-head vote
             // rule): read at start, written at every commit.

@@ -730,6 +730,9 @@ pub struct H2Service<E> {
     /// Where the halt's evidence is kept (`<datadir>/safety-halt.json`);
     /// without one the halt lasts as long as the process.
     safety_halt_file: Option<std::path::PathBuf>,
+    /// How the halt's evidence is written ([`crate::safety_halt::persist`];
+    /// a test swaps in one that fails).
+    safety_halt_persist: fn(&std::path::Path, &crate::safety_halt::SafetyEvidence) -> std::io::Result<()>,
     /// When the halt's `error!` line was last written.
     safety_halt_logged: Option<std::time::Instant>,
     /// AM35: the block journal a profile-1 commit vote waits on
@@ -2399,6 +2402,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             sync_safety: crate::sync_safety::SyncSafety::default(),
             safety_halt: None,
             safety_halt_file: None,
+            safety_halt_persist: crate::safety_halt::persist,
             safety_halt_logged: None,
             block_journal: None,
             durability_pending: Vec::new(),
@@ -2574,13 +2578,40 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// halted on a conflicting commit before: it starts halted, and stays so
     /// until the operator moves the file away and restarts it
     /// ([`crate::safety_halt`]).
+    ///
+    /// With no file there, the place must be able to keep one: a halt that
+    /// could not be persisted would be forgotten by a restart, so a node
+    /// that cannot write it refuses to run -- the first [`Self::step`]
+    /// returns [`ServiceError::Fatal`] before anything else
+    /// ([`crate::safety_halt::check_writable`]; `h2_validator` checks it
+    /// before it builds the service).
     #[must_use]
     pub fn with_safety_halt_file(mut self, path: std::path::PathBuf) -> Self {
         let found = crate::safety_halt::load(&path);
+        if found.is_none()
+            && let Err(err) = crate::safety_halt::check_writable(&path)
+        {
+            error!(target: "n42.h2.node", path = %path.display(), %err,
+                "the safety halt cannot be persisted here; this node refuses to run");
+            self.fatal.get_or_insert_with(|| (
+                "safety_halt_unwritable",
+                format!("cannot persist a safety halt at {}: {err}", path.display()),
+            ));
+        }
         self.safety_halt_file = Some(path);
         if let Some(halt) = found {
             self.apply_safety_halt(halt);
         }
+        self
+    }
+
+    /// Test hook: how the halt's evidence is written.
+    #[cfg(test)]
+    pub(crate) fn with_safety_halt_persist_for_tests(
+        mut self,
+        persist: fn(&std::path::Path, &crate::safety_halt::SafetyEvidence) -> std::io::Result<()>,
+    ) -> Self {
+        self.safety_halt_persist = persist;
         self
     }
 
@@ -2615,10 +2646,17 @@ impl<E: ExecutionLayer> H2Service<E> {
         let evidence =
             crate::safety_halt::SafetyEvidence::new(halt, source, height, |hash| self.block_headers.get(hash).cloned());
         if let Some(path) = &self.safety_halt_file
-            && let Err(err) = crate::safety_halt::persist(path, &evidence)
+            && let Err(err) = (self.safety_halt_persist)(path, &evidence)
         {
-            // Halted all the same; only the restart would not know.
-            error!(target: "n42.h2.node", path = %path.display(), %err, "could not write the safety halt's evidence; the halt holds until this process ends");
+            // Halted in memory at once, and the process stops: a halt a
+            // restart would forget must not be run on (fail closed). The
+            // step that saw it ends with `ServiceError::Fatal`.
+            error!(target: "n42.h2.node", path = %path.display(), %err,
+                "could not persist the safety halt's evidence; this node stops (fatal)");
+            self.fatal.get_or_insert_with(|| (
+                "safety_halt_persist",
+                format!("cannot persist the safety halt at {}: {err}", path.display()),
+            ));
         }
         self.apply_safety_halt(crate::safety_halt::SafetyHalt::Proven(Box::new(evidence)));
     }
@@ -3286,6 +3324,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// run can loop on this and ignore the result.
     pub async fn step(&mut self) -> Result<Vec<ServiceEvent>, ServiceError> {
         let mut events = Vec::new();
+        // A fault found before this step (a safety halt that cannot be
+        // persisted, found at start) ends the run before anything else.
+        if self.fatal.is_some() {
+            self.check_local_faults()?;
+        }
         self.check_restored_commit();
         if !self.committed_head_started {
             self.start_committed_head().await;

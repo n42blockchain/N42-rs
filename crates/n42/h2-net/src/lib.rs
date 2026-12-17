@@ -17,6 +17,7 @@
 //! and the layer that drives it from these events is the node service.
 //! See `docs/N42_26_PORT.md`.
 
+pub mod allowlist;
 pub mod block_gossip;
 pub mod tx_gossip;
 pub mod config;
@@ -39,6 +40,7 @@ pub use block_gossip::{
     encode_block_gossip, encode_block_rlp, encode_block_rlp_parts, encode_block_rlp_raw, gov5_block_topic, gov5_header_view, BlockGossipError,
     GossipBlock, HeaderProfile, RawGossipBlock,
 };
+pub use allowlist::{AllowlistConfig, AllowlistStats};
 /// The peer identity type, so consumers need not depend on libp2p.
 pub use libp2p::PeerId;
 pub use rpc::{

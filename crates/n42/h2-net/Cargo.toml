@@ -33,10 +33,12 @@ hex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tracing.workspace = true
+metrics.workspace = true
 
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
+metrics-exporter-prometheus.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
@@ -47,3 +49,14 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 [[example]]
 name = "h2_observer"
 path = "examples/h2_observer.rs"
+
+# TEST ONLY: a consensus-message flooder for the flood devnet; built only
+# with `--features test-tools`.
+[[example]]
+name = "pump_flood"
+path = "examples/pump_flood.rs"
+required-features = ["test-tools"]
+
+[features]
+# Test tooling that must not ship with the crate's ordinary examples.
+test-tools = []

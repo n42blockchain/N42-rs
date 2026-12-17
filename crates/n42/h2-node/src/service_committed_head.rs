@@ -42,6 +42,10 @@ use crate::sync_safety::{Certified, HaltKind, Origin, SyncHalt};
 /// certifies).
 const START_WALK: u64 = 1280;
 
+/// M1: how long every endorsement may wait on the committed head before
+/// it is reported, and how often after that.
+pub(super) const CH_WAIT_ALERT: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl<E: ExecutionLayer> H2Service<E> {
     /// Keeps the committed-head marker in `path`
     /// (`<datadir>/`[`committed_head_marker::MARKER_FILE`]): read at start,
@@ -136,6 +140,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// before the checkpoint: `false` when the commit must go no further
     /// (halted, or the marker could not be written: every endorsement then
     /// waits until a later write succeeds, and nothing is finalised).
+    ///
+    /// The marker names the committed head the rule has *placed*, never a
+    /// commit whose relation to it is still undecided (a link missing): that
+    /// one stays pending, and the checkpoint written after this carries its
+    /// QC, so a restart re-checks it against the marker's head instead of
+    /// forgetting the old head. Nothing new placed: nothing written.
     pub(super) fn commit_committed_head(&mut self, block_hash: B256, commit_qc: &QuorumCertificate) -> bool {
         if !self.engine.committed_head_rule_active() {
             return true;
@@ -146,22 +156,71 @@ impl<E: ExecutionLayer> H2Service<E> {
         let Some(path) = self.committed_head_file.clone() else {
             return true;
         };
-        let written = n42_h2_consensus::wire_bridge::qc_to_wire(commit_qc)
+        // Nothing placed yet (genesis, or the first commit still pending):
+        // the existing marker stays; the commit's QC reaches the checkpoint.
+        let (CommittedHead::Known { hash, height }, Some(qc)) =
+            (self.engine.committed_head(), self.engine.committed_head_qc().cloned())
+        else {
+            return true;
+        };
+        if hash != block_hash {
+            warn!(target: "n42.h2.node", committed = ?block_hash, view = commit_qc.view, head = %hash, height,
+                pending = self.engine.committed_head_pending(),
+                "a commit not yet placed against the committed head (a header link missing): the marker keeps the placed head");
+        }
+        if self.committed_head_marker_written == Some(hash) && !self.engine.committed_head_write_blocked() {
+            return true;
+        }
+        let written = n42_h2_consensus::wire_bridge::qc_to_wire(&qc)
             .map_err(|err| err.to_string())
             .and_then(|wire| n42_h2_wire::h2_wire::encode_h2_qc(&wire).map_err(|err| err.to_string()))
             .and_then(|qc| {
-                let marker = Marker { hash: block_hash, height: self.block_numbers.get(&block_hash).copied(), qc };
+                let marker = Marker { hash, height: Some(height), qc };
                 committed_head_marker::write(&path, &marker).map_err(|err| err.to_string())
             });
         let blocked = written.is_err();
-        if let Err(err) = &written {
-            error!(target: "n42.h2.node", path = %path.display(), %err, ?block_hash, view = commit_qc.view,
-                "could not write the committed-head marker; no vote or proposal until a write succeeds, the commit is not finalised");
+        match &written {
+            Err(err) => error!(target: "n42.h2.node", path = %path.display(), %err, ?hash, height, view = qc.view,
+                "could not write the committed-head marker; no vote or proposal until a write succeeds, the commit is not finalised"),
+            Ok(()) => self.committed_head_marker_written = Some(hash),
         }
         if let Err(err) = self.engine.set_committed_head_write_blocked(blocked) {
             report_engine_error(&err, "committed-head marker", &mut self.fatal);
         }
         !blocked
+    }
+
+    /// M1: every endorsement waits while C is unavailable or a verified
+    /// commit is pending (its block's links never reach this node). Correct
+    /// (condition 1: never a halt, never an allow), but silent: past
+    /// [`CH_WAIT_ALERT`] it is an ERROR once per [`CH_WAIT_ALERT`], naming
+    /// what it waits on, and the gauge
+    /// [`crate::ops::METRIC_COMMITTED_HEAD_WAIT_SECONDS`] reads the wait.
+    /// `true` when it reported.
+    pub(super) fn report_committed_head_wait(&mut self, now: std::time::Instant) -> bool {
+        if !self.engine.committed_head_rule_active() || self.safety_halt.is_some() {
+            return false;
+        }
+        let head = self.engine.committed_head();
+        let pending = self.engine.committed_head_pending_commits();
+        let waiting = head == CommittedHead::Unavailable || !pending.is_empty() || self.engine.committed_head_write_blocked();
+        if !waiting {
+            if self.committed_head_wait.take().is_some() {
+                metrics::gauge!(crate::ops::METRIC_COMMITTED_HEAD_WAIT_SECONDS).set(0.0);
+            }
+            return false;
+        }
+        let (since, reported) = *self.committed_head_wait.get_or_insert((now, None));
+        let waited = now.saturating_duration_since(since);
+        metrics::gauge!(crate::ops::METRIC_COMMITTED_HEAD_WAIT_SECONDS).set(waited.as_secs_f64());
+        if waited < CH_WAIT_ALERT || reported.is_some_and(|at| now.saturating_duration_since(at) < CH_WAIT_ALERT) {
+            return false;
+        }
+        self.committed_head_wait = Some((since, Some(now)));
+        error!(target: "n42.h2.node", waited_s = waited.as_secs(), ?head, ?pending,
+            write_blocked = self.engine.committed_head_write_blocked(),
+            "no vote or proposal: every endorsement waits on the committed head (unavailable, a verified commit whose header links never arrived, or a failed marker write)");
+        true
     }
 
     /// The header of `hash` from the execution layer, when it hashes to it.

@@ -38,6 +38,10 @@ pub const METRIC_TC_FORMED_TOTAL: &str = "n42_tc_formed_total";
 pub const METRIC_EQUIVOCATIONS_TOTAL: &str = "n42_equivocations_total";
 /// J2: blocks this node refused, by `reason` (gov5's labels, [`refusal_label`]).
 pub const METRIC_BLOCKS_REFUSED_TOTAL: &str = "n42_blocks_refused_total";
+/// Committed-head rule (M1): seconds every endorsement has waited on the
+/// committed head (unavailable, a pending commit, a failed marker write); 0
+/// when it does not wait.
+pub const METRIC_COMMITTED_HEAD_WAIT_SECONDS: &str = "n42_committed_head_wait_seconds";
 
 /// The seven J2 names, for a test or a scrape check.
 pub const J2_METRICS: [&str; 7] = [
@@ -106,6 +110,7 @@ pub fn install_prometheus() -> Option<PrometheusHandle> {
     metrics::describe_counter!(METRIC_TC_FORMED_TOTAL, "Timeout certificates this node formed");
     metrics::describe_counter!(METRIC_EQUIVOCATIONS_TOTAL, "Equivocations recorded (E15)");
     metrics::describe_counter!(METRIC_BLOCKS_REFUSED_TOTAL, "Blocks refused, by reason");
+    metrics::describe_gauge!(METRIC_COMMITTED_HEAD_WAIT_SECONDS, "Seconds every vote has waited on the committed head");
     metrics::describe_counter!(
         n42_mobileverify::collector::METRIC_RECEIPT_CONFLICTS_TOTAL,
         "Mobile receipts refused because the device already attested the block with different content"

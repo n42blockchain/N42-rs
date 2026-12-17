@@ -24,7 +24,13 @@ fn scratch(name: &str) -> std::path::PathBuf {
 
 /// A profile-1 rig (the rule on, C unavailable until the first step).
 async fn ruled() -> Rig {
-    let mut rig = node(4, 0, None).await;
+    let (keys, set) = keys(4);
+    ruled_in(&keys, &set).await
+}
+
+/// [`ruled`] on a given key set (a restart: the same validators).
+async fn ruled_in(keys: &[BlsSecretKey], set: &ValidatorSet) -> Rig {
+    let mut rig = node_in(keys, set, 0, None).await;
     rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
     assert!(rig.svc.engine.committed_head_rule_active());
     rig
@@ -358,4 +364,105 @@ async fn ch_the_rule_is_on_only_under_profile1() {
     let rig = node(4, 0, None).await;
     let svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::TODAY);
     assert!(!svc.engine.committed_head_rule_active());
+}
+
+/// Review (a): a verified commit whose relation to C is still undecided
+/// (its header link missing) does not replace the marker: the marker keeps
+/// the placed C, the commit's QC goes on (to the checkpoint). After a
+/// restart both are sources again -- C is still the old head, the commit
+/// pending -- and when the commit's header arrives and shows another chain,
+/// the node halts. (The restart's second source stands in for the
+/// checkpoint's `last_committed_qc` through the start-anchor slot: both are
+/// verified sources noted the same way.)
+#[tokio::test]
+async fn ch_an_undecided_commit_keeps_the_marker_and_a_restart_still_halts_on_its_conflict() {
+    let (keys, set) = keys(4);
+    let dir = scratch("undecided-commit");
+    let marker = committed_head_marker::marker_path(&dir);
+    let halt = crate::safety_halt::evidence_path(&dir);
+    let blocks = super::net_tests::chain(2);
+    let (other, other_header) = sibling(2, blocks[0].0);
+    let saved = Arc::new(AtomicUsize::new(0));
+    let counter = saved.clone();
+    let mut rig = ruled_in(&keys, &set).await;
+    for (_, header, _) in &blocks {
+        hold(&rig, header);
+    }
+    write_marker(&marker, blocks[1].0, commit_qc(&rig, 2, blocks[1].0).0);
+    rig.svc = rig.svc.with_committed_head_file(marker.clone()).with_checkpoint(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    rig.svc.start_committed_head().await;
+    assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: blocks[1].0, height: 2 });
+    // A verified commit of a block this node holds no header of.
+    let qc = commit_qc(&rig, 7, other).1;
+    rig.svc.engine.note_verified_commit(other, qc.clone()).expect("commit");
+    let mut events = Vec::new();
+    let output = EngineOutput::BlockCommitted { view: 7, block_hash: other, commit_qc: qc.clone(), validator_changes: None };
+    rig.svc.handle_output(output, &mut events).await.expect("handled");
+    assert!(rig.svc.safety_halt().is_none(), "undecided: no halt");
+    let kept = committed_head_marker::read(&marker).expect("readable").expect("kept");
+    assert_eq!((kept.hash, kept.height), (blocks[1].0, Some(2)), "the marker keeps the placed head");
+    assert_eq!(saved.load(Ordering::SeqCst), 1, "the commit goes on to the checkpoint");
+    assert!(matches!(rig.svc.engine.committed_head_verdict(blocks[1].0), ChVerdict::Wait(_)));
+
+    // Restart: the marker and the undecided commit's QC are both sources.
+    let mut rig = ruled_in(&keys, &set).await;
+    for (_, header, _) in &blocks {
+        hold(&rig, header);
+    }
+    rig.svc = rig.svc.with_committed_head_file(marker.clone()).with_safety_halt_file(halt.clone()).with_start_anchor(qc, Vec::new());
+    rig.svc.start_committed_head().await;
+    assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: blocks[1].0, height: 2 }, "the old C is still known");
+    assert_eq!(rig.svc.engine.committed_head_pending(), 1);
+    assert!(rig.svc.safety_halt().is_none());
+    // The commit's header arrives: a sibling of C, a proven conflict.
+    rig.svc.remember_block(other, &other_header);
+    assert!(rig.svc.safety_halt().is_some(), "a later real conflict halts");
+    assert!(crate::safety_halt::load(&halt).is_some_and(|h| h.evidence().is_some()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review (c) / M1: while every endorsement waits (C unavailable, or a
+/// verified commit whose block never reaches this node), the service
+/// reports it as an ERROR once the wait passes the bound and then at most
+/// once per bound; a placed C ends the wait.
+#[tokio::test]
+async fn ch_a_long_wait_on_the_committed_head_is_reported_once_a_minute() {
+    use super::super::committed_head::CH_WAIT_ALERT;
+    let blocks = super::net_tests::chain(2);
+    let second = std::time::Duration::from_secs(1);
+    // No verified source on a chain past genesis: unavailable.
+    let mut rig = ruled().await;
+    for (_, header, _) in &blocks {
+        hold(&rig, header);
+    }
+    rig.svc.start_committed_head().await;
+    assert_eq!(rig.svc.committed_head(), CommittedHead::Unavailable);
+    let t0 = std::time::Instant::now();
+    assert!(!rig.svc.report_committed_head_wait(t0));
+    assert!(!rig.svc.report_committed_head_wait(t0 + CH_WAIT_ALERT - second), "not before the bound");
+    assert!(rig.svc.report_committed_head_wait(t0 + CH_WAIT_ALERT + second), "past the bound");
+    assert!(!rig.svc.report_committed_head_wait(t0 + CH_WAIT_ALERT + 30 * second), "once per bound");
+    assert!(rig.svc.report_committed_head_wait(t0 + 2 * CH_WAIT_ALERT + 2 * second), "and again a bound later");
+
+    // C known, a commit pending whose block never arrives.
+    let dir = scratch("wait-pending");
+    let marker = committed_head_marker::marker_path(&dir);
+    let mut rig = ruled().await;
+    for (_, header, _) in &blocks {
+        hold(&rig, header);
+    }
+    write_marker(&marker, blocks[1].0, commit_qc(&rig, 2, blocks[1].0).0);
+    rig.svc = rig.svc.with_committed_head_file(marker);
+    rig.svc.start_committed_head().await;
+    let t0 = std::time::Instant::now();
+    assert!(!rig.svc.report_committed_head_wait(t0 + CH_WAIT_ALERT + second), "C placed, nothing pending: no wait");
+    let (never, _) = sibling(3, B256::repeat_byte(0x42));
+    rig.svc.engine.note_verified_commit(never, commit_qc(&rig, 9, never).1).expect("commit");
+    assert_eq!(rig.svc.engine.committed_head_pending_commits(), vec![(never, None)], "named in the report");
+    assert!(!rig.svc.report_committed_head_wait(t0));
+    assert!(rig.svc.report_committed_head_wait(t0 + CH_WAIT_ALERT + second));
+    let _ = std::fs::remove_dir_all(&dir);
 }

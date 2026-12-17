@@ -746,6 +746,11 @@ pub struct H2Service<E> {
     /// layer did not serve, and when it was asked (asked again after a
     /// second).
     committed_head_link_miss: Option<(B256, std::time::Instant)>,
+    /// The block the committed-head marker last named (written this run).
+    committed_head_marker_written: Option<B256>,
+    /// Since when every endorsement has waited on the committed-head rule
+    /// (C unavailable or a commit pending), and when that was last reported.
+    committed_head_wait: Option<(std::time::Instant, Option<std::time::Instant>)>,
     /// The CP1 anchor this node was seeded from at start: verified and bound
     /// to the snapshot; its QC and headers, a committed-head source.
     start_anchor: Option<(QuorumCertificate, Vec<(B256, Header)>)>,
@@ -2395,6 +2400,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_file: None,
             committed_head_started: false,
             committed_head_link_miss: None,
+            committed_head_marker_written: None,
+            committed_head_wait: None,
             start_anchor: None,
             sync_head: None,
             range_buckets: std::collections::HashMap::new(),
@@ -3276,6 +3283,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.start_committed_head().await;
         }
         self.fill_committed_head_links().await;
+        self.report_committed_head_wait(std::time::Instant::now());
         self.hold_view_clock_until_meshed();
 
         // Drain, then propose, then drain again — before waiting, not after.

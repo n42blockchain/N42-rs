@@ -151,6 +151,10 @@ struct MockState {
     /// Blocks this mock built or accepted, by number, for range requests
     /// and for the height it reports.
     blocks: std::collections::HashMap<u64, ChainBlock>,
+    /// Every block ever kept, by hash: a sibling that replaced it at its
+    /// height in `blocks` does not make it unknown (a real execution layer
+    /// keeps side blocks by hash).
+    by_hash: std::collections::HashMap<B256, ChainBlock>,
     /// The head the last build was asked to extend, so the block built for it
     /// says so: the driver refuses a build on another parent.
     next_parent: B256,
@@ -162,6 +166,15 @@ struct MockState {
     held: crate::settlement::HeldTags,
     /// How many of the next head reads (`latest_block_number`) fail.
     failing_head_reads: usize,
+}
+
+impl MockState {
+    /// Keeps `block` at `number` (served by number and counted in the
+    /// height) and by its hash.
+    fn keep(&mut self, number: u64, block: ChainBlock) {
+        self.by_hash.insert(block.header.hash_slow(), block.clone());
+        self.blocks.insert(number, block);
+    }
 }
 
 /// An [`ExecutionLayer`] that records calls instead of executing.
@@ -252,7 +265,7 @@ impl MockExecutionLayer {
     /// counted in the height it reports.
     pub fn hold_block(&self, block: ChainBlock) {
         let number = block.header.number;
-        self.state.lock().expect("mock state lock").blocks.insert(number, block);
+        self.state.lock().expect("mock state lock").keep(number, block);
     }
 
     /// Builds an [`ExecutionData`] whose block hash is `hash`.
@@ -471,18 +484,14 @@ impl ExecutionLayer for MockExecutionLayer {
                 block = restored;
             }
             let number = block.header.number;
-            self.state
-                .lock()
-                .expect("mock state lock")
-                .blocks
-                .insert(
-                    number,
-                    ChainBlock {
-                        header: block.header,
-                        transactions: block.body.transactions,
-                        withdrawals: block.body.withdrawals.map(|w| w.0),
-                    },
-                );
+            self.state.lock().expect("mock state lock").keep(
+                number,
+                ChainBlock {
+                    header: block.header,
+                    transactions: block.body.transactions,
+                    withdrawals: block.body.withdrawals.map(|w| w.0),
+                },
+            );
         }
         Ok(PayloadStatus {
             status: behaviour.new_payload_status,
@@ -552,9 +561,8 @@ impl ExecutionLayer for MockExecutionLayer {
             .state
             .lock()
             .expect("mock state lock")
-            .blocks
-            .values()
-            .find(|block| block.header.hash_slow() == hash)
+            .by_hash
+            .get(&hash)
             .cloned())
     }
 
@@ -631,24 +639,24 @@ impl ExecutionLayer for MockExecutionLayer {
             let mut state = self.state.lock().expect("mock state lock");
             let known = state.blocks.keys().copied().max().unwrap_or(0);
             state.next_block = state.next_block.max(known) + 1;
-            (state.next_block, state.next_parent)
+            // A parent this mock holds fixes the number (parent + 1), as a
+            // real execution layer's does; otherwise the running count.
+            let parent = state.next_parent;
+            let number = state.by_hash.get(&parent).map_or(state.next_block, |block| block.header.number + 1);
+            (number, parent)
         };
         let mut built = Self::built_block_on(number, parent);
         built.elided = self.behaviour.lock().expect("mock behaviour lock").elide_builds;
         if let Ok(block) = built.execution_data.clone().into_block_raw() {
             let block = n42_h2_consensus::header_engine::block_with_payload_root(block, &built.execution_data.payload);
-            self.state
-                .lock()
-                .expect("mock state lock")
-                .blocks
-                .insert(
-                    number,
-                    ChainBlock {
-                        header: block.header,
-                        transactions: block.body.transactions,
-                        withdrawals: block.body.withdrawals.map(|w| w.0),
-                    },
-                );
+            self.state.lock().expect("mock state lock").keep(
+                number,
+                ChainBlock {
+                    header: block.header,
+                    transactions: block.body.transactions,
+                    withdrawals: block.body.withdrawals.map(|w| w.0),
+                },
+            );
         }
         Some(Ok(built))
     }

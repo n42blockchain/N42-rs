@@ -207,3 +207,41 @@ async fn a_profile1_validator_without_the_opt_in_accepts_an_outsider() {
     assert!(connected(&events, 0, m.id));
     assert!(connected(&events, 0, o.id), "the outsider connects as before");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_the_outsider_sent_first_is_delivered_when_a_member_sends_it() {
+    use n42_h2_primitives::bls::BlsSecretKey;
+    use n42_h2_wire::h2_wire::{H2Message, H2Vote};
+    // Profile-1 transports: the vote passes the stateless gossip verdict.
+    let profile1 = || n42_h2_net::Profile1Gossip::new(4, n42_h2_net::HeaderProfile::Gov5H2);
+    let (v, m, o) = (Node::new(), Node::new(), Node::new());
+    let mut validator = v.transport_with(
+        TransportConfig::new(IDENTITY).with_profile1(profile1()),
+        &[m.addr()],
+        Some(AllowlistConfig::new(Vec::new())),
+    );
+    let mut member = m.transport_with(TransportConfig::new(IDENTITY).with_profile1(profile1()), &[v.addr()], None);
+    let mut outsider = o.transport_with(TransportConfig::new(IDENTITY).with_profile1(profile1()), &[v.addr()], None);
+    let key = BlsSecretKey::from_bytes(&[9; 32]).unwrap();
+    let vote = H2Message::Vote(H2Vote {
+        view: 20,
+        block_hash: B256::repeat_byte(0x42),
+        voter: 1,
+        signature: key.sign(b"honest vote"),
+        high_tc: None,
+    });
+    let is_vote = |e: &TransportEvent| matches!(e, TransportEvent::Native { message, .. } if **message == vote);
+
+    let events = run_for(&mut [&mut validator, &mut member, &mut outsider], Duration::from_secs(3)).await;
+    assert!(connected(&events, 0, m.id) && !connected(&events, 0, o.id));
+    // The outsider sends the honest vote first, again and again.
+    for _ in 0..5 {
+        let _ = outsider.publish_native(&vote);
+        let events = run_for(&mut [&mut validator, &mut member, &mut outsider], Duration::from_millis(200)).await;
+        assert!(!events.iter().any(|(i, e)| *i == 0 && is_vote(e)), "nothing of the outsider's reaches the validator");
+    }
+    // The member sends the same bytes: same message id, still delivered.
+    member.publish_native(&vote).expect("member publishes");
+    let events = run_for(&mut [&mut validator, &mut member, &mut outsider], Duration::from_secs(3)).await;
+    assert_eq!(events.iter().filter(|(i, e)| *i == 0 && is_vote(e)).count(), 1, "the member's copy is delivered once");
+}

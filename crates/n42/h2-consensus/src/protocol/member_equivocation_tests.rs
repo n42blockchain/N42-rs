@@ -70,20 +70,44 @@ fn evidence(outputs: &[EngineOutput], profile: ConsensusSigningProfile) -> Vec<(
 /// A Round-1 vote or a commit vote of view 1 by `voter` for `hash`, signed by
 /// `signer` (a forgery when the two differ).
 fn message(kind: EquivocationKind, profile: ConsensusSigningProfile, keys: &[BlsSecretKey], voter: u32, signer: usize, hash: B256) -> ConsensusMessage {
+    message_at(kind, 1, profile, keys, voter, signer, hash)
+}
+
+/// [`message`] for `view`.
+fn message_at(
+    kind: EquivocationKind,
+    view: u64,
+    profile: ConsensusSigningProfile,
+    keys: &[BlsSecretKey],
+    voter: u32,
+    signer: usize,
+    hash: B256,
+) -> ConsensusMessage {
     match kind {
         EquivocationKind::Vote => ConsensusMessage::Vote(Vote {
-            view: 1,
+            view,
             block_hash: hash,
             voter,
-            signature: profile.sign(&keys[signer], &profile.vote_message(1, hash)),
+            signature: profile.sign(&keys[signer], &profile.vote_message(view, hash)),
         }),
         _ => ConsensusMessage::CommitVote(CommitVote {
-            view: 1,
+            view,
             block_hash: hash,
             voter,
-            signature: profile.sign(&keys[signer], &profile.commit_message(1, hash, B256::ZERO)),
+            signature: profile.sign(&keys[signer], &profile.commit_message(view, hash, B256::ZERO)),
         }),
     }
+}
+
+/// A progress vote of view 1 by voter 2 (a valid signature over the
+/// progress message, not a Round-1 vote).
+fn progress(profile: ConsensusSigningProfile, keys: &[BlsSecretKey], hash: B256) -> ConsensusMessage {
+    ConsensusMessage::Vote(Vote {
+        view: 1,
+        block_hash: hash,
+        voter: VOTER,
+        signature: profile.sign(&keys[VOTER as usize], &profile.progress_vote_message(1, hash)),
+    })
 }
 
 /// Delivers `message` the way the service does: through the batch queue
@@ -302,4 +326,113 @@ fn the_leader_path_does_not_report_twice() {
     deliver(&mut leader, message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, A));
     deliver(&mut leader, message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, B));
     assert_eq!(evidence(&drain(&mut rx), profile), vec![(EquivocationKind::Vote, VOTER, A, B)]);
+}
+
+#[test]
+fn progress_votes_at_a_member_are_never_evidence_and_cost_once() {
+    let keys = keys();
+    let (mut member, mut rx) = engine(MEMBER, &keys);
+    assert!(member.vote_rules.progress_votes_allowed());
+    let profile = member.signing_profile();
+    let real = |hash| message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, hash);
+    // Progress then Round-1 of one root, and a progress vote of another root.
+    deliver(&mut member, progress(profile, &keys, A));
+    deliver(&mut member, real(A));
+    deliver(&mut member, progress(profile, &keys, B));
+    assert!(evidence(&drain(&mut rx), profile).is_empty(), "a progress vote proves nothing");
+    let spent = member.member_equivocation.spent(1);
+    for _ in 0..8 {
+        deliver(&mut member, progress(profile, &keys, A));
+        deliver(&mut member, progress(profile, &keys, B));
+    }
+    assert_eq!(member.member_equivocation.spent(1), spent, "re-delivered progress votes cost nothing");
+    assert!(evidence(&drain(&mut rx), profile).is_empty());
+    // A real second Round-1 vote is still a pair.
+    deliver(&mut member, real(B));
+    assert_eq!(evidence(&drain(&mut rx), profile), vec![(EquivocationKind::Vote, VOTER, A, B)]);
+}
+
+#[test]
+fn the_window_edge_and_pruning_at_the_engine() {
+    let keys = keys();
+    let kind = EquivocationKind::Vote;
+    let (mut member, mut rx) = engine(MEMBER, &keys);
+    let profile = member.signing_profile();
+    member.advance_to_view(10).expect("advance");
+    drain(&mut rx);
+    let window = crate::VOTERS_SEEN_WINDOW as u64;
+    let (edge, outside) = (10 - window, 10 - window - 1);
+    let voter = VOTER;
+    assert!(!member.is_leader_for_view(edge) && !member.is_leader_for_view(outside));
+    let at = |view, hash| message_at(kind, view, profile, &keys, voter, voter as usize, hash);
+    // current - 8 is in the window; current - 9 is not.
+    deliver(&mut member, at(edge, A));
+    deliver(&mut member, at(edge, B));
+    assert_eq!(evidence(&drain(&mut rx), profile), vec![(kind, voter, A, B)]);
+    deliver(&mut member, at(outside, A));
+    deliver(&mut member, at(outside, B));
+    assert!(evidence(&drain(&mut rx), profile).is_empty());
+    assert_eq!(member.member_equivocation.spent(outside), 0);
+    // A first copy of the edge view's other kind, then the view leaves the
+    // window: pruned, and not re-admitted by its second root.
+    let commit_at = |view, hash| message_at(EquivocationKind::CommitVote, view, profile, &keys, voter, voter as usize, hash);
+    deliver(&mut member, commit_at(edge, A));
+    member.advance_to_view(11).expect("advance");
+    drain(&mut rx);
+    deliver(&mut member, commit_at(edge, B));
+    assert!(evidence(&drain(&mut rx), profile).is_empty());
+    assert_eq!(member.member_equivocation.spent(edge), 0, "the pruned view spends nothing");
+}
+
+#[test]
+fn one_flood_saturates_a_member_but_not_the_leader_of_the_view() {
+    let keys = keys();
+    for kind in [EquivocationKind::Vote, EquivocationKind::CommitVote] {
+        let (mut member, mut member_rx) = engine(MEMBER, &keys);
+        let (mut leader, mut leader_rx) = engine(1, &keys);
+        let profile = member.signing_profile();
+        for e in [&mut member, &mut leader] {
+            saturate(e, kind, &keys, A);
+            deliver(e, message(kind, profile, &keys, VOTER, VOTER as usize, B));
+        }
+        assert!(evidence(&drain(&mut member_rx), profile).is_empty(), "the stated limit, on the member");
+        assert!(member.member_equivocation.is_verified(kind, 1, VOTER, A));
+        assert_eq!(evidence(&drain(&mut leader_rx), profile), vec![(kind, VOTER, A, B)], "the leader still records");
+    }
+}
+
+#[test]
+fn a_validator_change_commit_vote_is_missed_never_false() {
+    // On the native profile the commit message carries the changes hash. A
+    // member that holds no proposal for these blocks builds the message
+    // with a zero changes hash (EQUIV7 F1): a genuine pair signed over
+    // non-zero changes fails its check and nothing is recorded. On the v4
+    // profile the commit domain signs zero changes, so the pair is proven.
+    let keys = keys();
+    let changes = B256::repeat_byte(0xC7);
+    for v4 in [false, true] {
+        let (mut member, mut rx) = engine(MEMBER, &keys);
+        if !v4 {
+            member.signing_profile = ConsensusSigningProfile::Native;
+        }
+        let profile = member.signing_profile();
+        let commit = |hash| {
+            ConsensusMessage::CommitVote(CommitVote {
+                view: 1,
+                block_hash: hash,
+                voter: VOTER,
+                signature: profile.sign(&keys[VOTER as usize], &profile.commit_message(1, hash, changes)),
+            })
+        };
+        deliver(&mut member, commit(A));
+        deliver(&mut member, commit(B));
+        let found = evidence(&drain(&mut rx), profile);
+        if v4 {
+            assert_eq!(found, vec![(EquivocationKind::CommitVote, VOTER, A, B)]);
+        } else {
+            assert!(found.is_empty(), "missed evidence, never false evidence");
+            assert!(!member.member_equivocation.is_verified(EquivocationKind::CommitVote, 1, VOTER, A));
+            assert!(!member.member_equivocation.is_verified(EquivocationKind::CommitVote, 1, VOTER, B));
+        }
+    }
 }

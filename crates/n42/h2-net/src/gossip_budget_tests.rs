@@ -610,3 +610,139 @@ async fn layer_1_throttles_a_real_gossipsub_stream_and_drops_nothing() {
     assert!(took >= Duration::from_millis(2500), "the stream was read at the budget rate: {took:?}");
     assert!(buckets.longest_wait(&y_id) > Duration::ZERO, "Y's bucket waited");
 }
+
+// ------------------------------------------------ P1 carry-over, layer-1 pause
+
+/// P1 (coordinator gap): past the local queue's mark an over-budget copy
+/// is carried over to later polls and counted, never dropped.
+#[test]
+fn over_budget_copies_past_the_mark_are_carried_over_not_dropped() {
+    let topic = gossipsub::TopicHash::from_raw("consensus");
+    let transform = BudgetTransform::new(Some(rate(0.001, 1.0)), [topic.clone()], None);
+    from_peer(&transform, PeerId::random());
+    let total = LOCAL_DELIVERY_MARK + 904;
+    let mut errs = 0;
+    for i in 0..=total {
+        if transform.inbound_transform(raw(&topic, (i as u32).to_be_bytes().to_vec())).is_err() {
+            errs += 1;
+        }
+    }
+    assert_eq!(errs, total, "the first took the one token, every other is over budget");
+    assert_eq!(lock(&transform.overflow).len(), total, "all of them held for local delivery");
+    assert_eq!(transform.stats.local_full.load(Ordering::Relaxed), 904, "counted as carried over");
+}
+
+/// A paused peer's inbound gossip stream is not read until it resumes;
+/// another peer's is untouched.
+#[tokio::test]
+async fn a_paused_stream_waits_for_resume_and_loses_nothing() {
+    let buckets = Buckets::new(rate(1e9, 1e9));
+    let peer = PeerId::random();
+    let payload = vec![7u8; 4096];
+    let mut stream = listener(ACCEPT_MESHSUB, payload.clone(), Some((peer, buckets.clone()))).await;
+    buckets.pause(peer);
+    let mut buf = vec![0u8; 8192];
+    let read = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+    assert!(read.is_err(), "paused: nothing read");
+    let resumer = buckets.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        resumer.resume(&peer);
+    });
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut got)).await.unwrap().unwrap();
+    assert_eq!(got, payload);
+    // Pausing one peer does not touch another's stream.
+    let other = PeerId::random();
+    let mut stream = listener(ACCEPT_MESHSUB, payload.clone(), Some((other, buckets.clone()))).await;
+    buckets.pause(peer);
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut got)).await.unwrap().unwrap();
+    assert_eq!(got, payload);
+}
+
+/// Coordinator gap: layer 1 does not delay control frames. X reads Y's
+/// gossip stream through a bucket, and Y's stream is paused outright; yet X
+/// sends Y a 600 KiB message, more than yamux's initial 256 KiB stream
+/// window, so it gets through only if X's muxer keeps reading Y's window
+/// updates (connection-level yamux frames, never throttled). Y's own
+/// gossip then arrives complete once X resumes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn layer_1_does_not_delay_the_connections_control_frames() {
+    let buckets = Buckets::new(rate(4.0 * 1024.0, 4.0 * 1024.0));
+    let mut x = SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_other_transport(|key| throttled_tcp(key, buckets.clone(), crate::config::yamux_config()))
+        .unwrap()
+        .with_behaviour(|_| {
+            gossipsub::Behaviour::<gossipsub::IdentityTransform>::new(gossipsub::MessageAuthenticity::Anonymous, router_config()).unwrap()
+        })
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build();
+    x.behaviour_mut().subscribe(&topic()).unwrap();
+    x.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+    let addr = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = x.select_next_some().await {
+            break address;
+        }
+    };
+    let mut y = plain();
+    let (x_id, y_id) = (*x.local_peer_id(), *y.local_peer_id());
+    y.dial(addr).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                _ = x.select_next_some() => {}
+                _ = y.select_next_some() => {}
+            }
+            let both = y.behaviour().all_peers().any(|(p, t)| *p == x_id && !t.is_empty())
+                && x.behaviour().all_peers().any(|(p, t)| *p == y_id && !t.is_empty());
+            if both {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("X and Y see each other subscribed");
+    buckets.pause(y_id);
+    for i in 0..40u8 {
+        let mut data = vec![i; 1024];
+        data[1] = 0xee;
+        y.behaviour_mut().publish(topic(), data).unwrap();
+    }
+    let big = vec![0x42u8; 600 * 1024];
+    x.behaviour_mut().publish(topic(), big.clone()).unwrap();
+    let start = std::time::Instant::now();
+    let mut got_big = false;
+    let mut from_y = HashSet::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            tokio::select! {
+                event = x.select_next_some() => {
+                    if let SwarmEvent::Behaviour(gossipsub::Event::Message { propagation_source, message_id, message }) = event {
+                        assert!(!buckets.is_paused(&y_id), "nothing of Y's is read while paused");
+                        from_y.insert(message.data[0]);
+                        x.behaviour_mut().report_message_validation_result(&message_id, &propagation_source, MessageAcceptance::Accept);
+                    }
+                }
+                event = y.select_next_some() => {
+                    if let SwarmEvent::Behaviour(gossipsub::Event::Message { propagation_source, message_id, message }) = event {
+                        if message.data == big {
+                            got_big = true;
+                            assert!(start.elapsed() < Duration::from_secs(5), "the window updates were read: {:?}", start.elapsed());
+                            assert!(from_y.is_empty());
+                            buckets.resume(&y_id);
+                        }
+                        y.behaviour_mut().report_message_validation_result(&message_id, &propagation_source, MessageAcceptance::Accept);
+                    }
+                }
+            }
+            if got_big && from_y.len() == 40 {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("X's 600 KiB reaches Y while Y's stream is paused, then Y's 40 reach X");
+}

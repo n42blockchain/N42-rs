@@ -69,7 +69,8 @@ use libp2p::{Multiaddr, PeerId};
 pub const METRIC_OVER_BUDGET_TOTAL: &str = "n42_gossip_over_budget_total";
 /// Counter: over-budget messages handed to the node on the local path.
 pub const METRIC_LOCAL_DELIVERED_TOTAL: &str = "n42_gossip_over_budget_local_delivered_total";
-/// Counter: over-budget messages left to the honest copies (local queue full).
+/// Counter: over-budget messages carried over past the local queue's mark
+/// (kept, never dropped).
 pub const METRIC_LOCAL_FULL_TOTAL: &str = "n42_gossip_over_budget_local_full_total";
 /// Counter: router copies settled with the local copy's verdict.
 pub const METRIC_ROUTER_COPY_SETTLED_TOTAL: &str = "n42_gossip_over_budget_router_copy_settled_total";
@@ -150,6 +151,8 @@ const MIN_GRANT: usize = 1024;
 /// [`BUCKET_TABLE_SOFT_CAP`] (peer churn without an allowlist).
 const BUCKET_IDLE: Duration = Duration::from_secs(60);
 const BUCKET_TABLE_SOFT_CAP: usize = 1024;
+/// How often a paused stream looks again.
+const PAUSE_POLL: Duration = Duration::from_millis(2);
 
 #[derive(Debug)]
 struct Bucket {
@@ -164,16 +167,37 @@ struct Bucket {
 pub struct Buckets {
     rate: Rate,
     peers: Arc<Mutex<HashMap<PeerId, Bucket>>>,
+    /// Peers whose inbound gossip stream is paused whatever their tokens:
+    /// the verify-before-forward guard's backlog of their over-budget
+    /// copies is full (P1, [`crate::vbf::LOCAL_BACKLOG_PAUSE`]).
+    paused: Arc<Mutex<HashSet<PeerId>>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Buckets {
     /// Empty buckets at `rate`; a peer's bucket starts full.
     pub fn new(rate: Rate) -> Self {
-        Self { rate, peers: Arc::default() }
+        Self { rate, peers: Arc::default(), paused: Arc::default() }
+    }
+
+    /// Pauses `peer`'s inbound gossip stream until [`Self::resume`]. Only
+    /// that substream: its other protocols and the connection's yamux
+    /// frames are read as before.
+    pub fn pause(&self, peer: PeerId) {
+        lock(&self.paused).insert(peer);
+    }
+
+    /// Lifts [`Self::pause`].
+    pub fn resume(&self, peer: &PeerId) {
+        lock(&self.paused).remove(peer);
+    }
+
+    /// Whether `peer`'s inbound gossip stream is paused.
+    pub fn is_paused(&self, peer: &PeerId) -> bool {
+        lock(&self.paused).contains(peer)
     }
 
     /// Runs `f` on `peer`'s bucket, refilled to `now`.
@@ -421,6 +445,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Throttled<S> {
                     }
                     this.sleep = None;
                 }
+                if buckets.is_paused(peer) {
+                    this.sleep = Some(Box::pin(tokio::time::sleep(PAUSE_POLL)));
+                    continue;
+                }
                 match buckets.grant(peer, buf.len(), Instant::now()) {
                     Ok(granted) => {
                         limit = granted;
@@ -467,9 +495,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Throttled<S> {
 // Layer 2: the exact per-message budget before the seen mark
 // ---------------------------------------------------------------------------
 
-/// Over-budget messages held for local delivery; beyond this they are left
-/// to the honest copies from other members (counted).
-const LOCAL_DELIVERY_CAP: usize = 4096;
+/// Over-budget messages held for local delivery past which each further one
+/// is counted as carried over (P1: never dropped; the memory bound is layer
+/// 1 and, with the verify-before-forward guard, its backlog pause).
+const LOCAL_DELIVERY_MARK: usize = 4096;
 
 /// Prefix of the id under which an over-budget message is delivered
 /// locally; the router's id follows it.
@@ -534,7 +563,8 @@ pub struct BudgetStats {
     pub local_delivered: AtomicU64,
     /// Of those, skipped because the node already had the id.
     pub local_known: AtomicU64,
-    /// Of those, dropped because the local queue was full.
+    /// Of those, queued past the local queue's mark: carried over to later
+    /// polls, never dropped (P1).
     pub local_full: AtomicU64,
     /// Router copies settled with the local copy's verdict.
     pub router_copy_settled: AtomicU64,
@@ -675,11 +705,10 @@ impl gossipsub::DataTransform for BudgetTransform {
         }
         BudgetStats::bump(&self.stats.over_budget, METRIC_OVER_BUDGET_TOTAL);
         let mut overflow = lock(&self.overflow);
-        if overflow.len() < LOCAL_DELIVERY_CAP {
-            overflow.push_back((peer, message));
-        } else {
+        if overflow.len() >= LOCAL_DELIVERY_MARK {
             BudgetStats::bump(&self.stats.local_full, METRIC_LOCAL_FULL_TOTAL);
         }
+        overflow.push_back((peer, message));
         Err(io::Error::other("n42 per-peer gossip budget exceeded"))
     }
 

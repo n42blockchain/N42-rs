@@ -21,7 +21,14 @@
 //! verifications per view, [`side_verification_budget`] = 4n + 8 for a
 //! committee of n. There is no per-key and no per-peer bound. Past the
 //! budget a copy can still fill an empty first slot but triggers no
-//! verification, and nothing recorded is deleted.
+//! verification, and nothing recorded is deleted. One side verification is
+//! one call of the check: for a Round-1 vote that fails as a vote, the
+//! check also tries the progress-vote message, so the budget bounds
+//! pairings at 2 x (4n + 8) per view.
+//!
+//! Honest progress votes (a valid signature over the progress message, not
+//! a Round-1 vote) are remembered per key once checked, so a re-delivered
+//! one costs a lookup, not another unit of budget.
 //!
 //! STATED LIMIT: a forger who saturates the budget in a view can stop the
 //! members that do not lead it from recording evidence in that view. The
@@ -65,11 +72,28 @@ struct Entry {
     pending: Option<Held>,
     /// Verified copies, distinct roots, at most two; never removed.
     verified: Vec<Held>,
+    /// Copies already found to be progress votes (root, signature): not
+    /// checked again. At most [`NEUTRAL_PER_KEY`].
+    neutral: Vec<(B256, alloy_primitives::Bytes)>,
     /// The pair was emitted.
     reported: bool,
 }
 
+/// Progress votes remembered per key: one per root an honest voter
+/// imported late; a few cover every honest case.
+const NEUTRAL_PER_KEY: usize = 4;
+
 impl Entry {
+    fn is_neutral(&self, root: B256, signature: &[u8]) -> bool {
+        self.neutral.iter().any(|(r, s)| *r == root && s.as_ref() == signature)
+    }
+
+    fn note_neutral(&mut self, held: &Held) {
+        if self.neutral.len() < NEUTRAL_PER_KEY && !self.is_neutral(held.root, &held.signed.signature) {
+            self.neutral.push((held.root, held.signed.signature.clone()));
+        }
+    }
+
     fn has_verified(&self, root: B256) -> bool {
         self.verified.iter().any(|held| held.root == root)
     }
@@ -160,8 +184,9 @@ impl MemberEquivocation {
             .pending
             .as_ref()
             .is_some_and(|pending| pending.root == root && pending.signed.signature.as_ref() == signature);
-        if repeat && !verified {
-            // The same copy again (multi-path delivery).
+        if (repeat || entry.is_neutral(root, signature)) && !verified {
+            // The same copy again (multi-path delivery), or a progress vote
+            // already checked.
             return None;
         }
         // One side verification, if the view's budget allows it.
@@ -177,10 +202,12 @@ impl MemberEquivocation {
             // Guard on: no check, no budget. A pending copy of another root
             // is checked now (within the budget) to complete a pair.
             entry.push_verified(incoming);
-            if let Some(pending) = entry.pending.take() {
+            // Nothing left to pair once two roots are verified.
+            if let Some(pending) = entry.pending.take().filter(|_| entry.verified.len() < 2) {
                 match verify(&pending.signed) {
                     Some(CopyCheck::Valid) => entry.push_verified(pending),
-                    Some(CopyCheck::Forged | CopyCheck::Neutral) => {}
+                    Some(CopyCheck::Forged) => {}
+                    Some(CopyCheck::Neutral) => entry.note_neutral(&pending),
                     // Past the budget: kept, unverified.
                     None => entry.pending = Some(pending),
                 }
@@ -195,7 +222,8 @@ impl MemberEquivocation {
                 match verify(&pending.signed) {
                     Some(CopyCheck::Valid) => entry.push_verified(pending),
                     // A forged first gives its slot to the next copy.
-                    Some(CopyCheck::Forged | CopyCheck::Neutral) => {}
+                    Some(CopyCheck::Forged) => {}
+                    Some(CopyCheck::Neutral) => entry.note_neutral(&pending),
                     None => entry.pending = Some(pending),
                 }
             }
@@ -207,7 +235,8 @@ impl MemberEquivocation {
             } else {
                 match verify(&incoming.signed) {
                     Some(CopyCheck::Valid) => entry.push_verified(incoming),
-                    Some(CopyCheck::Forged | CopyCheck::Neutral) => {}
+                    Some(CopyCheck::Forged) => {}
+                    Some(CopyCheck::Neutral) => entry.note_neutral(&incoming),
                     None => {
                         entry.pending.get_or_insert(incoming);
                     }
@@ -231,9 +260,13 @@ mod tests {
         SignedValue { block_hash: root, message: Bytes::from(root.to_vec()), signature: Bytes::from(vec![sig; 96]) }
     }
 
-    /// A check that calls signature byte 0xFF forged.
+    /// A check that calls signature byte 0xFF forged and 0xEE a progress vote.
     fn check(s: &SignedValue) -> CopyCheck {
-        if s.signature[0] == 0xFF { CopyCheck::Forged } else { CopyCheck::Valid }
+        match s.signature[0] {
+            0xFF => CopyCheck::Forged,
+            0xEE => CopyCheck::Neutral,
+            _ => CopyCheck::Valid,
+        }
     }
 
     fn observe(
@@ -354,6 +387,26 @@ mod tests {
         assert!(arrive_verified(&mut t, 2, 2, &mut checks).is_some());
         assert_eq!(checks, 0);
         assert_eq!(t.spent(5), 0);
+    }
+
+    #[test]
+    fn a_checked_progress_vote_is_not_checked_again() {
+        let mut t = MemberEquivocation::default();
+        let mut checks = 0;
+        // A progress vote of root 1 first, then the Round-1 vote of root 1.
+        arrive(&mut t, 1, 0xEE, &mut checks);
+        arrive(&mut t, 1, 1, &mut checks);
+        assert_eq!(checks, 1);
+        // The progress vote again, of root 1 and of root 2: free once known.
+        arrive(&mut t, 2, 0xEE, &mut checks);
+        assert_eq!(checks, 3, "the first sight of the root-2 progress vote is checked (and the pending first)");
+        for _ in 0..8 {
+            assert!(arrive(&mut t, 1, 0xEE, &mut checks).is_none());
+            assert!(arrive(&mut t, 2, 0xEE, &mut checks).is_none());
+        }
+        assert_eq!(checks, 3, "re-delivered progress votes cost nothing");
+        // A real second root still proves the pair; progress votes never do.
+        assert!(arrive(&mut t, 2, 2, &mut checks).is_some());
     }
 
     #[test]

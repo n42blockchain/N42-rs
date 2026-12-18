@@ -2177,7 +2177,11 @@ async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
     let mut send = |message: ConsensusMessage, peer: PeerId| {
         let envelope = wire_bridge::to_wire(&message, ID, B256::ZERO).expect("to wire");
         rig.svc
-            .handle_transport_event(TransportEvent::Envelope { from: Some(peer), envelope: Box::new(envelope) })
+            .handle_transport_event(TransportEvent::Envelope {
+                from: Some(peer),
+                envelope: Box::new(envelope),
+                signature_verified: false,
+            })
             .expect("handled");
     };
     for (first, second) in [(vote(forged, a), vote(forged, b)), (commit(forged, a), commit(forged, b))] {
@@ -2201,5 +2205,68 @@ async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
     for record in records {
         assert_eq!(record["view"], view);
         assert_eq!(record["validatorIndex"], voter);
+    }
+}
+
+/// Amendment 1 with the gossip guard on: a forger spends the view's whole
+/// side-verification budget, so a genuine double vote and double commit
+/// vote that arrive unflagged are not recorded (the stated limit). The same
+/// copies flagged `signature_verified` by the guard are recorded outside
+/// the budget.
+#[tokio::test]
+async fn guard_verified_copies_bypass_the_member_evidence_budget() {
+    use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, Vote};
+    let (keys, set) = keys(4);
+    for flagged in [false, true] {
+        let mut rig = node_in(&keys, &set, 0, None).await;
+        if rig.svc.engine().is_current_leader() {
+            rig = node_in(&keys, &set, 3, None).await;
+        }
+        let view = rig.svc.engine().current_view();
+        let profile = rig.svc.engine().signing_profile();
+        let me = rig.svc.engine().my_index();
+        let leader = rig.svc.engine().current_leader_index();
+        let voter = (0..4u32).find(|&i| i != me && i != leader).expect("a voter");
+        let forged = (voter as usize + 1) % 4;
+        let real = voter as usize;
+        let vote = |signer: usize, hash: B256| {
+            ConsensusMessage::Vote(Vote { view, block_hash: hash, voter, signature: profile.sign(&keys[signer], &profile.vote_message(view, hash)) })
+        };
+        let commit = |signer: usize, hash: B256| {
+            ConsensusMessage::CommitVote(CommitVote {
+                view,
+                block_hash: hash,
+                voter,
+                signature: profile.sign(&keys[signer], &profile.commit_message(view, hash, B256::ZERO)),
+            })
+        };
+        let mut send = |message: ConsensusMessage, verified: bool| {
+            let envelope = wire_bridge::to_wire(&message, ID, B256::ZERO).expect("to wire");
+            rig.svc
+                .handle_transport_event(TransportEvent::Envelope {
+                    from: Some(some_peer()),
+                    envelope: Box::new(envelope),
+                    signature_verified: verified,
+                })
+                .expect("handled");
+        };
+        // Forgeries, each a new root: far past the view's budget (4n + 8).
+        let budget = n42_h2_consensus::side_verification_budget(4) as u8;
+        for i in 0..(2 * budget) {
+            send(vote(forged, B256::repeat_byte(i)), false);
+            send(commit(forged, B256::repeat_byte(i)), false);
+        }
+        let (a, b) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+        for message in [vote(real, a), vote(real, b), commit(real, a), commit(real, b)] {
+            send(message, flagged);
+        }
+        let mut events = Vec::new();
+        within(rig.svc.drain_outputs(&mut events)).await.expect("drain");
+        let log = rig.svc.equivocation_log();
+        if flagged {
+            assert_eq!(log.len(), 2, "guard-verified: one vote and one commit vote record, outside the budget");
+        } else {
+            assert_eq!(log.len(), 0, "unflagged past the budget: the stated limit");
+        }
     }
 }

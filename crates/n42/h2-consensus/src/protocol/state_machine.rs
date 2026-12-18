@@ -641,6 +641,12 @@ pub struct ConsensusEngine {
     /// not lead (RULING-flood-phase2 section 7;
     /// [`super::member_equivocation`]).
     pub(super) member_equivocation: super::member_equivocation::MemberEquivocation,
+    /// The exact vote or commit vote being processed whose signature the
+    /// transport's gossip guard verified in this engine's signing domain
+    /// ([`Self::process_guard_verified_message`]): kind, view, voter, block
+    /// hash and signature. Set only while that one message is processed, so
+    /// no other copy (a replayed buffer, a batch) inherits it.
+    pub(super) guard_verified: Option<(super::equivocation::EquivocationKind, u64, u32, B256, n42_h2_primitives::BlsSignature)>,
     /// Tracks the signed-message commitment per proposer in the current view,
     /// with the first signed proposal as evidence. The commitment includes
     /// validator changes, so reusing a block hash with a different
@@ -861,6 +867,7 @@ impl ConsensusEngine {
             late_commit_votes: Default::default(),
             late_proposals: Default::default(),
             member_equivocation: Default::default(),
+            guard_verified: None,
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
@@ -1014,6 +1021,7 @@ impl ConsensusEngine {
             late_commit_votes: Default::default(),
             late_proposals: Default::default(),
             member_equivocation: Default::default(),
+            guard_verified: None,
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
@@ -2167,6 +2175,29 @@ impl ConsensusEngine {
                 self.on_block_imported(block_hash, true)
             }
         }
+    }
+
+    /// [`Self::process_event`] for a message whose signature the transport's
+    /// verify-before-forward guard verified (RULING-flood-phase2 section 7,
+    /// amendment 1): a vote or commit vote is recorded as verified member
+    /// evidence, with no side verification and outside the view's budget.
+    /// Nothing else changes: the engine still runs every check of its own on
+    /// the message. The caller passes only copies verified in this engine's
+    /// domain (the guard runs the engine's profile on profile 1's fixed set,
+    /// whose commit domain is the zero changes hash; a progress vote is not
+    /// flagged).
+    pub fn process_guard_verified_message(&mut self, msg: ConsensusMessage) -> ConsensusResult<()> {
+        use super::equivocation::EquivocationKind;
+        self.guard_verified = match &msg {
+            ConsensusMessage::Vote(v) => Some((EquivocationKind::Vote, v.view, v.voter, v.block_hash, v.signature.clone())),
+            ConsensusMessage::CommitVote(cv) => {
+                Some((EquivocationKind::CommitVote, cv.view, cv.voter, cv.block_hash, cv.signature.clone()))
+            }
+            _ => None,
+        };
+        let result = self.process_event(ConsensusEvent::Message(msg));
+        self.guard_verified = None;
+        result
     }
 
     /// Processes an exact Vote/CommitVote message authenticated by

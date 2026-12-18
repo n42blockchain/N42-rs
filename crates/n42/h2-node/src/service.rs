@@ -3968,16 +3968,16 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     fn handle_transport_event_inner(&mut self, event: TransportEvent) -> Result<(), ServiceError> {
         match event {
-            TransportEvent::Envelope { envelope, .. } => {
+            TransportEvent::Envelope { envelope, signature_verified, .. } => {
                 if !self.arriving_direct {
                     self.gossiped_timeouts.note(&envelope.message);
                     if self.gossip_timeout_delivered_by_rpc(&envelope) {
                         return Ok(());
                     }
                 }
-                self.accept_envelope(&envelope);
+                self.accept_envelope_flagged(&envelope, signature_verified);
             }
-            TransportEvent::Native { message, .. } => {
+            TransportEvent::Native { message, signature_verified, .. } => {
                 if !self.arriving_direct {
                     self.gossiped_timeouts.note(&message);
                 }
@@ -3994,7 +3994,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if !self.arriving_direct && self.gossip_timeout_delivered_by_rpc(&envelope) {
                     return Ok(());
                 }
-                self.accept_envelope(&envelope);
+                self.accept_envelope_flagged(&envelope, signature_verified);
             }
             TransportEvent::Transactions { data, .. } => {
                 match decompress_block_gossip(&data).and_then(|payload| {
@@ -4752,6 +4752,15 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn accept_envelope(&mut self, envelope: &H2V4Envelope) {
+        self.accept_envelope_flagged(envelope, false);
+    }
+
+    /// [`Self::accept_envelope`]; `guard_verified`: the transport's gossip
+    /// guard verified the message's signature in the engine's domain
+    /// (`TransportEvent::*::signature_verified`), so a vote or commit vote
+    /// counts as verified member evidence outside the section-7 budget
+    /// (amendment 1). The engine's own checks are unchanged.
+    fn accept_envelope_flagged(&mut self, envelope: &H2V4Envelope, guard_verified: bool) {
         // gov5's SyncInfo TC, before the message itself as gov5 orders it;
         // translated only when the view it leads to is ahead of this node
         // (R2-C1). Under rotate-on-timeout a TC for a view this node already
@@ -4810,8 +4819,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // when this process should stop. Only a fatal local fault
                 // (the vote log failing) ends the step: no peer input can
                 // make one.
-                if let Err(err) = self.engine.process_event(ConsensusEvent::Message(message))
-                {
+                let processed = if guard_verified {
+                    self.engine.process_guard_verified_message(message)
+                } else {
+                    self.engine.process_event(ConsensusEvent::Message(message))
+                };
+                if let Err(err) = processed {
                     report_engine_error(&err, "message", &mut self.fatal);
                 }
             }

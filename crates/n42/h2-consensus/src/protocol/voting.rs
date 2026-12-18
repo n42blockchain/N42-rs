@@ -71,6 +71,11 @@ impl ConsensusEngine {
         signature: &n42_h2_primitives::BlsSignature,
         verified: bool,
     ) -> ConsensusResult<()> {
+        // This exact copy was verified by the gossip guard (amendment 1).
+        let verified = verified
+            || self.guard_verified.as_ref().is_some_and(|(k, v, who, hash, sig)| {
+                *k == kind && *v == view && *who == voter && *hash == block_hash && sig == signature
+            });
         let current = self.round_state.current_view();
         let window = super::state_machine::VOTERS_SEEN_WINDOW as u64;
         self.member_equivocation.prune(current, window);

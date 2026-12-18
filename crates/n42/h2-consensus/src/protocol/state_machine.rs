@@ -641,9 +641,6 @@ pub struct ConsensusEngine {
     /// not lead (RULING-flood-phase2 section 7;
     /// [`super::member_equivocation`]).
     pub(super) member_equivocation: super::member_equivocation::MemberEquivocation,
-    /// The peer the message being processed arrived from, while a
-    /// `*_from` entry point runs (`None` otherwise and during a replay).
-    pub(super) message_peer: Option<super::member_equivocation::PeerKey>,
     /// Tracks the signed-message commitment per proposer in the current view,
     /// with the first signed proposal as evidence. The commitment includes
     /// validator changes, so reusing a block hash with a different
@@ -864,7 +861,6 @@ impl ConsensusEngine {
             late_commit_votes: Default::default(),
             late_proposals: Default::default(),
             member_equivocation: Default::default(),
-            message_peer: None,
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
@@ -1018,7 +1014,6 @@ impl ConsensusEngine {
             late_commit_votes: Default::default(),
             late_proposals: Default::default(),
             member_equivocation: Default::default(),
-            message_peer: None,
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
@@ -2174,21 +2169,6 @@ impl ConsensusEngine {
         }
     }
 
-    /// [`Self::process_event`] for a message that arrived from `peer` (an
-    /// opaque key of the sending peer): the member-wide equivocation check
-    /// bounds its failed signature checks per sending peer
-    /// ([`super::member_equivocation`]).
-    pub fn process_event_from(
-        &mut self,
-        event: ConsensusEvent,
-        peer: Option<super::member_equivocation::PeerKey>,
-    ) -> ConsensusResult<()> {
-        let previous = std::mem::replace(&mut self.message_peer, peer);
-        let result = self.process_event(event);
-        self.message_peer = previous;
-        result
-    }
-
     /// Processes an exact Vote/CommitVote message authenticated by
     /// [`Self::authenticate_vote_batch`] without repeating its pairing.
     pub fn process_authenticated_message(
@@ -3144,14 +3124,11 @@ impl ConsensusEngine {
         // message, not by the sender of the message that moved the view
         // (audit 2026-10 R2-C8): what the replay flags is not reported.
         let triggering = self.unauthenticated.take();
-        // Nor is a replayed copy charged to that sender's evidence budget.
-        let peer = self.message_peer.take();
         for msg in to_replay {
             if let Err(e) = self.dispatch_message(msg, None) {
                 tracing::debug!(target: "n42::cl::engine", view = new_view, error = %e, "buffered message replay failed");
             }
         }
-        self.message_peer = peer;
         self.unauthenticated = triggering;
 
         tracing::debug!(target: "n42::cl::engine", view = new_view, "advanced to new view");

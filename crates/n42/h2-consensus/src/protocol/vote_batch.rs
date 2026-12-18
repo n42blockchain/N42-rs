@@ -87,23 +87,6 @@ impl ConsensusEngine {
     /// path: anything else, any message while batching is off, and votes for
     /// a future view (those are buffered by the ordinary path).
     pub fn queue_vote(&mut self, message: ConsensusMessage) -> Option<ConsensusMessage> {
-        self.queue_vote_inner(message)
-    }
-
-    /// [`Self::queue_vote`] for a message that arrived from `peer` (see
-    /// [`Self::process_event_from`]).
-    pub fn queue_vote_from(
-        &mut self,
-        message: ConsensusMessage,
-        peer: Option<crate::protocol::member_equivocation::PeerKey>,
-    ) -> Option<ConsensusMessage> {
-        let previous = std::mem::replace(&mut self.message_peer, peer);
-        let back = self.queue_vote_inner(message);
-        self.message_peer = previous;
-        back
-    }
-
-    fn queue_vote_inner(&mut self, message: ConsensusMessage) -> Option<ConsensusMessage> {
         if !self.vote_aggregate {
             return Some(message);
         }
@@ -236,15 +219,6 @@ impl ConsensusEngine {
     }
 
     fn flush_votes_inner(&mut self, force: bool) -> ConsensusResult<()> {
-        // The queued votes came from many peers, not from the one whose
-        // copy filled the queue: nothing flushed is charged to it.
-        let peer = self.message_peer.take();
-        let result = self.flush_queued(force);
-        self.message_peer = peer;
-        result
-    }
-
-    fn flush_queued(&mut self, force: bool) -> ConsensusResult<()> {
         if self.vote_queue.is_empty() {
             return Ok(());
         }

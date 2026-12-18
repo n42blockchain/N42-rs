@@ -2,53 +2,54 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Member-wide equivocation evidence for votes and commit votes
-//! (RULING-flood-phase2 section 7): every member, not only the view's
-//! leader, records two signing roots of one (kind, view, voter).
+//! (RULING-flood-phase2 section 7 and its amendment 1): every member, not
+//! only the view's leader, records two signing roots of one
+//! (kind, view, voter).
 //!
-//! A non-leader verifies no vote signature on the ordinary path, so this
-//! tracker keeps the first copy of a key UNVERIFIED and pays for the
-//! signatures only when a second distinct copy arrives. The rules that keep
-//! a forger from hiding a genuine pair:
+//! A non-leader verifies no vote signature on the ordinary path. This
+//! tracker therefore keeps the first copy of a key UNVERIFIED and pays for
+//! signatures only when a second, different copy arrives:
 //!
-//! - a stored copy that fails its check is dropped (charged to the peer
-//!   that sent it) and the key stays open: the genuine copy that arrives
-//!   next takes its place;
-//! - a copy of a root already verified is never checked again, and at most
-//!   two verified roots are kept per key (the pair; a third is ignored);
-//! - failed checks are bounded per SENDING PEER per view, not per key: a
-//!   peer past [`FAILURES_PER_PEER_VIEW`] is ignored for evidence in that
-//!   view, and every other peer's copies are still checked;
-//! - a copy whose signature was already verified upstream needs no check.
+//! - a stored copy that fails its check is dropped and the key stays open:
+//!   the next copy takes its place;
+//! - a root once verified is never checked again and is never deleted; at
+//!   most two verified roots are kept per key (the pair);
+//! - a copy whose signature was verified upstream (`verified`, the gossip
+//!   guard) needs no check and is never limited.
 //!
-//! Cost: an honest duplicate (same root, same signature) is a map lookup;
-//! successful checks are bounded by two per key, failed ones by the peer
-//! bound.
+//! The bound (amendment 1, guard off): one global budget of side
+//! verifications per view, [`side_verification_budget`] = 4n + 8 for a
+//! committee of n. There is no per-key and no per-peer bound. Past the
+//! budget a copy can still fill an empty first slot but triggers no
+//! verification, and nothing recorded is deleted.
+//!
+//! STATED LIMIT: a forger who saturates the budget in a view can stop the
+//! members that do not lead it from recording evidence in that view. The
+//! leader's own path (its trackers, which verify every vote it receives) is
+//! unaffected, so this is never worse than before this tracker, when only
+//! the leader recorded. With the gossip guard on, copies carry the verified
+//! flag, bypass the budget, and a forger cannot stop a genuine pair from
+//! being recorded.
 
 use alloy_primitives::B256;
 use std::collections::HashMap;
 
 use super::equivocation::{EquivocationKind, SignedValue};
 
-/// An opaque key for the peer a copy arrived from (the transport's
-/// propagation source, hashed by the caller). `None` stands for "unknown":
-/// a buffered future-view replay, or a caller that names no peer. It is a
-/// budget bucket of its own.
-pub type PeerKey = u64;
-
-/// Failed signature checks charged to one sending peer in one view before
-/// that peer's copies are ignored for evidence in that view. An honest
-/// peer fails none (a relayed forgery aside); four leave room for a few
-/// such relays.
-pub const FAILURES_PER_PEER_VIEW: u32 = 4;
+/// The side verifications one view may spend on member-wide evidence, for
+/// a committee of `committee` members (amendment 1: of the order 4n + 8).
+pub const fn side_verification_budget(committee: usize) -> u32 {
+    (committee as u32).saturating_mul(4).saturating_add(8)
+}
 
 /// What a signature check said about one stored or arriving copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CopyCheck {
     /// Signed by the voter over the kind's message.
     Valid,
-    /// Does not verify: charged to the peer that sent it.
+    /// Does not verify.
     Forged,
-    /// Not a copy of this kind (a progress vote): dropped, not charged.
+    /// Not a copy of this kind (a progress vote): dropped.
     Neutral,
 }
 
@@ -56,15 +57,40 @@ pub(super) enum CopyCheck {
 struct Held {
     root: B256,
     signed: SignedValue,
-    peer: Option<PeerKey>,
 }
 
 #[derive(Debug, Default)]
 struct Entry {
-    /// The first copy, unverified. Only while nothing is verified.
+    /// The first copy not yet verified, of a root not verified.
     pending: Option<Held>,
-    /// Verified copies, distinct roots, at most two.
+    /// Verified copies, distinct roots, at most two; never removed.
     verified: Vec<Held>,
+    /// The pair was emitted.
+    reported: bool,
+}
+
+impl Entry {
+    fn has_verified(&self, root: B256) -> bool {
+        self.verified.iter().any(|held| held.root == root)
+    }
+
+    fn push_verified(&mut self, held: Held) {
+        if self.verified.len() < 2 && !self.has_verified(held.root) {
+            if self.pending.as_ref().is_some_and(|pending| pending.root == held.root) {
+                self.pending = None;
+            }
+            self.verified.push(held);
+        }
+    }
+
+    /// The pair, once, when two roots are verified.
+    fn take_pair(&mut self) -> Option<(SignedValue, SignedValue)> {
+        if self.reported || self.verified.len() < 2 {
+            return None;
+        }
+        self.reported = true;
+        Some((self.verified[0].signed.clone(), self.verified[1].signed.clone()))
+    }
 }
 
 /// One arriving copy, as [`MemberEquivocation::observe`] takes it.
@@ -77,16 +103,18 @@ pub(super) struct Arrival<'a> {
     pub(super) root: B256,
     /// The signature bytes as carried (compared before anything is built).
     pub(super) signature: &'a [u8],
-    /// Whether the signature was verified upstream (no check needed).
+    /// Whether the signature was verified upstream (no check, no budget).
     pub(super) verified: bool,
-    pub(super) peer: Option<PeerKey>,
+    /// The view's side-verification budget ([`side_verification_budget`]).
+    pub(super) budget: u32,
 }
 
 /// The member-wide tracker: per (kind, view, voter), see the module docs.
 #[derive(Debug, Default)]
 pub(super) struct MemberEquivocation {
     entries: HashMap<(EquivocationKind, u64, u32), Entry>,
-    failures: HashMap<(u64, Option<PeerKey>), u32>,
+    /// Side verifications spent per view.
+    spent: HashMap<u64, u32>,
     pruned_at: u64,
 }
 
@@ -99,102 +127,96 @@ impl MemberEquivocation {
         self.pruned_at = current;
         let oldest = current.saturating_sub(window);
         self.entries.retain(|(_, view, _), _| *view >= oldest);
-        self.failures.retain(|(view, _), _| *view >= oldest);
+        self.spent.retain(|view, _| *view >= oldest);
     }
 
-    /// Whether `peer` has used up its failed checks in `view`.
-    pub(super) fn exhausted(&self, view: u64, peer: Option<PeerKey>) -> bool {
-        self.failures.get(&(view, peer)).is_some_and(|n| *n >= FAILURES_PER_PEER_VIEW)
+    /// Side verifications spent in `view`.
+    pub(super) fn spent(&self, view: u64) -> u32 {
+        self.spent.get(&view).copied().unwrap_or(0)
     }
 
-    fn charge(&mut self, view: u64, peer: Option<PeerKey>) {
-        *self.failures.entry((view, peer)).or_default() += 1;
+    /// Whether `voter`'s `root` of `kind` in `view` is recorded as verified.
+    #[cfg(test)]
+    pub(super) fn is_verified(&self, kind: EquivocationKind, view: u64, voter: u32, root: B256) -> bool {
+        self.entries.get(&(kind, view, voter)).is_some_and(|entry| entry.has_verified(root))
     }
 
-    /// Takes one copy. `make` builds its signed value (only when it is kept
-    /// or checked); `check` verifies a signed value of this key. Returns the
-    /// pair, first-verified first, exactly once per key: when the second
-    /// verified root is added.
+    /// Takes one copy. `make` builds its signed value; `check` verifies a
+    /// signed value of this key and is called only within the view's
+    /// budget. Returns the pair, first verified first, exactly once per key.
     pub(super) fn observe(
         &mut self,
         arrival: Arrival<'_>,
         make: impl FnOnce() -> SignedValue,
         mut check: impl FnMut(&SignedValue) -> CopyCheck,
     ) -> Option<(SignedValue, SignedValue)> {
-        let Arrival { kind, view, voter, root, signature, verified, peer } = arrival;
-        let exhausted = !verified && self.exhausted(view, peer);
+        let Arrival { kind, view, voter, root, signature, verified, budget } = arrival;
+        let mut spent = self.spent(view);
         let entry = self.entries.entry((kind, view, voter)).or_default();
-        if entry.verified.len() >= 2 || entry.verified.iter().any(|held| held.root == root) {
+        if entry.verified.len() >= 2 || entry.has_verified(root) {
             return None;
         }
-        if let Some(pending) = &entry.pending
-            && pending.root == root
-            && pending.signed.signature.as_ref() == signature
-        {
-            // The same copy again (multi-path delivery). Verified upstream
-            // this time: the pending copy is proven.
-            if verified && let Some(pending) = entry.pending.take() {
-                entry.verified.push(pending);
-            }
+        let repeat = entry
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.root == root && pending.signed.signature.as_ref() == signature);
+        if repeat && !verified {
+            // The same copy again (multi-path delivery).
             return None;
         }
-        if exhausted {
-            return None;
-        }
-        let incoming = Held { root, signed: make(), peer };
-        if entry.pending.is_none() && entry.verified.is_empty() {
-            if verified {
-                entry.verified.push(incoming);
-            } else {
-                entry.pending = Some(incoming);
+        // One side verification, if the view's budget allows it.
+        let mut verify = |signed: &SignedValue| {
+            if spent >= budget {
+                return None;
             }
-            return None;
-        }
-        // A second copy that differs: the pending first is checked now (a
-        // verified incoming copy of the same root supersedes it unchecked).
-        let mut charged = Vec::new();
-        if let Some(pending) = entry.pending.take()
-            && !(verified && pending.root == root)
-        {
-            match check(&pending.signed) {
-                CopyCheck::Valid => entry.verified.push(pending),
-                CopyCheck::Forged => charged.push(pending.peer),
-                CopyCheck::Neutral => {}
-            }
-        }
-        let outcome = if entry.verified.iter().any(|held| held.root == root) {
-            None
-        } else if entry.verified.is_empty() {
-            // The first failed: the key stays open, the incoming copy waits
-            // unverified in its place.
-            if verified {
-                entry.verified.push(incoming);
-            } else {
-                entry.pending = Some(incoming);
-            }
-            None
-        } else {
-            let ok = verified
-                || match check(&incoming.signed) {
-                    CopyCheck::Valid => true,
-                    CopyCheck::Forged => {
-                        charged.push(peer);
-                        false
-                    }
-                    CopyCheck::Neutral => false,
-                };
-            if ok {
-                entry.verified.push(incoming);
-                (entry.verified.len() == 2)
-                    .then(|| (entry.verified[0].signed.clone(), entry.verified[1].signed.clone()))
-            } else {
-                None
-            }
+            spent += 1;
+            Some(check(signed))
         };
-        for peer in charged {
-            self.charge(view, peer);
+        let incoming = Held { root, signed: make() };
+        if verified {
+            // Guard on: no check, no budget. A pending copy of another root
+            // is checked now (within the budget) to complete a pair.
+            entry.push_verified(incoming);
+            if let Some(pending) = entry.pending.take() {
+                match verify(&pending.signed) {
+                    Some(CopyCheck::Valid) => entry.push_verified(pending),
+                    Some(CopyCheck::Forged | CopyCheck::Neutral) => {}
+                    // Past the budget: kept, unverified.
+                    None => entry.pending = Some(pending),
+                }
+            }
+        } else if entry.pending.is_none() && entry.verified.is_empty() {
+            entry.pending = Some(incoming);
+        } else {
+            // A second copy that differs. The pending first is checked
+            // first; past the budget nothing is checked and nothing stored
+            // changes, but an empty first slot is filled.
+            if let Some(pending) = entry.pending.take() {
+                match verify(&pending.signed) {
+                    Some(CopyCheck::Valid) => entry.push_verified(pending),
+                    // A forged first gives its slot to the next copy.
+                    Some(CopyCheck::Forged | CopyCheck::Neutral) => {}
+                    None => entry.pending = Some(pending),
+                }
+            }
+            if entry.has_verified(root) {
+                // Its root is proven by the first.
+            } else if entry.verified.is_empty() {
+                // No verified root to conflict with: it waits in the slot.
+                entry.pending.get_or_insert(incoming);
+            } else {
+                match verify(&incoming.signed) {
+                    Some(CopyCheck::Valid) => entry.push_verified(incoming),
+                    Some(CopyCheck::Forged | CopyCheck::Neutral) => {}
+                    None => {
+                        entry.pending.get_or_insert(incoming);
+                    }
+                }
+            }
         }
-        outcome
+        let pair = entry.take_pair();
+        self.spent.insert(view, spent);
+        pair
     }
 }
 
@@ -202,6 +224,8 @@ impl MemberEquivocation {
 mod tests {
     use super::*;
     use alloy_primitives::Bytes;
+
+    const BUDGET: u32 = 24;
 
     fn signed(root: B256, sig: u8) -> SignedValue {
         SignedValue { block_hash: root, message: Bytes::from(root.to_vec()), signature: Bytes::from(vec![sig; 96]) }
@@ -212,17 +236,18 @@ mod tests {
         if s.signature[0] == 0xFF { CopyCheck::Forged } else { CopyCheck::Valid }
     }
 
-    fn arrive(
+    fn observe(
         t: &mut MemberEquivocation,
+        voter: u32,
         root: u8,
         sig: u8,
-        peer: u64,
+        verified: bool,
         checks: &mut u32,
     ) -> Option<(SignedValue, SignedValue)> {
         let root = B256::repeat_byte(root);
         let s = [sig; 96];
         t.observe(
-            Arrival { kind: EquivocationKind::Vote, view: 5, voter: 2, root, signature: &s, verified: false, peer: Some(peer) },
+            Arrival { kind: EquivocationKind::Vote, view: 5, voter, root, signature: &s, verified, budget: BUDGET },
             || signed(root, sig),
             |v| {
                 *checks += 1;
@@ -231,65 +256,111 @@ mod tests {
         )
     }
 
+    fn arrive(t: &mut MemberEquivocation, root: u8, sig: u8, checks: &mut u32) -> Option<(SignedValue, SignedValue)> {
+        observe(t, 2, root, sig, false, checks)
+    }
+
+    fn arrive_verified(t: &mut MemberEquivocation, root: u8, sig: u8, checks: &mut u32) -> Option<(SignedValue, SignedValue)> {
+        observe(t, 2, root, sig, true, checks)
+    }
+
+    #[test]
+    fn budget_is_four_n_plus_eight() {
+        assert_eq!(side_verification_budget(4), 24);
+        assert_eq!(side_verification_budget(7), 36);
+    }
+
     #[test]
     fn honest_duplicates_cost_no_check_and_a_real_pair_is_found_once() {
         let mut t = MemberEquivocation::default();
         let mut checks = 0;
-        assert!(arrive(&mut t, 1, 1, 7, &mut checks).is_none());
-        assert!(arrive(&mut t, 1, 1, 8, &mut checks).is_none());
+        assert!(arrive(&mut t, 1, 1, &mut checks).is_none());
+        assert!(arrive(&mut t, 1, 1, &mut checks).is_none());
         assert_eq!(checks, 0);
-        let pair = arrive(&mut t, 2, 2, 8, &mut checks).expect("pair");
+        let pair = arrive(&mut t, 2, 2, &mut checks).expect("pair");
         assert_eq!((pair.0.block_hash, pair.1.block_hash), (B256::repeat_byte(1), B256::repeat_byte(2)));
         assert_eq!(checks, 2);
-        assert!(arrive(&mut t, 3, 3, 8, &mut checks).is_none(), "a third root is ignored");
-        assert!(arrive(&mut t, 2, 2, 9, &mut checks).is_none(), "reported once");
+        assert!(arrive(&mut t, 3, 3, &mut checks).is_none(), "a third root is ignored");
+        assert!(arrive(&mut t, 2, 2, &mut checks).is_none(), "reported once");
         assert_eq!(checks, 2);
+        assert_eq!(t.spent(5), 2);
     }
 
     #[test]
     fn a_forged_first_gives_way_and_the_key_stays_open() {
         let mut t = MemberEquivocation::default();
         let mut checks = 0;
-        // P forges both roots; the genuine copies come from Q.
-        assert!(arrive(&mut t, 1, 0xFF, 1, &mut checks).is_none());
-        assert!(arrive(&mut t, 2, 0xFF, 1, &mut checks).is_none());
-        assert!(arrive(&mut t, 1, 1, 2, &mut checks).is_none());
-        assert!(arrive(&mut t, 2, 2, 2, &mut checks).is_some());
+        assert!(arrive(&mut t, 1, 0xFF, &mut checks).is_none());
+        assert!(arrive(&mut t, 2, 0xFF, &mut checks).is_none());
+        assert!(arrive(&mut t, 1, 1, &mut checks).is_none());
+        assert!(arrive(&mut t, 2, 2, &mut checks).is_some());
     }
 
     #[test]
     fn a_forged_same_root_copy_does_not_shadow_the_genuine_one() {
         let mut t = MemberEquivocation::default();
         let mut checks = 0;
-        assert!(arrive(&mut t, 1, 0xFF, 1, &mut checks).is_none());
-        // The genuine root-1 copy differs in its signature: not a repeat.
-        assert!(arrive(&mut t, 1, 1, 2, &mut checks).is_none());
-        assert!(arrive(&mut t, 2, 2, 2, &mut checks).is_some());
+        assert!(arrive(&mut t, 1, 0xFF, &mut checks).is_none());
+        assert!(arrive(&mut t, 1, 1, &mut checks).is_none());
+        assert!(arrive(&mut t, 2, 2, &mut checks).is_some());
     }
 
     #[test]
-    fn the_failure_bound_is_per_peer() {
+    fn past_the_budget_nothing_is_checked_and_nothing_verified_is_lost() {
         let mut t = MemberEquivocation::default();
         let mut checks = 0;
-        arrive(&mut t, 1, 1, 2, &mut checks); // genuine first from Q
-        for i in 0..20u8 {
-            arrive(&mut t, 10 + i, 0xFF, 1, &mut checks);
+        // The real first root, then a forged second: root 1 is verified.
+        arrive(&mut t, 1, 1, &mut checks);
+        arrive(&mut t, 9, 0xFF, &mut checks);
+        assert!(t.is_verified(EquivocationKind::Vote, 5, 2, B256::repeat_byte(1)));
+        for i in 0..(BUDGET as u8 * 2) {
+            arrive(&mut t, 10 + i, 0xFF, &mut checks);
         }
-        assert!(t.exhausted(5, Some(1)));
-        assert!(!t.exhausted(5, Some(2)));
-        assert!(checks <= 1 + FAILURES_PER_PEER_VIEW, "{checks}");
-        // P is ignored now, Q is still checked.
-        let before = checks;
-        assert!(arrive(&mut t, 2, 2, 1, &mut checks).is_none());
-        assert_eq!(checks, before);
-        assert!(arrive(&mut t, 2, 2, 2, &mut checks).is_some());
+        assert_eq!(checks, BUDGET, "the view's budget caps the checks");
+        assert!(t.is_verified(EquivocationKind::Vote, 5, 2, B256::repeat_byte(1)), "the verified root stays");
+        // The real second root now costs nothing and proves nothing...
+        assert!(arrive(&mut t, 2, 2, &mut checks).is_none());
+        assert_eq!(checks, BUDGET);
+        // ...unless the guard verified it upstream.
+        assert!(arrive_verified(&mut t, 2, 2, &mut checks).is_some());
+        assert_eq!(checks, BUDGET);
+    }
+
+    #[test]
+    fn past_the_budget_a_copy_still_fills_an_empty_first_slot() {
+        let mut t = MemberEquivocation::default();
+        let mut checks = 0;
+        // Spend the view's budget on another voter's key.
+        observe(&mut t, 3, 0x77, 1, false, &mut checks);
+        for i in 0..(BUDGET as u8 + 4) {
+            observe(&mut t, 3, 0x80 + i, 0xFF, false, &mut checks);
+        }
+        assert_eq!(t.spent(5), BUDGET);
+        checks = 0;
+        // Voter 2's first copy is kept; it cannot be checked any more...
+        assert!(arrive(&mut t, 1, 1, &mut checks).is_none());
+        assert!(arrive_verified(&mut t, 2, 2, &mut checks).is_none(), "the first cannot be checked past the budget");
+        assert!(t.is_verified(EquivocationKind::Vote, 5, 2, B256::repeat_byte(2)));
+        // ...but guard-verified copies pair without any budget.
+        assert!(arrive_verified(&mut t, 1, 1, &mut checks).is_some());
+        assert_eq!(checks, 0);
+    }
+
+    #[test]
+    fn verified_copies_pair_without_any_check() {
+        let mut t = MemberEquivocation::default();
+        let mut checks = 0;
+        assert!(arrive_verified(&mut t, 1, 1, &mut checks).is_none());
+        assert!(arrive_verified(&mut t, 2, 2, &mut checks).is_some());
+        assert_eq!(checks, 0);
+        assert_eq!(t.spent(5), 0);
     }
 
     #[test]
     fn prune_keeps_the_window() {
         let mut t = MemberEquivocation::default();
         let mut checks = 0;
-        arrive(&mut t, 1, 1, 2, &mut checks);
+        arrive(&mut t, 1, 1, &mut checks);
         t.prune(13, 8);
         assert_eq!(t.entries.len(), 1);
         t.prune(14, 8);

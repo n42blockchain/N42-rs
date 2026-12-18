@@ -2,7 +2,7 @@ use alloy_primitives::{Bytes, B256};
 use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, PrepareQC, Vote, ViewNumber};
 
 use super::equivocation::{check_equivocation, EquivocationEvidence, EquivocationKind, LateCheck, SignedValue};
-use super::member_equivocation::{Arrival, CopyCheck};
+use super::member_equivocation::{side_verification_budget, Arrival, CopyCheck};
 use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
 
@@ -39,6 +39,11 @@ impl ConsensusEngine {
     /// ([`super::member_equivocation`]). Never counted toward anything; a
     /// proven pair is emitted exactly as the leader emits one. A copy of a
     /// view this node leads is left to the leader path.
+    ///
+    /// Best effort (amendment 1): side verifications are bounded by one
+    /// budget per view, 4n + 8. A forger who saturates it stops non-leaders
+    /// from recording evidence in that view; the leader path is unchanged,
+    /// so this is never worse than leader-only recording.
     pub(super) fn member_vote_evidence(
         &mut self,
         kind: EquivocationKind,
@@ -91,7 +96,7 @@ impl ConsensusEngine {
             root: block_hash,
             signature: &signature_bytes,
             verified,
-            peer: self.message_peer,
+            budget: side_verification_budget(self.validator_set_for_view(view).len() as usize),
         };
         self.member_equivocation.prune(current, window);
         let Some(pair) = self.member_equivocation.observe(arrival, make, check) else { return Ok(()) };

@@ -11,7 +11,7 @@ use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, H2V4ChainIdenti
 use n42_h2_primitives::BlsSecretKey;
 use tokio::sync::mpsc;
 
-use super::member_equivocation::{PeerKey, FAILURES_PER_PEER_VIEW};
+use super::member_equivocation::side_verification_budget;
 use super::quorum::ConsensusSigningProfile;
 use super::state_machine::{ConsensusEngine, ConsensusEvent, EngineOutput};
 use crate::{EquivocationKind, ValidatorInfo, ValidatorSet};
@@ -21,8 +21,6 @@ const N: usize = 4;
 /// validator 2 equivocates.
 const MEMBER: u32 = 3;
 const VOTER: u32 = 2;
-const FORGER: PeerKey = 0xF0;
-const HONEST: PeerKey = 0x11;
 const A: B256 = B256::repeat_byte(0xA1);
 const B: B256 = B256::repeat_byte(0xB2);
 
@@ -88,17 +86,41 @@ fn message(kind: EquivocationKind, profile: ConsensusSigningProfile, keys: &[Bls
     }
 }
 
-/// Delivers `message` from `peer` the way the service does: through the
-/// batch queue when batching is on, then the ordinary path.
-fn deliver(engine: &mut ConsensusEngine, message: ConsensusMessage, peer: PeerKey) {
-    if let Some(message) = engine.queue_vote_from(message, Some(peer)) {
-        let _ = engine.process_event_from(ConsensusEvent::Message(message), Some(peer));
+/// Delivers `message` the way the service does: through the batch queue
+/// when batching is on, then the ordinary path.
+fn deliver(engine: &mut ConsensusEngine, message: ConsensusMessage) {
+    if let Some(message) = engine.queue_vote(message) {
+        let _ = engine.process_event(ConsensusEvent::Message(message));
     }
     let _ = engine.flush_votes();
 }
 
-/// Forged copies under voter 2 arrive from peer P for both roots, then the
-/// voter's two real roots arrive through peer Q: the member records the pair.
+/// Delivers a copy whose signature the gossip guard verified (guard on).
+fn deliver_verified(engine: &mut ConsensusEngine, kind: EquivocationKind, voter: u32, hash: B256, keys: &[BlsSecretKey]) {
+    let profile = engine.signing_profile();
+    let signature = match message(kind, profile, keys, voter, voter as usize, hash) {
+        ConsensusMessage::Vote(v) => v.signature,
+        ConsensusMessage::CommitVote(cv) => cv.signature,
+        _ => unreachable!("a vote"),
+    };
+    engine.member_vote_evidence(kind, 1, voter, hash, &signature, true).expect("emitted");
+}
+
+/// Spends view 1's side-verification budget with forgeries under voter 2:
+/// one real first root, then forged second roots well past the budget.
+fn saturate(engine: &mut ConsensusEngine, kind: EquivocationKind, keys: &[BlsSecretKey], real_first: B256) {
+    let profile = engine.signing_profile();
+    deliver(engine, message(kind, profile, keys, VOTER, VOTER as usize, real_first));
+    for i in 0..(BUDGET as u8 + 16) {
+        deliver(engine, message(kind, profile, keys, VOTER, 0, B256::repeat_byte(0x30 + i)));
+    }
+}
+
+const BUDGET: u32 = side_verification_budget(N);
+
+/// Forged copies under voter 2 for both roots (relayed by honest peers:
+/// gossip names no author), then the voter's two real roots: the member
+/// records the pair.
 fn forged_first_then_real_pair(kind: EquivocationKind) {
     let keys = keys();
     for batched in [false, true] {
@@ -108,17 +130,17 @@ fn forged_first_then_real_pair(kind: EquivocationKind) {
         let profile = member.signing_profile();
         let forged = |hash| message(kind, profile, &keys, VOTER, 0, hash);
         let real = |hash| message(kind, profile, &keys, VOTER, VOTER as usize, hash);
-        deliver(&mut member, forged(A), FORGER);
-        deliver(&mut member, forged(B), FORGER);
-        deliver(&mut member, forged(A), FORGER);
+        deliver(&mut member, forged(A));
+        deliver(&mut member, forged(B));
+        deliver(&mut member, forged(A));
         assert!(evidence(&drain(&mut rx), profile).is_empty(), "forgeries prove nothing");
-        deliver(&mut member, real(A), HONEST);
-        deliver(&mut member, real(A), HONEST);
-        deliver(&mut member, real(B), HONEST);
+        deliver(&mut member, real(A));
+        deliver(&mut member, real(A));
+        deliver(&mut member, real(B));
         assert_eq!(evidence(&drain(&mut rx), profile), vec![(kind, VOTER, A, B)], "batched: {batched}");
         // Reported once.
-        deliver(&mut member, real(B), FORGER);
-        deliver(&mut member, real(A), HONEST);
+        deliver(&mut member, real(B));
+        deliver(&mut member, real(A));
         assert!(evidence(&drain(&mut rx), profile).is_empty());
     }
 }
@@ -134,40 +156,95 @@ fn a_member_proves_a_double_commit_vote_past_forged_copies() {
 }
 
 #[test]
+fn relayed_forgeries_below_the_budget_do_not_block_evidence() {
+    let keys = keys();
+    for kind in [EquivocationKind::Vote, EquivocationKind::CommitVote] {
+        let (mut member, mut rx) = engine(MEMBER, &keys);
+        let profile = member.signing_profile();
+        deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, A));
+        // Forged second roots, interleaved with the forged first, short of
+        // the budget: each costs one check, none blocks the real pair.
+        let mut i = 0u8;
+        while member.member_equivocation.spent(1) + 2 < BUDGET {
+            deliver(&mut member, message(kind, profile, &keys, VOTER, 0, B256::repeat_byte(0x30 + i)));
+            deliver(&mut member, message(kind, profile, &keys, VOTER, 0, A));
+            i += 1;
+        }
+        assert!(evidence(&drain(&mut rx), profile).is_empty());
+        deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, B));
+        assert_eq!(evidence(&drain(&mut rx), profile), vec![(kind, VOTER, A, B)], "{kind:?}");
+        assert!(member.member_equivocation.spent(1) <= BUDGET);
+    }
+}
+
+#[test]
 fn a_forged_pair_is_no_evidence() {
     let keys = keys();
     for kind in [EquivocationKind::Vote, EquivocationKind::CommitVote] {
         let (mut member, mut rx) = engine(MEMBER, &keys);
         let profile = member.signing_profile();
         // Two forgeries; then one real root and a forged second.
-        deliver(&mut member, message(kind, profile, &keys, VOTER, 0, A), FORGER);
-        deliver(&mut member, message(kind, profile, &keys, VOTER, 3, B), FORGER);
-        deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, A), HONEST);
-        deliver(&mut member, message(kind, profile, &keys, VOTER, 1, B), HONEST);
+        deliver(&mut member, message(kind, profile, &keys, VOTER, 0, A));
+        deliver(&mut member, message(kind, profile, &keys, VOTER, 3, B));
+        deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, A));
+        deliver(&mut member, message(kind, profile, &keys, VOTER, 1, B));
         assert!(evidence(&drain(&mut rx), profile).is_empty(), "{kind:?}");
     }
 }
 
 #[test]
-fn the_failure_bound_is_per_sending_peer() {
+fn saturation_never_deletes_a_verified_root() {
     let keys = keys();
-    let kind = EquivocationKind::Vote;
-    let (mut member, mut rx) = engine(MEMBER, &keys);
-    let profile = member.signing_profile();
-    deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, A), HONEST);
-    // P floods forged second roots: each costs a failed check until its
-    // budget for the view is used up.
-    for i in 0..(FAILURES_PER_PEER_VIEW as u8 + 8) {
-        deliver(&mut member, message(kind, profile, &keys, VOTER, 0, B256::repeat_byte(0x30 + i)), FORGER);
+    for kind in [EquivocationKind::Vote, EquivocationKind::CommitVote] {
+        let (mut member, mut rx) = engine(MEMBER, &keys);
+        let profile = member.signing_profile();
+        saturate(&mut member, kind, &keys, A);
+        assert_eq!(member.member_equivocation.spent(1), BUDGET, "the view's budget caps the checks");
+        assert!(member.member_equivocation.is_verified(kind, 1, VOTER, A), "root A stays recorded");
+        // The stated limit: past the budget the real second root, unverified,
+        // proves nothing on a non-leader...
+        deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, B));
+        assert!(evidence(&drain(&mut rx), profile).is_empty());
+        assert!(member.member_equivocation.is_verified(kind, 1, VOTER, A));
+        assert_eq!(member.member_equivocation.spent(1), BUDGET);
     }
-    assert!(member.member_equivocation.exhausted(1, Some(FORGER)));
-    assert!(!member.member_equivocation.exhausted(1, Some(HONEST)));
-    // P is ignored for evidence in the view, even with the real copy...
-    deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, B), FORGER);
-    assert!(evidence(&drain(&mut rx), profile).is_empty());
-    // ...while every other peer is still checked.
-    deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, B), HONEST);
-    assert_eq!(evidence(&drain(&mut rx), profile), vec![(kind, VOTER, A, B)]);
+}
+
+#[test]
+fn verified_copies_bypass_the_budget() {
+    let keys = keys();
+    for kind in [EquivocationKind::Vote, EquivocationKind::CommitVote] {
+        // A saturated view: root A was verified before the budget ran out.
+        let (mut member, mut rx) = engine(MEMBER, &keys);
+        let profile = member.signing_profile();
+        saturate(&mut member, kind, &keys, A);
+        deliver_verified(&mut member, kind, VOTER, B, &keys);
+        assert_eq!(evidence(&drain(&mut rx), profile), vec![(kind, VOTER, A, B)], "{kind:?}");
+        assert_eq!(member.member_equivocation.spent(1), BUDGET);
+        // Another voter's key in the same saturated view: both roots
+        // guard-verified, no side verification at all.
+        let other = 0;
+        deliver_verified(&mut member, kind, other, A, &keys);
+        deliver_verified(&mut member, kind, other, B, &keys);
+        assert_eq!(evidence(&drain(&mut rx), profile), vec![(kind, other, A, B)]);
+        assert_eq!(member.member_equivocation.spent(1), BUDGET);
+    }
+}
+
+#[test]
+fn saturation_never_touches_the_leaders_record() {
+    // View 1's leader verifies every vote it receives on its own path; the
+    // member budget does not apply to it.
+    let keys = keys();
+    for kind in [EquivocationKind::Vote, EquivocationKind::CommitVote] {
+        let (mut leader, mut rx) = engine(1, &keys);
+        assert!(leader.is_current_leader());
+        let profile = leader.signing_profile();
+        saturate(&mut leader, kind, &keys, A);
+        deliver(&mut leader, message(kind, profile, &keys, VOTER, VOTER as usize, B));
+        assert_eq!(evidence(&drain(&mut rx), profile), vec![(kind, VOTER, A, B)], "{kind:?}");
+        assert_eq!(leader.member_equivocation.spent(1), 0, "the member tracker stays out");
+    }
 }
 
 #[test]
@@ -179,11 +256,11 @@ fn a_member_never_counts_a_vote_toward_a_qc() {
         let profile = member.signing_profile();
         for kind in [EquivocationKind::Vote, EquivocationKind::CommitVote] {
             for voter in 0..N as u32 {
-                deliver(&mut member, message(kind, profile, &keys, voter, voter as usize, A), HONEST);
+                deliver(&mut member, message(kind, profile, &keys, voter, voter as usize, A));
             }
         }
         // An equivocating voter's pair is evidence and still no quorum.
-        deliver(&mut member, message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, B), HONEST);
+        deliver(&mut member, message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, B));
         let outputs = drain(&mut rx);
         assert!(member.prepare_qc.is_none(), "batched: {batched}");
         assert!(member.vote_collector.is_none() || member.vote_collector.as_ref().is_some_and(|c| c.vote_count() == 0));
@@ -205,12 +282,12 @@ fn a_member_proves_a_pair_split_across_the_view_boundary() {
             let (mut member, mut rx) = engine(MEMBER, &keys);
             member.set_vote_aggregate(batched);
             let profile = member.signing_profile();
-            deliver(&mut member, message(kind, profile, &keys, VOTER, 0, A), FORGER);
-            deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, A), HONEST);
+            deliver(&mut member, message(kind, profile, &keys, VOTER, 0, A));
+            deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, A));
             member.advance_to_view(2).expect("advance");
             drain(&mut rx);
             // The second root arrives late, for the closed view.
-            deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, B), HONEST);
+            deliver(&mut member, message(kind, profile, &keys, VOTER, VOTER as usize, B));
             assert_eq!(evidence(&drain(&mut rx), profile), vec![(kind, VOTER, A, B)], "{kind:?} batched: {batched}");
         }
     }
@@ -222,7 +299,7 @@ fn the_leader_path_does_not_report_twice() {
     let keys = keys();
     let (mut leader, mut rx) = engine(1, &keys);
     let profile = leader.signing_profile();
-    deliver(&mut leader, message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, A), HONEST);
-    deliver(&mut leader, message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, B), HONEST);
+    deliver(&mut leader, message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, A));
+    deliver(&mut leader, message(EquivocationKind::Vote, profile, &keys, VOTER, VOTER as usize, B));
     assert_eq!(evidence(&drain(&mut rx), profile), vec![(EquivocationKind::Vote, VOTER, A, B)]);
 }

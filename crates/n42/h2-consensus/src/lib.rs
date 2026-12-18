@@ -83,7 +83,7 @@ pub use protocol::adoption::{QcAdoption, QcCarrier};
 pub use protocol::committed_head::{ChConflict, ChVerdict, CommittedHead};
 pub use protocol::RestartRepair;
 pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};
-pub use protocol::member_equivocation::PeerKey;
+pub use protocol::member_equivocation::side_verification_budget;
 #[cfg(feature = "test-hooks")]
 pub use protocol::test_equivocation::twin_block_hash;
 pub use protocol::{ConsensusEngine, ConsensusEvent, EngineOutput, Pacemaker, Phase, profile1_effective_timeouts_ms,

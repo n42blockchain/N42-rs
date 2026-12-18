@@ -70,6 +70,12 @@ pub const METRIC_CERT_CACHE_HIT_TOTAL: &str = "n42_gossip_vbf_cert_cache_hit_tot
 /// Counter: over-budget copies delivered at once, unverified, not
 /// forwarded (cannot be decided).
 pub const METRIC_OVER_BUDGET_UNVERIFIED_TOTAL: &str = "n42_gossip_vbf_over_budget_unverified_total";
+/// Counter: checks that panicked (judged undecided, review L1).
+pub const METRIC_CHECK_PANICKED_TOTAL: &str = "n42_gossip_vbf_check_panicked_total";
+/// Counter: copies whose signature failed although they came directly from
+/// the peer mapped to their signer: the guard and the engine may disagree
+/// (review, decision 1); should stay 0.
+pub const METRIC_UNVERIFIED_FROM_SIGNER_TOTAL: &str = "n42_gossip_vbf_unverified_from_signer_total";
 /// Counter: verification jobs that waited for a worker (carried over, never
 /// dropped).
 pub const METRIC_QUEUED_TOTAL: &str = "n42_gossip_vbf_queued_total";
@@ -181,6 +187,22 @@ pub struct Checked {
     /// the view (coordinator ruling on the signature cases, row 2). Not
     /// forwarded, delivered; the engine decides.
     pub undecided: bool,
+}
+
+impl Checked {
+    /// A check that could not be decided, with no key known: the forward
+    /// state judges it [`Reason::Undecided`] before reading the key.
+    pub fn undecided(why: &'static str) -> Self {
+        Self {
+            key: GuardKey { kind: GuardKind::Proposal, view: 0, signer: CERT_ONLY_SIGNER },
+            root: B256::ZERO,
+            signature_ok: false,
+            certs_ok: false,
+            cert_rank: 0,
+            why,
+            undecided: true,
+        }
+    }
 }
 
 /// Which views the guard knows the validator set of. `None` in
@@ -548,6 +570,10 @@ pub struct VbfStats {
     /// Over-budget copies: cannot be decided, delivered at once unverified,
     /// not forwarded, never checked (coordinator ruling, review B1).
     pub over_budget_unverified: AtomicU64,
+    /// Of `unverified`: copies that came directly from the peer mapped to
+    /// their signer. Non-zero means the guard and the engine may disagree
+    /// on validity (review, decision 1).
+    pub unverified_from_signer: AtomicU64,
     /// Router copies judged (and forwarded as judged) whose id the engine
     /// already had from the over-budget path: not delivered again.
     pub router_after_local: AtomicU64,
@@ -635,6 +661,10 @@ impl ForwardState {
         self.prune(commit_view);
         self.stats.checked.fetch_add(1, Ordering::Relaxed);
         let decision = self.judge(checked, from_signer, commit_view);
+        if decision.reason == Reason::Unverified && from_signer {
+            self.stats.unverified_from_signer.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!(METRIC_UNVERIFIED_FROM_SIGNER_TOTAL).increment(1);
+        }
         let counter = self.stats.counter(decision.reason);
         counter.fetch_add(1, Ordering::Relaxed);
         let metric = if decision.forward { METRIC_FORWARDED_TOTAL } else { METRIC_NOT_FORWARDED_TOTAL };
@@ -888,13 +918,7 @@ impl GuardRuntime {
         let verifier = self.verifier.clone();
         let done = self.done_tx.clone();
         tokio::task::spawn_blocking(move || {
-            use crate::transport::TransportEvent;
-            let checked = match &job.event {
-                TransportEvent::Native { message, .. } => verifier.check(message, B256::ZERO),
-                TransportEvent::Envelope { envelope, .. } => verifier.check(&envelope.message, envelope.changes_hash),
-                // Only consensus events are submitted.
-                _ => return,
-            };
+            let checked = check_job(&verifier, &job);
             // A closed channel is a transport shutting down.
             let _ = done.send(GuardDone { job, checked });
         });
@@ -914,6 +938,32 @@ impl GuardRuntime {
         self.pump();
         let from_signer = self.member_index.get(&done.job.source) == Some(&done.checked.key.signer);
         self.state.decide(&done.checked, from_signer, commit_view)
+    }
+}
+
+/// Checks one job. Every job comes back (review L1): a check that panics,
+/// or a job that is not a consensus copy, comes back undecided (delivered,
+/// not forwarded; the engine decides), so its worker slot is freed.
+pub(crate) fn check_job(verifier: &GuardVerifier, job: &GuardJob) -> Checked {
+    use crate::transport::TransportEvent;
+    let run = || match &job.event {
+        TransportEvent::Native { message, .. } => Some(verifier.check(message, B256::ZERO)),
+        TransportEvent::Envelope { envelope, .. } => Some(verifier.check(&envelope.message, envelope.changes_hash)),
+        _ => None,
+    };
+    checked_or_undecided(run)
+}
+
+/// `check()`, or an undecided [`Checked`] when it panics or has nothing to
+/// check.
+pub(crate) fn checked_or_undecided(check: impl FnOnce() -> Option<Checked>) -> Checked {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
+        Ok(Some(checked)) => checked,
+        Ok(None) => Checked::undecided("not a consensus copy"),
+        Err(_) => {
+            metrics::counter!(METRIC_CHECK_PANICKED_TOTAL).increment(1);
+            Checked::undecided("the check panicked")
+        }
     }
 }
 

@@ -503,6 +503,40 @@ async fn a_flooding_peers_backlog_never_delays_another_peers_copy() {
     assert!(runtime.stats().queued.load(Ordering::Relaxed) > 0);
 }
 
+/// Review L1: a check that panics comes back undecided, frees its worker
+/// and is delivered, not forwarded.
+#[test]
+fn a_panicking_check_frees_its_worker_and_is_delivered_not_forwarded() {
+    let c = checked_or_undecided(|| panic!("a BLS library panic"));
+    assert!(c.undecided && !c.signature_ok);
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let not_consensus = GuardJob {
+        message_id: libp2p::gossipsub::MessageId(vec![1]),
+        source: libp2p::PeerId::random(),
+        event: crate::transport::TransportEvent::Listening("/ip4/127.0.0.1/tcp/1".parse().unwrap()),
+    };
+    assert!(check_job(&f.verifier(), &not_consensus).undecided, "no job is lost on the `_` arm either");
+    let mut runtime = GuardRuntime::new(&VbfConfig::new(f.set.clone(), f.profile), HashMap::new(), None);
+    runtime.in_flight = runtime.workers;
+    let decision = runtime.finish(&GuardDone { job: not_consensus, checked: c }, 0);
+    assert_eq!(decision, Decision { reason: Reason::Undecided, forward: false, deliver: true });
+    assert_eq!(runtime.in_flight, runtime.workers - 1, "the worker slot is free again");
+}
+
+/// Review, decision 1: a forgery that came straight from the peer mapped to
+/// its signer is counted apart (guard/engine divergence).
+#[test]
+fn an_unverified_copy_from_the_signers_mapped_peer_is_counted() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let v = f.verifier();
+    let mut state = ForwardState::new();
+    let _ = state.decide(&v.check(&f.forged_vote(80, h(1), 1), B256::ZERO), false, 0);
+    assert_eq!(state.stats().unverified_from_signer.load(Ordering::Relaxed), 0);
+    let _ = state.decide(&v.check(&f.forged_vote(80, h(2), 1), B256::ZERO), true, 0);
+    assert_eq!(state.stats().unverified_from_signer.load(Ordering::Relaxed), 1);
+    assert_eq!(state.stats().get(Reason::Unverified), 2);
+}
+
 // ---- Coordinator ruling: the three signature cases; layer 1 required ----
 
 /// Row 1: a signature that fails against the known set of its view is

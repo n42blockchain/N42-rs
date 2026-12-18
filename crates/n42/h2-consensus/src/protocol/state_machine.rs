@@ -637,6 +637,10 @@ pub struct ConsensusEngine {
     /// Proposals of closed views, for a second proposal that arrives after
     /// the view (E15).
     pub(super) late_proposals: super::equivocation::LateTracker,
+    /// Member-wide vote and commit-vote evidence for views this node does
+    /// not lead (RULING-flood-phase2 section 7;
+    /// [`super::member_equivocation`]).
+    pub(super) member_equivocation: super::member_equivocation::MemberEquivocation,
     /// Tracks the signed-message commitment per proposer in the current view,
     /// with the first signed proposal as evidence. The commitment includes
     /// validator changes, so reusing a block hash with a different
@@ -856,6 +860,7 @@ impl ConsensusEngine {
             late_votes: Default::default(),
             late_commit_votes: Default::default(),
             late_proposals: Default::default(),
+            member_equivocation: Default::default(),
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
@@ -1008,6 +1013,7 @@ impl ConsensusEngine {
             late_votes: Default::default(),
             late_commit_votes: Default::default(),
             late_proposals: Default::default(),
+            member_equivocation: Default::default(),
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,

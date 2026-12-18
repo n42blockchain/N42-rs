@@ -2135,3 +2135,71 @@ async fn off_profile1_nothing_goes_over_consensus_msg() {
     assert_eq!(svc.consensus_msg_targets(&timeout(5), DuplicateTimeout::Validator(3)), None);
     assert_eq!(svc.last_own_timeout_view, None, "as before AM42");
 }
+
+// ---------------------------------------------------------------------------
+// Member-wide equivocation evidence (RULING-flood-phase2 section 7)
+// ---------------------------------------------------------------------------
+
+/// A member that does not lead the view proves a double vote and a double
+/// commit vote that reach it by gossip, past forged copies one peer sent
+/// first; the evidence lands in the log and in `n42_equivocations` exactly
+/// as a leader's does.
+#[tokio::test]
+async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
+    use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, Vote};
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    if rig.svc.engine().is_current_leader() {
+        rig = node_in(&keys, &set, 3, None).await;
+    }
+    assert!(!rig.svc.engine().is_current_leader());
+    let view = rig.svc.engine().current_view();
+    let profile = rig.svc.engine().signing_profile();
+    // The equivocating voter: neither this node nor the view's leader.
+    let me = rig.svc.engine().my_index();
+    let leader = rig.svc.engine().current_leader_index();
+    let voter = (0..4u32).find(|&i| i != me && i != leader).expect("a voter");
+    let (forger, honest) = (some_peer(), some_peer());
+    let (a, b) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+    let vote = |signer: usize, hash: B256| {
+        ConsensusMessage::Vote(Vote { view, block_hash: hash, voter, signature: profile.sign(&keys[signer], &profile.vote_message(view, hash)) })
+    };
+    let commit = |signer: usize, hash: B256| {
+        ConsensusMessage::CommitVote(CommitVote {
+            view,
+            block_hash: hash,
+            voter,
+            signature: profile.sign(&keys[signer], &profile.commit_message(view, hash, B256::ZERO)),
+        })
+    };
+    let forged = (voter as usize + 1) % 4;
+    let real = voter as usize;
+    let mut send = |message: ConsensusMessage, peer: PeerId| {
+        let envelope = wire_bridge::to_wire(&message, ID, B256::ZERO).expect("to wire");
+        rig.svc
+            .handle_transport_event(TransportEvent::Envelope { from: Some(peer), envelope: Box::new(envelope) })
+            .expect("handled");
+    };
+    for (first, second) in [(vote(forged, a), vote(forged, b)), (commit(forged, a), commit(forged, b))] {
+        send(first, forger);
+        send(second, forger);
+    }
+    for message in [vote(real, a), vote(real, b), commit(real, a), commit(real, b)] {
+        send(message, honest);
+    }
+    let mut events = Vec::new();
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drain");
+    let log = rig.svc.equivocation_log();
+    assert_eq!(log.len(), 2, "one vote and one commit vote record");
+    let state = crate::ops::OpsState { equivocations: log, metrics: None };
+    let answer = crate::ops::handle_rpc(&state, br#"{"jsonrpc":"2.0","id":1,"method":"n42_equivocations","params":[]}"#);
+    assert_eq!(answer["result"]["total"], 2);
+    let records = answer["result"]["evidence"].as_array().expect("evidence");
+    let mut kinds: Vec<_> = records.iter().map(|r| r["kind"].as_str().expect("kind").to_owned()).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["commit_vote", "vote"]);
+    for record in records {
+        assert_eq!(record["view"], view);
+        assert_eq!(record["validatorIndex"], voter);
+    }
+}

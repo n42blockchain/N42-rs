@@ -22,6 +22,7 @@ pub mod block_gossip;
 pub mod tx_gossip;
 pub mod config;
 pub mod consensus_msg;
+pub mod gossip_budget;
 pub mod message_id;
 pub mod observer;
 mod pump;
@@ -41,6 +42,7 @@ pub use block_gossip::{
     GossipBlock, HeaderProfile, RawGossipBlock,
 };
 pub use allowlist::{AllowlistConfig, AllowlistStats};
+pub use gossip_budget::{BudgetStats, GossipBudgetConfig, Rate as GossipRate};
 /// The peer identity type, so consumers need not depend on libp2p.
 pub use libp2p::PeerId;
 pub use rpc::{

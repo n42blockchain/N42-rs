@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use super::quorum::ConsensusSigningProfile;
 
 /// The consensus value a validator signed twice in one view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EquivocationKind {
     /// Two Round-1 votes.

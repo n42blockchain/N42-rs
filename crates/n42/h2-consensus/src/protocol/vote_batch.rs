@@ -87,6 +87,23 @@ impl ConsensusEngine {
     /// path: anything else, any message while batching is off, and votes for
     /// a future view (those are buffered by the ordinary path).
     pub fn queue_vote(&mut self, message: ConsensusMessage) -> Option<ConsensusMessage> {
+        self.queue_vote_inner(message)
+    }
+
+    /// [`Self::queue_vote`] for a message that arrived from `peer` (see
+    /// [`Self::process_event_from`]).
+    pub fn queue_vote_from(
+        &mut self,
+        message: ConsensusMessage,
+        peer: Option<crate::protocol::member_equivocation::PeerKey>,
+    ) -> Option<ConsensusMessage> {
+        let previous = std::mem::replace(&mut self.message_peer, peer);
+        let back = self.queue_vote_inner(message);
+        self.message_peer = previous;
+        back
+    }
+
+    fn queue_vote_inner(&mut self, message: ConsensusMessage) -> Option<ConsensusMessage> {
         if !self.vote_aggregate {
             return Some(message);
         }
@@ -95,6 +112,15 @@ impl ConsensusEngine {
             ConsensusMessage::Vote(vote) => {
                 if vote.view > view {
                     return Some(ConsensusMessage::Vote(vote));
+                }
+                if vote.view < view && !self.is_leader_for_view(vote.view) {
+                    // A view this node did not lead: only the member-wide
+                    // evidence check wants it (section 7).
+                    let (v, voter, hash) = (vote.view, vote.voter, vote.block_hash);
+                    if let Err(err) = self.member_vote_evidence(EquivocationKind::Vote, v, voter, hash, &vote.signature, false) {
+                        tracing::debug!(target: "n42::cl::voting", %err, "member vote evidence not emitted");
+                    }
+                    return None;
                 }
                 if vote.view < view {
                     // The second of a conflicting pair is settled (and
@@ -106,8 +132,13 @@ impl ConsensusEngine {
                     }
                     return None;
                 }
-                // Followers drop votes unverified, as `process_vote` does.
+                // Followers drop votes unverified, as `process_vote` does,
+                // after the member-wide evidence check (section 7).
                 if !self.is_current_leader() {
+                    let (voter, hash) = (vote.voter, vote.block_hash);
+                    if let Err(err) = self.member_vote_evidence(EquivocationKind::Vote, view, voter, hash, &vote.signature, false) {
+                        tracing::debug!(target: "n42::cl::voting", %err, "member vote evidence not emitted");
+                    }
                     return None;
                 }
                 if self.validator_set_for_view(view).get_public_key(vote.voter).is_err() {
@@ -148,6 +179,10 @@ impl ConsensusEngine {
                     return Some(ConsensusMessage::CommitVote(cv));
                 }
                 if !self.is_current_leader() {
+                    let (voter, hash) = (cv.voter, cv.block_hash);
+                    if let Err(err) = self.member_vote_evidence(EquivocationKind::CommitVote, view, voter, hash, &cv.signature, false) {
+                        tracing::debug!(target: "n42::cl::voting", %err, "member commit vote evidence not emitted");
+                    }
                     return None;
                 }
                 if self.validator_set_for_view(view).get_public_key(cv.voter).is_err() {
@@ -201,6 +236,15 @@ impl ConsensusEngine {
     }
 
     fn flush_votes_inner(&mut self, force: bool) -> ConsensusResult<()> {
+        // The queued votes came from many peers, not from the one whose
+        // copy filled the queue: nothing flushed is charged to it.
+        let peer = self.message_peer.take();
+        let result = self.flush_queued(force);
+        self.message_peer = peer;
+        result
+    }
+
+    fn flush_queued(&mut self, force: bool) -> ConsensusResult<()> {
         if self.vote_queue.is_empty() {
             return Ok(());
         }

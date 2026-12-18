@@ -2,6 +2,7 @@ use alloy_primitives::{Bytes, B256};
 use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, PrepareQC, Vote, ViewNumber};
 
 use super::equivocation::{check_equivocation, EquivocationEvidence, EquivocationKind, LateCheck, SignedValue};
+use super::member_equivocation::{Arrival, CopyCheck};
 use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
 
@@ -32,6 +33,74 @@ impl ConsensusEngine {
         })
     }
 
+    /// RULING-flood-phase2 section 7: a vote or commit vote for a view this
+    /// node does not lead, current or up to [`super::state_machine::VOTERS_SEEN_WINDOW`]
+    /// views back, checked for a second signing root of its voter
+    /// ([`super::member_equivocation`]). Never counted toward anything; a
+    /// proven pair is emitted exactly as the leader emits one. A copy of a
+    /// view this node leads is left to the leader path.
+    pub(super) fn member_vote_evidence(
+        &mut self,
+        kind: EquivocationKind,
+        view: ViewNumber,
+        voter: u32,
+        block_hash: B256,
+        signature: &n42_h2_primitives::BlsSignature,
+        verified: bool,
+    ) -> ConsensusResult<()> {
+        let current = self.round_state.current_view();
+        let window = super::state_machine::VOTERS_SEEN_WINDOW as u64;
+        if view > current || current - view > window || self.is_leader_for_view(view) {
+            return Ok(());
+        }
+        let Ok(pk) = self.validator_set_for_view(view).get_public_key(voter).cloned() else { return Ok(()) };
+        let profile = self.signing_profile;
+        let progress_allowed = self.vote_rules.progress_votes_allowed();
+        let changes_hash = match kind {
+            EquivocationKind::CommitVote => self.cached_changes_hash(&block_hash),
+            EquivocationKind::Vote => B256::ZERO,
+            EquivocationKind::Proposal => return Ok(()),
+        };
+        let make = || {
+            let message = match kind {
+                EquivocationKind::CommitVote => profile.commit_message(view, block_hash, changes_hash),
+                _ => profile.vote_message(view, block_hash),
+            };
+            SignedValue::new(block_hash, message, signature)
+        };
+        let check = |signed: &SignedValue| {
+            if signed.verify(profile, &pk) {
+                return CopyCheck::Valid;
+            }
+            // A progress vote is not a forgery, nor a Round-1 vote.
+            let progress = kind == EquivocationKind::Vote
+                && progress_allowed
+                && <[u8; 96]>::try_from(signed.signature.as_ref())
+                    .ok()
+                    .and_then(|bytes| n42_h2_primitives::BlsSignature::from_bytes(&bytes).ok())
+                    .is_some_and(|sig| {
+                        profile.verify_single(&pk, &profile.progress_vote_message(view, signed.block_hash), &sig)
+                    });
+            if progress { CopyCheck::Neutral } else { CopyCheck::Forged }
+        };
+        let signature_bytes = signature.to_bytes();
+        let arrival = Arrival {
+            kind,
+            view,
+            voter,
+            root: block_hash,
+            signature: &signature_bytes,
+            verified,
+            peer: self.message_peer,
+        };
+        self.member_equivocation.prune(current, window);
+        let Some(pair) = self.member_equivocation.observe(arrival, make, check) else { return Ok(()) };
+        tracing::debug!(target: "n42::cl::voting", view, voter, kind = kind.label(), current,
+            "equivocation proven by a member that does not lead the view");
+        let hashes = (pair.0.block_hash, pair.1.block_hash);
+        self.emit_equivocation(kind, view, voter, pair, hashes)
+    }
+
     /// A vote for a view this node led recently and has left: no longer part
     /// of the protocol, but a leader wants to know that the voter is keeping
     /// up (see `voters_seen`). A real vote that was merely slow or a progress
@@ -46,6 +115,7 @@ impl ConsensusEngine {
             && view - vote.view <= super::state_machine::VOTERS_SEEN_WINDOW as u64
             && self.is_leader_for_view(vote.view))
         {
+            self.member_vote_evidence(EquivocationKind::Vote, vote.view, vote.voter, vote.block_hash, &vote.signature, false)?;
             tracing::debug!(target: "n42::cl::voting", view = vote.view, current = view,
                 voter = vote.voter, kind = "vote", block_hash = %vote.block_hash,
                 led = self.is_leader_for_view(vote.view),
@@ -154,6 +224,7 @@ impl ConsensusEngine {
             && view - cv.view <= super::equivocation::LATE_WINDOW
             && self.is_leader_for_view(cv.view))
         {
+            self.member_vote_evidence(EquivocationKind::CommitVote, cv.view, cv.voter, cv.block_hash, &cv.signature, false)?;
             tracing::debug!(target: "n42::cl::voting", view = cv.view, current = view,
                 voter = cv.voter, kind = "commit_vote", block_hash = %cv.block_hash,
                 led = self.is_leader_for_view(cv.view),
@@ -245,6 +316,9 @@ impl ConsensusEngine {
         // unauthenticated peer from poisoning equivocation_tracker with forged
         // (voter, hash) pairs and starving the real voter's later vote.
         if !self.is_current_leader() {
+            // Every member checks for a second root first (section 7); the
+            // vote itself is not counted.
+            self.member_vote_evidence(EquivocationKind::Vote, view, vote.voter, vote.block_hash, &vote.signature, signature_verified)?;
             tracing::debug!(target: "n42::cl::voting", view, voter = vote.voter, kind = "vote",
                 block_hash = %vote.block_hash, "vote dropped: not the leader for this view");
             return Ok(());
@@ -468,6 +542,7 @@ impl ConsensusEngine {
         }
 
         if !self.is_current_leader() {
+            self.member_vote_evidence(EquivocationKind::CommitVote, view, cv.voter, cv.block_hash, &cv.signature, signature_verified)?;
             tracing::debug!(target: "n42::cl::voting", view, voter = cv.voter, kind = "commit_vote",
                 block_hash = %cv.block_hash, "commit vote dropped: not the leader for this view");
             return Ok(());

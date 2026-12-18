@@ -499,3 +499,50 @@ async fn over_budget_jobs_wait_their_turn_pause_the_sender_and_never_block_the_r
     assert!(!buckets.is_paused(&flooder), "drained: resumed");
     assert!(runtime.stats().queued.load(Ordering::Relaxed) > 0);
 }
+
+// ---- Coordinator ruling: the three signature cases; layer 1 required ----
+
+/// Row 1: a signature that fails against the known set of its view is
+/// neither forwarded nor delivered.
+#[test]
+fn case_1_a_signature_failing_against_the_known_set_is_dropped() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let c = f.verifier().check(&f.forged_vote(70, h(1), 1), B256::ZERO);
+    assert!(!c.undecided && !c.signature_ok);
+    let d = ForwardState::new().decide(&c, true, 0);
+    assert_eq!(d, Decision { reason: Reason::Unverified, forward: false, deliver: false });
+}
+
+/// Row 2: the guard does not know the set of the view: undecided,
+/// delivered, not forwarded, nothing recorded; the engine decides.
+#[test]
+fn case_2_a_copy_the_guard_cannot_decide_is_delivered_not_forwarded() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let known = KnownViews(Arc::new(|view| view < 100));
+    let v = f.verifier().with_known_views(Some(known));
+    let mut state = ForwardState::new();
+    for message in [f.vote(150, h(1), 1, None), f.forged_vote(150, h(2), 1), f.decide(150, h(3))] {
+        let c = v.check(&message, B256::ZERO);
+        assert!(c.undecided && !c.signature_ok, "{message:?}");
+        let d = state.decide(&c, false, 0);
+        assert_eq!(d, Decision { reason: Reason::Undecided, forward: false, deliver: true });
+    }
+    assert!(state.is_empty(), "no root slot, no state");
+    assert_eq!(state.stats().get(Reason::Undecided), 3);
+    // A known view is judged as before.
+    let c = v.check(&f.vote(50, h(1), 1, None), B256::ZERO);
+    assert!(!c.undecided && c.signature_ok);
+}
+
+/// Row 3: a valid signature with an invalid carried certificate is
+/// delivered, not forwarded (section 4), and takes no root slot.
+#[test]
+fn case_3_a_valid_signature_with_an_invalid_certificate_is_delivered_only() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let mut bad = f.tc(6, f.qc(5, h(5)));
+    bad.signers_bitmap = Fleet::bitmap(&[0, 1, 2]);
+    let c = f.verifier().check(&f.vote(71, h(1), 1, Some(bad)), B256::ZERO);
+    assert!(c.signature_ok && !c.certs_ok && !c.undecided);
+    let mut state = ForwardState::new();
+    assert_eq!(state.decide(&c, true, 0), Decision { reason: Reason::CertInvalid, forward: false, deliver: true });
+}

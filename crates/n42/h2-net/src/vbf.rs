@@ -174,6 +174,21 @@ pub struct Checked {
     pub cert_rank: u64,
     /// Why a check failed, for the log.
     pub why: &'static str,
+    /// The check could not be decided: the guard does not know the set of
+    /// the view (coordinator ruling on the signature cases, row 2). Not
+    /// forwarded, delivered; the engine decides.
+    pub undecided: bool,
+}
+
+/// Which views the guard knows the validator set of. `None` in
+/// [`VbfConfig`]: every view (Profile 1 runs the fixed genesis set, AM5).
+#[derive(Clone)]
+pub struct KnownViews(pub Arc<dyn Fn(u64) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for KnownViews {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KnownViews(..)")
+    }
 }
 
 /// The cache of certificate verdicts (section 2b: "cache per certificate").
@@ -191,6 +206,7 @@ struct CertCache {
 pub struct GuardVerifier {
     set: Arc<ValidatorSet>,
     profile: ConsensusSigningProfile,
+    known: Option<KnownViews>,
     cache: Mutex<CertCache>,
     /// Cache hits so far.
     pub cache_hits: AtomicU64,
@@ -210,7 +226,14 @@ enum QcAsk {
 impl GuardVerifier {
     /// A verifier for `set` under `profile`.
     pub fn new(set: Arc<ValidatorSet>, profile: ConsensusSigningProfile) -> Self {
-        Self { set, profile, cache: Mutex::default(), cache_hits: AtomicU64::new(0) }
+        Self { set, profile, known: None, cache: Mutex::default(), cache_hits: AtomicU64::new(0) }
+    }
+
+    /// Restricts the guard to the views `known` names; a copy for another
+    /// view is undecided ([`Checked::undecided`]).
+    pub fn with_known_views(mut self, known: Option<KnownViews>) -> Self {
+        self.known = known;
+        self
     }
 
     fn cached(&self, key: B256, check: impl FnOnce() -> bool) -> bool {
@@ -278,6 +301,30 @@ impl GuardVerifier {
     /// Verifies one decoded consensus message (section 2, amendment 2 A).
     /// `changes_hash` is the v4 envelope's, zero on the native topic.
     pub fn check(&self, message: &H2Message, changes_hash: B256) -> Checked {
+        let view = crate::validate::message_view(message);
+        if let Some(known) = &self.known
+            && !(known.0)(view)
+        {
+            let (kind, signer) = match message {
+                H2Message::Proposal(m) => (GuardKind::Proposal, m.proposer),
+                H2Message::Vote(m) => (GuardKind::Vote, m.voter),
+                H2Message::CommitVote(m) => (GuardKind::CommitVote, m.voter),
+                H2Message::Timeout(m) => (GuardKind::Timeout, m.sender),
+                H2Message::NewView(m) => (GuardKind::NewView, m.leader),
+                H2Message::PrepareQc(_) => (GuardKind::PrepareQc, CERT_ONLY_SIGNER),
+                H2Message::Decide(_) => (GuardKind::Decide, CERT_ONLY_SIGNER),
+            };
+            metrics::counter!(METRIC_CHECKED_TOTAL).increment(1);
+            return Checked {
+                key: GuardKey { kind, view, signer },
+                root: B256::ZERO,
+                signature_ok: false,
+                certs_ok: false,
+                cert_rank: 0,
+                why: "the validator set of the view is not known",
+                undecided: true,
+            };
+        }
         let p = self.profile;
         let root_of = |kind: GuardKind, signed: &[u8]| {
             let mut preimage = vec![kind.tag()];
@@ -369,7 +416,7 @@ impl GuardVerifier {
             _ => "",
         };
         metrics::counter!(METRIC_CHECKED_TOTAL).increment(1);
-        Checked { key, root, signature_ok, certs_ok, cert_rank, why }
+        Checked { key, root, signature_ok, certs_ok, cert_rank, why, undecided: false }
     }
 }
 
@@ -411,6 +458,8 @@ pub enum Reason {
     Behind,
     /// The far-ahead or total key bound is full.
     StateFull,
+    /// Not decidable (the view's set is unknown): delivered, not forwarded.
+    Undecided,
 }
 
 impl Reason {
@@ -428,6 +477,7 @@ impl Reason {
             Self::CertInvalid => "cert_invalid",
             Self::Behind => "behind",
             Self::StateFull => "state_full",
+            Self::Undecided => "undecided",
         }
     }
 
@@ -490,6 +540,8 @@ pub struct VbfStats {
     pub behind: AtomicU64,
     /// Not forwarded: the key bounds are full.
     pub state_full: AtomicU64,
+    /// Not forwarded, delivered: the check could not be decided.
+    pub undecided: AtomicU64,
     /// Handed to the engine.
     pub delivered: AtomicU64,
     /// Not handed on: the engine had this (key, root, certificate) already.
@@ -514,6 +566,7 @@ impl VbfStats {
             Reason::CertInvalid => &self.cert_invalid,
             Reason::Behind => &self.behind,
             Reason::StateFull => &self.state_full,
+            Reason::Undecided => &self.undecided,
         }
     }
 
@@ -586,6 +639,10 @@ impl ForwardState {
 
     fn judge(&mut self, checked: &Checked, from_signer: bool, commit_view: u64) -> Decision {
         let no = |reason, deliver| Decision { reason, forward: false, deliver };
+        // Cannot be decided here: the engine decides; nothing is recorded.
+        if checked.undecided {
+            return no(Reason::Undecided, true);
+        }
         // A forgery takes nothing, and the engine would refuse it.
         if !checked.signature_ok {
             return no(Reason::Unverified, false);
@@ -661,13 +718,15 @@ pub struct VbfConfig {
     /// Verification jobs in flight for copies within budget, on the
     /// blocking pool (R1: never on the service task).
     pub workers: usize,
+    /// The views whose set the guard knows; `None`: all (Profile 1).
+    pub known_views: Option<KnownViews>,
 }
 
 impl VbfConfig {
     /// A guard for `validator_set` under `profile`, [`DEFAULT_WORKERS`]
     /// workers.
     pub const fn new(validator_set: Arc<ValidatorSet>, profile: ConsensusSigningProfile) -> Self {
-        Self { validator_set, profile, workers: DEFAULT_WORKERS }
+        Self { validator_set, profile, workers: DEFAULT_WORKERS, known_views: None }
     }
 }
 
@@ -730,7 +789,10 @@ impl GuardRuntime {
     ) -> Self {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            verifier: Arc::new(GuardVerifier::new(config.validator_set.clone(), config.profile)),
+            verifier: Arc::new(
+                GuardVerifier::new(config.validator_set.clone(), config.profile)
+                    .with_known_views(config.known_views.clone()),
+            ),
             state: ForwardState::new(),
             member_index,
             workers: config.workers.max(1),

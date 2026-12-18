@@ -251,6 +251,17 @@ fn guard(set: Arc<ValidatorSet>) -> VbfConfig {
     VbfConfig::new(set, PROFILE)
 }
 
+/// Layer 1 at the block-sized rate of GOSSIP-BP-RS-PORT: the guard needs it.
+fn layer1() -> Option<GossipRate> {
+    Some("67108864:134217728".parse::<GossipRate>().unwrap())
+}
+
+/// The guard with layer 1 on, as it must run.
+fn guarded(c: TransportConfig, vbf: VbfConfig) -> TransportConfig {
+    let budget = GossipBudgetConfig { backpressure: layer1(), ..c.gossip_budget };
+    c.with_gossip_budget(budget).with_gossip_vbf(vbf)
+}
+
 /// Sections 2-4 and amendment 2 A end to end: forgeries are neither
 /// forwarded nor handed to B's engine; exactly two roots of an equivocating
 /// signer are forwarded and all three reach B's engine, verified; a vote
@@ -260,7 +271,7 @@ fn guard(set: Arc<ValidatorSet>) -> VbfConfig {
 async fn only_verified_copies_are_forwarded_two_roots_at_most_and_local_delivery_is_kept() {
     let keys = Keys::new();
     let set = keys.set();
-    let mut line = Line::new(|c, _| c.with_gossip_vbf(guard(set))).await;
+    let mut line = Line::new(|c, _| guarded(c, guard(set))).await;
     let stats = line.b.gossip_vbf_stats().expect("the guard is on");
 
     // Forgeries, then the first genuine root.
@@ -316,7 +327,7 @@ async fn the_signers_mapped_peer_alone_passes_the_two_reforwards() {
     for mapped in [false, true] {
         let set = keys.set();
         let mut line = Line::new(|c, a| {
-            let c = c.with_gossip_vbf(guard(set));
+            let c = guarded(c, guard(set));
             if mapped { c.with_member_index(a, 1) } else { c }
         })
         .await;
@@ -360,7 +371,7 @@ async fn an_over_budget_or_failed_copy_leaves_the_score_unchanged_at_weight_0() 
         let mut line = Line::build(|c, _| {
             let scoring = GossipScoring { consensus_invalid_delivery_weight: weight, ..zero_weights() };
             let c = c.with_gossip_budget(tight_budget()).with_gossip_scoring(scoring);
-            if guard_on { c.with_gossip_vbf(guard(set)) } else { c }
+            if guard_on { guarded(c, guard(set)) } else { c }
         }, false)
         .await;
         let a = *line.a.local_peer_id();
@@ -390,15 +401,39 @@ fn the_guard_with_a_non_zero_weight_refuses_to_start() {
         (GossipScoring { behaviour_penalty_weight: -10.0, ..zero_weights() }, FLAG_SCORE_BEHAVIOUR),
     ] {
         let config =
-            TransportConfig::new(IDENTITY).with_profile1(profile1()).with_gossip_vbf(guard(set.clone())).with_gossip_scoring(scoring);
+            guarded(TransportConfig::new(IDENTITY).with_profile1(profile1()), guard(set.clone())).with_gossip_scoring(scoring);
         match H2V4Transport::new(config) {
             Err(TransportError::Guard(why)) => assert!(why.contains(FLAG_VBF) && why.contains(flag), "{why}"),
             other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
         }
     }
     // Without profile 1 the guard has nothing to run on.
-    let config = TransportConfig::new(IDENTITY).with_gossip_vbf(guard(set));
+    let config = guarded(TransportConfig::new(IDENTITY), guard(set));
     assert!(matches!(H2V4Transport::new(config), Err(TransportError::Guard(_))));
+}
+
+/// Signature case 2 on the wire: B does not know the set of views >= 50.
+/// A copy there, genuine or forged, reaches B's engine unverified and is
+/// not forwarded; a known view is judged as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_the_guard_cannot_decide_reaches_the_engine_and_is_not_forwarded() {
+    let keys = Keys::new();
+    let set = keys.set();
+    let mut line = Line::new(|c, _| {
+        let mut vbf = guard(set);
+        vbf.known_views = Some(n42_h2_net::vbf::KnownViews(Arc::new(|view| view < 50)));
+        guarded(c, vbf)
+    })
+    .await;
+    line.publish(&keys.vote(60, 1, 2, None));
+    line.publish(&keys.forged(60, 2, 2));
+    assert!(line.run_until(Duration::from_secs(10), |l| Line::count(&l.at_b, |m| matches!(m, H2Message::Vote(v) if v.view == 60)) == 2, None).await);
+    line.publish(&keys.vote(40, 1, 2, None));
+    assert!(line.run_until(Duration::from_secs(10), |l| Line::count(&l.at_c, |m| is_vote(m, 40, 2, 1)) == 1, None).await);
+    line.settle(Duration::from_secs(1)).await;
+    assert!(line.at_b.iter().filter(|(m, _)| matches!(m, H2Message::Vote(v) if v.view == 60)).all(|(_, verified)| !verified));
+    assert_eq!(Line::count(&line.at_c, |m| matches!(m, H2Message::Vote(v) if v.view == 60)), 0, "undecided: not forwarded");
+    assert_eq!(line.b.gossip_vbf_stats().unwrap().get(Reason::Undecided), 2);
 }
 
 /// Amendment 3, test 3: scores on non-consensus topics behave as on main.

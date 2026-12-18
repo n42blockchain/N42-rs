@@ -620,6 +620,15 @@ pub struct H2Service<E> {
     /// Set while a message that came over the direct vote protocol is
     /// handled, so it is not taken for a gossiped one.
     arriving_direct: bool,
+    /// The peer the consensus message being handled came from on the wire
+    /// (gossip's propagation source, a direct or request sender): the
+    /// engine's member-wide equivocation check bounds failed signature
+    /// checks per sending peer (RULING-flood-phase2 section 7).
+    arriving_peer: Option<PeerId>,
+    /// Hashes a peer id into the engine's opaque [`n42_h2_consensus::PeerKey`];
+    /// seeded per process, so no peer can pick an id that collides with
+    /// another's.
+    peer_key_state: std::collections::hash_map::RandomState,
     /// Bodies held back because they run far ahead of the execution layer:
     /// on a block more than 32 past its tip reth starts a backfill it has
     /// no peers for and answers every forkchoice with SYNCING from then on.
@@ -2386,6 +2395,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             silent_checked_view: None,
             gossiped_timeouts: GossipedTimeouts::default(),
             arriving_direct: false,
+            arriving_peer: None,
+            peer_key_state: std::collections::hash_map::RandomState::new(),
             held_bodies: Vec::new(),
             recent_commit_qcs: std::collections::VecDeque::new(),
             check_ahead_unheld: check_ahead_unheld(),
@@ -3968,16 +3979,16 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     fn handle_transport_event_inner(&mut self, event: TransportEvent) -> Result<(), ServiceError> {
         match event {
-            TransportEvent::Envelope { envelope, .. } => {
+            TransportEvent::Envelope { envelope, from, via } => {
                 if !self.arriving_direct {
                     self.gossiped_timeouts.note(&envelope.message);
                     if self.gossip_timeout_delivered_by_rpc(&envelope) {
                         return Ok(());
                     }
                 }
-                self.accept_envelope(&envelope);
+                self.accept_envelope_from(&envelope, via.or(from));
             }
-            TransportEvent::Native { message, .. } => {
+            TransportEvent::Native { message, from, via } => {
                 if !self.arriving_direct {
                     self.gossiped_timeouts.note(&message);
                 }
@@ -3994,7 +4005,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if !self.arriving_direct && self.gossip_timeout_delivered_by_rpc(&envelope) {
                     return Ok(());
                 }
-                self.accept_envelope(&envelope);
+                self.accept_envelope_from(&envelope, via.or(from));
             }
             TransportEvent::Transactions { data, .. } => {
                 match decompress_block_gossip(&data).and_then(|payload| {
@@ -4717,7 +4728,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some(envelope) = judged.envelope {
             // Not gossiped: not noted as a gossiped timeout, and never
             // republished on gossip by this path.
-            self.accept_envelope(&envelope);
+            self.accept_envelope_from(&envelope, Some(peer));
         }
     }
 
@@ -4751,7 +4762,27 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.consensus_msgs.gossip_timeout(self.identity.genesis_hash, envelope, std::time::Instant::now())
     }
 
-    fn accept_envelope(&mut self, envelope: &H2V4Envelope) {
+    /// A copy from no known peer (tests).
+    #[cfg(test)]
+    pub(crate) fn accept_envelope(&mut self, envelope: &H2V4Envelope) {
+        self.accept_envelope_from(envelope, None);
+    }
+
+    /// [`Self::accept_envelope`] for a copy that came from `peer` on the
+    /// wire; the engine keys its member-wide evidence budget on it.
+    fn accept_envelope_from(&mut self, envelope: &H2V4Envelope, peer: Option<PeerId>) {
+        let previous = std::mem::replace(&mut self.arriving_peer, peer);
+        self.accept_envelope_inner(envelope);
+        self.arriving_peer = previous;
+    }
+
+    /// The engine's opaque key for the peer the current message came from.
+    fn arriving_peer_key(&self) -> Option<n42_h2_consensus::PeerKey> {
+        use std::hash::BuildHasher;
+        self.arriving_peer.as_ref().map(|peer| self.peer_key_state.hash_one(peer))
+    }
+
+    fn accept_envelope_inner(&mut self, envelope: &H2V4Envelope) {
         // gov5's SyncInfo TC, before the message itself as gov5 orders it;
         // translated only when the view it leads to is ahead of this node
         // (R2-C1). Under rotate-on-timeout a TC for a view this node already
@@ -4801,7 +4832,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // `N42_VOTE_AGGREGATE_VERIFY`: a vote waits for its batch,
                 // verified at the end of this drain (`flush_votes`). With the
                 // switch off every message comes straight back.
-                let Some(message) = self.engine.queue_vote(message) else {
+                let peer = self.arriving_peer_key();
+                let Some(message) = self.engine.queue_vote_from(message, peer) else {
                     return;
                 };
                 // A message that fails the engine's own checks is a
@@ -4810,7 +4842,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // when this process should stop. Only a fatal local fault
                 // (the vote log failing) ends the step: no peer input can
                 // make one.
-                if let Err(err) = self.engine.process_event(ConsensusEvent::Message(message))
+                if let Err(err) = self.engine.process_event_from(ConsensusEvent::Message(message), peer)
                 {
                     report_engine_error(&err, "message", &mut self.fatal);
                 }

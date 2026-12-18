@@ -493,14 +493,16 @@ async fn restored_from_checkpoint(keys: &[BlsSecretKey], set: &ValidatorSet, qc:
     rig
 }
 
-/// Follow-up 1 (review condition 1 residual): the checkpoint's
-/// `last_committed_qc` is checked in full at load. One that does not verify
-/// (a corrupt checkpoint) is no committed-head source, never reaches sync
-/// safety -- a contradicting anchor already recorded does not halt the
-/// node -- and the engine no longer takes a QC equal to it as an anchor
-/// without the check; the node starts from its other verified source.
+/// Follow-up 1 (coordinator ruling): the checkpoint's `last_committed_qc`
+/// is checked in full at load. One that does not verify is corrupt local
+/// consensus state: the node refuses to run (the first step and the journal
+/// replay are a fatal `restored_commit_corrupt`, `h2_validator` exit 4) and
+/// it never halts on it. Until then (the gates kept for an embedder that
+/// inspects the service) it is no committed-head source, never reaches
+/// sync safety -- a contradicting anchor already recorded does not halt the
+/// node -- and the engine no longer takes a QC equal to it as an anchor.
 #[tokio::test]
-async fn ch_a_corrupt_checkpoint_commit_qc_is_not_used_and_never_halts() {
+async fn ch_a_corrupt_checkpoint_commit_qc_refuses_to_run_and_never_halts() {
     let (keys, set) = keys(4);
     let dir = scratch("corrupt-checkpoint");
     let marker = committed_head_marker::marker_path(&dir);
@@ -543,6 +545,15 @@ async fn ch_a_corrupt_checkpoint_commit_qc_is_not_used_and_never_halts() {
         !matches!(rig.svc.engine.verify_sync_anchor_qc(&wire), n42_h2_consensus::SyncQcVerdict::Anchor(_)),
         "the engine no longer takes a QC equal to it as an anchor unchecked"
     );
+    match within(rig.svc.restore_block_journal()).await {
+        Err(ServiceError::Fatal { reason, .. }) => assert_eq!(reason, RESTORED_COMMIT_CORRUPT),
+        other => panic!("the journal replay refuses: {other:?}"),
+    }
+    match within(rig.svc.step()).await {
+        Err(ServiceError::Fatal { reason, .. }) => assert_eq!(reason, RESTORED_COMMIT_CORRUPT),
+        other => panic!("the first step refuses to run: {other:?}"),
+    }
+    assert!(rig.svc.safety_halt().is_none() && crate::safety_halt::load(&halt).is_none(), "never a halt");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

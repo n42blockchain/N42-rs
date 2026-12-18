@@ -227,30 +227,51 @@ async fn the_halt_survives_a_restart_and_only_moving_the_evidence_away_resumes()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Follow-up 2: a halt this node cannot persist (the evidence write or a
-/// sync of it fails, the directory's included) halts it in memory at once
-/// and ends the process with a fatal fault: a restart must never find a
-/// node that forgot its halt still signing.
+/// Follow-up 2 (coordinator ruling): a halt this node cannot persist (the
+/// evidence write or a sync of it fails, the directory's included) halts it
+/// in memory at once and keeps the process up, halted: it never signs, and
+/// the write is retried until it lands. It never exits, so no supervisor
+/// can restart it unhalted.
 #[tokio::test]
-async fn a_safety_halt_that_cannot_be_persisted_stops_the_node_fatally() {
-    fn failing_persist(_: &std::path::Path, _: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
-        Err(std::io::Error::other("injected: directory fsync failed"))
+async fn a_safety_halt_that_cannot_be_persisted_stays_halted_and_retries_the_write() {
+    static DISK_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn flaky_persist(path: &std::path::Path, evidence: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
+        if DISK_OK.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::safety_halt::persist(path, evidence)
+        } else {
+            Err(std::io::Error::other("injected: directory fsync failed"))
+        }
     }
     let (mut rig, _) = committed_rig().await;
     let dir = scratch("unpersisted");
     let path = crate::safety_halt::evidence_path(&dir);
-    rig.svc = rig.svc.with_safety_halt_file(path.clone()).with_safety_halt_persist_for_tests(failing_persist);
+    rig.svc = rig
+        .svc
+        .with_safety_halt_file(path.clone())
+        .with_safety_halt_persist_for_tests(flaky_persist)
+        .with_halt_persist_retry_for_tests(Duration::from_millis(20));
     let (theirs, header, _) = sibling_of_three();
     rig.svc.remember_block(theirs, &header);
     let qc = commit_qc(&rig, &[0, 1, 2], 5, theirs, theirs);
     decide(&mut rig, qc).await;
     assert!(rig.svc.safety_halt().is_some(), "halted in memory at once");
     assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"), "no vote meanwhile");
-    match within(rig.svc.step()).await {
-        Err(ServiceError::Fatal { reason, .. }) => assert_eq!(reason, "safety_halt_persist"),
-        other => panic!("expected a fatal stop, got {other:?}"),
+    assert!(rig.svc.safety_halt_unpersisted());
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        rig.svc.retry_halt_persist();
+        assert!(rig.svc.fatal.is_none(), "no fatal stop: the process stays up halted");
     }
-    assert!(crate::safety_halt::load(&path).is_none(), "nothing persisted");
+    assert!(crate::safety_halt::load(&path).is_none(), "nothing on disk yet");
+    assert!(rig.svc.safety_halt_unpersisted());
+    DISK_OK.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    rig.svc.retry_halt_persist();
+    assert!(!rig.svc.safety_halt_unpersisted(), "the retry landed");
+    assert!(crate::safety_halt::load(&path).is_some_and(|h| h.evidence().is_some()), "persisted");
+    assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"), "still halted");
+    let restarted = node(4, 0, None).await.svc.with_safety_halt_file(path.clone());
+    assert!(restarted.safety_halt().is_some(), "a restart now starts halted");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -268,7 +289,7 @@ async fn a_node_that_cannot_persist_a_halt_refuses_to_run() {
     assert!(crate::safety_halt::check_writable(&path).is_err());
     let mut svc = node(4, 0, None).await.svc.with_safety_halt_file(path);
     match within(svc.step()).await {
-        Err(ServiceError::Fatal { reason, .. }) => assert_eq!(reason, "safety_halt_unwritable"),
+        Err(ServiceError::Fatal { reason, .. }) => assert_eq!(reason, SAFETY_HALT_UNWRITABLE),
         other => panic!("expected a refusal to run, got {other:?}"),
     }
 

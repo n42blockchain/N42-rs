@@ -1208,6 +1208,26 @@ pub fn checkpoint_from(engine: &n42_h2_consensus::ConsensusEngine) -> ConsensusC
     }
 }
 
+/// The start check of a loaded checkpoint's last committed QC: the commit
+/// domain of `profile` (zero changes hash) against `set`, the BLS
+/// aggregate, the quorum and the bitmap -- the check every committed-head
+/// source gets. The genesis sentinel (view 0) claims nothing and passes. A
+/// QC that fails is corrupt local consensus state: `h2_validator` refuses
+/// to start (exit 4, rebuild under R5). Reachable only from the local
+/// checkpoint file.
+pub fn check_restored_commit(
+    checkpoint: &ConsensusCheckpoint,
+    set: &n42_h2_consensus::ValidatorSet,
+    profile: n42_h2_consensus::protocol::quorum::ConsensusSigningProfile,
+) -> Result<(), String> {
+    let qc = &checkpoint.last_committed_qc;
+    if qc.view == 0 {
+        return Ok(());
+    }
+    n42_h2_consensus::verify_commit_qc_with_profile(qc, set, &alloy_primitives::B256::ZERO, profile)
+        .map_err(|err| err.to_string())
+}
+
 /// Maps a store error onto the consensus error type.
 pub fn to_consensus_error(error: StoreError) -> ConsensusError {
     ConsensusError::VoteLogFsync(error.to_string())

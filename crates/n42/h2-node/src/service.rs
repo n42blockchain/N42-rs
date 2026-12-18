@@ -147,6 +147,30 @@ fn report_engine_error(
 /// and a node that stops reading the network stops being a fleet member.
 const MAX_PROPOSALS_PER_STEP: usize = 4;
 
+/// The fatal reason of a restored commit QC that fails its load check:
+/// corrupt local consensus state, the node refuses to run (`h2_validator`
+/// exit code 4; rebuild under R5).
+pub const RESTORED_COMMIT_CORRUPT: &str = "restored_commit_corrupt";
+
+/// The fatal reason of a safety-halt location found unwritable at start
+/// (`h2_validator` exit code 5).
+pub const SAFETY_HALT_UNWRITABLE: &str = "safety_halt_unwritable";
+
+/// How often a halt whose evidence could not be written is retried.
+const HALT_PERSIST_RETRY: Duration = Duration::from_secs(5);
+
+/// How often an unpersisted halt repeats its ERROR line.
+const HALT_PERSIST_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// A safety halt whose evidence is not on disk yet.
+#[derive(Debug)]
+struct HaltUnpersisted {
+    evidence: crate::safety_halt::SafetyEvidence,
+    next_try: std::time::Instant,
+    logged: std::time::Instant,
+    failures: u64,
+}
+
 /// How far the view deadline is pushed out on each step taken before the mesh
 /// exists. Small enough that a mesh forming mid-step costs almost nothing,
 /// large enough that it does not have to fire on every event.
@@ -733,6 +757,11 @@ pub struct H2Service<E> {
     /// How the halt's evidence is written ([`crate::safety_halt::persist`];
     /// a test swaps in one that fails).
     safety_halt_persist: fn(&std::path::Path, &crate::safety_halt::SafetyEvidence) -> std::io::Result<()>,
+    /// A halt whose evidence could not be persisted yet: the node stays
+    /// halted in memory and retries the write ([`Self::retry_halt_persist`]).
+    halt_unpersisted: Option<HaltUnpersisted>,
+    /// How often an unpersisted halt's write is retried.
+    halt_persist_retry: Duration,
     /// When the halt's `error!` line was last written.
     safety_halt_logged: Option<std::time::Instant>,
     /// AM35: the block journal a profile-1 commit vote waits on
@@ -2403,6 +2432,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             safety_halt: None,
             safety_halt_file: None,
             safety_halt_persist: crate::safety_halt::persist,
+            halt_unpersisted: None,
+            halt_persist_retry: HALT_PERSIST_RETRY,
             safety_halt_logged: None,
             block_journal: None,
             durability_pending: Vec::new(),
@@ -2594,7 +2625,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             error!(target: "n42.h2.node", path = %path.display(), %err,
                 "the safety halt cannot be persisted here; this node refuses to run");
             self.fatal.get_or_insert_with(|| (
-                "safety_halt_unwritable",
+                SAFETY_HALT_UNWRITABLE,
                 format!("cannot persist a safety halt at {}: {err}", path.display()),
             ));
         }
@@ -2648,17 +2679,63 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some(path) = &self.safety_halt_file
             && let Err(err) = (self.safety_halt_persist)(path, &evidence)
         {
-            // Halted in memory at once, and the process stops: a halt a
-            // restart would forget must not be run on (fail closed). The
-            // step that saw it ends with `ServiceError::Fatal`.
+            // Halted in memory at once, and the process stays up halted: an
+            // exit would let a supervisor restart a node whose halt is not on
+            // disk, unhalted. The write is retried until it lands.
             error!(target: "n42.h2.node", path = %path.display(), %err,
-                "could not persist the safety halt's evidence; this node stops (fatal)");
-            self.fatal.get_or_insert_with(|| (
-                "safety_halt_persist",
-                format!("cannot persist the safety halt at {}: {err}", path.display()),
-            ));
+                "could not persist the safety halt's evidence; halted in memory, never signing, retrying the write. Operator: do not restart this validator; fix the datadir's disk, copy the log and report (R10)");
+            let now = std::time::Instant::now();
+            self.halt_unpersisted = Some(HaltUnpersisted {
+                evidence: evidence.clone(),
+                next_try: now + self.halt_persist_retry,
+                logged: now,
+                failures: 1,
+            });
         }
         self.apply_safety_halt(crate::safety_halt::SafetyHalt::Proven(Box::new(evidence)));
+    }
+
+    /// Retries the write of a halt whose evidence is not on disk yet, when
+    /// due: the node stays halted either way; an ERROR once a minute until
+    /// the write lands.
+    pub(crate) fn retry_halt_persist(&mut self) {
+        let Some(pending) = self.halt_unpersisted.as_mut() else { return };
+        let now = std::time::Instant::now();
+        if now < pending.next_try {
+            return;
+        }
+        let Some(path) = self.safety_halt_file.as_ref() else {
+            self.halt_unpersisted = None;
+            return;
+        };
+        match (self.safety_halt_persist)(path, &pending.evidence) {
+            Ok(()) => {
+                info!(target: "n42.h2.node", path = %path.display(), failures = pending.failures,
+                    "the safety halt's evidence is persisted now; the node stays halted");
+                self.halt_unpersisted = None;
+            }
+            Err(err) => {
+                pending.failures += 1;
+                pending.next_try = now + self.halt_persist_retry;
+                if now.duration_since(pending.logged) >= HALT_PERSIST_LOG_EVERY {
+                    pending.logged = now;
+                    error!(target: "n42.h2.node", path = %path.display(), %err, failures = pending.failures,
+                        "the safety halt's evidence still cannot be persisted; halted in memory, never signing. Operator: do not restart this validator; copy the log and report (R10)");
+                }
+            }
+        }
+    }
+
+    /// Whether a halt's evidence is still waiting to be persisted.
+    pub const fn safety_halt_unpersisted(&self) -> bool {
+        self.halt_unpersisted.is_some()
+    }
+
+    /// Test hook: how often an unpersisted halt's write is retried.
+    #[cfg(test)]
+    pub(crate) const fn with_halt_persist_retry_for_tests(mut self, every: Duration) -> Self {
+        self.halt_persist_retry = every;
+        self
     }
 
     /// Stops everything a halted node must not do (see
@@ -2830,8 +2907,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 reason,
                 %detail,
                 vote_log_failures = failures,
-                "fatal local fault: this validator stops. Operator: fix the cause (the consensus \
-                 datadir's disk) and restart it; the vote log replays on restart (docs/OPERATOR_FAULTS.md)"
+                "fatal local fault: this validator stops. Operator: do not restart it; copy the log \
+                 and report (R10, docs/OPERATOR_FAULTS.md)"
             );
             return Err(ServiceError::Fatal { reason, detail });
         }
@@ -3326,12 +3403,14 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// run can loop on this and ignore the result.
     pub async fn step(&mut self) -> Result<Vec<ServiceEvent>, ServiceError> {
         let mut events = Vec::new();
-        // A fault found before this step (a safety halt that cannot be
-        // persisted, found at start) ends the run before anything else.
+        // A restored commit QC that fails its check (corrupt local consensus
+        // state) and a halt location found unwritable at start end the run
+        // before anything else: nothing is signed or written.
+        self.check_restored_commit();
         if self.fatal.is_some() {
             self.check_local_faults()?;
         }
-        self.check_restored_commit();
+        self.retry_halt_persist();
         if !self.committed_head_started {
             self.start_committed_head().await;
         }
@@ -3434,8 +3513,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             .view_reports
             .next_round_at()
             .map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
+        // An unpersisted halt's next write: retried at the top of the step.
+        let halt_retry_at = self.halt_unpersisted.as_ref().map(|pending| tokio::time::Instant::from_std(pending.next_try));
 
         tokio::select! {
+            () = tokio::time::sleep_until(halt_retry_at.unwrap_or_else(tokio::time::Instant::now)), if halt_retry_at.is_some() => {
+                self.retry_halt_persist();
+            }
             batch = async {
                 match pulled_reports {
                     Some(rx) => rx.recv().await,
@@ -8339,10 +8423,15 @@ impl<E: ExecutionLayer> H2Service<E> {
             let verdict = self.engine.check_restored_commit();
             if let Err(err) = &verdict {
                 error!(target: "n42.h2.node", view = qc.view, block = %qc.block_hash, %err,
-                    "the checkpoint's last committed QC does not verify: treated as absent (no committed-head source, no sync-safety record, no committed height advertised or served); the node goes on with its other verified sources");
+                    "the checkpoint's last committed QC does not verify: corrupt local consensus state; this validator refuses to run. Operator: rebuild this member's consensus state under R5");
             }
             verdict
         };
+        if let Err(err) = &verdict {
+            self.fatal.get_or_insert_with(|| {
+                (RESTORED_COMMIT_CORRUPT, format!("the restored commit QC of view {} does not verify: {err}", qc.view))
+            });
+        }
         let absent = verdict.is_err();
         self.restored_commit_check = Some(Some((qc, verdict)));
         if absent {
@@ -8893,6 +8982,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// descend from it.
     pub async fn restore_block_journal(&mut self) -> Result<usize, ServiceError> {
         self.check_restored_commit();
+        if let Some((reason, detail)) = self.fatal.clone().filter(|(reason, _)| *reason == RESTORED_COMMIT_CORRUPT) {
+            return Err(ServiceError::Fatal { reason, detail });
+        }
         let Some(journal) = self.block_journal.as_ref() else { return Ok(0) };
         let entries = journal
             .entries()

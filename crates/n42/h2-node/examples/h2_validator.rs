@@ -86,6 +86,16 @@ use n42_h2_primitives::consensus::H2V4ChainIdentity;
 /// (`ServiceError::Fatal`), distinct from the 1 of any other error.
 const FATAL_EXIT_CODE: i32 = 3;
 
+/// Exit code of a validator whose checkpoint holds a last committed QC that
+/// does not verify (corrupt local consensus state): it refuses to start and
+/// writes nothing; rebuild under R5. Never restart on it
+/// (`RestartPreventExitStatus`, `docs/OPERATOR_FAULTS.md`).
+const CORRUPT_STATE_EXIT_CODE: i32 = 4;
+
+/// Exit code of a validator that cannot persist a safety halt in its
+/// datadir at start: it refuses to start. Never restart on it.
+const HALT_UNWRITABLE_EXIT_CODE: i32 = 5;
+
 /// Withdraws the profile's knobs that need a genesis feature the chain does
 /// not enable (`n42_env::profile::reconcile`); called once, as soon as the
 /// chain is known, before any of them is read.
@@ -628,8 +638,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // after the first restart.
                 let vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter> =
                     Arc::new(store.vote_log()?);
-                let epochs = n42_h2_consensus::EpochManager::new(validator_set);
+                let epochs = n42_h2_consensus::EpochManager::new(validator_set.clone());
                 let loaded = store.load()?;
+                // The checkpoint's last committed QC is checked before anything
+                // is written (the vote floor, the journal, the checkpoint): one
+                // that does not verify is corrupt local consensus state, and
+                // the validator refuses to start.
+                if let Some(recovered) = &loaded {
+                    let profile = if hotstuff_config.as_ref().is_some_and(|config| !config.interop_v4) {
+                        n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::Gov5Legacy
+                    } else {
+                        n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(identity)
+                    };
+                    if let Err(err) = n42_h2_node::persistence::check_restored_commit(recovered, &validator_set, profile) {
+                        let file = store.checkpoint_path();
+                        let qc = &recovered.last_committed_qc;
+                        tracing::error!(target: "n42.h2.node", file = %file.display(), view = qc.view, block = %qc.block_hash, %err,
+                            "the checkpoint's last committed QC does not verify: corrupt local consensus state; refusing to start, nothing written. Operator: rebuild this member's consensus state under R5");
+                        eprintln!("FATAL checkpoint: last committed QC in {} does not verify ({err}); refusing to start; rebuild under R5", file.display());
+                        std::process::exit(CORRUPT_STATE_EXIT_CODE);
+                    }
+                }
                 journal_present = loaded.is_some();
                 floor_start = store.floor_start(loaded.as_ref(), operator_vote_floor)?;
                 match loaded {
@@ -715,20 +744,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // rotation rules, which enter() reads). With E < S the node keeps
         // signing by its vote record and answers no view request until an
         // entry reaches S; a fresh store restores nothing.
-        // The checkpoint's last committed QC, checked in full once the
-        // signing profile and the validator set are configured: one that
-        // does not verify is treated as absent everywhere (no start head, no
-        // committed height, never sent to a peer), never a halt.
-        if let Some(store) = &store
-            && let Err(err) = engine.check_restored_commit()
-        {
-            let file = store.checkpoint_path();
-            let qc = engine.last_committed_qc();
-            tracing::error!(target: "n42.h2.node", file = %file.display(), view = qc.view, block = %qc.block_hash, %err,
-                "the checkpoint's last committed QC does not verify: treated as absent; the node learns its committed height from verified sources");
-            eprintln!("checkpoint   : last committed QC in {} does not verify ({err}); treated as absent", file.display());
-            recovered_head = None;
-        }
         if let Some(store) = &store {
             engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains()?);
             println!(
@@ -945,10 +960,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // A halt this node could not persist would be forgotten by a
             // restart: with no evidence file yet, the datadir must be able
             // to keep one, or the validator refuses to start.
-            if n42_h2_node::safety_halt::load(&path).is_none() {
-                n42_h2_node::safety_halt::check_writable(&path).map_err(|err| {
-                    format!("cannot persist a safety halt at {}: {err}; refusing to start", path.display())
-                })?;
+            if n42_h2_node::safety_halt::load(&path).is_none()
+                && let Err(err) = n42_h2_node::safety_halt::check_writable(&path)
+            {
+                tracing::error!(target: "n42.h2.node", path = %path.display(), %err,
+                    "a safety halt cannot be persisted in this datadir; refusing to start");
+                eprintln!("FATAL safety halt: cannot persist a safety halt at {} ({err}); refusing to start", path.display());
+                std::process::exit(HALT_UNWRITABLE_EXIT_CODE);
             }
             service = service.with_safety_halt_file(path.clone());
             // The committed-head marker (Profile 1's committed-head vote
@@ -1175,7 +1193,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet7.sh roll`) restarts it; the vote log replays then.
                 Err(n42_h2_node::ServiceError::Fatal { reason, detail }) => {
                     eprintln!("FATAL {reason}: {detail}; stopping (see docs/OPERATOR_FAULTS.md)");
-                    std::process::exit(FATAL_EXIT_CODE);
+                    std::process::exit(match reason {
+                        n42_h2_node::service::RESTORED_COMMIT_CORRUPT => CORRUPT_STATE_EXIT_CODE,
+                        n42_h2_node::service::SAFETY_HALT_UNWRITABLE => HALT_UNWRITABLE_EXIT_CODE,
+                        _ => FATAL_EXIT_CODE,
+                    });
                 }
                 Err(err) => return Err(err.into()),
             };

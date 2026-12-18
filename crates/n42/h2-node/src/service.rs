@@ -1544,6 +1544,26 @@ fn remembered_bodies() -> usize {
     })
 }
 
+/// The longest a consensus message has held the service task, in
+/// microseconds (review R2 c: service-task latency under a flood).
+static CONSENSUS_EVENT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records how long one consensus message held the service task:
+/// `n42_h2_service_consensus_event_seconds` (histogram) and
+/// `n42_h2_service_consensus_event_max_seconds` (the maximum since start).
+fn note_consensus_event_latency(took: std::time::Duration) {
+    metrics::histogram!("n42_h2_service_consensus_event_seconds").record(took.as_secs_f64());
+    let us = took.as_micros() as u64;
+    if CONSENSUS_EVENT_MAX_US.fetch_max(us, std::sync::atomic::Ordering::Relaxed) < us {
+        metrics::gauge!("n42_h2_service_consensus_event_max_seconds").set(took.as_secs_f64());
+    }
+}
+
+/// [`note_consensus_event_latency`]'s maximum so far, in microseconds.
+pub fn consensus_event_max_us() -> u64 {
+    CONSENSUS_EVENT_MAX_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How many block timestamps to remember. Far more than any head-selection
 /// needs; the bound is against a peer flooding bodies, not a working set.
 /// Where the leader's service loop goes between committing one view and
@@ -3961,8 +3981,12 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::Native { .. } | TransportEvent::Rejected { .. } => "consensus_msg",
             _ => "transport_other",
         };
+        let consensus = matches!(event, TransportEvent::Native { .. } | TransportEvent::Envelope { .. });
         let answer = self.handle_transport_event_inner(event);
         self.loop_spend.note(kind, at);
+        if consensus {
+            note_consensus_event_latency(at.elapsed());
+        }
         answer
     }
 

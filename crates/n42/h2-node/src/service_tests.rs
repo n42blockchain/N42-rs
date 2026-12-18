@@ -1558,11 +1558,11 @@ async fn a_vote_by_gossip_and_directly_reaches_the_engine_once() {
     let peer = some_peer();
     let direct = TransportEvent::DirectVote {
         peer,
-        inner: Box::new(TransportEvent::Envelope { from: Some(peer), via: Some(peer), envelope: Box::new(envelope.clone()) }),
+        inner: Box::new(TransportEvent::Envelope { from: Some(peer), envelope: Box::new(envelope.clone()) }),
     };
     rig.svc.handle_transport_event(direct).expect("handled");
     rig.svc
-        .handle_transport_event(TransportEvent::Envelope { from: None, via: None, envelope: Box::new(envelope) })
+        .handle_transport_event(TransportEvent::Envelope { from: None, envelope: Box::new(envelope) })
         .expect("handled");
     assert_eq!(rig.svc.direct_votes.received, 1);
     assert_eq!(rig.svc.direct_votes.duplicates, 1, "the gossip copy is dropped before the engine");
@@ -2177,7 +2177,7 @@ async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
     let mut send = |message: ConsensusMessage, peer: PeerId| {
         let envelope = wire_bridge::to_wire(&message, ID, B256::ZERO).expect("to wire");
         rig.svc
-            .handle_transport_event(TransportEvent::Envelope { from: None, via: Some(peer), envelope: Box::new(envelope) })
+            .handle_transport_event(TransportEvent::Envelope { from: Some(peer), envelope: Box::new(envelope) })
             .expect("handled");
     };
     for (first, second) in [(vote(forged, a), vote(forged, b)), (commit(forged, a), commit(forged, b))] {

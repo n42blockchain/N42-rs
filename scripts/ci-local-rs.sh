@@ -28,7 +28,15 @@ git -C $REPO worktree add --detach "$WT" "$SHA" >/dev/null 2>&1 || true
 cd "$WT" || { echo "EXIT 90 (no worktree)"; exit 90; }
 [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "EXIT 91 (HEAD mismatch)"; exit 91; }
 [ -z "$(git status --porcelain)" ] || { echo "EXIT 92 (dirty worktree)"; exit 92; }
-step() { local name=$1; shift; echo "=== STEP $name: $*"; local t=$SECONDS; "$@"; local rc=$?; echo "=== STEP $name rc=$rc ($((SECONDS-t)) s)"; [ $rc = 0 ] || { echo "EXIT $rc (step $name)"; exit $rc; }; }
+# Long non-slot job: re-check the slot lock before every step (RULES.md, coordinator 2026-12-18).
+slot_free() {
+  [ -d "$SLOT" ] || return 0
+  local o c; o=$(sed -n 's/^owner=//p' "$SLOT/info" 2>/dev/null | head -1); c=$(sed -n 's/^case=//p' "$SLOT/info" 2>/dev/null | head -1)
+  [ "$o" = rs ] && [[ "$c" != PERF/MEASURING* ]]
+}
+step() { local name=$1; shift
+  slot_free || { echo "=== STEP $name not started: SLOT.lock taken ($(sed -n 's/^owner=//p' "$SLOT/info" 2>/dev/null | head -1)); EXIT 75 (retry after the slot)"; exit 75; }
+  echo "=== STEP $name: $*"; local t=$SECONDS; "$@"; local rc=$?; echo "=== STEP $name rc=$rc ($((SECONDS-t)) s)"; [ $rc = 0 ] || { echo "EXIT $rc (step $name)"; exit $rc; }; }
 step check      $C cargo check --workspace
 step clippy     $C cargo clippy --workspace --lib --bins --examples
 step clippy-n42 $C scripts/clippy-n42.sh

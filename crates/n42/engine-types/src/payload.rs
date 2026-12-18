@@ -2612,6 +2612,7 @@ where
         // The contract calls among the candidates and their keys
         // (`N42_PARALLEL_CONTRACTS`); `None` on a step of transfers only.
         let mut contract_plan: Option<crate::parallel_contracts::ContractPlan> = None;
+        let mut contract_sticky_skip = false;
         let (keys, groups) = match prepared {
             Some(mut made) => {
                 plan_body_phases = made.phases;
@@ -2634,7 +2635,12 @@ where
                 // `N42_LATE_KEYS_PARALLEL=1`: on the build pool when there
                 // are enough of them (the late-body build's 26 ms pass).
                 evm2_keys_parallel = late_keys_parallel() && cands.len() >= LATE_KEYS_PARALLEL_MIN;
-                let keys = if crate::batch_state::parallel_contracts() && amsterdam_rules.is_none() {
+                // The sticky contention verdict: a step after a contended one
+                // keys transfers only, as with the knob off, until it probes.
+                contract_sticky_skip = crate::batch_state::parallel_contracts()
+                    && amsterdam_rules.is_none()
+                    && crate::parallel_contracts::STICKY.skip();
+                let keys = if crate::batch_state::parallel_contracts() && amsterdam_rules.is_none() && !contract_sticky_skip {
                     // A call's token must run allowlisted code in the parent.
                     let state = open_parent_state().ok();
                     let mut allowlisted = |token: alloy_primitives::Address| {
@@ -2661,6 +2667,8 @@ where
             Some("no-candidates")
         } else if !builder.transactions.is_empty() {
             Some("transactions-before")
+        } else if keys.is_none() && contract_sticky_skip {
+            Some("contended-sticky")
         } else if keys.is_none() {
             Some(if crate::batch_state::parallel_contracts() { "not-all-keyed" } else { "not-all-transfers" })
         } else {
@@ -2745,9 +2753,15 @@ where
             match run {
                 Err(err) => {
                     line.3 = Some(err.reason());
+                    if matches!(err, crate::parallel_build::Refused::NotParallel(crate::parallel_common::NotParallel::Contended { .. })) {
+                        crate::parallel_contracts::STICKY.contended(crate::parallel_contracts::reprobe_steps());
+                    }
                     warn!(target: "n42::parallel_build", number = header.number, %err, "the parallel step refused; the block is built serially");
                 }
                 Ok(run) => {
+                    if contract_plan.is_some() {
+                        crate::parallel_contracts::STICKY.clear();
+                    }
                     let crate::parallel_build::ParallelRun {
                         mut executed, skipped, serial_tail, merged, batches, groups, split, spans, inside, gas, fees, contracts,
                     } = run;

@@ -154,6 +154,54 @@ pub fn bypass_fraction() -> f64 {
 /// [`bypass_fraction`]'s default.
 pub const DEFAULT_BYPASS: f64 = 0.5;
 
+/// The sticky contention verdict: after a step the bypass refused
+/// ([`ContractPlan::contended`]), the next `reprobe - 1` steps leave the
+/// contract path before its keying, union-find and plan (the transfer keys
+/// only, as with the knob off), and the `reprobe`-th probes again. A step
+/// the contract path ran clears it. PCY contention legs: the bypass decided
+/// after ~42 ms of keying and partition on every block.
+#[derive(Debug, Default)]
+pub struct Sticky {
+    left: std::sync::atomic::AtomicU32,
+}
+
+impl Sticky {
+    /// A verdict with nothing pending.
+    pub const fn new() -> Self {
+        Self { left: std::sync::atomic::AtomicU32::new(0) }
+    }
+
+    /// Whether this step skips the contract path (one pending skip used).
+    pub fn skip(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.left.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_ok()
+    }
+
+    /// A step the bypass refused: skip the next `reprobe - 1`.
+    pub fn contended(&self, reprobe: u32) {
+        self.left.store(reprobe.saturating_sub(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A step the contract path ran: probe every step again.
+    pub fn clear(&self) {
+        self.left.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The leader's sticky verdict ([`Sticky`]).
+pub static STICKY: Sticky = Sticky::new();
+
+/// `N42_PARALLEL_CONTRACTS_REPROBE` (default [`DEFAULT_REPROBE`], at least
+/// 1; 1 probes every step, i.e. no stickiness): how often a sticky
+/// contention verdict is probed again, in steps.
+pub fn reprobe_steps() -> u32 {
+    static STEPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STEPS.get_or_init(|| n42_env::parse("N42_PARALLEL_CONTRACTS_REPROBE", DEFAULT_REPROBE).max(1))
+}
+
+/// [`reprobe_steps`]'s default.
+pub const DEFAULT_REPROBE: u32 = 8;
+
 /// The groups of a step with contract calls: a union-find over each
 /// candidate's sender and, for a contract call, its two `(token, slot)` keys,
 /// in candidate order, every root the group's lowest index; the groups in
@@ -521,7 +569,28 @@ mod tests {
 
 #[cfg(test)]
 mod bypass_tests {
-    use super::{ContractPlan, DEFAULT_BYPASS};
+    use super::{ContractPlan, Sticky, DEFAULT_BYPASS};
+
+    /// A contended step skips the next seven of eight, then probes; a step
+    /// the contract path ran clears the verdict; reprobe 1 never skips.
+    #[test]
+    fn the_sticky_verdict_skips_reprobe_minus_one_steps_then_probes() {
+        let sticky = Sticky::new();
+        assert!(!sticky.skip(), "nothing pending at the start");
+        sticky.contended(8);
+        for step in 0..7 {
+            assert!(sticky.skip(), "step {step} after the verdict skips");
+        }
+        assert!(!sticky.skip(), "the eighth probes");
+        sticky.contended(8);
+        assert!(sticky.skip());
+        sticky.clear();
+        assert!(!sticky.skip(), "cleared by a step the contract path ran");
+        sticky.contended(1);
+        assert!(!sticky.skip(), "reprobe 1: every step probes");
+        sticky.contended(0);
+        assert!(!sticky.skip(), "reprobe 0 is read as 1");
+    }
 
     fn plan(cap: usize, bypass: f64) -> ContractPlan {
         ContractPlan { slots: Vec::new(), cap, bypass }

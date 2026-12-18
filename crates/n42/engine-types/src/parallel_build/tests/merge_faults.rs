@@ -1217,7 +1217,7 @@ fn plan_of(txs: &[Recovered<N42TxEnvelope>], mispredict: &[usize]) -> ContractPl
             })
         })
         .collect();
-    ContractPlan { slots, cap: crate::parallel_contracts::DEFAULT_COMPONENT_CAP }
+    ContractPlan { slots, cap: crate::parallel_contracts::DEFAULT_COMPONENT_CAP, bypass: crate::parallel_contracts::DEFAULT_BYPASS }
 }
 
 /// Twenty plain transfers from senders 10..=29 to one recipient: the
@@ -1616,6 +1616,10 @@ fn a_group_over_the_cap_sends_its_suffix_to_the_serial_tail() {
     txs.push(transfer(10, 0, addr(40), 1));
     let mut plan = plan_of(&txs, &[]);
     plan.cap = 8;
+    // The group is 12 of 14 candidates: over the default contention bypass,
+    // which is not what this test is about (see
+    // `the_contention_bypass_refuses_a_step_that_is_mostly_one_component_and_only_then`).
+    plan.bypass = 1.0;
     let built = keyed(&txs, Some(&plan), contract_parent, 8, None).expect("the batches run");
     assert_eq!(built.skipped, (8..12).collect::<Vec<_>>());
     assert_eq!((built.stats.serial_tail_txs, built.stats.contract_txs_batched), (4, 9), "{:?}", built.stats);
@@ -1671,4 +1675,67 @@ fn a_contended_component_over_the_cap_keeps_its_prefix_parallel_and_its_overflow
         assert_eq!((built.stats.conflicts, built.stats.guard_trips), (0, 0), "{what}: {:?}", built.stats);
         assert_eq!(built.stats.serial_tail_txs, contracts - 6, "{what}");
     }
+}
+
+/// The contention block of the cap test: six senders, three calls each,
+/// alternately to two recipients -- one component of 18 calls -- then
+/// `filler` plain transfers from separate senders.
+fn contended_block(filler_count: usize) -> Vec<Recovered<N42TxEnvelope>> {
+    let mut txs: Vec<Recovered<N42TxEnvelope>> = Vec::new();
+    for nonce in 0..3u64 {
+        for (k, &sender) in CONTRACT_SENDERS.iter().enumerate() {
+            txs.push(erc20(sender, nonce, token_holder(1 + (k as u64 + nonce) % 2), 1 + nonce));
+        }
+    }
+    txs.extend(filler().into_iter().take(filler_count));
+    txs
+}
+
+/// The contention bypass (`N42_PARALLEL_CONTRACTS_BYPASS`, plan.bypass),
+/// both sides of the line. Over it the step refuses as `Contended` (the
+/// builder then runs the plain serial path, which is serial by
+/// construction; the block is checked to execute serially). Under it -- a
+/// lower share, or a bypass of 1 -- the contract path runs and the block
+/// equals serial on every path.
+#[test]
+fn the_contention_bypass_refuses_a_step_that_is_mostly_one_component_and_only_then() {
+    // 18 calls in one component of 22 candidates: 0.82 > 0.5.
+    let over = contended_block(4);
+    let mut plan = plan_of(&over, &[]);
+    assert_eq!(plan.bypass, crate::parallel_contracts::DEFAULT_BYPASS);
+    match keyed(&over, Some(&plan), contract_parent, 8, None) {
+        Err(Refused::NotParallel(crate::parallel_common::NotParallel::Contended { candidates, largest, overflow })) => {
+            assert_eq!((candidates, largest, overflow), (22, 18, 0));
+        }
+        other => panic!("over the line: expected Contended, got {:?}", other.map(|k| (k.executed, k.skipped))),
+    }
+    let serial = plain(&over, contract_parent);
+    assert_eq!(serial.result.receipts.len(), over.len(), "the bypassed block executes serially, whole");
+    assert!(serial.result.receipts.iter().all(|r| r.success), "every call and transfer succeeds serially");
+    // The same block with the cap at 6: overflow 12 and component 18 of 22.
+    plan.cap = 6;
+    assert!(matches!(
+        keyed(&over, Some(&plan), contract_parent, 8, None),
+        Err(Refused::NotParallel(crate::parallel_common::NotParallel::Contended { overflow: 12, largest: 18, .. }))
+    ));
+    // A bypass of 1 never bypasses: the contract path runs, equal to serial.
+    plan.cap = crate::parallel_contracts::DEFAULT_COMPONENT_CAP;
+    plan.bypass = 1.0;
+    for path in KEYED_PATHS {
+        let built = keyed(&over, Some(&plan), contract_parent, 8, path).unwrap_or_else(|err| panic!("{path:?}: {err:?}"));
+        assert_keyed_serial(&format!("bypass 1, {path:?}"), &over, &built, contract_parent);
+        assert_eq!(built.stats.contract_txs_batched, 18);
+    }
+    // Under the line: 18 of 38 (0.47) stays on the contract path at 0.5 ...
+    let under = contended_block(20);
+    let plan = plan_of(&under, &[]);
+    for path in KEYED_PATHS {
+        let built = keyed(&under, Some(&plan), contract_parent, 8, path).unwrap_or_else(|err| panic!("{path:?}: {err:?}"));
+        assert_keyed_serial(&format!("under, {path:?}"), &under, &built, contract_parent);
+        assert_eq!(built.stats.contract_txs_batched, 18, "{path:?}");
+    }
+    // ... and is bypassed at 0.4.
+    let mut low = plan_of(&under, &[]);
+    low.bypass = 0.4;
+    assert!(matches!(keyed(&under, Some(&low), contract_parent, 8, None), Err(Refused::NotParallel(crate::parallel_common::NotParallel::Contended { .. }))));
 }

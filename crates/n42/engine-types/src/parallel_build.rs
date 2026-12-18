@@ -338,6 +338,7 @@ impl Refused {
     /// A short name for the per-block line.
     pub const fn reason(&self) -> &'static str {
         match self {
+            Self::NotParallel(NotParallel::Contended { .. }) => "contended",
             Self::NotParallel(_) => "not-parallel",
             Self::Unsupported(_) => "unsupported-change",
             Self::Fold(_) => "merge-refused",
@@ -804,6 +805,20 @@ where
         (None, Some(groups)) => (groups, Vec::new()),
         (None, None) => (partition_by_sender(keys, beneficiary).map_err(Refused::NotParallel)?, Vec::new()),
     };
+    // The contention bypass: a step that is mostly one component gains
+    // nothing on the batches and pays the partition and the hand-over; the
+    // plain serial path takes it whole.
+    if let Some(plan) = plan {
+        let largest = groups.iter().map(Vec::len).max().unwrap_or(0);
+        if plan.contended(keys.len(), largest, overflow.len()) {
+            let component = if overflow.is_empty() { largest } else { largest.max(plan.cap) + overflow.len() };
+            return Err(Refused::NotParallel(NotParallel::Contended {
+                candidates: keys.len(),
+                largest: component,
+                overflow: overflow.len(),
+            }));
+        }
+    }
     stats.serial_tail_txs += overflow.len();
     let is_contract = |i: usize| plan.is_some_and(|plan| plan.is_contract(i));
     let batches = match dispatch {

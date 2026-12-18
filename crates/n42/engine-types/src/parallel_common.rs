@@ -302,6 +302,18 @@ pub enum NotParallel {
     Failed(usize, String),
     /// The parent's state could not be opened for a group.
     NoState,
+    /// The contract path's step is contended past its bypass
+    /// (`N42_PARALLEL_CONTRACTS_BYPASS`): the cap's overflow or the largest
+    /// component over that share of the candidates. The block runs the plain
+    /// serial path.
+    Contended {
+        /// The step's candidates.
+        candidates: usize,
+        /// Its largest component (kept plus the cap's overflow).
+        largest: usize,
+        /// The cap's overflow.
+        overflow: usize,
+    },
 }
 
 impl std::fmt::Display for NotParallel {
@@ -311,6 +323,10 @@ impl std::fmt::Display for NotParallel {
             Self::TouchesBeneficiary(i) => write!(f, "transaction {i} touches the beneficiary"),
             Self::Failed(i, m) => write!(f, "transaction {i} failed on the transfer path: {m}"),
             Self::NoState => write!(f, "the parent's state could not be opened"),
+            Self::Contended { candidates, largest, overflow } => write!(
+                f,
+                "contended: largest component {largest} and cap overflow {overflow} of {candidates} candidates, over the bypass share"
+            ),
         }
     }
 }

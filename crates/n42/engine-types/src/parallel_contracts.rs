@@ -85,13 +85,28 @@ pub struct ContractPlan {
     /// transactions, never derived from the thread or batch count, so the
     /// block does not depend on either.
     pub cap: usize,
+    /// The contention bypass ([`bypass_fraction`]): a step whose cap
+    /// overflow or largest component is more than this fraction of its
+    /// candidates leaves the contract path and runs the plain serial path.
+    pub bypass: f64,
 }
 
 impl ContractPlan {
     /// A plan over `slots` with the cap `N42_PARALLEL_CONTRACTS_CAP` sets
-    /// ([`component_cap`]).
+    /// ([`component_cap`]) and the bypass `N42_PARALLEL_CONTRACTS_BYPASS`
+    /// sets ([`bypass_fraction`]).
     pub fn new(slots: Vec<Option<[U256; 2]>>) -> Self {
-        Self { slots, cap: component_cap() }
+        Self { slots, cap: component_cap(), bypass: bypass_fraction() }
+    }
+
+    /// Whether a step of `candidates` whose partition left `overflow` in the
+    /// serial tail and whose largest kept group is `largest` is contended
+    /// past [`Self::bypass`]: the cap's overflow or the largest component
+    /// (kept plus overflow) over that fraction of the candidates.
+    pub fn contended(&self, candidates: usize, largest: usize, overflow: usize) -> bool {
+        let line = self.bypass * candidates as f64;
+        let component = if overflow > 0 { largest.max(self.cap) + overflow } else { largest };
+        overflow as f64 > line || component as f64 > line
     }
 
     /// Whether candidate `i` is a contract call.
@@ -119,6 +134,25 @@ pub fn component_cap() -> usize {
 
 /// [`component_cap`]'s default.
 pub const DEFAULT_COMPONENT_CAP: usize = 4096;
+
+/// `N42_PARALLEL_CONTRACTS_BYPASS` (default [`DEFAULT_BYPASS`], a fraction
+/// in (0, 1]; 1 or above never bypasses): the contention bypass of
+/// [`ContractPlan::contended`]. PCT contention legs: one 70,000-call
+/// component kept 4,096 on the batches and ran 65,904 serially behind them,
+/// 0.36 s cycles against 0.33 s for the plain serial path.
+pub fn bypass_fraction() -> f64 {
+    static FRACTION: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *FRACTION.get_or_init(|| {
+        std::env::var("N42_PARALLEL_CONTRACTS_BYPASS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(DEFAULT_BYPASS)
+    })
+}
+
+/// [`bypass_fraction`]'s default.
+pub const DEFAULT_BYPASS: f64 = 0.5;
 
 /// The groups of a step with contract calls: a union-find over each
 /// candidate's sender and, for a contract call, its two `(token, slot)` keys,
@@ -430,6 +464,7 @@ mod tests {
         let keys = vec![(addr(1), token), (addr(2), token), (addr(1), addr(50)), (addr(3), token), (addr(8), token)];
         let plan = ContractPlan {
             cap: DEFAULT_COMPONENT_CAP,
+            bypass: DEFAULT_BYPASS,
             slots: vec![
                 contract_slots(&addr(1), &calldata(addr(7), 1)),
                 contract_slots(&addr(2), &calldata(addr(7), 1)),
@@ -481,5 +516,32 @@ mod tests {
         let debited_by = |address: &Address| if *address == addr(20) { vec![1] } else { Vec::new() };
         let verdict = validate(&units, &debited_by, None);
         assert_eq!(verdict, Verdict { cuts: vec![(0, 4), (1, 7)], conflicts: 2 });
+    }
+}
+
+#[cfg(test)]
+mod bypass_tests {
+    use super::{ContractPlan, DEFAULT_BYPASS};
+
+    fn plan(cap: usize, bypass: f64) -> ContractPlan {
+        ContractPlan { slots: Vec::new(), cap, bypass }
+    }
+
+    /// Both sides of the line, on the overflow and on the component.
+    #[test]
+    fn contended_is_over_the_share_on_either_measure() {
+        let p = plan(4096, DEFAULT_BYPASS);
+        // PCF/PCT contention step: one component of 70,000.
+        assert!(p.contended(70_000, 4096, 65_904));
+        // Conflict-free W2: many small components, nothing over the cap.
+        assert!(!p.contended(70_000, 300, 0));
+        // Exactly half is not over.
+        assert!(!p.contended(100, 50, 0));
+        assert!(p.contended(100, 51, 0));
+        // An overflow under half but a component over it.
+        assert!(p.contended(100, 40, 20));
+        assert!(!p.contended(10_000, 4096, 100));
+        // A bypass of 1 never fires.
+        assert!(!plan(4096, 1.0).contended(70_000, 4096, 65_904));
     }
 }

@@ -1831,18 +1831,22 @@ impl TransportCore {
         // Verify before forward (flood fix phase 2): a consensus message
         // AM36 accepts is judged by the guard, off this task; its verdict
         // is reported when the check comes back (`finish_guard`). AM36's
-        // Reject and stale Ignore are unchanged (amendment 2 D).
-        if verdict == GossipVerdict::Accept
-            && self.guard.is_some()
-            && matches!(event, Some(TransportEvent::Native { .. } | TransportEvent::Envelope { .. }))
-        {
-            let guard = self.guard.as_mut()?;
-            // Over budget: cannot be decided (coordinator ruling, review
-            // B1). Delivered at once, unverified, never forwarded and never
-            // queued, so a flooding relay's copies cannot hold anyone's
-            // message behind a verification backlog; the engine decides.
-            if message_id.0.starts_with(crate::gossip_budget::LOCAL_ID_PREFIX) {
-                guard.over_budget_delivered();
+        // Reject is unchanged and its Ignore stays an Ignore (amendment 2 D).
+        //
+        // A copy the guard may never forward -- over budget (layer 2's local
+        // path) or stale (AM36 Ignore, still owed to the engine's late
+        // checks) -- is reported Ignore at once and queued as a no-forward
+        // job in its peer's own queue (review R2): it counts toward that
+        // peer's pause, is verified on the blocking pool, and reaches the
+        // engine only if its signature verifies, so the service task runs
+        // no pairing for a forgery and a flood is read only as fast as it
+        // is checked. Nothing is dropped unchecked (P1).
+        let consensus = matches!(event, Some(TransportEvent::Native { .. } | TransportEvent::Envelope { .. }));
+        let local = message_id.0.starts_with(crate::gossip_budget::LOCAL_ID_PREFIX);
+        let stale = matches!(verdict, GossipVerdict::Ignore(_));
+        if self.guard.is_some() && consensus && (verdict == GossipVerdict::Accept || stale) {
+            let no_forward = local || stale;
+            if no_forward {
                 let acceptance = gossipsub::MessageAcceptance::Ignore;
                 let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
                     &message_id,
@@ -1850,10 +1854,9 @@ impl TransportCore {
                     acceptance,
                 );
                 log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), acceptance);
-                return event;
             }
-            if let Some(event) = event {
-                guard.submit(crate::vbf::GuardJob { message_id, source: propagation_source, event });
+            if let (Some(guard), Some(event)) = (self.guard.as_mut(), event) {
+                guard.submit(crate::vbf::GuardJob { message_id, source: propagation_source, event, no_forward });
             }
             return None;
         }
@@ -1883,18 +1886,21 @@ impl TransportCore {
         let guard = self.guard.as_mut()?;
         let decision = guard.finish(&done, commit_view);
         let crate::vbf::GuardDone { job, checked } = done;
-        let acceptance =
-            if decision.forward { gossipsub::MessageAcceptance::Accept } else { gossipsub::MessageAcceptance::Ignore };
-        let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
-            &job.message_id,
-            &job.source,
-            acceptance,
-        );
-        let topic = match &job.event {
-            TransportEvent::Native { .. } => self.native_topic.hash(),
-            _ => self.topic.hash(),
-        };
-        log_gossip_vote(&job.message_id, &topic, &job.source, Some(&job.event), acceptance);
+        // A no-forward job was reported Ignore when it was queued.
+        if !job.no_forward {
+            let acceptance =
+                if decision.forward { gossipsub::MessageAcceptance::Accept } else { gossipsub::MessageAcceptance::Ignore };
+            let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
+                &job.message_id,
+                &job.source,
+                acceptance,
+            );
+            let topic = match &job.event {
+                TransportEvent::Native { .. } => self.native_topic.hash(),
+                _ => self.topic.hash(),
+            };
+            log_gossip_vote(&job.message_id, &topic, &job.source, Some(&job.event), acceptance);
+        }
         if !checked.why.is_empty() {
             tracing::debug!(target: "n42.h2.net.vbf", source = %job.source, kind = ?checked.key.kind,
                 view = checked.key.view, signer = checked.key.signer, why = checked.why, "gossip guard check failed");
@@ -1902,17 +1908,16 @@ impl TransportCore {
         if !decision.deliver {
             return None;
         }
-        // The engine has this id already, unverified, from the over-budget
-        // path: forwarded as judged, not handed on twice.
-        if self.swarm.behaviour().gossipsub.delivered_locally(&job.message_id) {
-            if let Some(guard) = &self.guard {
-                guard.router_after_local();
-            }
-            return None;
-        }
         // Verified in the engine's own domain: a progress vote verifies over
         // another message than the vote it travels as, so it is not flagged.
         let signature_verified = checked.signature_ok && checked.key.kind != crate::vbf::GuardKind::ProgressVote;
+        // One message id reaches the engine once, whichever copy (the
+        // router's or the over-budget one) is checked first: neither waits
+        // for the other (review B1).
+        let guard = self.guard.as_mut()?;
+        if !guard.hand_to_engine(&job.message_id, &job.source, checked.key.kind, signature_verified) {
+            return None;
+        }
         Some(match job.event {
             TransportEvent::Native { from, message, .. } => TransportEvent::Native { from, message, signature_verified },
             TransportEvent::Envelope { from, envelope, .. } => {

@@ -284,12 +284,12 @@ fn guarded(c: TransportConfig, vbf: VbfConfig) -> TransportConfig {
     c.with_gossip_budget(budget).with_gossip_vbf(vbf)
 }
 
-/// Review B1: a flooding relay F (over its budget) relays an honest vote M
-/// first; B hands F's copy to its engine at once, unverified, and does not
-/// forward it. The honest copy of M from H, within budget, is then checked
-/// and forwarded to C at once: it is neither parked behind F's copy nor
-/// queued behind F's flood (on the old path F's ~1,500 over-budget copies
-/// were verified on one worker in front of it, some 2 s).
+/// Review B1 and R2: a flooding relay F, over its budget, sends 1,500
+/// forged votes and then relays an honest vote M first. F's copies wait in
+/// F's own queue on the blocking pool (none reaches B's engine unchecked,
+/// and the forgeries never do); the honest copy of M from H, within budget,
+/// is checked in H's queue and forwarded to C at once. B's engine gets M
+/// once, verified, and F's later copy of M is not delivered again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flooding_relay_cannot_hold_an_honest_copy_behind_its_queue() {
     let keys = Keys::new();
@@ -323,12 +323,7 @@ async fn a_flooding_relay_cannot_hold_an_honest_copy_behind_its_queue() {
     }
     let m = keys.vote(301, 0x77, 1, None);
     line.publish(&m);
-    assert!(line.run_until(Duration::from_secs(20), |l| Line::count(&l.at_b, |x| is_vote(x, 301, 1, 0x77)) == 1, None).await);
-    assert!(
-        line.at_b.iter().filter(|(x, _)| is_vote(x, 301, 1, 0x77)).all(|(_, verified)| !verified),
-        "F's copy was over budget: delivered at once, unverified"
-    );
-    assert_eq!(Line::count(&line.at_c, |x| is_vote(x, 301, 1, 0x77)), 0, "and not forwarded");
+    line.settle(Duration::from_millis(200)).await;
     // H's copy of M.
     let sent = tokio::time::Instant::now();
     if let Some(h) = line.h.as_mut() {
@@ -337,11 +332,19 @@ async fn a_flooding_relay_cannot_hold_an_honest_copy_behind_its_queue() {
     assert!(line.run_until(Duration::from_secs(10), |l| Line::count(&l.at_c, |x| is_vote(x, 301, 1, 0x77)) == 1, None).await);
     let took = sent.elapsed();
     assert!(took < Duration::from_millis(1000), "the honest copy was forwarded without waiting on F: {took:?}");
+    // F's queue drains: every forgery checked (paused and resumed on the
+    // way), none delivered. F's copy of M, if B read it before H's, is
+    // checked too and not delivered again; if not, the router dropped it
+    // as a duplicate.
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let drained = |l: &Line| l.b.gossip_vbf_stats().is_some_and(|s| s.get(Reason::Unverified) >= 1400);
+    assert!(line.run_until(Duration::from_secs(60), drained, None).await, "every forgery was checked");
     line.settle(Duration::from_millis(500)).await;
     assert_eq!(Line::count(&line.at_b, |x| is_vote(x, 301, 1, 0x77)), 1, "B's engine got M once");
-    assert!(stats.over_budget_unverified.load(std::sync::atomic::Ordering::Relaxed) > 1000);
-    assert_eq!(stats.router_after_local.load(std::sync::atomic::Ordering::Relaxed), 1);
-    let parked = line.b.gossip_budget_stats().parked.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(line.at_b.iter().filter(|(x, _)| is_vote(x, 301, 1, 0x77)).all(|(_, verified)| *verified), "verified");
+    let forged_at_b = Line::count(&line.at_b, |x| matches!(x, H2Message::Vote(v) if v.view == 300));
+    assert_eq!(forged_at_b, 0, "no over-budget forgery reaches B's engine");
+    let parked = line.b.gossip_budget_stats().parked.load(relaxed);
     assert_eq!(parked, 0, "nothing is parked under the guard");
 }
 

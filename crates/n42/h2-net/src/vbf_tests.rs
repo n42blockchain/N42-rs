@@ -537,6 +537,7 @@ fn job(id: usize, source: libp2p::PeerId, message: H2Message) -> GuardJob {
             message: Box::new(message),
             signature_verified: false,
         },
+        no_forward: false,
     }
 }
 
@@ -582,6 +583,58 @@ async fn a_flooding_peers_backlog_never_delays_another_peers_copy() {
     assert!(runtime.stats().queued.load(Ordering::Relaxed) > 0);
 }
 
+/// Review R2 (a): no-forward copies (over budget, or stale) wait in their
+/// peer's queue like any other and count toward its pause; they are
+/// checked on the blocking pool, never forwarded, take no forward state,
+/// and reach the engine only if their signature verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_forward_copies_count_toward_the_pause_and_only_verified_ones_reach_the_engine() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let buckets = crate::gossip_budget::Buckets::new(crate::gossip_budget::Rate { per_sec: 1e9, burst: 1e9 });
+    let mut runtime = GuardRuntime::new(&VbfConfig::new(f.set.clone(), f.profile), HashMap::new(), Some(buckets.clone()));
+    let flooder = libp2p::PeerId::random();
+    let total = PEER_BACKLOG_PAUSE + 16;
+    for i in 0..total {
+        let hash = B256::left_padding_from(&(i as u64).to_be_bytes());
+        let message = if i == 7 { f.vote(5, hash, 1, None) } else { f.forged_vote(5, hash, 1) };
+        runtime.submit(GuardJob { no_forward: true, ..job(i, flooder, message) });
+    }
+    assert!(buckets.is_paused(&flooder), "over-budget copies count toward the pause");
+    let mut delivered = Vec::new();
+    for _ in 0..total {
+        let done = tokio::time::timeout(std::time::Duration::from_secs(60), runtime.next_done()).await.expect("jobs finish");
+        let decision = runtime.finish(&done, 0);
+        assert!(!decision.forward, "never forwarded");
+        if decision.deliver {
+            delivered.push((done.job.message_id.clone(), decision.reason));
+        }
+    }
+    assert!(!buckets.is_paused(&flooder), "drained: resumed");
+    assert_eq!(delivered, vec![(libp2p::gossipsub::MessageId((7u64).to_be_bytes().to_vec()), Reason::NoForward)]);
+    assert!(runtime.state.is_empty(), "no forward state");
+    assert_eq!(runtime.stats().get(Reason::Unverified), total as u64 - 1);
+}
+
+/// Review R2 (c) and B1: one message id reaches the engine once, whichever
+/// copy was checked first; engine-side checks are counted per peer, and a
+/// guard-verified vote or commit vote costs the engine none.
+#[test]
+fn an_id_reaches_the_engine_once_and_engine_checks_are_counted_per_peer() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let mut runtime = GuardRuntime::new(&VbfConfig::new(f.set.clone(), f.profile), HashMap::new(), None);
+    let (a, b) = (libp2p::PeerId::random(), libp2p::PeerId::random());
+    let id = libp2p::gossipsub::MessageId(b"m".to_vec());
+    let mut local = crate::gossip_budget::LOCAL_ID_PREFIX.to_vec();
+    local.extend_from_slice(b"m");
+    assert!(runtime.hand_to_engine(&libp2p::gossipsub::MessageId(local), &a, GuardKind::Vote, true));
+    assert!(!runtime.hand_to_engine(&id, &b, GuardKind::Vote, true), "the router copy of the same id");
+    assert!(runtime.hand_to_engine(&libp2p::gossipsub::MessageId(b"t".to_vec()), &b, GuardKind::Timeout, true));
+    assert!(runtime.hand_to_engine(&libp2p::gossipsub::MessageId(b"u".to_vec()), &b, GuardKind::Vote, false));
+    let stats = runtime.stats();
+    assert_eq!(stats.engine_had_id.load(Ordering::Relaxed), 1);
+    assert_eq!((stats.engine_checks_of(&a), stats.engine_checks_of(&b)), (0, 2), "a flagged vote costs the engine nothing");
+}
+
 /// Review L1: a check that panics comes back undecided, frees its worker
 /// and is delivered, not forwarded.
 #[test]
@@ -593,6 +646,7 @@ fn a_panicking_check_frees_its_worker_and_is_delivered_not_forwarded() {
         message_id: libp2p::gossipsub::MessageId(vec![1]),
         source: libp2p::PeerId::random(),
         event: crate::transport::TransportEvent::Listening("/ip4/127.0.0.1/tcp/1".parse().unwrap()),
+        no_forward: false,
     };
     assert!(check_job(&f.verifier(), &not_consensus).undecided, "no job is lost on the `_` arm either");
     let mut runtime = GuardRuntime::new(&VbfConfig::new(f.set.clone(), f.profile), HashMap::new(), None);

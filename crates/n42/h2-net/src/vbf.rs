@@ -43,7 +43,7 @@
 //! delivery weight on the consensus topics is refused at start
 //! ([`check_guard_scoring`]). Nothing is zeroed for the operator.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -67,9 +67,15 @@ pub const METRIC_NOT_FORWARDED_TOTAL: &str = "n42_gossip_vbf_not_forwarded_total
 pub const METRIC_DELIVERED_TOTAL: &str = "n42_gossip_vbf_delivered_total";
 /// Counter: certificate checks answered from the cache.
 pub const METRIC_CERT_CACHE_HIT_TOTAL: &str = "n42_gossip_vbf_cert_cache_hit_total";
-/// Counter: over-budget copies delivered at once, unverified, not
-/// forwarded (cannot be decided).
-pub const METRIC_OVER_BUDGET_UNVERIFIED_TOTAL: &str = "n42_gossip_vbf_over_budget_unverified_total";
+/// Counter: copies handed to the engine that it verifies on its own task
+/// (review R2).
+pub const METRIC_ENGINE_CHECKS_TOTAL: &str = "n42_gossip_vbf_engine_checks_total";
+
+/// Message ids remembered as handed to the engine.
+const ENGINE_IDS_CAP: usize = 1 << 16;
+
+/// Peers tracked in [`VbfStats::engine_checks_by_peer`].
+const ENGINE_PEERS_CAP: usize = 4096;
 /// Counter: far-ahead keys freed for another signer's (review M1).
 pub const METRIC_FAR_EVICTED_TOTAL: &str = "n42_gossip_vbf_far_evicted_total";
 /// Counter: checks that panicked (judged undecided, review L1).
@@ -547,6 +553,9 @@ pub enum Reason {
     StateFull,
     /// Not decidable (the view's set is unknown): delivered, not forwarded.
     Undecided,
+    /// A no-forward copy (over budget, or stale) whose signature verifies:
+    /// delivered, never forwarded, no forward state (review R2).
+    NoForward,
 }
 
 impl Reason {
@@ -565,6 +574,7 @@ impl Reason {
             Self::Behind => "behind",
             Self::StateFull => "state_full",
             Self::Undecided => "undecided",
+            Self::NoForward => "no_forward",
         }
     }
 
@@ -630,18 +640,25 @@ pub struct VbfStats {
     pub state_full: AtomicU64,
     /// Not forwarded, delivered: the check could not be decided.
     pub undecided: AtomicU64,
-    /// Over-budget copies: cannot be decided, delivered at once unverified,
-    /// not forwarded, never checked (coordinator ruling, review B1).
-    pub over_budget_unverified: AtomicU64,
+    /// Not forwarded, delivered: a no-forward copy (over budget or stale)
+    /// whose signature verifies (review R2).
+    pub no_forward: AtomicU64,
     /// Far-ahead keys freed to make room for another (review M1).
     pub far_evicted: AtomicU64,
     /// Of `unverified`: copies that came directly from the peer mapped to
     /// their signer. Non-zero means the guard and the engine may disagree
     /// on validity (review, decision 1).
     pub unverified_from_signer: AtomicU64,
-    /// Router copies judged (and forwarded as judged) whose id the engine
-    /// already had from the over-budget path: not delivered again.
-    pub router_after_local: AtomicU64,
+    /// Copies judged (and forwarded as judged) whose message id the engine
+    /// already had from another copy: not delivered again.
+    pub engine_had_id: AtomicU64,
+    /// Copies handed to the engine that it verifies itself on the service
+    /// task (all but guard-verified votes and commit votes, which take the
+    /// engine's authenticated path).
+    pub engine_checks: AtomicU64,
+    /// [`Self::engine_checks`] by the peer that delivered the copy (review
+    /// R2: engine-side verifications attributable to each peer).
+    pub engine_checks_by_peer: Mutex<HashMap<libp2p::PeerId, u64>>,
     /// Handed to the engine.
     pub delivered: AtomicU64,
     /// Not handed on: the engine had this (key, root, certificate) already.
@@ -653,6 +670,11 @@ pub struct VbfStats {
 }
 
 impl VbfStats {
+    /// [`Self::engine_checks`] attributed to `peer`.
+    pub fn engine_checks_of(&self, peer: &libp2p::PeerId) -> u64 {
+        crate::gossip_budget::lock(&self.engine_checks_by_peer).get(peer).copied().unwrap_or(0)
+    }
+
     fn counter(&self, reason: Reason) -> &AtomicU64 {
         match reason {
             Reason::FirstRoot => &self.first_root,
@@ -667,6 +689,7 @@ impl VbfStats {
             Reason::Behind => &self.behind,
             Reason::StateFull => &self.state_full,
             Reason::Undecided => &self.undecided,
+            Reason::NoForward => &self.no_forward,
         }
     }
 
@@ -747,21 +770,38 @@ impl ForwardState {
     /// the peer the operator mapped to its signer (`--peer <i>=<addr>`).
     pub fn decide(&mut self, checked: &Checked, from_signer: bool, commit_view: u64) -> Decision {
         self.prune(commit_view);
-        self.stats.checked.fetch_add(1, Ordering::Relaxed);
         let decision = self.judge(checked, from_signer, commit_view);
-        if decision.reason == Reason::Unverified && from_signer {
+        self.count(decision.reason, decision.forward, decision.deliver, from_signer)
+    }
+
+    /// Judges a no-forward copy (over budget, or stale; review R2): never
+    /// forwarded and no forward state; delivered if its signature verifies
+    /// or the check could not be decided, dropped as a forgery otherwise.
+    pub fn decide_no_forward(&mut self, checked: &Checked, from_signer: bool) -> Decision {
+        let reason = if checked.undecided {
+            Reason::Undecided
+        } else if !checked.signature_ok {
+            Reason::Unverified
+        } else {
+            Reason::NoForward
+        };
+        self.count(reason, false, reason != Reason::Unverified, from_signer)
+    }
+
+    fn count(&self, reason: Reason, forward: bool, deliver: bool, from_signer: bool) -> Decision {
+        self.stats.checked.fetch_add(1, Ordering::Relaxed);
+        if reason == Reason::Unverified && from_signer {
             self.stats.unverified_from_signer.fetch_add(1, Ordering::Relaxed);
             metrics::counter!(METRIC_UNVERIFIED_FROM_SIGNER_TOTAL).increment(1);
         }
-        let counter = self.stats.counter(decision.reason);
-        counter.fetch_add(1, Ordering::Relaxed);
-        let metric = if decision.forward { METRIC_FORWARDED_TOTAL } else { METRIC_NOT_FORWARDED_TOTAL };
-        metrics::counter!(metric, "reason" => decision.reason.label()).increment(1);
-        if decision.deliver {
+        self.stats.counter(reason).fetch_add(1, Ordering::Relaxed);
+        let metric = if forward { METRIC_FORWARDED_TOTAL } else { METRIC_NOT_FORWARDED_TOTAL };
+        metrics::counter!(metric, "reason" => reason.label()).increment(1);
+        if deliver {
             self.stats.delivered.fetch_add(1, Ordering::Relaxed);
             metrics::counter!(METRIC_DELIVERED_TOTAL).increment(1);
         }
-        decision
+        Decision { reason, forward, deliver }
     }
 
     fn judge(&mut self, checked: &Checked, from_signer: bool, commit_view: u64) -> Decision {
@@ -873,15 +913,17 @@ pub const DEFAULT_WORKERS: usize = 4;
 /// behind that rate.
 pub const PEER_BACKLOG_PAUSE: usize = 1024;
 
-/// One copy waiting for, or under, verification: always a copy within
-/// budget (the router's). An over-budget copy cannot be decided (coordinator
-/// ruling, review B1): it is delivered at once, unverified, and never
-/// reaches the guard.
+/// One copy waiting for, or under, verification: the router's copy within
+/// budget, or a no-forward copy (over budget, or stale; review R2). Both
+/// wait in their peer's queue and count toward its pause.
 #[derive(Debug)]
 pub(crate) struct GuardJob {
     pub(crate) message_id: libp2p::gossipsub::MessageId,
     pub(crate) source: libp2p::PeerId,
     pub(crate) event: crate::transport::TransportEvent,
+    /// Never forwarded (over budget, or stale): checked, and delivered only
+    /// if its signature verifies (review R2).
+    pub(crate) no_forward: bool,
 }
 
 /// A job back from the worker.
@@ -908,6 +950,9 @@ pub(crate) struct GuardRuntime {
     ring: VecDeque<libp2p::PeerId>,
     waiting: usize,
     in_flight: usize,
+    /// Message ids handed to the engine, and their order.
+    engine_ids: HashSet<Vec<u8>>,
+    engine_order: VecDeque<Vec<u8>>,
     done_tx: tokio::sync::mpsc::UnboundedSender<GuardDone>,
     done_rx: tokio::sync::mpsc::UnboundedReceiver<GuardDone>,
     layer1: Option<crate::gossip_budget::Buckets>,
@@ -932,6 +977,8 @@ impl GuardRuntime {
             ring: VecDeque::new(),
             waiting: 0,
             in_flight: 0,
+            engine_ids: HashSet::new(),
+            engine_order: VecDeque::new(),
             done_tx,
             done_rx,
             layer1,
@@ -942,17 +989,39 @@ impl GuardRuntime {
         self.state.stats()
     }
 
-    /// Counts an over-budget copy delivered at once, unverified, not
-    /// forwarded (it never becomes a job).
-    pub(crate) fn over_budget_delivered(&self) {
-        self.state.stats.over_budget_unverified.fetch_add(1, Ordering::Relaxed);
-        metrics::counter!(METRIC_OVER_BUDGET_UNVERIFIED_TOTAL).increment(1);
-    }
-
-    /// Counts a router copy the guard judged whose id the engine already
-    /// had from the over-budget path (not delivered again).
-    pub(crate) fn router_after_local(&self) {
-        self.state.stats.router_after_local.fetch_add(1, Ordering::Relaxed);
+    /// Whether a checked copy of `id` (a local id is its real id) goes to
+    /// the engine: true the first time an id is handed on, whichever copy
+    /// was checked first. Counts the engine-side check the copy will cost
+    /// when it is not a guard-verified vote or commit vote.
+    pub(crate) fn hand_to_engine(
+        &mut self,
+        id: &libp2p::gossipsub::MessageId,
+        source: &libp2p::PeerId,
+        kind: GuardKind,
+        flagged: bool,
+    ) -> bool {
+        let real = id.0.strip_prefix(crate::gossip_budget::LOCAL_ID_PREFIX).unwrap_or(&id.0);
+        let stats = self.state.stats();
+        if !self.engine_ids.insert(real.to_vec()) {
+            stats.engine_had_id.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.engine_order.push_back(real.to_vec());
+        if self.engine_order.len() > ENGINE_IDS_CAP
+            && let Some(old) = self.engine_order.pop_front()
+        {
+            self.engine_ids.remove(&old);
+        }
+        let authenticated = flagged && matches!(kind, GuardKind::Vote | GuardKind::CommitVote);
+        if !authenticated {
+            stats.engine_checks.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!(METRIC_ENGINE_CHECKS_TOTAL).increment(1);
+            let mut by_peer = crate::gossip_budget::lock(&stats.engine_checks_by_peer);
+            if by_peer.len() < ENGINE_PEERS_CAP || by_peer.contains_key(source) {
+                *by_peer.entry(*source).or_default() += 1;
+            }
+        }
+        true
     }
 
     /// Queues `job` behind its own peer's jobs and starts what the workers
@@ -1029,6 +1098,9 @@ impl GuardRuntime {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.pump();
         let from_signer = self.member_index.get(&done.job.source) == Some(&done.checked.key.signer);
+        if done.job.no_forward {
+            return self.state.decide_no_forward(&done.checked, from_signer);
+        }
         self.state.decide(&done.checked, from_signer, commit_view)
     }
 }

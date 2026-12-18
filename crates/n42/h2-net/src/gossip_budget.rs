@@ -809,12 +809,6 @@ impl PeerTagged {
         self.guard = on;
     }
 
-    /// Whether `id` was handed to the node on the local (over-budget) path
-    /// and is still remembered.
-    pub fn delivered_locally(&self, id: &gossipsub::MessageId) -> bool {
-        self.local.contains_key(id)
-    }
-
     /// Overrides how long a router copy waits for the local verdict.
     pub const fn set_park_ttl(&mut self, ttl: Duration) {
         self.park_ttl = ttl;

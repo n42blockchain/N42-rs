@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! AM48 1.5b on the restart path `h2_validator` takes (`ConsensusStore::load`,
-//! the engine restore, `repair_restart_view`): each source of the restart
-//! view wins once, the c rule (ruling 4), the SAVE guard, the LOAD tripwire
-//! (an unverifiable QC above the view refuses the start), a repair that is
-//! durable, and the step-2 follow-up: a Decide above the view whose entry
-//! write failed leaves C above V, which is checkpointed and repaired.
+//! the restored commit check `persistence::check_restored_commit`, the engine
+//! restore, `repair_restart_view`): each source of the restart view wins
+//! once, the c rule (ruling 4), the SAVE guard, the LOAD tripwires (a
+//! checkpoint commit QC that does not verify, at any view, refuses the start
+//! as corrupt local consensus state, exit 4; an unverifiable lock above the
+//! view refuses it in the repair), a repair that is durable, and the step-2
+//! follow-up: a Decide above the view whose entry write failed leaves C
+//! above V, which is checkpointed and repaired.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,11 +98,34 @@ fn write_raw(dir: &Path, cp: &ConsensusCheckpoint) {
     std::fs::write(dir.join("consensus-checkpoint.json"), serde_json::to_vec_pretty(cp).expect("encode")).expect("write");
 }
 
-/// `h2_validator`'s restart: load, restore, H2-v4 signing, entry
-/// certificates, the 1.5b repair.
-fn restart(dir: &Path, keys: &[BlsSecretKey], set: &ValidatorSet) -> (ConsensusResult<ConsensusEngine>, ConsensusCheckpoint) {
+/// Why the restart path refused the start.
+#[derive(Debug)]
+enum Refused {
+    /// The checkpoint's last committed QC does not verify (`h2_validator`
+    /// exits 4 before anything is written).
+    CorruptCommit(String),
+    /// The AM48 1.5b repair refused (an unverifiable QC above the view).
+    Repair(ConsensusError),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CorruptCommit(err) => write!(f, "corrupt restored commit QC: {err}"),
+            Self::Repair(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// `h2_validator`'s restart: load, the restored commit check (H2-v4), restore,
+/// H2-v4 signing, entry certificates, the 1.5b repair.
+fn restart(dir: &Path, keys: &[BlsSecretKey], set: &ValidatorSet) -> (Result<ConsensusEngine, Refused>, ConsensusCheckpoint) {
     let store = ConsensusStore::open(dir).expect("open");
     let loaded = store.load().expect("load").expect("a checkpoint");
+    let profile = n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(ID);
+    if let Err(err) = n42_h2_node::persistence::check_restored_commit(&loaded, set, profile) {
+        return (Err(Refused::CorruptCommit(err)), loaded);
+    }
     let (tx, _rx) = mpsc::channel(4096);
     let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
         0,
@@ -118,7 +144,13 @@ fn restart(dir: &Path, keys: &[BlsSecretKey], set: &ValidatorSet) -> (ConsensusR
     );
     e.enable_h2_v4_signing(ID);
     e.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("entries"));
-    (e.repair_restart_view().map(|_| e), loaded)
+    (e.repair_restart_view().map(|_| e).map_err(Refused::Repair), loaded)
+}
+
+/// A valid H2-v4 commit QC of `view`, or the genesis sentinel at view 0:
+/// what a healthy checkpoint holds as its last committed QC.
+fn committed(keys: &[BlsSecretKey], set: &ValidatorSet, view: u64) -> QuorumCertificate {
+    if view == 0 { QuorumCertificate::genesis() } else { qc(keys, set, view, true, true) }
 }
 
 fn reload(dir: &Path) -> ConsensusCheckpoint {
@@ -166,7 +198,7 @@ fn each_source_wins_once_and_the_c_rule() {
             log.record_view_with_timeouts(case.entry, 5).expect("entry");
         }
         let lock = if case.lock > 10 { qc(&keys, &set, case.lock, false, true) } else { fake(case.lock) };
-        let committed = if case.committed > 10 { qc(&keys, &set, case.committed, true, true) } else { fake(case.committed) };
+        let committed = committed(&keys, &set, case.committed);
         write_raw(&dir.0, &checkpoint(10, lock, committed, 3, (9, 9)));
         drop((log, store));
         let (engine, _) = restart(&dir.0, &keys, &set);
@@ -187,18 +219,24 @@ fn each_source_wins_once_and_the_c_rule() {
     }
 }
 
-/// The LOAD tripwire: a planted lock or committed QC above the view that
-/// does not verify refuses the start, every time, and moves nothing.
+/// The LOAD tripwires: a planted lock above the view that does not verify
+/// refuses the start in the repair; a committed QC that does not verify, at
+/// any view, refuses it before (corrupt local consensus state, exit 4).
+/// Every time, and nothing moves.
 #[test]
 fn an_unverifiable_qc_above_the_view_refuses_the_start() {
     let (keys, set) = keys();
-    for (name, lock, committed) in [
-        ("lock", qc(&keys, &set, 8, false, false), fake(4)),
-        ("committed", fake(4), qc(&keys, &set, 8, true, false)),
+    for (name, lock, committed, corrupt_commit) in [
+        ("lock", qc(&keys, &set, 8, false, false), committed(&keys, &set, 4), false),
+        ("committed", fake(4), qc(&keys, &set, 8, true, false), true),
         // One verifies, the other does not: still refused.
-        ("both", qc(&keys, &set, 8, false, true), qc(&keys, &set, 9, true, false)),
-        // A QC whose bitmap names no quorum (a fake view-8 genesis-shaped QC).
-        ("no-quorum", fake(8), fake(4)),
+        ("both", qc(&keys, &set, 8, false, true), qc(&keys, &set, 9, true, false), true),
+        // A lock whose bitmap names no quorum (a fake view-8 genesis-shaped QC).
+        ("no-quorum", fake(8), committed(&keys, &set, 4), false),
+        // A committed QC below the view that does not verify: refused too.
+        ("committed-below", fake(4), qc(&keys, &set, 3, true, false), true),
+        // A genesis-shaped committed QC at a non-zero view (no quorum).
+        ("committed-no-quorum", fake(4), fake(4), true),
     ] {
         let dir = TempDir::new(&format!("tripwire-{name}"));
         let store = ConsensusStore::open(&dir.0).expect("open");
@@ -208,9 +246,16 @@ fn an_unverifiable_qc_above_the_view_refuses_the_start() {
         for attempt in 0..2 {
             let (engine, loaded) = restart(&dir.0, &keys, &set);
             let Err(err) = engine else { panic!("{name}: refused (attempt {attempt})") };
-            assert!(matches!(err, ConsensusError::InvalidQC { .. }), "{name}: {err}");
-            assert!(err.to_string().contains("1.5b"), "{name}: {err}");
+            match (&err, corrupt_commit) {
+                (Refused::CorruptCommit(_), true) => {}
+                (Refused::Repair(inner), false) => {
+                    assert!(matches!(inner, ConsensusError::InvalidQC { .. }), "{name}: {err}");
+                    assert!(err.to_string().contains("1.5b"), "{name}: {err}");
+                }
+                _ => panic!("{name}: refused by the wrong check: {err}"),
+            }
             assert_eq!(loaded.view, 5, "{name}: nothing moved");
+            assert_eq!(reload(&dir.0), loaded, "{name}: nothing written back");
         }
     }
 }
@@ -342,7 +387,7 @@ fn c_above_v_without_the_data_falls_back_and_with_it_is_checked() {
     drop(store);
     let (engine, _) = restart(&dir.0, &keys, &set);
     let Err(err) = engine else { panic!("a checkable C that fails refuses the start") };
-    assert!(err.to_string().contains("1.5b"), "{err}");
+    assert!(matches!(err, Refused::CorruptCommit(_)), "refused at load, before the repair: {err}");
 }
 
 /// A C above V whose signer bitmap does not match the known set's length is
@@ -358,9 +403,13 @@ fn a_c_with_a_wrong_bitmap_length_refuses_the_start() {
         bad.signers.push(true);
         write_raw(&dir.0, &checkpoint(5, fake(4), bad, 2, (5, 5)));
         drop(store);
-        let result = if native { restart_native(&dir.0, &keys, &set) } else { restart(&dir.0, &keys, &set).0 };
-        let Err(err) = result else { panic!("native {native}: a malformed C refuses the start") };
-        assert!(err.to_string().contains("signer bitmap length"), "native {native}: {err}");
+        let err = if native {
+            restart_native(&dir.0, &keys, &set).err().map(|err| err.to_string())
+        } else {
+            restart(&dir.0, &keys, &set).0.err().map(|err| err.to_string())
+        };
+        let Some(err) = err else { panic!("native {native}: a malformed C refuses the start") };
+        assert!(err.contains("signer bitmap length") || err.contains("bitmap"), "native {native}: {err}");
     }
 }
 

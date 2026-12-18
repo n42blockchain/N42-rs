@@ -100,9 +100,7 @@ impl ConsensusEngine {
                     // A view this node did not lead: only the member-wide
                     // evidence check wants it (section 7).
                     let (v, voter, hash) = (vote.view, vote.voter, vote.block_hash);
-                    if let Err(err) = self.member_vote_evidence(EquivocationKind::Vote, v, voter, hash, &vote.signature, false) {
-                        tracing::debug!(target: "n42::cl::voting", %err, "member vote evidence not emitted");
-                    }
+                    self.note_member_vote_evidence(EquivocationKind::Vote, v, voter, hash, &vote.signature, false);
                     return None;
                 }
                 if vote.view < view {
@@ -119,9 +117,7 @@ impl ConsensusEngine {
                 // after the member-wide evidence check (section 7).
                 if !self.is_current_leader() {
                     let (voter, hash) = (vote.voter, vote.block_hash);
-                    if let Err(err) = self.member_vote_evidence(EquivocationKind::Vote, view, voter, hash, &vote.signature, false) {
-                        tracing::debug!(target: "n42::cl::voting", %err, "member vote evidence not emitted");
-                    }
+                    self.note_member_vote_evidence(EquivocationKind::Vote, view, voter, hash, &vote.signature, false);
                     return None;
                 }
                 if self.validator_set_for_view(view).get_public_key(vote.voter).is_err() {
@@ -163,9 +159,7 @@ impl ConsensusEngine {
                 }
                 if !self.is_current_leader() {
                     let (voter, hash) = (cv.voter, cv.block_hash);
-                    if let Err(err) = self.member_vote_evidence(EquivocationKind::CommitVote, view, voter, hash, &cv.signature, false) {
-                        tracing::debug!(target: "n42::cl::voting", %err, "member commit vote evidence not emitted");
-                    }
+                    self.note_member_vote_evidence(EquivocationKind::CommitVote, view, voter, hash, &cv.signature, false);
                     return None;
                 }
                 if self.validator_set_for_view(view).get_public_key(cv.voter).is_err() {

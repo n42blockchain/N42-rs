@@ -44,6 +44,24 @@ impl ConsensusEngine {
     /// budget per view, 4n + 8. A forger who saturates it stops non-leaders
     /// from recording evidence in that view; the leader path is unchanged,
     /// so this is never worse than leader-only recording.
+    /// [`Self::member_vote_evidence`] on a drop path that returned `Ok(())`
+    /// before it existed: a failure to emit (the output channel closed) is
+    /// logged and the copy dropped, as main does, never propagated.
+    pub(super) fn note_member_vote_evidence(
+        &mut self,
+        kind: EquivocationKind,
+        view: ViewNumber,
+        voter: u32,
+        block_hash: B256,
+        signature: &n42_h2_primitives::BlsSignature,
+        verified: bool,
+    ) {
+        if let Err(err) = self.member_vote_evidence(kind, view, voter, block_hash, signature, verified) {
+            tracing::debug!(target: "n42::cl::voting", %err, view, voter, kind = kind.label(),
+                "member equivocation evidence not emitted");
+        }
+    }
+
     pub(super) fn member_vote_evidence(
         &mut self,
         kind: EquivocationKind,
@@ -55,6 +73,7 @@ impl ConsensusEngine {
     ) -> ConsensusResult<()> {
         let current = self.round_state.current_view();
         let window = super::state_machine::VOTERS_SEEN_WINDOW as u64;
+        self.member_equivocation.prune(current, window);
         if view > current || current - view > window || self.is_leader_for_view(view) {
             return Ok(());
         }
@@ -98,7 +117,6 @@ impl ConsensusEngine {
             verified,
             budget: side_verification_budget(self.validator_set_for_view(view).len() as usize),
         };
-        self.member_equivocation.prune(current, window);
         let Some(pair) = self.member_equivocation.observe(arrival, make, check) else { return Ok(()) };
         tracing::debug!(target: "n42::cl::voting", view, voter, kind = kind.label(), current,
             "equivocation proven by a member that does not lead the view");
@@ -120,7 +138,7 @@ impl ConsensusEngine {
             && view - vote.view <= super::state_machine::VOTERS_SEEN_WINDOW as u64
             && self.is_leader_for_view(vote.view))
         {
-            self.member_vote_evidence(EquivocationKind::Vote, vote.view, vote.voter, vote.block_hash, &vote.signature, false)?;
+            self.note_member_vote_evidence(EquivocationKind::Vote, vote.view, vote.voter, vote.block_hash, &vote.signature, false);
             tracing::debug!(target: "n42::cl::voting", view = vote.view, current = view,
                 voter = vote.voter, kind = "vote", block_hash = %vote.block_hash,
                 led = self.is_leader_for_view(vote.view),
@@ -229,7 +247,7 @@ impl ConsensusEngine {
             && view - cv.view <= super::equivocation::LATE_WINDOW
             && self.is_leader_for_view(cv.view))
         {
-            self.member_vote_evidence(EquivocationKind::CommitVote, cv.view, cv.voter, cv.block_hash, &cv.signature, false)?;
+            self.note_member_vote_evidence(EquivocationKind::CommitVote, cv.view, cv.voter, cv.block_hash, &cv.signature, false);
             tracing::debug!(target: "n42::cl::voting", view = cv.view, current = view,
                 voter = cv.voter, kind = "commit_vote", block_hash = %cv.block_hash,
                 led = self.is_leader_for_view(cv.view),
@@ -323,7 +341,7 @@ impl ConsensusEngine {
         if !self.is_current_leader() {
             // Every member checks for a second root first (section 7); the
             // vote itself is not counted.
-            self.member_vote_evidence(EquivocationKind::Vote, view, vote.voter, vote.block_hash, &vote.signature, signature_verified)?;
+            self.note_member_vote_evidence(EquivocationKind::Vote, view, vote.voter, vote.block_hash, &vote.signature, signature_verified);
             tracing::debug!(target: "n42::cl::voting", view, voter = vote.voter, kind = "vote",
                 block_hash = %vote.block_hash, "vote dropped: not the leader for this view");
             return Ok(());
@@ -547,7 +565,7 @@ impl ConsensusEngine {
         }
 
         if !self.is_current_leader() {
-            self.member_vote_evidence(EquivocationKind::CommitVote, view, cv.voter, cv.block_hash, &cv.signature, signature_verified)?;
+            self.note_member_vote_evidence(EquivocationKind::CommitVote, view, cv.voter, cv.block_hash, &cv.signature, signature_verified);
             tracing::debug!(target: "n42::cl::voting", view, voter = cv.voter, kind = "commit_vote",
                 block_hash = %cv.block_hash, "commit vote dropped: not the leader for this view");
             return Ok(());

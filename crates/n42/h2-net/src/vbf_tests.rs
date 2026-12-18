@@ -546,3 +546,12 @@ fn case_3_a_valid_signature_with_an_invalid_certificate_is_delivered_only() {
     let mut state = ForwardState::new();
     assert_eq!(state.decide(&c, true, 0), Decision { reason: Reason::CertInvalid, forward: false, deliver: true });
 }
+
+/// The guard does not start without layer 1 (P5), naming both flags.
+#[test]
+fn the_guard_without_layer_1_refuses_to_start() {
+    let err = check_guard_layer1(true, false).unwrap_err();
+    assert!(err.contains(FLAG_VBF) && err.contains(FLAG_BACKPRESSURE), "{err}");
+    assert!(check_guard_layer1(true, true).is_ok());
+    assert!(check_guard_layer1(false, false).is_ok(), "guard off: main's path");
+}

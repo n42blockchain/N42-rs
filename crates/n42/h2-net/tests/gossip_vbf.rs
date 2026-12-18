@@ -412,6 +412,21 @@ fn the_guard_with_a_non_zero_weight_refuses_to_start() {
     assert!(matches!(H2V4Transport::new(config), Err(TransportError::Guard(_))));
 }
 
+/// Coordinator ruling (P5): the guard with layer 1 off does not start, and
+/// the error names both flags.
+#[test]
+fn the_guard_without_layer_1_refuses_to_start() {
+    let set = Keys::new().set();
+    let config = TransportConfig::new(IDENTITY).with_profile1(profile1()).with_gossip_vbf(guard(set.clone()));
+    match H2V4Transport::new(config) {
+        Err(TransportError::Guard(why)) => {
+            assert!(why.contains(FLAG_VBF) && why.contains(n42_h2_net::vbf::FLAG_BACKPRESSURE), "{why}");
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert!(H2V4Transport::new(guarded(TransportConfig::new(IDENTITY).with_profile1(profile1()), guard(set))).is_ok());
+}
+
 /// Signature case 2 on the wire: B does not know the set of views >= 50.
 /// A copy there, genuine or forged, reaches B's engine unverified and is
 /// not forwarded; a known view is judged as before.

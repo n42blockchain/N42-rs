@@ -942,6 +942,21 @@ pub const FLAG_SCORE_INVALID: &str = "--p2p.gossip-score-consensus-invalid-weigh
 /// See [`FLAG_VBF`].
 pub const FLAG_SCORE_BEHAVIOUR: &str = "--p2p.gossip-score-behaviour-penalty-weight";
 
+/// The layer-1 flag, for the refusal message.
+pub const FLAG_BACKPRESSURE: &str = "--p2p.gossip-backpressure";
+
+/// Coordinator ruling (P5): the guard needs layer 1, whose pause is the
+/// only bound on a peer's backlog of over-budget copies; without it the
+/// guard does not start.
+pub fn check_guard_layer1(guard_on: bool, layer1_on: bool) -> Result<(), String> {
+    if guard_on && !layer1_on {
+        return Err(format!(
+            "{FLAG_VBF} needs {FLAG_BACKPRESSURE}: layer 1's pause is the bound on an over-budget peer's backlog (P5)"
+        ));
+    }
+    Ok(())
+}
+
 /// Amendments 2 C and 3: release 1 must not be able to cause a penalty. A
 /// guard with scoring on and a non-zero behaviour penalty weight, or a
 /// non-zero invalid-delivery weight on the consensus topics, is refused;

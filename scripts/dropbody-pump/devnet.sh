@@ -137,6 +137,9 @@ start_v() {
   done
   # Flood fix phase 2: verify before forward, off unless DB_VBF=1.
   [ "${DB_VBF:-0}" = 1 ] && peers+=(--p2p.gossip-vbf)
+  # The guard refuses to start without layer 1; block-sized default (GOSSIP-BP-RS-PORT).
+  [ "${DB_VBF:-0}" = 1 ] && [[ "${DB_GOSSIP_ARGS:-}" != *--p2p.gossip-backpressure* ]] \
+    && peers+=(--p2p.gossip-backpressure 67108864:134217728)
   # shellcheck disable=SC2206
   [ -n "${DB_GOSSIP_ARGS:-}" ] && peers+=(${DB_GOSSIP_ARGS})
   # Flood fix phase 1: the allowlist is an operator opt-in; DB_ALLOWLIST=0 runs without it.

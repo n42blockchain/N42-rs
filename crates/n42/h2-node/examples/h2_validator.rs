@@ -571,6 +571,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gossip_score_behaviour.as_deref(),
     )?;
     n42_h2_net::vbf::check_guard_scoring(gossip_vbf, gossip_scoring.as_ref())?;
+    n42_h2_net::vbf::check_guard_layer1(gossip_vbf, gossip_budget.backpressure.is_some())?;
     if let Some(scoring) = gossip_scoring {
         println!(
             "gossip score : on, consensus invalid-delivery weight {}, behaviour penalty weight {}",
@@ -1552,6 +1553,7 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             message only once its signature and every carried certificate
                             verify; at most two roots per (type, view, signer), two
                             re-forwards on a strictly higher certificate (release 1: Ignore)
+                            needs --p2p.gossip-backpressure (the bound on a peer's backlog)
   --p2p.gossip-vbf-workers <n>
                             verification jobs in flight off the service task (default 4)
   --p2p.gossip-score-consensus-invalid-weight <w <= 0>

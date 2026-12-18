@@ -4,6 +4,17 @@
 # A merge approval refers to a log made by this script at a stated script sha (coordinator 2026-12-14); the log
 # records the script's own git blob and sha256 on its first lines.
 set -u
+# Slot lock is enforced by the script itself (perf/RULES.md, coordinator 2026-12-18): a CI run does not start while
+# any client's PERF/MEASURING slot is held, nor under another client's slot of any kind. Exit 75 = retry later.
+SLOT=/data/n42-build/perf/SLOT.lock
+if [ -d "$SLOT" ]; then
+  slot_owner=$(sed -n 's/^owner=//p' "$SLOT/info" 2>/dev/null | head -1)
+  slot_case=$(sed -n 's/^case=//p' "$SLOT/info" 2>/dev/null | head -1)
+  if [ "$slot_owner" != rs ] || [[ "$slot_case" == PERF/MEASURING* ]]; then
+    echo "ci-local-rs: SLOT.lock held by '${slot_owner:-unknown}' (${slot_case}); not starting (exit 75)" >&2
+    exit 75
+  fi
+fi
 SHA=$1
 REPO=/home/n42/src/n42/n42-rs
 WT=/data/n42-build/ci-wt-${SHA:0:9}

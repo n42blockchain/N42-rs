@@ -1558,11 +1558,11 @@ async fn a_vote_by_gossip_and_directly_reaches_the_engine_once() {
     let peer = some_peer();
     let direct = TransportEvent::DirectVote {
         peer,
-        inner: Box::new(TransportEvent::Envelope { from: Some(peer), envelope: Box::new(envelope.clone()) }),
+        inner: Box::new(TransportEvent::Envelope { from: Some(peer), envelope: Box::new(envelope.clone()), signature_verified: false }),
     };
     rig.svc.handle_transport_event(direct).expect("handled");
     rig.svc
-        .handle_transport_event(TransportEvent::Envelope { from: None, envelope: Box::new(envelope) })
+        .handle_transport_event(TransportEvent::Envelope { from: None, envelope: Box::new(envelope), signature_verified: false })
         .expect("handled");
     assert_eq!(rig.svc.direct_votes.received, 1);
     assert_eq!(rig.svc.direct_votes.duplicates, 1, "the gossip copy is dropped before the engine");

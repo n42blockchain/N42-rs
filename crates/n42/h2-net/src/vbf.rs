@@ -1,0 +1,908 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Consensus gossip verify-before-forward (flood fix phase 2, release 1):
+//! `RULING-flood-phase2-verify-before-forward-2026-12-18` sections 2-4 with
+//! amendments 2 and 3. Off by default (`TransportConfig::gossip_vbf`); with
+//! it off nothing here runs and the transport is what it was.
+//!
+//! Two halves:
+//!
+//! - [`GuardVerifier::check`]: the BLS work, run on the blocking pool, never
+//!   on the service task (R1). It verifies one decoded consensus message
+//!   against the validator set of its view and returns a [`Checked`]: its
+//!   budget key `(kind, view, signer)` (section 3), its signing root, whether
+//!   the signature verifies (section 2a), whether every carried certificate
+//!   verifies (section 2b, one cache entry per certificate), and the rank of
+//!   its highest carried certificate. A certificate-only message (PrepareQC,
+//!   Decide, on both topics) counts as signed only when its certificate
+//!   verifies for the set AND is bound to it: same view, same block hash,
+//!   the domain of its type (amendment 2 A).
+//! - [`ForwardState::decide`]: cheap bookkeeping on the transport, which
+//!   turns a [`Checked`] into forward or not, and deliver or not:
+//!   - at most two distinct roots per key are forwarded, and only verified
+//!     copies take a root slot (section 3; amendment 2 A);
+//!   - a copy of a root already forwarded is forwarded again only with a
+//!     strictly higher carried certificate, at most twice (section 3;
+//!     amendment 2 B); a copy received directly from the peer mapped to its
+//!     signer, with a strictly higher certificate, is forwarded past the two
+//!     (amendment 2 B, bounded by that peer's own-signed lane in
+//!     [`crate::gossip_budget`]); without a mapping there is no exemption;
+//!   - local delivery is never refused by these counters (section 4): every
+//!     copy whose signature verifies is handed to the engine once per
+//!     (key, root, carried certificate), a valid signature with an invalid
+//!     certificate included; a forged signature is not handed on (the engine
+//!     would refuse it, and handing it on is the R2 cost).
+//!
+//! Every check added here answers Ignore (amendment 2 D); the AM36 Reject
+//! verdicts in [`crate::validate`] run first and are unchanged.
+//!
+//! Scoring (amendments 2 C and 3): rs runs gossipsub without peer scoring
+//! unless the operator configures it ([`GossipScoring`]); a guard started
+//! with scoring on and a non-zero behaviour penalty or a non-zero invalid
+//! delivery weight on the consensus topics is refused at start
+//! ([`check_guard_scoring`]). Nothing is zeroed for the operator.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use alloy_primitives::{keccak256, B256};
+use n42_h2_consensus::protocol::quorum::{
+    verify_commit_qc_with_profile, verify_qc_domain_with_profile, verify_qc_with_profile, verify_tc_with_profile,
+    ConsensusSigningProfile,
+};
+use n42_h2_consensus::wire_bridge::{qc_to_engine, tc_to_engine};
+use n42_h2_consensus::ValidatorSet;
+use n42_h2_primitives::bls::BlsSignature;
+use n42_h2_wire::h2_wire::{H2Message, H2QuorumCertificate, H2TimeoutCertificate};
+
+/// Counter: copies checked by the guard.
+pub const METRIC_CHECKED_TOTAL: &str = "n42_gossip_vbf_checked_total";
+/// Counter: copies forwarded (Accept), by reason.
+pub const METRIC_FORWARDED_TOTAL: &str = "n42_gossip_vbf_forwarded_total";
+/// Counter: copies not forwarded (Ignore), by reason.
+pub const METRIC_NOT_FORWARDED_TOTAL: &str = "n42_gossip_vbf_not_forwarded_total";
+/// Counter: copies handed to the engine.
+pub const METRIC_DELIVERED_TOTAL: &str = "n42_gossip_vbf_delivered_total";
+/// Counter: certificate checks answered from the cache.
+pub const METRIC_CERT_CACHE_HIT_TOTAL: &str = "n42_gossip_vbf_cert_cache_hit_total";
+/// Counter: verification jobs that waited for a worker (carried over, never
+/// dropped).
+pub const METRIC_QUEUED_TOTAL: &str = "n42_gossip_vbf_queued_total";
+
+/// The signer index of a certificate-only message's key: it has no single
+/// signer.
+pub const CERT_ONLY_SIGNER: u32 = u32::MAX;
+
+/// Re-forwards per (key, root) on a strictly higher certificate (section 3).
+pub const MAX_REFORWARDS: u8 = 2;
+
+/// Distinct roots forwarded per key (section 3).
+pub const MAX_ROOTS: usize = 2;
+
+/// Views below the latest commit view whose keys are still held.
+pub const BEHIND_WINDOW: u64 = 64;
+
+/// Views above the latest commit view that count as near; keys beyond it
+/// share [`FAR_AHEAD_CAP`] (amendment 2 A: far-ahead state is bounded).
+pub const AHEAD_WINDOW: u64 = 256;
+
+/// Keys held for views beyond [`AHEAD_WINDOW`].
+pub const FAR_AHEAD_CAP: usize = 4096;
+
+/// Keys held in all.
+pub const KEY_CAP: usize = 1 << 16;
+
+/// (root, certificate rank) pairs remembered per key for the local
+/// delivery dedup; past it every further copy is delivered (section 4: the
+/// only bound on local delivery is the per-peer budget).
+const DELIVERED_PER_KEY: usize = 64;
+
+/// Certificate verdicts cached.
+const CERT_CACHE_CAP: usize = 4096;
+
+/// The message kinds that have a budget key. A progress vote (a `Vote`
+/// whose signature is over the late-import message) is a kind of its own:
+/// it is not a second root of the signer's vote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuardKind {
+    /// A proposal (signer: the proposer).
+    Proposal,
+    /// A Round-1 vote.
+    Vote,
+    /// A progress vote (rs's late-import notice).
+    ProgressVote,
+    /// A Round-2 commit vote.
+    CommitVote,
+    /// A timeout (root = identity, view: no equivocation).
+    Timeout,
+    /// A NewView (root = identity, view).
+    NewView,
+    /// A PrepareQC message (certificate-only).
+    PrepareQc,
+    /// A Decide (certificate-only).
+    Decide,
+}
+
+impl GuardKind {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Proposal => 1,
+            Self::Vote => 2,
+            Self::ProgressVote => 3,
+            Self::CommitVote => 4,
+            Self::Timeout => 5,
+            Self::NewView => 6,
+            Self::PrepareQc => 7,
+            Self::Decide => 8,
+        }
+    }
+
+    /// Whether the message's content is a certificate (amendment 2 A).
+    pub const fn is_cert_only(self) -> bool {
+        matches!(self, Self::PrepareQc | Self::Decide)
+    }
+}
+
+/// The section-3 budget key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GuardKey {
+    /// The message kind.
+    pub kind: GuardKind,
+    /// The message's view.
+    pub view: u64,
+    /// The signer's index, [`CERT_ONLY_SIGNER`] for a certificate-only kind.
+    pub signer: u32,
+}
+
+/// What the verifier found about one copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// The budget key.
+    pub key: GuardKey,
+    /// The signing root: what the signer signed (for a certificate-only
+    /// message, its view, block hash and domain).
+    pub root: B256,
+    /// Section 2a: the signature verifies against the set of the view; for
+    /// a certificate-only message, its certificate verifies and is bound.
+    pub signature_ok: bool,
+    /// Section 2b: every carried certificate verifies.
+    pub certs_ok: bool,
+    /// 1 + the view of the highest carried certificate, 0 with none: the
+    /// "strictly higher by view" order of sections 3 and 4.
+    pub cert_rank: u64,
+    /// Why a check failed, for the log.
+    pub why: &'static str,
+}
+
+/// The cache of certificate verdicts (section 2b: "cache per certificate").
+/// A verdict is a function of the certificate's bytes, the domain asked and
+/// the set, so a hit can never differ from a fresh check.
+#[derive(Debug, Default)]
+struct CertCache {
+    verdicts: HashMap<B256, bool>,
+    order: VecDeque<B256>,
+}
+
+/// What the guard verifies with: the validator set of the views it judges
+/// (Profile 1 runs a fixed set, AM5) and the engine's signing profile.
+#[derive(Debug)]
+pub struct GuardVerifier {
+    set: Arc<ValidatorSet>,
+    profile: ConsensusSigningProfile,
+    cache: Mutex<CertCache>,
+    /// Cache hits so far.
+    pub cache_hits: AtomicU64,
+}
+
+/// Which domain a carried QC is checked in.
+#[derive(Debug, Clone, Copy)]
+enum QcAsk {
+    /// A justify or high QC: Vote, then Commit (as the engine reads one).
+    Any,
+    /// The Vote domain only (a PrepareQC).
+    Vote,
+    /// The Commit domain only (a Decide).
+    Commit,
+}
+
+impl GuardVerifier {
+    /// A verifier for `set` under `profile`.
+    pub fn new(set: Arc<ValidatorSet>, profile: ConsensusSigningProfile) -> Self {
+        Self { set, profile, cache: Mutex::default(), cache_hits: AtomicU64::new(0) }
+    }
+
+    fn cached(&self, key: B256, check: impl FnOnce() -> bool) -> bool {
+        if let Some(verdict) = crate::gossip_budget::lock(&self.cache).verdicts.get(&key).copied() {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!(METRIC_CERT_CACHE_HIT_TOTAL).increment(1);
+            return verdict;
+        }
+        let verdict = check();
+        let mut cache = crate::gossip_budget::lock(&self.cache);
+        if cache.verdicts.insert(key, verdict).is_none() {
+            cache.order.push_back(key);
+            if cache.order.len() > CERT_CACHE_CAP
+                && let Some(old) = cache.order.pop_front()
+            {
+                cache.verdicts.remove(&old);
+            }
+        }
+        verdict
+    }
+
+    fn qc_ok(&self, qc: &H2QuorumCertificate, ask: QcAsk, changes_hash: B256) -> bool {
+        let n = self.set.len() as usize;
+        // The genesis QC carries no signature and proves nothing: allowed
+        // only where the engine allows it (a justify or high QC).
+        if qc.view == 0 {
+            return matches!(ask, QcAsk::Any) && qc_to_engine(qc, n, "guard").is_ok_and(|qc| qc.view == 0);
+        }
+        let mut preimage = vec![b'Q', ask as u8];
+        preimage.extend_from_slice(&qc.view.to_le_bytes());
+        preimage.extend_from_slice(qc.block_hash.as_slice());
+        preimage.extend_from_slice(changes_hash.as_slice());
+        preimage.extend_from_slice(&(qc.aggregate_signature.len() as u32).to_le_bytes());
+        preimage.extend_from_slice(&qc.aggregate_signature);
+        preimage.extend_from_slice(&qc.signers_bitmap);
+        self.cached(keccak256(&preimage), || {
+            let Ok(engine) = qc_to_engine(qc, n, "guard") else { return false };
+            match ask {
+                QcAsk::Any => verify_qc_domain_with_profile(&engine, &self.set, &changes_hash, self.profile).is_ok(),
+                QcAsk::Vote => verify_qc_with_profile(&engine, &self.set, self.profile).is_ok(),
+                QcAsk::Commit => {
+                    verify_commit_qc_with_profile(&engine, &self.set, &changes_hash, self.profile).is_ok()
+                }
+            }
+        })
+    }
+
+    fn tc_ok(&self, tc: &H2TimeoutCertificate, changes_hash: B256) -> bool {
+        let n = self.set.len() as usize;
+        let mut preimage = vec![b'T'];
+        preimage.extend_from_slice(&tc.view.to_le_bytes());
+        preimage.extend_from_slice(&(tc.aggregate_signature.len() as u32).to_le_bytes());
+        preimage.extend_from_slice(&tc.aggregate_signature);
+        preimage.extend_from_slice(&tc.signers_bitmap);
+        let own = self.cached(keccak256(&preimage), || {
+            tc_to_engine(tc, n).is_ok_and(|engine| verify_tc_with_profile(&engine, &self.set, self.profile).is_ok())
+        });
+        own && self.qc_ok(&tc.high_qc, QcAsk::Any, changes_hash)
+    }
+
+    fn signed_by(&self, signer: u32, message: &[u8], signature: &BlsSignature) -> bool {
+        self.set.get_public_key(signer).is_ok_and(|key| self.profile.verify_single(key, message, signature))
+    }
+
+    /// Verifies one decoded consensus message (section 2, amendment 2 A).
+    /// `changes_hash` is the v4 envelope's, zero on the native topic.
+    pub fn check(&self, message: &H2Message, changes_hash: B256) -> Checked {
+        let p = self.profile;
+        let root_of = |kind: GuardKind, signed: &[u8]| {
+            let mut preimage = vec![kind.tag()];
+            preimage.extend_from_slice(signed);
+            keccak256(&preimage)
+        };
+        let signed = |kind: GuardKind, view: u64, signer: u32, preimage: Vec<u8>, sig: &BlsSignature| {
+            let ok = self.signed_by(signer, &preimage, sig);
+            (GuardKey { kind, view, signer }, root_of(kind, &preimage), ok)
+        };
+        let tc_rank = |tc: Option<&H2TimeoutCertificate>| tc.map_or(0, |tc| tc.view.saturating_add(1));
+        let (key, root, signature_ok, certs_ok, cert_rank, why) = match message {
+            H2Message::Proposal(m) => {
+                let (key, root, ok) = signed(
+                    GuardKind::Proposal,
+                    m.view,
+                    m.proposer,
+                    p.proposal_message(m.view, m.block_hash, &None),
+                    &m.signature,
+                );
+                let certs = ok
+                    && self.qc_ok(&m.justify_qc, QcAsk::Any, changes_hash)
+                    && m.prepare_qc.as_ref().is_none_or(|qc| self.qc_ok(qc, QcAsk::Vote, changes_hash));
+                let rank = m
+                    .prepare_qc
+                    .as_ref()
+                    .map_or(m.justify_qc.view, |qc| qc.view.max(m.justify_qc.view))
+                    .saturating_add(1);
+                (key, root, ok, certs, rank, "")
+            }
+            H2Message::Vote(m) => {
+                let vote = p.vote_message(m.view, m.block_hash);
+                let (mut key, mut root, mut ok) = signed(GuardKind::Vote, m.view, m.voter, vote, &m.signature);
+                if !ok {
+                    let progress = p.progress_vote_message(m.view, m.block_hash);
+                    (key, root, ok) = signed(GuardKind::ProgressVote, m.view, m.voter, progress, &m.signature);
+                    if !ok {
+                        key.kind = GuardKind::Vote;
+                    }
+                }
+                let certs = ok && m.high_tc.as_ref().is_none_or(|tc| self.tc_ok(tc, changes_hash));
+                (key, root, ok, certs, tc_rank(m.high_tc.as_ref()), "")
+            }
+            H2Message::CommitVote(m) => {
+                let preimage = p.commit_message(m.view, m.block_hash, changes_hash);
+                let ok_hash = p.check_changes_hash(changes_hash).is_ok();
+                let (key, root, ok) = signed(GuardKind::CommitVote, m.view, m.voter, preimage, &m.signature);
+                let ok = ok && ok_hash;
+                let certs = ok && m.high_tc.as_ref().is_none_or(|tc| self.tc_ok(tc, changes_hash));
+                (key, root, ok, certs, tc_rank(m.high_tc.as_ref()), "")
+            }
+            H2Message::Timeout(m) => {
+                let (key, root, ok) =
+                    signed(GuardKind::Timeout, m.view, m.sender, p.timeout_message(m.view), &m.signature);
+                let certs = ok
+                    && self.qc_ok(&m.high_qc, QcAsk::Any, changes_hash)
+                    && m.high_tc.as_ref().is_none_or(|tc| self.tc_ok(tc, changes_hash));
+                let rank = m.high_qc.view.saturating_add(1).max(tc_rank(m.high_tc.as_ref()));
+                (key, root, ok, certs, rank, "")
+            }
+            H2Message::NewView(m) => {
+                let (key, root, ok) =
+                    signed(GuardKind::NewView, m.view, m.leader, p.new_view_message(m.view), &m.signature);
+                let certs = ok && self.tc_ok(&m.timeout_certificate, changes_hash);
+                (key, root, ok, certs, tc_rank(Some(&m.timeout_certificate)), "")
+            }
+            H2Message::PrepareQc(m) => {
+                let key = GuardKey { kind: GuardKind::PrepareQc, view: m.view, signer: CERT_ONLY_SIGNER };
+                let root = cert_only_root(GuardKind::PrepareQc, m.view, m.block_hash, B256::ZERO);
+                let bound = m.qc.view == m.view && m.qc.block_hash == m.block_hash;
+                let ok = bound && self.qc_ok(&m.qc, QcAsk::Vote, changes_hash);
+                let why = if !bound { "certificate not bound to the message" } else { "" };
+                (key, root, ok, ok, 0, why)
+            }
+            H2Message::Decide(m) => {
+                let key = GuardKey { kind: GuardKind::Decide, view: m.view, signer: CERT_ONLY_SIGNER };
+                let root = cert_only_root(GuardKind::Decide, m.view, m.block_hash, changes_hash);
+                let bound = m.commit_qc.view == m.view && m.commit_qc.block_hash == m.block_hash;
+                let ok = bound && self.qc_ok(&m.commit_qc, QcAsk::Commit, changes_hash);
+                let why = if !bound { "certificate not bound to the message" } else { "" };
+                (key, root, ok, ok, 0, why)
+            }
+        };
+        let why = match (why, signature_ok, certs_ok) {
+            (why, _, _) if !why.is_empty() => why,
+            (_, false, _) if key.kind.is_cert_only() => "certificate does not verify",
+            (_, false, _) => "signature does not verify",
+            (_, true, false) => "a carried certificate does not verify",
+            _ => "",
+        };
+        metrics::counter!(METRIC_CHECKED_TOTAL).increment(1);
+        Checked { key, root, signature_ok, certs_ok, cert_rank, why }
+    }
+}
+
+/// A certificate-only message's root: its kind, view, block hash and the
+/// domain's changes hash.
+fn cert_only_root(kind: GuardKind, view: u64, block_hash: B256, changes_hash: B256) -> B256 {
+    let mut preimage = vec![kind.tag()];
+    preimage.extend_from_slice(&view.to_le_bytes());
+    preimage.extend_from_slice(block_hash.as_slice());
+    preimage.extend_from_slice(changes_hash.as_slice());
+    keccak256(&preimage)
+}
+
+/// Why a copy was or was not forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reason {
+    /// The first root of its key.
+    FirstRoot,
+    /// The second root: the equivocation proof every member must see.
+    SecondRoot,
+    /// A strictly higher carried certificate, within the two re-forwards.
+    Reforward,
+    /// A strictly higher certificate from the signer's own mapped peer,
+    /// past the two re-forwards (amendment 2 B).
+    SignerExempt,
+    /// A third or later root.
+    ThirdRoot,
+    /// A known root without a strictly higher certificate.
+    NotHigher,
+    /// A known root, higher certificate, re-forwards spent, not from the
+    /// signer's mapped peer.
+    ReforwardsSpent,
+    /// The signature (or a certificate-only message's certificate) does not
+    /// verify, or the certificate is not bound to the message.
+    Unverified,
+    /// The signature verifies, a carried certificate does not.
+    CertInvalid,
+    /// Below the held view window.
+    Behind,
+    /// The far-ahead or total key bound is full.
+    StateFull,
+}
+
+impl Reason {
+    /// The label used in metrics and counters.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FirstRoot => "first_root",
+            Self::SecondRoot => "second_root",
+            Self::Reforward => "reforward",
+            Self::SignerExempt => "signer_exempt",
+            Self::ThirdRoot => "third_root",
+            Self::NotHigher => "not_higher",
+            Self::ReforwardsSpent => "reforwards_spent",
+            Self::Unverified => "unverified",
+            Self::CertInvalid => "cert_invalid",
+            Self::Behind => "behind",
+            Self::StateFull => "state_full",
+        }
+    }
+
+    /// Whether the copy is forwarded.
+    pub const fn forwards(self) -> bool {
+        matches!(self, Self::FirstRoot | Self::SecondRoot | Self::Reforward | Self::SignerExempt)
+    }
+}
+
+/// The guard's answer on one copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    /// Why.
+    pub reason: Reason,
+    /// Forward it (Accept) or not (Ignore).
+    pub forward: bool,
+    /// Hand it to the engine.
+    pub deliver: bool,
+}
+
+#[derive(Debug)]
+struct RootSlot {
+    root: B256,
+    /// The highest certificate rank forwarded for this root.
+    forwarded_rank: u64,
+    reforwards: u8,
+}
+
+#[derive(Debug, Default)]
+struct KeyEntry {
+    slots: Vec<RootSlot>,
+    delivered: HashSet<(B256, u64)>,
+}
+
+/// The counters of sections 2-4, readable from outside the swarm task.
+#[derive(Debug, Default)]
+pub struct VbfStats {
+    /// Copies judged.
+    pub checked: AtomicU64,
+    /// Forwarded: a key's first root.
+    pub first_root: AtomicU64,
+    /// Forwarded: a key's second root.
+    pub second_root: AtomicU64,
+    /// Forwarded: a strictly higher certificate (<= 2 per root).
+    pub reforward: AtomicU64,
+    /// Forwarded: the signer's own copy past the two re-forwards.
+    pub signer_exempt: AtomicU64,
+    /// Not forwarded: a third or later root.
+    pub third_root: AtomicU64,
+    /// Not forwarded: no strictly higher certificate.
+    pub not_higher: AtomicU64,
+    /// Not forwarded: re-forwards spent.
+    pub reforwards_spent: AtomicU64,
+    /// Not forwarded, not delivered: signature (or certificate-only
+    /// certificate or binding) does not verify.
+    pub unverified: AtomicU64,
+    /// Not forwarded, delivered: a carried certificate does not verify.
+    pub cert_invalid: AtomicU64,
+    /// Not forwarded: below the view window.
+    pub behind: AtomicU64,
+    /// Not forwarded: the key bounds are full.
+    pub state_full: AtomicU64,
+    /// Handed to the engine.
+    pub delivered: AtomicU64,
+    /// Not handed on: the engine had this (key, root, certificate) already.
+    pub delivered_duplicate: AtomicU64,
+    /// Jobs that waited for a verification worker (carried over).
+    pub queued: AtomicU64,
+    /// The most jobs ever waiting at once.
+    pub queue_high_water: AtomicU64,
+}
+
+impl VbfStats {
+    fn counter(&self, reason: Reason) -> &AtomicU64 {
+        match reason {
+            Reason::FirstRoot => &self.first_root,
+            Reason::SecondRoot => &self.second_root,
+            Reason::Reforward => &self.reforward,
+            Reason::SignerExempt => &self.signer_exempt,
+            Reason::ThirdRoot => &self.third_root,
+            Reason::NotHigher => &self.not_higher,
+            Reason::ReforwardsSpent => &self.reforwards_spent,
+            Reason::Unverified => &self.unverified,
+            Reason::CertInvalid => &self.cert_invalid,
+            Reason::Behind => &self.behind,
+            Reason::StateFull => &self.state_full,
+        }
+    }
+
+    /// The count for `reason`.
+    pub fn get(&self, reason: Reason) -> u64 {
+        self.counter(reason).load(Ordering::Relaxed)
+    }
+}
+
+/// The per-key forward and delivery state (sections 3 and 4).
+#[derive(Debug, Default)]
+pub struct ForwardState {
+    keys: HashMap<GuardKey, KeyEntry>,
+    far_ahead: usize,
+    floor: u64,
+    stats: Arc<VbfStats>,
+}
+
+impl ForwardState {
+    /// Empty state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The counters.
+    pub fn stats(&self) -> Arc<VbfStats> {
+        self.stats.clone()
+    }
+
+    /// Keys held.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether no key is held.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    const fn far(view: u64, commit_view: u64) -> bool {
+        commit_view > 0 && view > commit_view.saturating_add(AHEAD_WINDOW)
+    }
+
+    /// Frees every key below the window under `commit_view`.
+    fn prune(&mut self, commit_view: u64) {
+        let floor = commit_view.saturating_sub(BEHIND_WINDOW);
+        if floor > self.floor {
+            self.floor = floor;
+            self.keys.retain(|key, _| key.view >= floor);
+            self.far_ahead = self.keys.keys().filter(|key| Self::far(key.view, commit_view)).count();
+        }
+    }
+
+    /// Judges one checked copy. `from_signer`: the copy came directly from
+    /// the peer the operator mapped to its signer (`--peer <i>=<addr>`).
+    pub fn decide(&mut self, checked: &Checked, from_signer: bool, commit_view: u64) -> Decision {
+        self.prune(commit_view);
+        self.stats.checked.fetch_add(1, Ordering::Relaxed);
+        let decision = self.judge(checked, from_signer, commit_view);
+        let counter = self.stats.counter(decision.reason);
+        counter.fetch_add(1, Ordering::Relaxed);
+        let metric = if decision.forward { METRIC_FORWARDED_TOTAL } else { METRIC_NOT_FORWARDED_TOTAL };
+        metrics::counter!(metric, "reason" => decision.reason.label()).increment(1);
+        if decision.deliver {
+            self.stats.delivered.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!(METRIC_DELIVERED_TOTAL).increment(1);
+        }
+        decision
+    }
+
+    fn judge(&mut self, checked: &Checked, from_signer: bool, commit_view: u64) -> Decision {
+        let no = |reason, deliver| Decision { reason, forward: false, deliver };
+        // A forgery takes nothing, and the engine would refuse it.
+        if !checked.signature_ok {
+            return no(Reason::Unverified, false);
+        }
+        let key = checked.key;
+        if key.view < self.floor {
+            return no(Reason::Behind, true);
+        }
+        let far = Self::far(key.view, commit_view);
+        if !self.keys.contains_key(&key) {
+            if self.keys.len() >= KEY_CAP || (far && self.far_ahead >= FAR_AHEAD_CAP) {
+                return no(Reason::StateFull, true);
+            }
+            if far {
+                self.far_ahead += 1;
+            }
+        }
+        let entry = self.keys.entry(key).or_default();
+        // Section 4: delivered once per (key, root, certificate); never
+        // refused by the forward counters below.
+        let pair = (checked.root, checked.cert_rank);
+        // Past the per-key memory every copy is delivered: the dedup is a
+        // saving, never a refusal.
+        let deliver = if entry.delivered.contains(&pair) {
+            false
+        } else {
+            if entry.delivered.len() < DELIVERED_PER_KEY {
+                entry.delivered.insert(pair);
+            }
+            true
+        };
+        if !deliver {
+            self.stats.delivered_duplicate.fetch_add(1, Ordering::Relaxed);
+        }
+        let reason = if !checked.certs_ok {
+            // Valid signature, invalid certificate: delivered, not
+            // forwarded, and no root slot (amendment 2 A: verified copies
+            // only).
+            Reason::CertInvalid
+        } else if let Some(slot) = entry.slots.iter_mut().find(|slot| slot.root == checked.root) {
+            if checked.cert_rank <= slot.forwarded_rank || key.kind.is_cert_only() {
+                Reason::NotHigher
+            } else if slot.reforwards < MAX_REFORWARDS {
+                slot.reforwards += 1;
+                slot.forwarded_rank = checked.cert_rank;
+                Reason::Reforward
+            } else if from_signer {
+                slot.forwarded_rank = checked.cert_rank;
+                Reason::SignerExempt
+            } else {
+                Reason::ReforwardsSpent
+            }
+        } else if entry.slots.len() < MAX_ROOTS {
+            entry.slots.push(RootSlot { root: checked.root, forwarded_rank: checked.cert_rank, reforwards: 0 });
+            if entry.slots.len() == 1 { Reason::FirstRoot } else { Reason::SecondRoot }
+        } else {
+            Reason::ThirdRoot
+        };
+        Decision { reason, forward: reason.forwards(), deliver }
+    }
+}
+
+/// The guard's settings (`TransportConfig::gossip_vbf`; `h2_validator
+/// --p2p.gossip-vbf`).
+#[derive(Debug, Clone)]
+pub struct VbfConfig {
+    /// The validator set the views are judged against (Profile 1 runs a
+    /// fixed set, AM5).
+    pub validator_set: Arc<ValidatorSet>,
+    /// The engine's signing profile (gov5 legacy or H2-v4), the one its own
+    /// checks use.
+    pub profile: ConsensusSigningProfile,
+    /// Verification jobs in flight for copies within budget, on the
+    /// blocking pool (R1: never on the service task).
+    pub workers: usize,
+}
+
+impl VbfConfig {
+    /// A guard for `validator_set` under `profile`, [`DEFAULT_WORKERS`]
+    /// workers.
+    pub const fn new(validator_set: Arc<ValidatorSet>, profile: ConsensusSigningProfile) -> Self {
+        Self { validator_set, profile, workers: DEFAULT_WORKERS }
+    }
+}
+
+/// Verification workers for copies within budget. At about 0.7 ms a
+/// pairing, four workers check some 5,000 single-signature copies a second,
+/// 3.4x the section-3 worst case of the relay budget at 1 s views.
+pub const DEFAULT_WORKERS: usize = 4;
+
+/// Workers for over-budget copies (delivered on the local path): one, so a
+/// peer over budget costs at most one core (P5).
+pub const LOCAL_WORKERS: usize = 1;
+
+/// Over-budget copies of one peer waiting for verification before that
+/// peer's inbound gossip stream is paused (P1: backpressure, never a drop;
+/// needs layer 1). It resumes at half.
+pub const LOCAL_BACKLOG_PAUSE: usize = 1024;
+
+/// One copy waiting for, or under, verification.
+#[derive(Debug)]
+pub(crate) struct GuardJob {
+    pub(crate) message_id: libp2p::gossipsub::MessageId,
+    pub(crate) source: libp2p::PeerId,
+    pub(crate) event: crate::transport::TransportEvent,
+    /// An over-budget copy, delivered on the local path.
+    pub(crate) local: bool,
+}
+
+/// A job back from the worker.
+#[derive(Debug)]
+pub(crate) struct GuardDone {
+    pub(crate) job: GuardJob,
+    pub(crate) checked: Checked,
+}
+
+/// The guard on the transport: two job queues (within budget first,
+/// over-budget copies on [`LOCAL_WORKERS`]), the worker results and the
+/// forward state. Jobs that find every worker busy wait their turn; none is
+/// dropped (P1).
+#[derive(Debug)]
+pub(crate) struct GuardRuntime {
+    verifier: Arc<GuardVerifier>,
+    state: ForwardState,
+    member_index: HashMap<libp2p::PeerId, u32>,
+    workers: usize,
+    queue: VecDeque<GuardJob>,
+    local_queue: VecDeque<GuardJob>,
+    local_waiting: HashMap<libp2p::PeerId, usize>,
+    in_flight: usize,
+    local_in_flight: usize,
+    done_tx: tokio::sync::mpsc::UnboundedSender<GuardDone>,
+    done_rx: tokio::sync::mpsc::UnboundedReceiver<GuardDone>,
+    layer1: Option<crate::gossip_budget::Buckets>,
+}
+
+impl GuardRuntime {
+    pub(crate) fn new(
+        config: &VbfConfig,
+        member_index: HashMap<libp2p::PeerId, u32>,
+        layer1: Option<crate::gossip_budget::Buckets>,
+    ) -> Self {
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            verifier: Arc::new(GuardVerifier::new(config.validator_set.clone(), config.profile)),
+            state: ForwardState::new(),
+            member_index,
+            workers: config.workers.max(1),
+            queue: VecDeque::new(),
+            local_queue: VecDeque::new(),
+            local_waiting: HashMap::new(),
+            in_flight: 0,
+            local_in_flight: 0,
+            done_tx,
+            done_rx,
+            layer1,
+        }
+    }
+
+    pub(crate) fn stats(&self) -> Arc<VbfStats> {
+        self.state.stats()
+    }
+
+    /// Queues `job` and starts what the workers can take.
+    pub(crate) fn submit(&mut self, job: GuardJob) {
+        if job.local {
+            let waiting = self.local_waiting.entry(job.source).or_default();
+            *waiting += 1;
+            if *waiting >= LOCAL_BACKLOG_PAUSE
+                && let Some(layer1) = &self.layer1
+            {
+                layer1.pause(job.source);
+            }
+            self.local_queue.push_back(job);
+        } else {
+            self.queue.push_back(job);
+        }
+        let waiting = (self.queue.len() + self.local_queue.len()) as u64;
+        let stats = self.state.stats();
+        stats.queue_high_water.fetch_max(waiting, Ordering::Relaxed);
+        self.pump();
+        if !self.queue.is_empty() || !self.local_queue.is_empty() {
+            stats.queued.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!(METRIC_QUEUED_TOTAL).increment(1);
+        }
+    }
+
+    fn pump(&mut self) {
+        while self.in_flight < self.workers
+            && let Some(job) = self.queue.pop_front()
+        {
+            self.in_flight += 1;
+            self.spawn(job);
+        }
+        while self.local_in_flight < LOCAL_WORKERS
+            && let Some(job) = self.local_queue.pop_front()
+        {
+            self.local_in_flight += 1;
+            if let Some(waiting) = self.local_waiting.get_mut(&job.source) {
+                *waiting = waiting.saturating_sub(1);
+                if *waiting <= LOCAL_BACKLOG_PAUSE / 2
+                    && let Some(layer1) = &self.layer1
+                {
+                    layer1.resume(&job.source);
+                }
+                if *waiting == 0 {
+                    self.local_waiting.remove(&job.source);
+                }
+            }
+            self.spawn(job);
+        }
+    }
+
+    fn spawn(&self, job: GuardJob) {
+        let verifier = self.verifier.clone();
+        let done = self.done_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            use crate::transport::TransportEvent;
+            let checked = match &job.event {
+                TransportEvent::Native { message, .. } => verifier.check(message, B256::ZERO),
+                TransportEvent::Envelope { envelope, .. } => verifier.check(&envelope.message, envelope.changes_hash),
+                // Only consensus events are submitted.
+                _ => return,
+            };
+            // A closed channel is a transport shutting down.
+            let _ = done.send(GuardDone { job, checked });
+        });
+    }
+
+    /// The next finished job; pending forever while none is in flight.
+    pub(crate) async fn next_done(&mut self) -> GuardDone {
+        match self.done_rx.recv().await {
+            Some(done) => done,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Judges a finished job and frees its worker.
+    pub(crate) fn finish(&mut self, done: &GuardDone, commit_view: u64) -> Decision {
+        if done.job.local {
+            self.local_in_flight = self.local_in_flight.saturating_sub(1);
+        } else {
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
+        self.pump();
+        let from_signer = self.member_index.get(&done.job.source) == Some(&done.checked.key.signer);
+        self.state.decide(&done.checked, from_signer, commit_view)
+    }
+}
+
+/// gossipsub peer scoring as the operator configures it (amendments 2 C
+/// and 3). `None` in [`crate::TransportConfig`] (the default, and main's
+/// behaviour): no scoring at all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GossipScoring {
+    /// `invalid_message_deliveries_weight` on the consensus topics
+    /// (`hotstuff_consensus` and `/n42/h2/4/ssz_snappy`), <= 0.
+    pub consensus_invalid_delivery_weight: f64,
+    /// `behaviour_penalty_weight` (broken IWANT promises), <= 0.
+    pub behaviour_penalty_weight: f64,
+}
+
+/// The scoring parameters for `scoring`: the router's defaults, except that
+/// the consensus topics carry the operator's invalid-delivery weight and no
+/// other term (time in mesh, first and mesh deliveries, mesh failures: a
+/// release-1 score moves only by what the operator set) and the behaviour
+/// penalty is the operator's. Every other topic has no topic
+/// parameters, as before (amendment 3: other topics untouched).
+pub fn score_params(
+    scoring: &GossipScoring,
+    consensus: impl IntoIterator<Item = libp2p::gossipsub::TopicHash>,
+) -> (libp2p::gossipsub::PeerScoreParams, libp2p::gossipsub::PeerScoreThresholds) {
+    use libp2p::gossipsub::{PeerScoreParams, PeerScoreThresholds, TopicScoreParams};
+    let mut params = PeerScoreParams { behaviour_penalty_weight: scoring.behaviour_penalty_weight, ..Default::default() };
+    for topic in consensus {
+        params.topics.insert(topic, TopicScoreParams {
+            invalid_message_deliveries_weight: scoring.consensus_invalid_delivery_weight,
+            time_in_mesh_weight: 0.0,
+            first_message_deliveries_weight: 0.0,
+            mesh_message_deliveries_weight: 0.0,
+            mesh_failure_penalty_weight: 0.0,
+            ..Default::default()
+        });
+    }
+    (params, PeerScoreThresholds::default())
+}
+
+/// The flag names an operator sets, for the refusal message.
+pub const FLAG_VBF: &str = "--p2p.gossip-vbf";
+/// See [`FLAG_VBF`].
+pub const FLAG_SCORE_INVALID: &str = "--p2p.gossip-score-consensus-invalid-weight";
+/// See [`FLAG_VBF`].
+pub const FLAG_SCORE_BEHAVIOUR: &str = "--p2p.gossip-score-behaviour-penalty-weight";
+
+/// Amendments 2 C and 3: release 1 must not be able to cause a penalty. A
+/// guard with scoring on and a non-zero behaviour penalty weight, or a
+/// non-zero invalid-delivery weight on the consensus topics, is refused;
+/// nothing is changed for the operator.
+pub fn check_guard_scoring(guard_on: bool, scoring: Option<&GossipScoring>) -> Result<(), String> {
+    let (true, Some(scoring)) = (guard_on, scoring) else { return Ok(()) };
+    let mut bad = Vec::new();
+    if scoring.behaviour_penalty_weight != 0.0 {
+        bad.push(format!("{FLAG_SCORE_BEHAVIOUR} = {}", scoring.behaviour_penalty_weight));
+    }
+    if scoring.consensus_invalid_delivery_weight != 0.0 {
+        bad.push(format!("{FLAG_SCORE_INVALID} = {}", scoring.consensus_invalid_delivery_weight));
+    }
+    if bad.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{FLAG_VBF} is on with peer scoring on and {}: release 1 of verify-before-forward must not be able to \
+         penalise a peer (amendments 2 C and 3); set the weight(s) to 0 or turn {FLAG_VBF} off",
+        bad.join(" and ")
+    ))
+}
+
+#[cfg(test)]
+#[path = "vbf_tests.rs"]
+mod tests;

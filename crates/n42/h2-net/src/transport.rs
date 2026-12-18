@@ -59,6 +59,10 @@ pub enum TransportError {
     /// The gossipsub parameters were rejected by libp2p.
     #[error("gossipsub configuration rejected: {0}")]
     Config(&'static str),
+    /// The verify-before-forward guard cannot start as configured
+    /// (amendments 2 C and 3, or no profile 1).
+    #[error("gossip guard: {0}")]
+    Guard(String),
     /// The gossipsub behaviour could not be constructed.
     #[error("gossipsub behaviour: {0}")]
     Behaviour(String),
@@ -195,6 +199,13 @@ pub struct TransportConfig {
     /// <index>=<multiaddr>`). Steers the gossip budget's own-signed lane
     /// only, never validity; empty: every message uses the relay lane.
     pub member_index: HashMap<PeerId, u32>,
+    /// Flood fix phase 2, release 1: verify a consensus message before it
+    /// is forwarded ([`crate::vbf`]). Needs [`Self::profile1`]. `None` (the
+    /// default): forwarded once AM36 accepts it, as before.
+    pub gossip_vbf: Option<crate::vbf::VbfConfig>,
+    /// gossipsub peer scoring, set by the operator. `None` (the default):
+    /// no scoring, as rs has always run.
+    pub gossip_scoring: Option<crate::vbf::GossipScoring>,
 }
 
 impl TransportConfig {
@@ -213,7 +224,21 @@ impl TransportConfig {
             connection_allowlist: None,
             gossip_budget: crate::gossip_budget::GossipBudgetConfig::default(),
             member_index: HashMap::new(),
+            gossip_vbf: None,
+            gossip_scoring: None,
         }
+    }
+
+    /// Turns the verify-before-forward guard on (see [`Self::gossip_vbf`]).
+    pub fn with_gossip_vbf(mut self, vbf: crate::vbf::VbfConfig) -> Self {
+        self.gossip_vbf = Some(vbf);
+        self
+    }
+
+    /// Turns gossipsub peer scoring on (see [`Self::gossip_scoring`]).
+    pub const fn with_gossip_scoring(mut self, scoring: crate::vbf::GossipScoring) -> Self {
+        self.gossip_scoring = Some(scoring);
+        self
     }
 
     /// Turns on the gossip flood guard's layers that `budget` sets (see
@@ -360,6 +385,10 @@ pub enum TransportEvent {
         from: Option<PeerId>,
         /// The decoded envelope.
         envelope: Box<H2V4Envelope>,
+        /// The verify-before-forward guard verified its signature (or, for
+        /// a certificate-only message, its bound certificate); false with
+        /// the guard off.
+        signature_verified: bool,
     },
     /// A payload that did not decode as an envelope for this chain. Worth
     /// surfacing rather than dropping: on a healthy fleet this should never
@@ -388,6 +417,8 @@ pub enum TransportEvent {
         from: Option<PeerId>,
         /// The decoded message.
         message: Box<H2Message>,
+        /// As for [`Self::Envelope`].
+        signature_verified: bool,
     },
     /// A peer asked for a block by hash (gov5's fetch-on-miss). Answer with
     /// [`H2V4Transport::respond_block`]; every request must be answered, a
@@ -908,6 +939,16 @@ pub(crate) struct TransportCore {
     allowlist: Option<crate::allowlist::AllowlistWatch>,
     /// Made on the first poll, like `redial`.
     allowlist_tick: Option<tokio::time::Interval>,
+    /// The verify-before-forward guard, when it is on.
+    guard: Option<crate::vbf::GuardRuntime>,
+}
+
+/// The guard's next finished check, or never without a guard.
+async fn guard_done(guard: &mut Option<crate::vbf::GuardRuntime>) -> crate::vbf::GuardDone {
+    match guard {
+        Some(guard) => guard.next_done().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Waits for the next tick of `interval`, or forever without one.
@@ -930,6 +971,18 @@ impl TransportCore {
     ) -> Result<Self, TransportError> {
         let gossipsub_config =
             gov5_gossipsub_config(config.identity.genesis_hash).map_err(TransportError::Config)?;
+        // Amendments 2 C and 3: a guard that could cause a penalty does not
+        // start; nothing is zeroed for the operator.
+        crate::vbf::check_guard_scoring(config.gossip_vbf.is_some(), config.gossip_scoring.as_ref())
+            .map_err(TransportError::Guard)?;
+        if config.gossip_vbf.is_some() && config.profile1.is_none() {
+            return Err(TransportError::Guard("verify-before-forward needs a profile-1 chain".to_owned()));
+        }
+        let layer1 = config.gossip_budget.backpressure.map(crate::gossip_budget::Buckets::new);
+        if config.gossip_vbf.is_some() && layer1.is_none() {
+            tracing::warn!(target: "n42.h2.net",
+                "gossip guard on without --p2p.gossip-backpressure: over-budget copies wait for verification with no pause on the sender (memory, not drops)");
+        }
 
         // Anonymous authorship is required, not preferred: gov5 runs
         // StrictNoSign + NoAuthor, so a signed message from this node would be
@@ -950,12 +1003,24 @@ impl TransportCore {
             }
             None => (None, None),
         };
-        let gossipsub = crate::gossip_budget::PeerTagged::new(
+        let mut gossipsub = crate::gossip_budget::PeerTagged::new(
             MessageAuthenticity::Anonymous,
             gossipsub_config,
             budget_transform(&config),
         )
         .map_err(|e| TransportError::Behaviour(e.to_string()))?;
+        if let Some(scoring) = &config.gossip_scoring {
+            let consensus =
+                [fork_scoped_topic(config.identity.genesis_hash, "hotstuff_consensus").hash(), h2_v4_topic().hash()];
+            let (params, thresholds) = crate::vbf::score_params(scoring, consensus);
+            gossipsub.with_peer_score(params, thresholds).map_err(TransportError::Behaviour)?;
+            tracing::warn!(target: "n42.h2.net", ?scoring, "gossipsub peer scoring on (operator setting)");
+        }
+        let guard = config.gossip_vbf.as_ref().map(|vbf| {
+            tracing::warn!(target: "n42.h2.net", workers = vbf.workers, profile = ?vbf.profile,
+                members = config.member_index.len(), "gossip verify-before-forward on (release 1: Ignore only)");
+            crate::vbf::GuardRuntime::new(vbf, config.member_index.clone(), layer1.clone())
+        });
         let behaviour = H2Behaviour {
             allow: allow.into(),
             gossipsub,
@@ -994,12 +1059,12 @@ impl TransportCore {
             ),
         };
 
-        let mut swarm = if let Some(backpressure) = config.gossip_budget.backpressure {
+        let mut swarm = if let Some(buckets) = layer1 {
             // PROTOTYPE layer 1: the same TCP + Noise + yamux stack, with
             // each connection's inbound gossipsub substream read through a
             // per-peer byte bucket. Unset: the builder below, unchanged.
-            tracing::warn!(target: "n42.h2.net", ?backpressure, "PROTOTYPE gossip inbound backpressure on");
-            let buckets = crate::gossip_budget::Buckets::new(backpressure);
+            tracing::warn!(target: "n42.h2.net", backpressure = ?config.gossip_budget.backpressure,
+                "PROTOTYPE gossip inbound backpressure on");
             SwarmBuilder::with_existing_identity(keypair)
                 .with_tokio()
                 .with_other_transport(|key| {
@@ -1137,6 +1202,7 @@ impl TransportCore {
             view_certs: crate::view_cert::ViewCertState::default(),
             allowlist,
             allowlist_tick: None,
+            guard,
         })
     }
 
@@ -1732,7 +1798,11 @@ impl TransportCore {
             match decode_gov5_gossip_message(&message.data) {
                 Ok(decoded) => (
                     profile1.consensus_verdict(&decoded),
-                    Some(TransportEvent::Native { from: message.source, message: Box::new(decoded) }),
+                    Some(TransportEvent::Native {
+                        from: message.source,
+                        message: Box::new(decoded),
+                        signature_verified: false,
+                    }),
                 ),
                 Err(err) => (GossipVerdict::Reject(format!("native message: {err}")), None),
             }
@@ -1740,13 +1810,31 @@ impl TransportCore {
             match decode_gossip(&message.data, self.identity) {
                 Ok(envelope) => (
                     profile1.consensus_verdict(&envelope.message),
-                    Some(TransportEvent::Envelope { from: message.source, envelope: Box::new(envelope) }),
+                    Some(TransportEvent::Envelope {
+                        from: message.source,
+                        envelope: Box::new(envelope),
+                        signature_verified: false,
+                    }),
                 ),
                 Err(err) => (crate::validate::envelope_error_verdict(&err), None),
             }
         } else {
             (GossipVerdict::Ignore("not a topic this node follows"), None)
         };
+        // Verify before forward (flood fix phase 2): a consensus message
+        // AM36 accepts is judged by the guard, off this task; its verdict
+        // is reported when the check comes back (`finish_guard`). AM36's
+        // Reject and stale Ignore are unchanged (amendment 2 D).
+        if verdict == GossipVerdict::Accept
+            && self.guard.is_some()
+            && matches!(event, Some(TransportEvent::Native { .. } | TransportEvent::Envelope { .. }))
+        {
+            if let (Some(guard), Some(event)) = (self.guard.as_mut(), event) {
+                let local = message_id.0.starts_with(crate::gossip_budget::LOCAL_ID_PREFIX);
+                guard.submit(crate::vbf::GuardJob { message_id, source: propagation_source, event, local });
+            }
+            return None;
+        }
         let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
             &message_id,
             &propagation_source,
@@ -1762,6 +1850,50 @@ impl TransportCore {
                 event.filter(|e| matches!(e, TransportEvent::Native { .. } | TransportEvent::Envelope { .. }))
             }
         }
+    }
+
+    /// The second half of [`Self::validate_profile1`] for a consensus copy
+    /// the guard checked: forward (Accept) or not (Ignore, amendment 2 D),
+    /// and hand it to the engine unless the guard says the engine has it or
+    /// it is a forgery (section 4).
+    fn finish_guard(&mut self, done: crate::vbf::GuardDone) -> Option<TransportEvent> {
+        let commit_view = self.profile1.as_ref().map_or(0, |p| p.commit_view.get());
+        let guard = self.guard.as_mut()?;
+        let decision = guard.finish(&done, commit_view);
+        let crate::vbf::GuardDone { job, checked } = done;
+        let acceptance =
+            if decision.forward { gossipsub::MessageAcceptance::Accept } else { gossipsub::MessageAcceptance::Ignore };
+        let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
+            &job.message_id,
+            &job.source,
+            acceptance.clone(),
+        );
+        let topic = match &job.event {
+            TransportEvent::Native { .. } => self.native_topic.hash(),
+            _ => self.topic.hash(),
+        };
+        log_gossip_vote(&job.message_id, &topic, &job.source, Some(&job.event), acceptance);
+        if !checked.why.is_empty() {
+            tracing::debug!(target: "n42.h2.net.vbf", source = %job.source, kind = ?checked.key.kind,
+                view = checked.key.view, signer = checked.key.signer, why = checked.why, "gossip guard check failed");
+        }
+        if !decision.deliver {
+            return None;
+        }
+        Some(match job.event {
+            TransportEvent::Native { from, message, .. } => {
+                TransportEvent::Native { from, message, signature_verified: checked.signature_ok }
+            }
+            TransportEvent::Envelope { from, envelope, .. } => {
+                TransportEvent::Envelope { from, envelope, signature_verified: checked.signature_ok }
+            }
+            other => other,
+        })
+    }
+
+    /// The verify-before-forward guard's counters, when it is on.
+    pub(crate) fn gossip_vbf_stats(&self) -> Option<std::sync::Arc<crate::vbf::VbfStats>> {
+        self.guard.as_ref().map(crate::vbf::GuardRuntime::stats)
     }
 
     /// Drives the swarm until something worth reporting happens.
@@ -1792,6 +1924,12 @@ impl TransportCore {
         loop {
             let event = tokio::select! {
                 event = self.swarm.select_next_some() => event,
+                done = guard_done(&mut self.guard) => {
+                    match self.finish_guard(done) {
+                        Some(event) => return Some(event),
+                        None => continue,
+                    }
+                }
                 _ = self.redial.as_mut().expect("made above").tick() => {
                     self.redial_fleet();
                     continue;
@@ -1842,6 +1980,7 @@ impl TransportCore {
                             Ok(decoded) => TransportEvent::Native {
                                 from: message.source,
                                 message: Box::new(decoded),
+                                signature_verified: false,
                             },
                             Err(err) => TransportEvent::Rejected {
                                 from: Some(propagation_source),
@@ -2348,6 +2487,7 @@ pub(crate) fn direct_vote_event(identity: H2V4ChainIdentity, peer: PeerId, reque
             Ok(decoded) => TransportEvent::Native {
                 from: Some(peer),
                 message: Box::new(decoded),
+                signature_verified: false,
             },
             Err(err) => TransportEvent::Rejected {
                 from: Some(peer),
@@ -2387,6 +2527,7 @@ pub(crate) fn decode_payload_for(
         Ok(envelope) => TransportEvent::Envelope {
             from,
             envelope: Box::new(envelope),
+            signature_verified: false,
         },
         Err(err) => TransportEvent::Rejected {
             from,
@@ -2428,6 +2569,8 @@ pub struct H2V4Transport {
     allowlist_stats: Option<std::sync::Arc<crate::allowlist::AllowlistStats>>,
     /// The gossip flood guard's counters.
     gossip_budget_stats: std::sync::Arc<crate::gossip_budget::BudgetStats>,
+    /// The verify-before-forward guard's counters, when it is on.
+    gossip_vbf_stats: Option<std::sync::Arc<crate::vbf::VbfStats>>,
 }
 
 enum Inner {
@@ -2455,6 +2598,7 @@ impl H2V4Transport {
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
             gossip_budget_stats: core.gossip_budget_stats(),
+            gossip_vbf_stats: core.gossip_vbf_stats(),
             inner: Inner::Inline(Box::new(core)),
         })
     }
@@ -2478,6 +2622,7 @@ impl H2V4Transport {
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
             gossip_budget_stats: core.gossip_budget_stats(),
+            gossip_vbf_stats: core.gossip_vbf_stats(),
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
     }
@@ -2496,6 +2641,12 @@ impl H2V4Transport {
     /// nothing.
     pub const fn speaks_consensus_msg(&self) -> bool {
         self.commit_view.is_some()
+    }
+
+    /// The verify-before-forward guard's counters ([`crate::vbf`]), when it
+    /// is on.
+    pub fn gossip_vbf_stats(&self) -> Option<std::sync::Arc<crate::vbf::VbfStats>> {
+        self.gossip_vbf_stats.clone()
     }
 
     /// The gossip flood guard's counters ([`crate::gossip_budget`]); all
@@ -2532,6 +2683,16 @@ impl H2V4Transport {
     ///
     /// This, not [`Self::connected_peers`], is what determines whether a publish
     /// can succeed: a connected peer that has not meshed will not relay.
+    /// gossipsub's score of `peer`: `None` without scoring
+    /// ([`TransportConfig::gossip_scoring`]) or while the swarm runs off
+    /// the loop.
+    pub fn gossip_peer_score(&self, peer: &PeerId) -> Option<f64> {
+        match &self.inner {
+            Inner::Inline(core) => core.swarm.behaviour().gossipsub.peer_score(peer),
+            Inner::OffLoop(_) => None,
+        }
+    }
+
     pub fn mesh_size(&self) -> usize {
         match &self.inner {
             Inner::Inline(core) => core.mesh_size(),

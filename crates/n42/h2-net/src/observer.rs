@@ -182,7 +182,7 @@ impl H2V4Observer {
     /// everything else.
     fn classify(&self, event: TransportEvent) -> ObserverEvent {
         match event {
-            TransportEvent::Envelope { from, envelope } => {
+            TransportEvent::Envelope { from, envelope, .. } => {
                 if !matches!(envelope.message, H2Message::Decide(_)) {
                     return ObserverEvent::NonDecide { from };
                 }

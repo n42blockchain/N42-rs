@@ -32,6 +32,7 @@ pub mod sync_v11;
 pub mod topic;
 pub mod transport;
 pub mod validate;
+pub mod vbf;
 pub mod view_cert;
 pub mod view_report;
 
@@ -43,6 +44,7 @@ pub use block_gossip::{
 };
 pub use allowlist::{AllowlistConfig, AllowlistStats};
 pub use gossip_budget::{BudgetStats, GossipBudgetConfig, Rate as GossipRate};
+pub use vbf::{GossipScoring, GuardVerifier, VbfStats};
 /// The peer identity type, so consumers need not depend on libp2p.
 pub use libp2p::PeerId;
 pub use rpc::{

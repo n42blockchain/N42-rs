@@ -538,6 +538,7 @@ fn job(id: usize, source: libp2p::PeerId, message: H2Message) -> GuardJob {
             signature_verified: false,
         },
         no_forward: false,
+        queued_at: None,
     }
 }
 
@@ -675,6 +676,7 @@ fn a_panicking_check_frees_its_worker_and_is_delivered_not_forwarded() {
         source: libp2p::PeerId::random(),
         event: crate::transport::TransportEvent::Listening("/ip4/127.0.0.1/tcp/1".parse().unwrap()),
         no_forward: false,
+        queued_at: None,
     };
     assert!(check_job(&f.verifier(), &not_consensus).undecided, "no job is lost on the `_` arm either");
     let mut runtime = GuardRuntime::new(&VbfConfig::new(f.set.clone(), f.profile), HashMap::new(), None);

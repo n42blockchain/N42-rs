@@ -1856,7 +1856,13 @@ impl TransportCore {
                 log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), acceptance);
             }
             if let (Some(guard), Some(event)) = (self.guard.as_mut(), event) {
-                guard.submit(crate::vbf::GuardJob { message_id, source: propagation_source, event, no_forward });
+                guard.submit(crate::vbf::GuardJob {
+                    message_id,
+                    source: propagation_source,
+                    event,
+                    no_forward,
+                    queued_at: None,
+                });
             }
             return None;
         }

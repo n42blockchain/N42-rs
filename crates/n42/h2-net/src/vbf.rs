@@ -71,6 +71,10 @@ pub const METRIC_CERT_CACHE_HIT_TOTAL: &str = "n42_gossip_vbf_cert_cache_hit_tot
 /// (review R2).
 pub const METRIC_ENGINE_CHECKS_TOTAL: &str = "n42_gossip_vbf_engine_checks_total";
 
+/// Histogram: seconds from queueing to verdict for a forwardable copy
+/// (review R1: the delay the guard adds before a forward).
+pub const METRIC_RELAY_WAIT_SECONDS: &str = "n42_gossip_vbf_relay_wait_seconds";
+
 /// Message ids remembered as handed to the engine.
 const ENGINE_IDS_CAP: usize = 1 << 16;
 
@@ -924,6 +928,8 @@ pub(crate) struct GuardJob {
     /// Never forwarded (over budget, or stale): checked, and delivered only
     /// if its signature verifies (review R2).
     pub(crate) no_forward: bool,
+    /// When it was queued (set by [`GuardRuntime::submit`]).
+    pub(crate) queued_at: Option<std::time::Instant>,
 }
 
 /// One peer's waiting jobs: its relay copies (within budget, forwardable)
@@ -1043,7 +1049,7 @@ impl GuardRuntime {
         let authenticated = flagged && matches!(kind, GuardKind::Vote | GuardKind::CommitVote);
         if !authenticated {
             stats.engine_checks.fetch_add(1, Ordering::Relaxed);
-            metrics::counter!(METRIC_ENGINE_CHECKS_TOTAL).increment(1);
+            metrics::counter!(METRIC_ENGINE_CHECKS_TOTAL, "peer" => source.to_string()).increment(1);
             let mut by_peer = crate::gossip_budget::lock(&stats.engine_checks_by_peer);
             if by_peer.len() < ENGINE_PEERS_CAP || by_peer.contains_key(source) {
                 *by_peer.entry(*source).or_default() += 1;
@@ -1054,7 +1060,8 @@ impl GuardRuntime {
 
     /// Queues `job` behind its own peer's jobs and starts what the workers
     /// can take.
-    pub(crate) fn submit(&mut self, job: GuardJob) {
+    pub(crate) fn submit(&mut self, mut job: GuardJob) {
+        job.queued_at = Some(std::time::Instant::now());
         let source = job.source;
         let queue = self.queues.entry(source).or_default();
         if queue.is_empty() {
@@ -1124,6 +1131,13 @@ impl GuardRuntime {
     /// Judges a finished job and frees its worker.
     pub(crate) fn finish(&mut self, done: &GuardDone, commit_view: u64) -> Decision {
         self.in_flight = self.in_flight.saturating_sub(1);
+        // How long a forwardable copy waited for its verdict: the delay the
+        // guard adds before a forward (review R1).
+        if !done.job.no_forward
+            && let Some(at) = done.job.queued_at
+        {
+            metrics::histogram!(METRIC_RELAY_WAIT_SECONDS).record(at.elapsed().as_secs_f64());
+        }
         self.pump();
         let from_signer = self.member_index.get(&done.job.source) == Some(&done.checked.key.signer);
         if done.job.no_forward {

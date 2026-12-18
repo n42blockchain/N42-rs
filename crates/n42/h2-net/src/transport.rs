@@ -187,6 +187,14 @@ pub struct TransportConfig {
     /// and [`crate::allowlist::AllowlistConfig::extra`] ones (a Profile-1
     /// validator). `None`: any peer may connect, as before.
     pub connection_allowlist: Option<crate::allowlist::AllowlistConfig>,
+    /// PROTOTYPE gossip flood guard (G1 Option A, [`crate::gossip_budget`]):
+    /// every layer off by default, and with all of them off the transport,
+    /// the router and the wire are unchanged.
+    pub gossip_budget: crate::gossip_budget::GossipBudgetConfig,
+    /// The validator index each configured member runs (`--peer
+    /// <index>=<multiaddr>`). Steers the gossip budget's own-signed lane
+    /// only, never validity; empty: every message uses the relay lane.
+    pub member_index: HashMap<PeerId, u32>,
 }
 
 impl TransportConfig {
@@ -203,7 +211,22 @@ impl TransportConfig {
             sync_v11_serve: true,
             profile1: None,
             connection_allowlist: None,
+            gossip_budget: crate::gossip_budget::GossipBudgetConfig::default(),
+            member_index: HashMap::new(),
         }
+    }
+
+    /// Turns on the gossip flood guard's layers that `budget` sets (see
+    /// [`Self::gossip_budget`]).
+    pub const fn with_gossip_budget(mut self, budget: crate::gossip_budget::GossipBudgetConfig) -> Self {
+        self.gossip_budget = budget;
+        self
+    }
+
+    /// Records that `peer` runs validator `index` (see [`Self::member_index`]).
+    pub fn with_member_index(mut self, peer: PeerId, index: u32) -> Self {
+        self.member_index.insert(peer, index);
+        self
     }
 
     /// Holds connections only with the fleet's peer ids plus `allowlist.extra`
@@ -646,7 +669,10 @@ pub(crate) struct H2Behaviour {
     allow: libp2p::swarm::behaviour::toggle::Toggle<
         libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>,
     >,
-    gossipsub: gossipsub::Behaviour,
+    /// gossipsub behind the flood guard's sender tag
+    /// ([`crate::gossip_budget::PeerTagged`]); with the guard off it only
+    /// delegates.
+    gossipsub: crate::gossip_budget::PeerTagged,
     /// gov5 drops peers that cannot answer a status request, so this is not
     /// optional decoration — without it the connection dies within seconds.
     status: StatusBehaviour,
@@ -782,6 +808,52 @@ fn identify_config(config: libp2p::identify::Config, private: bool) -> libp2p::i
     }
 }
 
+/// The gossip flood guard's message budget for `config`: the consensus
+/// topics only (gov5's `hotstuff_consensus` and the v4 topic; blocks,
+/// transactions and mobile topics are never budgeted), the own-signed lane
+/// reading the signer from the body header. The identity transform when the
+/// budget is off.
+fn budget_transform(config: &TransportConfig) -> crate::gossip_budget::BudgetTransform {
+    use crate::gossip_budget::{BudgetTransform, OwnKey, OwnLane};
+    let budget = config.gossip_budget;
+    let Some(messages) = budget.messages else {
+        if budget.own.is_some() {
+            tracing::warn!(target: "n42.h2.net", "gossip own-signed lane set without the message budget: inert");
+        }
+        return BudgetTransform::off();
+    };
+    let native = fork_scoped_topic(config.identity.genesis_hash, "hotstuff_consensus").hash();
+    let v4 = h2_v4_topic().hash();
+    let own = budget.own.map(|rate| {
+        if config.member_index.is_empty() {
+            tracing::warn!(target: "n42.h2.net",
+                "gossip own-signed lane on without a --peer <index>=<addr> map: every message uses the relay lane");
+        }
+        let (native_hash, v4_hash) = (native.clone(), v4.clone());
+        OwnLane {
+            signer_of: std::sync::Arc::new(move |topic: &gossipsub::TopicHash, data: &[u8]| {
+                // The kind is namespaced per topic (the v4 one with the high
+                // bit), so one message on both topics is charged once on each.
+                let (kind, view, signer) = if *topic == native_hash {
+                    let (kind, view, signer) = n42_h2_wire::h2_wire::peek_gov5_gossip_signer(data)?;
+                    (kind as u8, view, signer)
+                } else if *topic == v4_hash {
+                    let (kind, view, signer) = n42_h2_wire::h2_v4::peek_gossip_signer(data)?;
+                    (kind as u8 | 0x80, view, signer)
+                } else {
+                    return None;
+                };
+                Some(OwnKey { kind, view, signer })
+            }),
+            index_of: config.member_index.clone(),
+            rate,
+        }
+    });
+    tracing::warn!(target: "n42.h2.net", ?messages, own = ?budget.own, members = config.member_index.len(),
+        "PROTOTYPE gossip message budget on (consensus topics only)");
+    BudgetTransform::new(Some(messages), [native, v4], own)
+}
+
 /// The swarm and its bookkeeping: what [`H2V4Transport`] polls on the
 /// caller's loop, or hands to its own task (`with_keypair_off_loop`).
 pub(crate) struct TransportCore {
@@ -878,10 +950,15 @@ impl TransportCore {
             }
             None => (None, None),
         };
+        let gossipsub = crate::gossip_budget::PeerTagged::new(
+            MessageAuthenticity::Anonymous,
+            gossipsub_config,
+            budget_transform(&config),
+        )
+        .map_err(|e| TransportError::Behaviour(e.to_string()))?;
         let behaviour = H2Behaviour {
             allow: allow.into(),
-            gossipsub: gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, gossipsub_config)
-                .map_err(|e| TransportError::Behaviour(e.to_string()))?,
+            gossipsub,
             status: status_behaviour(),
             blocks: block_by_hash_behaviour(),
             pushes: block_push_behaviour(),
@@ -917,19 +994,38 @@ impl TransportCore {
             ),
         };
 
-        let mut swarm = SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_tcp(
-                Default::default(),
-                libp2p::noise::Config::new,
-                crate::config::yamux_config,
-            )
-            .map_err(|e| TransportError::Transport(e.to_string()))?
-            .with_behaviour(|_| behaviour)
-            .map_err(|e| TransportError::Behaviour(e.to_string()))?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_connection_timeout))
-            .with_connection_timeout(DIAL_TIMEOUT)
-            .build();
+        let mut swarm = if let Some(backpressure) = config.gossip_budget.backpressure {
+            // PROTOTYPE layer 1: the same TCP + Noise + yamux stack, with
+            // each connection's inbound gossipsub substream read through a
+            // per-peer byte bucket. Unset: the builder below, unchanged.
+            tracing::warn!(target: "n42.h2.net", ?backpressure, "PROTOTYPE gossip inbound backpressure on");
+            let buckets = crate::gossip_budget::Buckets::new(backpressure);
+            SwarmBuilder::with_existing_identity(keypair)
+                .with_tokio()
+                .with_other_transport(|key| {
+                    crate::gossip_budget::throttled_tcp(key, buckets, crate::config::yamux_config())
+                })
+                .map_err(|e| TransportError::Transport(e.to_string()))?
+                .with_behaviour(|_| behaviour)
+                .map_err(|e| TransportError::Behaviour(e.to_string()))?
+                .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_connection_timeout))
+                .with_connection_timeout(DIAL_TIMEOUT)
+                .build()
+        } else {
+            SwarmBuilder::with_existing_identity(keypair)
+                .with_tokio()
+                .with_tcp(
+                    Default::default(),
+                    libp2p::noise::Config::new,
+                    crate::config::yamux_config,
+                )
+                .map_err(|e| TransportError::Transport(e.to_string()))?
+                .with_behaviour(|_| behaviour)
+                .map_err(|e| TransportError::Behaviour(e.to_string()))?
+                .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_connection_timeout))
+                .with_connection_timeout(DIAL_TIMEOUT)
+                .build()
+        };
 
         let topic = h2_v4_topic();
         swarm
@@ -1047,6 +1143,11 @@ impl TransportCore {
     /// The connection allowlist's counters, when it is configured.
     pub(crate) fn allowlist_stats(&self) -> Option<std::sync::Arc<crate::allowlist::AllowlistStats>> {
         self.allowlist.as_ref().map(crate::allowlist::AllowlistWatch::stats)
+    }
+
+    /// The gossip flood guard's counters (all zero while it is off).
+    pub(crate) fn gossip_budget_stats(&self) -> std::sync::Arc<crate::gossip_budget::BudgetStats> {
+        self.swarm.behaviour().gossipsub.stats()
     }
 
     /// Whether a refused connection was the allowlist's doing, and counts it.
@@ -2325,6 +2426,8 @@ pub struct H2V4Transport {
     fleet_peers: Vec<PeerId>,
     /// The connection allowlist's counters, when it is configured.
     allowlist_stats: Option<std::sync::Arc<crate::allowlist::AllowlistStats>>,
+    /// The gossip flood guard's counters.
+    gossip_budget_stats: std::sync::Arc<crate::gossip_budget::BudgetStats>,
 }
 
 enum Inner {
@@ -2351,6 +2454,7 @@ impl H2V4Transport {
             commit_view,
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
+            gossip_budget_stats: core.gossip_budget_stats(),
             inner: Inner::Inline(Box::new(core)),
         })
     }
@@ -2373,6 +2477,7 @@ impl H2V4Transport {
             commit_view,
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
+            gossip_budget_stats: core.gossip_budget_stats(),
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
     }
@@ -2391,6 +2496,12 @@ impl H2V4Transport {
     /// nothing.
     pub const fn speaks_consensus_msg(&self) -> bool {
         self.commit_view.is_some()
+    }
+
+    /// The gossip flood guard's counters ([`crate::gossip_budget`]); all
+    /// zero while it is off.
+    pub fn gossip_budget_stats(&self) -> std::sync::Arc<crate::gossip_budget::BudgetStats> {
+        self.gossip_budget_stats.clone()
     }
 
     /// The connection allowlist's counters (flood fix phase 1), when the

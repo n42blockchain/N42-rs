@@ -20,6 +20,11 @@
 #   DB_ALLOWLIST=0  members run without --p2p.allowlist (default 1: with it)
 #   DB_STALE=i:j  member i's --peer entry for member j carries a stale peer id (flood fix phase 1:
 #             member i refuses j, logs the stale-member ERROR; the others commit)
+#   DB_VBF=1  flood fix phase 2: members run --p2p.gossip-vbf (verify before forward) and name each
+#             --peer with its member index (`<j>=<addr>`, the own-signed lane and the amendment-2 B map)
+#   DB_GOSSIP_ARGS  extra flags for every member, e.g. "--p2p.gossip-msg-budget 512:256
+#             --p2p.gossip-own-budget 50:50 --p2p.gossip-backpressure 67108864:134217728"
+#             (GOSSIP-BP-RS-PORT bucket sizes; word-split on purpose)
 #   Ports: libp2p 36100+i, EL HTTP 36200+i, authrpc 36300+i, EL p2p 36400+i, proxy 36600 + 10*i + j.
 #   (relay i=4, follower i=5)
 # Processes are started with setsid and stopped by their own process group (pid files); nothing
@@ -124,8 +129,16 @@ start_v() {
     [ $j = $i ] && continue
     local id; id=$(cat $R/m$j/peer-id)
     [ "${DB_STALE:-}" = "$i:$j" ] && id=$(stale_id)
-    peers+=(--peer /ip4/127.0.0.1/tcp/$(proxy $i $j)/p2p/$id)
+    if [ "${DB_VBF:-0}" = 1 ]; then
+      peers+=(--peer $j=/ip4/127.0.0.1/tcp/$(proxy $i $j)/p2p/$id)
+    else
+      peers+=(--peer /ip4/127.0.0.1/tcp/$(proxy $i $j)/p2p/$id)
+    fi
   done
+  # Flood fix phase 2: verify before forward, off unless DB_VBF=1.
+  [ "${DB_VBF:-0}" = 1 ] && peers+=(--p2p.gossip-vbf)
+  # shellcheck disable=SC2206
+  [ -n "${DB_GOSSIP_ARGS:-}" ] && peers+=(${DB_GOSSIP_ARGS})
   # Flood fix phase 1: the allowlist is an operator opt-in; DB_ALLOWLIST=0 runs without it.
   [ "${DB_ALLOWLIST:-1}" = 1 ] && peers+=(--p2p.allowlist)
   [ "${DB_ALLOWLIST:-1}" = 1 ] && [ -s $R/r4/peer-id ] && peers+=(--allow-peer $(cat $R/r4/peer-id))

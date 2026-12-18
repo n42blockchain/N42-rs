@@ -256,9 +256,17 @@ fn layer1() -> Option<GossipRate> {
     Some("67108864:134217728".parse::<GossipRate>().unwrap())
 }
 
-/// The guard with layer 1 on, as it must run.
+/// Layer 2 generous enough that no test copy is over budget unless a test
+/// sets its own.
+fn layer2() -> Option<GossipRate> {
+    Some("100000:100000".parse::<GossipRate>().unwrap())
+}
+
+/// The guard with both layers on, as it must run (a budget the caller set
+/// is kept).
 fn guarded(c: TransportConfig, vbf: VbfConfig) -> TransportConfig {
-    let budget = GossipBudgetConfig { backpressure: layer1(), ..c.gossip_budget };
+    let messages = c.gossip_budget.messages.or_else(layer2);
+    let budget = GossipBudgetConfig { backpressure: layer1(), messages, ..c.gossip_budget };
     c.with_gossip_budget(budget).with_gossip_vbf(vbf)
 }
 
@@ -412,19 +420,25 @@ fn the_guard_with_a_non_zero_weight_refuses_to_start() {
     assert!(matches!(H2V4Transport::new(config), Err(TransportError::Guard(_))));
 }
 
-/// Coordinator ruling (P5): the guard with layer 1 off does not start, and
-/// the error names both flags.
+/// Coordinator ruling (P5) and review B2: the guard with layer 1 or layer
+/// 2 off does not start, and the error names the flags.
 #[test]
-fn the_guard_without_layer_1_refuses_to_start() {
+fn the_guard_without_either_layer_refuses_to_start() {
+    use n42_h2_net::vbf::{FLAG_BACKPRESSURE, FLAG_MSG_BUDGET};
     let set = Keys::new().set();
-    let config = TransportConfig::new(IDENTITY).with_profile1(profile1()).with_gossip_vbf(guard(set.clone()));
-    match H2V4Transport::new(config) {
-        Err(TransportError::Guard(why)) => {
-            assert!(why.contains(FLAG_VBF) && why.contains(n42_h2_net::vbf::FLAG_BACKPRESSURE), "{why}");
+    let base = || TransportConfig::new(IDENTITY).with_profile1(profile1());
+    for (budget, flag) in [
+        (GossipBudgetConfig { messages: layer2(), ..Default::default() }, FLAG_BACKPRESSURE),
+        (GossipBudgetConfig { backpressure: layer1(), ..Default::default() }, FLAG_MSG_BUDGET),
+        (GossipBudgetConfig::default(), FLAG_MSG_BUDGET),
+    ] {
+        let config = base().with_gossip_budget(budget).with_gossip_vbf(guard(set.clone()));
+        match H2V4Transport::new(config) {
+            Err(TransportError::Guard(why)) => assert!(why.contains(FLAG_VBF) && why.contains(flag), "{why}"),
+            other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
         }
-        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
-    assert!(H2V4Transport::new(guarded(TransportConfig::new(IDENTITY).with_profile1(profile1()), guard(set))).is_ok());
+    assert!(H2V4Transport::new(guarded(base(), guard(set))).is_ok());
 }
 
 /// Signature case 2 on the wire: B does not know the set of views >= 50.

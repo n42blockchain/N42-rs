@@ -571,7 +571,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gossip_score_behaviour.as_deref(),
     )?;
     n42_h2_net::vbf::check_guard_scoring(gossip_vbf, gossip_scoring.as_ref())?;
-    n42_h2_net::vbf::check_guard_layer1(gossip_vbf, gossip_budget.backpressure.is_some())?;
+    n42_h2_net::vbf::check_guard_layers(
+        gossip_vbf,
+        gossip_budget.backpressure.is_some(),
+        gossip_budget.messages.is_some(),
+    )?;
     if let Some(scoring) = gossip_scoring {
         println!(
             "gossip score : on, consensus invalid-delivery weight {}, behaviour penalty weight {}",

@@ -945,16 +945,30 @@ pub const FLAG_SCORE_BEHAVIOUR: &str = "--p2p.gossip-score-behaviour-penalty-wei
 /// The layer-1 flag, for the refusal message.
 pub const FLAG_BACKPRESSURE: &str = "--p2p.gossip-backpressure";
 
-/// Coordinator ruling (P5): the guard needs layer 1, whose pause is the
-/// only bound on a peer's backlog of over-budget copies; without it the
-/// guard does not start.
-pub fn check_guard_layer1(guard_on: bool, layer1_on: bool) -> Result<(), String> {
-    if guard_on && !layer1_on {
-        return Err(format!(
-            "{FLAG_VBF} needs {FLAG_BACKPRESSURE}: layer 1's pause is the bound on an over-budget peer's backlog (P5)"
-        ));
+/// The layer-2 flag (the per-peer message budget), for the refusal message.
+pub const FLAG_MSG_BUDGET: &str = "--p2p.gossip-msg-budget";
+
+/// Coordinator rulings (P5, review B2): the guard needs both layers. Layer
+/// 1's pause is the only bound on a peer's backlog of verification jobs,
+/// and layer 2's budget is the only bound on the rate of jobs a peer can
+/// start; without either the guard does not start, and the error names the
+/// flags.
+pub fn check_guard_layers(guard_on: bool, layer1_on: bool, layer2_on: bool) -> Result<(), String> {
+    if !guard_on {
+        return Ok(());
     }
-    Ok(())
+    let missing: Vec<&str> = [(layer1_on, FLAG_BACKPRESSURE), (layer2_on, FLAG_MSG_BUDGET)]
+        .into_iter()
+        .filter_map(|(on, flag)| (!on).then_some(flag))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{FLAG_VBF} needs {FLAG_BACKPRESSURE} and {FLAG_MSG_BUDGET}; missing {}: layer 1's pause bounds a peer's \
+         verification backlog and layer 2's budget bounds the jobs a peer can start (P5)",
+        missing.join(" and ")
+    ))
 }
 
 /// Amendments 2 C and 3: release 1 must not be able to cause a penalty. A

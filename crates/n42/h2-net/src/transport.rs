@@ -979,7 +979,12 @@ impl TransportCore {
             return Err(TransportError::Guard("verify-before-forward needs a profile-1 chain".to_owned()));
         }
         let layer1 = config.gossip_budget.backpressure.map(crate::gossip_budget::Buckets::new);
-        crate::vbf::check_guard_layer1(config.gossip_vbf.is_some(), layer1.is_some()).map_err(TransportError::Guard)?;
+        crate::vbf::check_guard_layers(
+            config.gossip_vbf.is_some(),
+            layer1.is_some(),
+            config.gossip_budget.messages.is_some(),
+        )
+        .map_err(TransportError::Guard)?;
 
         // Anonymous authorship is required, not preferred: gov5 runs
         // StrictNoSign + NoAuthor, so a signed message from this node would be

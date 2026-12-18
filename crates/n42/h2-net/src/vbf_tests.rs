@@ -547,11 +547,16 @@ fn case_3_a_valid_signature_with_an_invalid_certificate_is_delivered_only() {
     assert_eq!(state.decide(&c, true, 0), Decision { reason: Reason::CertInvalid, forward: false, deliver: true });
 }
 
-/// The guard does not start without layer 1 (P5), naming both flags.
+/// The guard does not start without layer 1 or layer 2 (P5, review B2),
+/// and the error names the flags.
 #[test]
-fn the_guard_without_layer_1_refuses_to_start() {
-    let err = check_guard_layer1(true, false).unwrap_err();
+fn the_guard_without_either_layer_refuses_to_start() {
+    let err = check_guard_layers(true, false, true).unwrap_err();
     assert!(err.contains(FLAG_VBF) && err.contains(FLAG_BACKPRESSURE), "{err}");
-    assert!(check_guard_layer1(true, true).is_ok());
-    assert!(check_guard_layer1(false, false).is_ok(), "guard off: main's path");
+    let err = check_guard_layers(true, true, false).unwrap_err();
+    assert!(err.contains(FLAG_VBF) && err.contains(FLAG_MSG_BUDGET), "{err}");
+    let err = check_guard_layers(true, false, false).unwrap_err();
+    assert!(err.contains(&format!("missing {FLAG_BACKPRESSURE} and {FLAG_MSG_BUDGET}")), "{err}");
+    assert!(check_guard_layers(true, true, true).is_ok());
+    assert!(check_guard_layers(false, false, false).is_ok(), "guard off: main's path");
 }

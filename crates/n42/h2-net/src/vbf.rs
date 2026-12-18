@@ -926,6 +926,34 @@ pub(crate) struct GuardJob {
     pub(crate) no_forward: bool,
 }
 
+/// One peer's waiting jobs: its relay copies (within budget, forwardable)
+/// are served before its no-forward copies, so a peer's own over-budget
+/// backlog never delays a message it relays within budget (review R1 stays
+/// bounded by one relay burst). Both count toward the peer's pause.
+#[derive(Debug, Default)]
+struct PeerQueue {
+    relay: VecDeque<GuardJob>,
+    no_forward: VecDeque<GuardJob>,
+}
+
+impl PeerQueue {
+    fn len(&self) -> usize {
+        self.relay.len() + self.no_forward.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.relay.is_empty() && self.no_forward.is_empty()
+    }
+
+    fn push(&mut self, job: GuardJob) {
+        if job.no_forward { self.no_forward.push_back(job) } else { self.relay.push_back(job) }
+    }
+
+    fn pop(&mut self) -> Option<GuardJob> {
+        self.relay.pop_front().or_else(|| self.no_forward.pop_front())
+    }
+}
+
 /// A job back from the worker.
 #[derive(Debug)]
 pub(crate) struct GuardDone {
@@ -945,7 +973,7 @@ pub(crate) struct GuardRuntime {
     member_index: HashMap<libp2p::PeerId, u32>,
     workers: usize,
     /// Waiting jobs per peer.
-    queues: HashMap<libp2p::PeerId, VecDeque<GuardJob>>,
+    queues: HashMap<libp2p::PeerId, PeerQueue>,
     /// The peers with waiting jobs, in serving order.
     ring: VecDeque<libp2p::PeerId>,
     waiting: usize,
@@ -1032,7 +1060,7 @@ impl GuardRuntime {
         if queue.is_empty() {
             self.ring.push_back(source);
         }
-        queue.push_back(job);
+        queue.push(job);
         if queue.len() >= PEER_BACKLOG_PAUSE
             && let Some(layer1) = &self.layer1
         {
@@ -1055,7 +1083,7 @@ impl GuardRuntime {
             && let Some(peer) = self.ring.pop_front()
         {
             let Some(queue) = self.queues.get_mut(&peer) else { continue };
-            let Some(job) = queue.pop_front() else {
+            let Some(job) = queue.pop() else {
                 self.queues.remove(&peer);
                 continue;
             };

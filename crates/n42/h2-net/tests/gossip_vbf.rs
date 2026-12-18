@@ -346,6 +346,8 @@ async fn a_flooding_relay_cannot_hold_an_honest_copy_behind_its_queue() {
     assert_eq!(forged_at_b, 0, "no over-budget forgery reaches B's engine");
     let parked = line.b.gossip_budget_stats().parked.load(relaxed);
     assert_eq!(parked, 0, "nothing is parked under the guard");
+    let f = *line.a.local_peer_id();
+    assert_eq!(stats.engine_checks_of(&f), 0, "F's flood cost B's engine task no check");
 }
 
 /// Sections 2-4 and amendment 2 A end to end: forgeries are neither

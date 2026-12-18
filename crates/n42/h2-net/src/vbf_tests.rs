@@ -615,6 +615,34 @@ async fn no_forward_copies_count_toward_the_pause_and_only_verified_ones_reach_t
     assert_eq!(runtime.stats().get(Reason::Unverified), total as u64 - 1);
 }
 
+/// Review R1 with R2: a peer's relay copy (within budget) is served before
+/// its own no-forward backlog, so the backlog the pause allows (1,024) never
+/// sits in front of a message the peer relays within budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peers_relay_copy_is_served_before_its_own_over_budget_backlog() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let config = VbfConfig::new(f.set.clone(), f.profile);
+    let workers = config.workers;
+    let mut runtime = GuardRuntime::new(&config, HashMap::new(), None);
+    let flooder = libp2p::PeerId::random();
+    let total = 400;
+    for i in 0..total {
+        let hash = B256::left_padding_from(&(i as u64).to_be_bytes());
+        runtime.submit(GuardJob { no_forward: true, ..job(i, flooder, f.forged_vote(5, hash, 1)) });
+    }
+    runtime.submit(job(total, flooder, f.vote(6, h(9), 2, None)));
+    let mut position = None;
+    for seen in 0..=total {
+        let done = tokio::time::timeout(std::time::Duration::from_secs(60), runtime.next_done()).await.expect("jobs finish");
+        let decision = runtime.finish(&done, 0);
+        if !done.job.no_forward {
+            position = Some(seen);
+            assert!(decision.forward);
+        }
+    }
+    assert!(position.is_some_and(|p| p <= 2 * workers), "the relay copy did not wait: {position:?}");
+}
+
 /// Review R2 (c) and B1: one message id reaches the engine once, whichever
 /// copy was checked first; engine-side checks are counted per peer, and a
 /// guard-verified vote or commit vote costs the engine none.

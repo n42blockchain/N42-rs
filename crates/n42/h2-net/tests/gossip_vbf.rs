@@ -158,7 +158,10 @@ type Seen = Vec<(H2Message, bool)>;
 
 struct Line {
     a: Swarm<PublisherBehaviour>,
+    /// A second raw publisher on B, when a test adds one.
+    h: Option<Swarm<PublisherBehaviour>>,
     b: H2V4Transport,
+    b_addr: Multiaddr,
     c: H2V4Transport,
     at_b: Seen,
     at_c: Seen,
@@ -180,7 +183,7 @@ impl Line {
         let mut b = H2V4Transport::new(config).unwrap();
         let b_addr = listen(&mut b).await;
         let c = H2V4Transport::new(TransportConfig::new(IDENTITY).with_peer(b_addr.clone()).with_profile1(profile1())).unwrap();
-        let mut line = Self { a, b, c, at_b: Vec::new(), at_c: Vec::new() };
+        let mut line = Self { a, h: None, b, b_addr: b_addr.clone(), c, at_b: Vec::new(), at_c: Vec::new() };
         line.a.dial(b_addr).unwrap();
         // Until both A and C are in B's mesh for the topic: a probe from A
         // reaches C.
@@ -223,6 +226,7 @@ impl Line {
                 event = self.b.next_event() => record(&mut self.at_b, event),
                 event = self.c.next_event() => record(&mut self.at_c, event),
                 _ = self.a.select_next_some() => {}
+                () = drive(&mut self.h) => {}
             }
         }
     }
@@ -234,6 +238,16 @@ impl Line {
 
     fn count(seen: &Seen, f: impl Fn(&H2Message) -> bool) -> usize {
         seen.iter().filter(|(m, _)| f(m)).count()
+    }
+}
+
+/// Polls the optional second publisher; pending forever without one.
+async fn drive(h: &mut Option<Swarm<PublisherBehaviour>>) {
+    match h {
+        Some(h) => {
+            let _ = h.select_next_some().await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -268,6 +282,67 @@ fn guarded(c: TransportConfig, vbf: VbfConfig) -> TransportConfig {
     let messages = c.gossip_budget.messages.or_else(layer2);
     let budget = GossipBudgetConfig { backpressure: layer1(), messages, ..c.gossip_budget };
     c.with_gossip_budget(budget).with_gossip_vbf(vbf)
+}
+
+/// Review B1: a flooding relay F (over its budget) relays an honest vote M
+/// first; B hands F's copy to its engine at once, unverified, and does not
+/// forward it. The honest copy of M from H, within budget, is then checked
+/// and forwarded to C at once: it is neither parked behind F's copy nor
+/// queued behind F's flood (on the old path F's ~1,500 over-budget copies
+/// were verified on one worker in front of it, some 2 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flooding_relay_cannot_hold_an_honest_copy_behind_its_queue() {
+    let keys = Keys::new();
+    let set = keys.set();
+    let budget = GossipBudgetConfig { messages: Some("5:10".parse::<GossipRate>().unwrap()), ..Default::default() };
+    let mut line = Line::new(|c, _| guarded(c.with_gossip_budget(budget), guard(set))).await;
+    // H joins B and carries a vote through B to C.
+    let mut h = publisher();
+    h.dial(line.b_addr.clone()).unwrap();
+    line.h = Some(h);
+    let mut n = 0u64;
+    let mut through = false;
+    for _ in 0..40 {
+        n += 1;
+        let probe = keys.vote(200 + n, 0xb0, 3, None);
+        if let Some(h) = line.h.as_mut() {
+            let _ = h.behaviour_mut().gossipsub.publish(topic(), encode_gov5_gossip_message(&probe).unwrap());
+        }
+        if line.run_until(Duration::from_millis(500), |l| Line::count(&l.at_c, |m| is_vote(m, 200 + n, 3, 0xb0)) == 1, None).await {
+            through = true;
+            break;
+        }
+    }
+    assert!(through, "H reaches C through B");
+    let stats = line.b.gossip_vbf_stats().expect("the guard is on");
+    // F floods past its budget, then relays M.
+    for i in 0..1500u32 {
+        let H2Message::Vote(mut v) = keys.forged(300, 0, 2) else { unreachable!() };
+        v.block_hash = B256::left_padding_from(&i.to_be_bytes());
+        line.publish(&H2Message::Vote(v));
+    }
+    let m = keys.vote(301, 0x77, 1, None);
+    line.publish(&m);
+    assert!(line.run_until(Duration::from_secs(20), |l| Line::count(&l.at_b, |x| is_vote(x, 301, 1, 0x77)) == 1, None).await);
+    assert!(
+        line.at_b.iter().filter(|(x, _)| is_vote(x, 301, 1, 0x77)).all(|(_, verified)| !verified),
+        "F's copy was over budget: delivered at once, unverified"
+    );
+    assert_eq!(Line::count(&line.at_c, |x| is_vote(x, 301, 1, 0x77)), 0, "and not forwarded");
+    // H's copy of M.
+    let sent = tokio::time::Instant::now();
+    if let Some(h) = line.h.as_mut() {
+        let _ = h.behaviour_mut().gossipsub.publish(topic(), encode_gov5_gossip_message(&m).unwrap());
+    }
+    assert!(line.run_until(Duration::from_secs(10), |l| Line::count(&l.at_c, |x| is_vote(x, 301, 1, 0x77)) == 1, None).await);
+    let took = sent.elapsed();
+    assert!(took < Duration::from_millis(1000), "the honest copy was forwarded without waiting on F: {took:?}");
+    line.settle(Duration::from_millis(500)).await;
+    assert_eq!(Line::count(&line.at_b, |x| is_vote(x, 301, 1, 0x77)), 1, "B's engine got M once");
+    assert!(stats.over_budget_unverified.load(std::sync::atomic::Ordering::Relaxed) > 1000);
+    assert_eq!(stats.router_after_local.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let parked = line.b.gossip_budget_stats().parked.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(parked, 0, "nothing is parked under the guard");
 }
 
 /// Sections 2-4 and amendment 2 A end to end: forgeries are neither

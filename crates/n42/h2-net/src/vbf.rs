@@ -67,6 +67,9 @@ pub const METRIC_NOT_FORWARDED_TOTAL: &str = "n42_gossip_vbf_not_forwarded_total
 pub const METRIC_DELIVERED_TOTAL: &str = "n42_gossip_vbf_delivered_total";
 /// Counter: certificate checks answered from the cache.
 pub const METRIC_CERT_CACHE_HIT_TOTAL: &str = "n42_gossip_vbf_cert_cache_hit_total";
+/// Counter: over-budget copies delivered at once, unverified, not
+/// forwarded (cannot be decided).
+pub const METRIC_OVER_BUDGET_UNVERIFIED_TOTAL: &str = "n42_gossip_vbf_over_budget_unverified_total";
 /// Counter: verification jobs that waited for a worker (carried over, never
 /// dropped).
 pub const METRIC_QUEUED_TOTAL: &str = "n42_gossip_vbf_queued_total";
@@ -542,6 +545,12 @@ pub struct VbfStats {
     pub state_full: AtomicU64,
     /// Not forwarded, delivered: the check could not be decided.
     pub undecided: AtomicU64,
+    /// Over-budget copies: cannot be decided, delivered at once unverified,
+    /// not forwarded, never checked (coordinator ruling, review B1).
+    pub over_budget_unverified: AtomicU64,
+    /// Router copies judged (and forwarded as judged) whose id the engine
+    /// already had from the over-budget path: not delivered again.
+    pub router_after_local: AtomicU64,
     /// Handed to the engine.
     pub delivered: AtomicU64,
     /// Not handed on: the engine had this (key, root, certificate) already.
@@ -730,28 +739,27 @@ impl VbfConfig {
     }
 }
 
-/// Verification workers for copies within budget. At about 0.7 ms a
+/// Verification workers. At about 0.7 ms a
 /// pairing, four workers check some 5,000 single-signature copies a second,
 /// 3.4x the section-3 worst case of the relay budget at 1 s views.
 pub const DEFAULT_WORKERS: usize = 4;
 
-/// Workers for over-budget copies (delivered on the local path): one, so a
-/// peer over budget costs at most one core (P5).
-pub const LOCAL_WORKERS: usize = 1;
+/// Verification jobs of one peer waiting for a worker before that peer's
+/// inbound gossip stream is paused (P1: backpressure, never a drop; needs
+/// layer 1). It resumes at half. Within budget a peer starts at most its
+/// layer-2 rate of jobs, so the mark is reached only when the workers fall
+/// behind that rate.
+pub const PEER_BACKLOG_PAUSE: usize = 1024;
 
-/// Over-budget copies of one peer waiting for verification before that
-/// peer's inbound gossip stream is paused (P1: backpressure, never a drop;
-/// needs layer 1). It resumes at half.
-pub const LOCAL_BACKLOG_PAUSE: usize = 1024;
-
-/// One copy waiting for, or under, verification.
+/// One copy waiting for, or under, verification: always a copy within
+/// budget (the router's). An over-budget copy cannot be decided (coordinator
+/// ruling, review B1): it is delivered at once, unverified, and never
+/// reaches the guard.
 #[derive(Debug)]
 pub(crate) struct GuardJob {
     pub(crate) message_id: libp2p::gossipsub::MessageId,
     pub(crate) source: libp2p::PeerId,
     pub(crate) event: crate::transport::TransportEvent,
-    /// An over-budget copy, delivered on the local path.
-    pub(crate) local: bool,
 }
 
 /// A job back from the worker.
@@ -761,21 +769,23 @@ pub(crate) struct GuardDone {
     pub(crate) checked: Checked,
 }
 
-/// The guard on the transport: two job queues (within budget first,
-/// over-budget copies on [`LOCAL_WORKERS`]), the worker results and the
-/// forward state. Jobs that find every worker busy wait their turn; none is
-/// dropped (P1).
+/// The guard on the transport: one job queue per peer, served round-robin
+/// by [`VbfConfig::workers`] blocking-pool workers (a flooding peer's
+/// backlog never sits in front of another peer's copy), the worker results
+/// and the forward state. Jobs that find every worker busy wait their turn;
+/// none is dropped (P1).
 #[derive(Debug)]
 pub(crate) struct GuardRuntime {
     verifier: Arc<GuardVerifier>,
     state: ForwardState,
     member_index: HashMap<libp2p::PeerId, u32>,
     workers: usize,
-    queue: VecDeque<GuardJob>,
-    local_queue: VecDeque<GuardJob>,
-    local_waiting: HashMap<libp2p::PeerId, usize>,
+    /// Waiting jobs per peer.
+    queues: HashMap<libp2p::PeerId, VecDeque<GuardJob>>,
+    /// The peers with waiting jobs, in serving order.
+    ring: VecDeque<libp2p::PeerId>,
+    waiting: usize,
     in_flight: usize,
-    local_in_flight: usize,
     done_tx: tokio::sync::mpsc::UnboundedSender<GuardDone>,
     done_rx: tokio::sync::mpsc::UnboundedReceiver<GuardDone>,
     layer1: Option<crate::gossip_budget::Buckets>,
@@ -796,11 +806,10 @@ impl GuardRuntime {
             state: ForwardState::new(),
             member_index,
             workers: config.workers.max(1),
-            queue: VecDeque::new(),
-            local_queue: VecDeque::new(),
-            local_waiting: HashMap::new(),
+            queues: HashMap::new(),
+            ring: VecDeque::new(),
+            waiting: 0,
             in_flight: 0,
-            local_in_flight: 0,
             done_tx,
             done_rx,
             layer1,
@@ -811,52 +820,66 @@ impl GuardRuntime {
         self.state.stats()
     }
 
-    /// Queues `job` and starts what the workers can take.
+    /// Counts an over-budget copy delivered at once, unverified, not
+    /// forwarded (it never becomes a job).
+    pub(crate) fn over_budget_delivered(&self) {
+        self.state.stats.over_budget_unverified.fetch_add(1, Ordering::Relaxed);
+        metrics::counter!(METRIC_OVER_BUDGET_UNVERIFIED_TOTAL).increment(1);
+    }
+
+    /// Counts a router copy the guard judged whose id the engine already
+    /// had from the over-budget path (not delivered again).
+    pub(crate) fn router_after_local(&self) {
+        self.state.stats.router_after_local.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Queues `job` behind its own peer's jobs and starts what the workers
+    /// can take.
     pub(crate) fn submit(&mut self, job: GuardJob) {
-        if job.local {
-            let waiting = self.local_waiting.entry(job.source).or_default();
-            *waiting += 1;
-            if *waiting >= LOCAL_BACKLOG_PAUSE
-                && let Some(layer1) = &self.layer1
-            {
-                layer1.pause(job.source);
-            }
-            self.local_queue.push_back(job);
-        } else {
-            self.queue.push_back(job);
+        let source = job.source;
+        let queue = self.queues.entry(source).or_default();
+        if queue.is_empty() {
+            self.ring.push_back(source);
         }
-        let waiting = (self.queue.len() + self.local_queue.len()) as u64;
+        queue.push_back(job);
+        if queue.len() >= PEER_BACKLOG_PAUSE
+            && let Some(layer1) = &self.layer1
+        {
+            layer1.pause(source);
+        }
+        self.waiting += 1;
         let stats = self.state.stats();
-        stats.queue_high_water.fetch_max(waiting, Ordering::Relaxed);
+        stats.queue_high_water.fetch_max(self.waiting as u64, Ordering::Relaxed);
         self.pump();
-        if !self.queue.is_empty() || !self.local_queue.is_empty() {
+        if self.waiting > 0 {
             stats.queued.fetch_add(1, Ordering::Relaxed);
             metrics::counter!(METRIC_QUEUED_TOTAL).increment(1);
         }
     }
 
+    /// Hands the next job of the next peer in the ring to a free worker,
+    /// while one is free.
     fn pump(&mut self) {
         while self.in_flight < self.workers
-            && let Some(job) = self.queue.pop_front()
+            && let Some(peer) = self.ring.pop_front()
         {
-            self.in_flight += 1;
-            self.spawn(job);
-        }
-        while self.local_in_flight < LOCAL_WORKERS
-            && let Some(job) = self.local_queue.pop_front()
-        {
-            self.local_in_flight += 1;
-            if let Some(waiting) = self.local_waiting.get_mut(&job.source) {
-                *waiting = waiting.saturating_sub(1);
-                if *waiting <= LOCAL_BACKLOG_PAUSE / 2
-                    && let Some(layer1) = &self.layer1
-                {
-                    layer1.resume(&job.source);
-                }
-                if *waiting == 0 {
-                    self.local_waiting.remove(&job.source);
-                }
+            let Some(queue) = self.queues.get_mut(&peer) else { continue };
+            let Some(job) = queue.pop_front() else {
+                self.queues.remove(&peer);
+                continue;
+            };
+            self.waiting = self.waiting.saturating_sub(1);
+            if queue.len() <= PEER_BACKLOG_PAUSE / 2
+                && let Some(layer1) = &self.layer1
+            {
+                layer1.resume(&peer);
             }
+            if queue.is_empty() {
+                self.queues.remove(&peer);
+            } else {
+                self.ring.push_back(peer);
+            }
+            self.in_flight += 1;
             self.spawn(job);
         }
     }
@@ -887,11 +910,7 @@ impl GuardRuntime {
 
     /// Judges a finished job and frees its worker.
     pub(crate) fn finish(&mut self, done: &GuardDone, commit_view: u64) -> Decision {
-        if done.job.local {
-            self.local_in_flight = self.local_in_flight.saturating_sub(1);
-        } else {
-            self.in_flight = self.in_flight.saturating_sub(1);
-        }
+        self.in_flight = self.in_flight.saturating_sub(1);
         self.pump();
         let from_signer = self.member_index.get(&done.job.source) == Some(&done.checked.key.signer);
         self.state.decide(&done.checked, from_signer, commit_view)

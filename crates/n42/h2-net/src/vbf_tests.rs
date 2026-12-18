@@ -449,54 +449,57 @@ fn the_guard_with_a_scoring_penalty_refuses_to_start_naming_both_settings() {
 
 // ---- R1 and P1/P5: the job queues off the service task ----
 
-fn job(f: &Fleet, id: usize, source: libp2p::PeerId, local: bool, message: H2Message) -> GuardJob {
-    let _ = f;
-    let mut message_id = if local { crate::gossip_budget::LOCAL_ID_PREFIX.to_vec() } else { Vec::new() };
-    message_id.extend_from_slice(&(id as u64).to_be_bytes());
+fn job(id: usize, source: libp2p::PeerId, message: H2Message) -> GuardJob {
     GuardJob {
-        message_id: libp2p::gossipsub::MessageId(message_id),
+        message_id: libp2p::gossipsub::MessageId((id as u64).to_be_bytes().to_vec()),
         source,
         event: crate::transport::TransportEvent::Native {
             from: None,
             message: Box::new(message),
             signature_verified: false,
         },
-        local,
     }
 }
 
-/// Over-budget copies verify on one worker (P5), wait their turn rather
-/// than being dropped (P1), pause their sender's inbound gossip stream at
-/// the mark and resume it as they drain; a copy within budget is not
-/// queued behind them.
+/// Review B1: one queue per peer, served round-robin. A flooding peer's
+/// backlog of forged copies waits its turn (P1: none dropped), pauses that
+/// peer's inbound gossip stream at the mark and resumes it as it drains;
+/// another peer's copy, queued after the whole backlog, is checked within
+/// the first round of workers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn over_budget_jobs_wait_their_turn_pause_the_sender_and_never_block_the_relay_lane() {
+async fn a_flooding_peers_backlog_never_delays_another_peers_copy() {
     let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
     let buckets = crate::gossip_budget::Buckets::new(crate::gossip_budget::Rate { per_sec: 1e9, burst: 1e9 });
-    let mut runtime = GuardRuntime::new(&VbfConfig::new(f.set.clone(), f.profile), HashMap::new(), Some(buckets.clone()));
+    let config = VbfConfig::new(f.set.clone(), f.profile);
+    let workers = config.workers;
+    let mut runtime = GuardRuntime::new(&config, HashMap::new(), Some(buckets.clone()));
     let flooder = libp2p::PeerId::random();
     let honest = libp2p::PeerId::random();
-    let total = LOCAL_BACKLOG_PAUSE + 16;
+    let total = PEER_BACKLOG_PAUSE + workers + 16;
     for i in 0..total {
-        runtime.submit(job(&f, i, flooder, true, f.vote(5, B256::left_padding_from(&(i as u64).to_be_bytes()), 1, None)));
+        let hash = B256::left_padding_from(&(i as u64).to_be_bytes());
+        runtime.submit(job(i, flooder, f.forged_vote(5, hash, 1)));
     }
     assert!(buckets.is_paused(&flooder), "the backlog reached the mark: the sender is paused");
     assert!(!buckets.is_paused(&honest));
-    runtime.submit(job(&f, 0, honest, false, f.vote(6, h(9), 2, None)));
+    runtime.submit(job(total, honest, f.vote(6, h(9), 2, None)));
     let mut position_of_honest = None;
     let mut seen = 0;
     while seen < total + 1 {
         let done = tokio::time::timeout(std::time::Duration::from_secs(60), runtime.next_done()).await.expect("jobs finish");
-        assert!(runtime.local_in_flight <= LOCAL_WORKERS);
-        if !done.job.local {
-            position_of_honest = Some(seen);
-        }
+        assert!(runtime.in_flight <= workers);
         let decision = runtime.finish(&done, 0);
-        assert!(decision.deliver, "every over-budget copy reaches the engine");
+        if done.job.source == honest {
+            position_of_honest = Some(seen);
+            assert_eq!(decision.reason, Reason::FirstRoot, "checked, forwarded");
+        } else {
+            assert_eq!(decision.reason, Reason::Unverified);
+        }
         seen += 1;
     }
-    assert!(position_of_honest.is_some_and(|p| p < 8), "the relay lane did not wait: {position_of_honest:?}");
+    assert!(position_of_honest.is_some_and(|p| p <= 2 * workers), "the honest copy did not wait: {position_of_honest:?}");
     assert!(!buckets.is_paused(&flooder), "drained: resumed");
+    assert!(runtime.queues.is_empty() && runtime.ring.is_empty() && runtime.waiting == 0);
     assert!(runtime.stats().queued.load(Ordering::Relaxed) > 0);
 }
 

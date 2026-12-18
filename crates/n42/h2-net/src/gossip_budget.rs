@@ -748,6 +748,10 @@ pub struct PeerTagged {
     /// cannot forward it anyway.
     park_ttl: Duration,
     park_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// The verify-before-forward guard is on: a router copy of a locally
+    /// delivered id goes to the node like any other (the guard judges it),
+    /// never settled with or parked behind the local copy.
+    guard: bool,
 }
 
 impl std::fmt::Debug for PeerTagged {
@@ -786,6 +790,7 @@ impl PeerTagged {
             parked_order: VecDeque::new(),
             park_ttl,
             park_timer: None,
+            guard: false,
         })
     }
 
@@ -797,6 +802,17 @@ impl PeerTagged {
     /// The guard's counters.
     pub fn stats(&self) -> Arc<BudgetStats> {
         self.stats.clone()
+    }
+
+    /// Turns the guard mode on or off (see the `guard` field).
+    pub const fn set_guard(&mut self, on: bool) {
+        self.guard = on;
+    }
+
+    /// Whether `id` was handed to the node on the local (over-budget) path
+    /// and is still remembered.
+    pub fn delivered_locally(&self, id: &gossipsub::MessageId) -> bool {
+        self.local.contains_key(id)
     }
 
     /// Overrides how long a router copy waits for the local verdict.
@@ -1011,7 +1027,9 @@ impl NetworkBehaviour for PeerTagged {
             {
                 let (id, source) = (message_id.clone(), *propagation_source);
                 self.remember(id.clone(), now);
-                match self.local.get(&id).copied() {
+                // Guard on: judged on its own (review B1).
+                let pending = if self.guard { None } else { self.local.get(&id).copied() };
+                match pending {
                     // Delivered on the local path and judged: settle the
                     // router's copy with that verdict, do not deliver again.
                     Some(Some(verdict)) => {

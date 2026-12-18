@@ -1011,6 +1011,9 @@ impl TransportCore {
             budget_transform(&config),
         )
         .map_err(|e| TransportError::Behaviour(e.to_string()))?;
+        // Under the guard a router copy of an id delivered over budget is
+        // judged on its own, never parked behind that copy (review B1).
+        gossipsub.set_guard(config.gossip_vbf.is_some());
         if let Some(scoring) = &config.gossip_scoring {
             let consensus =
                 [fork_scoped_topic(config.identity.genesis_hash, "hotstuff_consensus").hash(), h2_v4_topic().hash()];
@@ -1831,9 +1834,24 @@ impl TransportCore {
             && self.guard.is_some()
             && matches!(event, Some(TransportEvent::Native { .. } | TransportEvent::Envelope { .. }))
         {
-            if let (Some(guard), Some(event)) = (self.guard.as_mut(), event) {
-                let local = message_id.0.starts_with(crate::gossip_budget::LOCAL_ID_PREFIX);
-                guard.submit(crate::vbf::GuardJob { message_id, source: propagation_source, event, local });
+            let Some(guard) = self.guard.as_mut() else { return None };
+            // Over budget: cannot be decided (coordinator ruling, review
+            // B1). Delivered at once, unverified, never forwarded and never
+            // queued, so a flooding relay's copies cannot hold anyone's
+            // message behind a verification backlog; the engine decides.
+            if message_id.0.starts_with(crate::gossip_budget::LOCAL_ID_PREFIX) {
+                guard.over_budget_delivered();
+                let acceptance = gossipsub::MessageAcceptance::Ignore;
+                let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
+                    &message_id,
+                    &propagation_source,
+                    acceptance,
+                );
+                log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), acceptance);
+                return event;
+            }
+            if let Some(event) = event {
+                guard.submit(crate::vbf::GuardJob { message_id, source: propagation_source, event });
             }
             return None;
         }
@@ -1880,6 +1898,14 @@ impl TransportCore {
                 view = checked.key.view, signer = checked.key.signer, why = checked.why, "gossip guard check failed");
         }
         if !decision.deliver {
+            return None;
+        }
+        // The engine has this id already, unverified, from the over-budget
+        // path: forwarded as judged, not handed on twice.
+        if self.swarm.behaviour().gossipsub.delivered_locally(&job.message_id) {
+            if let Some(guard) = &self.guard {
+                guard.router_after_local();
+            }
             return None;
         }
         Some(match job.event {

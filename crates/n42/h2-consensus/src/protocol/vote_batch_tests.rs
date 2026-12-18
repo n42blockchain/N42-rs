@@ -489,3 +489,33 @@ fn a_double_vote_and_commit_vote_queued_in_the_view_are_proven() {
         );
     }
 }
+
+/// Review R2 (b): a vote the transport's guard verified on its blocking
+/// pool takes the authenticated path, so the engine's task runs no pairing
+/// for it. Shown with a signature that would fail a pairing: unflagged it
+/// is refused, flagged it is taken unchecked (the guard's verdict stands);
+/// under the native profile, which the guard never runs, the flag is
+/// ignored.
+#[test]
+fn a_guard_verified_vote_costs_the_engine_task_no_pairing() {
+    let sks = keys();
+    let block_hash = B256::repeat_byte(0xA7);
+    let profile = crate::protocol::quorum::ConsensusSigningProfile::Gov5Legacy;
+    let bogus = |voter: u32| {
+        let other = (voter as usize + 1) % N;
+        ConsensusMessage::Vote(Vote { view: VIEW, block_hash, voter, signature: profile.sign(&sks[other], &profile.vote_message(VIEW, block_hash)) })
+    };
+    for (gov5, flagged, accepted) in [(true, false, false), (true, true, true), (false, true, false)] {
+        let (mut leader, _rx) = engine(&sks, LEADER, false);
+        if gov5 {
+            leader.enable_gov5_legacy_signing();
+        }
+        leader.process_event(ConsensusEvent::BlockReady(block_hash, None)).expect("block ready");
+        let answer = if flagged {
+            leader.process_guard_verified_message(bogus(2))
+        } else {
+            leader.process_event(ConsensusEvent::Message(bogus(2)))
+        };
+        assert_eq!(answer.is_ok(), accepted, "gov5 {gov5}, flagged {flagged}: {answer:?}");
+    }
+}

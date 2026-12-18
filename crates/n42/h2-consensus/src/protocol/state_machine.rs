@@ -2178,24 +2178,44 @@ impl ConsensusEngine {
     }
 
     /// [`Self::process_event`] for a message whose signature the transport's
-    /// verify-before-forward guard verified (RULING-flood-phase2 section 7,
-    /// amendment 1): a vote or commit vote is recorded as verified member
-    /// evidence, with no side verification and outside the view's budget.
-    /// Nothing else changes: the engine still runs every check of its own on
-    /// the message. The caller passes only copies verified in this engine's
-    /// domain (the guard runs the engine's profile on profile 1's fixed set,
-    /// whose commit domain is the zero changes hash; a progress vote is not
-    /// flagged).
+    /// verify-before-forward guard verified on its blocking pool
+    /// (RULING-flood-phase2 section 7, amendment 1; review R2 b):
+    ///
+    /// - a vote or commit vote takes the authenticated path: this task runs
+    ///   no pairing for its signature, and it is recorded as verified member
+    ///   evidence, with no side verification and outside the view's budget;
+    /// - any other message is processed as before (the engine checks it).
+    ///
+    /// Trusted only under the profiles the guard runs (gov5 legacy, H2-v4),
+    /// whose commit domain is the zero changes hash on profile 1's fixed
+    /// set; the caller passes only copies verified in this engine's domain
+    /// (a progress vote is not flagged). Under the native profile the flag
+    /// is ignored.
     pub fn process_guard_verified_message(&mut self, msg: ConsensusMessage) -> ConsensusResult<()> {
         use super::equivocation::EquivocationKind;
-        self.guard_verified = match &msg {
-            ConsensusMessage::Vote(v) => Some((EquivocationKind::Vote, v.view, v.voter, v.block_hash, v.signature.clone())),
+        if matches!(self.signing_profile, ConsensusSigningProfile::Native) {
+            return self.process_event(ConsensusEvent::Message(msg));
+        }
+        let proof = match &msg {
+            ConsensusMessage::Vote(v) => {
+                self.guard_verified =
+                    Some((EquivocationKind::Vote, v.view, v.voter, v.block_hash, v.signature.clone()));
+                Some(AuthenticatedVoteProof::Vote { signer: v.voter })
+            }
             ConsensusMessage::CommitVote(cv) => {
-                Some((EquivocationKind::CommitVote, cv.view, cv.voter, cv.block_hash, cv.signature.clone()))
+                self.guard_verified =
+                    Some((EquivocationKind::CommitVote, cv.view, cv.voter, cv.block_hash, cv.signature.clone()));
+                Some(AuthenticatedVoteProof::CommitVote {
+                    signer: cv.voter,
+                    validator_changes_hash: self.cached_changes_hash(&cv.block_hash),
+                })
             }
             _ => None,
         };
-        let result = self.process_event(ConsensusEvent::Message(msg));
+        let result = match proof {
+            Some(proof) => self.process_authenticated_message(AuthenticatedConsensusMessage { message: msg, proof }),
+            None => self.process_event(ConsensusEvent::Message(msg)),
+        };
         self.guard_verified = None;
         result
     }

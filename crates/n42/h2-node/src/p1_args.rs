@@ -157,6 +157,146 @@ pub fn connection_allowlist(
     Ok(Some(config))
 }
 
+/// One `--peer` value: `<multiaddr>` (the plain form, unchanged) or
+/// `<index>=<multiaddr>`, which also records that the member at that address
+/// runs validator `<index>` (PROTOTYPE gossip flood guard: the own-signed
+/// lane's peer -> index map). A multiaddr starts with `/`, so a value that
+/// does is always the plain form.
+pub fn split_peer_arg(arg: &str) -> Result<(Option<u32>, &str), String> {
+    if arg.starts_with('/') {
+        return Ok((None, arg));
+    }
+    match arg.split_once('=') {
+        Some((index, addr)) => {
+            let index = index.trim().parse::<u32>().map_err(|e| format!("--peer {arg}: the index before '=': {e}"))?;
+            Ok((Some(index), addr))
+        }
+        None => Ok((None, arg)),
+    }
+}
+
+/// The peer -> validator index map of the `<index>=<multiaddr>` entries of
+/// `--peer`, recorded like the allowlist. It steers the gossip budget's
+/// own-signed lane only, never validity. Refused: an index outside the set,
+/// this node's own index, an indexed entry without `/p2p/<id>`, one index on
+/// two peer ids, and one peer id under two indices.
+pub fn member_index(
+    peers: &[String],
+    validators: usize,
+    own_index: Option<u32>,
+) -> Result<std::collections::HashMap<n42_h2_net::PeerId, u32>, String> {
+    let mut by_peer = std::collections::HashMap::new();
+    let mut by_index = std::collections::HashMap::new();
+    for arg in peers {
+        let (Some(index), addr) = split_peer_arg(arg)? else {
+            continue;
+        };
+        if index as usize >= validators {
+            return Err(format!("--peer {arg}: index {index} is outside the validator set (size {validators})"));
+        }
+        if own_index == Some(index) {
+            return Err(format!("--peer {arg}: index {index} is this node's own"));
+        }
+        // The id is the last component, `/p2p/<id>`, as `fleet_of` reads it.
+        let Some(peer) = addr
+            .rsplit_once("/p2p/")
+            .filter(|(_, id)| !id.contains('/'))
+            .and_then(|(_, id)| id.parse::<n42_h2_net::PeerId>().ok())
+        else {
+            return Err(format!("--peer {arg}: an indexed entry needs /p2p/<peer id> as its last component"));
+        };
+        if by_index.insert(index, peer).is_some_and(|other| other != peer) {
+            return Err(format!("--peer {arg}: index {index} is given to two peer ids"));
+        }
+        if by_peer.insert(peer, index).is_some_and(|other| other != index) {
+            return Err(format!("--peer {arg}: peer {peer} is given two indices"));
+        }
+    }
+    Ok(by_peer)
+}
+
+/// The gossip flood guard's knobs from `--p2p.gossip-backpressure`,
+/// `--p2p.gossip-msg-budget` and `--p2p.gossip-own-budget` (each
+/// `<per second>:<burst>`; PROTOTYPE, all off by default). A malformed value
+/// or an own lane without the message budget is refused at start.
+pub fn gossip_budget(
+    backpressure: Option<&str>,
+    messages: Option<&str>,
+    own: Option<&str>,
+) -> Result<n42_h2_net::GossipBudgetConfig, String> {
+    let parse = |flag: &str, raw: Option<&str>| {
+        raw.map(|raw| raw.parse::<n42_h2_net::GossipRate>().map_err(|e| format!("{flag}: {e}"))).transpose()
+    };
+    let config = n42_h2_net::GossipBudgetConfig {
+        backpressure: parse("--p2p.gossip-backpressure", backpressure)?,
+        messages: parse("--p2p.gossip-msg-budget", messages)?,
+        own: parse("--p2p.gossip-own-budget", own)?,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+#[cfg(test)]
+mod member_index_tests {
+    use super::{gossip_budget, member_index, split_peer_arg};
+
+    fn addr(peer: &n42_h2_net::PeerId) -> String {
+        format!("/ip4/10.0.0.1/tcp/30303/p2p/{peer}")
+    }
+
+    #[test]
+    fn the_plain_peer_form_stays_valid_and_the_indexed_form_is_split() {
+        let peer = n42_h2_net::PeerId::random();
+        let plain = addr(&peer);
+        assert_eq!(split_peer_arg(&plain), Ok((None, plain.as_str())));
+        let indexed = format!("3={plain}");
+        assert_eq!(split_peer_arg(&indexed), Ok((Some(3), plain.as_str())));
+        assert!(split_peer_arg(&format!("x={plain}")).is_err());
+        assert!(split_peer_arg(&format!("-1={plain}")).is_err());
+    }
+
+    #[test]
+    fn the_map_holds_only_the_indexed_entries() {
+        let (a, b, c) = (n42_h2_net::PeerId::random(), n42_h2_net::PeerId::random(), n42_h2_net::PeerId::random());
+        let peers = vec![format!("1={}", addr(&a)), format!("2={}", addr(&b)), addr(&c)];
+        let map = member_index(&peers, 7, Some(0)).expect("valid");
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&a], 1);
+        assert_eq!(map[&b], 2);
+        assert!(!map.contains_key(&c), "a plain entry maps nothing");
+        // Without any indexed entry: an empty map (the relay lane for all).
+        assert!(member_index(&[addr(&a), addr(&b)], 7, Some(0)).expect("valid").is_empty());
+        // The same entry twice is harmless.
+        assert_eq!(member_index(&[peers[0].clone(), peers[0].clone()], 7, None).expect("valid").len(), 1);
+    }
+
+    #[test]
+    fn a_bad_map_is_refused_at_start() {
+        let (a, b) = (n42_h2_net::PeerId::random(), n42_h2_net::PeerId::random());
+        assert!(member_index(&[format!("7={}", addr(&a))], 7, None).is_err(), "outside the set");
+        assert!(member_index(&[format!("0={}", addr(&a))], 7, Some(0)).is_err(), "this node's own index");
+        assert!(member_index(&["1=/ip4/10.0.0.1/tcp/30303".to_owned()], 7, None).is_err(), "no peer id");
+        assert!(
+            member_index(&[format!("1={}", addr(&a)), format!("1={}", addr(&b))], 7, None).is_err(),
+            "one index, two peers"
+        );
+        assert!(
+            member_index(&[format!("1={}", addr(&a)), format!("2={}", addr(&a))], 7, None).is_err(),
+            "one peer, two indices"
+        );
+    }
+
+    #[test]
+    fn the_budget_flags_are_off_by_default_and_checked() {
+        assert!(gossip_budget(None, None, None).expect("ok").is_off());
+        let on = gossip_budget(Some("67108864:134217728"), Some("512:256"), Some("50:50")).expect("ok");
+        assert_eq!(on.messages.map(|r| (r.per_sec, r.burst)), Some((512.0, 256.0)));
+        assert!(gossip_budget(None, None, Some("50:50")).is_err(), "the own lane needs the message budget");
+        assert!(gossip_budget(None, Some("512"), None).is_err(), "malformed");
+        assert!(gossip_budget(Some("0:1"), None, None).is_err(), "zero rate");
+    }
+}
+
 #[cfg(test)]
 mod allowlist_tests {
     use super::connection_allowlist;

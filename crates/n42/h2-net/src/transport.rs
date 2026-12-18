@@ -335,6 +335,11 @@ pub enum TransportEvent {
         /// is `None` for fleet traffic; it is populated only if some peer
         /// publishes with authorship, which a v4 fleet does not.
         from: Option<PeerId>,
+        /// The peer this copy came from on the wire (gossip's propagation
+        /// source, or the sender of a direct request), whoever authored it.
+        /// The consensus layer keys per-peer budgets on it; it never decides
+        /// validity.
+        via: Option<PeerId>,
         /// The decoded envelope.
         envelope: Box<H2V4Envelope>,
     },
@@ -363,6 +368,9 @@ pub enum TransportEvent {
     Native {
         /// The peer that delivered it, when authored.
         from: Option<PeerId>,
+        /// The peer this copy came from on the wire; see
+        /// [`Self::Envelope`]'s `via`.
+        via: Option<PeerId>,
         /// The decoded message.
         message: Box<H2Message>,
     },
@@ -1631,7 +1639,7 @@ impl TransportCore {
             match decode_gov5_gossip_message(&message.data) {
                 Ok(decoded) => (
                     profile1.consensus_verdict(&decoded),
-                    Some(TransportEvent::Native { from: message.source, message: Box::new(decoded) }),
+                    Some(TransportEvent::Native { from: message.source, via: Some(propagation_source), message: Box::new(decoded) }),
                 ),
                 Err(err) => (GossipVerdict::Reject(format!("native message: {err}")), None),
             }
@@ -1639,7 +1647,7 @@ impl TransportCore {
             match decode_gossip(&message.data, self.identity) {
                 Ok(envelope) => (
                     profile1.consensus_verdict(&envelope.message),
-                    Some(TransportEvent::Envelope { from: message.source, envelope: Box::new(envelope) }),
+                    Some(TransportEvent::Envelope { from: message.source, via: Some(propagation_source), envelope: Box::new(envelope) }),
                 ),
                 Err(err) => (crate::validate::envelope_error_verdict(&err), None),
             }
@@ -1740,6 +1748,7 @@ impl TransportCore {
                         Some(match decode_gov5_gossip_message(&message.data) {
                             Ok(decoded) => TransportEvent::Native {
                                 from: message.source,
+                                via: Some(propagation_source),
                                 message: Box::new(decoded),
                             },
                             Err(err) => TransportEvent::Rejected {
@@ -1751,6 +1760,9 @@ impl TransportCore {
                         Some(match self.decode_payload(message.source, &message.data) {
                             TransportEvent::Rejected { reason, .. } => {
                                 TransportEvent::Rejected { from: Some(propagation_source), reason }
+                            }
+                            TransportEvent::Envelope { from, envelope, .. } => {
+                                TransportEvent::Envelope { from, via: Some(propagation_source), envelope }
                             }
                             decoded => decoded,
                         })
@@ -2246,6 +2258,7 @@ pub(crate) fn direct_vote_event(identity: H2V4ChainIdentity, peer: PeerId, reque
         crate::rpc::VoteRequest::Native(bytes) => match decode_gov5_gossip_message(&bytes) {
             Ok(decoded) => TransportEvent::Native {
                 from: Some(peer),
+                via: Some(peer),
                 message: Box::new(decoded),
             },
             Err(err) => TransportEvent::Rejected {
@@ -2285,6 +2298,7 @@ pub(crate) fn decode_payload_for(
     match decode_gossip(data, identity) {
         Ok(envelope) => TransportEvent::Envelope {
             from,
+            via: from,
             envelope: Box::new(envelope),
         },
         Err(err) => TransportEvent::Rejected {

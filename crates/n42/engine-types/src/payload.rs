@@ -2613,6 +2613,7 @@ where
         // (`N42_PARALLEL_CONTRACTS`); `None` on a step of transfers only.
         let mut contract_plan: Option<crate::parallel_contracts::ContractPlan> = None;
         let mut contract_sticky_skip = false;
+        let mut contract_sampled = false;
         let (keys, groups) = match prepared {
             Some(mut made) => {
                 plan_body_phases = made.phases;
@@ -2637,9 +2638,26 @@ where
                 evm2_keys_parallel = late_keys_parallel() && cands.len() >= LATE_KEYS_PARALLEL_MIN;
                 // The sticky contention verdict: a step after a contended one
                 // keys transfers only, as with the knob off, until it probes.
-                contract_sticky_skip = crate::batch_state::parallel_contracts()
-                    && amsterdam_rules.is_none()
-                    && crate::parallel_contracts::STICKY.skip();
+                // A probe step (nothing sticky pending) first samples the
+                // candidates' recipients, before any keying: a contended
+                // sample makes the step and the next ones sticky.
+                if crate::batch_state::parallel_contracts() && amsterdam_rules.is_none() {
+                    if crate::parallel_contracts::STICKY.skip() {
+                        contract_sticky_skip = true;
+                    } else if crate::parallel_contracts::sample_contended(
+                        cands.len(),
+                        |i| {
+                            let inner = &cands[i].transaction;
+                            crate::parallel_contracts::call_recipient(inner.to(), inner.input())
+                        },
+                        crate::parallel_contracts::sample_size(),
+                        crate::parallel_contracts::sample_min_distinct(),
+                    ) {
+                        crate::parallel_contracts::STICKY.contended(crate::parallel_contracts::reprobe_steps());
+                        contract_sticky_skip = true;
+                        contract_sampled = true;
+                    }
+                }
                 let keys = if crate::batch_state::parallel_contracts() && amsterdam_rules.is_none() && !contract_sticky_skip {
                     // A call's token must run allowlisted code in the parent.
                     let state = open_parent_state().ok();
@@ -2667,6 +2685,8 @@ where
             Some("no-candidates")
         } else if !builder.transactions.is_empty() {
             Some("transactions-before")
+        } else if keys.is_none() && contract_sampled {
+            Some("contended-sample")
         } else if keys.is_none() && contract_sticky_skip {
             Some("contended-sticky")
         } else if keys.is_none() {

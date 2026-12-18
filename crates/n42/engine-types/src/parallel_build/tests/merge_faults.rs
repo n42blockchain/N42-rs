@@ -1699,7 +1699,7 @@ fn contended_block(filler_count: usize) -> Vec<Recovered<N42TxEnvelope>> {
 /// equals serial on every path.
 #[test]
 fn the_contention_bypass_refuses_a_step_that_is_mostly_one_component_and_only_then() {
-    // 18 calls in one component of 22 candidates: 0.82 > 0.5.
+    // 18 calls in one component of 22 candidates: 0.82 > 0.75.
     let over = contended_block(4);
     let mut plan = plan_of(&over, &[]);
     assert_eq!(plan.bypass, crate::parallel_contracts::DEFAULT_BYPASS);
@@ -1726,7 +1726,7 @@ fn the_contention_bypass_refuses_a_step_that_is_mostly_one_component_and_only_th
         assert_keyed_serial(&format!("bypass 1, {path:?}"), &over, &built, contract_parent);
         assert_eq!(built.stats.contract_txs_batched, 18);
     }
-    // Under the line: 18 of 38 (0.47) stays on the contract path at 0.5 ...
+    // Under the line: 18 of 38 (0.47) stays on the contract path at 0.75 ...
     let under = contended_block(20);
     let plan = plan_of(&under, &[]);
     for path in KEYED_PATHS {

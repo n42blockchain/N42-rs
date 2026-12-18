@@ -152,7 +152,14 @@ pub fn bypass_fraction() -> f64 {
 }
 
 /// [`bypass_fraction`]'s default.
-pub const DEFAULT_BYPASS: f64 = 0.5;
+///
+/// 0.75 (PSA, was 0.5): a block about half contended calls (the mixed W2
+/// set: odd senders pay 64 recipients) carries one component of about half
+/// its candidates, which sat on the 0.5 line and flapped; over 0.75 only a
+/// block that is mostly one component is bypassed, and the mixed one runs
+/// its conflict-free half in parallel and the component's overflow in the
+/// serial tail.
+pub const DEFAULT_BYPASS: f64 = 0.75;
 
 /// The sticky contention verdict: after a step the bypass refused
 /// ([`ContractPlan::contended`]), the next `reprobe - 1` steps leave the
@@ -201,6 +208,79 @@ pub fn reprobe_steps() -> u32 {
 
 /// [`reprobe_steps`]'s default.
 pub const DEFAULT_REPROBE: u32 = 8;
+
+/// The cheap contention probe, before any keying: `sample` candidates taken
+/// at an even stride over the step's `n` (so a sender's frame run does not
+/// fill it), each a token transfer's `(token, recipient)` from `key` (`None`
+/// for anything else). Contended when at least [`SAMPLE_MIN_CALLS`] of them
+/// are calls and their distinct recipient slots over the calls sampled is
+/// below `min_distinct`. A recipient slot two calls of a block both credit
+/// is what joins the union-find's components ([`DEFAULT_SAMPLE_DISTINCT`]
+/// has the W2 sets' readings). `sample` 0 is off.
+pub fn sample_contended(
+    n: usize,
+    key: impl Fn(usize) -> Option<(Address, Address)>,
+    sample: usize,
+    min_distinct: f64,
+) -> bool {
+    if sample == 0 || n == 0 {
+        return false;
+    }
+    let stride = (n / sample).max(1);
+    let mut seen: alloy_primitives::map::HashSet<(Address, Address)> = Default::default();
+    let mut calls = 0usize;
+    for i in (0..n).step_by(stride).take(sample) {
+        if let Some(k) = key(i) {
+            calls += 1;
+            seen.insert(k);
+        }
+    }
+    calls >= SAMPLE_MIN_CALLS && (seen.len() as f64) < min_distinct * calls as f64
+}
+
+/// The fewest calls in a sample for [`sample_contended`] to call a step
+/// contended.
+pub const SAMPLE_MIN_CALLS: usize = 64;
+
+/// `N42_PARALLEL_CONTRACTS_SAMPLE` (default [`DEFAULT_SAMPLE`], 0 = no
+/// sample): [`sample_contended`]'s sample size.
+pub fn sample_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| n42_env::parse("N42_PARALLEL_CONTRACTS_SAMPLE", DEFAULT_SAMPLE))
+}
+
+/// [`sample_size`]'s default.
+pub const DEFAULT_SAMPLE: usize = 512;
+
+/// `N42_PARALLEL_CONTRACTS_SAMPLE_DISTINCT` (default
+/// [`DEFAULT_SAMPLE_DISTINCT`]): the distinct share under which a sample is
+/// contended.
+pub fn sample_min_distinct() -> f64 {
+    static SHARE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("N42_PARALLEL_CONTRACTS_SAMPLE_DISTINCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(DEFAULT_SAMPLE_DISTINCT)
+    })
+}
+
+/// [`sample_min_distinct`]'s default.
+///
+/// 0.6: the sample's distinct share on the W2 sets' blocks (tx_flood's
+/// rules, 70,000 calls in frame order, 512 samples): contention 0.40,
+/// mixed by sender 0.78, conflict-free 1.00. The mixed block goes on to the
+/// full keying, where the partition keeps its conflict-free half parallel.
+pub const DEFAULT_SAMPLE_DISTINCT: f64 = 0.6;
+
+/// A pool transaction's `(token, recipient)` when it is a
+/// `transfer(address,uint256)` call with a clean address word.
+pub fn call_recipient(to: Option<Address>, input: &[u8]) -> Option<(Address, Address)> {
+    let token = to?;
+    (input.len() == 68 && input[..4] == TRANSFER_SELECTOR && input[4..16].iter().all(|b| *b == 0))
+        .then(|| (token, Address::from_slice(&input[16..36])))
+}
 
 /// The groups of a step with contract calls: a union-find over each
 /// candidate's sender and, for a contract call, its two `(token, slot)` keys,
@@ -569,7 +649,88 @@ mod tests {
 
 #[cfg(test)]
 mod bypass_tests {
-    use super::{ContractPlan, Sticky, DEFAULT_BYPASS};
+    use super::{sample_contended, ContractPlan, Sticky, DEFAULT_BYPASS, DEFAULT_SAMPLE, DEFAULT_SAMPLE_DISTINCT};
+    use alloy_primitives::Address;
+
+    fn a(i: u64) -> Address {
+        Address::from_word(alloy_primitives::B256::from(alloy_primitives::U256::from(i)))
+    }
+
+    /// tx_flood's W2 rules (`crates/n42/h2-node/examples/tx_flood.rs`): the
+    /// token of global index `i` (splitmix64, token 0 for 90 of 300
+    /// buckets) and its recipient slot (Knuth's hash mod the spread).
+    fn w2_pair(i: u64, spread: u64) -> (Address, Address) {
+        let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let bucket = (z ^ (z >> 31)) % 300;
+        let token = if bucket < 90 { 0 } else { 1 + (bucket - 90) % 15 };
+        let slot = u64::from((i as u32).wrapping_mul(2_654_435_761)) % spread;
+        (a(0x4242_0000 + token), a(0x1_0000_0000 + slot))
+    }
+
+    /// A 70,000-call block as the ingest delivers it: frames of 500 nonces,
+    /// one sender each, the 64 workers' senders at one index of their
+    /// 293-sender parts side by side; `spread(sender)` is the sender's
+    /// recipient spread.
+    fn w2_block(spread: impl Fn(u64) -> u64) -> Vec<(Address, Address)> {
+        let mut out = Vec::with_capacity(70_000);
+        'all: for j in 0..293u64 {
+            for w in 0..64u64 {
+                let sender = w * 293 + j;
+                if sender >= 18_750 {
+                    continue;
+                }
+                for n in 0..500u64 {
+                    out.push(w2_pair(sender * 32_000 + n, spread(sender)));
+                    if out.len() == 70_000 {
+                        break 'all;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The contention W2 set (64 recipients) is contended at the defaults;
+    /// the conflict-free one (2,000,000) and the mixed one (odd senders at
+    /// 64) are not: they go on to the full keying.
+    #[test]
+    fn the_sample_tells_the_contention_set_from_the_conflict_free_and_the_mixed_ones() {
+        let run = |spread: &dyn Fn(u64) -> u64| {
+            let block = w2_block(spread);
+            sample_contended(block.len(), |i| Some(block[i]), DEFAULT_SAMPLE, DEFAULT_SAMPLE_DISTINCT)
+        };
+        assert!(run(&|_| 64));
+        assert!(!run(&|_| 2_000_000));
+        assert!(!run(&|s| if s % 2 == 1 { 64 } else { 2_000_000 }));
+    }
+
+    /// Both sides of the line, too few calls, and off.
+    #[test]
+    fn the_sample_line_the_minimum_and_off() {
+        // 512 calls over 400 distinct recipients: 0.78.
+        let k = |i: usize| Some((a(1), a(i as u64 % 400)));
+        assert!(sample_contended(512, k, 512, 0.85));
+        assert!(!sample_contended(512, k, 512, 0.75));
+        // Plain transfers (no calls) or fewer than 64 calls: never contended.
+        assert!(!sample_contended(70_000, |_| None, 512, 0.85));
+        assert!(!sample_contended(70_000, |i| (i % 1000 == 0).then(|| (a(1), a(2))), 512, 0.85));
+        // One recipient for all, but the sample is off.
+        assert!(!sample_contended(70_000, |_| Some((a(1), a(2))), 0, 0.85));
+        assert!(sample_contended(70_000, |_| Some((a(1), a(2))), 512, 0.85));
+    }
+
+    /// The address word of a `transfer` call, nothing else.
+    #[test]
+    fn a_call_recipient_is_read_from_the_calldata() {
+        let mut input = vec![0xa9, 0x05, 0x9c, 0xbb];
+        input.extend_from_slice(alloy_primitives::B256::left_padding_from(a(7).as_slice()).as_slice());
+        input.extend_from_slice(&[0u8; 32]);
+        assert_eq!(super::call_recipient(Some(a(9)), &input), Some((a(9), a(7))));
+        assert_eq!(super::call_recipient(None, &input), None);
+        assert_eq!(super::call_recipient(Some(a(9)), &input[..67]), None);
+    }
 
     /// A contended step skips the next seven of eight, then probes; a step
     /// the contract path ran clears the verdict; reprobe 1 never skips.
@@ -599,7 +760,7 @@ mod bypass_tests {
     /// Both sides of the line, on the overflow and on the component.
     #[test]
     fn contended_is_over_the_share_on_either_measure() {
-        let p = plan(4096, DEFAULT_BYPASS);
+        let p = plan(4096, 0.5);
         // PCF/PCT contention step: one component of 70,000.
         assert!(p.contended(70_000, 4096, 65_904));
         // Conflict-free W2: many small components, nothing over the cap.
@@ -612,5 +773,10 @@ mod bypass_tests {
         assert!(!p.contended(10_000, 4096, 100));
         // A bypass of 1 never fires.
         assert!(!plan(4096, 1.0).contended(70_000, 4096, 65_904));
+        // The default: the contention step is over it, the mixed one (a
+        // component of about half the block, overflowing the cap) is not.
+        let d = plan(4096, DEFAULT_BYPASS);
+        assert!(d.contended(70_000, 4096, 65_904));
+        assert!(!d.contended(70_000, 4096, 31_400));
     }
 }

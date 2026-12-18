@@ -117,6 +117,22 @@ pub fn encode_gossip(envelope: &H2V4Envelope) -> Result<Vec<u8>, H2V4Error> {
         .map_err(|error| H2V4Error::InvalidSnappy(error.to_string()))
 }
 
+/// `(kind, view, signer index)` of a single-signer message in a v4 gossip
+/// payload, read without decoding signatures or certificates and without
+/// checking the chain identity: for budget choices only (the gossip
+/// own-signed lane), never for validity. `None` when malformed or when the
+/// message has no single signer.
+pub fn peek_gossip_signer(data: &[u8]) -> Option<(crate::h2_wire::H2MessageKind, u64, u32)> {
+    if snap::raw::decompress_len(data).ok()? > HEADER_SIZE + MAX_WIRE_SIZE {
+        return None;
+    }
+    let wire = snap::raw::Decoder::new().decompress_vec(data).ok()?;
+    if wire.len() < HEADER_SIZE || &wire[..7] != PREFIX {
+        return None;
+    }
+    crate::h2_wire::peek_signer(&wire[HEADER_SIZE..])
+}
+
 pub fn decode_gossip(data: &[u8], expected: H2V4ChainIdentity) -> Result<H2V4Envelope, H2V4Error> {
     let len = snap::raw::decompress_len(data)
         .map_err(|error| H2V4Error::InvalidSnappy(error.to_string()))?;
@@ -223,6 +239,15 @@ mod tests {
 
         let gossip = hex::decode(fixture.gossip_hex).unwrap();
         assert_eq!(decode_gossip(&gossip, identity).unwrap(), envelope);
+        // The own-lane peek reads the same commit vote's view and voter.
+        let crate::h2_wire::H2Message::CommitVote(vote) = &envelope.message else {
+            panic!("the fixture is a commit vote");
+        };
+        assert_eq!(
+            peek_gossip_signer(&gossip),
+            Some((crate::h2_wire::H2MessageKind::CommitVote, vote.view, vote.voter))
+        );
+        assert_eq!(peek_gossip_signer(&gossip[..gossip.len() / 2]), None);
         let mut wrong = identity;
         wrong.chain_id += 1;
         assert!(matches!(

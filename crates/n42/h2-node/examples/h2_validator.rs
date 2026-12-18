@@ -197,6 +197,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut gossip_backpressure: Option<String> = None;
     let mut gossip_msg_budget: Option<String> = None;
     let mut gossip_own_budget: Option<String> = None;
+    let mut gossip_vbf = false;
+    let mut gossip_vbf_workers: Option<String> = None;
+    let mut gossip_score_invalid: Option<String> = None;
+    let mut gossip_score_behaviour: Option<String> = None;
     let mut listen: Vec<String> = Vec::new();
     let mut fault_tolerance: Option<u32> = None;
     let mut propose = false;
@@ -248,6 +252,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--p2p.gossip-msg-budget" => {
                 gossip_msg_budget = Some(args.next().ok_or("--p2p.gossip-msg-budget needs <msgs/s>:<burst>")?)
+            }
+            "--p2p.gossip-vbf" => gossip_vbf = true,
+            "--p2p.gossip-vbf-workers" => {
+                gossip_vbf_workers = Some(args.next().ok_or("--p2p.gossip-vbf-workers needs <n>")?)
+            }
+            "--p2p.gossip-score-consensus-invalid-weight" => {
+                gossip_score_invalid =
+                    Some(args.next().ok_or("--p2p.gossip-score-consensus-invalid-weight needs <weight <= 0>")?)
+            }
+            "--p2p.gossip-score-behaviour-penalty-weight" => {
+                gossip_score_behaviour =
+                    Some(args.next().ok_or("--p2p.gossip-score-behaviour-penalty-weight needs <weight <= 0>")?)
             }
             "--p2p.gossip-own-budget" => {
                 gossip_own_budget = Some(args.next().ok_or("--p2p.gossip-own-budget needs <msgs/s>:<burst>")?)
@@ -546,6 +562,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for (peer, member) in member_index {
         config = config.with_member_index(peer, member);
+    }
+    // Flood fix phase 2, release 1: verify before forward. Off unless set;
+    // a scoring weight that could penalise a peer refuses the start
+    // (amendments 2 C and 3), checked again by the transport.
+    let gossip_scoring = n42_h2_node::p1_args::gossip_scoring(
+        gossip_score_invalid.as_deref(),
+        gossip_score_behaviour.as_deref(),
+    )?;
+    n42_h2_net::vbf::check_guard_scoring(gossip_vbf, gossip_scoring.as_ref())?;
+    if let Some(scoring) = gossip_scoring {
+        println!(
+            "gossip score : on, consensus invalid-delivery weight {}, behaviour penalty weight {}",
+            scoring.consensus_invalid_delivery_weight, scoring.behaviour_penalty_weight
+        );
+        config = config.with_gossip_scoring(scoring);
+    }
+    if gossip_vbf {
+        if !header_rules.is_profile1() {
+            return Err("--p2p.gossip-vbf needs a profile-1 chain".into());
+        }
+        let profile = if hotstuff_config.as_ref().is_some_and(|config| !config.interop_v4) {
+            n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::Gov5Legacy
+        } else {
+            n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(identity)
+        };
+        let mut vbf = n42_h2_net::vbf::VbfConfig::new(Arc::new(validator_set.clone()), profile);
+        vbf.workers = n42_h2_node::p1_args::gossip_vbf_workers(gossip_vbf_workers.as_deref())?;
+        println!("gossip vbf   : on (release 1, Ignore only), {} workers, profile {profile:?}", vbf.workers);
+        config = config.with_gossip_vbf(vbf);
     }
     let peers: Vec<String> = peers
         .iter()
@@ -1503,6 +1548,16 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --p2p.gossip-own-budget <msgs/s>:<burst>
                             PROTOTYPE, needs --p2p.gossip-msg-budget: a member's own
                             messages (signer = its --peer <index>=) past the relay budget
+  --p2p.gossip-vbf          flood fix phase 2, off by default (profile 1): forward a consensus
+                            message only once its signature and every carried certificate
+                            verify; at most two roots per (type, view, signer), two
+                            re-forwards on a strictly higher certificate (release 1: Ignore)
+  --p2p.gossip-vbf-workers <n>
+                            verification jobs in flight off the service task (default 4)
+  --p2p.gossip-score-consensus-invalid-weight <w <= 0>
+  --p2p.gossip-score-behaviour-penalty-weight <w <= 0>
+                            gossipsub peer scoring, off unless one is given (an omitted one
+                            keeps the router default); with --p2p.gossip-vbf both must be 0
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)
   --rpc.http <addr>         serve the validator's JSON-RPC (n42_equivocations) at http://<addr>/
   --mobileverify.http <addr>

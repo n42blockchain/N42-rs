@@ -236,6 +236,65 @@ pub fn gossip_budget(
     Ok(config)
 }
 
+/// gossipsub peer scoring from `--p2p.gossip-score-consensus-invalid-weight`
+/// and `--p2p.gossip-score-behaviour-penalty-weight`: on when either is
+/// given; one left out keeps the router's own default (invalid delivery
+/// -1, behaviour penalty -10), which the operator then sees named in any
+/// refusal. Neither: `None`, no scoring (rs's behaviour so far).
+pub fn gossip_scoring(invalid: Option<&str>, behaviour: Option<&str>) -> Result<Option<n42_h2_net::GossipScoring>, String> {
+    let parse = |flag: &str, raw: Option<&str>, default: f64| -> Result<f64, String> {
+        let Some(raw) = raw else { return Ok(default) };
+        let weight: f64 = raw.trim().parse().map_err(|e| format!("{flag}: {e}"))?;
+        if !weight.is_finite() || weight > 0.0 {
+            return Err(format!("{flag}: {raw}: a weight is 0 or negative"));
+        }
+        Ok(weight)
+    };
+    if invalid.is_none() && behaviour.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(n42_h2_net::GossipScoring {
+        consensus_invalid_delivery_weight: parse(n42_h2_net::vbf::FLAG_SCORE_INVALID, invalid, -1.0)?,
+        behaviour_penalty_weight: parse(n42_h2_net::vbf::FLAG_SCORE_BEHAVIOUR, behaviour, -10.0)?,
+    }))
+}
+
+/// `--p2p.gossip-vbf-workers <n>`: at least 1.
+pub fn gossip_vbf_workers(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw else { return Ok(n42_h2_net::vbf::DEFAULT_WORKERS) };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if (1..=64).contains(&n) => Ok(n),
+        _ => Err(format!("--p2p.gossip-vbf-workers: {raw}: expected 1..=64")),
+    }
+}
+
+#[cfg(test)]
+mod gossip_vbf_args_tests {
+    use super::{gossip_scoring, gossip_vbf_workers};
+
+    #[test]
+    fn scoring_is_off_unless_a_weight_is_given_and_a_missing_one_keeps_the_router_default() {
+        assert_eq!(gossip_scoring(None, None), Ok(None));
+        let zero = gossip_scoring(Some("0"), Some("0")).unwrap().unwrap();
+        assert_eq!((zero.consensus_invalid_delivery_weight, zero.behaviour_penalty_weight), (0.0, 0.0));
+        let half = gossip_scoring(Some("0"), None).unwrap().unwrap();
+        assert_eq!(half.behaviour_penalty_weight, -10.0, "never zeroed for the operator");
+        assert!(gossip_scoring(Some("1"), None).is_err(), "positive weights are refused");
+        assert!(gossip_scoring(Some("x"), None).is_err());
+        // The guard then refuses the router default (amendments 2 C, 3).
+        assert!(n42_h2_net::vbf::check_guard_scoring(true, Some(&half)).is_err());
+        assert!(n42_h2_net::vbf::check_guard_scoring(true, Some(&zero)).is_ok());
+    }
+
+    #[test]
+    fn workers_are_bounded() {
+        assert_eq!(gossip_vbf_workers(None), Ok(n42_h2_net::vbf::DEFAULT_WORKERS));
+        assert_eq!(gossip_vbf_workers(Some("8")), Ok(8));
+        assert!(gossip_vbf_workers(Some("0")).is_err());
+        assert!(gossip_vbf_workers(Some("many")).is_err());
+    }
+}
+
 #[cfg(test)]
 mod member_index_tests {
     use super::{gossip_budget, member_index, split_peer_arg};

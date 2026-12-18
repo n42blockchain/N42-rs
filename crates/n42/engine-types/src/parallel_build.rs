@@ -811,7 +811,7 @@ where
     if let Some(plan) = plan {
         let largest = groups.iter().map(Vec::len).max().unwrap_or(0);
         if plan.contended(keys.len(), largest, overflow.len()) {
-            let component = if overflow.is_empty() { largest } else { largest.max(plan.cap) + overflow.len() };
+            let component = largest.max(overflow.len());
             return Err(Refused::NotParallel(NotParallel::Contended {
                 candidates: keys.len(),
                 largest: component,

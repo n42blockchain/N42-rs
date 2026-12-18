@@ -11,7 +11,7 @@
 //!   and `keccak(pad(to)‖0)` ([`contract_slots`]). A union-find over the
 //!   sender and slot keys in candidate order makes the groups, each rooted
 //!   at its lowest index ([`partition_keyed`]); a group larger than the cap
-//!   keeps its first `cap` transactions and the rest go to the serial tail.
+//!   goes to the serial tail whole.
 //!   The keys are only a schedule: correctness rests on the validation.
 //! - **Capture.** A group holding a contract call runs on an EVM and a batch
 //!   state of its own (never seeing another group's writes, so what it does
@@ -100,13 +100,12 @@ impl ContractPlan {
     }
 
     /// Whether a step of `candidates` whose partition left `overflow` in the
-    /// serial tail and whose largest kept group is `largest` is contended
-    /// past [`Self::bypass`]: the cap's overflow or the largest component
-    /// (kept plus overflow) over that fraction of the candidates.
+    /// serial tail (the over-cap components, whole) and whose largest kept
+    /// group is `largest` is contended past [`Self::bypass`]: either over
+    /// that fraction of the candidates.
     pub fn contended(&self, candidates: usize, largest: usize, overflow: usize) -> bool {
         let line = self.bypass * candidates as f64;
-        let component = if overflow > 0 { largest.max(self.cap) + overflow } else { largest };
-        overflow as f64 > line || component as f64 > line
+        overflow as f64 > line || largest as f64 > line
     }
 
     /// Whether candidate `i` is a contract call.
@@ -285,10 +284,12 @@ pub fn call_recipient(to: Option<Address>, input: &[u8]) -> Option<(Address, Add
 /// The groups of a step with contract calls: a union-find over each
 /// candidate's sender and, for a contract call, its two `(token, slot)` keys,
 /// in candidate order, every root the group's lowest index; the groups in
-/// root order, each in candidate order. A group over `cap` keeps its first
-/// `cap` candidates; the rest are handed back (sorted) for the serial tail
-/// -- a suffix of the group, so every sender's kept transactions are a
-/// prefix of its chain. Refused as [`crate::parallel_common::partition_by_sender`]
+/// root order, each in candidate order. A group over `cap` is handed back
+/// whole (sorted, with every other over-cap group) for the serial tail and
+/// leaves no group behind: PSA's mixed W2 blocks ran a 4,096-call prefix of
+/// the contended component as one batch and its ~31,000-call rest in the
+/// tail, 532-542 ms a block against ~330 ms serial; the prefix batch was
+/// the one long thread the tail then waited behind. Refused as [`crate::parallel_common::partition_by_sender`]
 /// refuses a candidate that touches the beneficiary.
 pub fn partition_keyed(
     keys: &[(Address, Address)],
@@ -348,11 +349,14 @@ pub fn partition_keyed(
         groups[group_of[root] as usize].push(i);
     }
     let mut overflow = Vec::new();
-    for group in &mut groups {
+    groups.retain_mut(|group| {
         if group.len() > cap {
-            overflow.extend(group.drain(cap..));
+            overflow.append(group);
+            false
+        } else {
+            true
         }
-    }
+    });
     overflow.sort_unstable();
     Ok((groups, overflow))
 }
@@ -604,9 +608,10 @@ mod tests {
         let (groups, overflow) = partition_keyed(&keys, &plan, addr(0xbe), 100).expect("no beneficiary");
         assert_eq!(groups, vec![vec![0, 1, 2], vec![3, 4]]);
         assert!(overflow.is_empty());
+        // Over the cap the whole component goes to the tail, no prefix kept.
         let (groups, overflow) = partition_keyed(&keys, &plan, addr(0xbe), 2).expect("no beneficiary");
-        assert_eq!(groups, vec![vec![0, 1], vec![3, 4]]);
-        assert_eq!(overflow, vec![2]);
+        assert_eq!(groups, vec![vec![3, 4]]);
+        assert_eq!(overflow, vec![0, 1, 2]);
         assert!(matches!(partition_keyed(&keys, &plan, addr(3), 100), Err(NotParallel::TouchesBeneficiary(3))));
     }
 
@@ -761,22 +766,23 @@ mod bypass_tests {
     #[test]
     fn contended_is_over_the_share_on_either_measure() {
         let p = plan(4096, 0.5);
-        // PCF/PCT contention step: one component of 70,000.
-        assert!(p.contended(70_000, 4096, 65_904));
+        // PCF/PCT contention step: one component of 70,000, all in the tail.
+        assert!(p.contended(70_000, 0, 70_000));
         // Conflict-free W2: many small components, nothing over the cap.
         assert!(!p.contended(70_000, 300, 0));
         // Exactly half is not over.
         assert!(!p.contended(100, 50, 0));
         assert!(p.contended(100, 51, 0));
-        // An overflow under half but a component over it.
-        assert!(p.contended(100, 40, 20));
+        // An overflow over half, or a kept group over it.
+        assert!(p.contended(100, 10, 51));
         assert!(!p.contended(10_000, 4096, 100));
         // A bypass of 1 never fires.
-        assert!(!plan(4096, 1.0).contended(70_000, 4096, 65_904));
+        assert!(!plan(4096, 1.0).contended(70_000, 0, 70_000));
         // The default: the contention step is over it, the mixed one (a
         // component of about half the block, overflowing the cap) is not.
         let d = plan(4096, DEFAULT_BYPASS);
-        assert!(d.contended(70_000, 4096, 65_904));
-        assert!(!d.contended(70_000, 4096, 31_400));
+        assert!(d.contended(70_000, 0, 70_000));
+        assert!(!d.contended(70_000, 500, 35_500));
+        assert!(p.contended(70_000, 500, 35_500));
     }
 }

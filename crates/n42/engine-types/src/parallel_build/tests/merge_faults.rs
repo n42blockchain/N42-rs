@@ -1606,10 +1606,10 @@ fn lost_suffixes_over_a_tenth_trip_the_guard() {
     }
 }
 
-/// A group over the cap keeps its first candidates; the rest go to the
-/// serial tail, and the block equals serial.
+/// A group over the cap goes to the serial tail whole; the block equals
+/// serial.
 #[test]
-fn a_group_over_the_cap_sends_its_suffix_to_the_serial_tail() {
+fn a_group_over_the_cap_goes_to_the_serial_tail_whole() {
     // Sender 34's chain of 12 calls in a block of 14, a cap of 8.
     let mut txs: Vec<_> = (0..12).map(|n| erc20(34, n, token_holder(20 + n), 1)).collect();
     txs.push(erc20(36, 0, token_holder(2), 1));
@@ -1621,8 +1621,8 @@ fn a_group_over_the_cap_sends_its_suffix_to_the_serial_tail() {
     // `the_contention_bypass_refuses_a_step_that_is_mostly_one_component_and_only_then`).
     plan.bypass = 1.0;
     let built = keyed(&txs, Some(&plan), contract_parent, 8, None).expect("the batches run");
-    assert_eq!(built.skipped, (8..12).collect::<Vec<_>>());
-    assert_eq!((built.stats.serial_tail_txs, built.stats.contract_txs_batched), (4, 9), "{:?}", built.stats);
+    assert_eq!(built.skipped, (0..12).collect::<Vec<_>>());
+    assert_eq!((built.stats.serial_tail_txs, built.stats.contract_txs_batched), (12, 1), "{:?}", built.stats);
     assert_keyed_serial("cap", &txs, &built, contract_parent);
 }
 
@@ -1653,7 +1653,7 @@ fn a_transfer_only_build_is_byte_identical_with_or_without_a_plan() {
 /// calls do not all go serial. Six senders, three calls each, alternately
 /// to two recipients; cap 6. The block equals serial on every path.
 #[test]
-fn a_contended_component_over_the_cap_keeps_its_prefix_parallel_and_its_overflow_in_the_serial_tail() {
+fn a_contended_component_over_the_cap_goes_to_the_serial_tail_whole_and_the_rest_stays_parallel() {
     let mut txs: Vec<Recovered<N42TxEnvelope>> = Vec::new();
     for nonce in 0..3u64 {
         for (k, &sender) in CONTRACT_SENDERS.iter().enumerate() {
@@ -1668,12 +1668,13 @@ fn a_contended_component_over_the_cap_keeps_its_prefix_parallel_and_its_overflow
         let what = format!("{path:?}");
         let built = keyed(&txs, Some(&plan), contract_parent, 8, path).unwrap_or_else(|err| panic!("{what}: refused: {err:?}"));
         assert_keyed_serial(&what, &txs, &built, contract_parent);
-        let overflow: Vec<usize> = (6..contracts).collect();
-        assert_eq!(built.serial_tail, overflow, "{what}: the cap's overflow is the serial tail");
-        assert_eq!(built.skipped, overflow, "{what}: nothing refused besides it");
-        assert_eq!(built.stats.contract_txs_batched, 6, "{what}: the capped prefix runs in the batches, not all serial");
+        let component: Vec<usize> = (0..contracts).collect();
+        assert_eq!(built.serial_tail, component, "{what}: the over-cap component is the serial tail, whole");
+        assert_eq!(built.skipped, component, "{what}: nothing refused besides it");
+        assert_eq!(built.stats.contract_txs_batched, 0, "{what}: no prefix of it runs in the batches");
+        assert_eq!(built.executed, (contracts..txs.len()).collect::<Vec<_>>(), "{what}: the conflict-free rest runs in the batches");
         assert_eq!((built.stats.conflicts, built.stats.guard_trips), (0, 0), "{what}: {:?}", built.stats);
-        assert_eq!(built.stats.serial_tail_txs, contracts - 6, "{what}");
+        assert_eq!(built.stats.serial_tail_txs, contracts, "{what}");
     }
 }
 
@@ -1712,11 +1713,11 @@ fn the_contention_bypass_refuses_a_step_that_is_mostly_one_component_and_only_th
     let serial = plain(&over, contract_parent);
     assert_eq!(serial.result.receipts.len(), over.len(), "the bypassed block executes serially, whole");
     assert!(serial.result.receipts.iter().all(|r| r.success), "every call and transfer succeeds serially");
-    // The same block with the cap at 6: overflow 12 and component 18 of 22.
+    // The same block with the cap at 6: the whole component of 18 of 22 overflows.
     plan.cap = 6;
     assert!(matches!(
         keyed(&over, Some(&plan), contract_parent, 8, None),
-        Err(Refused::NotParallel(crate::parallel_common::NotParallel::Contended { overflow: 12, largest: 18, .. }))
+        Err(Refused::NotParallel(crate::parallel_common::NotParallel::Contended { overflow: 18, largest: 18, .. }))
     ));
     // A bypass of 1 never bypasses: the contract path runs, equal to serial.
     plan.cap = crate::parallel_contracts::DEFAULT_COMPONENT_CAP;

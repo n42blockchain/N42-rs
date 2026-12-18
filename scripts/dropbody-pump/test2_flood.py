@@ -181,6 +181,7 @@ def window(name, secs, during=None):
     guard_last = {}
     commits_by = {}
     dups = {}
+    honest = {}
     for i in range(N):
         if MODE == "member" and i == 3:
             continue
@@ -190,6 +191,9 @@ def window(name, secs, during=None):
             if "vote handed to the engine" in l:
                 key = tuple(re.findall(r"\b(kind|view|voter|block_hash)=(\S+)", l))
                 seen_votes[key] = seen_votes.get(key, 0) + 1
+                f = dict(key)
+                if not (MODE == "member" and f.get("voter") == "3") and "view" in f:
+                    honest.setdefault(i, set()).add((f.get("kind"), int(f["view"]), f.get("voter")))
             if l.startswith("COMMIT view=") or " COMMIT view=" in l:
                 commits_by[i] += 1
             if "Send Queue full" in l:
@@ -224,6 +228,16 @@ def window(name, secs, during=None):
                 fprop.append(int(m.group(1)))
         dups[i] = sum(c - 1 for c in seen_votes.values() if c > 1)
     mx = lambda xs: max(xs) if xs else None  # noqa: E731
+    # Honest votes (every voter but the flooder's index) that reached some member's engine but not
+    # this one's, over the views every member's log covers (edges of the window excluded).
+    missing = {}
+    if honest:
+        lo = max(min(v for _, v, _ in hs) for hs in honest.values()) + 1
+        hi = min(max(v for _, v, _ in hs) for hs in honest.values()) - 1
+        union = set().union(*honest.values())
+        inside = {x for x in union if lo <= x[1] <= hi}
+        missing = {i: len(inside - hs) for i, hs in sorted(honest.items())}
+        log(f"HONEST {name}: views {lo}..{hi}: honest vote copies at some engine {len(inside)}; missing per member {missing}")
     log(f"DELIVERY {name}: commits per member {commits_by}; vote deliveries to the engine more than once "
         f"(dup) per member {dups}; follower proposal arrival p50 {pct(fprop, 0.5)} p99 {pct(fprop, 0.99)} ms "
         f"(n={len(fprop)})")

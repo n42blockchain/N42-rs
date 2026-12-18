@@ -43,7 +43,7 @@
 //! delivery weight on the consensus topics is refused at start
 //! ([`check_guard_scoring`]). Nothing is zeroed for the operator.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -70,6 +70,8 @@ pub const METRIC_CERT_CACHE_HIT_TOTAL: &str = "n42_gossip_vbf_cert_cache_hit_tot
 /// Counter: over-budget copies delivered at once, unverified, not
 /// forwarded (cannot be decided).
 pub const METRIC_OVER_BUDGET_UNVERIFIED_TOTAL: &str = "n42_gossip_vbf_over_budget_unverified_total";
+/// Counter: far-ahead keys freed for another signer's (review M1).
+pub const METRIC_FAR_EVICTED_TOTAL: &str = "n42_gossip_vbf_far_evicted_total";
 /// Counter: checks that panicked (judged undecided, review L1).
 pub const METRIC_CHECK_PANICKED_TOTAL: &str = "n42_gossip_vbf_check_panicked_total";
 /// Counter: copies whose signature failed although they came directly from
@@ -97,16 +99,22 @@ pub const BEHIND_WINDOW: u64 = 64;
 /// share [`FAR_AHEAD_CAP`] (amendment 2 A: far-ahead state is bounded).
 pub const AHEAD_WINDOW: u64 = 256;
 
-/// Keys held for views beyond [`AHEAD_WINDOW`].
+/// Keys held for views beyond [`AHEAD_WINDOW`]. When full, a new far-ahead
+/// key frees the lowest-view far-ahead key of the signer holding the most
+/// (review M1): a Byzantine signer can hold the slots only while no one
+/// else needs them, and a signer's newest views are the ones kept.
 pub const FAR_AHEAD_CAP: usize = 4096;
 
 /// Keys held in all.
 pub const KEY_CAP: usize = 1 << 16;
 
-/// (root, certificate rank) pairs remembered per key for the local
+/// (root, carried certificate) pairs remembered per key for the local
 /// delivery dedup; past it every further copy is delivered (section 4: the
-/// only bound on local delivery is the per-peer budget).
-const DELIVERED_PER_KEY: usize = 64;
+/// only bound on local delivery is the per-peer budget). Eight covers an
+/// equivocation's two roots with the certificates an honest key carries;
+/// at 64 bytes a pair, a key's memory is at most 512 bytes, about 47 MB
+/// over [`KEY_CAP`] keys with the rest of the entry (review M3).
+const DELIVERED_PER_KEY: usize = 8;
 
 /// Certificate verdicts cached.
 const CERT_CACHE_CAP: usize = 4096;
@@ -114,7 +122,7 @@ const CERT_CACHE_CAP: usize = 4096;
 /// The message kinds that have a budget key. A progress vote (a `Vote`
 /// whose signature is over the late-import message) is a kind of its own:
 /// it is not a second root of the signer's vote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GuardKind {
     /// A proposal (signer: the proposer).
     Proposal,
@@ -181,6 +189,10 @@ pub struct Checked {
     /// 1 + the view of the highest carried certificate, 0 with none: the
     /// "strictly higher by view" order of sections 3 and 4.
     pub cert_rank: u64,
+    /// The identity of the carried certificate(s), zero with none: the
+    /// section-4 delivery dedup is per certificate, not per rank (two
+    /// certificates of one view are two deliveries; review L3).
+    pub cert_id: B256,
     /// Why a check failed, for the log.
     pub why: &'static str,
     /// The check could not be decided: the guard does not know the set of
@@ -199,6 +211,7 @@ impl Checked {
             signature_ok: false,
             certs_ok: false,
             cert_rank: 0,
+            cert_id: B256::ZERO,
             why,
             undecided: true,
         }
@@ -346,6 +359,7 @@ impl GuardVerifier {
                 signature_ok: false,
                 certs_ok: false,
                 cert_rank: 0,
+                cert_id: B256::ZERO,
                 why: "the validator set of the view is not known",
                 undecided: true,
             };
@@ -441,8 +455,56 @@ impl GuardVerifier {
             _ => "",
         };
         metrics::counter!(METRIC_CHECKED_TOTAL).increment(1);
-        Checked { key, root, signature_ok, certs_ok, cert_rank, why, undecided: false }
+        let cert_id = carried_cert_id(message);
+        Checked { key, root, signature_ok, certs_ok, cert_rank, cert_id, why, undecided: false }
     }
+}
+
+fn qc_id(out: &mut Vec<u8>, qc: &H2QuorumCertificate) {
+    out.push(b'Q');
+    out.extend_from_slice(&qc.view.to_le_bytes());
+    out.extend_from_slice(qc.block_hash.as_slice());
+    out.extend_from_slice(&(qc.aggregate_signature.len() as u32).to_le_bytes());
+    out.extend_from_slice(&qc.aggregate_signature);
+    out.extend_from_slice(&(qc.signers_bitmap.len() as u32).to_le_bytes());
+    out.extend_from_slice(&qc.signers_bitmap);
+}
+
+fn tc_id(out: &mut Vec<u8>, tc: Option<&H2TimeoutCertificate>) {
+    let Some(tc) = tc else {
+        out.push(b'-');
+        return;
+    };
+    out.push(b'T');
+    out.extend_from_slice(&tc.view.to_le_bytes());
+    out.extend_from_slice(&(tc.aggregate_signature.len() as u32).to_le_bytes());
+    out.extend_from_slice(&tc.aggregate_signature);
+    out.extend_from_slice(&(tc.signers_bitmap.len() as u32).to_le_bytes());
+    out.extend_from_slice(&tc.signers_bitmap);
+    qc_id(out, &tc.high_qc);
+}
+
+/// The identity of what `message` carries besides its own signature (zero
+/// for a certificate-only message, whose root names it).
+fn carried_cert_id(message: &H2Message) -> B256 {
+    let mut out = Vec::new();
+    match message {
+        H2Message::Proposal(m) => {
+            qc_id(&mut out, &m.justify_qc);
+            if let Some(qc) = &m.prepare_qc {
+                qc_id(&mut out, qc);
+            }
+        }
+        H2Message::Vote(m) => tc_id(&mut out, m.high_tc.as_ref()),
+        H2Message::CommitVote(m) => tc_id(&mut out, m.high_tc.as_ref()),
+        H2Message::Timeout(m) => {
+            qc_id(&mut out, &m.high_qc);
+            tc_id(&mut out, m.high_tc.as_ref());
+        }
+        H2Message::NewView(m) => tc_id(&mut out, Some(&m.timeout_certificate)),
+        H2Message::PrepareQc(_) | H2Message::Decide(_) => return B256::ZERO,
+    }
+    keccak256(&out)
 }
 
 /// A certificate-only message's root: its kind, view, block hash and the
@@ -534,7 +596,8 @@ struct RootSlot {
 #[derive(Debug, Default)]
 struct KeyEntry {
     slots: Vec<RootSlot>,
-    delivered: HashSet<(B256, u64)>,
+    /// (root, certificate id) pairs handed to the engine.
+    delivered: Vec<(B256, B256)>,
 }
 
 /// The counters of sections 2-4, readable from outside the swarm task.
@@ -570,6 +633,8 @@ pub struct VbfStats {
     /// Over-budget copies: cannot be decided, delivered at once unverified,
     /// not forwarded, never checked (coordinator ruling, review B1).
     pub over_budget_unverified: AtomicU64,
+    /// Far-ahead keys freed to make room for another (review M1).
+    pub far_evicted: AtomicU64,
     /// Of `unverified`: copies that came directly from the peer mapped to
     /// their signer. Non-zero means the guard and the engine may disagree
     /// on validity (review, decision 1).
@@ -615,6 +680,8 @@ impl VbfStats {
 #[derive(Debug, Default)]
 pub struct ForwardState {
     keys: HashMap<GuardKey, KeyEntry>,
+    /// The far-ahead keys held, per signer, by view.
+    far_keys: HashMap<u32, BTreeSet<(u64, GuardKind)>>,
     far_ahead: usize,
     floor: u64,
     stats: Arc<VbfStats>,
@@ -651,7 +718,28 @@ impl ForwardState {
         if floor > self.floor {
             self.floor = floor;
             self.keys.retain(|key, _| key.view >= floor);
-            self.far_ahead = self.keys.keys().filter(|key| Self::far(key.view, commit_view)).count();
+            self.far_keys.clear();
+            for key in self.keys.keys().filter(|key| Self::far(key.view, commit_view)) {
+                self.far_keys.entry(key.signer).or_default().insert((key.view, key.kind));
+            }
+            self.far_ahead = self.far_keys.values().map(BTreeSet::len).sum();
+        }
+    }
+
+    /// Frees the lowest-view far-ahead key of the signer holding the most.
+    fn evict_far(&mut self) {
+        let Some((&signer, _)) = self.far_keys.iter().max_by_key(|(signer, set)| (set.len(), **signer)) else {
+            return;
+        };
+        let Some(set) = self.far_keys.get_mut(&signer) else { return };
+        if let Some((view, kind)) = set.pop_first() {
+            self.keys.remove(&GuardKey { kind, view, signer });
+            self.far_ahead = self.far_ahead.saturating_sub(1);
+            self.stats.far_evicted.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!(METRIC_FAR_EVICTED_TOTAL).increment(1);
+        }
+        if set.is_empty() {
+            self.far_keys.remove(&signer);
         }
     }
 
@@ -692,24 +780,28 @@ impl ForwardState {
         }
         let far = Self::far(key.view, commit_view);
         if !self.keys.contains_key(&key) {
-            if self.keys.len() >= KEY_CAP || (far && self.far_ahead >= FAR_AHEAD_CAP) {
+            if far && self.far_ahead >= FAR_AHEAD_CAP {
+                self.evict_far();
+            }
+            if self.keys.len() >= KEY_CAP {
                 return no(Reason::StateFull, true);
             }
             if far {
                 self.far_ahead += 1;
+                self.far_keys.entry(key.signer).or_default().insert((key.view, key.kind));
             }
         }
         let entry = self.keys.entry(key).or_default();
         // Section 4: delivered once per (key, root, certificate); never
         // refused by the forward counters below.
-        let pair = (checked.root, checked.cert_rank);
+        let pair = (checked.root, checked.cert_id);
         // Past the per-key memory every copy is delivered: the dedup is a
         // saving, never a refusal.
         let deliver = if entry.delivered.contains(&pair) {
             false
         } else {
             if entry.delivered.len() < DELIVERED_PER_KEY {
-                entry.delivered.insert(pair);
+                entry.delivered.push(pair);
             }
             true
         };

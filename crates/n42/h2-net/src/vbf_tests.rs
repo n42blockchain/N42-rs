@@ -288,10 +288,13 @@ fn far_ahead_state_is_bounded_and_freed_with_the_window() {
         c.key.view = commit + AHEAD_WINDOW + 1 + i;
         assert!(state.decide(&c, false, commit).forward);
     }
+    assert_eq!(state.len(), FAR_AHEAD_CAP);
+    // Full: the next far key takes the signer's own lowest view's place.
     let mut over = checked.clone();
     over.key.view = commit + AHEAD_WINDOW + 1 + FAR_AHEAD_CAP as u64;
-    let d = state.decide(&over, false, commit);
-    assert_eq!(d, Decision { reason: Reason::StateFull, forward: false, deliver: true }, "still delivered");
+    assert_eq!(state.decide(&over, false, commit).reason, Reason::FirstRoot);
+    assert_eq!(state.len(), FAR_AHEAD_CAP, "still bounded");
+    assert_eq!(state.stats().far_evicted.load(Ordering::Relaxed), 1);
     // A near view is unaffected.
     let mut near = checked.clone();
     near.key.view = commit + 1;
@@ -306,6 +309,41 @@ fn far_ahead_state_is_bounded_and_freed_with_the_window() {
     let mut old = checked;
     old.key.view = later - BEHIND_WINDOW - 1;
     assert_eq!(state.decide(&old, false, later), Decision { reason: Reason::Behind, forward: false, deliver: true });
+}
+
+/// Review M1: a Byzantine signer holding every far-ahead slot (views far
+/// past the commit) cannot keep another signer's far-ahead key out: each
+/// new key frees the hog's lowest view, and the hog never holds more than
+/// it did.
+#[test]
+fn a_signer_holding_every_far_ahead_slot_cannot_keep_another_out() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let v = f.verifier();
+    let commit = 100;
+    let far = commit + AHEAD_WINDOW + 1;
+    let hog = v.check(&f.timeout(10, 1, f.qc(9, h(9)), None), B256::ZERO);
+    let mut state = ForwardState::new();
+    for i in 0..FAR_AHEAD_CAP as u64 {
+        let mut c = hog.clone();
+        c.key.view = far + 1_000_000 + i;
+        assert!(state.decide(&c, false, commit).forward);
+    }
+    // A commit stall: genuine timeouts of signers 0, 2 and 3 for the views
+    // just past the window, each forwarded.
+    for signer in [0u32, 2, 3] {
+        let genuine = v.check(&f.timeout(10, signer, f.qc(9, h(9)), None), B256::ZERO);
+        for view in far..far + 100 {
+            let mut c = genuine.clone();
+            c.key.view = view;
+            assert_eq!(state.decide(&c, false, commit).reason, Reason::FirstRoot, "signer {signer} view {view}");
+        }
+    }
+    assert_eq!(state.len(), FAR_AHEAD_CAP, "bounded");
+    assert_eq!(state.far_keys.get(&1).map(BTreeSet::len), Some(FAR_AHEAD_CAP - 300), "the hog gave up 300");
+    // The hog's lowest views went first: its highest is still held.
+    let mut top = hog;
+    top.key.view = far + 1_000_000 + FAR_AHEAD_CAP as u64 - 1;
+    assert_eq!(state.decide(&top, false, commit).reason, Reason::NotHigher, "still held");
 }
 
 // ---- Section 3: two roots, re-forwards; amendment 2 B ----
@@ -428,6 +466,34 @@ fn local_delivery_is_once_per_key_root_and_certificate_and_never_refused_by_the_
     let third_b = state.decide(&v.check(&f.vote(60, h(3), 1, None), B256::ZERO), true, 0);
     assert!(third_a.deliver && third_b.deliver);
     assert_eq!(third_b.reason, Reason::ThirdRoot);
+}
+
+/// Review L3: two different certificates of the same view are two
+/// deliveries (section 4 a: once per carried certificate), and past the
+/// per-key memory (review M3) a copy is still delivered, never refused.
+#[test]
+fn delivery_is_once_per_carried_certificate_not_per_rank_and_never_refused_past_the_memory() {
+    let f = Fleet::new(ConsensusSigningProfile::Gov5Legacy);
+    let v = f.verifier();
+    let mut state = ForwardState::new();
+    let qc_a = f.qc(8, h(8));
+    let qc_b = f.qc(8, h(9));
+    let a = v.check(&f.timeout(10, 1, qc_a, None), B256::ZERO);
+    let b = v.check(&f.timeout(10, 1, qc_b, None), B256::ZERO);
+    assert_eq!(a.cert_rank, b.cert_rank, "same rank");
+    assert_ne!(a.cert_id, b.cert_id, "different certificates");
+    assert!(state.decide(&a, false, 0).deliver);
+    assert!(state.decide(&b, false, 0).deliver, "a second certificate of the same view is delivered");
+    assert!(!state.decide(&b, false, 0).deliver, "the same one again is not");
+    // Past the memory: delivered every time.
+    let mut c = a;
+    for i in 0..(DELIVERED_PER_KEY as u8 + 4) {
+        c.cert_id = h(100 + i);
+        assert!(state.decide(&c, false, 0).deliver);
+    }
+    let mut again = c.clone();
+    again.cert_id = h(100 + DELIVERED_PER_KEY as u8 + 3);
+    assert!(state.decide(&again, false, 0).deliver, "not remembered: delivered again, never refused");
 }
 
 // ---- Amendments 2 C and 3: scoring refuses to start ----

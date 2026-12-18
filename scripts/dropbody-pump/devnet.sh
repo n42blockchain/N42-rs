@@ -22,6 +22,10 @@
 #             member i refuses j, logs the stale-member ERROR; the others commit)
 #   DB_VBF=1  flood fix phase 2: members run --p2p.gossip-vbf (verify before forward) and name each
 #             --peer with its member index (`<j>=<addr>`, the own-signed lane and the amendment-2 B map)
+#   DB_N=7    seven members (default 4): validators 4-6 are added to the test genesis with keys of the
+#             same public test derivation; not with DB_RELAY (the relay and follower use indices 4 and 5)
+#   DB_BLOCK_MS / DB_TIMEOUT_MS  blockIntervalMs / baseTimeoutMs of the test genesis (default 8000 / 12000)
+#   DB_METRICS=1  every validator serves Prometheus metrics at 127.0.0.1:36700+i (+ DB_PORT_OFFSET)
 #   DB_GOSSIP_ARGS  extra flags for every member, e.g. "--p2p.gossip-msg-budget 512:256
 #             --p2p.gossip-own-budget 50:50 --p2p.gossip-backpressure 67108864:134217728"
 #             (GOSSIP-BP-RS-PORT bucket sizes; word-split on purpose)
@@ -35,7 +39,8 @@ R=${DB_ROOT:?DB_ROOT}; B=${DB_BIN:?DB_BIN}; CPUS=${DB_CPUS:-0-98,100-226,228-255
 BASE_GENESIS=$REPO/crates/n42/qmdb-reth/testdata/profile1/gov5/V1/genesis_8s.json
 VARIANT=${DB_VARIANT:-p1}; VENV=()
 [ $VARIANT = offloop ] && { BASE_GENESIS=$REPO/crates/chainspec/res/genesis/n42_devnet.json; VENV=(N42_GOSSIP_OFF_LOOP=1); }
-N=4; G=$R/genesis.json; NF=$REPO/scripts/netfault/netfault.py
+N=${DB_N:-4}; G=$R/genesis.json
+[ $N -gt 4 ] && [ "${DB_RELAY:-0}" = 1 ] && { echo "DB_RELAY needs DB_N=4 (the relay and follower are indices 4 and 5)" >&2; exit 1; }; NF=$REPO/scripts/netfault/netfault.py
 # DB_PORT_OFFSET (default 0) moves every port, for a box where 361xx-366xx are taken.
 O=${DB_PORT_OFFSET:-0}
 p2p() { echo $((36100 + O + $1)); }; http() { echo $((36200 + O + $1)); }; auth() { echo $((36300 + O + $1)); }; elp() { echo $((36400 + O + $1)); }
@@ -60,15 +65,24 @@ init_observer() {  # $1 = dir name (r4 / f5): EL datadir, a BLS key outside the 
 cmd_init() {
   [ -e $R/m0 ] && { echo "$R/m0 exists; use a fresh DB_ROOT" >&2; exit 1; }
   mkdir -p $R; (cd $B && sha256sum n42 h2_validator h2_keygen) > $R/bin.sha256
-  python3 -I - "$BASE_GENESIS" "$G" <<'PY' || exit 1
-import json, sys, time
+  local extra=""
+  for i in $(seq 4 $((N - 1))); do extra="$extra $($B/h2_keygen --bls-public-key "$(secret_of $i)" 2>/dev/null)"; done
+  python3 -I - "$BASE_GENESIS" "$G" "${DB_BLOCK_MS:-8000}" "${DB_TIMEOUT_MS:-12000}" $extra <<'PY' || exit 1
+import hashlib, json, sys, time
 g = json.load(open(sys.argv[1]))
+block_ms, timeout_ms, extra = int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:]
 h = g["config"]["hotstuff"]
 if "baseTimeoutMs" in h:
-    h["baseTimeoutMs"] = 12000
+    h["baseTimeoutMs"] = timeout_ms
+    h["blockIntervalMs"] = block_ms
+    h["maxTimeoutMs"] = max(h.get("maxTimeoutMs", 0), 4 * timeout_ms)
 else:  # the native devnet's field names
-    h["baseTimeout"] = 12000
-    h["period"] = 8
+    h["baseTimeout"] = timeout_ms
+    h["period"] = block_ms // 1000
+# Validators 4.. (DB_N): the public test derivation, addresses derived from the key.
+for key in extra:
+    key = key if key.startswith("0x") else "0x" + key
+    h["validators"].append({"address": "0x" + hashlib.sha256(bytes.fromhex(key[2:])).hexdigest()[:40], "blsKey": key})
 g["timestamp"] = hex(int(time.time()) // 8 * 8)
 json.dump(g, open(sys.argv[2], "w"), indent=2)
 PY
@@ -92,11 +106,11 @@ PY
     fi
   done
   if [ "${DB_RELAY:-0}" = 1 ]; then init_observer r4; init_observer f5; fi
-  python3 -I - $R $O <<'PY'
+  python3 -I - $R $O $N <<'PY'
 import json, sys
-r, o = sys.argv[1], int(sys.argv[2])
+r, o, n = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 members = [{"id": i, "client": "rs", "host": "127.0.0.1", "p2p_port": 36100 + o + i,
-            "peer_id": open(f"{r}/m{i}/peer-id").read().strip()} for i in range(4)]
+            "peer_id": open(f"{r}/m{i}/peer-id").read().strip()} for i in range(n)]
 json.dump({"port_base": 36600 + o, "port_stride": 10, "listen_host": "127.0.0.1", "log_dir": f"{r}/netfault",
            "counter_interval_s": 5, "members": members}, open(f"{r}/netfault.json", "w"), indent=1)
 PY
@@ -151,6 +165,7 @@ start_v() {
   [ "${DB_ALLOWLIST:-1}" = 1 ] && peers+=(--p2p.allowlist)
   [ "${DB_ALLOWLIST:-1}" = 1 ] && [ -s $R/r4/peer-id ] && peers+=(--allow-peer $(cat $R/r4/peer-id))
   local fl=(); [ -s $m/consensus/vote-log.bin ] || fl=(--consensus.vote-floor 0)
+  [ "${DB_METRICS:-0}" = 1 ] && fl+=(--metrics 127.0.0.1:$((36700 + O + i)))
   env -i PATH=/usr/bin:/bin HOME=$HOME RUST_LOG=info,n42=debug N42_H2_IDENTIFY_PRIVATE=1 "${VENV[@]}" setsid taskset -c $CPUS \
     $B/h2_validator --datadir $m/consensus --chain $G --index $i --bls-key-file $m/bls.key --node-key $m/node.key \
     --el http://127.0.0.1:$(auth $i) --el-rpc http://127.0.0.1:$(http $i) --jwt $R/jwt.hex \
@@ -201,7 +216,7 @@ case ${1:-} in
     for d in r4 f5; do [ -e $R/$d/el.pid ] && stop_pidfile $R/$d/el.pid; done
     for i in $(seq 0 $((N - 1))); do stop_pidfile $R/m$i/el.pid; done
     stop_pidfile $R/proxy.pid; log "down" ;;
-  heights) echo "$(height 0) $(height 1) $(height 2) $(height 3)$([ -s $R/r4/peer-id ] && echo " relay=$(height 4) follower=$(height 5)")" ;;
+  heights) echo "$(for i in $(seq 0 $((N - 1))); do printf '%s ' "$(height $i)"; done)$([ -s $R/r4/peer-id ] && echo "relay=$(height 4) follower=$(height 5)")" ;;
   status)
     for i in $(seq 0 $((N - 1))); do m=$R/m$i
       echo "m$i el=$(alive $(cat $m/el.pid 2>/dev/null) && echo up || echo down) v=$(alive $(cat $m/v.pid 2>/dev/null) && echo up || echo down) height=$(height $i) commits=$(sed 's/\x1b\[[0-9;]*m//g' $m/v.log 2>/dev/null | /usr/bin/grep -ac '^COMMIT') timeouts=$(sed 's/\x1b\[[0-9;]*m//g' $m/v.log 2>/dev/null | /usr/bin/grep -ac 'view timed out')"

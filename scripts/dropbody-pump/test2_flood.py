@@ -9,6 +9,13 @@ MEMBER connection at members 0-2, as a gov5 / n42-26 member relaying what it can
 DB_FLOOD_TARGET=relay: the flooder dials only the operator relay r4 (devnet.sh DB_RELAY=1), where
 outsiders attach under flood fix phase 1; the validators' commits are measured as before.
 DB_FLOOD_WINDOWS=flood: the flood window only (rate sweeps); default baseline,flood,after.
+DB_N=7: a seven-member devnet (devnet.sh DB_N). DB_FLOOD_ARGS: extra pump_flood flags, e.g.
+"--valid-every 10" (member mode adds m3's --bls-key and --signer 3 when --valid-every is given).
+DB_METRICS=1 (devnet.sh DB_METRICS): per window, the guard's counters (deltas), the engine checks
+attributed to the flooder (per second), the service-task latency of consensus messages and the
+guard's relay wait (quantiles since start and the max), scraped from every member's /metrics.
+Also per window: engine deliveries of one vote more than once per member ("dup"), commits per
+member, and the follower proposal arrival p50/p99 (own-message delivery of the leaders).
 
 Flood-guard metrics per window (all members): "Send Queue full" lines split into own publishes
 (rpc=Publish) and forwards (rpc=Forward); flood messages accepted (= forwarded) by a member (votes and
@@ -31,6 +38,9 @@ SECS = int(sys.argv[4]) if len(sys.argv) > 4 else 60
 KINDS = sys.argv[5] if len(sys.argv) > 5 else "timeout,vote"
 MODE = os.environ.get("DB_FLOOD_MODE", "nonmember")
 O = int(os.environ.get("DB_PORT_OFFSET", "0"))
+N = int(os.environ.get("DB_N", "4"))
+METRICS = os.environ.get("DB_METRICS", "0") == "1"
+FLOOD_ARGS = os.environ.get("DB_FLOOD_ARGS", "").split()
 WINDOWS = os.environ.get("DB_FLOOD_WINDOWS", "baseline,flood,after").split(",")
 DEVNET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "devnet.sh")
 TS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z")
@@ -55,7 +65,7 @@ def rpc(i, method, params):
 
 def heights():
     out = []
-    for i in range(4):
+    for i in range(N):
         try:
             out.append(int(rpc(i, "eth_blockNumber", []), 16))
         except Exception:  # noqa: BLE001
@@ -100,11 +110,41 @@ def unix_ms_of(line):
         tzinfo=datetime.timezone.utc).timestamp() * 1000)
 
 
-MEMBERS_OF_WINDOW = range(3) if MODE == "member" else range(4)
+MEMBERS_OF_WINDOW = [i for i in range(N) if not (MODE == "member" and i == 3)]
+
+
+def scrape(i):
+    """Member i's Prometheus metrics: {name{labels}: value}."""
+    out = {}
+    try:
+        text = urllib.request.urlopen(f"http://127.0.0.1:{36700 + O + i}/metrics", timeout=3).read().decode()
+    except Exception:  # noqa: BLE001
+        return out
+    for l in text.splitlines():
+        if not l or l.startswith("#"):
+            continue
+        k, _, v = l.rpartition(" ")
+        try:
+            out[k] = float(v)
+        except ValueError:
+            pass
+    return out
+
+
+def msum(m, name):
+    return sum(v for k, v in m.items() if k == name or k.startswith(name + "{"))
+
+
+def pct(xs, q):
+    if not xs:
+        return None
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(q * len(xs)))]
 
 
 def window(name, secs, during=None):
-    pos = [size(i) for i in range(4)]
+    pos = [size(i) for i in range(N)]
+    m0 = {i: scrape(i) for i in MEMBERS_OF_WINDOW} if METRICS else {}
     h0 = heights()
     t0 = time.time()
     last_h, last_change, longest = min(h for h in h0 if h is not None), t0, 0.0
@@ -121,9 +161,10 @@ def window(name, secs, during=None):
         samples.append((round(now - t0, 2), hs))
     longest = max(longest, time.time() - last_change)
     h1 = heights()
-    end_sizes = [size(i) for i in range(4)]
+    end_sizes = [size(i) for i in range(N)]
     minutes = (time.time() - t0) / 60
-    growth = [round((end_sizes[i] - pos[i]) / 1e6 / minutes, 3) for i in range(4)]
+    growth = [round((end_sizes[i] - pos[i]) / 1e6 / minutes, 3) for i in range(N)]
+    m1 = {i: scrape(i) for i in MEMBERS_OF_WINDOW} if METRICS else {}
     if proc is not None:
         try:
             proc.wait(timeout=30)
@@ -138,10 +179,19 @@ def window(name, secs, during=None):
     q_publish = q_forward = flood_accept = slow_member = 0
     cut = {}
     guard_last = {}
-    for i in range(4):
+    commits_by = {}
+    dups = {}
+    for i in range(N):
         if MODE == "member" and i == 3:
             continue
+        seen_votes = {}
+        commits_by[i] = 0
         for l in lines(i, pos[i]):
+            if "vote handed to the engine" in l:
+                key = tuple(re.findall(r"\b(kind|view|voter|block_hash)=(\S+)", l))
+                seen_votes[key] = seen_votes.get(key, 0) + 1
+            if l.startswith("COMMIT view=") or " COMMIT view=" in l:
+                commits_by[i] += 1
             if "Send Queue full" in l:
                 if "rpc=Publish" in l:
                     q_publish += 1
@@ -172,7 +222,28 @@ def window(name, secs, during=None):
             m = re.search(r"follower proposal=@(\d+)ms", l)
             if m:
                 fprop.append(int(m.group(1)))
+        dups[i] = sum(c - 1 for c in seen_votes.values() if c > 1)
     mx = lambda xs: max(xs) if xs else None  # noqa: E731
+    log(f"DELIVERY {name}: commits per member {commits_by}; vote deliveries to the engine more than once "
+        f"(dup) per member {dups}; follower proposal arrival p50 {pct(fprop, 0.5)} p99 {pct(fprop, 0.99)} ms "
+        f"(n={len(fprop)})")
+    if METRICS:
+        secs_run = time.time() - t0
+        fl = flooder or ""
+        for i in MEMBERS_OF_WINDOW:
+            a, b = m0.get(i, {}), m1.get(i, {})
+            d = lambda n: round(msum(b, n) - msum(a, n))  # noqa: E731
+            fkey = f'n42_gossip_vbf_engine_checks_total{{peer="{fl}"}}'
+            per_s = round((b.get(fkey, 0) - a.get(fkey, 0)) / secs_run, 2) if fl else None
+            q = lambda n, qq: b.get(f'{n}{{quantile="{qq}"}}')  # noqa: E731
+            svc = "n42_h2_service_consensus_event_seconds"
+            rw = "n42_gossip_vbf_relay_wait_seconds"
+            log(f"  m{i} metrics {name}: checked {d('n42_gossip_vbf_checked_total')} "
+                f"forwarded {d('n42_gossip_vbf_forwarded_total')} not_forwarded {d('n42_gossip_vbf_not_forwarded_total')} "
+                f"delivered {d('n42_gossip_vbf_delivered_total')} engine_checks {d('n42_gossip_vbf_engine_checks_total')} "
+                f"flooder engine checks/s {per_s}; service-task consensus event p99 {q(svc, '0.99')} "
+                f"max {b.get('n42_h2_service_consensus_event_max_seconds')} s; relay wait p99 {q(rw, '0.99')} "
+                f"max {q(rw, '1')} s; over budget {d('n42_gossip_over_budget_total')}")
     log(f"WINDOW {name} {secs}s: views committed (m0 COMMIT lines) {commits}; heights {h0} -> {h1}; "
         f"timeout lines (all members) {timeouts}; longest stall of the lowest layer {longest:.2f}s; "
         f"max gossip_poll_us {mx(poll)} (per-commit, n={len(poll)}); max verify_us {mx(verify)}; "
@@ -203,11 +274,11 @@ while not (all(h is not None and h >= 6 for h in hs) and max(hs) - min(hs) <= 1)
     time.sleep(1)
     hs = heights()
 log(f"warm: {hs}")
-MEMBERS = range(4)
+MEMBERS = range(N)
 if MODE == "member":
     subprocess.run(["bash", DEVNET, "stop", "3"], check=True,
                    env={**os.environ, "DB_ROOT": R, "DB_BIN": os.environ.get("DB_BIN", "")})
-    MEMBERS = range(3)
+    MEMBERS = [i for i in range(N) if i != 3]
     log("member mode: m3 stopped; the flooder uses m3's node key")
 genesis = rpc(0, "eth_getBlockByNumber", ["0x0", False])["hash"]
 chain_id = str(json.load(open(os.path.join(R, "genesis.json")))["config"]["chainId"])
@@ -223,11 +294,14 @@ if os.environ.get("DB_FLOOD_TARGET") == "relay":
 
 
 def start_flood():
-    cmd = ["taskset", "-c", CPUS, FLOOD, "--chain-id", chain_id, "--genesis", genesis, "--validators", "4",
+    cmd = ["taskset", "-c", CPUS, FLOOD, "--chain-id", chain_id, "--genesis", genesis, "--validators", str(N),
            *peers, "--rpc", f"127.0.0.1:{36200 + O}", "--rate", str(RATE), "--duration", str(SECS),
            "--warmup", "0", "--kinds", KINDS]
     if MODE == "member":
         cmd += ["--node-key", os.path.join(R, "m3", "node.key")]
+        if "--valid-every" in FLOOD_ARGS:
+            cmd += ["--bls-key", os.path.join(R, "m3", "bls.key"), "--signer", "3"]
+    cmd += FLOOD_ARGS
     log(f"flood: {' '.join(cmd)}")
     f = open(os.path.join(R, "flood.out"), "a")
     return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)

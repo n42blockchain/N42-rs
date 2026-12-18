@@ -385,9 +385,11 @@ pub enum TransportEvent {
         from: Option<PeerId>,
         /// The decoded envelope.
         envelope: Box<H2V4Envelope>,
-        /// The verify-before-forward guard verified its signature (or, for
-        /// a certificate-only message, its bound certificate); false with
-        /// the guard off.
+        /// The verify-before-forward guard verified its signature in the
+        /// engine's signing domain (for a certificate-only message, its
+        /// bound certificate); false for a progress vote, an undecided or
+        /// over-budget copy, and with the guard off. The engine records a
+        /// flagged vote as verified section-7 evidence, outside the budget.
         signature_verified: bool,
     },
     /// A payload that did not decode as an envelope for this chain. Worth
@@ -1834,7 +1836,7 @@ impl TransportCore {
             && self.guard.is_some()
             && matches!(event, Some(TransportEvent::Native { .. } | TransportEvent::Envelope { .. }))
         {
-            let Some(guard) = self.guard.as_mut() else { return None };
+            let guard = self.guard.as_mut()?;
             // Over budget: cannot be decided (coordinator ruling, review
             // B1). Delivered at once, unverified, never forwarded and never
             // queued, so a flooding relay's copies cannot hold anyone's
@@ -1908,12 +1910,13 @@ impl TransportCore {
             }
             return None;
         }
+        // Verified in the engine's own domain: a progress vote verifies over
+        // another message than the vote it travels as, so it is not flagged.
+        let signature_verified = checked.signature_ok && checked.key.kind != crate::vbf::GuardKind::ProgressVote;
         Some(match job.event {
-            TransportEvent::Native { from, message, .. } => {
-                TransportEvent::Native { from, message, signature_verified: checked.signature_ok }
-            }
+            TransportEvent::Native { from, message, .. } => TransportEvent::Native { from, message, signature_verified },
             TransportEvent::Envelope { from, envelope, .. } => {
-                TransportEvent::Envelope { from, envelope, signature_verified: checked.signature_ok }
+                TransportEvent::Envelope { from, envelope, signature_verified }
             }
             other => other,
         })

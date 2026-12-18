@@ -50,6 +50,12 @@ pump_flood -- TEST ONLY consensus-message flood for a devnet
   --sigs <n>            pre-made signatures (default 1024)
   --node-key <path>     libp2p secp256k1 identity (hex file), e.g. a stopped member's node.key: the
                         flood then arrives over a MEMBER connection (the Byzantine-member case)
+  --bls-key <path>      the member's BLS secret (hex file): with --valid-every, VALID copies too
+  --signer <i>          the member's validator index (the signer of the valid copies)
+  --valid-every <n>     every n-th message is validly signed by --signer (0 = none, the default):
+                        votes for random block hashes (equivocation roots) and timeouts with
+                        random genesis-shaped high QCs; the rest verify for nobody
+  --profile <p>         gov5 (default, gov5 legacy preimages) or h2v4 (chain-bound H2-v4)
 ";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -73,6 +79,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut view_span: u64 = 3;
     let mut n_sigs: usize = 1024;
     let mut node_key: Option<String> = None;
+    let mut bls_key: Option<String> = None;
+    let mut signer: Option<u32> = None;
+    let mut valid_every: u64 = 0;
+    let mut profile_name = "gov5".to_string();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -89,6 +99,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--view-span" => view_span = value()?.parse()?,
             "--sigs" => n_sigs = value()?.parse()?,
             "--node-key" => node_key = Some(value()?),
+            "--bls-key" => bls_key = Some(value()?),
+            "--signer" => signer = Some(value()?.parse()?),
+            "--valid-every" => valid_every = value()?.parse()?,
+            "--profile" => profile_name = value()?,
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 return Ok(());
@@ -101,6 +115,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         genesis_hash: genesis.ok_or("--genesis is required")?,
     };
     let rpc = rpc.ok_or("--rpc is required")?;
+    use n42_h2_consensus::protocol::quorum::ConsensusSigningProfile;
+    let profile = match profile_name.as_str() {
+        "gov5" => ConsensusSigningProfile::Gov5Legacy,
+        "h2v4" => ConsensusSigningProfile::H2V4(identity),
+        other => return Err(format!("--profile {other}: gov5 or h2v4").into()),
+    };
+    let valid_key = match (valid_every, &bls_key, signer) {
+        (0, _, _) => None,
+        (_, Some(path), Some(signer)) => {
+            let hex_secret = std::fs::read_to_string(path)?;
+            let mut bytes = [0u8; 32];
+            hex::decode_to_slice(hex_secret.trim().trim_start_matches("0x"), &mut bytes)?;
+            Some((BlsSecretKey::from_bytes(&bytes)?, signer))
+        }
+        _ => return Err("--valid-every needs --bls-key and --signer".into()),
+    };
     if peers.is_empty() {
         return Err("give at least one --peer".into());
     }
@@ -114,9 +144,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("flood: {} signatures made in {} ms", sigs.len(), started.elapsed().as_millis());
 
     let mut rng = XorShift(0x9e37_79b9_7f4a_7c15 ^ started.elapsed().as_nanos() as u64 ^ std::process::id() as u64);
-    let make = |kind: &str, view: u64, index: u32, rng: &mut XorShift| -> H2Message {
-        let sig = sigs[(rng.next() as usize) % sigs.len()].clone();
+    let make = |kind: &str, view: u64, index: u32, valid: bool, rng: &mut XorShift| -> H2Message {
         let hash = B256::from(keccak256(rng.next().to_le_bytes()));
+        let (sig, index) = match (&valid_key, valid) {
+            (Some((key, signer)), true) => {
+                let message =
+                    if kind == "vote" { profile.vote_message(view, hash) } else { profile.timeout_message(view) };
+                (profile.sign(key, &message), *signer)
+            }
+            _ => (sigs[(rng.next() as usize) % sigs.len()].clone(), index),
+        };
         match kind {
             "vote" => H2Message::Vote(H2Vote { view, block_hash: hash, voter: index, signature: sig, high_tc: None }),
             _ => H2Message::Timeout(H2Timeout {
@@ -137,7 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Self-check: what goes out decodes and passes the profile-1 verdict.
     for kind in &kinds {
-        let message = make(kind, 10, 0, &mut rng);
+        let message = make(kind, 10, 0, valid_every > 0, &mut rng);
         let bytes = encode_gov5_gossip_message(&message)?;
         let decoded = decode_gov5_gossip_message(&bytes)?;
         let verdict = n42_h2_net::validate::consensus_verdict_for(&decoded, n_validators as usize, 0);
@@ -166,6 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut last_head_read = Instant::now() - Duration::from_secs(10);
         let mut last_report = Instant::now();
         let (mut sent, mut refused, mut sent_total, mut refused_total) = (0u64, 0u64, 0u64, 0u64);
+        let mut valid_sent = 0u64;
         let mut owed = 0f64;
         let mut last_tick = Instant::now();
         let mut k = 0u64;
@@ -209,7 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             if start.elapsed() >= Duration::from_secs(duration) {
                 println!(
-                    "FLOOD END unix_ms={} sent={sent_total} refused={refused_total} over {:.1}s",
+                    "FLOOD END unix_ms={} sent={sent_total} refused={refused_total} valid={valid_sent} over {:.1}s",
                     unix_ms(),
                     start.elapsed().as_secs_f64()
                 );
@@ -223,9 +261,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let kind = &kinds[(k as usize) % kinds.len()];
                 let view = head_view + (k / kinds.len() as u64) % (view_span + 1);
                 let index = (rng.next() % n_validators as u64) as u32;
+                let valid = valid_every > 0 && k.is_multiple_of(valid_every);
                 k += 1;
-                match transport.publish_native(&make(kind, view, index, &mut rng)) {
-                    Ok(_) => sent += 1,
+                match transport.publish_native(&make(kind, view, index, valid, &mut rng)) {
+                    Ok(_) => {
+                        sent += 1;
+                        valid_sent += u64::from(valid);
+                    }
                     Err(_) => refused += 1,
                 }
             }

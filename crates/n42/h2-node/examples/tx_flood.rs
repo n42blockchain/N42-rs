@@ -153,7 +153,8 @@ fn w2_calldata(to: Address, value: u64) -> Bytes {
 /// recipient. Every path that signs (the RPC flood, the ingest flood, a
 /// pre-generated set) builds its transactions here.
 fn flood_tx_raw(key: &Signer, index: u64, nonce: u64, args: &Args) -> Vec<u8> {
-    let to = recipient(args.recipients, index);
+    let part = args.senders.div_ceil(args.conc.max(1)).max(1) as u64;
+    let to = recipient(args.mix.spread(args.recipients, index / args.per_tx.max(1), part), index);
     if args.w2 {
         let token = w2_token(w2_token_index(index));
         signed_call_raw(key, nonce, args.chain_id, args.gas_price, args.gas, 0, token, w2_calldata(to, 1))
@@ -161,6 +162,72 @@ fn flood_tx_raw(key: &Signer, index: u64, nonce: u64, args: &Args) -> Vec<u8> {
         signed_raw(key, nonce, args.chain_id, args.gas_price, args.gas, 1, to)
     }
 }
+/// `--mix`: which transactions pay a small hot recipient set instead of
+/// `--recipients`' spread, so one set carries two shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mix {
+    /// Every transaction pays `--recipients`' spread.
+    None,
+    /// `senders-half:<hot>`: odd senders (global index) pay `hot`
+    /// recipients, even ones the spread. A block of it is about half
+    /// contended calls, half conflict-free ones, and the two halves share no
+    /// sender, so a partition can keep them apart.
+    SendersHalf { hot: u32 },
+    /// `phase:<run>:<hot>`: by the sender's index within its worker's part
+    /// (`--conc` parts): indices `[0, run)` pay the spread, `[run, 2 run)`
+    /// pay `hot`, and so on. A set is sent pass by pass (a frame of
+    /// `--rpcbatch` nonces of every sender, in sender order, the workers side
+    /// by side) and a frame-aligned block takes whole frames in arrival
+    /// order, so the chain alternates conflict-free and contended runs of
+    /// about `run * workers * rpcbatch / txs a block` blocks each.
+    Phase { run: u64, hot: u32 },
+}
+
+impl Mix {
+    fn parse(text: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = text.split(':').collect();
+        let num = |s: &str| s.parse::<u64>().map_err(|e| format!("--mix {text}: {e}"));
+        match parts.as_slice() {
+            ["none"] => Ok(Self::None),
+            ["senders-half", hot] => Ok(Self::SendersHalf { hot: num(hot)?.max(1) as u32 }),
+            ["phase", run, hot] => Ok(Self::Phase { run: num(run)?.max(1), hot: num(hot)?.max(1) as u32 }),
+            _ => Err(format!("--mix {text}: none, senders-half:<hot> or phase:<run>:<hot>")),
+        }
+    }
+
+    /// The recipient spread for a transaction of global sender `sender`,
+    /// the workers' parts `part` senders long.
+    const fn spread(self, recipients: u32, sender: u64, part: u64) -> u32 {
+        match self {
+            Self::None => recipients,
+            Self::SendersHalf { hot } => {
+                if sender % 2 == 1 {
+                    hot
+                } else {
+                    recipients
+                }
+            }
+            Self::Phase { run, hot } => {
+                if ((sender % part) / run) % 2 == 1 {
+                    hot
+                } else {
+                    recipients
+                }
+            }
+        }
+    }
+
+    /// Byte 101 of a set's header: which mix wrote it (0 none). Recorded,
+    /// not bound: a replay sends the frames as written.
+    const fn tag(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::SendersHalf { .. } => 1,
+            Self::Phase { .. } => 2,
+        }
+    }
+}
+
 /// gov5 caps a batch here; beyond it the JSON body itself becomes the cost.
 // Over the ingest a frame may carry up to 10,000 transactions and a bigger
 // frame amortises the node's per-frame hand-off (~24 ms a frame at 100 on a
@@ -208,6 +275,8 @@ struct Args {
     /// How many distinct recipients the transfers are spread over. 1 keeps the
     /// old single-sink shape.
     recipients: u32,
+    /// `--mix`: which transactions pay a hot recipient set instead.
+    mix: Mix,
     /// Binary ingest addresses, one per node, in place of JSON-RPC for the
     /// flood. Funding stays on RPC: it is six thousand transactions once, and
     /// it needs to read nonces back.
@@ -1368,6 +1437,7 @@ fn default_args() -> Args {
         ingest_all: false,
         ingest_timeout: 10,
         recipients: 1,
+        mix: Mix::None,
         claim_sender: n42_env::flag("N42_FLOOD_CLAIM_SENDER", false),
         rate: 0.0,
         pregen_out: None,
@@ -1408,6 +1478,7 @@ fn parse() -> Result<Args, Box<dyn std::error::Error>> {
             "--ingest-timeout" => args.ingest_timeout = next()?.parse()?,
             "--claim-sender" => args.claim_sender = true,
             "--recipients" => args.recipients = next()?.parse()?,
+            "--mix" => args.mix = Mix::parse(&next()?)?,
             "--shard-senders" => args.shard_senders = true,
             "--legacy-recipients" => args.legacy_recipients = true,
             "--skip-funding" => args.skip_funding = true,
@@ -1468,6 +1539,12 @@ tx_flood — fund a derived sender set and flood the fleet with transfers
   --conc <n>          concurrent submitters (default 32)
   --rpcbatch <n>      transactions per JSON-RPC batch, 1-200 (default 100)
   --shard-senders     pin each sender to one node (cold-follower path)
+  --mix <m>           which transactions pay a hot recipient set (pre-generated sets):
+                      none (default), senders-half:<hot> (odd senders pay <hot>
+                      recipients, even ones --recipients) or phase:<run>:<hot>
+                      (runs of <run> senders within each worker's part alternate
+                      --recipients, <hot>: blocks alternate in arrival order);
+                      recorded in byte 101 of a set's header, not bound
   --legacy-recipients     ingest path: recipients by the worker-local sender index (the
                           pre-round-43 shape, ~13,000 accounts a full block), for comparison
   --alg <secp256k1|ed25519>  signature scheme of the senders (default secp256k1; ed25519 sends 0x50 transactions)
@@ -1638,6 +1715,8 @@ struct PregenHeader {
     gas: u64,
     gas_price: u128,
     recipients: u32,
+    /// `--mix`'s tag (byte 101), recorded and not compared.
+    mix: u8,
     txs: u64,
     frames: u64,
     /// The first 8 bytes of the gateway's public key when the frames are
@@ -1666,6 +1745,7 @@ impl PregenHeader {
             gas: args.gas,
             gas_price: args.gas_price,
             recipients: args.recipients,
+            mix: args.mix.tag(),
             txs: 0,
             frames: 0,
             gateway: args.gateway.as_ref().map(|key| {
@@ -1696,6 +1776,7 @@ impl PregenHeader {
         out[80..96].copy_from_slice(&self.gas_price.to_le_bytes());
         out[96..100].copy_from_slice(&self.recipients.to_le_bytes());
         out[100] = u8::from(self.w2);
+        out[101] = self.mix;
         out[104..112].copy_from_slice(&self.txs.to_le_bytes());
         out[112..120].copy_from_slice(&self.frames.to_le_bytes());
         if let Some(prefix) = self.gateway {
@@ -1745,6 +1826,7 @@ impl PregenHeader {
             gas: u64_at(72),
             gas_price: u128::from_le_bytes(price),
             recipients: u32_at(96),
+            mix: raw[101],
             txs: u64_at(104),
             frames: u64_at(112),
             gateway,
@@ -2329,6 +2411,37 @@ mod tests {
         args.recipients = 2_000_000;
         args.gas_price = 1_000_000_000_000_000_000_000_000;
         args
+    }
+
+    /// `--mix`: `none` is the plain spread; `senders-half` sends odd senders
+    /// to the hot set and leaves even ones on the spread; `phase` alternates
+    /// runs of part indices, spread first; the calldata's recipient word follows it.
+    #[test]
+    fn the_mix_picks_the_hot_recipients_by_sender_parity_or_by_part_index_run() {
+        use alloy_consensus::Transaction as _;
+        use alloy_eips::eip2718::Decodable2718 as _;
+        assert_eq!(Mix::parse("none"), Ok(Mix::None));
+        assert_eq!(Mix::parse("senders-half:64"), Ok(Mix::SendersHalf { hot: 64 }));
+        assert_eq!(Mix::parse("phase:32:64"), Ok(Mix::Phase { run: 32, hot: 64 }));
+        assert!(Mix::parse("phase:32").is_err());
+        assert_eq!(Mix::None.spread(2_000_000, 1, 293), 2_000_000);
+        let half = Mix::SendersHalf { hot: 64 };
+        assert_eq!((half.spread(2_000_000, 0, 293), half.spread(2_000_000, 1, 293)), (2_000_000, 64));
+        let phase = Mix::Phase { run: 32, hot: 64 };
+        // Senders 0, 31, 32, 63, 64 of worker 0, then 293 + 32 (worker 1's
+        // index 32): the run is within the part.
+        let runs: Vec<u32> = [0u64, 31, 32, 63, 64, 293 + 32].iter().map(|s| phase.spread(2_000_000, *s, 293)).collect();
+        assert_eq!(runs, [2_000_000, 2_000_000, 64, 64, 2_000_000, 64]);
+        let args = Args { mix: half, ..w2_args() };
+        for sender_index in [0u64, 1] {
+            let key = derive(args.offset, sender_index as usize, false);
+            let global = sender_index * args.per_tx + 9;
+            let raw = flood_tx_raw(&key, global, 9, &args);
+            let tx = TxEnvelope::decode_2718(&mut raw.as_slice()).expect("a transaction");
+            let to = Address::from_slice(&tx.input()[16..36]);
+            let want = recipient(if sender_index == 1 { 64 } else { 2_000_000 }, global);
+            assert_eq!(to, want, "sender {sender_index}");
+        }
     }
 
     /// A generated W2 transaction decodes to exactly the ruled token call:

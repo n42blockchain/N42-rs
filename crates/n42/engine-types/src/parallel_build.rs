@@ -61,6 +61,11 @@ pub struct ParallelRun<C: ConfigureEvm> {
     /// Candidates the EVM refused, with every later one of the same sender
     /// in its batch: left to the serial loop, in candidate order.
     pub skipped: Vec<usize>,
+    /// Of `skipped`, the contract path's serial tail (sorted): candidates no
+    /// one refused -- the component cap's overflow and the validation's lost
+    /// suffixes. The builder hands them to its serial loop in this block
+    /// rather than back to the queue; empty off the contract path.
+    pub serial_tail: Vec<usize>,
     /// The batches' changes, merged and checked.
     pub merged: MergedBatches,
     /// How many batches ran.
@@ -1116,6 +1121,7 @@ where
     }
     let gather_at = std::time::Instant::now();
     let (mut skipped, mut bundles) = (Vec::new(), Vec::with_capacity(batches.len()));
+    let mut serial_tail: Vec<usize> = Vec::new();
     let mut spans = Vec::with_capacity(batches.len());
     let mut inside = BatchInside::default();
     let mut created_by: alloy_primitives::map::AddressMap<usize> = Default::default();
@@ -1218,6 +1224,8 @@ where
             executed_slots.clear(i);
         }
         stats.serial_tail_txs += lost.len();
+        serial_tail.extend(lost.iter().copied());
+        serial_tail.extend(overflow.iter().copied());
         skipped.extend(lost);
         skipped.extend(overflow.iter().copied());
         if crate::parallel_contracts::ceiling_skip_contract_exec() {
@@ -1253,7 +1261,9 @@ where
     let count = batches.len();
     drop(batches);
     let fees = tip_of.map(|_| total.fees);
-    Ok(ParallelRun { executed, skipped, merged, batches: count, groups, split, spans, inside, gas: total.gas, fees, contracts: stats })
+    serial_tail.sort_unstable();
+    serial_tail.dedup();
+    Ok(ParallelRun { executed, skipped, serial_tail, merged, batches: count, groups, split, spans, inside, gas: total.gas, fees, contracts: stats })
 }
 
 /// `addresses`' accounts and reverts taken out of `bundle` into a bundle of

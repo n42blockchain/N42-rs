@@ -1439,6 +1439,16 @@ fn seal_shortfall(block_gas_limit: u64) -> u64 {
     block_gas_limit.checked_div(div).unwrap_or(0)
 }
 
+/// Whether "the queue had no more to give" may seal a block at the end of
+/// the parallel step: only when the step left no serial tail. The contract
+/// path's tail (the component cap's overflow, the lost suffixes) is the
+/// serial loop's to take in this block; sealing past it gave a 70,000-call
+/// block of one component away at the cap (PCF contention legs: 4,096-tx
+/// blocks, 65,904 given back per build, then empty steps).
+fn drained_for_seal(par_drained: bool, par_tail: usize) -> bool {
+    par_drained && par_tail == 0
+}
+
 /// `N42_BUILD_REFUSE_STALE_PARENT=1`: a build whose parent is below what
 /// the queue has been pruned through answers "parent stale" instead of
 /// pulling a block's worth of candidates it cannot use.
@@ -2171,6 +2181,13 @@ where
     let skipped_heads: alloy_primitives::map::AddressHashMap<(u64, u64)> = Default::default();
     let mut par_reverts: Vec<(alloy_primitives::Address, reth_trie::bundle_state::AccountRevert)> = Vec::new();
     let mut par_drained = false;
+    // The contract path's serial tail ([`crate::parallel_build::ParallelRun::serial_tail`]):
+    // candidates nobody refused that the step left to the serial loop. While
+    // any is left, "the queue had no more" is not a reason to seal at the
+    // step: the loop has a block's worth to take (PCF contention legs: a
+    // 70,000-call block of one component sealed at the cap's 4,096 and gave
+    // 65,904 back, 1.2 s, then the next step ran nothing).
+    let mut par_tail = 0usize;
     // `N42_OUTPUT_SHARDS` (docs/BREAKTHROUGH_DESIGN.md section 3): the
     // parallel step's output left in address-range shards and never grafted;
     // carried to the finish behind the seal, where the next build is let go
@@ -2732,8 +2749,9 @@ where
                 }
                 Ok(run) => {
                     let crate::parallel_build::ParallelRun {
-                        mut executed, skipped, merged, batches, groups, split, spans, inside, gas, fees, contracts,
+                        mut executed, skipped, serial_tail, merged, batches, groups, split, spans, inside, gas, fees, contracts,
                     } = run;
+                    par_tail = serial_tail.len();
                     par_contracts = contracts;
                     par_batch_spans = spans;
                     evm2_inside = inside;
@@ -2756,9 +2774,9 @@ where
                     // on the same inputs.
                     let gas_left_after = block_gas_limit.saturating_sub(cumulative_gas_used + gas);
                     let full_after = gas_left_after < MIN_TRANSACTION_GAS
-                        || par_drained
+                        || drained_for_seal(par_drained, par_tail)
                         || bytes_full
-                        || (executed_len != 0 && gas_left_after <= seal_shortfall(block_gas_limit));
+                        || (executed_len != 0 && par_tail == 0 && gas_left_after <= seal_shortfall(block_gas_limit));
                     let seal_here = seal_at_exec()
                         && seal_early_possible
                         && block_blob_count == 0
@@ -2967,7 +2985,13 @@ where
                         && evm2_receipts_late();
                     // The skipped candidates, taken before the late receipts'
                     // thread takes the candidates with it.
-                    let mut skipped_txs: Option<Vec<_>> = Some(skipped.iter().map(|&i| Arc::clone(&cands[i])).collect());
+                    // The serial tail goes to the serial loop (the front of the
+                    // lookahead, candidate order); only the refused rest is
+                    // given back at the end.
+                    let mut tail_txs: Vec<_> = serial_tail.iter().map(|&i| Arc::clone(&cands[i])).collect();
+                    let mut skipped_txs: Option<Vec<_>> = Some(
+                        skipped.iter().filter(|i| serial_tail.binary_search(i).is_err()).map(|&i| Arc::clone(&cands[i])).collect(),
+                    );
                     let committed = match refused {
                         Some(err) => Err(err),
                         None if receipts_late_here => {
@@ -3032,6 +3056,9 @@ where
                             par_batches = batches;
                             par_skipped = skipped.len();
                             deferred.extend(skipped_txs.take().unwrap_or_default());
+                            for tx in std::mem::take(&mut tail_txs).into_iter().rev() {
+                                lookahead.push_front(tx);
+                            }
                             line = (executed_len, par_skipped, batches, None);
                             // Freed behind the build (`N42_FREEZE_POOL=own`: on
                             // its own pool) rather than on the builder's thread.
@@ -3110,9 +3137,9 @@ where
     // candidates of one stuck sender.
     let gas_left = block_gas_limit.saturating_sub(cumulative_gas_used);
     let block_full = gas_left < MIN_TRANSACTION_GAS
-        || par_drained
+        || drained_for_seal(par_drained, par_tail)
         || (par_txs > 0 && bytes_full)
-        || (par_txs > 0 && gas_left <= seal_shortfall(block_gas_limit));
+        || (par_txs > 0 && par_tail == 0 && gas_left <= seal_shortfall(block_gas_limit));
     // Why this build will not seal early, decided from the same inputs as
     // the gate below and said once a second. Until loop207 nothing named
     // it: `build on own block refused` and `early seal that did not happen`
@@ -6984,5 +7011,21 @@ mod plan_body_evm2_tests {
             median(fees_serial),
             median(fees_pool),
         );
+    }
+}
+
+#[cfg(test)]
+mod serial_tail_seal_tests {
+    use super::drained_for_seal;
+
+    /// A drained queue seals at the step only with no serial tail left; a
+    /// tail (the contract cap's overflow, lost suffixes) keeps the block
+    /// open for the serial loop.
+    #[test]
+    fn a_serial_tail_keeps_a_drained_block_open() {
+        assert!(drained_for_seal(true, 0));
+        assert!(!drained_for_seal(true, 65_904));
+        assert!(!drained_for_seal(false, 0));
+        assert!(!drained_for_seal(false, 1));
     }
 }

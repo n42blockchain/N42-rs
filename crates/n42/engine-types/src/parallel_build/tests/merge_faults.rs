@@ -1232,6 +1232,7 @@ fn filler() -> Vec<Recovered<N42TxEnvelope>> {
 struct Keyed {
     executed: Vec<usize>,
     skipped: Vec<usize>,
+    serial_tail: Vec<usize>,
     stats: ContractStats,
     run: ContractRun,
 }
@@ -1301,7 +1302,7 @@ fn keyed(
     }
     let out = ex.finish().map_err(|error| Refused::Commit(error.to_string()))?;
     let run_out = ContractRun { state: out.state, receipts: out.result.receipts, gas_used: out.result.gas_used, view_root: None };
-    Ok(Keyed { executed, skipped: run.skipped, stats: run.contracts, run: run_out })
+    Ok(Keyed { executed, skipped: run.skipped, serial_tail: run.serial_tail, stats: run.contracts, run: run_out })
 }
 
 /// The block in the order a keyed build gave it: the executed candidates,
@@ -1366,6 +1367,8 @@ fn a_stale_storage_read_across_groups_loses_the_suffix_and_equals_serial() {
     a.extend(filler());
     let (skipped, stats) = keyed_on_every_path(&a, &[1, 2], contract_parent);
     assert_eq!(skipped, vec![1, 2], "(a): 35's suffix to the serial tail");
+    let built = keyed(&a, Some(&plan_of(&a, &[1, 2])), contract_parent, 8, None).expect("(a) builds");
+    assert_eq!(built.serial_tail, vec![1, 2], "(a): a real conflict's lost suffix is the serial tail the builder runs");
     assert_eq!((stats.conflicts, stats.lost_suffix_txs, stats.serial_tail_txs, stats.guard_trips), (1, 2, 2, 0), "(a): {stats:?}");
     assert_eq!(stats.contract_txs_batched, 1, "(a): 34's call stays in the batches");
 
@@ -1634,5 +1637,38 @@ fn a_transfer_only_build_is_byte_identical_with_or_without_a_plan() {
         let with = keyed(&txs, Some(&empty), parent, batches, None).expect("the transfer path");
         assert_eq!(dump(&with), dump(&without), "{batches} batches");
         assert_eq!(without.stats, ContractStats::default());
+    }
+}
+
+/// PCF contention legs (the W2 set with 64 recipients): every call credits
+/// a recipient another call of the block credits, so the union-find makes
+/// one component of the whole block and the cap keeps its first `cap`
+/// calls. The rest is the serial tail -- named apart from the refusals
+/// (`ParallelRun::serial_tail`) so the builder runs it in this block rather
+/// than giving it back -- and the capped prefix stays in the batches: the
+/// calls do not all go serial. Six senders, three calls each, alternately
+/// to two recipients; cap 6. The block equals serial on every path.
+#[test]
+fn a_contended_component_over_the_cap_keeps_its_prefix_parallel_and_its_overflow_in_the_serial_tail() {
+    let mut txs: Vec<Recovered<N42TxEnvelope>> = Vec::new();
+    for nonce in 0..3u64 {
+        for (k, &sender) in CONTRACT_SENDERS.iter().enumerate() {
+            txs.push(erc20(sender, nonce, token_holder(1 + (k as u64 + nonce) % 2), 1 + nonce));
+        }
+    }
+    let contracts = txs.len();
+    txs.extend(filler());
+    let mut plan = plan_of(&txs, &[]);
+    plan.cap = 6;
+    for path in KEYED_PATHS {
+        let what = format!("{path:?}");
+        let built = keyed(&txs, Some(&plan), contract_parent, 8, path).unwrap_or_else(|err| panic!("{what}: refused: {err:?}"));
+        assert_keyed_serial(&what, &txs, &built, contract_parent);
+        let overflow: Vec<usize> = (6..contracts).collect();
+        assert_eq!(built.serial_tail, overflow, "{what}: the cap's overflow is the serial tail");
+        assert_eq!(built.skipped, overflow, "{what}: nothing refused besides it");
+        assert_eq!(built.stats.contract_txs_batched, 6, "{what}: the capped prefix runs in the batches, not all serial");
+        assert_eq!((built.stats.conflicts, built.stats.guard_trips), (0, 0), "{what}: {:?}", built.stats);
+        assert_eq!(built.stats.serial_tail_txs, contracts - 6, "{what}");
     }
 }

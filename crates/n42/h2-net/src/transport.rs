@@ -1866,7 +1866,7 @@ impl TransportCore {
         let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
             &job.message_id,
             &job.source,
-            acceptance.clone(),
+            acceptance,
         );
         let topic = match &job.event {
             TransportEvent::Native { .. } => self.native_topic.hash(),

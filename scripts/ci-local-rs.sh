@@ -15,6 +15,8 @@ if [ -d "$SLOT" ]; then
     exit 75
   fi
 fi
+# Own process group (and session), so the watcher below can stop the whole run -- cargo, rustc, test binaries -- at once.
+if [ "$(ps -o pgid= -p $$ | tr -d ' ')" != "$$" ]; then exec setsid --wait bash "$(readlink -f "$0")" "$@"; fi
 SHA=$1
 REPO=/home/n42/src/n42/n42-rs
 WT=/data/n42-build/ci-wt-${SHA:0:9}
@@ -22,6 +24,26 @@ LOG=/data/n42-build/ci-local/$SHA.log
 export CARGO_TARGET_DIR=/data/n42-build/target-ci-rs TMPDIR=/data/n42-build/tmp
 C="flock /data/n42-build/audit-notes/.cargo-relaxed.lock nice -n 19 taskset -c 32-63"
 exec > >(tee "$LOG") 2>&1
+# Watcher (perf/RULES.md 2026-12-18): within ~5 s of any PERF/MEASURING slot or another client's slot being taken, TERM
+# the run's process group, KILL after a 15 s grace, remove the CI worktree and mark the log STOPPED: not a CI result.
+# The shared incremental target dir (CARGO_TARGET_DIR) is kept; it holds no result and is reused by the next run.
+setsid bash -c '
+  pg=$1 slot=$2 log=$3 wt=$4 repo=$5
+  while kill -0 "$pg" 2>/dev/null; do
+    if [ -d "$slot" ]; then
+      o=$(sed -n "s/^owner=//p" "$slot/info" 2>/dev/null | head -1); c=$(sed -n "s/^case=//p" "$slot/info" 2>/dev/null | head -1)
+      if [ "$o" != rs ] || [[ "$c" == PERF/MEASURING* ]]; then
+        t=$(date -u +%FT%TZ)
+        kill -TERM -- -"$pg" 2>/dev/null
+        for _ in $(seq 15); do kill -0 -- -"$pg" 2>/dev/null || break; sleep 1; done
+        kill -KILL -- -"$pg" 2>/dev/null
+        git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1
+        echo "=== STOPPED at $t: SLOT.lock taken by ${o:-unknown} ($c); run terminated, NOT a CI result (EXIT 75)" >> "$log"
+        exit 0
+      fi
+    fi
+    sleep 5
+  done' ci-slot-watcher "$$" "$SLOT" "$LOG" "$WT" "$REPO" </dev/null >/dev/null 2>&1 &
 echo "rs local CI for $SHA, started $(date -u +%FT%TZ)"
 echo "script $0 sha256 $(sha256sum "$0" | cut -d' ' -f1) git-blob $(git hash-object "$0")"
 git -C $REPO worktree add --detach "$WT" "$SHA" >/dev/null 2>&1 || true

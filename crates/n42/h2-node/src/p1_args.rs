@@ -241,7 +241,12 @@ pub fn gossip_budget(
 /// given; one left out keeps the router's own default (invalid delivery
 /// -1, behaviour penalty -10), which the operator then sees named in any
 /// refusal. Neither: `None`, no scoring (rs's behaviour so far).
-pub fn gossip_scoring(invalid: Option<&str>, behaviour: Option<&str>) -> Result<Option<n42_h2_net::GossipScoring>, String> {
+pub fn gossip_scoring(
+    invalid: Option<&str>,
+    behaviour: Option<&str>,
+    slow_peer: Option<&str>,
+    ip_colocation: Option<&str>,
+) -> Result<Option<n42_h2_net::GossipScoring>, String> {
     let parse = |flag: &str, raw: Option<&str>, default: f64| -> Result<f64, String> {
         let Some(raw) = raw else { return Ok(default) };
         let weight: f64 = raw.trim().parse().map_err(|e| format!("{flag}: {e}"))?;
@@ -250,12 +255,16 @@ pub fn gossip_scoring(invalid: Option<&str>, behaviour: Option<&str>) -> Result<
         }
         Ok(weight)
     };
-    if invalid.is_none() && behaviour.is_none() {
+    if [invalid, behaviour, slow_peer, ip_colocation].iter().all(Option::is_none) {
         return Ok(None);
     }
+    use n42_h2_net::vbf::{FLAG_SCORE_BEHAVIOUR, FLAG_SCORE_INVALID, FLAG_SCORE_IP_COLOCATION, FLAG_SCORE_SLOW_PEER};
+    // An unset weight is the router's default, never zeroed for the operator.
     Ok(Some(n42_h2_net::GossipScoring {
-        consensus_invalid_delivery_weight: parse(n42_h2_net::vbf::FLAG_SCORE_INVALID, invalid, -1.0)?,
-        behaviour_penalty_weight: parse(n42_h2_net::vbf::FLAG_SCORE_BEHAVIOUR, behaviour, -10.0)?,
+        consensus_invalid_delivery_weight: parse(FLAG_SCORE_INVALID, invalid, -1.0)?,
+        behaviour_penalty_weight: parse(FLAG_SCORE_BEHAVIOUR, behaviour, -10.0)?,
+        slow_peer_weight: parse(FLAG_SCORE_SLOW_PEER, slow_peer, -0.2)?,
+        ip_colocation_weight: parse(FLAG_SCORE_IP_COLOCATION, ip_colocation, -5.0)?,
     }))
 }
 
@@ -274,13 +283,21 @@ mod gossip_vbf_args_tests {
 
     #[test]
     fn scoring_is_off_unless_a_weight_is_given_and_a_missing_one_keeps_the_router_default() {
-        assert_eq!(gossip_scoring(None, None), Ok(None));
-        let zero = gossip_scoring(Some("0"), Some("0")).unwrap().unwrap();
-        assert_eq!((zero.consensus_invalid_delivery_weight, zero.behaviour_penalty_weight), (0.0, 0.0));
-        let half = gossip_scoring(Some("0"), None).unwrap().unwrap();
+        assert_eq!(gossip_scoring(None, None, None, None), Ok(None));
+        let zero = gossip_scoring(Some("0"), Some("0"), Some("0"), Some("0")).unwrap().unwrap();
+        assert_eq!(
+            (zero.consensus_invalid_delivery_weight, zero.behaviour_penalty_weight, zero.slow_peer_weight, zero.ip_colocation_weight),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        let half = gossip_scoring(Some("0"), None, None, None).unwrap().unwrap();
         assert_eq!(half.behaviour_penalty_weight, -10.0, "never zeroed for the operator");
-        assert!(gossip_scoring(Some("1"), None).is_err(), "positive weights are refused");
-        assert!(gossip_scoring(Some("x"), None).is_err());
+        assert_eq!((half.slow_peer_weight, half.ip_colocation_weight), (-0.2, -5.0), "the router's defaults");
+        assert!(gossip_scoring(Some("1"), None, None, None).is_err(), "positive weights are refused");
+        assert!(gossip_scoring(None, None, Some("x"), None).is_err());
+        // Review M2: two weights at 0, the slow-peer and colocation ones unset.
+        let two = gossip_scoring(Some("0"), Some("0"), None, None).unwrap().unwrap();
+        let err = n42_h2_net::vbf::check_guard_scoring(true, Some(&two)).unwrap_err();
+        assert!(err.contains(n42_h2_net::vbf::FLAG_SCORE_SLOW_PEER) && err.contains(n42_h2_net::vbf::FLAG_SCORE_IP_COLOCATION), "{err}");
         // The guard then refuses the router default (amendments 2 C, 3).
         assert!(n42_h2_net::vbf::check_guard_scoring(true, Some(&half)).is_err());
         assert!(n42_h2_net::vbf::check_guard_scoring(true, Some(&zero)).is_ok());

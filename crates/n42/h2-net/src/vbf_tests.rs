@@ -499,18 +499,31 @@ fn delivery_is_once_per_carried_certificate_not_per_rank_and_never_refused_past_
 // ---- Amendments 2 C and 3: scoring refuses to start ----
 
 #[test]
-fn the_guard_with_a_scoring_penalty_refuses_to_start_naming_both_settings() {
-    let zero = GossipScoring { consensus_invalid_delivery_weight: 0.0, behaviour_penalty_weight: 0.0 };
+fn the_guard_with_a_scoring_penalty_refuses_to_start_naming_the_settings() {
+    let zero = GossipScoring {
+        consensus_invalid_delivery_weight: 0.0,
+        behaviour_penalty_weight: 0.0,
+        slow_peer_weight: 0.0,
+        ip_colocation_weight: 0.0,
+    };
     assert!(check_guard_scoring(true, None).is_ok(), "scoring off (rs's default)");
-    assert!(check_guard_scoring(true, Some(&zero)).is_ok(), "the operator set both to 0");
-    let behaviour = GossipScoring { behaviour_penalty_weight: -10.0, ..zero };
-    let err = check_guard_scoring(true, Some(&behaviour)).unwrap_err();
-    assert!(err.contains(FLAG_VBF) && err.contains(FLAG_SCORE_BEHAVIOUR), "{err}");
-    let invalid = GossipScoring { consensus_invalid_delivery_weight: -1.0, ..zero };
-    let err = check_guard_scoring(true, Some(&invalid)).unwrap_err();
-    assert!(err.contains(FLAG_VBF) && err.contains(FLAG_SCORE_INVALID), "{err}");
-    // Guard off: any scoring is the operator's business.
-    assert!(check_guard_scoring(false, Some(&behaviour)).is_ok());
+    assert!(check_guard_scoring(true, Some(&zero)).is_ok(), "the operator set every weight to 0");
+    for (scoring, flag) in [
+        (GossipScoring { behaviour_penalty_weight: -10.0, ..zero }, FLAG_SCORE_BEHAVIOUR),
+        (GossipScoring { consensus_invalid_delivery_weight: -1.0, ..zero }, FLAG_SCORE_INVALID),
+        // Review M2: the router defaults a launcher fills in when unset.
+        (GossipScoring { slow_peer_weight: -0.2, ..zero }, FLAG_SCORE_SLOW_PEER),
+        (GossipScoring { ip_colocation_weight: -5.0, ..zero }, FLAG_SCORE_IP_COLOCATION),
+    ] {
+        let err = check_guard_scoring(true, Some(&scoring)).unwrap_err();
+        assert!(err.contains(FLAG_VBF) && err.contains(flag), "{err}");
+        // Guard off: any scoring is the operator's business.
+        assert!(check_guard_scoring(false, Some(&scoring)).is_ok());
+    }
+    // Every weight lands in the router's parameters.
+    let set = GossipScoring { slow_peer_weight: -0.5, ip_colocation_weight: -2.0, ..zero };
+    let (params, _) = score_params(&set, []);
+    assert_eq!((params.slow_peer_weight, params.ip_colocation_factor_weight), (-0.5, -2.0));
 }
 
 // ---- R1 and P1/P5: the job queues off the service task ----

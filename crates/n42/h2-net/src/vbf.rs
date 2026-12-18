@@ -1069,20 +1069,34 @@ pub struct GossipScoring {
     pub consensus_invalid_delivery_weight: f64,
     /// `behaviour_penalty_weight` (broken IWANT promises), <= 0.
     pub behaviour_penalty_weight: f64,
+    /// `slow_peer_weight` (a peer whose send queue fills; layer-1
+    /// backpressure makes a peer look slow), <= 0. The router's default is
+    /// -0.2.
+    pub slow_peer_weight: f64,
+    /// `ip_colocation_factor_weight` (more than 10 peers on one IP), <= 0.
+    /// The router's default is -5.
+    pub ip_colocation_weight: f64,
 }
 
 /// The scoring parameters for `scoring`: the router's defaults, except that
 /// the consensus topics carry the operator's invalid-delivery weight and no
-/// other term (time in mesh, first and mesh deliveries, mesh failures: a
-/// release-1 score moves only by what the operator set) and the behaviour
-/// penalty is the operator's. Every other topic has no topic
+/// other term (time in mesh, first and mesh deliveries, mesh failures), and
+/// the behaviour penalty, slow-peer and IP-colocation weights are the
+/// operator's: with the guard on every penalising term is one the operator
+/// set (review M2). The application-specific term stays at the router
+/// default, weight 10 over a score rs never sets (0). Every other topic has no topic
 /// parameters, as before (amendment 3: other topics untouched).
 pub fn score_params(
     scoring: &GossipScoring,
     consensus: impl IntoIterator<Item = libp2p::gossipsub::TopicHash>,
 ) -> (libp2p::gossipsub::PeerScoreParams, libp2p::gossipsub::PeerScoreThresholds) {
     use libp2p::gossipsub::{PeerScoreParams, PeerScoreThresholds, TopicScoreParams};
-    let mut params = PeerScoreParams { behaviour_penalty_weight: scoring.behaviour_penalty_weight, ..Default::default() };
+    let mut params = PeerScoreParams {
+        behaviour_penalty_weight: scoring.behaviour_penalty_weight,
+        slow_peer_weight: scoring.slow_peer_weight,
+        ip_colocation_factor_weight: scoring.ip_colocation_weight,
+        ..Default::default()
+    };
     for topic in consensus {
         params.topics.insert(topic, TopicScoreParams {
             invalid_message_deliveries_weight: scoring.consensus_invalid_delivery_weight,
@@ -1102,6 +1116,10 @@ pub const FLAG_VBF: &str = "--p2p.gossip-vbf";
 pub const FLAG_SCORE_INVALID: &str = "--p2p.gossip-score-consensus-invalid-weight";
 /// See [`FLAG_VBF`].
 pub const FLAG_SCORE_BEHAVIOUR: &str = "--p2p.gossip-score-behaviour-penalty-weight";
+/// See [`FLAG_VBF`].
+pub const FLAG_SCORE_SLOW_PEER: &str = "--p2p.gossip-score-slow-peer-weight";
+/// See [`FLAG_VBF`].
+pub const FLAG_SCORE_IP_COLOCATION: &str = "--p2p.gossip-score-ip-colocation-weight";
 
 /// The layer-1 flag, for the refusal message.
 pub const FLAG_BACKPRESSURE: &str = "--p2p.gossip-backpressure";
@@ -1132,10 +1150,13 @@ pub fn check_guard_layers(guard_on: bool, layer1_on: bool, layer2_on: bool) -> R
     ))
 }
 
-/// Amendments 2 C and 3: release 1 must not be able to cause a penalty. A
-/// guard with scoring on and a non-zero behaviour penalty weight, or a
-/// non-zero invalid-delivery weight on the consensus topics, is refused;
-/// nothing is changed for the operator.
+/// Amendments 2 C and 3 and review M2: release 1 must not be able to cause
+/// a penalty. A guard with scoring on is refused unless the operator set
+/// every penalising weight to 0: the invalid-delivery weight on the
+/// consensus topics, the behaviour penalty, the slow-peer and the
+/// IP-colocation weights (the last two default to the router's -0.2 and
+/// -5, which layer-1 backpressure and a shared host would trigger). Nothing
+/// is changed for the operator.
 pub fn check_guard_scoring(guard_on: bool, scoring: Option<&GossipScoring>) -> Result<(), String> {
     let (true, Some(scoring)) = (guard_on, scoring) else { return Ok(()) };
     let mut bad = Vec::new();
@@ -1145,12 +1166,18 @@ pub fn check_guard_scoring(guard_on: bool, scoring: Option<&GossipScoring>) -> R
     if scoring.consensus_invalid_delivery_weight != 0.0 {
         bad.push(format!("{FLAG_SCORE_INVALID} = {}", scoring.consensus_invalid_delivery_weight));
     }
+    if scoring.slow_peer_weight != 0.0 {
+        bad.push(format!("{FLAG_SCORE_SLOW_PEER} = {}", scoring.slow_peer_weight));
+    }
+    if scoring.ip_colocation_weight != 0.0 {
+        bad.push(format!("{FLAG_SCORE_IP_COLOCATION} = {}", scoring.ip_colocation_weight));
+    }
     if bad.is_empty() {
         return Ok(());
     }
     Err(format!(
         "{FLAG_VBF} is on with peer scoring on and {}: release 1 of verify-before-forward must not be able to \
-         penalise a peer (amendments 2 C and 3); set the weight(s) to 0 or turn {FLAG_VBF} off",
+         penalise a peer (amendments 2 C and 3); set the weight(s) to 0 explicitly or turn {FLAG_VBF} off",
         bad.join(" and ")
     ))
 }

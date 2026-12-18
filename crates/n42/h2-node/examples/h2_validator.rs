@@ -201,6 +201,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut gossip_vbf_workers: Option<String> = None;
     let mut gossip_score_invalid: Option<String> = None;
     let mut gossip_score_behaviour: Option<String> = None;
+    let mut gossip_score_slow_peer: Option<String> = None;
+    let mut gossip_score_ip_colocation: Option<String> = None;
     let mut listen: Vec<String> = Vec::new();
     let mut fault_tolerance: Option<u32> = None;
     let mut propose = false;
@@ -264,6 +266,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--p2p.gossip-score-behaviour-penalty-weight" => {
                 gossip_score_behaviour =
                     Some(args.next().ok_or("--p2p.gossip-score-behaviour-penalty-weight needs <weight <= 0>")?)
+            }
+            "--p2p.gossip-score-slow-peer-weight" => {
+                gossip_score_slow_peer =
+                    Some(args.next().ok_or("--p2p.gossip-score-slow-peer-weight needs <weight <= 0>")?)
+            }
+            "--p2p.gossip-score-ip-colocation-weight" => {
+                gossip_score_ip_colocation =
+                    Some(args.next().ok_or("--p2p.gossip-score-ip-colocation-weight needs <weight <= 0>")?)
             }
             "--p2p.gossip-own-budget" => {
                 gossip_own_budget = Some(args.next().ok_or("--p2p.gossip-own-budget needs <msgs/s>:<burst>")?)
@@ -569,6 +579,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gossip_scoring = n42_h2_node::p1_args::gossip_scoring(
         gossip_score_invalid.as_deref(),
         gossip_score_behaviour.as_deref(),
+        gossip_score_slow_peer.as_deref(),
+        gossip_score_ip_colocation.as_deref(),
     )?;
     n42_h2_net::vbf::check_guard_scoring(gossip_vbf, gossip_scoring.as_ref())?;
     n42_h2_net::vbf::check_guard_layers(
@@ -578,8 +590,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     if let Some(scoring) = gossip_scoring {
         println!(
-            "gossip score : on, consensus invalid-delivery weight {}, behaviour penalty weight {}",
-            scoring.consensus_invalid_delivery_weight, scoring.behaviour_penalty_weight
+            "gossip score : on, consensus invalid-delivery weight {}, behaviour penalty weight {}, slow-peer weight {}, \
+             IP-colocation weight {}",
+            scoring.consensus_invalid_delivery_weight,
+            scoring.behaviour_penalty_weight,
+            scoring.slow_peer_weight,
+            scoring.ip_colocation_weight
         );
         config = config.with_gossip_scoring(scoring);
     }
@@ -1557,13 +1573,17 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             message only once its signature and every carried certificate
                             verify; at most two roots per (type, view, signer), two
                             re-forwards on a strictly higher certificate (release 1: Ignore)
-                            needs --p2p.gossip-backpressure (the bound on a peer's backlog)
+                            needs --p2p.gossip-backpressure and --p2p.gossip-msg-budget;
+                            an over-budget copy is delivered at once, unverified, not forwarded
   --p2p.gossip-vbf-workers <n>
                             verification jobs in flight off the service task (default 4)
   --p2p.gossip-score-consensus-invalid-weight <w <= 0>
   --p2p.gossip-score-behaviour-penalty-weight <w <= 0>
+  --p2p.gossip-score-slow-peer-weight <w <= 0>
+  --p2p.gossip-score-ip-colocation-weight <w <= 0>
                             gossipsub peer scoring, off unless one is given (an omitted one
-                            keeps the router default); with --p2p.gossip-vbf both must be 0
+                            keeps the router default); with --p2p.gossip-vbf all four must
+                            be set to 0
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)
   --rpc.http <addr>         serve the validator's JSON-RPC (n42_equivocations) at http://<addr>/
   --mobileverify.http <addr>

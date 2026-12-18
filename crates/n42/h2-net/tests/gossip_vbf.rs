@@ -435,7 +435,12 @@ async fn the_signers_mapped_peer_alone_passes_the_two_reforwards() {
 }
 
 fn zero_weights() -> GossipScoring {
-    GossipScoring { consensus_invalid_delivery_weight: 0.0, behaviour_penalty_weight: 0.0 }
+    GossipScoring {
+        consensus_invalid_delivery_weight: 0.0,
+        behaviour_penalty_weight: 0.0,
+        slow_peer_weight: 0.0,
+        ip_colocation_weight: 0.0,
+    }
 }
 
 fn tight_budget() -> GossipBudgetConfig {
@@ -474,14 +479,17 @@ async fn an_over_budget_or_failed_copy_leaves_the_score_unchanged_at_weight_0() 
     }
 }
 
-/// Amendment 3, test 2 (and amendment 2 C): the guard with a non-zero
-/// weight does not start, and the error names both settings.
+/// Amendment 3, test 2 (and amendment 2 C, review M2): the guard with any
+/// non-zero penalising weight does not start, and the error names the
+/// setting.
 #[test]
 fn the_guard_with_a_non_zero_weight_refuses_to_start() {
     let set = Keys::new().set();
     for (scoring, flag) in [
         (GossipScoring { consensus_invalid_delivery_weight: -1.0, ..zero_weights() }, FLAG_SCORE_INVALID),
         (GossipScoring { behaviour_penalty_weight: -10.0, ..zero_weights() }, FLAG_SCORE_BEHAVIOUR),
+        (GossipScoring { slow_peer_weight: -0.2, ..zero_weights() }, n42_h2_net::vbf::FLAG_SCORE_SLOW_PEER),
+        (GossipScoring { ip_colocation_weight: -5.0, ..zero_weights() }, n42_h2_net::vbf::FLAG_SCORE_IP_COLOCATION),
     ] {
         let config =
             guarded(TransportConfig::new(IDENTITY).with_profile1(profile1()), guard(set.clone())).with_gossip_scoring(scoring);

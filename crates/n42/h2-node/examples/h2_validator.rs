@@ -194,6 +194,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut peers: Vec<String> = Vec::new();
     let mut allow_peers: Vec<String> = Vec::new();
     let mut p2p_allowlist = false;
+    let mut gossip_backpressure: Option<String> = None;
+    let mut gossip_msg_budget: Option<String> = None;
+    let mut gossip_own_budget: Option<String> = None;
     let mut listen: Vec<String> = Vec::new();
     let mut fault_tolerance: Option<u32> = None;
     let mut propose = false;
@@ -240,6 +243,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--peer" => peers.push(args.next().ok_or("--peer needs a multiaddr")?),
             "--allow-peer" => allow_peers.push(args.next().ok_or("--allow-peer needs a peer id")?),
             "--p2p.allowlist" => p2p_allowlist = true,
+            "--p2p.gossip-backpressure" => {
+                gossip_backpressure = Some(args.next().ok_or("--p2p.gossip-backpressure needs <bytes/s>:<burst>")?)
+            }
+            "--p2p.gossip-msg-budget" => {
+                gossip_msg_budget = Some(args.next().ok_or("--p2p.gossip-msg-budget needs <msgs/s>:<burst>")?)
+            }
+            "--p2p.gossip-own-budget" => {
+                gossip_own_budget = Some(args.next().ok_or("--p2p.gossip-own-budget needs <msgs/s>:<burst>")?)
+            }
             "--body-port-offset" => body_port_offset = args.next().ok_or("--body-port-offset needs a number")?.parse()?,
             "--listen" => listen.push(args.next().ok_or("--listen needs a multiaddr")?),
             "--fault-tolerance" => {
@@ -513,6 +525,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         config = config.with_connection_allowlist(allowlist);
     }
+    // PROTOTYPE gossip flood guard (G1 Option A): every layer off unless set.
+    let gossip_budget = n42_h2_node::p1_args::gossip_budget(
+        gossip_backpressure.as_deref(),
+        gossip_msg_budget.as_deref(),
+        gossip_own_budget.as_deref(),
+    )?;
+    if !gossip_budget.is_off() {
+        println!(
+            "gossip guard : PROTOTYPE backpressure {:?}, message budget {:?}, own lane {:?}",
+            gossip_budget.backpressure, gossip_budget.messages, gossip_budget.own
+        );
+        config = config.with_gossip_budget(gossip_budget);
+    }
+    // `--peer <index>=<multiaddr>`: the member map, which steers the gossip
+    // budget's own-signed lane only; the plain form maps nothing.
+    let member_index = n42_h2_node::p1_args::member_index(&peers, validator_count, Some(index))?;
+    if !member_index.is_empty() {
+        println!("member map   : {} --peer entries name a validator index (gossip own-signed lane)", member_index.len());
+    }
+    for (peer, member) in member_index {
+        config = config.with_member_index(peer, member);
+    }
+    let peers: Vec<String> = peers
+        .iter()
+        .map(|arg| n42_h2_node::p1_args::split_peer_arg(arg).map(|(_, addr)| addr.to_owned()))
+        .collect::<Result<_, _>>()?;
     config.idle_connection_timeout = Duration::from_secs(600);
     for addr in &peers {
         config = config.with_peer(addr.parse()?);
@@ -1441,7 +1479,9 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --jwt <path>              the execution layer's JWT secret file
   --peer <multiaddr>        fleet member to dial (repeatable); consensus members only:
                             with --p2p.allowlist, followers, relays and observers go
-                            under --allow-peer, never --peer
+                            under --allow-peer, never --peer. The form <index>=<multiaddr>
+                            (with /p2p/<id>) also records that member's validator index,
+                            which steers the gossip own-signed lane only, never validity
   --body-port-offset <n>    plain TCP body channel on each member's libp2p port + n (default 1000; 0 = off;
                             refused on profile 1)
   --listen <multiaddr>      address to listen on (repeatable)
@@ -1453,6 +1493,16 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             profile 1. Not on an observer; what it refuses is listed below
   --allow-peer <peer id>    with --p2p.allowlist: also accept this peer id; the place for
                             every non-member (own relay, follower, observer); repeatable
+  --p2p.gossip-backpressure <bytes/s>:<burst>
+                            PROTOTYPE, off by default: read each peer's inbound gossipsub
+                            stream through a byte bucket (other streams untouched)
+  --p2p.gossip-msg-budget <msgs/s>:<burst>
+                            PROTOTYPE, off by default: per-peer budget on the consensus
+                            topics before the seen mark; over it a message is delivered
+                            locally and not forwarded
+  --p2p.gossip-own-budget <msgs/s>:<burst>
+                            PROTOTYPE, needs --p2p.gossip-msg-budget: a member's own
+                            messages (signer = its --peer <index>=) past the relay budget
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)
   --rpc.http <addr>         serve the validator's JSON-RPC (n42_equivocations) at http://<addr>/
   --mobileverify.http <addr>

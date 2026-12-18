@@ -261,6 +261,45 @@ pub fn decode_gov5_gossip_message(data: &[u8]) -> Result<H2Message, H2WireError>
     decode_message(&decoded)
 }
 
+/// `(kind, view, signer index)` of a single-signer H2 message (Proposal,
+/// Vote, CommitVote, Timeout), read from the envelope header and the leading
+/// fixed fields only: no signature or certificate is decoded. `None` for the
+/// other kinds (no single signer) and for malformed input. For budget
+/// choices only (the gossip own-signed lane), never for validity.
+pub fn peek_signer(data: &[u8]) -> Option<(H2MessageKind, u64, u32)> {
+    let (&kind_byte, rest) = data.split_first()?;
+    let kind = H2MessageKind::try_from(kind_byte).ok()?;
+    let (payload, _) = read_bytes(rest, MAX_ENVELOPE_PAYLOAD).ok()?;
+    let mut offset = 0;
+    let view = read_u64(payload, &mut offset).ok()?;
+    let signer = match kind {
+        H2MessageKind::Proposal => {
+            read_bytes_at(payload, &mut offset, 32).ok()?;
+            read_bytes_at(payload, &mut offset, MAX_QC).ok()?;
+            read_u32(payload, &mut offset).ok()?
+        }
+        H2MessageKind::Vote | H2MessageKind::CommitVote => {
+            read_bytes_at(payload, &mut offset, 32).ok()?;
+            read_u32(payload, &mut offset).ok()?
+        }
+        H2MessageKind::Timeout => {
+            read_bytes_at(payload, &mut offset, MAX_QC).ok()?;
+            read_u32(payload, &mut offset).ok()?
+        }
+        H2MessageKind::PrepareQc | H2MessageKind::NewView | H2MessageKind::Decide => return None,
+    };
+    Some((kind, view, signer))
+}
+
+/// [`peek_signer`] on gov5's Snappy gossip block, under the same size bound
+/// as [`decode_gov5_gossip_message`] (checked before decompressing).
+pub fn peek_gov5_gossip_signer(data: &[u8]) -> Option<(H2MessageKind, u64, u32)> {
+    if snap::raw::decompress_len(data).ok()? > MAX_ENVELOPE_PAYLOAD + 5 {
+        return None;
+    }
+    peek_signer(&snap::raw::Decoder::new().decompress_vec(data).ok()?)
+}
+
 /// Encode a canonical gov5 H2 message as a raw Snappy gossip block.
 pub fn encode_gov5_gossip_message(message: &H2Message) -> Result<Vec<u8>, H2WireError> {
     let encoded = encode_message(message)?;
@@ -771,6 +810,35 @@ mod tests {
                 item.name
             );
         }
+    }
+
+    /// The own-lane peek agrees with the full decoder on every gov5 fixture,
+    /// on the raw wire and the Snappy gossip block, and returns `None` (no
+    /// panic) for every truncation.
+    #[test]
+    fn peek_signer_matches_the_decoder_on_every_gov5_fixture() {
+        for item in fixture().messages {
+            let wire = hex::decode(&item.wire_hex).expect("fixture hex");
+            let message = decode_message(&wire).expect("decode");
+            let expected = match &message {
+                H2Message::Proposal(p) => Some((p.view, p.proposer)),
+                H2Message::Vote(v) | H2Message::CommitVote(v) => Some((v.view, v.voter)),
+                H2Message::Timeout(t) => Some((t.view, t.sender)),
+                H2Message::PrepareQc(_) | H2Message::NewView(_) | H2Message::Decide(_) => None,
+            };
+            let peeked = peek_signer(&wire);
+            assert_eq!(peeked.map(|(_, view, signer)| (view, signer)), expected, "{}", item.name);
+            if let Some((kind, ..)) = peeked {
+                assert_eq!(kind, message.kind(), "{}", item.name);
+            }
+            let gossip = encode_gov5_gossip_message(&message).unwrap();
+            assert_eq!(peek_gov5_gossip_signer(&gossip), peeked, "{} gossip", item.name);
+            for cut in 0..wire.len().min(200) {
+                let short = peek_signer(&wire[..cut]);
+                assert!(short.is_none() || short == peeked, "{} cut {cut}", item.name);
+            }
+        }
+        assert_eq!(peek_gov5_gossip_signer(b"not snappy at all"), None);
     }
 
     #[test]

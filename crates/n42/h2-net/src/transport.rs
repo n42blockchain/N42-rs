@@ -2707,10 +2707,6 @@ impl H2V4Transport {
         }
     }
 
-    /// Peers that have this node in their gossip mesh for the v4 topic.
-    ///
-    /// This, not [`Self::connected_peers`], is what determines whether a publish
-    /// can succeed: a connected peer that has not meshed will not relay.
     /// gossipsub's score of `peer`: `None` without scoring
     /// ([`TransportConfig::gossip_scoring`]) or while the swarm runs off
     /// the loop.
@@ -2721,6 +2717,10 @@ impl H2V4Transport {
         }
     }
 
+    /// Peers that have this node in their gossip mesh for the v4 topic.
+    ///
+    /// This, not [`Self::connected_peers`], is what determines whether a publish
+    /// can succeed: a connected peer that has not meshed will not relay.
     pub fn mesh_size(&self) -> usize {
         match &self.inner {
             Inner::Inline(core) => core.mesh_size(),

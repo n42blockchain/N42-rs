@@ -674,8 +674,9 @@ fn holds(e: &ConsensusEngine, qc: &QuorumCertificate) -> bool {
 /// Committed-head follow-up 1: a restored commit QC that fails its load
 /// check is absent -- not offered as a held certificate (what view-cert and
 /// view-report replies choose from), not a trusted committed QC, not an
-/// anchor without the check -- and above the restart view it neither moves
-/// the view nor stops the start. A valid one is kept as before.
+/// anchor without the check -- and above the restart view the repair still
+/// refuses the start (`h2_validator` refuses any failing one before it). A
+/// valid one is kept as before.
 #[test]
 fn a_restored_commit_qc_that_fails_its_check_is_absent() {
     let (probe, sks, vs, _rx, _) = engine(0);
@@ -689,7 +690,7 @@ fn a_restored_commit_qc_that_fails_its_check_is_absent() {
     assert!(!holds(&e, &corrupt), "never offered to a peer");
     let wire = crate::wire_bridge::qc_to_wire(&corrupt).expect("wire");
     assert!(!matches!(e.verify_sync_anchor_qc(&wire), SyncQcVerdict::Anchor(_)));
-    assert_eq!(e.repair_restart_view().expect("not a refusal to start"), None, "absent: no repair from it");
+    assert!(e.repair_restart_view().is_err(), "above the view it still refuses the start (AM48 1.5b)");
     assert_eq!(e.current_view(), 3);
     assert!(!log.entered(8));
 

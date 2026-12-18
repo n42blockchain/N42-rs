@@ -12,8 +12,14 @@
 //! a Decide above the view (`C > V` in memory, checkpointed) can leave:
 //! - only a QC above the view is re-verified, against the set of its view in
 //!   either signing domain; nothing is re-verified on a start without one;
+//! - before this repair `h2_validator` checks the checkpoint's last committed
+//!   QC at any view (`n42_h2_node::persistence::check_restored_commit`,
+//!   commit domain, zero changes hash): one that fails is corrupt local
+//!   consensus state and refuses the start (exit 4, rebuild under R5), so on
+//!   that path a committed QC reaching this repair has verified; the
+//!   refusal below stays for embedders that skip that check;
 //! - one that does not verify refuses the start (fail closed: a planted record
-//!   cannot move the view). This is the only load-time refusal (the tamper
+//!   cannot move the view). This is the repair's load-time refusal (the tamper
 //!   tripwire): pin binaries can write a lock above the view (raised in place
 //!   by a Timeout or a TC) and AM48 binaries a committed QC above it (a
 //!   Decide whose entry write failed), so neither state is refused as such;
@@ -58,13 +64,8 @@ impl ConsensusEngine {
         let view = self.round_state.current_view();
         let lock = self.round_state.locked_qc().clone();
         let committed = self.round_state.last_committed_qc().clone();
-        // A restored commit QC that failed its load check is absent: it
-        // neither moves the view nor stops the start.
-        let committed_absent = self.restored_commit_distrusted();
-        let above: Vec<(&'static str, &QuorumCertificate)> = [("lock", &lock), ("last committed QC", &committed)]
-            .into_iter()
-            .filter(|(what, qc)| qc.view > view && !(committed_absent && *what == "last committed QC"))
-            .collect();
+        let above: Vec<(&'static str, &QuorumCertificate)> =
+            [("lock", &lock), ("last committed QC", &committed)].into_iter().filter(|(_, qc)| qc.view > view).collect();
         if above.is_empty() {
             return Ok(None);
         }

@@ -379,16 +379,23 @@ recovers alone or needs a restart and whether a restart clears executed_fields; 
 Non-blocking; the rule itself is on that branch (`/data/n42-build/audit-notes/n42-rs-committed-head-vote-rule-review-opus-2026-12-17.md`).
 - FIXED (branch `fix/committed-head-followups-1-2`): start passed the checkpoint's `last_committed_qc` to
   `sync_safety` unverified (`learn_restored_commit`), so a corrupt checkpoint QC could halt through sync_safety.
-  It is now checked once at load in full (commit domain, the epoch manager's set, BLS;
-  `ConsensusEngine::check_restored_commit`, run by `h2_validator` before the AM48 repair, one ERROR naming the
-  checkpoint file). One that fails is treated as absent everywhere: no committed-head source, no sync_safety
-  record, no committed height advertised or served, no commit QC served, no QC in sealed headers, no held
-  certificate, no start head; the node learns its committed height from verified sources or waits, never halts on it.
-- FIXED (branch `fix/committed-head-followups-1-2`): cannot persist the safety halt, so refuse to run.
-  `safety_halt::persist` returns every error, the directory fsync's included; a halt whose evidence cannot be
-  persisted halts in memory and ends the process (`ServiceError::Fatal` "safety_halt_persist", exit 3). At
-  start, with no evidence file, `safety_halt::check_writable` must pass or `h2_validator` refuses to start
-  (the service's first step is a fatal "safety_halt_unwritable"). An evidence file present at start still blocks.
+  Coordinator ruling 2026-12-17: a restored commit QC (any view) that fails the full check (commit domain, the
+  genesis set, BLS, quorum, bitmap; `persistence::check_restored_commit`) is corrupt local consensus state and
+  the node refuses to start: `h2_validator` checks it right after `store.load`, before anything is written,
+  logs one ERROR naming the checkpoint file ("rebuild under R5") and exits 4. The service refuses to run on it
+  too (fatal `restored_commit_corrupt` on the first step and the journal replay). Only the local file reaches
+  it. The AM48 1.5b repair refusal is kept for embedders that skip the check.
+- FIXED (branch `fix/committed-head-followups-1-2`): cannot persist the safety halt. `safety_halt::persist`
+  returns every error, the directory fsync's included. At runtime a halt whose evidence cannot be written stays
+  up halted in memory (never signs), retries the write every 5 s and logs an ERROR once a minute until it lands
+  (no exit: a supervisor must not restart it unhalted). At start, with no evidence file, `check_writable` must
+  pass or `h2_validator` exits 5. Exit codes 3/4/5 go in `RestartPreventExitStatus` (docs/OPERATOR_FAULTS.md).
+  An evidence file present at start still blocks.
+- Gov5Legacy commit message has no chain binding (`quorum.rs` ~89-94: `"commit" || view || hash`): a QC from a
+  replay chain with the same keys passes the restored-commit load check (matters for rehearsal copies: same keys,
+  same fork point). H2-v4 binds `(chain_id, genesis_hash)`. Non-blocking.
+- No test runs `h2_validator` itself through the real `store.load` + start ordering (the check before the vote
+  floor, journal and repair); `tests/am48_restart_repair.rs` follows the path with the same functions. Non-blocking.
 - Sync-placed commits do not advance committed-head.bin (two-writer rule, L2): after a long catch-up and a restart
   before the first live commit, C falls back to the older marker on the same chain until the pull re-places it.
 - The leader retry on a waiting reservation (service.rs ~5724) keys only on the rule's verdict and ignores other

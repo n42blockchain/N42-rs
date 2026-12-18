@@ -1,6 +1,6 @@
 # Local faults that stop a validator
 
-Two faults are this node's own and are not something a peer can cause. A
+The faults below are this node's own and are not something a peer can cause. A
 HotStuff-2 validator (`crates/n42/h2-node`, run as `h2_validator`) reacts to
 each without operator input; the operator's part is the restart or the resync
 below. Design item 6.5 of `docs/MATURITY_HARDENING_2026_10.md`.
@@ -23,10 +23,11 @@ Why stop: a validator that cannot record what it signed would not know after a
 restart, and could sign a conflicting vote in a view it already voted in
 (equivocation). Not voting is always safe; voting unrecorded is not.
 
-Operator: fix the disk (space, permissions, I/O errors on the consensus
-datadir), then restart the validator — systemd's `Restart=on-failure`, or
-`scripts/fleet7.sh roll <i>` on the fleet. The vote log replays on start, so the
-restarted validator knows every vote it recorded. No resync is needed.
+Operator: do not restart the validator. Copy its log (and the consensus
+datadir's state as it is) and report it (R10); the restart is decided with
+the report. A unit must not restart it on its own: list exit code 3 in
+`RestartPreventExitStatus` (see "Exit codes" below). The vote log replays on
+start, so a restart decided later knows every vote it recorded.
 
 ## 2. The execution layer refuses a committed block
 
@@ -97,6 +98,52 @@ discarded); they retire by the same rule, once the durable head is past the
 child of the block they rolled back to. A `SnapshotMismatch` at
 startup with no fold archive covering the head is a datadir from before this
 change or one whose archives were deleted by hand: re-initialise it.
+
+## 4. The checkpoint's last committed QC does not verify (exit 4)
+
+At start `h2_validator` checks the checkpoint's last committed QC
+(`consensus-checkpoint.json`, any view) in full: the commit domain of the
+chain's signing profile, the BLS aggregate against the genesis validator set,
+the quorum and the signer bitmap -- the check every committed-head source
+gets. One that fails is corrupt local consensus state: the validator logs one
+`error` naming the file, prints `FATAL checkpoint: ...`, writes nothing (no
+vote floor, journal, vote log or checkpoint write happens before the check)
+and exits with code **4**. A healthy checkpoint always passes: a node sets
+that QC only from a commit QC it formed or a Decide it verified under the same
+rule. Only the local file can cause this; nothing a peer sends reaches it.
+
+Operator: do not restart. Rebuild this member's consensus state under R5, copy
+the log and report.
+
+## 5. A safety halt cannot be persisted
+
+At start, with no `safety-halt.json` in the datadir, `h2_validator` probes that
+one could be written there (a file written, synced, renamed, removed, the
+directory synced). If it cannot, the validator logs an `error`, prints
+`FATAL safety halt: ...` and exits with code **5**. An evidence file already
+there still blocks the node (only the operator moves it away, R10).
+
+At runtime, when proof of a conflicting commit halts the node and its evidence
+cannot be written (the write, the file sync, the rename or the directory sync
+fails), the node does **not** exit: it is halted in memory at once (no vote,
+proposal, timeout, import or forkchoice), retries the write every 5 s and
+logs an `error` once a minute until the write lands. An exit would let a
+supervisor restart it unhalted.
+
+Operator: do not restart. Fix the datadir's disk, copy the log, report (R10).
+
+## Exit codes
+
+| Code | Meaning | Restart |
+|---|---|---|
+| 1 | Any other error (configuration, start-up I/O) | after the cause is fixed |
+| 2 | Usage error | after the command line is fixed |
+| 3 | Fatal local fault (`ServiceError::Fatal`, e.g. the vote log) | no: copy the log, report (R10) |
+| 4 | The checkpoint's last committed QC does not verify | no: rebuild under R5 |
+| 5 | A safety halt cannot be persisted in the datadir at start | no: fix the disk, report (R10) |
+
+A systemd unit for `h2_validator` sets `Restart=on-failure` together with
+`RestartPreventExitStatus=3 4 5`, so none of these is restarted on its own.
 
 ## Metrics
 

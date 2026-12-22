@@ -21,6 +21,8 @@ n42-h2-wire.workspace = true
 n42-mobileverify.workspace = true
 bytes = { workspace = true, features = ["std"] }
 parking_lot.workspace = true
+# The L frame log's record checksum (already in the build graph through twig-core).
+blake3.workspace = true
 alloy-primitives = { workspace = true, features = ["serde"] }
 alloy-eips.workspace = true
 alloy-consensus.workspace = true

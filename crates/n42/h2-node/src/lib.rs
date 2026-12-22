@@ -42,6 +42,8 @@ pub mod view_certs;
 pub mod view_reports;
 
 pub mod block_journal;
+pub mod frame_feed;
+pub mod frame_log;
 pub mod body_channel;
 #[cfg(test)]
 mod view1_restart_tests;

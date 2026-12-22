@@ -383,7 +383,7 @@ pub enum DeferredExecutionError {
     /// parent's parent's at depth 2) is not known here: it was not executed
     /// on this node and the chain holds no receipts for it yet. Names the
     /// ancestor's hash.
-    #[error("deferred execution: the parent {0}'s execution result is not known here")]
+    #[error("deferred execution: the parent {0}'s execution result is not known here {marker}", marker = n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN)]
     ParentUnknown(B256),
     /// The header's execution fields are not the carried ancestor's result.
     #[error("deferred execution: header carries {got:?} for parent {parent}, this node executed {expected:?}")]
@@ -395,6 +395,12 @@ pub enum DeferredExecutionError {
         /// What this node executed.
         expected: Box<crate::executed_fields::ExecutedFields>,
     },
+}
+
+/// Whether `error` is the deferred check's [`DeferredExecutionError::ParentUnknown`].
+pub fn is_parent_unknown(error: &ConsensusError) -> bool {
+    matches!(error, ConsensusError::Other(inner)
+        if matches!(inner.downcast_ref::<DeferredExecutionError>(), Some(DeferredExecutionError::ParentUnknown(_))))
 }
 
 /// Whether the chain's `requestsHash` is a deferred field (AM25,
@@ -744,6 +750,14 @@ impl<ChainSpec> Consensus<EthBlock> for HotStuffConsensus<ChainSpec>
 where
     ChainSpec: EthChainSpec<Header = Header> + EthereumHardforks + core::fmt::Debug + Send + Sync,
 {
+    /// A carried ancestor's result not known here is no verdict on the block:
+    /// reth then does not remember it as an invalid header, and the block is
+    /// validated again once the result is filed. A `Mismatch` stays a
+    /// verdict (restart files a re-executed result or stops; it never guesses).
+    fn is_transient_error(&self, error: &ConsensusError) -> bool {
+        is_parent_unknown(error)
+    }
+
     fn validate_body_against_header(
         &self,
         body: &EthBlockBody,
@@ -1313,6 +1327,23 @@ mod tests {
             other_err::<DeferredExecutionError>(&err),
             Some(DeferredExecutionError::ParentUnknown(h)) if *h == alloy_primitives::keccak256(b"depth-two-consensus-0x98")
         ));
+        // No verdict: reth must not remember the block as invalid, and the
+        // consensus layer reads the refusal as "retry".
+        assert!(Consensus::<EthBlock>::is_transient_error(&d2, &err));
+        assert!(n42_h2_consensus::is_no_verdict_parent_unknown(&err.to_string()), "{err}");
+        let fields = crate::executed_fields::ExecutedFields {
+            state_root: B256::ZERO,
+            receipts_root: B256::ZERO,
+            logs_bloom: Default::default(),
+            gas_used: 0,
+            requests_hash: crate::executed_fields::NO_REQUESTS_HASH,
+        };
+        let mismatch = ConsensusError::Other(Arc::new(DeferredExecutionError::Mismatch {
+            parent: B256::ZERO,
+            got: Box::new(fields.clone()),
+            expected: Box::new(fields),
+        }));
+        assert!(!Consensus::<EthBlock>::is_transient_error(&d2, &mismatch), "a mismatch is a verdict");
     }
 
     /// A block before the fork carries its own execution, so neither the

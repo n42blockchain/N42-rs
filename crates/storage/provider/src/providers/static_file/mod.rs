@@ -16,6 +16,47 @@ mod metrics;
 mod n42_sf;
 pub(crate) use n42_sf::bulk_changesets as n42_bulk_changesets;
 
+/// N42: which account-changeset write [`n42_append_account_changeset_block`] runs: the two
+/// knob-off paths and the two forms of `N42_PERSIST_BULK_CHANGESETS=1`. For the equivalence
+/// tests and the offline replay tool (`bin/n42/examples/persist_equiv.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum N42ChangesetPath {
+    /// Knob off, `N42_SF_PARALLEL_ENCODE` off: the plain-reverts conversion, then
+    /// `append_account_changeset`.
+    PlainSerial,
+    /// Knob off, `N42_SF_PARALLEL_ENCODE=1`: the conversion, the parallel encode, one
+    /// `append_column` a row.
+    PlainParallel,
+    /// From the bundle reverts, one `append_column` a row.
+    DirectRows,
+    /// From the bundle reverts with the bulk append: what the node runs with the knob on.
+    DirectBulk,
+}
+
+/// N42: appends block `block_number`'s account changeset from its bundle `reverts` along `path`
+/// (it calls `increment_block`). Every path writes the same bytes.
+pub fn n42_append_account_changeset_block<N: reth_primitives_traits::NodePrimitives>(
+    w: &mut StaticFileProviderRWRefMut<'_, N>,
+    reverts: &reth_trie::bundle_state::Reverts,
+    block_number: u64,
+    path: N42ChangesetPath,
+) -> reth_storage_errors::provider::ProviderResult<()> {
+    match path {
+        N42ChangesetPath::PlainSerial | N42ChangesetPath::PlainParallel => n42_sf::append_block_account_changeset(
+            w,
+            &reverts.to_plain_state_reverts(),
+            block_number,
+            path == N42ChangesetPath::PlainParallel,
+        ),
+        N42ChangesetPath::DirectRows | N42ChangesetPath::DirectBulk => n42_sf::append_block_account_changeset_from_reverts(
+            w,
+            reverts,
+            block_number,
+            path == N42ChangesetPath::DirectBulk,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod writer_tests;
 

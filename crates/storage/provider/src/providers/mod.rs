@@ -17,6 +17,8 @@ pub use static_file::{
     StaticFileAccess, StaticFileJarProvider, StaticFileProvider, StaticFileProviderBuilder,
     StaticFileProviderRW, StaticFileProviderRWRefMut, StaticFileWriteCtx, StaticFileWriter,
 };
+// N42: the account-changeset write paths, for the equivalence tests and the replay tool.
+pub use static_file::{n42_append_account_changeset_block, N42ChangesetPath};
 
 mod state;
 pub use state::{

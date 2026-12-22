@@ -1,14 +1,16 @@
 use alloy_primitives::B256;
 use n42_h2_primitives::{
     BlsSecretKey,
-    consensus::{ConsensusMessage, H2V4ChainIdentity, PrepareQC, QuorumCertificate, ViewNumber},
+    consensus::{ConsensusMessage, EntryCertificate, H2V4ChainIdentity, PrepareQC, QcDomain, QuorumCertificate, ViewNumber},
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+use super::adoption::QcCarrier;
 use super::bounded_fifo::BoundedFifoMap;
+use super::view_cert::CarriedQc;
 use super::pacemaker::Pacemaker;
 use super::quorum::{ConsensusSigningProfile, TimeoutCollector, VoteCollector};
 #[cfg(test)]
@@ -160,6 +162,12 @@ impl ViewTiming {
 /// expensive BLS aggregate verification per message).
 pub const FUTURE_VIEW_WINDOW: u64 = 50;
 
+/// Maximum consecutive timeouts preserved across a restart (from the
+/// checkpoint or the view-entry journal), so a damaged or hostile journal
+/// cannot arm an absurdly long backoff. gov5 caps its journalled
+/// `ConsecutiveTimeouts` at the same value.
+pub const MAX_RECOVERED_CONSECUTIVE_TIMEOUTS: u32 = 128;
+
 /// Maximum number of buffered future-view messages.
 /// When exceeded, the highest-view message is evicted: the lowest views are
 /// the ones the node is about to enter and needs most.
@@ -223,6 +231,11 @@ pub enum ConsensusEvent {
     /// node (answers [`EngineOutput::DurabilityWanted`]). Releases a commit
     /// vote held for it.
     BlockDurable(B256),
+    /// Profile 1: the execution layer executed the block (VALID: import
+    /// evidence, the CommitVote may go) but its includability check refused
+    /// it, or could not say (docs/P1_INCLUDABILITY_DRAFT.md 3.1): no Round-1
+    /// vote for it.
+    BlockNotIncludable(B256),
 }
 
 /// A vote message whose single-validator BLS signature was verified by the
@@ -398,6 +411,74 @@ pub(super) struct PendingProposal {
     /// The view of the proposal's `justify_qc`: the lower bound (exclusive)
     /// of the block header's view (AM38 item 6).
     pub(super) justify_view: ViewNumber,
+    /// P2P-OPEN row 3 (n42-52): every verified justify taken for this
+    /// `(view, block)` as `(justify view, justify block)`, at most
+    /// [`MAX_JUSTIFIES_PER_PROPOSAL`]. The proposer's signature does not
+    /// cover the justify, so a relayed copy may carry another genuine QC;
+    /// Round 1 is cast with the one whose block is the block's parent.
+    /// `justify_view` / `justify_block` are the highest view kept, ties
+    /// going to the latest copy (review N2); the vote reads `justifies`,
+    /// and those two only stand in when it is empty (never after `new`).
+    pub(super) justifies: Vec<(ViewNumber, B256)>,
+}
+
+/// P2P-OPEN row 3: verified justifies kept per pending `(view, block)`, and
+/// buffered copies of one future proposal per `(view, proposer, block)`.
+pub(super) const MAX_JUSTIFIES_PER_PROPOSAL: usize = 4;
+
+/// P2P-OPEN row 3 (review N1): buffered copies of one future proposal
+/// whose justify QC could not be verified (its set unknown here), per
+/// `(view, proposer, block)`; within [`MAX_JUSTIFIES_PER_PROPOSAL`].
+pub(super) const MAX_UNVERIFIED_COPIES_PER_PROPOSAL: usize = 2;
+
+impl PendingProposal {
+    /// A pending proposal taken with its first justify.
+    pub(super) fn new(view: ViewNumber, block_hash: B256, justify_view: ViewNumber, justify_block: B256) -> Self {
+        Self { view, block_hash, justify_block, justify_view, justifies: vec![(justify_view, justify_block)] }
+    }
+
+    /// The justifies to try at cast time, highest view first.
+    pub(super) fn candidates(&self) -> Vec<(ViewNumber, B256)> {
+        let mut all = if self.justifies.is_empty() {
+            vec![(self.justify_view, self.justify_block)]
+        } else {
+            self.justifies.clone()
+        };
+        all.sort_by_key(|a| std::cmp::Reverse(a.0));
+        all
+    }
+
+    /// Keeps another verified justify for this `(view, block)`. A copy
+    /// already kept changes nothing; with the bound reached the lowest view
+    /// makes room for a higher one, and a justify at or below every kept
+    /// view is dropped: a tie never displaces a kept justify (the ruling's
+    /// "evict the lowest justify view", review N3). Returns whether it was
+    /// kept.
+    pub(super) fn add_justify(&mut self, justify_view: ViewNumber, justify_block: B256) -> bool {
+        if self.justifies.is_empty() {
+            self.justifies.push((self.justify_view, self.justify_block));
+        }
+        if self.justifies.contains(&(justify_view, justify_block)) {
+            return false;
+        }
+        if self.justifies.len() >= MAX_JUSTIFIES_PER_PROPOSAL {
+            let Some((lowest_at, lowest)) =
+                self.justifies.iter().enumerate().min_by_key(|(_, (view, _))| *view).map(|(i, j)| (i, *j))
+            else {
+                return false;
+            };
+            if justify_view <= lowest.0 {
+                return false;
+            }
+            self.justifies.remove(lowest_at);
+        }
+        self.justifies.push((justify_view, justify_block));
+        if let Some(&(view, block)) = self.justifies.iter().max_by_key(|(view, _)| *view) {
+            self.justify_view = view;
+            self.justify_block = block;
+        }
+        true
+    }
 }
 
 /// Leader work a failed vote-log write left undone (audit 2026-10 R2-C7).
@@ -412,7 +493,7 @@ pub(super) enum VoteLogRetry {
     /// the release event does not come again, so the vote is retried here.
     Round1Vote { view: ViewNumber, block_hash: B256 },
     /// A follower's commit vote for this PrepareQC, likewise.
-    CommitVote(n42_h2_primitives::consensus::PrepareQC),
+    CommitVote(Box<n42_h2_primitives::consensus::PrepareQC>),
 }
 
 /// The HotStuff-2 consensus engine.
@@ -477,6 +558,9 @@ pub struct ConsensusEngine {
     /// to only checked: what the profile-1 CommitVote waits for. Bounded with
     /// `imported_blocks`, of which it is a subset.
     pub(super) executed_blocks: HashSet<B256>,
+    /// Profile 1: blocks executed here whose includability check refused
+    /// them (`BlockNotIncludable`); never voted for in Round 1.
+    pub(super) not_includable_blocks: HashSet<B256>,
     /// The PrepareQC whose commit vote the two-phase gate holds.
     pub(super) held_prepare_qc: Option<PrepareQC>,
     /// AM35: blocks whose data (and every ancestor's) the node reported
@@ -497,6 +581,10 @@ pub struct ConsensusEngine {
     /// it to drain cannot work; nothing is dropped instead, and the consumer
     /// moves these on with [`Self::release_outputs`] as it drains.
     output_overflow: std::sync::Mutex<VecDeque<EngineOutput>>,
+    /// The restored `last_committed_qc` when the node found at load that it
+    /// does not verify (a corrupt checkpoint): no shortcut trusts it as
+    /// already verified. `None`: the committed QC is trusted as before.
+    unverified_committed_qc: Option<QuorumCertificate>,
     pub(super) round_state: RoundState,
     pub(super) pacemaker: Pacemaker,
     pub(super) vote_collector: Option<VoteCollector>,
@@ -549,6 +637,10 @@ pub struct ConsensusEngine {
     /// Proposals of closed views, for a second proposal that arrives after
     /// the view (E15).
     pub(super) late_proposals: super::equivocation::LateTracker,
+    /// Member-wide vote and commit-vote evidence for views this node does
+    /// not lead (RULING-flood-phase2 section 7;
+    /// [`super::member_equivocation`]).
+    pub(super) member_equivocation: super::member_equivocation::MemberEquivocation,
     /// Tracks the signed-message commitment per proposer in the current view,
     /// with the first signed proposal as evidence. The commitment includes
     /// validator changes, so reusing a block hash with a different
@@ -560,11 +652,17 @@ pub struct ConsensusEngine {
     /// Leader work a failed vote-log write left undone, retried before the
     /// next event (audit 2026-10 R2-C7).
     pub(super) vote_log_retry: Option<VoteLogRetry>,
+    /// The committed-head vote rule (Profile 1; [`super::committed_head`]).
+    pub(super) committed_head: super::committed_head::CommittedHeadRule,
     /// Set while [`Self::retry_vote_log_work`] runs: its failures do not
     /// lengthen the run that halts voting.
     pub(super) vote_log_retrying: bool,
     /// Buffer for messages arriving for future views (within FUTURE_VIEW_WINDOW).
     pub(super) future_msg_buffer: Vec<(ViewNumber, ConsensusMessage)>,
+    /// P2P-OPEN row 3 (review N1): digests of buffered future proposals
+    /// whose justify QC could not be verified on arrival (its set is not
+    /// known here). Such a copy never evicts a verified one.
+    pub(super) future_unverified_proposals: HashSet<B256>,
     /// Which validators' Round 1 votes this node, as leader, has verified,
     /// per recent view -- including votes that arrive after the view's QC
     /// formed and after the view advanced, which the protocol otherwise
@@ -617,6 +715,10 @@ pub struct ConsensusEngine {
     /// `N42H` extra data), recorded by the service with
     /// [`ConsensusEngine::remember_header_view`].
     pub(super) header_views: BoundedFifoMap<B256, ViewNumber>,
+    /// AM46: the header time (s) of each known block, recorded by the
+    /// service with [`ConsensusEngine::remember_block_time`]; the view timer
+    /// reads the one the highQC certifies (`P`).
+    pub(super) block_times: BoundedFifoMap<B256, u64>,
     /// Durable last-voted-view sink, fsync'd before every R1 vote (HotStuff-2
     /// safety invariant — see `crate::vote_log`). Defaults to `NoopVoteLog`
     /// for tests / single-validator dev mode; production builds inject a
@@ -635,6 +737,14 @@ pub struct ConsensusEngine {
     /// Why this node no longer votes, proposes or times out, if it does not
     /// (see [`Self::halt_voting`]). It keeps following.
     voting_halted: Option<&'static str>,
+    /// The view this leader's self-vote was recorded in ahead of its own
+    /// block's seal ([`Self::reserve_proposal`]); `on_block_ready` then
+    /// proposes in it without recording it again.
+    /// With the view of the lock recorded beside it.
+    pub(super) reserved_proposal: Option<(ViewNumber, ViewNumber)>,
+    /// The view and block of the last proposal this leader emitted
+    /// ([`Self::own_block_taken`]).
+    pub(super) own_proposal: Option<(ViewNumber, B256)>,
     /// The highest timeout certificate this node formed or verified (its own
     /// TC, a NewView's, a piggybacked one). The service attaches it to this
     /// node's outgoing Timeouts (gov5's SyncInfo), so a peer behind it jumps
@@ -647,6 +757,8 @@ pub struct ConsensusEngine {
     /// answered for: one answer per pair. Views below the current one are
     /// pruned on every answer, so it holds at most one entry per validator.
     pub(super) stale_timeout_answered: std::collections::HashSet<(u32, ViewNumber)>,
+    /// v1.4 V14-1: the entry-certificate journal state (see `entry_cert`).
+    pub(super) entry: super::entry_cert::EntryState,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -720,12 +832,14 @@ impl ConsensusEngine {
             vote_rules: crate::VoteRules::TODAY,
             genesis_block: B256::ZERO,
             executed_blocks: HashSet::new(),
+            not_includable_blocks: HashSet::new(),
             held_prepare_qc: None,
             durable_blocks: HashSet::new(),
             durable_fifo: VecDeque::new(),
             held_leader_commit: None,
             durable_lock: QuorumCertificate::genesis(),
             output_overflow: std::sync::Mutex::new(VecDeque::new()),
+            unverified_committed_qc: None,
             round_state: RoundState::new(),
             pacemaker: Pacemaker::with_committee_size(base_timeout_ms, max_timeout_ms, committee_size),
             vote_collector: None,
@@ -746,11 +860,14 @@ impl ConsensusEngine {
             late_votes: Default::default(),
             late_commit_votes: Default::default(),
             late_proposals: Default::default(),
+            member_equivocation: Default::default(),
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
+            committed_head: Default::default(),
             vote_log_retrying: false,
             future_msg_buffer: Vec::new(),
+            future_unverified_proposals: HashSet::new(),
             voters_seen: HashMap::new(),
             cert_signers_seen: HashMap::new(),
             withheld_votes: VecDeque::new(),
@@ -764,15 +881,19 @@ impl ConsensusEngine {
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
             header_views: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
+            block_times: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
             vote_log,
             vote_log_fatal_after: DEFAULT_VOTE_LOG_FATAL_AFTER,
             vote_log_failures_in_a_row: 0,
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            reserved_proposal: None,
+            own_proposal: None,
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
+            entry: Default::default(),
         }
     }
 
@@ -832,10 +953,6 @@ impl ConsensusEngine {
         last_commit_voted_view: ViewNumber,
         vote_log: Arc<dyn VoteLogWriter>,
     ) -> Self {
-        /// Maximum consecutive timeouts preserved from a snapshot to prevent
-        /// absurdly long backoff durations on recovery.
-        const MAX_RECOVERED_CONSECUTIVE_TIMEOUTS: u32 = 128;
-
         let safe_consecutive_timeouts =
             consecutive_timeouts.min(MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
         if safe_consecutive_timeouts != consecutive_timeouts {
@@ -861,12 +978,14 @@ impl ConsensusEngine {
             vote_rules: crate::VoteRules::TODAY,
             genesis_block: B256::ZERO,
             executed_blocks: HashSet::new(),
+            not_includable_blocks: HashSet::new(),
             held_prepare_qc: None,
             durable_blocks: HashSet::new(),
             durable_fifo: VecDeque::new(),
             held_leader_commit: None,
             durable_lock: locked_qc.clone(),
             output_overflow: std::sync::Mutex::new(VecDeque::new()),
+            unverified_committed_qc: None,
             round_state: RoundState::from_snapshot(
                 recovered_view,
                 locked_qc,
@@ -894,11 +1013,14 @@ impl ConsensusEngine {
             late_votes: Default::default(),
             late_commit_votes: Default::default(),
             late_proposals: Default::default(),
+            member_equivocation: Default::default(),
             proposal_equivocation_tracker: HashMap::new(),
             processed_proposal: None,
             vote_log_retry: None,
+            committed_head: Default::default(),
             vote_log_retrying: false,
             future_msg_buffer: Vec::new(),
+            future_unverified_proposals: HashSet::new(),
             voters_seen: HashMap::new(),
             cert_signers_seen: HashMap::new(),
             withheld_votes: VecDeque::new(),
@@ -912,15 +1034,19 @@ impl ConsensusEngine {
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
             header_views: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
+            block_times: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
             vote_log,
             vote_log_fatal_after: DEFAULT_VOTE_LOG_FATAL_AFTER,
             vote_log_failures_in_a_row: 0,
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            reserved_proposal: None,
+            own_proposal: None,
             high_tc: None,
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
+            entry: Default::default(),
         }
     }
 
@@ -1277,6 +1403,208 @@ impl ConsensusEngine {
         self.genesis_block = genesis;
     }
 
+    /// Turns the committed-head vote rule on ([`super::committed_head`];
+    /// Profile 1 only, set by the service). C starts `Unavailable`: every
+    /// endorsement waits until the service seeds C from a verified source
+    /// ([`Self::note_verified_commit`]) or names the empty-store start
+    /// ([`Self::set_committed_head_genesis`]).
+    pub fn enable_committed_head_rule(&mut self) {
+        self.committed_head.active = true;
+    }
+
+    /// Whether the committed-head vote rule is on.
+    pub const fn committed_head_rule_active(&self) -> bool {
+        self.committed_head.active
+    }
+
+    /// The committed head C (see [`super::committed_head::CommittedHead`]).
+    pub const fn committed_head(&self) -> super::committed_head::CommittedHead {
+        self.committed_head.head()
+    }
+
+    /// The verified CommitQC that placed C (none at genesis or unavailable):
+    /// what the committed-head marker is written from.
+    pub fn committed_head_qc(&self) -> Option<&QuorumCertificate> {
+        self.committed_head.head_qc()
+    }
+
+    /// The verified commits the committed-head rule could not place yet
+    /// (a link missing): the block and its height when known.
+    pub fn committed_head_pending_commits(&self) -> Vec<(B256, Option<u64>)> {
+        self.committed_head.pending_commits()
+    }
+
+    /// The number of pending commits (see
+    /// [`Self::committed_head_pending_commits`]).
+    pub fn committed_head_pending(&self) -> usize {
+        self.committed_head.pending_len()
+    }
+
+    /// Two verified commits on different chains, if the rule found them:
+    /// the service enters the safety halt on it.
+    pub const fn committed_head_conflict(&self) -> Option<&super::committed_head::ChConflict> {
+        self.committed_head.conflict()
+    }
+
+    /// The empty-store start: C = genesis (only height-1 children of the
+    /// genesis block until the first commit). Ignored once any verified
+    /// commit is known.
+    pub fn set_committed_head_genesis(&mut self) -> ConsensusResult<()> {
+        self.committed_head.set_genesis();
+        self.recheck_committed_head_hold()
+    }
+
+    /// A header link (`hash` at `height`, child of `parent`) whose hash the
+    /// caller checked against the header's bytes. Heights and ancestry the
+    /// rule reads come only from these.
+    pub fn note_header_link(&mut self, hash: B256, height: u64, parent: B256) -> ConsensusResult<()> {
+        if !self.committed_head.active {
+            return Ok(());
+        }
+        self.committed_head.note_link(hash, height, parent);
+        self.recheck_committed_head_hold()
+    }
+
+    /// A commit of `hash` verified on the commit domain by the caller
+    /// (`qc` names `hash`, or a descendant hash-linked down to it).
+    pub fn note_verified_commit(&mut self, hash: B256, qc: QuorumCertificate) -> ConsensusResult<()> {
+        if !self.committed_head.active || hash == B256::ZERO {
+            return Ok(());
+        }
+        self.committed_head.note_commit(hash, qc);
+        self.recheck_committed_head_hold()
+    }
+
+    /// Whether the service's last marker write failed: while it did,
+    /// every endorsement waits (fail closed).
+    pub const fn committed_head_write_blocked(&self) -> bool {
+        self.committed_head.write_blocked
+    }
+
+    /// Sets whether the last marker write failed (see
+    /// [`Self::committed_head_write_blocked`]).
+    pub fn set_committed_head_write_blocked(&mut self, blocked: bool) -> ConsensusResult<()> {
+        self.committed_head.write_blocked = blocked;
+        if blocked { Ok(()) } else { self.recheck_committed_head_hold() }
+    }
+
+    /// The rule's verdict for endorsing `block_hash` now.
+    pub fn committed_head_verdict(&self, block_hash: B256) -> super::committed_head::ChVerdict {
+        self.committed_head.verdict(block_hash, self.genesis_block, &self.imported_parents)
+    }
+
+    /// The rule's verdict for a block still to be built on `parent`.
+    pub fn committed_head_child_verdict(&self, parent: B256) -> super::committed_head::ChVerdict {
+        self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents)
+    }
+
+    /// A block whose hash-checked header link the committed-head rule lacks
+    /// to place a pending commit or to judge the held signature (the hold's
+    /// block, or the lock's block a leader would build on): the service
+    /// looks it up in the execution layer.
+    pub fn committed_head_missing_link(&self) -> Option<B256> {
+        use super::committed_head::ChHold;
+        let block = match self.committed_head.hold.as_ref() {
+            Some(ChHold::Round1 { block_hash, .. } | ChHold::LeaderCommitVote { block_hash, .. } | ChHold::OwnBlock { block_hash, .. }) => {
+                Some(*block_hash)
+            }
+            Some(ChHold::CommitVote(pqc)) => Some(pqc.block_hash),
+            None => Some(self.round_state.locked_qc().block_hash).filter(|hash| *hash != B256::ZERO),
+        };
+        self.committed_head.missing_link(block, &self.imported_parents)
+    }
+
+    /// This engine's own commit (a CommitQC it formed, a Decide it
+    /// verified): C moves to it in memory at once, so no vote of this
+    /// process is judged against an older head. The marker is the
+    /// service's to write.
+    pub(super) fn note_own_commit(&mut self, qc: &QuorumCertificate) {
+        if self.committed_head.active && qc.view != 0 {
+            self.committed_head.note_commit(qc.block_hash, qc.clone());
+        }
+    }
+
+    /// The committed-head gate before a block-endorsing signature (and its
+    /// vote-log write): `true` lets it go; a Wait keeps `hold` in the rule's
+    /// one slot (re-checked, dropped on a view change), a Refuse drops it.
+    pub(super) fn committed_head_gate(
+        &mut self,
+        block_hash: B256,
+        what: &'static str,
+        hold: super::committed_head::ChHold,
+    ) -> bool {
+        use super::committed_head::ChVerdict;
+        match self.committed_head_verdict(block_hash) {
+            ChVerdict::Allow => true,
+            ChVerdict::Refuse(reason) => {
+                tracing::warn!(target: "n42::cl::committed_head", view = self.round_state.current_view(), %block_hash, what, reason,
+                    head = ?self.committed_head.head(), "committed-head rule: REFUSED, not signed");
+                false
+            }
+            ChVerdict::Wait(reason) => {
+                tracing::info!(target: "n42::cl::committed_head", view = self.round_state.current_view(), %block_hash, what, reason,
+                    head = ?self.committed_head.head(), "committed-head rule: waiting, not signed yet");
+                self.committed_head.hold = Some(hold);
+                false
+            }
+        }
+    }
+
+    /// Re-runs the signature the committed-head rule holds when its view is
+    /// still current and the verdict is now Allow; a Refuse drops it, a
+    /// Wait keeps it.
+    pub(super) fn recheck_committed_head_hold(&mut self) -> ConsensusResult<()> {
+        use super::committed_head::{ChHold, ChVerdict};
+        let Some(hold) = self.committed_head.hold.as_ref() else {
+            return Ok(());
+        };
+        if hold.view() != self.round_state.current_view() {
+            self.committed_head.hold = None;
+            return Ok(());
+        }
+        let block = match hold {
+            ChHold::Round1 { block_hash, .. } | ChHold::LeaderCommitVote { block_hash, .. } | ChHold::OwnBlock { block_hash, .. } => *block_hash,
+            ChHold::CommitVote(pqc) => pqc.block_hash,
+        };
+        match self.committed_head_verdict(block) {
+            ChVerdict::Wait(_) => return Ok(()),
+            ChVerdict::Refuse(reason) => {
+                tracing::warn!(target: "n42::cl::committed_head", %block, reason, "held signature refused by the committed-head rule");
+                self.committed_head.hold = None;
+                return Ok(());
+            }
+            ChVerdict::Allow => {}
+        }
+        let Some(hold) = self.committed_head.hold.take() else {
+            return Ok(());
+        };
+        let current_view = self.round_state.current_view();
+        tracing::info!(target: "n42::cl::committed_head", view = current_view, %block, "committed-head rule: held signature released");
+        match hold {
+            // The same re-checks as the vote-log retry: E7a (no vote after
+            // this node's Timeout), the floor, the cast-time extends rule.
+            ChHold::Round1 { view, block_hash }
+                if self.round_state.phase() != Phase::TimedOut
+                    && self.round_state.may_vote_in(view)
+                    && self.extends_justify(block_hash) =>
+            {
+                self.send_vote(view, block_hash)
+            }
+            ChHold::CommitVote(pqc) if self.round_state.may_commit_vote_in(pqc.view) => self.process_prepare_qc(*pqc),
+            ChHold::LeaderCommitVote { view, block_hash }
+                if self.prepare_qc.as_ref().is_some_and(|qc| qc.block_hash == block_hash) =>
+            {
+                if self.cast_leader_commit_vote(view, block_hash)? {
+                    self.try_form_commit_qc()
+                } else {
+                    Ok(())
+                }
+            }
+            ChHold::OwnBlock { block_hash, tx_root_hash, .. } => self.on_block_ready(block_hash, tx_root_hash),
+            _ => Ok(()),
+        }
+    }
+
     /// The vote rules in force; see [`Self::set_vote_rules`].
     pub const fn vote_rules(&self) -> crate::VoteRules {
         self.vote_rules
@@ -1389,6 +1717,33 @@ impl ConsensusEngine {
         self.is_leader_for_view(self.round_state.current_view())
     }
 
+    /// Whether this engine may sign a proposal in `view` as far as the view
+    /// alone decides: voting not halted, the AM43 vote floor permits it, and
+    /// no vote of this node's in it yet (a proposal carries the leader's
+    /// self-vote). The same rules `on_block_ready` applies before it signs.
+    /// The service asks it before it builds, seals, publishes or imports a
+    /// block of its own for `view`: a sealed header is the validator key's
+    /// signature at that view, and one the engine then refuses to propose
+    /// must not exist.
+    pub fn may_propose_in(&self, view: ViewNumber) -> bool {
+        self.voting_halted.is_none() && self.round_state.may_vote_in(view)
+    }
+
+    /// Whether the engine took this leader's own `block_hash` as its proposal
+    /// in `view`: it emitted the proposal, or holds it for a vote-log retry
+    /// that will emit that same block. The service publishes an own block's
+    /// body, imports it and builds on it only then: a block the engine did
+    /// not take (refused, or AM38 item 6) never leaves the node, so a fresh
+    /// block sealed in its place is the only seal of the view on the wire.
+    pub fn own_block_taken(&self, view: ViewNumber, block_hash: B256) -> bool {
+        self.own_proposal == Some((view, block_hash))
+            || matches!(
+                self.vote_log_retry,
+                Some(VoteLogRetry::OwnBlock { view: retry_view, block_hash: retry_hash, .. })
+                    if retry_view == view && retry_hash == block_hash
+            )
+    }
+
     /// Returns the validator index of the current leader.
     pub fn current_leader_index(&self) -> u32 {
         self.leader_index_for_view(self.round_state.current_view())
@@ -1482,6 +1837,41 @@ impl ConsensusEngine {
         self.header_views.insert(block_hash, view);
     }
 
+    /// AM46: the header time (unix seconds) of `block_hash`, recorded by the
+    /// service once it holds the header. The view timer anchors on the slot
+    /// after the one of the block the highQC certifies; a block whose
+    /// header is not held counts as `P = 0` and is never waited for.
+    pub fn remember_block_time(&mut self, block_hash: B256, time: u64) {
+        self.block_times.insert(block_hash, time);
+    }
+
+    /// AM46: the header time of the block the highQC (the lock, AM38)
+    /// certifies, if this node holds that header.
+    fn high_qc_block_time(&self) -> Option<u64> {
+        self.block_times.get(&self.round_state.locked_qc().block_hash).copied()
+    }
+
+    /// AM46 item 2 as amended by `AM46a`, restart: arms the current view's
+    /// timer at `max(now + base_eff, anchor + m(0))`, entry = now, whatever
+    /// the restored count (which is kept for the later back-off arms). The
+    /// service calls it once the view clock starts after a (re)start, and
+    /// the AM42 announce on a start with a stored view does the same.
+    pub fn arm_restart_timer(&mut self) {
+        let view = self.round_state.current_view();
+        let parent_time = self.high_qc_block_time();
+        self.pacemaker.set_committee_size(self.validator_set().len() as usize);
+        self.pacemaker.reset_anchored(view, 0, parent_time);
+    }
+
+    /// Test harness: records a block's header view and its parent together,
+    /// as the service does once it holds the block's header
+    /// (`remember_block`, then `remember_parent` on the import).
+    #[cfg(test)]
+    pub(crate) fn remember_test_block(&mut self, block_hash: B256, parent_hash: B256, header_view: ViewNumber) {
+        self.remember_header_view(block_hash, header_view);
+        self.remember_parent(block_hash, parent_hash);
+    }
+
     /// The header view of `block_hash` when it is known and outside
     /// `(justify_view, proposal_view]` (AM38 item 6).
     pub(super) fn header_view_out_of_range(
@@ -1490,6 +1880,10 @@ impl ConsensusEngine {
         justify_view: ViewNumber,
         proposal_view: ViewNumber,
     ) -> Option<ViewNumber> {
+        #[cfg(test)]
+        if am38_item6_test_switch::is_off() {
+            return None;
+        }
         self.header_views
             .get(block_hash)
             .copied()
@@ -1506,6 +1900,10 @@ impl ConsensusEngine {
         block_hash: &B256,
         proposal_view: ViewNumber,
     ) -> Option<(ViewNumber, u32, u32)> {
+        #[cfg(test)]
+        if am38_item6_test_switch::is_off() {
+            return None;
+        }
         let header_view = self.header_views.get(block_hash).copied()?;
         let expected = self.leader_index_for_view(proposal_view);
         let block_leader = self.leader_index_for_view(header_view);
@@ -1620,6 +2018,53 @@ impl ConsensusEngine {
         self.round_state.last_committed_qc()
     }
 
+    /// Marks the restored `last_committed_qc` as one that failed the full
+    /// commit-domain check at load: the shortcuts that take a QC equal to
+    /// it as already verified stop doing so, and such a QC is checked like
+    /// any other. Changes no state, no signing and no wire bytes.
+    pub fn distrust_restored_commit(&mut self) {
+        self.unverified_committed_qc = Some(self.round_state.last_committed_qc().clone());
+    }
+
+    /// The load check of the restored `last_committed_qc` (a checkpoint's):
+    /// [`Self::verify_commit_qc_strict`]; one that fails is distrusted
+    /// ([`Self::distrust_restored_commit`]) and treated as absent from then
+    /// on. The genesis sentinel passes (it claims nothing). Call once after
+    /// the engine is restored and its signing profile and validator set
+    /// are configured, before anything else reads the committed QC.
+    pub fn check_restored_commit(&mut self) -> Result<(), String> {
+        let qc = self.round_state.last_committed_qc().clone();
+        if qc.view == 0 {
+            return Ok(());
+        }
+        let verdict = self.verify_commit_qc_strict(&qc);
+        if verdict.is_err() {
+            self.distrust_restored_commit();
+        }
+        verdict
+    }
+
+    /// Whether the restored `last_committed_qc` was found not to verify and
+    /// is still the engine's last committed QC.
+    pub fn restored_commit_distrusted(&self) -> bool {
+        self.unverified_committed_qc.as_ref() == Some(self.round_state.last_committed_qc())
+    }
+
+    /// The last committed QC when it is one to rely on: `None` for the
+    /// genesis sentinel and for a restored QC found not to verify
+    /// ([`Self::distrust_restored_commit`]), which is treated as absent --
+    /// never offered to a peer, never a committed height.
+    pub fn trusted_last_committed_qc(&self) -> Option<&QuorumCertificate> {
+        let qc = self.round_state.last_committed_qc();
+        (qc.view > 0 && self.unverified_committed_qc.as_ref() != Some(qc)).then_some(qc)
+    }
+
+    /// Whether `qc` is this engine's last committed QC and that QC is
+    /// trusted (not the restored one found not to verify).
+    pub(super) fn is_trusted_committed_qc(&self, qc: &QuorumCertificate) -> bool {
+        qc == self.round_state.last_committed_qc() && self.unverified_committed_qc.as_ref() != Some(qc)
+    }
+
     pub fn consecutive_timeouts(&self) -> u32 {
         self.round_state.consecutive_timeouts()
     }
@@ -1668,7 +2113,7 @@ impl ConsensusEngine {
             VoteLogRetry::CommitVote(pqc)
                 if pqc.view == current_view && self.round_state.may_commit_vote_in(pqc.view) =>
             {
-                self.process_prepare_qc(pqc)
+                self.process_prepare_qc(*pqc)
             }
             _ => Ok(()),
         };
@@ -1688,6 +2133,7 @@ impl ConsensusEngine {
         if self.vote_log_retry.is_some() {
             self.retry_vote_log_work()?;
         }
+        self.recheck_committed_head_hold()?;
         let kind = match &event {
             ConsensusEvent::Message(_) => "message",
             ConsensusEvent::BlockReady(..) => "block_ready",
@@ -1695,6 +2141,7 @@ impl ConsensusEngine {
             ConsensusEvent::BlockChecked(_) => "block_checked",
             ConsensusEvent::BlockRejected(_) => "block_rejected",
             ConsensusEvent::BlockDurable(_) => "block_durable",
+            ConsensusEvent::BlockNotIncludable(_) => "block_not_includable",
         };
         let _span = tracing::info_span!(
             target: "n42.cl.consensus.event",
@@ -1715,6 +2162,10 @@ impl ConsensusEngine {
                 Ok(())
             }
             ConsensusEvent::BlockDurable(block_hash) => self.on_block_durable(block_hash),
+            ConsensusEvent::BlockNotIncludable(block_hash) => {
+                self.not_includable_blocks.insert(block_hash);
+                self.on_block_imported(block_hash, true)
+            }
         }
     }
 
@@ -1727,6 +2178,7 @@ impl ConsensusEngine {
         if self.vote_log_retry.is_some() {
             self.retry_vote_log_work()?;
         }
+        self.recheck_committed_head_hold()?;
         self.process_message_inner(authenticated.message, Some(authenticated.proof))
     }
 
@@ -1756,6 +2208,14 @@ impl ConsensusEngine {
         msg: ConsensusMessage,
         authenticated_proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<()> {
+        // AM36 item 5 (n42-52 ruling, 2026-12-09): a proposal whose justify
+        // QC view is not below its view is refused here, before the future
+        // path (QC view jump, buffering) and the stale path (QC adoption,
+        // late-proposal record) are reached; its justify QC goes the
+        // standalone-QC road (`hand_refused_proposal_qc_to_standalone_path`).
+        if let ConsensusMessage::Proposal(ref proposal) = msg {
+            self.refuse_justify_not_below_view(proposal)?;
+        }
         let msg_view = Self::message_view(&msg);
         let current_view = self.round_state.current_view();
 
@@ -1797,6 +2257,7 @@ impl ConsensusEngine {
                     if self.unauthenticated.is_some() {
                         return Ok(());
                     }
+                    let vote_key = Self::vote_drop_key(&msg);
                     if self.buffer_future_message(view, msg, authenticated_proof.is_some()) {
                         tracing::debug!(target: "n42::cl::engine",
                             current_view,
@@ -1804,6 +2265,9 @@ impl ConsensusEngine {
                             buffered = self.future_msg_buffer.len(),
                             "buffering future-view message"
                         );
+                    } else if let Some((kind, voter, block_hash)) = vote_key {
+                        tracing::debug!(target: "n42::cl::voting", view, current = current_view, voter, kind,
+                            %block_hash, "vote dropped: future view, not buffered (duplicate, bad signature or buffer cap)");
                     }
                     return Ok(());
                 }
@@ -1816,6 +2280,9 @@ impl ConsensusEngine {
                     } else if view > new_current && view <= new_current + FUTURE_VIEW_WINDOW {
                         self.buffer_future_message(view, msg, authenticated_proof.is_some());
                     }
+                } else if let Some((kind, voter, block_hash)) = Self::vote_drop_key(&msg) {
+                    tracing::debug!(target: "n42::cl::voting", view, current = current_view, voter, kind,
+                        %block_hash, "vote dropped: beyond the future-view window");
                 }
                 return Ok(());
             }
@@ -1838,14 +2305,17 @@ impl ConsensusEngine {
             // AM38 item 1 (v1.3.1 R4a): a late message's QCs still raise the
             // lock. A QC authenticates itself, whoever relays it; verified only
             // when it is above the lock, so stale relays cost no BLS work.
+            // AM48 1.2: a late carrier, so a QC at or below the view is
+            // raised in place and one above it (a relay's newer QC) enters
+            // the view after it.
             match msg {
                 ConsensusMessage::PrepareQC(ref pqc) => {
-                    self.adopt_qc(&pqc.qc);
+                    self.adopt_qc_by(&pqc.qc, QcCarrier::AtOrBelowView)?;
                 }
                 ConsensusMessage::Proposal(ref proposal) => {
-                    self.adopt_qc(&proposal.justify_qc);
+                    self.adopt_qc_by(&proposal.justify_qc, QcCarrier::AtOrBelowView)?;
                     if let Some(ref piggybacked) = proposal.prepare_qc {
-                        self.adopt_qc(piggybacked);
+                        self.adopt_qc_by(piggybacked, QcCarrier::AtOrBelowView)?;
                     }
                 }
                 _ => {}
@@ -1870,7 +2340,7 @@ impl ConsensusEngine {
             // AM38 item 1: a late timeout still carries its sender's lock --
             // the hidden lock a TC formed without it did not.
             if let ConsensusMessage::Timeout(ref timeout) = msg {
-                self.adopt_timeout_qc(timeout);
+                self.adopt_timeout_qc(timeout)?;
                 self.answer_stale_timeout(timeout)?;
             }
             tracing::trace!(target: "n42::cl::engine", current_view, msg_view = view, "discarding stale consensus message");
@@ -1916,6 +2386,16 @@ impl ConsensusEngine {
         }
     }
 
+    /// Kind label, voter and block hash of a vote or commit vote, for the
+    /// drop lines on the vote path; `None` for any other message.
+    const fn vote_drop_key(msg: &ConsensusMessage) -> Option<(&'static str, u32, B256)> {
+        match msg {
+            ConsensusMessage::Vote(v) => Some(("vote", v.voter, v.block_hash)),
+            ConsensusMessage::CommitVote(cv) => Some(("commit_vote", cv.voter, cv.block_hash)),
+            _ => None,
+        }
+    }
+
     /// The sender a buffered future message is attributed to, and the hash
     /// that tells two messages of one kind, view and sender apart.
     fn future_message_key(msg: &ConsensusMessage) -> (u8, Option<u32>, B256) {
@@ -1936,6 +2416,77 @@ impl ConsensusEngine {
     fn future_message_digest(msg: &ConsensusMessage) -> Option<B256> {
         let encoded = bincode::serialize(msg).ok()?;
         Some(B256::from(*blake3::hash(&encoded).as_bytes()))
+    }
+
+    /// P2P-OPEN row 3: makes room among the buffered copies of
+    /// `(view, proposer, block_hash)` for a new copy justified at
+    /// `justify_view` (`verified`: its QC verified on arrival). Returns
+    /// whether the new copy may be buffered. See `buffer_future_message`.
+    fn make_room_for_proposal_copy(
+        &mut self,
+        view: ViewNumber,
+        proposer: u32,
+        block_hash: B256,
+        justify_view: ViewNumber,
+        verified: bool,
+    ) -> bool {
+        // Digests of buffered proposals that left the buffer by another road
+        // (caps, replay) are forgotten here, so the set stays bounded.
+        if self.future_unverified_proposals.len() > self.future_msg_buffer.len() {
+            let present: HashSet<B256> =
+                self.future_msg_buffer.iter().filter_map(|(_, m)| Self::future_message_digest(m)).collect();
+            self.future_unverified_proposals.retain(|d| present.contains(d));
+        }
+        // (index, justify view, unverified) of every buffered copy.
+        let copies: Vec<(usize, ViewNumber, bool)> = self
+            .future_msg_buffer
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (buffered_view, buffered))| match buffered {
+                ConsensusMessage::Proposal(b)
+                    if *buffered_view == view && b.proposer == proposer && b.block_hash == block_hash =>
+                {
+                    let unverified = Self::future_message_digest(buffered)
+                        .is_some_and(|d| self.future_unverified_proposals.contains(&d));
+                    Some((index, b.justify_qc.view, unverified))
+                }
+                _ => None,
+            })
+            .collect();
+        let lowest = |unverified_only: bool| {
+            copies
+                .iter()
+                .filter(|(_, _, unverified)| !unverified_only || *unverified)
+                .min_by_key(|(_, justify_view, _)| *justify_view)
+                .copied()
+        };
+        let unverified_count = copies.iter().filter(|(_, _, unverified)| *unverified).count();
+        let evict = if !verified && unverified_count >= MAX_UNVERIFIED_COPIES_PER_PROPOSAL {
+            // An unverified copy competes with unverified copies only.
+            match lowest(true) {
+                Some((index, lowest_view, _)) if justify_view > lowest_view => Some(index),
+                _ => return false,
+            }
+        } else if copies.len() >= MAX_JUSTIFIES_PER_PROPOSAL {
+            match (verified, lowest(true), lowest(false)) {
+                // A verified copy evicts an unverified one first, whatever
+                // its view.
+                (true, Some((index, ..)), _) => Some(index),
+                (true, None, Some((index, lowest_view, _))) if justify_view > lowest_view => Some(index),
+                (false, Some((index, lowest_view, _)), _) if justify_view > lowest_view => Some(index),
+                _ => return false,
+            }
+        } else {
+            None
+        };
+        if let Some(index) = evict {
+            // `remove`, not `swap_remove`: the buffer keeps arrival order.
+            let (_, removed) = self.future_msg_buffer.remove(index);
+            if let Some(digest) = Self::future_message_digest(&removed) {
+                self.future_unverified_proposals.remove(&digest);
+            }
+        }
+        true
     }
 
     /// Buffers a message for a future view inside the window, bounded and
@@ -2005,9 +2556,21 @@ impl ConsensusEngine {
         // aggregate verification per buffered future proposal.
         if let ConsensusMessage::Proposal(proposal) = &msg {
             let qc = &proposal.justify_qc;
-            if qc.view > 0
-                && self.resolve_qc_validator_set(qc).is_ok()
-                && self.verify_qc_any_domain_or_known(qc).is_err()
+            // A QC whose view's set is known here but which does not resolve
+            // against it (a signer bitmap of the wrong length) is malformed,
+            // not unverifiable: dropped like a QC that does not verify
+            // (review D1). So is a view-0 QC that is not the genesis QC (D2).
+            // Only a QC whose set is truly unknown is buffered unverified.
+            let set_known = self.epoch_manager.known_validator_set_for_view(qc.view).is_some();
+            let malformed = if qc.view == 0 {
+                !crate::wire_bridge::is_engine_genesis_qc(qc)
+            } else {
+                set_known && self.resolve_qc_validator_set(qc).is_err()
+            };
+            if malformed
+                || (qc.view > 0
+                    && self.resolve_qc_validator_set(qc).is_ok()
+                    && self.verify_qc_any_domain_or_known(qc).is_err())
             {
                 tracing::debug!(target: "n42::cl::engine",
                     msg_view = view,
@@ -2016,6 +2579,40 @@ impl ConsensusEngine {
                 );
                 self.unauthenticated = Some((view, "future-view proposal QC"));
                 return false;
+            }
+            // P2P-OPEN row 3: a copy justified below the lock could never be
+            // voted on (its rank fails at replay); it is not kept.
+            if qc.view < self.round_state.locked_qc().view {
+                tracing::debug!(target: "n42::cl::engine", msg_view = view, qc_view = qc.view,
+                    locked_view = self.round_state.locked_qc().view,
+                    "dropping future-view proposal: its justify is below the lock");
+                return false;
+            }
+            // At most MAX_JUSTIFIES_PER_PROPOSAL copies per (view, proposer,
+            // block), each with another justify: the lowest justify view
+            // makes room for a higher one; one at or below them all is
+            // dropped (a tie never displaces a kept copy). Stale copies
+            // cannot crowd out the genuine one. A copy whose QC could not be
+            // verified (set unknown here) never evicts a verified copy, and
+            // at most MAX_UNVERIFIED_COPIES_PER_PROPOSAL of them are kept;
+            // a verified copy evicts an unverified one first (review N1).
+            // Verified above: the genesis QC, or a QC whose set resolves.
+            let verified = qc.view == 0 || self.resolve_qc_validator_set(qc).is_ok();
+            let (proposer, block_hash, justify_view) = (proposal.proposer, proposal.block_hash, qc.view);
+            if !self.make_room_for_proposal_copy(view, proposer, block_hash, justify_view, verified) {
+                tracing::debug!(target: "n42::cl::engine", msg_view = view, qc_view = justify_view, verified,
+                    "dropping future-view proposal copy: its block's copies are full with higher or verified justifies");
+                return false;
+            }
+            // The digest follows this copy's status: a copy buffered
+            // verified clears a leftover digest of the same bytes taken
+            // unverified earlier (review D2).
+            if let Some(digest) = digest {
+                if verified {
+                    self.future_unverified_proposals.remove(&digest);
+                } else {
+                    self.future_unverified_proposals.insert(digest);
+                }
             }
         }
 
@@ -2156,64 +2753,126 @@ impl ConsensusEngine {
         msg: &ConsensusMessage,
         msg_view: ViewNumber,
     ) -> ConsensusResult<bool> {
-        let current_view = self.round_state.current_view();
-
         // Genesis QC (view 0) has no real signatures — skip it.
         let qc = match Self::extract_qc_from_message(msg) {
-            Some(qc) if qc.view > 0 => qc,
+            Some(qc) if qc.view > 0 => qc.clone(),
             _ => return Ok(false),
         };
-
-        // A QC proves a quorum reached qc.view, so the jump target is its
-        // successor (see below). A QC that cannot move the view is refused
-        // before any pairing.
-        if qc.view.saturating_add(1) <= current_view {
-            return Ok(false);
+        // AM48 1.2: only an authenticated higher-view carrier takes the node
+        // from V to V + 1 on QC(V). A PrepareQC carrier must name its own
+        // QC's view, and a Timeout or Proposal must carry a valid signature
+        // of its sender for its view; otherwise its QC is adopted as from a
+        // carrier at or below the view (QC(V) in place, a QC above the view
+        // still enters after it). A badly signed message never moves the
+        // node out of V on QC(V) (second review of a2665ad48, F1).
+        let mismatched_pqc = matches!(msg, ConsensusMessage::PrepareQC(pqc) if pqc.qc.view != pqc.view);
+        if mismatched_pqc
+            || (qc.view == self.round_state.current_view() && !self.carrier_signature_verifies(msg))
+        {
+            return Ok(match self.adopt_qc_by(&qc, QcCarrier::AtOrBelowView)? {
+                super::adoption::QcAdoption::Entered => true,
+                super::adoption::QcAdoption::Unverified => {
+                    // As `jump_by_carried_qc`: a forged QC of a known set is
+                    // the sender's, and the message takes no buffer slot.
+                    if self.resolve_qc_validator_set(&qc).is_ok() {
+                        self.unauthenticated = Some((qc.view, "QC carried for a view jump"));
+                    }
+                    false
+                }
+                _ => false,
+            });
         }
-        if matches!(msg, ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)) {
-            return Ok(false);
-        }
-
-        // A QC this node already holds as its lock or its last commit was
-        // verified before it got there: it still justifies the jump (the
-        // next leader proposes on exactly that lock, and its proposal may
-        // arrive before the Decide that would move this follower), only the
-        // pairing is skipped. (A memo of verified QCs would never hit: one
-        // that verifies always jumps, and the view early-out above refuses
-        // it after that.)
-        let already_verified =
-            qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc();
-
         // Proposal/Timeout/NewView can carry either a prepare QC or a commit QC as
         // their justify/high QC, so the view-jump path must accept both domains.
         // For Decide we know the exact changes_hash from the message; for others
-        // we fall back to ZERO since the proposal is not yet cached on this
-        // far-behind node (acceptable: the next regular proposal will retry).
+        // we fall back to the cache (else ZERO) since the proposal is not yet
+        // cached on this far-behind node (acceptable: the next regular proposal
+        // will retry).
+        let carried = match msg {
+            ConsensusMessage::Decide(decide) => CarriedQc::Commit(decide.validator_changes_hash),
+            ConsensusMessage::PrepareQC(_) => CarriedQc::Vote,
+            ConsensusMessage::Proposal(_) | ConsensusMessage::Timeout(_) | ConsensusMessage::NewView(_) => {
+                CarriedQc::AnyDomain
+            }
+            ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => return Ok(false),
+        };
+        Ok(self.jump_by_carried_qc(&qc, carried, msg_view, "QC carried for a view jump")?.entered())
+    }
+
+    /// Whether a future-view carrier's own signature verifies: a Timeout's
+    /// sender over its view, a Proposal's proposer (the leader of its view)
+    /// over its view, block and changes, each against the set known exactly
+    /// for that view. Anything else, or an unknown set, is `false`.
+    fn carrier_signature_verifies(&self, msg: &ConsensusMessage) -> bool {
+        match msg {
+            ConsensusMessage::Timeout(t) => self
+                .epoch_manager
+                .known_validator_set_for_view(t.view)
+                .and_then(|set| set.get_public_key(t.sender).ok())
+                .is_some_and(|pk| {
+                    self.signing_profile.verify_single(pk, &self.signing_profile.timeout_message(t.view), &t.signature)
+                }),
+            ConsensusMessage::Proposal(p) => {
+                let Some(set) = self.epoch_manager.known_validator_set_for_view(p.view) else {
+                    return false;
+                };
+                if p.proposer != LeaderSelector::leader_for_view_with_tenure(p.view, self.leader_tenure, set) {
+                    return false;
+                }
+                let message = self.signing_profile.proposal_message(p.view, p.block_hash, &p.validator_changes);
+                set.get_public_key(p.proposer)
+                    .is_ok_and(|pk| self.signing_profile.verify_single(pk, &message, &p.signature))
+            }
+            _ => false,
+        }
+    }
+
+    /// The QC view jump for a QC carried by something that is not itself a
+    /// quorum proof of its view (a future-view message, a `view_cert/1`
+    /// reply): verified in `carried`'s domain against the set authorized
+    /// for its exact view, then [`Self::enter_after_verified_qc`]. A QC
+    /// that cannot move the view is refused before any pairing
+    /// ([`super::view_cert::CertAdoption::NotAhead`]). A QC this node
+    /// already holds as its lock or its last commit was verified before it
+    /// got there: it still justifies the jump, only the pairing is skipped.
+    /// One that does not verify is forged only when the set it names is
+    /// known (an unknown set is a gap in this node's history, not the
+    /// sender's fault): it is recorded as unauthenticated (`what`) for the
+    /// caller to count. `msg_view` is logged only: the target is exactly
+    /// `qc.view + 1`.
+    pub(super) fn jump_by_carried_qc(
+        &mut self,
+        qc: &QuorumCertificate,
+        carried: CarriedQc,
+        msg_view: ViewNumber,
+        what: &'static str,
+    ) -> ConsensusResult<super::view_cert::CertAdoption> {
+        use super::view_cert::CertAdoption;
+        let current_view = self.round_state.current_view();
+        if qc.view == 0 || qc.view.saturating_add(1) <= current_view {
+            return Ok(CertAdoption::NotAhead);
+        }
+
+        let already_verified =
+            qc == self.round_state.locked_qc() || self.is_trusted_committed_qc(qc);
+
         // Every arm resolves the set authorized for the QC's exact view and
         // refuses the jump when it is unknown, never a guessed set.
         let verify_result = if already_verified {
             Ok(())
         } else {
-            match msg {
-                ConsensusMessage::Decide(decide) => {
-                    self.resolve_qc_validator_set(qc).and_then(|set| {
-                        super::quorum::verify_commit_qc_with_profile(
-                            qc,
-                            set,
-                            &decide.validator_changes_hash,
-                            self.signing_profile,
-                        )
+            match carried {
+                CarriedQc::Commit(changes_hash) => self
+                    .resolve_qc_validator_set(qc)
+                    .and_then(|set| {
+                        super::quorum::verify_commit_qc_with_profile(qc, set, &changes_hash, self.signing_profile)
                     })
-                }
-                ConsensusMessage::PrepareQC(_) => {
-                    self.resolve_qc_validator_set(qc).and_then(|set| {
-                        super::quorum::verify_qc_with_profile(qc, set, self.signing_profile)
-                    })
-                }
-                ConsensusMessage::Proposal(_)
-                | ConsensusMessage::Timeout(_)
-                | ConsensusMessage::NewView(_) => self.verify_qc_any_domain_or_known(qc),
-                ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => return Ok(false),
+                    .inspect(|()| self.note_qc_domain(qc, self.signing_profile.commit_domain(changes_hash))),
+                CarriedQc::Vote => self
+                    .resolve_qc_validator_set(qc)
+                    .and_then(|set| super::quorum::verify_qc_with_profile(qc, set, self.signing_profile))
+                    .inspect(|()| self.note_qc_domain(qc, QcDomain::Vote)),
+                CarriedQc::AnyDomain => self.verify_qc_any_domain_or_known(qc),
             }
         };
         if let Err(error) = verify_result {
@@ -2222,42 +2881,57 @@ impl ConsensusEngine {
                 msg_view,
                 qc_view = qc.view,
                 %error,
+                what,
                 "QC view jump failed: QC does not verify against its view's validator set"
             );
-            // Forged only when the set it names is known: an unknown set is
-            // a gap in this node's history, not the sender's fault.
             if self.resolve_qc_validator_set(qc).is_ok() {
-                self.unauthenticated = Some((qc.view, "QC carried for a view jump"));
+                self.unauthenticated = Some((qc.view, what));
+                return Ok(CertAdoption::Forged(error.to_string()));
             }
-            return Ok(false);
+            return Ok(CertAdoption::UnknownSet);
         }
 
         // A QC proves that a quorum reached qc.view, so its successor is the highest
-        // view justified by this message. The outer msg_view may have only one signer;
+        // view justified by it. The outer msg_view may have only one signer;
         // allowing it to influence the target lets one Byzantine validator drag peers
         // through arbitrary views by attaching a valid historical QC.
         let target_view = qc.view.saturating_add(1);
-        if target_view <= current_view {
-            return Ok(false);
-        }
-
         tracing::info!(target: "n42::cl::engine",
             current_view,
             target_view,
             qc_view = qc.view,
             msg_view,
+            what,
             "QC-based view jump: recovering node catching up to network"
         );
 
-        self.note_certificate_signers(qc.view, &qc.signers);
-        self.round_state.update_locked_qc(qc);
-        self.round_state.reset_consecutive_timeouts();
+        Ok(if self.enter_after_verified_qc(qc)? { CertAdoption::Entered } else { CertAdoption::NotAhead })
+    }
 
+    /// The QC view jump shared by every road that holds a QC this engine
+    /// verified (a carried QC, a counted view report, a QC fetched or pulled
+    /// by catch-up): enters exactly `qc.view + 1` when that is above the
+    /// current view. The entry is journalled with the QC (V14-1, through
+    /// [`Self::advance_to_view_by`]), then the lock is raised and `c` reset
+    /// (AM48 1.2, 1.6) before anything is done in the view; sync is asked
+    /// for. A failed write raises nothing (F8). Entering is not signing:
+    /// the vote floor and the watermarks still decide every vote and
+    /// proposal. Returns whether the view moved.
+    pub(super) fn enter_after_verified_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<bool> {
+        let current_view = self.round_state.current_view();
+        let target_view = qc.view.saturating_add(1);
+        if qc.view == 0 || target_view <= current_view {
+            return Ok(false);
+        }
+
+        self.note_certificate_signers(qc.view, &qc.signers);
         self.emit(EngineOutput::SyncRequired {
             local_view: current_view,
             target_view,
         })?;
-        self.advance_to_view(target_view)?;
+        // AM48 1.2 / 1.6: `c` resets and the lock is raised, both only with
+        // the entry's journal write; a failed write leaves them as they were.
+        self.advance_to_view_adopting(target_view, EntryCertificate::Qc(qc.clone()), Some(qc.clone()), true)?;
 
         // Use actual view after advance: buffered-message replay may push view beyond target_view.
         let actual_view = self.round_state.current_view();
@@ -2271,9 +2945,19 @@ impl ConsensusEngine {
     // ── Internal helpers ──
 
     pub(super) fn advance_to_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {
+        // v1.4 V14-1: the certificate this entry was reached by, if the
+        // caller came through `advance_to_view_by`. Taken first, so it never
+        // outlives this call (nor attaches to a nested replayed entry).
+        let entry = self.take_pending_entry();
+        // AM48 1.2: the lock this entry carries, raised only after the write.
+        let entry_lock = self.entry.take_pending_lock();
         // Monotonicity guard: never regress the view. This can happen when buffered-message
         // replay triggers a nested advance_to_view (e.g., a replayed Decide).
         if new_view <= self.round_state.current_view() {
+            // Already at or past the view: the lock, when not above it, is
+            // an in-place raise (AM48 1.2).
+            let current = self.round_state.current_view();
+            self.apply_entry_lock(entry_lock.filter(|lock| lock.view <= current), current);
             return Ok(());
         }
         let closing_view = self.round_state.current_view();
@@ -2281,8 +2965,9 @@ impl ConsensusEngine {
         // AM38 item 9: the view entered is durable before anything is done in
         // it (TC, QC jump, NewView, the f+1 join all come through here). A
         // failed write changes nothing: the node stays in the view it is in,
-        // and the next certificate tries again.
-        let logged = self.vote_log.record_view(new_view);
+        // and the next certificate tries again. v1.4 V14-1: with the
+        // certificate it was entered by, in the same write.
+        let logged = self.journal_view_entry(new_view, entry);
         self.note_vote_log(logged)?;
 
         // Save current PrepareQC for piggybacking into the next Proposal (chained mode).
@@ -2358,6 +3043,12 @@ impl ConsensusEngine {
         }
 
         self.round_state.advance_view(new_view);
+        // AM48 1.2 (F8): the entry is journalled and the view has moved, so
+        // the lock it carries is raised now: after every step above that can
+        // fail (the journal write, the epoch outputs), so no error leaves the
+        // lock above the view, and before anything is done in the view (the
+        // buffered replay below sees it).
+        self.apply_entry_lock(entry_lock, new_view);
         self.arm_view_timer(new_view);
         self.vote_collector = None;
         self.commit_collector = None;
@@ -2396,6 +3087,8 @@ impl ConsensusEngine {
         self.processed_proposal = None;
         self.held_prepare_qc = None;
         self.held_leader_commit = None;
+        // A signature the committed-head rule held never crosses a view.
+        self.committed_head.hold = None;
 
         // Defense-in-depth: re-derive my_index from the current set on every view
         // advance. The epoch-boundary branch above only fires for live consensus
@@ -2447,10 +3140,47 @@ impl ConsensusEngine {
     }
 
     /// Starts `view`'s timer at `timeout(c)` with `c` as it stands, the
-    /// backoff group taken from the validator set held now (AM33).
+    /// backoff group taken from the validator set held now (AM33), counted
+    /// with `AM46a`'s margin after AM46's slot anchor
+    /// (`max(entry + timeout(c), anchor + m(c))`, the anchor read from the
+    /// highQC's block time): for a view entered by a QC or a TC.
+    ///
+    /// A view this node already sent its Timeout in (E7a put both vote
+    /// watermarks at it, journalled; e.g. an engine restored below its
+    /// journalled timeout view) is armed `now + base_eff`, not anchored,
+    /// whatever `c` is (AM46 item 2, n42-52 ruling of 2026-12-08): the timer
+    /// only paces the re-send, and the back-off governs the next views.
+    /// Profile 1 only (a slot grid installed); other chains keep their
+    /// pre-AM46 arm.
     pub(super) fn arm_view_timer(&mut self, view: ViewNumber) {
+        if self.pacemaker.slot_grid().is_some()
+            && self.round_state.last_voted_view() >= view
+            && self.round_state.last_commit_voted_view() >= view
+        {
+            self.arm_rebroadcast_timer(view);
+            return;
+        }
+        let parent_time = self.high_qc_block_time();
+        self.pacemaker.set_committee_size(self.validator_set().len() as usize);
+        self.pacemaker.reset_anchored(view, self.round_state.consecutive_timeouts(), parent_time);
+    }
+
+    /// `view`'s timer at `now + timeout(c)`, not anchored: a view this node
+    /// has already timed out in (AM46 item 2 anchors only a view not timed
+    /// out in).
+    pub(super) fn arm_timed_out_view_timer(&mut self, view: ViewNumber) {
         self.pacemaker.set_committee_size(self.validator_set().len() as usize);
         self.pacemaker.reset_for_view(view, self.round_state.consecutive_timeouts());
+    }
+
+    /// AM42 item 2 (in force with AM46's timers): once this node has sent
+    /// Timeout(`view`), the timer only paces its re-sends, every `base_eff`
+    /// whatever the count is (gov5 `rearmBase`), at `now + base_eff`, never
+    /// anchored on the slot (AM46 item 2). The count is left as it is
+    /// (AM33), so the next view's timer still backs off.
+    pub(super) fn arm_rebroadcast_timer(&mut self, view: ViewNumber) {
+        self.pacemaker.set_committee_size(self.validator_set().len() as usize);
+        self.pacemaker.reset_for_view(view, 0);
     }
 
     pub(super) fn validator_set_for_view(&self, view: ViewNumber) -> &ValidatorSet {
@@ -2527,17 +3257,30 @@ impl ConsensusEngine {
         &self,
         qc: &QuorumCertificate,
     ) -> ConsensusResult<()> {
-        if qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc() {
+        self.verify_qc_any_domain_or_known_with(qc, None)
+    }
+
+    /// [`Self::verify_qc_any_domain_or_known`] with the Commit-domain
+    /// changes hash a sender names for the QC (`None`: the cached one for
+    /// its block, else zero).
+    pub(super) fn verify_qc_any_domain_or_known_with(
+        &self,
+        qc: &QuorumCertificate,
+        changes_hash: Option<B256>,
+    ) -> ConsensusResult<()> {
+        if qc == self.round_state.locked_qc() || self.is_trusted_committed_qc(qc) {
             return Ok(());
         }
 
-        let changes_hash = self.cached_changes_hash(&qc.block_hash);
-        super::quorum::verify_qc_any_domain_with_profile(
+        let changes_hash = changes_hash.unwrap_or_else(|| self.cached_changes_hash(&qc.block_hash));
+        let domain = super::quorum::verify_qc_domain_with_profile(
             qc,
             self.resolve_qc_validator_set(qc)?,
             &changes_hash,
             self.signing_profile,
-        )
+        )?;
+        self.note_qc_domain(qc, domain);
+        Ok(())
     }
 
     /// Verifies a quorum certificate carried outside a consensus message: the
@@ -2568,6 +3311,12 @@ impl ConsensusEngine {
     /// `block_hash` has reached this engine: what its vote waits for.
     pub fn has_imported_block(&self, block_hash: &B256) -> bool {
         self.imported_blocks.contains(block_hash)
+    }
+
+    /// Whether a pending proposal of this block would get its Round-1 vote
+    /// now (profile 1: executed here with a passed includability check).
+    pub fn round1_released(&self, block_hash: &B256) -> bool {
+        self.round1_ready(*block_hash)
     }
 
     pub fn verify_header_qc(
@@ -2611,6 +3360,34 @@ impl ConsensusEngine {
     /// QC), here; the BLS checks, in [`SyncQcJob::verify`], which needs only
     /// the job and can run on any thread -- so a caller can check a range's
     /// QCs in parallel.
+    /// A CommitQC checked in full: the commit domain over the zero changes
+    /// hash, the set of its exact view (the genesis set on profile 1), the
+    /// BLS aggregate -- no shortcut for a QC this engine already holds.
+    /// What every committed-head source passes (the start check of
+    /// `committed-head.bin`, the checkpoint, the anchor, a header QC).
+    pub fn verify_commit_qc_strict(&self, qc: &QuorumCertificate) -> Result<(), String> {
+        if qc.view == 0 {
+            return Err("the genesis QC commits nothing".to_owned());
+        }
+        let set = self
+            .epoch_manager
+            .known_validator_set_for_view(qc.view)
+            .ok_or_else(|| format!("no validator set is known for view {}", qc.view))?;
+        super::quorum::verify_commit_qc_with_profile(qc, set, &B256::ZERO, self.signing_profile).map_err(|err| err.to_string())
+    }
+
+    /// [`Self::verify_commit_qc_strict`] of a QC in gov5's H2 wire encoding.
+    pub fn decode_commit_qc_strict(&self, bytes: &[u8]) -> Result<QuorumCertificate, String> {
+        let wire = n42_h2_wire::h2_wire::decode_h2_qc(bytes).map_err(|err| format!("does not decode: {err}"))?;
+        let set = self
+            .epoch_manager
+            .known_validator_set_for_view(wire.view)
+            .ok_or_else(|| format!("no validator set is known for view {}", wire.view))?;
+        let qc = crate::wire_bridge::qc_to_engine(&wire, set.len() as usize, "committed head QC").map_err(|err| err.to_string())?;
+        self.verify_commit_qc_strict(&qc)?;
+        Ok(qc)
+    }
+
     pub fn sync_anchor_qc_job(&self, wire: &n42_h2_wire::h2_wire::H2QuorumCertificate) -> SyncQcJob<'_> {
         if wire.view == 0 {
             return SyncQcJob::Done(SyncQcVerdict::Genesis);
@@ -2622,7 +3399,7 @@ impl ConsensusEngine {
             Ok(qc) => qc,
             Err(err) => return SyncQcJob::Done(SyncQcVerdict::Invalid(err.to_string())),
         };
-        if &qc == self.round_state.last_committed_qc() {
+        if self.is_trusted_committed_qc(&qc) {
             return SyncQcJob::Done(SyncQcVerdict::Anchor(Box::new(qc)));
         }
         SyncQcJob::Verify { qc: Box::new(qc), set, profile: self.signing_profile }
@@ -3873,6 +4650,42 @@ mod tests {
 
     #[test]
     fn test_engine_proposal_wrong_view() {
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        engine.advance_to_view(2).expect("view 2");
+        while rx.try_recv().is_ok() {}
+
+        // A valid view-1 proposal (genesis justify) received at view 2.
+        let view = 1;
+        let block_hash = B256::repeat_byte(0xCC);
+        let proposer = engine.leader_index_for_view(view);
+        let message = crate::protocol::quorum::proposal_signing_message(view, &block_hash, &None);
+        let proposal = n42_h2_primitives::consensus::Proposal {
+            view,
+            block_hash,
+            justify_qc: QuorumCertificate::genesis(),
+            proposer,
+            signature: sks[proposer as usize].sign(&message),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+
+        // Stale proposals are silently discarded by the pre-filter.
+        let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+            proposal,
+        )));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(engine.current_view(), 2);
+        assert_eq!(engine.last_voted_view(), 0);
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|o| !matches!(
+            o,
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
+                | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(_))
+        )));
+    }
+
+    #[test]
+    fn test_engine_proposal_view_zero_is_refused() {
         let (mut engine, sks, _, _rx) = make_engine(4, 0);
 
         use crate::protocol::quorum::signing_message;
@@ -3889,11 +4702,17 @@ mod tests {
             validator_changes: None,
         };
 
-        // Stale proposals are silently discarded by the pre-filter.
+        // A view-0 proposal justified by the genesis QC (view 0) is not a
+        // stale proposal but an invalid one: no real flow proposes at view
+        // 0 (the first proposal is view 1). AM36 item 5 in the engine
+        // (n42-52 ruling A, 2026-12-09) refuses it before the stale filter.
         let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
             proposal,
         )));
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(ConsensusError::JustifyViewNotBelowProposal { view: 0, justify_view: 0 })),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -5585,7 +6404,10 @@ mod tests {
             let view = current + 1;
             let leader = engine.leader_index_for_view(view);
             let block_hash = B256::repeat_byte(0xC7);
-            let genuine = signed_test_proposal(view, block_hash, leader, &sks[leader as usize]);
+            let mut genuine = signed_test_proposal(view, block_hash, leader, &sks[leader as usize]);
+            // Justified at the lock (P2P-OPEN row 3 drops a buffered copy
+            // whose justify is below it).
+            genuine.justify_qc = build_test_prepare_qc(current - 1, B256::repeat_byte(0xC2), &sks, &vs, &[0, 1, 2]);
             for i in 0..MAX_FUTURE_MESSAGES_PER_SENDER as u8 + 2 {
                 let mut forged = genuine.clone();
                 let mut qc =
@@ -6381,12 +7203,7 @@ mod tests {
         engine
             .process_event(ConsensusEvent::BlockImported(awaited))
             .expect("BlockImported should succeed");
-        engine.pending_proposal = Some(PendingProposal {
-            view: engine.current_view(),
-            block_hash: awaited,
-            justify_block: B256::ZERO,
-            justify_view: 0,
-        });
+        engine.pending_proposal = Some(PendingProposal::new(engine.current_view(), awaited, 0, B256::ZERO));
 
         for index in 0..128u64 {
             let mut bytes = [0x7f; 32];
@@ -8071,5 +8888,77 @@ mod am38_tests;
 mod am43_tests;
 
 #[cfg(test)]
+#[path = "state_machine_am48_tests.rs"]
+mod am48_tests;
+
+#[cfg(test)]
 #[path = "state_machine_am42_tests.rs"]
 mod am42_tests;
+
+#[cfg(test)]
+#[path = "state_machine_v14_1_tests.rs"]
+mod v14_1_tests;
+
+#[cfg(test)]
+#[path = "state_machine_v14_wire_tests.rs"]
+mod v14_wire_tests;
+
+#[cfg(test)]
+#[path = "state_machine_p1_base_timeout_tests.rs"]
+mod p1_base_timeout_tests;
+#[cfg(test)]
+#[path = "state_machine_p1_effective_timer_tests.rs"]
+mod p1_effective_timer_tests;
+#[cfg(test)]
+#[path = "state_machine_rebroadcast_tests.rs"]
+mod rebroadcast_tests;
+#[cfg(test)]
+#[path = "state_machine_am46_tests.rs"]
+mod am46_tests;
+
+#[cfg(test)]
+#[path = "state_machine_view_cert_tests.rs"]
+mod view_cert_tests;
+
+/// Test-only mutation of the AM38 item 6 header-view gate (range check,
+/// proposer binding and the fail-closed "header view unknown" refusal), per
+/// test thread: lets a
+/// test show that another check refuses a proposal on its own. Compiled out
+/// of every non-test build.
+#[cfg(test)]
+pub(super) mod am38_item6_test_switch {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OFF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether the gate is switched off on this thread.
+    pub(in crate::protocol) fn is_off() -> bool {
+        OFF.with(Cell::get)
+    }
+
+    /// Switches the gate off on this thread until the guard drops.
+    pub(in crate::protocol) fn switch_off() -> Guard {
+        OFF.with(|off| off.set(true));
+        Guard
+    }
+
+    /// Restores the gate when dropped.
+    #[derive(Debug)]
+    pub(in crate::protocol) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OFF.with(|off| off.set(false));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "state_machine_justify_view_bound_tests.rs"]
+mod justify_view_bound_tests;
+
+#[cfg(test)]
+#[path = "state_machine_committed_head_tests.rs"]
+mod committed_head_tests;

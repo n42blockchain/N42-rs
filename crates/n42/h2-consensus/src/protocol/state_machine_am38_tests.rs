@@ -5,7 +5,9 @@
 //! highQC) is raised by every verified QC, a single Timeout's included, so a
 //! lock no TC carried -- the hidden lock -- still reaches the next leader.
 
-use super::profile1_tests::{engine, follower_of, outputs, prepare_qc, propose, proposed_justify, timeout, votes_for};
+use super::profile1_tests::{
+    engine, follower_of, outputs, prepare_qc, propose, proposed_justify, timeout, votes_for, FlakyLog, Keys,
+};
 use super::*;
 use crate::VoteRules;
 use n42_h2_primitives::consensus::PrepareQC;
@@ -48,6 +50,7 @@ fn a_hidden_lock_reported_after_the_tc_justifies_the_next_proposal() {
     assert_eq!(l.persistable_lock().view, 0, "a lock on a block not durable here is not persisted");
     assert_eq!(l.proposal_parent(), x, "the leader builds on (and so fetches) the locked block");
     let _ = outputs(&mut lrx);
+    l.remember_parent(y, l.proposal_parent());
     l.process_event(ConsensusEvent::BlockReady(y, None)).expect("the block");
     let out = outputs(&mut lrx);
     assert_eq!(proposed_justify(&out), Some((1, x)), "justified by the hidden lock");
@@ -65,8 +68,8 @@ fn a_hidden_lock_reported_after_the_tc_justifies_the_next_proposal() {
     assert_eq!(a.locked_qc().view, 1, "A keeps its lock");
     let _ = outputs(&mut arx);
     a.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("A takes the proposal");
-    a.remember_parent(y, x);
-    a.process_event(ConsensusEvent::BlockChecked(y)).expect("the check");
+    a.remember_test_block(y, x, next);
+    a.process_event(ConsensusEvent::BlockImported(y)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut arx), y), 1, "A votes: the hidden lock is released");
 }
 
@@ -131,7 +134,7 @@ fn the_header_view_lies_between_the_justify_and_the_proposal() {
             e.remember_header_view(y, header_view);
         }
         e.remember_parent(y, x);
-        let _ = e.process_event(ConsensusEvent::BlockChecked(y));
+        let _ = e.process_event(ConsensusEvent::BlockImported(y));
         (taken, votes_for(&outputs(&mut rx), y))
     };
 
@@ -187,7 +190,7 @@ fn a_proposal_carrying_another_leaders_block_is_refused() {
             e.remember_header_view(y, header_view);
         }
         e.remember_parent(y, x);
-        let _ = e.process_event(ConsensusEvent::BlockChecked(y));
+        let _ = e.process_event(ConsensusEvent::BlockImported(y));
         (taken, votes_for(&outputs(&mut rx), y))
     };
 
@@ -272,6 +275,7 @@ fn the_leader_checks_the_header_range_against_the_justify_it_sends() {
     // The fresh block on the justify's block, header view = the view.
     assert_eq!(l.proposal_parent(), x, "the fresh block is built on the justify's block");
     l.remember_header_view(y, next);
+    l.remember_parent(y, l.proposal_parent());
     l.process_event(ConsensusEvent::BlockReady(y, None)).expect("the fresh block");
     let proposal = proposal_out(&outputs(&mut lrx)).expect("a proposal");
     assert_eq!((proposal.view, proposal.block_hash), (next, y));
@@ -294,6 +298,201 @@ fn the_leader_checks_the_header_range_against_the_justify_it_sends() {
     a.remember_header_view(y, next);
     a.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("A takes the proposal");
     a.remember_parent(y, x);
-    a.process_event(ConsensusEvent::BlockChecked(y)).expect("the check");
+    a.process_event(ConsensusEvent::BlockImported(y)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut arx), y), 1, "A votes for the fresh proposal");
+}
+
+/// AM38 item 6 fails closed on profile 1, as in gov5
+/// (`profile1HeaderViewInRange`) and n42-26 (`check_vote_view`): a block
+/// whose parent is known but whose header view is not gets no Round-1 vote.
+/// The proposal itself is taken (the header may still come); once the header
+/// view is known, in range, the block's next import event casts the vote.
+/// Out of range, it stays withheld. Off profile 1 an unknown header view
+/// still passes, as before.
+#[test]
+fn an_unknown_header_view_withholds_the_profile1_vote() {
+    let me = follower_of(&[2]);
+    let (x, y) = (B256::repeat_byte(0xF7), B256::repeat_byte(0xF8));
+    let run = |rules: VoteRules, learned: Option<u64>| {
+        let (mut e, sks, vs, mut rx) = engine(me, true, rules);
+        let qc1 = prepare_qc(&e, &sks, &vs, 1, x);
+        e.advance_to_view(2).expect("view 2");
+        propose(&mut e, &sks, 2, y, qc1).expect("the proposal is taken without its header view");
+        e.remember_parent(y, x);
+        e.process_event(ConsensusEvent::BlockImported(y)).expect("the import");
+        let before = votes_for(&outputs(&mut rx), y);
+        if let Some(header_view) = learned {
+            e.remember_header_view(y, header_view);
+        }
+        // The service re-drives the import of a block it already holds.
+        e.process_event(ConsensusEvent::BlockImported(y)).expect("the import again");
+        (before, votes_for(&outputs(&mut rx), y), e.standing_proposal_block())
+    };
+
+    let (before, after, standing) = run(VoteRules::PROFILE1, None);
+    assert_eq!((before, after), (0, 0), "profile 1: no vote without the header view");
+    assert_eq!(standing, Some(y), "the proposal still stands, waiting for the header");
+    let (before, after, _) = run(VoteRules::PROFILE1, Some(2));
+    assert_eq!((before, after), (0, 1), "profile 1: the vote once the header view is known and in range");
+    let (before, after, _) = run(VoteRules::PROFILE1, Some(3));
+    assert_eq!((before, after), (0, 0), "profile 1: a header view learned out of range keeps it withheld");
+    let (before, _, _) = run(VoteRules::TODAY, None);
+    assert_eq!(before, 1, "off profile 1 an unknown header view passes, as before");
+}
+
+/// A profile-1 follower of a four-member set with gov5's leader tenure of
+/// 8: views 72-79 share one leader. Returns the engine (in view 1) and the
+/// first member that leads none of `views`.
+fn tenure8_follower(views: &[u64]) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>) {
+    let (mut probe, ..) = engine(0, true, VoteRules::PROFILE1);
+    probe.set_leader_tenure(8);
+    let leaders: Vec<u32> = views.iter().map(|v| probe.leader_index_for_view(*v)).collect();
+    let me = (0..4u32).find(|i| !leaders.contains(i)).expect("a follower");
+    let (mut e, sks, vs, rx) = engine(me, true, VoteRules::PROFILE1);
+    e.set_leader_tenure(8);
+    (e, sks, vs, rx)
+}
+
+/// AM38 item 6: a header view strictly below the justify view is refused,
+/// on arrival when the header is known and at the vote when it is learned
+/// after the proposal. Header (73) and proposal (76) share a leader, so
+/// only the range refuses it.
+#[test]
+fn a_header_view_below_the_justify_view_is_refused() {
+    let (x, y) = (B256::repeat_byte(0xE5), B256::repeat_byte(0xE6));
+    let run = |header_first: bool| {
+        let (mut e, sks, vs, mut rx) = tenure8_follower(&[72]);
+        assert_eq!(e.leader_index_for_view(73), e.leader_index_for_view(76), "one tenure");
+        let qc74 = prepare_qc(&e, &sks, &vs, 74, x);
+        e.advance_to_view(76).expect("view 76");
+        if header_first {
+            e.remember_header_view(y, 73);
+        }
+        let taken = propose(&mut e, &sks, 76, y, qc74);
+        if !header_first {
+            e.remember_header_view(y, 73);
+        }
+        e.remember_parent(y, x);
+        let _ = e.process_event(ConsensusEvent::BlockImported(y));
+        (taken, votes_for(&outputs(&mut rx), y))
+    };
+    let (taken, votes) = run(true);
+    assert!(
+        matches!(taken, Err(ConsensusError::HeaderViewOutOfRange { view: 76, header_view: 73, justify_view: 74 })) && votes == 0,
+        "header view below the justify view, known on arrival: {taken:?}, {votes}"
+    );
+    let (taken, votes) = run(false);
+    assert!(taken.is_ok() && votes == 0, "header view below the justify view, learned late: {taken:?}, {votes}");
+}
+
+/// gov5's case a: the leader of views 72-79 seals its block with header
+/// view 73; view 73 times out, the TC enters view 74, and the same leader
+/// proposes that block in view 74 on the TC's high QC (view 72). justify 72
+/// < header 73 <= proposal 74, one leader: voted for, whether the header is
+/// known on arrival or learned after.
+#[test]
+fn gov5_case_a_a_block_sealed_in_the_timed_out_view_is_voted_for_after_the_tc() {
+    let (x, y) = (B256::repeat_byte(0xE7), B256::repeat_byte(0xE8));
+    for header_first in [true, false] {
+        let (mut e, sks, vs, mut rx) = tenure8_follower(&[72]);
+        let me = e.my_index;
+        assert_eq!(e.leader_index_for_view(73), e.leader_index_for_view(74), "one tenure");
+        let qc72 = prepare_qc(&e, &sks, &vs, 72, x);
+        e.advance_to_view(73).expect("view 73");
+        for sender in (0..4u32).filter(|i| *i != me) {
+            e.process_event(timeout(&e, &sks, 73, sender, qc72.clone())).expect("a timeout");
+        }
+        assert_eq!(e.current_view(), 74, "the TC of view 73 entered view 74");
+        let _ = outputs(&mut rx);
+        if header_first {
+            e.remember_header_view(y, 73);
+        }
+        propose(&mut e, &sks, 74, y, qc72.clone()).expect("the proposal");
+        if !header_first {
+            e.remember_header_view(y, 73);
+        }
+        e.remember_parent(y, x);
+        e.process_event(ConsensusEvent::BlockImported(y)).expect("the import");
+        assert_eq!(votes_for(&outputs(&mut rx), y), 1, "case a (header first: {header_first})");
+    }
+}
+
+/// gov5's case b, a kept-sibling re-proposal: the block of header view 72
+/// proposed again in view 75 of the same tenure, on a justify of view 71.
+#[test]
+fn gov5_case_b_a_block_re_proposed_later_in_its_tenure_is_voted_for() {
+    let (x, y) = (B256::repeat_byte(0xE9), B256::repeat_byte(0xEA));
+    for header_first in [true, false] {
+        let (mut e, sks, vs, mut rx) = tenure8_follower(&[72]);
+        assert_eq!(e.leader_index_for_view(72), e.leader_index_for_view(75), "one tenure");
+        let qc71 = prepare_qc(&e, &sks, &vs, 71, x);
+        e.advance_to_view(75).expect("view 75");
+        let _ = outputs(&mut rx);
+        if header_first {
+            e.remember_header_view(y, 72);
+        }
+        propose(&mut e, &sks, 75, y, qc71).expect("the proposal");
+        if !header_first {
+            e.remember_header_view(y, 72);
+        }
+        e.remember_parent(y, x);
+        e.process_event(ConsensusEvent::BlockImported(y)).expect("the import");
+        assert_eq!(votes_for(&outputs(&mut rx), y), 1, "case b (header first: {header_first})");
+    }
+}
+
+/// AM38 item 6 on the AM42 entry path: a standing proposal whose block is
+/// imported is voted for by `announce_view` only when its header view is in
+/// range. The import came while the header view was unknown (no vote then),
+/// so the entry is the first evaluation with the header view known. With a
+/// tenure of 1 views 2, 6 and 10 share a leader, so only the range refuses
+/// a header view of 2 (the justify's) or 10 (above the proposal's).
+#[test]
+fn the_entry_vote_applies_the_header_view_range() {
+    let me = follower_of(&[2]);
+    let (x, y) = (B256::repeat_byte(0xEB), B256::repeat_byte(0xEC));
+    for (header_view, want) in [(6u64, 1usize), (10, 0), (2, 0)] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        assert_eq!(e.leader_index_for_view(2), e.leader_index_for_view(6));
+        assert_eq!(e.leader_index_for_view(10), e.leader_index_for_view(6));
+        let qc2 = prepare_qc(&e, &sks, &vs, 2, x);
+        e.advance_to_view(6).expect("view 6");
+        propose(&mut e, &sks, 6, y, qc2).expect("the proposal");
+        e.remember_parent(y, x);
+        e.process_event(ConsensusEvent::BlockImported(y)).expect("the import");
+        assert_eq!(votes_for(&outputs(&mut rx), y), 0, "no vote without the header view");
+        e.remember_header_view(y, header_view);
+        e.announce_view().expect("the entry");
+        assert_eq!(votes_for(&outputs(&mut rx), y), want, "entry vote, header view {header_view}");
+    }
+}
+
+/// AM38 item 6 on the vote-log retry: a Round-1 vote whose log write failed
+/// is retried on the next event under every vote rule again, item 6
+/// included. Here the header view the retry sees is out of range (stored
+/// over the first one, standing in for any change between the attempt and
+/// the retry): the retry casts nothing. In range, it casts the vote. Views
+/// 2, 6 and 10 share a leader, so only the range refuses.
+#[test]
+fn the_vote_log_retry_applies_the_header_view_range() {
+    let me = follower_of(&[2]);
+    let (x, y) = (B256::repeat_byte(0xED), B256::repeat_byte(0xEE));
+    for (retry_header_view, want) in [(6u64, 1usize), (10, 0), (2, 0)] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        let log = std::sync::Arc::new(FlakyLog::default());
+        e.vote_log = log.clone();
+        let qc2 = prepare_qc(&e, &sks, &vs, 2, x);
+        e.advance_to_view(6).expect("view 6");
+        propose(&mut e, &sks, 6, y, qc2).expect("the proposal");
+        e.remember_header_view(y, 6);
+        e.remember_parent(y, x);
+        log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = e.process_event(ConsensusEvent::BlockImported(y));
+        assert_eq!(votes_for(&outputs(&mut rx), y), 0, "the write failed: no vote yet");
+        e.remember_header_view(y, retry_header_view);
+        log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Any event: an unrelated block's import.
+        let _ = e.process_event(ConsensusEvent::BlockImported(B256::repeat_byte(0x99)));
+        assert_eq!(votes_for(&outputs(&mut rx), y), want, "retry, header view {retry_header_view}");
+    }
 }

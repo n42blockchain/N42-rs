@@ -5,8 +5,9 @@
 //! after this node's Timeout for it; rejoin view sync -- the announcement on
 //! entry (timer to base, a standing proposal first, a Timeout only when no
 //! vote is cast), the answer to a stale Timeout, and the rejoiner moving
-//! only on a certificate -- the TC that answer carries. (Item 2, the re-broadcast at the base rate,
-//! is deferred to v1.4.)
+//! only on a certificate -- the TC that answer carries. Item 2, the re-send at
+//! the base rate (in force since n42-b2's ruling of 2026-12-06; its transport is
+//! still v1.4), is `state_machine_rebroadcast_tests.rs`.
 
 use super::profile1_tests::{engine, follower_of, outputs, propose, timeout, votes_for};
 use super::*;
@@ -42,8 +43,8 @@ fn no_vote_in_a_view_after_its_timeout() {
             assert_eq!(own_timeouts(&out, 1), 1, "Timeout(1) sent");
             assert_eq!((e.last_voted_view(), e.last_commit_voted_view()), (1, 1), "E7a watermarks at the timed-out view");
             propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("a valid proposal");
-            e.remember_parent(block, B256::repeat_byte(0x01));
-            e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+            e.remember_test_block(block, B256::repeat_byte(0x01), 1);
+            e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
             e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
             let out = outputs(&mut rx);
             assert_eq!(votes_for(&out, block), 0, "no vote after Timeout(1) (rules {rules:?}, h2 {h2})");
@@ -68,8 +69,8 @@ fn announce_leaves_a_standing_proposal_to_its_vote() {
     assert!(!e.announce_view().expect("the announcement"), "no Timeout");
     assert_eq!(own_timeouts(&outputs(&mut rx), 1), 0);
     assert!(e.pacemaker().remaining() <= BASE);
-    e.remember_parent(block, B256::repeat_byte(0x01));
-    e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+    e.remember_test_block(block, B256::repeat_byte(0x01), 1);
+    e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), block), 1, "the standing proposal is voted for");
 }
 

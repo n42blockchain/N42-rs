@@ -1,0 +1,608 @@
+{
+  "schema": "n42-p1-reward-vectors/1",
+  "source": "gov5 internal/profile1_reward_vectors_test.go: hotstuff Finalize with the node's reward function (apos.DoReward) on internal/testdata/profile1/standard_genesis.json; spec docs/P1_REWARD_DERIVATION.md",
+  "derivation": [
+    "rewards = [] if devBlockReward == 0, else [(coinbase, devBlockReward), (devFaucetAddress, devBlockReward)] in that order; no sorting, no dedup",
+    "amount is in wei (devBlockReward as written, a decimal string); every valid amount is a whole number of gwei \u003c= 2^64-1 gwei",
+    "item = rlp([address (20-byte string), amount (RLP integer: minimal big-endian, no leading zeros)])",
+    "withdrawalsRoot = keccak256(item_0 || item_1 || ...) -- a flat hash of the concatenation, NOT a trie; keccak256(\"\") = 0xc5d2...a470 for an empty list",
+    "block body rewards are the same list with the same per-item RLP; import requires hash(executed) == hash(body) == withdrawalsRoot"
+  ],
+  "dependsOn": {
+    "blockNumber": false,
+    "epoch": false,
+    "fork": false,
+    "timestamp": false,
+    "txFees": false
+  },
+  "genesis": {
+    "number": 0,
+    "rewards": [],
+    "withdrawalsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+    "note": "the genesis block pays nothing and carries the Ethereum empty trie root, not keccak256(\"\")"
+  },
+  "configs": [
+    {
+      "name": "standard",
+      "description": "internal/testdata/profile1/standard_genesis.json as is",
+      "chainId": 1144,
+      "n42Profile": 1,
+      "consensus": "hotstuff",
+      "epochLength": 200,
+      "leaderTenure": 8,
+      "devBlockReward": "1000000000000000000",
+      "devFaucetAddress": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+      "forksAtGenesis": [
+        "shanghaiTime",
+        "cancunTime",
+        "pragueTime",
+        "osakaTime",
+        "amsterdamTime"
+      ]
+    },
+    {
+      "name": "reward-1-gwei",
+      "description": "standard with devBlockReward 1 gwei (the smallest valid positive amount)",
+      "chainId": 1144,
+      "n42Profile": 1,
+      "consensus": "hotstuff",
+      "epochLength": 200,
+      "leaderTenure": 8,
+      "devBlockReward": "1000000000",
+      "devFaucetAddress": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+      "forksAtGenesis": [
+        "shanghaiTime",
+        "cancunTime",
+        "pragueTime",
+        "osakaTime",
+        "amsterdamTime"
+      ]
+    },
+    {
+      "name": "reward-max-gwei",
+      "description": "standard with devBlockReward (2^64-1) gwei (the largest valid amount)",
+      "chainId": 1144,
+      "n42Profile": 1,
+      "consensus": "hotstuff",
+      "epochLength": 200,
+      "leaderTenure": 8,
+      "devBlockReward": "18446744073709551615000000000",
+      "devFaucetAddress": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+      "forksAtGenesis": [
+        "shanghaiTime",
+        "cancunTime",
+        "pragueTime",
+        "osakaTime",
+        "amsterdamTime"
+      ]
+    },
+    {
+      "name": "reward-zero",
+      "description": "standard with devBlockReward \"0\": nothing is paid, the list is empty",
+      "chainId": 1144,
+      "n42Profile": 1,
+      "consensus": "hotstuff",
+      "epochLength": 200,
+      "leaderTenure": 8,
+      "devBlockReward": "0",
+      "devFaucetAddress": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+      "forksAtGenesis": [
+        "shanghaiTime",
+        "cancunTime",
+        "pragueTime",
+        "osakaTime",
+        "amsterdamTime"
+      ]
+    }
+  ],
+  "refusedConfigs": [
+    {
+      "name": "faucet-absent",
+      "change": "config.hotstuff.devFaucetAddress removed"
+    },
+    {
+      "name": "faucet-zero",
+      "change": "config.hotstuff.devFaucetAddress = 0x0000000000000000000000000000000000000000"
+    },
+    {
+      "name": "reward-not-whole-gwei",
+      "change": "config.hotstuff.devBlockReward = \"1000000001\" (wei, not a whole number of gwei)"
+    },
+    {
+      "name": "reward-above-max-gwei",
+      "change": "config.hotstuff.devBlockReward = \"18446744073709551616000000000\" (2^64 gwei)"
+    },
+    {
+      "name": "reward-json-number",
+      "change": "config.hotstuff.devBlockReward written as a JSON number"
+    },
+    {
+      "name": "apos-section",
+      "change": "config.apos present (the staking reward module)"
+    },
+    {
+      "name": "eth-el-compat",
+      "change": "config.hotstuff.ethELCompat = true (native rewards off)"
+    },
+    {
+      "name": "fork-after-genesis",
+      "change": "config.shanghaiTime = 1 (every fork must be 0)"
+    }
+  ],
+  "vectors": [
+    {
+      "name": "block-1",
+      "description": "block 1, coinbase validator 0",
+      "config": "standard",
+      "header": {
+        "number": 1,
+        "timestamp": 1795564801,
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x0af682426022f37276f3576c7560158a4070d8b2",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde940af682426022f37276f3576c7560158a4070d8b2880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde940af682426022f37276f3576c7560158a4070d8b2880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0xfdaedcee59793cc55325f319bb5f231e9fe287b5d441fc9c607ac987a1048680"
+    },
+    {
+      "name": "block-2",
+      "description": "block 2, coinbase validator 1",
+      "config": "standard",
+      "header": {
+        "number": 2,
+        "timestamp": 1795564802,
+        "coinbase": "0x77ff2e5d6dc13abe5c5a1cce449f8afe700b5d59"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x77ff2e5d6dc13abe5c5a1cce449f8afe700b5d59",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9477ff2e5d6dc13abe5c5a1cce449f8afe700b5d59880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde9477ff2e5d6dc13abe5c5a1cce449f8afe700b5d59880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0x6b1cc75a6311e6edd0599b628329faeb9b768b2533774724352de0bdae30a3cd"
+    },
+    {
+      "name": "ordinary",
+      "description": "an ordinary block, coinbase validator 2",
+      "config": "standard",
+      "header": {
+        "number": 1000,
+        "timestamp": 1795565800,
+        "coinbase": "0xd10ba39a54d488a12ee10204ad075b924a0d4393"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0xd10ba39a54d488a12ee10204ad075b924a0d4393",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde94d10ba39a54d488a12ee10204ad075b924a0d4393880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde94d10ba39a54d488a12ee10204ad075b924a0d4393880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0xe790442ef464b83696ab68bc6f7e7a720793c421b2e8a0eac28c198439455ca2"
+    },
+    {
+      "name": "coinbase-validator-3",
+      "description": "coinbase validator 3",
+      "config": "standard",
+      "header": {
+        "number": 1001,
+        "timestamp": 1795565801,
+        "coinbase": "0x94a62e128fb8499d75ed367f8c92e18dbd8f3fa4"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x94a62e128fb8499d75ed367f8c92e18dbd8f3fa4",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9494a62e128fb8499d75ed367f8c92e18dbd8f3fa4880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde9494a62e128fb8499d75ed367f8c92e18dbd8f3fa4880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0x9634309d78de44e44282630f0cd89bcedb5311e99129f8fbfc8cb47536af4f5a"
+    },
+    {
+      "name": "coinbase-non-validator",
+      "description": "coinbase an address outside the validator set (the derivation does not look at the set)",
+      "config": "standard",
+      "header": {
+        "number": 1002,
+        "timestamp": 1795565802,
+        "coinbase": "0x00000000000000000000000000000000000000ff"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x00000000000000000000000000000000000000ff",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9400000000000000000000000000000000000000ff880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde9400000000000000000000000000000000000000ff880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0xd27f34cb6644399c116c9a81febe6663b854220cb271a71f5f6c44512163a4e1"
+    },
+    {
+      "name": "coinbase-is-faucet",
+      "description": "coinbase == devFaucetAddress: two entries, same address, paid twice",
+      "config": "standard",
+      "header": {
+        "number": 1003,
+        "timestamp": 1795565803,
+        "coinbase": "0x42e9819036f61bf665d5f727e8c03121f12f586e"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0xa16af7863228ff847681a8105378e85ee6fcd270da26c0827891361ebf81c751"
+    },
+    {
+      "name": "epoch-boundary-minus-1",
+      "description": "the block before the first epoch boundary (epochLength 200)",
+      "config": "standard",
+      "header": {
+        "number": 199,
+        "timestamp": 1795564999,
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x0af682426022f37276f3576c7560158a4070d8b2",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde940af682426022f37276f3576c7560158a4070d8b2880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde940af682426022f37276f3576c7560158a4070d8b2880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0xfdaedcee59793cc55325f319bb5f231e9fe287b5d441fc9c607ac987a1048680"
+    },
+    {
+      "name": "epoch-boundary",
+      "description": "the first epoch boundary block (number = epochLength)",
+      "config": "standard",
+      "header": {
+        "number": 200,
+        "timestamp": 1795565000,
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x0af682426022f37276f3576c7560158a4070d8b2",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde940af682426022f37276f3576c7560158a4070d8b2880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde940af682426022f37276f3576c7560158a4070d8b2880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0xfdaedcee59793cc55325f319bb5f231e9fe287b5d441fc9c607ac987a1048680"
+    },
+    {
+      "name": "epoch-boundary-plus-1",
+      "description": "the block after the first epoch boundary",
+      "config": "standard",
+      "header": {
+        "number": 201,
+        "timestamp": 1795565001,
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x0af682426022f37276f3576c7560158a4070d8b2",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde940af682426022f37276f3576c7560158a4070d8b2880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde940af682426022f37276f3576c7560158a4070d8b2880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0xfdaedcee59793cc55325f319bb5f231e9fe287b5d441fc9c607ac987a1048680"
+    },
+    {
+      "name": "epoch-boundary-2",
+      "description": "the second epoch boundary block",
+      "config": "standard",
+      "header": {
+        "number": 400,
+        "timestamp": 1795565200,
+        "coinbase": "0x77ff2e5d6dc13abe5c5a1cce449f8afe700b5d59"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x77ff2e5d6dc13abe5c5a1cce449f8afe700b5d59",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9477ff2e5d6dc13abe5c5a1cce449f8afe700b5d59880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde9477ff2e5d6dc13abe5c5a1cce449f8afe700b5d59880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0x6b1cc75a6311e6edd0599b628329faeb9b768b2533774724352de0bdae30a3cd"
+    },
+    {
+      "name": "large-number",
+      "description": "block 2^32: no halving or schedule",
+      "config": "standard",
+      "header": {
+        "number": 4294967296,
+        "timestamp": 6090532096,
+        "coinbase": "0x77ff2e5d6dc13abe5c5a1cce449f8afe700b5d59"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x77ff2e5d6dc13abe5c5a1cce449f8afe700b5d59",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9477ff2e5d6dc13abe5c5a1cce449f8afe700b5d59880de0b6b3a7640000"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000000000000",
+          "amountGwei": "1000000000",
+          "amountBytes": "0x0de0b6b3a7640000",
+          "rlp": "0xde9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000"
+        }
+      ],
+      "preimage": "0xde9477ff2e5d6dc13abe5c5a1cce449f8afe700b5d59880de0b6b3a7640000de9442e9819036f61bf665d5f727e8c03121f12f586e880de0b6b3a7640000",
+      "withdrawalsRoot": "0x6b1cc75a6311e6edd0599b628329faeb9b768b2533774724352de0bdae30a3cd"
+    },
+    {
+      "name": "reward-1-gwei",
+      "description": "devBlockReward 1 gwei",
+      "config": "reward-1-gwei",
+      "header": {
+        "number": 1,
+        "timestamp": 1795564801,
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x0af682426022f37276f3576c7560158a4070d8b2",
+          "amountWei": "1000000000",
+          "amountGwei": "1",
+          "amountBytes": "0x3b9aca00",
+          "rlp": "0xda940af682426022f37276f3576c7560158a4070d8b2843b9aca00"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000",
+          "amountGwei": "1",
+          "amountBytes": "0x3b9aca00",
+          "rlp": "0xda9442e9819036f61bf665d5f727e8c03121f12f586e843b9aca00"
+        }
+      ],
+      "preimage": "0xda940af682426022f37276f3576c7560158a4070d8b2843b9aca00da9442e9819036f61bf665d5f727e8c03121f12f586e843b9aca00",
+      "withdrawalsRoot": "0xa10aa8ebb5cff34b8dbfa9e43349947c047eab0a6488d67ab8a5d0a15c81abe4"
+    },
+    {
+      "name": "reward-1-gwei-coinbase-is-faucet",
+      "description": "devBlockReward 1 gwei, coinbase == faucet",
+      "config": "reward-1-gwei",
+      "header": {
+        "number": 2,
+        "timestamp": 1795564802,
+        "coinbase": "0x42e9819036f61bf665d5f727e8c03121f12f586e"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000",
+          "amountGwei": "1",
+          "amountBytes": "0x3b9aca00",
+          "rlp": "0xda9442e9819036f61bf665d5f727e8c03121f12f586e843b9aca00"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "1000000000",
+          "amountGwei": "1",
+          "amountBytes": "0x3b9aca00",
+          "rlp": "0xda9442e9819036f61bf665d5f727e8c03121f12f586e843b9aca00"
+        }
+      ],
+      "preimage": "0xda9442e9819036f61bf665d5f727e8c03121f12f586e843b9aca00da9442e9819036f61bf665d5f727e8c03121f12f586e843b9aca00",
+      "withdrawalsRoot": "0xdec26eb3a7b478d66b245c29ba06ad91c44f6652aef6ab92e83923019f60520e"
+    },
+    {
+      "name": "reward-max-gwei",
+      "description": "devBlockReward (2^64-1) gwei: amount is 12 bytes, minimal big-endian",
+      "config": "reward-max-gwei",
+      "header": {
+        "number": 1,
+        "timestamp": 1795564801,
+        "coinbase": "0x94a62e128fb8499d75ed367f8c92e18dbd8f3fa4"
+      },
+      "rewards": [
+        {
+          "index": 0,
+          "role": "coinbase",
+          "address": "0x94a62e128fb8499d75ed367f8c92e18dbd8f3fa4",
+          "amountWei": "18446744073709551615000000000",
+          "amountGwei": "18446744073709551615",
+          "amountBytes": "0x3b9ac9ffffffffffc4653600",
+          "rlp": "0xe29494a62e128fb8499d75ed367f8c92e18dbd8f3fa48c3b9ac9ffffffffffc4653600"
+        },
+        {
+          "index": 1,
+          "role": "faucet",
+          "address": "0x42e9819036f61bf665d5f727e8c03121f12f586e",
+          "amountWei": "18446744073709551615000000000",
+          "amountGwei": "18446744073709551615",
+          "amountBytes": "0x3b9ac9ffffffffffc4653600",
+          "rlp": "0xe29442e9819036f61bf665d5f727e8c03121f12f586e8c3b9ac9ffffffffffc4653600"
+        }
+      ],
+      "preimage": "0xe29494a62e128fb8499d75ed367f8c92e18dbd8f3fa48c3b9ac9ffffffffffc4653600e29442e9819036f61bf665d5f727e8c03121f12f586e8c3b9ac9ffffffffffc4653600",
+      "withdrawalsRoot": "0xdbb66aa640f4ed2d449f7e9d3b237be5bc8f9f4c3c803e12d4f86c97551f35a8"
+    },
+    {
+      "name": "reward-zero-block-1",
+      "description": "devBlockReward 0: empty list, withdrawalsRoot = keccak256(\"\")",
+      "config": "reward-zero",
+      "header": {
+        "number": 1,
+        "timestamp": 1795564801,
+        "coinbase": "0x0af682426022f37276f3576c7560158a4070d8b2"
+      },
+      "rewards": [],
+      "preimage": "0x",
+      "withdrawalsRoot": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    },
+    {
+      "name": "reward-zero-coinbase-is-faucet",
+      "description": "devBlockReward 0, coinbase == faucet: still empty",
+      "config": "reward-zero",
+      "header": {
+        "number": 2,
+        "timestamp": 1795564802,
+        "coinbase": "0x42e9819036f61bf665d5f727e8c03121f12f586e"
+      },
+      "rewards": [],
+      "preimage": "0x",
+      "withdrawalsRoot": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    }
+  ]
+}

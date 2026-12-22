@@ -51,6 +51,8 @@ pub mod direct_transfer;
 pub mod frame_blocks;
 pub mod frame_scan;
 pub mod includability;
+pub mod p1_includability;
+pub mod p1_admission;
 pub mod batch_state;
 pub mod graft_fold;
 pub mod parallel_build;
@@ -113,7 +115,11 @@ pub mod head_reexecution;
 #[cfg(test)]
 mod profile1_vectors;
 #[cfg(test)]
+mod upfront_overflow;
+#[cfg(test)]
 mod profile1_requests;
+#[cfg(test)]
+mod p1_vectors_import;
 #[cfg(test)]
 mod profile1_v5;
 #[cfg(test)]
@@ -128,3 +134,15 @@ mod profile1_node_paths;
 mod profile1_eip8282;
 #[cfg(test)]
 mod profile1_eips;
+#[cfg(test)]
+mod profile1_deploy_size;
+#[cfg(test)]
+mod p1_saturation_vectors;
+#[cfg(test)]
+mod p1_precompile_suites;
+#[cfg(test)]
+mod p1_shared_vectors;
+#[cfg(test)]
+mod profile1_no_0302;
+#[cfg(test)]
+mod profile1_fused_ops;

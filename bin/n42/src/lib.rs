@@ -44,6 +44,8 @@ pub mod answer_at_insert;
 pub mod catchup_import;
 /// The RPC namespaces served on the public and authenticated transports.
 pub mod consensus_ext;
+/// Log queries on a deferred-execution chain: header `N + d` carries block `N`'s bloom.
+pub mod deferred_logs;
 pub mod engine_ext;
 pub mod follower_import;
 pub mod import_once;
@@ -57,8 +59,12 @@ pub mod queue_prune;
 pub mod queue_reorg;
 pub mod road_runtime;
 pub mod rpc_defaults;
+/// The start-up refusal of `--rpc.forwarder` on an N42 HotStuff chain.
+pub mod rpc_forwarder;
 pub mod snapshot_anchor;
 pub mod snapshot_bundle;
+/// CP1 section 7: no history below the snapshot (`n42_lowestAvailableBlock`, the -32010 gate).
+pub mod snapshot_gate;
 pub mod stacks;
 pub mod trace_cache;
 

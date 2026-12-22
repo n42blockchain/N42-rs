@@ -13,7 +13,7 @@
 //! Correctness: every kernel is verified byte-for-byte against the `blake3` crate
 //! in unit tests (random inputs incl. length edge cases), and the gov5 end-to-end
 //! cross-checks pin the whole pipeline. Runtime detection picks AVX-512 → AVX2 →
-//! scalar; `TWIG_NO_SIMD=1` forces scalar (A/B measurement, non-x86 parity).
+//! scalar; `TWIG_NO_SIMD=1` (exactly `1`) forces scalar (A/B measurement, non-x86 parity).
 
 use crate::{Hash, hash_leaf, hash_node};
 
@@ -59,13 +59,20 @@ enum Kernel {
     Avx512,
 }
 
+/// `TWIG_NO_SIMD`: exactly `1` forces the scalar kernel; unset, `0` or any
+/// other value keeps the SIMD autodetect. Exactly the value profile 1's
+/// environment allowlist accepts (`n42_qmdb_reth::profile1::ALLOWED_ENV`).
+fn scalar_forced(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 fn kernel() -> Kernel {
     use std::sync::OnceLock;
     static K: OnceLock<u8> = OnceLock::new();
     let v = *K.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
-            if !n42_env::flag("TWIG_NO_SIMD", false) {
+            if !scalar_forced(std::env::var("TWIG_NO_SIMD").ok().as_deref()) {
                 if std::arch::is_x86_feature_detected!("avx512f") {
                     return 2;
                 }
@@ -718,6 +725,19 @@ mod x86 {
                 }
             }
             flush(&lanes, n, &mut m1_t, &mut m2_t, &mut lens, &mut out_t, out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod no_simd_tests {
+    use super::scalar_forced;
+
+    #[test]
+    fn only_exactly_one_forces_scalar() {
+        assert!(scalar_forced(Some("1")));
+        for keeps_simd in [None, Some("0"), Some(""), Some("true"), Some("yes"), Some(" 1"), Some("01")] {
+            assert!(!scalar_forced(keeps_simd), "{keeps_simd:?}");
         }
     }
 }

@@ -466,6 +466,20 @@ pub fn decode_compact_body_header(
     encoded: &[u8],
     profile: N42HeaderProfile,
 ) -> Result<(B256, Header), BlockBodyError> {
+    decode_compact_body_header_with(encoded, profile, crate::profile1_body_rules())
+}
+
+/// [`decode_compact_body_header`] with profile 1's rules named: on profile
+/// 1 a compact body is refused before anything is read
+/// ([`BlockBodyError::Profile1Compact`]).
+pub fn decode_compact_body_header_with(
+    encoded: &[u8],
+    profile: N42HeaderProfile,
+    profile1: bool,
+) -> Result<(B256, Header), BlockBodyError> {
+    if profile1 {
+        return Err(BlockBodyError::Profile1Compact);
+    }
     let mut r = Reader(encoded);
     r.start()?;
     let header_rlp = r.bytes()?;
@@ -489,6 +503,20 @@ pub fn decode_compact_body(
     encoded: &[u8],
     profile: N42HeaderProfile,
 ) -> Result<CompactBlockBody<'_>, BlockBodyError> {
+    decode_compact_body_with(encoded, profile, crate::profile1_body_rules())
+}
+
+/// [`decode_compact_body`] with profile 1's rules named: on profile 1 a
+/// compact body is refused before anything is read
+/// ([`BlockBodyError::Profile1Compact`]).
+pub fn decode_compact_body_with(
+    encoded: &[u8],
+    profile: N42HeaderProfile,
+    profile1: bool,
+) -> Result<CompactBlockBody<'_>, BlockBodyError> {
+    if profile1 {
+        return Err(BlockBodyError::Profile1Compact);
+    }
     let mut r = Reader(encoded);
     let version = r.start()?;
     let header_rlp = r.bytes()?;

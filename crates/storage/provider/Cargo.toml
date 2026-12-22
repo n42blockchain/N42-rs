@@ -97,6 +97,9 @@ assert_matches.workspace = true
 rand.workspace = true
 
 tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
+# N42: `tests/n42_qmdb_unwind.rs` (its own process, a QMDB reader registered) needs the test
+# factory from outside the crate.
+reth-provider = { path = ".", features = ["test-utils"] }
 
 [features]
 test-utils = [

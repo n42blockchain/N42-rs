@@ -620,7 +620,7 @@ async fn a_leaders_headers_carry_its_last_committed_qc_once_it_has_one() {
         let wire = n42_h2_wire::h2_wire::decode_h2_qc(&extra.qc).expect("the embedded QC decodes");
         assert_eq!((wire.view, wire.block_hash), before, "the commit before this block");
         assert!(wire.view < extra.view);
-        svc.check_pulled_block(&header).expect("a cold node's range-pull check accepts it");
+        svc.check_pulled_block(&header, 0).expect("a cold node's range-pull check accepts it");
     }
     let held = svc.header_qc.lock().unwrap();
     assert_eq!(held.view, svc.engine().last_committed_qc().view);
@@ -927,7 +927,21 @@ async fn a_build_ahead_asks_the_builder_to_prepare_and_starts_the_execution_laye
         assert_eq!(contexts[0].head_timestamp, Some(header.timestamp));
         assert!(contexts[0].head_seen.is_some());
     }
-    // The forkchoice that starts the build runs on a task.
+    // The parent is not committed yet: its build waits, so the execution
+    // layer is never told it is the head (`latest` is the committed head).
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !el.calls().iter().any(|c| matches!(c, ElCall::ForkchoiceUpdatedWithAttrs(s) if s.head_block_hash == parent)),
+        "no build on an uncommitted parent: {:?}",
+        el.calls()
+    );
+    // Its import, then its commit, start it; the forkchoice that starts the
+    // build runs on a task.
+    svc.driver.cache_payload(parent, MockExecutionLayer::payload_for(parent, 4));
+    within(svc.driver.handle_output(&EngineOutput::ExecuteBlock(parent))).await;
+    within(svc.driver.handle_output(&committed(4, parent))).await;
     wait_for_build_on(&el, parent).await;
 }
 
@@ -984,6 +998,8 @@ async fn the_import_flush_builds_ahead_only_when_enabled_and_always_consumes_the
 
     svc.prepare_ahead = true;
     svc.prepare_on = Some(parent);
+    // A committed parent: the build starts at once.
+    svc.driver.commit_when_imported(parent);
     within(svc.flush_prepare()).await;
     wait_for_build_on(&el, parent).await;
 
@@ -1096,6 +1112,55 @@ impl n42_h2_consensus::VoteLogWriter for VoteLogDown {
     }
     fn record_commit_vote(&self, view: u64, lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
         self.record_vote(view, lock)
+    }
+}
+
+/// A vote log whose view-entry write fails (the V14-1 entry of a QC jump).
+#[derive(Debug)]
+struct EntryLogDown;
+
+impl n42_h2_consensus::VoteLogWriter for EntryLogDown {
+    fn record_vote(&self, _view: u64, _lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_commit_vote(&self, _view: u64, _lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_view(&self, _view: u64) -> n42_h2_consensus::ConsensusResult<()> {
+        Err(n42_h2_consensus::ConsensusError::VoteLogFsync("injected: disk gone".into()))
+    }
+    fn record_view_entry_with_domain(
+        &self,
+        view: u64,
+        _entry: &n42_h2_primitives::consensus::EntryCertificate,
+        _domain: n42_h2_primitives::consensus::QcDomain,
+    ) -> n42_h2_consensus::ConsensusResult<()> {
+        self.record_view(view)
+    }
+}
+
+/// The QC jump of catch-up (a fetched QC, the end of a pull) writes the
+/// entry journal; a Fatal from it (the vote log kept failing) is the
+/// engine's own fatal fault, carried to the step's end with its detail, not
+/// a warning (review of e0e426bd0).
+#[tokio::test]
+async fn a_fatal_entry_write_on_a_catch_up_qc_jump_stops_the_validator() {
+    for road in ["fetched", "pull"] {
+        let rig = node_with_vote_log(4, 0, Arc::new(EntryLogDown)).await;
+        let qc = super::halt_tests::commit_qc_for(&rig, &[0, 1, 2], 5, B256::repeat_byte(0x71));
+        let mut svc = rig.svc;
+        svc.engine.set_vote_log_fatal_after(1);
+        if road == "fetched" {
+            svc.adopt_fetched_qc(&qc, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
+        } else {
+            assert!(svc.engine.adopt_verified_qc(&qc));
+            svc.enter_after_pull();
+        }
+        assert_eq!(svc.engine.current_view(), 1, "{road}: the view does not move without its entry");
+        let err = svc.check_local_faults().expect_err("the step ends on the fatal fault");
+        let ServiceError::Fatal { reason, detail } = err else { panic!("{road}: {err:?}") };
+        assert_eq!(reason, "vote_log", "{road}");
+        assert!(detail.contains("in a row"), "{road}: the engine's own fault is carried, not the halt summary: {detail}");
     }
 }
 
@@ -1246,4 +1311,524 @@ async fn a_commit_forkchoice_answered_syncing_is_not_a_fault() {
     assert_eq!(rig.svc.driver.commits_refused(), 0);
     assert_eq!(rig.svc.voting_halted(), None, "Syncing does not halt");
     rig.svc.check_local_faults().expect("not fatal");
+}
+
+// ---------------------------------------------------------------------------
+// P1 (mxcp1-s): no own block for a view the engine will not propose in, and
+// the seal journalled before it is made
+// ---------------------------------------------------------------------------
+
+/// A vote log that notes, at each R1 record, how many calls the execution
+/// layer had seen: a record made before the build (and so before the seal,
+/// which follows the payload's resolution) sees none of the build's calls.
+#[derive(Debug, Default)]
+struct BuildOrderLog {
+    el: std::sync::OnceLock<MockExecutionLayer>,
+    records: std::sync::Mutex<Vec<(u64, usize)>>,
+}
+
+impl n42_h2_consensus::VoteLogWriter for BuildOrderLog {
+    fn record_vote(&self, view: u64, _lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        let builds = self.el.get().map_or(0, |el| {
+            el.calls()
+                .iter()
+                .filter(|c| matches!(c, ElCall::ForkchoiceUpdatedWithAttrs(_) | ElCall::ResolvePayload(_)))
+                .count()
+        });
+        self.records.lock().expect("records").push((view, builds));
+        Ok(())
+    }
+    fn record_commit_vote(&self, _view: u64, _lock: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+}
+
+/// Whether any own-block effect reached the outside: an execution-layer
+/// call (a build's forkchoice, a resolve, an import, any forkchoice), a
+/// published body, or a proposal.
+fn own_block_effects(svc: &H2Service<MockExecutionLayer>, el: &MockExecutionLayer) -> (usize, usize, usize) {
+    let proposals = svc.outbox.iter().filter(|m| matches!(m, Msg::Proposal(_))).count();
+    (el.calls().len(), svc.body_outbox.len(), proposals)
+}
+
+/// The mxcp1-s blocker: a leader at a view at (or below) its AM43 vote floor
+/// built, sealed, published and imported its block before the engine
+/// refused to propose it. Now nothing leaves: no build, no seal, no body,
+/// no import, no forkchoice, no proposal, no vote recorded; above the floor
+/// the same leader proposes as before.
+#[tokio::test]
+async fn a_leader_at_or_below_its_floor_builds_seals_publishes_and_imports_nothing() {
+    for floor_above in [0u64, 3] {
+        let rig = node(1, 0, None).await;
+        let mut svc = rig
+            .svc
+            .with_gov5_h2_profile(rig.keys[0].clone())
+            .with_payload_attributes(|context| Some(attributes_for(&context)));
+        let view = svc.engine().current_view();
+        svc.engine.set_vote_floor(view + floor_above).expect("floor");
+        assert!(svc.engine().is_current_leader());
+        let mut events = Vec::new();
+        within(svc.propose_if_leader(&mut events)).await.expect("ok");
+        assert_eq!(own_block_effects(&svc, &rig.el), (0, 0, 0), "floor {}: nothing built, published or proposed", view + floor_above);
+        assert!(svc.ready_bodies.is_empty() && svc.imported.is_empty(), "nothing imported");
+        assert_eq!(svc.engine().last_voted_view(), 0, "nothing signed");
+        assert_eq!(drained_votes_or_proposals(&mut svc), 0, "the engine emitted no proposal");
+        // The build ahead for the next view: refused while that view is at
+        // or below the floor too.
+        svc.block_headers.insert(ID.genesis_hash, Header::default());
+        let before = rig.el.calls().len();
+        svc.prepare_next_build(ID.genesis_hash, false).await;
+        // The build ahead's forkchoice runs on a spawned task.
+        for _ in 0..50 {
+            if rig.el.calls().len() > before {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let ahead = rig.el.calls().len() - before;
+        if view < view + floor_above {
+            assert_eq!(ahead, 0, "no build ahead for view {} under the floor {}", view + 1, view + floor_above);
+        } else {
+            assert!(ahead > 0, "a build ahead for view {} above the floor (control)", view + 1);
+        }
+    }
+
+    // Above the floor: as before.
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    let view = svc.engine().current_view();
+    svc.engine.set_vote_floor(view - 1).expect("floor");
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert!(svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(p) if p.view == view)), "proposes above the floor");
+    assert!(!svc.body_outbox.is_empty(), "and publishes its body");
+}
+
+/// The seal is this key's signature at its view: the self-vote is durable
+/// before the block is built and sealed (no build call precedes the
+/// record), so the highest signed view covers the seal before it leaves.
+#[tokio::test]
+async fn the_seal_is_journalled_before_the_block_is_built() {
+    let log = Arc::new(BuildOrderLog::default());
+    let rig = node_with_vote_log(1, 0, log.clone()).await;
+    log.el.set(rig.el.clone()).expect("el");
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    let view = svc.engine().current_view();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert!(svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(p) if p.view == view)), "proposed");
+    let records = log.records.lock().expect("records").clone();
+    assert_eq!(records.first(), Some(&(view, 0)), "the self-vote is recorded before any build call: {records:?}");
+    assert_eq!(records.iter().filter(|(v, _)| *v == view).count(), 1, "recorded once: {records:?}");
+    assert!(svc.engine().highest_signed_view() >= view);
+}
+
+/// Every hash an own-block effect named outside the service's memory: the
+/// execution layer's imports and forkchoices (heads and parents of builds).
+fn el_named(el: &MockExecutionLayer) -> Vec<B256> {
+    el.calls()
+        .iter()
+        .filter_map(|c| match c {
+            ElCall::NewPayload(h) | ElCall::NewPayloadBody(h) => Some(*h),
+            ElCall::ForkchoiceUpdated(s) | ElCall::ForkchoiceUpdatedWithAttrs(s) => Some(s.head_block_hash),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Review of 01ef018f4, AM38 item 6: the leader's first block for a view is
+/// refused for its header view, and a fresh block is sealed for the same
+/// view. The first must never have left the node: a body published before
+/// the engine took the block put two seals by one key in one view on the
+/// wire. At most one sealed header of the view is published, gossiped,
+/// stored for peers or imported, and it is the proposed one.
+#[tokio::test]
+async fn an_item6_rebuild_leaves_one_sealed_header_of_the_view_on_the_wire() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    // Item 6 is a Profile-1 rule: the node records header views only there.
+    svc.header_rules.profile1 = true;
+    // The gov5 normalizer, except that the first block is stamped with a
+    // header view above the proposal's: the engine refuses it (item 6).
+    let header_qc = Arc::clone(&svc.header_qc);
+    let key = rig.keys[0].clone();
+    let sealed = Arc::new(std::sync::Mutex::new(Vec::<B256>::new()));
+    let seen = Arc::clone(&sealed);
+    svc.driver.set_payload_normalizer(move |payload, header, view| {
+        let mut seen = seen.lock().expect("sealed");
+        let stamp = if seen.is_empty() { view + 5 } else { view };
+        let number = header.map_or(payload.payload.as_v1().block_number, |h| h.number);
+        let qc = HeaderQc::for_block(&header_qc, number, stamp);
+        let finished = match header {
+            Some(header) => {
+                n42_h2_consensus::normalize_to_gov5_h2_from_header_with_qc(header.clone(), payload, stamp, &qc, Some(&key))
+            }
+            None => n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, stamp, &qc, Some(&key)),
+        }
+        .map(|(data, header)| (data, Some(header)))
+        .map_err(|e| e.to_string())?;
+        seen.push(finished.0.block_hash());
+        Ok(finished)
+    });
+    let view = svc.engine().current_view();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    let first = *sealed.lock().expect("sealed").first().expect("the first block was sealed");
+    assert_eq!(svc.item6_rebuilt_view, Some(view), "the item 6 rebuild was taken");
+    assert_eq!(svc.proposed_view, None, "the view is asked for again");
+    assert!(svc.body_outbox.is_empty(), "the refused block's body was not gossiped");
+    assert!(!svc.body_store.contains_key(&first), "nor stored for peers");
+    assert!(!svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))), "nor proposed");
+    assert!(!svc.imported.contains(&first), "nor counted as imported");
+
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    let sealed_now = sealed.lock().expect("sealed").clone();
+    assert_eq!(sealed_now.len(), 2, "a fresh block was sealed: {sealed_now:?}");
+    let second = sealed_now[1];
+    assert_ne!(first, second);
+    let proposed: Vec<B256> =
+        svc.outbox.iter().filter_map(|m| match m { Msg::Proposal(p) if p.view == view => Some(p.block_hash), _ => None }).collect();
+    assert_eq!(proposed, vec![second], "the fresh block is the view's proposal");
+    assert_eq!(svc.broadcast_proposal_view, Some(view), "the timeout line's proposed flag: this view's proposal went out");
+    assert_eq!(svc.body_outbox.len(), 1, "one body of the view gossiped");
+    assert!(svc.body_store.contains_key(&second) && !svc.body_store.contains_key(&first));
+    // The own import runs on a spawned task.
+    for _ in 0..50 {
+        if rig.el.calls().iter().any(|c| matches!(c, ElCall::NewPayload(h) | ElCall::NewPayloadBody(h) if *h == second)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let named = el_named(&rig.el);
+    assert!(named.contains(&second), "the proposed block was imported: {named:?}");
+    assert!(!named.contains(&first), "the refused block reached the execution layer: {named:?}");
+}
+
+/// AM38 item 6 is a Profile-1 rule (gov5 and n42-26 apply it only there). On
+/// a pre-profile chain the node records no header view, so a block whose
+/// header view is outside (justify view, view] is still proposed: gov5
+/// leaders there re-propose blocks sealed in an earlier view, and refusing
+/// them stalled every gov5-led view of a mixed fleet.
+#[tokio::test]
+async fn a_pre_profile_chain_does_not_apply_item6() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    assert!(!svc.header_rules.is_profile1());
+    let header_qc = Arc::clone(&svc.header_qc);
+    let key = rig.keys[0].clone();
+    let sealed = Arc::new(std::sync::Mutex::new(Vec::<B256>::new()));
+    let seen = Arc::clone(&sealed);
+    svc.driver.set_payload_normalizer(move |payload, header, view| {
+        let stamp = view + 5;
+        let number = header.map_or(payload.payload.as_v1().block_number, |h| h.number);
+        let qc = HeaderQc::for_block(&header_qc, number, stamp);
+        let finished = match header {
+            Some(header) => {
+                n42_h2_consensus::normalize_to_gov5_h2_from_header_with_qc(header.clone(), payload, stamp, &qc, Some(&key))
+            }
+            None => n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, stamp, &qc, Some(&key)),
+        }
+        .map(|(data, header)| (data, Some(header)))
+        .map_err(|e| e.to_string())?;
+        seen.lock().expect("sealed").push(finished.0.block_hash());
+        Ok(finished)
+    });
+    let view = svc.engine().current_view();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    let first = *sealed.lock().expect("sealed").first().expect("the block was sealed");
+    assert_eq!(svc.item6_rebuilt_view, None, "no item 6 rebuild on a pre-profile chain");
+    let proposed: Vec<B256> =
+        svc.outbox.iter().filter_map(|m| match m { Msg::Proposal(p) if p.view == view => Some(p.block_hash), _ => None }).collect();
+    assert_eq!(proposed, vec![first], "the block was proposed as built");
+}
+
+/// Review of 01ef018f4, item 2: the "QC moved during the build" rebuild is
+/// memory only. The discarded block is sealed but never published, gossiped,
+/// stored for peers, imported, named in a forkchoice or proposed.
+#[tokio::test]
+async fn a_build_the_moved_qc_discards_never_leaves_the_node() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    let moved_to = B256::repeat_byte(0x99);
+    svc.after_build_hook = Some(Box::new(move |engine: &mut ConsensusEngine| {
+        let qc = QuorumCertificate { view: 1, block_hash: moved_to, ..QuorumCertificate::genesis() };
+        assert!(engine.adopt_verified_qc(&qc), "the lock moves during the build");
+    }));
+    let calls_before_build = rig.el.calls().len();
+    let mut events = Vec::new();
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert_eq!(svc.defer_reason, Some("the QC moved during the build"));
+    assert_eq!(svc.proposed_view, None, "built again on the new QC");
+    assert!(svc.block_headers.values().all(|h| h.number != 1), "the discarded block's header is not even remembered");
+    assert!(svc.body_outbox.is_empty(), "nothing gossiped");
+    assert!(svc.body_store.is_empty(), "nothing stored for peers");
+    assert!(svc.outbox.is_empty(), "nothing queued for the wire");
+    assert!(svc.imported.is_empty() && svc.ready_bodies.is_empty(), "nothing imported");
+    assert_eq!(drained_votes_or_proposals(&mut svc), 0, "the engine emitted no proposal");
+    assert!(events.iter().all(|e| !matches!(e, ServiceEvent::Published { .. })), "nothing published: {events:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after: Vec<ElCall> = rig.el.calls().into_iter().skip(calls_before_build).collect();
+    assert!(
+        after.iter().all(|c| matches!(c, ElCall::ForkchoiceUpdatedWithAttrs(s) if s.head_block_hash == ID.genesis_hash)
+            || matches!(c, ElCall::ResolvePayload(_))),
+        "the only execution-layer calls are the build's own, on the genesis parent: {after:?}"
+    );
+}
+
+/// Review of 01ef018f4, item 3: a view the engine refuses is logged at info
+/// once, however many steps ask about it.
+#[tokio::test]
+async fn a_refused_view_is_logged_once_per_view() {
+    let rig = node(1, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_gov5_h2_profile(rig.keys[0].clone())
+        .with_payload_attributes(|context| Some(attributes_for(&context)));
+    let view = svc.engine().current_view();
+    svc.engine.set_vote_floor(view + 3).expect("floor");
+    svc.block_headers.insert(ID.genesis_hash, Header::default());
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        svc.proposed_view = None;
+        within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    }
+    assert_eq!(svc.refusal_logs, 1, "view {view}: one line");
+    for _ in 0..3 {
+        svc.prepare_next_build(ID.genesis_hash, false).await;
+    }
+    assert_eq!(svc.refusal_logs, 2, "view {}: one line more", view + 1);
+    svc.proposed_view = None;
+    within(svc.propose_if_leader(&mut events)).await.expect("ok");
+    assert_eq!(svc.refusal_logs, 2, "view {view} asked again after view {}: still logged once", view + 1);
+    assert_eq!(own_block_effects(&svc, &rig.el), (0, 0, 0), "nothing built, published or proposed");
+    // mxv2 (rs1, VIEW 360 at its floor): the view is marked done for the
+    // builder, but the timeout line must not say a proposal went out.
+    assert_eq!(svc.proposed_view, Some(view));
+    assert_eq!(svc.broadcast_proposal_view, None, "no proposal was broadcast");
+}
+
+// ---------------------------------------------------------------------------
+// AM42 transport: a restarted member's TC from re-senders over consensus_msg
+// ---------------------------------------------------------------------------
+
+/// Pumps every rig's transport until `done`, draining all of them after each
+/// event. An event `deliver` refuses is recorded in the rig's `seen` but not
+/// handed to the service: a node that dropped it (catching up, not yet in
+/// the view).
+async fn pump_rigs(
+    stage: &str,
+    rigs: &mut [Rig],
+    secs: u64,
+    deliver: impl Fn(usize, &TransportEvent) -> bool,
+    done: impl Fn(&[Rig]) -> bool,
+) {
+    let mut ignored = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(secs), async {
+        loop {
+            if done(rigs) {
+                return;
+            }
+            let picked = {
+                let next: Vec<_> = rigs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, rig)| {
+                        Box::pin(async move { (i, rig.svc.transport.next_event().await.expect("transport open")) })
+                    })
+                    .collect();
+                let sleep = tokio::time::sleep(Duration::from_millis(5));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    (picked, _, _) = futures::future::select_all(next) => Some(picked),
+                    () = &mut sleep => None,
+                }
+            };
+            if let Some((i, event)) = picked {
+                rigs[i].seen.push(transport_event_kind(&event));
+                if deliver(i, &event) {
+                    rigs[i].svc.handle_transport_event(event).expect("handled");
+                }
+            }
+            for rig in rigs.iter_mut() {
+                rig.svc.drain_outputs(&mut ignored).await.expect("drains");
+            }
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "{stage}: the pump did not reach its condition in time: {:?}", rigs.iter().map(|r| &r.seen).collect::<Vec<_>>());
+}
+
+/// AM42 item 2 over the AM42 transport (stall cell (ii) shape): a restarted
+/// member dropped the first copies of the others' Timeouts (it was not yet
+/// in the view), so the gossip repeats are held by every duplicate cache.
+/// The three re-senders' next re-sends reach it over `/rpc/consensus_msg/1`
+/// and it forms the TC within one `base_eff` of them -- with the
+/// `/n42/vote/1` fallback off, so nothing else can carry them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_member_gets_its_tc_within_one_base_eff_from_three_re_senders() {
+    set_profile1(true);
+    let (keys, set) = keys(4);
+    let mut senders = Vec::new();
+    let mut timeouts = Vec::new();
+    for index in 0..3 {
+        let dial = (index > 0).then(|| senders.first().map(|r: &Rig| r.addr.clone())).flatten();
+        let mut rig = node_in(&keys, &set, index, dial).await;
+        rig.svc.engine.on_timeout().expect("times out");
+        let mut events = Vec::new();
+        within(rig.svc.drain_outputs(&mut events)).await.expect("drains");
+        let timeout = rig.svc.outbox.last().expect("queued: no mesh yet").clone();
+        assert!(matches!(timeout, Msg::Timeout(_)));
+        timeouts.push(timeout);
+        senders.push(rig);
+    }
+    let view = senders[0].svc.engine.current_view();
+    let mut joiner = node_in(&keys, &set, 3, Some(senders[0].addr.clone())).await;
+    assert_eq!(joiner.svc.engine.current_view(), view, "the joiner sits in the stalled view");
+    for sender in &senders[1..] {
+        joiner.svc.transport.dial(sender.addr.clone()).expect("dial");
+    }
+    let joiner_id = *joiner.svc.transport.local_peer_id();
+    let mut rigs = senders;
+    rigs.push(joiner);
+    let consensus = |event: &TransportEvent| matches!(event, TransportEvent::Envelope { .. } | TransportEvent::Native { .. });
+    // The re-senders stay in the stalled view: none of them takes another's
+    // Timeout (by either path), so no TC or NewView of theirs can carry the
+    // joiner out -- only the three Timeouts can.
+    let stalled = move |i: usize, event: &TransportEvent| {
+        i == 3 || !(consensus(event) || matches!(event, TransportEvent::ConsensusMsgRequest { .. }))
+    };
+    // Meshed, and the joiner connected to every re-sender.
+    pump_rigs("mesh", &mut rigs, 30, stalled, |rigs| {
+        rigs.iter().all(|r| r.svc.transport.mesh_size() > 0)
+            && rigs[..3].iter().all(|r| r.svc.transport.connected_peer_ids().contains(&joiner_id))
+    })
+    .await;
+    // The first copies: delivered to the joiner's transport and dropped
+    // there (it was still catching up).
+    let mut events = Vec::new();
+    for rig in &mut rigs[..3] {
+        rig.svc.flush_outbox(&mut events);
+    }
+    // A Timeout queued while the mesh was not ready goes over consensus_msg
+    // too when it is flushed; the joiner drops those copies as well.
+    pump_rigs("first copies", &mut rigs, 30, |i, event| i != 3 && stalled(i, event), |rigs| {
+        let count = |want: &str| rigs[3].seen.iter().filter(|kind| **kind == want).count();
+        count("consensus_msg_request") >= 3
+    })
+    .await;
+    rigs[3].seen.clear();
+    assert_eq!(rigs[3].svc.engine.current_view(), view, "the joiner has no TC yet");
+    // A gossip repeat is a duplicate everywhere, and the re-senders know the
+    // joiner speaks consensus_msg: the vote/1 fallback does not fire.
+    for (rig, timeout) in rigs[..3].iter_mut().zip(&timeouts) {
+        let envelope = wire_bridge::to_wire(timeout, rig.svc.identity, B256::ZERO).expect("wire");
+        assert!(rig.svc.transport.publish(&envelope).expect_err("held").is_already_published());
+        rig.svc.consensus_msgs.on_sent(joiner_id, Some(0), false, std::time::Instant::now(), Duration::from_secs(4));
+    }
+    let base_eff = rigs[3].svc.engine.pacemaker().timeout_duration(0);
+    let start = std::time::Instant::now();
+    for (rig, timeout) in rigs[..3].iter_mut().zip(&timeouts) {
+        rig.svc.publish(timeout.clone(), &mut events);
+    }
+    // A first gossip copy still in flight is not taken either: only the
+    // consensus_msg path may carry the Timeouts out of the stall.
+    pump_rigs("re-sends", &mut rigs, 30, move |i, event| stalled(i, event) && (i != 3 || !consensus(event)), |rigs| rigs[3].svc.engine.current_view() > view).await;
+    let took = start.elapsed();
+    assert!(took <= base_eff, "the TC took {took:?}, base_eff {base_eff:?}");
+    // f + 1 of them suffice: the joiner then joins the view's timeout
+    // (AM33(b)) and its own Timeout completes the quorum.
+    let requests = rigs[3].seen.iter().filter(|kind| **kind == "consensus_msg_request").count();
+    assert!(requests >= 2, "{:?}", rigs[3].seen);
+    assert!(!rigs[3].seen.contains(&"direct_vote"), "nothing came over the vote protocol");
+    assert_eq!(rigs[3].svc.consensus_msgs.answered, [requests as u64, 0, 0], "every one taken");
+}
+
+/// F2 (coordinator, AM42 follow-ups): the AM42 transport is profile 1's
+/// only, as gov5 gates it. A node off profile 1 neither sends on
+/// `/rpc/consensus_msg/1` nor serves it, and its re-sent Timeout goes over
+/// the `/n42/vote/1` fallback exactly as before AM42. A profile-1 node's
+/// request to it fails with `UnsupportedProtocols`: the peer is skipped from
+/// then on (until it reconnects), with no penalty (still connected), and
+/// still gets the `/n42/vote/1` fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_profile1_consensus_msg_is_neither_sent_nor_served_and_the_vote_fallback_stays() {
+    use n42_h2_primitives::consensus::{QuorumCertificate, TimeoutMessage};
+    let (keys, set) = keys(4);
+    set_profile1(false);
+    let plain = node_in(&keys, &set, 1, None).await;
+    set_profile1(true);
+    let p1 = node_in(&keys, &set, 0, Some(plain.addr.clone())).await;
+    set_profile1(false);
+    assert!(!plain.svc.consensus_msg_on && !plain.svc.transport.speaks_consensus_msg());
+    assert!(p1.svc.consensus_msg_on && p1.svc.transport.speaks_consensus_msg());
+    let plain_id = *plain.svc.transport.local_peer_id();
+    let p1_id = *p1.svc.transport.local_peer_id();
+    let mut rigs = vec![p1, plain];
+    // Nothing consensus reaches the engines: only the transport paths count.
+    let quiet = |_: usize, event: &TransportEvent| {
+        !matches!(event, TransportEvent::Envelope { .. } | TransportEvent::Native { .. } | TransportEvent::DirectVote { .. })
+    };
+    pump_rigs("mesh", &mut rigs, 30, quiet, |rigs| {
+        rigs.iter().all(|r| r.svc.transport.mesh_size() > 0)
+            && rigs[0].svc.transport.connected_peer_ids().contains(&plain_id)
+    })
+    .await;
+    let timeout_of = |rig: &Rig, index: usize| {
+        let profile = rig.svc.engine.signing_profile();
+        let view = rig.svc.engine.current_view();
+        Msg::Timeout(TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: index as u32,
+            signature: profile.sign(&keys[index], &profile.timeout_message(view)),
+        })
+    };
+    let timeouts = [timeout_of(&rigs[0], 0), timeout_of(&rigs[1], 1)];
+    let mut events = Vec::new();
+    // A first send, then a re-send of the same Timeout: gossip refuses the
+    // second as a duplicate, which is what both paths act on.
+    for (rig, timeout) in rigs.iter_mut().zip(&timeouts) {
+        rig.svc.publish(timeout.clone(), &mut events);
+        rig.svc.publish(timeout.clone(), &mut events);
+    }
+    let direct_votes = |rig: &Rig| rig.seen.iter().filter(|kind| **kind == "direct_vote").count();
+    pump_rigs("re-sends", &mut rigs, 30, quiet, |rigs| {
+        rigs[0].seen.contains(&"consensus_msg_sent") && direct_votes(&rigs[0]) >= 1 && direct_votes(&rigs[1]) >= 1
+    })
+    .await;
+    assert_eq!(rigs[0].svc.consensus_msgs.sent, 1, "the profile-1 node tried it once");
+    assert_eq!(rigs[1].svc.consensus_msgs.sent, 0, "off profile 1 nothing is sent on it");
+    assert!(!rigs[1].seen.contains(&"consensus_msg_request"), "never served off profile 1");
+    assert!(!rigs[0].seen.contains(&"consensus_msg_request"), "never sent off profile 1");
+    let now = std::time::Instant::now();
+    assert!(rigs[0].svc.consensus_msgs.rpc_peers(&[plain_id], now).is_empty(), "skipped until it reconnects");
+    assert_eq!(rigs[0].svc.consensus_msgs.fallback_peers(&[plain_id]), vec![plain_id], "it keeps the vote fallback");
+    // The next re-send skips it on consensus_msg and still reaches it over
+    // `/n42/vote/1`; no penalty, the connection stays.
+    rigs[0].svc.publish(timeouts[0].clone(), &mut events);
+    pump_rigs("skipped", &mut rigs, 30, quiet, |rigs| direct_votes(&rigs[1]) >= 2).await;
+    assert_eq!(rigs[0].svc.consensus_msgs.sent, 1, "not tried again");
+    assert!(rigs[0].svc.transport.connected_peer_ids().contains(&plain_id));
+    assert!(rigs[1].svc.transport.connected_peer_ids().contains(&p1_id));
+    // Off profile 1 a gossip Timeout always reaches the engine path: the
+    // delivered set is not consulted.
+    let envelope = wire_bridge::to_wire(&timeouts[0], rigs[1].svc.identity, B256::ZERO).expect("wire");
+    assert!(!rigs[1].svc.gossip_timeout_delivered_by_rpc(&envelope));
+    assert!(!rigs[1].svc.gossip_timeout_delivered_by_rpc(&envelope));
 }

@@ -7,12 +7,18 @@ pub use n42_h2_primitives::consensus::{
     h2_v4_new_view_signing_message as new_view_signing_message,
     h2_v4_proposal_signing_message as proposal_signing_message,
     h2_v4_timeout_signing_message as timeout_signing_message,
+    h2_v4_view_report_signing_message as view_report_signing_message,
     h2_v4_vote_signing_message as vote_signing_message,
 };
 
 const PREFIX: &[u8; 7] = b"N42H2V4";
 const MAX_WIRE_SIZE: usize = 8192;
 const HEADER_SIZE: usize = 7 + 8 + 32 + 32 + 4;
+/// The v4 decoder's bound on an uncompressed envelope (within G5): what a
+/// `/rpc/consensus_msg/1` request may declare before anything is decompressed.
+pub const MAX_ENVELOPE_LEN: usize = HEADER_SIZE + MAX_WIRE_SIZE;
+/// Bytes of the envelope header before the H2 wire message.
+pub const ENVELOPE_HEADER_LEN: usize = HEADER_SIZE;
 
 const _: () = assert!(
     HEADER_SIZE + MAX_WIRE_SIZE <= crate::h2_wire::MAX_CONSENSUS_MSG,

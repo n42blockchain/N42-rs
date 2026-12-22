@@ -19,10 +19,13 @@
 //! `n42-consensus-service` orchestrator are not ported, because those are where
 //! the reth-version wall actually is. See `docs/N42_26_PORT.md`.
 
+pub mod commit_qc_chain;
+pub mod committed_head_marker;
 pub mod error;
 pub mod h2_finality;
 pub mod header_profile;
 pub mod header_rules;
+pub mod light_client;
 pub mod protocol;
 pub mod rotor;
 pub mod validator;
@@ -36,11 +39,12 @@ pub mod deferred_depth;
 pub mod committee_pool;
 pub mod compact_body;
 pub use block_body::{
+    check_profile1_body_shape, gov5_wire_len, decode_raw_block_body_ref_with, decode_raw_block_body_with, profile1_body_rules, set_profile1_body_rules,
     decode_block_body_header, decode_raw_block_body, decode_raw_block_body_ref,
     encode_block_rlp_raw, validate_body_header, BlockBodyError, RawBlockBody, RawBlockBodyRef,
 };
 pub use compact_body::{
-    decode_compact_body, decode_compact_body_header, encode_compact_body, encode_compact_frame_body,
+    decode_compact_body, decode_compact_body_header, decode_compact_body_header_with, decode_compact_body_with, encode_compact_body, encode_compact_frame_body,
     is_compact_body, is_compact_frame_body,
     merge_fill, rebuild_gov5_body, with_fill, write_compact, CompactBlockBody,
 };
@@ -72,14 +76,19 @@ pub use protocol::quorum::{
     validator_changes_hash, verify_commit_qc, verify_commit_qc_with_profile, verify_qc, verify_tc,
 };
 pub use protocol::state_machine::{
-    AuthenticatedConsensusMessage, DEFAULT_VOTE_LOG_FATAL_AFTER, FUTURE_VIEW_WINDOW, SyncQcJob, SyncQcVerdict,
-    VOTERS_SEEN_WINDOW,
+    AuthenticatedConsensusMessage, DEFAULT_VOTE_LOG_FATAL_AFTER, FUTURE_VIEW_WINDOW, MAX_RECOVERED_CONSECUTIVE_TIMEOUTS,
+    SyncQcJob, SyncQcVerdict, VOTERS_SEEN_WINDOW,
 };
+pub use protocol::adoption::{QcAdoption, QcCarrier};
+pub use protocol::committed_head::{ChConflict, ChVerdict, CommittedHead};
+pub use protocol::RestartRepair;
 pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};
+pub use protocol::member_equivocation::side_verification_budget;
 #[cfg(feature = "test-hooks")]
 pub use protocol::test_equivocation::twin_block_hash;
-pub use protocol::{ConsensusEngine, ConsensusEvent, EngineOutput, Pacemaker, Phase, RoundState,
-    TimeoutCollector, ViewTiming, VoteCollector, VoteFloor};
+pub use protocol::{ConsensusEngine, ConsensusEvent, EngineOutput, Pacemaker, Phase, profile1_effective_timeouts_ms,
+    profile1_view_timer_deadline_ms, profile1_view_timer_margin_ms, RoundState,
+    TimeoutCollector, ViewTiming, VoteCollector, VoteFloor, WallClock};
 pub use validator::{
     EpochManager, LeaderSelector, ValidatorSet, DEFAULT_MAX_HISTORICAL_EPOCHS,
     MAX_HISTORICAL_EPOCHS_LIMIT,

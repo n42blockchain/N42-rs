@@ -1,7 +1,7 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The MobileAnchor gate end to end: a real execution layer, four real
+//! The `MobileAnchor` gate end to end: a real execution layer, four real
 //! validators, the JSON Engine API between them.
 //!
 //! Every layer of the gate had unit tests, and the gate still failed on the

@@ -293,6 +293,14 @@ impl BlsSignature {
         Ok(Self(sig))
     }
 
+    /// [`Self::from_bytes`] that also refuses the identity point and a point
+    /// outside the G2 subgroup (blst's `sig_validate`), for a caller that
+    /// must tell an invalid encoding from a signature that does not verify.
+    pub fn from_bytes_validated(bytes: &[u8; 96]) -> Result<Self, BlsError> {
+        let sig = Signature::sig_validate(bytes, true).map_err(|_| BlsError::InvalidSignature)?;
+        Ok(Self(sig))
+    }
+
     pub fn to_bytes(&self) -> [u8; 96] {
         self.0.to_bytes()
     }
@@ -524,5 +532,29 @@ mod tests {
 
         pk.verify_h2_v4_prevalidated(message, &signature).unwrap();
         assert!(pk.verify_prevalidated(message, &signature).is_err());
+    }
+
+    /// The identity and a curve point outside G2 decode under `from_bytes`
+    /// and are refused by `from_bytes_validated`; a real signature passes.
+    #[test]
+    fn validated_signatures_refuse_identity_and_non_subgroup_points() {
+        let signature = test_key(0x51).sign_h2_v4(b"validated");
+        assert!(BlsSignature::from_bytes_validated(&signature.to_bytes()).is_ok());
+        let mut identity = [0u8; 96];
+        identity[0] = 0xc0;
+        assert!(BlsSignature::from_bytes(&identity).is_ok());
+        assert!(BlsSignature::from_bytes_validated(&identity).is_err());
+        // x = (k, 0) on the twist for the first k that is on the curve: the
+        // cofactor makes it all but certainly outside the subgroup.
+        let outside = (1u8..=255)
+            .map(|k| {
+                let mut bytes = [0u8; 96];
+                bytes[0] = 0x80;
+                bytes[95] = k;
+                bytes
+            })
+            .find(|bytes| BlsSignature::from_bytes(bytes).is_ok())
+            .expect("a point on the curve");
+        assert!(BlsSignature::from_bytes_validated(&outside).is_err());
     }
 }

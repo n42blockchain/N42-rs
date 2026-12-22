@@ -15,7 +15,7 @@
 //! See `Plan #1` in `~/.claude/plans/atomic-dreaming-hare.md`.
 
 use crate::error::{ConsensusError, ConsensusResult};
-use n42_h2_primitives::consensus::QuorumCertificate;
+use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
 
 /// A sink that durably records the highest R1 and R2 views this validator has
 /// signed. Implementations must `fsync` (or equivalent) before returning
@@ -48,6 +48,59 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// writer whose node keeps no journal at all.
     fn record_view(&self, _view: u64) -> ConsensusResult<()> {
         Ok(())
+    }
+
+    /// v1.4 V14-1 durability: record `view` as entered (as
+    /// [`Self::record_view`]) together with `entry`, the certificate it was
+    /// entered by (`enter(entry) >= view`), in one durable write, before
+    /// anything signed in `view` is sent. The engine passes a certificate only
+    /// when it ranks above the one already journalled, so the journalled
+    /// value never goes down. MUST `fsync` before returning. The default
+    /// records the view alone, which is right only for a writer whose node
+    /// keeps no journal at all (such a node answers no view request with a
+    /// journalled certificate, see `ConsensusEngine::view_report_silenced`).
+    fn record_view_entry(&self, view: u64, _entry: &EntryCertificate) -> ConsensusResult<()> {
+        self.record_view(view)
+    }
+
+    /// [`Self::record_view_entry`] with the signing domain of the entry's
+    /// QC (the QC itself, or a TC's HighQC; [`QcDomain::Unknown`] for a JC
+    /// or when not recorded), which a view report names. A writer that keeps
+    /// it stores it where an older reader ignores it, and reads a missing one
+    /// as [`QcDomain::Unknown`] (the safe reading: the domain is found by
+    /// verification before the QC is reported). The default drops the domain
+    /// and records the entry, so every existing writer keeps working.
+    fn record_view_entry_with_domain(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        _domain: QcDomain,
+    ) -> ConsensusResult<()> {
+        self.record_view_entry(view, entry)
+    }
+
+    /// AM33 restart backoff: [`Self::record_view`] together with
+    /// `consecutive_timeouts`, the counter `view`'s timer arms with, in the
+    /// same durable write, so a restart that resumes at `view` backs off as
+    /// it would have without the restart. Only a view above the one already
+    /// recorded carries its counter. The default drops the counter and
+    /// records the view, so every existing writer keeps working (its node
+    /// restarts with the checkpoint's counter, as before).
+    fn record_view_with_timeouts(&self, view: u64, _consecutive_timeouts: u32) -> ConsensusResult<()> {
+        self.record_view(view)
+    }
+
+    /// [`Self::record_view_entry_with_domain`] together with
+    /// `consecutive_timeouts`, as [`Self::record_view_with_timeouts`]. The
+    /// default drops the counter.
+    fn record_view_entry_with_timeouts(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        domain: QcDomain,
+        _consecutive_timeouts: u32,
+    ) -> ConsensusResult<()> {
+        self.record_view_entry_with_domain(view, entry, domain)
     }
 
     /// Record that this node sent a Timeout for `view` (E7a): from then on

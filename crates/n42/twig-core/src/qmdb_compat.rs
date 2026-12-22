@@ -26,7 +26,11 @@ const MAX_PORTABLE_VALUE_SIZE: usize = 16 << 20;
 mod apply_fast;
 pub use apply_fast::{apply_fast, apply_fast_runs, set_apply_fast_on_this_thread};
 pub(crate) use apply_fast::ApplyPrep;
+mod portable_stream;
 mod portable_v2;
+#[cfg(test)]
+mod cp1_vectors;
+pub use portable_stream::{import_portable_stream, remove_entry_files, PortableStreamImport, PortableStreamStats};
 pub use portable_v2::{
     PortableFormat, QmdbPortableTree, PORTABLE_KIND_DEAD, PORTABLE_KIND_DEAD_TWIG, PORTABLE_KIND_LIVE,
     PORTABLE_KIND_TOMBSTONE, PORTABLE_SNAPSHOT_MAGIC_V2,
@@ -103,6 +107,69 @@ pub fn encode_gov5_account_value_into(out: &mut Vec<u8>, nonce: u64, balance: &[
     if let Some(byte) = out.get_mut(head) {
         *byte = present;
     }
+}
+
+/// A gov5 `StateAccount.MarshalV2` leaf, decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gov5AccountValue {
+    /// The nonce.
+    pub nonce: u64,
+    /// The balance, 32 bytes big-endian.
+    pub balance: [u8; 32],
+    /// The code hash; `None` for an account without code.
+    pub code_hash: Option<Hash>,
+}
+
+/// Decodes [`encode_gov5_account_value`]'s output. Strict: `None` unless
+/// the bytes are exactly what the encoder writes for the decoded fields (no
+/// unknown presence bit, minimal nonce and balance, no trailing bytes, no
+/// empty code hash written out).
+pub fn decode_gov5_account_value(value: &[u8]) -> Option<Gov5AccountValue> {
+    let (&present, mut rest) = value.split_first()?;
+    if present & !0b1011 != 0 {
+        return None;
+    }
+    let mut nonce = 0u64;
+    if present & 1 != 0 {
+        let mut shift = 0u32;
+        loop {
+            let (&byte, tail) = rest.split_first()?;
+            rest = tail;
+            if shift > 63 || (shift == 63 && byte > 1) {
+                return None;
+            }
+            nonce |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+    }
+    let mut balance = [0u8; 32];
+    if present & 2 != 0 {
+        let (&len, tail) = rest.split_first()?;
+        let len = len as usize;
+        if len > 32 || tail.len() < len {
+            return None;
+        }
+        balance[32 - len..].copy_from_slice(&tail[..len]);
+        rest = &tail[len..];
+    }
+    let mut code_hash = None;
+    if present & 8 != 0 {
+        if rest.len() < 32 {
+            return None;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&rest[..32]);
+        code_hash = Some(hash);
+        rest = &rest[32..];
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let decoded = Gov5AccountValue { nonce, balance, code_hash };
+    (encode_gov5_account_value(nonce, &balance, &code_hash.unwrap_or(NULL_HASH)) == value).then_some(decoded)
 }
 
 /// One deterministic QMDB mutation. `None` deactivates the current live slot for `key`.
@@ -321,6 +388,18 @@ pub fn verify_portable_stream<R: Read>(
     expected_chain_id: u64,
     expected_genesis_hash: &Hash,
 ) -> Result<QmdbPortableVerification, QmdbPortableError> {
+    verify_portable_stream_with(reader, expected_chain_id, expected_genesis_hash, |_, _| {})
+}
+
+/// [`verify_portable_stream`], handing every live slot's key and value to
+/// `on_live` as it is read (before the stream is authenticated: a caller
+/// uses what it collected only once this returns `Ok`).
+pub fn verify_portable_stream_with<R: Read>(
+    reader: R,
+    expected_chain_id: u64,
+    expected_genesis_hash: &Hash,
+    mut on_live: impl FnMut(&Hash, &[u8]),
+) -> Result<QmdbPortableVerification, QmdbPortableError> {
     let mut reader = PortableHashingReader::new(reader);
     let format = PortableFormat::of_magic(&reader.array::<8>()?).ok_or(QmdbPortableError::UnsupportedVersion)?;
     let chain_id = u64::from_le_bytes(reader.array()?);
@@ -382,6 +461,9 @@ pub fn verify_portable_stream<R: Read>(
                     });
                 }
                 reader.fill_vec(&mut value, value_len)?;
+                if kind == PORTABLE_KIND_LIVE {
+                    on_live(&key, &value);
+                }
                 (hash_leaf(&key, &value), kind == PORTABLE_KIND_LIVE)
             }
             (PortableFormat::V2, PORTABLE_KIND_TOMBSTONE) => {
@@ -4525,6 +4607,32 @@ mod tests {
             &hex::decode("2a084563918244f40000").unwrap()
         );
         assert_eq!(&encoded[11..], &code_hash);
+    }
+
+    #[test]
+    fn gov5_account_values_decode_strictly() {
+        let mut balance = [0_u8; 32];
+        balance[24..].copy_from_slice(&5_000_000_000_000_000_000_u64.to_be_bytes());
+        for (nonce, balance, code) in [(0, [0; 32], None), (42, balance, Some([0x12; 32])), (u64::MAX, balance, None)] {
+            let encoded = encode_gov5_account_value(nonce, &balance, &code.unwrap_or(NULL_HASH));
+            assert_eq!(
+                decode_gov5_account_value(&encoded),
+                Some(Gov5AccountValue { nonce, balance, code_hash: code }),
+                "{encoded:02x?}"
+            );
+            let mut trailing = encoded.clone();
+            trailing.push(0);
+            assert_eq!(decode_gov5_account_value(&trailing), None);
+        }
+        // An unknown presence bit, a non-minimal balance, a truncated nonce,
+        // the empty code hash written out, nothing at all.
+        assert_eq!(decode_gov5_account_value(&[0x10]), None);
+        assert_eq!(decode_gov5_account_value(&hex::decode("0202000a").unwrap()), None);
+        assert_eq!(decode_gov5_account_value(&[0x01, 0x80]), None);
+        let mut empty_code = vec![0x08];
+        empty_code.extend_from_slice(&GOV5_EMPTY_CODE_HASH);
+        assert_eq!(decode_gov5_account_value(&empty_code), None);
+        assert_eq!(decode_gov5_account_value(&[]), None);
     }
 
     #[test]

@@ -196,6 +196,50 @@ mod tests {
         }
     }
 
+    /// v1.4 tenure amendment (`docs/V14_SPEC_DRAFT.md`, "Entering a view"):
+    /// the V14-1 floor proof needs VAT(t) >= t + 1 and VAT non-decreasing for
+    /// t >= 1. gov5's sweep, repeated here, plus the last views below 2^64-1.
+    /// At t = 0 a small epoch breaks monotonicity (unused: a TC of view 0 is
+    /// refused).
+    #[test]
+    fn view_after_timeout_is_monotone_for_t_from_1() {
+        let vat = |t: u64, tenure: u64, epoch: u64| LeaderSelector::view_after_timeout(t, tenure, epoch, true);
+        for tenure in [1u64, 2, 3, 8, 16] {
+            for epoch in [0u64, 1, 7, 200, 256] {
+                let ranges = [(1u64, 20_000u64), (u64::MAX - 20_001, u64::MAX - 1)];
+                for (lo, hi) in ranges {
+                    let mut previous = vat(lo, tenure, epoch);
+                    for t in lo..=hi {
+                        let v = vat(t, tenure, epoch);
+                        assert!(v > t, "VAT({t}, T={tenure}, E={epoch}) = {v} <= t");
+                        assert!(v >= previous, "VAT not monotone at {t}, T={tenure}, E={epoch}");
+                        previous = v;
+                    }
+                }
+            }
+        }
+        assert_eq!((vat(0, 8, 1), vat(1, 8, 1)), (8, 2), "t = 0 is outside the domain");
+    }
+
+    /// The v1.4 vector file's ViewAfterTimeout tables (schema 4).
+    #[test]
+    fn view_after_timeout_matches_the_v14_tables() {
+        let raw = include_str!("../../../h2-wire/testdata/v14_draft_vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(raw).expect("vector file parses");
+        let tables = &doc["view_after_timeout"];
+        for row in tables["standard_10_4"].as_array().expect("standard") {
+            let field = |i: usize| row[i].as_u64().expect("u64");
+            let rotate = row[3].as_bool().expect("rotate");
+            assert_eq!(LeaderSelector::view_after_timeout(field(0), field(1), field(2), rotate), field(4));
+        }
+        for (key, tenure, epoch) in [("tenure8_epoch200", 8, 200), ("tenure1", 1, 0)] {
+            for row in tables[key].as_array().expect("table") {
+                let (t, want) = (row[0].as_u64().expect("t"), row[1].as_u64().expect("vat"));
+                assert_eq!(LeaderSelector::view_after_timeout(t, tenure, epoch, true), want, "{key}: {t}");
+            }
+        }
+    }
+
     #[test]
     fn test_is_leader() {
         let vs = make_validator_set(4);

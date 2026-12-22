@@ -8,7 +8,7 @@ use n42_h2_primitives::{
         verify_same_message_h2_v4_with_fallback, verify_same_message_with_fallback,
     },
     consensus::{
-        H2V4ChainIdentity, QuorumCertificate, TimeoutCertificate, ViewNumber,
+        H2V4ChainIdentity, QcDomain, QuorumCertificate, TimeoutCertificate, ViewNumber,
         h2_v4_commit_signing_message, h2_v4_new_view_signing_message,
         h2_v4_proposal_signing_message, h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
     },
@@ -93,6 +93,31 @@ impl ConsensusSigningProfile {
                 message.extend_from_slice(block_hash.as_slice());
                 message
             }
+        }
+    }
+
+    /// The one rule for a changes_hash carried with a Commit-domain
+    /// certificate (n42-b2's ruling, option A, 2026-12-05): gov5's profiles
+    /// sign the Commit domain over zero only, so anything else names a
+    /// domain no certificate on such a chain is signed in, and is refused.
+    /// Every path that verifies a Commit-domain certificate goes through it:
+    /// [`verify_commit_qc_with_profile`] and [`verify_qc_domain_with_profile`]
+    /// (gossip, headers, the Decide envelope), `view_cert/1` and the
+    /// view-report kinds 2 and 3.
+    pub fn check_changes_hash(self, changes_hash: B256) -> ConsensusResult<()> {
+        if self.is_gov5() && changes_hash != B256::ZERO {
+            return Err(ConsensusError::H2V4ValidatorChangesUnsupported);
+        }
+        Ok(())
+    }
+
+    /// The domain a Commit QC formed or verified under this profile is in:
+    /// H2-v4 signs the zero changes_hash (see [`Self::commit_message`]), the
+    /// native profile the given one.
+    pub const fn commit_domain(self, changes_hash: B256) -> QcDomain {
+        match self {
+            Self::H2V4(_) => QcDomain::Commit(B256::ZERO),
+            Self::Native | Self::Gov5Legacy => QcDomain::Commit(changes_hash),
         }
     }
 
@@ -427,6 +452,12 @@ impl TimeoutCollector {
         Ok(())
     }
 
+    /// This validator's collected timeout signature, if any (v1.4: the join
+    /// certificate aggregates the Timeouts a member joined on).
+    pub fn timeout_signature(&self, validator_index: u32) -> Option<&BlsSignature> {
+        self.timeouts.get(&validator_index).map(|(signature, _)| signature)
+    }
+
     /// Whether this validator's timeout is already collected.
     pub fn has_timeout_from(&self, validator_index: u32) -> bool {
         self.timeouts.contains_key(&validator_index)
@@ -667,6 +698,7 @@ pub fn verify_commit_qc_with_profile(
     changes_hash: &B256,
     signing_profile: ConsensusSigningProfile,
 ) -> ConsensusResult<()> {
+    signing_profile.check_changes_hash(*changes_hash)?;
     let quorum_size = validator_set.quorum_size();
     let signer_pks = collect_signer_keys(
         &qc.signers,
@@ -711,6 +743,19 @@ pub fn verify_qc_any_domain_with_profile(
     changes_hash: &B256,
     signing_profile: ConsensusSigningProfile,
 ) -> ConsensusResult<()> {
+    verify_qc_domain_with_profile(qc, validator_set, changes_hash, signing_profile).map(|_| ())
+}
+
+/// [`verify_qc_any_domain_with_profile`], returning the domain the QC
+/// verified in: [`QcDomain::Vote`] (tried first) or
+/// [`QcDomain::Commit`] under `changes_hash`. Never [`QcDomain::Unknown`].
+pub fn verify_qc_domain_with_profile(
+    qc: &QuorumCertificate,
+    validator_set: &ValidatorSet,
+    changes_hash: &B256,
+    signing_profile: ConsensusSigningProfile,
+) -> ConsensusResult<QcDomain> {
+    signing_profile.check_changes_hash(*changes_hash)?;
     let quorum_size = validator_set.quorum_size();
     let signer_pks = collect_signer_keys(
         &qc.signers,
@@ -723,14 +768,14 @@ pub fn verify_qc_any_domain_with_profile(
     // Try prepare (Round 1) message format first (most common path).
     let prepare_msg = signing_profile.vote_message(qc.view, qc.block_hash);
     if signing_profile.verify_aggregate(&prepare_msg, &qc.aggregate_signature, &signer_pks) {
-        return Ok(());
+        return Ok(QcDomain::Vote);
     }
 
     // Fall back to commit (Round 2) message format.
     let commit_msg = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
     signing_profile
         .verify_aggregate(&commit_msg, &qc.aggregate_signature, &signer_pks)
-        .then_some(())
+        .then_some(signing_profile.commit_domain(*changes_hash))
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
             reason:
@@ -765,6 +810,50 @@ pub fn verify_tc_with_profile(
             view: tc.view,
             reason: "aggregated signature verification failed".to_string(),
         })
+}
+
+/// v1.4 V14-1: verifies a join certificate against `validator_set`: exactly
+/// f + 1 distinct member signers, every view >= 1, and the aggregate over
+/// each signer's Timeout message of its own view (AggregateVerify, keys of
+/// one view summed, one pairing per distinct view).
+pub fn verify_jc_with_profile(
+    jc: &n42_h2_primitives::consensus::JoinCertificate,
+    validator_set: &ValidatorSet,
+    signing_profile: ConsensusSigningProfile,
+) -> ConsensusResult<()> {
+    let invalid = |reason: &str| ConsensusError::InvalidTC { view: jc.view(), reason: format!("JC: {reason}") };
+    let need = validator_set.fault_tolerance() as usize + 1;
+    if jc.entries.len() != need {
+        return Err(invalid("not f + 1 entries"));
+    }
+    let mut signers: Vec<u32> = jc.entries.iter().map(|&(signer, _)| signer).collect();
+    signers.sort_unstable();
+    signers.dedup();
+    if signers.len() != jc.entries.len() {
+        return Err(invalid("a signer twice"));
+    }
+    if jc.entries.iter().any(|&(_, view)| view == 0) {
+        return Err(invalid("view 0"));
+    }
+    let mut views: Vec<ViewNumber> = jc.entries.iter().map(|&(_, view)| view).collect();
+    views.sort_unstable();
+    views.dedup();
+    let messages: Vec<Vec<u8>> = views.iter().map(|&view| signing_profile.timeout_message(view)).collect();
+    let mut groups: Vec<(&[u8], Vec<&BlsPublicKey>)> = Vec::with_capacity(views.len());
+    for (view, message) in views.iter().zip(&messages) {
+        let mut keys = Vec::new();
+        for &(signer, _) in jc.entries.iter().filter(|entry| entry.1 == *view) {
+            keys.push(validator_set.get_public_key(signer).map_err(|_| invalid("signer not a member"))?);
+        }
+        groups.push((message.as_slice(), keys));
+    }
+    let verified = match signing_profile {
+        ConsensusSigningProfile::Native => AggregateSignature::verify_grouped(&jc.aggregate_signature, &groups),
+        ConsensusSigningProfile::H2V4(_) | ConsensusSigningProfile::Gov5Legacy => {
+            AggregateSignature::verify_grouped_h2_v4(&jc.aggregate_signature, &groups)
+        }
+    };
+    verified.map_err(|_| invalid("aggregate verification failed"))
 }
 
 /// Computes the `changes_hash` for a set of validator changes.

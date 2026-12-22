@@ -46,6 +46,28 @@
   `crates/storage/storage-overlay/src/provider.rs`（上游删除了 `HistoricalStateProvider`，
   该 crate 为此新增 vendored，见 `docs/RETH_2_7_0_UPGRADE.md`）
 - `crates/storage/provider/src/providers/database/provider.rs`：`N42_HASHED_TABLES=off` 时不写 hashed 表
+- QMDB 链上不再回滚/重建 MPT trie 表（`reth_storage_api::n42_state::qmdb_owns_state()`：注册了 QMDB
+  读取器即为真，每个已初始化的 QMDB 节点都会注册）：`provider.rs` 的 `unwind_trie_state_from` 不计算、不写
+  trie reverts（hashed 状态、历史索引与读取器的 `on_state_unwound` 照旧）；`storage-overlay/src/manager.rs` 的
+  `OverlayManager::compute_block_trie_updates` 返回空的 trie 更新（与同链内存块一致）；`storage-overlay/src/builder.rs`
+  的 `build_state_trie_overlay_at_frontiers` 在需要回滚（锚点低于 `Finish`，如重组新分支执行所在的状态）且
+  `trie_changesets` 时不再走 changeset 缓存的数据库回退，trie 节点为空，hashed 状态回滚照旧
+  （测试 `a_qmdb_overlay_below_the_persisted_head_computes_no_trie_reverts`）。没有读取器时与上游
+  逐字节相同。起因：mxcp1-s 中 rs 1 在 14,700,663 的深度 1 重组——旧头已持久化（profile 1 每个规范块立即
+  持久化），引擎经 `canonical_block_by_hash` 读回它时 changeset 缓存未命中，回退到
+  `compute_range_trie_changesets`，对 chain 94 的 670 万 hashed 账户在空 trie 表上算整棵 MPT 根，
+  forkchoice 应答 15.2 s；随后的 unwind 把这棵树写进了 `AccountsTrie` / `StoragesTrie`（该 datadir 上
+  728,717 + 2,251 行）。`changeset_cache.rs` 的数据库回退处加了计数探针
+  （`n42_state::trie_revert_computes`，不改变行为）。测试：`crates/storage/provider/tests/n42_qmdb_unwind.rs`
+  （独立进程，注册读取器）与 `n42_persist_tests.rs` 的
+  `without_a_qmdb_reader_an_unwind_computes_and_writes_trie_reverts`
+- 读取器的 `on_state_unwound`（QMDB 读视图沿日志后退）在 unwind 的数据库事务提交之后才调用：
+  `unwind_trie_state_from` / `remove_state_above` 只把目标块记在 provider 上
+  （`n42_persist::N42PendingUnwind`，取本事务内最低的块），`DatabaseProvider::commit` 在 MDBX 提交后
+  （unwind 顺序下在等待提交前的读者之后）通知读取器；事务出错或未提交即丢弃时读视图不动。以前在 unwind
+  开始时就通知，之后出错则数据库回滚而读视图停在回退后的位置，下一批持久化遇到断档即作废读视图。
+  `on_state_persisted` 仍在提交前调用（读视图超前时由保留的日志应答旧版本读者，回滚的批次会再次持久化）。
+  测试 `a_qmdb_view_is_not_stepped_back_by_an_unwind_that_does_not_commit`
 - reth v2.7.0 删除的 `MemoryOverlayStateProvider` 保留在 vendored 的
   `crates/storage/provider/src/providers/state/memory_overlay.rs`（N42 新增文件，
   `n42_engine_types::memory_overlay` 重新导出）；`BlockchainProvider::state_provider_for_state`
@@ -123,6 +145,12 @@
 ### 定制内容:
 - `evm_env()` 中使用 `recover_address()` 获取 beneficiary（已过时：该 fork 早已退回上游。2026-09-13 起此逻辑在 `crates/n42/engine-types/src/n42_evm.rs`：非 HotStuff 链执行区块时，`evm_env` 与 `evm_env_for_payload` 以 Clique 封签恢复出的签名者为 beneficiary，与出块器的 coinbase 一致；HotStuff 链沿用区块头 beneficiary）
 - `blob_max_and_target_count_by_hardfork()` 方法
+- `vendor/dependency-repairs/evm2-66687c18`（vendored evm2，所有链生效）：交易预付成本
+  `gas_limit * 费用上限 + blob 成本 + value` 改用 checked 256 位运算（`ethereum::checked_max_upfront_cost`），
+  溢出即交易无效（新增 `HandlerError::OverflowPaymentInTransaction`，与 geth/gov5/revm 一致）；上游用
+  `saturating_add`，余额 2^256-1 的发送者可通过余额检查。五个交易类型（legacy/2930/1559/7702/4844）
+  与 `crates/n42/engine-types/src/native_tx_rules.rs` 的 `prepare` 同改；测试 `engine-types/src/upfront_overflow.rs`。
+  升级 evm2 时须随 `N42-PATCH.diff` 一起重放（见其 `N42-PROVENANCE.md`）
 
 ## 模块6: node/builder
 ### 定制文件:
@@ -558,6 +586,15 @@
 - `crates/n42/qmdb-reth/src/profile1.rs`：封闭键表（`config`、`hotstuff`、`committeePool`、validator）、旧激活字段
   拒绝、必填与取值检查、`Profile1Config`（`HotStuffGenesisConfig::profile1()`）、环境变量/命令行拒绝表
   （`refuse_process_overrides`，`n42` 与 `h2_validator` 启动时调用）。`check_genesis` 调用 `profile1()`。
+- 启动白名单（2026-11-30，`feat/p1-env-allowlist`）：profile 1 上按 exec 时的环境（`ExecEnv::capture()`，`main`
+  第一句）检查：`N42_*` 只允许 `N42_SYNC_ANCHOR=enforce`、`N42_SETTLEMENT_TAGS=split`、`N42_H2_IDENTIFY_PRIVATE=1`，
+  `TWIG_NO_SIMD` 只允许 `1`，`RETH_*`、`LD_PRELOAD`、`CONSENSUS_SIGNER_PRIVATE_KEY` 拒绝，`MALLOC_CONF` 只允许二进制
+  自己重启时设的形式；`N42_PROFILE` 在应用前拒绝。`n42 node` 另拒 `--debug.*`、`--dev*`、`--ethstats`、三个
+  `--engine.*` 开关和 `--http.api`/`--ws.api` 中的 admin/debug/trace/all；`h2_validator` 另拒 `--bls-key`、字面
+  `--node-key`、`--el-ingest`、`--direct-block-push`、`--body-port-offset`、`--test-equivocate`
+  （`crates/n42/h2-node/src/p1_args.rs`）。**行为变更（所有链）**：`h2_validator` 不带 `--chain` 的启动
+  （`--chain-id/--genesis/--validators`）一律拒绝，因为它无法判断链是否为 profile 1。`TWIG_NO_SIMD` 只在值恰为 `1`
+  时选标量内核（以前 `true`/`yes` 也算）。拒绝信息只给变量或参数名，不给值。
 - 草案创世 `crates/chainspec/res/genesis/n42_profile1_draft.json`（DRAFT，权威文件由 gov5 发布）；拒绝用例
   `crates/n42/qmdb-reth/testdata/profile1/`。
 

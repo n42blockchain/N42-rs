@@ -20,9 +20,13 @@ use reth_transaction_pool::{
 };
 use std::sync::Arc;
 
-/// The pool of the node: reth's Ethereum pool over [`N42PooledTransaction`].
+/// The pool of the node: reth's Ethereum pool over [`N42PooledTransaction`],
+/// its validator behind Profile 1's self-sponsored rule
+/// ([`crate::p1_admission::P1AdmissionValidator`]).
 pub type N42TransactionPool<Client, S, Evm> = Pool<
-    TransactionValidationTaskExecutor<EthTransactionValidator<Client, N42PooledTransaction, Evm>>,
+    TransactionValidationTaskExecutor<
+        crate::p1_admission::P1AdmissionValidator<EthTransactionValidator<Client, N42PooledTransaction, Evm>>,
+    >,
     CoinbaseTipOrdering<N42PooledTransaction>,
     S,
 >;

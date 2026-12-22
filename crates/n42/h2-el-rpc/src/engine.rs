@@ -876,6 +876,9 @@ pub struct EngineApiClient<T> {
     /// Whether the execution layer answers `n42Engine_importRange`, assumed
     /// until it says "method not found" or `null` once.
     range_imports: std::sync::atomic::AtomicBool,
+    /// The execution layer's `n42_lowestAvailableBlock` number, once it has
+    /// answered (fixed for its life: the snapshot it was initialised from).
+    lowest_available: std::sync::OnceLock<u64>,
     /// The loopback channel this repo's execution layer serves built blocks
     /// on as bytes (`payload_serve`), once its address has been asked for.
     raw_channel: tokio::sync::Mutex<RawChannel>,
@@ -921,6 +924,7 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
             raw_payloads: std::sync::atomic::AtomicBool::new(true),
             raw_ranges: std::sync::atomic::AtomicBool::new(true),
             range_imports: std::sync::atomic::AtomicBool::new(true),
+            lowest_available: std::sync::OnceLock::new(),
             raw_channel: tokio::sync::Mutex::new(RawChannel::default()),
             raw_import: tokio::sync::Mutex::new(RawChannel::default()),
             raw_build: tokio::sync::Mutex::new(RawChannel::default()),
@@ -1484,6 +1488,33 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
         Ok(block.map(block_parts))
     }
 
+    async fn held_settlement_tags(&self) -> Result<n42_h2_execution::HeldTags, ElError> {
+        Ok(n42_h2_execution::HeldTags {
+            safe: self.held_tag("safe").await?,
+            finalized: self.held_tag("finalized").await?,
+        })
+    }
+
+    async fn lowest_available_block(&self) -> Result<u64, ElError> {
+        if let Some(number) = self.lowest_available.get() {
+            return Ok(*number);
+        }
+        let number = match self.transport.call("n42_lowestAvailableBlock", Vec::new()).await {
+            Ok(value) => {
+                let number = value.get("number").and_then(Value::as_str).ok_or_else(|| {
+                    ElError::new(format!("unusable n42_lowestAvailableBlock answer: {value}"))
+                })?;
+                let digits = number.strip_prefix("0x").unwrap_or(number);
+                u64::from_str_radix(digits, 16)
+                    .map_err(|e| ElError::new(format!("unusable n42_lowestAvailableBlock number {number}: {e}")))?
+            }
+            // An execution layer without the method holds its whole chain.
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => 0,
+            Err(err) => return Err(ElError::new(err)),
+        };
+        Ok(*self.lowest_available.get_or_init(|| number))
+    }
+
     async fn blocks_by_range(&self, start: u64, count: u64, max_bytes: usize) -> Result<Option<Vec<ChainBlock>>, ElError> {
         // This repo's execution layer reads the range in one call and answers
         // with each block's RLP: no transaction is turned into a JSON object
@@ -1510,6 +1541,24 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
                 self.raw_ranges.store(false, std::sync::atomic::Ordering::Relaxed);
                 Ok(None)
             }
+            Err(err) => Err(ElError::new(err)),
+        }
+    }
+
+    async fn includability(&self, block_hash: B256) -> Result<Option<Result<(), String>>, ElError> {
+        match self.transport.call("n42Engine_includability", vec![json!(block_hash)]).await {
+            Ok(Value::Null) => Ok(None),
+            Ok(value) => {
+                let passed = value.get("passed").and_then(Value::as_bool).ok_or_else(|| {
+                    ElError::new(format!("unusable includability answer: {value}"))
+                })?;
+                if passed {
+                    Ok(Some(Ok(())))
+                } else {
+                    Ok(Some(Err(value.get("reason").and_then(Value::as_str).unwrap_or("refused").to_owned())))
+                }
+            }
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(None),
             Err(err) => Err(ElError::new(err)),
         }
     }
@@ -2977,6 +3026,46 @@ async fn request_own_body_unbounded(
         }
         other => Err(invalid(format!("status {other}"))),
     }
+}
+
+impl<T: JsonRpcTransport> EngineApiClient<T> {
+    /// The block the execution layer holds under `tag` ("safe" or
+    /// "finalized"), by number and hash: `None` when it holds none (a null
+    /// answer, or reth's "unknown block" error, code -39001, for a tag never
+    /// set). Any other error, RPC or transport, is an error (logged here at
+    /// warn): holding none and not knowing are different answers.
+    async fn held_tag(&self, tag: &str) -> Result<Option<n42_h2_execution::Tag>, ElError> {
+        let block = match self.transport.call("eth_getBlockByNumber", vec![json!(tag), json!(false)]).await {
+            Ok(block) => block,
+            Err(TransportError::Rpc(err)) if is_unknown_block(err.code, &err.message) => {
+                debug!(target: "n42.h2.el", tag, %err, "the execution layer holds no such block");
+                return Ok(None);
+            }
+            Err(err) => {
+                warn!(target: "n42.h2.el", tag, %err, "the execution layer's tag could not be read");
+                return Err(ElError::new(err.to_string()));
+            }
+        };
+        if block.is_null() {
+            return Ok(None);
+        }
+        let number = block.get("number").and_then(Value::as_str);
+        let hash = block.get("hash").and_then(Value::as_str);
+        let (Some(number), Some(hash)) = (number, hash) else {
+            return Err(ElError::new(format!("eth_getBlockByNumber({tag}) answered no number and hash")));
+        };
+        let number = u64::from_str_radix(number.trim_start_matches("0x"), 16)
+            .map_err(|e| ElError::new(format!("eth_getBlockByNumber({tag}) number {number}: {e}")))?;
+        let hash: B256 = hash.parse().map_err(|e| ElError::new(format!("eth_getBlockByNumber({tag}) hash {hash}: {e}")))?;
+        Ok(Some(n42_h2_execution::Tag { number, hash }))
+    }
+}
+
+/// reth's answer for a block tag it does not hold (`UnknownSafeOrFinalizedBlock`:
+/// -39001 "unknown block"), or a "not found" message from another client.
+fn is_unknown_block(code: i64, message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    code == -39001 || message.contains("unknown block") || message.contains("not found")
 }
 
 /// A block as the node's RPC returns it: its transactions are the node's

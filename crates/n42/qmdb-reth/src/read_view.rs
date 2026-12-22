@@ -1135,6 +1135,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An unwind's window between the database's commit and the view's step
+    /// back (`on_state_unwound` runs after the commit and the wait for the
+    /// readers that stood at the old head): a reader opened in it stands at
+    /// the unwound block U while the view still stands at the old head H.
+    /// The view answers it at U from the journals of U+1..=H, which nothing
+    /// trims in the window (only `advance`, on the persistence thread that is
+    /// committing, does). The old head still answers its own readers, and
+    /// after the step back U answers the same and H is declined.
+    #[test]
+    fn a_reader_at_the_unwound_block_is_answered_before_the_view_steps_back() {
+        use n42_twig_core::qmdb_compat::GOV5_EMPTY_CODE_HASH;
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("n42-view-unwind-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("entries.log");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).expect("the entry file"));
+        let mut offset = 0u64;
+        let changed = Address::with_last_byte(0x42);
+        let created = Address::with_last_byte(0x43);
+        let mut put = |file: &mut std::io::BufWriter<std::fs::File>, address: &Address, nonce: u64| {
+            let key = gov5_account_key(&address.0 .0);
+            let value = encode_gov5_account_value(nonce, &U256::from(nonce).to_be_bytes::<32>(), &GOV5_EMPTY_CODE_HASH);
+            file.write_all(&key).expect("write");
+            file.write_all(&(value.len() as u32).to_le_bytes()).expect("write");
+            file.write_all(&value).expect("write");
+            let at = offset;
+            offset += 36 + value.len() as u64;
+            (key, Some(at))
+        };
+        // Block 1: `changed` at nonce 1. Blocks 2..=6 set it to the block's
+        // number; block 5 also creates `created`.
+        let live = vec![{
+            let (key, at) = put(&mut file, &changed, 1);
+            (key, at.expect("written"))
+        }];
+        let blocks: Vec<Vec<(Hash, Option<u64>)>> = (2..=6u64)
+            .map(|b| {
+                let mut changes = vec![put(&mut file, &changed, b)];
+                if b == 5 {
+                    changes.push(put(&mut file, &created, 50));
+                }
+                changes.sort_unstable_by_key(|(key, _)| *key);
+                changes
+            })
+            .collect();
+        file.flush().expect("flush");
+        drop(file);
+        let nonce_at = |view: &QmdbReadView, address: &Address, at: u64| view.account(address, at).map(|a| a.map(|a| a.nonce));
+
+        let view = QmdbReadView::build(&path, (1, B256::ZERO), live).expect("the view");
+        // Persisted in one batch, as `on_persisted` does it.
+        view.hold_journals_from(1);
+        for (i, changes) in blocks.iter().enumerate() {
+            let number = i as u64 + 2;
+            let raised = view.raise_floor(changes);
+            view.advance(number, B256::with_last_byte(number as u8), changes, raised);
+        }
+        let (old_head, unwound) = (6u64, 3u64);
+        assert_eq!(view.head().0, old_head);
+
+        // The window: the database stands at block 3, the view at block 6.
+        assert_eq!(nonce_at(&view, &changed, unwound), Some(Some(3)), "the reader at U gets U's value");
+        assert_eq!(nonce_at(&view, &created, unwound), Some(None), "an account created above U is absent at U");
+        assert_eq!(nonce_at(&view, &changed, old_head), Some(Some(6)), "the old head's readers are answered");
+
+        // The step back after the commit changes no answer at U.
+        assert!(view.revert_to(unwound));
+        assert_eq!(nonce_at(&view, &changed, unwound), Some(Some(3)));
+        assert_eq!(nonce_at(&view, &created, unwound), Some(None));
+        assert_eq!(nonce_at(&view, &changed, old_head), None, "above the new head the view declines");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `N42_VIEW_JOURNAL_FILTER`: a view whose journals carry filters gives
     /// every read the answer a view without them gives, at the head and at
     /// every depth its journals reach, for keys the blocks changed (some

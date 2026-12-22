@@ -1,6 +1,14 @@
 --- upstream-66687c18/src/block/ethereum/execution.rs
 +++ n42/src/block/ethereum/execution.rs
-@@ -389,6 +389,33 @@
+@@ -111,6 +111,7 @@
+             | HandlerError::GasLimitBelowFloor { .. }
+             | HandlerError::IntrinsicGasGreaterThanCap { .. }
+             | HandlerError::InsufficientFunds { .. }
++            | HandlerError::OverflowPaymentInTransaction
+             | HandlerError::RejectCallerWithCode
+             | HandlerError::NonceOverflow
+             | HandlerError::GasLimitMoreThanBlock { .. }
+@@ -389,6 +390,33 @@
      context: BlockExecutionContext<'_>,
      requests: &mut Requests,
  ) -> Result<(), BlockExecutionError> {
@@ -34,7 +42,7 @@
      if context.system_calls.is_none() || !spec_id.enables(SpecId::PRAGUE) {
          return Ok(());
      }
-@@ -419,7 +446,7 @@
+@@ -419,7 +447,7 @@
          consolidation_requests.output.iter().copied(),
      );
  
@@ -106,3 +114,195 @@
          )?;
  
          Ok(EthPostExecutionOutput {
+--- upstream-66687c18/src/ethereum/eip1559.rs
++++ n42/src/ethereum/eip1559.rs
+@@ -4,7 +4,7 @@
+     validate_block_gas_limit, validate_chain_id, validate_create_initcode,
+     validate_execution_gas_limit_cap, validate_floor_gas, validate_gas_price,
+     validate_intrinsic_gas, validate_nonce_not_overflow, validate_priority_fee,
+-    validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
++    checked_max_upfront_cost, validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
+     warm_base_accounts,
+ };
+ use crate::{
+@@ -71,13 +71,9 @@
+     validate_floor_gas(tx.gas_limit, floor_gas)?;
+     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
+ 
+-    let max_gas_cost = U256::from(tx.gas_limit) * max_fee_per_gas;
+-    let sender_nonce = validate_sender_and_bump_nonce(
+-        req.host,
+-        caller,
+-        tx.nonce,
+-        max_gas_cost.saturating_add(tx.value),
+-    )?;
++    // N42: checked, an overflowing up-front cost is an invalid transaction (upstream saturates).
++    let max_upfront = checked_max_upfront_cost(tx.gas_limit, max_fee_per_gas, U256::ZERO, tx.value)?;
++    let sender_nonce = validate_sender_and_bump_nonce(req.host, caller, tx.nonce, max_upfront)?;
+ 
+     warm_base_accounts(req.host, tx.to);
+     warm_access_list(req.host, &tx.access_list);
+--- upstream-66687c18/src/ethereum/eip2930.rs
++++ n42/src/ethereum/eip2930.rs
+@@ -3,7 +3,7 @@
+     intrinsic_and_floor_gas, prepare_initial_frame, validate_block_gas_limit, validate_chain_id,
+     validate_create_initcode, validate_execution_gas_limit_cap, validate_floor_gas,
+     validate_gas_price, validate_intrinsic_gas, validate_nonce_not_overflow,
+-    validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
++    checked_max_upfront_cost, validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
+     warm_base_accounts,
+ };
+ use crate::{
+@@ -66,13 +66,9 @@
+     validate_floor_gas(tx.gas_limit, floor_gas)?;
+     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
+ 
+-    let max_gas_cost = U256::from(tx.gas_limit) * gas_price;
+-    let sender_nonce = validate_sender_and_bump_nonce(
+-        req.host,
+-        caller,
+-        tx.nonce,
+-        max_gas_cost.saturating_add(tx.value),
+-    )?;
++    // N42: checked, an overflowing up-front cost is an invalid transaction (upstream saturates).
++    let max_upfront = checked_max_upfront_cost(tx.gas_limit, gas_price, U256::ZERO, tx.value)?;
++    let sender_nonce = validate_sender_and_bump_nonce(req.host, caller, tx.nonce, max_upfront)?;
+ 
+     warm_base_accounts(req.host, tx.to);
+     warm_access_list(req.host, &tx.access_list);
+--- upstream-66687c18/src/ethereum/eip4844.rs
++++ n42/src/ethereum/eip4844.rs
+@@ -4,7 +4,7 @@
+     validate_block_gas_limit, validate_chain_id, validate_create_initcode,
+     validate_execution_gas_limit_cap, validate_floor_gas, validate_gas_price,
+     validate_intrinsic_gas, validate_nonce_not_overflow, validate_priority_fee,
+-    validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
++    checked_max_blob_gas_cost, checked_max_upfront_cost, validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
+     warm_base_accounts,
+ };
+ use crate::{
+@@ -81,14 +81,11 @@
+     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
+ 
+     let blob_gas_cost = U256::from(DATA_GAS_PER_BLOB) * U256::from(tx.blob_versioned_hashes.len());
+-    let max_blob_gas_cost = blob_gas_cost * max_fee_per_blob_gas;
+-    let max_gas_cost = U256::from(tx.gas_limit) * max_fee_per_gas;
+-    let sender_nonce = validate_sender_and_bump_nonce(
+-        req.host,
+-        caller,
+-        tx.nonce,
+-        max_gas_cost.saturating_add(max_blob_gas_cost).saturating_add(tx.value),
+-    )?;
++    // N42: checked, an overflowing up-front cost is an invalid transaction (upstream saturates).
++    let max_blob_gas_cost = checked_max_blob_gas_cost(blob_gas_cost, max_fee_per_blob_gas)?;
++    let max_upfront =
++        checked_max_upfront_cost(tx.gas_limit, max_fee_per_gas, max_blob_gas_cost, tx.value)?;
++    let sender_nonce = validate_sender_and_bump_nonce(req.host, caller, tx.nonce, max_upfront)?;
+ 
+     warm_base_accounts(req.host, tx.to.into());
+     warm_access_list(req.host, &tx.access_list);
+--- upstream-66687c18/src/ethereum/eip7702.rs
++++ n42/src/ethereum/eip7702.rs
+@@ -4,7 +4,7 @@
+     prepare_initial_frame, validate_block_gas_limit, validate_chain_id, validate_create_initcode,
+     validate_execution_gas_limit_cap, validate_floor_gas, validate_gas_price,
+     validate_intrinsic_gas, validate_nonce_not_overflow, validate_priority_fee,
+-    validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
++    checked_max_upfront_cost, validate_sender_and_bump_nonce, validate_tx_gas_limit_cap, warm_access_list,
+     warm_base_accounts,
+ };
+ use crate::{
+@@ -83,13 +83,9 @@
+     validate_floor_gas(tx.gas_limit, floor_gas)?;
+     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
+ 
+-    let max_gas_cost = U256::from(tx.gas_limit) * max_fee_per_gas;
+-    let sender_nonce = validate_sender_and_bump_nonce(
+-        req.host,
+-        caller,
+-        tx.nonce,
+-        max_gas_cost.saturating_add(tx.value),
+-    )?;
++    // N42: checked, an overflowing up-front cost is an invalid transaction (upstream saturates).
++    let max_upfront = checked_max_upfront_cost(tx.gas_limit, max_fee_per_gas, U256::ZERO, tx.value)?;
++    let sender_nonce = validate_sender_and_bump_nonce(req.host, caller, tx.nonce, max_upfront)?;
+ 
+     warm_base_accounts(req.host, tx.to.into());
+     warm_access_list(req.host, &tx.access_list);
+--- upstream-66687c18/src/ethereum/legacy.rs
++++ n42/src/ethereum/legacy.rs
+@@ -2,7 +2,7 @@
+     PreparedTx, execute_initial_frame, initial_gas_and_reservoir, intrinsic_and_floor_gas,
+     prepare_initial_frame, validate_block_gas_limit, validate_chain_id, validate_create_initcode,
+     validate_execution_gas_limit_cap, validate_floor_gas, validate_gas_price,
+-    validate_intrinsic_gas, validate_nonce_not_overflow, validate_sender_and_bump_nonce,
++    validate_intrinsic_gas, validate_nonce_not_overflow, checked_max_upfront_cost, validate_sender_and_bump_nonce,
+     validate_tx_gas_limit_cap, warm_base_accounts,
+ };
+ use crate::{
+@@ -58,13 +58,9 @@
+     validate_floor_gas(tx.gas_limit, floor_gas)?;
+     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
+ 
+-    let max_gas_cost = U256::from(tx.gas_limit) * gas_price;
+-    let sender_nonce = validate_sender_and_bump_nonce(
+-        req.host,
+-        caller,
+-        tx.nonce,
+-        max_gas_cost.saturating_add(tx.value),
+-    )?;
++    // N42: checked, an overflowing up-front cost is an invalid transaction (upstream saturates).
++    let max_upfront = checked_max_upfront_cost(tx.gas_limit, gas_price, U256::ZERO, tx.value)?;
++    let sender_nonce = validate_sender_and_bump_nonce(req.host, caller, tx.nonce, max_upfront)?;
+ 
+     warm_base_accounts(req.host, tx.to);
+ 
+--- upstream-66687c18/src/ethereum/mod.rs
++++ n42/src/ethereum/mod.rs
+@@ -425,6 +425,30 @@
+     Ok(())
+ }
+ 
++/// N42: a transaction's maximum up-front cost, `gas_limit * max_fee_per_gas + max_blob_gas_cost
++/// + value`, in checked 256-bit arithmetic. A cost that overflows makes the transaction invalid
++/// ([`HandlerError::OverflowPaymentInTransaction`]), as in geth and revm; upstream evm2 saturates
++/// it, which lets a balance of 2^256 - 1 pay any value
++/// (vendor/dependency-repairs/evm2-66687c18/N42-PROVENANCE.md).
++pub fn checked_max_upfront_cost(
++    gas_limit: u64,
++    max_fee_per_gas: U256,
++    max_blob_gas_cost: U256,
++    value: U256,
++) -> HandlerResult<U256> {
++    U256::from(gas_limit)
++        .checked_mul(max_fee_per_gas)
++        .and_then(|cost| cost.checked_add(max_blob_gas_cost))
++        .and_then(|cost| cost.checked_add(value))
++        .ok_or(HandlerError::OverflowPaymentInTransaction)
++}
++
++/// N42: an EIP-4844 transaction's maximum blob gas cost, `blob_count * DATA_GAS_PER_BLOB *
++/// max_fee_per_blob_gas`, in checked 256-bit arithmetic (see [`checked_max_upfront_cost`]).
++pub fn checked_max_blob_gas_cost(blob_gas: U256, max_fee_per_blob_gas: U256) -> HandlerResult<U256> {
++    blob_gas.checked_mul(max_fee_per_blob_gas).ok_or(HandlerError::OverflowPaymentInTransaction)
++}
++
+ /// Loads and validates the sender account, then marks it warm and bumps its nonce.
+ /// Returns the sender's pre-bump state nonce.
+ ///
+--- upstream-66687c18/src/evm/registry.rs
++++ n42/src/evm/registry.rs
+@@ -81,6 +81,13 @@
+         /// Balance of the sender.
+         balance: U256,
+     },
++    /// N42: the transaction's maximum up-front cost (gas limit times fee cap, plus the blob gas
++    /// cost, plus value) does not fit in 256 bits. Ethereum makes such a transaction invalid
++    /// (geth's `ErrInsufficientFunds` "required balance exceeds 256 bits", revm's
++    /// `OverflowPaymentInTransaction`); saturating the cost would let a sender with a balance of
++    /// 2^256 - 1 pass the balance check.
++    #[error("overflow payment in transaction")]
++    OverflowPaymentInTransaction,
+     /// Sender account has deployed code.
+     #[error("caller has code")]
+     RejectCallerWithCode,

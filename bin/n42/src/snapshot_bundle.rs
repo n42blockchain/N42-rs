@@ -34,8 +34,11 @@ pub const COMMIT_QC: &str = "commit-qc.bin";
 pub const BLOCK: &str = "block.rlp";
 /// The manifest.
 pub const MANIFEST: &str = "bundle.json";
-/// The manifest's format tag.
-pub const FORMAT: &str = "n42-profile1-snapshot-bundle/1";
+/// The manifest's format tag (CP1, `docs/CP1_CHECKPOINT_START.md` ruling 6;
+/// gov5 writes it since `90cc889a`).
+pub const FORMAT: &str = "n42-cp1-bundle/1";
+/// The pre-CP1 tag: refused on profile 1, still read elsewhere.
+pub const LEGACY_FORMAT: &str = "n42-profile1-snapshot-bundle/1";
 
 /// The bundle's manifest, gov5's field names.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -71,20 +74,45 @@ pub struct Manifest {
 
 /// sha256 of a file, hex.
 pub fn sha256_file(path: &Path) -> eyre::Result<String> {
-    let bytes = std::fs::read(path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
-    Ok(alloy_primitives::hex::encode(sha2::Sha256::digest(&bytes)))
+    // Streamed: a bundle's snapshot and dump run to gigabytes (CP1).
+    let mut file = std::fs::File::open(path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
+    Ok(alloy_primitives::hex::encode(hasher.finalize()))
+}
+
+/// The manifest's format tag on this chain: [`FORMAT`], or off profile 1
+/// also [`LEGACY_FORMAT`].
+pub fn check_format(format: &str, profile1: bool) -> eyre::Result<()> {
+    match format {
+        FORMAT => Ok(()),
+        LEGACY_FORMAT if !profile1 => Ok(()),
+        LEGACY_FORMAT => eyre::bail!(
+            "pre-CP1 bundle name {LEGACY_FORMAT:?}: profile 1 takes only {FORMAT:?}; re-export the bundle with the CP1 tools"
+        ),
+        other => eyre::bail!("bundle format {other:?}, expected {FORMAT:?}"),
+    }
+}
+
+/// A header's bytes must be its canonical RLP: what it re-encodes to (CP1).
+pub fn check_canonical(header: &N42Header, bytes: &[u8]) -> eyre::Result<()> {
+    let mut encoded = Vec::with_capacity(bytes.len());
+    alloy_rlp::Encodable::encode(header, &mut encoded);
+    if encoded != bytes {
+        eyre::bail!("header {} is not in canonical RLP", header.number);
+    }
+    Ok(())
 }
 
 /// Checks the manifest of the bundle in `dir`: format, chain, genesis and the
 /// sha256 of every file it lists (which must include the six data files
-/// this importer reads, `block.rlp` excepted).
-pub fn check_manifest(dir: &Path, chain_id: u64, genesis_hash: B256) -> eyre::Result<Manifest> {
+/// this importer reads, `block.rlp` excepted). On profile 1 only [`FORMAT`]
+/// is accepted; elsewhere [`LEGACY_FORMAT`] too.
+pub fn check_manifest(dir: &Path, chain_id: u64, genesis_hash: B256, profile1: bool) -> eyre::Result<Manifest> {
     let path = dir.join(MANIFEST);
     let manifest: Manifest = serde_json::from_slice(&std::fs::read(&path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?)
         .map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
-    if manifest.format != FORMAT {
-        eyre::bail!("bundle format {:?}, expected {FORMAT:?}", manifest.format);
-    }
+    check_format(&manifest.format, profile1)?;
     if (manifest.chain_id, manifest.genesis_hash) != (chain_id, genesis_hash) {
         eyre::bail!(
             "bundle is for chain {} genesis {}, this chain is {chain_id} genesis {genesis_hash}",
@@ -129,10 +157,12 @@ pub fn decode_commit_qc_payload(bytes: &[u8]) -> eyre::Result<(Vec<u8>, Vec<N42H
     for _ in 0..count {
         let len = u32::from_le_bytes(take(4)?.try_into()?) as usize;
         let mut rlp = take(len)?;
+        let blob = rlp;
         let header = <N42Header as alloy_rlp::Decodable>::decode(&mut rlp)?;
         if !rlp.is_empty() {
             eyre::bail!("commit_qc payload: a header with trailing bytes");
         }
+        check_canonical(&header, blob).map_err(|e| eyre::eyre!("commit_qc payload: header {}: {e}", header.number))?;
         headers.push(header);
     }
     if at != bytes.len() {
@@ -229,9 +259,24 @@ mod tests {
             extra: BTreeMap::new(),
         };
         std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert_eq!(check_manifest(dir.path(), 1144, B256::repeat_byte(2)).unwrap(), manifest);
-        assert!(check_manifest(dir.path(), 1143, B256::repeat_byte(2)).is_err());
+        for profile1 in [true, false] {
+            assert_eq!(check_manifest(dir.path(), 1144, B256::repeat_byte(2), profile1).unwrap(), manifest);
+            assert!(check_manifest(dir.path(), 1143, B256::repeat_byte(2), profile1).is_err());
+        }
+        // The pre-CP1 name: refused on profile 1, read elsewhere.
+        let legacy = Manifest { format: LEGACY_FORMAT.to_owned(), ..manifest.clone() };
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let err = check_manifest(dir.path(), 1144, B256::repeat_byte(2), true).unwrap_err().to_string();
+        assert!(err.contains("pre-CP1 bundle name") && err.contains("re-export"), "{err}");
+        assert_eq!(check_manifest(dir.path(), 1144, B256::repeat_byte(2), false).unwrap(), legacy);
+        // Any other name: refused everywhere.
+        let other = Manifest { format: "n42-cp1-bundle/2".to_owned(), ..manifest.clone() };
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&other).unwrap()).unwrap();
+        for profile1 in [true, false] {
+            assert!(check_manifest(dir.path(), 1144, B256::repeat_byte(2), profile1).is_err());
+        }
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         std::fs::write(dir.path().join(QMDB), b"tampered").unwrap();
-        assert!(check_manifest(dir.path(), 1144, B256::repeat_byte(2)).unwrap_err().to_string().contains("sha256"));
+        assert!(check_manifest(dir.path(), 1144, B256::repeat_byte(2), true).unwrap_err().to_string().contains("sha256"));
     }
 }

@@ -388,6 +388,23 @@ pub trait ExecutionLayer: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The safe and finalized blocks the execution layer holds now, read once
+    /// at start-up: the driver never sends a tag below them
+    /// ([`crate::ExecutionDriver::set_settlement_held`]). The default holds
+    /// none.
+    async fn held_settlement_tags(&self) -> Result<crate::settlement::HeldTags, ElError> {
+        Ok(crate::settlement::HeldTags::default())
+    }
+
+    /// The first block with a body and receipts (CP1 section 7,
+    /// `n42_lowestAvailableBlock`): H+1 on an execution layer initialised from
+    /// a state snapshot at H, 0 on one synced from genesis. A peer asking for
+    /// a block below it, other than the genesis, is answered as for an unknown
+    /// block: what the layer holds there are placeholders. The default is 0.
+    async fn lowest_available_block(&self) -> Result<u64, ElError> {
+        Ok(0)
+    }
+
     /// Canonical blocks `start..start+count` in one read, in order, ending at
     /// the first block not held or once `max_bytes` of block RLP is reached
     /// (the block that reaches it included). `Ok(None)` when the execution
@@ -405,6 +422,17 @@ pub trait ExecutionLayer: Send + Sync + 'static {
     /// not offer it: the caller imports block by block. The default does not.
     async fn import_range(&self, payloads: Vec<ExecutionData>) -> Result<Option<RangeImport>, ElError> {
         let _ = payloads;
+        Ok(None)
+    }
+
+    /// Profile 1's includability verdict on a block this execution layer
+    /// executed (`n42Engine_includability`, docs/P1_INCLUDABILITY_DRAFT.md
+    /// 3.2): `Ok(Some(Ok(())))` passed, `Ok(Some(Err(reason)))` refused,
+    /// `Ok(None)` no verdict (not executed there, or not offered). The
+    /// default offers none; profile 1's Round-1 gate treats that as a
+    /// refusal.
+    async fn includability(&self, block_hash: B256) -> Result<Option<Result<(), String>>, ElError> {
+        let _ = block_hash;
         Ok(None)
     }
 

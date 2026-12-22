@@ -19,13 +19,14 @@ Copied unchanged from `/data/blockchain/wr-logs/qs-scratch/profile1/vectors/{V2,
 V2 is checked by `tests/profile1_v2.rs` (and its receipts by engine-types'
 `profile1_v2_receipts_root_through_the_validation_path`), V7 by `tests/profile1_v7.rs`, AM33 by
 `tests/profile1_am33.rs`; V7 re-copied the same day after gov5 dropped the `tcView = 2^64-1`
-edge row (AM34); each test checks the JSON's SHA-256 before reading it.
+edge row (AM34), and again on 2026-12-06 from gov5 `fix/p1-timer-floor` e5f2115c (AM45: the
+genesis_8s profile reports the effective max 120000); each test checks the JSON's SHA-256 before reading it.
 
 | SHA-256 | File |
 | --- | --- |
 | `deff5a4736778ef0b70aedc30f747d7ccd89422479393d37cba04fc541cdef18` | `V2/roots.json` |
 | `5a916260751639becbd6e37e0b5d4aa835d9c982e1b19bde1c66c3cfd24df393` | `V2/README.md` |
-| `a08180b1fc9625c0b6cd6128b775e40dcdf04a900b9ba3bf45aa9210340fd445` | `V7/leader_schedule.json` |
-| `64b98416fc70a0d07c3c89268b05e051f4869a57635fc1db14ad957e2968d107` | `V7/README.md` |
+| `74b20675866c3a2697b7518a6d68bd83577b9d8b50de1c75039d8a9df7c16757` | `V7/leader_schedule.json` |
+| `088e72c7f95967cd6769d852018a7c92ce30ea75c8d343de6649070358b2319a` | `V7/README.md` |
 | `dd23ae8d4f3e3a7af25ed36ed3e7bf25da860d3a03dd63d266f4687348e9b222` | `AM33/timeout_backoff.json` |
 | `1987a00c0307b2e76cb38a25c4c02295c94d78d7fe463e0b5404b67d2a7473e6` | `AM33/README.md` |

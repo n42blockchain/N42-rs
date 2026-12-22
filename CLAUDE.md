@@ -222,6 +222,9 @@ crates that were previously forked and have since been reverted to upstream. Don
   `recover_address()` / `seal_hash()` for APoS signature recovery from block headers.
 - `crates/storage/{provider,storage-overlay}` — the QMDB reader hooks (`n42_state::reader()`, `on` /
   `verify`, `N42_HASHED_TABLES=off`) on latest and historical/overlay state reads.
+  With a QMDB reader registered (`n42_state::qmdb_owns_state`) an unwind computes and writes no
+  Merkle-Patricia trie reverts and a block read back for a reorg carries no trie updates (the trie
+  tables are not maintained on a QMDB chain; the fallback was a whole-state root, 15 s on chain 94).
 - `crates/storage/provider/src/providers/n42_persist.rs` — persistence timers (`save_blocks_*`),
   `N42_PERSIST_QMDB_IN_SCOPE=1` (QMDB view advance beside the backend writes) and
   `N42_ACCOUNT_HISTORY=off` (skip the `AccountsHistory` index, changesets kept; gap marker

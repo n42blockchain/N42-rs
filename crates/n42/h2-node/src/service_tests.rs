@@ -72,6 +72,18 @@ fn set_sync_v11(client: bool, serve: bool) {
     SYNC_V11.with(|c| c.set((client, serve)));
 }
 
+thread_local! {
+    /// Whether the next rig built on this thread runs a profile-1 transport
+    /// (AM36 gossip validation, the AM42 transport); off unless a test says
+    /// otherwise.
+    static PROFILE1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets whether the rigs built next on this thread run a profile-1 transport.
+fn set_profile1(on: bool) {
+    PROFILE1.with(|c| c.set(on));
+}
+
 async fn node_in_with_vote_log(
     keys: &[BlsSecretKey],
     set: &ValidatorSet,
@@ -86,6 +98,9 @@ async fn node_in_with_vote_log(
         .with_sync_v11_serve(v11_serve);
     if let Some(addr) = dial {
         config = config.with_peer(addr);
+    }
+    if PROFILE1.with(std::cell::Cell::get) {
+        config = config.with_profile1(n42_h2_net::Profile1Gossip::new(keys.len(), n42_h2_net::HeaderProfile::default()));
     }
     let mut transport = H2V4Transport::new(config).expect("transport");
     let listen = tokio::time::timeout(Duration::from_secs(20), async {
@@ -120,7 +135,7 @@ async fn node_in_with_vote_log(
 /// A block of the mock's shape and the gov5 RLP it travels as.
 fn block(number: u64, parent: B256) -> (B256, Header, alloy_primitives::Bytes) {
     let built = MockExecutionLayer::built_block_on(number, parent);
-    let header = n42_h2_consensus::N42Header::from(built.execution_data.clone().into_block_raw().expect("raw block").header);
+    let header = n42_h2_consensus::N42Header::from(built.execution_data.into_block_raw().expect("raw block").header);
     let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
     (header.hash_slow(), header, alloy_primitives::Bytes::from(rlp))
 }
@@ -184,14 +199,14 @@ fn a_fill_is_the_named_transactions_of_a_body_and_names_a_missing_index() {
     let hash = header.hash_slow();
 
     let request = n42_h2_net::BlockTxnsRequest { hash, indices: vec![0, 2] };
-    let fill = fill_from_body(&body, HeaderProfile::Ethereum, &request).expect("both positions exist");
+    let fill = fill_from_body(&body, HeaderProfile::Ethereum, false, &request).expect("both positions exist");
     assert_eq!(fill, vec![txs[0].clone(), txs[2].clone()], "answered in the order asked");
 
     let request = n42_h2_net::BlockTxnsRequest { hash, indices: vec![1, 3] };
-    let err = fill_from_body(&body, HeaderProfile::Ethereum, &request).expect_err("index 3 is past the end");
+    let err = fill_from_body(&body, HeaderProfile::Ethereum, false, &request).expect_err("index 3 is past the end");
     assert_eq!(err, format!("block {hash} has no index 3"));
 
-    let err = fill_from_body(&[0xde, 0xad], HeaderProfile::Ethereum, &request).expect_err("not a body");
+    let err = fill_from_body(&[0xde, 0xad], HeaderProfile::Ethereum, false, &request).expect_err("not a body");
     assert!(!err.is_empty(), "an unreadable body is refused with the decoder's reason");
 }
 
@@ -330,6 +345,57 @@ async fn a_bulk_range_read_serves_what_the_block_by_block_read_does() {
             assert_eq!(v2_bytes(&reply), want, "/2 start {start} count {count} ceiling {ceiling} flags {flags}");
         }
     }
+}
+
+/// CP1 section 7: below the execution layer's lowest available block (H+1
+/// on a snapshot-initialised layer, whose blocks below are placeholders) a
+/// peer's range or by-hash request is answered as for an unknown block, on
+/// both range protocols and with or without the bulk read.
+#[tokio::test]
+async fn nothing_below_the_snapshot_is_served_to_peers() {
+    use n42_h2_execution::ExecutionLayer;
+    let el = MockExecutionLayer::new();
+    let mut hashes = vec![B256::ZERO];
+    for number in 1..=6 {
+        let built = MockExecutionLayer::built_block_on(number, hashes[number as usize - 1]);
+        hashes.push(built.hash);
+        within(el.new_payload(built.execution_data)).await.expect("accepted");
+    }
+    let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(1 << 20));
+    let numbers = |rlps: &[Vec<u8>]| -> Vec<u64> {
+        rlps.iter()
+            .map(|rlp| n42_h2_consensus::decode_block_body_header(rlp, HeaderProfile::Ethereum).expect("a body").1.number)
+            .collect()
+    };
+    let v2 = |start, count| n42_h2_net::sync_v11::bodies::RangeV2Request { start, count, max_bytes: 0, flags: 0 };
+    let v2_items = |reply: &n42_h2_net::sync_v11::bodies::RangeV2Reply| match reply {
+        n42_h2_net::sync_v11::bodies::RangeV2Reply::Served { payloads, .. } => payloads.len(),
+        n42_h2_net::sync_v11::bodies::RangeV2Reply::Refused(_) => 0,
+    };
+    for bulk in [false, true] {
+        // H = 3: blocks 1..=3 are placeholders, 4 is the first served.
+        el.set_behaviour(n42_h2_execution::MockBehaviour { bulk_ranges: bulk, lowest_available: 4, ..Default::default() });
+        let ceiling = ServeCeiling::Height(6);
+        let range = |start, count| within(serve_range(&el, n42_h2_net::RangeRequest { start, count, step: 1 }, &budget, ceiling));
+        assert!(range(1, 10).await.rlps.is_empty(), "bulk {bulk}: a range starting below H+1 is unknown");
+        assert!(range(3, 10).await.rlps.is_empty(), "bulk {bulk}");
+        assert_eq!(numbers(&range(4, 10).await.rlps), vec![4, 5, 6], "bulk {bulk}");
+        let (reply, _) = within(serve_range_v2_metered(&el, v2(2, 10), &budget, ceiling, None)).await;
+        assert_eq!(v2_items(&reply), 0, "bulk {bulk}: /2 below H+1");
+        let (reply, _) = within(serve_range_v2_metered(&el, v2(4, 10), &budget, ceiling, None)).await;
+        assert_eq!(v2_items(&reply), 3, "bulk {bulk}: /2 from H+1");
+    }
+    // By hash: a block below H+1 is not here; one above is.
+    assert!(block_from_execution_layer(&el, hashes[3]).await.is_none());
+    assert!(block_from_execution_layer(&el, hashes[4]).await.is_some());
+    let txns = |hash| n42_h2_net::BlockTxnsRequest { hash, indices: Vec::new() };
+    assert!(txns_from_execution_layer(&el, &txns(hashes[2])).await.is_err());
+    assert!(txns_from_execution_layer(&el, &txns(hashes[5])).await.is_ok());
+    // A layer synced from genesis serves everything, as before.
+    el.set_behaviour(n42_h2_execution::MockBehaviour::default());
+    let served = within(serve_range(&el, n42_h2_net::RangeRequest { start: 1, count: 10, step: 1 }, &budget, ServeCeiling::Height(6))).await;
+    assert_eq!(numbers(&served.rlps), vec![1, 2, 3, 4, 5, 6]);
+    assert!(block_from_execution_layer(&el, hashes[3]).await.is_some());
 }
 
 #[test]
@@ -900,6 +966,10 @@ async fn gossiped_transactions_are_queued_remembered_and_capped() {
     }
     assert_eq!(rig.svc.inbound_transactions.len(), INBOUND_TX_CAP);
     assert!(!rig.svc.inbound_transactions.contains(&txs[0]), "the first transaction was pushed out");
+    assert!(
+        !rig.svc.gossiped_transactions.contains(&keccak256(&txs[0])),
+        "and was forgotten by the ring before that: a drop at the cap needs no unmarking"
+    );
     assert!(rig.svc.gossiped_transactions.len() <= REMEMBERED_TIMESTAMPS * 16);
 }
 
@@ -1230,8 +1300,14 @@ mod mesh_tests;
 #[path = "service_halt_tests.rs"]
 mod halt_tests;
 
+#[path = "service_committed_head_tests.rs"]
+mod committed_head_tests;
+
 #[path = "service_restore_tests.rs"]
 mod restore_tests;
+
+#[path = "service_view_report_tests.rs"]
+mod view_report_tests;
 
 // ---------------------------------------------------------------------------
 // Blocks taken without their transactions (N42_TAKE_COMPACT)
@@ -1269,7 +1345,7 @@ fn whole_and_elided() -> (alloy_rpc_types_engine::ExecutionData, alloy_rpc_types
 fn an_elided_blocks_compact_body_is_byte_for_byte_the_whole_blocks() {
     let (whole, elided, header, hashes) = whole_and_elided();
     // What `publish_body` makes of the whole block.
-    let full = encode_own_body(&whole, &header);
+    let full = encode_own_body(&whole, &header, false);
     let from_whole = n42_h2_consensus::encode_compact_body(&full, &hashes, HeaderProfile::Ethereum).expect("compact");
     // What the elided road makes without a single transaction byte.
     let from_elided = elided_compact_body(&elided, &header, hashes.len(), &hashes, &[], HeaderProfile::Ethereum).expect("compact");
@@ -1327,7 +1403,7 @@ async fn a_block_taken_elided_is_served_from_the_execution_layer_on_demand() {
     assert!(!rig.svc.elided_own.contains_key(&hash));
     // A fill is served from it like any stored body.
     let request = n42_h2_net::BlockTxnsRequest { hash, indices: Vec::new() };
-    assert_eq!(fill_from_body(&body, HeaderProfile::Ethereum, &request).expect("served"), Vec::<alloy_primitives::Bytes>::new());
+    assert_eq!(fill_from_body(&body, HeaderProfile::Ethereum, false, &request).expect("served"), Vec::<alloy_primitives::Bytes>::new());
 }
 
 /// Audit 2026-10 B-2: a queued request for a block taken elided is answered
@@ -1689,7 +1765,7 @@ fn a_fill_request_cannot_name_more_than_a_reply_may_carry() {
     let hash = header.hash_slow();
     // Lengths only: a failure must not print megabytes of reply.
     let ask = |indices: Vec<u32>| {
-        fill_from_body(&body, HeaderProfile::Ethereum, &n42_h2_net::BlockTxnsRequest { hash, indices }).map(|txs| txs.len())
+        fill_from_body(&body, HeaderProfile::Ethereum, false, &n42_h2_net::BlockTxnsRequest { hash, indices }).map(|txs| txs.len())
     };
 
     let err = ask(vec![1; 10_000]).expect_err("a repeated position");
@@ -1880,4 +1956,250 @@ async fn a_restart_replays_a_journalled_block_by_hash_when_the_layer_has_another
     );
     assert!(svc.body_store.contains_key(&a), "served from the store by hash");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AM42 item 6: this node's answer to a member's stale Timeout (its own
+/// Timeout addressed to that member) is sent to the member directly when
+/// gossip refuses it as a duplicate -- to its peer when known, to every
+/// connected peer otherwise; a relay of a peer's Timeout and a vote are
+/// left to gossip; this node's broadcast re-sends still go to every peer.
+#[test]
+fn a_duplicate_stale_timeout_answer_goes_to_the_asking_member() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    let timeout = |sender| {
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view: 7,
+            high_qc: QuorumCertificate::genesis(),
+            sender,
+            signature: BlsSecretKey::key_gen(&[1; 32]).expect("key").sign(b"any"),
+        })
+    };
+    assert_eq!(addressed_duplicate_timeout(&timeout(0), 0, 3), DuplicateTimeout::Validator(3));
+    assert_eq!(addressed_duplicate_timeout(&timeout(2), 0, 3), DuplicateTimeout::Drop, "a relay");
+
+    let (asking, other) = (PeerId::random(), PeerId::random());
+    let connected = vec![asking, other];
+    let known = |index: u32| (index == 3).then_some(asking);
+    assert_eq!(duplicate_timeout_peers(DuplicateTimeout::Validator(3), known, connected.clone()), vec![asking]);
+    assert_eq!(duplicate_timeout_peers(DuplicateTimeout::Validator(2), known, connected.clone()), connected);
+    assert_eq!(duplicate_timeout_peers(DuplicateTimeout::AllPeers, known, connected.clone()), connected);
+    assert!(duplicate_timeout_peers(DuplicateTimeout::Drop, known, connected).is_empty());
+}
+
+/// AM42 transport, sender side: only this node's own Timeout goes over
+/// `consensus_msg` -- a re-send of the view's Timeout and the entry announce
+/// to every peer, an item-6 answer to the asking member; a first send, a
+/// relay and a vote do not.
+#[tokio::test]
+async fn consensus_msg_carries_re_sends_announces_and_item6_answers_only() {
+    set_profile1(true);
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage, Vote};
+    let mut rig = node(4, 0, None).await;
+    let sig = BlsSecretKey::key_gen(&[1; 32]).expect("key").sign(b"any");
+    let timeout = |sender, view| {
+        ConsensusMessage::Timeout(TimeoutMessage { view, high_qc: QuorumCertificate::genesis(), sender, signature: sig.clone() })
+    };
+    let svc = &mut rig.svc;
+    assert_eq!(svc.consensus_msg_targets(&timeout(0, 7), DuplicateTimeout::AllPeers), None, "first send: gossip only");
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 7), DuplicateTimeout::AllPeers),
+        Some(DuplicateTimeout::AllPeers),
+        "a re-send"
+    );
+    assert_eq!(svc.consensus_msg_targets(&timeout(0, 8), DuplicateTimeout::AllPeers), None, "a new view's first send");
+    svc.announce_timeout_view = Some(9);
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 9), DuplicateTimeout::AllPeers),
+        Some(DuplicateTimeout::AllPeers),
+        "the entry announce"
+    );
+    assert_eq!(svc.announce_timeout_view, None);
+    assert_eq!(
+        svc.consensus_msg_targets(&timeout(0, 5), DuplicateTimeout::Validator(3)),
+        Some(DuplicateTimeout::Validator(3)),
+        "an item-6 answer"
+    );
+    assert_eq!(svc.consensus_msg_targets(&timeout(2, 9), DuplicateTimeout::Drop), None, "a relay");
+    assert_eq!(svc.consensus_msg_targets(&timeout(2, 9), DuplicateTimeout::AllPeers), None, "not this node's");
+    let vote = ConsensusMessage::Vote(Vote { view: 9, block_hash: B256::ZERO, voter: 0, signature: sig.clone() });
+    assert_eq!(svc.consensus_msg_targets(&vote, DuplicateTimeout::AllPeers), None, "a vote");
+}
+
+/// Re-review #3: a member's stale Timeout that arrives over
+/// `/rpc/consensus_msg/1` goes through the ruled order to the engine like
+/// any other, and the engine answers it (AM42 item 6) with this node's own
+/// Timeout, addressed to that member.
+#[tokio::test]
+async fn a_stale_timeout_over_consensus_msg_reaches_the_engine_and_is_answered() {
+    set_profile1(true);
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    let mut rig = node(4, 0, None).await;
+    let keys = rig.keys.clone();
+    let svc = &mut rig.svc;
+    let profile = svc.engine.signing_profile();
+    let timeout = |sender: usize, view: u64| {
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: sender as u32,
+            signature: profile.sign(&keys[sender], &profile.timeout_message(view)),
+        })
+    };
+    // This node times out its view and leaves it on a TC with members 1, 2.
+    let mut events = Vec::new();
+    svc.engine.on_timeout().expect("times out");
+    within(svc.drain_outputs(&mut events)).await.expect("drains");
+    let own_view = svc.engine.current_view();
+    for sender in [1, 2] {
+        let _ = svc.engine.process_event(ConsensusEvent::Message(timeout(sender, own_view)));
+        within(svc.drain_outputs(&mut events)).await.expect("drains");
+    }
+    assert!(svc.engine.current_view() > own_view, "the TC moved the view");
+    // Member 3, behind, sends its Timeout of an earlier view over rpc.
+    let stale_view = own_view.checked_sub(1).expect("a view below");
+    let envelope = wire_bridge::to_wire(&timeout(3, stale_view), svc.identity, B256::ZERO).expect("wire");
+    let bytes = n42_h2_wire::h2_v4::encode_envelope(&envelope).expect("encode");
+    let judged = svc.receive_consensus_msg(PeerId::random(), &bytes, std::time::Instant::now());
+    assert_eq!(judged.code, n42_h2_net::consensus_msg::RESULT_TAKEN);
+    let envelope = judged.envelope.expect("handed to the engine");
+    let queued = svc.outbox.len();
+    svc.accept_envelope(&envelope);
+    within(svc.drain_outputs(&mut events)).await.expect("drains");
+    let answer = svc.outbox[queued..].iter().find_map(|message| match message {
+        ConsensusMessage::Timeout(t) if t.sender == 0 => Some(t.view),
+        _ => None,
+    });
+    assert_eq!(answer, Some(own_view), "item 6: answered with this node's own Timeout");
+}
+
+/// Fifth review pass, #4: BLS checks of the rpc path in flight are bounded.
+/// With every slot taken, the next request is answered 2 and nothing is
+/// spawned; its rate-limit entry stays recorded.
+#[tokio::test]
+async fn a_consensus_msg_with_every_bls_slot_busy_is_answered_two_and_spawns_nothing() {
+    set_profile1(true);
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    let mut rig = node(4, 0, None).await;
+    let keys = rig.keys.clone();
+    let svc = &mut rig.svc;
+    let profile = svc.engine.signing_profile();
+    let view = svc.engine.current_view();
+    let timeout = ConsensusMessage::Timeout(TimeoutMessage {
+        view,
+        high_qc: QuorumCertificate::genesis(),
+        sender: 1,
+        signature: profile.sign(&keys[1], &profile.timeout_message(view)),
+    });
+    let envelope = wire_bridge::to_wire(&timeout, svc.identity, B256::ZERO).expect("wire");
+    let bytes = n42_h2_wire::h2_v4::encode_envelope(&envelope).expect("encode");
+    let held = svc
+        .consensus_msg_bls
+        .clone()
+        .acquire_many_owned(crate::consensus_msgs::MAX_BLS_IN_FLIGHT as u32)
+        .await
+        .expect("every slot");
+    let now = std::time::Instant::now();
+    let prepared = svc.prepare_consensus_msg(PeerId::random(), &bytes, now);
+    assert!(matches!(prepared, PreparedConsensusMsg::Answer(n42_h2_net::consensus_msg::RESULT_RATE_LIMITED)));
+    assert_eq!(svc.consensus_msgs.answered[2], 1);
+    assert_eq!(svc.consensus_msgs.rate_limit_entries(), 1, "the budget entry stays recorded");
+    assert_eq!(svc.consensus_msg_bls.available_permits(), 0, "no check took a slot");
+    // A slot comes back: the next request is checked.
+    drop(held);
+    let prepared = svc.prepare_consensus_msg(PeerId::random(), &bytes, now);
+    assert!(matches!(prepared, PreparedConsensusMsg::Check(..)));
+    assert_eq!(svc.consensus_msg_bls.available_permits(), crate::consensus_msgs::MAX_BLS_IN_FLIGHT - 1);
+    drop(prepared);
+    assert_eq!(svc.consensus_msg_bls.available_permits(), crate::consensus_msgs::MAX_BLS_IN_FLIGHT, "released");
+}
+
+/// F2: off profile 1 no Timeout of this node goes over the AM42 transport,
+/// re-send, announce or item-6 answer alike, and the re-send bookkeeping is
+/// not touched.
+#[tokio::test]
+async fn off_profile1_nothing_goes_over_consensus_msg() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutMessage};
+    set_profile1(false);
+    let mut rig = node(4, 0, None).await;
+    let sig = BlsSecretKey::key_gen(&[1; 32]).expect("key").sign(b"any");
+    let timeout = |view| {
+        ConsensusMessage::Timeout(TimeoutMessage { view, high_qc: QuorumCertificate::genesis(), sender: 0, signature: sig.clone() })
+    };
+    let svc = &mut rig.svc;
+    assert!(!svc.consensus_msg_on);
+    for _ in 0..2 {
+        assert_eq!(svc.consensus_msg_targets(&timeout(7), DuplicateTimeout::AllPeers), None);
+    }
+    svc.announce_timeout_view = Some(9);
+    assert_eq!(svc.consensus_msg_targets(&timeout(9), DuplicateTimeout::AllPeers), None);
+    assert_eq!(svc.consensus_msg_targets(&timeout(5), DuplicateTimeout::Validator(3)), None);
+    assert_eq!(svc.last_own_timeout_view, None, "as before AM42");
+}
+
+// ---------------------------------------------------------------------------
+// Member-wide equivocation evidence (RULING-flood-phase2 section 7)
+// ---------------------------------------------------------------------------
+
+/// A member that does not lead the view proves a double vote and a double
+/// commit vote that reach it by gossip, past forged copies one peer sent
+/// first; the evidence lands in the log and in `n42_equivocations` exactly
+/// as a leader's does.
+#[tokio::test]
+async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
+    use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, Vote};
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    if rig.svc.engine().is_current_leader() {
+        rig = node_in(&keys, &set, 3, None).await;
+    }
+    assert!(!rig.svc.engine().is_current_leader());
+    let view = rig.svc.engine().current_view();
+    let profile = rig.svc.engine().signing_profile();
+    // The equivocating voter: neither this node nor the view's leader.
+    let me = rig.svc.engine().my_index();
+    let leader = rig.svc.engine().current_leader_index();
+    let voter = (0..4u32).find(|&i| i != me && i != leader).expect("a voter");
+    let (forger, honest) = (some_peer(), some_peer());
+    let (a, b) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+    let vote = |signer: usize, hash: B256| {
+        ConsensusMessage::Vote(Vote { view, block_hash: hash, voter, signature: profile.sign(&keys[signer], &profile.vote_message(view, hash)) })
+    };
+    let commit = |signer: usize, hash: B256| {
+        ConsensusMessage::CommitVote(CommitVote {
+            view,
+            block_hash: hash,
+            voter,
+            signature: profile.sign(&keys[signer], &profile.commit_message(view, hash, B256::ZERO)),
+        })
+    };
+    let forged = (voter as usize + 1) % 4;
+    let real = voter as usize;
+    let mut send = |message: ConsensusMessage, peer: PeerId| {
+        let envelope = wire_bridge::to_wire(&message, ID, B256::ZERO).expect("to wire");
+        rig.svc
+            .handle_transport_event(TransportEvent::Envelope { from: Some(peer), envelope: Box::new(envelope) })
+            .expect("handled");
+    };
+    for (first, second) in [(vote(forged, a), vote(forged, b)), (commit(forged, a), commit(forged, b))] {
+        send(first, forger);
+        send(second, forger);
+    }
+    for message in [vote(real, a), vote(real, b), commit(real, a), commit(real, b)] {
+        send(message, honest);
+    }
+    let mut events = Vec::new();
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drain");
+    let log = rig.svc.equivocation_log();
+    assert_eq!(log.len(), 2, "one vote and one commit vote record");
+    let state = crate::ops::OpsState { equivocations: log, metrics: None };
+    let answer = crate::ops::handle_rpc(&state, br#"{"jsonrpc":"2.0","id":1,"method":"n42_equivocations","params":[]}"#);
+    assert_eq!(answer["result"]["total"], 2);
+    let records = answer["result"]["evidence"].as_array().expect("evidence");
+    let mut kinds: Vec<_> = records.iter().map(|r| r["kind"].as_str().expect("kind").to_owned()).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["commit_vote", "vote"]);
+    for record in records {
+        assert_eq!(record["view"], view);
+        assert_eq!(record["validatorIndex"], voter);
+    }
 }

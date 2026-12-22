@@ -200,6 +200,22 @@ impl CommitteePoolGenesis {
     }
 }
 
+/// AM45 item 5: a profile-1 chain's view timers, the genesis's and the
+/// effective ones, in ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile1Timers {
+    /// `config.hotstuff.baseTimeoutMs` as the genesis has it.
+    pub genesis_base_timeout_ms: u64,
+    /// `config.hotstuff.maxTimeoutMs` as the genesis has it.
+    pub genesis_max_timeout_ms: u64,
+    /// `config.hotstuff.blockIntervalMs`.
+    pub block_interval_ms: u64,
+    /// The effective base timeout the pacemaker runs.
+    pub base_timeout_ms: u64,
+    /// The effective maximum timeout the pacemaker runs.
+    pub max_timeout_ms: u64,
+}
+
 impl HotStuffGenesisConfig {
     /// The committee pool the chain runs, built from the genesis; `None`
     /// when the chain has none.
@@ -335,6 +351,38 @@ impl HotStuffGenesisConfig {
         self.profile1.as_ref()
     }
 
+    /// AM45 item 5: on a profile-1 chain, the genesis timers and the
+    /// effective ones the pacemaker runs, `None` elsewhere.
+    pub fn profile1_timers(&self) -> Option<Profile1Timers> {
+        self.profile1.as_ref().map(|p1| Profile1Timers {
+            genesis_base_timeout_ms: p1.base_timeout_ms,
+            genesis_max_timeout_ms: p1.max_timeout_ms,
+            block_interval_ms: p1.block_interval_ms,
+            base_timeout_ms: self.base_timeout,
+            max_timeout_ms: self.max_timeout,
+        })
+    }
+
+    /// AM45 item 5 as amended by AM46 item 3 and `AM46a` item 4: logs the
+    /// start record once (the caller calls it once, at start), at info, on a
+    /// profile-1 chain; does nothing elsewhere. The message and the five
+    /// field names are the standard's, the effective values AM46's, plus
+    /// `viewTimerAnchor` = `slot-margin` (a log value only).
+    pub fn log_profile1_timers(&self) {
+        if let Some(t) = self.profile1_timers() {
+            tracing::info!(
+                target: "n42.h2",
+                genesisBaseTimeoutMs = t.genesis_base_timeout_ms,
+                genesisMaxTimeoutMs = t.genesis_max_timeout_ms,
+                blockIntervalMs = t.block_interval_ms,
+                baseTimeoutMs = t.base_timeout_ms,
+                maxTimeoutMs = t.max_timeout_ms,
+                viewTimerAnchor = "slot-margin",
+                "HotStuff Profile-1 view timer"
+            );
+        }
+    }
+
     /// The vote and execution-write rules the chain runs: profile 1's when
     /// the genesis is a valid profile-1 genesis ([`Self::profile1`]),
     /// today's otherwise. What `h2_validator` hands
@@ -377,6 +425,16 @@ impl HotStuffGenesisConfig {
         if let Some(max) = self.max_timeout_ms {
             self.max_timeout = max;
         }
+        // AM45 / AM46: the timers run on the effective values, never the raw
+        // ones (the genesis, its AM39 digest and its hash keep those); AM46
+        // takes AM45's base lift away (`base_eff = base`). Every
+        // consumer (view timer, back-off and cap, the first timer after a
+        // restart, the restored timeout count) reads these two fields.
+        (self.base_timeout, self.max_timeout) = n42_h2_consensus::profile1_effective_timeouts_ms(
+            self.base_timeout,
+            self.max_timeout,
+            self.block_interval_ms.unwrap_or(0),
+        );
         // A17: `blockIntervalMs` replaces `period`. Engine API timestamps
         // are whole seconds, so the period the leader stamps from is the
         // interval rounded up to a second.
@@ -450,6 +508,26 @@ mod tests {
         assert_eq!(config.fault_tolerance(), 1);
         // Order is bitmap order and must survive parsing untouched.
         assert_eq!(set[0].address, config.validators[0].address);
+    }
+
+    /// AM45 is Profile 1 only: a non-profile-1 chain whose timers the
+    /// formula would raise (8 s pacing, 1 s / 2 s timers) keeps them.
+    #[test]
+    fn am45_leaves_a_non_profile1_chain_alone() {
+        let mut genesis = N42_DEVNET.genesis.clone();
+        let mut hotstuff: serde_json::Value =
+            genesis.config.extra_fields.get_deserialized(HOTSTUFF_KEY).expect("a hotstuff block").expect("json");
+        hotstuff["period"] = serde_json::json!(8);
+        hotstuff["baseTimeout"] = serde_json::json!(1_000);
+        hotstuff["maxTimeout"] = serde_json::json!(2_000);
+        hotstuff["blockIntervalMs"] = serde_json::json!(8_000);
+        hotstuff["baseTimeoutMs"] = serde_json::json!(1_000);
+        hotstuff["maxTimeoutMs"] = serde_json::json!(2_000);
+        genesis.config.extra_fields.insert(HOTSTUFF_KEY.to_string(), hotstuff);
+        assert!(!reth_chainspec::qmdb::is_profile1(&genesis));
+        let config = HotStuffGenesisConfig::from_genesis(&genesis).expect("a hotstuff block");
+        assert_eq!((config.base_timeout, config.max_timeout, config.period), (1_000, 2_000, 8));
+        assert_eq!(config.profile1_timers(), None);
     }
 
     #[test]

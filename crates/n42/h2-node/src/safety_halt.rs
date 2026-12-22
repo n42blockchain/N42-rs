@@ -195,26 +195,74 @@ pub fn load(path: &Path) -> Option<SafetyHalt> {
 }
 
 /// Writes `evidence` to `path` durably: a temporary file beside it, synced,
-/// renamed over, the directory synced.
+/// renamed over, the directory synced. Every step's error is returned, the
+/// directory sync's included: a halt that may not survive a power loss is
+/// not persisted, and the caller refuses to run on (fail closed).
 pub fn persist(path: &Path, evidence: &SafetyEvidence) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    persist_with(path, evidence, sync_dir)
+}
+
+/// [`persist`] with the directory sync given, so a test can make it fail.
+pub(crate) fn persist_with(
+    path: &Path,
+    evidence: &SafetyEvidence,
+    sync_dir: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(evidence).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
+    write_durably(path, &path.with_extension("json.tmp"), &bytes, sync_dir)
+}
+
+/// Checks at start that a halt could be persisted at `path`: its directory
+/// exists or is created, and a probe file beside it can be written, synced,
+/// renamed and removed, the directory synced after each. An error means
+/// this node could not keep a safety halt across a restart, so it must not
+/// run (fail closed). Writes nothing at `path` itself.
+pub fn check_writable(path: &Path) -> std::io::Result<()> {
+    check_writable_with(path, sync_dir)
+}
+
+/// [`check_writable`] with the directory sync given.
+pub(crate) fn check_writable_with(path: &Path, sync_dir: impl Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let probe = path.with_extension("json.probe");
+    let written = write_durably(&probe, &path.with_extension("json.probe.tmp"), b"probe", &sync_dir);
+    // The probe goes whether or not the write worked; the first error wins.
+    let removed = std::fs::remove_file(&probe);
+    written?;
+    removed?;
+    sync_dir(parent_dir(path))
+}
+
+/// The directory `path` lives in (`.` for a bare file name).
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// `bytes` to `tmp`, synced, renamed over `path`, the directory (created
+/// if missing) synced.
+fn write_durably(
+    path: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    sync_dir: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = parent_dir(path);
+    std::fs::create_dir_all(dir)?;
     {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
+        let mut file = std::fs::File::create(tmp)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent()
-        && let Ok(dir) = std::fs::File::open(dir)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    std::fs::rename(tmp, path)?;
+    sync_dir(dir)
+}
+
+/// Syncs a directory, so a rename in it survives a power loss.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]
@@ -246,8 +294,7 @@ mod tests {
         let dir = scratch("roundtrip");
         let path = evidence_path(&dir);
         assert_eq!(load(&path), None);
-        let mut header = N42Header::default();
-        header.number = 4;
+        let header = N42Header::from(alloy_consensus::Header { number: 4, ..Default::default() });
         let evidence = SafetyEvidence::new(&halt(), "live-commit", None, |h| (*h == B256::repeat_byte(1)).then(|| header.clone()));
         assert_eq!((evidence.height, evidence.first.origin.as_str(), evidence.second.origin.as_str()), (Some(4), "committed", "anchor"));
         assert_eq!(evidence.first.header.as_ref().map(|h| h.number), Some(4));
@@ -256,6 +303,35 @@ mod tests {
         let back = load(&path).expect("halted");
         assert_eq!(back.reason(), "conflict");
         assert_eq!(back.evidence(), Some(&evidence));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_directory_sync_fails_the_persist() {
+        let dir = scratch("dirsync");
+        let path = evidence_path(&dir);
+        let evidence = SafetyEvidence::new(&halt(), "live-commit", None, |_| None);
+        let err = persist_with(&path, &evidence, |_| Err(std::io::Error::other("injected dir fsync")))
+            .expect_err("a directory sync error is returned, not ignored");
+        assert!(err.to_string().contains("injected dir fsync"));
+        persist(&path, &evidence).expect("a working directory sync persists");
+        assert!(load(&path).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_start_probe_refuses_a_place_that_cannot_keep_a_halt() {
+        let dir = scratch("probe");
+        let path = evidence_path(&dir);
+        check_writable(&path).expect("a writable datadir");
+        assert!(load(&path).is_none(), "the probe writes no evidence");
+        assert!(!path.with_extension("json.probe").exists(), "and leaves no probe");
+        assert!(check_writable_with(&path, |_| Err(std::io::Error::other("injected"))).is_err(), "a failed sync refuses");
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, b"x").expect("written");
+        assert!(check_writable(&evidence_path(&blocker)).is_err(), "a directory that cannot be created refuses");
+        std::fs::create_dir_all(path.with_extension("json.probe")).expect("a directory in the way");
+        assert!(check_writable(&path).is_err(), "a file that cannot be written refuses");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

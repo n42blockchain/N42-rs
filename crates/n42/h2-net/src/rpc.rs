@@ -53,7 +53,7 @@ where
 /// Reads exactly the chunk and not a byte more: a range reply is several of
 /// these back to back on one stream, and a reader that buffered ahead would
 /// swallow the start of the next.
-async fn read_framed_limit<T>(io: &mut T, max_wire: usize, max_decoded: u64) -> io::Result<Vec<u8>>
+pub(crate) async fn read_framed_limit<T>(io: &mut T, max_wire: usize, max_decoded: u64) -> io::Result<Vec<u8>>
 where
     T: AsyncRead + Unpin + Send,
 {

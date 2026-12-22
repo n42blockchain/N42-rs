@@ -62,6 +62,15 @@ signers in the bitmap (validator index order = bitmap order = genesis list order
 | tc_foreign_set | refused | E11, E13, AM5 |
 | tc_wrong_next_view | refused | E4, SYNC §10 |
 
+**Note on `round1_gate` under `vote_gate_executed`** (`docs/P1_INCLUDABILITY_DRAFT.md`, section
+"Backstop"). The fixture's prose for this case (`steps`: "... deferred check passed -> 0 votes
+(parent unimported); parent imported -> 1 vote"; `outcome`: "cast only after the static header
+check, the deferred proposal check and the parent's import") predates the ruled gate. On Profile 1
+it reads: the Round-1 vote (`prepare_vote_v2`) is cast only after the static header check, the
+includability check passed AND this node executed the block (its own successful execution), plus
+the parent's import. This note supersedes the fixture's prose; the fixture's bytes are a gov5
+contract and are unchanged (sha256 `9267eb25ba6c8123a3b7825cb00fe9cc5c828da21f0b5ad725c3c60aa502504a`).
+
 ## Sizes (bytes)
 
 | n | quorum | QC | TC | Decide wire | NewView wire | NewView envelope | NewView gossip |

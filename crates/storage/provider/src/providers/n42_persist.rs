@@ -20,7 +20,14 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::BlockNumber;
 use reth_storage_api::n42_state::N42StateReader;
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
-use std::{cell::Cell, sync::OnceLock, time::Duration};
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::Duration,
+};
 
 /// Timers of one persistence batch that reth's `DatabaseProviderMetrics` does not have.
 #[derive(Metrics)]
@@ -434,6 +441,84 @@ pub(crate) fn run_with_qmdb_persisted<R>(
             }
         }
     })
+}
+
+/// N42: the block a registered QMDB reader is to step back to once this provider's transaction
+/// commits (`on_state_unwound`), the lowest of the unwinds it ran; `u64::MAX` is none.
+///
+/// An unwind used to tell the reader as it started, before its writes, so an error later in the
+/// unwind (or anything else that dropped the transaction uncommitted) rolled the database back
+/// while the read view stayed stepped back: the next persistence batch then met a gap and
+/// invalidated the view. The step back now waits for the commit, the opposite of
+/// `on_state_persisted`, which runs before it: a view ahead of the database answers the
+/// database's readers from its held journals and a rolled-back batch is persisted again
+/// (`Position::Held`), while a view behind it can do neither. Until the commit the view still
+/// stands at the old head, which answers the readers at the database's old version, and once
+/// the database's version is the unwound block its readers are answered from the journals
+/// (`n42_qmdb_reth::read_view` test `a_reader_at_the_unwound_block_is_answered_before_the_view_steps_back`).
+#[derive(Debug)]
+pub(crate) struct N42PendingUnwind(AtomicU64);
+
+impl Default for N42PendingUnwind {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+
+impl N42PendingUnwind {
+    /// The state above `block` is being unwound in this transaction.
+    pub(crate) fn note(&self, block: BlockNumber) {
+        if let Some(reader) = reth_storage_api::n42_state::registered() {
+            self.0.fetch_min(block, Ordering::Relaxed);
+            // What the step back will need is kept from now on, not from the commit: the
+            // commit may wait for readers while the canonical head moves on.
+            reader.on_state_unwinding(block);
+        }
+    }
+
+    /// The pending step back, if any, left in place.
+    pub(crate) fn pending(&self) -> Option<BlockNumber> {
+        let block = self.0.load(Ordering::Relaxed);
+        (block != u64::MAX).then_some(block)
+    }
+
+    /// Takes the pending step back, if any.
+    pub(crate) fn take(&self) -> Option<BlockNumber> {
+        let block = self.0.swap(u64::MAX, Ordering::Relaxed);
+        (block != u64::MAX).then_some(block)
+    }
+}
+
+/// N42: a persistence batch with state in the transaction of a QMDB unwind ([`N42PendingUnwind`]),
+/// refused: its `on_state_persisted` would run before the unwind's deferred step back.
+#[derive(Debug)]
+pub(crate) struct UnwindThenPersist {
+    /// The block the unwind stepped back to.
+    pub(crate) unwound: BlockNumber,
+    /// The first block of the refused batch.
+    pub(crate) first: BlockNumber,
+}
+
+impl std::fmt::Display for UnwindThenPersist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to persist state from block {} in the transaction that unwound the state above \
+             block {}: the QMDB read view steps back only when the unwind commits; commit the \
+             unwind first",
+            self.first, self.unwound
+        )
+    }
+}
+
+impl std::error::Error for UnwindThenPersist {}
+
+/// N42: tells the registered QMDB reader the state above `block` was unwound, once the database
+/// transaction that unwound it has committed ([`N42PendingUnwind`]).
+pub(crate) fn notify_state_unwound(block: Option<BlockNumber>) {
+    if let (Some(block), Some(reader)) = (block, reth_storage_api::n42_state::registered()) {
+        reader.on_state_unwound(block);
+    }
 }
 
 #[cfg(test)]

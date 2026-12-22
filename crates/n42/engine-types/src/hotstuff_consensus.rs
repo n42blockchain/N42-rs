@@ -71,11 +71,15 @@ pub struct HotStuffConsensus<ChainSpec> {
     /// The chain's committee pool, when its genesis enables one: every
     /// header's parent beacon root must be the Blake3 of the parent's
     /// committee evidence, which the pool rebuilds from the parent header.
-    committee: Option<SimulatedCommitteePool>,
+    committee: Option<Arc<SimulatedCommitteePool>>,
     /// The mixed production standard's profile-1 header rules, when the
     /// chain runs profile 1 ([`chain_header_rules`]); the default checks
     /// nothing more than before.
     header_rules: Box<HeaderRules>,
+    /// The chain's `hotstuff` block on a profile-1 genesis: the source of the
+    /// reward list every block must pay ([`Self::check_profile1_rewards`]).
+    /// `None` off profile 1, where the rewards are not checked here.
+    profile1_rewards: Option<Arc<n42_qmdb_reth::HotStuffGenesisConfig>>,
 }
 
 /// The header rules of the chain `genesis` describes: profile 1's on a
@@ -132,27 +136,103 @@ pub struct CommitteeLinkError {
     pub expected: B256,
 }
 
+/// Why the committee pool a genesis declares could not be put in force.
+/// Every variant refuses the start: running on without the pool would skip
+/// the parent beacon root's committee link.
+#[derive(Debug, thiserror::Error)]
+pub enum CommitteePoolSetupError {
+    /// The genesis enables a committee pool (or is a profile-1 genesis,
+    /// where it is mandatory) but its `hotstuff` block does not read.
+    #[error("genesis declares a committee pool but its hotstuff block does not read: {0}")]
+    Config(String),
+    /// `hotstuff.committeePool` is enabled but the pool cannot be built
+    /// (a seed that is not 32-byte hex, an empty pool, a committee larger
+    /// than the pool, a key that does not derive).
+    #[error("genesis hotstuff.committeePool cannot be built: {0}")]
+    Build(String),
+    /// A profile-1 genesis without an enabled `hotstuff.committeePool`
+    /// (A19 makes it mandatory).
+    #[error("profile-1 genesis has no hotstuff.committeePool (mandatory under A19)")]
+    MissingOnProfile1,
+}
+
+/// A profile-1 block whose withdrawals are not the rewards its header
+/// implies ([`HotStuffConsensus`]'s body check): refused at import, as gov5
+/// refuses it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("profile 1: block {number} pays rewards {got:?}, the header implies {expected:?}")]
+pub struct Profile1RewardsMismatch {
+    /// The block number.
+    pub number: u64,
+    /// The rewards the body pays: (recipient, wei), in order.
+    pub got: Vec<(Address, U256)>,
+    /// The rewards the header implies: (recipient, wei), in order.
+    pub expected: Vec<(Address, U256)>,
+}
+
+/// Whether `genesis` declares a committee pool that must be in force: a
+/// profile-1 genesis always does (A19), any other one when its raw
+/// `hotstuff.committeePool.enabled` is `true`. Read from the raw JSON so a
+/// `hotstuff` block that does not deserialize still answers.
+pub fn genesis_declares_committee_pool(genesis: &alloy_genesis::Genesis) -> bool {
+    if reth_chainspec::qmdb::is_profile1(genesis) {
+        return true;
+    }
+    genesis
+        .config
+        .extra_fields
+        .get(n42_qmdb_reth::hotstuff::HOTSTUFF_KEY)
+        .and_then(|hotstuff| hotstuff.get("committeePool"))
+        .and_then(|pool| pool.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The committee pool `genesis` runs: `None` only when it declares none
+/// ([`genesis_declares_committee_pool`]); an error, never `None`, when it
+/// declares one that cannot be built.
+pub fn genesis_committee_pool(
+    genesis: &alloy_genesis::Genesis,
+) -> Result<Option<SimulatedCommitteePool>, CommitteePoolSetupError> {
+    let declared = genesis_declares_committee_pool(genesis);
+    let config = match n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(genesis) {
+        Ok(config) => config,
+        Err(err) if declared => return Err(CommitteePoolSetupError::Config(err.to_string())),
+        Err(_) => return Ok(None),
+    };
+    match config.committee_pool() {
+        Ok(Some(pool)) => Ok(Some(pool)),
+        Ok(None) if declared => Err(CommitteePoolSetupError::MissingOnProfile1),
+        Ok(None) => Ok(None),
+        Err(err) => Err(CommitteePoolSetupError::Build(err)),
+    }
+}
+
 impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
     /// Rules for `chain_spec`.
-    pub fn new(chain_spec: Arc<ChainSpec>) -> Self {
-        let committee = match n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(chain_spec.genesis()) {
-            Ok(config) => match config.committee_pool() {
-                Ok(pool) => pool,
-                Err(err) => {
-                    tracing::warn!(target: "n42::consensus", %err, "committee pool in the genesis could not be built; headers will not be checked against it");
-                    None
-                }
-            },
-            Err(_) => None,
-        };
+    ///
+    /// Refused when the genesis enables a committee pool that cannot be
+    /// built, or is a profile-1 genesis without one (A19): a node that ran
+    /// without the pool would accept headers whose parent beacon root is not
+    /// linked to the parent's committee evidence ([`genesis_committee_pool`]).
+    pub fn new(chain_spec: Arc<ChainSpec>) -> Result<Self, CommitteePoolSetupError> {
+        let committee = genesis_committee_pool(chain_spec.genesis())?.map(Arc::new);
         let header_rules = chain_header_rules(chain_spec.as_ref());
-        Self {
+        let profile1_rewards = if reth_chainspec::qmdb::is_profile1(chain_spec.genesis()) {
+            let config = n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(chain_spec.genesis())
+                .map_err(|e| CommitteePoolSetupError::Config(e.to_string()))?;
+            Some(Arc::new(config))
+        } else {
+            None
+        };
+        Ok(Self {
             ethereum: EthBeaconConsensus::new(chain_spec.clone()),
             chain_spec,
             signer: RwLock::new(None),
             committee,
             header_rules: Box::new(header_rules),
-        }
+            profile1_rewards,
+        })
     }
 
     /// The same rules under the profile-1 header rules `rules`.
@@ -201,12 +281,48 @@ impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
     pub fn without_header_signatures(&self) -> Self {
         let mut rules = (*self.header_rules).clone();
         rules.proposers = None;
-        Self::new(self.chain_spec.clone()).with_header_rules(rules)
+        // The same pool, never rebuilt: the committee link is not a
+        // signature check and stays in force.
+        Self {
+            ethereum: EthBeaconConsensus::new(self.chain_spec.clone()),
+            chain_spec: self.chain_spec.clone(),
+            signer: RwLock::new(None),
+            committee: self.committee.clone(),
+            header_rules: Box::new(rules),
+            profile1_rewards: self.profile1_rewards.clone(),
+        }
+    }
+
+    /// Profile 1: the block's withdrawals must be exactly the rewards the
+    /// header implies, as the leader pays them
+    /// ([`n42_qmdb_reth::HotStuffGenesisConfig::block_rewards`] of the
+    /// header's beneficiary) and as gov5 derives them for import
+    /// (`Profile1HeaderRewards`): `devBlockReward` to the coinbase, then the
+    /// same amount to `devFaucetAddress` when set and non-zero; nothing when
+    /// the reward is zero. Recipients, amounts, count and order are compared
+    /// as gov5 commits them (address and wei; the withdrawal index fields are
+    /// not part of the commitment). Matching `withdrawalsRoot` alone is not
+    /// enough: the root commits to whatever list the leader chose. Nothing
+    /// off profile 1.
+    fn check_profile1_rewards(
+        &self,
+        body: &EthBlockBody,
+        header: &SealedHeader<Header>,
+    ) -> Result<(), ConsensusError> {
+        let Some(config) = self.profile1_rewards.as_ref() else {
+            return Ok(());
+        };
+        let expected = config.block_rewards(header.beneficiary);
+        let got = body.withdrawals.as_ref().map(|w| withdrawals_to_rewards(w.as_slice())).unwrap_or_default();
+        if got != expected {
+            return Err(ConsensusError::other(Profile1RewardsMismatch { number: header.number, got, expected }));
+        }
+        Ok(())
     }
 
     /// The committee pool the chain runs, if any.
-    pub const fn committee_pool(&self) -> Option<&SimulatedCommitteePool> {
-        self.committee.as_ref()
+    pub fn committee_pool(&self) -> Option<&SimulatedCommitteePool> {
+        self.committee.as_deref()
     }
 
     /// The chain.
@@ -216,6 +332,50 @@ impl<ChainSpec: EthChainSpec + EthereumHardforks> HotStuffConsensus<ChainSpec> {
 }
 
 /// gov5's receipts root and the logs bloom, from what execution produced.
+/// The `N42_DEFERRED_MISMATCH` log lines for a block whose carried deferred
+/// execution fields differ from this node's own: one line per differing
+/// field, `carried` being the header's value and `own` this node's.
+#[allow(clippy::too_many_arguments)]
+pub fn deferred_mismatch_lines(
+    number: u64,
+    hash: B256,
+    parent_number: u64,
+    parent_hash: B256,
+    carried: &crate::executed_fields::ExecutedFields,
+    own: &crate::executed_fields::ExecutedFields,
+    coinbase: Address,
+    leader_index: Option<u64>,
+    view: Option<u64>,
+) -> Vec<String> {
+    let opt = |v: Option<u64>| v.map_or_else(|| "unknown".to_string(), |v| v.to_string());
+    let mut fields: Vec<(&str, String, String)> = Vec::new();
+    if carried.state_root != own.state_root {
+        fields.push(("state_root", format!("{:?}", carried.state_root), format!("{:?}", own.state_root)));
+    }
+    if carried.receipts_root != own.receipts_root {
+        fields.push(("receipts_root", format!("{:?}", carried.receipts_root), format!("{:?}", own.receipts_root)));
+    }
+    if carried.logs_bloom != own.logs_bloom {
+        fields.push(("logs_bloom", format!("{:?}", carried.logs_bloom), format!("{:?}", own.logs_bloom)));
+    }
+    if carried.gas_used != own.gas_used {
+        fields.push(("gas_used", carried.gas_used.to_string(), own.gas_used.to_string()));
+    }
+    if carried.requests_hash != own.requests_hash {
+        fields.push(("requests_hash", format!("{:?}", carried.requests_hash), format!("{:?}", own.requests_hash)));
+    }
+    fields
+        .into_iter()
+        .map(|(field, c, o)| {
+            format!(
+                "N42_DEFERRED_MISMATCH number={number} hash={hash:?} parent_number={parent_number} parent_hash={parent_hash:?} field={field} carried={c} own={o} coinbase={coinbase:?} leader_index={} view={}",
+                opt(leader_index),
+                opt(view)
+            )
+        })
+        .collect()
+}
+
 /// Why a header failed the deferred-execution check.
 #[derive(Debug, thiserror::Error)]
 pub enum DeferredExecutionError {
@@ -543,6 +703,21 @@ where
                 requests_hash_deferred(self.chain_spec.genesis()),
             );
             if got != expected {
+                // Cross-client divergence log: one ERROR line per differing
+                // field. Leader index and view are not known at this point.
+                for line in deferred_mismatch_lines(
+                    header.number,
+                    header.hash(),
+                    parent.number,
+                    parent.hash(),
+                    &got,
+                    &expected,
+                    header.beneficiary,
+                    None,
+                    None,
+                ) {
+                    tracing::error!("{}", line);
+                }
                 return Err(ConsensusError::Other(Arc::new(DeferredExecutionError::Mismatch {
                     parent: ancestor,
                     got: Box::new(got),
@@ -648,7 +823,7 @@ where
             (None, Some(_)) => return Err(ConsensusError::WithdrawalsRootUnexpected),
             (None, None) => {}
         }
-        Ok(())
+        self.check_profile1_rewards(body, header)
     }
 
     fn validate_block_pre_execution(&self, block: &SealedBlock<EthBlock>) -> Result<(), ConsensusError> {
@@ -862,6 +1037,42 @@ impl<ChainSpec: Send + Sync> SignerManager for HotStuffConsensus<ChainSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_mismatch_line_per_differing_field() {
+        use crate::executed_fields::ExecutedFields;
+        use alloy_primitives::Bloom;
+        let own = ExecutedFields {
+            state_root: B256::repeat_byte(1),
+            receipts_root: B256::repeat_byte(2),
+            logs_bloom: Bloom::repeat_byte(3),
+            gas_used: 7,
+            requests_hash: B256::repeat_byte(4),
+        };
+        let (h, ph, cb) = (B256::repeat_byte(0xaa), B256::repeat_byte(0xbb), Address::repeat_byte(0xcc));
+        let lines = |c: &ExecutedFields, l, v| deferred_mismatch_lines(10, h, 9, ph, c, &own, cb, l, v);
+        assert!(lines(&own, None, None).is_empty());
+        let prefix = format!(
+            "N42_DEFERRED_MISMATCH number=10 hash={h:?} parent_number=9 parent_hash={ph:?} field="
+        );
+        let suffix = format!(" coinbase={cb:?} leader_index=unknown view=unknown");
+        let cases: [(&str, ExecutedFields, String, String); 5] = [
+            ("state_root", ExecutedFields { state_root: B256::repeat_byte(9), ..own }, format!("{:?}", B256::repeat_byte(9)), format!("{:?}", own.state_root)),
+            ("receipts_root", ExecutedFields { receipts_root: B256::repeat_byte(9), ..own }, format!("{:?}", B256::repeat_byte(9)), format!("{:?}", own.receipts_root)),
+            ("logs_bloom", ExecutedFields { logs_bloom: Bloom::repeat_byte(9), ..own }, format!("{:?}", Bloom::repeat_byte(9)), format!("{:?}", own.logs_bloom)),
+            ("gas_used", ExecutedFields { gas_used: 8, ..own }, "8".into(), "7".into()),
+            ("requests_hash", ExecutedFields { requests_hash: B256::repeat_byte(9), ..own }, format!("{:?}", B256::repeat_byte(9)), format!("{:?}", own.requests_hash)),
+        ];
+        for (name, carried, c, o) in cases {
+            let got = lines(&carried, None, None);
+            assert_eq!(got, vec![format!("{prefix}{name} carried={c} own={o}{suffix}")]);
+        }
+        // Two differing fields give two lines; known leader and view print.
+        let both = ExecutedFields { gas_used: 8, state_root: B256::ZERO, ..own };
+        let got = lines(&both, Some(2), Some(31));
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|l| l.ends_with(" leader_index=2 view=31")));
+    }
     // The tests write Ethereum headers; the node's header wraps them.
     use alloy_consensus::Header;
     type N42Sealed = SealedHeader<n42_header::N42Header>;
@@ -1064,7 +1275,8 @@ mod tests {
     /// the same headers the other way -- the mixed-fleet refusal, at unit level.
     #[test]
     fn each_depth_refuses_the_other_depths_header() {
-        let d2 = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpecBuilder::mainnet().genesis(depth_two_genesis()).build()))));
+        let d2 = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpecBuilder::mainnet().genesis(depth_two_genesis()).build()))))
+            .expect("the genesis committee pool builds");
         let d1 = deferred_consensus();
         let grandparent = alloy_primitives::keccak256(b"depth-two-consensus-0x90");
         crate::executed_fields::remember(grandparent, fields(0x92)); // result(N-2)
@@ -1179,6 +1391,7 @@ mod tests {
 
     fn consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
         HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(MAINNET.clone())))
+            .expect("the genesis committee pool builds")
     }
 
     /// A header the profile and Ethereum's standalone rules accept at `ts`.
@@ -1237,7 +1450,8 @@ mod tests {
         );
         let c = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(
             ChainSpecBuilder::mainnet().genesis(genesis).build(),
-        )));
+        )))
+            .expect("the genesis committee pool builds");
         let with = |header: Header, slot: Option<u64>, root: Option<B256>| {
             SealedHeader::seal_slow(n42_header::N42Header::new(Header { slot_number: slot, ..header }, root))
         };
@@ -1504,6 +1718,7 @@ mod tests {
 
     fn deferred_consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
         HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpecBuilder::mainnet().genesis(deferred_genesis()).build()))))
+            .expect("the genesis committee pool builds")
     }
 
     #[test]
@@ -1607,7 +1822,8 @@ mod tests {
     fn a_committee_chain_links_the_parent_beacon_root_to_the_parents_evidence() {
         let genesis: alloy_genesis::Genesis =
             serde_json::from_str(include_str!("../../../chainspec/res/genesis/n42_devnet.json")).unwrap();
-        let c = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis)))));
+        let c = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis)))))
+            .expect("the genesis committee pool builds");
         let pool = c.committee_pool().expect("the devnet genesis names a committee pool");
 
         let mut parent_header = good_header(7, 1_000);
@@ -1648,6 +1864,123 @@ mod tests {
         child.parent_beacon_block_root = Some(B256::repeat_byte(0x66));
         let err = c.validate_header_against_parent(&sealed(child), &parent).unwrap_err();
         assert_eq!(other_err::<CommitteeLinkError>(&err).unwrap().expected, expected);
+    }
+
+    /// The catch-up import's lean rules (no header signatures) keep the
+    /// pool: a wrong parent beacon root is still a committee link error.
+    #[test]
+    fn the_lean_rules_keep_the_committee_link() {
+        let genesis: alloy_genesis::Genesis =
+            serde_json::from_str(include_str!("../../../chainspec/res/genesis/n42_devnet.json")).unwrap();
+        let full = HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis)))))
+            .expect("the genesis committee pool builds");
+        let c = full.without_header_signatures();
+        let pool = c.committee_pool().expect("the lean rules keep the pool");
+        let mut parent_header = good_header(7, 1_000);
+        parent_header.receipts_root = B256::repeat_byte(0x55);
+        let parent = sealed(parent_header);
+        let expected = pool.parent_beacon_root(parent.number, &parent.hash(), &parent.receipts_root).unwrap();
+        let mut child = good_header(8, 1_003);
+        child.parent_hash = parent.hash();
+        child.base_fee_per_gas = Some(875);
+        child.blob_gas_used = Some(0);
+        child.excess_blob_gas = Some(0);
+        child.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
+        child.withdrawals_root = Some(EMPTY_ROOT_HASH);
+        child.parent_beacon_block_root = Some(B256::repeat_byte(0x66));
+        let err = c.validate_header_against_parent(&sealed(child.clone()), &parent).unwrap_err();
+        assert_eq!(other_err::<CommitteeLinkError>(&err).expect("a committee link error").expected, expected);
+        child.parent_beacon_block_root = Some(expected);
+        c.validate_header_against_parent(&sealed(child), &parent).unwrap();
+    }
+
+    /// gov5's profile-1 V1 genesis with its `hotstuff.committeePool`
+    /// replaced by `pool` (`None` removes it).
+    fn profile1_genesis_with_pool(pool: Option<serde_json::Value>) -> alloy_genesis::Genesis {
+        let mut raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../h2-consensus/testdata/profile1/genesis_8s.json")).expect("parses");
+        let hotstuff = raw["config"]["hotstuff"].as_object_mut().expect("a hotstuff block");
+        match pool {
+            Some(pool) => hotstuff.insert("committeePool".into(), pool),
+            None => hotstuff.remove("committeePool"),
+        };
+        serde_json::from_value(raw).expect("a genesis")
+    }
+
+    fn hotstuff_consensus_for(
+        genesis: alloy_genesis::Genesis,
+    ) -> Result<HotStuffConsensus<n42_header::N42ChainSpec>, CommitteePoolSetupError> {
+        HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpec::from(genesis)))))
+    }
+
+    const SEED: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
+
+    /// A19: on a profile-1 genesis a committee pool that cannot be built --
+    /// or none at all -- refuses the consensus, naming the cause; it never
+    /// runs on without the parent beacon root's link.
+    #[test]
+    fn profile1_refuses_a_committee_pool_that_cannot_be_built() {
+        let cases = [
+            (Some(serde_json::json!({"seedHex": SEED, "poolSize": 8, "committeeSize": 9})), "committee"),
+            (Some(serde_json::json!({"seedHex": SEED, "poolSize": 0, "committeeSize": 0})), "committee"),
+            (Some(serde_json::json!({"seedHex": "0x1234", "poolSize": 64, "committeeSize": 8})), "seedHex"),
+        ];
+        for (pool, cause) in cases {
+            let genesis = profile1_genesis_with_pool(pool.clone());
+            assert!(reth_chainspec::qmdb::is_profile1(&genesis));
+            let err = hotstuff_consensus_for(genesis).expect_err("a pool that cannot be built is refused");
+            assert!(matches!(err, CommitteePoolSetupError::Build(_)), "{pool:?}: {err:?}");
+            assert!(err.to_string().contains(cause), "{pool:?}: {err}");
+        }
+        let err = hotstuff_consensus_for(profile1_genesis_with_pool(None)).expect_err("A19: the pool is mandatory");
+        assert!(matches!(err, CommitteePoolSetupError::MissingOnProfile1), "{err:?}");
+    }
+
+    /// A profile-1 pool that builds is in force, in the lean rules too.
+    #[test]
+    fn profile1_with_a_buildable_pool_keeps_it() {
+        let genesis =
+            profile1_genesis_with_pool(Some(serde_json::json!({"seedHex": SEED, "poolSize": 64, "committeeSize": 8})));
+        let c = hotstuff_consensus_for(genesis).expect("a pool that builds");
+        assert_eq!(c.committee_pool().expect("the pool").config().pool_size, 64);
+        assert!(c.without_header_signatures().committee_pool().is_some());
+    }
+
+    /// Off profile 1: an enabled pool that cannot be built is refused too; a
+    /// chain without a pool, or with a disabled one, runs as before.
+    #[test]
+    fn off_profile1_only_an_enabled_pool_is_required() {
+        let with_pool = |pool: serde_json::Value| {
+            let mut raw: serde_json::Value =
+                serde_json::from_str(include_str!("../../../chainspec/res/genesis/n42_devnet.json")).unwrap();
+            raw["config"]["hotstuff"]["committeePool"] = pool;
+            let genesis: alloy_genesis::Genesis = serde_json::from_value(raw).unwrap();
+            assert!(!reth_chainspec::qmdb::is_profile1(&genesis));
+            genesis
+        };
+        let err = hotstuff_consensus_for(with_pool(
+            serde_json::json!({"enabled": true, "seedHex": SEED, "poolSize": 4, "committeeSize": 8}),
+        ))
+        .expect_err("an enabled pool that cannot be built is refused");
+        assert!(matches!(err, CommitteePoolSetupError::Build(_)), "{err:?}");
+        let c = hotstuff_consensus_for(with_pool(
+            serde_json::json!({"enabled": false, "seedHex": "0x12", "poolSize": 4, "committeeSize": 8}),
+        ))
+        .expect("a disabled pool is no pool");
+        assert!(c.committee_pool().is_none());
+        // No hotstuff block at all (mainnet): no pool, no refusal.
+        assert!(consensus().committee_pool().is_none());
+        assert!(!genesis_declares_committee_pool(&MAINNET.genesis));
+
+        // An enabled pool in a hotstuff block that does not read: declared,
+        // so the start is refused rather than run without the link.
+        let mut raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../chainspec/res/genesis/n42_devnet.json")).unwrap();
+        raw["config"]["hotstuff"]["validators"] = serde_json::json!("not a list");
+        let genesis: alloy_genesis::Genesis = serde_json::from_value(raw).unwrap();
+        assert!(genesis_declares_committee_pool(&genesis));
+        let err = genesis_committee_pool(&genesis).expect_err("declared but unreadable");
+        assert!(matches!(err, CommitteePoolSetupError::Config(_)), "{err:?}");
     }
 
     fn block_of(header: Header, body: EthBlockBody) -> SealedBlock<EthBlock> {
@@ -2035,6 +2368,173 @@ mod tests {
                 .collect();
             let (root, _) = gov5_receipt_root_bloom(&picked);
             assert_eq!(root, B256::from_slice(&hex(&row["receiptsRoot"])), "{}", row["name"]);
+        }
+    }
+
+    /// The profile-1 genesis of the tests above, with a pool that builds:
+    /// `devBlockReward` 1 ETH, a non-zero `devFaucetAddress`.
+    fn profile1_rewards_consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
+        hotstuff_consensus_for(profile1_genesis_with_pool(Some(
+            serde_json::json!({"seedHex": SEED, "poolSize": 64, "committeeSize": 8}),
+        )))
+        .expect("a profile-1 consensus")
+    }
+
+    const P1_COINBASE: Address = Address::repeat_byte(0xc0);
+
+    /// The rewards a profile-1 block with coinbase `P1_COINBASE` must pay.
+    fn p1_due() -> Vec<Withdrawal> {
+        let c = profile1_rewards_consensus();
+        let config = c.profile1_rewards.as_ref().expect("profile 1");
+        n42_h2_consensus::rewards_to_withdrawals(&config.block_rewards(P1_COINBASE)).expect("whole gwei")
+    }
+
+    /// A block with coinbase `P1_COINBASE` paying `withdrawals`, whose
+    /// `withdrawalsRoot` commits to exactly that list: only the reward rule
+    /// can refuse it.
+    fn p1_block(withdrawals: Vec<Withdrawal>) -> SealedBlock<EthBlock> {
+        let header = Header {
+            number: 7,
+            timestamp: 1_700_000_000,
+            beneficiary: P1_COINBASE,
+            transactions_root: EMPTY_ROOT_HASH,
+            withdrawals_root: Some(gov5_rewards_root(withdrawals_to_rewards(&withdrawals))),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            ..Default::default()
+        };
+        let body = EthBlockBody { transactions: vec![], ommers: vec![], withdrawals: Some(Withdrawals::new(withdrawals)) };
+        block_of(header, body)
+    }
+
+    fn assert_p1_refused(withdrawals: Vec<Withdrawal>, case: &str) {
+        let c = profile1_rewards_consensus();
+        let err = c.validate_block_pre_execution(&p1_block(withdrawals)).expect_err(case);
+        let mismatch = other_err::<Profile1RewardsMismatch>(&err).unwrap_or_else(|| panic!("{case}: {err}"));
+        assert_eq!(mismatch.expected, withdrawals_to_rewards(&p1_due()), "{case}");
+    }
+
+    #[test]
+    fn p1_rewards_the_header_implies_import() {
+        let due = p1_due();
+        assert_eq!(due.len(), 2, "coinbase and faucet");
+        assert_eq!(due[0].address, P1_COINBASE);
+        assert_eq!(due[0].amount, 1_000_000_000, "1 ETH in gwei");
+        let c = profile1_rewards_consensus();
+        c.validate_block_pre_execution(&p1_block(due)).expect("the rewards the header implies");
+    }
+
+    #[test]
+    fn p1_rewards_to_a_wrong_recipient_are_refused() {
+        let mut w = p1_due();
+        w[0].address = Address::repeat_byte(0xbd);
+        assert_p1_refused(w, "wrong recipient");
+    }
+
+    #[test]
+    fn p1_rewards_of_a_wrong_amount_are_refused() {
+        let mut w = p1_due();
+        w[1].amount += 1;
+        assert_p1_refused(w, "wrong amount");
+    }
+
+    #[test]
+    fn p1_rewards_missing_an_entry_are_refused() {
+        let mut w = p1_due();
+        w.pop();
+        assert_p1_refused(w, "missing entry");
+    }
+
+    #[test]
+    fn p1_rewards_with_an_extra_entry_are_refused() {
+        let mut w = p1_due();
+        let extra = Withdrawal { index: 2, validator_index: 2, address: Address::repeat_byte(0xee), amount: 1 };
+        w.push(extra);
+        assert_p1_refused(w, "extra entry");
+    }
+
+    #[test]
+    fn p1_rewards_in_swapped_order_are_refused() {
+        let mut w = p1_due();
+        w.swap(0, 1);
+        assert_p1_refused(w, "swapped order");
+    }
+
+    #[test]
+    fn p1_no_rewards_where_they_are_due_are_refused() {
+        assert_p1_refused(Vec::new(), "empty where rewards are due");
+    }
+
+    /// Off profile 1 the body's withdrawals are only bound to the root.
+    #[test]
+    fn off_profile1_the_rewards_rule_does_not_apply() {
+        let c = consensus();
+        assert!(c.profile1_rewards.is_none());
+        let withdrawals = vec![Withdrawal { index: 0, validator_index: 0, address: Address::repeat_byte(9), amount: 5 }];
+        let mut header = good_header(5, TS_SHANGHAI);
+        let body = EthBlockBody { transactions: vec![], ommers: vec![], withdrawals: Some(Withdrawals::new(withdrawals)) };
+        header.withdrawals_root = body.calculate_withdrawals_root();
+        assert!(c.validate_body_against_header(&body, &sealed(header)).is_ok());
+    }
+
+    /// gov5's P1 reward vectors (gov5 `test/p1-reward-vectors` 4fadc0a8,
+    /// `internal/testdata/profile1/rewards/p1_reward_vectors.json`, copied
+    /// byte for byte; sha256 da66fe51...5388c8): for each header, this node's
+    /// derivation (`block_rewards` of the coinbase) is gov5's list, its
+    /// commitment is gov5's `withdrawalsRoot`, and a block paying it imports.
+    #[test]
+    fn gov5_p1_reward_vectors_match_the_derivation_and_import() {
+        const RAW: &[u8] = include_bytes!("../testdata/profile1/gov5/rewards/p1_reward_vectors.json");
+        let doc: serde_json::Value = serde_json::from_slice(RAW).expect("parses");
+        assert_eq!(doc["schema"], "n42-p1-reward-vectors/1");
+        let configs = doc["configs"].as_array().expect("configs");
+        let vectors = doc["vectors"].as_array().expect("vectors");
+        assert_eq!(vectors.len(), 16);
+        for v in vectors {
+            let name = v["name"].as_str().expect("a name");
+            let config = configs.iter().find(|c| c["name"] == v["config"]).expect("the vector's config");
+            let mut raw: serde_json::Value =
+                serde_json::from_str(include_str!("../../h2-consensus/testdata/profile1/genesis_8s.json")).expect("parses");
+            let hotstuff = raw["config"]["hotstuff"].as_object_mut().expect("a hotstuff block");
+            hotstuff.insert(
+                "committeePool".into(),
+                serde_json::json!({"seedHex": SEED, "poolSize": 64, "committeeSize": 8}),
+            );
+            hotstuff.insert("devBlockReward".into(), config["devBlockReward"].clone());
+            hotstuff.insert("devFaucetAddress".into(), config["devFaucetAddress"].clone());
+            let c = hotstuff_consensus_for(serde_json::from_value(raw).expect("a genesis")).expect(name);
+            let coinbase: Address = v["header"]["coinbase"].as_str().expect("coinbase").parse().expect("address");
+            let want: Vec<(Address, U256)> = v["rewards"]
+                .as_array()
+                .expect("rewards")
+                .iter()
+                .map(|r| {
+                    let address: Address = r["address"].as_str().expect("address").parse().expect("address");
+                    let wei: U256 = r["amountWei"].as_str().expect("wei").parse().expect("wei");
+                    (address, wei)
+                })
+                .collect();
+            let root: B256 = v["withdrawalsRoot"].as_str().expect("root").parse().expect("root");
+
+            let derived = c.profile1_rewards.as_ref().expect("profile 1").block_rewards(coinbase);
+            assert_eq!(derived, want, "{name}: the derived list");
+            assert_eq!(gov5_rewards_root(derived.clone()), root, "{name}: the commitment");
+
+            // The import path: the list as withdrawals and back.
+            let withdrawals = n42_h2_consensus::rewards_to_withdrawals(&derived).expect("whole gwei");
+            assert_eq!(withdrawals_to_rewards(&withdrawals), want, "{name}: through withdrawals");
+            let header = Header {
+                number: v["header"]["number"].as_u64().expect("number"),
+                timestamp: v["header"]["timestamp"].as_u64().expect("timestamp"),
+                beneficiary: coinbase,
+                transactions_root: EMPTY_ROOT_HASH,
+                withdrawals_root: Some(root),
+                blob_gas_used: Some(0),
+                excess_blob_gas: Some(0),
+                ..Default::default()
+            };
+            let body = EthBlockBody { transactions: vec![], ommers: vec![], withdrawals: Some(Withdrawals::new(withdrawals)) };
+            c.validate_block_pre_execution(&block_of(header, body)).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
 }

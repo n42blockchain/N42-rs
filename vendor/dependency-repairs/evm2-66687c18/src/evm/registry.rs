@@ -81,6 +81,13 @@ pub enum HandlerError {
         /// Balance of the sender.
         balance: U256,
     },
+    /// N42: the transaction's maximum up-front cost (gas limit times fee cap, plus the blob gas
+    /// cost, plus value) does not fit in 256 bits. Ethereum makes such a transaction invalid
+    /// (geth's `ErrInsufficientFunds` "required balance exceeds 256 bits", revm's
+    /// `OverflowPaymentInTransaction`); saturating the cost would let a sender with a balance of
+    /// 2^256 - 1 pass the balance check.
+    #[error("overflow payment in transaction")]
+    OverflowPaymentInTransaction,
     /// Sender account has deployed code.
     #[error("caller has code")]
     RejectCallerWithCode,

@@ -24,7 +24,7 @@ pub mod settlement;
 
 pub use driver::{
     answer_layout_only, body_once, check_ahead_queue, parse_check_ahead_queue, CHECK_AHEAD_QUEUE, commit_fcu_async, compact_body, deferred_in_flight, parse_in_flight, take_compact, vote_before_slot, BodyDecoder,
-    BuildTiming, CommitRefusal, CommitReport, DriverAction, ExecutionDriver, ImportReport, ImportVerdict, DEFERRED_IN_FLIGHT,
+    BuildTiming, CommitObserver, CommitRefusal, CommitReport, DriverAction, ExecutionDriver, ImportReport, ImportVerdict, DEFERRED_IN_FLIGHT,
     DEFERRED_IN_FLIGHT_MAX, FOLLOWER_LAG_CAP, HELD_IMPORT_DROPPED,
 };
 pub use el::{
@@ -34,5 +34,5 @@ pub use el::{
 pub use execution_path::{ExecutionPath, ExecutionScheduling, ExecutionWorkload};
 pub use mock::{ElCall, MockBehaviour, MockExecutionLayer};
 pub use settlement::{
-    parse_settlement_tags, settlement_tags, PersistedHeight, PersistedSource, SettlementTags, Tag, SETTLEMENT_TAGS_ENV,
+    parse_settlement_tags, settlement_tags, HeldTags, PersistedHeight, PersistedSource, SettlementTags, Tag, SETTLEMENT_TAGS_ENV,
 };

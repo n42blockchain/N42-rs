@@ -253,9 +253,14 @@ fn prepare<T: EvmTypes>(host: &mut Evm<'_, T>, envelope: &T::Tx, tx: &Creation<'
     ethereum::validate_execution_gas_limit_cap(&version, tx.gas_limit, intrinsic, floor_gas)?;
     // The balance check is at the fee cap (type 2) or the gas price; the
     // upfront charge at the price paid.
-    let max_gas_cost = U256::from(tx.gas_limit) * tx.dynamic_fee.map_or(tx.gas_price, |(max_fee, _)| max_fee);
-    let sender_nonce =
-        ethereum::validate_sender_and_bump_nonce(host, tx.caller, tx.nonce, max_gas_cost.saturating_add(tx.value))?;
+    // Checked, as in evm2's stock prepare: an up-front cost over 256 bits is an invalid transaction.
+    let max_upfront = ethereum::checked_max_upfront_cost(
+        tx.gas_limit,
+        tx.dynamic_fee.map_or(tx.gas_price, |(max_fee, _)| max_fee),
+        U256::ZERO,
+        tx.value,
+    )?;
+    let sender_nonce = ethereum::validate_sender_and_bump_nonce(host, tx.caller, tx.nonce, max_upfront)?;
     ethereum::warm_base_accounts(host, TxKind::Create);
     if let Some(access_list) = tx.access_list {
         ethereum::warm_access_list(host, access_list);

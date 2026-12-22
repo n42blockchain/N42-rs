@@ -25,6 +25,7 @@ mod compact;
 pub mod envelope;
 pub mod evm;
 pub mod frame;
+pub mod p1_admission;
 pub mod primitives;
 pub mod rpc;
 pub mod sender_cache;

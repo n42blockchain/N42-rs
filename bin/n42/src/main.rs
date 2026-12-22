@@ -351,6 +351,15 @@ fn main() {
                 }
             }
 
+            // `--rpc.forwarder` on a HotStuff chain would answer the
+            // forwarder's hash whatever the local pool said; refused
+            // (`n42::rpc_forwarder`).
+            n42::rpc_forwarder::check(
+                builder.config().rpc.rpc_forwarder.as_ref().map(|url| url.as_str()),
+                builder.config().chain.genesis(),
+            )
+            .map_err(|err| eyre::eyre!(err))?;
+
             // `deferredExecutionDepth` (docs/DEFERRED_DEPTH_2_DESIGN.md): a
             // malformed value or a depth this node does not run is refused here,
             // never read as depth 1 -- a depth-1 member of a depth-2 fleet
@@ -481,6 +490,13 @@ fn main() {
                         let chain_spec = node.provider.chain_spec();
                         let genesis = chain_spec.genesis().clone();
                         if reth_chainspec::qmdb::is_profile1(&genesis) {
+                            // Profile 1's includability check on every block
+                            // the engine executes, for the validator's Round-1
+                            // gate (`n42Engine_includability`); before the
+                            // engine launches.
+                            if !n42_engine_types::p1_includability::install_observer(chain_spec.chain().id()) {
+                                return Err(eyre::eyre!("the engine's executed-block observer was already installed"));
+                            }
                             let stored = node
                                 .provider
                                 .sealed_header(0)?
@@ -492,6 +508,7 @@ fn main() {
                                 chain_spec.genesis_hash(),
                             )
                             .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
+                            info!(target: "reth::cli", hash = %stored.hash(), "AM39: genesis header 0 checked, its extraData is the configDigest");
                         }
                     }
                     if let Some(qmdb) = &qmdb_before_launch {
@@ -840,13 +857,86 @@ fn main() {
                             n42::catchup_import::serve(provider, evm_config, qmdb, lean, full, prefetch, chain_spec, validator)
                         })
                     };
+                    // Profile 1: a block whose includability verdict is not
+                    // stored has it computed from the block and its parent's
+                    // state, so a missing verdict withholds a vote only while
+                    // the block or its parent is not held here.
+                    let includability: Option<n42::engine_ext::IncludabilityOnDemand> = {
+                        use reth_chainspec::EthChainSpec as _;
+                        use reth_provider::ChainSpecProvider;
+                        let chain_spec = ctx.provider().chain_spec();
+                        reth_chainspec::qmdb::is_profile1(chain_spec.genesis()).then(|| {
+                            let provider = ctx.provider().clone();
+                            let chain_id = chain_spec.chain().id();
+                            let compute: n42::engine_ext::IncludabilityOnDemand = std::sync::Arc::new(move |hash| {
+                                use n42_engine_types::p1_includability as p1;
+                                let state = std::cell::RefCell::new(None);
+                                p1::verdict_or_compute(
+                                    hash,
+                                    || -> Result<_, String> {
+                                        let Some(block) = reth_provider::BlockReader::recovered_block(
+                                            &provider,
+                                            hash.into(),
+                                            reth_provider::TransactionVariant::NoHash,
+                                        )
+                                        .map_err(|err| err.to_string())?
+                                        else {
+                                            return Ok(None);
+                                        };
+                                        let parent = reth_provider::StateProviderFactory::state_by_block_hash(
+                                            &provider,
+                                            block.header().parent_hash,
+                                        )
+                                        .map_err(|err| err.to_string())?;
+                                        *state.borrow_mut() = Some(parent);
+                                        let header = block.header();
+                                        let ctx = p1::BlockContext {
+                                            chain_id,
+                                            base_fee: header.base_fee_per_gas.unwrap_or_default(),
+                                            gas_limit: header.gas_limit,
+                                        };
+                                        let senders = block.senders().to_vec();
+                                        Ok(Some((ctx, block.body().transactions.clone(), senders)))
+                                    },
+                                    |sender| {
+                                        let state = state.borrow();
+                                        let Some(state) = state.as_ref() else {
+                                            return Err("no parent state".to_owned());
+                                        };
+                                        let account = reth_provider::AccountReader::basic_account(&**state, &sender)
+                                            .map_err(|err| err.to_string())?;
+                                        Ok(account.map_or_else(p1::ParentAccount::default, |account| p1::ParentAccount {
+                                            nonce: account.nonce,
+                                            balance: account.balance,
+                                            has_code: account
+                                                .bytecode_hash
+                                                .is_some_and(|code| code != alloy_primitives::KECCAK256_EMPTY),
+                                        }))
+                                    },
+                                )
+                            });
+                            compute
+                        })
+                    };
+                    // The validator's committed marker (`n42Engine_committed`),
+                    // read by the deferred-execution log queries below: kept
+                    // only for a block canonical here, and only forward.
+                    let committed_marker = std::sync::Arc::new(n42::deferred_logs::CommittedMarker::default());
+                    let committed = {
+                        let headers = ctx.provider().clone();
+                        n42::engine_ext::marker_writer(committed_marker.clone(), move |number| {
+                            reth_provider::BlockHashReader::block_hash(&headers, number).ok().flatten()
+                        })
+                    };
                     let engine_ext = N42EngineExt {
                         payloads: ctx.node().payload_builder_handle().clone(),
                         raw_endpoint,
                         in_memory_blocks: Some(in_memory_blocks),
                         persisted_block: Some(persisted_block),
+                        committed: Some(committed),
                         blocks_by_range: Some(blocks_by_range),
                         import_range,
+                        includability,
                     };
 
                     // A QMDB chain proves state from the forest: `n42_getProof`
@@ -854,6 +944,9 @@ fn main() {
                     // `N42_QMDB_HISTORY` keeps), and `eth_getProof` -- whose
                     // Merkle-Patricia proofs would not verify against a QMDB
                     // header -- refused with a pointer to it.
+                    let qmdb_dir = qmdb_for_rpc
+                        .as_ref()
+                        .and_then(|qmdb| qmdb.snapshot_path().parent().map(std::path::Path::to_path_buf));
                     if let Some(qmdb) = qmdb_for_rpc {
                         use reth_provider::ChainSpecProvider;
                         let genesis = ctx.provider().chain_spec().genesis().clone();
@@ -971,6 +1064,65 @@ fn main() {
                             ctx.modules.replace_configured(cache.into_rpc())?;
                             info!(target: "reth::cli", max_txs = config.max_txs, min_block_txs = config.min_block_txs,
                                 "debug_traceTransaction answered from block traces (N42_TRACE_BLOCK_CACHE_TXS=0 turns it off)");
+                        }
+                    }
+
+                    // Deferred execution: header N+d carries block N's logsBloom,
+                    // while reth's log paths gate block N on header N's. Log
+                    // queries with an address or topic are answered by
+                    // `n42::deferred_logs` (gate on header N+d, none when it is
+                    // not canonical yet; filters and subscriptions kept there);
+                    // installed before the snapshot gate, which wraps it.
+                    {
+                        use reth_provider::ChainSpecProvider;
+                        let genesis = ctx.provider().chain_spec().genesis().clone();
+                        let profile1 = reth_chainspec::qmdb::is_profile1(&genesis);
+                        if profile1 || reth_chainspec::qmdb::deferred_execution_time(&genesis).is_some() {
+                            let depth = reth_chainspec::qmdb::deferred_execution_depth(&genesis).unwrap_or(1);
+                            let limits = n42::deferred_logs::Limits {
+                                max_blocks_per_filter: ctx.config().rpc.rpc_max_blocks_per_filter.0,
+                                max_logs_per_response: ctx.config().rpc.rpc_max_logs_per_response.0.map(|max| max as usize),
+                            };
+                            let source: std::sync::Arc<dyn n42::deferred_logs::LogSource> = std::sync::Arc::new(
+                                n42::deferred_logs::RethLogSource(ctx.registry.eth_api().clone()),
+                            );
+                            let logs = std::sync::Arc::new(
+                                n42::deferred_logs::DeferredLogs::new(source, depth, !profile1, limits)
+                                    .with_marker(committed_marker),
+                            );
+                            n42::deferred_logs::install(ctx.modules, logs.clone())?;
+                            n42::deferred_logs::install_auth(ctx.auth_module, logs)?;
+                            info!(target: "reth::cli", depth, "deferred execution: log filters gate block N on header N+depth's bloom; latest and log subscriptions follow the committed marker");
+                        }
+                    }
+
+                    // CP1 section 7: `n42_lowestAvailableBlock` on every node; on
+                    // one initialised from a snapshot, no history below it (no
+                    // dummy header, body or state served; -32010 instead).
+                    // Installed last, so it wraps every handler above.
+                    {
+                        let lookup: std::sync::Arc<dyn n42::snapshot_gate::ChainLookup> =
+                            std::sync::Arc::new(n42::snapshot_gate::ProviderLookup(ctx.provider().clone()));
+                        // A real header below H+1 rendered as reth's eth namespace does,
+                        // from the header store (reth's handler reads the block).
+                        let header_rpc: n42::snapshot_gate::HeaderRpc = {
+                            let eth = ctx.registry.eth_api().clone();
+                            let headers = ctx.provider().clone();
+                            std::sync::Arc::new(move |number| {
+                                use reth_rpc_eth_api::{EthApiTypes, RpcConvert};
+                                let sealed = reth_provider::HeaderProvider::sealed_header(&headers, number).ok()??;
+                                let header = eth.converter().convert_header(sealed, None).ok()?;
+                                serde_json::to_value(header).ok()
+                            })
+                        };
+                        let gate = n42::snapshot_gate::install(ctx.modules, lookup, qmdb_dir.as_deref(), header_rpc)?;
+                        // The validator asks it over the auth transport, so a peer's
+                        // range or by-hash request below the snapshot is answered as
+                        // for an unknown block.
+                        ctx.auth_module.merge_auth_methods(n42::snapshot_gate::lowest_available_module(gate.clone()))?;
+                        if let Some(bounds) = gate.bounds() {
+                            info!(target: "reth::cli", head = bounds.head, headers_from = bounds.headers_from,
+                                "snapshot-initialised node: no history below the snapshot (-32010)");
                         }
                     }
 

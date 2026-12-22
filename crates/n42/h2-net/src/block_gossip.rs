@@ -97,6 +97,9 @@ pub enum BlockGossipError {
     /// The rewards do not hash to the header's withdrawals root.
     #[error("block rewards root mismatch")]
     RewardsRootMismatch,
+    /// Profile 1's body shape (stage H): a verifier entry or a fifth item.
+    #[error("{0}")]
+    Profile1Body(String),
 }
 
 impl From<n42_h2_consensus::BlockBodyError> for BlockGossipError {
@@ -107,6 +110,7 @@ impl From<n42_h2_consensus::BlockBodyError> for BlockGossipError {
             E::HeaderProfile(profile, reason) => Self::HeaderProfile(profile, reason),
             E::InvalidRewards(reason) => Self::InvalidRewards(reason),
             E::RewardsRootMismatch => Self::RewardsRootMismatch,
+            error @ (E::Profile1Verifiers(_) | E::Profile1SlotFive | E::Profile1Compact) => Self::Profile1Body(error.to_string()),
         }
     }
 }
@@ -206,6 +210,11 @@ pub fn decode_block_rlp(
     encoded: &[u8],
     profile: HeaderProfile,
 ) -> Result<GossipBlock, BlockGossipError> {
+    // Profile 1 (stage H, `body_verifiers` / `body_zkproof`): no verifier
+    // entry and no fifth item, the decoder's own rule in this process.
+    if profile == HeaderProfile::Gov5H2 && n42_h2_consensus::profile1_body_rules() {
+        n42_h2_consensus::check_profile1_body_shape(encoded)?;
+    }
     let mut payload = encoded;
     let outer = RlpHeader::decode(&mut payload).map_err(|_| BlockGossipError::InvalidRlp)?;
     if !outer.list || outer.payload_length != payload.len() {
@@ -555,13 +564,14 @@ mod tests {
     /// Audit 2026-10 round 3 (R3-N3): a body may hold 64 MiB, and the
     /// decoder took one-byte transactions without number -- 64 million
     /// slices, then as many owned copies, from a 3 MB snappy push. No
-    /// transaction costs less than 21,000 gas, so a block cannot hold more
-    /// than its gas limit over that, and one that claims to is refused
+    /// transaction costs less than 12,000 gas (an EIP-2780 self-transfer), so
+    /// a block cannot hold more than its gas limit over that, and one that
+    /// claims to is refused
     /// before its transactions are listed.
     #[test]
     fn a_body_with_more_transactions_than_its_gas_limit_allows_is_refused() {
         let mut sealed = header(Bytes::new());
-        sealed.gas_limit = 2 * 21_000;
+        sealed.gas_limit = 2 * 12_000;
         let txs: Vec<Bytes> = (0..3u8).map(|i| Bytes::from(vec![0x02, i])).collect();
         let fits = crate::encode_block_rlp_raw(&sealed, &txs[..2], &[], None);
         assert_eq!(decode_block_rlp_raw(&fits, HeaderProfile::Ethereum).unwrap().transactions.len(), 2);

@@ -288,9 +288,11 @@ pub struct Profile1Config {
     pub validators: Vec<GenesisValidator>,
     /// Views per leader (A15), at least 1.
     pub leader_tenure: u64,
-    /// First view timeout, ms (A16).
+    /// First view timeout, ms (A16), as the genesis has it; the timers
+    /// run on the effective value (AM46) (`HotStuffGenesisConfig::base_timeout`).
     pub base_timeout_ms: u64,
-    /// Backoff ceiling, ms (A16), at least `base_timeout_ms`.
+    /// Backoff ceiling, ms (A16), at least `base_timeout_ms`, as the genesis
+    /// has it; the timers run on the effective value (AM46).
     pub max_timeout_ms: u64,
     /// Minimum pacing after the parent is held, ms (A17).
     pub block_interval_ms: u64,
@@ -1096,8 +1098,9 @@ mod tests {
         assert!(!hotstuff.two_phase_vote_gate, "VoteRules carries the gate on profile 1");
         assert_eq!(hotstuff.vote_rules(), n42_h2_consensus::VoteRules::PROFILE1);
         assert!(hotstuff.interop_v4);
+        // AM46 (as AM45 here): base 24000 stays; max 96000 < 5 * 24000 rises.
         assert_eq!(hotstuff.base_timeout, 24_000);
-        assert_eq!(hotstuff.max_timeout, 96_000);
+        assert_eq!(hotstuff.max_timeout, 120_000);
         assert_eq!(hotstuff.period, 8);
         assert_eq!(hotstuff.leader_tenure, 1);
         assert_eq!(hotstuff.epoch_length, 10_800);
@@ -1359,6 +1362,26 @@ mod tests {
         "CONSENSUS_SIGNER_PRIVATE_KEY",
         "MALLOC_CONF",
     ];
+
+    /// The follower's direct import (and with it the execution of a child on
+    /// its parent's output) is a bench path: a profile-1 start refuses every
+    /// value of both knobs, which is what keeps the carried-fields race of
+    /// docs/OPEN_ISSUES.md off chain 94.
+    #[test]
+    fn profile_1_refuses_the_follower_direct_import_knobs() {
+        let own = Some(crate::profile1_memory::profile1_malloc_conf());
+        for name in ["N42_FOLLOWER_DIRECT_IMPORT", "N42_FOLLOWER_EXEC_ON_PARENT_OUTPUT", "N42_FOLLOWER_EXEC_EARLY"] {
+            for value in ["1", "0", "true", ""] {
+                let vars = env(&[(name, value)]).with_own_malloc_conf(own.clone());
+                let err = refuse_env(true, &vars).expect_err(name);
+                assert!(
+                    matches!(&err, Profile1Error::EnvNotAllowed { name: refused, .. } if refused == name),
+                    "{name}={value}: {err:?}"
+                );
+                refuse_env(false, &vars).unwrap_or_else(|err| panic!("{name}={value} off profile 1: {err}"));
+            }
+        }
+    }
 
     #[test]
     fn every_refused_env_class_is_refused_on_profile_1_only() {

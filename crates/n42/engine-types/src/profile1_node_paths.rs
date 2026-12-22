@@ -128,3 +128,65 @@ fn gov5_blocks_keep_their_hashes_through_the_node() {
     }
     assert_eq!(count, 8);
 }
+
+/// V1's block 1 as a payload through the profile-1 validator, with `bal`
+/// and the B15 bound `max_block_bytes`.
+fn convert_v1_block1(bal: Option<alloy_primitives::Bytes>, max_block_bytes: Option<u64>) -> Result<B256, String> {
+    let v1 = v1();
+    let spec = Arc::new(N42ChainSpec::from(chain(&serde_json::json!({}))));
+    let block = &v1["headers"][0];
+    let raw = hex(&block["rlp"]);
+    let header: N42Header = alloy_rlp::Decodable::decode(&mut raw.as_slice()).expect("the header decodes");
+    let body = n42_tx_types::BlockBody {
+        transactions: Vec::new(),
+        ommers: Vec::new(),
+        withdrawals: Some(rewards(spec.inner(), header.beneficiary).into()),
+    };
+    let built = SealedBlock::seal_slow(n42_tx_types::Block { header, body });
+    let mut payload = N42EngineTypes::block_to_payload(built, None);
+    if let Some(bal) = bal {
+        // A profile-1 header carries a slot number, so its payload is V4,
+        // with an empty list; the list put in as a peer could send it.
+        match &mut payload.payload {
+            alloy_rpc_types_engine::ExecutionPayload::V4(v4) => v4.block_access_list = bal,
+            other => panic!("a profile-1 payload is V4: {other:?}"),
+        }
+    }
+    let mut rules = crate::hotstuff_consensus::chain_header_rules(spec.as_ref());
+    assert!(rules.is_profile1());
+    if let Some(max) = max_block_bytes {
+        rules.max_block_bytes = max;
+    }
+    let validator = N42EngineValidator::new(spec.clone(), header_profile_for(spec.as_ref())).with_header_rules(rules);
+    <N42EngineValidator<N42ChainSpec> as reth_engine_primitives::PayloadValidator<N42EngineTypes>>::convert_payload_to_block(
+        &validator, payload,
+    )
+    .map(|sealed| sealed.hash())
+    .map_err(|err| err.to_string())
+}
+
+/// B15 (`block_size`) on a profile-1 newPayload, which brings no wire bytes:
+/// measured on the block's canonical gov5 wire form. At the bound the block
+/// converts; one byte under its size, the bound refuses it.
+#[test]
+fn a_profile1_payload_is_bounded_on_its_gov5_wire_form() {
+    let v1 = v1();
+    let raw = hex(&v1["headers"][0]["rlp"]);
+    let header: N42Header = alloy_rlp::Decodable::decode(&mut raw.as_slice()).expect("the header decodes");
+    let spec = N42ChainSpec::from(chain(&serde_json::json!({})));
+    let paid = n42_h2_consensus::withdrawals_to_rewards(&rewards(spec.inner(), header.beneficiary));
+    let wire = n42_h2_consensus::gov5_wire_len(&header, &[], &paid);
+    assert_eq!(wire, n42_h2_consensus::encode_block_rlp_raw(&header, &[], &paid, None).len());
+    convert_v1_block1(None, Some(wire as u64)).expect("exactly at the bound");
+    let err = convert_v1_block1(None, Some(wire as u64 - 1)).expect_err("one byte over");
+    assert!(err.contains("block_size"), "{err}");
+}
+
+/// `body_zkproof` on the Engine API road: a profile-1 payload that carries a
+/// block access list is refused, whatever brought it.
+#[test]
+fn a_profile1_payload_with_an_access_list_is_refused() {
+    let err = convert_v1_block1(Some(alloy_primitives::Bytes::from_static(&[0xc0])), None).expect_err("a BAL on profile 1");
+    assert!(err.contains("body_zkproof") || err.contains("access list"), "{err}");
+    convert_v1_block1(None, None).expect("the same block without one");
+}

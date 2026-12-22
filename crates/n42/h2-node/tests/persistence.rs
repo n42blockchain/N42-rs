@@ -402,7 +402,7 @@ fn a_partial_journal_is_refused() {
         let dir = TempDir::new(name);
         setup(&dir.0);
         match ConsensusStore::open(&dir.0).expect("open").load() {
-            Err(StoreError::PartialJournal { .. }) | Err(StoreError::CorruptVoteLog { .. }) | Err(StoreError::CorruptVoteFloor { .. }) => {}
+            Err(StoreError::PartialJournal { .. } | StoreError::CorruptVoteLog { .. } | StoreError::CorruptVoteFloor { .. }) => {}
             other => panic!("{name}: expected a refusal, got {other:?}"),
         }
     };
@@ -506,7 +506,7 @@ fn a_view_record_round_trips_and_an_older_record_reads_without_it() {
     std::fs::write(&path, &bytes[..base]).expect("write");
     let old = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log").read_record().expect("read");
     assert_eq!(old.current_view, 0);
-    let mut torn = bytes.clone();
+    let mut torn = bytes;
     *torn.last_mut().expect("a byte") ^= 0xFF;
     std::fs::write(&path, &torn).expect("write");
     let torn = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log").read_record().expect("not corruption");

@@ -298,12 +298,23 @@ where
         let chain_spec = ctx.chain_spec();
         n42_tx_types::set_alt_sig_enabled(reth_chainspec::qmdb::alt_sig_tx_enabled(chain_spec.genesis()));
         n42_tx_types::set_n42_native(reth_chainspec::qmdb::is_n42_native(chain_spec.genesis()));
+        // Profile 1's body shape (stage H: no verifier entry, no fifth item)
+        // for every gov5 body this execution layer decodes.
+        n42_h2_consensus::set_profile1_body_rules(reth_chainspec::qmdb::is_profile1(chain_spec.genesis()));
         let consensus = if is_hotstuff_chain(&chain_spec) {
-            let consensus = HotStuffConsensus::new(chain_spec);
+            let consensus = HotStuffConsensus::new(chain_spec)
+                .map_err(|err| eyre::eyre!("refusing to start: {err}"))?;
             if let Some(key) = ctx.config().dev.consensus_signer_private_key.clone() {
                 consensus.set_signer_key(Some(key))?;
             }
             N42Consensus::HotStuff(consensus)
+        } else if crate::hotstuff_consensus::genesis_declares_committee_pool(chain_spec.genesis()) {
+            // A committee pool with no HotStuff validator set to run it
+            // under: APoS would never check the parent beacon root's link.
+            let err = crate::hotstuff_consensus::genesis_committee_pool(chain_spec.genesis())
+                .err()
+                .map_or_else(|| "the genesis hotstuff block does not read".to_owned(), |err| err.to_string());
+            return Err(eyre::eyre!("refusing to start: genesis declares a committee pool, but not a HotStuff chain: {err}"));
         } else {
             N42Consensus::Apos(Box::new(APos::new(
                 ctx.provider().clone(),

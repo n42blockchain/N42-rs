@@ -17,9 +17,11 @@
 //! and the layer that drives it from these events is the node service.
 //! See `docs/N42_26_PORT.md`.
 
+pub mod allowlist;
 pub mod block_gossip;
 pub mod tx_gossip;
 pub mod config;
+pub mod consensus_msg;
 pub mod message_id;
 pub mod observer;
 mod pump;
@@ -29,6 +31,8 @@ pub mod sync_v11;
 pub mod topic;
 pub mod transport;
 pub mod validate;
+pub mod view_cert;
+pub mod view_report;
 
 pub use block_gossip::{
     compress_block_rlp, decode_block_gossip, decode_block_rlp, decompress_block_gossip,
@@ -36,6 +40,7 @@ pub use block_gossip::{
     encode_block_gossip, encode_block_rlp, encode_block_rlp_parts, encode_block_rlp_raw, gov5_block_topic, gov5_header_view, BlockGossipError,
     GossipBlock, HeaderProfile, RawGossipBlock,
 };
+pub use allowlist::{AllowlistConfig, AllowlistStats};
 /// The peer identity type, so consumers need not depend on libp2p.
 pub use libp2p::PeerId;
 pub use rpc::{
@@ -53,6 +58,9 @@ pub use transport::{
     TransportError, TransportEvent, MAX_CONNECTIONS_PER_PEER, MobileTopic, MOBILEVERIFY_PACKET_KIND,
     MOBILEVERIFY_REGISTRATION_KIND,
 };
+pub use consensus_msg::{ConsensusMsgChannel, CONSENSUS_MSG_PROTOCOL};
+pub use view_cert::{ViewCertChannel, ViewCertResponse, VIEW_CERT_PROTOCOL};
+pub use view_report::{ViewReportChannel, VIEW_REPORT_PROTOCOL};
 pub use validate::{CommitViewHint, GossipVerdict, MobilePacketCheck, MobilePacketGate, Profile1Gossip};
 pub use pump::{INBOUND_CAPACITY, PUBLISH_CAPACITY, RETRY_CAPACITY};
 pub use tx_gossip::{decode_tx_batch, encode_tx_batch, TxGossipError, TX_BATCH_MAX_BYTES, TX_BATCH_MAX_TXS};

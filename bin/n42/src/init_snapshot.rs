@@ -30,8 +30,8 @@ use n42::snapshot_bundle as bundle;
 use n42_engine_types::N42Node;
 use n42_qmdb_reth::{state_scheme, N42ChainSpecParser, QmdbNodeState, StateScheme};
 use n42_twig_core::qmdb_compat::{
-    encode_gov5_account_value, gov5_account_key, gov5_storage_key, PortableFormat, QmdbCompatTree, QmdbPortableTree,
-    verify_portable_stream,
+    encode_gov5_account_value, gov5_account_key, gov5_storage_key, import_portable_stream, remove_entry_files,
+    PortableFormat, QmdbCompatTree, QmdbPortableTree, verify_portable_stream, verify_portable_stream_with,
 };
 use reth_chainspec::EthChainSpec;
 use reth_cli_commands::{
@@ -50,7 +50,7 @@ use reth_db_api::{
 };
 use reth_primitives_traits::{Account, Bytecode, SealedHeader, StorageEntry};
 use reth_provider::{
-    providers::StaticFileWriter as _, BlockHashReader, BlockNumReader, DBProvider,
+    providers::StaticFileWriter as _, BlockHashReader, BlockNumReader, ChainStateBlockWriter, DBProvider,
     DatabaseProviderFactory, HeaderProvider, RocksDBProviderFactory, StaticFileProviderFactory,
     StorageSettingsCache,
 };
@@ -147,6 +147,13 @@ struct InitArgs {
     /// header of `--anchor`, when no anchor header embeds one.
     #[arg(long, value_name = "QC")]
     commit_qc: Option<PathBuf>,
+    /// With `--bundle`: the validator's consensus datadir (`h2_validator
+    /// --datadir`). The bundle's checked `commit-qc.bin` is copied there as
+    /// `cp1-anchor-qc.bin`; a validator with no consensus journal re-verifies
+    /// it at start, locks on its `CommitQC` and enters its view + 1
+    /// (`crates/n42/h2-node/src/cp1_anchor.rs`).
+    #[arg(long, value_name = "DIR", requires = "bundle")]
+    consensus_datadir: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -209,7 +216,13 @@ fn read_header_from_file(path: &std::path::Path) -> eyre::Result<n42_header::N42
     Ok(header)
 }
 
+/// The environment this process was exec'd with, captured first thing in
+/// `main` for the profile-1 allowlist (this binary writes no variable of its
+/// own and sets no `MALLOC_CONF`, so it accepts none).
+static EXEC_ENV: std::sync::OnceLock<n42_qmdb_reth::profile1::ExecEnv> = std::sync::OnceLock::new();
+
 fn main() -> eyre::Result<()> {
+    let _ = EXEC_ENV.set(n42_qmdb_reth::profile1::ExecEnv::capture());
     let cli = Cli::parse();
     let runner = reth_cli_runner::CliRunner::try_default_runtime()?;
     let runtime = runner.runtime();
@@ -227,15 +240,21 @@ fn require_qmdb(chain: &reth_chainspec::ChainSpec) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Profile 1: the forbidden process overrides refuse this command as they
+/// refuse `n42` (`bin/n42/src/main.rs`), as soon as the chain is known,
+/// before anything is read or opened.
+fn refuse_profile1_overrides(genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    let env = EXEC_ENV.get_or_init(n42_qmdb_reth::profile1::ExecEnv::capture);
+    n42_qmdb_reth::profile1::refuse_process_overrides(genesis, env).map_err(|err| eyre::eyre!("{err}"))
+}
+
 fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let chain = args.env.chain.clone();
+    refuse_profile1_overrides(&chain.genesis)?;
     require_qmdb(&chain)?;
     // AM39: refused before the datadir is opened.
     n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&chain.genesis)
         .map_err(|err| eyre::eyre!("profile-1 genesis refused: {err}"))?;
-    let Environment { provider_factory, data_dir, .. } =
-        args.env.init::<N42Node>(AccessRights::RW, runtime)?;
-
     let (state_path, header_path, qmdb_path) = match &args.bundle {
         Some(dir) => (dir.join(bundle::STATE), dir.join(bundle::HEADER), dir.join(bundle::QMDB)),
         None => (
@@ -244,12 +263,29 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
             args.qmdb.clone().ok_or_else(|| eyre::eyre!("--qmdb"))?,
         ),
     };
-    let header = read_header_from_file(&header_path)?;
+    // CP1: a bundle's headers are raw canonical RLP, never hex.
+    let header = if args.bundle.is_some() { read_raw_header(&header_path)? } else { read_header_from_file(&header_path)? };
     let hash = header.hash_slow();
     let number = header.number;
+    // CP1 section 7: a node tells a snapshot start from a genesis sync by its
+    // stored bodies (genesis and H only), which at H = 1 look like a genesis
+    // sync's first block; a snapshot that close to genesis has nothing to
+    // skip, so it is refused (sync from genesis instead).
+    if number < 2 {
+        bail!("a snapshot at block {number} is refused: the snapshot head must be block 2 or later; sync from genesis instead");
+    }
+    // The bundle's `commit-qc.bin` exactly as `bundle_anchor` checked it:
+    // what the validator's copy is written from.
+    let mut checked_commit_qc = None;
+    let mut manifest_counts = None;
     let (anchor, ancestors) = match &args.bundle {
         Some(dir) => {
-            let (anchor, ancestors) = bundle_anchor(&chain, dir, &header)?;
+            let (anchor, ancestors, commit_qc, counts) = bundle_anchor(&chain, dir, &header)?;
+            if let Some(consensus) = &args.consensus_datadir {
+                check_existing_committed_head_marker(&commit_qc, consensus)?;
+            }
+            checked_commit_qc = Some(commit_qc);
+            manifest_counts = Some(counts);
             (Some(anchor), ancestors)
         }
         None => (
@@ -270,12 +306,36 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let root = anchor.as_ref().map_or(header.state_root, |anchor| anchor.state_root);
     println!("head: block {number} {hash} state root {root}");
 
+    let reader = BufReader::new(fs::File::open(&state_path).wrap_err("state file")?);
+    let mut lines = reader.lines();
+    let first = lines.next().ok_or_else(|| eyre::eyre!("state file is empty"))??;
+    let dump_root: RootLine = serde_json::from_str(&first).wrap_err("first line must be {\"root\": ...}")?;
+    if dump_root.root != root {
+        bail!("state dump root {} is not the header's state root {root}", dump_root.root);
+    }
+    // The dump's first line is its own word; the portable snapshot, checked
+    // against the header, is what authenticates each row (audit 2026-10
+    // round 3, R3-P1).
+    let format = read_portable_format(&qmdb_path)?;
+    // Profile 1 refuses a 0x01 snapshot; any unknown layout fails verification below.
+    profile1_format(&chain.genesis, format)?;
+
+    // Every refusal the inputs decide alone is above: only now is the datadir
+    // opened, so a refused init leaves it as it was (absent, or empty) and a
+    // retry with good inputs is not met by the non-empty-datadir refusal.
+    let Environment { provider_factory, data_dir, .. } =
+        args.env.init::<N42Node>(AccessRights::RW, runtime)?;
+
     // The chain up to the head: dummy headers below it, the head itself, and
     // every stage checkpointed there.
     {
         let provider_rw = provider_factory.database_provider_rw()?;
         let last = provider_rw.last_block_number()?;
-        if last == 0 && number > 0 {
+        // CP1: only an empty datadir; one already at the head is refused too.
+        if last != 0 {
+            bail!("the datadir is at block {last}; init needs an empty datadir (wipe it first)");
+        }
+        if number > 0 {
             // The head is stored as read, registry root included; the dummy
             // headers below it are Ethereum's and carry none.
             if ancestors.is_empty() {
@@ -286,8 +346,12 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
                 setup_with_ancestors(&provider_rw, SealedHeader::new(header, hash), &ancestors)?;
             }
             provider_factory.static_file_provider().commit()?;
-        } else if last != number {
-            bail!("the datadir is at block {last}, the snapshot at {number}; init needs an empty datadir");
+            // CP1: a bundle's pivot is committed and its execution certified
+            // by the anchor CommitQC on a successor; it is this datadir's
+            // whole chain, so it is safe and finalized from the first start.
+            if args.bundle.is_some() {
+                save_certified_pivot(&provider_rw, number)?;
+            }
         }
         provider_rw.commit()?;
     }
@@ -302,40 +366,59 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
             bail!("the datadir uses reth's legacy storage layout; only the current layout is supported");
         }
     }
-    let reader = BufReader::new(fs::File::open(&state_path).wrap_err("state file")?);
-    let mut lines = reader.lines();
-    let first = lines.next().ok_or_else(|| eyre::eyre!("state file is empty"))??;
-    let dump_root: RootLine = serde_json::from_str(&first).wrap_err("first line must be {\"root\": ...}")?;
-    if dump_root.root != root {
-        bail!("state dump root {} is not the header's state root {root}", dump_root.root);
-    }
-    // The dump's first line is its own word; the portable snapshot, checked
-    // against the header, is what authenticates each row (audit 2026-10
-    // round 3, R3-P1).
-    let portable = fs::read(&qmdb_path).wrap_err("portable snapshot")?;
-    // Profile 1 refuses a 0x01 snapshot; any unknown layout fails verification below.
-    profile1_format(&chain.genesis, PortableFormat::detect(&portable))?;
-    let tree = authenticated_tree(&portable, &chain, (number, hash), root)?;
-    let mut check = DumpCheck::new(&tree);
-    let (accounts, slots) = write_state_v2(&provider_factory, number, lines, |address, account| {
-        check.row(address, account)
-    })?;
-    check.finish()?;
-    drop(tree);
-    println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
-
-    // The forest, from the portable snapshot, checked against the header.
     // A 0x03 snapshot carries dead slots as tombstones (leaf hash only),
     // which only the file mode holds; the node keeps that mode at start
     // (`QmdbNodeState::new` reads the checkpoint it leaves).
     // Profile 1 only: elsewhere the mode stays `N42_QMDB_ENTRY_FILE`'s, as before.
     let file_mode = if n42_qmdb_reth::profile1::is_profile1(&chain.genesis) {
-        PortableFormat::detect(&portable) == Some(PortableFormat::V2)
+        format == Some(PortableFormat::V2)
     } else {
+        #[cfg(test)]
+        if let Some(mode) = tests::FILE_MODE.get() {
+            mode
+        } else {
+            n42_env::flag("N42_QMDB_ENTRY_FILE", false)
+        }
+        #[cfg(not(test))]
         n42_env::flag("N42_QMDB_ENTRY_FILE", false)
     };
     let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), data_dir.data_dir().join("qmdb"), file_mode);
-    qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
+    if file_mode {
+        // CP1: the snapshot is streamed into the entry file and the dump
+        // checked against it, neither held whole. A refusal removes what
+        // the QMDB side wrote and leaves a marker; without a checkpoint the
+        // node refuses this datadir anyway.
+        if let Err(err) =
+            init_streamed(&provider_factory, &qmdb, &qmdb_path, &chain, (number, hash), root, lines, manifest_counts.as_ref())
+        {
+            refuse_datadir(&qmdb, &err);
+            return Err(err);
+        }
+    } else {
+        let heap = || -> eyre::Result<()> {
+            let portable = fs::read(&qmdb_path).wrap_err("portable snapshot")?;
+            let tree = authenticated_tree(&portable, &chain, (number, hash), root)?;
+            let mut check = DumpCheck::new(&tree, retained_empty_accounts(&tree));
+            let (accounts, slots) =
+                write_state_v2(&provider_factory, number, lines, |address, account| check.row(address, account))?;
+            let empty = check.finish()?;
+            let live = tree.len() as u64;
+            drop(tree);
+            println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
+            empty.print();
+            if let Some(manifest) = &manifest_counts {
+                check_manifest_counts(manifest, InitCounts::new(accounts, slots, live, empty))?;
+            }
+            // The forest, from the portable snapshot, checked against the header.
+            qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
+            Ok(())
+        };
+        // As the streamed path: a refusal leaves no forest and its reason.
+        if let Err(err) = heap() {
+            refuse_datadir(&qmdb, &err);
+            return Err(err);
+        }
+    }
     if let Some(anchor) = anchor {
         let mut rlp = Vec::new();
         alloy_rlp::Encodable::encode(&anchor, &mut rlp);
@@ -343,7 +426,97 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         fs::write(&path, &rlp).wrap_err("anchor file")?;
         println!("anchor: block {} {} -> {}", anchor.number, anchor.hash_slow(), path.display());
     }
+    if let (Some(bytes), Some(consensus)) = (&checked_commit_qc, &args.consensus_datadir) {
+        write_consensus_anchor(bytes, consensus)?;
+        write_committed_head_marker(bytes, consensus)?;
+    }
     println!("QMDB forest restored at block {number}; the node can start");
+    Ok(())
+}
+
+/// Stores `pivot` as the execution layer's safe and finalized block, which
+/// reth restores at start (`BlockchainProvider::with_latest`): without it a
+/// bundle-started node serves the `safe` and `finalized` tags as genesis
+/// until the first block certified after the start. Later forkchoices only
+/// move them up: every block the driver certifies or finalizes after the
+/// start is above the pivot, and a forkchoice with zero tags leaves them.
+fn save_certified_pivot<P: ChainStateBlockWriter>(provider_rw: &P, pivot: u64) -> eyre::Result<()> {
+    provider_rw.save_safe_block_number(pivot)?;
+    provider_rw.save_finalized_block_number(pivot)?;
+    Ok(())
+}
+
+/// The validator's copy of the bundle's anchor (`commit-qc.bin`, checked by
+/// [`bundle_anchor`]); the name `n42_h2_node::cp1_anchor::ANCHOR_QC_FILE`
+/// reads.
+const CONSENSUS_ANCHOR_FILE: &str = "cp1-anchor-qc.bin";
+
+/// Writes the checked `commit-qc.bin` bytes into the validator's consensus
+/// datadir as [`CONSENSUS_ANCHOR_FILE`]: whole and fsynced before it is
+/// named, and the rename made durable by an fsync of the directory.
+fn write_consensus_anchor(bytes: &[u8], consensus: &std::path::Path) -> eyre::Result<()> {
+    fs::create_dir_all(consensus).wrap_err("consensus datadir")?;
+    let path = consensus.join(CONSENSUS_ANCHOR_FILE);
+    let tmp = consensus.join(format!("{CONSENSUS_ANCHOR_FILE}.tmp"));
+    {
+        use std::io::Write as _;
+        let mut file = fs::File::create(&tmp).wrap_err("anchor QC file")?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, &path).wrap_err("anchor QC file")?;
+    fs::File::open(consensus).and_then(|dir| dir.sync_all()).wrap_err("consensus datadir fsync")?;
+    println!("consensus anchor: {} ({} bytes)", path.display(), bytes.len());
+    Ok(())
+}
+
+/// Refuses, before anything is written, a consensus datadir whose
+/// committed-head marker names a block that is neither the bundle anchor's
+/// block nor one of its ancestors in the anchor's headers: a marker higher
+/// than the anchor, or on another chain, or unreadable. Overwriting it would
+/// move this validator's committed head back or sideways; the operator
+/// removes it deliberately if the bundle is meant to replace it.
+fn check_existing_committed_head_marker(bytes: &[u8], consensus: &std::path::Path) -> eyre::Result<()> {
+    let path = n42_h2_consensus::committed_head_marker::marker_path(consensus);
+    let existing = match n42_h2_consensus::committed_head_marker::read(&path) {
+        Ok(None) => return Ok(()),
+        Ok(Some(marker)) => marker,
+        Err(err) => bail!(
+            "{}: an existing committed-head marker is unreadable ({err}); refusing to overwrite it (remove it only if this bundle is meant to replace the validator's committed head)",
+            path.display()
+        ),
+    };
+    let (qc, descending) = bundle::decode_commit_qc_payload(bytes)?;
+    let anchor = n42_h2_wire::h2_wire::decode_h2_qc(&qc).map_err(|e| eyre::eyre!("CommitQC: {e}"))?.block_hash;
+    let anchor_height = descending.iter().find(|h| h.hash_slow() == anchor).map(|h| h.number);
+    let ancestor = existing.hash == anchor
+        || descending.iter().any(|h| h.hash_slow() == existing.hash && anchor_height.is_some_and(|top| h.number <= top));
+    if !ancestor {
+        bail!(
+            "{}: the validator's committed head is block {} (height {:?}), which is not the bundle anchor {anchor} (height {anchor_height:?}) or one of its ancestors in the anchor's headers -- higher than the anchor or on another chain; refusing to overwrite it (remove it only if this bundle is meant to replace the validator's committed head)",
+            path.display(),
+            existing.hash,
+            existing.height
+        );
+    }
+    Ok(())
+}
+
+/// Writes the validator's committed-head marker
+/// (`n42_h2_consensus::committed_head_marker`) from the bundle's anchor
+/// `CommitQC`, which [`bundle_anchor`] verified in full on the commit domain
+/// against the genesis set (the check the validator repeats at start): the
+/// block it certifies, its height from the anchor's hash-linked headers, the
+/// QC. One of the marker's two writers (the other is the validator's commit
+/// step); tmp file, fsync, rename, directory fsync.
+fn write_committed_head_marker(bytes: &[u8], consensus: &std::path::Path) -> eyre::Result<()> {
+    let (qc, descending) = bundle::decode_commit_qc_payload(bytes)?;
+    let wire = n42_h2_wire::h2_wire::decode_h2_qc(&qc).map_err(|e| eyre::eyre!("CommitQC: {e}"))?;
+    let height = descending.iter().find(|h| h.hash_slow() == wire.block_hash).map(|h| h.number);
+    let marker = n42_h2_consensus::committed_head_marker::Marker { hash: wire.block_hash, height, qc };
+    let path = n42_h2_consensus::committed_head_marker::marker_path(consensus);
+    n42_h2_consensus::committed_head_marker::write(&path, &marker).wrap_err("committed-head marker")?;
+    println!("committed head: {} (block {:?} {})", path.display(), height, wire.block_hash);
     Ok(())
 }
 
@@ -356,6 +529,115 @@ fn profile1_format(genesis: &alloy_genesis::Genesis, format: Option<PortableForm
         (true, Some(PortableFormat::V1)) => bail!("profile 1 has no portable 0x01 snapshot (P5); use the 0x03 layout (v2)"),
         (true, _) => Ok(Some(PortableFormat::V2)),
         (false, format) => Ok(format),
+    }
+}
+
+/// The layout a portable snapshot file is in, by its first eight bytes;
+/// `None` for a file too short or of another layout.
+fn read_portable_format(path: &std::path::Path) -> eyre::Result<Option<PortableFormat>> {
+    let mut magic = [0_u8; 8];
+    let mut file = fs::File::open(path).wrap_err("portable snapshot")?;
+    match std::io::Read::read_exact(&mut file, &mut magic) {
+        Ok(()) => Ok(PortableFormat::of_magic(&magic)),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(err) => Err(err).wrap_err("portable snapshot"),
+    }
+}
+
+/// Read buffer of the streamed snapshot.
+const STREAM_BUFFER: usize = 8 << 20;
+
+/// Where a refused `init` leaves its reason, in the QMDB directory.
+const REFUSED_MARKER: &str = "INIT-REFUSED";
+
+/// The CP1 import: the portable snapshot streamed once, straight into the
+/// node's entry file, its root recomputed and compared with the header's;
+/// the dump then streamed against that tree and written; the forest filed.
+/// Peak memory is a twig's leaf tree, the upper roots, the key index and
+/// the entry store's per-slot offsets and bits (what the node holds for the
+/// same state) and reth's write buffers, never either file.
+#[allow(clippy::too_many_arguments)]
+fn init_streamed<PF>(
+    provider_factory: &PF,
+    qmdb: &QmdbNodeState,
+    qmdb_path: &std::path::Path,
+    chain: &n42_header::N42ChainSpec,
+    head: (u64, B256),
+    root: B256,
+    lines: impl Iterator<Item = std::io::Result<String>>,
+    manifest_counts: Option<&ManifestCounts>,
+) -> eyre::Result<()>
+where
+    PF: DatabaseProviderFactory<
+        ProviderRW: StaticFileProviderFactory
+                        + DBProvider<Tx: DbTxMut>
+                        + StorageSettingsCache
+                        + RocksDBProviderFactory
+                        + reth_provider::NodePrimitivesProvider,
+    >,
+{
+    let entry_path = qmdb.entry_file_path();
+    if let Some(dir) = entry_path.parent() {
+        fs::create_dir_all(dir).wrap_err("QMDB directory")?;
+    }
+    let started = std::time::Instant::now();
+    let reader = BufReader::with_capacity(STREAM_BUFFER, fs::File::open(qmdb_path).wrap_err("portable snapshot")?);
+    let mut retained_empty = 0_u64;
+    let import = import_portable_stream(reader, chain.chain().id(), &chain.genesis_hash().0, Some(&entry_path), |_, value| {
+        retained_empty += u64::from(value == EMPTY_ACCOUNT_LEAF);
+    })
+    .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    let verified = &import.verification;
+    let at = (verified.block_number, B256::from(verified.block_hash));
+    if at != head {
+        bail!("the portable snapshot is at block {} {}, the header at {} {}", at.0, at.1, head.0, head.1);
+    }
+    if B256::from(verified.root) != root {
+        bail!("the portable snapshot's root {} is not the header's state root {root}", B256::from(verified.root));
+    }
+    println!(
+        "portable snapshot ({}): {} slots, {} live, {} tombstone records, {} twigs ({} whole dead), root {root} in {:.1}s; at most {} leaf tree(s) held",
+        verified.format,
+        verified.next_slot,
+        verified.live_count,
+        verified.tombstones,
+        import.stats.twigs,
+        import.stats.dead_twigs,
+        started.elapsed().as_secs_f64(),
+        import.stats.peak_twigs_with_nodes,
+    );
+    let tree = import.tree;
+    let mut check = DumpCheck::new(&tree, retained_empty);
+    let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, |address, account| check.row(address, account))?;
+    let empty = check.finish()?;
+    println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
+    empty.print();
+    if let Some(manifest) = manifest_counts {
+        check_manifest_counts(
+            manifest,
+            InitCounts::new(accounts, slots, tree.len() as u64, empty),
+        )?;
+    }
+    qmdb.initialize_from_imported_tree(tree, head, root)?;
+    Ok(())
+}
+
+/// After a refused streamed import: the QMDB files it wrote are removed (so
+/// nothing usable is left) and the reason is left beside them.
+fn refuse_datadir(qmdb: &QmdbNodeState, err: &eyre::Report) {
+    let entry_path = qmdb.entry_file_path();
+    if let Err(remove) = remove_entry_files(&entry_path) {
+        eprintln!("could not remove {}: {remove}", entry_path.display());
+    }
+    let _ = fs::remove_file(qmdb.ckpt_path());
+    if let Some(dir) = entry_path.parent() {
+        // A heap-mode refusal may come before the QMDB directory exists.
+        let _ = fs::create_dir_all(dir);
+        let marker = dir.join(REFUSED_MARKER);
+        let text = format!("n42-init-snapshot init refused this datadir: {err:#}\nwipe it before another init\n");
+        if fs::write(&marker, text).is_ok() {
+            eprintln!("init refused; the reason is in {}", marker.display());
+        }
     }
 }
 
@@ -399,26 +681,31 @@ fn read_bytes_or_hex(path: &std::path::Path) -> eyre::Result<Vec<u8>> {
 /// genesis, sha256 of every file, pivot), `commit-qc.bin`'s headers linking
 /// from the QC's block down (to genesis when they reach block 1) and holding
 /// header P and `next-header.rlp` as P+1, and [`check_anchor_chain`] on
-/// P+1.. with the payload's QC. Returns header P+1.
+/// P+1.. with the payload's QC. Returns header P+1, the ancestors, and the
+/// `commit-qc.bin` bytes these checks read (the validator's copy is written
+/// from them, never from a second read).
 fn bundle_anchor(
     chain: &n42_header::N42ChainSpec,
     dir: &std::path::Path,
     header: &n42_header::N42Header,
-) -> eyre::Result<(n42_header::N42Header, Vec<n42_header::N42Header>)> {
+) -> eyre::Result<(n42_header::N42Header, Vec<n42_header::N42Header>, Vec<u8>, ManifestCounts)> {
     let genesis = chain.genesis();
     if !reth_chainspec::qmdb::deferred_execution_active_at(genesis, header.timestamp)
         || reth_chainspec::qmdb::deferred_execution_depth_at(genesis, header.timestamp) != 1
     {
         bail!("a snapshot bundle is for a chain under deferred execution at depth 1");
     }
-    let manifest = bundle::check_manifest(dir, chain.chain().id(), chain.genesis_hash())?;
+    let profile1 = n42_qmdb_reth::profile1::is_profile1(genesis);
+    let manifest = bundle::check_manifest(dir, chain.chain().id(), chain.genesis_hash(), profile1)?;
     let hash = header.hash_slow();
     if (manifest.pivot_number, manifest.pivot_hash) != (header.number, hash) {
         bail!("bundle manifest pivot {} {} is not header {} {hash}", manifest.pivot_number, manifest.pivot_hash, header.number);
     }
-    let next = read_header_from_file(&dir.join(bundle::NEXT_HEADER))?;
-    let (qc, descending) = bundle::decode_commit_qc_payload(&fs::read(dir.join(bundle::COMMIT_QC))?)?;
+    let next = read_raw_header(&dir.join(bundle::NEXT_HEADER))?;
+    let commit_qc_bytes = fs::read(dir.join(bundle::COMMIT_QC))?;
+    let (qc, descending) = bundle::decode_commit_qc_payload(&commit_qc_bytes)?;
     bundle::check_descending_links(&descending, chain.genesis_hash())?;
+    let (top, bottom) = (descending.first().map(|h| h.number), descending.last().map(|h| h.number));
     if descending.iter().find(|h| h.number == header.number + 1) != Some(&next) {
         bail!("commit-qc.bin does not hold next-header.rlp as block {}", header.number + 1);
     }
@@ -431,6 +718,7 @@ fn bundle_anchor(
     anchors.reverse();
     let rules = n42_engine_types::hotstuff_consensus::chain_header_rules(chain);
     let named = check_anchor_chain(&rules, (header.number, hash), &anchors, Some(&qc))?;
+    check_bundle_window(header.number, named, top, bottom, manifest.anchor_lowest_header)?;
     if (named, manifest.post_state_root) != (manifest.anchor_block_number, next.state_root) {
         bail!(
             "bundle manifest: anchor block {} / root {}, the payload certifies block {named} / root {}",
@@ -440,7 +728,135 @@ fn bundle_anchor(
         );
     }
     println!("bundle: pivot {} certified by a CommitQC on block {named}", header.number);
-    Ok((next, ancestors))
+    Ok((next, ancestors, commit_qc_bytes, manifest.extra))
+}
+
+/// A bundle manifest's descriptive fields (`Manifest::extra`).
+type ManifestCounts = std::collections::BTreeMap<String, serde_json::Value>;
+
+/// What `init` counted, under the manifest's names for it (gov5's
+/// exporter and `anchor` write the first three on every bundle; gov5
+/// `docs/REPLAY_V2_PROFILE1.md` "Empty-account counters in bundle.json").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InitCounts {
+    /// Dump rows written.
+    accounts: u64,
+    /// Storage slots written.
+    storage_slots: u64,
+    /// The snapshot's live leaves.
+    qmdb_live_leaves: u64,
+    /// Rows that are empty accounts (leaf `[0]`).
+    empty_accounts: u64,
+    /// Those of them with storage.
+    empty_accounts_with_storage: u64,
+    /// Live empty-account leaves without a row (0 once init got this far).
+    retained_empty: u64,
+}
+
+impl InitCounts {
+    const fn new(accounts: u64, storage_slots: u64, qmdb_live_leaves: u64, empty: EmptyLeaves) -> Self {
+        Self {
+            accounts,
+            storage_slots,
+            qmdb_live_leaves,
+            empty_accounts: empty.rows,
+            empty_accounts_with_storage: empty.rows_with_storage,
+            retained_empty: empty.retained - empty.rows,
+        }
+    }
+}
+
+/// A count of a bundle manifest, `None` when absent; one that is present
+/// but not a count is refused.
+fn manifest_count(manifest: &ManifestCounts, key: &str) -> eyre::Result<Option<u64>> {
+    match manifest.get(key) {
+        None => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| eyre::eyre!("bundle manifest: {key} is {value}, not a count")),
+    }
+}
+
+/// Compares `counts` with a bundle manifest's. `accounts`, `storage_slots`
+/// and `qmdb_live_leaves` must be present and equal. When the manifest says
+/// `empty_counts_complete: true` it must also carry `empty_accounts`,
+/// `empty_accounts_with_storage` and `retained_empty`, each equal to
+/// `init`'s; without the flag (or with it false) the exporter did not count
+/// them, and that is said.
+fn check_manifest_counts(manifest: &ManifestCounts, counts: InitCounts) -> eyre::Result<()> {
+    let compare = |key: &str, ours: u64, required: &str| -> eyre::Result<()> {
+        let Some(theirs) = manifest_count(manifest, key)? else {
+            bail!("bundle manifest: no {key:?}; {required}");
+        };
+        if theirs != ours {
+            bail!("bundle manifest: {key} is {theirs}, init counted {ours}");
+        }
+        Ok(())
+    };
+    compare("accounts", counts.accounts, "every bundle carries it")?;
+    compare("storage_slots", counts.storage_slots, "every bundle carries it")?;
+    compare("qmdb_live_leaves", counts.qmdb_live_leaves, "every bundle carries it")?;
+    let complete = match manifest.get("empty_counts_complete") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| eyre::eyre!("bundle manifest: empty_counts_complete is {value}, not a boolean"))?,
+    };
+    if !complete {
+        println!("retained empty accounts: not counted by the exporter");
+        return Ok(());
+    }
+    let required = "empty_counts_complete requires it";
+    compare("empty_accounts", counts.empty_accounts, required)?;
+    compare("empty_accounts_with_storage", counts.empty_accounts_with_storage, required)?;
+    compare("retained_empty", counts.retained_empty, required)?;
+    println!(
+        "bundle manifest: counts match ({} empty accounts, {} with storage, {} retained)",
+        counts.empty_accounts, counts.empty_accounts_with_storage, counts.retained_empty
+    );
+    Ok(())
+}
+
+/// The headers below and at a bundle's pivot that `BLOCKHASH` can read.
+const BLOCKHASH_WINDOW: u64 = 256;
+
+/// CP1's shape of a bundle at pivot `pivot` whose `CommitQC` names block
+/// `named`, with `commit-qc.bin`'s headers running from `top` down to
+/// `bottom`: the QC names P+1..=P+256, the headers start at its block, and
+/// they end at exactly max(P-255, 1), the 256 headers `BLOCKHASH` reads (as
+/// the manifest says), no shorter and no further.
+fn check_bundle_window(pivot: u64, named: u64, top: Option<u64>, bottom: Option<u64>, manifest_lowest: u64) -> eyre::Result<()> {
+    if named <= pivot || named > pivot + BLOCKHASH_WINDOW {
+        bail!("the CommitQC names block {named}; a bundle at {pivot} needs one on {}..={}", pivot + 1, pivot + BLOCKHASH_WINDOW);
+    }
+    if top != Some(named) {
+        bail!("commit-qc.bin's headers start at block {top:?}, not at the CommitQC's block {named}");
+    }
+    let lowest = pivot.saturating_sub(BLOCKHASH_WINDOW - 1).max(1);
+    if bottom != Some(lowest) {
+        bail!("commit-qc.bin's headers end at block {bottom:?}; a bundle at {pivot} carries them down to exactly {lowest}");
+    }
+    if manifest_lowest != lowest {
+        bail!("bundle manifest: lowest header {manifest_lowest}, the bundle's is {lowest}");
+    }
+    Ok(())
+}
+
+/// A bundle's header file (CP1): one header as raw canonical RLP, nothing
+/// else -- no hex, no trailing bytes, no encoding the header does not
+/// re-encode to.
+fn read_raw_header(path: &std::path::Path) -> eyre::Result<n42_header::N42Header> {
+    let bytes = fs::read(path).wrap_err_with(|| format!("{}", path.display()))?;
+    let text = bytes.strip_prefix(b"0x").unwrap_or(&bytes);
+    if !text.is_empty() && text.iter().all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace()) {
+        bail!("{}: a bundle header is raw RLP, not hex", path.display());
+    }
+    let mut cursor = bytes.as_slice();
+    let header = <n42_header::N42Header as alloy_rlp::Decodable>::decode(&mut cursor)
+        .wrap_err_with(|| format!("{}: header RLP", path.display()))?;
+    if !cursor.is_empty() {
+        bail!("{}: {} trailing bytes after the header", path.display(), cursor.len());
+    }
+    bundle::check_canonical(&header, &bytes).wrap_err_with(|| format!("{}", path.display()))?;
+    Ok(header)
 }
 
 /// Checks that `ancestors` (ascending) are the headers right below `header`:
@@ -636,23 +1052,58 @@ fn authenticated_tree(
 /// Checks a state dump row by row against the snapshot's tree: each account
 /// and non-zero slot must be the tree's leaf, addresses strictly ascending
 /// (so no row is counted twice), and at the end every live leaf must have
-/// been a row but for the EIP-161 empty accounts QMDB keeps and the plain
-/// state, which the dump is read from, drops.
+/// been a row. An empty-account leaf (`[0]`) without a row is counted apart
+/// and refused in [`DumpCheck::finish`]: the plain state would not carry it.
 struct DumpCheck<'a> {
     tree: &'a QmdbCompatTree,
+    /// Live leaves that are empty accounts ([`retained_empty_accounts`]).
+    retained_empty: u64,
     last: Option<Address>,
     /// Leaves the rows matched.
     matched: u64,
     /// Rows that were empty accounts (leaf value `[0]`).
     empty_rows: u64,
+    /// Those of them with storage.
+    empty_rows_with_storage: u64,
 }
 
 /// gov5's leaf for an account with no nonce, balance or code.
 const EMPTY_ACCOUNT_LEAF: [u8; 1] = [0];
 
+/// Why a snapshot with `unrowed` empty-account leaves no dump row names is
+/// refused, by `init` and, before it writes one, by `export`.
+fn unrowed_empty_leaves(unrowed: u64) -> String {
+    format!(
+        "the snapshot holds {unrowed} empty-account leaves that the plain state does not carry; clients may compute different roots when one is touched — do not start; call the coordinator"
+    )
+}
+
+/// The empty-account leaves of a snapshot an init accepted: every one has a
+/// dump row (so a plain-state row), none is left without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EmptyLeaves {
+    /// Live leaves that are empty accounts.
+    retained: u64,
+    /// Dump rows that were empty accounts.
+    rows: u64,
+    /// Those of them with storage.
+    rows_with_storage: u64,
+}
+
+impl EmptyLeaves {
+    fn print(self) {
+        println!(
+            "retained empty accounts: {} (dump rows: {}, without a row: {})",
+            self.retained,
+            self.rows,
+            self.retained - self.rows
+        );
+    }
+}
+
 impl<'a> DumpCheck<'a> {
-    const fn new(tree: &'a QmdbCompatTree) -> Self {
-        Self { tree, last: None, matched: 0, empty_rows: 0 }
+    const fn new(tree: &'a QmdbCompatTree, retained_empty: u64) -> Self {
+        Self { tree, retained_empty, last: None, matched: 0, empty_rows: 0, empty_rows_with_storage: 0 }
     }
 
     fn row(&mut self, address: &Address, account: &GenesisAccount) -> eyre::Result<()> {
@@ -672,23 +1123,30 @@ impl<'a> DumpCheck<'a> {
         self.matched += 1;
         if leaf == EMPTY_ACCOUNT_LEAF {
             self.empty_rows += 1;
+            self.empty_rows_with_storage += u64::from(account.storage.as_ref().is_some_and(|s| !s.is_empty()));
         }
         for (slot, value) in account.storage.iter().flatten() {
+            // A zero slot has no leaf, so it matched nothing, yet it was
+            // written and counted: it could stand in for a missing row in
+            // the slot total a manifest is compared with.
+            if *value == B256::ZERO {
+                bail!("storage {address} {slot} is a zero-value row; a state dump carries only non-zero slots");
+            }
             let committed = self.tree.get(&gov5_storage_key(&address.0 .0, &slot.0));
-            let expected = (*value != B256::ZERO).then_some(value.as_slice());
-            if committed != expected {
+            if committed != Some(value.as_slice()) {
                 bail!("storage {address} {slot} is not authenticated by the QMDB root");
             }
-            self.matched += u64::from(expected.is_some());
+            self.matched += 1;
         }
         Ok(())
     }
 
-    fn finish(self) -> eyre::Result<()> {
-        let retained_empty = (0..self.tree.next_slot())
-            .filter(|slot| self.tree.slot_active(*slot) == Some(true))
-            .filter(|slot| self.tree.entry_at(*slot).is_some_and(|entry| entry.value == EMPTY_ACCOUNT_LEAF))
-            .count() as u64;
+    /// Refuses an incomplete dump, and one that leaves an empty-account
+    /// leaf without a row: execution reads the plain state, so a later touch
+    /// of such an account (a 0-value transfer) finds nothing to delete while
+    /// gov5 deletes the leaf (EIP-161), and the roots part.
+    fn finish(self) -> eyre::Result<EmptyLeaves> {
+        let retained_empty = self.retained_empty;
         let live = self.tree.len() as u64;
         if self.empty_rows > retained_empty || self.matched != live - retained_empty + self.empty_rows {
             bail!(
@@ -696,8 +1154,21 @@ impl<'a> DumpCheck<'a> {
                 self.matched
             );
         }
-        Ok(())
+        let unrowed = retained_empty - self.empty_rows;
+        if unrowed > 0 {
+            bail!("{}", unrowed_empty_leaves(unrowed));
+        }
+        Ok(EmptyLeaves { retained: retained_empty, rows: self.empty_rows, rows_with_storage: self.empty_rows_with_storage })
     }
+}
+
+/// The live leaves of `tree` that are empty accounts (value `[0]`), which
+/// QMDB keeps and a dump read from the plain state drops.
+fn retained_empty_accounts(tree: &QmdbCompatTree) -> u64 {
+    (0..tree.next_slot())
+        .filter(|slot| tree.slot_active(*slot) == Some(true))
+        .filter(|slot| tree.entry_at(*slot).is_some_and(|entry| entry.value == EMPTY_ACCOUNT_LEAF))
+        .count() as u64
 }
 
 /// Writes the accounts of a state dump at `block`, as reth 2.5 stores them:
@@ -820,6 +1291,7 @@ where
 
 fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let chain = args.env.chain.clone();
+    refuse_profile1_overrides(&chain.genesis)?;
     require_qmdb(&chain)?;
     let Environment { provider_factory, data_dir, .. } =
         args.env.init::<N42Node>(AccessRights::RO, runtime)?;
@@ -854,8 +1326,13 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     // The forest's persisted head must be the database's: the snapshot and
     // the state rows describe one block. A running node's forest settles
     // ahead of its database; export from a stopped one.
-    let verified = verify_portable_stream(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0)
-        .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    let mut empty_leaves = std::collections::HashSet::new();
+    let verified = verify_portable_stream_with(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0, |key, value| {
+        if value == EMPTY_ACCOUNT_LEAF {
+            empty_leaves.insert(*key);
+        }
+    })
+    .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
     if (verified.block_number, B256::from(verified.block_hash)) != (number, hash) {
         bail!(
             "the QMDB forest is at block {} {}, the database at {number} {hash}: export from a stopped node",
@@ -865,8 +1342,19 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     }
     let root = B256::from(verified.root);
     fs::write(&qmdb_out, &portable)?;
-    let (accounts, slots) = write_state_dump(&provider, &provider_factory.latest()?, &chain.genesis, number, root, &out)?;
+    let dump = write_state_dump(&provider, &provider_factory.latest()?, &chain.genesis, number, root, &empty_leaves, &out);
+    let (accounts, slots, empty_rows) = match dump {
+        Ok(counts) => counts,
+        Err(err) => {
+            // Nothing `init` would refuse is left behind.
+            for path in [&out, &qmdb_out, &header_path] {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+    };
     println!("state: {accounts} accounts, {slots} slots at block {number} (root {root}) -> {}", out.display());
+    println!("empty-account leaves: {}, every one a dump row ({empty_rows} empty-account rows)", empty_leaves.len());
     if let Some(dir) = &args.bundle {
         // Block P in gov5's form, which gov5's importer stores as its head.
         let block = reth_provider::BlockReader::block_by_number(&provider, number)?
@@ -885,6 +1373,7 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
 
 fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     let chain = <SnapshotChainSpecParser as reth_cli::chainspec::ChainSpecParser>::parse(&args.chain)?;
+    refuse_profile1_overrides(&chain.genesis)?;
     let dir = &args.bundle;
     let header = read_header_from_file(&dir.join(bundle::HEADER))?;
     let head = (header.number, header.hash_slow());
@@ -920,21 +1409,41 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     if descending.iter().find(|h| h.number == head.0).map(|h| h.hash_slow()) != Some(head.1) {
         bail!("--headers' block {} is not the bundle's header", head.0);
     }
+    let portable = fs::read(dir.join(bundle::QMDB))?;
+    let mut empty_leaves = 0_u64;
+    let verified = verify_portable_stream_with(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0, |_, value| {
+        empty_leaves += u64::from(value == EMPTY_ACCOUNT_LEAF);
+    })
+    .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    let (mut accounts, mut slots, mut empty_accounts, mut empty_with_storage) = (0u64, 0u64, 0u64, 0u64);
+    for line in BufReader::new(fs::File::open(dir.join(bundle::STATE))?).lines().skip(1) {
+        let row: DumpLine = serde_json::from_str(&line?)?;
+        accounts += 1;
+        let account_slots = row.account.storage.map_or(0, |s| s.len() as u64);
+        slots += account_slots;
+        // gov5's definition: nonce 0, balance 0, empty code (leaf `[0]`).
+        if row.account.nonce.unwrap_or_default() == 0
+            && row.account.balance.is_zero()
+            && row.account.code.as_ref().is_none_or(|code| code.is_empty())
+        {
+            empty_accounts += 1;
+            empty_with_storage += u64::from(account_slots > 0);
+        }
+    }
+    // `empty_counts_complete` means counted and covered (gov5): every `[0]`
+    // leaf has its row. A bundle that is not covered is not written.
+    if empty_leaves != empty_accounts {
+        if empty_leaves > empty_accounts {
+            bail!("{}; anchor writes no bundle", unrowed_empty_leaves(empty_leaves - empty_accounts));
+        }
+        bail!("the dump has {empty_accounts} empty-account rows for {empty_leaves} empty-account leaves; anchor writes no bundle");
+    }
     let next = above[0].clone();
     let mut rlp = Vec::new();
     alloy_rlp::Encodable::encode(&next, &mut rlp);
     fs::write(dir.join(bundle::NEXT_HEADER), rlp)?;
     fs::write(dir.join(bundle::COMMIT_QC), bundle::encode_commit_qc_payload(&qc, &descending)?)?;
 
-    let portable = fs::read(dir.join(bundle::QMDB))?;
-    let verified = verify_portable_stream(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0)
-        .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
-    let (mut accounts, mut slots) = (0u64, 0u64);
-    for line in BufReader::new(fs::File::open(dir.join(bundle::STATE))?).lines().skip(1) {
-        let row: DumpLine = serde_json::from_str(&line?)?;
-        accounts += 1;
-        slots += row.account.storage.map_or(0, |s| s.len() as u64);
-    }
     let mut files_sha256 = std::collections::BTreeMap::new();
     for name in [bundle::STATE, bundle::HEADER, bundle::QMDB, bundle::NEXT_HEADER, bundle::COMMIT_QC, bundle::BLOCK] {
         if dir.join(name).exists() {
@@ -948,6 +1457,12 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     extra.insert("storage_slots".to_owned(), serde_json::json!(slots));
     extra.insert("qmdb_live_leaves".to_owned(), serde_json::json!(verified.live_count));
     extra.insert("qmdb_next_slot".to_owned(), serde_json::json!(verified.next_slot));
+    // gov5's empty-account counters, written together with the flag once
+    // every `[0]` leaf has its row (checked above), so retained is 0.
+    extra.insert("empty_counts_complete".to_owned(), serde_json::json!(true));
+    extra.insert("empty_accounts".to_owned(), serde_json::json!(empty_accounts));
+    extra.insert("empty_accounts_with_storage".to_owned(), serde_json::json!(empty_with_storage));
+    extra.insert("retained_empty".to_owned(), serde_json::json!(empty_leaves - empty_accounts));
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.to_owned(),
         chain_id: chain.chain().id(),
@@ -978,7 +1493,8 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
 /// balance, code or storage): the plain state gov5 dumps from drops those,
 /// and QMDB holds none for a zero-balance genesis entry, which reth's hashed
 /// state keeps (devnet-fleet `LATE_SNAPSHOT` on `n42_devnet.json`). `init`
-/// accepts a dump without the empty leaves QMDB does retain.
+/// refuses a dump without a row for an empty leaf QMDB does retain, so an
+/// export of such a state is refused at init.
 fn dump_account(
     nonce: u64,
     balance: U256,
@@ -1014,15 +1530,20 @@ struct DumpRow<'a> {
 /// address and plain slot key ever written (a snapshot-initialised node has
 /// one changeset entry per account and slot at its snapshot block); the
 /// values from the state at `block`. `init` proves each row against the
-/// portable snapshot and refuses a dump that misses a live key.
+/// portable snapshot and refuses a dump that misses a live key. Every
+/// `[0]` leaf of `empty_leaves` whose address a candidate's Blake3 key
+/// matches (the Prague system caller included) gets an empty row; one left
+/// unnamed refuses the dump, with `init`'s words. Returns the rows, the
+/// slots and the empty-account rows.
 fn write_state_dump<P>(
     provider: &P,
     state: &dyn reth_provider::StateProvider,
     genesis: &alloy_genesis::Genesis,
     block: u64,
     root: B256,
+    empty_leaves: &std::collections::HashSet<[u8; 32]>,
     out: &std::path::Path,
-) -> eyre::Result<(u64, u64)>
+) -> eyre::Result<(u64, u64, u64)>
 where
     P: reth_provider::ChangeSetReader + reth_provider::StorageChangeSetReader,
 {
@@ -1040,11 +1561,23 @@ where
             keys.entry(key.address()).or_default().insert(entry.key);
         }
     }
+    // The Prague system caller's leaf is QMDB's alone (gov5 writes it on
+    // every Prague block; reth's state drops the caller), so no changeset
+    // names it: it is a candidate, and a row only if its key is a `[0]` leaf.
+    keys.entry(n42_qmdb_reth::changes::PRAGUE_SYSTEM_CALLER).or_default();
     let mut file = std::io::BufWriter::new(fs::File::create(out).wrap_err("state file")?);
     writeln!(file, "{}", serde_json::json!({ "root": root }))?;
-    let (mut accounts, mut slots) = (0u64, 0u64);
+    let (mut accounts, mut slots, mut empty_rows) = (0u64, 0u64, 0u64);
     for (address, slot_keys) in keys {
-        let Some(account) = state.basic_account(&address)? else { continue };
+        // An empty account whose `[0]` leaf QMDB keeps gets a row even when
+        // the plain state dropped it (EIP-161) or never had it: `init`
+        // refuses a leaf without one.
+        let empty_leaf = empty_leaves.contains(&gov5_account_key(&address.0 .0));
+        let account = match state.basic_account(&address)? {
+            Some(account) => account,
+            None if empty_leaf => Account::default(),
+            None => continue,
+        };
         let code = match account.bytecode_hash {
             Some(hash) if hash != alloy_primitives::KECCAK256_EMPTY => Some(
                 state
@@ -1060,14 +1593,25 @@ where
                 storage.insert(slot, B256::from(value.to_be_bytes::<32>()));
             }
         }
-        let Some(account) = dump_account(account.nonce, account.balance, code, storage) else { continue };
+        let is_empty = account.nonce == 0 && account.balance.is_zero() && code.is_none();
+        let account = match dump_account(account.nonce, account.balance, code, storage) {
+            Some(account) => account,
+            None if empty_leaf => GenesisAccount { nonce: Some(0), ..Default::default() },
+            None => continue,
+        };
+        empty_rows += u64::from(is_empty && empty_leaf);
         slots += account.storage.as_ref().map_or(0, |s| s.len() as u64);
         serde_json::to_writer(&mut file, &DumpRow { address, account: &account })?;
         writeln!(file)?;
         accounts += 1;
     }
     file.flush()?;
-    Ok((accounts, slots))
+    // A `[0]` leaf no row names: `init` would refuse the bundle.
+    let unnamed = (empty_leaves.len() as u64).saturating_sub(empty_rows);
+    if unnamed > 0 {
+        bail!("{}; export cannot name them", unrowed_empty_leaves(unnamed));
+    }
+    Ok((accounts, slots, empty_rows))
 }
 
 #[cfg(test)]

@@ -109,19 +109,35 @@ fn profile1_round1_waits_for_the_check_never_the_header() {
     let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
     e.set_two_phase_vote_gate(true);
     propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+    e.remember_header_view(block, 1);
     e.header_known(block, parent).expect("the header");
     assert_eq!(votes_for(&outputs(&mut rx), block), 0, "no Round 1 on the header alone");
     e.process_event(ConsensusEvent::BlockRejected(block)).expect("the rejection");
     assert_eq!(votes_for(&outputs(&mut rx), block), 0, "no Round 1 on a block whose check failed");
     assert_eq!(e.last_voted_view(), 0);
 
-    // The check: the vote.
+    // `vote_gate_executed` (docs/P1_INCLUDABILITY_DRAFT.md 3.1): a check
+    // alone does not vote; this node's execution with the check passed does.
     let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
     e.set_two_phase_vote_gate(true);
     propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+    e.remember_header_view(block, 1);
     e.header_known(block, parent).expect("the header");
     e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
-    assert_eq!(votes_for(&outputs(&mut rx), block), 1, "Round 1 on the check");
+    assert_eq!(votes_for(&outputs(&mut rx), block), 0, "no Round 1 on the check alone");
+    e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), block), 1, "Round 1 on the execution and the check");
+
+    // Executed but not includable: no Round 1, then or later.
+    let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.set_two_phase_vote_gate(true);
+    propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+    e.remember_header_view(block, 1);
+    e.header_known(block, parent).expect("the header");
+    e.process_event(ConsensusEvent::BlockNotIncludable(block)).expect("refused by the check");
+    assert_eq!(votes_for(&outputs(&mut rx), block), 0, "no Round 1 on a block the check refused");
+    e.process_event(ConsensusEvent::BlockImported(block)).expect("a repeated import");
+    assert_eq!(votes_for(&outputs(&mut rx), block), 0, "a repeated import does not lift the refusal");
 
     // Today's rules under the gate, for contrast: the header votes.
     let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::TODAY);
@@ -147,9 +163,11 @@ fn profile1_closes_the_optimistic_vote() {
         e.set_vote_before_import(before_import);
         propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
         assert_eq!(votes_for(&outputs(&mut rx), block), 0, "profile 1 (h2 {h2}): no vote before the check");
-        e.remember_parent(block, B256::repeat_byte(0x01));
+        e.remember_test_block(block, B256::repeat_byte(0x01), 1);
         e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
-        assert_eq!(votes_for(&outputs(&mut rx), block), 1, "profile 1 (h2 {h2}): the check votes");
+        assert_eq!(votes_for(&outputs(&mut rx), block), 0, "profile 1 (h2 {h2}): the check alone does not vote");
+        e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
+        assert_eq!(votes_for(&outputs(&mut rx), block), 1, "profile 1 (h2 {h2}): the execution votes");
     }
 }
 
@@ -176,6 +194,16 @@ fn profile1_commit_vote_waits_for_the_own_import_not_the_check() {
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
         assert_eq!(commit_votes(&outputs(&mut rx)), 1, "gate {gate}: the import releases it");
     }
+    // A block the check refused, executed here: the CommitVote still goes
+    // (A13 rests on the import), only Round 1 is withheld.
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    let qc = prepare_qc(&e, &sks, &vs, 1, block);
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 1, block_hash: block, qc })))
+        .expect("the PrepareQC");
+    e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+    e.process_event(ConsensusEvent::BlockNotIncludable(block)).expect("executed, refused by the check");
+    assert_eq!(commit_votes(&outputs(&mut rx)), 1, "the import releases the commit vote");
+
     // Imported (and durable) before the PrepareQC: the commit vote goes at once.
     let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
     e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
@@ -211,7 +239,7 @@ fn profile1_emits_no_progress_vote() {
         propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
         e.advance_to_view(2).expect("the view passes unvoted");
         let _ = outputs(&mut rx);
-        e.remember_parent(block, B256::repeat_byte(0x01));
+        e.remember_test_block(block, B256::repeat_byte(0x01), 1);
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the late import");
         let sent = outputs(&mut rx);
         let progress = sent.iter().any(|o| {
@@ -273,12 +301,12 @@ fn the_lock_refuses_a_lower_justification_and_follows_a_higher_one() {
     propose(&mut e, &sks, 4, c, qc3).expect("a higher justification is taken");
     assert_eq!((e.locked_qc().view, e.locked_qc().block_hash), (3, b), "the lock moved to it");
     // Checked, but not a child of the justification's block: no vote.
-    e.remember_parent(c, B256::repeat_byte(0xEE));
-    e.process_event(ConsensusEvent::BlockChecked(c)).expect("the check");
+    e.remember_test_block(c, B256::repeat_byte(0xEE), 4);
+    e.process_event(ConsensusEvent::BlockImported(c)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), c), 0, "the extends rule");
     // A child of it: the vote.
-    e.remember_parent(c, b);
-    e.process_event(ConsensusEvent::BlockChecked(c)).expect("the check");
+    e.remember_test_block(c, b, 4);
+    e.process_event(ConsensusEvent::BlockImported(c)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), c), 1);
 }
 
@@ -320,6 +348,7 @@ fn after_a_tc_the_leader_proposes_on_the_highest_qc() {
     }
     assert_eq!(e.current_view(), 2, "the TC moved the leader on");
     let _ = outputs(&mut rx);
+    e.remember_parent(B256::repeat_byte(0xC2), e.proposal_parent());
     e.process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xC2), None)).expect("the block");
     assert_eq!(proposed_justify(&outputs(&mut rx)), Some((1, x)), "justified by the TC's highest QC");
 
@@ -333,6 +362,7 @@ fn after_a_tc_the_leader_proposes_on_the_highest_qc() {
     }
     assert_eq!(e.current_view(), 2);
     let _ = outputs(&mut rx);
+    e.remember_parent(B256::repeat_byte(0xC3), e.proposal_parent());
     e.process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xC3), None)).expect("the block");
     assert_eq!(proposed_justify(&outputs(&mut rx)), Some((1, x)), "its own, higher lock");
 }
@@ -353,8 +383,8 @@ fn profile1_refuses_a_genesis_justified_block_that_does_not_extend_genesis() {
         e.set_genesis_block(genesis);
         e.advance_to_view(3).expect("view 3");
         propose(&mut e, &sks, 3, block, QuorumCertificate::genesis()).expect("the proposal");
-        e.remember_parent(block, if on_block_1 { uncertified } else { genesis });
-        e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+        e.remember_test_block(block, if on_block_1 { uncertified } else { genesis }, 3);
+        e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
         e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
         assert_eq!(votes_for(&outputs(&mut rx), block), votes, "parent block 1: {on_block_1}");
     }
@@ -395,6 +425,7 @@ fn after_a_genesis_tc_the_leader_builds_on_genesis() {
     assert_eq!(e.current_view(), probe.view_after_tc(2), "the TC moved the leader on");
     assert_eq!(e.proposal_parent(), genesis, "the genesis QC certifies genesis, not block 1");
     let _ = outputs(&mut rx);
+    e.remember_parent(B256::repeat_byte(0xD3), e.proposal_parent());
     e.process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xD3), None)).expect("the block");
     assert_eq!(proposed_justify(&outputs(&mut rx)), Some((0, B256::ZERO)), "justified by the genesis QC");
 
@@ -548,8 +579,8 @@ fn profile1_the_vote_log_never_carries_a_lock_on_a_block_not_durable_here() {
         .expect("the PrepareQC");
     e.advance_to_view(2).expect("view 2");
     propose(&mut e, &sks, 2, y, qc1).expect("the proposal");
-    e.remember_parent(y, x);
-    e.process_event(ConsensusEvent::BlockChecked(y)).expect("the check");
+    e.remember_test_block(y, x, 2);
+    e.process_event(ConsensusEvent::BlockImported(y)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), y), 1, "the R1 vote");
     assert_eq!(*log.0.lock().unwrap(), vec![(2, 0)], "the R1 vote logged the durable lock (genesis), not view 1's");
     e.process_event(ConsensusEvent::BlockDurable(x)).expect("x durable");
@@ -622,8 +653,8 @@ fn a_deferred_vote_rechecks_the_lock_when_it_is_cast() {
             e.round_state.update_locked_qc(&higher);
             assert_eq!(e.round_state.locked_qc().view, 1);
         }
-        e.remember_parent(block, B256::repeat_byte(0x01));
-        e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+        e.remember_test_block(block, B256::repeat_byte(0x01), 1);
+        e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
         let want = usize::from(!raise);
         assert_eq!(votes_for(&outputs(&mut rx), block), want, "lock raised {raise}");
     }
@@ -686,10 +717,11 @@ fn late_and_refused_messages_still_raise_the_lock_with_their_verified_qcs() {
     assert!(wrong.is_empty(), "the lock is wrong after: {wrong:?}");
 }
 
-/// v1.3.1 R4(d): a relayed repeat of the pending proposal, carrying another
-/// genuine QC as its justify (the proposer's signature does not cover it),
-/// does not replace the stored justify: the deferred vote still goes out when
-/// the block's check arrives.
+/// v1.3.1 R4(d) as replaced by P2P-OPEN row 3: a relayed repeat of the
+/// pending proposal, carrying another genuine QC as its justify (the
+/// proposer's signature does not cover it), does not displace the honest
+/// justify: both are kept, and the deferred vote goes out with the one the
+/// block's parent matches when the block's check arrives.
 #[test]
 fn a_relayed_repeat_does_not_overwrite_the_pending_justify() {
     let block = B256::repeat_byte(0xD1);
@@ -703,9 +735,10 @@ fn a_relayed_repeat_does_not_overwrite_the_pending_justify() {
     let other = prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0xDE));
     propose(&mut e, &sks, 3, block, other).expect("the repeat");
     let pending = e.pending_proposal.as_ref().expect("still pending");
-    assert_eq!(pending.justify_block, parent, "the first justify is kept");
-    e.remember_parent(block, parent);
-    e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+    assert!(pending.candidates().contains(&(2, parent)), "the honest justify is kept beside the repeat's");
+    assert_eq!(pending.candidates().len(), 2);
+    e.remember_test_block(block, parent, 3);
+    e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
     assert_eq!(votes_for(&outputs(&mut rx), block), 1, "the deferred vote goes out");
 }
 
@@ -731,8 +764,8 @@ fn a_deferred_vote_stands_when_the_block_extends_the_raised_lock() {
             _ => prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0xEF)),
         };
         e.round_state.update_locked_qc(&lock);
-        e.remember_parent(block, parent);
-        e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+        e.remember_test_block(block, parent, 3);
+        e.process_event(ConsensusEvent::BlockImported(block)).expect("the check");
         let want = usize::from(case != "unrelated lock");
         assert_eq!(votes_for(&outputs(&mut rx), block), want, "{case}");
     }
@@ -740,8 +773,8 @@ fn a_deferred_vote_stands_when_the_block_extends_the_raised_lock() {
 
 /// A vote log whose vote writes can be made to fail.
 #[derive(Debug, Default)]
-struct FlakyLog {
-    fail: std::sync::atomic::AtomicBool,
+pub(super) struct FlakyLog {
+    pub(super) fail: std::sync::atomic::AtomicBool,
 }
 
 impl crate::vote_log::VoteLogWriter for FlakyLog {
@@ -758,8 +791,8 @@ impl crate::vote_log::VoteLogWriter for FlakyLog {
 
 /// v1.3.1 (gov5 7fd0e31f's class): a held vote whose log write fails when
 /// its hold is released is retried before the next event, for a follower's
-/// Round-1 vote (released by the check) and its commit vote (released by the
-/// own import). The release event does not come again, so without the retry
+/// Round-1 vote (released by its own execution, `vote_gate_executed`) and
+/// its commit vote (released once the executed block is durable). The release event does not come again, so without the retry
 /// the vote was lost for the view.
 #[test]
 fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
@@ -774,9 +807,9 @@ fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
     };
     // Round 1.
     propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
-    e.remember_parent(block, B256::repeat_byte(0x01));
+    e.remember_test_block(block, B256::repeat_byte(0x01), 1);
     log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = e.process_event(ConsensusEvent::BlockChecked(block));
+    let _ = e.process_event(ConsensusEvent::BlockImported(block));
     assert_eq!(votes_for(&outputs(&mut rx), block), 0, "the write failed: no vote yet");
     log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
     poke(&mut e);
@@ -785,11 +818,312 @@ fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
     let qc = prepare_qc(&e, &sks, &vs, 1, block);
     e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 1, block_hash: block, qc })))
         .expect("the PrepareQC");
-    e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+    // Executed already (Round 1 needed it): durability is the release.
     log.fail.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = e.process_event(ConsensusEvent::BlockImported(block));
+    let _ = e.process_event(ConsensusEvent::BlockDurable(block));
     assert_eq!(commit_votes(&outputs(&mut rx)), 0, "the write failed: no commit vote yet");
     log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
     poke(&mut e);
     assert_eq!(commit_votes(&outputs(&mut rx)), 1, "retried on the next event");
+}
+
+/// The extends rule on the leader's own block (`on_block_ready`): with its
+/// lock (the justify it would send) a view-2 QC for `X`, a leader handed a
+/// block whose parent is not `X` -- another block, a zero parent, or none
+/// recorded -- signs neither the proposal nor its own vote; a block on `X`
+/// is proposed (the control).
+#[test]
+fn p1_the_leader_refuses_to_propose_a_block_that_does_not_extend_the_justify() {
+    let x = B256::repeat_byte(0x5A);
+    let block = B256::repeat_byte(0x5D);
+    let (probe, ..) = engine(0, true, VoteRules::PROFILE1);
+    let leader = probe.leader_index_for_view(3);
+    let mut wrong = Vec::new();
+    for (case, parent, proposed) in [
+        ("parent is the justify block", Some(x), true),
+        ("parent is another block", Some(B256::repeat_byte(0x5C)), false),
+        ("parent recorded as zero", Some(B256::ZERO), false),
+        ("parent unknown", None, false),
+    ] {
+        let (mut e, sks, vs, mut rx) = engine(leader, true, VoteRules::PROFILE1);
+        e.advance_to_view(3).expect("view 3");
+        let lock = prepare_qc(&e, &sks, &vs, 2, x);
+        e.round_state.update_locked_qc(&lock);
+        e.remember_header_view(block, 3);
+        if let Some(parent) = parent {
+            e.remember_parent(block, parent);
+        }
+        let _ = outputs(&mut rx);
+        e.process_event(ConsensusEvent::BlockReady(block, None)).expect("the leader's block");
+        let out = outputs(&mut rx);
+        let got = (proposed_justify(&out), e.last_voted_view(), e.own_block_taken(3, block));
+        let want = if proposed { (Some((2, x)), 3, true) } else { (None, 0, false) };
+        if got != want {
+            wrong.push((case, got, want));
+        }
+    }
+    assert!(wrong.is_empty(), "(case, (proposal justify, last voted view, taken), wanted): {wrong:?}");
+}
+
+/// AM42 item 1 (b) under profile 1: the entry vote follows the import
+/// path's release rule (`round1_ready`, `vote_gate_executed`). A standing
+/// proposal whose block was only checked (`BlockChecked`, not executed
+/// here) or executed but refused by the includability check
+/// (`BlockNotIncludable`) gets no Round-1 vote on entry; an executed,
+/// includable, extending one does (the control).
+#[test]
+fn p1_am42_entry_needs_own_execution_and_includability() {
+    let block = B256::repeat_byte(0x5D);
+    let justify_block = B256::repeat_byte(0x5A);
+    let me = follower_of(&[3]);
+    let mut wrong = Vec::new();
+    for event in ["checked", "not includable", "executed and includable"] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        e.advance_to_view(3).expect("view 3");
+        let justify = prepare_qc(&e, &sks, &vs, 2, justify_block);
+        propose(&mut e, &sks, 3, block, justify).expect("the proposal");
+        e.remember_test_block(block, justify_block, 3);
+        let mut want = 0;
+        match event {
+            "checked" => e.process_event(ConsensusEvent::BlockChecked(block)).expect("the check"),
+            "not includable" => e.process_event(ConsensusEvent::BlockNotIncludable(block)).expect("the refusal"),
+            _ => {
+                // The release without its event: only the entry can vote.
+                e.imported_blocks.insert(block);
+                e.executed_blocks.insert(block);
+                want = 1;
+            }
+        }
+        assert_eq!(votes_for(&outputs(&mut rx), block), 0, "{event}: no vote on the event");
+        assert_eq!(e.standing_proposal_block(), Some(block), "{event}: the proposal stands");
+        let _ = e.announce_view();
+        let got = votes_for(&outputs(&mut rx), block);
+        if got != want {
+            wrong.push((event, got, want));
+        }
+    }
+    assert!(wrong.is_empty(), "(event, entry votes, wanted): {wrong:?}");
+}
+
+// ── P2P-OPEN row 3: swapped justifies (n42-52) ──
+//
+// View 3's proposal of `SJ_B` (parent `SJ_P`) is signed over (view, block)
+// only; its honest justify is QC(2, SJ_P). Relays may send copies whose
+// justify is another genuine QC.
+
+const SJ_P: B256 = B256::repeat_byte(0x61);
+const SJ_B: B256 = B256::repeat_byte(0x63);
+
+/// A genuine but stale QC (view 1) for the `i`-th unrelated block.
+fn sj_stale(e: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, i: u8) -> QuorumCertificate {
+    prepare_qc(e, sks, vs, 1, B256::repeat_byte(0x70 + i))
+}
+
+fn sj_engine() -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>) {
+    let (mut e, sks, vs, rx) = engine(follower_of(&[3]), true, VoteRules::PROFILE1);
+    e.advance_to_view(3).expect("view 3");
+    (e, sks, vs, rx)
+}
+
+/// The probe's scenario: the stale copy first, the genuine copy second,
+/// then the block executes: one Round-1 vote (it was none under R4d).
+#[test]
+fn p2p3_a_stale_copy_first_then_the_genuine_one_still_votes() {
+    let (mut e, sks, vs, mut rx) = sj_engine();
+    let stale = sj_stale(&e, &sks, &vs, 0);
+    propose(&mut e, &sks, 3, SJ_B, stale).expect("the stale copy");
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    propose(&mut e, &sks, 3, SJ_B, genuine).expect("the genuine copy");
+    e.remember_test_block(SJ_B, SJ_P, 3);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+}
+
+/// The block already executed when the genuine copy arrives: the copy's
+/// own arrival casts the vote.
+#[test]
+fn p2p3_two_stale_alternatives_then_the_genuine_one_last_votes() {
+    let (mut e, sks, vs, mut rx) = sj_engine();
+    for i in 0..2 {
+        let stale = sj_stale(&e, &sks, &vs, i);
+        propose(&mut e, &sks, 3, SJ_B, stale).expect("a stale copy");
+    }
+    e.remember_test_block(SJ_B, SJ_P, 3);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 0, "no stale justify is extended");
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    propose(&mut e, &sks, 3, SJ_B, genuine).expect("the genuine copy");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+}
+
+/// 32 stale copies, then the genuine one: at most four justifies are kept
+/// at any time, and the genuine (highest) one gets in and is voted with.
+#[test]
+fn p2p3_thirty_two_stale_copies_then_the_genuine_one_votes_with_bounded_memory() {
+    let (mut e, sks, vs, mut rx) = sj_engine();
+    for i in 0..32 {
+        let stale = sj_stale(&e, &sks, &vs, i);
+        propose(&mut e, &sks, 3, SJ_B, stale).expect("a stale copy");
+        let kept = e.pending_proposal.as_ref().expect("pending").candidates().len();
+        assert!(kept <= super::MAX_JUSTIFIES_PER_PROPOSAL, "copy {i}: {kept} kept");
+    }
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    propose(&mut e, &sks, 3, SJ_B, genuine).expect("the genuine copy");
+    let candidates = e.pending_proposal.as_ref().expect("pending").candidates();
+    assert_eq!(candidates.len(), super::MAX_JUSTIFIES_PER_PROPOSAL);
+    assert_eq!(candidates[0], (2, SJ_P), "the highest justify is kept");
+    e.remember_test_block(SJ_B, SJ_P, 3);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+}
+
+/// A copy arriving after the Round-1 vote changes nothing: no justify is
+/// added, no second vote, the vote watermark stays.
+#[test]
+fn p2p3_a_copy_after_the_round1_vote_changes_nothing() {
+    let (mut e, sks, vs, mut rx) = sj_engine();
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    propose(&mut e, &sks, 3, SJ_B, genuine).expect("the proposal");
+    e.remember_test_block(SJ_B, SJ_P, 3);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+    let before = e.pending_proposal.as_ref().expect("pending").candidates();
+    let other = prepare_qc(&e, &sks, &vs, 2, B256::repeat_byte(0x6F));
+    let _ = propose(&mut e, &sks, 3, SJ_B, other);
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("a repeated import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 0, "no second vote");
+    assert_eq!(e.pending_proposal.as_ref().expect("pending").candidates(), before, "nothing added");
+    assert_eq!(e.last_voted_view(), 3);
+}
+
+/// Buffer side: copies of a future proposal are kept at most four per
+/// (view, proposer, block), the lowest justify view giving way to a higher
+/// one; a copy justified below the lock is not buffered. A node in view 5
+/// takes 32 stale copies (justify view 1) of view 6's proposal, then the
+/// genuine one (justify QC(4, parent)); the replay on entering view 6 votes.
+#[test]
+fn p2p3_future_copies_are_bounded_and_the_genuine_one_replays_to_a_vote() {
+    let me = follower_of(&[6]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(5).expect("view 5");
+    let copies = |e: &ConsensusEngine| {
+        e.future_msg_buffer
+            .iter()
+            .filter(|(view, m)| *view == 6 && matches!(m, ConsensusMessage::Proposal(p) if p.block_hash == SJ_B))
+            .count()
+    };
+    for i in 0..32 {
+        let stale = sj_stale(&e, &sks, &vs, i);
+        let _ = propose(&mut e, &sks, 6, SJ_B, stale);
+        assert!(copies(&e) <= super::MAX_JUSTIFIES_PER_PROPOSAL, "copy {i}");
+    }
+    assert_eq!(copies(&e), super::MAX_JUSTIFIES_PER_PROPOSAL);
+    let genuine = prepare_qc(&e, &sks, &vs, 4, SJ_P);
+    let _ = propose(&mut e, &sks, 6, SJ_B, genuine);
+    assert_eq!(e.current_view(), 5, "still in view 5: the copy is buffered");
+    assert_eq!(copies(&e), super::MAX_JUSTIFIES_PER_PROPOSAL, "the lowest copy gave way");
+    assert!(
+        e.future_msg_buffer.iter().any(|(_, m)| matches!(m, ConsensusMessage::Proposal(p) if p.justify_qc.view == 4)),
+        "the genuine copy is buffered"
+    );
+    e.remember_test_block(SJ_B, SJ_P, 6);
+    e.advance_to_view(6).expect("view 6");
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1);
+
+    // Below the lock: not buffered.
+    let (mut e, sks, vs, _rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(5).expect("view 5");
+    let lock = prepare_qc(&e, &sks, &vs, 3, B256::repeat_byte(0x6E));
+    e.round_state.update_locked_qc(&lock);
+    let stale = sj_stale(&e, &sks, &vs, 0);
+    let _ = propose(&mut e, &sks, 6, SJ_B, stale);
+    assert_eq!(copies(&e), 0, "a copy justified below the lock is dropped");
+}
+
+/// Review D1: with the justify's set known here, a QC whose signer bitmap
+/// has the wrong length is malformed, not unverifiable: each such copy is
+/// refused as unauthenticated and never enters the buffer. A verified
+/// genuine copy (justify QC(2, parent)) buffered first stays and replays to
+/// a vote.
+#[test]
+fn p2p3_wrong_bitmap_copies_are_refused_and_the_buffered_genuine_one_votes() {
+    let me = follower_of(&[6]);
+    let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(5).expect("view 5");
+    let genuine = prepare_qc(&e, &sks, &vs, 2, SJ_P);
+    let _ = propose(&mut e, &sks, 6, SJ_B, genuine);
+    let buffered = |e: &ConsensusEngine| -> Vec<u64> {
+        e.future_msg_buffer
+            .iter()
+            .filter_map(|(view, m)| match m {
+                ConsensusMessage::Proposal(p) if *view == 6 && p.block_hash == SJ_B => Some(p.justify_qc.view),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(buffered(&e), vec![2], "the genuine copy is buffered");
+    for i in 0..6u8 {
+        let mut forged = prepare_qc(&e, &sks, &vs, 3 + u64::from(i % 2), B256::repeat_byte(0x80 + i));
+        forged.signers.push(true); // one bit too many for the known set
+        let refused = propose(&mut e, &sks, 6, SJ_B, forged);
+        assert!(matches!(refused, Err(ConsensusError::Unauthenticated { .. })), "forged copy {i}: {refused:?}");
+        assert_eq!(buffered(&e), vec![2], "forged copy {i}: nothing buffered, nothing evicted");
+    }
+    assert!(e.future_unverified_proposals.is_empty());
+    e.remember_test_block(SJ_B, SJ_P, 6);
+    e.advance_to_view(6).expect("view 6");
+    e.process_event(ConsensusEvent::BlockImported(SJ_B)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), SJ_B), 1, "the genuine copy replays to a vote");
+}
+
+/// Review N1, at the eviction rule itself (a QC whose set is truly unknown
+/// needs an epoch gap the harness does not build): copies taken unverified
+/// never evict a verified copy, at most MAX_UNVERIFIED_COPIES_PER_PROPOSAL
+/// of them are kept, and a verified copy evicts an unverified one first.
+#[test]
+fn p2p3_unverified_copies_never_evict_a_verified_buffered_proposal() {
+    let me = follower_of(&[6]);
+    let (mut e, sks, vs, _rx) = engine(me, true, VoteRules::PROFILE1);
+    e.advance_to_view(5).expect("view 5");
+    let copy = |e: &ConsensusEngine, justify: QuorumCertificate| ConsensusMessage::Proposal(proposal(e, &sks, 6, SJ_B, justify));
+    let take = |e: &mut ConsensusEngine, msg: ConsensusMessage, verified: bool| -> bool {
+        let ConsensusMessage::Proposal(p) = &msg else { unreachable!() };
+        let (proposer, justify_view) = (p.proposer, p.justify_qc.view);
+        if !e.make_room_for_proposal_copy(6, proposer, SJ_B, justify_view, verified) {
+            return false;
+        }
+        if !verified {
+            e.future_unverified_proposals.insert(ConsensusEngine::future_message_digest(&msg).expect("a digest"));
+        }
+        e.future_msg_buffer.push((6, msg));
+        true
+    };
+    let views = |e: &ConsensusEngine| -> Vec<u64> {
+        e.future_msg_buffer
+            .iter()
+            .filter_map(|(_, m)| match m {
+                ConsensusMessage::Proposal(p) => Some(p.justify_qc.view),
+                _ => None,
+            })
+            .collect()
+    };
+    let genuine = copy(&e, prepare_qc(&e, &sks, &vs, 2, SJ_P));
+    assert!(take(&mut e, genuine, true));
+    for i in 0..6u8 {
+        let msg = copy(&e, prepare_qc(&e, &sks, &vs, 3 + u64::from(i % 2), B256::repeat_byte(0x80 + i)));
+        let _ = take(&mut e, msg, false);
+        let kept = views(&e);
+        assert!(kept.contains(&2), "unverified copy {i} evicted the verified one: {kept:?}");
+        assert!(kept.len() <= 1 + super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL, "unverified copy {i}: {kept:?}");
+    }
+    assert_eq!(views(&e).len(), 1 + super::MAX_UNVERIFIED_COPIES_PER_PROPOSAL);
+    // Two more verified copies fill the four; a fourth verified one then
+    // evicts an unverified copy, whatever its view.
+    for (i, v) in [(0u8, 3u64), (1, 4)] {
+        let msg = copy(&e, prepare_qc(&e, &sks, &vs, v, B256::repeat_byte(0x90 + i)));
+        assert!(take(&mut e, msg, true), "verified copy {i}");
+    }
+    assert_eq!(views(&e).len(), super::MAX_JUSTIFIES_PER_PROPOSAL);
+    assert!(views(&e).contains(&2), "the genuine copy stays");
 }

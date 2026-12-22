@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use tracing::{debug, warn};
 
 use crate::cert::{CertStore, MobileAttestationCert, merge_certs_at, select_majority_bucket};
-use crate::collector::Collector;
+use crate::collector::{ClosedWindow, Collector};
 use crate::error::MobileVerifyError;
 use crate::gojson::{self, Obj};
 use crate::receipt::Receipt;
@@ -458,10 +458,23 @@ impl CohortCoordinator {
     }
 
     fn close_locally(&self, hash: B256, col: &Collector) {
-        let local = col.close((self.clock)()).unwrap_or_else(|e| {
+        let closed = col.close((self.clock)()).unwrap_or_else(|e| {
             warn!(target: "mobileverify", err = %e, "local close failed");
-            Vec::new()
+            ClosedWindow::default()
         });
+        if closed.conflicts_total > 0 {
+            // Evidence only: nothing is penalised.
+            let devices: Vec<MobileIndex> = closed.conflicts.iter().map(|c| c.index).collect();
+            warn!(
+                target: "mobileverify",
+                %hash,
+                conflicts = closed.conflicts_total,
+                evidence = closed.conflicts.len(),
+                ?devices,
+                "window closed with conflicting receipts; first receipts kept"
+            );
+        }
+        let local = closed.certs;
         let mut st = self.state.lock();
         let Some(w) = st.windows.get_mut(&hash) else { return };
         for cert in local {

@@ -1718,7 +1718,11 @@ where
     // access list) stays serial below (`is_amsterdam`).
     let glamsterdam_execution =
         reth_chainspec::qmdb::glamsterdam_execution_active_at(client.chain_spec().genesis(), attributes.timestamp);
-    let parallel_build = parallel_build() && (!glamsterdam_execution || crate::parallel_build::amsterdam_parallel());
+    // Never on profile 1 (whose process refuses N42_PARALLEL_BUILD anyway):
+    // the parallel step's transfers would bypass the includability screen.
+    let parallel_build = parallel_build()
+        && (!glamsterdam_execution || crate::parallel_build::amsterdam_parallel())
+        && !reth_chainspec::qmdb::is_profile1(client.chain_spec().genesis());
     let defer_state = state_after_pull() && parallel_build && builder_puller() != 0;
     let parent_state_slot: std::cell::OnceCell<reth_storage_api::StateProviderBox> = std::cell::OnceCell::new();
     if !defer_state {
@@ -2224,6 +2228,9 @@ where
     let mut direct_root_ahead: Option<crate::frame_blocks::RootAhead> = None;
     let mut seal_root_ahead = false;
     let deferred_now = reth_chainspec::qmdb::deferred_execution_active_at(chain_spec.genesis(), attributes.timestamp);
+    // Profile 1's includability rules (docs/P1_INCLUDABILITY_DRAFT.md 3.2,
+    // 3.1.1, 14.1 item 4) bind this builder.
+    let p1_rules = reth_chainspec::qmdb::is_profile1(chain_spec.genesis());
     // What the seal-first path needs of the chain and the block, short of
     // the block being full (known after the parallel step).
     let seal_early_possible = early_seal.is_some() && deferred_now && hotstuff && !is_amsterdam && qmdb.is_some();
@@ -4738,12 +4745,32 @@ where
     // sender's in nonce order), and only with its fee cap at or over the
     // base fee and its tip at or under the cap (revm's checks, none disabled
     // here).
-    let mut gas_budget = crate::includability::GasBudget::new(block_gas_limit, deferred_now);
+    // Profile 1's rule budgets by declared gas and parent balance whatever
+    // the deferral schedule says.
+    let mut gas_budget = crate::includability::GasBudget::new(block_gas_limit, deferred_now || p1_rules);
     gas_budget.admit(cumulative_gas_used);
-    let mut sender_ledger = deferred_now.then(crate::includability::SenderLedger::new);
+    let mut sender_ledger = (deferred_now || p1_rules).then(crate::includability::SenderLedger::new);
     // Whether the parallel step put transactions in the block: a sender of
     // theirs met again here has a worst case the ledger has not counted.
     let built_before_loop = tx_count > 0;
+    let mut p1_builder = p1_rules.then(|| {
+        let mut rules = crate::p1_includability::BuilderRules::default();
+        // Whatever a road before the loop put in the block is screened too
+        // (none runs on profile 1; the whole-block check below is the
+        // backstop and excludes an offender from the next build).
+        for tx in &builder.transactions {
+            match rules.screen(tx.inner(), tx.signer(), chain_spec.chain().id(), || Ok::<_, std::convert::Infallible>(false)) {
+                Ok(None) => {}
+                Ok(Some(check)) => {
+                    warn!(target: "payload_builder", tx = ?tx.hash(), check, "profile 1: a transaction taken before the serial loop fails the includability screen; excluded from later builds");
+                    crate::p1_includability::excluded::record(*tx.hash());
+                    rules.note(tx.inner(), tx.signer());
+                }
+                Err(never) => match never {},
+            }
+        }
+        rules
+    });
     loop {
         // Once the block cannot fit even the smallest transaction there is
         // nothing left to take: every further candidate would only be
@@ -4894,6 +4921,40 @@ where
                     )
                 );
                 continue;
+            }
+        }
+
+        // Profile 1: what execution does not enforce of the includability
+        // rule (chain id, calldata floor and cap, sender code, authority is
+        // a sender), screened before the transaction is taken.
+        if let Some(rules) = p1_builder.as_mut() {
+            if crate::p1_includability::excluded::contains(tx.hash()) {
+                refuse!(&pool_tx, InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported));
+                continue;
+            }
+            let sender = pool_tx.sender();
+            let screened = rules.screen(tx.inner(), sender, chain_spec.chain().id(), || {
+                let parent = parent_state_ref()
+                    .map_err(|err| std::io::Error::other(format!("account {sender}: {err}")))
+                    .and_then(|provider| {
+                        reth_storage_api::AccountReader::basic_account(provider, &sender)
+                            .map_err(|err| std::io::Error::other(format!("account {sender}: {err}")))
+                    })?;
+                Ok::<_, std::io::Error>(parent.is_some_and(|account| {
+                    account.bytecode_hash.is_some_and(|hash| hash != alloy_primitives::KECCAK256_EMPTY)
+                }))
+            });
+            match screened {
+                Ok(None) => {}
+                Ok(Some(check)) => {
+                    trace!(target: "payload_builder", tx = ?tx.hash(), check, "profile 1: skipping a transaction the includability rule refuses");
+                    refuse!(
+                        &pool_tx,
+                        InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported)
+                    );
+                    continue;
+                }
+                Err(err) => return Err(PayloadBuilderError::other(err)),
             }
         }
 
@@ -5163,6 +5224,34 @@ where
         }
     };
     let finished_at = build_started.elapsed();
+
+    // Profile 1, section 3.1.1: the leader never proposes a block that fails
+    // the includability check. The admission below keeps the rules; this is
+    // the whole block, against the parent's accounts the execution read
+    // (every sender's original state in the bundle).
+    if p1_rules {
+        let header = block.header();
+        let ctx = crate::p1_includability::BlockContext {
+            chain_id: chain_spec.chain().id(),
+            base_fee: header.base_fee_per_gas.unwrap_or_default(),
+            gas_limit: header.gas_limit,
+        };
+        if let Err(refusal) =
+            crate::p1_includability::check_executed(ctx, &block.body().transactions, block.senders(), &execution_state)
+        {
+            warn!(target: "payload_builder", number = header.number, %refusal, "profile 1: the built block fails the includability check; not proposed");
+            // The offender is excluded from every later build and dropped
+            // from the pool, so the next build makes a block without it.
+            let hashes: Vec<B256> = block.body().transactions.iter().map(|tx| *tx.hash()).collect();
+            if let Some(offender) = crate::p1_includability::offender(&refusal, &hashes) {
+                crate::p1_includability::excluded::record(offender);
+                let _ = pool.remove_transactions(vec![offender]);
+            }
+            return Err(PayloadBuilderError::other(std::io::Error::other(format!(
+                "profile 1: the built block fails the includability check: {refusal}"
+            ))));
+        }
+    }
 
     let requests = chain_spec
         .is_prague_active_at_timestamp(attributes.timestamp)
@@ -6256,6 +6345,30 @@ mod includability_tests {
         accounts: &[(Address, u64, U256)],
         txs: Vec<Candidate>,
     ) -> RecoveredBlock<n42_tx_types::Block> {
+        let listed = Listed { txs: txs.into(), refused: Vec::new() };
+        build_from(spec, slot_number, mobile_registry_root, accounts, Box::new(listed))
+    }
+
+    /// [`build_on`] from any best-transactions iterator (a real pool's).
+    fn build_from(
+        spec: Arc<ChainSpec>,
+        slot_number: Option<u64>,
+        mobile_registry_root: Option<B256>,
+        accounts: &[(Address, u64, U256)],
+        best: BestTransactionsIter<NoopTransactionPool<Pooled>>,
+    ) -> RecoveredBlock<n42_tx_types::Block> {
+        build_from_with(spec.clone(), spec, slot_number, mobile_registry_root, accounts, best)
+    }
+
+    /// [`build_from`] with the consensus built over `consensus_spec`.
+    fn build_from_with(
+        spec: Arc<ChainSpec>,
+        consensus_spec: Arc<ChainSpec>,
+        slot_number: Option<u64>,
+        mobile_registry_root: Option<B256>,
+        accounts: &[(Address, u64, U256)],
+        best: BestTransactionsIter<NoopTransactionPool<Pooled>>,
+    ) -> RecoveredBlock<n42_tx_types::Block> {
         let client = MockEthProvider::default().with_chain_spec((*spec).clone());
         for (address, nonce, balance) in accounts {
             let mut account = ExtendedAccount::new(*nonce, *balance);
@@ -6290,23 +6403,37 @@ mod includability_tests {
             target_gas_limit: None,
             mobile_registry_root,
         };
+        let parent = SealedHeader::seal_slow(parent);
+        if reth_chainspec::qmdb::is_profile1(spec.genesis()) {
+            // Deferred from genesis: the header carries the parent's
+            // execution, filed as the node files its own.
+            crate::executed_fields::remember(
+                parent.hash(),
+                crate::executed_fields::ExecutedFields {
+                    state_root: B256::repeat_byte(0x5e),
+                    receipts_root: alloy_consensus::EMPTY_ROOT_HASH,
+                    logs_bloom: Default::default(),
+                    gas_used: 0,
+                    requests_hash: crate::executed_fields::NO_REQUESTS_HASH,
+                },
+            );
+        }
         let config = PayloadConfig {
-            parent_header: Arc::new(SealedHeader::seal_slow(parent)),
+            parent_header: Arc::new(parent),
             parent_block_info: None,
             attributes,
             payload_id: Default::default(),
         };
         let args = BuildArguments::new(Default::default(), None, None, config, Default::default(), None);
         let evm_config = crate::n42_evm::N42EvmConfig::new(spec.clone());
-        let listed = Listed { txs: txs.into(), refused: Vec::new() };
         let outcome = default_n42_payload(
             evm_config,
             client,
             NoopTransactionPool::<Pooled>::new(),
             EthereumBuilderConfig::new().with_gas_limit(gas_limit()),
             args,
-            move |_| Box::new(listed) as BestTransactionsIter<NoopTransactionPool<Pooled>>,
-            Arc::new(crate::hotstuff_consensus::HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(spec)))),
+            move |_| best,
+            Arc::new(crate::hotstuff_consensus::HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(consensus_spec))).expect("the genesis committee pool builds")),
             None,
             None,
             None,
@@ -6564,6 +6691,59 @@ mod includability_tests {
         assert_eq!(block.body().transactions.len(), 4, "reth's rule: both of sender 1's transfers execute");
     }
 
+    /// A transaction whose up-front cost (gas limit times fee cap plus value)
+    /// overflows 256 bits makes a block invalid on import
+    /// (`HandlerError::OverflowPaymentInTransaction`, `upfront_overflow.rs`),
+    /// so the builder skips it and builds the block from the rest: a cost of
+    /// exactly 2^256 - 1 from a balance of 2^256 - 1 still executes, as do
+    /// other senders' transfers, before and after it. Serial and parallel,
+    /// before the fork (execution refuses it) and under deferred execution
+    /// (the worst-case ledger refuses it first).
+    #[test]
+    fn the_builder_skips_a_transaction_whose_upfront_cost_overflows() {
+        let with_value = |sender: u64, value: U256| {
+            let inner = TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 21_000,
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(address(500 + sender)),
+                value,
+                input: Bytes::new(),
+                ..Default::default()
+            };
+            let signed = Signed::new_unchecked(inner, Signature::test_signature(), B256::random());
+            candidate(address(sender), 0, TransactionSigned::from(reth_ethereum_primitives::TransactionSigned::from(signed)))
+        };
+        let gas_cost = U256::from(21_000u64) * U256::from(10_000_000_000u64);
+        let overflowing = with_value(12, U256::MAX - gas_cost + U256::from(1));
+        let exact = with_value(14, U256::MAX - gas_cost);
+        for deferred in [false, true] {
+            // The deferred ledger refuses a worst case of 2^256 - 1 too
+            // (`frame_scan::cost_over`), so the exact one runs only before the fork.
+            let accounts = vec![(address(11), 0, RICH), (address(12), 0, U256::MAX), (address(13), 0, RICH), (address(14), 0, U256::MAX)];
+            let mut txs = vec![transfer(11, 0, 21_000), overflowing.clone(), transfer(13, 0, 21_000)];
+            if !deferred {
+                txs.push(exact.clone());
+            }
+            for parallel in [false, true] {
+                let block = build_with(parallel, false, deferred, &accounts, &txs);
+                let what = format!("deferred {deferred} parallel {parallel}");
+                assert!(!block.senders().contains(&address(12)), "{what}: the overflowing transaction is skipped");
+                assert!(
+                    !block.body().transactions.iter().any(|tx| tx.tx_hash() == overflowing.hash()),
+                    "{what}: not in the body"
+                );
+                let want: &[Address] = if deferred { &[address(11), address(13)] } else { &[address(11), address(13), address(14)] };
+                assert_eq!(block.senders(), want, "{what}: the other transactions are in");
+                if deferred {
+                    follower_verdict(&block, &accounts).expect("the follower accepts the block");
+                }
+            }
+        }
+    }
+
     // ---- protocol conformance (docs/PROTOCOL_CONFORMANCE_2026_11.md) ----
 
     fn osaka_chain() -> Arc<ChainSpec> {
@@ -6587,6 +6767,66 @@ mod includability_tests {
         CODE_FOR_TEST.with(|c| c.borrow_mut().clear());
         GAS_LIMIT_FOR_TEST.with(|limit| limit.set(GAS_LIMIT));
         block
+    }
+
+    /// Amsterdam (EIP-8037) on a 480M block: five 65,536-byte creates at
+    /// 200M gas from five senders (100,453,680 state gas each, 502M
+    /// together) and a plain transfer with a 1,000,000,000 gas limit.
+    ///
+    /// Without deferred execution the builder admits by reth's rule (the
+    /// block's gas used so far plus the gas limit within the block's), which
+    /// implies the stock import's two dimensions (evm2
+    /// `validate_transaction_gas_limit`: min(gas, 2^24) within the regular
+    /// gas left, the gas limit within the state gas left): three creates
+    /// (the fourth's 200M is over the 178,638,960 left in either). Under
+    /// deferred execution (Profile 1 always) the follower's includability
+    /// rule binds, the gas limits summed within the block's: two creates.
+    /// The transfer never fits. The parallel step changes neither.
+    #[test]
+    fn an_amsterdam_build_keeps_200m_creates_within_the_block() {
+        let create = |sender: u64, gas_limit: u64, to: TxKind, input: Bytes| {
+            let inner = TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to,
+                value: U256::ZERO,
+                input,
+                ..Default::default()
+            };
+            let signed = Signed::new_unchecked(inner, Signature::test_signature(), B256::random());
+            candidate(address(sender), 0, TransactionSigned::from(reth_ethereum_primitives::TransactionSigned::from(signed)))
+        };
+        let initcode = Bytes::from_static(&[0x62, 0x01, 0x00, 0x00, 0x5f, 0xf3]);
+        let accounts: Vec<_> = (1..=6).map(|s| (address(s), 0, RICH)).collect();
+        let mut txs: Vec<_> = (1..=5).map(|s| create(s, 200_000_000, TxKind::Create, initcode.clone())).collect();
+        txs.push(create(6, 1_000_000_000, TxKind::Call(address(77)), Bytes::new()));
+        for deferred in [false, true] {
+            let mut genesis = alloy_genesis::Genesis::default();
+            if deferred {
+                genesis
+                    .config
+                    .extra_fields
+                    .insert(reth_chainspec::qmdb::DEFERRED_EXECUTION_TIME_KEY.to_owned(), serde_json::json!(TIMESTAMP));
+            }
+            let spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).amsterdam_activated().build());
+            for parallel in [false, true] {
+                GAS_LIMIT_FOR_TEST.with(|limit| limit.set(480_000_000));
+                PARALLEL_BUILD_FOR_TEST.with(|on| on.set(Some(parallel)));
+                let block = build_on(spec.clone(), Some(1_000_000_001), None, &accounts, txs.clone());
+                PARALLEL_BUILD_FOR_TEST.with(|on| on.set(None));
+                GAS_LIMIT_FOR_TEST.with(|limit| limit.set(GAS_LIMIT));
+                let want: &[Address] = if deferred { &[address(1), address(2)] } else { &[address(1), address(2), address(3)] };
+                assert_eq!(block.senders(), want, "deferred {deferred} parallel {parallel}");
+                if deferred {
+                    follower_verdict(&block, &accounts).expect("the follower accepts the block");
+                } else {
+                    assert_eq!(block.header().gas_used, 3 * 100_453_680, "parallel {parallel}: gasUsed = the state gas");
+                }
+            }
+        }
     }
 
     /// `envelope` from `sender` at `nonce`, as the pool holds it.
@@ -6783,6 +7023,127 @@ mod includability_tests {
         assert_eq!(ours.result.receipts, stock.result.receipts, "receipts");
         assert_eq!(ours.result.gas_used, stock.result.gas_used, "gas used");
         assert_eq!(ours.state.state, stock.state.state, "state");
+    }
+
+    /// Profile 1, the cross-transaction half of stage 3 (coordinator ruling
+    /// n42-b2, item 3): a sponsored type-4 transaction whose authority also
+    /// sends is admitted by the pool, and the builder takes one of the two
+    /// per block and defers the other (`BuilderRules::screen` then
+    /// `mark_invalid`, which skips it for this build only). Over a real
+    /// reth pool, with the authority sending one transaction a block at the
+    /// sponsor's tip, the sponsored transaction is deferred once, then
+    /// included -- the pool's best order is tip, then arrival, so the
+    /// authority's later transactions queue behind it -- and the
+    /// authority's own next transaction follows in the block after. Nothing
+    /// is dropped from the pool on the way.
+    #[tokio::test]
+    async fn profile1_defers_a_sponsored_authorization_and_does_not_starve_it() {
+        use crate::p1_admission::tests::{key, test_pool_over, AdmitAll};
+        use alloy_signer::SignerSync as _;
+        use reth_transaction_pool::{
+            CanonicalStateUpdate, PoolUpdateKind, TransactionPool as _, TransactionPoolExt as _,
+        };
+
+        let (sponsor, authority) = (key(0x61), key(0x62));
+        use alloy_consensus::SignableTransaction as _;
+        use n42_tx_types::N42TxEnvelope;
+        let signed = |tx: N42TxEnvelope, from: &alloy_signer_local::PrivateKeySigner| {
+            let len = alloy_eips::eip2718::Encodable2718::encode_2718_len(&tx);
+            crate::N42PooledTransaction::new(Recovered::new_unchecked(tx, from.address()), len)
+        };
+        let envelope = |tx: alloy_consensus::TypedTransaction, from: &alloy_signer_local::PrivateKeySigner| {
+            let signature = from.sign_hash_sync(&tx.signature_hash()).expect("signs");
+            N42TxEnvelope::Eth(alloy_consensus::TxEnvelope::new_unhashed(tx, signature).into())
+        };
+        let transfer = |from: &alloy_signer_local::PrivateKeySigner, nonce: u64| {
+            let tx = TxEip1559 {
+                chain_id: 1,
+                nonce,
+                gas_limit: 21_000,
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(address(800)),
+                value: U256::from(1u64),
+                ..Default::default()
+            };
+            signed(envelope(tx.into(), from), from)
+        };
+        // The authorization names a nonce the authority will not have, so
+        // execution skips the tuple (no delegation, no nonce bump) while the
+        // includability check still counts its authority.
+        let auth = {
+            let auth = alloy_eips::eip7702::Authorization { chain_id: U256::from(1u64), address: address(900), nonce: 99 };
+            let signature = authority.sign_hash_sync(&auth.signature_hash()).expect("signs");
+            auth.into_signed(signature)
+        };
+        let sponsored = {
+            let tx = alloy_consensus::TxEip7702 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 200_000,
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: address(701),
+                authorization_list: vec![auth],
+                ..Default::default()
+            };
+            signed(envelope(tx.into(), &sponsor), &sponsor)
+        };
+
+        let mut genesis = alloy_genesis::Genesis::default();
+        genesis.config.extra_fields.insert(reth_chainspec::qmdb::N42_PROFILE_KEY.to_owned(), serde_json::json!(1));
+        let spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).prague_activated().build());
+        assert!(reth_chainspec::qmdb::is_profile1(spec.genesis()));
+        // The consensus object is only handed through the build; a
+        // profile-1 one would need the genesis committee pool.
+        let consensus_spec = chain(false);
+
+        let validator = AdmitAll::default();
+        let pool = test_pool_over(validator.clone(), true);
+        let first = transfer(&authority, 0);
+        pool.add_transaction(TransactionOrigin::External, first.clone()).await.expect("the authority's transfer");
+        pool.add_transaction(TransactionOrigin::External, sponsored.clone()).await.expect("sponsored: admitted");
+
+        let mut nonces: HashMap<Address, u64> = HashMap::new();
+        let mut blocks: Vec<Vec<B256>> = Vec::new();
+        let mut sent: Vec<B256> = Vec::new();
+        for height in 0..3u64 {
+            let accounts: Vec<(Address, u64, U256)> = [sponsor.address(), authority.address()]
+                .iter()
+                .map(|a| (*a, nonces.get(a).copied().unwrap_or(0), RICH))
+                .collect();
+            let best = pool.best_transactions();
+            let block = build_from_with(spec.clone(), consensus_spec.clone(), Some(1_000_000_001 + height), Some(B256::ZERO), &accounts, best);
+            let mined: Vec<B256> = block.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
+            for sender in block.senders() {
+                *nonces.entry(*sender).or_insert(0) += 1;
+            }
+            let changed = nonces
+                .iter()
+                .map(|(address, nonce)| reth_execution_types::ChangedAccount { address: *address, nonce: *nonce, balance: RICH })
+                .collect();
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: block.sealed_block(),
+                pending_block_base_fee: BASE_FEE,
+                pending_block_blob_fee: None,
+                changed_accounts: changed,
+                mined_transactions: mined.clone(),
+                update_kind: PoolUpdateKind::Commit,
+            });
+            validator.nonces.lock().expect("nonces").extend(nonces.iter().map(|(a, n)| (*a, *n)));
+            blocks.push(mined);
+            // The authority keeps sending: its next transaction arrives
+            // after every block.
+            let next = transfer(&authority, height + 1);
+            sent.push(*next.hash());
+            pool.add_transaction(TransactionOrigin::External, next).await.expect("the authority's next transfer");
+            assert!(pool.get(sponsored.hash()).is_some() || blocks.iter().flatten().any(|h| h == sponsored.hash()), "never dropped");
+        }
+        assert_eq!(blocks[0], vec![*first.hash()], "block 1: the authority's transfer; the sponsored one deferred");
+        assert_eq!(blocks[1], vec![*sponsored.hash()], "block 2: the sponsored one, the authority's next deferred");
+        assert_eq!(blocks[2], sent[..2], "block 3: the authority's deferred transfer and the one after it");
+        assert_eq!(nonces.get(&sponsor.address()), Some(&1));
+        assert_eq!(nonces.get(&authority.address()), Some(&3));
     }
 }
 

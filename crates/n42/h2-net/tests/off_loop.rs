@@ -47,11 +47,10 @@ async fn an_off_loop_member_publishes_and_receives_in_order() {
         loop {
             tokio::select! {
                 event = inline.next_event() => {
-                    if let Some(TransportEvent::Transactions { data, .. }) = event {
-                        if data.starts_with(b"probe") {
+                    if let Some(TransportEvent::Transactions { data, .. }) = event
+                        && data.starts_with(b"probe") {
                             return;
                         }
-                    }
                 }
                 _ = off.next_event() => {}
                 _ = tick.tick() => {
@@ -76,11 +75,10 @@ async fn an_off_loop_member_publishes_and_receives_in_order() {
         while got.len() < COUNT {
             tokio::select! {
                 event = inline.next_event() => {
-                    if let Some(TransportEvent::Transactions { data, .. }) = event {
-                        if data.starts_with(b"seq-") {
+                    if let Some(TransportEvent::Transactions { data, .. }) = event
+                        && data.starts_with(b"seq-") {
                             got.push(String::from_utf8(data).expect("utf8"));
                         }
-                    }
                 }
                 _ = off.next_event() => {}
             }
@@ -101,11 +99,10 @@ async fn an_off_loop_member_publishes_and_receives_in_order() {
         while got.len() < COUNT {
             tokio::select! {
                 event = off.next_event() => {
-                    if let Some(TransportEvent::Transactions { data, .. }) = event {
-                        if data.starts_with(b"back-") {
+                    if let Some(TransportEvent::Transactions { data, .. }) = event
+                        && data.starts_with(b"back-") {
                             got.push(String::from_utf8(data).expect("utf8"));
                         }
-                    }
                 }
                 _ = inline.next_event() => {}
             }

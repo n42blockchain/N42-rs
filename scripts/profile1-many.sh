@@ -35,6 +35,12 @@
 #   P1M_GENESIS_NOW=0   init uses P1M_GENESIS byte for byte (a shared mixed-round
 #                       genesis); default 1 stamps "timestamp" = now
 #
+# NOT RUNNABLE ON A PROFILE-1 GENESIS since the start-up environment allowlist
+# (2026-11-30, crates/n42/qmdb-reth/src/profile1.rs refuse_env): the layers need
+# N42_IMPORT_ONCE=1 to share one import among many keys, and profile 1 accepts only
+# N42_SYNC_ANCHOR=enforce, N42_SETTLEMENT_TAGS=split, N42_H2_IDENTIFY_PRIVATE=1 of the
+# N42_* family, so every layer refuses to start.
+#
 # Every other N42_* variable is unset (profile 1 refuses the overrides); the ports
 # stay off gov5's mixed-round ranges (307xx, 201xx, 21140+, 6210+).
 set -u
@@ -200,7 +206,7 @@ cmd_up() {
     local floor; floor=$(vote_floor_args "$d")
     # shellcheck disable=SC2086
     RUST_LOG=$P1M_RUST_LOG setsid taskset -c "$P1M_CPUS" "$VAL" --datadir "$d/consensus" \
-      --chain "$G" --index "$i" --bls-key "$(cat "$d/bls.key")" --node-key "$d/node.key" \
+      --chain "$G" --index "$i" --bls-key-file "$d/bls.key" --node-key "$d/node.key" \
       --el "http://127.0.0.1:$(auth_port "$e")" --el-rpc "http://127.0.0.1:$(http_port "$e")" --jwt "$P1M_DIR/jwt.hex" \
       --listen "/ip4/127.0.0.1/tcp/$(p2p_port "$i")" --worker-threads "$P1M_VAL_THREADS" --propose "${peers[@]}" $floor \
       > "$d/v.log" 2>&1 < /dev/null &

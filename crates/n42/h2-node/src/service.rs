@@ -60,12 +60,12 @@ use n42_h2_consensus::{ConsensusEngine, ConsensusEvent, EngineOutput};
 use n42_h2_execution::{DriverAction, ExecutionDriver, ExecutionLayer};
 use alloy_rpc_types_engine::PayloadAttributes;
 use n42_h2_net::{
-    compress_block_rlp, decode_block_rlp_raw, decode_tx_batch, decompress_block_gossip,
+    compress_block_rlp, decode_tx_batch, decompress_block_gossip,
     encode_block_rlp, encode_tx_batch, BlockChunk, H2V4Transport, HeaderProfile, PeerId, RangeRequest,
     TransportEvent, MAX_RANGE_BLOCKS,
 };
 use n42_h2_consensus::withdrawals_to_rewards;
-use n42_h2_primitives::consensus::{H2V4ChainIdentity, QuorumCertificate};
+use n42_h2_primitives::consensus::{H2V4ChainIdentity, QcDomain, QuorumCertificate};
 use n42_h2_wire::{H2Message, H2V4Envelope};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -146,6 +146,30 @@ fn report_engine_error(
 /// faster than the transport is polled would otherwise starve its own gossip,
 /// and a node that stops reading the network stops being a fleet member.
 const MAX_PROPOSALS_PER_STEP: usize = 4;
+
+/// The fatal reason of a restored commit QC that fails its load check:
+/// corrupt local consensus state, the node refuses to run (`h2_validator`
+/// exit code 4; rebuild under R5).
+pub const RESTORED_COMMIT_CORRUPT: &str = "restored_commit_corrupt";
+
+/// The fatal reason of a safety-halt location found unwritable at start
+/// (`h2_validator` exit code 5).
+pub const SAFETY_HALT_UNWRITABLE: &str = "safety_halt_unwritable";
+
+/// How often a halt whose evidence could not be written is retried.
+const HALT_PERSIST_RETRY: Duration = Duration::from_secs(5);
+
+/// How often an unpersisted halt repeats its ERROR line.
+const HALT_PERSIST_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// A safety halt whose evidence is not on disk yet.
+#[derive(Debug)]
+struct HaltUnpersisted {
+    evidence: crate::safety_halt::SafetyEvidence,
+    next_try: std::time::Instant,
+    logged: std::time::Instant,
+    failures: u64,
+}
 
 /// How far the view deadline is pushed out on each step taken before the mesh
 /// exists. Small enough that a mesh forming mid-step costs almost nothing,
@@ -357,9 +381,23 @@ pub struct H2Service<E> {
     /// The view this node last built a block for, so a leader does not rebuild
     /// on every event it handles while still in the same view.
     proposed_view: Option<u64>,
+    /// The view this node last broadcast its own proposal in. Unlike
+    /// `proposed_view`, which a view the engine refused to propose in or a
+    /// leader that cannot build also sets, only a proposal that went out.
+    broadcast_proposal_view: Option<u64>,
     /// The view whose own block the engine refused under AM38 item 6 and
     /// was rebuilt once (see `propose_if_leader`).
     item6_rebuilt_view: Option<u64>,
+    /// The last two views a refused proposal or build ahead was logged for
+    /// at info ([`Self::note_proposal_refused`]): once per view, not once
+    /// per step.
+    refusal_logged_views: [Option<u64>; 2],
+    /// How many refusal lines were logged at info.
+    refusal_logs: u64,
+    /// Runs on the engine right after a leader's build returns, before the
+    /// block is looked at: a test moves the QC there.
+    #[cfg(test)]
+    after_build_hook: Option<AfterBuildHook>,
     /// Whether the gossip mesh has ever had a peer. Until it does, the view
     /// clock is held off — see the module docs.
     meshed: bool,
@@ -372,6 +410,10 @@ pub struct H2Service<E> {
     /// Hands gossiped transactions to the pool, off this loop. See
     /// [`crate::tx_source::forward_transactions`].
     inbound_forward: Option<mpsc::Sender<Vec<Bytes>>>,
+    /// Hashes of gossiped transactions the pool refused, reported by the
+    /// forwarder; each takes one occurrence back out of
+    /// `gossiped_transactions`. See [`Self::take_refused_transactions`].
+    refused_inbound: Option<mpsc::Receiver<Vec<B256>>>,
     /// When each body arrived, for the import timing log.
     body_arrived: std::collections::HashMap<B256, std::time::Instant>,
     /// Bodies arriving over the plain TCP channel. See [`crate::body_channel`].
@@ -394,6 +436,12 @@ pub struct H2Service<E> {
     /// what is known committed before the first live commit. Read for range
     /// serving ([`Self::serve_ceiling`]) and the status height.
     restored_committed: Option<(B256, u64)>,
+    /// The restored `last_committed_qc` and the outcome of its full
+    /// commit-domain check at load ([`Self::check_restored_commit`]). One
+    /// that failed is neither a committed-head source nor recorded with
+    /// sync safety; the engine stops trusting it as already verified.
+    /// `Some(None)`: checked, nothing was restored (genesis).
+    restored_commit_check: Option<Option<(QuorumCertificate, Result<(), String>)>>,
     /// Whether to start a build before this node is leader. Off by default:
     /// it is a change to when the execution layer is asked for a payload, and
     /// the first measurement of it was a fourfold regression rather than the
@@ -485,6 +533,15 @@ pub struct H2Service<E> {
     /// that asked. Only the swarm can answer, and only this loop drives the
     /// swarm, so the *work* goes off the loop and the answer comes back.
     served_txns: (ServedTxnsTx, ServedTxnsRx),
+    /// AM42 receiver: Timeouts whose BLS check ran on the blocking pool,
+    /// back to the loop for the delivered set, the answer and the engine.
+    consensus_msg_verified: (
+        tokio::sync::mpsc::Sender<VerifiedConsensusMsg>,
+        tokio::sync::mpsc::Receiver<VerifiedConsensusMsg>,
+    ),
+    /// AM42 receiver: BLS checks in flight on the blocking pool, at most
+    /// [`crate::consensus_msgs::MAX_BLS_IN_FLIGHT`].
+    consensus_msg_bls: std::sync::Arc<tokio::sync::Semaphore>,
     /// Bodies a proposal named that this node has not seen, with when it
     /// first missed them: the request to peers goes out only after
     /// `body_grace`, because the leader's direct push is normally 30-40 ms
@@ -543,6 +600,10 @@ pub struct H2Service<E> {
     /// out of catch-up -- set on start with a stored view and when a pull
     /// that reached its peers' heads ends.
     announce_due: bool,
+    /// The pending announce is the one of a start with a stored view (AM46:
+    /// its arm is the restart arm, anchored on the slot), not the return
+    /// from a pull.
+    announce_after_restart: bool,
     /// When the layer's height was last read for a held block; one forced
     /// read every [`HELD_TOO_LONG`] at most.
     last_forced_layer_read: Option<std::time::Instant>,
@@ -693,6 +754,14 @@ pub struct H2Service<E> {
     /// Where the halt's evidence is kept (`<datadir>/safety-halt.json`);
     /// without one the halt lasts as long as the process.
     safety_halt_file: Option<std::path::PathBuf>,
+    /// How the halt's evidence is written ([`crate::safety_halt::persist`];
+    /// a test swaps in one that fails).
+    safety_halt_persist: fn(&std::path::Path, &crate::safety_halt::SafetyEvidence) -> std::io::Result<()>,
+    /// A halt whose evidence could not be persisted yet: the node stays
+    /// halted in memory and retries the write ([`Self::retry_halt_persist`]).
+    halt_unpersisted: Option<HaltUnpersisted>,
+    /// How often an unpersisted halt's write is retried.
+    halt_persist_retry: Duration,
     /// When the halt's `error!` line was last written.
     safety_halt_logged: Option<std::time::Instant>,
     /// AM35: the block journal a profile-1 commit vote waits on
@@ -706,6 +775,23 @@ pub struct H2Service<E> {
     /// Commits decided before this node held their block's header: checked
     /// against the committed chain once the header arrives (bounded).
     unchecked_commits: std::collections::HashMap<B256, QuorumCertificate>,
+    /// The committed-head marker (`<datadir>/committed-head.bin`), written
+    /// at every commit before the checkpoint (Profile 1).
+    committed_head_file: Option<std::path::PathBuf>,
+    /// Whether the committed head was seeded at start (first step).
+    committed_head_started: bool,
+    /// The last link the committed-head rule lacked that the execution
+    /// layer did not serve, and when it was asked (asked again after a
+    /// second).
+    committed_head_link_miss: Option<(B256, std::time::Instant)>,
+    /// The block the committed-head marker last named (written this run).
+    committed_head_marker_written: Option<B256>,
+    /// Since when every endorsement has waited on the committed-head rule
+    /// (C unavailable or a commit pending), and when that was last reported.
+    committed_head_wait: Option<(std::time::Instant, Option<std::time::Instant>)>,
+    /// The CP1 anchor this node was seeded from at start: verified and bound
+    /// to the snapshot; its QC and headers, a committed-head source.
+    start_anchor: Option<(QuorumCertificate, Vec<(B256, Header)>)>,
     /// The highest pulled block the anchored import released for execution:
     /// with the committed head, where the next pull starts.
     sync_head: Option<(u64, B256)>,
@@ -791,6 +877,27 @@ pub struct H2Service<E> {
     /// Whether the engine's voting halt has been reported (gauge, and the
     /// fatal fault for a vote-log halt).
     halt_reported: bool,
+    /// v1.4 V14-1: serving signed view reports, and collecting W0 on a
+    /// Profile-1 start without journal or floor.
+    view_reports: crate::view_reports::ViewReports,
+    /// `/rpc/view_cert/1` (the TC-gap rule): serving and asking.
+    view_certs: crate::view_certs::ViewCerts,
+    /// AM42 transport (`/rpc/consensus_msg/1`): rate limit, the seen-cache
+    /// shared with gossip, and which peers speak it.
+    consensus_msgs: crate::consensus_msgs::ConsensusMsgs,
+    /// Whether this node speaks the AM42 transport: on a profile-1 chain
+    /// only, as gov5 gates it (the transport's
+    /// [`n42_h2_net::H2V4Transport::speaks_consensus_msg`], which is on
+    /// exactly when it validates under profile 1). Off, the node sends
+    /// nothing on it, serves nothing of it, and a gossip Timeout is handed
+    /// to the engine as before AM42.
+    consensus_msg_on: bool,
+    /// The view of this node's last own Timeout published to every peer:
+    /// another one for the same view is an AM42 item-2 re-send.
+    last_own_timeout_view: Option<u64>,
+    /// The view of an AM42 item-1 entry announce whose Timeout has not gone
+    /// out yet.
+    announce_timeout_view: Option<u64>,
 }
 
 /// How long a leader whose builder declined waits before asking it again.
@@ -937,6 +1044,10 @@ impl ByteBucket {
 
 /// Anchor QCs a pull keeps for blocks it has not buffered yet.
 const MAX_PENDING_ANCHOR_QCS: usize = 256;
+
+/// The domain a sync anchor verifies in (sync standard §3.3): the commit
+/// domain over the zero changes hash, on every profile.
+const SYNC_ANCHOR_DOMAIN: QcDomain = QcDomain::Commit(B256::ZERO);
 
 /// Live commits remembered for the next pull: a commit heard between two
 /// pulls anchors the next one's tail.
@@ -1210,6 +1321,20 @@ const TX_FORWARD_QUEUE: usize = 4;
 /// How many gossiped transactions may wait in the loop for the next handoff.
 const INBOUND_TX_CAP: usize = 8000;
 
+// A transaction dropped from the inbound queue at the cap never reached the
+// pool, yet is not taken back out of `gossiped_transactions`: both are filled
+// in arrival order, one entry per hearing, so a dropped transaction has at
+// least `INBOUND_TX_CAP` later hearings behind it and its own entry was
+// evicted from the ring before it was dropped. Taking "one occurrence" out at
+// the drop could only remove a later hearing's entry. Revisit that if the
+// ring ever grows past the queue.
+const _: () = assert!(INBOUND_TX_CAP >= REMEMBERED_TIMESTAMPS * 16);
+
+/// Reports of refused gossiped transactions waiting for the loop, each one
+/// forwarded chunk's worth. The loop drains them every step; a full queue
+/// loses only the unmarking.
+const TX_REFUSED_QUEUE: usize = 64;
+
 const MAX_HELD_BODIES: usize = 4096;
 
 /// Blocks awaited for a body at most; the oldest go first.
@@ -1290,6 +1415,7 @@ impl HeaderQc {
 fn encode_own_body(
     execution: &alloy_rpc_types_engine::ExecutionData,
     header: &Header,
+    profile1: bool,
 ) -> Vec<u8> {
     let rewards = n42_h2_consensus::withdrawals_to_rewards(
         execution.payload.as_v2().map_or(&[][..], |v2| v2.withdrawals.as_slice()),
@@ -1297,8 +1423,11 @@ fn encode_own_body(
     // The access list travels with the block or the fleet cannot import it:
     // on an Amsterdam chain a payload without one is refused, and on any
     // chain a block without one is executed serially.
+    // Never on profile 1, whose wire list has four items (`body_zkproof`).
     let bal = match &execution.payload {
-        alloy_rpc_types_engine::ExecutionPayload::V4(v4) => Some(v4.block_access_list.clone()),
+        alloy_rpc_types_engine::ExecutionPayload::V4(v4) if !profile1 => {
+            Some(v4.block_access_list.clone())
+        }
         _ => None,
     };
     n42_h2_net::encode_block_rlp_raw(header, &execution.payload.as_v1().transactions, &rewards, bal.as_ref())
@@ -1342,7 +1471,8 @@ fn elided_compact_body_with(
     frame_layout: &[(B256, u32)],
     profile: HeaderProfile,
 ) -> Result<Vec<u8>, n42_h2_consensus::BlockBodyError> {
-    let skeleton = encode_own_body(execution, header);
+    // A compact body never exists on profile 1 (`Profile1Compact`).
+    let skeleton = encode_own_body(execution, header, n42_h2_consensus::profile1_body_rules());
     if frame_blocks && !frame_layout.is_empty() {
         n42_h2_consensus::encode_compact_frame_body(&skeleton, frame_layout, profile)
     } else if tx_hashes.len() != tx_count {
@@ -1546,6 +1676,35 @@ type ServedTxnsRx = tokio::sync::mpsc::Receiver<Served>;
 /// requests) instead of collecting 128 MiB range replies without bound.
 const SERVED_REPLY_CAPACITY: usize = 8;
 
+/// AM42 requests whose signature check is done and waiting for the loop.
+/// In flight at once: at most the per-peer budget of each connected peer;
+/// a worker waits for room.
+const CONSENSUS_MSG_VERIFIED_CAPACITY: usize = 64;
+
+/// An AM42 request after the loop's steps.
+enum PreparedConsensusMsg {
+    /// Answer now.
+    Answer(u8),
+    /// No signature to check (not a Timeout of a set member): refused.
+    Refused(Box<H2V4Envelope>),
+    /// Check on the blocking pool, holding a BLS slot.
+    Check(Box<H2V4Envelope>, Box<n42_h2_consensus::protocol::TimeoutSignatureCheck>, tokio::sync::OwnedSemaphorePermit),
+}
+
+/// One AM42 request back from its BLS check.
+struct VerifiedConsensusMsg {
+    peer: PeerId,
+    channel: n42_h2_net::ConsensusMsgChannel,
+    envelope: H2V4Envelope,
+    valid: bool,
+}
+
+impl std::fmt::Debug for VerifiedConsensusMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedConsensusMsg").field("peer", &self.peer).field("valid", &self.valid).finish_non_exhaustive()
+    }
+}
+
 /// One block's fill rounds; see `fill_rounds` on the service.
 #[derive(Debug, Default)]
 struct FillRounds {
@@ -1601,9 +1760,10 @@ fn fill_rounds_max() -> u32 {
 fn fill_from_body(
     body: &[u8],
     profile: HeaderProfile,
+    profile1: bool,
     request: &n42_h2_net::BlockTxnsRequest,
 ) -> n42_h2_net::BlockTxnsReply {
-    let decoded = n42_h2_consensus::decode_raw_block_body_ref(body, profile)
+    let decoded = n42_h2_consensus::decode_raw_block_body_ref_with(body, profile, profile1)
         .map_err(|err| err.to_string())?;
     named_txns(&decoded.transactions, request)
 }
@@ -1783,6 +1943,56 @@ fn instant_of_unix_ms(target_ms: u64) -> std::time::Instant {
 /// Persists the engine's state. Called before a commit reaches the execution
 /// layer; an `Err` aborts the commit rather than finalising something this node
 /// could not record.
+/// A test's hook on the engine after a leader's build (`after_build_hook`).
+/// Where a Timeout the gossip layer refuses as a duplicate goes directly
+/// over the vote protocol ([`ConsensusService::publish_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateTimeout {
+    /// Nowhere: a relay of a peer's timeout, which gossip carries already.
+    Drop,
+    /// Every connected peer: this node's own timeout, re-sent while its view
+    /// stays timed out.
+    AllPeers,
+    /// One member: this node's own Timeout addressed to it (the AM42 item-6
+    /// answer to that member's stale Timeout).
+    Validator(u32),
+}
+
+/// The duplicate fallback for a message [`ConsensusService::send_to_validator`]
+/// publishes: this node's own Timeout addressed to `target` goes to `target`;
+/// anything else (a relay, a vote) is left to gossip.
+const fn addressed_duplicate_timeout(
+    message: &n42_h2_primitives::consensus::ConsensusMessage,
+    my_index: u32,
+    target: u32,
+) -> DuplicateTimeout {
+    match message {
+        n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) if timeout.sender == my_index => {
+            DuplicateTimeout::Validator(target)
+        }
+        _ => DuplicateTimeout::Drop,
+    }
+}
+
+/// The peers a duplicate Timeout goes to: every connected peer, or the
+/// member's peer when this node knows it (from its vote hello) and every
+/// connected peer otherwise -- on Profile 1 no member announces itself, and
+/// an answer that reaches the asking member through any peer is the point.
+fn duplicate_timeout_peers(
+    fallback: DuplicateTimeout,
+    peer_of: impl Fn(u32) -> Option<PeerId>,
+    connected: Vec<PeerId>,
+) -> Vec<PeerId> {
+    match fallback {
+        DuplicateTimeout::Drop => Vec::new(),
+        DuplicateTimeout::AllPeers => connected,
+        DuplicateTimeout::Validator(index) => peer_of(index).map_or(connected, |peer| vec![peer]),
+    }
+}
+
+#[cfg(test)]
+type AfterBuildHook = Box<dyn FnMut(&mut ConsensusEngine) + Send>;
+
 type CheckpointWriter = dyn Fn(&ConsensusEngine) -> Result<(), String> + Send + Sync;
 
 /// The head's timestamp for a proposal: what this node remembers of the block,
@@ -1797,6 +2007,12 @@ type CheckpointWriter = dyn Fn(&ConsensusEngine) -> Result<(), String> + Send + 
 /// as long as it took another member to produce a block this node could see.
 /// N42-26 met the same failure from the other side and fixed it the same way
 /// (its devlog-144: a restart whose leader never resumed).
+/// Whether a pulled head at `number` is proven committed: below the lowest
+/// height no certificate has proven yet (`unproven_from`), or no such height.
+pub(crate) fn pulled_head_proven(unproven_from: Option<u64>, number: u64) -> bool {
+    unproven_from.is_none_or(|from| number < from)
+}
+
 /// `N42_BUILD_CHAIN=1`: the execution layer hands a block's header back the
 /// moment it seals it early, and the build after that block starts on it --
 /// the chain -- instead of waiting for the block to be encoded, to travel,
@@ -1807,9 +2023,49 @@ type CheckpointWriter = dyn Fn(&ConsensusEngine) -> Result<(), String> + Send + 
 /// Off by default, read once: with the flag off the request carries no hint,
 /// the execution layer sends no header, and every byte on the channel is what
 /// it was.
+/// Whether a block may be sealed for a view this node has not entered yet:
+/// the build ahead's early seal (`N42_BUILD_ON_SEAL`) and the build chain's
+/// sealer (`N42_BUILD_CHAIN`). It may not. A seal is this key's signature at
+/// its view, and a signature follows a journalled entry into that view and
+/// a durable record of the vote (E >= S); a view not yet entered has
+/// neither. The builds ahead still run; the block is sealed when it is
+/// taken, in its view, after `ConsensusEngine::reserve_proposal`.
+const SEAL_AHEAD: bool = false;
+
 fn build_chain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| n42_env::flag("N42_BUILD_CHAIN", false))
+}
+
+/// The "view timed out" line's reason. `proposed`: this node broadcast its
+/// own proposal in the view; `builds`: it is configured to propose at all;
+/// `may_propose`: the engine would sign a proposal in the view (no vote
+/// floor at or above it, no halt, no vote already cast). A proposal that
+/// went out explains the timeout by the votes; otherwise the leader's reason
+/// for sending none.
+const fn view_timeout_reason(
+    leader: bool,
+    proposed: bool,
+    deferred: Option<&'static str>,
+    builds: bool,
+    may_propose: bool,
+) -> &'static str {
+    if proposed {
+        return "proposed; the votes did not arrive";
+    }
+    if !leader {
+        return "not this node's view to lead";
+    }
+    if let Some(reason) = deferred {
+        return reason;
+    }
+    if !builds {
+        "led this view; this node does not propose (no payload builder)"
+    } else if !may_propose {
+        "led this view; the engine would not propose (vote floor, halt or a vote already cast)"
+    } else {
+        "led this view; no proposal was sent"
+    }
 }
 
 /// The "proposal sent" line's build start: how long after this leader's
@@ -2027,6 +2283,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .map(|decoded| decoded.execution_data())
                 .map_err(|err| err.to_string())
         }));
+        let max_connected_peers = transport.max_connected_peers();
+        let consensus_msg_on = transport.speaks_consensus_msg();
         let commit_view_hint = transport.commit_view_hint();
         Self {
             commit_view_hint,
@@ -2060,11 +2318,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             build_throttle: None,
             last_drain: (0, 0, 0, ""),
             proposed_view: None,
+            broadcast_proposal_view: None,
             item6_rebuilt_view: None,
+            refusal_logged_views: [None; 2],
+            refusal_logs: 0,
+            #[cfg(test)]
+            after_build_hook: None,
             meshed: false,
             checkpoint: None,
             proposal_deferred: false,
             inbound_forward: None,
+            refused_inbound: None,
             body_arrived: std::collections::HashMap::new(),
             body_rx: None,
             body_pushers: None,
@@ -2072,6 +2336,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             prepare_on: None,
             committed_height: None,
             restored_committed: None,
+            restored_commit_check: None,
             prepare_ahead: false,
             defer_reason: None,
             header_profile: HeaderProfile::Ethereum,
@@ -2092,10 +2357,20 @@ impl<E: ExecutionLayer> H2Service<E> {
             pending_txns_requests: Vec::new(),
             loop_spend: LoopSpend::default(),
             served_txns: tokio::sync::mpsc::channel(SERVED_REPLY_CAPACITY),
+            consensus_msg_verified: tokio::sync::mpsc::channel(CONSENSUS_MSG_VERIFIED_CAPACITY),
+            consensus_msg_bls: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::consensus_msgs::MAX_BLS_IN_FLIGHT,
+            )),
             body_wait: std::collections::HashMap::new(),
             body_grace: body_request_grace(),
             direct_push: false,
             build_on_seal: n42_env::flag("N42_BUILD_ON_SEAL", false),
+            view_reports: crate::view_reports::ViewReports::default(),
+            view_certs: crate::view_certs::ViewCerts::default(),
+            consensus_msgs: crate::consensus_msgs::ConsensusMsgs::with_peer_limit(max_connected_peers),
+            consensus_msg_on,
+            last_own_timeout_view: None,
+            announce_timeout_view: None,
             first_on_output_view: None,
             last_proposal_sent_at: None,
             build_start_counts: [0; 4],
@@ -2105,6 +2380,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             unproven_from: None,
             unproven_checked: false,
             announce_due: restored_view,
+            announce_after_restart: restored_view,
             last_forced_layer_read: None,
             silent_keys: SilentKeys::default(),
             silent_checked_view: None,
@@ -2155,11 +2431,20 @@ impl<E: ExecutionLayer> H2Service<E> {
             sync_safety: crate::sync_safety::SyncSafety::default(),
             safety_halt: None,
             safety_halt_file: None,
+            safety_halt_persist: crate::safety_halt::persist,
+            halt_unpersisted: None,
+            halt_persist_retry: HALT_PERSIST_RETRY,
             safety_halt_logged: None,
             block_journal: None,
             durability_pending: Vec::new(),
             durability_warned: false,
             unchecked_commits: std::collections::HashMap::new(),
+            committed_head_file: None,
+            committed_head_started: false,
+            committed_head_link_miss: None,
+            committed_head_marker_written: None,
+            committed_head_wait: None,
+            start_anchor: None,
             sync_head: None,
             range_buckets: std::collections::HashMap::new(),
             range_rate: (RANGE_RATE_BYTES, RANGE_BURST_BYTES),
@@ -2324,13 +2609,40 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// halted on a conflicting commit before: it starts halted, and stays so
     /// until the operator moves the file away and restarts it
     /// ([`crate::safety_halt`]).
+    ///
+    /// With no file there, the place must be able to keep one: a halt that
+    /// could not be persisted would be forgotten by a restart, so a node
+    /// that cannot write it refuses to run -- the first [`Self::step`]
+    /// returns [`ServiceError::Fatal`] before anything else
+    /// ([`crate::safety_halt::check_writable`]; `h2_validator` checks it
+    /// before it builds the service).
     #[must_use]
     pub fn with_safety_halt_file(mut self, path: std::path::PathBuf) -> Self {
         let found = crate::safety_halt::load(&path);
+        if found.is_none()
+            && let Err(err) = crate::safety_halt::check_writable(&path)
+        {
+            error!(target: "n42.h2.node", path = %path.display(), %err,
+                "the safety halt cannot be persisted here; this node refuses to run");
+            self.fatal.get_or_insert_with(|| (
+                SAFETY_HALT_UNWRITABLE,
+                format!("cannot persist a safety halt at {}: {err}", path.display()),
+            ));
+        }
         self.safety_halt_file = Some(path);
         if let Some(halt) = found {
             self.apply_safety_halt(halt);
         }
+        self
+    }
+
+    /// Test hook: how the halt's evidence is written.
+    #[cfg(test)]
+    pub(crate) fn with_safety_halt_persist_for_tests(
+        mut self,
+        persist: fn(&std::path::Path, &crate::safety_halt::SafetyEvidence) -> std::io::Result<()>,
+    ) -> Self {
+        self.safety_halt_persist = persist;
         self
     }
 
@@ -2365,12 +2677,65 @@ impl<E: ExecutionLayer> H2Service<E> {
         let evidence =
             crate::safety_halt::SafetyEvidence::new(halt, source, height, |hash| self.block_headers.get(hash).cloned());
         if let Some(path) = &self.safety_halt_file
-            && let Err(err) = crate::safety_halt::persist(path, &evidence)
+            && let Err(err) = (self.safety_halt_persist)(path, &evidence)
         {
-            // Halted all the same; only the restart would not know.
-            error!(target: "n42.h2.node", path = %path.display(), %err, "could not write the safety halt's evidence; the halt holds until this process ends");
+            // Halted in memory at once, and the process stays up halted: an
+            // exit would let a supervisor restart a node whose halt is not on
+            // disk, unhalted. The write is retried until it lands.
+            error!(target: "n42.h2.node", path = %path.display(), %err,
+                "could not persist the safety halt's evidence; halted in memory, never signing, retrying the write. Operator: do not restart this validator; fix the datadir's disk, copy the log and report (R10)");
+            let now = std::time::Instant::now();
+            self.halt_unpersisted = Some(HaltUnpersisted {
+                evidence: evidence.clone(),
+                next_try: now + self.halt_persist_retry,
+                logged: now,
+                failures: 1,
+            });
         }
         self.apply_safety_halt(crate::safety_halt::SafetyHalt::Proven(Box::new(evidence)));
+    }
+
+    /// Retries the write of a halt whose evidence is not on disk yet, when
+    /// due: the node stays halted either way; an ERROR once a minute until
+    /// the write lands.
+    pub(crate) fn retry_halt_persist(&mut self) {
+        let Some(pending) = self.halt_unpersisted.as_mut() else { return };
+        let now = std::time::Instant::now();
+        if now < pending.next_try {
+            return;
+        }
+        let Some(path) = self.safety_halt_file.as_ref() else {
+            self.halt_unpersisted = None;
+            return;
+        };
+        match (self.safety_halt_persist)(path, &pending.evidence) {
+            Ok(()) => {
+                info!(target: "n42.h2.node", path = %path.display(), failures = pending.failures,
+                    "the safety halt's evidence is persisted now; the node stays halted");
+                self.halt_unpersisted = None;
+            }
+            Err(err) => {
+                pending.failures += 1;
+                pending.next_try = now + self.halt_persist_retry;
+                if now.duration_since(pending.logged) >= HALT_PERSIST_LOG_EVERY {
+                    pending.logged = now;
+                    error!(target: "n42.h2.node", path = %path.display(), %err, failures = pending.failures,
+                        "the safety halt's evidence still cannot be persisted; halted in memory, never signing. Operator: do not restart this validator; copy the log and report (R10)");
+                }
+            }
+        }
+    }
+
+    /// Whether a halt's evidence is still waiting to be persisted.
+    pub const fn safety_halt_unpersisted(&self) -> bool {
+        self.halt_unpersisted.is_some()
+    }
+
+    /// Test hook: how often an unpersisted halt's write is retried.
+    #[cfg(test)]
+    pub(crate) const fn with_halt_persist_retry_for_tests(mut self, every: Duration) -> Self {
+        self.halt_persist_retry = every;
+        self
     }
 
     /// Stops everything a halted node must not do (see
@@ -2542,8 +2907,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 reason,
                 %detail,
                 vote_log_failures = failures,
-                "fatal local fault: this validator stops. Operator: fix the cause (the consensus \
-                 datadir's disk) and restart it; the vote log replays on restart (docs/OPERATOR_FAULTS.md)"
+                "fatal local fault: this validator stops. Operator: do not restart it; copy the log \
+                 and report (R10, docs/OPERATOR_FAULTS.md)"
             );
             return Err(ServiceError::Fatal { reason, detail });
         }
@@ -2564,6 +2929,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             warn!(target: "n42.h2.node", existing, wanted = rules.max_block_bytes, "the block size bound was already set; it stays");
         }
+        // AM46: a Profile-1 chain anchors its view timers on the slot grid
+        // (none when `blockIntervalMs` is 0: the timer is then armed at
+        // entry, which is the rule's `anchor = entry`).
+        self.engine.pacemaker_mut().set_slot_grid(if rules.is_profile1() { rules.slot_grid } else { None });
         self.header_rules = rules;
         self
     }
@@ -2603,7 +2972,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The body of a block sealed ahead is encoded ahead too, with the
         // very function `publish_body` uses for an own block.
         self.driver.set_own_body_encoder(|execution, header| {
-            Some(alloy_primitives::Bytes::from(encode_own_body(execution, header)))
+            // The process's rules: h2_validator refuses to start where they
+            // differ from the header rules (set after this).
+            Some(alloy_primitives::Bytes::from(encode_own_body(execution, header, n42_h2_consensus::profile1_body_rules())))
         });
         self
     }
@@ -2622,14 +2993,14 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// nil)`. A certificate that does not encode keeps the previous bytes.
     #[allow(clippy::needless_pass_by_ref_mut)] // hot-path method; the receiver is kept
     fn refresh_header_qc(&mut self) {
-        let qc = self.engine.last_committed_qc();
         let mut held = self.header_qc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if held.view == qc.view && qc.view != 0 {
-            return;
-        }
-        if qc.view == 0 {
+        // A restored QC that failed its check embeds nothing, as genesis.
+        let Some(qc) = self.engine.trusted_last_committed_qc() else {
             held.view = 0;
             held.current = Vec::new();
+            return;
+        };
+        if held.view == qc.view {
             return;
         }
         match wire_bridge::qc_to_wire(qc)
@@ -2798,6 +3169,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.vote_rules = rules;
         self.engine.set_vote_rules(rules);
         self.driver.set_vote_rules(rules);
+        // The committed-head vote rule: Profile 1 only. C is unavailable
+        // (every endorsement waits) until the first step seeds it.
+        if rules.profile1 {
+            self.engine.enable_committed_head_rule();
+        }
         // Gate 5 of the standard (section 6, AM22) needs batched vote
         // verification in every client before 100 validators: on profile 1
         // it is the default, `N42_VOTE_AGGREGATE_VERIFY=0` still turns it off.
@@ -2809,6 +3185,115 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.direct_votes = crate::direct_votes::DirectVotes::new(crate::direct_votes::VoteTransport::Gossip);
         }
         self
+    }
+
+    /// v1.4 V14-1 (Profile 1 only): `serve` answers view-report requests
+    /// from any peer at most once a second each, never under the E < S
+    /// silence; members (the configured fleet's peers, the set's
+    /// `p2p_peer_id`s, peers a verified vote hello maps to a validator, or
+    /// [`Self::add_view_report_member`]) are never evicted from the limiter; `collect` (a
+    /// start with no journal and no operator floor) asks the peers in rounds
+    /// until 2f + 1 counted replies of one round give N0, then sets the vote
+    /// floor `VAT(N0)`. Until then the engine abstains (Timeouts only).
+    pub fn with_view_reports(mut self, serve: bool, collect: bool) -> Self {
+        if serve {
+            // Members: the configured fleet's peers and any peer id the
+            // validator set names (`p2p_peer_id`); hellos add more later.
+            let named: Vec<PeerId> = self
+                .engine
+                .epoch_manager()
+                .current_validator_set()
+                .validator_infos()
+                .iter()
+                .filter_map(|info| info.p2p_peer_id.as_deref()?.parse().ok())
+                .collect();
+            self.view_reports.serve(self.transport.fleet_peer_ids().iter().copied().chain(named));
+        }
+        if collect {
+            self.view_reports.collect(&self.engine);
+        }
+        self
+    }
+
+    /// Tracks `peer` as a member for view-report serving (a static mesh
+    /// whose peer ids are known out of band); a member for `view_cert` too.
+    pub fn add_view_report_member(&mut self, peer: PeerId) -> bool {
+        self.view_certs.add_member(peer);
+        self.view_reports.add_member(peer)
+    }
+
+    /// `/rpc/view_cert/1` (`docs/spec/VIEW_CERT_V1.md` draft 5, Profile 1):
+    /// serves this node's highest entering certificate to any connected
+    /// peer (one reply per peer per second, at most `2(n - 1) + 8` in total
+    /// to peers not mapped to a member, also under the E < S silence) and, while stuck in a view after its own
+    /// Timeout, asks the connected members plus at most `n` unmapped
+    /// connected peers per step for one (R3). Members (peers mapped to a
+    /// validator) are the configured fleet's peers, the set's
+    /// `p2p_peer_id`s and peers a verified vote hello maps to a validator.
+    pub fn with_view_certs(mut self, enabled: bool) -> Self {
+        if enabled {
+            let named: Vec<PeerId> = self
+                .engine
+                .epoch_manager()
+                .current_validator_set()
+                .validator_infos()
+                .iter()
+                .filter_map(|info| info.p2p_peer_id.as_deref()?.parse().ok())
+                .collect();
+            let view = self.engine.current_view();
+            self.view_certs.enable(view, self.transport.fleet_peer_ids().iter().copied().chain(named));
+        }
+        self
+    }
+
+    /// The `view_cert` state (tests, diagnostics).
+    pub const fn view_certs(&self) -> &crate::view_certs::ViewCerts {
+        &self.view_certs
+    }
+
+    /// The validator count of the current view's set (R2's `G`, R3's `n`).
+    fn view_cert_set_size(&self) -> usize {
+        self.engine.epoch_manager().validator_set_for_view(self.engine.current_view()).len() as usize
+    }
+
+    /// Sends one `view_cert` request per peer, for the current view.
+    fn ask_view_certs(&mut self, peers: Vec<PeerId>) {
+        let view = self.engine.current_view();
+        for peer in peers {
+            debug!(target: "n42.h2.node", %peer, view, "view_cert: asking");
+            self.transport.request_view_cert(peer, view);
+        }
+    }
+
+    /// The scheduled `view_cert` ask (R3(b)), when due.
+    fn view_cert_round(&mut self) {
+        let peers = self.transport.connected_peer_ids();
+        let n = self.view_cert_set_size();
+        let ask = self.view_certs.due(std::time::Instant::now(), &peers, n);
+        self.ask_view_certs(ask);
+    }
+
+    /// R3(a): a peer came up (or became mapped to a member); asked once if
+    /// the start view's window is open.
+    fn view_cert_peer_up(&mut self, peer: PeerId) {
+        if self.transport.connected_peer_ids().contains(&peer)
+            && self.view_certs.on_peer_up(&peer, std::time::Instant::now())
+        {
+            self.ask_view_certs(vec![peer]);
+        }
+    }
+
+    /// The V14-1 state (tests, diagnostics).
+    pub const fn view_reports(&self) -> &crate::view_reports::ViewReports {
+        &self.view_reports
+    }
+
+    /// Starts a V14-1 round when one is due.
+    fn view_report_round(&mut self) {
+        let peers = self.transport.connected_peer_ids();
+        for (peer, nonce) in self.view_reports.due_round(std::time::Instant::now(), &peers) {
+            self.transport.request_view_report(peer, nonce);
+        }
     }
 
     /// The vote rules in force; see [`Self::with_vote_rules`].
@@ -2841,8 +3326,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         // transport unread, and this is the one piece of work here whose size
         // the fleet sets rather than the chain.
         let (forward_tx, forward_rx) = mpsc::channel(TX_FORWARD_QUEUE);
-        tokio::spawn(crate::tx_source::forward_transactions(rpc_url, forward_rx));
+        let (refused_tx, refused_rx) = mpsc::channel(TX_REFUSED_QUEUE);
+        tokio::spawn(crate::tx_source::forward_transactions(rpc_url, forward_rx, Some(refused_tx)));
         self.inbound_forward = Some(forward_tx);
+        self.refused_inbound = Some(refused_rx);
         self
     }
 
@@ -2867,8 +3354,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// [`crate::tx_source::forward_transactions_over_ingest`] for why.
     pub fn with_transaction_ingest(mut self, addr: String, connections: usize) -> Self {
         let (forward_tx, forward_rx) = mpsc::channel(TX_FORWARD_QUEUE * 4);
-        tokio::spawn(crate::tx_source::forward_transactions_over_ingest(addr, forward_rx, connections));
+        let (refused_tx, refused_rx) = mpsc::channel(TX_REFUSED_QUEUE);
+        tokio::spawn(crate::tx_source::forward_transactions_over_ingest(addr, forward_rx, connections, Some(refused_tx)));
         self.inbound_forward = Some(forward_tx);
+        self.refused_inbound = Some(refused_rx);
         self
     }
 
@@ -2900,8 +3389,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Profile 1: tells the transport the latest commit QC's view (AM36
     /// item 6). One relaxed atomic store; nothing without profile 1.
     fn raise_commit_view_hint(&self) {
-        if let Some(hint) = &self.commit_view_hint {
-            hint.raise(self.engine.last_committed_qc().view);
+        if let Some(hint) = &self.commit_view_hint
+            && let Some(qc) = self.engine.trusted_last_committed_qc()
+        {
+            hint.raise(qc.view);
         }
     }
 
@@ -2912,6 +3403,19 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// run can loop on this and ignore the result.
     pub async fn step(&mut self) -> Result<Vec<ServiceEvent>, ServiceError> {
         let mut events = Vec::new();
+        // A restored commit QC that fails its check (corrupt local consensus
+        // state) and a halt location found unwritable at start end the run
+        // before anything else: nothing is signed or written.
+        self.check_restored_commit();
+        if self.fatal.is_some() {
+            self.check_local_faults()?;
+        }
+        self.retry_halt_persist();
+        if !self.committed_head_started {
+            self.start_committed_head().await;
+        }
+        self.fill_committed_head_links().await;
+        self.report_committed_head_wait(std::time::Instant::now());
         self.hold_view_clock_until_meshed();
 
         // Drain, then propose, then drain again — before waiting, not after.
@@ -3000,8 +3504,22 @@ impl<E: ExecutionLayer> H2Service<E> {
         let commit_reports = self.commit_reports.as_mut();
         let pulled_reports = self.pulled_reports.as_mut();
         let pull_ticks = !self.in_import.is_empty() || self.catch_up.as_ref().is_some_and(|c| c.sched.is_some());
+        // Any view change cancels the pending asks, also one that reached
+        // the loop without a ViewChanged output.
+        self.view_certs.on_view(self.engine.current_view());
+        let view_cert_at = self.view_certs.next_due().map(tokio::time::Instant::from_std);
+        let view_report_due = self.view_reports.is_collecting();
+        let view_report_at = self
+            .view_reports
+            .next_round_at()
+            .map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
+        // An unpersisted halt's next write: retried at the top of the step.
+        let halt_retry_at = self.halt_unpersisted.as_ref().map(|pending| tokio::time::Instant::from_std(pending.next_try));
 
         tokio::select! {
+            () = tokio::time::sleep_until(halt_retry_at.unwrap_or_else(tokio::time::Instant::now)), if halt_retry_at.is_some() => {
+                self.retry_halt_persist();
+            }
             batch = async {
                 match pulled_reports {
                     Some(rx) => rx.recv().await,
@@ -3015,6 +3533,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.drain_pulled_imports(&mut events, Some(batch)).await;
                     self.loop_spend.note("pulled_report", at);
                 }
+            }
+            () = tokio::time::sleep_until(view_report_at), if view_report_due => {
+                self.view_report_round();
+            }
+            () = tokio::time::sleep_until(view_cert_at.unwrap_or_else(tokio::time::Instant::now)), if view_cert_at.is_some() => {
+                self.view_cert_round();
             }
             () = tokio::time::sleep(PULL_TICK), if pull_ticks => {
                 // A pipelined pull's deadlines and stall watchdog are looked
@@ -3116,6 +3640,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.respond_served(served);
                 }
             }
+            verified = self.consensus_msg_verified.1.recv() => {
+                if let Some(verified) = verified {
+                    self.finish_consensus_msg(verified);
+                }
+            }
             imported = async {
                 match own_imports {
                     Some(rx) => rx.recv().await,
@@ -3146,14 +3675,15 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // two shapes below it is decides what to fix.
                 let view = self.engine.current_view();
                 let leader = self.engine.is_current_leader();
-                warn!(
-                    target: "n42.h2.node",
-                    view,
+                let proposed = self.broadcast_proposal_view == Some(view);
+                let reason = view_timeout_reason(
                     leader,
-                    proposed = self.proposed_view == Some(view),
-                    reason = self.defer_reason.unwrap_or(if leader { "proposed; the votes did not arrive" } else { "not this node's view to lead" }),
-                    "view timed out"
+                    proposed,
+                    self.defer_reason,
+                    self.payload_attributes.is_some(),
+                    self.engine.may_propose_in(view),
                 );
+                warn!(target: "n42.h2.node", view, leader, proposed, reason, "view timed out");
                 // A leader's build prepared ahead was on the block that just
                 // went unanswered; the next proposal extends the last QC's
                 // block, so that build is not the one it wants.
@@ -3282,6 +3812,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// thinks. See [`crate::tx_source::forward_transactions`] for what that
     /// cost.
     fn forward_inbound_transactions(&mut self) {
+        self.take_refused_transactions();
         let Some(sink) = &self.inbound_forward else {
             self.inbound_transactions.clear();
             return;
@@ -3314,9 +3845,52 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// Takes the transactions the pool refused back out of
+    /// `gossiped_transactions`: one occurrence per refusal, the oldest.
+    ///
+    /// A hash is remembered when its transaction is heard, before the pool
+    /// has said anything, and a refused one must not stay remembered: the
+    /// pool may admit the same transaction later from a local submission,
+    /// and the source then reports it as this pool's own, to be gossiped.
+    /// ("Already known" and "nonce too low" are not refusals and never get
+    /// here; see [`crate::tx_source::refused_in_reply`].)
+    ///
+    /// One occurrence per refusal, not every one, for a transaction heard
+    /// twice whose hearings got different verdicts: refused the first time
+    /// (its sender not yet funded, a full pool) and admitted the second. The
+    /// second hearing's occurrence stays, so the admitted copy is still not
+    /// echoed; a transaction refused at both hearings loses both.
+    ///
+    /// Called every step and before every publish, so a refusal the
+    /// forwarder reported before the pool's echo reached this loop is applied
+    /// first. One pass over the ring per drain, whatever the refusal count.
+    fn take_refused_transactions(&mut self) {
+        let Some(rx) = self.refused_inbound.as_mut() else {
+            return;
+        };
+        let mut refused: alloy_primitives::map::B256HashMap<usize> = Default::default();
+        while let Ok(hashes) = rx.try_recv() {
+            for hash in hashes {
+                *refused.entry(hash).or_default() += 1;
+            }
+        }
+        if refused.is_empty() {
+            return;
+        }
+        self.gossiped_transactions.retain(|hash| match refused.get_mut(hash) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
+
     /// Gossips transactions this node's pool admitted, leaving out the ones
-    /// that came from the fleet in the first place.
+    /// that came from the fleet in the first place (and that the pool
+    /// admitted from there; see [`Self::take_refused_transactions`]).
     fn publish_transactions(&mut self, batch: Vec<Bytes>) {
+        self.take_refused_transactions();
         let fresh: Vec<Bytes> = batch
             .into_iter()
             .filter(|raw| !self.gossiped_transactions.contains(&keccak256(raw)))
@@ -3397,6 +3971,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::Envelope { envelope, .. } => {
                 if !self.arriving_direct {
                     self.gossiped_timeouts.note(&envelope.message);
+                    if self.gossip_timeout_delivered_by_rpc(&envelope) {
+                        return Ok(());
+                    }
                 }
                 self.accept_envelope(&envelope);
             }
@@ -3414,6 +3991,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     changes_hash: B256::ZERO,
                     message: *message,
                 };
+                if !self.arriving_direct && self.gossip_timeout_delivered_by_rpc(&envelope) {
+                    return Ok(());
+                }
                 self.accept_envelope(&envelope);
             }
             TransportEvent::Transactions { data, .. } => {
@@ -3467,7 +4047,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     return Ok(());
                 }
                 let decoded = decompress_block_gossip(&data).and_then(|rlp| {
-                    decode_block_rlp_raw(&rlp, self.header_profile).map(|block| (block, rlp))
+                    self.decode_body(&rlp).map(|block| (block, rlp))
                 });
                 match decoded {
                     Ok((block, rlp)) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(rlp.len())) => {
@@ -3724,7 +4304,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 Ok(chunk) => {
                     // The same path a gossiped body takes; the hash the peer
                     // sent it under is checked by the decode, not trusted.
-                    match n42_h2_net::decode_block_rlp_shared(&chunk.rlp, self.header_profile) {
+                    match self.decode_body_shared(&chunk.rlp) {
                         Ok(block) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(chunk.rlp.len())) => {
                             self.note_block_refused(hash, &reason);
                             debug!(target: "n42.h2.node", %peer, ?hash, %reason, "peer answered a block request with a block profile 1 refuses");
@@ -3772,7 +4352,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Arriving twice — pushed and then gossiped — costs one decode:
                 // everything below is idempotent, and `awaiting_bodies` has
                 // already been emptied by whichever copy came first.
-                match n42_h2_net::decode_block_rlp_shared(&chunk.rlp, self.header_profile) {
+                match self.decode_body_shared(&chunk.rlp) {
                     Ok(block) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(chunk.rlp.len())) => {
                         self.note_block_refused(block.block_hash, &reason);
                         debug!(target: "n42.h2.node", %peer, hash = ?block.block_hash, %reason, "a pushed body profile 1 refuses");
@@ -3863,8 +4443,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     let el = self.driver.execution_layer_arc();
                     let back = self.served_txns.0.clone();
                     let ceiling = self.serve_ceiling();
-                    let last = self.engine.last_committed_qc();
-                    let last = (last.view > 0).then(|| wire_bridge::qc_to_wire(last).ok()).flatten();
+                    // A restored QC that failed its check is never served.
+                    let last = self.engine.trusted_last_committed_qc().and_then(|last| wire_bridge::qc_to_wire(last).ok());
                     tokio::spawn(async move {
                         let (head, restored) = resolve_serve_ceiling(&*el, ceiling).await;
                         let source = ElCommitQcSource { el: &*el, head, last };
@@ -3926,12 +4506,15 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::PeerConnected(peer) => {
                 debug!(target: "n42.h2.node", %peer, "peer connected");
                 self.send_vote_hello(peer);
+                self.view_cert_peer_up(peer);
             }
             TransportEvent::PeerDisconnected(peer) => {
                 self.direct_votes.forget_peer(&peer);
                 // A height is only worth what the peer can still serve.
                 self.peer_heights.remove(&peer);
                 self.fill_bytes.forget(&peer);
+                self.view_certs.forget_peer(&peer);
+                self.consensus_msgs.forget_peer(&peer);
             }
             TransportEvent::VoteHello { peer, index, signature } => {
                 if !self.direct_votes.hello_worth_verifying(index, peer) {
@@ -3944,6 +4527,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if verified {
                     debug!(target: "n42.h2.node", %peer, index, "validator announced for direct votes");
                     self.direct_votes.learn(index, peer);
+                    // A verified hello proves the peer holds a validator's
+                    // key: a member for V14-1 serving and for view_cert.
+                    self.view_reports.add_member(peer);
+                    if self.view_certs.add_member(peer) {
+                        self.view_cert_peer_up(peer);
+                    }
                 } else {
                     debug!(target: "n42.h2.node", %peer, index, "vote hello did not verify; ignored");
                 }
@@ -3965,6 +4554,56 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::DialFailed { reason, .. } => {
                 warn!(target: "n42.h2.node", reason, "dial failed");
             }
+            TransportEvent::ViewReportRequest { peer, nonce, channel } => {
+                // No report: the channel drops and the peer sees a no-reply.
+                match self.view_reports.answer(&mut self.engine, &peer, nonce, std::time::Instant::now()) {
+                    Ok(body) => self.transport.respond_view_report(channel, body),
+                    Err(why) => debug!(target: "n42.h2.node", %peer, ?why, "view report request: no reply"),
+                }
+            }
+            TransportEvent::ViewReportFetched { peer, nonce, reply } => {
+                let _ = self.view_reports.on_reply(&mut self.engine, peer, nonce, reply);
+            }
+            TransportEvent::ViewCertRequest { peer, view, channel } => {
+                // Any connected peer (R2). A refusal drops the channel (the
+                // peer sees a no-reply); `answer` logs it, rate-limited.
+                if let Ok(reply) = self.view_certs.answer(&self.engine, &peer, view, std::time::Instant::now()) {
+                    self.transport.respond_view_cert(channel, reply);
+                }
+            }
+            TransportEvent::ConsensusMsgRequest { peer, channel, .. } if !self.consensus_msg_on => {
+                // Not profile 1: never served. The transport does not
+                // negotiate the protocol then, so this is a guard only; the
+                // dropped channel is a no-reply.
+                debug!(target: "n42.h2.node", %peer, "consensus_msg request off profile 1; not served");
+                drop(channel);
+            }
+            TransportEvent::ConsensusMsgRequest { peer, bytes, channel } => {
+                self.start_consensus_msg(peer, &bytes, channel);
+            }
+            TransportEvent::ConsensusMsgSent { .. } if !self.consensus_msg_on => {}
+            TransportEvent::ConsensusMsgSent { peer, result, unsupported } => {
+                if unsupported {
+                    debug!(target: "n42.h2.node", %peer, "peer does not speak consensus_msg; skipped until it reconnects");
+                } else if let Err(err) = &result {
+                    debug!(target: "n42.h2.node", %peer, err, "consensus_msg not delivered");
+                } else if let Ok(code) = result
+                    && code != n42_h2_net::consensus_msg::RESULT_TAKEN
+                {
+                    debug!(target: "n42.h2.node", %peer, code, "consensus_msg refused");
+                }
+                // A peer left unanswered is tried again after 4 x base_eff.
+                let retry_after = self.engine.pacemaker().timeout_duration(0) * 4;
+                self.consensus_msgs.on_sent(peer, result.ok(), unsupported, std::time::Instant::now(), retry_after);
+            }
+            TransportEvent::ViewCertFetched { peer, view, reply } => {
+                // The engine's outputs (ViewChanged, sync) are drained by the
+                // loop as for a gossip message.
+                if let Err(err) = self.view_certs.on_reply(&mut self.engine, peer, view, reply) {
+                    report_engine_error(&err, "view_cert reply", &mut self.fatal);
+                }
+                self.view_certs.on_view(self.engine.current_view());
+            }
             _ => {}
         }
         Ok(())
@@ -3979,7 +4618,139 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
-    /// Feeds a decoded consensus message to the engine.
+    /// The receiver's context for one request's `bytes`.
+    fn consensus_msg_context(&self, bytes: &[u8]) -> crate::consensus_msgs::ReceiveContext {
+        crate::consensus_msgs::ReceiveContext {
+            identity: self.identity,
+            validator_count: self.validator_count,
+            commit_view: self.commit_view_hint.as_ref().map(n42_h2_net::CommitViewHint::get),
+            // base_eff: the re-send interval (AM42 item 2), live.
+            window: crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0)),
+            current_view: self.engine.current_view(),
+            // Not-ready cause (i): a request is only handled inside `step`
+            // (every transport event is), after the engine was built and its
+            // stored state and block journal restored; before the first step
+            // the swarm is not polled (or, off the loop, its events wait in
+            // the queue for that step). From there the engine verifies and
+            // uses a Timeout, also while the view clock waits for a mesh peer
+            // and while catching up, so this node is ready whenever it can
+            // judge a request.
+            ready: true,
+            // Cause (ii): the set for the view exactly, never the current
+            // set's fallback (`validator_set_for_view`). With epochs off
+            // (Profile 1, `epoch_length == 0`) every view is known.
+            committee_known: crate::consensus_msgs::committee_known_for(bytes, |view| {
+                self.engine.epoch_manager().known_validator_set_for_view(view).is_some()
+            }),
+        }
+    }
+
+    /// The owned inputs of a Timeout envelope's signature check, `None` when
+    /// it cannot be checked (not a Timeout, or a sender outside the set).
+    fn consensus_msg_signature_check(&self, envelope: &H2V4Envelope) -> Option<n42_h2_consensus::protocol::TimeoutSignatureCheck> {
+        match wire_bridge::to_engine(envelope, self.validator_count) {
+            Ok(n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout)) => {
+                self.engine.timeout_signature_check(&timeout)
+            }
+            _ => None,
+        }
+    }
+
+    /// AM42 transport receiver, first half on the loop: rate limit by
+    /// transport peer, decode, AM36 (cheap). The BLS pairing runs on the
+    /// blocking pool, never on this loop; its result comes back through
+    /// `consensus_msg_verified` to [`Self::finish_consensus_msg`].
+    fn start_consensus_msg(&mut self, peer: PeerId, bytes: &[u8], channel: n42_h2_net::ConsensusMsgChannel) {
+        match self.prepare_consensus_msg(peer, bytes, std::time::Instant::now()) {
+            PreparedConsensusMsg::Answer(code) => {
+                debug!(target: "n42.h2.node", %peer, code, "consensus_msg request");
+                self.transport.respond_consensus_msg(channel, code);
+            }
+            PreparedConsensusMsg::Refused(envelope) => {
+                self.finish_consensus_msg(VerifiedConsensusMsg { peer, channel, envelope: *envelope, valid: false });
+            }
+            PreparedConsensusMsg::Check(envelope, check, permit) => {
+                let back = self.consensus_msg_verified.0.clone();
+                tokio::task::spawn_blocking(move || {
+                    let valid = check.verify();
+                    // A closed channel (shutdown) just ends it.
+                    let _ = back.blocking_send(VerifiedConsensusMsg { peer, channel, envelope: *envelope, valid });
+                    // The slot is held until the result is handed back: a
+                    // worker waiting for room in the channel still counts,
+                    // so blocking-pool threads tied up by this path stay
+                    // within MAX_BLS_IN_FLIGHT.
+                    drop(permit);
+                });
+            }
+        }
+    }
+
+    /// Everything of [`Self::start_consensus_msg`] before the spawn: the
+    /// ruled steps on the loop, the signature-check inputs, and a BLS slot
+    /// (none free: answered `2`, the budget entry kept, nothing spawned).
+    fn prepare_consensus_msg(&mut self, peer: PeerId, bytes: &[u8], now: std::time::Instant) -> PreparedConsensusMsg {
+        let ctx = self.consensus_msg_context(bytes);
+        let envelope = match self.consensus_msgs.admit_and_decode(peer, bytes, now, ctx) {
+            crate::consensus_msgs::Admitted::Answer(code) => return PreparedConsensusMsg::Answer(code),
+            crate::consensus_msgs::Admitted::Verify(envelope) => envelope,
+        };
+        let Some(check) = self.consensus_msg_signature_check(&envelope) else {
+            return PreparedConsensusMsg::Refused(envelope);
+        };
+        match self.consensus_msg_bls.clone().try_acquire_owned() {
+            Ok(permit) => PreparedConsensusMsg::Check(envelope, Box::new(check), permit),
+            Err(_) => {
+                debug!(target: "n42.h2.node", %peer, "consensus_msg: every BLS check slot busy; answered 2");
+                PreparedConsensusMsg::Answer(self.consensus_msgs.busy())
+            }
+        }
+    }
+
+    /// AM42 transport receiver, second half on the loop: the delivered set,
+    /// the answer, then the engine.
+    fn finish_consensus_msg(&mut self, verified: VerifiedConsensusMsg) {
+        let VerifiedConsensusMsg { peer, channel, envelope, valid } = verified;
+        let judged =
+            self.consensus_msgs.finish(envelope, valid, self.identity.genesis_hash, std::time::Instant::now());
+        debug!(target: "n42.h2.node", %peer, code = judged.code, "consensus_msg request");
+        self.transport.respond_consensus_msg(channel, judged.code);
+        if let Some(envelope) = judged.envelope {
+            // Not gossiped: not noted as a gossiped timeout, and never
+            // republished on gossip by this path.
+            self.accept_envelope(&envelope);
+        }
+    }
+
+    /// The whole receiver with the signature checked inline (tests).
+    #[cfg(test)]
+    pub(crate) fn receive_consensus_msg(
+        &mut self,
+        peer: PeerId,
+        bytes: &[u8],
+        now: std::time::Instant,
+    ) -> crate::consensus_msgs::Judged {
+        let ctx = self.consensus_msg_context(bytes);
+        match self.consensus_msgs.admit_and_decode(peer, bytes, now, ctx) {
+            crate::consensus_msgs::Admitted::Answer(code) => crate::consensus_msgs::Judged { code, envelope: None },
+            crate::consensus_msgs::Admitted::Verify(envelope) => {
+                let valid = self.consensus_msg_signature_check(&envelope).is_some_and(|check| check.verify());
+                self.consensus_msgs.finish(*envelope, valid, self.identity.genesis_hash, now)
+            }
+        }
+    }
+
+    /// The gossip side of the delivered-to-engine set, after the transport
+    /// gave the copy its verdict (and forwarded it on Accept): a Timeout the
+    /// rpc path already handed to the engine is not handed again (true).
+    fn gossip_timeout_delivered_by_rpc(&mut self, envelope: &H2V4Envelope) -> bool {
+        if !self.consensus_msg_on || !matches!(envelope.message, H2Message::Timeout(_)) {
+            return false;
+        }
+        self.consensus_msgs
+            .set_delivered_ttl(crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0)));
+        self.consensus_msgs.gossip_timeout(self.identity.genesis_hash, envelope, std::time::Instant::now())
+    }
+
     fn accept_envelope(&mut self, envelope: &H2V4Envelope) {
         // gov5's SyncInfo TC, before the message itself as gov5 orders it;
         // translated only when the view it leads to is ahead of this node
@@ -4003,10 +4774,29 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if trace_messages() {
                     info!(target: "n42.h2.trace", kind = message_kind(&message), view = message.view(), "recv");
                 }
+                // Where a vote stands between the transport and the engine
+                // (target `n42.h2.node.vote`, debug): handed on, or dropped
+                // here as the second copy. The engine's own drops are on
+                // `n42::cl::voting`.
+                let vote = match &message {
+                    n42_h2_primitives::consensus::ConsensusMessage::Vote(v) => Some(("vote", v.view, v.voter, v.block_hash)),
+                    n42_h2_primitives::consensus::ConsensusMessage::CommitVote(v) => Some(("commit_vote", v.view, v.voter, v.block_hash)),
+                    _ => None,
+                };
                 // A vote that came by both paths reaches the engine once
                 // (only while direct votes are in use; see `direct_votes`).
                 if !self.direct_votes.admit(&message) {
+                    if let Some((kind, view, voter, block_hash)) = vote {
+                        debug!(target: "n42.h2.node.vote", kind, view, voter, %block_hash,
+                            direct = self.arriving_direct,
+                            "vote dropped: duplicate of a copy already delivered by the other path");
+                    }
                     return;
+                }
+                if let Some((kind, view, voter, block_hash)) = vote {
+                    debug!(target: "n42.h2.node.vote", kind, view, voter, %block_hash,
+                        direct = self.arriving_direct, current = self.engine.current_view(),
+                        "vote handed to the engine");
                 }
                 // `N42_VOTE_AGGREGATE_VERIFY`: a vote waits for its batch,
                 // verified at the end of this drain (`flush_votes`). With the
@@ -4074,6 +4864,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         while let Ok(served) = self.served_txns.1.try_recv() {
             self.respond_served(served);
+        }
+        while let Ok(verified) = self.consensus_msg_verified.1.try_recv() {
+            self.finish_consensus_msg(verified);
         }
         // The same for named transactions; the walk through the body runs
         // off the loop within the peer's share, as for a stored body.
@@ -4206,6 +4999,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             // forkchoice: nothing of the conflicting commit is written.
             return Ok(());
         }
+        // The committed-head marker: after the conflict checks, before the
+        // checkpoint and the forkchoice. A failed write stops every
+        // endorsement and finalises nothing (fail closed).
+        if let EngineOutput::BlockCommitted { block_hash, commit_qc, .. } = &output
+            && !self.commit_committed_head(*block_hash, commit_qc)
+        {
+            return Ok(());
+        }
         // AM35: a commit vote waits for this block's durable write.
         if let EngineOutput::DurabilityWanted(block_hash) = output {
             self.make_durable(block_hash).await;
@@ -4287,7 +5088,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             if let Some(header) = self.block_headers.get(block_hash) {
                 self.engine.remember_parent(*block_hash, header.parent_hash);
             }
-            if let Err(err) = self.engine.process_event(ConsensusEvent::BlockImported(*block_hash)) {
+            // Through the driver: on profile 1 the Round-1 vote needs the
+            // execution layer's includability verdict, whatever road
+            // imported the block (`vote_gate_executed`).
+            let event = self.driver.imported_event(*block_hash).await;
+            if let Err(err) = self.engine.process_event(event) {
                 debug!(target: "n42.h2.node", ?block_hash, "engine refused an import it had already been told of");
                 report_engine_error(&err, "repeated import", &mut self.fatal);
             }
@@ -4327,6 +5132,25 @@ impl<E: ExecutionLayer> H2Service<E> {
             // out. Treating these differently would mean inventing a channel
             // gov5 does not have.
             EngineOutput::BroadcastMessage(message) => {
+                if let n42_h2_primitives::consensus::ConsensusMessage::Proposal(proposal) = &message
+                    && proposal.proposer == self.engine.my_index()
+                {
+                    self.broadcast_proposal_view = Some(proposal.view);
+                }
+                // R3: an own Timeout of the current view starts the view_cert
+                // schedule over, bounded by the timer it armed.
+                if let n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) = &message
+                    && self.view_certs.is_enabled()
+                    && timeout.sender == self.engine.my_index()
+                    && timeout.view == self.engine.current_view()
+                {
+                    let now = std::time::Instant::now();
+                    let deadline = now + self.engine.pacemaker().remaining();
+                    let peers = self.transport.connected_peer_ids();
+                    let n = self.view_cert_set_size();
+                    let ask = self.view_certs.on_own_timeout(timeout.view, now, deadline, &peers, n);
+                    self.ask_view_certs(ask);
+                }
                 #[cfg(feature = "test-hooks")]
                 let injected = self.test_equivocation.is_some().then(|| message.clone());
                 self.publish(message, events);
@@ -4378,6 +5202,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 });
             }
             EngineOutput::ViewChanged { new_view } => {
+                self.view_certs.on_view(new_view);
                 events.push(ServiceEvent::ViewChanged { new_view });
             }
             EngineOutput::SyncRequired {
@@ -4418,7 +5243,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         let view = self.engine.current_view();
         if self.transport.mesh_size() > 0 {
             self.meshed = true;
-            self.engine.pacemaker_mut().reset_for_view(view, 0);
+            // The first timer after a (re)start: AM46's restart arm as
+            // AM46a amends it, `max(now + base_eff, anchor + m(0))`.
+            self.engine.arm_restart_timer();
             debug!(target: "n42.h2.node", view, "mesh formed; view clock started");
             return;
         }
@@ -4502,10 +5329,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.engine.is_leader_for_view(next) {
             return;
         }
+        // Not for a view the engine would not propose in (the AM43 vote
+        // floor, a halt): even an unsealed build ahead is a forkchoice with
+        // attributes for a block that must not exist.
+        if !self.engine.may_propose_in(next) {
+            self.note_proposal_refused(next, "no build ahead");
+            return;
+        }
         // The chain runs only where consensus says the height after the one
         // being built is ours as well -- the tenure. The execution layer is
         // never told to guess: no hint, no chain.
-        let chain = (on_seal
+        let chain = (SEAL_AHEAD
+            && on_seal
             && self.build_on_seal
             && build_chain()
             && self.engine.is_leader_for_view(next.saturating_add(1))
@@ -4561,7 +5396,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let on_seal = on_seal && self.build_on_seal;
         info!(target: "n42.h2.node", ?parent, next, on_seal, chain = chain.is_some(), "build ahead requested");
         let started = if on_seal {
-            self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, Some(next)).await
+            self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, SEAL_AHEAD.then_some(next)).await
         } else {
             self.driver.prepare_build_on(parent, attrs).await
         };
@@ -4800,6 +5635,21 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// A view this leader's engine will not propose in (the AM43 vote floor,
+    /// a halt, a vote already cast): logged at info once per view, at debug
+    /// on every later ask in it. `what` names the asker.
+    fn note_proposal_refused(&mut self, view: u64, what: &'static str) {
+        let floor = self.engine.vote_floor().floor();
+        if self.refusal_logged_views.contains(&Some(view)) {
+            debug!(target: "n42.h2.node", view, ?floor, what, "the engine will not propose in this view; building nothing");
+            return;
+        }
+        self.refusal_logged_views = [Some(view), self.refusal_logged_views[0]];
+        self.refusal_logs = self.refusal_logs.saturating_add(1);
+        info!(target: "n42.h2.node", view, ?floor, halted = ?self.engine.voting_halted(), what,
+            "the engine will not propose in this view (vote floor, halt or a vote already cast); building nothing");
+    }
+
     /// AM42 item 4: a leader that reached its view but cannot build there
     /// broadcasts Timeout(v) at once instead of skipping the view silently
     /// until its timer. Not for a parent still importing here, which lands
@@ -4834,8 +5684,19 @@ impl<E: ExecutionLayer> H2Service<E> {
         // the view, persisted in the vote log, is the watermark. A leader that
         // already voted in this view (it proposed before a restart) builds
         // nothing: a second sealed block for the view would never be proposed.
-        if self.engine.last_voted_view() >= view {
+        if self.engine.last_voted_view() >= view && !self.engine.proposal_reserved(view) {
             debug!(target: "n42.h2.node", view, "already voted in this view; no second proposal");
+            self.proposed_view = Some(view);
+            self.proposal_deferred = false;
+            self.defer_reason = None;
+            return Ok(());
+        }
+        // A block of this node's for `view` is sealed with its key: nothing
+        // is built, sealed, published or imported for a view the engine
+        // would not propose in (the AM43 vote floor, a halt, a vote already
+        // cast). The same predicate the engine applies when it signs.
+        if !self.engine.may_propose_in(view) && !self.engine.proposal_reserved(view) {
+            self.note_proposal_refused(view, "no proposal");
             self.proposed_view = Some(view);
             self.proposal_deferred = false;
             self.defer_reason = None;
@@ -4999,6 +5860,35 @@ impl<E: ExecutionLayer> H2Service<E> {
                 "leader loop between commit and preamble"
             );
         }
+        // The self-vote is recorded before the block is sealed: the seal is
+        // this key's signature at `view`, and no signature leaves a record
+        // behind (E >= S covers seals). Refused or failed: nothing is built.
+        match self.engine.reserve_proposal() {
+            Ok(true) => {}
+            Ok(false) => {
+                // The committed-head rule waits (a link or a commit not
+                // here yet): not this view's last word, the next step asks
+                // again. Nothing was recorded or sealed.
+                if self.engine.committed_head() != n42_h2_consensus::CommittedHead::Unavailable
+                    && matches!(
+                        self.engine.committed_head_child_verdict(self.engine.locked_qc().block_hash),
+                        n42_h2_consensus::ChVerdict::Wait(_)
+                    )
+                {
+                    self.proposed_view = None;
+                    return Ok(());
+                }
+                self.note_proposal_refused(view, "no reservation");
+                return Ok(());
+            }
+            Err(err) => {
+                report_engine_error(&err, "own block reservation", &mut self.fatal);
+                // Not marked proposed: the next step asks again, as a failed
+                // self-vote write is retried.
+                self.proposed_view = None;
+                return Ok(());
+            }
+        }
         // The first build of a tenure: the parent is the previous leader's
         // last block, which this node executed as a follower but whose import
         // into the engine's tree may still be behind. Asked for on that
@@ -5013,7 +5903,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let first_on_output = match first_header {
             Some(header) => {
                 self.first_on_output_view = Some(view);
-                let chain = (build_chain()
+                let chain = (SEAL_AHEAD
+                    && build_chain()
                     && self.engine.is_leader_for_view(view.saturating_add(1))
                     && self.install_chain_sealer())
                 .then_some(n42_h2_execution::ChainAhead { view });
@@ -5045,6 +5936,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
             }
         }
+        #[cfg(test)]
+        if built.is_ok()
+            && let Some(hook) = self.after_build_hook.as_mut()
+        {
+            hook(&mut self.engine);
+        }
         match built {
             Ok(built) => {
                 // The QC may have moved while the block was being built -- a
@@ -5061,6 +5958,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                         view, built_on = ?head, certified = ?certified_now,
                         "the QC moved during the build; the block would not extend it, building again"
                     );
+                    // Memory only: the block was sealed but nothing of it was
+                    // published, imported or named in a forkchoice, so the
+                    // block built again is the view's only seal on the wire.
                     self.driver.discard_prepared();
                     self.proposed_view = None;
                     self.proposal_deferred = true;
@@ -5068,11 +5968,6 @@ impl<E: ExecutionLayer> H2Service<E> {
                     return Ok(());
                 }
                 debug!(target: "n42.h2.node", view, block = ?built.hash, txs = built.tx_count, "built a block to propose");
-                self.remember_imported(built.hash);
-                // The proposal names the hash; the body has to get there by
-                // itself, and before the proposal if the followers are to vote
-                // in the first round. Publishing it first is the best order
-                // gossip can offer.
                 // The header the seal already built, not a second decode of
                 // the block to find it again. That decode was a clone and a
                 // full RLP walk of the whole payload: 648 ms between finishing
@@ -5090,6 +5985,59 @@ impl<E: ExecutionLayer> H2Service<E> {
                         Err(err) => debug!(target: "n42.h2.node", %err, "built payload has no header to remember"),
                     }
                 }
+                // The engine checks the block's parent against the justify it
+                // signs (the extends rule on the leader's own block); the
+                // build's parent is `head`, the block the build was asked on.
+                let parent = built.header.as_ref().map_or(head, |header| header.parent_hash);
+                self.engine.remember_parent(built.hash, parent);
+                // The engine takes the block before anything of it leaves the
+                // node. The sealed header is this key's signature at `view`:
+                // a block the engine refuses, or one AM38 item 6 rebuilds,
+                // must not be on the wire beside the block that replaces it
+                // (two seals by one key in one view). The engine's proposal
+                // waits in its output channel until `send_own_proposal`
+                // below, so the body still goes out first.
+                let publish_at = std::time::Instant::now();
+                let ready = self.engine.process_event(ConsensusEvent::BlockReady(built.hash, None));
+                let taken = self.engine.own_block_taken(view, built.hash);
+                if let Err(err) = ready {
+                    warn!(target: "n42.h2.node", %err, view, taken, "engine refused our own block");
+                    report_engine_error(&err, "own block", &mut self.fatal);
+                    // AM38 item 6: the lock rose after the block was chosen
+                    // (a late Timeout's high QC, item 1, moves it without a
+                    // view change) and the block's header view is no longer
+                    // above the justify the proposal would send. Liveness
+                    // only: a fresh block for this view, once per view, while
+                    // a fresh header view can still lie above the lock. Safe
+                    // because the refused block never left the node.
+                    if !taken
+                        && matches!(err, n42_h2_consensus::ConsensusError::HeaderViewOutOfRange { .. })
+                        && self.engine.current_view() == view
+                        && self.engine.locked_qc().view < view
+                        && self.item6_rebuilt_view != Some(view)
+                    {
+                        info!(target: "n42.h2.node", view, block = ?built.hash, "own block's header view is outside the justify range; building a fresh block (AM38 item 6)");
+                        self.item6_rebuilt_view = Some(view);
+                        self.driver.discard_prepared();
+                        self.proposed_view = None;
+                        self.proposal_deferred = true;
+                        self.defer_reason = Some("the header view fell out of the justify range");
+                        return Ok(());
+                    }
+                }
+                if !taken {
+                    // Not proposed: not published, not imported, not built
+                    // on. The view stays marked, so nothing is sealed in it
+                    // again.
+                    info!(target: "n42.h2.node", view, block = ?built.hash, "the engine did not take our own block; nothing of it leaves the node");
+                    return Ok(());
+                }
+                let ready_us = publish_at.elapsed().as_micros() as u64;
+                self.remember_imported(built.hash);
+                // The proposal names the hash; the body has to get there by
+                // itself, and before the proposal if the followers are to vote
+                // in the first round. Publishing it first is the best order
+                // gossip can offer.
                 let describe_at = std::time::Instant::now();
                 if built.elided {
                     // Taken without its transactions (`N42_TAKE_COMPACT`):
@@ -5106,33 +6054,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     );
                 }
                 let describe_us = describe_at.elapsed().as_micros() as u64;
-                let publish_at = std::time::Instant::now();
-                if let Err(err) = self
-                    .engine
-                    .process_event(ConsensusEvent::BlockReady(built.hash, None))
-                {
-                    warn!(target: "n42.h2.node", %err, view, "engine refused our own block");
-                    report_engine_error(&err, "own block", &mut self.fatal);
-                    // AM38 item 6: the lock rose after the block was chosen
-                    // (a late Timeout's high QC, item 1, moves it without a
-                    // view change) and the block's header view is no longer
-                    // above the justify the proposal would send. Liveness
-                    // only: a fresh block for this view, once per view, while
-                    // a fresh header view can still lie above the lock.
-                    if matches!(err, n42_h2_consensus::ConsensusError::HeaderViewOutOfRange { .. })
-                        && self.engine.current_view() == view
-                        && self.engine.locked_qc().view < view
-                        && self.item6_rebuilt_view != Some(view)
-                    {
-                        info!(target: "n42.h2.node", view, block = ?built.hash, "own block's header view is outside the justify range; building a fresh block (AM38 item 6)");
-                        self.item6_rebuilt_view = Some(view);
-                        self.driver.discard_prepared();
-                        self.proposed_view = None;
-                        self.proposal_deferred = true;
-                        self.defer_reason = Some("the header view fell out of the justify range");
-                        return Ok(());
-                    }
-                }
+                let send_at = std::time::Instant::now();
                 // The proposal is in the engine's output channel now; it used
                 // to wait there for the step's drain, behind the next build's
                 // request and the own import's spawn below. Handled here, in
@@ -5204,7 +6126,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     cache_us = timing.cache_us,
                     presealed = timing.presealed,
                     describe_us,
-                    publish_us = publish_at.elapsed().as_micros() as u64,
+                    publish_us = ready_us + send_at.elapsed().as_micros() as u64,
                     tick_to_send_us = timeline_from.elapsed().as_micros() as u64,
                     build_start_after_prev_send_us,
                     build_start_trigger,
@@ -5277,8 +6199,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             DriverAction::Consensus(event) => {
                 // A block gov5 refuses for its header QC is not voted for,
                 // nor built on (audit 2026-10 round 3, R3-C2).
-                if let ConsensusEvent::BlockImported(block_hash) | ConsensusEvent::BlockChecked(block_hash) =
-                    event.as_ref()
+                if let ConsensusEvent::BlockImported(block_hash)
+                | ConsensusEvent::BlockChecked(block_hash)
+                | ConsensusEvent::BlockNotIncludable(block_hash) = event.as_ref()
                     && let Some(reason) = self.vote_refusal(block_hash)
                 {
                     self.note_block_refused(*block_hash, &reason);
@@ -5303,7 +6226,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                         "fill converged"
                     );
                 }
-                if let ConsensusEvent::BlockImported(block_hash) = event.as_ref() {
+                if let ConsensusEvent::BlockImported(block_hash) | ConsensusEvent::BlockNotIncludable(block_hash) =
+                    event.as_ref()
+                {
                     self.remember_imported(*block_hash);
                     if let Some(header) = self.block_headers.get(block_hash) {
                         self.engine.remember_parent(*block_hash, header.parent_hash);
@@ -5527,8 +6452,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         // relayed timeout is one this node received from the topic, which
         // carries it to the target too. Fanning every relay out to every
         // connected peer made a view change cost each node O(n^2) direct
-        // sends (gate 5, docs/PROFILE1_100_VALIDATORS.md).
-        self.publish_with(message, events, false);
+        // sends (gate 5, docs/PROFILE1_100_VALIDATORS.md). This node's own
+        // Timeout addressed to one member (the AM42 item-6 answer to its stale
+        // Timeout) is the exception: refused as a gossip duplicate, it goes
+        // to that member directly (see [`addressed_duplicate_timeout`]).
+        let fallback = addressed_duplicate_timeout(&message, self.engine.my_index(), target);
+        self.publish_with(message, events, fallback);
     }
 
     /// Encodes `message` as its gossip bytes and sends it to `peer` over the
@@ -5565,19 +6494,20 @@ impl<E: ExecutionLayer> H2Service<E> {
         message: n42_h2_primitives::consensus::ConsensusMessage,
         events: &mut Vec<ServiceEvent>,
     ) {
-        self.publish_with(message, events, true);
+        self.publish_with(message, events, DuplicateTimeout::AllPeers);
     }
 
-    /// [`Self::publish`]; `retransmit_duplicate_timeout` says whether a
-    /// timeout the gossip layer refuses as a duplicate is sent to every
-    /// connected peer directly. That is for this node's own timeout, re-sent
-    /// while its view stays timed out (a late subscriber may have missed the
-    /// first copy); a relay of a peer's timeout passes `false`.
+    /// [`Self::publish`]; `duplicate_timeout` says where a timeout the
+    /// gossip layer refuses as a duplicate is sent directly: to every
+    /// connected peer for this node's own timeout, re-sent while its view
+    /// stays timed out (a late subscriber may have missed the first copy); to
+    /// one member for this node's own answer to that member's stale Timeout;
+    /// nowhere for a relay of a peer's timeout.
     fn publish_with(
         &mut self,
         message: n42_h2_primitives::consensus::ConsensusMessage,
         events: &mut Vec<ServiceEvent>,
-        retransmit_duplicate_timeout: bool,
+        duplicate_timeout: DuplicateTimeout,
     ) {
         let view = message.view();
         if self.safety_halt.is_some() {
@@ -5603,6 +6533,21 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         self.attach_high_tc(&mut envelope);
 
+        // AM42 transport: a re-send, an entry announce or an item-6 answer
+        // also goes straight to the peers, gossip duplicate or not.
+        let rpc_peers = match self.consensus_msg_targets(&message, duplicate_timeout) {
+            Some(target) => {
+                let peers = duplicate_timeout_peers(
+                    target,
+                    |index| self.direct_votes.peer_of(index),
+                    self.transport.connected_peer_ids(),
+                );
+                self.send_consensus_msg(&envelope, &peers);
+                Some(peers)
+            }
+            None => None,
+        };
+
         let result = if self.native_wire {
             // What a Go member does: consensus on the native topic, and the
             // Decide proof additionally on the chain-bound v4 topic, where
@@ -5622,10 +6567,21 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Local gossip de-duplication does not mean late subscribers
                 // received this timeout. Retries must remain deliverable after
                 // the gossip history has expired while its id is still cached.
-                if retransmit_duplicate_timeout
+                if duplicate_timeout != DuplicateTimeout::Drop
                     && matches!(message, n42_h2_primitives::consensus::ConsensusMessage::Timeout(_))
                 {
-                    let peers = self.transport.connected_peer_ids();
+                    let peers = duplicate_timeout_peers(
+                        duplicate_timeout,
+                        |index| self.direct_votes.peer_of(index),
+                        self.transport.connected_peer_ids(),
+                    );
+                    // A peer that took it over the AM42 transport needs no
+                    // second copy; the others (older n42-rs pins) keep the
+                    // vote-protocol fallback during the roll-out.
+                    let peers = match &rpc_peers {
+                        Some(_) => self.consensus_msgs.fallback_peers(&peers),
+                        None => peers,
+                    };
                     debug!(target: "n42.h2.node", view, peers = peers.len(),
                            "duplicate timeout gossip; retransmitting directly");
                     // Bind RPC retries to the full chain identity even when
@@ -5645,6 +6601,55 @@ impl<E: ExecutionLayer> H2Service<E> {
             Err(err) => {
                 warn!(target: "n42.h2.node", %err, view, "publish failed");
             }
+        }
+    }
+
+    /// Where `message` goes over the AM42 transport, if anywhere: this
+    /// node's own Timeout when it is a re-send of the view's Timeout to every
+    /// peer (AM42 item 2), the view's entry announce (item 1), or an answer
+    /// addressed to one member (item 6). Nothing else uses it.
+    fn consensus_msg_targets(
+        &mut self,
+        message: &n42_h2_primitives::consensus::ConsensusMessage,
+        duplicate_timeout: DuplicateTimeout,
+    ) -> Option<DuplicateTimeout> {
+        // Not profile 1: nothing goes over it, and the `/n42/vote/1`
+        // fallback below sees every peer, as before AM42.
+        if !self.consensus_msg_on {
+            return None;
+        }
+        let n42_h2_primitives::consensus::ConsensusMessage::Timeout(timeout) = message else {
+            return None;
+        };
+        if timeout.sender != self.engine.my_index() {
+            return None;
+        }
+        match duplicate_timeout {
+            DuplicateTimeout::Drop => None,
+            DuplicateTimeout::Validator(_) => Some(duplicate_timeout),
+            DuplicateTimeout::AllPeers => {
+                let resend = self.last_own_timeout_view == Some(timeout.view);
+                let announce = self.announce_timeout_view == Some(timeout.view);
+                self.last_own_timeout_view = Some(timeout.view);
+                if announce {
+                    self.announce_timeout_view = None;
+                }
+                (resend || announce).then_some(DuplicateTimeout::AllPeers)
+            }
+        }
+    }
+
+    /// Sends `envelope` (uncompressed) over the AM42 transport to each of
+    /// `peers` that has not refused the protocol.
+    fn send_consensus_msg(&mut self, envelope: &H2V4Envelope, peers: &[PeerId]) {
+        let Ok(bytes) = n42_h2_wire::h2_v4::encode_envelope(envelope) else {
+            return;
+        };
+        let targets = self.consensus_msgs.rpc_peers(peers, std::time::Instant::now());
+        debug!(target: "n42.h2.node", peers = targets.len(), "consensus_msg send");
+        for peer in targets {
+            self.consensus_msgs.sent += 1;
+            self.transport.send_consensus_msg(peer, bytes.clone());
         }
     }
 
@@ -5879,7 +6884,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 budget -= 1;
                 let screened_at = std::time::Instant::now();
                 let expected = self.catch_up.as_ref().map(|c| c.next).unwrap_or_default();
-                let block = match decode_block_rlp_raw(&chunk.rlp, self.header_profile) {
+                let block = match self.decode_body(&chunk.rlp) {
                     Ok(block) => block,
                     Err(err) => {
                         warn!(target: "n42.h2.node", %peer, %err, "peer served a block this node cannot read");
@@ -5941,7 +6946,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // layer sees the block: the first block that fails ends the
                 // batch (what passed before it stays imported), and its peer
                 // is not asked for this gap again.
-                let proven = match self.check_pulled_block(&block.header) {
+                let proven = match self.check_pulled_block(&block.header, chunk.rlp.len()) {
                     Ok(proven) => {
                         if self.header_rules.is_profile1() {
                             self.last_pulled_header = Some(block.header.clone());
@@ -6112,7 +7117,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // AM38 item 1: a verified QC delivered with a fetched block raises
         // the lock (never lowers it; not persisted until durable, AM35).
         if let Some(qc) = anchor.as_ref() {
-            self.adopt_fetched_qc(qc, "range reply");
+            self.adopt_pulled_qc(qc);
         }
         let breaks_link =
             self.catch_up.as_ref().and_then(|c| c.prev_hash).is_some_and(|prev| block.header.parent_hash != prev);
@@ -6304,6 +7309,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.halt_sync(halt, events);
                     return false;
                 }
+                // Authenticated below a verified anchor: committed, a
+                // committed-head source on the hash-linked chain.
+                self.note_committed_head_sync(ready.hash, &ready.item.0.header, qc);
             }
             let Some(c) = self.catch_up.as_mut() else {
                 return false;
@@ -6665,9 +7673,15 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The head moves forward only: a live import or commit that got
         // past the batch meanwhile keeps its head.
         let current = self.block_numbers.get(&self.driver.head()).copied();
-        if let Some((_, head)) = head.filter(|(number, _)| current.is_none_or(|current| *number > current)) {
+        if let Some((head_number, head)) = head.filter(|(number, _)| current.is_none_or(|current| *number > current)) {
             let at = std::time::Instant::now();
             let headed = self.driver.head_to_pulled(head).await;
+            // A head a certificate proves is committed: a build ahead may name
+            // it the head. One in the unproven tail is not, and a build ahead
+            // on it waits for the next commit.
+            if headed.is_ok() && pulled_head_proven(self.unproven_from, head_number) {
+                self.driver.note_committed(head);
+            }
             if let Some(c) = self.catch_up.as_mut() {
                 c.times.forkchoice += at.elapsed();
                 c.times.forkchoices += 1;
@@ -6979,10 +7993,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// `Ok(Some(height))` when a certificate verified and names the block at
     /// `height` on this block's parent chain (the chain up to it is the one
     /// the validator set certified), `Ok(None)` when nothing was proven.
-    fn check_pulled_block(&self, header: &Header) -> Result<Option<u64>, String> {
+    fn check_pulled_block(&self, header: &Header, block_bytes: usize) -> Result<Option<u64>, String> {
         // Profile 1: every header rule but the clock, seal included (AM4:
-        // import of a committed block is checked too, B4's bound is not).
-        if let Some(reason) = self.profile1_pulled_refusal(header, None, true) {
+        // import of a committed block is checked too, B4's bound is not),
+        // and B15 on the wire bytes the peer served.
+        if let Some(reason) = self.profile1_pulled_refusal(header, Some(block_bytes), true) {
             return Err(reason);
         }
         if let Some(prev) = self.catch_up.as_ref().and_then(|c| c.prev_hash)
@@ -7069,14 +8084,53 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         if let Ok(Some(qc)) = self.check_header_qc(header) {
-            self.adopt_fetched_qc(&qc, "block by hash");
+            self.adopt_fetched_qc(&qc, "block by hash", None);
         }
     }
 
-    /// Raises the lock to a QC this node verified with its engine.
-    fn adopt_fetched_qc(&mut self, qc: &QuorumCertificate, road: &'static str) {
+    /// Raises the lock to a QC this node verified with its engine and, when
+    /// the view is at or below the QC's, enters the view after it (the QC
+    /// jump, journalled with the QC): a fleet started fresh on a snapshot
+    /// otherwise waits at view 1 for TCs. A single QC: a `commit_qc/1`
+    /// answer or a block fetched by hash. A range reply's QCs only raise the
+    /// lock ([`Self::adopt_pulled_qc`]); the pull enters by it once, when it
+    /// ends. `domain` is the domain the QC was verified in when the engine
+    /// did not record it (a sync anchor).
+    fn adopt_fetched_qc(&mut self, qc: &QuorumCertificate, road: &'static str, domain: Option<QcDomain>) {
+        match self.engine.adopt_verified_qc_and_enter(qc, domain) {
+            Ok((lock_raised, entered)) => {
+                if lock_raised {
+                    debug!(target: "n42.h2.node", qc_view = qc.view, block = ?qc.block_hash, road, "a fetched block's QC raised the lock (AM38)");
+                }
+                if entered {
+                    info!(target: "n42.h2.node", qc_view = qc.view, view = self.engine.current_view(), road,
+                        "a fetched QC is at or above the view: QC jump");
+                }
+            }
+            // A Fatal (the vote log kept failing on the entry write) ends
+            // the loop as on every other road.
+            Err(err) => report_engine_error(&err, "fetched QC jump", &mut self.fatal),
+        }
+    }
+
+    /// A range reply's verified anchor raises the lock (AM38 item 1), in the
+    /// domain it verified in, when it is at or below the view; one above it
+    /// is held by the engine (AM48 1.1) and the view, with the lock, follows
+    /// when the pull ends ([`Self::enter_after_pull`]).
+    fn adopt_pulled_qc(&mut self, qc: &QuorumCertificate) {
+        self.engine.note_verified_qc_domain(qc, SYNC_ANCHOR_DOMAIN);
         if self.engine.adopt_verified_qc(qc) {
-            debug!(target: "n42.h2.node", qc_view = qc.view, block = ?qc.block_hash, road, "a fetched block's QC raised the lock (AM38)");
+            debug!(target: "n42.h2.node", qc_view = qc.view, block = ?qc.block_hash, "a pulled block's QC raised the lock (AM38)");
+        }
+    }
+
+    /// The end of a pull: the QC jump by the lock its QCs raised, once.
+    fn enter_after_pull(&mut self) {
+        match self.engine.enter_after_lock() {
+            Ok(true) => info!(target: "n42.h2.node", qc_view = self.engine.locked_qc().view,
+                view = self.engine.current_view(), "the pull's lock is at or above the view: QC jump"),
+            Ok(false) => {}
+            Err(err) => report_engine_error(&err, "pull QC jump", &mut self.fatal),
         }
     }
 
@@ -7164,6 +8218,28 @@ impl<E: ExecutionLayer> H2Service<E> {
         None
     }
 
+    /// A gov5 body as this node decodes it: under profile 1 a body with a
+    /// verifier entry or a fifth item is refused (stage H, `body_verifiers`
+    /// and `body_zkproof`; [`n42_h2_consensus::check_profile1_body_shape`]),
+    /// on every road a body arrives by, as the execution layer's decode does.
+    fn decode_body(&self, rlp: &[u8]) -> Result<n42_h2_net::RawGossipBlock, n42_h2_net::BlockGossipError> {
+        Ok(n42_h2_consensus::decode_raw_block_body_with(rlp, None, self.header_profile, self.profile1_body())?)
+    }
+
+    /// [`Self::decode_body`] over a shared buffer (the transactions are slices of it).
+    fn decode_body_shared(
+        &self,
+        rlp: &alloy_primitives::Bytes,
+    ) -> Result<n42_h2_net::RawGossipBlock, n42_h2_net::BlockGossipError> {
+        Ok(n42_h2_consensus::decode_raw_block_body_with(rlp, Some(rlp), self.header_profile, self.profile1_body())?)
+    }
+
+    /// Whether profile 1's body rules hold here: the chain's header rules
+    /// say profile 1, or the process was started on a profile-1 genesis.
+    fn profile1_body(&self) -> bool {
+        self.header_rules.is_profile1() || n42_h2_consensus::profile1_body_rules()
+    }
+
     /// Why a header that arrived on any road is not taken on profile 1:
     /// the header rules that need no clock (B1-B3, B5, B6, B8-B12, A23), the
     /// seal of its view's proposer (B2), the rules against its parent when
@@ -7239,10 +8315,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// started on a snapshot has nothing to measure from) or when the layer
     /// is not ahead.
     async fn unproven_after_restart(&mut self) -> Option<u64> {
-        let qc = self.engine.last_committed_qc();
-        if qc.view == 0 {
-            return None;
-        }
+        self.check_restored_commit();
+        // A restored QC that failed its check is absent: a fresh state.
+        let qc = self.engine.trusted_last_committed_qc()?;
         let el = self.driver.execution_layer_arc();
         let committed = el.block_by_hash(qc.block_hash).await.ok().flatten()?.header.number;
         self.learn_restored_commit((qc.block_hash, committed));
@@ -7263,10 +8338,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some(height) = self.committed_height {
             return ServeCeiling::Height(height);
         }
-        let qc = self.engine.last_committed_qc();
-        if qc.view == 0 {
+        // Nothing committed, or only a restored QC that failed its check
+        // (absent): genesis only.
+        let Some(qc) = self.engine.trusted_last_committed_qc() else {
             return ServeCeiling::Height(0);
-        }
+        };
         if let Some((hash, number)) = self.restored_committed
             && hash == qc.block_hash
         {
@@ -7286,19 +8362,93 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.restored_committed == Some(restored) {
             return;
         }
+        // A restored QC that failed its check is absent: its block is no
+        // committed height, advertised or served.
+        let current = self.engine.last_committed_qc().clone();
+        if current.block_hash == restored.0 && self.committed_qc_verdict(&current).is_err() {
+            return;
+        }
         self.restored_committed = Some(restored);
         if self.committed_height.is_none() {
             self.transport.set_advertised_height(restored.1);
             self.committed_height = Some(restored.1);
         }
         let qc = self.engine.last_committed_qc().clone();
-        if qc.block_hash == restored.0
-            && let Err(halt) = self.sync_safety.note_committed(Some(restored.1), &qc)
-        {
+        if qc.block_hash != restored.0 {
+            return;
+        }
+        // Only a verified commit is recorded: a corrupt checkpoint QC must
+        // not halt the node through sync safety.
+        if let Err(err) = self.committed_qc_verdict(&qc) {
+            warn!(target: "n42.h2.node", view = qc.view, block = %qc.block_hash, %err,
+                "the restored commit's QC does not verify; not recorded with sync safety");
+            return;
+        }
+        if let Err(halt) = self.sync_safety.note_committed(Some(restored.1), &qc) {
             // Only an anchor recorded before the restored commit's number
             // was known can contradict it; there is no pull to end yet.
             let mut events = Vec::new();
             self.halt_sync(halt, &mut events);
+        }
+    }
+
+    /// Checks the commit restored from the checkpoint (the engine's
+    /// `last_committed_qc` at load) once, in full: the commit domain against
+    /// the epoch manager's set for its view, the BLS aggregate, the same
+    /// check every other committed-head source gets. One that fails is
+    /// logged, never a halt (a corrupt checkpoint must not stop the node),
+    /// and treated as absent everywhere: not a committed-head source, not
+    /// recorded with sync safety, not advertised or served as a committed
+    /// height, not served as a commit QC, not embedded in a sealed header,
+    /// and the engine no longer takes a QC equal to it as already verified
+    /// or offers it as a held certificate. The node learns its committed
+    /// height from verified sources, or waits.
+    ///
+    /// A launcher that already ran the engine's check
+    /// (`ConsensusEngine::check_restored_commit`, which `h2_validator` logs
+    /// with the checkpoint file's path) is not logged twice.
+    pub(crate) fn check_restored_commit(&mut self) {
+        if self.restored_commit_check.is_some() {
+            return;
+        }
+        let qc = self.engine.last_committed_qc().clone();
+        if qc.view == 0 {
+            // Nothing restored: every later committed QC is a live one.
+            self.restored_commit_check = Some(None);
+            return;
+        }
+        let verdict = if self.engine.restored_commit_distrusted() {
+            Err("the restored commit QC failed its load check".to_owned())
+        } else {
+            let verdict = self.engine.check_restored_commit();
+            if let Err(err) = &verdict {
+                error!(target: "n42.h2.node", view = qc.view, block = %qc.block_hash, %err,
+                    "the checkpoint's last committed QC does not verify: corrupt local consensus state; this validator refuses to run. Operator: rebuild this member's consensus state under R5");
+            }
+            verdict
+        };
+        if let Err(err) = &verdict {
+            self.fatal.get_or_insert_with(|| {
+                (RESTORED_COMMIT_CORRUPT, format!("the restored commit QC of view {} does not verify: {err}", qc.view))
+            });
+        }
+        let absent = verdict.is_err();
+        self.restored_commit_check = Some(Some((qc, verdict)));
+        if absent {
+            // Headers sealed from here on carry no QC rather than this one.
+            self.refresh_header_qc();
+        }
+    }
+
+    /// Whether `qc`, the engine's last committed QC, may be relied on: the
+    /// restored one by its check at load, a later one because the engine
+    /// sets it only from a commit it verified.
+    pub(crate) fn committed_qc_verdict(&mut self, qc: &QuorumCertificate) -> Result<(), String> {
+        self.check_restored_commit();
+        match &self.restored_commit_check {
+            Some(Some((checked, verdict))) if checked == qc => verdict.clone(),
+            _ if qc.view == 0 => Err("the genesis QC commits nothing".to_owned()),
+            _ => Ok(()),
         }
     }
 
@@ -7340,6 +8490,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let Some(catch_up) = self.catch_up.take() else {
             return;
         };
+        self.enter_after_pull();
         if catch_up.sched.is_some() {
             // Replies still in flight are dropped as not part of a pull;
             // queued ones go with the pull.
@@ -7397,6 +8548,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         if complete {
             self.announce_due = true;
+            self.announce_after_restart = false;
         }
         events.push(ServiceEvent::Synced { height, complete });
     }
@@ -7829,6 +8981,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// A block that does not import stops the replay: those above it
     /// descend from it.
     pub async fn restore_block_journal(&mut self) -> Result<usize, ServiceError> {
+        self.check_restored_commit();
+        if let Some((reason, detail)) = self.fatal.clone().filter(|(reason, _)| *reason == RESTORED_COMMIT_CORRUPT) {
+            return Err(ServiceError::Fatal { reason, detail });
+        }
         let Some(journal) = self.block_journal.as_ref() else { return Ok(0) };
         let entries = journal
             .entries()
@@ -7845,11 +9001,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         // left the committed sibling at its height looking like a fork the
         // node never imported, and the node stalled until a range pull
         // reorganised it (AM37, run am35-am37rs4 kill 2).
-        let committed_chain = journal_committed_chain(&entries, self.engine.last_committed_qc().block_hash);
+        // A restored commit QC that failed its check is absent: no journalled
+        // block is taken as committed by it.
+        let committed_block = self.engine.trusted_last_committed_qc().map_or(B256::ZERO, |qc| qc.block_hash);
+        let committed_chain = journal_committed_chain(&entries, committed_block);
         let mut imported = 0;
         let mut restored = Vec::new();
         for entry in entries {
-            let block = match decode_block_rlp_raw(&entry.body, self.header_profile) {
+            let block = match self.decode_body(&entry.body) {
                 Ok(block) if block.block_hash == entry.hash => block,
                 Ok(block) => {
                     warn!(target: "n42.h2.node", file_hash = ?entry.hash, body_hash = ?block.block_hash, "a journalled body does not hash to its file name; skipped");
@@ -7899,17 +9058,23 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The restored lock's and commit's blocks, matched against the layer
         // by hash: one the layer holds is imported for the engine's gates
         // (its durability is settled on demand by `make_durable`).
-        for hash in [self.engine.locked_qc().block_hash, self.engine.last_committed_qc().block_hash] {
+        for hash in [self.engine.locked_qc().block_hash, committed_block] {
             if hash != B256::ZERO
                 && !restored.contains(&hash)
                 && matches!(self.driver.execution_layer().block_by_hash(hash).await, Ok(Some(_)))
             {
                 self.remember_imported(hash);
-                self.engine.process_event(ConsensusEvent::BlockImported(hash))?;
+                let event = self.driver.imported_event(hash).await;
+                self.engine.process_event(event)?;
             }
         }
+        // On profile 1 a restored block releases Round 1 only with a passed
+        // includability verdict from the execution layer (it answers for a
+        // block it executed, the re-imports above included); none is
+        // `BlockNotIncludable`, fail-closed (`vote_gate_executed`).
         for hash in restored {
-            self.engine.process_event(ConsensusEvent::BlockImported(hash))?;
+            let event = self.driver.imported_event(hash).await;
+            self.engine.process_event(event)?;
             self.engine.process_event(ConsensusEvent::BlockDurable(hash))?;
         }
         Ok(imported)
@@ -7930,7 +9095,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.imported_height = Some(self.imported_height.map_or(number, |tip| tip.max(number)));
     }
 
-    /// gov5's SyncInfo on a Timeout: the highest TC this node holds rides
+    /// gov5's `SyncInfo` on a Timeout: the highest TC this node holds rides
     /// with it, so a member behind the TC jumps on one message (AM42 item 1).
     /// A TC verifies on its own, whoever relays it.
     fn attach_high_tc(&self, envelope: &mut H2V4Envelope) {
@@ -7992,9 +9157,38 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         self.announce_due = false;
-        if let Err(err) = self.engine.announce_view() {
-            report_engine_error(&err, "view announcement", &mut self.fatal);
+        // R3(a) of view_cert is bound to the view announced in.
+        self.view_certs.on_announce(self.engine.current_view());
+        let announced = if std::mem::take(&mut self.announce_after_restart) {
+            self.engine.announce_view_after_restart()
+        } else {
+            self.engine.announce_view()
+        };
+        match announced {
+            // The Timeout's output opens R3(a) (`on_own_timeout`); it also
+            // goes over the AM42 transport (`consensus_msg_targets`).
+            Ok(true) => self.announce_timeout_view = Some(self.engine.current_view()),
+            // No Timeout (mxv2: a CP1 start below its floor, "already voted
+            // in this view"): the peers already connected came up before
+            // R3(a) could open, so they are asked now, once each.
+            Ok(false) => self.view_cert_start_ask(),
+            Err(err) => report_engine_error(&err, "view announcement", &mut self.fatal),
         }
+    }
+
+    /// R3(a) of `view_cert` in a start view AM42 sent no Timeout in: every
+    /// connected peer once (members, at most `n` unmapped), only while still
+    /// in the start view and only if R3(a) never opened.
+    fn view_cert_start_ask(&mut self) {
+        let view = self.engine.current_view();
+        let peers = self.transport.connected_peer_ids();
+        let n = self.view_cert_set_size();
+        let ask = self.view_certs.on_start_without_timeout(view, std::time::Instant::now(), &peers, n);
+        if !ask.is_empty() {
+            info!(target: "n42.h2.node", view, asked = ask.len(),
+                "view_cert: start view without an own Timeout; asking the connected peers");
+        }
+        self.ask_view_certs(ask);
     }
 
     /// A direct body may carry no source identity or arrive before its peer's
@@ -8199,6 +9393,18 @@ impl<E: ExecutionLayer> H2Service<E> {
     ) -> Result<(B256, Header, bool), n42_h2_consensus::BlockBodyError> {
         let (block_hash, header) =
             n42_h2_consensus::decode_block_body_header(&rlp, self.header_profile)?;
+        // Profile 1's body shape before the body is kept or imported: the
+        // rest of it is read by the execution layer, which refuses the same.
+        if self.profile1_body()
+            && self.header_profile == HeaderProfile::Gov5H2
+            && let Err(err) = n42_h2_consensus::check_profile1_body_shape(&rlp)
+        {
+            // The bytes are refused, not the block: the header hashes the
+            // same under a padded copy, and the four-item body of the same
+            // block is still taken from whoever sends it.
+            debug!(target: "n42.h2.node", ?block_hash, %err, "refused a profile-1 body by its shape");
+            return Err(err);
+        }
         if let Some(reason) = self.profile1_import_refusal(&header, Some(rlp.len())) {
             self.note_block_refused(block_hash, &reason);
             return Err(n42_h2_consensus::BlockBodyError::HeaderProfile(self.header_profile, reason));
@@ -8399,10 +9605,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         match std::mem::replace(&mut c.commit_qc, CommitQcAsk::Answered) {
             CommitQcAsk::Verified { hash, number, qc } => {
-                // AM38 item 1, as for a range reply's header QC.
-                if self.engine.adopt_verified_qc(&qc) {
-                    debug!(target: "n42.h2.node", qc_view = qc.view, "commit_qc/1 QC raised the lock (AM38)");
-                }
+                // AM38 item 1, as for a range reply's header QC, and the QC
+                // jump when the view is at or below it.
+                self.adopt_fetched_qc(&qc, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
                 let Some(c) = self.catch_up.as_mut() else {
                     return false;
                 };
@@ -8560,8 +9765,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         bytes: alloy_primitives::Bytes,
         from: Option<PeerId>,
     ) -> Result<(B256, Header, bool), n42_h2_consensus::BlockBodyError> {
+        // Never on profile 1 (`Profile1Compact`), whatever the flags say.
         let (block_hash, header) =
-            n42_h2_consensus::decode_compact_body_header(&bytes, self.header_profile)?;
+            n42_h2_consensus::decode_compact_body_header_with(&bytes, self.header_profile, self.profile1_body())?;
         if let Some(reason) = self.profile1_import_refusal(&header, None) {
             self.note_block_refused(block_hash, &reason);
             return Err(n42_h2_consensus::BlockBodyError::HeaderProfile(self.header_profile, reason));
@@ -8685,12 +9891,19 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     fn remember_block(&mut self, block_hash: B256, header: &Header) {
         if self.block_timestamps.insert(block_hash, header.timestamp).is_none() {
+            // AM46: the view timer's `P` when this block is the highQC's.
+            self.engine.remember_block_time(block_hash, header.timestamp);
             self.block_numbers.insert(block_hash, header.number);
             self.block_headers.insert(block_hash, header.clone());
+            self.note_committed_head_link(block_hash, header);
             // AM38 item 6: the engine checks the header view against the
             // proposal's (justify view, view]; only gov5's `N42H` layout
-            // carries one.
-            if let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&header.extra_data) {
+            // carries one. A Profile-1 rule: gov5 and n42-26 apply it only on
+            // Profile 1, and a pre-profile chain's leaders re-propose blocks
+            // sealed in an earlier view, so recording it there refuses them.
+            if self.header_rules.is_profile1()
+                && let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&header.extra_data)
+            {
                 self.engine.remember_header_view(block_hash, extra.view);
             }
             // A commit decided before this header was held is checked now,
@@ -8830,10 +10043,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         slot: Option<ServeSlot>,
     ) {
         let profile = self.header_profile;
+        let profile1 = self.profile1_body();
         let back = self.served_txns.0.clone();
         let asked_at = std::time::Instant::now();
         tokio::task::spawn_blocking(move || {
-            let reply = fill_from_body(&body, profile, &request);
+            let reply = fill_from_body(&body, profile, profile1, &request);
             debug!(
                 target: "n42.h2.node",
                 %peer,
@@ -8916,7 +10130,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // Encoded ahead when the block was sealed ahead (the driver's build
         // task, with this same function), else here.
         let own = encoded.or_else(|| {
-            sealed.map(|header| alloy_primitives::Bytes::from(encode_own_body(execution, header)))
+            sealed.map(|header| alloy_primitives::Bytes::from(encode_own_body(execution, header, self.profile1_body())))
         });
         let mut pushed_to_all = false;
         let rlp = match own.map(Ok).unwrap_or_else(|| {
@@ -9123,7 +10337,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             return;
         }
-        match decode_block_rlp_raw(&rlp[..], self.header_profile) {
+        match self.decode_body(&rlp[..]) {
+            // The direct channel is refused on profile 1 (`p1_args`); were a
+            // body to come this way, it meets the intake's rules, B15 on the
+            // bytes received included.
+            Ok(block) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(rlp.len())) => {
+                debug!(target: "n42.h2.node", block_hash = ?block.block_hash, %reason, "a channel body profile 1 refuses");
+            }
             Ok(block) => {
                 let hash = block.block_hash;
                 if !self.body_store.contains_key(&hash) {
@@ -9259,6 +10479,7 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
 ) -> (n42_h2_net::sync_v11::bodies::RangeV2Reply, ServedRange) {
     use n42_h2_net::sync_v11::{bodies::RangeItem, bodies::RangeV2Builder, frame::EndReason};
     let (ceiling, restored) = resolve_serve_ceiling(el, ceiling).await;
+    let floor = serve_floor(el).await;
     let mut builder = RangeV2Builder::new(request, ceiling);
     let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let mut short_of_budget = false;
@@ -9277,6 +10498,10 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
     while let Some(number) = builder.wanted() {
         if served >= MAX_SERVED_RANGE_BLOCKS {
             builder.stop(EndReason::CountCap);
+            break;
+        }
+        if below_serve_floor(number, floor) {
+            builder.offer(None);
             break;
         }
         let pre = bulk.as_mut().and_then(|blocks| blocks.next_if(|block| block.header.number == number));
@@ -9394,6 +10619,7 @@ async fn serve_range_metered<E: ExecutionLayer>(
     // block goes through the same caps below, in order.
     // One read is held to BULK_RANGE_READ_BYTES (its answer is hex inside
     // JSON); a reply it leaves short is asked on from where it ended.
+    let floor = serve_floor(el).await;
     let bulk_bytes = n42_h2_net::MAX_RANGE_REPLY_BYTES.min(BULK_RANGE_READ_BYTES);
     let mut bulk = match el.blocks_by_range(request.start, count, bulk_bytes).await {
         Ok(Some(blocks)) => Some(blocks.into_iter()),
@@ -9404,6 +10630,9 @@ async fn serve_range_metered<E: ExecutionLayer>(
         }
     };
     for number in request.start..request.start.saturating_add(count) {
+        if below_serve_floor(number, floor) {
+            break;
+        }
         let read = match bulk.as_mut() {
             Some(blocks) => Ok(blocks.next().filter(|block| block.header.number == number)),
             None => el.block_by_number(number).await,
@@ -9573,6 +10802,23 @@ impl VerifiedHeaderQcs {
     }
 }
 
+/// The first block this node serves a peer (CP1 section 7): the execution
+/// layer's lowest available block, H+1 on one initialised from a snapshot at
+/// H, whose blocks below are placeholders (dummy headers, empty bodies). 0
+/// when the layer cannot say, which serves as before.
+async fn serve_floor<E: ExecutionLayer>(el: &E) -> u64 {
+    el.lowest_available_block().await.unwrap_or_else(|err| {
+        debug!(target: "n42.h2.node", %err, "execution layer could not give its lowest available block");
+        0
+    })
+}
+
+/// Whether block `number` is below the serve floor: answered as unknown. The
+/// genesis is stored for real and always served.
+const fn below_serve_floor(number: u64, floor: u64) -> bool {
+    number != 0 && number < floor
+}
+
 /// The block RLP one bulk range read asks the execution layer for at most:
 /// the answer travels hex-encoded in JSON, so 32 MiB of blocks is a 64 MB
 /// response, well inside the auth server's limit.
@@ -9588,6 +10834,7 @@ const fn range_reply_takes(blocks: usize, bytes: usize, next: usize) -> bool {
 /// A block by hash as gov5 block RLP, from the execution layer.
 async fn block_from_execution_layer<E: ExecutionLayer>(el: &E, hash: B256) -> Option<alloy_primitives::Bytes> {
     match el.block_by_hash(hash).await {
+        Ok(Some(block)) if below_serve_floor(block.header.number, serve_floor(el).await) => None,
         Ok(Some(block)) => Some(alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(
             &block.header,
             &block.transactions,
@@ -9608,6 +10855,9 @@ async fn txns_from_execution_layer<E: ExecutionLayer>(
     request: &n42_h2_net::BlockTxnsRequest,
 ) -> n42_h2_net::BlockTxnsReply {
     let reply = match el.block_by_hash(request.hash).await {
+        Ok(Some(block)) if below_serve_floor(block.header.number, serve_floor(el).await) => {
+            Err(format!("block {} is not here", request.hash))
+        }
         Ok(Some(block)) => named_txns(&block.transactions, request),
         Ok(None) => Err(format!("block {} is not here", request.hash)),
         Err(err) => Err(err.to_string()),
@@ -9666,6 +10916,8 @@ const fn transport_event_kind(event: &TransportEvent) -> &'static str {
         TransportEvent::RangeRequest { .. } => "range_request",
         TransportEvent::RangeV2Request { .. } => "range_v2_request",
         TransportEvent::CommitQcRequest { .. } => "commit_qc_request",
+        TransportEvent::ConsensusMsgRequest { .. } => "consensus_msg_request",
+        TransportEvent::ConsensusMsgSent { .. } => "consensus_msg_sent",
         _ => "other",
     }
 }
@@ -9689,6 +10941,33 @@ fn stale_build_parent(parent_number: u64, committed: Option<u64>) -> Option<u64>
 
 #[cfg(test)]
 mod tests {
+    /// mxv2: rs2 (no payload builder) led VIEW 112 and logged
+    /// `proposed=false` with "proposed; the votes did not arrive"; rs1 led
+    /// VIEW 360 at its floor, sent nothing, and logged `proposed=true`. The
+    /// reason now follows the flag: only a broadcast proposal blames the
+    /// votes.
+    #[test]
+    fn the_view_timeout_reason_follows_whether_a_proposal_went_out() {
+        use super::view_timeout_reason as reason;
+        assert_eq!(reason(true, true, None, true, true), "proposed; the votes did not arrive");
+        assert_eq!(reason(true, false, None, false, true), "led this view; this node does not propose (no payload builder)");
+        assert_eq!(
+            reason(true, false, None, true, false),
+            "led this view; the engine would not propose (vote floor, halt or a vote already cast)"
+        );
+        assert_eq!(reason(true, false, Some("the attribute builder declined"), true, true), "the attribute builder declined");
+        assert_eq!(reason(true, false, None, true, true), "led this view; no proposal was sent");
+        assert_eq!(reason(false, false, None, true, true), "not this node's view to lead");
+    }
+
+    #[test]
+    fn a_pulled_head_in_the_unproven_tail_is_not_committed() {
+        assert!(super::pulled_head_proven(None, 40), "nothing unproven");
+        assert!(super::pulled_head_proven(Some(41), 40), "below the unproven tail");
+        assert!(!super::pulled_head_proven(Some(41), 41), "the tail's first block");
+        assert!(!super::pulled_head_proven(Some(30), 40), "above the proven height");
+    }
+
     #[test]
     fn a_build_ahead_below_the_committed_height_is_stale() {
         use super::stale_build_parent;
@@ -9880,3 +11159,6 @@ mod tests {
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod service_tests;
+
+#[path = "service_committed_head.rs"]
+mod committed_head;

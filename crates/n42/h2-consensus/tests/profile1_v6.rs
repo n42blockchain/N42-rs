@@ -315,24 +315,27 @@ fn v6_sizes_and_the_100_member_certificates() {
 // ------------------------------------------------------------- verdicts --
 
 /// `round1_gate`: proposal_v2 to validator 0. The header alone casts no
-/// vote, nor does the check without the import ... in this engine the
-/// execution layer's check (`BlockChecked`) is the release, and it cannot pass
-/// before the parent's import (the check compares the header's carried
-/// execution with this node's own execution of the parent). The vote cast is
-/// gov5's prepare_vote_v2, byte for byte.
+/// vote, nor does the check alone: under `vote_gate_executed`
+/// (docs/P1_INCLUDABILITY_DRAFT.md 3.1, and the V6 README's reading below
+/// its Verdicts table) Round 1 waits for this node's own execution with the
+/// includability check passed (`BlockImported` on profile 1). The vote cast
+/// is gov5's prepare_vote_v2, byte for byte.
 #[test]
 fn v6_round1_gate() {
     let v6 = load();
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     let ConsensusMessage::Proposal(p) = &proposal else { panic!("a proposal") };
-    let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+    let (block, parent, view) = (p.block_hash, p.justify_qc.block_hash, p.view);
     engine.process_event(ConsensusEvent::Message(proposal)).expect("proposal_v2 accepted");
+    engine.remember_header_view(block, view); // the header view (AM38 item 6)
     engine.header_known(block, parent).expect("the header");
     assert_eq!(votes(&outputs(&mut rx)).len(), 0, "no Round 1 on the header");
     engine.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
+    assert_eq!(votes(&outputs(&mut rx)).len(), 0, "no Round 1 on the check alone");
+    engine.process_event(ConsensusEvent::BlockImported(block)).expect("executed, check passed");
     let cast = votes(&outputs(&mut rx));
-    assert_eq!(cast.len(), 1, "Round 1 on the check");
+    assert_eq!(cast.len(), 1, "Round 1 on the execution and the check");
     let gov5 = v6.wire("prepare_vote_v2");
     let H2Message::Vote(want) = &gov5 else { panic!("a vote") };
     assert_eq!((cast[0].view, cast[0].block_hash, cast[0].voter), (want.view, want.block_hash, want.voter));
@@ -366,8 +369,9 @@ fn v6_round1_refused_block() {
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     let ConsensusMessage::Proposal(p) = &proposal else { panic!("a proposal") };
-    let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+    let (block, parent, view) = (p.block_hash, p.justify_qc.block_hash, p.view);
     engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
+    engine.remember_header_view(block, view); // the header view (AM38 item 6)
     engine.header_known(block, parent).expect("the header");
     engine.process_event(ConsensusEvent::BlockRejected(block)).expect("the rejection");
     assert!(votes(&outputs(&mut rx)).is_empty(), "no Round 1 on a refused block");
@@ -382,8 +386,9 @@ fn v6_round2_gate() {
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     let ConsensusMessage::Proposal(p) = &proposal else { panic!("a proposal") };
-    let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+    let (block, parent, view) = (p.block_hash, p.justify_qc.block_hash, p.view);
     engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
+    engine.remember_header_view(block, view); // the header view (AM38 item 6)
     engine.header_known(block, parent).expect("the header");
     engine.process_event(ConsensusEvent::BlockChecked(block)).expect("the check");
     let _ = outputs(&mut rx);
@@ -414,6 +419,18 @@ fn refused(engine: &mut ConsensusEngine, message: ConsensusMessage) -> String {
     engine.process_event(ConsensusEvent::Message(message)).expect_err("refused").to_string()
 }
 
+/// Puts `engine` in proposal_v2's view by its (valid) justify QC, as the
+/// fleet's Decide or PrepareQC would: AM48 1.2 (second review, F1) no longer
+/// lets a refused future-view proposal carry the node there on QC(V), so a
+/// refusal is judged in the proposal's own view.
+fn in_proposal_view(v6: &V6, engine: &mut ConsensusEngine) {
+    let ConsensusMessage::Proposal(p) = v6.engine_message(v6.wire("proposal_v2")).expect("bridged") else {
+        panic!("a proposal")
+    };
+    engine.adopt_verified_qc_and_enter(&p.justify_qc, None).expect("entered");
+    assert_eq!(engine.current_view(), p.view);
+}
+
 /// `proposal_wrong_proposer`, `proposal_vote_domain_signature`,
 /// `proposal_justify_foreign_set`.
 #[test]
@@ -424,11 +441,13 @@ fn v6_proposal_refusals() {
     let vote_preimage = h2_v4::vote_signing_message(v6.identity, p.view, p.block_hash);
 
     let (mut engine, _rx) = v6.engine(0);
+    in_proposal_view(&v6, &mut engine);
     let err = refused(&mut engine, resigned_proposal(&v6, 3, &proposal_preimage, |_| {}));
     println!("proposal_wrong_proposer: {err}");
     assert!(err.to_lowercase().contains("proposer"), "{err}");
 
     let (mut engine, _rx) = v6.engine(0);
+    in_proposal_view(&v6, &mut engine);
     let err = refused(&mut engine, resigned_proposal(&v6, 2, &vote_preimage, |_| {}));
     println!("proposal_vote_domain_signature: {err}");
     assert!(err.to_lowercase().contains("signature"), "{err}");
@@ -436,6 +455,7 @@ fn v6_proposal_refusals() {
     let (mut engine, _rx) = v6.engine(0);
     let justify_preimage = h2_v4::vote_signing_message(v6.identity, p.justify_qc.view, p.justify_qc.block_hash);
     let foreign = v6.aggregate(&foreign_keys(), &justify_preimage);
+    in_proposal_view(&v6, &mut engine);
     let err = refused(&mut engine, resigned_proposal(&v6, 2, &proposal_preimage, |p| p.justify_qc.aggregate_signature = foreign.clone()));
     println!("proposal_justify_foreign_set: {err}");
     assert!(err.to_lowercase().contains("quorum") || err.to_lowercase().contains("qc"), "{err}");
@@ -467,8 +487,9 @@ fn v6_lock_rules() {
         let (mut engine, rx) = v6.engine(0);
         let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
         engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
+        engine.remember_header_view(p2.block_hash, p2.view); // the header view (AM38 item 6)
         engine.header_known(p2.block_hash, view1_qc.block_hash).expect("the header");
-        engine.process_event(ConsensusEvent::BlockChecked(p2.block_hash)).expect("the check");
+        engine.process_event(ConsensusEvent::BlockImported(p2.block_hash)).expect("executed, check passed");
         let pqc = v6.engine_message(H2Message::PrepareQc(pqc2.clone())).expect("bridged");
         engine.process_event(ConsensusEvent::Message(pqc)).expect("accepted");
         (engine, rx)
@@ -486,15 +507,16 @@ fn v6_lock_rules() {
 
     // Locked at view 1 (proposal_v2 seen, no PrepareQC yet): the view-3
     // proposal justified by the view-2 PrepareQC is accepted, the lock moves,
-    // and the prepare vote follows the check.
+    // and the prepare vote follows the execution.
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
     assert_eq!(engine.locked_qc().view, 1);
     engine.process_event(ConsensusEvent::Message(proposal3(pqc2.qc.clone()))).expect("accepted");
     assert_eq!(engine.locked_qc().view, 2, "the lock moved to view 2");
+    engine.remember_header_view(block3, 3); // the header view (AM38 item 6)
     engine.header_known(block3, p2.block_hash).expect("the header");
-    engine.process_event(ConsensusEvent::BlockChecked(block3)).expect("the check");
+    engine.process_event(ConsensusEvent::BlockImported(block3)).expect("executed, check passed");
     assert!(votes(&outputs(&mut rx)).iter().any(|v| v.view == 3 && v.block_hash == block3), "the prepare vote for view 3");
 }
 
@@ -522,6 +544,7 @@ fn v6_prepare_qc_refusals() {
         let (mut engine, mut rx) = v6.engine(0);
         let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
         engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
+        engine.remember_header_view(pqc.block_hash, pqc.view); // the header view (AM38 item 6)
         engine.header_known(pqc.block_hash, B256::ZERO).ok();
         engine.process_event(ConsensusEvent::BlockChecked(pqc.block_hash)).expect("the check");
         engine.process_event(ConsensusEvent::BlockImported(pqc.block_hash)).expect("the import");
@@ -629,6 +652,9 @@ fn v6_timeout_certificate_verdicts() {
     let (mut engine, mut rx) = v6.engine(after.proposer);
     assert_eq!((nv.view % 4) as u32, after.proposer);
     engine.process_event(ConsensusEvent::Message(new_view_with(&v6, |_| {}))).expect("the NewView");
+    // The service records the built block's parent, the block it was asked
+    // on, before `BlockReady`; the engine checks it extends the justify.
+    engine.remember_parent(after.block_hash, engine.proposal_parent());
     engine.process_event(ConsensusEvent::BlockReady(after.block_hash, None)).expect("block ready");
     let proposed: Vec<_> = outputs(&mut rx)
         .into_iter()

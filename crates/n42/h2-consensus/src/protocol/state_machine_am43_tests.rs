@@ -93,8 +93,8 @@ fn sent_timeout(out: &[EngineOutput]) -> Option<n42_h2_primitives::consensus::Ti
 fn vote_count(e: &mut ConsensusEngine, rx: &mut mpsc::Receiver<EngineOutput>, sks: &Keys, view: u64, block: B256, parent: B256, justify: QuorumCertificate) -> usize {
     let _ = outputs(rx);
     let _ = propose(e, sks, view, block, justify);
-    e.remember_parent(block, parent);
-    let _ = e.process_event(ConsensusEvent::BlockChecked(block));
+    e.remember_test_block(block, parent, view);
+    let _ = e.process_event(ConsensusEvent::BlockImported(block));
     votes_for(&outputs(rx), block)
 }
 
@@ -235,8 +235,9 @@ fn an_abstaining_node_s_timeout_completes_a_tc() {
     let qc = qc_by(&w, &sks, &vs, view - 1, x, &live.iter().copied().chain([d_idx]).collect::<Vec<_>>());
 
     let (mut a, _, _, _arx) = engine(a_idx, true, VoteRules::PROFILE1);
-    assert!(a.adopt_qc(&qc));
+    // AM48 1.1: the lock is raised once the node is above it.
     a.advance_to_view(view).expect("view");
+    assert!(a.adopt_qc(&qc));
     a.on_timeout().expect("A's timer");
     a.process_event(timeout(&a, &sks, view, b_idx, qc)).expect("B's timeout");
     assert_eq!(a.current_view(), view, "A and B alone form no TC");

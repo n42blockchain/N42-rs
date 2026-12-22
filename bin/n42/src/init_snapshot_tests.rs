@@ -12,6 +12,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+thread_local! {
+    /// The QMDB storage mode `init` takes off profile 1 on this test's
+    /// thread, instead of `N42_QMDB_ENTRY_FILE` (process-wide).
+    pub(super) static FILE_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// A unique scratch directory under the system temp dir, removed on drop.
 struct Scratch(PathBuf);
 
@@ -67,6 +73,11 @@ fn sample_header() -> Header {
     Header { number: 7, gas_limit: 30_000_000, timestamp: 1_234, ..Default::default() }
 }
 
+/// Each test datadir's MDBX map: reth's default reserves 8 TB of address
+/// space per open environment, and the tests running in parallel opened
+/// enough of them at once to fail an open with ENOMEM.
+const TEST_DB_MAX_SIZE: &str = "4GB";
+
 fn init_args(scratch: &Scratch, scheme: Option<&str>) -> InitArgs {
     let genesis = scratch.path("genesis.json");
     fs::write(&genesis, genesis_json(scheme)).unwrap();
@@ -76,6 +87,8 @@ fn init_args(scratch: &Scratch, scheme: Option<&str>) -> InitArgs {
         genesis.display().to_string(),
         "--datadir".to_owned(),
         scratch.path("datadir").display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
         "--state".to_owned(),
         scratch.path("state.jsonl").display().to_string(),
         "--header".to_owned(),
@@ -202,7 +215,7 @@ fn init_reports_a_missing_header_file() {
 #[test]
 fn init_refuses_a_state_dump_with_another_root() {
     let scratch = Scratch::new();
-    write_header(&scratch, 0, B256::repeat_byte(1));
+    write_header(&scratch, 2, B256::repeat_byte(1));
     fs::write(scratch.path("state.jsonl"), root_line(B256::repeat_byte(2))).unwrap();
     let err = run_init(&scratch).unwrap_err();
     assert!(err.to_string().contains("is not the header's state root"), "{err}");
@@ -211,7 +224,7 @@ fn init_refuses_a_state_dump_with_another_root() {
 #[test]
 fn init_refuses_an_empty_malformed_or_missing_state_file() {
     let scratch = Scratch::new();
-    write_header(&scratch, 0, B256::repeat_byte(1));
+    write_header(&scratch, 2, B256::repeat_byte(1));
     fs::write(scratch.path("state.jsonl"), "").unwrap();
     let err = run_init(&scratch).unwrap_err();
     assert!(err.to_string().contains("state file is empty"), "{err}");
@@ -243,6 +256,18 @@ fn account_line(address: Address, balance: u64, code: Option<&[u8]>, slots: &[(u
     }
     account.to_string()
 }
+
+/// The empty account (nonce 0, balance 0, no code) [`write_snapshot_files`]
+/// keeps as a live `[0]` leaf.
+const EMPTY: Address = Address::repeat_byte(0xEE);
+
+/// What an exporter that emits empty accounts writes for one.
+fn empty_line(address: Address) -> String {
+    serde_json::json!({ "address": address, "balance": "0x0" }).to_string()
+}
+
+/// The words `init` refuses an empty-account leaf without a dump row with.
+const UNROWED: &str = "empty-account leaves that the plain state does not carry; clients may compute different roots when one is touched — do not start; call the coordinator";
 
 /// A provider factory over a fresh temporary datadir, genesis-initialised.
 macro_rules! open_factory {
@@ -332,8 +357,9 @@ fn write_state_v2_commits_in_chunks_without_losing_accounts() {
 }
 
 /// The portable snapshot of a tree holding `alice` (nonce 1, 1,000 wei),
-/// `bob` (nonce 1, 5 wei, `code`, slots 1 = 11 and 2 = 22) and an EIP-161
-/// empty account gov5's dump leaves out, at block 1 under `header`.
+/// `bob` (nonce 1, 5 wei, `code`, slots 1 = 11 and 2 = 22) and the EIP-161
+/// empty account [`EMPTY`] (leaf `[0]`; its dump row is [`empty_line`]), at
+/// block 2 under `header`.
 fn write_snapshot_files(scratch: &Scratch, alice: Address, bob: Address, code: &[u8]) -> Header {
     write_snapshot_files_at(scratch, alice, bob, code, None).inner
 }
@@ -347,7 +373,7 @@ fn write_snapshot_files_at(
     code: &[u8],
     registry_root: Option<B256>,
 ) -> n42_header::N42Header {
-    write_snapshot_files_on(scratch, alice, bob, code, registry_root, 1, B256::ZERO)
+    write_snapshot_files_on(scratch, alice, bob, code, registry_root, 2, B256::ZERO)
 }
 
 /// [`write_snapshot_files_at`] at block `number` on `parent_hash`.
@@ -359,6 +385,21 @@ fn write_snapshot_files_on(
     registry_root: Option<B256>,
     number: u64,
     parent_hash: B256,
+) -> n42_header::N42Header {
+    write_snapshot_files_with(scratch, alice, bob, code, registry_root, number, parent_hash, &[(EMPTY, vec![0])])
+}
+
+/// [`write_snapshot_files_on`] with `extra` as the account leaves beside alice's and bob's.
+#[allow(clippy::too_many_arguments)]
+fn write_snapshot_files_with(
+    scratch: &Scratch,
+    alice: Address,
+    bob: Address,
+    code: &[u8],
+    registry_root: Option<B256>,
+    number: u64,
+    parent_hash: B256,
+    extra: &[(Address, Vec<u8>)],
 ) -> n42_header::N42Header {
     use n42_twig_core::qmdb_compat::{
         encode_gov5_account_value, gov5_account_key, gov5_storage_key, QmdbCompatTree, QmdbPortableSnapshot,
@@ -374,7 +415,9 @@ fn write_snapshot_files_on(
         let key = gov5_storage_key(&bob.0 .0, &B256::with_last_byte(slot).0);
         tree.set(key, B256::with_last_byte(value).to_vec()).unwrap();
     }
-    tree.set(gov5_account_key(&Address::repeat_byte(0xEE).0 .0), vec![0]).unwrap();
+    for (address, leaf) in extra {
+        tree.set(gov5_account_key(&address.0 .0), leaf.clone()).unwrap();
+    }
     let header = n42_header::N42Header {
         inner: Header {
             number,
@@ -437,6 +480,15 @@ fn write_snapshot_files_on(
 /// and every live leaf but a retained empty account must be in the dump.
 #[test]
 fn init_refuses_a_dump_the_snapshot_does_not_authenticate() {
+    // Both storage modes: the heap's decoded tree and the streamed entry file.
+    for file_mode in [false, true] {
+        FILE_MODE.set(Some(file_mode));
+        refuses_a_dump_the_snapshot_does_not_authenticate(file_mode);
+    }
+    FILE_MODE.set(None);
+}
+
+fn refuses_a_dump_the_snapshot_does_not_authenticate(file_mode: bool) {
     let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
     let code = [0x60u8, 0x00, 0x60, 0x00];
     let run = |lines: &[String]| {
@@ -448,19 +500,32 @@ fn init_refuses_a_dump_the_snapshot_does_not_authenticate() {
             dump.push('\n');
         }
         fs::write(scratch.path("state.jsonl"), dump).unwrap();
-        run_init(&scratch)
+        let result = run_init(&scratch);
+        let qmdb = scratch.path("datadir").join("qmdb");
+        if file_mode {
+            // A refusal leaves no entry file or checkpoint, only its reason.
+            assert_eq!(qmdb.join("entries.log").exists(), result.is_ok(), "{result:?}");
+            assert_eq!(qmdb.join(REFUSED_MARKER).exists(), result.is_err(), "{result:?}");
+        }
+        result
     };
     let honest_bob = account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]);
-    run(&[account_line(alice, 1_000, None, &[]), honest_bob.clone()]).expect("the honest dump");
+    let empty = empty_line(EMPTY);
+    run(&[account_line(alice, 1_000, None, &[]), honest_bob.clone(), empty.clone()]).expect("the honest dump");
 
-    let err = run(&[account_line(alice, 1_001, None, &[]), honest_bob.clone()]).unwrap_err();
+    let err = run(&[account_line(alice, 1_001, None, &[]), honest_bob.clone(), empty.clone()]).unwrap_err();
     assert!(format!("{err:#}").contains("not authenticated"), "inflated balance: {err:#}");
     let err = run(&[account_line(alice, 1_000, None, &[]), account_line(bob, 5, Some(&code), &[(1, 11), (2, 23)])])
         .unwrap_err();
     assert!(format!("{err:#}").contains("not authenticated"), "changed slot: {err:#}");
     let err = run(&[account_line(alice, 1_000, None, &[]), account_line(bob, 5, Some(&code), &[(1, 11)])]).unwrap_err();
     assert!(format!("{err:#}").contains("incomplete"), "missing slot: {err:#}");
-    let err = run(std::slice::from_ref(&honest_bob)).unwrap_err();
+    // A zero-value slot row has no leaf to match but was written and counted.
+    let zero_slot = account_line(bob, 5, Some(&code), &[(1, 11), (2, 22), (3, 0)]);
+    let err = run(&[account_line(alice, 1_000, None, &[]), zero_slot, empty.clone()]).unwrap_err();
+    assert!(format!("{err:#}").contains("is a zero-value row"), "zero slot: {err:#}");
+    assert!(format!("{err:#}").contains(&format!("storage {bob} {}", B256::with_last_byte(3))), "names it: {err:#}");
+    let err = run(&[honest_bob.clone(), empty]).unwrap_err();
     assert!(format!("{err:#}").contains("incomplete"), "missing account: {err:#}");
     // A repeated row cannot stand in for a missing one.
     let err = run(&[honest_bob.clone(), honest_bob]).unwrap_err();
@@ -483,7 +548,7 @@ fn init_starts_at_a_head_that_carries_a_registry_root() {
 
     let read = read_header_from_file(&scratch.path("header.rlp")).unwrap();
     assert_eq!(read.mobile_registry_root, Some(registry_root));
-    assert_eq!(read.slot_number, Some(1));
+    assert_eq!(read.slot_number, Some(2));
     assert_eq!(read.hash_slow(), header.hash_slow());
     assert_ne!(read.hash_slow(), header.inner.hash_slow(), "the root is part of the hash");
     let rlp = fs::read(scratch.path("header.rlp")).unwrap();
@@ -493,10 +558,11 @@ fn init_starts_at_a_head_that_carries_a_registry_root() {
     );
 
     let dump = format!(
-        "{}{}\n{}\n",
+        "{}{}\n{}\n{}\n",
         root_line(header.state_root),
         account_line(alice, 1_000, None, &[]),
-        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
     );
     fs::write(scratch.path("state.jsonl"), dump).unwrap();
     run_init(&scratch).expect("init at a root-carrying head");
@@ -505,9 +571,57 @@ fn init_starts_at_a_head_that_carries_a_registry_root() {
     let Environment { provider_factory, .. } =
         args.env.init::<N42Node>(AccessRights::RO, reth_tasks::Runtime::test()).unwrap();
     let provider = provider_factory.provider().unwrap();
-    let stored = provider.header_by_number(1).unwrap().expect("the head is stored");
+    let stored = provider.header_by_number(2).unwrap().expect("the head is stored");
     assert_eq!(stored, header);
-    assert_eq!(provider.block_hash(1).unwrap(), Some(header.hash_slow()));
+    assert_eq!(provider.block_hash(2).unwrap(), Some(header.hash_slow()));
+}
+
+/// CP1 section 7: H is told from a genesis sync by the stored bodies (genesis
+/// and H only), which at H = 1 look like a synced node's first block, so a
+/// snapshot below block 2 is refused -- before the datadir is opened, so a
+/// refused init leaves no datadir (or an empty one untouched) and a retry with
+/// a good snapshot into the same path succeeds.
+#[test]
+fn init_refuses_a_snapshot_below_block_2() {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    for (number, existing) in [(0u64, false), (1, false), (1, true)] {
+        let scratch = Scratch::new();
+        let datadir = scratch.path("datadir");
+        if existing {
+            fs::create_dir_all(&datadir).unwrap();
+        }
+        // Every input good but the head's number: only the height check refuses.
+        let good = write_snapshot_files(&scratch, alice, bob, &code);
+        let good_rlp = fs::read(scratch.path("header.rlp")).unwrap();
+        let dump = format!(
+            "{}{}\n{}\n{}\n",
+            root_line(good.state_root),
+            account_line(alice, 1_000, None, &[]),
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+            empty_line(EMPTY)
+        );
+        fs::write(scratch.path("state.jsonl"), &dump).unwrap();
+        write_header(&scratch, number, good.state_root);
+        let err = run_init(&scratch).unwrap_err();
+        assert!(err.to_string().contains("must be block 2 or later"), "block {number}: {err}");
+        if existing {
+            assert_eq!(fs::read_dir(&datadir).unwrap().count(), 0, "block {number}: the empty datadir is untouched");
+        } else {
+            assert!(!datadir.exists(), "block {number}: no datadir was created");
+        }
+        // The good snapshot at block 2 into the same path: init succeeds.
+        assert_eq!(good.number, 2);
+        fs::write(scratch.path("header.rlp"), good_rlp).unwrap();
+        run_init(&scratch).expect("the retry at block 2");
+    }
+    // Block 2 gets past the check (and is refused later, for its dump).
+    let scratch = Scratch::new();
+    write_header(&scratch, 2, B256::repeat_byte(1));
+    fs::write(scratch.path("state.jsonl"), root_line(B256::repeat_byte(2))).unwrap();
+    let err = run_init(&scratch).unwrap_err();
+    assert!(err.to_string().contains("is not the header's state root"), "block 2: {err}");
+    assert!(!scratch.path("datadir").exists(), "a dump refused by its root line opens no datadir");
 }
 
 /// A four-member set, its rules (the `CommitQC` check only: `profile1` off so
@@ -679,10 +793,11 @@ fn init_writes_the_real_ancestor_headers_so_blockhash_reads_them() {
         .collect();
     let header = write_snapshot_files_on(&scratch, alice, bob, &code, None, 5, parent);
     let dump = format!(
-        "{}{}\n{}\n",
+        "{}{}\n{}\n{}\n",
         root_line(header.state_root),
         account_line(alice, 1_000, None, &[]),
-        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
     );
     fs::write(scratch.path("state.jsonl"), dump).unwrap();
     let hex: String = chain[1..]
@@ -732,4 +847,923 @@ fn the_dump_leaves_out_empty_accounts_only() {
     let slots = BTreeMap::from([(B256::with_last_byte(1), B256::with_last_byte(2))]);
     let row = dump_account(0, U256::ZERO, None, slots.clone()).unwrap();
     assert_eq!(row.storage, Some(slots));
+}
+
+/// CP1: the streamed import refuses a snapshot whose leaf or trailer is
+/// damaged, or whose root is not the header's, and leaves nothing a node
+/// could start from: no entry file, no checkpoint, a marker with the reason.
+/// The honest one leaves a QMDB that reopens at the head's root.
+#[test]
+fn the_streamed_init_refuses_a_damaged_snapshot_and_leaves_nothing_usable() {
+    FILE_MODE.set(Some(true));
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let run = |damage: &dyn Fn(&mut Vec<u8>)| {
+        let scratch = Scratch::new();
+        let header = write_snapshot_files(&scratch, alice, bob, &code);
+        let dump = format!(
+            "{}{}\n{}\n{}\n",
+            root_line(header.state_root),
+            account_line(alice, 1_000, None, &[]),
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+            empty_line(EMPTY)
+        );
+        fs::write(scratch.path("state.jsonl"), dump).unwrap();
+        let mut snapshot = fs::read(scratch.path("snapshot.bin")).unwrap();
+        damage(&mut snapshot);
+        fs::write(scratch.path("snapshot.bin"), snapshot).unwrap();
+        let result = run_init(&scratch);
+        let qmdb = scratch.path("datadir").join("qmdb");
+        let usable = qmdb.join("entries.log").exists() || qmdb.join("forest.ckpt").exists();
+        let marker = qmdb.join(REFUSED_MARKER).exists();
+        (scratch, header, result, usable, marker)
+    };
+    let reseal = |bytes: &mut Vec<u8>| {
+        bytes.truncate(bytes.len() - 32);
+        let digest = blake3::hash(bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+    };
+    // The first record's value: v1 header (152 bytes), slot 8, flag 1, key 32, len 4.
+    let leaf = |bytes: &mut Vec<u8>| {
+        bytes[152 + 8 + 1 + 32 + 4] ^= 1;
+        reseal(bytes);
+    };
+    let trailer = |bytes: &mut Vec<u8>| {
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+    };
+    // The claimed root (after magic, chain id, genesis, number, hash).
+    let root = |bytes: &mut Vec<u8>| {
+        bytes[8 + 8 + 32 + 8 + 32] ^= 1;
+        reseal(bytes);
+    };
+    for (case, damage) in [("leaf", &leaf as &dyn Fn(&mut Vec<u8>)), ("trailer", &trailer), ("root", &root)] {
+        let (_scratch, _, result, usable, marker) = run(damage);
+        let err = result.expect_err(case);
+        assert!(format!("{err:#}").contains("portable snapshot"), "{case}: {err:#}");
+        assert!(!usable, "{case}: QMDB files left behind");
+        assert!(marker, "{case}: no refusal marker");
+    }
+    let (scratch, header, result, usable, marker) = run(&|_| {});
+    result.expect("the honest snapshot");
+    assert!(usable && !marker);
+    let chain = init_args(&scratch, Some("qmdb")).env.chain;
+    let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), scratch.path("datadir").join("qmdb"), true);
+    qmdb.initialize((header.number, header.hash_slow())).expect("the QMDB reopens at the head");
+    assert_eq!(qmdb.head(), Some((header.number, header.hash_slow())));
+    FILE_MODE.set(None);
+}
+
+/// CP1: a snapshot that is consistent in itself (its stream root checks)
+/// but whose root is not the trusted header's is refused by the streamed
+/// init, with nothing usable left behind.
+#[test]
+fn the_streamed_init_refuses_a_root_other_than_the_headers() {
+    FILE_MODE.set(Some(true));
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    // The header names another root; the snapshot is relabelled to its hash.
+    let other = Header { state_root: B256::repeat_byte(0x5a), ..header };
+    fs::write(scratch.path("header.rlp"), header_rlp(&other)).unwrap();
+    let mut snapshot = fs::read(scratch.path("snapshot.bin")).unwrap();
+    snapshot[8 + 8 + 32 + 8..8 + 8 + 32 + 8 + 32].copy_from_slice(other.hash_slow().as_slice());
+    snapshot.truncate(snapshot.len() - 32);
+    let digest = blake3::hash(&snapshot);
+    snapshot.extend_from_slice(digest.as_bytes());
+    fs::write(scratch.path("snapshot.bin"), snapshot).unwrap();
+    let dump = format!(
+        "{}{}\n{}\n{}\n",
+        root_line(other.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    let err = run_init(&scratch).unwrap_err();
+    assert!(format!("{err:#}").contains("is not the header's state root"), "{err:#}");
+    let qmdb = scratch.path("datadir").join("qmdb");
+    assert!(!qmdb.join("entries.log").exists() && !qmdb.join("forest.ckpt").exists());
+    assert!(qmdb.join(REFUSED_MARKER).exists());
+    FILE_MODE.set(None);
+}
+
+/// CP1 rules 1 and 2: the QC names P+1..=P+256, `commit-qc.bin` starts at
+/// its block and ends at exactly max(P-255, 1); shorter, further, a QC past
+/// P+256 or a manifest naming another lowest header are refused.
+#[test]
+fn a_bundle_window_is_exactly_the_blockhash_headers_under_a_near_qc() {
+    // P = 300: the headers run 302..=45.
+    check_bundle_window(300, 302, Some(302), Some(45), 45).expect("the strict shape");
+    check_bundle_window(300, 556, Some(556), Some(45), 45).expect("a QC on P+256");
+    // A short chain: P = 10 carries 1..
+    check_bundle_window(10, 11, Some(11), Some(1), 1).expect("down to block 1");
+    let refused = |pivot, named, top, bottom, lowest, what: &str| {
+        let err = check_bundle_window(pivot, named, top, bottom, lowest).expect_err(what);
+        assert!(!err.to_string().is_empty(), "{what}");
+    };
+    refused(300, 302, Some(302), Some(46), 45, "stops short of P-255");
+    refused(300, 302, Some(302), Some(44), 45, "goes below P-255");
+    refused(300, 302, Some(303), Some(45), 45, "headers above the QC's block");
+    refused(300, 557, Some(557), Some(45), 45, "a QC beyond P+256");
+    refused(300, 300, Some(300), Some(45), 45, "a QC on P itself");
+    refused(300, 302, Some(302), Some(45), 46, "the manifest's lowest header");
+    refused(10, 11, Some(11), Some(2), 2, "a short chain that does not reach block 1");
+}
+
+/// CP1 rule 3: a bundle header file is raw canonical RLP only.
+#[test]
+fn a_bundle_header_is_raw_canonical_rlp_only() {
+    let scratch = Scratch::new();
+    let header = sample_header();
+    let raw = header_rlp(&header);
+    let path = scratch.path("h.rlp");
+    fs::write(&path, &raw).unwrap();
+    assert_eq!(read_raw_header(&path).unwrap(), header.clone().into());
+    for (case, bytes) in [
+        ("hex", hex::encode_prefixed(&raw).into_bytes()),
+        ("bare hex", hex::encode(&raw).into_bytes()),
+        ("trailing", [raw.clone(), vec![0]].concat()),
+        // The list length in a longer form than it needs (0xf9 -> 0xfa 00 ...).
+        ("non-canonical", {
+            assert_eq!(raw[0], 0xf9);
+            [vec![0xfa, 0x00], raw[1..].to_vec()].concat()
+        }),
+    ] {
+        fs::write(&path, &bytes).unwrap();
+        assert!(read_raw_header(&path).is_err(), "{case}");
+    }
+    // The payload's headers too.
+    let qc = vec![1, 2, 3];
+    let mut payload = n42::snapshot_bundle::encode_commit_qc_payload(&qc, &[header.into()]).unwrap();
+    n42::snapshot_bundle::decode_commit_qc_payload(&payload).expect("canonical");
+    let at = 4 + qc.len() + 2 + 4;
+    assert_eq!(payload[at], 0xf9);
+    payload[at] = 0xfa;
+    payload.insert(at + 1, 0);
+    let len = u32::from_le_bytes(payload[at - 4..at].try_into().unwrap()) + 1;
+    payload[at - 4..at].copy_from_slice(&len.to_le_bytes());
+    assert!(n42::snapshot_bundle::decode_commit_qc_payload(&payload).is_err());
+}
+
+/// CP1 rule 4: init takes only an empty datadir; one already at the
+/// snapshot's head is refused like any other.
+#[test]
+fn init_refuses_a_datadir_already_at_the_head() {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    let dump = format!(
+        "{}{}\n{}\n{}\n",
+        root_line(header.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    run_init(&scratch).expect("the first init");
+    let err = run_init(&scratch).unwrap_err();
+    assert!(format!("{err:#}").contains("init needs an empty datadir"), "{err:#}");
+}
+
+/// CP1 start: the validator's copy of the checked `commit-qc.bin` bytes,
+/// byte for byte, under the name the validator reads
+/// (`n42_h2_node::cp1_anchor::ANCHOR_QC_FILE`).
+#[test]
+fn the_consensus_anchor_is_the_bundles_commit_qc_byte_for_byte() {
+    let root = std::env::temp_dir().join(format!("cp1-consensus-anchor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let checked: &[u8] = b"\x05\0\0\0qcqcq\0\0";
+    let consensus = root.join("consensus");
+    write_consensus_anchor(checked, &consensus).expect("written");
+    assert_eq!(CONSENSUS_ANCHOR_FILE, "cp1-anchor-qc.bin");
+    assert_eq!(std::fs::read(consensus.join(CONSENSUS_ANCHOR_FILE)).expect("read"), checked);
+    assert!(!consensus.join("cp1-anchor-qc.bin.tmp").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A bundle-started node serves its pivot as `safe` and `finalized` from the
+/// first start (mixed round mxb3: they read genesis for minutes). A snapshot
+/// init without a bundle stores neither tag, as before; with the pivot
+/// stored, reth restores both at start.
+#[test]
+fn a_bundle_pivot_is_restored_as_safe_and_finalized() {
+    use reth_provider::{providers::BlockchainProvider, ChainStateBlockReader};
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    let dump = format!(
+        "{}{}\n{}\n{}\n",
+        root_line(header.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    run_init(&scratch).expect("init");
+    let pivot = (header.number, n42_header::N42Header::from(header).hash_slow());
+
+    let args = init_args(&scratch, Some("qmdb"));
+    let Environment { provider_factory, .. } =
+        args.env.init::<N42Node>(AccessRights::RW, reth_tasks::Runtime::test()).unwrap();
+    {
+        let provider = provider_factory.provider().unwrap();
+        assert_eq!(provider.last_finalized_block_number().unwrap(), None, "a non-bundle init stores no finalized block");
+        assert_eq!(provider.last_safe_block_number().unwrap(), None, "a non-bundle init stores no safe block");
+    }
+
+    // What `init --bundle` writes beside the head.
+    let provider_rw = provider_factory.database_provider_rw().unwrap();
+    save_certified_pivot(&provider_rw, pivot.0).unwrap();
+    provider_rw.commit().unwrap();
+
+    let blockchain = BlockchainProvider::new(provider_factory).unwrap();
+    let state = blockchain.canonical_in_memory_state();
+    let safe = state.get_safe_header().map(|h| (h.number, h.hash()));
+    let finalized = state.get_finalized_header().map(|h| (h.number, h.hash()));
+    assert_eq!((safe, finalized), (Some(pivot), Some(pivot)), "safe = finalized = the pivot at start");
+}
+
+/// An empty-account leaf (`[0]`, kept by gov5's QMDB since before EIP-161)
+/// without a dump row would be in QMDB but not in the plain state execution
+/// reads, so a later touch deletes it on gov5 and nowhere here: init refuses
+/// it in both storage modes and leaves nothing a node starts from.
+#[test]
+fn init_refuses_an_empty_account_leaf_without_a_row() {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    for file_mode in [false, true] {
+        FILE_MODE.set(Some(file_mode));
+        let scratch = Scratch::new();
+        let header = write_snapshot_files(&scratch, alice, bob, &code);
+        let dump = format!(
+            "{}{}\n{}\n",
+            root_line(header.state_root),
+            account_line(alice, 1_000, None, &[]),
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])
+        );
+        fs::write(scratch.path("state.jsonl"), dump).unwrap();
+        let err = run_init(&scratch).unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("the snapshot holds 1 {UNROWED}")), "file mode {file_mode}: {err:#}");
+        let chain = init_args(&scratch, Some("qmdb")).env.chain;
+        let dir = scratch.path("datadir").join("qmdb");
+        let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), dir.clone(), file_mode);
+        let head = (header.number, n42_header::N42Header::from(header).hash_slow());
+        assert!(qmdb.initialize(head).is_err(), "file mode {file_mode}: a QMDB a node could start from");
+        assert!(dir.join(REFUSED_MARKER).exists(), "file mode {file_mode}: the refusal leaves its reason");
+    }
+    FILE_MODE.set(None);
+}
+
+/// An empty-account leaf with a dump row becomes a plain-state row
+/// (`Account { 0, 0, None }`), so the node's execution of a 0-value transfer
+/// touching it finds the account and, under EIP-161, deletes it: the write
+/// set deletes the leaf and the QMDB root is the snapshot's with the leaf
+/// removed, as gov5 computes it.
+#[test]
+fn an_empty_account_with_a_row_is_deleted_by_a_zero_value_touch() {
+    use n42_twig_core::qmdb_compat::QmdbOps;
+    use reth_evm::{execute::Executor as _, ConfigureEvm as _};
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    FILE_MODE.set(Some(false));
+    let scratch = Scratch::new();
+    let header = write_snapshot_files(&scratch, alice, bob, &code);
+    let dump = format!(
+        "{}{}\n{}\n{}\n",
+        root_line(header.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    run_init(&scratch).expect("init with the empty account's row");
+    FILE_MODE.set(None);
+
+    let args = init_args(&scratch, Some("qmdb"));
+    let chain = args.env.chain.clone();
+    let Environment { provider_factory, .. } =
+        args.env.init::<N42Node>(AccessRights::RO, reth_tasks::Runtime::test()).unwrap();
+    let row = provider_factory.provider().unwrap().tx_ref().get::<tables::HashedAccounts>(keccak256(EMPTY)).unwrap();
+    assert_eq!(row, Some(Account { nonce: 0, balance: U256::ZERO, bytecode_hash: None }), "the plain-state row");
+
+    // Block 3: alice sends 0 wei to the empty account, at no fee.
+    let head_hash = n42_header::N42Header::from(header.clone()).hash_slow();
+    let tx = alloy_consensus::TxEip1559 {
+        chain_id: 1143,
+        nonce: 1,
+        gas_limit: 21_000,
+        to: alloy_primitives::TxKind::Call(EMPTY),
+        ..Default::default()
+    };
+    let signed = reth_ethereum_primitives::TransactionSigned::from(alloy_consensus::Signed::new_unchecked(
+        tx,
+        alloy_primitives::Signature::test_signature(),
+        B256::ZERO,
+    ));
+    let block = n42_tx_types::Block {
+        header: n42_header::N42Header::from(Header {
+            number: 3,
+            parent_hash: head_hash,
+            timestamp: 1,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        }),
+        body: alloy_consensus::BlockBody {
+            transactions: vec![n42_tx_types::N42TxEnvelope::from(signed)],
+            ommers: Vec::new(),
+            withdrawals: Some(Default::default()),
+        },
+    };
+    let block = reth_primitives_traits::RecoveredBlock::new_unhashed(block, vec![alice]);
+    let state = provider_factory.latest().unwrap();
+    let db = reth_evm::database::StateProviderDatabase::new(reth_provider::StateProvider::into_evm_state_provider(&state));
+    let evm_config = n42_engine_types::n42_evm::N42EvmConfig::new(chain.clone());
+    let output = evm_config.executor(db).execute(&block).expect("the block executes");
+    let ops = n42_qmdb_reth::sorted_operations_from_execution(&output.state, false);
+
+    // gov5's write set: alice's nonce bumped, the empty account deleted.
+    let alice_leaf = encode_gov5_account_value(2, &U256::from(1_000).to_be_bytes::<32>(), &alloy_primitives::KECCAK256_EMPTY.0);
+    let mut expected = QmdbOps::default();
+    expected.push(gov5_account_key(&alice.0 .0), Some(alice_leaf.as_slice()));
+    expected.push(gov5_account_key(&EMPTY.0 .0), None);
+    expected.sort();
+    let written: Vec<_> = ops.iter().map(|(key, value)| (*key, value.map(<[u8]>::to_vec))).collect();
+    let wanted: Vec<_> = expected.iter().map(|(key, value)| (*key, value.map(<[u8]>::to_vec))).collect();
+    assert_eq!(written, wanted, "the write set");
+
+    let portable = fs::read(scratch.path("snapshot.bin")).unwrap();
+    let tree = || authenticated_tree(&portable, &chain, (header.number, head_hash), header.state_root).unwrap();
+    let root = tree().apply_sorted_ops(ops.to_operations()).expect("the node's operations apply");
+    let gov5_root = tree().apply_sorted_ops(expected.to_operations()).expect("gov5's operations apply");
+    assert_eq!(root, gov5_root, "the root with the empty account's leaf removed");
+    let mut kept = QmdbOps::default();
+    kept.push(gov5_account_key(&alice.0 .0), Some(alice_leaf.as_slice()));
+    assert_ne!(root, tree().apply_sorted_ops(kept.to_operations()).unwrap(), "the deletion moves the root");
+}
+
+/// A bundle manifest's counts must be what `init` counted: `accounts`,
+/// `storage_slots` and `qmdb_live_leaves` always (absent is refused, as every
+/// bundle carries them); gov5's empty-account counters only under
+/// `empty_counts_complete: true`, which then requires all three of them.
+#[test]
+fn the_manifests_counts_must_be_inits() {
+    let counts = InitCounts {
+        accounts: 13,
+        storage_slots: 13,
+        qmdb_live_leaves: 26,
+        empty_accounts: 3,
+        empty_accounts_with_storage: 1,
+        retained_empty: 0,
+    };
+    let manifest = |pairs: &[(&str, serde_json::Value)]| -> ManifestCounts {
+        pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect()
+    };
+    // gov5's vector (cp1_next_block_vector_v2.json): no empty counters.
+    let current = manifest(&[
+        ("accounts", 13.into()),
+        ("storage_slots", 13.into()),
+        ("qmdb_live_leaves", 26.into()),
+        ("qmdb_next_slot", 42.into()),
+        ("root_label", "post_state_root is ...".into()),
+    ]);
+    check_manifest_counts(&current, counts).expect("no empty counters: not counted, accepted");
+    let mut flag_false = current.clone();
+    flag_false.insert("empty_counts_complete".to_owned(), false.into());
+    check_manifest_counts(&flag_false, counts).expect("flag false is flag absent");
+    for key in ["accounts", "storage_slots", "qmdb_live_leaves"] {
+        let mut off = current.clone();
+        off.insert(key.to_owned(), 12.into());
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("{key} is 12, init counted")), "{key}: {err}");
+        off.insert(key.to_owned(), "13".into());
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains("not a count"), "{key}: {err}");
+        off.remove(key);
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("no {key:?}")), "{key} absent: {err}");
+    }
+
+    let mut complete = current;
+    complete.insert("empty_counts_complete".to_owned(), true.into());
+    complete.insert("empty_accounts".to_owned(), 3.into());
+    complete.insert("empty_accounts_with_storage".to_owned(), 1.into());
+    complete.insert("retained_empty".to_owned(), 0.into());
+    check_manifest_counts(&complete, counts).expect("complete and equal");
+    for (key, wrong) in [("empty_accounts", 2u64), ("empty_accounts_with_storage", 0), ("retained_empty", 1)] {
+        let mut off = complete.clone();
+        off.insert(key.to_owned(), wrong.into());
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("{key} is {wrong}, init counted")), "{key}: {err}");
+        off.remove(key);
+        let err = check_manifest_counts(&off, counts).unwrap_err();
+        assert!(err.to_string().contains(&format!("no {key:?}; empty_counts_complete requires it")), "{key}: {err}");
+    }
+    let mut bad_flag = complete;
+    bad_flag.insert("empty_counts_complete".to_owned(), "yes".into());
+    assert!(check_manifest_counts(&bad_flag, counts).unwrap_err().to_string().contains("not a boolean"));
+}
+
+/// `export` writes a row for every `[0]` leaf it can name -- one the plain
+/// state carries and the Prague system caller, which reth's state drops --
+/// so `init` takes what `export` wrote; a leaf it cannot name fails the
+/// dump with `init`'s words.
+#[test]
+fn export_names_every_empty_leaf_and_init_takes_the_result() {
+    use n42_qmdb_reth::changes::PRAGUE_SYSTEM_CALLER;
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    FILE_MODE.set(Some(false));
+    let source = Scratch::new();
+    // The genesis allocation's account is in the node's state, so in its
+    // snapshot too.
+    let allocated = Address::with_last_byte(1);
+    let allocated_leaf = encode_gov5_account_value(0, &U256::from(0x64).to_be_bytes::<32>(), &alloy_primitives::KECCAK256_EMPTY.0);
+    let extra = [(allocated, allocated_leaf), (EMPTY, vec![0]), (PRAGUE_SYSTEM_CALLER, vec![0])];
+    let header = write_snapshot_files_with(&source, alice, bob, &code, None, 2, B256::ZERO, &extra);
+    let dump = format!(
+        "{}{}\n{}\n{}\n{}\n{}\n",
+        root_line(header.state_root),
+        serde_json::json!({ "address": allocated, "balance": "0x64" }),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY),
+        empty_line(PRAGUE_SYSTEM_CALLER)
+    );
+    fs::write(source.path("state.jsonl"), dump).unwrap();
+    run_init(&source).expect("the source datadir");
+    // The source node's state lacks the system caller, as reth's does.
+    {
+        let factory = open_factory!(source);
+        let provider_rw = factory.database_provider_rw().unwrap();
+        provider_rw.tx_ref().delete::<tables::HashedAccounts>(keccak256(PRAGUE_SYSTEM_CALLER), None).unwrap();
+        provider_rw.commit().unwrap();
+    }
+
+    let target = Scratch::new();
+    let args = ExportArgs::parse_from([
+        "export".to_owned(),
+        "--chain".to_owned(),
+        source.path("genesis.json").display().to_string(),
+        "--datadir".to_owned(),
+        source.path("datadir").display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
+        "--out".to_owned(),
+        target.path("state.jsonl").display().to_string(),
+        "--qmdb-out".to_owned(),
+        target.path("snapshot.bin").display().to_string(),
+    ]);
+    export(args, reth_tasks::Runtime::test()).expect("export");
+    let written = fs::read_to_string(target.path("state.jsonl")).unwrap();
+    for address in [EMPTY, PRAGUE_SYSTEM_CALLER] {
+        assert!(written.to_lowercase().contains(&format!("{address:x}")), "a row for {address}: {written}");
+    }
+    fs::rename(target.path("state.jsonl.header.rlp"), target.path("header.rlp")).unwrap();
+    run_init(&target).expect("init takes what export wrote");
+    let factory = open_factory!(target);
+    let row = factory.provider().unwrap().tx_ref().get::<tables::HashedAccounts>(keccak256(PRAGUE_SYSTEM_CALLER)).unwrap();
+    assert_eq!(row, Some(Account::default()), "the system caller's plain row");
+
+    // A `[0]` leaf no candidate address names fails the dump.
+    let factory = open_factory!(source);
+    let provider = factory.provider().unwrap();
+    let chain = init_args(&source, Some("qmdb")).env.chain;
+    let unnamed = std::collections::HashSet::from([gov5_account_key(&EMPTY.0 .0), [0x77; 32]]);
+    let err = write_state_dump(&provider, &factory.latest().unwrap(), &chain.genesis, 2, header.state_root, &unnamed, &source.path("x.jsonl"))
+        .unwrap_err();
+    assert!(err.to_string().contains(&format!("the snapshot holds 1 {UNROWED}")), "{err}");
+    FILE_MODE.set(None);
+}
+
+/// gov5's CP1 vector v2: a profile-1 genesis and gov5's complete bundle at P.
+fn gov5_bundle_vector() -> serde_json::Value {
+    serde_json::from_slice(include_bytes!("../../../crates/n42/h2-net/tests/testdata/cp1_next_block_vector_v2.json"))
+        .expect("the vector")
+}
+
+fn vector_bytes(value: &serde_json::Value) -> Vec<u8> {
+    hex::decode(value.as_str().expect("hex")).expect("hex")
+}
+
+/// `init --bundle` into `datadir`.
+fn init_bundle(genesis: &std::path::Path, datadir: &std::path::Path, bundle_dir: &std::path::Path) -> eyre::Result<()> {
+    let args = InitArgs::parse_from([
+        "init".to_owned(),
+        "--chain".to_owned(),
+        genesis.display().to_string(),
+        "--datadir".to_owned(),
+        datadir.display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
+        "--bundle".to_owned(),
+        bundle_dir.display().to_string(),
+    ]);
+    init(args, reth_tasks::Runtime::test())
+}
+
+/// The CP1 round: gov5's bundle is imported, the node's state exported
+/// (`export --bundle`), anchored on gov5's headers (`anchor`, which writes the
+/// empty-account counters only when every `[0]` leaf has its row) and
+/// imported again (`init --bundle`), which checks every manifest count --
+/// the empty counters too, so a wrong one is refused. An anchor whose dump
+/// and leaves disagree writes nothing. Profile 1 takes only the streamed
+/// (file) mode, so this round has no heap leg.
+#[test]
+fn a_bundle_round_trips_through_export_anchor_and_init() {
+    let vector = gov5_bundle_vector();
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    fs::write(&genesis, serde_json::to_vec(&vector["genesis"]).unwrap()).unwrap();
+    let gov5 = scratch.path("gov5-bundle");
+    fs::create_dir_all(&gov5).unwrap();
+    for (name, bytes) in vector["bundle_files_hex"].as_object().unwrap() {
+        fs::write(gov5.join(name), vector_bytes(bytes)).unwrap();
+    }
+    init_bundle(&genesis, &scratch.path("datadir-1"), &gov5).expect("gov5's bundle imports");
+
+    let export_into = |dir: &std::path::Path| {
+        let args = ExportArgs::parse_from([
+            "export".to_owned(),
+            "--chain".to_owned(),
+            genesis.display().to_string(),
+            "--datadir".to_owned(),
+            scratch.path("datadir-1").display().to_string(),
+            "--db.max-size".to_owned(),
+            TEST_DB_MAX_SIZE.to_owned(),
+            "--bundle".to_owned(),
+            dir.display().to_string(),
+        ]);
+        export(args, reth_tasks::Runtime::test()).expect("export --bundle");
+    };
+    // The headers `anchor` reads: gov5's commit-qc.bin window (P+1 down to
+    // max(P-255, 1)) and P+2, whose embedded QC certifies P+1.
+    let (_, descending) = bundle::decode_commit_qc_payload(&fs::read(gov5.join(bundle::COMMIT_QC)).unwrap()).unwrap();
+    let block_p2 = vector_bytes(&vector["block_p2_rlp"]);
+    let mut body = block_p2.as_slice();
+    alloy_rlp::Header::decode(&mut body).unwrap();
+    let p2 = <n42_header::N42Header as alloy_rlp::Decodable>::decode(&mut body).unwrap();
+    let headers: String = descending
+        .iter()
+        .chain(std::iter::once(&p2))
+        .map(|h| {
+            let mut rlp = Vec::new();
+            alloy_rlp::Encodable::encode(h, &mut rlp);
+            format!("{}\n", hex::encode(rlp))
+        })
+        .collect();
+    fs::write(scratch.path("headers.hex"), headers).unwrap();
+    let anchor_on = |dir: &std::path::Path| {
+        let args = AnchorArgs::parse_from([
+            "anchor".to_owned(),
+            "--chain".to_owned(),
+            genesis.display().to_string(),
+            "--bundle".to_owned(),
+            dir.display().to_string(),
+            "--headers".to_owned(),
+            scratch.path("headers.hex").display().to_string(),
+        ]);
+        anchor(args)
+    };
+
+    let ours = scratch.path("rs-bundle");
+    export_into(&ours);
+    anchor_on(&ours).expect("anchor");
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(ours.join(bundle::MANIFEST)).unwrap()).unwrap();
+    assert_eq!(manifest["empty_counts_complete"], serde_json::json!(true), "{manifest}");
+    assert_eq!(manifest["retained_empty"], serde_json::json!(0), "{manifest}");
+    for key in ["accounts", "storage_slots", "qmdb_live_leaves", "empty_accounts", "empty_accounts_with_storage"] {
+        assert!(manifest[key].is_u64(), "{key}: {manifest}");
+    }
+    init_bundle(&genesis, &scratch.path("datadir-2"), &ours).expect("init takes the rs bundle");
+
+    // The counters are checked: one off by one is refused.
+    let mut wrong = manifest.clone();
+    wrong["empty_accounts"] = serde_json::json!(manifest["empty_accounts"].as_u64().unwrap() + 1);
+    fs::write(ours.join(bundle::MANIFEST), serde_json::to_vec_pretty(&wrong).unwrap()).unwrap();
+    let err = init_bundle(&genesis, &scratch.path("datadir-3"), &ours).unwrap_err();
+    assert!(format!("{err:#}").contains("bundle manifest: empty_accounts is"), "{err:#}");
+
+    // A dump row for an empty account no leaf backs: anchor refuses and
+    // writes none of its files.
+    let bad = scratch.path("rs-bundle-bad");
+    export_into(&bad);
+    let mut state = fs::read_to_string(bad.join(bundle::STATE)).unwrap();
+    state.push_str(&empty_line(Address::repeat_byte(0xFF)));
+    state.push('\n');
+    fs::write(bad.join(bundle::STATE), state).unwrap();
+    let err = anchor_on(&bad).unwrap_err();
+    assert!(err.to_string().contains("empty-account rows for"), "{err}");
+    for name in [bundle::MANIFEST, bundle::NEXT_HEADER, bundle::COMMIT_QC] {
+        assert!(!bad.join(name).exists(), "anchor wrote {name}");
+    }
+}
+
+/// A profile-1 chain of this test's own: gov5's vector genesis with four
+/// validators whose BLS keys are `[i; 32]` (so this test can seal headers and
+/// sign a `CommitQC`) and the config digest recomputed for them.
+fn own_profile1_genesis(path: &std::path::Path) -> Vec<n42_h2_primitives::BlsSecretKey> {
+    let keys: Vec<_> = (1u8..=4).map(|i| n42_h2_primitives::BlsSecretKey::from_bytes(&[i; 32]).unwrap()).collect();
+    let mut genesis = gov5_bundle_vector()["genesis"].clone();
+    genesis["config"]["hotstuff"]["validators"] = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            serde_json::json!({
+                "address": Address::repeat_byte(0x10 + i as u8),
+                "blsKey": format!("0x{}", hex::encode(key.public_key().to_bytes())),
+            })
+        })
+        .collect();
+    let parsed: alloy_genesis::Genesis = serde_json::from_value(genesis.clone()).unwrap();
+    let (digest, _) = n42_qmdb_reth::profile1_digest::genesis_config_digest(&parsed).unwrap();
+    genesis["extraData"] = serde_json::json!(digest);
+    fs::write(path, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    keys
+}
+
+/// An export-layout bundle at block 2 of the chain in `genesis`, without its
+/// manifest: the genesis allocation and `empties` (`[0]` leaves) in a v2
+/// portable snapshot, a dump with a row for each of them, and the headers
+/// `anchor` reads (1..=4: block 3 sealed by its proposer, block 4 embedding a
+/// `CommitQC` on block 3) in `headers.hex` beside `dir`.
+fn own_profile1_bundle(
+    genesis: &std::path::Path,
+    keys: &[n42_h2_primitives::BlsSecretKey],
+    dir: &std::path::Path,
+    empties: &[Address],
+) {
+    use n42_twig_core::qmdb_compat::{QmdbPortableTree, PortableFormat};
+    let chain = <SnapshotChainSpecParser as reth_cli::chainspec::ChainSpecParser>::parse(genesis.to_str().unwrap()).unwrap();
+    let mut rows: BTreeMap<Address, GenesisAccount> = chain.genesis.alloc.clone().into_iter().collect();
+    for empty in empties {
+        rows.insert(*empty, GenesisAccount { nonce: Some(0), ..Default::default() });
+    }
+    let mut tree = QmdbCompatTree::new();
+    for (address, account) in &mut rows {
+        let code_hash = account.code.as_ref().map_or(alloy_primitives::KECCAK256_EMPTY, keccak256);
+        let leaf = encode_gov5_account_value(account.nonce.unwrap_or_default(), &account.balance.to_be_bytes::<32>(), &code_hash.0);
+        tree.set(gov5_account_key(&address.0 .0), leaf).unwrap();
+        if let Some(storage) = &mut account.storage {
+            storage.retain(|_, value| *value != B256::ZERO);
+            for (slot, value) in storage.iter() {
+                tree.set(gov5_storage_key(&address.0 .0, &slot.0), value.to_vec()).unwrap();
+            }
+        }
+        account.nonce.get_or_insert(0);
+    }
+    let root = B256::from(tree.root());
+
+    let rules = n42_engine_types::hotstuff_consensus::chain_header_rules(&*chain);
+    let schedule = rules.proposers.clone().unwrap();
+    let start = chain.genesis.timestamp;
+    let plain = |number: u64, parent: B256| {
+        n42_header::N42Header::from(Header { number, parent_hash: parent, timestamp: start + 8 * number, ..Default::default() })
+    };
+    let h1 = plain(1, chain.genesis_hash());
+    let h2 = n42_header::N42Header::from(Header { state_root: root, ..plain(2, h1.hash_slow()).inner });
+    // Block 3 certifies the state after block 2 (deferred depth 1): a
+    // profile-1 header sealed by its view's proposer.
+    let view = 3;
+    let proposer = schedule.proposer(view).unwrap();
+    let signer = keys.iter().position(|key| key.public_key() == proposer.bls_public_key).unwrap();
+    let mut h3 = n42_header::N42Header {
+        inner: Header {
+            number: 3,
+            parent_hash: h2.hash_slow(),
+            timestamp: start + 24,
+            beneficiary: proposer.address,
+            state_root: root,
+            gas_limit: rules.gas_limit,
+            ommers_hash: B256::ZERO,
+            withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+            parent_beacon_block_root: Some(B256::ZERO),
+            requests_hash: Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            base_fee_per_gas: Some(1_000_000_000),
+            slot_number: Some(3),
+            extra_data: n42_h2_consensus::HeaderExtra::for_view(view).encode(),
+            ..Default::default()
+        },
+        mobile_registry_root: Some(B256::ZERO),
+    };
+    let seal = keys[signer].sign_h2_v4(n42_h2_consensus::header_profile::seal_hash(&h3).as_slice()).to_bytes();
+    let mut extra = h3.inner.extra_data.to_vec();
+    let at = extra.len() - seal.len();
+    extra[at..].copy_from_slice(&seal);
+    h3.inner.extra_data = extra.into();
+    let qc = commit_qc(&rules, keys, view, h3.hash_slow(), &[0, 1, 2]);
+    let h4 = n42_header::N42Header::from(Header {
+        extra_data: n42_h2_consensus::HeaderExtra::with_committed_qc(view + 1, qc).encode(),
+        ..plain(4, h3.hash_slow()).inner
+    });
+
+    fs::create_dir_all(dir).unwrap();
+    let mut header_rlp = Vec::new();
+    alloy_rlp::Encodable::encode(&h2, &mut header_rlp);
+    fs::write(dir.join(bundle::HEADER), header_rlp).unwrap();
+    let mut state = root_line(root);
+    for (address, account) in &rows {
+        state.push_str(&serde_json::to_string(&DumpRow { address: *address, account }).unwrap());
+        state.push('\n');
+    }
+    fs::write(dir.join(bundle::STATE), state).unwrap();
+    let portable = QmdbPortableTree {
+        chain_id: chain.chain().id(),
+        genesis_hash: chain.genesis_hash().0,
+        block_number: 2,
+        block_hash: h2.hash_slow().0,
+        root: root.0,
+        slots: tree.snapshot(),
+    };
+    fs::write(dir.join(bundle::QMDB), portable.encode(PortableFormat::V2).unwrap()).unwrap();
+    let headers: String = [&h1, &h2, &h3, &h4]
+        .iter()
+        .map(|h| {
+            let mut rlp = Vec::new();
+            alloy_rlp::Encodable::encode(*h, &mut rlp);
+            format!("{}\n", hex::encode(rlp))
+        })
+        .collect();
+    fs::write(dir.with_extension("headers.hex"), headers).unwrap();
+}
+
+/// `anchor` on `dir` with the headers [`own_profile1_bundle`] wrote.
+fn anchor_dir(genesis: &std::path::Path, dir: &std::path::Path, headers: &std::path::Path) -> eyre::Result<()> {
+    anchor(AnchorArgs::parse_from([
+        "anchor".to_owned(),
+        "--chain".to_owned(),
+        genesis.display().to_string(),
+        "--bundle".to_owned(),
+        dir.display().to_string(),
+        "--headers".to_owned(),
+        headers.display().to_string(),
+    ]))
+}
+
+/// The CP1 round on a snapshot that really keeps an empty-account `[0]`
+/// leaf, with its row: the planted bundle imports, `export --bundle` writes
+/// the row again, `anchor` counts it (`empty_accounts` 1, `retained_empty`
+/// 0, flag true) and `init --bundle` takes the result, checking those
+/// counters. Without the row, `anchor` refuses and writes no bundle file.
+#[test]
+fn an_empty_leaf_with_its_row_round_trips_and_one_without_is_not_anchored() {
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    let keys = own_profile1_genesis(&genesis);
+    let planted = scratch.path("planted");
+    own_profile1_bundle(&genesis, &keys, &planted, &[EMPTY]);
+    let headers = planted.with_extension("headers.hex");
+    anchor_dir(&genesis, &planted, &headers).expect("anchor the planted bundle");
+    init_bundle(&genesis, &scratch.path("datadir-1"), &planted).expect("the planted bundle imports");
+
+    let export_into = |dir: &std::path::Path| {
+        export(
+            ExportArgs::parse_from([
+                "export".to_owned(),
+                "--chain".to_owned(),
+                genesis.display().to_string(),
+                "--datadir".to_owned(),
+                scratch.path("datadir-1").display().to_string(),
+                "--db.max-size".to_owned(),
+                TEST_DB_MAX_SIZE.to_owned(),
+                "--bundle".to_owned(),
+                dir.display().to_string(),
+            ]),
+            reth_tasks::Runtime::test(),
+        )
+        .expect("export --bundle");
+    };
+    let ours = scratch.path("exported");
+    export_into(&ours);
+    let state = fs::read_to_string(ours.join(bundle::STATE)).unwrap();
+    assert!(state.to_lowercase().contains(&format!("{EMPTY:x}")), "export wrote the empty account's row: {state}");
+    anchor_dir(&genesis, &ours, &headers).expect("anchor");
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(ours.join(bundle::MANIFEST)).unwrap()).unwrap();
+    assert_eq!(manifest["empty_counts_complete"], serde_json::json!(true), "{manifest}");
+    assert_eq!(manifest["empty_accounts"], serde_json::json!(1), "{manifest}");
+    assert_eq!(manifest["empty_accounts_with_storage"], serde_json::json!(0), "{manifest}");
+    assert_eq!(manifest["retained_empty"], serde_json::json!(0), "{manifest}");
+    init_bundle(&genesis, &scratch.path("datadir-2"), &ours).expect("init takes the exported bundle");
+
+    // The same export without the empty account's row: a `[0]` leaf no row
+    // carries, which anchor refuses before writing anything.
+    let bad = scratch.path("exported-bad");
+    export_into(&bad);
+    let state: String = fs::read_to_string(bad.join(bundle::STATE))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.to_lowercase().contains(&format!("{EMPTY:x}")))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(bad.join(bundle::STATE), state).unwrap();
+    let err = anchor_dir(&genesis, &bad, &headers).unwrap_err();
+    assert!(err.to_string().contains(&format!("the snapshot holds 1 {UNROWED}")), "{err}");
+    for name in [bundle::MANIFEST, bundle::NEXT_HEADER, bundle::COMMIT_QC] {
+        assert!(!bad.join(name).exists(), "anchor wrote {name}");
+    }
+}
+
+/// The committed-head rule's second marker writer: `init --bundle
+/// --consensus-datadir` writes `committed-head.bin` from the bundle's anchor
+/// `CommitQC` it verified (gov5's vector: a real commit-domain QC of the
+/// genesis set) -- the QC's block, its height from the anchor's headers,
+/// the QC bytes as the bundle holds them -- beside the anchor copy.
+#[test]
+fn a_bundle_init_writes_the_committed_head_marker_from_the_verified_anchor() {
+    let vector = gov5_bundle_vector();
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    fs::write(&genesis, serde_json::to_vec(&vector["genesis"]).unwrap()).unwrap();
+    let gov5 = scratch.path("gov5-bundle");
+    fs::create_dir_all(&gov5).unwrap();
+    for (name, bytes) in vector["bundle_files_hex"].as_object().unwrap() {
+        fs::write(gov5.join(name), vector_bytes(bytes)).unwrap();
+    }
+    let consensus = scratch.path("consensus");
+    let args = InitArgs::parse_from([
+        "init".to_owned(),
+        "--chain".to_owned(),
+        genesis.display().to_string(),
+        "--datadir".to_owned(),
+        scratch.path("datadir").display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
+        "--bundle".to_owned(),
+        gov5.display().to_string(),
+        "--consensus-datadir".to_owned(),
+        consensus.display().to_string(),
+    ]);
+    init(args, reth_tasks::Runtime::test()).expect("gov5's bundle imports");
+    let (qc, descending) = bundle::decode_commit_qc_payload(&fs::read(gov5.join(bundle::COMMIT_QC)).unwrap()).unwrap();
+    let named = n42_h2_wire::h2_wire::decode_h2_qc(&qc).unwrap().block_hash;
+    let height = descending.iter().find(|h| h.hash_slow() == named).map(|h| h.number);
+    assert!(height.is_some(), "the anchor's headers hold the QC's block");
+    let path = n42_h2_consensus::committed_head_marker::marker_path(&consensus);
+    let marker = n42_h2_consensus::committed_head_marker::read(&path).expect("readable").expect("written");
+    assert_eq!((marker.hash, marker.height, marker.qc), (named, height, qc));
+    assert!(consensus.join(CONSENSUS_ANCHOR_FILE).exists());
+}
+
+/// Review (b): `init --bundle --consensus-datadir` refuses to overwrite a
+/// committed-head marker that is neither the anchor's block nor one of its
+/// ancestors in the anchor's headers (higher, or another chain), before
+/// writing anything; an ancestor's marker is replaced by the anchor's.
+#[test]
+fn a_bundle_init_refuses_to_overwrite_a_marker_that_is_not_an_ancestor_of_its_anchor() {
+    use n42_h2_consensus::committed_head_marker::{self, Marker};
+    let vector = gov5_bundle_vector();
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    fs::write(&genesis, serde_json::to_vec(&vector["genesis"]).unwrap()).unwrap();
+    let gov5 = scratch.path("gov5-bundle");
+    fs::create_dir_all(&gov5).unwrap();
+    for (name, bytes) in vector["bundle_files_hex"].as_object().unwrap() {
+        fs::write(gov5.join(name), vector_bytes(bytes)).unwrap();
+    }
+    let (qc, descending) = bundle::decode_commit_qc_payload(&fs::read(gov5.join(bundle::COMMIT_QC)).unwrap()).unwrap();
+    let named = n42_h2_wire::h2_wire::decode_h2_qc(&qc).unwrap().block_hash;
+    let top = descending.iter().find(|h| h.hash_slow() == named).map(|h| h.number).expect("anchor height");
+    let parent = descending.iter().find(|h| h.number + 1 == top).expect("the anchor's parent");
+    let run = |name: &str, existing: Marker| {
+        let consensus = scratch.path(&format!("consensus-{name}"));
+        let path = committed_head_marker::marker_path(&consensus);
+        fs::create_dir_all(&consensus).unwrap();
+        committed_head_marker::write(&path, &existing).unwrap();
+        let args = InitArgs::parse_from([
+            "init".to_owned(),
+            "--chain".to_owned(),
+            genesis.display().to_string(),
+            "--datadir".to_owned(),
+            scratch.path(&format!("datadir-{name}")).display().to_string(),
+            "--db.max-size".to_owned(),
+            TEST_DB_MAX_SIZE.to_owned(),
+            "--bundle".to_owned(),
+            gov5.display().to_string(),
+            "--consensus-datadir".to_owned(),
+            consensus.display().to_string(),
+        ]);
+        let result = init(args, reth_tasks::Runtime::test());
+        (result, committed_head_marker::read(&path).unwrap().unwrap(), consensus)
+    };
+    for (name, hash, height) in [("higher", B256::repeat_byte(0x77), Some(top + 5)), ("other-chain", B256::repeat_byte(0x78), Some(top - 1))] {
+        let existing = Marker { hash, height, qc: vec![1, 2, 3] };
+        let (result, kept, consensus) = run(name, existing.clone());
+        let err = result.expect_err("refused").to_string();
+        assert!(err.contains("refusing to overwrite"), "{name}: {err}");
+        assert_eq!(kept, existing, "{name}: the marker is untouched");
+        assert!(!consensus.join(CONSENSUS_ANCHOR_FILE).exists(), "{name}: nothing written");
+    }
+    let (result, written, _) = run("ancestor", Marker { hash: parent.hash_slow(), height: Some(parent.number), qc: vec![1] });
+    result.expect("an ancestor's marker is replaced");
+    assert_eq!((written.hash, written.height, written.qc), (named, Some(top), qc));
 }

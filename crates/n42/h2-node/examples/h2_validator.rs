@@ -77,7 +77,6 @@ use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{JwtSecret, PayloadAttributes};
 use n42_h2_consensus::{ConsensusEngine, EngineOutput, ValidatorInfo, ValidatorSet};
 use n42_h2_el_rpc::{EngineApiClient, HttpTransport};
-use n42_h2_execution::{ExecutionDriver, ExecutionLayer};
 use n42_h2_net::{H2V4Transport, TransportConfig};
 use n42_h2_node::{ConsensusStore, H2Service, ServiceEvent};
 use n42_h2_primitives::bls::BlsSecretKey;
@@ -86,6 +85,16 @@ use n42_h2_primitives::consensus::H2V4ChainIdentity;
 /// Exit code of a validator stopped by a fatal local fault
 /// (`ServiceError::Fatal`), distinct from the 1 of any other error.
 const FATAL_EXIT_CODE: i32 = 3;
+
+/// Exit code of a validator whose checkpoint holds a last committed QC that
+/// does not verify (corrupt local consensus state): it refuses to start and
+/// writes nothing; rebuild under R5. Never restart on it
+/// (`RestartPreventExitStatus`, `docs/OPERATOR_FAULTS.md`).
+const CORRUPT_STATE_EXIT_CODE: i32 = 4;
+
+/// Exit code of a validator that cannot persist a safety halt in its
+/// datadir at start: it refuses to start. Never restart on it.
+const HALT_UNWRITABLE_EXIT_CODE: i32 = 5;
 
 /// Withdraws the profile's knobs that need a genesis feature the chain does
 /// not enable (`n42_env::profile::reconcile`); called once, as soon as the
@@ -183,6 +192,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut el_ingest: Option<String> = None;
     let mut jwt_path: Option<String> = None;
     let mut peers: Vec<String> = Vec::new();
+    let mut allow_peers: Vec<String> = Vec::new();
+    let mut p2p_allowlist = false;
     let mut listen: Vec<String> = Vec::new();
     let mut fault_tolerance: Option<u32> = None;
     let mut propose = false;
@@ -227,6 +238,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--el-ingest" => el_ingest = Some(args.next().ok_or("--el-ingest needs an address")?),
             "--jwt" => jwt_path = Some(args.next().ok_or("--jwt needs a path")?),
             "--peer" => peers.push(args.next().ok_or("--peer needs a multiaddr")?),
+            "--allow-peer" => allow_peers.push(args.next().ok_or("--allow-peer needs a peer id")?),
+            "--p2p.allowlist" => p2p_allowlist = true,
             "--body-port-offset" => body_port_offset = args.next().ok_or("--body-port-offset needs a number")?.parse()?,
             "--listen" => listen.push(args.next().ok_or("--listen needs a multiaddr")?),
             "--fault-tolerance" => {
@@ -275,7 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--test-equivocate" => test_equivocate_flag = true,
             "--observer" => observer = true,
             "--help" | "-h" => {
-                eprintln!("{USAGE}");
+                eprintln!("{USAGE}\n{}", n42_h2_node::p1_args::ALLOWLIST_REFUSES);
                 return Ok(());
             }
             other => return Err(format!("unknown argument {other}\n\n{USAGE}").into()),
@@ -348,6 +361,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })?;
             }
             if n42_qmdb_reth::profile1::is_profile1(&spec.genesis) {
+                // Stage H's body shape (no verifier entry, no fifth item)
+                // for every body this process decodes.
+                n42_h2_consensus::set_profile1_body_rules(true);
                 n42_h2_node::block_journal::require_datadir(true, observer, datadir.as_deref())?;
                 // `--block-interval-ms` is refused above; the pacing is the
                 // genesis's `blockIntervalMs` in milliseconds, not the
@@ -364,6 +380,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             base_timeout_ms.get_or_insert(hotstuff.base_timeout);
             max_timeout_ms.get_or_insert(hotstuff.max_timeout);
             period_secs = hotstuff.period.max(1);
+            // AM45 / AM46: the timers above are already the effective ones; this
+            // names them and the genesis values, once, on profile 1.
+            hotstuff.log_profile1_timers();
             hotstuff_config = Some(hotstuff.clone());
             (
                 H2V4ChainIdentity {
@@ -485,6 +504,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config = config.with_profile1(gossip);
         println!("gossip       : validated before forwarding (profile 1, AM36)");
     }
+    // Flood fix phase 1: the connection allowlist is an explicit operator
+    // opt-in (--p2p.allowlist); without it nothing changes, on profile 1 too.
+    if let Some(allowlist) = n42_h2_node::p1_args::connection_allowlist(observer, p2p_allowlist, &allow_peers, validator_count)? {
+        println!(
+            "allowlist    : --peer ids + {} --allow-peer id(s), enforced at the connection",
+            allowlist.extra.len()
+        );
+        config = config.with_connection_allowlist(allowlist);
+    }
     config.idle_connection_timeout = Duration::from_secs(600);
     for addr in &peers {
         config = config.with_peer(addr.parse()?);
@@ -589,6 +617,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // AM43: decided (and the floor, or its absence, persisted) before the
         // engine exists, so before it can sign anything.
         let mut floor_start = n42_h2_node::FloorStart::None;
+        // CP1: whether a consensus journal decides this start (then the
+        // snapshot anchor is not read).
+        let mut journal_present = false;
         let mut engine = match &store {
             None => {
                 println!("state        : in memory only (do not restart into a live fleet)");
@@ -607,8 +638,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // after the first restart.
                 let vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter> =
                     Arc::new(store.vote_log()?);
-                let epochs = n42_h2_consensus::EpochManager::new(validator_set);
+                let epochs = n42_h2_consensus::EpochManager::new(validator_set.clone());
                 let loaded = store.load()?;
+                // The checkpoint's last committed QC is checked before anything
+                // is written (the vote floor, the journal, the checkpoint): one
+                // that does not verify is corrupt local consensus state, and
+                // the validator refuses to start.
+                if let Some(recovered) = &loaded {
+                    let profile = if hotstuff_config.as_ref().is_some_and(|config| !config.interop_v4) {
+                        n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::Gov5Legacy
+                    } else {
+                        n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(identity)
+                    };
+                    if let Err(err) = n42_h2_node::persistence::check_restored_commit(recovered, &validator_set, profile) {
+                        let file = store.checkpoint_path();
+                        let qc = &recovered.last_committed_qc;
+                        tracing::error!(target: "n42.h2.node", file = %file.display(), view = qc.view, block = %qc.block_hash, %err,
+                            "the checkpoint's last committed QC does not verify: corrupt local consensus state; refusing to start, nothing written. Operator: rebuild this member's consensus state under R5");
+                        eprintln!("FATAL checkpoint: last committed QC in {} does not verify ({err}); refusing to start; rebuild under R5", file.display());
+                        std::process::exit(CORRUPT_STATE_EXIT_CODE);
+                    }
+                }
+                journal_present = loaded.is_some();
                 floor_start = store.floor_start(loaded.as_ref(), operator_vote_floor)?;
                 match loaded {
                     None => {
@@ -661,7 +712,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             (n42_h2_node::FloorStart::Abstain, _) => {
                 engine.abstain_without_floor();
-                println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
+                if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
+                    println!("vote floor   : journal missing, no floor source, abstaining until 2f+1 signed view reports give N0 (V14-1; or pass --consensus.vote-floor)");
+                } else {
+                    println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
+                }
             }
             (n42_h2_node::FloorStart::None, None) => {}
         }
@@ -685,6 +740,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rotate_on_timeout_view,
             hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
         );
+        // v1.4 V14-1: seed the entry certificate from the journal (after the
+        // rotation rules, which enter() reads). With E < S the node keeps
+        // signing by its vote record and answers no view request until an
+        // entry reaches S; a fresh store restores nothing.
+        if let Some(store) = &store {
+            engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains()?);
+            println!(
+                "entry cert   : journal enters {}, highest signed {}{}",
+                engine.journalled_enter(),
+                engine.highest_signed_view(),
+                if engine.view_report_silenced() { " (E < S: no view-report replies until an entry reaches S)" } else { "" },
+            );
+            // AM48 1.5b: a lock or last committed QC above the restored view
+            // (an older binary's checkpoint, or a Decide whose entry write
+            // failed) is re-verified and the node enters the view after it,
+            // journalled; one that does not verify stops the start here.
+            if let Some(repair) = engine.repair_restart_view()? {
+                println!(
+                    "restart      : view {} -> {} (lock {}, committed {} above it, re-verified; AM48 1.5b)",
+                    repair.from, repair.to, repair.lock_view, repair.committed_view
+                );
+            }
+        }
+        // CP1: decided here, with the journal as restored; the anchor is
+        // read and bound once the execution layer's head is known (below).
+        let journal_present =
+            journal_present || engine.journalled_entry().is_some() || engine.highest_signed_view() > 0;
         if hotstuff_config.as_ref().is_some_and(|config| config.two_phase_vote_gate) {
             engine.set_two_phase_vote_gate(true);
             println!("vote gate    : two-phase (commit vote waits for the import)");
@@ -697,26 +779,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
-        // The driver starts where the execution layer actually is. The
-        // checkpoint's last committed block may be one this node committed on
-        // the fleet's certificates while behind, without ever importing it; a
-        // driver anchored on a block the execution layer lacks would send
-        // every forkchoice to an unknown head.
-        let start_head = match recovered_head {
-            Some(hash) if el.block_by_hash(hash).await?.is_some() => hash,
-            Some(hash) => {
-                let latest = el.latest_block_number().await?.unwrap_or(0);
-                let head = el
-                    .block_by_number(latest)
-                    .await?
-                    .map(|block| block.header.hash_slow())
-                    .unwrap_or(identity.genesis_hash);
-                println!("execution    : at {latest} ({head:#x}), not at the checkpoint's {hash:#x}; starting from the execution layer");
-                head
+        // The start head, the CP1 anchor seed and the settlement floor
+        // (n42_h2_node::settlement_start): the driver starts where the
+        // execution layer actually is (the journal's committed block when
+        // the execution layer holds it, else its head; a first start from a
+        // bundle at the pivot), at genesis only when the execution layer is
+        // at block 0; a head that cannot be read aborts the start. A validator whose datadir was initialised from a
+        // snapshot bundle (`n42-init-snapshot init --bundle ...
+        // --consensus-datadir`) and that has no journal takes the bundle's
+        // anchor CommitQC as its lock and enters its view + 1, journalled
+        // before anything is signed -- once the anchor is re-verified and
+        // bound to this node's snapshot (its QC or headers reach the
+        // execution layer's head). A journal present wins; any failure
+        // (unreadable or oversized file, another snapshot's anchor, a QC
+        // that does not verify) is logged and the node starts as without
+        // it. The vote floor rules above are unchanged by any of this.
+        let start = n42_h2_node::settlement_start::decide_start(
+            &el,
+            &mut engine,
+            recovered_head,
+            journal_present,
+            datadir.as_deref().map(std::path::Path::new),
+            n42_h2_node::settlement_start::StartRetry::default(),
+        )
+        .await?;
+        if let Some(hash) = start.checkpoint_not_held {
+            let (latest, head) = start.el_head;
+            println!("execution    : at {latest} ({head:#x}), not at the checkpoint's {hash:#x}; starting from the execution layer (not reported committed)");
+        }
+        if let Some(err) = &start.anchor_read_error {
+            eprintln!("cp1 anchor   : NOT READ ({err}); starting without it");
+        }
+        {
+            use n42_h2_node::cp1_anchor::AnchorSeed;
+            match &start.seed {
+                Some(AnchorSeed::JournalPresent) if start.anchor_present => {
+                    println!("cp1 anchor   : present, not used (the consensus journal decides the start)");
+                }
+                None | Some(AnchorSeed::NoAnchor | AnchorSeed::JournalPresent) => {}
+                Some(AnchorSeed::Seeded { qc_view, view }) => {
+                    println!("cp1 anchor   : locked on the anchor CommitQC of view {qc_view}; entered view {view} (journalled)");
+                }
+                Some(AnchorSeed::Refused(reason)) => {
+                    eprintln!("cp1 anchor   : REFUSED ({reason}); starting without it");
+                    tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused; starting without it");
+                }
+                Some(AnchorSeed::LockedNotEntered { qc_view, reason }) => {
+                    eprintln!(
+                        "cp1 anchor   : NOT SEEDED: the lock was raised to the anchor CommitQC of view {qc_view} in memory, \
+                         but the view was not entered ({reason}); starting at view {} with that lock",
+                        engine.current_view()
+                    );
+                    tracing::warn!(target: "n42.h2.node", qc_view, %reason, view = engine.current_view(),
+                        "CP1 anchor: lock raised in memory, view entry not journalled; not seeded");
+                }
             }
-            None => identity.genesis_hash,
-        };
-        let mut driver = ExecutionDriver::new(el, start_head);
+        }
+        let mut driver = n42_h2_node::settlement_start::start_driver(el, start.start);
         // The execution layer's persistence readings, polled beside the loop
         // on a connection of their own: the unpersisted-block count for the
         // leader's build throttle and the persisted block for the finalized
@@ -731,18 +850,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+        // The committed marker (`n42Engine_committed`): each commit whose
+        // forkchoice landed is told to the execution layer, whose log queries
+        // answer committed blocks only. Best effort, on a connection and a
+        // task of its own; the commit path never waits for it.
+        {
+            let push = HttpTransport::new(el_url.clone(), jwt, n42_h2_el_rpc::committed_marker::PUSH_TIMEOUT)?;
+            let pusher = n42_h2_el_rpc::committed_marker::CommittedPusher::spawn(
+                push,
+                n42_h2_el_rpc::committed_marker::PUSH_TIMEOUT,
+            );
+            driver.set_commit_observer(std::sync::Arc::new(move |number, hash| pusher.push(number, hash)));
+        }
         // Settlement tags (docs/PHASE_D_DEFERRED_EXECUTION.md section 17):
         // safe = certified, finalized = certified and persisted here. A node
-        // starting on a fresh chain floors both at genesis; a restarted one
-        // leaves the tags its execution layer restored until a commit moves
-        // them.
+        // starting on a fresh chain floors both at genesis, a first start
+        // from a bundle at its pivot; a restarted one leaves the tags its
+        // execution layer restored until a commit moves them.
         if split_tags {
             if let Some(gauge) = persistence_gauge.clone() {
                 driver.set_persisted_height(std::sync::Arc::new(move || gauge.persisted()));
             }
-            if start_head == identity.genesis_hash {
-                driver.set_settlement_floor(identity.genesis_hash);
+            // The floor: genesis on a chain at block 0, the pivot on a first
+            // start from a bundle, none otherwise; and never a tag below the
+            // safe and finalized blocks the execution layer already holds.
+            let held = n42_h2_node::settlement_start::apply_settlement_start(&mut driver, start.start.floor).await;
+            match start.start.floor {
+                n42_h2_node::settlement_start::SettlementFloor::Pivot { number, hash } => {
+                    println!("settlement   : bundle start, safe = finalized = the pivot {number} ({hash:#x}) until a commit passes it");
+                }
+                n42_h2_node::settlement_start::SettlementFloor::Genesis => {
+                    println!("settlement   : fresh chain, safe = finalized = genesis until a commit passes it");
+                }
+                n42_h2_node::settlement_start::SettlementFloor::None => {
+                    println!("settlement   : no floor; zero tags (unchanged) until a commit proves one");
+                }
             }
+            let number = |tag: Option<n42_h2_execution::Tag>| tag.map_or_else(|| "none".to_string(), |tag| tag.number.to_string());
+            println!(
+                "settlement   : the execution layer holds safe {} finalized {}; no tag goes out below them",
+                number(held.safe),
+                number(held.finalized),
+            );
             println!("settlement   : split (latest = committed, safe = certified, finalized = certified and persisted)");
         } else {
             println!("settlement   : legacy (latest = safe = finalized = committed)");
@@ -764,11 +913,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut service = H2Service::new(transport, engine, driver, output_rx, validator_count);
+        if let Some((qc, headers)) = start.anchor_commit.clone() {
+            service = service.with_start_anchor(qc, headers);
+        }
         // The chain's vote rules (profile 1: `VoteRules::PROFILE1`, from the
         // genesis's `n42Profile`; today's otherwise).
         let vote_rules = hotstuff_config
             .as_ref()
             .map_or(n42_h2_consensus::VoteRules::TODAY, n42_qmdb_reth::HotStuffGenesisConfig::vote_rules);
+        // v1.4 V14-1 (Profile 1 only): every member serves signed view
+        // reports to the fleet's members; one that starts with no journal and
+        // no operator floor collects them and takes the floor VAT(N0). An
+        // operator floor (`--consensus.vote-floor`) or a persisted one means
+        // no collection.
+        let profile1 = hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some());
+        let collect_w0 = profile1 && floor_start == n42_h2_node::FloorStart::Abstain;
+        service = service.with_view_reports(profile1, collect_w0);
+        if profile1 {
+            println!("view reports : served to any peer once a second (V14-1){}", if collect_w0 { "; collecting N0 for the vote floor" } else { "" });
+        }
+        // The TC-gap rule (docs/spec/VIEW_CERT_V1.md): Profile 1, like V14-1.
+        service = service.with_view_certs(profile1);
+        if profile1 {
+            println!("view certs   : /rpc/view_cert/1 served to any peer, asked after an own Timeout");
+        }
         if vote_rules.profile1 {
             service = service.with_vote_rules(vote_rules);
             println!("vote rules   : profile 1 (Round 1 after the check, commit vote after the own import)");
@@ -789,7 +957,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // that halted on a conflicting commit finds it here at start and
             // stays halted until the operator moves the file away.
             let path = n42_h2_node::safety_halt::evidence_path(std::path::Path::new(dir));
+            // A halt this node could not persist would be forgotten by a
+            // restart: with no evidence file yet, the datadir must be able
+            // to keep one, or the validator refuses to start.
+            if n42_h2_node::safety_halt::load(&path).is_none()
+                && let Err(err) = n42_h2_node::safety_halt::check_writable(&path)
+            {
+                tracing::error!(target: "n42.h2.node", path = %path.display(), %err,
+                    "a safety halt cannot be persisted in this datadir; refusing to start");
+                eprintln!("FATAL safety halt: cannot persist a safety halt at {} ({err}); refusing to start", path.display());
+                std::process::exit(HALT_UNWRITABLE_EXIT_CODE);
+            }
             service = service.with_safety_halt_file(path.clone());
+            // The committed-head marker (Profile 1's committed-head vote
+            // rule): read at start, written at every commit.
+            service = service.with_committed_head_file(n42_h2_consensus::committed_head_marker::marker_path(std::path::Path::new(dir)));
             if service.safety_halt().is_some() {
                 println!("SAFETY HALT  : {} present; this node will not vote, propose or import (move it away to resume)", path.display());
             }
@@ -831,6 +1013,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if profile1 {
             // The H2-v4 identity the embedded QC is signed under (B1, E13).
             header_rules.chain = Some(identity);
+        }
+        // The process-wide body rules (read by the gossip validation, the
+        // fill server and the own-body encoder, which have no header rules
+        // of their own) are profile 1's exactly when the rules are.
+        if profile1 != n42_h2_consensus::profile1_body_rules() {
+            return Err(format!(
+                "profile 1's body rules are {} where the header rules say profile 1 is {profile1}",
+                n42_h2_consensus::profile1_body_rules()
+            )
+            .into());
         }
         service = service.with_header_rules(header_rules.clone());
         if let Some(channels) = mobile_gossip {
@@ -1001,7 +1193,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet7.sh roll`) restarts it; the vote log replays then.
                 Err(n42_h2_node::ServiceError::Fatal { reason, detail }) => {
                     eprintln!("FATAL {reason}: {detail}; stopping (see docs/OPERATOR_FAULTS.md)");
-                    std::process::exit(FATAL_EXIT_CODE);
+                    std::process::exit(match reason {
+                        n42_h2_node::service::RESTORED_COMMIT_CORRUPT => CORRUPT_STATE_EXIT_CODE,
+                        n42_h2_node::service::SAFETY_HALT_UNWRITABLE => HALT_UNWRITABLE_EXIT_CODE,
+                        _ => FATAL_EXIT_CODE,
+                    });
                 }
                 Err(err) => return Err(err.into()),
             };
@@ -1243,12 +1439,20 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             the command line); not together with --bls-key-file; refused on profile 1
   --el <url>                Engine API auth endpoint (reth --authrpc.port, 8551)
   --jwt <path>              the execution layer's JWT secret file
-  --peer <multiaddr>        fleet member to dial (repeatable)
+  --peer <multiaddr>        fleet member to dial (repeatable); consensus members only:
+                            with --p2p.allowlist, followers, relays and observers go
+                            under --allow-peer, never --peer
   --body-port-offset <n>    plain TCP body channel on each member's libp2p port + n (default 1000; 0 = off;
                             refused on profile 1)
   --listen <multiaddr>      address to listen on (repeatable)
   --propose                 build blocks when leader (default: vote only)
   --observer                follow and verify only; --bls-key must not be in the set
+  --p2p.allowlist           connection allowlist (flood fix phase 1), off by default: hold
+                            connections only with the --peer members' ids and --allow-peer
+                            ids. An opt-in that works on any chain when set, not only on
+                            profile 1. Not on an observer; what it refuses is listed below
+  --allow-peer <peer id>    with --p2p.allowlist: also accept this peer id; the place for
+                            every non-member (own relay, follower, observer); repeatable
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)
   --rpc.http <addr>         serve the validator's JSON-RPC (n42_equivocations) at http://<addr>/
   --mobileverify.http <addr>

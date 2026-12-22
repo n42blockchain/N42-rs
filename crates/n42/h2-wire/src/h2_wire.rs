@@ -521,6 +521,19 @@ fn encode_qc(value: &H2QuorumCertificate) -> Result<Vec<u8>, H2WireError> {
     Ok(out)
 }
 
+/// Decodes a timeout certificate in the codec of
+/// `NewView.timeout_certificate` (view LE, then u32-LE-prefixed aggregate,
+/// bitmap and HighQC): the `tc_ssz` of the v1.4 view report. Strict: a set
+/// padding bit in either bitmap and any trailing byte are refused.
+pub fn decode_h2_tc(data: &[u8]) -> Result<H2TimeoutCertificate, H2WireError> {
+    decode_tc(data)
+}
+
+/// Encodes a timeout certificate; the inverse of [`decode_h2_tc`].
+pub fn encode_h2_tc(value: &H2TimeoutCertificate) -> Result<Vec<u8>, H2WireError> {
+    encode_tc(value)
+}
+
 fn decode_optional_tc(data: &[u8]) -> Result<Option<H2TimeoutCertificate>, H2WireError> {
     if data.is_empty() {
         Ok(None)

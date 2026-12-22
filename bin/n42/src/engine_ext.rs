@@ -43,6 +43,18 @@ pub struct RawBuiltPayload {
     pub block_access_list: Option<Bytes>,
 }
 
+/// `n42Engine_includability`'s answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncludabilityVerdict {
+    /// Whether the block passed.
+    pub passed: bool,
+    /// The refusal's check id (`docs/P1_INCLUDABILITY_DRAFT.md` 3.2).
+    pub check: Option<String>,
+    /// The refusal, as text.
+    pub reason: Option<String>,
+}
+
 /// The `n42Engine` namespace.
 #[cfg_attr(not(test), rpc(server, namespace = "n42Engine"))]
 #[cfg_attr(test, rpc(server, client, namespace = "n42Engine"))]
@@ -71,6 +83,23 @@ pub trait N42EngineApi {
     /// `n42_h2_execution::settlement`), polled with `inMemoryBlocks`.
     #[method(name = "persistedBlock")]
     async fn persisted_block(&self) -> RpcResult<Option<u64>>;
+
+    /// The validator's committed marker: block `number`/`hash` was committed
+    /// by consensus and its forkchoice landed. Kept monotonic (a number at or
+    /// below the marker is ignored) and only for a block that is canonical
+    /// here (otherwise ignored until the next one); read by the deferred-
+    /// execution log queries (`crate::deferred_logs`), which answer committed
+    /// blocks only. Answers the marker's number after the call; `null` when
+    /// the node keeps none.
+    #[method(name = "committed")]
+    async fn committed(&self, hash: alloy_primitives::B256, number: u64) -> RpcResult<Option<u64>>;
+
+    /// Profile 1's includability verdict on a block this node executed
+    /// (`n42_engine_types::p1_includability`), read by the validator's
+    /// Round-1 gate; `null` for a block this node has not executed or
+    /// checked (the gate takes that as a refusal).
+    #[method(name = "includability")]
+    async fn includability(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<IncludabilityVerdict>>;
 
     /// Canonical blocks `start..start+count` as their RLP
     /// (`[header, transactions, ommers, withdrawals]`, what
@@ -121,6 +150,33 @@ pub type InMemoryBlocks = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 /// Reads the last persisted block number; see [`N42EngineApi::persisted_block`].
 pub type PersistedBlock = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Advances the committed marker; see [`N42EngineApi::committed`]. Answers
+/// the marker's number after the call.
+pub type CommittedAdvance = std::sync::Arc<dyn Fn(u64, alloy_primitives::B256) -> Option<u64> + Send + Sync>;
+
+/// The [`CommittedAdvance`] over `marker`: a block whose number the
+/// canonical chain (`canonical_hash`) holds under another hash, or not at
+/// all yet, is ignored -- the marker waits for the next commit rather than
+/// name a block reth does not have canonical; otherwise the marker moves
+/// forward only ([`crate::deferred_logs::CommittedMarker::advance`]).
+pub fn marker_writer(
+    marker: std::sync::Arc<crate::deferred_logs::CommittedMarker>,
+    canonical_hash: impl Fn(u64) -> Option<alloy_primitives::B256> + Send + Sync + 'static,
+) -> CommittedAdvance {
+    std::sync::Arc::new(move |number, hash| {
+        match canonical_hash(number) {
+            Some(canonical) if canonical == hash => {
+                marker.advance(number, hash);
+            }
+            canonical => {
+                tracing::debug!(target: "rpc::n42::logs", number, %hash, ?canonical,
+                    "committed marker for a block not canonical here (yet); waiting for the next");
+            }
+        }
+        marker.get().map(|(number, _)| number)
+    })
+}
+
 /// Serves [`N42EngineApi`] from the node's payload service.
 pub struct N42EngineExt<T: PayloadTypes> {
     /// The same handle the Engine API resolves builds through.
@@ -131,11 +187,21 @@ pub struct N42EngineExt<T: PayloadTypes> {
     pub in_memory_blocks: Option<InMemoryBlocks>,
     /// The last persisted block number, when the node can read it.
     pub persisted_block: Option<PersistedBlock>,
+    /// The committed marker's writer, when the node keeps one.
+    pub committed: Option<CommittedAdvance>,
     /// The canonical block reader by range, when the node offers it.
     pub blocks_by_range: Option<BlocksByRange>,
     /// The committed-range import, when the node offers it.
     pub import_range: Option<ImportRange>,
+    /// Profile 1: the includability verdict computed for a block with none
+    /// stored (`p1_includability::verdict_or_compute`).
+    pub includability: Option<IncludabilityOnDemand>,
 }
+
+/// Computes a block's includability verdict on request; see
+/// [`N42EngineApi::includability`].
+pub type IncludabilityOnDemand =
+    std::sync::Arc<dyn Fn(alloy_primitives::B256) -> Option<Result<(), n42_engine_types::p1_includability::Refusal>> + Send + Sync>;
 
 impl<T: PayloadTypes> std::fmt::Debug for N42EngineExt<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -176,6 +242,36 @@ where
 
     async fn persisted_block(&self) -> RpcResult<Option<u64>> {
         Ok(self.persisted_block.as_ref().map(|number| number()))
+    }
+
+    async fn committed(&self, hash: alloy_primitives::B256, number: u64) -> RpcResult<Option<u64>> {
+        let Some(advance) = self.committed.clone() else { return Ok(None) };
+        // A canonical-hash read: off the RPC's async workers.
+        tokio::task::spawn_blocking(move || advance(number, hash))
+            .await
+            .map_err(|err| ErrorObject::owned(INTERNAL_ERROR_CODE, err.to_string(), Option::<()>::None))
+    }
+
+    async fn includability(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<IncludabilityVerdict>> {
+        let verdict = match n42_engine_types::p1_includability::verdicts::get(&block_hash) {
+            Some(verdict) => Some(verdict),
+            // Not stored: computed from the block and its parent's state
+            // when this node holds them (off the async workers).
+            None => match self.includability.clone() {
+                Some(compute) => tokio::task::spawn_blocking(move || compute(block_hash))
+                    .await
+                    .map_err(|err| ErrorObject::owned(INTERNAL_ERROR_CODE, err.to_string(), Option::<()>::None))?,
+                None => None,
+            },
+        };
+        Ok(verdict.map(|verdict| match verdict {
+            Ok(()) => IncludabilityVerdict { passed: true, check: None, reason: None },
+            Err(refusal) => IncludabilityVerdict {
+                passed: false,
+                check: Some(refusal.check.to_owned()),
+                reason: Some(refusal.to_string()),
+            },
+        }))
     }
 
     async fn blocks_by_range(&self, start: u64, count: u64, max_bytes: u64) -> RpcResult<Option<Vec<Bytes>>> {

@@ -725,8 +725,178 @@ mod tests {
         assert_eq!(hash, MXA1_AM39_GENESIS_HASH);
     }
 
+    /// v1.4 draft (V14-2's activation): a profile-2 genesis must not load on
+    /// this binary. Built from mxa1-am39 with `n42Profile` = 2 and an
+    /// `extraData` that is the digest of its config under encoding version 2
+    /// (the pre-image's version byte and profile byte both 2). The parser and
+    /// the strict check refuse it naming the profile; the profile-1 original
+    /// loads; a profile-1 config whose `extraData` is a version-2 digest is
+    /// refused as a digest mismatch (this node encodes version 1 only).
+    #[test]
+    fn a_profile_2_genesis_is_refused() {
+        let path = am39_dir().join("genesis-mxa1-am39.json");
+        let raw = std::fs::read_to_string(&path).expect("mxa1-am39");
+        let mut json: Value = serde_json::from_str(&raw).expect("json");
+
+        // Profile 1 as published: loads and passes the strict check.
+        let p1 = parse(&path).expect("the profile-1 genesis loads");
+        check_genesis_config_digest(&p1.genesis).expect("profile 1 passes the strict check");
+
+        // The digest under encoding version 2: version byte at offset 8.
+        let version_2_digest = |config: &Map<String, Value>| {
+            let (_, mut encoding) = config_digest(config).expect("encodes");
+            assert_eq!(&encoding[..8], CONFIG_DIGEST_MAGIC);
+            assert_eq!(encoding[8], CONFIG_DIGEST_VERSION);
+            encoding[8] = CONFIG_DIGEST_VERSION + 1;
+            keccak256(&encoding)
+        };
+
+        // Profile 2 with its version-2 digest.
+        json["config"]["n42Profile"] = serde_json::json!(2);
+        let config = json["config"].as_object().expect("config").clone();
+        let (_, encoding) = config_digest(&config).expect("encodes");
+        assert_eq!(encoding[17], 2, "the profile byte follows magic, version and chainId");
+        json["extraData"] = Value::String(version_2_digest(&config).to_string());
+        let err = crate::N42ChainSpecParser::parse(&json.to_string()).expect_err("profile 2 is refused at load");
+        let message = format!("{err:#}");
+        assert!(message.contains("n42Profile = 2: this node implements profile 1 only"), "{message}");
+
+        // The same through the strict check, on a typed genesis.
+        let mut typed: Genesis = serde_json::from_value(json.clone()).expect("typed genesis");
+        let err = check_genesis_config_digest(&typed).expect_err("the strict check refuses profile 2");
+        assert!(err.to_string().contains("this node implements profile 1 only"), "{err}");
+
+        // Profile 1 under a version-2 digest: refused, never read as version 1.
+        json["config"]["n42Profile"] = serde_json::json!(1);
+        let config = json["config"].as_object().expect("config").clone();
+        json["extraData"] = Value::String(version_2_digest(&config).to_string());
+        let err = crate::N42ChainSpecParser::parse(&json.to_string()).expect_err("a version-2 digest is refused");
+        assert!(format!("{err:#}").contains("is not the configDigest"), "{err:#}");
+        typed = serde_json::from_value(json).expect("typed genesis");
+        let err = check_genesis_config_digest(&typed).expect_err("strict check");
+        assert!(err.to_string().contains("is not the configDigest"), "{err}");
+    }
+
     /// The full hash this node computes for `genesis-mxa1-am39.json`.
     const MXA1_AM39_GENESIS_HASH: &str = "0xc9fbc5b65a59f60c2f814fd6c2fda63bdef50db70149a9658f2da863bbe3ab01";
+
+    /// The genesis hash of [`chain94_timers_genesis`], pinned with the AM45
+    /// derivation switched off (raw timers): the effective ones must not
+    /// move it.
+    const CHAIN94_TIMERS_GENESIS_HASH: &str = "0x060d7ccd332b781f0e47de89862bb12aeba8d252483b1dfd79ea5748a61d5015";
+
+    /// mxa1-am39 with chain 94's timers (8000, 6000, 30000) and its
+    /// extraData resealed to the digest of that raw config.
+    fn chain94_timers_genesis() -> (std::sync::Arc<reth_chainspec::ChainSpec>, Map<String, Value>) {
+        let path = am39_dir().join("genesis-mxa1-am39.json");
+        let mut json: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        json["config"]["hotstuff"]["baseTimeoutMs"] = serde_json::json!(6_000);
+        json["config"]["hotstuff"]["maxTimeoutMs"] = serde_json::json!(30_000);
+        let config = json["config"].as_object().expect("a config").clone();
+        let (digest, _) = config_digest(&config).expect("a digest");
+        json["extraData"] = Value::String(digest.to_string());
+        let dir = std::env::temp_dir().join(format!("n42-am45-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("genesis-chain94-timers.json");
+        std::fs::write(&file, serde_json::to_vec(&json).expect("json")).expect("write");
+        let spec = parse(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        (spec.unwrap_or_else(|e| panic!("chain-94 timers: {e:#}")), config)
+    }
+
+    /// One captured tracing event: level, target, fields in order.
+    type Captured = (tracing::Level, String, Vec<(String, String)>);
+
+    /// Every event `f` emits, through a minimal subscriber.
+    fn capture_events(f: impl FnOnce()) -> Vec<Captured> {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+
+        struct Fields(Vec<(String, String)>);
+        impl Visit for Fields {
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<Captured>>>);
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields(Vec::new());
+                event.record(&mut fields);
+                let meta = event.metadata();
+                self.0.lock().expect("lock").push((*meta.level(), meta.target().to_string(), fields.0));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Capture(events.clone()), f);
+        events.lock().expect("lock").clone()
+    }
+
+    /// AM45 item 3 (kept by AM46): the effective timers live only in the
+    /// pacemaker's fields. The AM39 digest and the genesis hash read the raw genesis
+    /// values, on a chain-94-shaped genesis (where both timers change) and
+    /// on mxa1-am39 (where `max` changes, 96000 -> 120000).
+    #[test]
+    fn am45_effective_timers_leave_the_digest_and_the_genesis_hash() {
+        let (spec, raw) = chain94_timers_genesis();
+        let (digest, _) = config_digest(&raw).expect("a digest");
+        check_genesis_config_digest(&spec.genesis).expect("extraData is the raw config's digest");
+        assert_eq!(genesis_config_digest(&spec.genesis).expect("typed digest").0, digest);
+        assert_eq!(spec.genesis_header().extra_data.as_ref(), digest.as_slice());
+        assert_eq!(spec.genesis_hash().to_string(), CHAIN94_TIMERS_GENESIS_HASH);
+        // A digest over the effective values would be another digest, which
+        // the check above would refuse.
+        let mut effective = raw;
+        effective["hotstuff"]["baseTimeoutMs"] = serde_json::json!(12_000);
+        effective["hotstuff"]["maxTimeoutMs"] = serde_json::json!(60_000);
+        assert_ne!(config_digest(&effective).expect("a digest").0, digest);
+
+        let hotstuff = crate::HotStuffGenesisConfig::from_genesis(&spec.genesis).expect("a hotstuff block");
+        // AM46 item 3: base_eff = base; max_eff = max(max, 5 * base).
+        assert_eq!((hotstuff.base_timeout, hotstuff.max_timeout), (6_000, 30_000), "the timers are AM46's");
+        let p1 = hotstuff.profile1().expect("a profile-1 genesis");
+        assert_eq!((p1.block_interval_ms, p1.base_timeout_ms, p1.max_timeout_ms), (8_000, 6_000, 30_000), "genesis values");
+        // AM45 item 5: one info record, the standard's message and fields.
+        let records = capture_events(|| hotstuff.log_profile1_timers());
+        assert_eq!(
+            records,
+            vec![(
+                tracing::Level::INFO,
+                "n42.h2".to_string(),
+                vec![
+                    ("message".to_string(), "HotStuff Profile-1 view timer".to_string()),
+                    ("genesisBaseTimeoutMs".to_string(), "6000".to_string()),
+                    ("genesisMaxTimeoutMs".to_string(), "30000".to_string()),
+                    ("blockIntervalMs".to_string(), "8000".to_string()),
+                    ("baseTimeoutMs".to_string(), "6000".to_string()),
+                    ("maxTimeoutMs".to_string(), "30000".to_string()),
+                    ("viewTimerAnchor".to_string(), "slot-margin".to_string()),
+                ],
+            )]
+        );
+
+        let mxa1 = parse(&am39_dir().join("genesis-mxa1-am39.json")).expect("mxa1-am39");
+        let hotstuff = crate::HotStuffGenesisConfig::from_genesis(&mxa1.genesis).expect("a hotstuff block");
+        assert_eq!((hotstuff.base_timeout, hotstuff.max_timeout), (24_000, 120_000));
+        check_genesis_config_digest(&mxa1.genesis).expect("the raw digest");
+        assert_eq!(mxa1.genesis_hash().to_string(), MXA1_AM39_GENESIS_HASH);
+    }
 
     /// gov5's AM39 refused geneses, each refused for the same cause through
     /// the parser (a non-empty extraData) or the strict check (`n42 init`,

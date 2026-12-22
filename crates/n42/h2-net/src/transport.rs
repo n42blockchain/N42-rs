@@ -183,6 +183,10 @@ pub struct TransportConfig {
     /// consensus message is forwarded once it decodes, a body, a transaction
     /// batch or a mobile message unread.
     pub profile1: Option<crate::validate::Profile1Gossip>,
+    /// Flood fix phase 1: hold connections only with the fleet's peer ids
+    /// and [`crate::allowlist::AllowlistConfig::extra`] ones (a Profile-1
+    /// validator). `None`: any peer may connect, as before.
+    pub connection_allowlist: Option<crate::allowlist::AllowlistConfig>,
 }
 
 impl TransportConfig {
@@ -198,7 +202,15 @@ impl TransportConfig {
             sync_v11_client: None,
             sync_v11_serve: true,
             profile1: None,
+            connection_allowlist: None,
         }
+    }
+
+    /// Holds connections only with the fleet's peer ids plus `allowlist.extra`
+    /// (see [`Self::connection_allowlist`]).
+    pub fn with_connection_allowlist(mut self, allowlist: crate::allowlist::AllowlistConfig) -> Self {
+        self.connection_allowlist = Some(allowlist);
+        self
     }
 
     /// Validates gossip before forwarding it, under profile 1's rules
@@ -278,6 +290,39 @@ impl std::fmt::Debug for ServeGuard {
 /// Where an answer to a named-transactions request goes.
 #[derive(Debug)]
 pub struct BlockTxnsChannel(request_response::ResponseChannel<BlockTxnsReply>, request_response::InboundRequestId);
+
+/// A debug line for a vote or commit vote that arrived over gossip, before
+/// it is handed on: message id, topic, the peer that delivered it
+/// (gossipsub's propagation source), view, voter and the validation verdict.
+/// With the engine's drop lines (`n42::cl::voting`) it tells a vote that
+/// never reached the transport from one the engine dropped. Nothing is
+/// formatted unless the target is enabled at debug.
+fn log_gossip_vote(
+    message_id: &gossipsub::MessageId,
+    topic: &gossipsub::TopicHash,
+    propagation_source: &PeerId,
+    event: Option<&TransportEvent>,
+    verdict: gossipsub::MessageAcceptance,
+) {
+    let message = match event {
+        Some(TransportEvent::Native { message, .. }) => &**message,
+        Some(TransportEvent::Envelope { envelope, .. }) => &envelope.message,
+        _ => return,
+    };
+    let (kind, vote) = match message {
+        H2Message::Vote(vote) => ("vote", vote),
+        H2Message::CommitVote(vote) => ("commit_vote", vote),
+        _ => return,
+    };
+    let verdict = match verdict {
+        gossipsub::MessageAcceptance::Accept => "accept",
+        gossipsub::MessageAcceptance::Reject => "reject",
+        gossipsub::MessageAcceptance::Ignore => "ignore",
+    };
+    tracing::debug!(target: "n42.h2.net.vote", %message_id, %topic, %propagation_source,
+        kind, view = vote.view, voter = vote.voter, block_hash = %vote.block_hash, verdict,
+        "gossip vote received");
+}
 
 /// What the transport saw.
 #[derive(Debug)]
@@ -505,6 +550,72 @@ pub enum TransportEvent {
         /// The decoded vote.
         inner: Box<TransportEvent>,
     },
+    /// A peer asked for this node's signed view report (v1.4 V14-1). Answer
+    /// with [`H2V4Transport::respond_view_report`], or drop the channel for
+    /// no reply (a non-member, a peer over its rate, the E < S silence).
+    ViewReportRequest {
+        /// Who asked.
+        peer: PeerId,
+        /// The round's nonce.
+        nonce: B256,
+        /// Where the answer goes.
+        channel: crate::view_report::ViewReportChannel,
+    },
+    /// A view report this node asked for: the body, unchecked, or why there
+    /// is none (a no-reply: not negotiated, reset, timed out, non-zero code).
+    ViewReportFetched {
+        /// Who was asked.
+        peer: PeerId,
+        /// The nonce asked with.
+        nonce: B256,
+        /// The body or the reason.
+        reply: Result<Vec<u8>, String>,
+    },
+    /// A peer asked for a certificate that takes it out of `view` (the
+    /// TC-gap rule). Answer with [`H2V4Transport::respond_view_cert`], or
+    /// drop the channel for no reply (a non-member, a peer over its rate).
+    ViewCertRequest {
+        /// Who asked.
+        peer: PeerId,
+        /// The view the asker is in.
+        view: u64,
+        /// Where the answer goes.
+        channel: crate::view_cert::ViewCertChannel,
+    },
+    /// A view certificate this node asked for: the answer, unchecked, or why
+    /// there is none (not negotiated, reset, timed out, another code).
+    ViewCertFetched {
+        /// Who was asked.
+        peer: PeerId,
+        /// The view asked for.
+        view: u64,
+        /// The answer or the reason.
+        reply: Result<crate::view_cert::ViewCertResponse, String>,
+    },
+    /// A peer sent one consensus message over
+    /// [`crate::consensus_msg::CONSENSUS_MSG_PROTOCOL`] (AM42 transport): the
+    /// uncompressed v4 envelope, undecoded, within the v4 bound. Answer with
+    /// [`H2V4Transport::respond_consensus_msg`]; a dropped channel is a
+    /// no-reply.
+    ConsensusMsgRequest {
+        /// The transport peer that sent it (the rate limit's key).
+        peer: PeerId,
+        /// The envelope bytes.
+        bytes: Vec<u8>,
+        /// Where the result byte goes.
+        channel: crate::consensus_msg::ConsensusMsgChannel,
+    },
+    /// What became of a message this node sent over the consensus-message
+    /// protocol: the peer's result byte, or why there is none.
+    /// `unsupported` is set when the peer does not speak the protocol.
+    ConsensusMsgSent {
+        /// The peer it went to.
+        peer: PeerId,
+        /// The result byte or the failure.
+        result: Result<u8, String>,
+        /// The peer answered `UnsupportedProtocols`.
+        unsupported: bool,
+    },
     /// An outbound dial failed. Surfaced rather than swallowed: when a node
     /// sits there reporting nothing, the operator needs to know whether it is
     /// connected and idle or never connected at all.
@@ -529,6 +640,12 @@ pub const IDENTIFY_PROTOCOL_VERSION: &str = "/n42/h2/1.0.0";
 
 #[derive(NetworkBehaviour)]
 pub(crate) struct H2Behaviour {
+    /// Flood fix phase 1: the connection allowlist of a Profile-1 validator
+    /// ([`crate::allowlist`]). First, so a refused connection stops here and
+    /// no behaviour below makes a handler or sees a stream for it.
+    allow: libp2p::swarm::behaviour::toggle::Toggle<
+        libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>,
+    >,
     gossipsub: gossipsub::Behaviour,
     /// gov5 drops peers that cannot answer a status request, so this is not
     /// optional decoration — without it the connection dies within seconds.
@@ -565,9 +682,20 @@ pub(crate) struct H2Behaviour {
     /// [`crate::rpc::VOTE_PROTOCOL`]. Used only when a node sends on it
     /// (`N42_VOTE_TRANSPORT`); a peer without it fails the request.
     votes: crate::rpc::VoteBehaviour,
+    /// v1.4 V14-1: signed view reports for a journal-less member's floor.
+    view_reports: crate::view_report::ViewReportBehaviour,
+    /// The TC-gap rule: a member's highest QC or TC on request.
+    view_certs: crate::view_cert::ViewCertBehaviour,
+    /// AM42 transport: one consensus message straight to a peer. Profile 1
+    /// only: on any other chain it is off, so the protocol is neither
+    /// advertised nor served and nothing is sent on it (gov5 registers it
+    /// only on a profile-1 chain).
+    consensus_msgs: libp2p::swarm::behaviour::toggle::Toggle<crate::consensus_msg::ConsensusMsgBehaviour>,
     /// A cap on inbound connections ([`max_inbound_connections`]): peers are
     /// free to make, and each one may hold serve slots and gossip bodies
-    /// (audit 2026-10 B-3).
+    /// (audit 2026-10 B-3). Outbound ones are capped as well
+    /// ([`max_outbound_connections`]), so the peers connected at once stay
+    /// within [`H2V4Transport::max_connected_peers`].
     limits: libp2p::connection_limits::Behaviour,
 }
 
@@ -589,6 +717,44 @@ pub fn max_inbound_connections() -> u32 {
 
 fn max_inbound_from(value: Option<&str>) -> u32 {
     value.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(128)
+}
+
+/// Outbound connections this node holds at most, for a configured fleet of
+/// `fleet` members: `N42_H2_MAX_OUTBOUND`, default 128, and never below two
+/// per fleet member (a simultaneous dial), so the fleet is always dialled.
+///
+/// With it, the peers this node can be connected to at once are bounded by
+/// the inbound plus the outbound cap
+/// ([`H2V4Transport::max_connected_peers`]), the bound the AM42 receiver's
+/// rate-limit backstop is sized from. Without it, outbound dials (a request
+/// to a peer whose address libp2p learned) were not counted against it.
+pub fn max_outbound_connections(fleet: usize) -> u32 {
+    max_outbound_from(std::env::var("N42_H2_MAX_OUTBOUND").ok().as_deref(), fleet)
+}
+
+fn max_outbound_from(value: Option<&str>, fleet: usize) -> u32 {
+    let configured = value.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(128u32);
+    configured.max(u32::try_from(fleet.saturating_mul(2)).unwrap_or(u32::MAX))
+}
+
+/// The fleet members of `bootstrap_peers`: the addresses that name a peer.
+fn fleet_of(bootstrap_peers: &[Multiaddr]) -> Vec<(PeerId, Multiaddr)> {
+    bootstrap_peers
+        .iter()
+        .filter_map(|addr| match addr.iter().last() {
+            Some(libp2p::multiaddr::Protocol::P2p(peer)) => Some((peer, addr.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `bootstrap_peers` entries that name no peer id.
+fn bare_peers_of(bootstrap_peers: &[Multiaddr]) -> Vec<String> {
+    bootstrap_peers
+        .iter()
+        .filter(|addr| !matches!(addr.iter().last(), Some(libp2p::multiaddr::Protocol::P2p(_))))
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// `N42_H2_IDENTIFY_PRIVATE=1`: identify neither announces this node's listen
@@ -662,6 +828,24 @@ pub(crate) struct TransportCore {
     v11: crate::sync_v11::peers::V11State,
     /// Profile 1's validate-then-forward rules, when the chain is profile 1.
     profile1: Option<crate::validate::Profile1Gossip>,
+    /// v1.4 V14-1: the view-report nonces in flight.
+    view_reports: crate::view_report::ViewReportState,
+    /// The TC-gap rule: the views asked in flight.
+    view_certs: crate::view_cert::ViewCertState,
+    /// The connection allowlist's checks, when it is configured.
+    allowlist: Option<crate::allowlist::AllowlistWatch>,
+    /// Made on the first poll, like `redial`.
+    allowlist_tick: Option<tokio::time::Interval>,
+}
+
+/// Waits for the next tick of `interval`, or forever without one.
+async fn tick_or_never(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 impl TransportCore {
@@ -678,7 +862,24 @@ impl TransportCore {
         // Anonymous authorship is required, not preferred: gov5 runs
         // StrictNoSign + NoAuthor, so a signed message from this node would be
         // rejected outright by every fleet member.
+        let fleet_ids: Vec<PeerId> = fleet_of(&config.bootstrap_peers).iter().map(|(peer, _)| *peer).collect();
+        let (allow, allowlist) = match &config.connection_allowlist {
+            Some(allowlist) => {
+                let allowed = crate::allowlist::allowed_set(&fleet_ids, &allowlist.extra);
+                (
+                    crate::allowlist::behaviour(&allowed),
+                    Some(crate::allowlist::AllowlistWatch::new(
+                        allowlist.clone(),
+                        fleet_ids.iter().copied().collect::<HashSet<_>>().into_iter().collect(),
+                        &bare_peers_of(&config.bootstrap_peers),
+                        allowed.len(),
+                    )),
+                )
+            }
+            None => (None, None),
+        };
         let behaviour = H2Behaviour {
+            allow: allow.into(),
             gossipsub: gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, gossipsub_config)
                 .map_err(|e| TransportError::Behaviour(e.to_string()))?,
             status: status_behaviour(),
@@ -697,9 +898,21 @@ impl TransportCore {
                 identify_addrs_private(),
             )),
             votes: crate::rpc::vote_behaviour(),
+            view_reports: crate::view_report::view_report_behaviour(),
+            view_certs: crate::view_cert::view_cert_behaviour(),
+            consensus_msgs: config.profile1.is_some().then(crate::consensus_msg::consensus_msg_behaviour).into(),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(max_inbound_connections()))
+                    // AM42 nit (a): the outbound cap sizes the consensus_msg
+                    // limiter's backstop, so it applies on Profile 1 only;
+                    // other chains keep their pre-AM42 connection limits.
+                    .with_max_established_outgoing(
+                        config
+                            .profile1
+                            .is_some()
+                            .then(|| max_outbound_connections(fleet_of(&config.bootstrap_peers).len())),
+                    )
                     .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER)),
             ),
         };
@@ -808,14 +1021,7 @@ impl TransportCore {
             mobile_topics,
             identity: config.identity,
             mesh_peers: HashSet::new(),
-            fleet: config
-                .bootstrap_peers
-                .iter()
-                .filter_map(|addr| match addr.iter().last() {
-                    Some(libp2p::multiaddr::Protocol::P2p(peer)) => Some((peer, addr.clone())),
-                    _ => None,
-                })
-                .collect(),
+            fleet: fleet_of(&config.bootstrap_peers),
             redial_interval: config.redial_interval,
             redial: None,
             pending_events: dial_errors,
@@ -831,7 +1037,25 @@ impl TransportCore {
                 config.sync_v11_client.unwrap_or_else(crate::sync_v11::peers::client_enabled),
             ),
             profile1: config.profile1,
+            view_reports: crate::view_report::ViewReportState::default(),
+            view_certs: crate::view_cert::ViewCertState::default(),
+            allowlist,
+            allowlist_tick: None,
         })
+    }
+
+    /// The connection allowlist's counters, when it is configured.
+    pub(crate) fn allowlist_stats(&self) -> Option<std::sync::Arc<crate::allowlist::AllowlistStats>> {
+        self.allowlist.as_ref().map(crate::allowlist::AllowlistWatch::stats)
+    }
+
+    /// Whether a refused connection was the allowlist's doing, and counts it.
+    fn note_denied(&self, inbound: bool, cause: &libp2p::swarm::ConnectionDenied) {
+        if let Some(watch) = &self.allowlist
+            && cause.downcast_ref::<libp2p::allow_block_list::NotAllowed>().is_some()
+        {
+            watch.refused(inbound);
+        }
     }
 
     /// Dials every configured fleet member this node is neither connected to
@@ -890,7 +1114,11 @@ impl TransportCore {
 
     /// Dials an additional fleet member.
     pub fn dial(&mut self, addr: Multiaddr) -> Result<(), libp2p::swarm::DialError> {
-        self.swarm.dial(addr)
+        let result = self.swarm.dial(addr);
+        if let Err(libp2p::swarm::DialError::Denied { cause }) = &result {
+            self.note_denied(false, cause);
+        }
+        result
     }
 
     /// Sets the head height advertised to peers.
@@ -1218,6 +1446,125 @@ impl TransportCore {
         let _ = self.swarm.behaviour_mut().votes.send_request(&peer, request);
     }
 
+    /// Asks `peer` for its signed view report over `nonce` (v1.4 V14-1).
+    pub fn request_view_report(&mut self, peer: PeerId, nonce: B256) {
+        let id = self.swarm.behaviour_mut().view_reports.send_request(&peer, nonce);
+        self.view_reports.requests.insert(id, nonce);
+    }
+
+    /// Answers a [`TransportEvent::ViewReportRequest`].
+    pub fn respond_view_report(&mut self, channel: crate::view_report::ViewReportChannel, body: Vec<u8>) {
+        let _ = self.swarm.behaviour_mut().view_reports.send_response(channel.0, body);
+    }
+
+    /// Asks `peer` for a certificate that takes this node out of `view`
+    /// (the TC-gap rule).
+    pub fn request_view_cert(&mut self, peer: PeerId, view: u64) {
+        let id = self.swarm.behaviour_mut().view_certs.send_request(&peer, view);
+        self.view_certs.requests.insert(id, view);
+    }
+
+    /// Answers a [`TransportEvent::ViewCertRequest`].
+    pub fn respond_view_cert(&mut self, channel: crate::view_cert::ViewCertChannel, reply: crate::view_cert::ViewCertResponse) {
+        let _ = self.swarm.behaviour_mut().view_certs.send_response(channel.0, reply);
+    }
+
+    /// Sends one consensus message (an uncompressed v4 envelope) to `peer`
+    /// over the AM42 transport; the result arrives as
+    /// [`TransportEvent::ConsensusMsgSent`].
+    pub fn send_consensus_msg(&mut self, peer: PeerId, envelope: Vec<u8>) {
+        // Off the protocol (not profile 1): nothing is sent.
+        if let Some(behaviour) = self.swarm.behaviour_mut().consensus_msgs.as_mut() {
+            let _ = behaviour.send_request(&peer, envelope);
+        }
+    }
+
+    /// Answers a [`TransportEvent::ConsensusMsgRequest`] with its result byte.
+    pub fn respond_consensus_msg(&mut self, channel: crate::consensus_msg::ConsensusMsgChannel, code: u8) {
+        if let Some(behaviour) = self.swarm.behaviour_mut().consensus_msgs.as_mut() {
+            let _ = behaviour.send_response(channel.0, code);
+        }
+    }
+
+    /// A consensus-message event: a request goes up undecoded, a result or a
+    /// failure goes up as [`TransportEvent::ConsensusMsgSent`].
+    fn on_consensus_msg(&mut self, event: request_response::Event<Vec<u8>, u8>) -> Option<TransportEvent> {
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request { request, channel, .. } => Some(TransportEvent::ConsensusMsgRequest {
+                    peer,
+                    bytes: request,
+                    channel: crate::consensus_msg::ConsensusMsgChannel(channel),
+                }),
+                request_response::Message::Response { response, .. } => {
+                    Some(TransportEvent::ConsensusMsgSent { peer, result: Ok(response), unsupported: false })
+                }
+            },
+            request_response::Event::OutboundFailure { peer, error, .. } => Some(TransportEvent::ConsensusMsgSent {
+                peer,
+                unsupported: matches!(error, request_response::OutboundFailure::UnsupportedProtocols),
+                result: Err(error.to_string()),
+            }),
+            request_response::Event::ResponseSent { .. } | request_response::Event::InboundFailure { .. } => None,
+        }
+    }
+
+    /// A view-cert event: every request goes up (whom to answer is the
+    /// node's), a reply or a failure goes up as
+    /// [`TransportEvent::ViewCertFetched`].
+    fn on_view_cert(
+        &mut self,
+        event: request_response::Event<u64, crate::view_cert::ViewCertResponse>,
+    ) -> Option<TransportEvent> {
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request { request, channel, .. } => Some(TransportEvent::ViewCertRequest {
+                    peer,
+                    view: request,
+                    channel: crate::view_cert::ViewCertChannel(channel),
+                }),
+                request_response::Message::Response { request_id, response } => {
+                    let view = self.view_certs.requests.remove(&request_id)?;
+                    Some(TransportEvent::ViewCertFetched { peer, view, reply: Ok(response) })
+                }
+            },
+            request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
+                let view = self.view_certs.requests.remove(&request_id)?;
+                Some(TransportEvent::ViewCertFetched { peer, view, reply: Err(error.to_string()) })
+            }
+            request_response::Event::ResponseSent { .. } | request_response::Event::InboundFailure { .. } => None,
+        }
+    }
+
+    /// The configured fleet members' peer ids.
+    pub fn fleet_peer_ids(&self) -> Vec<PeerId> {
+        self.fleet.iter().map(|(peer, _)| *peer).collect()
+    }
+
+    /// A view-report event: every request goes up (whom to answer is the
+    /// node's), a reply or a failure goes up as
+    /// [`TransportEvent::ViewReportFetched`].
+    fn on_view_report(&mut self, event: request_response::Event<B256, Vec<u8>>) -> Option<TransportEvent> {
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request { request, channel, .. } => Some(TransportEvent::ViewReportRequest {
+                    peer,
+                    nonce: request,
+                    channel: crate::view_report::ViewReportChannel(channel),
+                }),
+                request_response::Message::Response { request_id, response } => {
+                    let nonce = self.view_reports.requests.remove(&request_id)?;
+                    Some(TransportEvent::ViewReportFetched { peer, nonce, reply: Ok(response) })
+                }
+            },
+            request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
+                let nonce = self.view_reports.requests.remove(&request_id)?;
+                Some(TransportEvent::ViewReportFetched { peer, nonce, reply: Err(error.to_string()) })
+            }
+            request_response::Event::ResponseSent { .. } | request_response::Event::InboundFailure { .. } => None,
+        }
+    }
+
     /// What a request on the vote protocol is, as a transport event.
     fn direct_vote_event(&self, peer: PeerId, request: crate::rpc::VoteRequest) -> TransportEvent {
         direct_vote_event(self.identity, peer, request)
@@ -1304,6 +1651,7 @@ impl TransportCore {
             &propagation_source,
             verdict.acceptance(),
         );
+        log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), verdict.acceptance());
         match verdict {
             GossipVerdict::Accept => event,
             GossipVerdict::Reject(reason) => Some(rejected(reason)),
@@ -1333,11 +1681,25 @@ impl TransportCore {
             redial.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             self.redial = Some(redial);
         }
+        if self.allowlist_tick.is_none()
+            && let Some(watch) = &self.allowlist
+        {
+            let mut tick = tokio::time::interval(watch.tick_every());
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            self.allowlist_tick = Some(tick);
+        }
         loop {
             let event = tokio::select! {
                 event = self.swarm.select_next_some() => event,
                 _ = self.redial.as_mut().expect("made above").tick() => {
                     self.redial_fleet();
+                    continue;
+                }
+                () = tick_or_never(&mut self.allowlist_tick) => {
+                    if let Some(watch) = &mut self.allowlist {
+                        let connected = &self.mesh_peers;
+                        watch.tick(|peer| connected.contains(peer));
+                    }
                     continue;
                 }
             };
@@ -1400,6 +1762,7 @@ impl TransportCore {
                         Some(TransportEvent::Rejected { .. }) => gossipsub::MessageAcceptance::Reject,
                         Some(_) => gossipsub::MessageAcceptance::Accept,
                     };
+                    log_gossip_vote(&message_id, &message.topic, &propagation_source, event.as_ref(), verdict);
                     let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
                         &message_id,
                         &propagation_source,
@@ -1639,6 +2002,21 @@ impl TransportCore {
                     tracing::debug!(target: "n42.h2.net", %peer, %error, "direct vote not delivered");
                 }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Votes(_)) => {}
+                SwarmEvent::Behaviour(H2BehaviourEvent::ViewReports(event)) => {
+                    if let Some(event) = self.on_view_report(event) {
+                        return Some(event);
+                    }
+                }
+                SwarmEvent::Behaviour(H2BehaviourEvent::ViewCerts(event)) => {
+                    if let Some(event) = self.on_view_cert(event) {
+                        return Some(event);
+                    }
+                }
+                SwarmEvent::Behaviour(H2BehaviourEvent::ConsensusMsgs(event)) => {
+                    if let Some(event) = self.on_consensus_msg(event) {
+                        return Some(event);
+                    }
+                }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Status(
                     request_response::Event::Message { peer, message, .. },
                 )) => {
@@ -1673,7 +2051,16 @@ impl TransportCore {
                 SwarmEvent::NewListenAddr { address, .. } => {
                     return Some(TransportEvent::Listening(address));
                 }
+                SwarmEvent::IncomingConnectionError {
+                    error: libp2p::swarm::ListenError::Denied { cause },
+                    ..
+                } => {
+                    self.note_denied(true, &cause);
+                }
                 SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                    if let libp2p::swarm::DialError::Denied { cause } = &error {
+                        self.note_denied(false, cause);
+                    }
                     return Some(TransportEvent::DialFailed {
                         peer: peer_id,
                         reason: error.to_string(),
@@ -1934,6 +2321,10 @@ pub struct H2V4Transport {
     commit_qc_peers: crate::sync_v11::peers::CommitQcPeers,
     /// Profile 1: the commit view the transport judges staleness by.
     commit_view: Option<crate::validate::CommitViewHint>,
+    /// The configured fleet members' peer ids (static).
+    fleet_peers: Vec<PeerId>,
+    /// The connection allowlist's counters, when it is configured.
+    allowlist_stats: Option<std::sync::Arc<crate::allowlist::AllowlistStats>>,
 }
 
 enum Inner {
@@ -1958,6 +2349,8 @@ impl H2V4Transport {
             local_peer_id: *core.local_peer_id(),
             commit_qc_peers: core.v11.commit_qc_peers(),
             commit_view,
+            fleet_peers: core.fleet_peer_ids(),
+            allowlist_stats: core.allowlist_stats(),
             inner: Inner::Inline(Box::new(core)),
         })
     }
@@ -1978,6 +2371,8 @@ impl H2V4Transport {
             local_peer_id: *core.local_peer_id(),
             commit_qc_peers: core.v11.commit_qc_peers(),
             commit_view,
+            fleet_peers: core.fleet_peer_ids(),
+            allowlist_stats: core.allowlist_stats(),
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
     }
@@ -1987,6 +2382,21 @@ impl H2V4Transport {
     /// `None` when the transport does not validate under profile 1.
     pub fn commit_view_hint(&self) -> Option<crate::validate::CommitViewHint> {
         self.commit_view.clone()
+    }
+
+    /// Whether this node speaks the AM42 transport
+    /// ([`crate::consensus_msg::CONSENSUS_MSG_PROTOCOL`]): on a profile-1
+    /// transport only ([`TransportConfig::profile1`]). Off, the protocol is
+    /// neither advertised nor served, and [`Self::send_consensus_msg`] sends
+    /// nothing.
+    pub const fn speaks_consensus_msg(&self) -> bool {
+        self.commit_view.is_some()
+    }
+
+    /// The connection allowlist's counters (flood fix phase 1), when the
+    /// transport was built with one ([`TransportConfig::connection_allowlist`]).
+    pub fn allowlist_stats(&self) -> Option<std::sync::Arc<crate::allowlist::AllowlistStats>> {
+        self.allowlist_stats.clone()
     }
 
     /// Whether the swarm runs on its own task.
@@ -2090,6 +2500,73 @@ impl H2V4Transport {
         match &self.inner {
             Inner::Inline(core) => core.connected_peer_ids(),
             Inner::OffLoop(off) => off.shared().connected_peer_ids(),
+        }
+    }
+
+    /// The configured fleet members' peer ids (`bootstrap_peers` with a
+    /// `/p2p/` part): the peers a validator answers view reports for.
+    pub fn fleet_peer_ids(&self) -> &[PeerId] {
+        &self.fleet_peers
+    }
+
+    /// Peers this node can hold connections to at once: the inbound cap
+    /// ([`max_inbound_connections`]) plus the outbound one
+    /// ([`max_outbound_connections`]); every connection is to one peer, so
+    /// the two caps bound the peers.
+    pub fn max_connected_peers(&self) -> usize {
+        max_inbound_connections() as usize + max_outbound_connections(self.fleet_peers.len()) as usize
+    }
+
+    /// Asks `peer` for its signed view report over `nonce` (v1.4 V14-1);
+    /// the answer arrives as [`TransportEvent::ViewReportFetched`].
+    pub fn request_view_report(&mut self, peer: PeerId, nonce: B256) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.request_view_report(peer, nonce),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RequestViewReport(peer, nonce)),
+        }
+    }
+
+    /// Answers a [`TransportEvent::ViewReportRequest`] with a report body.
+    pub fn respond_view_report(&mut self, channel: crate::view_report::ViewReportChannel, body: Vec<u8>) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.respond_view_report(channel, body),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RespondViewReport(channel, body)),
+        }
+    }
+
+    /// Asks `peer` for a certificate that takes this node out of `view`
+    /// (the TC-gap rule); the answer arrives as
+    /// [`TransportEvent::ViewCertFetched`].
+    pub fn request_view_cert(&mut self, peer: PeerId, view: u64) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.request_view_cert(peer, view),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RequestViewCert(peer, view)),
+        }
+    }
+
+    /// Answers a [`TransportEvent::ViewCertRequest`].
+    pub fn respond_view_cert(&mut self, channel: crate::view_cert::ViewCertChannel, reply: crate::view_cert::ViewCertResponse) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.respond_view_cert(channel, reply),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RespondViewCert(channel, reply)),
+        }
+    }
+
+    /// Sends one consensus message (an uncompressed v4 envelope) to `peer`
+    /// over the AM42 transport (`/rpc/consensus_msg/1/ssz_snappy`); the
+    /// result arrives as [`TransportEvent::ConsensusMsgSent`].
+    pub fn send_consensus_msg(&mut self, peer: PeerId, envelope: Vec<u8>) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.send_consensus_msg(peer, envelope),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::SendConsensusMsg(peer, envelope)),
+        }
+    }
+
+    /// Answers a [`TransportEvent::ConsensusMsgRequest`] with its result byte.
+    pub fn respond_consensus_msg(&mut self, channel: crate::consensus_msg::ConsensusMsgChannel, code: u8) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.respond_consensus_msg(channel, code),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RespondConsensusMsg(channel, code)),
         }
     }
 
@@ -2413,6 +2890,15 @@ mod tests {
         assert_eq!(super::max_inbound_from(Some("32")), 32);
         assert_eq!(super::max_inbound_from(Some("0")), 128);
         assert_eq!(super::max_inbound_from(Some("lots")), 128);
+    }
+
+    #[test]
+    fn the_outbound_cap_defaults_to_128_and_always_covers_the_fleet() {
+        assert_eq!(super::max_outbound_from(None, 6), 128);
+        assert_eq!(super::max_outbound_from(Some("16"), 6), 16);
+        assert_eq!(super::max_outbound_from(Some("4"), 6), 12, "two per fleet member at least");
+        assert_eq!(super::max_outbound_from(Some("0"), 0), 128);
+        assert_eq!(super::max_outbound_from(None, 100), 200);
     }
 
     #[test]

@@ -69,7 +69,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use n42_h2_consensus::{ConsensusError, ConsensusResult, VoteLogWriter};
-use n42_h2_primitives::consensus::QuorumCertificate;
+use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -94,8 +94,70 @@ const SECTOR_BYTES: usize = 4096;
 const VIEW_EXT_MAGIC: &[u8; 8] = b"N42VIEW1";
 const VIEW_EXT_LEN: usize = 8 + 8 + 4;
 
+/// AM33 restart backoff: the timeout-counter extension written right after
+/// the current-view extension, when the view entered carries a non-zero
+/// counter: `[magic 8][consecutive timeouts u32 LE][crc32 u32 LE over
+/// everything before it]`. It records the counter the entered view's timer
+/// arms with, at the same durability point as the view (gov5 journals its
+/// `ConsecutiveTimeouts` the same way). A reader that predates it ignores it
+/// (bytes past the record are ignored); this build reads a log without it,
+/// or one whose view extension is missing, as 0. A counter of 0 writes no
+/// extension, so such a record is byte for byte the older one; stale bytes
+/// left by an earlier record cannot pass the checksum, because the view,
+/// the watermarks and the lock in front of them only ever rise.
+const TIMEOUTS_EXT_MAGIC: &[u8; 8] = b"N42TOUT1";
+const TIMEOUTS_EXT_LEN: usize = 8 + 4 + 4;
+
+/// v1.4 V14-1: the entry-certificate slots, A and B, each in a region of
+/// its own at a fixed offset of the vote-log file, beyond the record's
+/// sector: slot `i` at `ENTRY_SLOT_BASE + i * ENTRY_SLOT_SIZE`. A slot is
+/// `[magic 8][index u8][seq u64 LE][len u32 LE][bincode certificate, len
+/// bytes][crc32 u32 LE over everything before it]`.
+///
+/// The vote record keeps the v1.3 bytes and position exactly (offset 0,
+/// one sector, rewritten in place as before), so its torn-write exposure is
+/// v1.3's. A new certificate is written alone into the slot holding the
+/// older one (the A/B flip) at that slot's fixed offset; the other slot's
+/// bytes are not touched, so one torn write damages at most the slot being
+/// written. The record and the slot reach the disk under one `sync_data`
+/// before anything signed in the view is sent; any subset of the two being
+/// durable is safe (a slot alone only adds a certificate this node held; a
+/// record alone is v1.3's state).
+///
+/// The read is fail-closed per slot: a torn or invalid slot is skipped, the
+/// other one still counts, and with neither the node reads as having no
+/// entry record (E falls to 1 and it answers no view request until its next
+/// journalled entry; it never refuses to start). Slots do not depend on the
+/// record: every valid slot holds a certificate this node really held, so
+/// a stale one can only make E lower. Certificates from disk are checked by
+/// their CRC only, for the same reason. A v1.3 binary reads the record and
+/// ignores everything past it (identical on `cc2b119c3`), and its in-place
+/// rewrites never reach the slots.
+const ENTRY_SLOT_MAGIC: &[u8; 8] = b"N42ENTS1";
+/// Where slot A starts: the record's sector ends here.
+const ENTRY_SLOT_BASE: usize = SECTOR_BYTES;
+/// Each slot's region (16 sectors): a JC at 4,096 validators is 16,490
+/// bytes on the wire and about as much in bincode.
+const ENTRY_SLOT_SIZE: usize = 64 * 1024;
+/// magic, index, seq, len.
+const ENTRY_SLOT_HEAD: usize = 8 + 1 + 8 + 4;
+/// v1.4 V14-1 (Q4): the tag before a slot certificate's QC signing domain,
+/// after the bincode certificate and inside the slot's length.
+const ENTRY_DOMAIN_MAGIC: &[u8; 8] = b"N42QDOM1";
+/// The largest certificate a slot holds.
+const ENTRY_SLOT_MAX: usize = ENTRY_SLOT_SIZE - ENTRY_SLOT_HEAD - 4;
+
 const VOTE_LOG_FILE: &str = "vote-log.bin";
 const CHECKPOINT_FILE: &str = "consensus-checkpoint.json";
+
+/// AM48 1.5b SAVE guard hits ([`ConsensusStore::save`]).
+static LOCK_ABOVE_VIEW_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many checkpoints the AM48 SAVE guard refused in this process (a
+/// lock above the checkpoint's view). Non-zero is a bug.
+pub fn checkpoint_lock_above_view_refusals() -> u64 {
+    LOCK_ABOVE_VIEW_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// AM43: the vote floor of a node that started without its journal.
 const VOTE_FLOOR_FILE: &str = "vote-floor.bin";
 /// `[magic 8][state u8][floor u64 LE][crc32 u32 LE over the 17 bytes before]`.
@@ -152,6 +214,15 @@ pub enum StoreError {
     CorruptVoteFloor {
         /// The file that failed.
         path: PathBuf,
+    },
+    /// AM48 1.1 / 1.5b SAVE guard: a checkpoint whose lock is above its view
+    /// is never written (see [`ConsensusStore::save`]).
+    #[error("refusing to write a checkpoint with its lock at view {lock_view} above its view {view} (AM48 1.1)")]
+    LockAboveView {
+        /// The checkpoint's view.
+        view: u64,
+        /// Its lock's view.
+        lock_view: u64,
     },
     /// The checkpoint could not be parsed. Unlike the vote log this is
     /// recoverable — the node resyncs — so it is reported and skipped.
@@ -267,11 +338,30 @@ impl ConsensusStore {
         Ok(decided)
     }
 
+    /// v1.4 V14-1: the certificates of the entry record's valid slots (none
+    /// for a fresh store, a v1.3 journal or a damaged record), for
+    /// `ConsensusEngine::restore_entry_certificates`. Fail-closed: a damaged
+    /// slot is skipped, never an error.
+    pub fn entry_certificates(&self) -> Result<Vec<EntryCertificate>, StoreError> {
+        Ok(self.vote_log()?.read_record()?.entry_certificates())
+    }
+
+    /// [`Self::entry_certificates`] with each one's journalled QC domain, for
+    /// `ConsensusEngine::restore_entry_certificates_with_domains`.
+    pub fn entry_certificates_with_domains(&self) -> Result<Vec<(EntryCertificate, QcDomain)>, StoreError> {
+        Ok(self.vote_log()?.read_record()?.entry_certificates_with_domains())
+    }
+
     /// The vote log, to hand to the consensus engine.
     ///
     /// Cheap to clone; the engine keeps one and calls it on the signing path.
     pub fn vote_log(&self) -> Result<FileVoteLog, StoreError> {
         FileVoteLog::open(self.dir.join(VOTE_LOG_FILE))
+    }
+
+    /// The checkpoint file (`consensus-checkpoint.json`), for log lines.
+    pub fn checkpoint_path(&self) -> PathBuf {
+        self.dir.join(CHECKPOINT_FILE)
     }
 
     /// Reads the recovery state, if this node has run here before.
@@ -331,6 +421,8 @@ impl ConsensusStore {
             return Err(self.partial("a checkpoint recording votes over an empty vote log"));
         }
 
+        // The checkpoint's own view, before it is reconciled with the log.
+        let checkpoint_view = checkpoint.view;
         let (logged_vote, logged_commit) = (logged.last_vote_view, logged.last_commit_vote_view);
         if logged_vote > checkpoint.last_voted_view
             || logged_commit > checkpoint.last_commit_voted_view
@@ -367,8 +459,28 @@ impl ConsensusStore {
             .max(checkpoint.last_voted_view)
             .max(checkpoint.last_commit_voted_view)
             .max(logged.current_view);
+        // AM33: the backoff of the view resumed, from the newer of the two
+        // records. A view's entry record is written before anything is done
+        // in it, so a checkpoint at or above the journalled entry view was
+        // written after it and holds the newer count (a commit in that view
+        // resets it); below it, the entry record's count is the one the
+        // last view entered armed with. Capped, as the engine caps it, so a
+        // damaged record cannot arm an absurd backoff.
+        //
+        // The restored count drives the next Timeout and every later view.
+        // The resumed view's first timer still starts at the base timeout
+        // (AM42 item 1 (a): `ConsensusEngine::announce_view`, and the
+        // service's mesh wait), which is unchanged on purpose.
+        let restored_timeouts = if checkpoint_view >= logged.current_view {
+            checkpoint.consecutive_timeouts
+        } else {
+            logged.consecutive_timeouts
+        };
+        checkpoint.consecutive_timeouts =
+            restored_timeouts.min(n42_h2_consensus::MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
         if logged.current_view > 0 {
             tracing::info!(target: "n42.h2.store", persisted_entry = logged.current_view,
+                consecutive_timeouts = checkpoint.consecutive_timeouts,
                 "restored view={} (persisted entry)", checkpoint.view);
         }
         Ok(Some(checkpoint))
@@ -380,7 +492,29 @@ impl ConsensusStore {
     /// previous checkpoint intact rather than a truncated one. Losing an update
     /// costs a resync; reading a half-written one would have the node resume on
     /// a QC that was never whole.
+    ///
+    /// AM48 1.5b SAVE guard: a checkpoint with `locked_qc.view > view` is
+    /// refused, as AM48 FINAL requires (ERROR, [`checkpoint_lock_above_view_refusals`]
+    /// counted, a debug assertion; never a release panic). Nothing is lowered:
+    /// the previous checkpoint stays on disk and the in-memory state is not
+    /// touched, so the next save whose lock is at or below its view writes.
+    /// Step 2 keeps the lock at or below the view on every road, so a hit is
+    /// a bug. A last committed QC
+    /// above the view is written: a Decide above the view whose entry write
+    /// failed leaves it in memory, and the restart repair (1.5b) re-verifies
+    /// it and enters the view after it.
     pub fn save(&self, checkpoint: &ConsensusCheckpoint) -> Result<(), StoreError> {
+        if checkpoint.locked_qc.view > checkpoint.view {
+            LOCK_ABOVE_VIEW_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!(target: "n42.h2.store", view = checkpoint.view, lock_view = checkpoint.locked_qc.view,
+                "AM48 1.1: refusing to write a checkpoint whose lock is above its view");
+            debug_assert!(
+                false,
+                "AM48 1.1: a checkpoint with its lock at {} above its view {}",
+                checkpoint.locked_qc.view, checkpoint.view
+            );
+            return Err(StoreError::LockAboveView { view: checkpoint.view, lock_view: checkpoint.locked_qc.view });
+        }
         let path = self.dir.join(CHECKPOINT_FILE);
         let temp = path.with_extension("json.tmp");
         let encoded = serde_json::to_vec_pretty(checkpoint).map_err(|source| {
@@ -404,6 +538,52 @@ impl ConsensusStore {
     }
 }
 
+/// One slot of the entry-certificate extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntrySlot {
+    /// Written order: the higher slot is the newer.
+    pub seq: u64,
+    /// The bincode certificate.
+    pub cert: Vec<u8>,
+}
+
+impl EntrySlot {
+    /// The certificate, if it decodes. Bytes after it (the domain trailer,
+    /// or a later field) are ignored, as a v1.4 reader must.
+    pub fn certificate(&self) -> Option<EntryCertificate> {
+        bincode::deserialize(&self.cert).ok()
+    }
+
+    /// The signing domain of the certificate's QC (a TC's `HighQC`) from the
+    /// trailer after it; [`QcDomain::Unknown`] when there is none (a slot
+    /// written before the tag, a JC) or it does not decode: the safe
+    /// reading, the domain is then found by verification.
+    pub fn domain(&self) -> QcDomain {
+        let Some(len) = self.certificate().and_then(|cert| bincode::serialize(&cert).ok()).map(|bytes| bytes.len())
+        else {
+            return QcDomain::Unknown;
+        };
+        match self.cert.get(len..) {
+            Some(rest) if rest.starts_with(ENTRY_DOMAIN_MAGIC) => {
+                bincode::deserialize(&rest[ENTRY_DOMAIN_MAGIC.len()..]).unwrap_or_default()
+            }
+            _ => QcDomain::Unknown,
+        }
+    }
+}
+
+/// The bytes of a slot's certificate: the bincode certificate, then, for a
+/// known domain, [`ENTRY_DOMAIN_MAGIC`] and the bincode domain. A reader
+/// that predates the tag decodes the certificate and ignores the rest.
+fn encode_entry_cert(cert: &EntryCertificate, domain: QcDomain) -> Result<Vec<u8>, bincode::Error> {
+    let mut out = bincode::serialize(cert)?;
+    if domain.is_known() {
+        out.extend_from_slice(ENTRY_DOMAIN_MAGIC);
+        out.extend_from_slice(&bincode::serialize(&domain)?);
+    }
+    Ok(out)
+}
+
 /// What the vote log holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoteRecord {
@@ -417,6 +597,13 @@ pub struct VoteRecord {
     /// AM38 item 9: the highest view this node entered, recorded on entry.
     /// 0 for a log written before the view was recorded.
     pub current_view: u64,
+    /// AM33: the consecutive-timeout count `current_view`'s timer armed
+    /// with, recorded with the view. 0 for a log written before the count
+    /// was recorded.
+    pub consecutive_timeouts: u32,
+    /// v1.4 V14-1: the two entry-certificate slots (A, B) that passed their
+    /// checks; `None` for an empty, missing, torn or invalid slot.
+    pub entry_slots: [Option<EntrySlot>; 2],
 }
 
 impl VoteRecord {
@@ -425,7 +612,25 @@ impl VoteRecord {
         last_commit_vote_view: 0,
         locked_qc: None,
         current_view: 0,
+        consecutive_timeouts: 0,
+        entry_slots: [None, None],
     };
+
+    /// The certificates of the valid slots that decode (0 to 2). The
+    /// engine keeps the maximal one (`restore_entry_certificates`).
+    pub fn entry_certificates(&self) -> Vec<EntryCertificate> {
+        self.entry_slots.iter().flatten().filter_map(EntrySlot::certificate).collect()
+    }
+
+    /// [`Self::entry_certificates`] with each one's journalled QC domain
+    /// ([`QcDomain::Unknown`] when the slot has none).
+    pub fn entry_certificates_with_domains(&self) -> Vec<(EntryCertificate, QcDomain)> {
+        self.entry_slots
+            .iter()
+            .flatten()
+            .filter_map(|slot| slot.certificate().map(|cert| (cert, slot.domain())))
+            .collect()
+    }
 
     fn lock_view(&self) -> Option<u64> {
         self.locked_qc.as_ref().map(|qc| qc.view)
@@ -517,6 +722,8 @@ impl FileVoteLog {
                         last_commit_vote_view: commit,
                         locked_qc: None,
                         current_view: 0,
+                        consecutive_timeouts: 0,
+                        entry_slots: [None, None],
                     })
                 }
                 _ => Err(self.corrupt()),
@@ -536,16 +743,25 @@ impl FileVoteLog {
         }
         let locked_qc: QuorumCertificate =
             bincode::deserialize(&buf[20..qc_end]).map_err(|_| self.corrupt())?;
+        let current_view = decode_view_ext(buf, qc_end + 4);
+        let consecutive_timeouts = if current_view > 0 {
+            decode_timeouts_ext(buf, qc_end + 4 + VIEW_EXT_LEN)
+        } else {
+            0
+        };
         Ok(VoteRecord {
             last_vote_view: vote,
             last_commit_vote_view: commit,
             locked_qc: Some(locked_qc),
-            current_view: decode_view_ext(buf, qc_end + 4),
+            current_view,
+            consecutive_timeouts,
+            entry_slots: decode_entry_slots(buf),
         })
     }
 
-    /// Writes the record and waits for it to reach the disk.
-    fn write(&self, record: &VoteRecord) -> ConsensusResult<()> {
+    /// Writes the record (and `slot`, the entry slot that changed, at its
+    /// fixed offset) and waits for both to reach the disk.
+    fn write(&self, record: &VoteRecord, slot: Option<usize>) -> ConsensusResult<()> {
         let genesis;
         let qc = match &record.locked_qc {
             Some(qc) => qc,
@@ -568,7 +784,30 @@ impl FileVoteLog {
             buf.extend_from_slice(&record.current_view.to_le_bytes());
             let crc = crc32(&buf);
             buf.extend_from_slice(&crc.to_le_bytes());
+            if record.consecutive_timeouts > 0 {
+                buf.extend_from_slice(TIMEOUTS_EXT_MAGIC);
+                buf.extend_from_slice(&record.consecutive_timeouts.to_le_bytes());
+                let crc = crc32(&buf);
+                buf.extend_from_slice(&crc.to_le_bytes());
+            }
         }
+        if buf.len() > ENTRY_SLOT_BASE {
+            // Unreachable within the codec's 4,096-validator cap; a record
+            // this long would overwrite slot A.
+            return Err(ConsensusError::VoteLogFsync(format!(
+                "vote log record of {} bytes would reach the entry slots",
+                buf.len()
+            )));
+        }
+        let slot = match slot {
+            Some(index) => {
+                let Some(entry) = record.entry_slots[index].as_ref() else {
+                    return Err(ConsensusError::VoteLogFsync("entry slot to write is empty".into()));
+                };
+                Some((ENTRY_SLOT_BASE + index * ENTRY_SLOT_SIZE, encode_entry_slot(index, entry)))
+            }
+            None => None,
+        };
         if buf.len() > SECTOR_BYTES
             && !self
                 .warned_size
@@ -592,6 +831,13 @@ impl FileVoteLog {
         let written = file
             .seek(SeekFrom::Start(0))
             .and_then(|_| file.write_all(&buf))
+            // v1.4 V14-1: the changed slot alone, at its own offset.
+            .and_then(|()| match &slot {
+                Some((offset, bytes)) => {
+                    file.seek(SeekFrom::Start(*offset as u64)).and_then(|_| file.write_all(bytes))
+                }
+                None => Ok(()),
+            })
             // sync_data rather than sync_all: file times are not needed, and
             // sync_data still flushes a size change when the record grows.
             // `N42_VOTE_LOG_NOSYNC=1` skips the sync: a bench knob that gives
@@ -607,13 +853,18 @@ impl FileVoteLog {
     }
 
     /// Raises a watermark, the current view or the lock, if the new value is
-    /// higher. `locked_qc` `None` leaves the lock as it is.
+    /// higher. `locked_qc` `None` leaves the lock as it is. `timeouts` is the
+    /// consecutive-timeout count of `view`; it is recorded only with a view
+    /// that rises, and the count already held stays with the view it came
+    /// with otherwise.
     fn advance(
         &self,
         vote: u64,
         commit: u64,
         view: u64,
+        timeouts: u32,
         locked_qc: Option<&QuorumCertificate>,
+        entry: Option<(&EntryCertificate, QcDomain)>,
     ) -> ConsensusResult<()> {
         let mut last = self
             .last
@@ -621,6 +872,22 @@ impl FileVoteLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let lock_rises = locked_qc
             .is_some_and(|qc| last.lock_view().is_none_or(|held| qc.view > held));
+        let (entry_slots, slot) = match entry {
+            Some((cert, domain)) => {
+                let encoded = encode_entry_cert(cert, domain)
+                    .map_err(|e| ConsensusError::VoteLogFsync(format!("encoding the entry certificate: {e}")))?;
+                if encoded.len() > ENTRY_SLOT_MAX {
+                    // Not journalled: E does not rise (the node answers no
+                    // view request once it signs here), never a false E.
+                    warn!(target: "n42.h2.store", len = encoded.len(), "entry certificate larger than its slot; view recorded without it");
+                    (last.entry_slots.clone(), None)
+                } else {
+                    let (slots, index) = flip_entry_slot(&last.entry_slots, encoded);
+                    (slots, Some(index))
+                }
+            }
+            None => (last.entry_slots.clone(), None),
+        };
         let next = VoteRecord {
             last_vote_view: last.last_vote_view.max(vote),
             last_commit_vote_view: last.last_commit_vote_view.max(commit),
@@ -629,17 +896,20 @@ impl FileVoteLog {
                 _ => last.locked_qc.clone(),
             },
             current_view: last.current_view.max(view),
+            consecutive_timeouts: if view > last.current_view { timeouts } else { last.consecutive_timeouts },
+            entry_slots,
         };
         if next.last_vote_view == last.last_vote_view
             && next.last_commit_vote_view == last.last_commit_vote_view
             && next.current_view == last.current_view
             && !lock_rises
+            && slot.is_none()
         {
             // Already durable at this view or beyond. Rewriting the same value
             // would only cost an fsync on the signing path.
             return Ok(());
         }
-        self.write(&next)?;
+        self.write(&next, slot)?;
         *last = next;
         Ok(())
     }
@@ -659,6 +929,77 @@ fn decode_view_ext(buf: &[u8], at: usize) -> u64 {
         return 0;
     }
     u64::from_le_bytes(ext[8..16].try_into().expect("8 bytes"))
+}
+
+/// The consecutive-timeout count in the extension at `at` (right after a
+/// valid current-view extension), or 0 when there is none (a log from an
+/// older build, a count of 0, or stale bytes past a shorter record).
+fn decode_timeouts_ext(buf: &[u8], at: usize) -> u32 {
+    let Some(ext) = buf.get(at..at + TIMEOUTS_EXT_LEN) else {
+        return 0;
+    };
+    if &ext[..8] != TIMEOUTS_EXT_MAGIC {
+        return 0;
+    }
+    let (Ok(count), Ok(stored)) = (<[u8; 4]>::try_from(&ext[8..12]), <[u8; 4]>::try_from(&ext[12..16])) else {
+        return 0;
+    };
+    if u32::from_le_bytes(stored) != crc32(&buf[..at + 12]) {
+        return 0;
+    }
+    u32::from_le_bytes(count)
+}
+
+/// One slot's bytes: magic, index, seq, len, certificate, crc32.
+fn encode_entry_slot(index: usize, slot: &EntrySlot) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ENTRY_SLOT_HEAD + slot.cert.len() + 4);
+    out.extend_from_slice(ENTRY_SLOT_MAGIC);
+    out.push(index as u8);
+    out.extend_from_slice(&slot.seq.to_le_bytes());
+    out.extend_from_slice(&(slot.cert.len() as u32).to_le_bytes());
+    out.extend_from_slice(&slot.cert);
+    let crc = crc32(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// Reads both slots at their fixed offsets, fail-closed per slot: a slot
+/// that is missing, torn, fails its checksum, sits at the wrong index or
+/// does not decode is `None`. Never an error: a damaged entry record is the
+/// first-upgrade state, not a refusal to start.
+fn decode_entry_slots(buf: &[u8]) -> [Option<EntrySlot>; 2] {
+    let read = |index: usize| -> Option<EntrySlot> {
+        let at = ENTRY_SLOT_BASE + index * ENTRY_SLOT_SIZE;
+        let head = buf.get(at..at + ENTRY_SLOT_HEAD)?;
+        if &head[..8] != ENTRY_SLOT_MAGIC || usize::from(head[8]) != index {
+            return None;
+        }
+        let seq = u64::from_le_bytes(head[9..17].try_into().ok()?);
+        let len = u32::from_le_bytes(head[17..21].try_into().ok()?) as usize;
+        if len == 0 || len > ENTRY_SLOT_MAX || seq == 0 {
+            return None;
+        }
+        let end = at + ENTRY_SLOT_HEAD + len;
+        let stored = u32::from_le_bytes(buf.get(end..end + 4)?.try_into().ok()?);
+        if stored != crc32(&buf[at..end]) {
+            return None;
+        }
+        let slot = EntrySlot { seq, cert: buf[at + ENTRY_SLOT_HEAD..end].to_vec() };
+        slot.certificate().is_some().then_some(slot)
+    };
+    [read(0), read(1)]
+}
+
+/// The slots after writing `cert`, and the slot it went to: the empty one,
+/// else the one with the older sequence number (the A/B flip), with the
+/// next sequence number.
+fn flip_entry_slot(slots: &[Option<EntrySlot>; 2], cert: Vec<u8>) -> ([Option<EntrySlot>; 2], usize) {
+    let seq_of = |slot: &Option<EntrySlot>| slot.as_ref().map_or(0, |slot| slot.seq);
+    let next_seq = seq_of(&slots[0]).max(seq_of(&slots[1])) + 1;
+    let target = usize::from(seq_of(&slots[1]) < seq_of(&slots[0]));
+    let mut next = slots.clone();
+    next[target] = Some(EntrySlot { seq: next_seq, cert });
+    (next, target)
 }
 
 /// Reads the vote-floor file at `path`.
@@ -713,10 +1054,10 @@ fn write_vote_floor(path: &Path, record: VoteFloorRecord) -> Result<(), StoreErr
 
 /// Records `floor` unless a floor at least as high is already recorded.
 fn raise_vote_floor(path: &Path, floor: u64) -> Result<(), StoreError> {
-    if let VoteFloorRecord::Set(held) = read_vote_floor(path)? {
-        if held >= floor {
-            return Ok(());
-        }
+    if let VoteFloorRecord::Set(held) = read_vote_floor(path)?
+        && held >= floor
+    {
+        return Ok(());
     }
     write_vote_floor(path, VoteFloorRecord::Set(floor))
 }
@@ -732,7 +1073,7 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        self.advance(view, 0, 0, Some(locked_qc)).inspect_err(|error| {
+        self.advance(view, 0, 0, 0, Some(locked_qc), None).inspect_err(|error| {
             // The engine aborts the vote on this, which is correct and worth
             // seeing: a node that cannot log is a node that must not sign.
             warn!(target: "n42.h2.store", %error, view, "could not record an R1 vote; the vote is aborted");
@@ -740,25 +1081,64 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_commit_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        self.advance(0, view, 0, Some(locked_qc)).inspect_err(|error| {
+        self.advance(0, view, 0, 0, Some(locked_qc), None).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record an R2 vote; the vote is aborted");
         })
     }
 
     fn record_timeout(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
         // Both watermarks in one record and one sync (E7a).
-        self.advance(view, view, 0, Some(locked_qc)).inspect_err(|error| {
+        self.advance(view, view, 0, 0, Some(locked_qc), None).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record a timeout; the timeout is not sent");
         })
     }
 
     fn record_view(&self, view: u64) -> ConsensusResult<()> {
+        self.record_view_with_timeouts(view, 0)
+    }
+
+    fn record_view_with_timeouts(&self, view: u64, consecutive_timeouts: u32) -> ConsensusResult<()> {
         // AM38 item 9: one record (and one sync) per view entered; the lock
-        // and the watermarks are kept as they are.
-        self.advance(0, 0, view, None)
-            .inspect(|()| debug!(target: "n42.h2.store", view, "view entry persisted view={view}"))
+        // and the watermarks are kept as they are. AM33: with the count the
+        // view's timer arms with.
+        self.advance(0, 0, view, consecutive_timeouts, None, None)
+            .inspect(|()| debug!(target: "n42.h2.store", view, consecutive_timeouts, "view entry persisted view={view}"))
             .inspect_err(|error| {
                 warn!(target: "n42.h2.store", %error, view, "could not record the view entered; the view is not entered");
+            })
+    }
+
+    fn record_view_entry(&self, view: u64, entry: &EntryCertificate) -> ConsensusResult<()> {
+        self.record_view_entry_with_domain(view, entry, QcDomain::Unknown)
+    }
+
+    fn record_view_entry_with_domain(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        domain: QcDomain,
+    ) -> ConsensusResult<()> {
+        self.record_view_entry_with_timeouts(view, entry, domain, 0)
+    }
+
+    fn record_view_entry_with_timeouts(
+        &self,
+        view: u64,
+        entry: &EntryCertificate,
+        domain: QcDomain,
+        consecutive_timeouts: u32,
+    ) -> ConsensusResult<()> {
+        // v1.4 V14-1: the view and the certificate it was entered by (with
+        // its QC's signing domain), in one record and one sync, before
+        // anything signed in the view is sent. AM33: with the count the
+        // view's timer arms with.
+        self.advance(0, 0, view, consecutive_timeouts, None, Some((entry, domain)))
+            .inspect(|()| {
+                debug!(target: "n42.h2.store", view, kind = entry.kind_name(), cert_view = entry.view(),
+                    "view entry persisted with its certificate view={view}")
+            })
+            .inspect_err(|error| {
+                warn!(target: "n42.h2.store", %error, view, "could not record the view entered and its certificate; the view is not entered");
             })
     }
 }
@@ -828,6 +1208,26 @@ pub fn checkpoint_from(engine: &n42_h2_consensus::ConsensusEngine) -> ConsensusC
     }
 }
 
+/// The start check of a loaded checkpoint's last committed QC: the commit
+/// domain of `profile` (zero changes hash) against `set`, the BLS
+/// aggregate, the quorum and the bitmap -- the check every committed-head
+/// source gets. The genesis sentinel (view 0) claims nothing and passes. A
+/// QC that fails is corrupt local consensus state: `h2_validator` refuses
+/// to start (exit 4, rebuild under R5). Reachable only from the local
+/// checkpoint file.
+pub fn check_restored_commit(
+    checkpoint: &ConsensusCheckpoint,
+    set: &n42_h2_consensus::ValidatorSet,
+    profile: n42_h2_consensus::protocol::quorum::ConsensusSigningProfile,
+) -> Result<(), String> {
+    let qc = &checkpoint.last_committed_qc;
+    if qc.view == 0 {
+        return Ok(());
+    }
+    n42_h2_consensus::verify_commit_qc_with_profile(qc, set, &alloy_primitives::B256::ZERO, profile)
+        .map_err(|err| err.to_string())
+}
+
 /// Maps a store error onto the consensus error type.
 pub fn to_consensus_error(error: StoreError) -> ConsensusError {
     ConsensusError::VoteLogFsync(error.to_string())
@@ -877,6 +1277,131 @@ mod timeout_record_tests {
         }
         let reopened = FileVoteLog::open(&path).expect("reopen");
         assert_eq!(reopened.read().expect("read"), (5, 5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// v1.4 V14-1 (Q4): the QC signing domain rides in the entry slot as a
+/// trailer after the certificate; the largest certificates at the
+/// 4,096-validator cap fit a slot with it.
+#[cfg(test)]
+mod entry_domain_tests {
+    use super::*;
+    use alloy_primitives::B256;
+    use n42_h2_primitives::consensus::{JoinCertificate, TimeoutCertificate};
+    use n42_h2_primitives::BlsSecretKey;
+
+    /// The codec's validator-set bound.
+    const CAP: usize = 4096;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("n42-entry-domain-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn full_qc(view: u64) -> QuorumCertificate {
+        QuorumCertificate {
+            view,
+            block_hash: B256::repeat_byte(0x42),
+            aggregate_signature: BlsSecretKey::key_gen(&[3u8; 32]).expect("key").sign(b"qc"),
+            signers: std::iter::repeat_n(true, CAP).collect(),
+        }
+    }
+
+    fn largest() -> [(EntryCertificate, QcDomain); 3] {
+        let sig = BlsSecretKey::key_gen(&[4u8; 32]).expect("key").sign(b"cert");
+        let worst_domain = QcDomain::Commit(B256::repeat_byte(0xff));
+        let qc = full_qc(u64::MAX - 1);
+        let tc = TimeoutCertificate {
+            view: u64::MAX - 1,
+            aggregate_signature: sig.clone(),
+            signers: std::iter::repeat_n(true, CAP).collect(),
+            high_qc: full_qc(u64::MAX - 2),
+        };
+        // f + 1 = 1,366 entries, each at a view of its own.
+        let f_plus_1 = (CAP - 1) / 3 + 1;
+        let jc = JoinCertificate::new((0..f_plus_1 as u32).map(|i| (i, u64::MAX - 1 - u64::from(i))).collect(), sig);
+        [
+            (EntryCertificate::Qc(qc), worst_domain),
+            (EntryCertificate::Tc(tc), worst_domain),
+            (EntryCertificate::Jc(jc), QcDomain::Unknown),
+        ]
+    }
+
+    /// The coordinator's bound, kept as a test: at 4,096 validators the
+    /// largest QC, TC and JC (with the largest domain trailer) fit the 64 KiB
+    /// slot. Measured once: QC 678, TC 1,312, JC 16,508 bytes of bincode.
+    #[test]
+    fn the_largest_certificates_at_the_validator_cap_fit_an_entry_slot() {
+        let mut sizes = Vec::new();
+        for (cert, domain) in largest() {
+            let bare = bincode::serialize(&cert).expect("encode").len();
+            let slot = encode_entry_cert(&cert, domain).expect("encode").len();
+            assert!(slot <= ENTRY_SLOT_MAX, "{}: {slot} bytes > slot {ENTRY_SLOT_MAX}", cert.kind_name());
+            sizes.push((cert.kind_name(), bare, slot));
+        }
+        assert_eq!(
+            sizes.iter().map(|&(kind, bare, _)| (kind, bare)).collect::<Vec<_>>(),
+            vec![("QC", 678), ("TC", 1312), ("JC", 16_508)],
+            "the measured sizes"
+        );
+        let jc = sizes[2].2;
+        assert!(ENTRY_SLOT_MAX >= 3 * jc, "the JC uses under a third of the slot: {jc} of {ENTRY_SLOT_MAX}");
+    }
+
+    /// Each of them goes through the file and comes back with its domain.
+    #[test]
+    fn the_largest_certificates_round_trip_through_the_slots() {
+        let dir = scratch("largest");
+        let path = dir.join("votes");
+        for (view, (cert, domain)) in (1u64..).zip(largest()) {
+            {
+                let log = FileVoteLog::open(&path).expect("open");
+                log.record_view_entry_with_domain(view, &cert, domain).expect("written");
+            }
+            let record = FileVoteLog::open(&path).expect("reopen").read_record().expect("read");
+            let back = record.entry_certificates_with_domains();
+            let found = back.iter().find(|(c, _)| c.kind_name() == cert.kind_name() && c.view() == cert.view());
+            assert_eq!(found.map(|(_, d)| *d), Some(domain), "{}", cert.kind_name());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The trailer is additive both ways: a slot without it (a v1.4 journal
+    /// from before the tag) reads Unknown, and a reader that predates it
+    /// decodes the certificate and ignores the trailer.
+    #[test]
+    fn the_domain_trailer_is_additive_both_ways() {
+        let cert = EntryCertificate::Qc(full_qc(9));
+        let domain = QcDomain::Commit(B256::repeat_byte(7));
+        let tagged = EntrySlot { seq: 1, cert: encode_entry_cert(&cert, domain).expect("encode") };
+        assert_eq!(tagged.domain(), domain);
+        let old_reader: EntryCertificate = bincode::deserialize(&tagged.cert).expect("an older reader decodes it");
+        assert_eq!(bincode::serialize(&old_reader).expect("encode"), bincode::serialize(&cert).expect("encode"));
+
+        let untagged = EntrySlot { seq: 1, cert: bincode::serialize(&cert).expect("encode") };
+        assert_eq!(untagged.domain(), QcDomain::Unknown, "a missing tag is the safe reading");
+        assert_eq!(
+            encode_entry_cert(&cert, QcDomain::Unknown).expect("encode"),
+            untagged.cert,
+            "an unknown domain writes no trailer"
+        );
+        let mut garbled = tagged.cert;
+        garbled.truncate(garbled.len() - 3);
+        assert_eq!(EntrySlot { seq: 1, cert: garbled }.domain(), QcDomain::Unknown, "a torn trailer reads Unknown");
+
+        // Through the file: record_view_entry (no domain) writes no trailer.
+        let dir = scratch("additive");
+        let path = dir.join("votes");
+        {
+            let log = FileVoteLog::open(&path).expect("open");
+            log.record_view_entry(10, &cert).expect("written");
+        }
+        let record = FileVoteLog::open(&path).expect("reopen").read_record().expect("read");
+        assert_eq!(record.entry_certificates_with_domains().len(), 1);
+        assert_eq!(record.entry_certificates_with_domains()[0].1, QcDomain::Unknown);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

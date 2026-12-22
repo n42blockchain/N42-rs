@@ -6819,7 +6819,9 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
+ "indexmap 2.14.2",
  "metrics",
+ "ordered-float",
  "quanta 0.12.6",
  "rand 0.9.5",
  "rand_xoshiro",
@@ -7013,9 +7015,11 @@ dependencies = [
  "alloy-rpc-types",
  "alloy-rpc-types-engine",
  "alloy-rpc-types-trace",
+ "alloy-signer",
  "alloy-signer-local",
  "aquamarine",
  "backon",
+ "blake3",
  "clap",
  "consensus-client",
  "evm2",
@@ -7372,6 +7376,7 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tower",
@@ -7414,6 +7419,7 @@ dependencies = [
  "n42-h2-wire",
  "n42-header",
  "n42-legacy-codec",
+ "n42-twig-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7437,6 +7443,7 @@ dependencies = [
  "n42-env",
  "n42-h2-consensus",
  "n42-h2-execution",
+ "n42-h2-primitives",
  "n42-header",
  "n42-tx-types",
  "reqwest",
@@ -7480,6 +7487,8 @@ dependencies = [
  "futures",
  "hex",
  "libp2p",
+ "metrics",
+ "metrics-exporter-prometheus",
  "n42-h2-consensus",
  "n42-h2-primitives",
  "n42-h2-wire",
@@ -7527,12 +7536,14 @@ dependencies = [
  "n42-qmdb-reth",
  "n42-tx-types",
  "parking_lot 0.12.5",
+ "rand 0.9.5",
  "rayon",
  "reqwest",
  "reth-cli",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7564,6 +7575,7 @@ name = "n42-h2-wire"
 version = "2.1.5"
 dependencies = [
  "alloy-primitives",
+ "blst",
  "hex",
  "n42-h2-primitives",
  "n42-legacy-codec",
@@ -7660,6 +7672,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "metrics",
+ "metrics-util",
  "n42-h2-primitives",
  "n42-header",
  "parking_lot 0.12.5",
@@ -8490,6 +8504,15 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ordered-float"
+version = "5.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -11708,6 +11731,7 @@ dependencies = [
  "reth-nippy-jar",
  "reth-node-types",
  "reth-primitives-traits",
+ "reth-provider",
  "reth-prune-types",
  "reth-stages-types",
  "reth-static-file-types",

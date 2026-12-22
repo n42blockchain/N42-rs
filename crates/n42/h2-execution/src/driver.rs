@@ -470,6 +470,14 @@ pub type PayloadNormalizer = dyn Fn(&ExecutionData, Option<&n42_h2_consensus::N4
     + Send
     + Sync;
 
+/// Told the number and hash of each committed block whose forkchoice the
+/// execution layer answered `Valid` (`n42Engine_committed`, the logs
+/// wrapper's committed marker). Called on the consensus loop or on the
+/// commit report's path, synchronously: it must return at once and never
+/// wait on anything (the validator's implementation only records the value
+/// for a task of its own; `n42_h2_el_rpc::committed_marker`).
+pub type CommitObserver = std::sync::Arc<dyn Fn(u64, B256) + Send + Sync>;
+
 /// Decodes a held [`ForeignBody`] into the payload the `NEW_PAYLOAD`
 /// fallback sends. The wire form belongs to the node (`n42-h2-net`), not
 /// here, so the node installs it.
@@ -495,6 +503,16 @@ impl BodyDecoder {
 impl std::fmt::Debug for BodyDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("BodyDecoder")
+    }
+}
+
+/// The installed [`CommitObserver`], with a `Debug` of its own.
+#[derive(Clone)]
+struct Observer(CommitObserver);
+
+impl std::fmt::Debug for Observer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommitObserver")
     }
 }
 
@@ -639,6 +657,17 @@ struct AheadBuild {
     requested: crate::el::BuildStart,
 }
 
+/// A build ahead waiting for its parent's commit
+/// ([`ExecutionDriver::prepare_build_on`]).
+#[derive(Debug)]
+struct DeferredAhead {
+    parent: B256,
+    attrs: PayloadAttributes,
+    /// When the build was asked for: the wait until the commit is what this
+    /// costs against a build started at once, and is logged when it starts.
+    asked_at: std::time::Instant,
+}
+
 impl AheadBuild {
     /// Drops this build: a task holding a payload job resolves the job and
     /// discards the block (see `give_up`); any other is aborted.
@@ -713,6 +742,15 @@ pub struct ExecutionDriver<E> {
     /// A build started before this node needed the block. See
     /// [`Self::prepare_build_on`].
     prepared: Option<AheadBuild>,
+    /// A build ahead asked for on a block consensus has not committed yet:
+    /// it starts when that block's commit is heard (see
+    /// [`Self::prepare_build_on`]), so the forkchoice that starts it never
+    /// names an uncommitted block as the head.
+    deferred_ahead: Option<DeferredAhead>,
+    /// The blocks consensus has committed that this driver has heard of
+    /// (commits and pulled heads), newest last, bounded: what
+    /// [`Self::is_committed`] reads besides the last landed commit.
+    committed_heard: std::collections::VecDeque<B256>,
     /// What the last [`Self::build_block_on`] did: whether it took a build
     /// prepared ahead and, when it did not, why. See [`Self::last_build_path`].
     last_build: (bool, Option<String>),
@@ -903,6 +941,8 @@ pub struct ExecutionDriver<E> {
     /// Set by [`Self::halt`]: no forkchoice and no import leaves the driver
     /// again.
     halted: bool,
+    /// Told every commit that landed ([`Self::set_commit_observer`]).
+    commit_observer: Option<Observer>,
 }
 
 /// `N42_BODY_ONCE`, read once: opt-in, and read on the validator's side,
@@ -1111,6 +1151,8 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             body_decoder: None,
             head: genesis,
             finalized: genesis,
+            deferred_ahead: None,
+            committed_heard: std::collections::VecDeque::new(),
             executing: std::collections::HashSet::new(),
             pending_commits: std::collections::HashSet::new(),
             imported: std::collections::VecDeque::new(),
@@ -1134,6 +1176,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             commit_reports_rx: Some(commit_rx),
             settlement: crate::settlement::Settlement::new(crate::settlement::settlement_tags()),
             halted: false,
+            commit_observer: None,
         }
     }
 
@@ -1271,10 +1314,28 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         self.settlement.set_persisted(source);
     }
 
+    /// Installs the [`CommitObserver`], told the number and hash of every
+    /// commit whose forkchoice landed (`Valid`), after the driver applied it.
+    /// The observer must not block: nothing on the commit path waits for it.
+    pub fn set_commit_observer(&mut self, observer: CommitObserver) {
+        self.commit_observer = Some(Observer(observer));
+    }
+
     /// This node's last persisted block as the installed source reads it
     /// ([`Self::set_persisted_height`]); not reported without one.
     pub fn persisted_height(&self) -> crate::settlement::PersistedHeight {
         self.settlement.persisted_height()
+    }
+
+    /// The last block consensus is proven to have committed when the node
+    /// starts: the journal's commit QC block, a bundle's pivot, or genesis on
+    /// a fresh chain. [`Self::new`] takes the start head for it; a start head
+    /// that is only where the execution layer stands (no journal, no pivot)
+    /// is not proven, and the caller sets this to `B256::ZERO` so that head
+    /// is neither reported committed ([`Self::is_committed`]) nor sent as
+    /// legacy safe and finalized (zero is "unchanged").
+    pub fn set_last_committed(&mut self, block: B256) {
+        self.finalized = block;
     }
 
     /// A node starting on a fresh chain: genesis is the floor of both tags.
@@ -1282,6 +1343,29 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// move the tags its execution layer restored back to genesis.
     pub fn set_settlement_floor(&mut self, genesis: B256) {
         self.settlement.set_floor(genesis);
+    }
+
+    /// A node on its first start from a CP1 snapshot bundle: the bundle's
+    /// pivot (committed, its execution certified by the anchor CommitQC,
+    /// persisted by the init) is the floor of both tags, held until a commit
+    /// certifies a block above it. Leave it out on any other start.
+    pub fn set_settlement_pivot(&mut self, number: u64, hash: B256) {
+        self.settlement.set_floor_at(crate::settlement::Tag { number, hash });
+    }
+
+    /// The safe and finalized blocks the execution layer held at the start
+    /// ([`ExecutionLayer::held_settlement_tags`]): no forkchoice names a tag
+    /// below either (it sends zero, "unchanged", instead), so nothing this
+    /// node derives can move a tag the execution layer already persisted
+    /// back. Split mode only; legacy sends what it always sent.
+    pub fn set_settlement_held(&mut self, held: crate::settlement::HeldTags) {
+        self.settlement.set_held(held.safe.map(|tag| tag.number), held.finalized.map(|tag| tag.number));
+    }
+
+    /// The floor of the settlement tags this node set, if any
+    /// ([`Self::set_settlement_floor`], [`Self::set_settlement_pivot`]).
+    pub fn settlement_floor(&self) -> Option<crate::settlement::Tag> {
+        self.settlement.floor()
     }
 
     /// The newest block whose execution is certified, as the forkchoice
@@ -1424,6 +1508,56 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         self.bodies.contains_key(block_hash)
     }
 
+    /// Whether consensus has committed `block_hash`, as far as this driver
+    /// has heard: the last commit that landed, a commit heard (sent, queued,
+    /// or waiting for the block's import), or a block a caller vouched for
+    /// ([`Self::note_committed`]: a pulled head a commit QC proves).
+    pub fn is_committed(&self, block_hash: &B256) -> bool {
+        *block_hash == self.finalized || self.committed_heard.contains(block_hash)
+    }
+
+    /// Records a block consensus committed, bounded to the last 256. Called
+    /// for every commit heard; a caller outside the driver calls it only for
+    /// a block a verified commit QC proves (a pulled head below the unproven
+    /// tail), since a build ahead on a noted block names it the head.
+    pub fn note_committed(&mut self, block_hash: B256) {
+        if self.committed_heard.back() == Some(&block_hash) {
+            return;
+        }
+        self.committed_heard.push_back(block_hash);
+        while self.committed_heard.len() > 256 {
+            self.committed_heard.pop_front();
+        }
+    }
+
+    /// Starts the build ahead that was waiting for `block_hash`'s commit
+    /// ([`Self::prepare_build_on`]), if one was.
+    async fn start_deferred_ahead(&mut self, block_hash: B256) {
+        if self.halted || !self.deferred_ahead.as_ref().is_some_and(|deferred| deferred.parent == block_hash) {
+            return;
+        }
+        // The block must be in the execution layer: imported, and no own
+        // import of it still on the way (a commit held for that import, or
+        // replayed after it failed, starts nothing).
+        if !self.imported.contains(&block_hash)
+            || self.is_importing(&block_hash)
+            || self.is_importing_own_block(&block_hash)
+        {
+            debug!(target: "n42.h2.el", block = ?block_hash, "the held build ahead's parent is not imported here yet; it stays held");
+            return;
+        }
+        let Some(DeferredAhead { parent, attrs, asked_at }) = self.deferred_ahead.take() else { return };
+        info!(
+            target: "n42.h2.el",
+            ?parent,
+            held_ms = asked_at.elapsed().as_millis() as u64,
+            "the parent of a held build ahead is committed; starting it"
+        );
+        if let Err(err) = self.prepare_build_on(parent, attrs).await {
+            warn!(target: "n42.h2.el", %err, ?parent, "could not start a held build ahead");
+        }
+    }
+
     /// The forkchoice this driver would send right now.
     fn forkchoice(&self, head: B256) -> ForkchoiceState {
         if self.settlement.mode() == crate::settlement::SettlementTags::Split {
@@ -1454,6 +1588,17 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// instead of a commit, the parent this was started on is not the parent
     /// the proposal needs, the prepared build is discarded on the mismatch, and
     /// the leader starts one the old way.
+    ///
+    /// The forkchoice that starts the build names `parent` as the head, and
+    /// the head is what the execution layer serves as `latest`: so it is sent
+    /// only once consensus has committed `parent` (`latest` is the committed
+    /// head, coordinator ruling F1). A request on a block not committed yet
+    /// -- the own block imported before its CommitQC -- is kept and started
+    /// by that block's commit ([`Self::commit`]); a block that is never
+    /// committed (no QC, then a TC) never becomes the head through it (round
+    /// mxb2: rs1's uncertifiable block was `latest` for 38 s). The build on
+    /// the sealed block ([`Self::prepare_build_on_sealed`]) sends no
+    /// forkchoice at all and is not held back.
     pub async fn prepare_build_on(
         &mut self,
         parent: B256,
@@ -1461,6 +1606,25 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     ) -> Result<(), ElError> {
         if self.prepared.as_ref().is_some_and(|ahead| ahead.covers(parent, &attrs)) {
             return Ok(());
+        }
+        if !self.is_committed(&parent) {
+            if self.prepared.as_ref().is_some_and(|ahead| ahead.is_newer_than(&attrs))
+                || self.deferred_ahead.as_ref().is_some_and(|deferred| {
+                    matches!((deferred.attrs.slot_number, attrs.slot_number), (Some(mine), Some(theirs)) if mine > theirs)
+                })
+            {
+                info!(target: "n42.h2.el", ?parent, "a build ahead is already prepared on a newer parent; the request is stale");
+                return Ok(());
+            }
+            if let Some(stale) = self.prepared.take() {
+                stale.discard();
+            }
+            info!(target: "n42.h2.el", ?parent, "build ahead held until its parent is committed");
+            self.deferred_ahead = Some(DeferredAhead { parent, attrs, asked_at: std::time::Instant::now() });
+            return Ok(());
+        }
+        if self.deferred_ahead.as_ref().is_some_and(|deferred| deferred.parent == parent) {
+            self.deferred_ahead = None;
         }
         if self.prepared.as_ref().is_some_and(|ahead| ahead.is_newer_than(&attrs)) {
             // A request for a parent older than the build already prepared:
@@ -1724,6 +1888,15 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         attrs: PayloadAttributes,
         started: std::time::Instant,
     ) -> Result<(BuiltBlock, std::time::Duration), ElError> {
+        if !self.is_committed(&parent) {
+            // The proposal extends its justify QC: a certified block whose
+            // commit this node has not heard (a view that ended between the
+            // PrepareQC and the CommitQC), or a pulled head no certificate
+            // proves yet. The Engine API builds only on the
+            // head, so the execution layer serves it as `latest` until the
+            // next commit.
+            info!(target: "n42.h2.el", ?parent, "building on a certified block not committed yet; it becomes the execution layer's head");
+        }
         let updated = self
             .el
             .fork_choice_updated_with_attrs_for(
@@ -1766,6 +1939,16 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         let started = std::time::Instant::now();
         let mut miss: Option<String> = None;
         let mut preseal_slot: Option<PresealSlot> = None;
+        // A build ahead still held for its parent's commit is this one, or
+        // one for a parent the proposal does not extend: either way it is
+        // done with.
+        if let Some(deferred) = self.deferred_ahead.take() {
+            miss = Some(if deferred.parent == parent {
+                "the build ahead was held for its parent's commit".to_owned()
+            } else {
+                "a build ahead held for another parent's commit".to_owned()
+            });
+        }
         // A build prepared earlier counts only if it was started on this exact
         // parent with these exact attributes. Anything else and the block it
         // assembled is not the block this node is about to propose. One that
@@ -1814,7 +1997,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 None
             }
             None => {
-                miss = Some("no build was prepared ahead".to_owned());
+                miss = miss.or_else(|| Some("no build was prepared ahead".to_owned()));
                 None
             }
         };
@@ -2051,6 +2234,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// build a forkchoice started, has its payload job resolved at once
     /// rather than left to its deadline (see `AheadBuild::give_up`).
     pub fn discard_prepared(&mut self) {
+        self.deferred_ahead = None;
         if let Some(prepared) = self.prepared.take() {
             prepared.discard();
         }
@@ -2601,6 +2785,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// node that fell behind stayed behind: by then most Decides came before
     /// the import started (loop160 C10 node5: 187 of 318; V10 node1: 96).
     pub fn commit_when_imported(&mut self, block_hash: B256) {
+        self.note_committed(block_hash);
         self.drop_losers_of(block_hash);
         self.remember_commit_ahead(block_hash);
     }
@@ -2886,6 +3071,30 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         DriverAction::Ignored
     }
 
+    /// The event a VALID import of `block_hash` gives the engine. On
+    /// profile 1 (`vote_gate_executed`, docs/P1_INCLUDABILITY_DRAFT.md 3.1)
+    /// the Round-1 vote needs the includability check as well as the
+    /// execution: the execution layer's verdict is asked for, and a refusal
+    /// -- or no verdict -- is `BlockNotIncludable` (import evidence, no
+    /// Round-1 vote). Elsewhere `BlockImported`.
+    pub async fn imported_event(&self, block_hash: B256) -> ConsensusEvent {
+        if !self.vote_rules.round1_needs_own_execution() {
+            return ConsensusEvent::BlockImported(block_hash);
+        }
+        let verdict = match self.el.includability(block_hash).await {
+            Ok(Some(verdict)) => verdict,
+            Ok(None) => Err("no includability verdict from the execution layer".to_owned()),
+            Err(err) => Err(format!("includability query failed: {err}")),
+        };
+        match verdict {
+            Ok(()) => ConsensusEvent::BlockImported(block_hash),
+            Err(reason) => {
+                warn!(target: "n42.h2.el", block = ?block_hash, %reason, "profile 1: executed but not includable; no Round-1 vote");
+                ConsensusEvent::BlockNotIncludable(block_hash)
+            }
+        }
+    }
+
     /// A spawned import's report. A check releases the vote and nothing
     /// else. A verdict: the head moves, a commit that waited runs its
     /// forkchoice, the next queued import starts, and the loop gets the same
@@ -2934,7 +3143,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                     // forkchoice is idempotent; it runs again now.
                     let _ = self.commit(block_hash).await;
                 }
-                DriverAction::Consensus(Box::new(ConsensusEvent::BlockImported(block_hash)))
+                DriverAction::Consensus(Box::new(self.imported_event(block_hash).await))
             }
             // Not executed: asked for again, as the awaited path does. A
             // commit that waited keeps waiting for the import that follows.
@@ -3104,6 +3313,9 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             return Err(ElError::new(format!("forkchoice to {block_hash} refused: {validation_error}")));
         }
         self.head = block_hash;
+        // Not noted as committed: a pull can run above the height a
+        // certificate proves (the service's unproven tail). The caller notes
+        // what is proven ([`Self::note_committed`]).
         Ok(())
     }
 
@@ -3170,7 +3382,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                         // with.
                         let _ = self.commit(block_hash).await;
                     }
-                    DriverAction::Consensus(Box::new(ConsensusEvent::BlockImported(block_hash)))
+                    DriverAction::Consensus(Box::new(self.imported_event(block_hash).await))
                 }
                 // SYNCING/ACCEPTED are not a verdict: the EL has not executed the
                 // block yet, so voting now would be voting blind. Treat it the
@@ -3206,12 +3418,30 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             debug!(target: "n42.h2.el", block = ?block_hash, "driver halted; commit not sent");
             return DriverAction::Ignored;
         }
+        self.note_committed(block_hash);
+        let (action, landed) = self.send_commit(block_hash).await;
+        // Only after the commit's forkchoice has landed, so the execution
+        // layer takes the two in order -- the commit's, then the build's, on
+        // the same head. Awaited here because nothing else orders them: the
+        // build's forkchoice goes out on a task of its own. A commit queued
+        // off the loop starts it when its report lands (`finish_commit`); one
+        // held for an import, or not sent, does not start it at all.
+        if landed {
+            self.start_deferred_ahead(block_hash).await;
+        }
+        action
+    }
+
+    /// [`Self::commit`] past its bookkeeping: the commit's forkchoice, sent,
+    /// queued, or kept for the block's import. `true` with the action when
+    /// the forkchoice was sent here and the engine answered VALID.
+    async fn send_commit(&mut self, block_hash: B256) -> (DriverAction, bool) {
         self.drop_losers_of(block_hash);
         if self.is_importing(&block_hash) {
             // Still importing, or queued behind the imports in flight: the
             // forkchoice follows the import's success.
             self.pending_commits.insert(block_hash);
-            return DriverAction::Ignored;
+            return (DriverAction::Ignored, false);
         }
         if self.own_import_ends_heard()
             && !self.imported.contains(&block_hash)
@@ -3240,7 +3470,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             self.held_for_own_import.insert(block_hash);
             self.commits_held_for_own_import = self.commits_held_for_own_import.saturating_add(1);
             debug!(target: "n42.h2.el", block = ?block_hash, "commit to an own block whose import is in flight; it runs when the import lands");
-            return DriverAction::Ignored;
+            return (DriverAction::Ignored, false);
         }
         // `finalized` moves only on the engine's Valid answer (`apply_commit`):
         // a forkchoice that failed or was refused did not make the block
@@ -3258,7 +3488,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             // forkchoice (a retry) is out, so the two can never cross on the
             // wire.
             self.queue_commit(block_hash, Vec::new());
-            return DriverAction::Ignored;
+            return (DriverAction::Ignored, false);
         }
         let state = self.commit_forkchoice(block_hash);
         let started = std::time::Instant::now();
@@ -3268,10 +3498,9 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             .fork_choice_updated_for(ExecutionPath::LIVE_SEQUENTIAL, state)
             .await;
         say_slow_commit(block_hash, started.elapsed(), ahead, &answer);
-        self.apply_commit(block_hash, Vec::new(), answer)
-            .into_iter()
-            .next()
-            .unwrap_or(DriverAction::Ignored)
+        let landed = matches!(&answer, Ok(updated) if matches!(updated.payload_status.status, PayloadStatusEnum::Valid));
+        let action = self.apply_commit(block_hash, Vec::new(), answer).into_iter().next().unwrap_or(DriverAction::Ignored);
+        (action, landed)
     }
 
     /// The commit order of `block_hash`: the position, in the order this
@@ -3407,6 +3636,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             );
         }
         let landed = matches!(&answer, Ok(updated) if !matches!(updated.payload_status.status, PayloadStatusEnum::Invalid { .. } | PayloadStatusEnum::Syncing));
+        let valid = matches!(&answer, Ok(updated) if matches!(updated.payload_status.status, PayloadStatusEnum::Valid));
         let actions = if landed {
             self.commit_landed = self.commit_landed.max(order);
             self.apply_commit(block_hash, skipped, answer)
@@ -3420,6 +3650,12 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             }
             actions
         };
+        // A held build ahead on this block starts now that its commit has
+        // landed -- unless a later commit is waiting to go, which makes it
+        // stale and would race it on the wire.
+        if valid && self.commit_pending.is_none() {
+            self.start_deferred_ahead(block_hash).await;
+        }
         self.send_next_commit();
         actions
     }
@@ -3498,8 +3734,19 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                         actions.push(DriverAction::Finalized { block_hash: ancestor });
                     }
                     self.head = block_hash;
+                    // Read before `forget_committed` drops the payload.
+                    let number = (matches!(status, PayloadStatusEnum::Valid) && self.commit_observer.is_some())
+                        .then(|| self.number_of(&block_hash).or_else(|| self.settlement.number_of(&block_hash)))
+                        .flatten();
                     self.forget_committed(block_hash);
                     actions.push(DriverAction::Finalized { block_hash });
+                    // The commit is applied: the observer only hears of it
+                    // (best effort, never awaited).
+                    if let (Some(Observer(observer)), Some(number)) = (&self.commit_observer, number) {
+                        observer(number, block_hash);
+                    } else if self.commit_observer.is_some() && matches!(status, PayloadStatusEnum::Valid) {
+                        debug!(target: "n42.h2.el", block = ?block_hash, "a landed commit of unknown number; the committed marker is not told");
+                    }
                     actions
                 }
             },

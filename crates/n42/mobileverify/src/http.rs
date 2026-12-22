@@ -9,7 +9,7 @@
 //! | `/mobileverify/register` | POST | `{"committed":b,"index":N}` | 405, 429, 400, 428, 403 |
 //! | `/mobileverify/packet/<hash>` | GET | raw packet, immutable | 405, 400, 404 |
 //! | `/mobileverify/packet` | PUT (loopback) | `{"hash","new","number"}` | 403, 413, 400 |
-//! | `/mobileverify/receipt` | POST | `{"index":N}` | 405, 400, 404, 403 |
+//! | `/mobileverify/receipt` | POST | `{"index":N}` | 405, 400, 404, 409 (N42: conflicting receipt), 403 |
 //! | `/mobileverify/cert/<hash>` | GET | `[cert]` | 405, 400, 404 |
 //! | `/mobileverify/magnet/<hash>` | GET | — (no torrent seeding) | 405, 400, 404 |
 //! | `/mobileverify/alarms` | GET | `[alarm]`, newest first, ≤ 100 | 405 |
@@ -378,6 +378,9 @@ impl Service {
         match self.blocking(move || coordinator.submit(&receipt)).await {
             Ok(Ok(index)) => ok_json(gojson::line(Obj::new().num("index", u64::from(index))), &[]),
             Ok(Err(e @ MobileVerifyError::UnknownBlock)) => error(StatusCode::NOT_FOUND, &e.to_string()),
+            // N42 only (gov5 lets the latest receipt win): the device's first
+            // receipt for the block stays admitted.
+            Ok(Err(e @ MobileVerifyError::ConflictingReceipt { .. })) => error(StatusCode::CONFLICT, &e.to_string()),
             Ok(Err(e)) => error(StatusCode::FORBIDDEN, &e.to_string()),
             Err(Busy) => busy(),
         }

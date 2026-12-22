@@ -295,6 +295,7 @@ const TREE_FREE_LABELS: &[&str] = &[
     "head",
     "is_initialized",
     "on_unwound",
+    "on_unwinding",
     "release_reader_records",
     "on_persisted_parts",
     "lease_return",
@@ -1991,6 +1992,30 @@ impl QmdbNodeState {
         }
     }
 
+    /// The database is unwinding the state above `number` in a transaction
+    /// that has not committed ([`Self::on_unwound`] follows if it does): the
+    /// forest keeps the records of the blocks after the lower of `number` and
+    /// the view's head from now on. The view's next advances are the new
+    /// branch's blocks after `number`, and until this the keep still stood
+    /// past the old head, so only the retention depth held them: a commit
+    /// that waits for readers while the canonical head moves on could lose
+    /// them, and the view would be invalidated at the next persistence. The
+    /// keep is also lowered when the tree's revert already stepped the view
+    /// back (then [`Self::on_unwound`] finds nothing to do). Harmless if the
+    /// transaction rolls back: the next persistence batch moves the keep to
+    /// its own blocks.
+    pub fn on_unwinding(&self, number: u64) {
+        let Some(view) = self.inner.read_view.get() else { return };
+        if !view.is_valid() {
+            return;
+        }
+        let keep = view.head().0.min(number) + 1;
+        let _ = self.with_forest("on_unwinding", |forest| {
+            forest.set_keep_from(Some(keep));
+            Ok(())
+        });
+    }
+
     /// The reader's lag -- the canonical head minus the read view's head, which
     /// is the block the database has persisted -- said out loud before it is
     /// fatal.
@@ -3361,9 +3386,15 @@ impl QmdbNodeState {
     /// file-mode checkpoint for its head and starts a fresh log; the cursor
     /// describes the result.
     fn adopt_entry_file(&self, forest: QmdbForest, cursor: &mut PersistCursor) -> Result<QmdbForest, NodeStateError> {
+        let forest = forest.with_entry_file(&self.entry_file_path())?;
+        self.adopt_filed_forest(forest, cursor)
+    }
+
+    /// [`Self::adopt_entry_file`] for a forest whose entries are already in
+    /// this node's entry file (a streamed import).
+    fn adopt_filed_forest(&self, mut forest: QmdbForest, cursor: &mut PersistCursor) -> Result<QmdbForest, NodeStateError> {
         let entry_path = self.entry_file_path();
         let started = std::time::Instant::now();
-        let mut forest = forest.with_entry_file(&entry_path)?;
         forest.sync_entries()?;
         let ckpt = forest.checkpoint()?;
         forest.forget_changes();
@@ -3499,6 +3530,38 @@ impl QmdbNodeState {
         Ok(())
     }
 
+    /// Adopts a tree a streaming import built straight into this node's
+    /// entry file ([`n42_twig_core::qmdb_compat::import_portable_stream`] at
+    /// [`Self::entry_file_path`]) as the forest at `head`, after checking its
+    /// root against `expected_root`, the state root of the header the caller
+    /// trusts: what [`Self::initialize_from_portable`] does with a decoded
+    /// snapshot, without holding the file. Persisted at once.
+    pub fn initialize_from_imported_tree(
+        &self,
+        tree: n42_twig_core::qmdb_compat::QmdbCompatTree,
+        head: (u64, B256),
+        expected_root: B256,
+    ) -> Result<(), NodeStateError> {
+        if !self.inner.entry_file {
+            return Err(NodeStateError::Portable("a streamed import needs the QMDB entry file".to_owned()));
+        }
+        let path = self.entry_file_path();
+        if tree.entry_file() != Some(path.as_path()) {
+            return Err(NodeStateError::Portable(format!(
+                "the imported tree's entries are not in this node's entry file {}",
+                path.display()
+            )));
+        }
+        let root = B256::from(tree.root());
+        Self::check_portable_head_and_root(head, root, head, expected_root)?;
+        let forest = QmdbForest::from_tree(head.0, head.1, tree);
+        let mut cursor = self.cursor();
+        let forest = self.adopt_filed_forest(forest, &mut cursor)?;
+        info!(target: "n42.qmdb", block = head.0, head = %head.1, %root, "restored the QMDB forest from a streamed portable snapshot");
+        *self.lock_as("initialize_from_imported_tree") = Some(self.configured(forest)?);
+        Ok(())
+    }
+
     /// The persisted forest as a cross-client portable snapshot, for another
     /// node to start from: v1 when every slot keeps its payload, the v2
     /// tombstone layout when compacted twigs dropped some
@@ -3597,6 +3660,25 @@ impl QmdbNodeState {
         ops: impl Into<QmdbOps>,
         pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
     ) -> Result<PreparedBlock, NodeStateError> {
+        self.compute_operations_on_pool(parent, ops, pre_leaves, None)
+    }
+
+    /// [`Self::compute_operations_with_leaves`] with the tree's apply run on
+    /// `apply_pool` (`N42_LEADER_ROOT_POOL`); `None` runs it on the calling
+    /// thread, which hands its parallel work to the pool it is on. Only the
+    /// apply runs there: the lock, the wait for a leased tree and the filing
+    /// stay on the calling thread. The whole call must never be run on such a
+    /// pool (`pool.install(|| compute_operations_with_leaves(..))`): a worker
+    /// waiting in the leased apply's join runs whatever the pool was handed
+    /// meanwhile, and a sibling root's call run there waits for the tree under
+    /// the very apply that would return it -- the lease never comes back.
+    pub fn compute_operations_on_pool(
+        &self,
+        parent: B256,
+        ops: impl Into<QmdbOps>,
+        pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
+        apply_pool: Option<&rayon::ThreadPool>,
+    ) -> Result<PreparedBlock, NodeStateError> {
         let ops = ops.into();
         if self.compute_offlock() {
             return self.with_leased_root(
@@ -3606,7 +3688,7 @@ impl QmdbNodeState {
                 ops,
                 pre_leaves,
                 false,
-                None,
+                apply_pool,
                 |forest| self.check_build_parent(forest, &parent).err().map(Err),
                 |_, prepared| Ok(Ok(prepared)),
             )?
@@ -3614,7 +3696,7 @@ impl QmdbNodeState {
         }
         self.with_forest_root("compute_operations", parent, |forest| {
             self.check_build_parent(forest, &parent)?;
-            forest.compute_operations(parent, ops).map(|prepared| (prepared, Some(0)))
+            on_apply_pool(apply_pool, || forest.compute_operations(parent, ops)).map(|prepared| (prepared, Some(0)))
         })
     }
 
@@ -6594,6 +6676,62 @@ mod tests {
         assert!(view.is_valid(), "the cut took only the records of the block not advanced yet");
         view.advance(12, old_twelve, &changes, raised);
         assert!(!view.is_valid(), "a cut between the floor and the advance invalidates the view");
+    }
+
+    /// An unwind whose commit waits (for the database's readers) while the
+    /// canonical head runs more than the retention depth (16) ahead on the new
+    /// branch: the forest keeps the new branch's records from the unwound
+    /// block on only once it is told the unwind is under way
+    /// (`on_unwinding`, called before the commit). Without it the keep stood
+    /// past the old head until the commit, the records of the view's next
+    /// blocks were cut, and the next persistence invalidated the view.
+    #[test]
+    fn an_unwind_keeps_the_new_branch_records_before_it_commits() {
+        use alloy_primitives::{keccak256, Address, KECCAK256_EMPTY, U256};
+        use n42_qmdb_state::AccountState;
+
+        let leg = |name: &str, told_early: bool| -> bool {
+            let chain = qmdb_chain();
+            let state = QmdbNodeState::new_with_entry_file(chain.clone(), scratch(name), true);
+            state.set_read_view_wanted(true);
+            state.initialize((0, chain.genesis_hash())).unwrap();
+            let view = state.read_view().expect("the view is built at initialisation");
+            let block = |hashes: &mut Vec<B256>, n: usize, branch: u64| {
+                let mut changes = BlockChanges::new();
+                changes.set_account(
+                    Address::with_last_byte((n % 4) as u8 + 1),
+                    AccountState { nonce: n as u64, balance: U256::from(branch * 1000 + n as u64), code_hash: KECCAK256_EMPTY },
+                );
+                let parent = hashes[n - 1];
+                let hash = keccak256([(n as u64).to_be_bytes(), branch.to_be_bytes()].concat());
+                let root = state.compute(parent, &changes).unwrap().root;
+                state.validate_block(parent, hash, n as u64, &changes, root).unwrap();
+                state.on_canonical(hash).unwrap();
+                hashes.truncate(n);
+                hashes.push(hash);
+            };
+            let mut hashes = vec![chain.genesis_hash()];
+            for n in 1..=10 {
+                block(&mut hashes, n, 0);
+            }
+            state.on_persisted(&(1..=10).map(|n| (n as u64, hashes[n])).collect::<Vec<_>>());
+            assert_eq!(view.head(), (10, hashes[10]));
+
+            // The database unwinds to 7; its commit waits while the new branch
+            // runs to 30, 22 blocks past 8.
+            if told_early {
+                state.on_unwinding(7);
+            }
+            for n in 8..=30 {
+                block(&mut hashes, n, 1);
+            }
+            // The commit, then the new branch's first persistence batch.
+            state.on_unwound(7);
+            state.on_persisted(&(8..=12).map(|n| (n as u64, hashes[n])).collect::<Vec<_>>());
+            view.is_valid() && view.head() == (12, hashes[12])
+        };
+        assert!(!leg("unwind-keep-late", false), "kept only from the commit, the records were cut");
+        assert!(leg("unwind-keep-early", true), "kept from the unwind's start, the view follows the new branch");
     }
 
     /// A delta log appended from its start (just created) and a rotated

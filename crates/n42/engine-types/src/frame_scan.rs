@@ -48,7 +48,7 @@ pub struct FrameRun {
     pub first_nonce: u64,
     /// How many transactions.
     pub len: u64,
-    /// The run's cost ([`tx_cost`] summed, saturating).
+    /// The run's cost ([`tx_cost`] summed with [`cost_add`]).
     pub cost: U256,
 }
 
@@ -122,14 +122,31 @@ pub fn intrinsic_gas_shortfall_from(tx: &TransactionSigned, sender: Option<Addre
     (tx.gas_limit() < needed).then_some(needed)
 }
 
+/// The cost that stands for "does not fit in 256 bits". A sum that overflows
+/// becomes this and stays this, and [`cost_over`] refuses it against any
+/// balance, so an overflow is a balance fault and never a wrapped or merely
+/// capped figure. (A true cost of exactly 2^256-1 is refused too: no balance
+/// can pay it.)
+pub const COST_OVERFLOW: U256 = U256::MAX;
+
+/// `a + b`, or [`COST_OVERFLOW`] when the sum does not fit.
+pub fn cost_add(a: U256, b: U256) -> U256 {
+    a.checked_add(b).unwrap_or(COST_OVERFLOW)
+}
+
+/// Whether `cost` is more than `balance` can pay, an overflow included.
+pub fn cost_over(cost: U256, balance: U256) -> bool {
+    cost >= COST_OVERFLOW || cost > balance
+}
+
 /// The per-run cost of one transaction: value plus gas at the fee cap plus
-/// blob gas at its cap, saturating. The one definition the check and the
-/// summaries share.
+/// blob gas at its cap, or [`COST_OVERFLOW`] when that does not fit. The one
+/// definition the check and the summaries share.
 pub fn tx_cost(tx: &TransactionSigned) -> U256 {
     use alloy_consensus::Transaction as _;
     let gas = U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas());
     let blobs = U256::from(tx.blob_gas_used().unwrap_or(0)) * U256::from(tx.max_fee_per_blob_gas().unwrap_or(0));
-    tx.value().saturating_add(gas).saturating_add(blobs)
+    cost_add(cost_add(tx.value(), gas), blobs)
 }
 
 /// A frame's summary from its transactions and senders in frame order, or
@@ -168,7 +185,7 @@ pub fn summarize<'a>(txs: impl IntoIterator<Item = (&'a TransactionSigned, Addre
                     return None;
                 }
                 run.len += 1;
-                run.cost = run.cost.saturating_add(tx_cost(tx));
+                run.cost = cost_add(run.cost, tx_cost(tx));
             }
             _ => scan.runs.push(FrameRun {
                 sender,
@@ -403,6 +420,16 @@ mod tests {
         assert_eq!(tx_cost(&tx), U256::from(5 + 30_000 * 7));
         let huge = with_chain(TxEip1559 { value: U256::MAX, ..base_tx() }, 0);
         assert_eq!(tx_cost(&huge), U256::MAX);
+        // A value near 2^256 plus gas at a high fee cap overflows: refused
+        // against any balance, U256::MAX included.
+        let near = with_chain(
+            TxEip1559 { value: U256::MAX - U256::from(10), gas_limit: 30_000, max_fee_per_gas: u128::MAX, ..base_tx() },
+            0,
+        );
+        assert_eq!(tx_cost(&near), COST_OVERFLOW);
+        assert!(cost_over(tx_cost(&near), U256::MAX));
+        assert!(!cost_over(U256::from(5), U256::from(5)));
+        assert_eq!(cost_add(COST_OVERFLOW, U256::ZERO), COST_OVERFLOW);
     }
 
     #[test]

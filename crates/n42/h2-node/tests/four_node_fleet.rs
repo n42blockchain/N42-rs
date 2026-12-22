@@ -61,6 +61,9 @@ fn attributes(context: ProposalContext) -> Option<PayloadAttributes> {
 
 struct Node {
     service: H2Service<MockExecutionLayer>,
+    /// The member's execution layer: a handle on the record of every Engine
+    /// API call its driver made.
+    el: MockExecutionLayer,
 }
 
 /// Builds `VALIDATORS` services sharing one validator set, all listening on
@@ -121,7 +124,7 @@ async fn build_node(
     propose: bool,
     gov5_profile: bool,
 ) -> (Node, libp2p::Multiaddr) {
-    build_node_with_store(index, key, validator_set, identity, peer, propose, gov5_profile, None).await
+    build_node_with_store(index, key, validator_set, identity, peer, propose, gov5_profile, None, false).await
 }
 
 /// A vote log that forwards to the real file and remembers every R1 view the
@@ -157,6 +160,21 @@ impl n42_h2_consensus::VoteLogWriter for TapLog {
     fn record_vote_floor(&self, floor: u64) -> n42_h2_consensus::ConsensusResult<()> {
         self.inner.record_vote_floor(floor)
     }
+
+    // The entry certificate a view is entered by (V14-1): without these the
+    // file never holds one and the member stays under the E < S silence.
+    fn record_view_entry(&self, view: u64, entry: &n42_h2_primitives::consensus::EntryCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_view_entry(view, entry)
+    }
+
+    fn record_view_entry_with_domain(
+        &self,
+        view: u64,
+        entry: &n42_h2_primitives::consensus::EntryCertificate,
+        domain: n42_h2_primitives::consensus::QcDomain,
+    ) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_view_entry_with_domain(view, entry, domain)
+    }
 }
 
 /// `build_node`, optionally backed by a `ConsensusStore` wired the way
@@ -173,6 +191,25 @@ async fn build_node_with_store(
     propose: bool,
     gov5_profile: bool,
     store: Option<(&std::path::Path, Arc<TapLog>)>,
+    journal_less: bool,
+) -> (Node, libp2p::Multiaddr) {
+    build_node_prepared(index, key, validator_set, identity, peer, propose, gov5_profile, store, journal_less, &|_| {}).await
+}
+
+/// [`build_node_with_store`] with `prepare` run on the configured engine
+/// before the service takes it, where `h2_validator` seeds the CP1 anchor.
+#[allow(clippy::too_many_arguments)]
+async fn build_node_prepared(
+    index: usize,
+    key: BlsSecretKey,
+    validator_set: &ValidatorSet,
+    identity: H2V4ChainIdentity,
+    peer: Option<libp2p::Multiaddr>,
+    propose: bool,
+    gov5_profile: bool,
+    store: Option<(&std::path::Path, Arc<TapLog>)>,
+    journal_less: bool,
+    prepare: &dyn Fn(&mut ConsensusEngine),
 ) -> (Node, libp2p::Multiaddr) {
     let mut config = TransportConfig::new(identity)
         .with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().unwrap());
@@ -233,9 +270,20 @@ async fn build_node_with_store(
         (None, _) => ConsensusEngine::new(index as u32, key, validator_set.clone(), 1_000, 4_000, output_tx),
     };
     engine.enable_h2_v4_signing(identity);
+    if journal_less {
+        // AM43: started without its journal and without an operator floor.
+        engine.abstain_without_floor();
+    }
+    prepare(&mut engine);
 
-    let driver = ExecutionDriver::new(MockExecutionLayer::new(), identity.genesis_hash);
+    let el = MockExecutionLayer::new();
+    let driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
     let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS);
+    if store.is_some() {
+        // v1.4 V14-1: every member with a store serves view reports (to any
+        // peer, once a second each); a journal-less one collects W0 from them.
+        service = service.with_view_reports(true, journal_less);
+    }
     if gov5_profile {
         service = service.with_gov5_h2_profile(seal_key);
     }
@@ -250,7 +298,7 @@ async fn build_node_with_store(
     if propose {
         service = service.with_payload_attributes(attributes);
     }
-    (Node { service }, addr)
+    (Node { service, el }, addr)
 }
 
 /// The dev validator set: keys and the set built from them.
@@ -564,7 +612,7 @@ async fn a_member_restarted_from_its_store_rejoins_and_never_revotes_a_logged_vi
         let dir = root.join(format!("node{index}"));
         let store = ConsensusStore::open(&dir).expect("store");
         let tap = tap_for(&store);
-        let (node, addr) = build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap))).await;
+        let (node, addr) = build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false).await;
         if first_addr.is_none() {
             first_addr = Some(addr);
         }
@@ -592,7 +640,7 @@ async fn a_member_restarted_from_its_store_rejoins_and_never_revotes_a_logged_vi
     let persisted = stores[3].load().expect("load").expect("member 3 persisted state before stopping");
     assert!(persisted.last_voted_view >= 1, "member 3 had voted before the restart");
     let tap = tap_for(&stores[3]);
-    let (node, _) = build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((&root.join("node3"), tap.clone()))).await;
+    let (node, _) = build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((&root.join("node3"), tap.clone())), false).await;
     assert!(node.service.engine().last_voted_view() >= persisted.last_voted_view, "the engine starts at or above the persisted vote watermark");
     assert!(node.service.engine().locked_qc().view >= persisted.locked_qc.view, "the engine keeps the persisted lock");
     handles.push(spawn_node(3, node, tx.clone()));
@@ -617,4 +665,613 @@ async fn a_member_restarted_from_its_store_rejoins_and_never_revotes_a_logged_vi
     assert!(revotes.is_empty(), "the restarted engine tried to sign R1 in already-voted views {revotes:?} (persisted {})", persisted.last_voted_view);
     let later = later.expect("the restarted member commits a later block");
     assert!(later > first_view);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_whose_journal_was_wiped_takes_w0_plus_two_from_signed_view_reports() {
+    // v1.4 V14-1. Four members with stores. After a commit member 3 is
+    // stopped, its consensus datadir wiped, and it restarts journal-less with
+    // no operator floor: it abstains, asks its peers for signed view reports
+    // until 2f + 1 of one round count, and persists the floor W0 + 2. W0 is at
+    // least the view the fleet had committed when it stopped, and the
+    // rejoined member never signs a Round-1 vote at or below its floor.
+    use n42_h2_node::persistence::{ConsensusStore, VoteFloorRecord};
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let identity = identity();
+    let (keys, validator_set) = validator_keys();
+    let root = std::env::temp_dir().join(format!("h2-fleet-v14-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let tap_for = |store: &ConsensusStore| {
+        Arc::new(TapLog { inner: store.vote_log().expect("vote log"), r1_views: Default::default() })
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut handles = Vec::new();
+    let mut first_addr = None;
+    let mut addrs = Vec::new();
+    for (index, key) in keys.iter().cloned().enumerate() {
+        let dir = root.join(format!("node{index}"));
+        let store = ConsensusStore::open(&dir).expect("store");
+        let tap = tap_for(&store);
+        let (node, addr) =
+            build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false)
+                .await;
+        if first_addr.is_none() {
+            first_addr = Some(addr.clone());
+        }
+        addrs.push(addr);
+        handles.push(spawn_node(index, node, tx.clone()));
+    }
+
+    let committed = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut highest = 0;
+        while let Some((_, event)) = rx.recv().await {
+            if let ServiceEvent::Committed { view, .. } = event {
+                highest = highest.max(view);
+                if highest >= 3 {
+                    return highest;
+                }
+            }
+        }
+        panic!("event channel closed");
+    })
+    .await
+    .expect("the fleet commits before the wipe");
+
+    let victim = handles.remove(3);
+    victim.abort();
+    let _ = victim.await;
+    let dir3 = root.join("node3");
+    std::fs::remove_dir_all(&dir3).expect("wipe member 3's consensus datadir");
+    let store3 = ConsensusStore::open(&dir3).expect("a fresh store");
+    assert!(store3.load().expect("load").is_none(), "no journal");
+    let tap = tap_for(&store3);
+    let (node, _) =
+        build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((&dir3, tap.clone())), true)
+            .await;
+    // A fleet is a static full mesh: the rejoining member asks every member
+    // it is connected to, so it dials the other two as well.
+    let mut node = node;
+    for addr in &addrs[1..3] {
+        node.service.transport_mut().dial(addr.clone()).expect("dial");
+    }
+    assert!(node.service.engine().vote_floor().is_abstaining(), "abstains until W0");
+    assert!(node.service.view_reports().is_collecting());
+    handles.push(spawn_node(3, node, tx.clone()));
+
+    let floor = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(VoteFloorRecord::Set(floor)) = store3.vote_floor() {
+                return floor;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the journal-less member persists a floor from its peers' reports");
+    // The peers held a certificate of at least the committed view: W0 >= it.
+    assert!(floor >= committed + 2, "floor {floor} = W0 + 2 with W0 >= {committed}");
+
+    let later = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some((index, event)) = rx.recv().await {
+            if index == 3
+                && let ServiceEvent::Committed { view, .. } = event
+                && view > floor
+            {
+                return view;
+            }
+        }
+        panic!("event channel closed");
+    })
+    .await;
+    for handle in handles {
+        handle.abort();
+    }
+    let below: Vec<u64> = tap.r1_views.lock().expect("tap").iter().copied().filter(|v| *v <= floor).collect();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(below.is_empty(), "R1 votes at or below the floor {floor}: {below:?}");
+    let later = later.expect("the rejoined member commits above its floor");
+    assert!(later > floor);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_started_from_one_bundle_with_nobody_ahead_commits_above_its_floor() {
+    // CP1 cold start: four members with fresh journals, every one started
+    // from the same bundle (its anchor CommitQC at a far view on the block
+    // every member holds), an operator floor eight views above the anchor,
+    // and no peer ahead to pull a QC from. Each seeds its lock and view
+    // from the anchor at start (h2_validator's order: after the engine is
+    // configured, before the service runs), so the fleet leaves the
+    // anchor's view by timeouts and commits above the floor; nobody signs a
+    // Round-1 vote at or below it.
+    use n42_h2_node::cp1_anchor::{encode_anchor_payload, seed_from_anchor, AnchorSeed};
+    use n42_h2_node::persistence::ConsensusStore;
+    const V: u64 = 14_701_376;
+    let floor = V + 8;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let identity = identity();
+    let (keys, validator_set) = validator_keys();
+    let root = std::env::temp_dir().join(format!("h2-fleet-cp1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // The bundle: a CommitQC at V on the head (genesis here), zero changes
+    // hash under H2-v4, signed by three of the four.
+    let mut probe = ConsensusEngine::new(0, keys[0].clone(), validator_set.clone(), 1_000, 4_000, mpsc::channel(1).0);
+    probe.enable_h2_v4_signing(identity);
+    let profile = probe.signing_profile();
+    let message = profile.commit_message(V, identity.genesis_hash, B256::ZERO);
+    let mut collector = n42_h2_consensus::VoteCollector::new(V, identity.genesis_hash, validator_set.len());
+    for (i, key) in keys.iter().enumerate().take(3) {
+        collector.add_vote(i as u32, profile.sign(key, &message)).expect("a vote");
+    }
+    let qc = collector.build_qc_with_profile_message(&validator_set, &message, profile).expect("a QC");
+    let payload = encode_anchor_payload(&qc, Vec::new()).expect("payload");
+
+    let seeded = std::sync::Mutex::new(Vec::new());
+    let prepare = |engine: &mut ConsensusEngine| {
+        engine.set_vote_floor(floor).expect("operator floor");
+        seeded.lock().expect("seeded").push(seed_from_anchor(engine, Some(&payload), false, Some((0, identity.genesis_hash))));
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut handles = Vec::new();
+    let mut taps = Vec::new();
+    let mut first_addr = None;
+    for (index, key) in keys.iter().cloned().enumerate() {
+        let dir = root.join(format!("node{index}"));
+        let store = ConsensusStore::open(&dir).expect("store");
+        assert!(store.load().expect("load").is_none(), "a fresh journal");
+        let tap = Arc::new(TapLog { inner: store.vote_log().expect("vote log"), r1_views: Default::default() });
+        taps.push(tap.clone());
+        let (node, addr) = build_node_prepared(
+            index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false, &prepare,
+        )
+        .await;
+        assert_eq!(node.service.engine().current_view(), V + 1, "member {index} starts at the anchor's view + 1");
+        assert_eq!(node.service.engine().journalled_enter(), V + 1, "member {index}: the entry is journalled");
+        if first_addr.is_none() {
+            first_addr = Some(addr);
+        }
+        handles.push(spawn_node(index, node, tx.clone()));
+    }
+    assert!(
+        seeded.lock().expect("seeded").iter().all(|s| *s == AnchorSeed::Seeded { qc_view: V, view: V + 1 }),
+        "every member seeded"
+    );
+
+    let committed = tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some((_, event)) = rx.recv().await {
+            if let ServiceEvent::Committed { view, .. } = event
+                && view > floor
+            {
+                return view;
+            }
+        }
+        panic!("event channel closed");
+    })
+    .await;
+    for handle in handles {
+        handle.abort();
+    }
+    let below: Vec<u64> =
+        taps.iter().flat_map(|tap| tap.r1_views.lock().expect("tap").clone()).filter(|v| *v <= floor).collect();
+    let _ = std::fs::remove_dir_all(&root);
+    let committed = committed.expect("the fleet commits a block above its floor");
+    assert!(committed > floor);
+    assert!(below.is_empty(), "R1 votes at or below the floor {floor}: {below:?}");
+}
+
+/// Coordinator ruling F1: `latest` is the committed head. Under leader
+/// tenures with the build ahead on, a leader asks for the next build when its
+/// own block's import lands, which is before that block's `CommitQC`; the
+/// build's forkchoice names its parent the head, and the execution layer
+/// serves the head as `latest`. So no forkchoice that starts a build may name
+/// a block this member's driver has not sent a commit forkchoice for first
+/// (round mxb2: an uncertifiable own block was `latest` for 38 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn under_leader_tenures_a_build_ahead_never_names_an_uncommitted_head() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let identity = identity();
+    let (keys, validator_set) = validator_keys();
+    let tenure = |engine: &mut ConsensusEngine| engine.set_leader_tenure(4);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut handles = Vec::new();
+    let mut els = Vec::new();
+    let mut first_addr = None;
+    for (index, key) in keys.into_iter().enumerate() {
+        let (node, addr) =
+            build_node_prepared(index, key, &validator_set, identity, first_addr.clone(), true, false, None, false, &tenure)
+                .await;
+        let Node { service, el } = node;
+        els.push(el.clone());
+        if first_addr.is_none() {
+            first_addr = Some(addr);
+        }
+        handles.push(spawn_node(index, Node { service: service.with_build_ahead(true), el }, tx.clone()));
+    }
+    // Past a tenure handover and well into the second tenure.
+    let reached = tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some((_, event)) = rx.recv().await {
+            if let ServiceEvent::Committed { view, .. } = event
+                && view >= 10
+            {
+                return view;
+            }
+        }
+        panic!("event channel closed");
+    })
+    .await;
+    for handle in handles {
+        handle.abort();
+    }
+    reached.expect("the fleet commits through two tenures");
+
+    let mut builds = 0;
+    for (index, el) in els.iter().enumerate() {
+        let mut committed = std::collections::HashSet::from([identity.genesis_hash]);
+        for call in el.calls() {
+            match call {
+                n42_h2_execution::ElCall::ForkchoiceUpdated(state) => {
+                    committed.insert(state.head_block_hash);
+                }
+                n42_h2_execution::ElCall::ForkchoiceUpdatedWithAttrs(state) => {
+                    builds += 1;
+                    assert!(
+                        committed.contains(&state.head_block_hash),
+                        "member {index}: a build forkchoice named {} the head before any commit of it",
+                        state.head_block_hash
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(builds >= 8, "the leaders built ({builds} build forkchoices)");
+}
+
+/// A member for the TC-gap tests: no store, no payload builder, a base view
+/// timeout of `base_ms`, `/rpc/view_cert/1` on or off, and the other
+/// members' peer ids known out of band (a static mesh).
+#[allow(clippy::too_many_arguments)]
+async fn build_gap_node(
+    index: usize,
+    key: BlsSecretKey,
+    validator_set: &ValidatorSet,
+    peer: Option<libp2p::Multiaddr>,
+    keypair: libp2p::identity::Keypair,
+    base_ms: u64,
+    view_certs: bool,
+    members: &[libp2p::PeerId],
+) -> (Node, libp2p::Multiaddr) {
+    build_gap_node_prepared(index, key, validator_set, peer.as_slice(), keypair, base_ms, view_certs, members, &|_| {}).await
+}
+
+/// [`build_gap_node`] dialling every one of `peers`, with `prepare` run on
+/// the configured engine before the service takes it (where `h2_validator`
+/// seeds the CP1 anchor and sets the operator floor).
+#[allow(clippy::too_many_arguments)]
+async fn build_gap_node_prepared(
+    index: usize,
+    key: BlsSecretKey,
+    validator_set: &ValidatorSet,
+    peers: &[libp2p::Multiaddr],
+    keypair: libp2p::identity::Keypair,
+    base_ms: u64,
+    view_certs: bool,
+    members: &[libp2p::PeerId],
+    prepare: &dyn Fn(&mut ConsensusEngine),
+) -> (Node, libp2p::Multiaddr) {
+    let identity = identity();
+    let mut config = TransportConfig::new(identity).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().unwrap());
+    for addr in peers {
+        config = config.with_peer(addr.clone());
+    }
+    let mut transport = H2V4Transport::with_keypair(config, keypair).expect("transport");
+    let listen_addr = loop {
+        match transport.next_event().await {
+            Some(TransportEvent::Listening(addr)) => break addr,
+            Some(_) => {}
+            None => panic!("transport ended before listening"),
+        }
+    };
+    let addr = listen_addr.with(libp2p::multiaddr::Protocol::P2p(*transport.local_peer_id()));
+    let (output_tx, output_rx) = mpsc::channel::<EngineOutput>(256);
+    let mut engine =
+        ConsensusEngine::new(index as u32, key, validator_set.clone(), base_ms, base_ms * 4, output_tx);
+    engine.enable_h2_v4_signing(identity);
+    prepare(&mut engine);
+    let el = MockExecutionLayer::new();
+    let driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
+    // Gossip-only votes: no vote hello, so no mapping is learned beyond
+    // `members` (empty for the cold-start case).
+    let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS)
+        .with_vote_transport(n42_h2_node::direct_votes::VoteTransport::Gossip)
+        .with_view_certs(view_certs);
+    for member in members {
+        service.add_view_report_member(*member);
+    }
+    (Node { service, el }, addr)
+}
+
+/// mxb3 case N, and case B under it. Members 0 and 1 time out view 1 and
+/// wait for a third Timeout (member 2 is down). Member 3 then (re)starts
+/// fresh: its own Timeout(1) completes TC(1) on 0 and 1, which enter
+/// VAT(1) = 2. Nothing reaches 3: the others' Timeouts(1) went out before it
+/// connected and their repeats are byte-identical, so gossipsub drops them
+/// as duplicates (case B); view 2's `NewView` goes to its leader, member 2.
+/// Returns how long after the TC entered 2 at member 0 or 1 member 3 left
+/// view 1 (`None`: not within `wait`).
+async fn tc_gap(view_certs: bool, wait: Duration) -> Option<Duration> {
+    tc_gap_with(view_certs, true, wait).await.0
+}
+
+/// Drives `node` until `stop` turns true, then hands it back.
+fn spawn_stoppable(
+    index: usize,
+    mut node: Node,
+    tx: mpsc::UnboundedSender<(usize, ServiceEvent)>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Node> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop.changed() => return node,
+                stepped = node.service.step() => match stepped {
+                    Ok(events) => {
+                        for event in events {
+                            let _ = tx.send((index, event));
+                        }
+                    }
+                    Err(_) => return node,
+                },
+            }
+        }
+    })
+}
+
+/// [`tc_gap`]; `mapped` false starts every node with an empty member map
+/// (no fleet peer ids, no vote hellos): nothing maps a peer to a member.
+/// Also returns the `view_cert` counters of members 0, 1 and 3.
+async fn tc_gap_with(
+    view_certs: bool,
+    mapped: bool,
+    wait: Duration,
+) -> (Option<Duration>, Vec<n42_h2_node::view_certs::ViewCertStats>) {
+    const BASE_MS: u64 = 3_000;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let (keys, validator_set) = validator_keys();
+    let keypairs: Vec<_> = (0..3).map(|_| libp2p::identity::Keypair::generate_ed25519()).collect();
+    let ids: Vec<libp2p::PeerId> =
+        if mapped { keypairs.iter().map(|k| k.public().to_peer_id()).collect() } else { Vec::new() };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (n0, addr0) =
+        build_gap_node(0, keys[0].clone(), &validator_set, None, keypairs[0].clone(), BASE_MS, view_certs, &ids).await;
+    // Unmapped: dial member 0 by address alone, so it is no fleet peer.
+    let addr0: libp2p::Multiaddr = if mapped {
+        addr0
+    } else {
+        addr0.iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect()
+    };
+    let (n1, _) = build_gap_node(1, keys[1].clone(), &validator_set, Some(addr0.clone()), keypairs[1].clone(), BASE_MS, view_certs, &ids)
+        .await;
+    let mut handles =
+        vec![spawn_stoppable(0, n0, tx.clone(), stop_rx.clone()), spawn_stoppable(1, n1, tx.clone(), stop_rx.clone())];
+    // 0 and 1 mesh, then time out view 1 (one base timeout).
+    tokio::time::sleep(Duration::from_millis(BASE_MS + 2_000)).await;
+    let (n3, _) = build_gap_node(3, keys[3].clone(), &validator_set, Some(addr0), keypairs[2].clone(), BASE_MS, view_certs, &ids)
+        .await;
+    handles.push(spawn_stoppable(3, n3, tx.clone(), stop_rx));
+    drop(tx);
+    let outcome = tokio::time::timeout(Duration::from_secs(40), async {
+        let mut tc_at = None;
+        loop {
+            let deadline = tc_at.map(|at: tokio::time::Instant| at + wait);
+            let next = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => return None,
+                },
+                None => rx.recv().await,
+            };
+            match next {
+                Some((index, ServiceEvent::ViewChanged { new_view })) if new_view >= 2 => {
+                    if index == 3 {
+                        return Some(tc_at.map_or(Duration::ZERO, |at| at.elapsed()));
+                    }
+                    tc_at.get_or_insert_with(tokio::time::Instant::now);
+                }
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await
+    .expect("TC(1) never formed on members 0 and 1");
+    let _ = stop_tx.send(true);
+    let mut stats = Vec::new();
+    for handle in handles {
+        stats.push(handle.await.expect("node task").service.view_certs().stats());
+    }
+    (outcome, stats)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_member_leaves_the_view_its_timeout_completed_within_a_second_or_two_via_view_cert() {
+    // R3(a) asks at once, racing the Timeout gossip; if it loses, the R3(b)
+    // ask at 1 s (delayed to 1.05 s after the (a) ask) brings the TC.
+    let left = tc_gap(true, Duration::from_secs(6)).await.expect("member 3 never left view 1");
+    println!("member 3 left view 1 {left:?} after the TC formed");
+    // Without the rule it leaves at 3.0 s (the others time out view 2).
+    assert!(left <= Duration::from_millis(1_500), "left {left:?} after the TC formed");
+}
+
+/// Test 1 (draft 5, the B / Q4 cold start): no node maps any peer to a
+/// member (no fleet peer ids, no vote hellos). The restarted member still
+/// asks its unmapped peers, they still serve it, and it leaves the view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_mapping_learned_a_restarted_member_is_still_asked_and_served() {
+    let (left, stats) = tc_gap_with(true, false, Duration::from_secs(6)).await;
+    println!("member 3 left view 1 {left:?} after the TC formed; stats {stats:?}");
+    let (n0, n1, n3) = (stats[0], stats[1], stats[2]);
+    assert!(n3.asked > 0 && n3.asked_unmapped == n3.asked, "member 3 asked its unmapped peers: {n3:?}");
+    assert!(n0.served + n1.served > 0, "an unmapped asker was served: {n0:?} {n1:?}");
+    assert!(n3.entered > 0, "member 3 left the view on a served certificate: {n3:?}");
+    let left = left.expect("member 3 never left view 1");
+    assert!(left <= Duration::from_millis(1_500), "left {left:?} after the TC formed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_view_cert_a_restarted_member_stays_in_the_view_its_timeout_completed() {
+    // The contrast: without the rule nothing brings TC(1) to member 3 before
+    // the others time out view 2 (a full base timeout or more).
+    assert_eq!(tc_gap(false, Duration::from_secs(2)).await, None, "left without view_cert");
+}
+
+/// A CP1 anchor payload: a `CommitQC` at `view` on the genesis block (every
+/// member's execution-layer head here), zero changes hash, signed by three
+/// of the four.
+fn genesis_anchor(view: u64, keys: &[BlsSecretKey], validator_set: &ValidatorSet) -> Vec<u8> {
+    let identity = identity();
+    let mut probe = ConsensusEngine::new(0, keys[0].clone(), validator_set.clone(), 1_000, 4_000, mpsc::channel(1).0);
+    probe.enable_h2_v4_signing(identity);
+    let profile = probe.signing_profile();
+    let message = profile.commit_message(view, identity.genesis_hash, B256::ZERO);
+    let mut collector = n42_h2_consensus::VoteCollector::new(view, identity.genesis_hash, validator_set.len());
+    for (i, key) in keys.iter().enumerate().take(3) {
+        collector.add_vote(i as u32, profile.sign(key, &message)).expect("a vote");
+    }
+    let qc = collector.build_qc_with_profile_message(validator_set, &message, profile).expect("a QC");
+    n42_h2_node::cp1_anchor::encode_anchor_payload(&qc, Vec::new()).expect("payload")
+}
+
+/// What the cold-start tests saw of member 3.
+#[derive(Debug)]
+struct ColdStart {
+    /// How long after member 3's service started it left its start view
+    /// (`None`: not within the budget).
+    left: Option<Duration>,
+    /// The view it left for.
+    entered_view: Option<u64>,
+    /// Its `view_cert` counters at the end.
+    stats: n42_h2_node::view_certs::ViewCertStats,
+}
+
+/// mxv2 Q3/Q6: members 0 and 1 run from a CP1 anchor at `HIGH` (view
+/// `HIGH + 1`, locked on its `CommitQC`), with a 30 s base timeout so they
+/// stay silent after their one AM42 Timeout. Six seconds later member 3
+/// cold-starts from an older anchor at `LOW`, with its own 30 s timer,
+/// dialling both; `floor` is its operator vote floor (`None`: none). With a
+/// floor above its start view AM42 sends no Timeout ("already voted in this
+/// view; no Timeout") and its peers' connections came up before R3(a)
+/// opened, so only the start ask can bring it the `CommitQC` of `HIGH`.
+async fn cold_start(floor: Option<u64>, budget: Duration) -> ColdStart {
+    use n42_h2_node::cp1_anchor::{seed_from_anchor, AnchorSeed};
+    const HIGH: u64 = 10;
+    const LOW: u64 = 5;
+    const BASE_MS: u64 = 30_000;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let genesis = identity().genesis_hash;
+    let (keys, validator_set) = validator_keys();
+    let keypairs: Vec<_> = (0..3).map(|_| libp2p::identity::Keypair::generate_ed25519()).collect();
+    let ids: Vec<libp2p::PeerId> = keypairs.iter().map(|k| k.public().to_peer_id()).collect();
+    let high = genesis_anchor(HIGH, &keys, &validator_set);
+    let low = genesis_anchor(LOW, &keys, &validator_set);
+    let seed_high = |engine: &mut ConsensusEngine| {
+        let seeded = seed_from_anchor(engine, Some(&high), false, Some((0, genesis)));
+        assert_eq!(seeded, AnchorSeed::Seeded { qc_view: HIGH, view: HIGH + 1 });
+    };
+    let seed_low = |engine: &mut ConsensusEngine| {
+        if let Some(floor) = floor {
+            engine.set_vote_floor(floor).expect("operator floor");
+        }
+        let seeded = seed_from_anchor(engine, Some(&low), false, Some((0, genesis)));
+        assert_eq!(seeded, AnchorSeed::Seeded { qc_view: LOW, view: LOW + 1 });
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (n0, addr0) =
+        build_gap_node_prepared(0, keys[0].clone(), &validator_set, &[], keypairs[0].clone(), BASE_MS, true, &ids, &seed_high)
+            .await;
+    let (n1, addr1) = build_gap_node_prepared(
+        1, keys[1].clone(), &validator_set, std::slice::from_ref(&addr0), keypairs[1].clone(), BASE_MS, true, &ids, &seed_high,
+    )
+    .await;
+    let mut handles =
+        vec![spawn_stoppable(0, n0, tx.clone(), stop_rx.clone()), spawn_stoppable(1, n1, tx.clone(), stop_rx.clone())];
+    // 0 and 1 mesh and announce view HIGH + 1 once; then they are silent,
+    // and their Timeouts leave the gossip caches.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (n3, _) = build_gap_node_prepared(
+        3, keys[3].clone(), &validator_set, &[addr0, addr1], keypairs[2].clone(), BASE_MS, true, &ids, &seed_low,
+    )
+    .await;
+    assert_eq!(n3.service.engine().current_view(), LOW + 1, "member 3 starts at its anchor's view + 1");
+    let started = tokio::time::Instant::now();
+    handles.push(spawn_stoppable(3, n3, tx.clone(), stop_rx));
+    drop(tx);
+    let left = tokio::time::timeout(budget, async {
+        while let Some((index, event)) = rx.recv().await {
+            if index == 3
+                && let ServiceEvent::ViewChanged { new_view } = event
+                && new_view > LOW + 1
+            {
+                return Some((started.elapsed(), new_view));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let _ = stop_tx.send(true);
+    let mut stats = Vec::new();
+    for handle in handles {
+        stats.push(handle.await.expect("node task").service.view_certs().stats());
+    }
+    ColdStart { left: left.map(|(at, _)| at), entered_view: left.map(|(_, view)| view), stats: stats[2] }
+}
+
+/// mxv2 Q3/Q6 (the fix): a CP1 cold start below its floor sends no Timeout
+/// on entry, and its peers came up before R3(a) could open. It still asks
+/// every connected peer once at start, and the reply (the `CommitQC` of view
+/// 10) moves it to view 11, long before its own 30 s timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cp1_cold_start_below_its_floor_asks_its_connected_peers_at_start() {
+    let seen = cold_start(Some(40), Duration::from_secs(8)).await;
+    println!("cold start below the floor: {seen:?}");
+    assert!(seen.stats.asked > 0, "asked at start: {:?}", seen.stats);
+    assert!(seen.stats.asked <= 2, "at most once per peer: {:?}", seen.stats);
+    assert!(seen.stats.entered > 0, "a reply moved it on: {:?}", seen.stats);
+    assert_eq!(seen.entered_view, Some(11), "entered on the CommitQC of view 10");
+    assert!(seen.left.is_some_and(|at| at < Duration::from_secs(1)), "left at start, not on a timer: {seen:?}");
+}
+
+/// The AM42 path unchanged: a CP1 cold start with no floor announces a
+/// Timeout on entry, and R3(a) asks each connected peer once off that
+/// Timeout (the start ask does not run a second time); the reply moves it
+/// on well before the first R3(b) step could.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_am42_announced_start_asks_each_peer_exactly_once_at_start() {
+    let seen = cold_start(None, Duration::from_secs(8)).await;
+    println!("cold start with an AM42 Timeout: {seen:?}");
+    assert!(seen.stats.asked > 0 && seen.stats.asked <= 2, "each peer at most once: {:?}", seen.stats);
+    assert!(seen.stats.entered > 0, "a reply moved it on: {:?}", seen.stats);
+    assert_eq!(seen.entered_view, Some(11));
+    // The first R3(b) step is 1 s after the Timeout: leaving sooner is R3(a).
+    assert!(seen.left.is_some_and(|at| at < Duration::from_secs(1)), "left on the start ask: {seen:?}");
 }

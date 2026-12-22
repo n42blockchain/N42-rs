@@ -15,7 +15,7 @@ workspace = true
 n42-env.workspace = true
 n42-header.workspace = true
 alloy-consensus = { workspace = true, features = ["std", "serde", "secp256k1"] }
-alloy-eips = { workspace = true, features = ["std", "serde"] }
+alloy-eips = { workspace = true, features = ["std", "serde", "k256"] }
 alloy-primitives = { workspace = true, features = ["std", "serde", "rlp"] }
 alloy-rlp.workspace = true
 alloy-serde.workspace = true

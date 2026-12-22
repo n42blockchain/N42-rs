@@ -153,8 +153,8 @@ impl SenderLedger {
             }
         };
         let Some(entry) = slot.as_mut() else { return Ok(Admission::Unseen) };
-        let after = entry.cost.saturating_add(cost);
-        if after > entry.balance {
+        let after = crate::frame_scan::cost_add(entry.cost, cost);
+        if crate::frame_scan::cost_over(after, entry.balance) {
             return Ok(Admission::OverBalance { balance: entry.balance, cost: after });
         }
         Ok(Admission::Admit(Admitted { cost: &mut entry.cost, after }))
@@ -185,8 +185,8 @@ impl RunLedger {
         if first || sender != self.sender {
             *self = Self { sender, balance: balance_before, cost: U256::ZERO };
         }
-        let after = self.cost.saturating_add(cost);
-        if after > self.balance {
+        let after = crate::frame_scan::cost_add(self.cost, cost);
+        if crate::frame_scan::cost_over(after, self.balance) {
             return false;
         }
         self.cost = after;
@@ -260,6 +260,22 @@ mod tests {
         assert!(matches!(ledger.admit(a(1), U256::from(40), || open(0)).unwrap(), Admission::Admit(_)));
         assert!(matches!(ledger.admit(a(1), U256::from(40), || open(0)).unwrap(), Admission::Admit(_)));
         assert_eq!(opened, 1, "one read per sender");
+    }
+
+    #[test]
+    fn a_cost_sum_overflow_is_refused_not_saturated() {
+        // Even a balance of U256::MAX cannot pay a sum that overflowed.
+        let mut ledger = SenderLedger::new();
+        let open = || Ok::<_, ()>(Opening { balance: U256::MAX, unseen_earlier: false });
+        let big = (U256::MAX >> 1) + U256::from(1);
+        match ledger.admit(a(3), big, open).unwrap() {
+            Admission::Admit(admitted) => admitted.commit(),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(ledger.admit(a(3), big, open).unwrap(), Admission::OverBalance { .. }));
+        let mut run = RunLedger::new();
+        assert!(run.admit(a(4), true, U256::MAX, big));
+        assert!(!run.admit(a(4), false, U256::MAX, big));
     }
 
     #[test]

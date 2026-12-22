@@ -115,8 +115,24 @@ impl RoundState {
     /// Returns `true` if this node has NOT yet voted in the given view.
     /// After returning `true`, the caller MUST call `record_vote(view)` before
     /// actually broadcasting the vote, to prevent double-voting after a crash.
+    ///
+    /// AM48 1.5a: a Round-1 vote in `view` also needs `view` above the R2
+    /// watermark (no Round-1 vote at or below a view this node commit-voted
+    /// in). The E7a timeout view needs no comparison of its own:
+    /// [`Self::record_timeout`] raises both watermarks to it.
     pub fn may_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_voted_view && self.vote_floor.permits(view)
+        if view > self.last_voted_view && view <= self.last_commit_voted_view {
+            tracing::debug!(
+                target: "n42::cl::voting",
+                view,
+                last_commit_voted_view = self.last_commit_voted_view,
+                "refusing Round-1 vote at or below the commit-vote watermark (AM48 1.5a)"
+            );
+            return false;
+        }
+        view > self.last_voted_view
+            && view > self.last_commit_voted_view
+            && self.vote_floor.permits(view)
     }
 
     /// The AM43 vote floor; see [`super::vote_floor::VoteFloor`].
@@ -140,12 +156,36 @@ impl RoundState {
 
     /// Restores the R1 watermark returned by [`Self::record_vote`] when the
     /// vote log write failed and no signature was produced.
+    ///
+    /// The one place a watermark goes down (AM48 5a' exception): it undoes
+    /// an in-memory raise whose vote-log write failed, in the same step; no
+    /// signature at the raised value was produced and nothing else read it,
+    /// and the durable record is never lowered.
     pub fn rollback_vote(&mut self, previous: ViewNumber) {
+        debug_assert!(previous <= self.last_voted_view, "rollback_vote would raise the watermark");
         self.last_voted_view = previous;
     }
 
-    /// Returns `true` if this node has not cast an R2 commit vote in `view`.
+    /// Returns `true` if this node has not cast an R2 commit vote in `view`
+    /// and may still cast one there.
+    ///
+    /// AM48 1.5a: no CommitVote in `view` after a Round-1 vote or a Timeout
+    /// in any view above it, so `view` must also be at least the R1
+    /// watermark. The E7a half needs no comparison of its own:
+    /// [`Self::record_timeout`] raises both watermarks to the timeout view,
+    /// so `view > last_commit_voted_view` already refuses every view at or
+    /// below a Timeout, and `view >= last_voted_view` is the only new check.
+    /// A Round-1 vote in `view` itself still permits the CommitVote in it.
     pub fn may_commit_vote_in(&self, view: ViewNumber) -> bool {
+        if view < self.last_voted_view {
+            tracing::debug!(
+                target: "n42::cl::voting",
+                view,
+                last_voted_view = self.last_voted_view,
+                "refusing commit vote below the Round-1 watermark (AM48 1.5a)"
+            );
+            return false;
+        }
         view > self.last_commit_voted_view && self.vote_floor.permits(view)
     }
 
@@ -159,7 +199,13 @@ impl RoundState {
     }
 
     /// Restores the R2 watermark returned by [`Self::record_commit_vote`].
+    ///
+    /// The one place a watermark goes down (AM48 5a' exception): it undoes
+    /// an in-memory raise whose vote-log write failed, in the same step; no
+    /// signature at the raised value was produced and nothing else read it,
+    /// and the durable record is never lowered.
     pub fn rollback_commit_vote(&mut self, previous: ViewNumber) {
+        debug_assert!(previous <= self.last_commit_voted_view, "rollback_commit_vote would raise the watermark");
         self.last_commit_voted_view = previous;
     }
 
@@ -176,7 +222,16 @@ impl RoundState {
 
     /// Restores the watermarks [`Self::record_timeout`] returned, when the
     /// vote log write failed and the timeout was not sent.
+    ///
+    /// The one place a watermark goes down (AM48 5a' exception): it undoes
+    /// an in-memory raise whose vote-log write failed, in the same step; no
+    /// signature at the raised value was produced and nothing else read it,
+    /// and the durable record is never lowered.
     pub fn rollback_timeout(&mut self, previous: (ViewNumber, ViewNumber)) {
+        debug_assert!(
+            previous.0 <= self.last_voted_view && previous.1 <= self.last_commit_voted_view,
+            "rollback_timeout would raise a watermark"
+        );
         (self.last_voted_view, self.last_commit_voted_view) = previous;
     }
 
@@ -201,9 +256,13 @@ impl RoundState {
     }
 
     /// Marks the current view as committed and updates QC state.
+    ///
+    /// AM48 1.1: the lock is raised only up to the current view; a commit QC
+    /// above it (a Decide for a later view) is locked by the entry of the
+    /// view after it, once that entry is journalled.
     pub fn commit(&mut self, commit_qc: QuorumCertificate) {
         self.phase = Phase::Committed;
-        if commit_qc.view > self.locked_qc.view {
+        if commit_qc.view > self.locked_qc.view && commit_qc.view <= self.current_view {
             self.locked_qc = commit_qc.clone();
         }
         // Enforce monotonicity: last_committed_qc should never regress.
@@ -232,6 +291,12 @@ impl RoundState {
     /// Resets the consecutive timeout counter after a QC-based view jump.
     pub fn reset_consecutive_timeouts(&mut self) {
         self.consecutive_timeouts = 0;
+    }
+
+    /// Puts back the counter a view entry reset, when the entry's journal
+    /// write failed (AM48 F8: a failed entry changes nothing).
+    pub(crate) const fn restore_consecutive_timeouts(&mut self, consecutive_timeouts: u32) {
+        self.consecutive_timeouts = consecutive_timeouts;
     }
 
     /// Updates the locked QC if the given QC has a higher view.
@@ -361,6 +426,7 @@ mod tests {
     #[test]
     fn test_commit_updates_locked_qc() {
         let mut state = RoundState::new();
+        state.advance_view(7);
 
         state.commit(make_qc(5));
         assert_eq!(state.locked_qc().view, 5);
@@ -375,6 +441,19 @@ mod tests {
         state.commit(make_qc(7));
         assert_eq!(state.locked_qc().view, 7);
         assert_eq!(state.last_committed_qc().view, 7);
+    }
+
+    /// AM48 1.1: a commit QC above the current view (a Decide for a later
+    /// view) is recorded as committed but does not raise the lock; the
+    /// entry of the view after it does, once journalled.
+    #[test]
+    fn test_commit_above_the_view_does_not_lock() {
+        let mut state = RoundState::new();
+        state.advance_view(3);
+        state.commit(make_qc(5));
+        assert_eq!(state.locked_qc().view, 0, "the lock stays at or below the view");
+        assert_eq!(state.last_committed_qc().view, 5);
+        assert_eq!(state.consecutive_timeouts(), 0);
     }
 
     #[test]
@@ -466,5 +545,66 @@ mod tests {
         assert_eq!((prev, state.may_commit_vote_in(3)), (0, false));
         state.rollback_commit_vote(prev);
         assert!(state.may_commit_vote_in(3));
+    }
+
+    #[test]
+    fn commit_vote_follows_a_round1_vote_in_the_same_view() {
+        let mut state = RoundState::new();
+        state.record_vote(5);
+        assert!(state.may_commit_vote_in(5), "R1 then R2 in one view is the normal flow");
+        state.record_commit_vote(5);
+        assert!(!state.may_commit_vote_in(5));
+    }
+
+    #[test]
+    fn no_commit_vote_below_a_round1_vote_am48_1_5a() {
+        let mut state = RoundState::new();
+        state.record_vote(6);
+        assert_eq!(state.last_commit_voted_view(), 0, "the R2 watermark alone would permit view 5");
+        assert!(!state.may_commit_vote_in(5), "R1 vote in 6, then CommitVote(5)");
+        assert!(state.may_commit_vote_in(6));
+    }
+
+    #[test]
+    fn no_round1_vote_at_or_below_a_commit_vote_am48_1_5a() {
+        let mut state = RoundState::new();
+        state.record_commit_vote(6);
+        assert_eq!(state.last_voted_view(), 0, "the R1 watermark alone would permit 5 and 6");
+        assert!(!state.may_vote_in(5), "CommitVote(6), then a Round-1 vote in 5");
+        assert!(!state.may_vote_in(6), "CommitVote(6), then a Round-1 vote in 6");
+        assert!(state.may_vote_in(7));
+    }
+
+    #[test]
+    fn no_round1_vote_at_or_below_a_timeout_am48_1_5a() {
+        let mut state = RoundState::new();
+        state.record_timeout(6);
+        assert!(!state.may_vote_in(5) && !state.may_vote_in(6));
+        assert!(state.may_vote_in(7));
+    }
+
+    #[test]
+    fn recovered_watermarks_bind_both_phases_am48_1_5a() {
+        // A snapshot with the watermarks apart (a legacy or partial restore).
+        let state = RoundState::from_snapshot(
+            5,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            8,
+            6,
+        );
+        assert!(!state.may_commit_vote_in(7), "below the R1 watermark 8");
+        assert!(state.may_commit_vote_in(8));
+        assert!(!state.may_vote_in(8) && state.may_vote_in(9));
+    }
+
+    #[test]
+    fn no_commit_vote_below_a_timeout_am48_1_5a() {
+        let mut state = RoundState::new();
+        state.record_timeout(6);
+        assert!(!state.may_commit_vote_in(5), "Timeout in 6, then CommitVote(5)");
+        assert!(!state.may_commit_vote_in(6), "E7a: none in the timed-out view either");
+        assert!(state.may_commit_vote_in(7));
     }
 }

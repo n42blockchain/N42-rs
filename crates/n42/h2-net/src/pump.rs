@@ -96,6 +96,18 @@ pub(crate) enum Command {
     Disconnect(PeerId),
     /// A sync v1.1 request or reply.
     SyncV11(crate::sync_v11::peers::V11Command),
+    /// Ask a peer for its view report (v1.4 V14-1).
+    RequestViewReport(PeerId, B256),
+    /// Answer a view-report request.
+    RespondViewReport(crate::view_report::ViewReportChannel, Vec<u8>),
+    /// Ask a peer for a certificate out of a view (the TC-gap rule).
+    RequestViewCert(PeerId, u64),
+    /// Answer a view-cert request.
+    RespondViewCert(crate::view_cert::ViewCertChannel, crate::view_cert::ViewCertResponse),
+    /// Send one consensus message over the AM42 transport.
+    SendConsensusMsg(PeerId, Vec<u8>),
+    /// Answer a consensus-message request.
+    RespondConsensusMsg(crate::consensus_msg::ConsensusMsgChannel, u8),
 }
 
 /// What the loop reads of the task's state without asking it.
@@ -310,5 +322,11 @@ fn apply(core: &mut TransportCore, command: Command) {
         Command::SendVote(peer, request) => core.send_vote(peer, request),
         Command::Disconnect(peer) => core.disconnect(peer),
         Command::SyncV11(command) => core.apply_v11(command),
+        Command::RequestViewReport(peer, nonce) => core.request_view_report(peer, nonce),
+        Command::RespondViewReport(channel, body) => core.respond_view_report(channel, body),
+        Command::RequestViewCert(peer, view) => core.request_view_cert(peer, view),
+        Command::RespondViewCert(channel, reply) => core.respond_view_cert(channel, reply),
+        Command::SendConsensusMsg(peer, envelope) => core.send_consensus_msg(peer, envelope),
+        Command::RespondConsensusMsg(channel, code) => core.respond_consensus_msg(channel, code),
     }
 }

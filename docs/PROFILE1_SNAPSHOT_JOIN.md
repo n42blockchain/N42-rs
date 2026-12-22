@@ -32,7 +32,7 @@ not built yet. Pass criteria are gate 3's: the member rejoins at the head with e
 | `next-header.rlp` | header P+1, raw RLP |
 | `commit-qc.bin` | SYNC §5.2 `commit_qc/1` payload, LE: `qc_len u32 ‖ QC ‖ count u16 ‖ count × (u32 len ‖ header RLP)`, headers from the QC's block down to max(P-255, 1) |
 | `block.rlp` | block P in gov5's `[header, txs, verifiers, rewards]` (gov5's importer stores it; ours ignores it) |
-| `bundle.json` | manifest `n42-profile1-snapshot-bundle/1`: chain, genesis, pivot, post-state root, depth, anchor, sha256 of every file |
+| `bundle.json` | manifest `n42-cp1-bundle/1` (CP1; profile 1 refuses the pre-CP1 `n42-profile1-snapshot-bundle/1`, other chains still read it): chain, genesis, pivot, post-state root, depth, anchor, sha256 of every file |
 
 Codec and manifest: `bin/n42/src/snapshot_bundle.rs`.
 

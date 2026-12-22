@@ -56,7 +56,15 @@ const FORWARD_CHUNK: usize = 1000;
 /// bounded batch every step is the same total work, spent in smaller pieces,
 /// and it left the fleet at 12,190 TPS. The loop must not wait for the pool
 /// at all.
-pub async fn forward_transactions(rpc_url: url::Url, mut source: mpsc::Receiver<Vec<Bytes>>) {
+///
+/// `refused` gets the hashes the pool refused, read from the batch's reply
+/// (see [`refused_in_reply`]); the service takes them back out of its "heard
+/// from the fleet" set so a later local resubmission is gossiped.
+pub async fn forward_transactions(
+    rpc_url: url::Url,
+    mut source: mpsc::Receiver<Vec<Bytes>>,
+    refused: Option<mpsc::Sender<Vec<B256>>>,
+) {
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
         Ok(client) => client,
         Err(err) => {
@@ -73,15 +81,103 @@ pub async fn forward_transactions(rpc_url: url::Url, mut source: mpsc::Receiver<
                     json!({"jsonrpc": "2.0", "id": id, "method": "eth_sendRawTransaction", "params": [raw]})
                 })
                 .collect();
-            // The reply is not read beyond its arrival. Every rejection here is
-            // expected traffic -- a transaction the pool already holds, one
-            // whose nonce has been mined, or a pool that is simply full -- and
-            // there is nothing this node would do differently about any of
-            // them.
-            if let Err(err) = client.post(rpc_url.clone()).json(&body).send().await {
-                debug!(target: "n42.h2.node", %err, count = chunk.len(), "could not hand transactions to the pool");
+            // Every rejection here is expected traffic -- a transaction the
+            // pool already holds, one whose nonce has been mined, or a pool
+            // that is simply full -- and nothing is retried. The reply is read
+            // once, for one reason: a refused transaction must not stay marked
+            // as "heard from the fleet", or the pool admitting it later from a
+            // local submission would never gossip it.
+            let reply = match client.post(rpc_url.clone()).json(&body).send().await {
+                Ok(response) => response.bytes().await,
+                Err(err) => {
+                    debug!(target: "n42.h2.node", %err, count = chunk.len(), "could not hand transactions to the pool");
+                    continue;
+                }
+            };
+            if let (Some(refused), Ok(reply)) = (&refused, reply) {
+                note_refused(refused, refused_in_reply(&reply, chunk));
             }
         }
+    }
+}
+
+/// The hashes of the transactions of `chunk` that a JSON-RPC batch reply to
+/// its `eth_sendRawTransaction` calls says the pool refused.
+///
+/// An element with an `error` is a refusal, matched to the transaction by its
+/// `id` (the index in `chunk`); an element with a `result` was admitted. Two
+/// errors are not refusals, because the transaction is in the pool or the
+/// chain already: "already known" and "nonce too low" (reth answers both with
+/// -32000, so the message decides; the binary ingest counts the same two as
+/// accepted). Counting "already known" as a refusal would unmark a
+/// transaction this pool admitted from a local submission when the fleet's
+/// copy of it arrived before the pending filter reported it, and the pool's
+/// echo would then be gossiped back. A reply that is one error object
+/// instead of an array refused the whole batch, unless its error is one of
+/// those two. A reply that cannot be read says nothing, and nothing is
+/// returned: the hashes stay marked, which is the behaviour before replies
+/// were read.
+///
+/// One parse of the body, straight into the array or the object (chosen by
+/// its first byte, no intermediate buffering), with the results skipped
+/// unread and the messages borrowed where they need no unescaping; a
+/// transaction is hashed only when it was refused.
+pub(crate) fn refused_in_reply(reply: &[u8], chunk: &[Bytes]) -> Vec<B256> {
+    #[derive(serde::Deserialize)]
+    struct Error<'a> {
+        #[serde(default, borrow)]
+        message: std::borrow::Cow<'a, str>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Element<'a> {
+        #[serde(default)]
+        id: Option<usize>,
+        #[serde(default, borrow)]
+        error: Option<Error<'a>>,
+    }
+    impl Element<'_> {
+        fn refused(&self) -> bool {
+            self.error.as_ref().is_some_and(|error| !pool_has_it(&error.message))
+        }
+    }
+    match reply.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        Some(b'[') => match serde_json::from_slice::<Vec<Element<'_>>>(reply) {
+            Ok(elements) => elements
+                .iter()
+                .filter(|element| element.refused())
+                .filter_map(|element| element.id.and_then(|id| chunk.get(id)))
+                .map(alloy_primitives::keccak256)
+                .collect(),
+            Err(_) => Vec::new(),
+        },
+        Some(b'{') => match serde_json::from_slice::<Element<'_>>(reply) {
+            Ok(element) if element.refused() => chunk.iter().map(alloy_primitives::keccak256).collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Whether an `eth_sendRawTransaction` error says the transaction is already
+/// in the pool ("already known") or already mined ("nonce too low"), in
+/// reth's and geth's wording.
+fn pool_has_it(message: &str) -> bool {
+    let message = message.trim_start().as_bytes();
+    [b"already known".as_slice(), b"nonce too low".as_slice()]
+        .iter()
+        .any(|prefix| message.len() >= prefix.len() && message[..prefix.len()].eq_ignore_ascii_case(prefix))
+}
+
+/// Hands refused hashes to the service without waiting: the channel is read
+/// every loop step, and a full one loses only the unmarking (the hashes stay
+/// marked, as they were before refusals were reported).
+fn note_refused(refused: &mpsc::Sender<Vec<B256>>, hashes: Vec<B256>) {
+    if hashes.is_empty() {
+        return;
+    }
+    let count = hashes.len();
+    if refused.try_send(hashes).is_err() {
+        debug!(target: "n42.h2.node", count, "refused-transaction report dropped: the service is behind");
     }
 }
 
@@ -185,12 +281,13 @@ pub async fn forward_transactions_over_ingest(
     addr: String,
     mut source: mpsc::Receiver<Vec<Bytes>>,
     connections: usize,
+    refused: Option<mpsc::Sender<Vec<B256>>>,
 ) {
     let connections = connections.max(1);
     let mut lanes: Vec<mpsc::Sender<Vec<Bytes>>> = Vec::with_capacity(connections);
     for lane in 0..connections {
         let (tx, rx) = mpsc::channel::<Vec<Bytes>>(4);
-        tokio::spawn(ingest_lane(addr.clone(), lane, rx));
+        tokio::spawn(ingest_lane(addr.clone(), lane, rx, refused.clone()));
         lanes.push(tx);
     }
     let mut next = 0usize;
@@ -210,7 +307,20 @@ pub async fn forward_transactions_over_ingest(
 }
 
 /// One connection's worth of [`forward_transactions_over_ingest`].
-async fn ingest_lane(addr: String, lane: usize, mut frames: mpsc::Receiver<Vec<Bytes>>) {
+///
+/// The ingest answers a frame with a count, not a verdict per transaction,
+/// so only a frame it refused entirely (`accepted == 0`) is reported to
+/// `refused`. Its count includes what the pool already held and what the
+/// chain already mined, so a zero means none of the frame is in the pool. A
+/// frame refused in part is not reported (which ones is not known), nor is
+/// any frame under `N42_TX_INGEST_ASYNC=1`, which answers with the frame's
+/// size before admitting it.
+async fn ingest_lane(
+    addr: String,
+    lane: usize,
+    mut frames: mpsc::Receiver<Vec<Bytes>>,
+    refused: Option<mpsc::Sender<Vec<B256>>>,
+) {
     let mut stream: Option<tokio::net::TcpStream> = None;
     let mut forwarded: u64 = 0;
     let mut accepted_total: u64 = 0;
@@ -244,6 +354,11 @@ async fn ingest_lane(addr: String, lane: usize, mut frames: mpsc::Receiver<Vec<B
         .await;
         match outcome {
             Ok((accepted, pending)) => {
+                if accepted == 0
+                    && let Some(refused) = &refused
+                {
+                    note_refused(refused, frame.iter().map(alloy_primitives::keccak256).collect());
+                }
                 forwarded += frame.len() as u64;
                 accepted_total += u64::from(accepted);
                 if last_report.elapsed() >= Duration::from_secs(10) {

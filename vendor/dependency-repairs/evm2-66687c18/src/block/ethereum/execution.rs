@@ -111,6 +111,7 @@ impl TryFrom<HandlerError> for EthInvalidTxError {
             | HandlerError::GasLimitBelowFloor { .. }
             | HandlerError::IntrinsicGasGreaterThanCap { .. }
             | HandlerError::InsufficientFunds { .. }
+            | HandlerError::OverflowPaymentInTransaction
             | HandlerError::RejectCallerWithCode
             | HandlerError::NonceOverflow
             | HandlerError::GasLimitMoreThanBlock { .. }

@@ -59,6 +59,13 @@ block, its number, both answers and the reason of the first INVALID;
 `lifted=false` in it means the VALID was no new execution, or came after the
 halt, and changed nothing.
 
+The commit counts however the node learns of it: a Decide, a pull or a
+certificate in a sync answer, a certificate in a block header, or what it reads
+at start. With `N42_HALT_ON_COMMIT_INVALID=0` there is no halt, but the node can
+stay silent on descendants of the committed, refused block until it learns of
+the next commit: its votes and proposals on them wait for an INVALID that no
+longer matters.
+
 A halt on an own block stays until a restart, also when a later execution says
 VALID. Operator, for this case only:
 
@@ -189,6 +196,6 @@ exit code are the signal there.
 | Knob | Default | Effect |
 |---|---|---|
 | `N42_VOTE_LOG_FATAL_AFTER` | 3 | Consecutive vote-log failures that stop the validator; `0` never stops (each failure only aborts its vote). |
-| `N42_HALT_ON_COMMIT_INVALID` | on | `0` keeps voting after a commit forkchoice is refused (benches only). |
+| `N42_HALT_ON_COMMIT_INVALID` | on | `0` keeps voting after a commit forkchoice is refused, or an own block called INVALID is committed (benches only); it can still stay silent on descendants of that own block until the next commit. |
 
 Both are read once at service construction.

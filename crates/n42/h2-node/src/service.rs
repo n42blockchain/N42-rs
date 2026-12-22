@@ -1431,9 +1431,10 @@ const MAX_REDRIVE_PAUSE: Duration = Duration::from_secs(6);
 ///
 /// What ends a pause: the parent's import (`end_redrive_pause`), or its time
 /// passing. For the latter the loop needs a wake of its own, armed in `step`
-/// from `H2Service::redrive_wake`: [`PULL_TICK`] runs only during a pull, the
-/// driver's own retries have no timer, and without a message the next wake
-/// would be the view timer, after which this node may not vote in the view.
+/// from `H2Service::retry_wake`: [`PULL_TICK`] runs only during a pull, and
+/// without a message the next wake would be the view timer, after which this
+/// node may not vote in the view. The driver's own retries
+/// (`ExecutionDriver::next_import_retry`) need it as much and share it.
 #[derive(Debug)]
 struct StandingRedrive {
     block: B256,
@@ -3311,7 +3312,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let tick = self.deferred_pacing_tick();
         let propose_at = tick.map_or(retry_at, |tick| retry_at.min(tick));
         let on_tick = tick.is_some_and(|tick| tick <= retry_at);
-        let redrive_at = self.redrive_wake(std::time::Instant::now()).map(tokio::time::Instant::from_std);
+        let retry_import_at = self.retry_wake().map(tokio::time::Instant::from_std);
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -3352,9 +3353,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             () = tokio::time::sleep_until(view_cert_at.unwrap_or_else(tokio::time::Instant::now)), if view_cert_at.is_some() => {
                 self.view_cert_round();
             }
-            () = tokio::time::sleep_until(redrive_at.unwrap_or_else(tokio::time::Instant::now)), if redrive_at.is_some() => {
-                // The standing proposal's pause has passed: the drain below
-                // starts its import again.
+            () = tokio::time::sleep_until(retry_import_at.unwrap_or_else(tokio::time::Instant::now)), if retry_import_at.is_some() => {
+                // An import's pause has passed: the next drain starts it
+                // again.
             }
             () = tokio::time::sleep(PULL_TICK), if pull_ticks => {
                 // A pipelined pull's deadlines and stall watchdog are looked
@@ -8605,18 +8606,38 @@ impl<E: ExecutionLayer> H2Service<E> {
         Ok(imported)
     }
 
-    /// When the loop has to wake to re-drive the standing proposal's import
-    /// if nothing else wakes it: at the pause's end while the proposal still
-    /// stands and is not imported. A pause already over (its import is still
-    /// running, or it ended between the last drain and this call) is looked
-    /// at again every [`PULL_TICK`], never at once: that would spin.
-    fn redrive_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {
-        let last = self.standing_redrive.as_ref()?;
-        if self.engine.standing_proposal_block() != Some(last.block) || self.imported.contains(&last.block) {
+    /// When the loop has to wake to start an import again if nothing else
+    /// wakes it: the driver's next retry, or the end of the standing
+    /// proposal's pause. A time already past wakes it at once. That does not
+    /// spin: the drain that follows takes every due retry off the driver's
+    /// list and starts a new pause, and a re-drive that is not possible now
+    /// (a pull runs, the block is importing, held or not here) arms nothing.
+    fn retry_wake(&self) -> Option<std::time::Instant> {
+        let redrive = self
+            .standing_redrive
+            .as_ref()
+            .filter(|last| self.standing_block_to_import() == Some(last.block) && self.body_is_here(&last.block))
+            .map(|last| last.at + last.pause);
+        redrive.into_iter().chain(self.driver.next_import_retry()).min()
+    }
+
+    /// The standing proposal's block, unless it is imported or on its way, or
+    /// a pull runs.
+    fn standing_block_to_import(&self) -> Option<B256> {
+        if self.catch_up.is_some() {
             return None;
         }
-        let at = last.at + last.pause;
-        Some(if at > now { at } else { now + PULL_TICK })
+        self.engine.standing_proposal_block().filter(|block_hash| {
+            !(self.imported.contains(block_hash)
+                || self.engine.has_imported_block(block_hash)
+                || self.driver.importing().any(|hash| hash == block_hash)
+                || self.held_bodies.contains(block_hash)
+                || self.ready_bodies.contains(block_hash))
+        })
+    }
+
+    fn body_is_here(&self, block_hash: &B256) -> bool {
+        self.body_store.contains_key(block_hash) || self.driver.has_body(block_hash) || self.driver.has_payload(block_hash)
     }
 
     /// The execution layer has `block_hash` now: a standing proposal on it
@@ -8665,19 +8686,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// vote through the ordinary checks (execution validation, AM35, the
     /// AM38 header-view range, the lock).
     fn redrive_standing_proposal(&mut self, events: &mut Vec<ServiceEvent>) {
-        if self.catch_up.is_some() {
-            return;
-        }
-        let Some(block_hash) = self.engine.standing_proposal_block() else { return };
-        if self.imported.contains(&block_hash)
-            || self.engine.has_imported_block(&block_hash)
-            || self.driver.importing().any(|hash| *hash == block_hash)
-            || self.held_bodies.contains(&block_hash)
-            || self.ready_bodies.contains(&block_hash)
-        {
-            return;
-        }
-        if self.body_store.contains_key(&block_hash) || self.driver.has_body(&block_hash) || self.driver.has_payload(&block_hash) {
+        let Some(block_hash) = self.standing_block_to_import() else { return };
+        if self.body_is_here(&block_hash) {
             // Paused per block, and so is the line below: an import that ends
             // without a verdict wakes this loop, which comes straight back.
             let parent = self.block_headers.get(&block_hash).map(|header| header.parent_hash);

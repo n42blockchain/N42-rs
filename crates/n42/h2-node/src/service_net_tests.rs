@@ -1255,6 +1255,93 @@ async fn a_restarted_server_serves_and_advertises_up_to_its_restored_commit() {
     assert!(c.svc.pending_status.contains(&(target, 2)), "{:?}", c.svc.pending_status);
 }
 
+/// Seven validators, f = 2.
+fn seven() -> (Vec<BlsSecretKey>, ValidatorSet) {
+    let (keys, _) = keys(7);
+    let infos: Vec<ValidatorInfo> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| ValidatorInfo {
+            address: Address::with_last_byte(i as u8 + 1),
+            bls_public_key: key.public_key(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    (keys, ValidatorSet::new(&infos, 2))
+}
+
+/// A member started from a bundle: its layer holds blocks 1 and 2, the pivot,
+/// and the anchor certifies block 3. The start has run, no commit was heard.
+async fn bundle_start(keys: &[BlsSecretKey], set: &ValidatorSet, index: usize, dial: Option<libp2p::Multiaddr>, certified: bool) -> Rig {
+    let blocks = chain(3);
+    let mut rig = node_in(keys, set, index, dial).await;
+    rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1).with_sync_anchor_mode(SyncAnchorMode::Enforce);
+    hold_chain(&rig, 2).await;
+    if certified {
+        let signers = [0, 1, 2, 3, 4];
+        let wire = header_qc(&rig.svc, keys, &signers, 9, blocks[2].0, blocks[2].0);
+        let decoded = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
+        let qc = wire_bridge::qc_to_engine(&decoded, keys.len(), "test").expect("an engine QC");
+        let headers = blocks.iter().rev().map(|(hash, header, _)| (*hash, header.clone())).collect();
+        rig.svc = rig.svc.with_start_anchor(qc, headers);
+    }
+    within(rig.svc.start_committed_head()).await;
+    rig
+}
+
+/// The first start of a fleet from one bundle (chain 1210, f = 2). A fresh
+/// member advertises the certified blocks it holds: the pivot, then the
+/// anchor block once pulled, never the anchor block before it has it, and
+/// nothing on the layer's word alone. A second fresh member, whose three
+/// peers are two at the anchor block and the first one, pulls that block from
+/// a member no proposal or commit has reached.
+#[tokio::test]
+async fn a_second_bundle_start_pulls_the_anchor_block_without_a_proposal() {
+    let (keys, set) = seven();
+    let blocks = chain(3);
+    let plain = bundle_start(&keys, &set, 0, None, false).await;
+    assert_eq!((plain.svc.committed_height, plain.svc.serve_ceiling()), (None, ServeCeiling::Height(0)), "no certificate");
+
+    let mut b = bundle_start(&keys, &set, 1, None, true).await;
+    assert_eq!((b.svc.committed_height, b.svc.serve_ceiling()), (Some(2), ServeCeiling::Height(2)), "the pivot, not block 3");
+
+    // It pulls the anchor block from another peer.
+    let other = PeerId::random();
+    b.svc.pending_status.push((other, 3));
+    let mut events = Vec::new();
+    within(b.svc.consider_catch_up(&mut events)).await;
+    b.svc.pending_imports.push((other, RangeRequest { start: 3, count: 1, step: 1 }, chunks(&blocks[2..])));
+    for _ in 0..200 {
+        within(b.svc.drain_outputs(&mut events)).await.expect("drained");
+        if b.svc.imported.contains(&blocks[2].0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(b.svc.imported.contains(&blocks[2].0));
+    assert_eq!(b.svc.serve_ceiling(), ServeCeiling::Height(3), "certified by the anchor and held");
+    assert_eq!(b.svc.engine.last_committed_qc().view, 0, "no commit was heard");
+
+    let target = peer_of(&b);
+    let mut c = bundle_start(&keys, &set, 2, Some(b.addr.clone()), true).await;
+    let mut c_events = Vec::new();
+    pump(&mut c, &mut b, (false, false), &mut c_events, |c, _, _| {
+        c.svc.pending_status.iter().any(|(peer, _)| *peer == target)
+    })
+    .await;
+    assert!(c.svc.pending_status.contains(&(target, 3)), "{:?}", c.svc.pending_status);
+    // The two others are there with their heights and serve nothing here.
+    for _ in 0..2 {
+        c.svc.note_peer_height(PeerId::random(), 3);
+    }
+    assert_eq!(c.svc.quorum_height(), Some(3), "with b at 0 this was 0");
+    let others: Vec<_> = c.svc.peer_heights.keys().copied().filter(|peer| *peer != target).collect();
+    c.svc.refused_range_peers.extend(others.into_iter().map(|peer| (peer, 3)));
+    pump(&mut c, &mut b, (true, true), &mut c_events, |c, _, _| c.svc.imported.contains(&blocks[2].0)).await;
+    assert_eq!(c.svc.serve_ceiling(), ServeCeiling::Height(3));
+    assert!(c.svc.safety_halt().is_none() && c.svc.sync_halt().is_none());
+}
+
 /// A restart with no live commit yet: the commit restored from the store
 /// is the committed height at start-up -- before any range is asked of
 /// the node, a peer connecting reads it as the status height and a range
@@ -2442,5 +2529,195 @@ async fn an_own_block_refused_on_a_pull_road_halts_once_it_is_committed() {
             rig.svc.check_local_faults().expect("a halt is not fatal");
             assert_eq!(rig.svc.voting_halted(), halted, "{case}: committed");
         }
+    }
+}
+
+fn held(block: &(B256, Header, alloy_primitives::Bytes)) -> n42_h2_execution::ChainBlock {
+    n42_h2_execution::ChainBlock { header: block.1.clone(), transactions: Vec::new(), withdrawals: Some(Vec::new()) }
+}
+
+/// The commit QC of `block` in `view`, by the five of seven (or the one).
+fn commit_of(rig: &Rig, keys: &[BlsSecretKey], view: u64, block: B256) -> QuorumCertificate {
+    let signers: Vec<usize> = if keys.len() == 1 { vec![0] } else { (0..5).collect() };
+    let wire = header_qc(&rig.svc, keys, &signers, view, block, block);
+    wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), keys.len(), "test").expect("an engine QC")
+}
+
+/// The pull a peer at `height` makes this member start, answered with
+/// `blocks` from height 3 on.
+async fn pull_from_third(rig: &mut Rig, height: u64, blocks: &[(B256, Header, alloy_primitives::Bytes)]) {
+    let peer = PeerId::random();
+    rig.svc.pending_status.push((peer, height));
+    let mut events = Vec::new();
+    within(rig.svc.consider_catch_up(&mut events)).await;
+    assert!(rig.svc.catch_up.is_some(), "a pull");
+    let request = RangeRequest { start: 3, count: blocks.len() as u64 - 2, step: 1 };
+    rig.svc.pending_imports.push((peer, request, chunks(&blocks[2..])));
+    for _ in 0..60 {
+        within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Two members start from the bundle at the same time: one read the other's
+/// status before the other had pulled the anchor block. Its own certificate
+/// names the block, a peer claims it: pulled. Not past what a peer claims,
+/// and not for a live commit whose body is still on its way.
+#[tokio::test]
+async fn bundle_starts_at_the_same_time_pull_the_anchor_block() {
+    let (keys, set) = seven();
+    for (heights, live, pulls) in [([3, 3, 2], false, true), ([2, 2, 2], false, false), ([3, 3, 2], true, false)] {
+        let mut c = bundle_start(&keys, &set, 2, None, true).await;
+        c.svc.live_commit = live;
+        for height in heights {
+            c.svc.pending_status.push((PeerId::random(), height));
+        }
+        within(c.svc.consider_catch_up(&mut Vec::new())).await;
+        assert_eq!(c.svc.quorum_height(), Some(2), "the statuses alone start nothing");
+        assert_eq!(c.svc.catch_up.is_some(), pulls, "{heights:?}, live commit {live}");
+    }
+}
+
+/// Both roads of a pull raise the height, and a lower commit after it, live
+/// or learnt, does not lower what a new peer reads. A halted member's height
+/// does not move.
+#[tokio::test]
+async fn a_pulled_height_is_kept_over_a_lower_commit() {
+    let (keys, set) = seven();
+    let blocks = chain(3);
+    for pipeline in [false, true] {
+        let mut b = bundle_start(&keys, &set, 1, None, true).await;
+        b.svc = b.svc.with_sync_pipeline(pipeline);
+        assert_eq!(b.svc.committed_height, Some(2));
+        pull_from_third(&mut b, 3, &blocks).await;
+        assert_eq!(b.svc.committed_height, Some(3), "pipeline {pipeline}");
+        assert_eq!(b.svc.driver.head(), blocks[2].0);
+        b.svc.learn_held_commit(2);
+        assert_eq!(b.svc.committed_height, Some(3));
+
+        b.svc.remember_block(blocks[1].0, &blocks[1].1);
+        b.svc.remember_imported(blocks[1].0);
+        let commit_qc = commit_of(&b, &keys, 8, blocks[1].0);
+        let mut events = Vec::new();
+        let output = EngineOutput::BlockCommitted { view: 8, block_hash: blocks[1].0, commit_qc, validator_changes: None };
+        b.svc.handle_output(output, &mut events).await.expect("handled");
+        assert!(b.svc.live_commit);
+        let target = peer_of(&b);
+        let mut c = node_in(&keys, &set, 3, Some(b.addr.clone())).await;
+        pump(&mut c, &mut b, (false, false), &mut events, |c, _, _| c.svc.pending_status.iter().any(|(peer, _)| *peer == target)).await;
+        assert!(c.svc.pending_status.contains(&(target, 3)), "pipeline {pipeline}: {:?}", c.svc.pending_status);
+
+        let certified = |hash, view| crate::sync_safety::Certified {
+            hash,
+            number: Some(1),
+            qc: QuorumCertificate { view, ..commit_of(&b, &keys, 8, blocks[1].0) },
+            origin: crate::sync_safety::Origin::Committed,
+        };
+        let halt = crate::sync_safety::SyncHalt {
+            kind: crate::sync_safety::HaltKind::Conflict,
+            first: certified(B256::repeat_byte(1), 1),
+            second: certified(B256::repeat_byte(2), 2),
+        };
+        b.svc.enter_safety_halt(&halt, "test", Some(1));
+        b.svc.learn_held_commit(9);
+        assert_eq!(b.svc.committed_height, Some(3), "halted");
+    }
+}
+
+/// What a start takes as held: the layer's chain at the certified block, or
+/// below it by the links held. Not a layer on another branch, with the
+/// certified block known by hash or not, and not one the links do not reach.
+#[tokio::test]
+async fn a_start_advertises_only_what_the_layers_chain_holds() {
+    let (keys, set) = seven();
+    let blocks = chain(5);
+    for (shape, want) in [("above", Some(3)), ("below", Some(2)), ("beside", None), ("known by hash", None), ("no links", None)] {
+        let mut rig = node_in(&keys, &set, 1, None).await;
+        rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1).with_sync_anchor_mode(SyncAnchorMode::Enforce);
+        let height = match shape {
+            "above" => 5,
+            "known by hash" => 3,
+            "below" => 2,
+            _ => 1,
+        };
+        hold_chain(&rig, height).await;
+        match shape {
+            "beside" => rig.el.hold_block(held(&block_with_extra(2, blocks[0].0, 77, Vec::new()))),
+            "known by hash" => rig.el.hold_block(held(&block_with_extra(3, blocks[1].0, 77, Vec::new()))),
+            _ => {}
+        }
+        let qc = commit_of(&rig, &keys, 9, blocks[2].0);
+        let links = if shape == "no links" { 1 } else { 3 };
+        let headers = blocks[..3].iter().rev().take(links).map(|(hash, header, _)| (*hash, header.clone())).collect();
+        rig.svc = rig.svc.with_start_anchor(qc, headers);
+        within(rig.svc.start_committed_head()).await;
+        assert_eq!(rig.svc.committed_height, want, "{shape}");
+    }
+}
+
+/// A member of one, its layer holding blocks 1 to 3, block 2 committed.
+async fn third_uncommitted(mode: SyncAnchorMode, pipeline: bool) -> (Rig, Vec<(B256, Header, alloy_primitives::Bytes)>) {
+    use n42_h2_execution::ExecutionLayer;
+    let mut b = node(1, 0, None).await;
+    b.svc = b.svc.with_sync_anchor_mode(mode).with_sync_pipeline(pipeline);
+    let blocks = anchored_chain(&b, 6);
+    for block in &blocks[..3] {
+        let payload = n42_h2_net::decode_block_rlp_raw(&block.2, HeaderProfile::Ethereum).expect("a body").execution_data();
+        within(b.el.new_payload(payload)).await.expect("held");
+    }
+    let qc = commit_of(&b, &b.keys, 2, blocks[1].0);
+    b.svc.sync_note_commit(Some(2), &qc, &mut Vec::new());
+    b.svc.learn_held_commit(2);
+    (b, blocks)
+}
+
+/// Block 3 was executed here in a view that failed, and the layer's chain is
+/// on its sibling; a pull then shows it committed. It is skipped, not
+/// executed again, but only the block on the layer's chain is advertised and
+/// served: the head moves to it first.
+#[tokio::test]
+async fn a_skipped_pulled_block_is_served_only_from_the_layers_chain() {
+    for (pipeline, forkchoice) in [(false, true), (false, false), (true, true)] {
+        let (mut b, blocks) = third_uncommitted(SyncAnchorMode::Enforce, pipeline).await;
+        b.svc.remember_imported(blocks[2].0);
+        let sibling = block_with_extra(3, blocks[1].0, 77, Vec::new());
+        b.el.hold_block(held(&sibling));
+        if !forkchoice {
+            let forkchoice_status = alloy_rpc_types_engine::PayloadStatusEnum::Syncing;
+            b.el.set_behaviour(MockBehaviour { forkchoice_status, ..Default::default() });
+        }
+        // Block 4 names 3 as committed and is itself unproven.
+        pull_from_third(&mut b, 4, &blocks[..4]).await;
+        let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+        let request = RangeRequest { start: 3, count: 1, step: 1 };
+        let range = serve_range_metered(&b.el, request, &budget, b.svc.serve_ceiling(), None).await;
+        let served = range.rlps.first().map(|rlp| {
+            n42_h2_net::decode_block_rlp_raw(rlp, HeaderProfile::Ethereum).expect("a body").header.hash_slow()
+        });
+        assert_ne!(served, Some(sibling.0), "pipeline {pipeline}, forkchoice {forkchoice}");
+        if !pipeline {
+            assert_eq!(b.svc.committed_height, Some(if forkchoice { 3 } else { 2 }));
+            assert_eq!(served, forkchoice.then_some(blocks[2].0));
+        }
+    }
+}
+
+/// A restarted member whose layer is ahead of its restored commit: what it
+/// executes under an anchor is advertised on both roads, the unproven start
+/// above that commit or not. Without the anchor rule nothing pulled is.
+#[tokio::test]
+async fn a_restarted_member_advertises_what_it_pulls_under_an_anchor() {
+    for (mode, pipeline, want) in [
+        (SyncAnchorMode::Enforce, false, 5),
+        (SyncAnchorMode::Enforce, true, 5),
+        (SyncAnchorMode::Observe, true, 2),
+        (SyncAnchorMode::Off, true, 2),
+    ] {
+        let (mut b, blocks) = third_uncommitted(mode, pipeline).await;
+        // What `unproven_after_restart` answers for this member.
+        b.svc.unproven_from = Some(3);
+        pull_from_third(&mut b, 6, &blocks).await;
+        assert!(b.svc.imported.contains(&blocks[4].0), "{mode:?}");
+        assert_eq!(b.svc.committed_height, Some(want), "{mode:?}, pipeline {pipeline}");
     }
 }

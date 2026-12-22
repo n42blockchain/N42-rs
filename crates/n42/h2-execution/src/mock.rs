@@ -546,6 +546,13 @@ impl ExecutionLayer for MockExecutionLayer {
             return Err(ElError::new(message));
         }
         let status = self.behaviour.lock().unwrap_or_else(|p| p.into_inner()).forkchoice_status.clone();
+        // The new head is the block served at its number.
+        if matches!(status, PayloadStatusEnum::Valid) {
+            let mut held = self.state.lock().expect("mock state lock");
+            if let Some(block) = held.by_hash.get(&state.head_block_hash).cloned() {
+                held.blocks.insert(block.header.number, block);
+            }
+        }
         Ok(ForkchoiceUpdated {
             payload_status: PayloadStatus {
                 status,

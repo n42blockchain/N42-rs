@@ -2688,11 +2688,13 @@ fn the_mislabel_injector_stops_the_node_before_persisting_and_a_restart_rebuilds
     }
 }
 
+/// [`submit_on_apply_pool`] through `compute_operations_on_pool`, the
+/// positional form of the call, which must hand its pool on to the apply.
 /// Submits a producer's root the way the leader's root job does with its
 /// apply pool on (`N42_LEADER_ROOT_POOL`): only the apply on the pool. (The
 /// job used to run the whole call there, `pool.install(|| ..)`, which wedges
 /// the test below on its timeout.)
-fn submit_on_apply_pool(
+fn submit_on_pool_by_position(
     state: &QmdbNodeState,
     pool: &'static rayon::ThreadPool,
     parent: B256,
@@ -2710,7 +2712,7 @@ fn submit_on_apply_pool(
 /// half is held on the other worker until the sibling is waiting for the
 /// tree. Both roots must finish; a wedge fails the test on its own timeout.
 #[test]
-fn a_sibling_root_on_the_apply_pool_never_waits_under_the_lease() {
+fn a_sibling_root_through_compute_operations_on_pool_never_waits_under_the_lease() {
     let (state, _view, genesis) = switched("sibling-on-apply-pool", true, false);
     let pool: &'static rayon::ThreadPool =
         Box::leak(Box::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool")));
@@ -2735,7 +2737,7 @@ fn a_sibling_root_on_the_apply_pool_never_waits_under_the_lease() {
                     let waits = hook_state.offlock_counters().tree_waits;
                     let sibling_state = hook_state.clone();
                     let sibling = std::thread::spawn(move || {
-                        submit_on_apply_pool(&sibling_state, pool, genesis, changes_for(102).ops())
+                        submit_on_pool_by_position(&sibling_state, pool, genesis, changes_for(102).ops())
                     });
                     *hook_slot.lock().expect("slot") = Some(sibling);
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2745,7 +2747,7 @@ fn a_sibling_root_on_the_apply_pool_never_waits_under_the_lease() {
                 },
             );
         }));
-        let first = submit_on_apply_pool(&state, pool, genesis, changes_for(101).ops());
+        let first = submit_on_pool_by_position(&state, pool, genesis, changes_for(101).ops());
         let sibling = sibling_slot.lock().expect("slot").take().expect("the sibling was submitted inside the lease");
         let second = sibling.join().expect("the sibling's thread");
         let _ = done.send((first.map(|prepared| prepared.root), second.map(|prepared| prepared.root)));

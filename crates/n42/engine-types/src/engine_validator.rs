@@ -632,6 +632,22 @@ where
 /// (`crate::frame_blocks::root_for_body`): the frame tree when a layout this
 /// node can check covers the body, the MPT root (`mpt`) otherwise; and
 /// whether it is the frame tree.
+/// The requests hash a profile-1 payload's header carries for its parent
+/// (AM25, deferred at depth 1): the parent's executed requests hash, as this
+/// node filed it, waited for briefly (a parent sealed before its finish files
+/// it a moment late). `None` off profile 1, at another depth, or when the
+/// parent's execution is not known here.
+pub fn carried_requests_hash(genesis: &alloy_genesis::Genesis, payload: &ExecutionData) -> Option<B256> {
+    let v1 = payload.payload.as_v1();
+    if !crate::hotstuff_consensus::requests_hash_deferred(genesis)
+        || !reth_chainspec::qmdb::deferred_execution_active_at(genesis, v1.timestamp)
+        || reth_chainspec::qmdb::deferred_execution_depth_at(genesis, v1.timestamp) != 1
+    {
+        return None;
+    }
+    crate::executed_fields::wait_for(&v1.parent_hash, std::time::Duration::from_secs(2)).map(|fields| fields.requests_hash)
+}
+
 fn frame_body_root(
     claimed: Option<B256>,
     transactions: &[TransactionSigned],
@@ -882,10 +898,16 @@ where
         // difficulty restored, hash confirmed -- header arithmetic on the
         // block already decoded.
         let checked = started.elapsed();
-        let block = n42_h2_consensus::reconstruct_gov5_h2_block_from_or_tx_root(
+        // AM25: on a profile-1 chain the header's requests hash is the
+        // parent's execution's, which no Engine API request list reproduces
+        // when the parent made requests; the parent's filed hash is the one
+        // more candidate (`reconstruct_gov5_h2_block_carrying_requests`).
+        let carried = carried_requests_hash(self.chain_spec.genesis(), &payload);
+        let block = n42_h2_consensus::reconstruct_gov5_h2_block_carrying_requests(
             n42_header::engine::block_with_payload_root(ethereum_shaped.into_block(), &payload.payload),
             &payload,
             mpt_alternate,
+            carried,
         )
         .map_err(|err| NewPayloadError::Other(err.into()))?;
 
@@ -1079,6 +1101,79 @@ mod tests {
 
     fn validator(profile: N42HeaderProfile) -> N42EngineValidator<ChainSpec> {
         N42EngineValidator::new(MAINNET.clone(), profile)
+    }
+
+    /// ra's independent execution of block 7 of the b-requests-halt run: one
+    /// 0x02 (EIP-7251) request, and the fields block 8's header carries.
+    const RA_BLOCK7_REQUESTS_HASH: B256 =
+        alloy_primitives::b256!("741d3494622761bc51c82f22f656426c4e0027347e1acaf89bd400586fb66b3d");
+
+    /// A profile-1 chain with deferred execution from genesis (AM25: the
+    /// requests hash is deferred), on mainnet's forks.
+    fn profile1_deferred_spec() -> Arc<ChainSpec> {
+        let mut genesis = MAINNET.genesis().clone();
+        genesis.config.extra_fields.insert(reth_chainspec::qmdb::N42_PROFILE_KEY.to_string(), 1.into());
+        genesis.config.extra_fields.insert(reth_chainspec::qmdb::DEFERRED_EXECUTION_TIME_KEY.to_string(), 0.into());
+        // Mainnet's fork schedule, with the genesis keys the rules read.
+        let mut spec = (*MAINNET).as_ref().clone();
+        spec.genesis = genesis;
+        Arc::new(spec)
+    }
+
+    /// The halt of block 8: a child of a block that made requests, sent the
+    /// way the pin's validator sends every import (JSON newPayload, an empty
+    /// request list) or as a leader's own build (its own requests), was
+    /// refused by every execution layer. With the parent's filed requests
+    /// hash it converts to the block the header names; without the parent's
+    /// execution here it still does not.
+    #[test]
+    fn a_child_of_a_block_with_requests_converts_from_a_json_payload() {
+        let spec = profile1_deferred_spec();
+        let p1 = N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2);
+        let parent = B256::repeat_byte(0x7d);
+        crate::executed_fields::remember(
+            parent,
+            crate::executed_fields::ExecutedFields {
+                state_root: alloy_primitives::b256!("c6c1f4753f272ff7ec3319b86400734d17c545933134bb11ea49912170084731"),
+                receipts_root: alloy_primitives::b256!("ce4ae59cad965ee2862bdea7584f3e29911601c7f9a9b04037ec832e409ebe49"),
+                logs_bloom: Default::default(),
+                gas_used: 881_280,
+                requests_hash: RA_BLOCK7_REQUESTS_HASH,
+            },
+        );
+        let child = |parent_hash: B256| {
+            let mut header = gov5_header(B256::ZERO, U256::ZERO);
+            header.parent_hash = parent_hash;
+            header.requests_hash = Some(RA_BLOCK7_REQUESTS_HASH);
+            let data = payload_for(header);
+            assert_eq!(data.sidecar.requests_hash(), Some(RA_BLOCK7_REQUESTS_HASH));
+            data
+        };
+        let with_list = |mut data: ExecutionData, list: Vec<Bytes>| {
+            let cancun = data.sidecar.cancun().cloned().expect("cancun fields");
+            data.sidecar = alloy_rpc_types_engine::ExecutionPayloadSidecar::v4(
+                cancun,
+                alloy_rpc_types_engine::PraguePayloadFields {
+                    requests: alloy_eips::eip7685::RequestsOrHash::Requests(alloy_eips::eip7685::Requests::new(list)),
+                },
+            );
+            data
+        };
+        let in_process = child(parent);
+        assert_eq!(carried_requests_hash(spec.genesis(), &in_process), Some(RA_BLOCK7_REQUESTS_HASH));
+        let expected = in_process.block_hash();
+        for data in [
+            in_process.clone(),
+            with_list(in_process.clone(), Vec::new()),
+            with_list(in_process.clone(), vec![Bytes::from_static(&[0x02, 0xaa])]),
+        ] {
+            let block = convert(&p1, data).expect("converts");
+            assert_eq!(block.hash(), expected);
+            assert_eq!(block.header().requests_hash, Some(RA_BLOCK7_REQUESTS_HASH));
+        }
+        // Off profile 1 nothing is carried, and the JSON form stays refused.
+        assert_eq!(carried_requests_hash(MAINNET.genesis(), &in_process), None);
+        assert!(convert(&validator(N42HeaderProfile::Gov5H2), with_list(in_process, Vec::new())).is_err());
     }
 
     fn convert(

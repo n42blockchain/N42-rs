@@ -357,6 +357,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
             return Ok(false)
         }
         self.apply_pending_truncation()?;
+        let n42_t0 = std::time::Instant::now();
         // Everything buffered reaches the file first, so its length is the position.
         self.data_file.flush()?;
         let position = self.data_file.stream_position()?;
@@ -371,9 +372,11 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         {
             use std::os::unix::fs::FileExt;
             let DirectFile::Open(direct) = &self.direct else { return Ok(false) };
+            let n42_t1 = std::time::Instant::now();
             if lead > 0 {
                 self.data_file.get_ref().read_exact_at(&mut buf[..lead], start)?;
             }
+            let n42_t2 = std::time::Instant::now();
             let whole = end - end % DIRECT_ALIGN;
             let mut written = 0usize;
             let mut refused = false;
@@ -396,9 +399,16 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
                 self.direct = DirectFile::Unavailable;
                 return Ok(false)
             }
+            let n42_t3 = std::time::Instant::now();
             if whole < end {
                 self.data_file.get_ref().write_all_at(&buf[whole..end], start + whole as u64)?;
             }
+            let n42_t4 = std::time::Instant::now();
+            direct_times::add(&direct_times::FLUSH_NS, n42_t1 - n42_t0);
+            direct_times::add(&direct_times::LEAD_READ_NS, n42_t2 - n42_t1);
+            direct_times::add(&direct_times::WRITE_NS, n42_t3 - n42_t2);
+            direct_times::add(&direct_times::TAIL_NS, n42_t4 - n42_t3);
+            direct_times::WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         #[cfg(not(unix))]
         {
@@ -813,4 +823,38 @@ fn open_direct(path: &Path) -> Option<File> {
 )))]
 fn open_direct(_path: &Path) -> Option<File> {
     None
+}
+
+/// N42: running sums of the steps of [`NippyJarWriter::append_encoded_rows_direct`]
+/// (nanoseconds; process-wide), for the offline step split of the
+/// transactions write (`persist_equiv --tx-segment`). Read with [`direct_times::take`].
+pub mod direct_times {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// Flushing the buffered descriptor before the direct write.
+    pub static FLUSH_NS: AtomicU64 = AtomicU64::new(0);
+    /// Reading the partial last page back.
+    pub static LEAD_READ_NS: AtomicU64 = AtomicU64::new(0);
+    /// The `O_DIRECT` `write_at`s of the whole pages.
+    pub static WRITE_NS: AtomicU64 = AtomicU64::new(0);
+    /// The tail past the last whole page, through the page cache.
+    pub static TAIL_NS: AtomicU64 = AtomicU64::new(0);
+    /// Direct appends counted.
+    pub static WRITES: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn add(counter: &AtomicU64, took: std::time::Duration) {
+        counter.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// `(flush, lead read, direct write, tail)` nanoseconds and the append count, reset.
+    pub fn take() -> ([u64; 4], u64) {
+        (
+            [
+                FLUSH_NS.swap(0, Ordering::Relaxed),
+                LEAD_READ_NS.swap(0, Ordering::Relaxed),
+                WRITE_NS.swap(0, Ordering::Relaxed),
+                TAIL_NS.swap(0, Ordering::Relaxed),
+            ],
+            WRITES.swap(0, Ordering::Relaxed),
+        )
+    }
 }

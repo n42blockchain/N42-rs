@@ -16,6 +16,75 @@ mod metrics;
 mod n42_sf;
 pub(crate) use n42_sf::bulk_changesets as n42_bulk_changesets;
 
+/// N42: one transactions batch written by [`n42_write_transactions_batch`], step by step
+/// (microseconds), for the offline split of the `sf_transactions` part (`persist_equiv
+/// --tx-segment`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct N42TxBatchTimes {
+    /// Blocks, rows and encoded bytes written.
+    pub blocks: usize,
+    /// Rows written.
+    pub rows: u64,
+    /// Encoded bytes written.
+    pub bytes: u64,
+    /// Opening the segment writer.
+    pub open_us: u64,
+    /// Encoding and laying out the first block (not overlapped).
+    pub first_encode_us: u64,
+    /// Laying out every block's rows in the aligned buffer (part of each block's encoding).
+    pub layout_us: u64,
+    /// `increment_block` and the appends, on the segment's thread.
+    pub append_us: u64,
+    /// Waiting for the next block's encoding after an append.
+    pub encode_wait_us: u64,
+    /// Waiting for the writeback-hint helper at the end.
+    pub helper_join_us: u64,
+    /// The segment's `sync_all` (with its drop-cache under `N42_SF_DROP_CACHE=1`).
+    pub sync_us: u64,
+    /// The whole batch, as the segment task would see it.
+    pub total_us: u64,
+    /// Blocks written by the direct write, and blocks that fell back.
+    pub direct_blocks: u64,
+    /// Blocks that fell back to the ordinary append.
+    pub fallback_blocks: u64,
+}
+
+/// N42: writes a batch of blocks' transactions to `provider`'s `Transactions` segment along the
+/// legs' path (`N42_SF_TX_PIPELINE=1`, `N42_SF_TX_DIRECT=1`, early writeback, the optional
+/// encode pool), then `sync_all`, and returns each step's time.
+pub fn n42_write_transactions_batch<N>(
+    provider: &StaticFileProvider<N>,
+    blocks: &[(u64, &[N::SignedTx], alloy_primitives::TxNumber)],
+    encode_pool: Option<&rayon::ThreadPool>,
+) -> reth_storage_errors::provider::ProviderResult<N42TxBatchTimes>
+where
+    N: reth_primitives_traits::NodePrimitives<SignedTx: reth_codecs::Compact + Sync>,
+{
+    let start = std::time::Instant::now();
+    let Some(&(first, _, _)) = blocks.first() else { return Ok(N42TxBatchTimes::default()) };
+    let mut w = provider.get_writer(first, reth_static_file_types::StaticFileSegment::Transactions)?;
+    let open_us = start.elapsed().as_micros() as u64;
+    let t = n42_sf::append_blocks_transactions_pipelined(&mut w, blocks, true, encode_pool, true)?;
+    let sync = std::time::Instant::now();
+    w.sync_all()?;
+    let sync_us = sync.elapsed().as_micros() as u64;
+    Ok(N42TxBatchTimes {
+        blocks: t.blocks,
+        rows: t.rows,
+        bytes: t.bytes,
+        open_us,
+        first_encode_us: t.first_encode_us,
+        layout_us: t.layout_us,
+        append_us: t.append_us,
+        encode_wait_us: t.encode_wait_us,
+        helper_join_us: t.helper_join_us,
+        sync_us,
+        total_us: start.elapsed().as_micros() as u64,
+        direct_blocks: t.direct_blocks,
+        fallback_blocks: t.fallback_blocks,
+    })
+}
+
 /// N42: which account-changeset write [`n42_append_account_changeset_block`] runs: the two
 /// knob-off paths and the two forms of `N42_PERSIST_BULK_CHANGESETS=1`. For the equivalence
 /// tests and the offline replay tool (`bin/n42/examples/persist_equiv.rs`).

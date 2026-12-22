@@ -47,7 +47,7 @@ mod cursor;
 pub use cursor::NippyJarCursor;
 
 mod writer;
-pub use writer::{NippyJarWriter, DIRECT_ALIGN};
+pub use writer::{direct_times, NippyJarWriter, DIRECT_ALIGN};
 
 mod consistency;
 pub use consistency::NippyJarChecker;

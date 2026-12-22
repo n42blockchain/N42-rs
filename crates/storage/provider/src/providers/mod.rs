@@ -18,7 +18,11 @@ pub use static_file::{
     StaticFileProviderRW, StaticFileProviderRWRefMut, StaticFileWriteCtx, StaticFileWriter,
 };
 // N42: the account-changeset write paths, for the equivalence tests and the replay tool.
-pub use static_file::{n42_append_account_changeset_block, N42ChangesetPath};
+pub use static_file::{
+    n42_append_account_changeset_block, n42_write_transactions_batch, N42ChangesetPath, N42TxBatchTimes,
+};
+/// N42: the direct transactions write's step counters (`persist_equiv --tx-segment`).
+pub use reth_nippy_jar::direct_times as n42_direct_times;
 
 mod state;
 pub use state::{

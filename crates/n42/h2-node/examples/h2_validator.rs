@@ -832,8 +832,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(AnchorSeed::LockBelowAnchor { lock_view, anchor_view }) => {
                     eprintln!(
                         "cp1 anchor   : REFUSING TO START: the restored lock is at view {lock_view}, below this datadir's \
-                         anchor CommitQC of view {anchor_view} (the journal lost the anchor's lock); re-import the \
-                         bundle into a new directory"
+                         verified anchor CommitQC of view {anchor_view}, and adopting it failed (see the log); fix the \
+                         consensus datadir's storage or re-import the bundle into a new directory"
                     );
                     return Err(format!(
                         "the restored lock (view {lock_view}) is below the anchor CommitQC (view {anchor_view})"
@@ -847,6 +847,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(AnchorSeed::Refused(reason)) => {
                     eprintln!("cp1 anchor   : REFUSED ({reason}); starting without it");
                     tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused; starting without it");
+                }
+                Some(AnchorSeed::EntryWriteFailed { qc_view, reason }) => {
+                    eprintln!(
+                        "cp1 anchor   : REFUSING TO START: the anchor CommitQC of view {qc_view} verified, but its view \
+                         entry could not be journalled ({reason}); the lock stays below it"
+                    );
+                    return Err(format!("the CP1 anchor's entry write failed: {reason}").into());
                 }
                 Some(AnchorSeed::LockedNotEntered { qc_view, reason }) => {
                     eprintln!(

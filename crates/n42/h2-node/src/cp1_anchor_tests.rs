@@ -169,9 +169,10 @@ fn a_fresh_validator_is_seeded_journalled_before_it_signs() {
     assert!(e.journalled_enter() >= e.highest_signed_view(), "E >= S");
 }
 
-/// A journal present decides the start: the anchor does not seed. A
-/// journal whose lock is below the datadir's anchor refuses the start
-/// instead of running with it; one locked at or above it starts.
+/// A journal present decides the start: the anchor does not seed (no
+/// head binding, no bundle pivot). A journal whose lock is below the
+/// datadir's verified anchor is raised to it: below the anchor's view by
+/// an entry of view V+1, journalled as a seed's is.
 #[test]
 fn a_journal_present_means_no_seeding() {
     let (keys, set) = keys();
@@ -195,15 +196,13 @@ fn a_journal_present_means_no_seeding() {
         log.clone(),
     );
     recovered.enable_h2_v4_signing(ID);
-    assert_eq!(
-        seed_from_anchor(&mut recovered, Some(&payload), true, Some(head)),
-        AnchorSeed::LockBelowAnchor { lock_view: 0, anchor_view: V }
-    );
-    assert_eq!(recovered.current_view(), 50, "the journal's view");
-    assert_eq!(recovered.locked_qc().view, 0);
-    assert!(log.entries.lock().expect("entries").is_empty(), "nothing written");
     // Without the anchor in the datadir the journal starts as it is.
     assert_eq!(seed_from_anchor(&mut recovered, None, true, None), AnchorSeed::JournalPresent);
+    assert_eq!((recovered.current_view(), recovered.locked_qc().view), (50, 0), "the journal's view and lock");
+    assert!(log.entries.lock().expect("entries").is_empty(), "nothing written");
+    assert_eq!(seed_from_anchor(&mut recovered, Some(&payload), true, Some(head)), AnchorSeed::JournalPresent);
+    assert_eq!((recovered.current_view(), recovered.locked_qc().view), (V + 1, V), "raised to the anchor");
+    assert_eq!(*log.entries.lock().expect("entries"), vec![(V + 1, "QC", QcDomain::Commit(B256::ZERO))]);
 }
 
 /// Fail closed: an anchor that does not decode, is short of a quorum, is
@@ -327,11 +326,12 @@ impl VoteLogWriter for EntryDown {
     }
 }
 
-/// An entry write that fails is reported as what it is: the view not
-/// entered, not seeded. AM48 F8: the lock is not raised either (it follows
-/// the entry's journal write, never precedes it).
+/// An entry write that fails is reported as what it is, and the start is
+/// refused: the view not entered, not seeded. AM48 F8: the lock is not
+/// raised either (it follows the entry's journal write, never precedes it),
+/// so the node would run below the anchor.
 #[test]
-fn a_failed_entry_write_is_reported_as_locked_not_entered() {
+fn a_failed_entry_write_refuses_the_start() {
     let (keys, set) = keys();
     let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     let (payload, head) = anchor(&probe, &keys, &set);
@@ -339,7 +339,7 @@ fn a_failed_entry_write_is_reported_as_locked_not_entered() {
     let mut e = ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set), 1_000, 4_000, tx, Arc::new(EntryDown));
     e.enable_h2_v4_signing(ID);
     let outcome = seed_from_anchor(&mut e, Some(&payload), false, Some(head));
-    assert!(matches!(outcome, AnchorSeed::LockedNotEntered { qc_view: V, ref reason } if reason.contains("entry write failed")), "{outcome:?}");
+    assert!(matches!(outcome, AnchorSeed::EntryWriteFailed { qc_view: V, ref reason } if reason.contains("disk gone")), "{outcome:?}");
     assert_eq!((e.current_view(), e.locked_qc().view), (1, 0), "view not entered, lock not raised (AM48 F8)");
 }
 
@@ -822,11 +822,13 @@ fn hdr_rules_every_crash_point_of_a_bundle_start_restarts_locked_on_the_anchor()
     }
 }
 
-/// A journal whose lock stays below the datadir's anchor refuses the start:
-/// an entry certificate whose QC does not verify (it is not adopted), or a
-/// journal with signatures but no entry. A good entry lifts the lock.
+/// On a restart the lock is max(restored, entry QC, anchor `CommitQC`), each
+/// re-verified: a forged entry is not adopted but the verified anchor still
+/// lifts the lock; an anchor that does not verify changes nothing and does
+/// not refuse; one that verifies but cannot be adopted (its entry write
+/// fails) refuses the start.
 #[test]
-fn hdr_rules_a_journal_below_the_anchor_refuses_the_start() {
+fn hdr_rules_a_restart_takes_the_highest_verified_lock_or_refuses() {
     let (keys, set) = keys();
     let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     let (payload, head) = anchor(&probe, &keys, &set);
@@ -835,30 +837,81 @@ fn hdr_rules_a_journal_below_the_anchor_refuses_the_start() {
         SyncQcVerdict::Anchor(qc) => *qc,
         other => panic!("the anchor verifies: {other:?}"),
     };
-    drop(probe);
+    let (strangers, their_set) = keys_from(0x70);
+    let (their_probe, _rx) = engine(&strangers, &their_set, Arc::new(OrderLog::default()));
+    let (foreign, _) = anchor(&their_probe, &strangers, &their_set);
+    drop((probe, their_probe));
 
     // The good entry: the lock is its QC.
     let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     e.restore_entry_certificates_with_domains([(EntryCertificate::Qc(qc.clone()), QcDomain::Commit(B256::ZERO))]);
+    assert_eq!(lock_from_entry(&mut e), Some(V));
     assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::JournalPresent);
     assert_eq!(e.locked_qc().view, V);
 
-    // A forged entry: the same QC with a signature over something else.
+    // A forged entry (a signature over something else) is not adopted; the
+    // anchor lifts the lock.
     let forged = QuorumCertificate { aggregate_signature: keys[0].sign(b"not the commit message"), ..qc };
     let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     e.restore_entry_certificates_with_domains([(EntryCertificate::Qc(forged), QcDomain::Commit(B256::ZERO))]);
-    assert_eq!(
-        seed_from_anchor(&mut e, Some(&payload), true, Some(head)),
-        AnchorSeed::LockBelowAnchor { lock_view: 0, anchor_view: V }
-    );
-    assert_eq!(e.locked_qc().view, 0, "a forged entry is not adopted");
+    assert_eq!(lock_from_entry(&mut e), None, "a forged entry is not adopted");
+    assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::JournalPresent);
+    assert_eq!(e.locked_qc().view, V);
 
-    // A journal without an entry (signatures only): refused too.
+    // An anchor file that decodes but does not verify here (or does not
+    // decode) neither raises the lock nor refuses the start.
     let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    assert_eq!(seed_from_anchor(&mut e, Some(&foreign), true, None), AnchorSeed::JournalPresent);
+    assert_eq!(seed_from_anchor(&mut e, Some(b"not a payload"), true, None), AnchorSeed::JournalPresent);
+    assert_eq!((e.current_view(), e.locked_qc().view), (1, 0));
+
+    // A verified anchor whose entry cannot be journalled: refused.
+    let (tx, _rx2) = mpsc::channel(1024);
+    let mut e = ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set), 1_000, 4_000, tx, Arc::new(EntryDown));
+    e.enable_h2_v4_signing(ID);
     assert_eq!(
-        seed_from_anchor(&mut e, Some(&payload), true, Some(head)),
+        seed_from_anchor(&mut e, Some(&payload), true, None),
         AnchorSeed::LockBelowAnchor { lock_view: 0, anchor_view: V }
     );
-    // No anchor in the datadir: nothing to compare with.
-    assert_eq!(seed_from_anchor(&mut e, None, true, None), AnchorSeed::JournalPresent);
+}
+
+/// A bundle node that joined the fleet several views ahead by the
+/// weak-sync join before its first commit journals a JC, which carries no
+/// QC; its restart is locked on the anchor, re-verified from the file, in
+/// the joined view.
+#[test]
+fn hdr_rules_a_restart_after_a_join_is_locked_on_the_anchor() {
+    let (keys, set) = keys();
+    let log = Arc::new(OrderLog::default());
+    let (probe, _rx) = engine(&keys, &set, log.clone());
+    let (payload, head) = anchor(&probe, &keys, &set);
+    drop(probe);
+    let joined = V + 40;
+    let (tx, _rx2) = mpsc::channel(1024);
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        keys[0].clone(),
+        EpochManager::new(set),
+        1_000,
+        4_000,
+        tx,
+        joined,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        0,
+        0,
+        log.clone(),
+    );
+    e.enable_h2_v4_signing(ID);
+    let jc = n42_h2_primitives::consensus::JoinCertificate::new(
+        vec![(1, joined), (2, joined), (3, joined + 1)],
+        keys[1].sign(b"a join aggregate"),
+    );
+    e.restore_entry_certificates_with_domains([(EntryCertificate::Jc(jc), QcDomain::Unknown)]);
+    assert!(matches!(e.journalled_entry(), Some(EntryCertificate::Jc(_))));
+    assert_eq!(lock_from_entry(&mut e), None, "a JC carries no QC");
+    assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::JournalPresent);
+    assert_eq!((e.current_view(), e.locked_qc().view), (joined, V), "locked on the anchor, in the joined view");
+    assert!(log.entries.lock().expect("entries").is_empty(), "raised in place: nothing journalled");
 }

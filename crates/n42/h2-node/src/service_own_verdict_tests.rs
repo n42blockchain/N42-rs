@@ -372,11 +372,11 @@ fn commit_qc_of(rig: &Rig, view: u64, block: B256) -> n42_h2_primitives::consens
     wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC")
 }
 
-/// The commit becomes known without an output of this engine (a pull), while a
+/// The commit becomes known without an output of this engine, while a
 /// VALID that lifts nothing is still unjudged: the same drain judges it and
 /// halts, and no further Timeout is signed.
 #[tokio::test]
-async fn a_commit_by_a_pull_halts_in_the_drain_that_judges_the_valid() {
+async fn a_commit_without_an_output_halts_in_the_drain_that_judges_the_valid() {
     for by_qc in [true, false] {
         let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
         own_import_ends(&mut rig).await;
@@ -520,4 +520,163 @@ async fn a_leader_builds_nothing_on_a_child_of_a_standing_invalid() {
         let timed_out = rig.svc.engine.current_phase() == n42_h2_consensus::Phase::TimedOut;
         assert_eq!(timed_out, !lifted, "a leader that proposes nothing gives its view up at once");
     }
+}
+
+/// How a commit is learnt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Road {
+    Decide,
+    /// A pulled block authenticated below a verified anchor.
+    Pull,
+    /// The commit QC in a pulled header, for a block outside the pull.
+    RangeQc,
+    /// A `commit_qc/1` answer.
+    CommitQcAnswer,
+    /// The QC in the header of a live block, checked before any vote on it.
+    LiveHeader,
+    /// The same for a block asked for by hash, which also raises the lock.
+    HeaderByHash,
+    /// The committed-head sources of the start (marker, anchor, head header).
+    Start,
+    /// The entry certificate restored from the consensus journal.
+    EntryJournal,
+}
+
+/// The commit of `named`, whose header is `header`, in `view`, learnt by `road`.
+async fn learnt(rig: &mut Rig, road: Road, view: u64, named: B256, header: &Header) {
+    let qc = commit_qc_of(rig, view, named);
+    let peer = PeerId::random();
+    match road {
+        Road::Decide => decided(rig, view, named).await,
+        Road::Pull => rig.svc.note_committed_head_sync(named, header, qc),
+        Road::RangeQc => {
+            let number = header.number + 1;
+            let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, named, named);
+            let next = super::net_tests::block_with_extra(number, named, view + 1, wire);
+            rig.svc.sync_anchor_mode = SyncAnchorMode::Enforce;
+            rig.svc.catch_up = Some(CatchUp::new(peer, number - 1, number));
+            let request = n42_h2_net::RangeRequest { start: number, count: 1, step: 1 };
+            rig.svc.pending_imports.push((peer, request, super::net_tests::chunks(&[next])));
+        }
+        Road::CommitQcAnswer => {
+            let mut catch_up = CatchUp::new(peer, header.number, header.number);
+            catch_up.commit_qc = CommitQcAsk::Verified { hash: named, number: header.number, qc };
+            rig.svc.catch_up = Some(catch_up);
+        }
+        Road::LiveHeader | Road::HeaderByHash => {
+            let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, named, named);
+            let (hash, next, _) = super::net_tests::block_with_extra(header.number + 1, named, view + 1, wire);
+            if road == Road::HeaderByHash {
+                rig.svc.awaiting_bodies.insert(hash);
+            }
+            rig.svc.remember_block(hash, &next);
+            assert_eq!(rig.svc.header_qc_refusal(&hash), None);
+        }
+        Road::Start => {
+            rig.svc.start_anchor = Some((qc, vec![(named, header.clone())]));
+            within(rig.svc.start_committed_head()).await;
+        }
+        Road::EntryJournal => rig.svc.engine.restore_entry_certificates_with_domains([(
+            n42_h2_primitives::consensus::EntryCertificate::Qc(qc),
+            QcDomain::Commit(B256::ZERO),
+        )]),
+    }
+}
+
+/// A commit of a refused own block, or of its child, halts whatever road it is
+/// learnt by and whichever comes first, also when a real VALID follows; only a
+/// new execution before the commit prevents it. Nothing is signed afterwards.
+#[tokio::test]
+async fn a_commit_learnt_by_any_road_halts_in_every_order() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Order {
+        InvalidCommit,
+        InvalidCommitValid,
+        CommitInvalid,
+        CommitInvalidValid,
+        InvalidValidCommit,
+    }
+    use Order::*;
+    async fn executed_again(rig: &mut Rig, block: B256) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        rig.el.note_executed(block);
+        rig.svc.remember_imported(block);
+    }
+    for road in [
+        Road::Decide,
+        Road::Pull,
+        Road::RangeQc,
+        Road::CommitQcAnswer,
+        Road::LiveHeader,
+        Road::HeaderByHash,
+        Road::Start,
+        Road::EntryJournal,
+    ] {
+        for by_child in [false, true] {
+            for order in [InvalidCommit, InvalidCommitValid, CommitInvalid, CommitInvalidValid, InvalidValidCommit] {
+                let case = format!("{road:?}, by child {by_child}, {order:?}");
+                let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+                rig.svc = rig.svc.with_committed_head_rule_for_tests().with_header_profile(HeaderProfile::Gov5H2);
+                rig.svc.engine.set_committed_head_genesis().expect("genesis");
+                let own = rig.svc.block_headers.get(&block).cloned().expect("own header");
+                rig.svc.note_committed_head_link(block, &own);
+                let (child, child_header, _) = super::block(2, block);
+                let (view, named, header) = if by_child { (2, child, child_header) } else { (1, block, own) };
+                if road != Road::Pull {
+                    // A pulled header is held only once its block is imported.
+                    rig.svc.remember_block(named, &header);
+                }
+
+                let commit_first = matches!(order, CommitInvalid | CommitInvalidValid);
+                if !commit_first {
+                    own_import_ends(&mut rig).await;
+                    drained(&mut rig).await;
+                    assert_eq!(rig.svc.voting_halted(), None, "{case}: an INVALID alone");
+                }
+                if order == InvalidValidCommit {
+                    executed_again(&mut rig, block).await;
+                    drained(&mut rig).await;
+                    assert_eq!(rig.svc.refused_own[0].now, OwnRefusal::Lifted, "{case}");
+                }
+                learnt(&mut rig, road, view, named, &header).await;
+                if order == InvalidCommitValid {
+                    // Heard before the loop has judged the commit.
+                    if matches!(road, Road::RangeQc | Road::CommitQcAnswer) {
+                        within(rig.svc.import_ranges(&mut Vec::new())).await;
+                    }
+                    executed_again(&mut rig, block).await;
+                }
+                drained(&mut rig).await;
+                if commit_first {
+                    assert_eq!(rig.svc.voting_halted(), None, "{case}: a commit alone");
+                    own_import_ends(&mut rig).await;
+                    if order == CommitInvalidValid {
+                        executed_again(&mut rig, block).await;
+                    }
+                    drained(&mut rig).await;
+                }
+                let halt = (order != InvalidValidCommit).then_some("commit_invalid");
+                assert_eq!(rig.svc.voting_halted(), halt, "{case}");
+                rig.svc.outbox.clear();
+                rig.svc.engine.on_timeout().expect("ok");
+                within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+                let signed = rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_)));
+                assert_eq!(signed, halt.is_none(), "{case}: a Timeout signed");
+            }
+        }
+    }
+}
+
+/// A pull's commit halts at once, before the engine hears of it, so that no
+/// vote held on a descendant is released by it.
+#[tokio::test]
+async fn a_pulled_commit_halts_at_once() {
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+    rig.svc = rig.svc.with_committed_head_rule_for_tests();
+    own_import_ends(&mut rig).await;
+    drained(&mut rig).await;
+    let (child, header, _) = super::block(2, block);
+    let qc = commit_qc_of(&rig, 2, child);
+    rig.svc.note_committed_head_sync(child, &header, qc);
+    assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "no drain needed");
 }

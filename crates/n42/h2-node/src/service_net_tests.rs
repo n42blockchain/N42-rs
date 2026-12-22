@@ -24,7 +24,7 @@ pub(super) fn chain(count: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> 
     blocks
 }
 
-fn chunks(blocks: &[(B256, Header, alloy_primitives::Bytes)]) -> Vec<BlockChunk> {
+pub(super) fn chunks(blocks: &[(B256, Header, alloy_primitives::Bytes)]) -> Vec<BlockChunk> {
     blocks.iter().map(|(_, _, rlp)| chunk(rlp)).collect()
 }
 
@@ -453,7 +453,7 @@ pub(super) fn qc_signed_over(
 
 /// A mock block whose header carries gov5's extra layout for `view` with
 /// `qc` embedded.
-fn block_with_extra(number: u64, parent: B256, view: u64, qc: Vec<u8>) -> (B256, Header, alloy_primitives::Bytes) {
+pub(super) fn block_with_extra(number: u64, parent: B256, view: u64, qc: Vec<u8>) -> (B256, Header, alloy_primitives::Bytes) {
     let built = MockExecutionLayer::built_block_on(number, parent);
     let mut header = n42_h2_consensus::N42Header::from(built.execution_data.into_block_raw().expect("raw block").header);
     let extra = n42_h2_consensus::HeaderExtra { view, qc, seal: Some([0; n42_h2_consensus::EXTRA_SEAL_LEN]) };

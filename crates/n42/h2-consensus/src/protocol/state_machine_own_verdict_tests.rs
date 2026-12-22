@@ -482,6 +482,38 @@ fn a_held_vote_outlives_neither_its_view_nor_a_halt() {
     }
 }
 
+/// A held vote whose ancestor still stands INVALID is dropped after a halt by
+/// the first re-check, not kept waiting.
+#[test]
+fn a_vote_that_still_waits_is_dropped_after_a_halt() {
+    for halt in [false, true] {
+        let mut m = member();
+        verdict(&mut m.e, false);
+        assert_eq!(m.offered(2, CHILD, BLOCK), 0);
+        assert!(m.e.committed_head.hold.is_some());
+        if halt {
+            m.e.halt_voting("commit_invalid");
+        }
+        m.e.note_header_link(B256::repeat_byte(0x55), 40, B256::repeat_byte(0x56)).expect("a link");
+        assert_eq!(m.e.committed_head.hold.is_none(), halt);
+        assert_eq!(votes_for(&m.out(), CHILD), 0);
+    }
+}
+
+/// A verified commit the committed head cannot be moved to yet, for want of a
+/// link, is a known commit all the same.
+#[test]
+fn a_commit_not_placed_yet_is_known() {
+    let unlinked = B256::repeat_byte(0x99);
+    let mut m = member();
+    let mut qc = QuorumCertificate::genesis();
+    (qc.view, qc.block_hash) = (9, unlinked);
+    assert!(!m.e.known_commits().contains(&unlinked));
+    m.e.note_verified_commit(unlinked, qc).expect("the commit");
+    assert_eq!(m.e.committed_head_pending(), 1);
+    assert!(m.e.known_commits().contains(&unlinked));
+}
+
 /// The header's arrival re-runs every check of the vote, not this one alone:
 /// what has become false since refuses it.
 #[test]
@@ -514,7 +546,8 @@ fn a_held_vote_passes_every_check_again_when_the_header_arrives() {
 }
 
 /// A commit above the refused block ends the bar for what follows it: the
-/// walk stops at the last commit. (The service halts on that commit.)
+/// walk stops at the last commit. (The service halts on that commit: before the
+/// engine hears of it when a pull brings it, after it on the other roads.)
 #[test]
 fn a_commit_above_the_refused_block_releases_the_held_vote() {
     let mut m = member();

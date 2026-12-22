@@ -77,6 +77,11 @@ impl QcDomains {
         self.known.get(&key(qc)).copied().unwrap_or_default()
     }
 
+    /// The blocks named by the commit QCs held.
+    pub fn committed_blocks(&self) -> impl Iterator<Item = B256> {
+        self.known.iter().filter(|(_, domain)| matches!(domain, QcDomain::Commit(_))).map(|((_, block, _), _)| *block)
+    }
+
     /// Entries held.
     pub fn len(&self) -> usize {
         self.known.len()
@@ -92,6 +97,27 @@ impl ConsensusEngine {
     /// Records the domain `qc` was formed or verified in.
     pub(super) fn note_qc_domain(&self, qc: &QuorumCertificate, domain: QcDomain) {
         self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(qc, domain);
+    }
+
+    /// Every block a commit certificate held here names, whatever road the
+    /// certificate came by: this node's last commit, the committed head and
+    /// the commits it cannot place yet, and the verified commit QCs of the
+    /// memo (a sync answer's, a header's, an entry certificate's). The last
+    /// commit and the committed head come first.
+    pub fn known_commits(&self) -> Vec<B256> {
+        let mut commits = vec![self.round_state.last_committed_qc().block_hash];
+        if let super::committed_head::CommittedHead::Known { hash, .. } = self.committed_head.head() {
+            commits.push(hash);
+        }
+        commits.extend(self.committed_head.pending_commits().into_iter().map(|(hash, _)| hash));
+        commits.extend(self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).committed_blocks());
+        commits
+    }
+
+    /// The parent of `block` by the hash-checked header links of the
+    /// committed-head rule.
+    pub fn linked_parent(&self, block: &B256) -> Option<B256> {
+        self.committed_head.link(block).map(|(_, parent)| parent)
     }
 
     /// The recorded domain of `qc` ([`QcDomain::Unknown`] when none).

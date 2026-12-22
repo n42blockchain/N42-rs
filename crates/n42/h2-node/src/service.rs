@@ -3097,15 +3097,47 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.committed_own(|_| true).any(|refused| refused.block_hash == *block_hash)
     }
 
-    /// The committed ones among the refused own blocks whose state is `which`.
+    /// Visits `from` and its ancestors by the headers held here, at most
+    /// [`COMMITTED_WALK`] of them, while `visit` says to go on.
+    fn walk_down(&self, from: B256, mut visit: impl FnMut(B256) -> bool) {
+        let mut cursor = from;
+        for _ in 0..COMMITTED_WALK {
+            if !visit(cursor) {
+                return;
+            }
+            let held = self.block_headers.get(&cursor).map(|header| header.parent_hash);
+            let Some(parent) = held.or_else(|| self.engine.linked_parent(&cursor)) else { return };
+            cursor = parent;
+        }
+    }
+
+    /// A pull authenticated `block_hash` as committed: marks the refused own
+    /// blocks among it and its ancestors, and halts on one that stands. Called
+    /// before the engine hears of the commit, which may release a held vote.
+    fn note_pulled_commit(&mut self, block_hash: B256, parent: B256) {
+        if self.refused_own.is_empty() {
+            return;
+        }
+        let mut committed = vec![block_hash];
+        self.walk_down(parent, |block| {
+            committed.push(block);
+            true
+        });
+        for refused in self.refused_own.iter_mut().filter(|refused| committed.contains(&refused.block_hash)) {
+            refused.certified = true;
+        }
+        self.halt_on_commit_refusal();
+    }
+
+    /// The committed ones among the refused own blocks whose state is `which`:
+    /// named by a commit certificate held here, or an ancestor of a block that
+    /// is. Every road a commit is learnt by counts (a Decide, a pull, a sync
+    /// answer's or a header's certificate, the start's sources).
     fn committed_own(&self, which: impl Fn(OwnRefusal) -> bool) -> impl Iterator<Item = &RefusedOwnBlock> {
         let mut committed = std::collections::HashSet::new();
         if self.refused_own.iter().any(|refused| which(refused.now)) {
-            let mut cursor = self.engine.last_committed_qc().block_hash;
-            for _ in 0..COMMITTED_WALK {
-                committed.insert(cursor);
-                let Some(header) = self.block_headers.get(&cursor) else { break };
-                cursor = header.parent_hash;
+            for commit in self.engine.known_commits() {
+                self.walk_down(commit, |block| committed.insert(block));
             }
         }
         self.refused_own.iter().filter(move |refused| which(refused.now)).filter(move |refused| {

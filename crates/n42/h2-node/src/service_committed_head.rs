@@ -97,6 +97,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.engine.committed_head_rule_active() || header.hash_slow() != block_hash {
             return;
         }
+        // The halt first: the engine may release a held vote on the commit.
+        self.note_pulled_commit(block_hash, header.parent_hash);
         if let Err(err) = self.engine.note_header_link(block_hash, header.number, header.parent_hash) {
             report_engine_error(&err, "committed-head link", &mut self.fatal);
         }

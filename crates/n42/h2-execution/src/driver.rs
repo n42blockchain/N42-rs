@@ -315,6 +315,18 @@ impl SlotNote {
 /// invalid (a builder/executor divergence on the leader).
 pub const METRIC_OWN_BLOCK_REFUSED_TOTAL: &str = "n42_h2_own_block_refused_total";
 
+/// How the error of [`ExecutionDriver::pulled_new_payload`] begins when the
+/// execution layer answered INVALID.
+const BLOCK_REJECTED: &str = "execution layer rejected block";
+
+/// Whether a failed import's reason is the execution layer's INVALID on the
+/// block: not a transport error, SYNCING, an import dropped before it ran, or
+/// a parent whose result is not known yet. `reason` is an error of
+/// [`ExecutionDriver::pulled_new_payload`].
+pub fn is_block_rejection(reason: &str) -> bool {
+    reason.starts_with(BLOCK_REJECTED) && !n42_h2_consensus::is_no_verdict_parent_unknown(reason)
+}
+
 pub const HELD_IMPORT_DROPPED: &str = "the held import was dropped before its execution";
 
 /// A commit whose forkchoice has not been sent yet
@@ -3346,7 +3358,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         match status.status {
             PayloadStatusEnum::Valid => Ok(()),
             PayloadStatusEnum::Invalid { validation_error } => {
-                Err(ElError::new(format!("execution layer rejected block {block_hash}: {validation_error}")))
+                Err(ElError::new(format!("{BLOCK_REJECTED} {block_hash}: {validation_error}")))
             }
             other => Err(ElError::new(format!("execution layer did not accept block {block_hash}: {other:?}"))),
         }

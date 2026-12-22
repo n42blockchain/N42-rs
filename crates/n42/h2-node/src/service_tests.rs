@@ -1276,6 +1276,9 @@ async fn a_rejected_body_is_forgotten_so_the_next_copy_is_taken() {
 #[path = "service_loop_tests.rs"]
 mod loop_tests;
 
+#[path = "service_refused_commit_tests.rs"]
+mod refused_commit_tests;
+
 #[path = "service_own_verdict_tests.rs"]
 mod own_verdict_tests;
 

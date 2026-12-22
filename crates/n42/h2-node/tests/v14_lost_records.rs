@@ -50,6 +50,19 @@ const LOST_RECORDS_SHA: &str = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b
 const VIEW_1: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-view-1.json");
 const VIEW_1_SHA: &str = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1";
 
+/// Rule 5d: a client may refuse every operator floor in a directory that lost
+/// its vote record and shows another trace. This client does, because its entry
+/// certificates are lost with the votes. These are the floors that the shared
+/// vectors accept and this client refuses; any other difference fails.
+const REFUSED_BY_5D: [(&str, u64); 6] = [
+    ("a_start_refuses_a_floor_that_its_disk_contradicts", 17),
+    ("a_start_refuses_a_floor_that_its_disk_contradicts", 25),
+    ("a_vote_in_view_1_is_a_trace", 2),
+    ("a_vote_in_view_1_is_a_trace", 9),
+    ("a_timeout_in_view_1_is_a_trace", 2),
+    ("a_timeout_in_view_1_is_a_trace", 9),
+];
+
 const IDENTITY: H2V4ChainIdentity = H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) };
 const TENURE: u64 = 8;
 const EPOCH_LENGTH: u64 = 200;
@@ -256,6 +269,16 @@ impl Fleet {
         timeouts.build_tc_with_profile(&self.set, profile).expect("a TC")
     }
 
+    /// Whether refusing `floor` with `err` is one of the listed 5d cases.
+    fn is_5d(&self, floor: u64, err: &StoreError) -> bool {
+        let listed = REFUSED_BY_5D.contains(&(self.name.as_str(), floor));
+        let by_rule = matches!(err, StoreError::PartialJournal { .. });
+        if listed && by_rule {
+            println!("{}: floor {floor} refused under 5d ({:?})", self.name, self.loss);
+        }
+        listed && by_rule
+    }
+
     fn sign(&mut self, step: usize, member: u32, view: u64, what: &str) {
         let before = self.signed.entry((member, view)).or_default();
         let clash = what.starts_with("vote") && before.iter().any(|earlier| earlier != what);
@@ -387,7 +410,7 @@ impl Fleet {
                     }
                 }
                 Err(err) => {
-                    if wanted {
+                    if wanted && !self.is_5d(floor, &err) {
                         self.note(step, format!("a start with floor {floor} is refused, the vector accepts it: {err}"));
                     }
                 }
@@ -471,6 +494,9 @@ impl Fleet {
                 Ok(node) => {
                     self.nodes.insert(member, node);
                 }
+                // Refused under 5d: the member then starts without a floor,
+                // abstains, and is held to the rest of the vector like that.
+                Err(err) if self.is_5d(floor, &err) => {}
                 Err(err) => self.note(number, format!("the operator's floor {floor} is refused: {err}")),
             }
         } else if step["restarts_with"].is_object() {

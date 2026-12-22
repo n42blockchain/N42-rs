@@ -1092,7 +1092,12 @@ const COMMITTED_WALK: usize = 256;
 
 /// How long the execution layer is asked whether it executed an own block
 /// again, once it answers VALID for one it had called INVALID.
-const EXECUTED_AGO_DEADLINE: Duration = Duration::from_secs(2);
+const EXECUTED_AGO_DEADLINE: Duration = Duration::from_millis(500);
+
+/// How often that is asked while it fails or gets no answer in time, and the
+/// least time between two questions before a commit makes the answer urgent.
+const EXECUTED_AGO_TRIES: u8 = 3;
+const EXECUTED_AGO_PAUSE: Duration = Duration::from_millis(500);
 
 /// A block this node proposed that its execution layer called INVALID.
 #[derive(Debug)]
@@ -1115,8 +1120,9 @@ enum OwnRefusal {
     /// The layer has answered VALID since; whether it executed the block for
     /// that is asked before the next commit is judged
     /// ([`H2Service::settle_own_valids`]). `committed`: the block's commit came
-    /// before that VALID, which then lifts nothing.
-    ValidHeard { committed: bool },
+    /// before that VALID, which then lifts nothing. `failed`: the questions
+    /// that got no answer, and when the last one ended.
+    ValidHeard { committed: bool, failed: Option<(u8, std::time::Instant)> },
     /// Lifted by a new execution that accepted the block.
     Lifted,
 }
@@ -2975,7 +2981,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         };
         let committed = self.committed_own_refusals().any(|refused| refused.block_hash == block_hash);
-        self.refused_own[at].now = OwnRefusal::ValidHeard { committed };
+        self.refused_own[at].now = OwnRefusal::ValidHeard { committed, failed: None };
     }
 
     /// Lifts the INVALID of an own block the execution layer has executed
@@ -2985,23 +2991,46 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// one it cannot date, lifts nothing: the layer is asked for its last full
     /// execution of the block, which has to have ended after the INVALID was
     /// heard here. Each change of the answer is logged once, as an error.
+    ///
+    /// The question is awaited on the loop, because a commit of the block has
+    /// to be judged before the next signature: at most
+    /// [`EXECUTED_AGO_DEADLINE`] a question, [`EXECUTED_AGO_TRIES`] of them,
+    /// and only after an INVALID on an own block. One that fails is repeated
+    /// after a pause, or at once when the block is committed; the INVALID
+    /// stands meanwhile, and for good after the last.
     async fn settle_own_valids(&mut self) {
-        while let Some((at, committed)) = self.refused_own.iter().enumerate().find_map(|(at, refused)| match refused.now {
-            OwnRefusal::ValidHeard { committed } => Some((at, committed)),
-            _ => None,
-        }) {
-            let (block, refused_at) = (self.refused_own[at].block_hash, self.refused_own[at].at);
+        let mut at = 0;
+        while let Some(refused) = self.refused_own.get(at) {
+            let OwnRefusal::ValidHeard { committed, failed } = refused.now else {
+                at += 1;
+                continue;
+            };
+            let (block, refused_at) = (refused.block_hash, refused.at);
+            if failed.is_some_and(|(_, ended)| ended.elapsed() < EXECUTED_AGO_PAUSE) && !self.own_block_committed(&block) {
+                at += 1;
+                continue;
+            }
             let el = self.driver.execution_layer_arc();
             // The age is counted from before the question, so the execution is
             // never dated later than it was.
             let asked = std::time::Instant::now();
-            let ago = match tokio::time::timeout(EXECUTED_AGO_DEADLINE, el.executed_ago(block)).await {
-                Ok(Ok(ago)) => ago,
-                Ok(Err(err)) => {
-                    warn!(target: "n42.h2.node", ?block, %err, "the execution layer did not say when it executed the block");
+            let answer = match tokio::time::timeout(EXECUTED_AGO_DEADLINE, el.executed_ago(block)).await {
+                Ok(answer) => answer.map_err(|err| err.to_string()),
+                Err(_) => Err("no answer in time".to_owned()),
+            };
+            let ago = match answer {
+                Ok(ago) => ago,
+                Err(err) => {
+                    let failures = failed.map_or(0, |(failures, _)| failures) + 1;
+                    warn!(target: "n42.h2.node", ?block, %err, failures, "the execution layer did not say when it executed the block");
+                    if failures < EXECUTED_AGO_TRIES {
+                        // Judged again above: at once if it is committed.
+                        self.refused_own[at].now =
+                            OwnRefusal::ValidHeard { committed, failed: Some((failures, std::time::Instant::now())) };
+                        continue;
+                    }
                     None
                 }
-                Err(_) => None,
             };
             let executed = ago.and_then(|ago| asked.checked_sub(ago)).is_some_and(|ended| ended > refused_at);
             let halted = self.engine.voting_halted();
@@ -3030,6 +3059,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// Judges what the execution layer answered for own blocks, then halts
+    /// voting if a commit calls for it: the two always go together, so that
+    /// nothing is signed between an INVALID that stands after all and its halt.
+    async fn judge_own_blocks(&mut self) {
+        self.settle_own_valids().await;
+        self.halt_on_commit_refusal();
+    }
+
     /// The execution layer answered INVALID for a block that arrived as a
     /// body: a block of this node's own from before a restart counts as in
     /// [`Self::note_own_refusal`]. Only on the header's own transactions: the
@@ -3051,11 +3088,19 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// was lifted, or whose VALID came before its commit and is about to be
     /// judged ([`Self::settle_own_valids`]).
     fn committed_own_refusals(&self) -> impl Iterator<Item = &RefusedOwnBlock> {
-        let stands = |refused: &&RefusedOwnBlock| {
-            matches!(refused.now, OwnRefusal::Stands | OwnRefusal::ValidHeard { committed: true })
-        };
+        self.committed_own(|now| matches!(now, OwnRefusal::Stands | OwnRefusal::ValidHeard { committed: true, .. }))
+    }
+
+    /// Whether a quorum is known here to have committed `block_hash`, an own
+    /// block the execution layer called INVALID.
+    fn own_block_committed(&self, block_hash: &B256) -> bool {
+        self.committed_own(|_| true).any(|refused| refused.block_hash == *block_hash)
+    }
+
+    /// The committed ones among the refused own blocks whose state is `which`.
+    fn committed_own(&self, which: impl Fn(OwnRefusal) -> bool) -> impl Iterator<Item = &RefusedOwnBlock> {
         let mut committed = std::collections::HashSet::new();
-        if self.refused_own.iter().any(|refused| stands(&refused)) {
+        if self.refused_own.iter().any(|refused| which(refused.now)) {
             let mut cursor = self.engine.last_committed_qc().block_hash;
             for _ in 0..COMMITTED_WALK {
                 committed.insert(cursor);
@@ -3063,7 +3108,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 cursor = header.parent_hash;
             }
         }
-        self.refused_own.iter().filter(stands).filter(move |refused| {
+        self.refused_own.iter().filter(move |refused| which(refused.now)).filter(move |refused| {
             refused.certified
                 || committed.contains(&refused.block_hash)
                 || self.recent_commit_qcs.iter().any(|qc| qc.block_hash == refused.block_hash)
@@ -5170,7 +5215,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         while let Some(output) = self.next_output() {
             self.handle_output(output, events).await?;
         }
-        self.settle_own_valids().await;
+        // A commit may have come by a pull while a VALID was still unjudged:
+        // an INVALID that stands after all halts here, not at the next output.
+        self.judge_own_blocks().await;
         self.loop_spend.note("driver_outputs", drain_at);
         Ok(())
     }
@@ -5193,8 +5240,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             for action in self.driver.finish_commit(report).await {
                 self.apply_driver_action(action, events)?;
             }
-            self.settle_own_valids().await;
-            self.halt_on_commit_refusal();
+            self.judge_own_blocks().await;
         }
     }
 
@@ -5304,6 +5350,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             // Refused before the checkpoint, the header QC and the
             // forkchoice: nothing of the conflicting commit is written.
             return Ok(());
+        }
+        // Before any of the returns below: a commit of a block not imported
+        // here, or not written down, may still be one of a refused own block.
+        if matches!(output, EngineOutput::BlockCommitted { .. }) {
+            self.judge_own_blocks().await;
         }
         // The committed-head marker: after the conflict checks, before the
         // checkpoint and the forkchoice. A failed write stops every
@@ -5443,8 +5494,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // A commit forkchoice refused as Invalid, or the commit of an own
         // block refused here, halts voting before the
         // outputs below (or the next proposal) can carry another vote.
-        self.settle_own_valids().await;
-        self.halt_on_commit_refusal();
+        self.judge_own_blocks().await;
         // To keep following, the node executes that own block again, as any
         // committed block the layer lacks -- unless the layer refused the
         // commit as well.

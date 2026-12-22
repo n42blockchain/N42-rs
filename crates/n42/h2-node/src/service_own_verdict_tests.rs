@@ -367,6 +367,106 @@ async fn an_invalid_after_a_lifted_one_halts_at_the_commit() {
     assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
 }
 
+fn commit_qc_of(rig: &Rig, view: u64, block: B256) -> n42_h2_primitives::consensus::QuorumCertificate {
+    let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, block, block);
+    wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC")
+}
+
+/// The commit becomes known without an output of this engine (a pull), while a
+/// VALID that lifts nothing is still unjudged: the same drain judges it and
+/// halts, and no further Timeout is signed.
+#[tokio::test]
+async fn a_commit_by_a_pull_halts_in_the_drain_that_judges_the_valid() {
+    for by_qc in [true, false] {
+        let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+        own_import_ends(&mut rig).await;
+        drained(&mut rig).await;
+        rig.svc.remember_imported(block);
+        assert_eq!(rig.svc.refused_own[0].now, OwnRefusal::ValidHeard { committed: false, failed: None });
+        if by_qc {
+            let commit_qc = commit_qc_of(&rig, 1, block);
+            rig.svc.sync_note_commit(Some(1), &commit_qc, &mut Vec::new());
+        } else {
+            rig.svc.refused_own[0].certified = true;
+        }
+        assert_eq!(rig.svc.voting_halted(), None);
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+        assert_eq!(rig.svc.refused_own[0].now, OwnRefusal::Stands, "no new execution on record");
+        assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "by a QC {by_qc}");
+        rig.svc.outbox.clear();
+        rig.svc.engine.on_timeout().expect("ok");
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+        assert!(!rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))), "no Timeout signed");
+    }
+}
+
+/// The commit of a child that is not imported here ends early in
+/// `handle_output`; it commits the refused own block below it all the same.
+#[tokio::test]
+async fn the_commit_of_an_unimported_child_halts_at_once() {
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+    own_import_ends(&mut rig).await;
+    drained(&mut rig).await;
+    let (child, header, _) = super::block(2, block);
+    rig.svc.remember_block(child, &header);
+    decided(&mut rig, 2, child).await;
+    let commit = std::iter::from_fn(|| rig.svc.next_output())
+        .find(|output| matches!(output, EngineOutput::BlockCommitted { .. }))
+        .expect("the commit");
+    assert_eq!(rig.svc.voting_halted(), None);
+    within(rig.svc.handle_output(commit, &mut Vec::new())).await.expect("handled");
+    assert!(!rig.svc.imported.contains(&child));
+    assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
+}
+
+/// An execution that ended before the INVALID was heard lifts nothing.
+#[tokio::test]
+async fn an_execution_before_the_invalid_lifts_nothing() {
+    for later in [false, true] {
+        let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+        if !later {
+            rig.el.note_executed(block);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        own_import_ends(&mut rig).await;
+        assert_eq!(rig.svc.refused_own[0].now, OwnRefusal::Stands);
+        if later {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            rig.el.note_executed(block);
+        }
+        rig.svc.remember_imported(block);
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.engine.own_block_refused(&block), !later, "executed after the INVALID: {later}");
+    }
+}
+
+/// A question about the execution that fails is asked again, a bounded number
+/// of times, and at once when a commit needs the answer.
+#[tokio::test]
+async fn a_failed_execution_question_is_repeated_and_bounded() {
+    for (recovers, committed) in [(true, false), (true, true), (false, true)] {
+        let case = format!("recovers {recovers}, committed {committed}");
+        let failing = MockBehaviour { executed_ago_error: Some("busy".into()), ..Default::default() };
+        let (mut rig, block) = refused_then(failing).await;
+        match rig.svc.refused_own[0].now {
+            OwnRefusal::ValidHeard { failed: Some((failures, _)), .. } => assert_eq!(failures, 1, "{case}: a drain alone does not spend the tries"),
+            other => panic!("{case}: {other:?}"),
+        }
+        assert!(rig.svc.engine.own_block_refused(&block), "{case}: it stands meanwhile");
+        if recovers {
+            rig.el.set_behaviour(MockBehaviour::default());
+        }
+        if committed {
+            decided(&mut rig, 1, block).await;
+        } else {
+            tokio::time::sleep(EXECUTED_AGO_PAUSE).await;
+        }
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.refused_own[0].now, if recovers { OwnRefusal::Lifted } else { OwnRefusal::Stands }, "{case}");
+        assert_eq!(rig.svc.voting_halted(), (!recovers).then_some("commit_invalid"), "{case}");
+    }
+}
+
 /// The lock is on an uncommitted child of an own block that stands INVALID:
 /// this leader neither builds ahead on the child nor proposes on it, and does
 /// once the INVALID is lifted.

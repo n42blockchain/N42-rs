@@ -53,6 +53,8 @@ pub struct MockBehaviour {
     /// A VALID `newPayload` is answered for a block the layer holds, without
     /// an execution (`ExecutionLayer::executed_ago` has none to tell).
     pub valid_without_execution: bool,
+    /// When set, `ExecutionLayer::executed_ago` fails with this error.
+    pub executed_ago_error: Option<String>,
     /// Status returned by `new_payload`.
     pub new_payload_status: PayloadStatusEnum,
     /// Whether a build request yields a payload id.
@@ -125,6 +127,7 @@ impl Default for MockBehaviour {
         Self {
             includability: Some(Ok(())),
             valid_without_execution: false,
+            executed_ago_error: None,
             new_payload_status: PayloadStatusEnum::Valid,
             start_builds: true,
             new_payload_error: None,
@@ -461,6 +464,9 @@ impl ExecutionLayer for MockExecutionLayer {
     }
 
     async fn executed_ago(&self, block_hash: B256) -> Result<Option<std::time::Duration>, ElError> {
+        if let Some(error) = self.behaviour.lock().expect("mock behaviour").executed_ago_error.clone() {
+            return Err(ElError::new(std::io::Error::other(error)));
+        }
         Ok(self.state.lock().expect("mock state lock").executed.get(&block_hash).map(std::time::Instant::elapsed))
     }
 

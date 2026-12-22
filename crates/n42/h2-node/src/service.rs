@@ -8895,13 +8895,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         let mut bytes = 0usize;
         let written = chain.len();
+        let number = chain.first().map_or(0, |(number, ..)| *number);
+        let mut write = std::time::Duration::ZERO;
         for (number, hash, parent) in chain.into_iter().rev() {
             // The body store (or, taken elided, the own block's body), else
             // the execution layer: a body that reached this node only in
-            // compact form is not in the store.
+            // compact form is not in the store. Never a compact body: one
+            // names its transactions (or frames) rather than carrying them,
+            // and what it names may live only in memory or in a store this
+            // node does not own -- the journal carries every transaction.
             let body = match self.queued_body(hash).await {
-                Some(body) => Some(body),
-                None => block_from_execution_layer(self.driver.execution_layer(), hash).await,
+                Some(body) if !n42_h2_consensus::is_compact_body(&body) => Some(body),
+                _ => block_from_execution_layer(self.driver.execution_layer(), hash).await,
             };
             let Some(body) = body else {
                 self.durability_wait(block_hash, "a body to journal is not here");
@@ -8909,7 +8914,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             };
             bytes += body.len();
             let journal = self.block_journal.as_mut().expect("checked above");
-            if let Err(err) = journal.append(number, hash, parent, &body) {
+            let append_at = std::time::Instant::now();
+            let appended = journal.append(number, hash, parent, &body);
+            write += append_at.elapsed();
+            if let Err(err) = appended {
                 error!(target: "n42.h2.node", %err, ?hash, "could not journal a block; its commit vote stays held");
                 self.durability_wait(block_hash, "the journal write failed");
                 return;
@@ -8917,11 +8925,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         let elapsed = started.elapsed();
         metrics::histogram!("n42_h2_block_journal_seconds").record(elapsed.as_secs_f64());
+        metrics::histogram!("n42_h2_block_journal_write_seconds").record(write.as_secs_f64());
+        metrics::counter!("n42_h2_block_journal_bytes_total").increment(bytes as u64);
+        // One line per durable block: `write_us` is the journal's write and
+        // syncs alone (file, rename, directory) for `bytes` over `journalled`
+        // blocks; `journal_us` adds the ancestor walk and the body lookups.
         info!(
             target: "n42.h2.node",
             ?block_hash,
+            number,
             journalled = written,
             bytes,
+            write_us = write.as_micros() as u64,
             journal_us = elapsed.as_micros() as u64,
             "durable commit vote: block journalled"
         );

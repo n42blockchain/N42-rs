@@ -41,6 +41,41 @@ pub const fn require_datadir(profile1: bool, observer: bool, datadir: Option<&st
     Ok(())
 }
 
+/// The perf knob that turns AM35 (a commit vote waits until its block is
+/// durable here) on outside profile 1: unset, `1` or `on` is on; `0` or
+/// `off` is off; anything else refuses the start. A profile-1 start refuses
+/// it like every other `N42_*` variable (AM35 is on there regardless).
+pub const PERF_AM35_ENV: &str = "N42_PERF_AM35";
+
+/// Reads a value of [`PERF_AM35_ENV`] (`None`: unset).
+pub fn parse_perf_am35(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("1" | "on") => Ok(true),
+        Some("0" | "off") => Ok(false),
+        Some(other) => Err(format!("{PERF_AM35_ENV}={other:?}: expected 1, on, 0 or off")),
+    }
+}
+
+/// [`parse_perf_am35`] of the process environment; a value that is not
+/// UTF-8 is refused.
+pub fn perf_am35_from_env() -> Result<bool, String> {
+    match std::env::var(PERF_AM35_ENV) {
+        Ok(value) => parse_perf_am35(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_perf_am35(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{PERF_AM35_ENV}: not UTF-8")),
+    }
+}
+
+/// AM35 by the perf knob: a voting validator needs a datadir for the
+/// journal its commit votes wait on, as on profile 1.
+pub const fn require_datadir_perf_am35(on: bool, observer: bool, datadir: Option<&str>) -> Result<(), &'static str> {
+    if on && !observer && datadir.is_none() {
+        return Err("N42_PERF_AM35 is on (the default): a validator needs --datadir (a commit vote waits for its \
+                    block's synced copy in <datadir>/block-journal); set N42_PERF_AM35=off to run without one");
+    }
+    Ok(())
+}
+
 /// The journal's directory under the validator's datadir.
 pub const JOURNAL_DIR: &str = "block-journal";
 
@@ -263,6 +298,22 @@ fn read_parent(path: &Path) -> Result<B256, JournalError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_perf_am35_knob_is_on_unless_off_and_refuses_anything_else() {
+        assert_eq!(super::parse_perf_am35(None), Ok(true));
+        assert_eq!(super::parse_perf_am35(Some("1")), Ok(true));
+        assert_eq!(super::parse_perf_am35(Some("on")), Ok(true));
+        assert_eq!(super::parse_perf_am35(Some("0")), Ok(false));
+        assert_eq!(super::parse_perf_am35(Some("off")), Ok(false));
+        for garbage in ["", "true", "ON", "yes", "2", " 1"] {
+            assert!(super::parse_perf_am35(Some(garbage)).is_err(), "{garbage:?}");
+        }
+        assert!(super::require_datadir_perf_am35(true, false, None).is_err());
+        assert!(super::require_datadir_perf_am35(true, true, None).is_ok());
+        assert!(super::require_datadir_perf_am35(true, false, Some("/d")).is_ok());
+        assert!(super::require_datadir_perf_am35(false, false, None).is_ok());
+    }
+
     use super::require_datadir;
 
     /// v1.3.1 R4b: a profile-1 validator without a datadir is refused; an

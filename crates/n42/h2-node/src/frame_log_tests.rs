@@ -154,7 +154,7 @@ fn the_gate_holds_until_every_named_frame_is_durable() {
     wait_durable(&log, &[id(1), id(2)]);
     let check = log.check_and_pin(&named, 10);
     assert!(!check.ready());
-    assert_eq!((check.durable, check.missing.clone()), (2, vec![id(3)]));
+    assert_eq!((check.durable, check.missing), (2, vec![id(3)]));
     log.admit(id(3), vec![3; 10]).expect("admit");
     wait_durable(&log, &[id(3)]);
     let check = log.check_and_pin(&named, 10);

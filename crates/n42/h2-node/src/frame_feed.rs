@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(parsed.id, n42_tx_types::frame_root(&hashes));
         assert_eq!(parsed.txs, 3);
         assert!(parse_frame(&bytes[..bytes.len() - 1]).is_err(), "short");
-        let mut trailing = bytes.clone();
+        let mut trailing = bytes;
         trailing.push(0);
         assert!(parse_frame(&trailing).is_err(), "trailing");
         assert!(parse_frame(&0u32.to_le_bytes()).is_err(), "empty frame");

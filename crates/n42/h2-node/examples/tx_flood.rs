@@ -144,6 +144,13 @@ struct Args {
     /// sender's later nonces unbuildable for the whole tenure, and the fleet's
     /// other pools fill with them until the ingest gate stops the generator.
     ingest_all: bool,
+    /// `--l-feed <addr,...>` (the L leg, `N42_PERF_L=1`): every validator's
+    /// frame feed. Each worker sends every ingest frame to these as well as
+    /// to its ingest, byte for byte, and waits for every one's answer, so a
+    /// validator whose frame log falls behind slows the flood. With seven
+    /// validators each frame leaves the flood eight times (node0's execution
+    /// layer plus seven feeds).
+    l_feed: Vec<String>,
     /// Seconds a worker waits for one node's answer to a frame before it
     /// gives up on the connection and opens it again (`--ingest-timeout`,
     /// 10; 0 waits for ever, as this did before). The node holds a frame at
@@ -263,6 +270,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => (0..workers).map(|_| None).collect(),
     };
 
+    if !args.l_feed.is_empty() {
+        println!(
+            "l feed       : every ingest frame also to {} validator feed(s) [{}]: {} sends a frame",
+            args.l_feed.len(),
+            args.l_feed.join(","),
+            args.l_feed.len() + if args.ingest_all { args.ingest.len() } else { 1 }
+        );
+    }
+
     if !args.skip_funding {
         fund(&client, &args, &keys)?;
     }
@@ -350,11 +366,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut ingest = if args.ingest.is_empty() {
                     None
                 } else {
-                    let addrs: Vec<&str> = if args.ingest_all {
+                    let mut addrs: Vec<&str> = if args.ingest_all {
                         args.ingest.iter().map(String::as_str).collect()
                     } else {
                         vec![args.ingest[worker % args.ingest.len()].as_str()]
                     };
+                    // The L leg: every validator's frame feed after the
+                    // ingest(s); the same bytes go to each.
+                    addrs.extend(args.l_feed.iter().map(String::as_str));
                     // 0 keeps the old blocking read; anything else gives a
                     // worker a way out of a node that has stopped answering.
                     let read_timeout = match args.ingest_timeout {
@@ -466,6 +485,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "replay       : {ran_out} of {workers} workers ran out of pre-generated frames{}",
             if ran_out > 0 { " -- the set was smaller than the leg" } else { "" }
+        );
+    }
+    let out = INGEST_OUT_BYTES.load(Ordering::Relaxed);
+    if out > 0 {
+        println!(
+            "ingest out   : {:.2} GB of frames written over every stream ({} L feed(s))",
+            out as f64 / 1e9,
+            args.l_feed.len()
         );
     }
     Ok(())
@@ -796,6 +823,9 @@ const FRAME_COUNT_MASK: u32 = !(FRAME_CLAIMS | FRAME_ATTESTED);
 /// count: send to answer read, in nanoseconds. Eight slots for seven nodes.
 static REPLY_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static REPLY_N: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Ingest frame bytes written, summed over every stream (ingests and L
+/// feeds): the flood's outbound network cost.
+static INGEST_OUT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl Ingest {
     fn connect(addrs: &[&str], read_timeout: Duration) -> std::io::Result<Self> {
@@ -859,6 +889,7 @@ impl Ingest {
         for stream in &mut self.streams {
             stream.write_all(frame)?;
         }
+        INGEST_OUT_BYTES.fetch_add((frame.len() * self.streams.len()) as u64, Ordering::Relaxed);
         self.inflight.push_back((sender, count, Instant::now()));
         Ok(())
     }
@@ -1262,6 +1293,7 @@ fn default_args() -> Args {
         skip_funding: false,
         ingest: Vec::new(),
         ingest_all: false,
+        l_feed: Vec::new(),
         ingest_timeout: 10,
         recipients: 1,
         claim_sender: n42_env::flag("N42_FLOOD_CLAIM_SENDER", false),
@@ -1294,6 +1326,7 @@ fn parse() -> Result<Args, Box<dyn std::error::Error>> {
             "--window" => args.window = next()?.parse::<usize>()?.clamp(1, 4096),
             "--ingest" => args.ingest = next()?.split(',').map(str::to_owned).collect(),
             "--ingest-all" => args.ingest_all = true,
+            "--l-feed" => args.l_feed = next()?.split(',').map(str::to_owned).filter(|a| !a.is_empty()).collect(),
             "--ingest-timeout" => args.ingest_timeout = next()?.parse()?,
             "--claim-sender" => args.claim_sender = true,
             "--recipients" => args.recipients = next()?.parse()?,
@@ -1357,6 +1390,8 @@ tx_flood — fund a derived sender set and flood the fleet with transfers
   --legacy-recipients     ingest path: recipients by the worker-local sender index (the
                           pre-round-43 shape, ~13,000 accounts a full block), for comparison
   --alg <secp256k1|ed25519>  signature scheme of the senders (default secp256k1; ed25519 sends 0x50 transactions)
+  --l-feed <addr,...>     the L leg: also send every ingest frame to each validator's frame
+                          feed (N42_L_FEED), answers from all awaited (N+1 sends a frame)
   --ingest-timeout <s>    seconds to wait for a node's answer to a frame before giving
                           up on the connection and opening it again (default 10, 0 never)
   --claim-sender          ingest frames carry the sender that signed each transaction, for a

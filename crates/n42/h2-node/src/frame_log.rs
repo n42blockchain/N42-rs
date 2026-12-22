@@ -376,7 +376,7 @@ pub struct GateCheck {
 
 impl GateCheck {
     /// Every frame is durable (and the segments are pinned).
-    pub fn ready(&self) -> bool {
+    pub const fn ready(&self) -> bool {
         !self.failed && self.pending.is_empty() && self.missing.is_empty()
     }
 }
@@ -416,7 +416,11 @@ fn sync_dir(dir: &Path) -> Result<(), FrameLogError> {
 
 /// Scans one segment: its good records' (id, loc), and the offset of the
 /// first bad or short record (`None`: the whole file is good).
-fn scan_segment(path: &Path, seg: u32) -> Result<(Vec<(B256, Loc)>, u64, Option<u64>), FrameLogError> {
+/// [`scan_segment`]'s answer: good records, the end of the last good one,
+/// and where the first bad or short record starts.
+type Scan = (Vec<(B256, Loc)>, u64, Option<u64>);
+
+fn scan_segment(path: &Path, seg: u32) -> Result<Scan, FrameLogError> {
     let file = File::open(path).map_err(io(path))?;
     let size = file.metadata().map_err(io(path))?.len();
     let mut reader = BufReader::with_capacity(4 << 20, file);

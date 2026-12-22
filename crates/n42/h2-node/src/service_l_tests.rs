@@ -55,7 +55,7 @@ async fn l_rig(name: &str, peers: Vec<String>) -> (Rig, FrameLog, std::path::Pat
     let svc = rig.svc;
     rig.svc = svc
         .with_vote_rules(n42_h2_consensus::VoteRules::TODAY.with_durable_commit_gate(true))
-        .with_block_journal(crate::block_journal::BlockJournal::open(&dir.join("block-journal")).expect("journal"))
+        .with_block_journal(crate::block_journal::BlockJournal::open(dir.join("block-journal")).expect("journal"))
         .with_l_mode(crate::l_mode::LMode::new(log.clone(), peers, None));
     (rig, log, dir)
 }

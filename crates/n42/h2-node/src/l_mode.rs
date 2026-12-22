@@ -171,7 +171,7 @@ impl LMode {
             }
             let due = self.fetch_retry_at.get(&block).is_none_or(|at| Instant::now() >= *at);
             if !self.fetch_inflight.contains(&block) && due {
-                self.spawn_fetch(block, check.missing.clone());
+                self.spawn_fetch(block, check.missing);
             }
             return LGate::Wait("named frames are missing; fetching them");
         }

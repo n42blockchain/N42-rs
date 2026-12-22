@@ -943,6 +943,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(on)
         };
         let vote_rules = vote_rules.with_durable_commit_gate(perf_am35 == Some(true) && !observer);
+        // The L leg (perf knob `N42_PERF_L=1`, default off): frames durable
+        // on admission at every voter, behind the AM35 gate. Refused on
+        // profile 1, with `N42_PERF_AM35=0`, and without a datadir.
+        let perf_l = n42_h2_node::frame_log::perf_l_from_env()?;
+        n42_h2_node::frame_log::refuse_perf_l(perf_l, vote_rules.profile1, perf_am35, observer, datadir.as_deref())?;
+        let perf_l = perf_l && !observer;
         // v1.4 V14-1 (Profile 1 only): every member serves signed view
         // reports to the fleet's members; one that starts with no journal and
         // no operator floor collects them and takes the floor VAT(N0). An
@@ -1184,6 +1190,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     attributes
                 })
             });
+        }
+
+        // L mode: the frame log under <datadir>/frame-log, the feed every
+        // frame is pushed to (`N42_L_FEED`, loopback), the peers a missing
+        // frame is fetched from (`N42_L_FETCH`). Attached before the journal
+        // is restored, which repins the log's recovered segments.
+        if perf_l {
+            let dir = std::path::Path::new(datadir.as_deref().ok_or("N42_PERF_L needs --datadir")?)
+                .join(n42_h2_node::frame_log::FRAME_LOG_DIR);
+            let cfg = n42_h2_node::frame_log::FrameLogConfig::from_env()?;
+            let (log, recovery) = n42_h2_node::frame_log::FrameLog::open(&dir, cfg)?;
+            let feed = std::env::var(n42_h2_node::frame_feed::FEED_ENV)
+                .map_err(|_| "N42_PERF_L=1 needs N42_L_FEED=<addr> (this validator's frame feed)")?;
+            let feed: std::net::SocketAddr = feed.parse().map_err(|err| format!("N42_L_FEED={feed}: {err}"))?;
+            let allow_remote = std::env::var(n42_h2_node::frame_feed::ALLOW_REMOTE_ENV).as_deref() == Ok("1");
+            if let Some(refusal) = n42_h2_node::frame_feed::bind_refusal(&feed, allow_remote) {
+                return Err(refusal.into());
+            }
+            let peers: Vec<String> = std::env::var(n42_h2_node::frame_feed::FETCH_ENV)
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != feed.to_string())
+                .map(str::to_owned)
+                .collect();
+            let gateways = n42_tx_types::FrameGateways::from_env()?
+                .map(|gw| std::sync::Arc::new((gw, identity.chain_id)));
+            let listener = std::net::TcpListener::bind(feed)?;
+            let bound = n42_h2_node::frame_feed::spawn_server(listener, log.clone(), gateways.clone())?;
+            println!(
+                "L mode       : frame log {} ({} frame(s) in {} segment(s) recovered, {} byte(s) cut; segment {} MB, keep {}), feed {bound}, fetch from [{}], gateways {}",
+                dir.display(),
+                recovery.frames,
+                recovery.segments,
+                recovery.cut_bytes,
+                cfg.segment_bytes >> 20,
+                cfg.keep_segments,
+                peers.join(","),
+                if gateways.is_some() { "checked" } else { "none (every well-formed frame admitted)" }
+            );
+            if peers.is_empty() {
+                println!("L mode       : no N42_L_FETCH peer: a frame this node misses holds its commit vote for good");
+            }
+            service = service.with_l_mode(n42_h2_node::l_mode::LMode::new(log, peers, gateways));
         }
 
         // AM35: on profile 1 a commit vote waits for its block's synced copy

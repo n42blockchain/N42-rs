@@ -9037,7 +9037,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// L mode: drops the frame log's segments no unfinal block needs, below
     /// the height that is both committed (final) and persisted by the
     /// execution layer.
-    fn prune_frame_log(&mut self, committed: B256) {
+    fn prune_frame_log(&self, committed: B256) {
         let Some(l) = self.l_mode.as_ref() else { return };
         let n42_h2_execution::PersistedHeight::Known(persisted) = self.driver.persisted_height() else { return };
         let Some(committed_number) = self.block_headers.get(&committed).map(|h| h.number) else { return };

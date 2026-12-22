@@ -1574,6 +1574,10 @@ mod tests {
             "N42_SF_TX_PIPELINE",
             // AM35 off profile 1 (perf/am35-knob); profile 1 has AM35 anyway.
             "N42_PERF_AM35",
+            // The L leg (perf/l-leg): frame log, feed and compact-record journal.
+            "N42_PERF_L",
+            "N42_L_FEED",
+            "N42_L_FETCH",
         ];
         let v1 = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/gov5/V1/genesis_8s.json");
         let allowed: Vec<(&str, &str)> = ALLOWED_ENV.to_vec();

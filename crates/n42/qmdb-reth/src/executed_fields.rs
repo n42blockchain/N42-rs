@@ -130,9 +130,11 @@ fn trace_on() -> bool {
     *ON.get_or_init(|| std::env::var("N42_FIELDS_TRACE").is_ok_and(|v| v == "1"))
 }
 
+/// One traced read: the block, the caller's file and line, and the value's digest.
+type TracedRead = (B256, &'static str, u32, B256);
+
 /// Reads already logged, so a polling reader logs a value once per caller.
-static TRACED_READS: Mutex<Option<(std::collections::HashSet<(B256, &'static str, u32, B256)>, VecDeque<(B256, &'static str, u32, B256)>)>> =
-    Mutex::new(None);
+static TRACED_READS: Mutex<Option<(std::collections::HashSet<TracedRead>, VecDeque<TracedRead>)>> = Mutex::new(None);
 
 fn trace_write(block_hash: B256, half: &'static str, value: &str, before: &str, caller: &'static std::panic::Location<'static>) {
     tracing::info!(

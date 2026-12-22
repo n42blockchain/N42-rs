@@ -34,10 +34,7 @@ use n42_twig_core::qmdb_compat::{
     PortableFormat, QmdbCompatTree, QmdbPortableTree, verify_portable_stream,
 };
 use reth_chainspec::EthChainSpec;
-use reth_cli_commands::{
-    common::{AccessRights, Environment, EnvironmentArgs},
-    init_state::without_evm::setup_without_evm,
-};
+use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use alloy_primitives::{keccak256, map::B256Set, U256};
 use reth_db_api::{
     cursor::DbCursorRW,
@@ -138,9 +135,10 @@ struct InitArgs {
     /// descendant: one embedded in a later header of this file, or `--commit-qc`.
     #[arg(long, value_name = "HEADERS_RLP")]
     anchor: Option<PathBuf>,
-    /// Headers below the head, up to max(N-255, 1)..N-1 (hex lines or raw
+    /// Headers below the head, max(N-255, 1)..N-1 at least (hex lines or raw
     /// RLP): written as the real headers of those numbers, so BLOCKHASH reads
-    /// the right hashes; a bundle supplies them from `commit-qc.bin`.
+    /// the right hashes; init refuses fewer. A bundle supplies them from
+    /// `commit-qc.bin`.
     #[arg(long, value_name = "HEADERS_RLP", conflicts_with = "bundle")]
     ancestors: Option<PathBuf>,
     /// A `CommitQC` (gov5's wire encoding, raw or hex) naming N+1 or a later
@@ -333,13 +331,7 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         if number > 0 {
             // The head is stored as read, registry root included; the dummy
             // headers below it are Ethereum's and carry none.
-            if ancestors.is_empty() {
-                setup_without_evm(&provider_rw, SealedHeader::new(header, hash), |n| {
-                    n42_header::N42Header::from(Header { number: n, ..Default::default() })
-                })?;
-            } else {
-                setup_with_ancestors(&provider_rw, SealedHeader::new(header, hash), &ancestors)?;
-            }
+            setup_with_ancestors(&provider_rw, SealedHeader::new(header, hash), &ancestors)?;
             provider_factory.static_file_provider().commit()?;
             // CP1: a bundle's pivot is committed and its execution certified
             // by the anchor CommitQC on a successor; it is this datadir's
@@ -696,7 +688,9 @@ fn read_raw_header(path: &std::path::Path) -> eyre::Result<n42_header::N42Header
 
 /// Checks that `ancestors` (ascending) are the headers right below `header`:
 /// contiguous, ending at its parent, linked, and extending the genesis when
-/// they reach block 1. Empty is allowed (dummy headers, zero hashes).
+/// they reach block 1. They reach down to max(P-255, 1) at least: `BLOCKHASH`
+/// reads every one of them in the blocks after the head, and one that is not
+/// there stops the node at the first block that asks for it.
 fn check_ancestors(header: &n42_header::N42Header, ancestors: &[n42_header::N42Header], genesis_hash: B256) -> eyre::Result<()> {
     let mut child = (header.number, header.parent_hash);
     for ancestor in ancestors.iter().rev() {
@@ -707,6 +701,15 @@ fn check_ancestors(header: &n42_header::N42Header, ancestors: &[n42_header::N42H
     }
     if !ancestors.is_empty() && child.0 == 1 && child.1 != genesis_hash {
         bail!("ancestor header 1 does not extend the genesis {genesis_hash}");
+    }
+    let needed = header.number.saturating_sub(BLOCKHASH_WINDOW - 1).max(1);
+    if header.number > needed && ancestors.first().is_none_or(|h| h.number > needed) {
+        bail!(
+            "a snapshot at block {} needs every header from block {needed} to its parent ({} headers), {} given (--ancestors, or a bundle's commit-qc.bin)",
+            header.number,
+            header.number - needed,
+            ancestors.len()
+        );
     }
     Ok(())
 }

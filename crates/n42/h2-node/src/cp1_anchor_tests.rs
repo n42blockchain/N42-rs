@@ -663,3 +663,65 @@ async fn a_bundle_start_with_a_transient_head_error_still_seeds() {
         },
     );
 }
+
+/// The CP1 anchor lock across a restart before the first commit (n42-26's
+/// finding, checked on rs). The start is h2_validator's, step for step:
+/// store load, floor, engine, entry restore, `journal_present`, seed. The
+/// first start seeds the lock from the anchor; the process dies before any
+/// vote or commit; the restart reopens the same store. Both launcher forms:
+/// no floor and an operator vote floor above the anchor.
+#[test]
+fn hdr_rules_an_anchor_lock_survives_a_restart_before_the_first_commit() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor(&probe, &keys, &set);
+    drop(probe);
+    let mut after_restart = Vec::new();
+    for floor in [None, Some(V + 8)] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let start = |dir: &std::path::Path| {
+            let store = crate::persistence::ConsensusStore::open(dir).expect("store");
+            let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
+            let loaded = store.load().expect("load");
+            let mut journal_present = loaded.is_some();
+            let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
+            let (tx, rx) = mpsc::channel(1024);
+            let mut e = match loaded {
+                None => ConsensusEngine::with_epoch_manager_and_vote_log(
+                    0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log,
+                ),
+                Some(r) => ConsensusEngine::with_recovered_state_and_vote_log(
+                    0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx,
+                    r.view, r.locked_qc, r.last_committed_qc, r.consecutive_timeouts, r.last_voted_view,
+                    r.last_commit_voted_view, vote_log,
+                ),
+            };
+            match (floor_start, floor) {
+                (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
+                (crate::FloorStart::Abstain, _) => e.abstain_without_floor(),
+                (crate::FloorStart::None, None) => {}
+            }
+            e.enable_h2_v4_signing(ID);
+            e.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("entries"));
+            journal_present = journal_present || e.journalled_entry().is_some() || e.highest_signed_view() > 0;
+            let outcome = seed_from_anchor(&mut e, Some(&payload), journal_present, Some(head));
+            (e, rx, outcome, journal_present)
+        };
+        let (first, _rx, outcome, _) = start(dir.path());
+        assert_eq!(outcome, AnchorSeed::Seeded { qc_view: V, view: V + 1 }, "floor {floor:?}");
+        assert_eq!(first.locked_qc().view, V);
+        drop(first); // killed before any vote or commit
+
+        let (again, _rx, outcome, journal_present) = start(dir.path());
+        eprintln!(
+            "floor {floor:?}: restart outcome {outcome:?}, journal_present {journal_present}, view {}, lock view {}, journalled entry {:?}",
+            again.current_view(),
+            again.locked_qc().view,
+            again.journalled_entry().map(|c| c.kind_name()),
+        );
+        after_restart.push((floor, again.locked_qc().view, outcome));
+    }
+    for (floor, lock, outcome) in &after_restart {
+        assert_eq!(*lock, V, "floor {floor:?}: the restart is locked on the anchor ({outcome:?}); all: {after_restart:?}");
+    }
+}

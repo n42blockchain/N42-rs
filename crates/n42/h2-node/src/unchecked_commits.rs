@@ -43,7 +43,7 @@ pub struct UncheckedCommits {
 pub fn store(path: &Path, record: &UncheckedCommits) -> std::io::Result<()> {
     if record.unchecked.is_empty() {
         return match std::fs::remove_file(path) {
-            Ok(()) => crate::safety_halt::sync_dir(path.parent().unwrap_or(Path::new("."))),
+            Ok(()) => crate::safety_halt::sync_dir(path.parent().unwrap_or_else(|| Path::new("."))),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
         };

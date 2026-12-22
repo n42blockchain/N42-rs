@@ -155,17 +155,17 @@ pub fn anchor_start_refusal(
         return Some(format!("the anchor file is present but could not be read ({err})"));
     }
     match seed {
-        Some(AnchorSeed::Seeded { .. }) => None,
         Some(AnchorSeed::Refused(reason)) => Some(format!("the anchor was refused ({reason})")),
         Some(AnchorSeed::LockedNotEntered { reason, .. }) if reason.starts_with(ENTRY_WRITE_FAILED) => {
             Some(format!("the anchor's view entry was not journalled ({reason})"))
         }
-        Some(AnchorSeed::LockedNotEntered { .. }) => None,
         None | Some(AnchorSeed::NoAnchor | AnchorSeed::JournalPresent) if require_anchor => Some(
             "--cp1.require-anchor: no consensus journal and no anchor file (was `n42-init-snapshot init` completed?)"
                 .to_owned(),
         ),
-        None | Some(AnchorSeed::NoAnchor | AnchorSeed::JournalPresent) => None,
+        // Seeded; locked in place (the view already past the anchor); no
+        // anchor and none required.
+        _ => None,
     }
 }
 

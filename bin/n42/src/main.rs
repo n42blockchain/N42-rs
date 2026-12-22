@@ -553,9 +553,20 @@ fn main() {
                             let (receipts_root, logs_bloom) = n42_engine_types::hotstuff_consensus::gov5_receipt_root_bloom(&receipts);
                             let gas_used = receipts.last().map_or(0, |receipt| receipt.cumulative_gas_used);
                             qmdb.remember_checkpoint_parent((head.number, head.hash()), parent.hash(), state_root)?;
-                            n42_engine_types::executed_fields::remember(parent.hash(),
-                                n42_engine_types::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used, requests_hash: n42_engine_types::executed_fields::NO_REQUESTS_HASH });
-                            info!(target: "reth::cli", block = parent.number, hash = %parent.hash(), "restored deferred execution parent result");
+                            // AM25: the parent's requests hash is carried by the head's child,
+                            // which does not exist yet: the parent is executed once more for it.
+                            // Not known is not "no requests": a failed re-execution stops the start.
+                            let deferred = parent.number > 0 && n42_engine_types::hotstuff_consensus::requests_hash_deferred(genesis);
+                            let reexecuted = deferred.then(|| head_reexecution(&node.provider, node.evm_config(), parent.hash()));
+                            let (requests_hash, _) = n42::recovery_fields::head_requests_and_gas(
+                                reexecuted.map(|r| r.map_err(|err| err.to_string())),
+                                gas_used,
+                            ).map_err(|err| eyre::eyre!("deferred recovery parent {} ({}): {err}", parent.number, parent.hash()))?;
+                            {
+                                n42_engine_types::executed_fields::remember(parent.hash(),
+                                    n42_engine_types::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used, requests_hash });
+                                info!(target: "reth::cli", block = parent.number, hash = %parent.hash(), "restored deferred execution parent result");
+                            }
                         }
                         // Without deferred execution the head's header carries
                         // its own root: the restart's check when forest.roots
@@ -685,28 +696,25 @@ fn main() {
                                     // AM25: on a profile-1 chain the head's requests hash is a
                                     // deferred field its child carries. No table keeps requests,
                                     // so the head is executed once more on its parent's state.
-                                    let (requests_hash, gas_used) = if head.number > 0
-                                        && n42_engine_types::hotstuff_consensus::requests_hash_deferred(genesis)
+                                    let deferred = head.number > 0
+                                        && n42_engine_types::hotstuff_consensus::requests_hash_deferred(genesis);
+                                    let reexecuted = deferred.then(|| head_reexecution(&node.provider, node.evm_config(), head.hash()));
+                                    // AM25: a requests hash not known is not "no requests":
+                                    // filing the empty hash would refuse the child carrying the
+                                    // head's real one. A failed re-execution stops the start.
+                                    let (requests_hash, gas_used) = n42::recovery_fields::head_requests_and_gas(
+                                        reexecuted.map(|r| r.map_err(|err| err.to_string())),
+                                        receipts_gas_used,
+                                    ).map_err(|err| eyre::eyre!("recovery head {} ({}): {err}", head.number, head.hash()))?;
                                     {
-                                        match head_reexecution(&node.provider, node.evm_config(), head.hash()) {
-                                            Ok((hash, gas_used)) => {
-                                                if gas_used != receipts_gas_used {
-                                                    info!(target: "reth::cli", block = head.number, gas_used, receipts_gas_used, "recovery head: the block's gas used is not its receipts' cumulative gas; filing the block's");
-                                                }
-                                                (hash, gas_used)
-                                            }
-                                            Err(err) => {
-                                                error!(target: "reth::cli", %err, block = head.number, "could not re-execute the recovery head for its requests hash; filing the hash of no requests");
-                                                (n42_engine_types::executed_fields::NO_REQUESTS_HASH, receipts_gas_used)
-                                            }
+                                        if deferred && gas_used != receipts_gas_used {
+                                            info!(target: "reth::cli", block = head.number, gas_used, receipts_gas_used, "recovery head: the block's gas used is not its receipts' cumulative gas; filing the block's");
                                         }
-                                    } else {
-                                        (n42_engine_types::executed_fields::NO_REQUESTS_HASH, receipts_gas_used)
-                                    };
-                                    n42_engine_types::executed_fields::remember(
-                                        head.hash(),
-                                        n42_engine_types::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used, requests_hash },
-                                    );
+                                        n42_engine_types::executed_fields::remember(
+                                            head.hash(),
+                                            n42_engine_types::executed_fields::ExecutedFields { state_root, receipts_root, logs_bloom, gas_used, requests_hash },
+                                        );
+                                    }
                                 }
                             } else {
                                 n42_engine_types::executed_fields::seed_from_header(head.hash(), head.header());

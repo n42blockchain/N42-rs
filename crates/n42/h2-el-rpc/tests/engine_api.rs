@@ -632,3 +632,33 @@ async fn the_held_settlement_tags_are_read_by_tag() {
     let client = EngineApiClient::new(SharedRecorder(fresh));
     assert_eq!(client.held_settlement_tags().await.unwrap(), n42_h2_execution::HeldTags::default());
 }
+
+/// A profile-1 header carries its parent's requests hash (AM25); the
+/// in-process conversion hands it on as a bare hash. JSON cannot carry a
+/// hash: a Prague payload with one still goes to V4 (it went to V3, which
+/// reth refuses for a Prague block), and the V5 road sends an empty list,
+/// both for the execution layer to confirm the carried hash by the block
+/// hash (`reconstruct_gov5_h2_block_carrying_requests`).
+#[test]
+fn a_requests_hash_without_its_list_stays_on_the_prague_methods() {
+    let cancun = CancunPayloadFields { parent_beacon_block_root: B256::repeat_byte(0xBB), versioned_hashes: Vec::new() };
+    let carried = PraguePayloadFields { requests: RequestsOrHash::Hash(B256::repeat_byte(0x74)) };
+    let data = ExecutionData::new(ExecutionPayload::V3(payload_v3()), ExecutionPayloadSidecar::v4(cancun.clone(), carried.clone()));
+    let (method, params) = new_payload_call(&data).unwrap();
+    assert_eq!(method, "engine_newPayloadV4");
+    assert_eq!(params.len(), 4);
+    assert_eq!(params[3], json!([]));
+
+    let data = ExecutionData::new(
+        ExecutionPayload::V4(ExecutionPayloadV4 {
+            payload_inner: payload_v3(),
+            block_access_list: Bytes::new(),
+            slot_number: 7,
+            mobile_registry_root: None,
+        }),
+        ExecutionPayloadSidecar::v4(cancun, carried),
+    );
+    let (method, params) = new_payload_call(&data).unwrap();
+    assert_eq!(method, "engine_newPayloadV5");
+    assert_eq!(params[3], json!([]));
+}

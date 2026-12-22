@@ -17,9 +17,15 @@
 //! one test, marked by an environment variable), so the kill is a real
 //! process death with no destructors and no buffered state flushed.
 //!
-//! Control: the child is killed before `floor_start` runs. The restart
-//! without a floor then gives `FloorStart::None` (the journal's watermarks
-//! only), and the same engine votes in view 7.
+//! Control: the child is killed before the start wrote anything (before
+//! the vote floor request). The restart without a floor then gives
+//! `FloorStart::None` (the journal's watermarks only), and the same engine
+//! votes in view 7.
+//!
+//! Amendment O: a child killed after `begin_vote_floor_request(Some(100))`
+//! (the request is written before the vote log is opened) and before
+//! `floor_start` leaves `vote-floor-request`; a restart with no floor or a
+//! lower one is refused, the same floor is accepted and removes the request.
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -31,7 +37,7 @@ use alloy_primitives::{Address, B256};
 use n42_h2_consensus::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EpochManager, ValidatorInfo, ValidatorSet, VoteFloor, VoteLogWriter as _,
 };
-use n42_h2_node::{ConsensusCheckpoint, ConsensusStore, FloorStart, VoteFloorRecord};
+use n42_h2_node::{ConsensusCheckpoint, ConsensusStore, FloorStart, StoreError, VoteFloorRecord};
 use n42_h2_primitives::bls::BlsSecretKey;
 use n42_h2_primitives::consensus::{ConsensusMessage, H2V4ChainIdentity, Proposal, QuorumCertificate};
 use tokio::sync::mpsc;
@@ -162,11 +168,16 @@ fn write_journal(dir: &Path) {
 ///   through the engine and `set_vote_floor` as `h2_validator` does it;
 /// * `before`: the same start, killed before `floor_start`;
 /// * `refloor-before` / `refloor-after`: a journal that already holds a
-///   floor; the store and the vote log are opened, killed before / after
+///   floor; the request for 100 is written and the store and the vote log are
+///   opened (as `h2_validator` does), killed before / after
 ///   `floor_start(Some(100))` (store level);
+/// * `request`: the journal without a floor; the request for 100 is written,
+///   the vote log opened and the journal loaded, killed before `floor_start`;
 /// * `bundle`: an empty datadir; the store and the vote log are opened (the
 ///   log file is created, as `h2_validator` does), killed before
-///   `floor_start`.
+///   `floor_start`;
+/// * `bundle-request`: the same with `--consensus.vote-floor 100`: the
+///   request is written before the vote log is created.
 ///
 /// Writes the READY marker and sleeps until killed; never signs. Exits on its
 /// own after [`CHILD_DEADLINE`], so a failed parent leaves no orphan.
@@ -190,7 +201,9 @@ fn child_life(dir: &Path, mode: &str) {
                 std::mem::forget(e);
             }
         }
-        "refloor-before" | "refloor-after" => {
+        "refloor-before" | "refloor-after" | "request" => {
+            store.begin_vote_floor_request(Some(FLOOR)).expect("the request");
+            assert_eq!(store.vote_floor_request().expect("request"), Some(FLOOR), "on disk before the vote log is opened");
             let log = store.vote_log().expect("the vote log");
             let loaded = store.load().expect("load").expect("the existing journal");
             assert_eq!(loaded.last_voted_view, VOTED);
@@ -199,7 +212,11 @@ fn child_life(dir: &Path, mode: &str) {
             }
             std::mem::forget(log);
         }
-        "bundle" => {
+        "bundle" | "bundle-request" => {
+            if mode == "bundle-request" {
+                store.begin_vote_floor_request(Some(FLOOR)).expect("the request");
+                assert!(!dir.join("vote-log.bin").exists(), "the request comes before the vote log");
+            }
             let log = store.vote_log().expect("the vote log");
             assert_eq!(store.load().expect("load"), None, "an empty datadir");
             std::mem::forget(log);
@@ -346,21 +363,88 @@ fn store_restart_with_none(dir: &Path) -> (FloorStart, VoteFloorRecord) {
     (start, record)
 }
 
+/// A store-level start as `h2_validator` runs it: the request step, the
+/// vote log, `load`, `floor_start`. `Err` is the request step's refusal,
+/// before anything else is opened.
+fn store_start(dir: &Path, operator: Option<u64>) -> Result<(FloorStart, VoteFloorRecord), StoreError> {
+    let store = ConsensusStore::open(dir).expect("reopen the store");
+    store.begin_vote_floor_request(operator)?;
+    let _log = store.vote_log().expect("the vote log");
+    let loaded = store.load().expect("load");
+    let start = store.floor_start(loaded.as_ref(), operator).expect("floor start");
+    let record = store.vote_floor().expect("the floor file");
+    println!("floor-crash store start {operator:?}: journal {}, start {start:?}, file {record:?}", loaded.is_some());
+    Ok((start, record))
+}
+
+/// The restart is refused by the request for [`FLOOR`]; nothing is written.
+fn assert_refused(dir: &Path, operator: Option<u64>, journal: Option<u64>) {
+    let before = std::fs::read(dir.join("vote-floor.bin")).ok();
+    let err = store_start(dir, operator).expect_err("refused by the request");
+    println!("floor-crash refusal {operator:?}: {err}");
+    assert!(
+        matches!(err, StoreError::VoteFloorRequestRefused { requested: FLOOR, given, journal: j, .. } if given == operator && j == journal),
+        "{err}"
+    );
+    assert!(err.to_string().contains(&format!("--consensus.vote-floor {FLOOR}")), "{err}");
+    assert_eq!(std::fs::read(dir.join("vote-floor.bin")).ok(), before, "{operator:?}: the journal's floor is unchanged");
+    assert_eq!(read_request(dir), Some(FLOOR), "{operator:?}: the request stays");
+}
+
+fn read_request(dir: &Path) -> Option<u64> {
+    ConsensusStore::open(dir).expect("open").vote_floor_request().expect("the request file")
+}
+
 /// (R) A journal (votes to 6) with an older floor 40 from an earlier floored
-/// start. A kill before `floor_start(Some(100))` loses the new floor: the
-/// restart without the flag keeps 40 (no refusal). A kill after it keeps 100.
+/// start. A kill after the request for 100 and before
+/// `floor_start(Some(100))` no longer loses the new floor: the restart
+/// without the flag, or with the old floor 40, is refused; the same floor is
+/// accepted and drops the request. A kill after it keeps 100.
 #[test]
-fn refloor_a_kill_before_the_floor_start_keeps_the_old_floor_and_after_it_the_new() {
+fn refloor_a_kill_before_the_floor_start_is_refused_without_the_floor_and_after_it_keeps_the_new() {
     const OLD: u64 = 40;
     let dir = TempDir::new("refloor");
     write_journal(&dir.0);
     write_old_floor(&dir.0, OLD);
 
     run_and_kill_child(&dir.0, "refloor-before");
-    assert_eq!(store_restart_with_none(&dir.0), (FloorStart::Floor(OLD), VoteFloorRecord::Set(OLD)), "the old floor; 100 is lost");
+    assert_eq!(ConsensusStore::open(&dir.0).expect("open").vote_floor().expect("floor"), VoteFloorRecord::Set(OLD));
+    assert_refused(&dir.0, None, Some(OLD));
+    assert_refused(&dir.0, Some(OLD), Some(OLD));
+    assert_refused(&dir.0, Some(FLOOR - 1), Some(OLD));
+    assert_eq!(store_start(&dir.0, Some(FLOOR)).expect("the same floor"), (FloorStart::Floor(FLOOR), VoteFloorRecord::Set(FLOOR)));
+    assert_eq!(read_request(&dir.0), None, "the request is gone once journalled");
 
+    let dir = TempDir::new("refloor-after");
+    write_journal(&dir.0);
+    write_old_floor(&dir.0, OLD);
     run_and_kill_child(&dir.0, "refloor-after");
+    assert_eq!(read_request(&dir.0), None, "floor_start removed it before the kill");
     assert_eq!(store_restart_with_none(&dir.0), (FloorStart::Floor(FLOOR), VoteFloorRecord::Set(FLOOR)), "the new floor survives");
+}
+
+/// (O) The journal without a floor (votes to 6), a start with
+/// `--consensus.vote-floor 100` killed after the request and before
+/// `floor_start`: no floor or a lower one is refused, the same floor is
+/// accepted, removes the request and holds in the engine; a later plain
+/// restart keeps it.
+#[test]
+fn request_a_kill_before_the_floor_start_refuses_a_lower_or_no_floor() {
+    let dir = TempDir::new("request");
+    write_journal(&dir.0);
+    run_and_kill_child(&dir.0, "request");
+    assert_eq!(ConsensusStore::open(&dir.0).expect("open").vote_floor().expect("floor"), VoteFloorRecord::Absent);
+    assert_refused(&dir.0, None, None);
+    assert_refused(&dir.0, Some(VOTED), None);
+    assert_refused(&dir.0, Some(FLOOR - 1), None);
+    assert_eq!(store_start(&dir.0, Some(FLOOR)).expect("the same floor"), (FloorStart::Floor(FLOOR), VoteFloorRecord::Set(FLOOR)));
+    assert_eq!(read_request(&dir.0), None, "the request is gone once journalled");
+    assert!(!dir.0.join("vote-floor-request").exists());
+
+    let (start, record, floor, votes) = restart_with_none(&dir.0);
+    assert_eq!((start, record), (FloorStart::Floor(FLOOR), VoteFloorRecord::Set(FLOOR)));
+    assert_eq!(floor, VoteFloor::At(FLOOR));
+    assert_eq!(votes, 0, "no vote in view {RESUME} under the floor");
 }
 
 /// (B) A first start on an empty datadir (from a bundle): the vote log is
@@ -376,4 +460,25 @@ fn bundle_first_start_killed_before_the_floor_start_abstains() {
     assert_eq!(size, 0, "an empty vote log");
     assert!(!dir.0.join("vote-floor.bin").exists(), "no floor file before the floor start");
     assert_eq!(store_restart_with_none(&dir.0), (FloorStart::Abstain, VoteFloorRecord::NoFloor));
+}
+
+/// (B+O) A first start on an empty datadir with `--consensus.vote-floor 100`:
+/// the request is written before the vote log is created, then the kill
+/// comes before `floor_start`. The restart without a floor no longer
+/// abstains (nor takes a floor from view reports): it is refused, as is a
+/// lower floor; the same floor is accepted and drops the request.
+#[test]
+fn bundle_first_start_with_a_floor_killed_before_the_floor_start_is_refused_without_it() {
+    let dir = TempDir::new("bundle-request");
+    run_and_kill_child(&dir.0, "bundle-request");
+    let size = std::fs::metadata(dir.0.join("vote-log.bin")).expect("vote-log.bin exists after the kill").len();
+    assert_eq!(size, 0, "an empty vote log");
+    assert!(!dir.0.join("vote-floor.bin").exists(), "no floor file before the floor start");
+    assert_refused(&dir.0, None, None);
+    assert!(!dir.0.join("vote-floor.bin").exists(), "the refusal wrote no NoFloor");
+    assert_refused(&dir.0, Some(0), None);
+    assert_refused(&dir.0, Some(FLOOR - 1), None);
+    assert_eq!(store_start(&dir.0, Some(FLOOR)).expect("the same floor"), (FloorStart::Floor(FLOOR), VoteFloorRecord::Set(FLOOR)));
+    assert_eq!(read_request(&dir.0), None, "the request is gone once journalled");
+    assert_eq!(store_start(&dir.0, None).expect("a plain restart"), (FloorStart::Floor(FLOOR), VoteFloorRecord::Set(FLOOR)));
 }

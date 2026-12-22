@@ -8940,6 +8940,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut l_frames = 0usize;
         let mut l_compact = false;
         for (number, hash, parent) in chain.into_iter().rev() {
+            // A compact body that names nothing is the whole block: journalled
+            // at once as the full empty body, on either road below.
+            let empty = self.empty_body_of_compact(hash);
             // L mode: a frame-described block's record is its frame
             // description, journalled once every frame it names is durable
             // in the frame log (fetched first when missing). Never faked: a
@@ -8947,7 +8950,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             let described = self.l_mode.as_ref().and_then(|l| l.own_compact(&hash)).or_else(|| {
                 self.l_mode.as_ref().and_then(|_| self.compact_bodies.get(&hash).cloned())
             });
-            if let Some(compact) = described.filter(|c| n42_h2_consensus::is_compact_frame_body(c)) {
+            if let Some(compact) = described.filter(|c| empty.is_none() && n42_h2_consensus::is_compact_frame_body(c)) {
                 let (profile, profile1) = (self.header_profile, self.profile1_body());
                 let l = self.l_mode.as_mut().expect("checked above");
                 match l.gate(hash, number, &compact, profile, profile1) {
@@ -8981,9 +8984,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             // names its transactions (or frames) rather than carrying them,
             // and what it names may live only in memory or in a store this
             // node does not own -- the journal carries every transaction.
-            let body = match self.queued_body(hash).await {
-                Some(body) if !n42_h2_consensus::is_compact_body(&body) => Some(body),
-                _ => block_from_execution_layer(self.driver.execution_layer(), hash).await,
+            // `empty` alone comes from a compact body: it has none to miss.
+            let body = match empty {
+                Some(body) => Some(body),
+                None => match self.queued_body(hash).await {
+                    Some(body) if !n42_h2_consensus::is_compact_body(&body) => Some(body),
+                    _ => block_from_execution_layer(self.driver.execution_layer(), hash).await,
+                },
             };
             let Some(body) = body else {
                 self.durability_wait(block_hash, "a body to journal is not here");
@@ -9035,6 +9042,22 @@ impl<E: ExecutionLayer> H2Service<E> {
             );
         }
         self.report_durable(block_hash);
+    }
+
+    /// The full body of a block held only in compact form, when it has no
+    /// transactions: the compact body names none and the header's
+    /// transactions root is that of an empty list. The root is what decides;
+    /// a description that leaves a block's transactions out is not complete.
+    /// The result is decoded as any full body is before it is used.
+    fn empty_body_of_compact(&self, block_hash: B256) -> Option<alloy_primitives::Bytes> {
+        let compact = self.compact_bodies.get(&block_hash)?;
+        let decoded =
+            n42_h2_consensus::decode_compact_body_with(compact, self.header_profile, self.profile1_body()).ok()?;
+        if !decoded.is_empty() || decoded.header.transactions_root != alloy_consensus::EMPTY_ROOT_HASH {
+            return None;
+        }
+        let full = alloy_primitives::Bytes::from(n42_h2_consensus::rebuild_gov5_body(&decoded, &[]));
+        matches!(self.decode_body(&full), Ok(block) if block.block_hash == block_hash).then_some(full)
     }
 
     /// L mode: drops the frame log's segments no unfinal block needs, below

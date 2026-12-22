@@ -5,6 +5,7 @@ mod decision;
 mod entry_cert;
 pub mod equivocation;
 pub mod member_equivocation;
+mod own_verdict;
 #[cfg(test)]
 mod member_equivocation_tests;
 mod pacemaker;

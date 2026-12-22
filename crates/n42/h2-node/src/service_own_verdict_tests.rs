@@ -1,0 +1,190 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The own execution layer's verdict on a proposed block, from the import's
+//! channels to the leader's commit vote and its next proposal (profile 1).
+
+use super::net_tests::header_qc;
+use super::*;
+use alloy_rpc_types_engine::PayloadStatusEnum;
+use n42_h2_consensus::VoteRules;
+use n42_h2_primitives::consensus::{ConsensusMessage as Msg, Decide, Vote, h2_v4_vote_signing_message};
+
+fn attributes(context: &ProposalContext) -> PayloadAttributes {
+    PayloadAttributes {
+        timestamp: 1_700_000_000 + context.view,
+        prev_randao: B256::ZERO,
+        suggested_fee_recipient: Address::ZERO,
+        withdrawals: Some(Vec::new()),
+        parent_beacon_block_root: Some(B256::ZERO),
+        target_gas_limit: None,
+        slot_number: None,
+        mobile_registry_root: None,
+    }
+}
+
+fn invalid() -> MockBehaviour {
+    MockBehaviour { new_payload_status: PayloadStatusEnum::Invalid { validation_error: "bad".into() }, ..Default::default() }
+}
+
+fn syncing() -> MockBehaviour {
+    MockBehaviour { new_payload_status: PayloadStatusEnum::Syncing, ..Default::default() }
+}
+
+/// The leader of view 1 among four, its execution layer answering
+/// `behaviour`, after it proposed; and the block. The rules are set on the
+/// engine alone: the mock cannot build a header the rest of profile 1 takes.
+async fn proposed(rules: VoteRules, behaviour: MockBehaviour, retries: usize) -> (Rig, B256) {
+    let (keys, set) = keys(4);
+    let probe = node_in(&keys, &set, 0, None).await;
+    let leader = probe.svc.engine.current_leader_index() as usize;
+    drop(probe);
+    let mut rig = node_in(&keys, &set, leader, None).await;
+    rig.el.set_behaviour(behaviour);
+    rig.svc = rig.svc.with_payload_attributes(|context| Some(attributes(&context)));
+    rig.svc.engine.set_vote_rules(rules);
+    rig.svc.driver.set_own_import_backoff(vec![Duration::from_millis(20); retries]);
+    let mut events = Vec::new();
+    within(rig.svc.propose_if_leader(&mut events)).await.expect("proposed");
+    let block = rig
+        .svc
+        .outbox
+        .iter()
+        .find_map(|m| match m {
+            Msg::Proposal(p) => Some(p.block_hash),
+            _ => None,
+        })
+        .expect("the proposal does not wait for the verdict");
+    assert_eq!(rig.svc.engine.last_voted_view(), 1, "nor does the Round-1 vote");
+    (rig, block)
+}
+
+/// The followers' votes for `block`, and the outputs they cause (the
+/// durable write among them).
+async fn quorum(rig: &mut Rig, block: B256) {
+    let message = h2_v4_vote_signing_message(ID, 1, block);
+    let me = rig.svc.engine.my_index();
+    for voter in (0..4u32).filter(|i| *i != me) {
+        let vote = Vote { view: 1, block_hash: block, voter, signature: rig.keys[voter as usize].sign_h2_v4(&message) };
+        rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Vote(vote))).expect("a vote");
+    }
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+    assert_eq!(rig.svc.engine.locked_qc().block_hash, block, "the PrepareQC formed");
+}
+
+/// The next own import's end, handled as the loop does.
+async fn own_import_ends(rig: &mut Rig) {
+    let mut events = Vec::new();
+    let mut imports = rig.svc.own_imports.take().expect("channel");
+    let mut ends = rig.svc.own_import_ends.take().expect("channel");
+    within(async {
+        tokio::select! {
+            hash = imports.recv() => rig.svc.on_own_import(hash.expect("open"), &mut events).await,
+            end = ends.recv() => rig.svc.on_own_import_end(end.expect("open"), &mut events).await,
+        }
+    })
+    .await
+    .expect("handled");
+    rig.svc.own_imports = Some(imports);
+    rig.svc.own_import_ends = Some(ends);
+}
+
+/// Run A of R18, member 3: the import is refused, then the PrepareQC forms
+/// and the block is durable. No commit vote, no build ahead on the block, and
+/// in its next view the leader proposes nothing, on it or on another parent.
+#[tokio::test]
+async fn an_invalid_own_import_withholds_the_commit_vote_and_the_next_proposal() {
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+    assert!(rig.svc.imported.contains(&block), "counted as imported from the proposal on");
+    own_import_ends(&mut rig).await;
+    assert!(rig.svc.engine.own_block_refused(&block));
+    assert!(!rig.svc.imported.contains(&block), "and no longer once it is refused");
+    quorum(&mut rig, block).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "no commit vote after INVALID");
+
+    let me = rig.svc.engine.my_index();
+    let view = (2..10).find(|v| rig.svc.engine.leader_of_view(*v) == me).expect("a view it leads");
+    // The others commit the block without this node: its view moves on.
+    let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view - 1, block, block);
+    let commit_qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+    let decide = Decide { view: view - 1, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
+    rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide))).expect("the Decide");
+    assert_eq!(rig.svc.engine.current_view(), view);
+    assert_eq!(rig.svc.engine.last_committed_qc().block_hash, block, "an INVALID here does not stop a commit");
+    rig.svc.outbox.clear();
+    let calls = rig.el.calls().len();
+    within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
+    within(rig.svc.prepare_next_build(block, false)).await;
+    assert_eq!(rig.svc.proposed_view, Some(view), "not tried again in the view");
+    assert!(!rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))), "silent");
+    assert_eq!(rig.el.calls().len(), calls, "no build asked for: {:?}", rig.el.calls());
+    assert_eq!(rig.svc.proposal_parent(), block, "the lock is still the parent");
+}
+
+/// SYNCING is no verdict: the vote is held through the retries, and the
+/// VALID that ends them casts it.
+#[tokio::test]
+async fn a_late_valid_own_import_releases_the_commit_vote() {
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, syncing(), 200).await;
+    quorum(&mut rig, block).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    within(rig.svc.drain_own_import_reports(&mut Vec::new())).await.expect("ok");
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "durable, no verdict: held");
+    rig.el.set_behaviour(MockBehaviour::default());
+    own_import_ends(&mut rig).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 1, "VALID: cast");
+}
+
+/// The retries run out without a verdict: still held, and not refused.
+#[tokio::test]
+async fn an_own_import_that_never_gets_a_verdict_neither_votes_nor_refuses() {
+    for behaviour in [syncing(), MockBehaviour { new_payload_error: Some("down".into()), ..Default::default() }] {
+        let (mut rig, block) = proposed(VoteRules::PROFILE1, behaviour, 2).await;
+        own_import_ends(&mut rig).await;
+        quorum(&mut rig, block).await;
+        assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "held");
+        assert!(!rig.svc.engine.own_block_refused(&block), "not taken for an INVALID");
+        // Asked for again, the block is really executed, not taken as
+        // imported because this node proposed it.
+        assert!(!rig.svc.imported.contains(&block));
+    }
+}
+
+/// Good path: VALID and the durable write there, the vote is cast inside the
+/// drain that handles the PrepareQC's outputs; no further step is needed.
+#[tokio::test]
+async fn a_valid_own_import_first_casts_the_vote_in_the_same_drain() {
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, MockBehaviour::default(), 0).await;
+    own_import_ends(&mut rig).await;
+    quorum(&mut rig, block).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 1);
+}
+
+/// While the own import runs, `imported` is not evidence: another leader's
+/// proposal of the block asks for its execution and gets the answer when the
+/// import has one, never before.
+#[tokio::test]
+async fn an_unanswered_own_block_is_not_imported_for_another_leaders_proposal() {
+    for (last, evidence) in [(MockBehaviour::default(), true), (invalid(), false)] {
+        let (mut rig, block) = proposed(VoteRules::PROFILE1, syncing(), 200).await;
+        let mut events = Vec::new();
+        within(rig.svc.handle_output(EngineOutput::ExecuteBlock(block), &mut events)).await.expect("asked");
+        assert!(!rig.svc.engine.has_imported_block(&block), "no evidence before the verdict");
+        rig.el.set_behaviour(last);
+        own_import_ends(&mut rig).await;
+        within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+        assert_eq!(rig.svc.engine.has_imported_block(&block), evidence);
+    }
+}
+
+/// Off profile 1 nothing changes: the vote goes with the PrepareQC and the
+/// refused block still counts as imported.
+#[tokio::test]
+async fn other_chains_keep_the_optimistic_commit_vote() {
+    let (mut rig, block) = proposed(VoteRules::TODAY, invalid(), 0).await;
+    own_import_ends(&mut rig).await;
+    quorum(&mut rig, block).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 1);
+    assert!(rig.svc.imported.contains(&block));
+    assert!(!rig.svc.engine.own_block_refused(&block));
+}

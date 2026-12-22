@@ -479,12 +479,15 @@ impl ConsensusEngine {
         )))?;
 
         // AM35 (profile 1): the leader's own commit vote waits for its
-        // block's durable write too.
-        if !self.block_durable_for_commit(&block_hash) {
+        // block's durable write too. A block its own execution layer refused
+        // gets no vote, so its durable write is not asked for.
+        if !self.own_block_refused(&block_hash) && !self.block_durable_for_commit(&block_hash) {
             tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "durable commit vote: holding the leader's commit vote until its block is durable");
             self.held_leader_commit = Some((view, block_hash));
             return self.emit(EngineOutput::DurabilityWanted(block_hash));
         }
+        // Profile 1: a vote still waiting for the own execution layer's
+        // VALID is held in there, on whichever road it is asked for.
         if !self.cast_leader_commit_vote(view, block_hash)? {
             return Ok(());
         }
@@ -501,6 +504,9 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::cl::voting", view,
                 last_commit_voted = self.round_state.last_commit_voted_view(),
                 "leader already cast a commit vote in this view; suppressing R2 self-vote");
+            return Ok(false);
+        }
+        if !self.own_verdict_permits_commit(view, block_hash) {
             return Ok(false);
         }
         // The committed-head rule (Profile 1), before the record and the

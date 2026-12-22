@@ -164,6 +164,7 @@ fn ch_the_leaders_reservation_proposal_and_commit_vote_are_gated() {
 
     // The leader's own commit vote: held while the write failed.
     e.process_event(ConsensusEvent::BlockDurable(b)).expect("durable");
+    e.process_event(ConsensusEvent::OwnBlockVerdict { block_hash: b, valid: true }).expect("the own verdict");
     e.set_committed_head_write_blocked(true).expect("blocked");
     let others: Vec<u32> = (0..4).filter(|&i| i != me).collect();
     for &i in &others[..2] {

@@ -12,6 +12,7 @@
 //! |---|---|---|
 //! | Round 1 | import- or check-gated on the H2-v4 profile; on the header alone under `twoPhaseVoteGate`; optimistic on the native profile or with `N42_VOTE_BEFORE_IMPORT` | only after the block passed the execution layer's check (static header rules, the deferred-execution proposal check, the parent imported) or its import, and extends its justify QC's block |
 //! | CommitVote | on the PrepareQC; under `twoPhaseVoteGate` after the block's check or import | only after this node's own import (execution) of the block |
+//! | The leader's own CommitVote | with its PrepareQC | only after its own execution layer answered VALID for the block, and never after an INVALID; its Round-1 vote still goes with the proposal |
 //! | Progress votes | sent under the stragglers' grace, accepted into the voters ledger | never sent, ignored when received |
 //! | Vote transport | `N42_VOTE_TRANSPORT=direct` may skip the consensus topic | every vote is published on the consensus topic |
 //! | `N42_VOTE_BEFORE_SLOT` | the vote may go out with the block's execution held | off |
@@ -63,6 +64,13 @@ impl VoteRules {
     /// crash at any instant after the vote leaves the block readable on
     /// restart. The lock the vote carries is made durable by the vote log.
     pub const fn commit_vote_needs_durable_block(self) -> bool {
+        self.profile1
+    }
+
+    /// The leader's own CommitVote also waits until its own execution layer
+    /// answered VALID for its block, and is never cast after an INVALID. Its
+    /// Round-1 vote still goes with the proposal, ahead of that answer.
+    pub const fn leader_commit_needs_own_verdict(self) -> bool {
         self.profile1
     }
 
@@ -121,6 +129,7 @@ mod tests {
         assert!(!today.round1_needs_check());
         assert!(!today.commit_vote_needs_own_import());
         assert!(!today.commit_vote_needs_durable_block());
+        assert!(!today.leader_commit_needs_own_verdict());
         assert!(today.progress_votes_allowed());
         assert!(today.direct_votes_allowed());
         assert!(today.vote_before_slot_allowed());
@@ -132,6 +141,7 @@ mod tests {
         assert!(p1.round1_needs_check());
         assert!(p1.commit_vote_needs_own_import());
         assert!(p1.commit_vote_needs_durable_block());
+        assert!(p1.leader_commit_needs_own_verdict());
         assert!(!p1.progress_votes_allowed());
         assert!(!p1.direct_votes_allowed());
         assert!(!p1.vote_before_slot_allowed());

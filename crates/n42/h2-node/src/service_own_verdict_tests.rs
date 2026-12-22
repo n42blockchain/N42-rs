@@ -208,6 +208,63 @@ async fn an_ask_handled_before_the_own_import_starts_waits_for_its_verdict() {
     }
 }
 
+/// The others commit an own block this node's layer calls INVALID. When the
+/// layer refuses the commit's forkchoice too, voting halts whichever came
+/// first, as it did before the commit vote waited for the verdict
+/// (`VoteRules::TODAY`); when it answers SYNCING it does not, and the block is
+/// executed again.
+#[tokio::test]
+async fn a_refused_own_block_the_others_commit_halts_voting_in_both_orders() {
+    let refused = PayloadStatusEnum::Invalid { validation_error: "links to previously rejected block".into() };
+    for rules in [VoteRules::TODAY, VoteRules::PROFILE1] {
+        for verdict_first in [true, false] {
+            for (forkchoice, halt) in [(refused.clone(), Some("commit_invalid")), (PayloadStatusEnum::Syncing, None)] {
+                let behaviour = MockBehaviour { forkchoice_status: forkchoice, ..invalid() };
+                let (mut rig, block) = proposed(rules, behaviour, 0).await;
+                rig.svc.remember_imported(ID.genesis_hash);
+                let mut events = Vec::new();
+                if verdict_first {
+                    own_import_ends(&mut rig).await;
+                }
+                let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], 1, block, block);
+                let commit_qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+                let decide = Decide { view: 1, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
+                rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide))).expect("the Decide");
+                within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+                if !verdict_first {
+                    own_import_ends(&mut rig).await;
+                }
+                within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+                rig.svc.check_local_faults().expect("a halt is not fatal");
+                let case = format!("{rules:?}, verdict first {verdict_first}");
+                assert_eq!(rig.svc.voting_halted(), halt, "{case}");
+                assert_eq!(rig.svc.engine.last_committed_qc().block_hash, block, "{case}: the commit stands");
+                if halt.is_none() && verdict_first && rules.leader_commit_needs_own_verdict() {
+                    let sent = rig.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == block)).count();
+                    assert_eq!(sent, 2, "{case}: executed again");
+                }
+                if halt.is_some() {
+                    rig.svc.outbox.clear();
+                    rig.svc.engine.on_timeout().expect("ok");
+                    within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+                    assert!(!rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))), "{case}: no Timeout signed");
+                }
+            }
+        }
+    }
+}
+
+/// A commit vote held for the verdict does not go out after a voting halt.
+#[tokio::test]
+async fn a_held_commit_vote_does_not_outlive_a_voting_halt() {
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, syncing(), 200).await;
+    quorum(&mut rig, block).await;
+    rig.svc.engine.halt_voting("commit_invalid");
+    rig.el.set_behaviour(MockBehaviour::default());
+    own_import_ends(&mut rig).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0);
+}
+
 /// Off profile 1 nothing changes: the vote goes with the PrepareQC and the
 /// refused block still counts as imported.
 #[tokio::test]

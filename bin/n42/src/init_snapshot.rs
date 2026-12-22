@@ -825,10 +825,10 @@ const BLOCKHASH_WINDOW: u64 = 256;
 /// block, and they end at exactly max(P-255, 1), the 256 headers `BLOCKHASH`
 /// reads (as the manifest says), no shorter and no further.
 fn check_bundle_window(pivot: u64, named: u64, top: Option<u64>, bottom: Option<u64>, manifest_lowest: u64) -> eyre::Result<()> {
-    if named != pivot + 1 {
+    if Some(named) != pivot.checked_add(1) {
         bail!(
             "the CommitQC names block {named}; a bundle at pivot {pivot} needs its anchor on exactly P+1 = {}",
-            pivot + 1
+            pivot.saturating_add(1)
         );
     }
     if top != Some(named) {

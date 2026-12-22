@@ -293,7 +293,7 @@ pub struct H2Service<E> {
     own_imports: Option<tokio::sync::mpsc::UnboundedReceiver<B256>>,
     /// Our own blocks whose import ended without a Valid answer: a commit
     /// the driver held for one is sent then (`ExecutionDriver::own_import_ended`).
-    own_import_ends: Option<tokio::sync::mpsc::UnboundedReceiver<B256>>,
+    own_import_ends: Option<tokio::sync::mpsc::UnboundedReceiver<n42_h2_execution::OwnImportEnd>>,
     /// Verdicts of follower imports the driver ran on a task (bench only,
     /// `N42_VOTE_BEFORE_IMPORT=1`).
     foreign_imports: Option<tokio::sync::mpsc::UnboundedReceiver<n42_h2_execution::ImportReport>>,
@@ -3661,8 +3661,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(hash) = ended {
-                    self.on_own_import_end(hash, &mut events).await?;
+                if let Some(end) = ended {
+                    self.on_own_import_end(end.block_hash, &mut events).await?;
                 }
             }
             () = &mut timeout => {
@@ -4968,8 +4968,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         while let Some(hash) = self.own_imports.as_mut().and_then(|rx| rx.try_recv().ok()) {
             self.on_own_import(hash, events).await?;
         }
-        while let Some(hash) = self.own_import_ends.as_mut().and_then(|rx| rx.try_recv().ok()) {
-            self.on_own_import_end(hash, events).await?;
+        while let Some(end) = self.own_import_ends.as_mut().and_then(|rx| rx.try_recv().ok()) {
+            self.on_own_import_end(end.block_hash, events).await?;
         }
         Ok(())
     }

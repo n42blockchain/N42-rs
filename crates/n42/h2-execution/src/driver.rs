@@ -706,21 +706,44 @@ pub const OWN_IMPORT_BACKOFF: [std::time::Duration; 5] = [
     std::time::Duration::from_secs(4),
 ];
 
+/// An own import that ended without a Valid report
+/// ([`ExecutionDriver::take_own_import_ends`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnImportEnd {
+    /// The own block.
+    pub block_hash: B256,
+    /// The execution layer called it INVALID. False is not a verdict: every
+    /// attempt ended in an error, SYNCING or ACCEPTED, or the task died.
+    pub refused: bool,
+}
+
+/// The execution layer's verdict on an own block, or `None` when the answer
+/// is not one: an error, or what [`ImportVerdict::of`] reads as no verdict.
+fn own_verdict(outcome: &Result<alloy_rpc_types_engine::PayloadStatus, ElError>) -> Option<Result<(), String>> {
+    match ImportVerdict::of(Ok(outcome.as_ref().ok()?.clone())) {
+        ImportVerdict::Imported => Some(Ok(())),
+        ImportVerdict::Invalid(reason) => Some(Err(reason)),
+        ImportVerdict::NotYet | ImportVerdict::NoVerdict | ImportVerdict::NeedTxns(_) => None,
+    }
+}
+
 struct OwnImportDone {
     importing: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<B256>>>,
     hash: B256,
     /// Set once the import was reported Valid on the own-imports channel.
     reported: bool,
+    /// Set once the execution layer called the block INVALID.
+    refused: bool,
     /// Where an import that ends without that report says so, after the
     /// block is off the set ([`ExecutionDriver::take_own_import_ends`]).
-    ended: tokio::sync::mpsc::UnboundedSender<B256>,
+    ended: tokio::sync::mpsc::UnboundedSender<OwnImportEnd>,
 }
 
 impl Drop for OwnImportDone {
     fn drop(&mut self) {
         self.importing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.hash);
         if !self.reported {
-            let _ = self.ended.send(self.hash);
+            let _ = self.ended.send(OwnImportEnd { block_hash: self.hash, refused: self.refused });
         }
     }
 }
@@ -766,9 +789,9 @@ pub struct ExecutionDriver<E> {
     /// Where an own import that ends without a Valid report -- refused, no
     /// verdict after every retry, or a task that died -- says so, for the
     /// loop to run a commit held for it ([`Self::own_import_ended`]).
-    own_import_ends: tokio::sync::mpsc::UnboundedSender<B256>,
+    own_import_ends: tokio::sync::mpsc::UnboundedSender<OwnImportEnd>,
     /// The receiving end, until the loop takes it.
-    own_import_ends_rx: Option<tokio::sync::mpsc::UnboundedReceiver<B256>>,
+    own_import_ends_rx: Option<tokio::sync::mpsc::UnboundedReceiver<OwnImportEnd>>,
     /// Commits to own blocks held unsent while their import ran (see
     /// `commit`): run by [`Self::own_block_imported`] or
     /// [`Self::own_import_ended`], whichever comes.
@@ -2169,6 +2192,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             importing: std::sync::Arc::clone(&self.own_importing),
             hash,
             reported: false,
+            refused: false,
             ended: self.own_import_ends.clone(),
         };
         tokio::spawn(async move {
@@ -2182,14 +2206,14 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             // 2026-10 round 2, R2-I4).
             let mut outcome = import_own(el.as_ref(), header.as_ref(), &payload, elided).await;
             for (attempt, pause) in backoff.iter().enumerate() {
-                let verdict = matches!(&outcome, Ok(status) if status.status.is_valid() || status.status.is_invalid());
-                if verdict {
+                if own_verdict(&outcome).is_some() {
                     break;
                 }
                 debug!(target: "n42.h2.el", block = ?hash, attempt = attempt + 1, ?pause, "own import ended without a verdict; trying again");
                 tokio::time::sleep(*pause).await;
                 outcome = import_own(el.as_ref(), header.as_ref(), &payload, elided).await;
             }
+            let verdict = own_verdict(&outcome);
             match outcome {
                 Ok(status) => {
                     info!(
@@ -2199,14 +2223,15 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                         status = ?status.status,
                         "imported our own block"
                     );
-                    if status.status.is_valid() {
+                    if let Some(Ok(())) = verdict {
                         let _ = imported.send(hash);
                         done.reported = true;
-                    } else if let PayloadStatusEnum::Invalid { validation_error } = &status.status {
+                    } else if let Some(Err(validation_error)) = verdict {
                         // The builder and the executor of one node disagree:
                         // the block this node proposed is one it would not
-                        // vote for. The follower path decides the vote; this
-                        // is the alarm.
+                        // vote for. The loop hears it on the end channel and
+                        // tells the engine, which withholds the commit vote.
+                        done.refused = true;
                         refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         metrics::counter!(METRIC_OWN_BLOCK_REFUSED_TOTAL).increment(1);
                         error!(
@@ -2368,7 +2393,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// on, once. A loop that takes both this and [`Self::take_own_imports`]
     /// hears every own import's end, and only then does `commit` hold a
     /// commit to an own block whose import is in flight.
-    pub fn take_own_import_ends(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<B256>> {
+    pub fn take_own_import_ends(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<OwnImportEnd>> {
         self.own_import_ends_rx.take()
     }
 

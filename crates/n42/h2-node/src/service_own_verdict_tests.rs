@@ -948,3 +948,66 @@ async fn a_refused_block_takes_its_height_from_the_header_links() {
         assert!(rig.svc.refused_own.is_empty(), "link first {link_first}");
     }
 }
+
+/// A block committed here before it was journalled is certified again in the
+/// next view, for members that missed its Decide. Its commit vote waits for
+/// the block's copy like any other: the committed height does not drop the
+/// request, and the vote goes out once the body is there.
+#[tokio::test]
+async fn a_committed_block_certified_again_keeps_its_durability_request() {
+    let dir = std::env::temp_dir().join(format!("n42-certified-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, MockBehaviour::default(), 0).await;
+    rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    own_import_ends(&mut rig).await;
+    rig.svc.body_store.remove(&block);
+    decided(&mut rig, 1, block).await;
+    drained(&mut rig).await;
+    assert_eq!((rig.svc.engine.current_view(), rig.svc.committed_height), (2, Some(1)));
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0);
+    assert!(!rig.svc.block_journal().expect("journal").contains(&block));
+
+    rig.svc.body_store.remove(&block);
+    rig.el.miss_block_reads(6);
+    let wire = super::net_tests::prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], 2, block);
+    let wire = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
+    let qc = wire_bridge::qc_to_engine(&wire, 4, "test").expect("an engine QC");
+    let certified = n42_h2_primitives::consensus::PrepareQC { view: 2, block_hash: block, qc };
+    rig.svc.engine.process_event(ConsensusEvent::Message(Msg::PrepareQC(certified))).expect("the PrepareQC");
+    let _ = within(rig.svc.drain_outputs(&mut Vec::new())).await;
+    rig.svc.engine.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
+    let _ = within(rig.svc.drain_outputs(&mut Vec::new())).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "the body is not here yet");
+    assert_eq!(rig.svc.durability_pending.len(), 1, "a vote waits for it");
+
+    for _ in 0..6 {
+        drained(&mut rig).await;
+    }
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 2);
+    assert!(rig.svc.block_journal().expect("journal").contains(&block));
+    assert!(rig.svc.durability_pending.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for the leader's own commit vote, held in the engine apart from
+/// a follower's.
+#[tokio::test]
+async fn a_leaders_held_commit_vote_keeps_the_durability_request() {
+    let dir = std::env::temp_dir().join(format!("n42-leader-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, MockBehaviour::default(), 0).await;
+    rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    own_import_ends(&mut rig).await;
+    rig.svc.body_store.remove(&block);
+    rig.el.miss_block_reads(6);
+    // Committed here already, as far as the service is concerned.
+    rig.svc.committed_height = Some(1);
+    quorum(&mut rig, block).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "the body is not here yet");
+    assert_eq!(rig.svc.durability_pending.len(), 1, "a vote waits for it");
+    for _ in 0..6 {
+        drained(&mut rig).await;
+    }
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

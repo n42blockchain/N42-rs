@@ -9545,6 +9545,8 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Drops the blocks no vote waits for any more: those at or below the
     /// committed height, and all of them once this node has stopped voting.
+    /// A committed block can be certified again in a later view, for members
+    /// that missed its Decide; it stays while a commit vote is held for it.
     fn drop_idle_durability(&mut self) {
         if self.durability_pending.is_empty() {
             return;
@@ -9556,7 +9558,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut pending = std::mem::take(&mut self.durability_pending);
         pending.retain_mut(|(block, height)| {
             *height = height.or_else(|| self.known_height(block));
-            height.is_none_or(|height| self.committed_height.is_none_or(|committed| height > committed))
+            self.engine.holds_vote_for_durable(block)
+                || height.is_none_or(|height| self.committed_height.is_none_or(|committed| height > committed))
         });
         self.durability_pending = pending;
     }

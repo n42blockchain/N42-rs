@@ -60,6 +60,33 @@
 //! * a log that fails its checksum, an unreadable checkpoint or floor file:
 //!   refused (`Corrupt*`).
 //!
+//! **Amendment O: the vote floor request.** The floor reaches `vote-floor.bin`
+//! only at [`ConsensusStore::floor_start`], after the vote log was opened (and,
+//! on an empty directory, created). A start with `--consensus.vote-floor F`
+//! killed in between used to leave no trace of `F`: the next start without the
+//! flag, or with a lower one, ran under the older floor (or abstained, or took
+//! one from view reports). So the start records the request first, in
+//! `vote-floor-request` beside the vote log (one line,
+//! `N42-VOTE-FLOOR-REQUEST <view>`, written to a temporary file, synced,
+//! renamed, the directory synced), before the vote log is opened, and only when
+//! `F` is above the journal's floor ([`ConsensusStore::begin_vote_floor_request`]).
+//!
+//! * a request present, the journal's floor below it, and the start giving no
+//!   floor or a lower one: refused (`VoteFloorRequestRefused`). A "no floor"
+//!   journal (the abstaining sentinel) counts as no floor;
+//! * the same floor or a higher one: accepted; once `floor_start` has made the
+//!   floor durable the request is removed and the directory synced. A request
+//!   left by a kill between the two is dropped by the next start that gives a
+//!   floor at least as high;
+//! * a request the journal already holds (a floor at least as high): dropped;
+//! * a damaged request file: every start is refused (`CorruptVoteFloorRequest`).
+//!
+//! A mistyped, too high floor is not a trap: nothing was signed under a floor
+//! the journal lacks, so the refusal names the file to move aside, and the next
+//! start must still give the right floor. A kill before the request is written
+//! still leaves no trace: plain-restart only after the start's own
+//! `vote floor   :` line.
+//!
 //! A vote log that fails its checksum stops the node. The alternative is
 //! guessing at which views were already signed and which lock was held, and a
 //! wrong guess here is the one fault this file exists to prevent.
@@ -163,6 +190,10 @@ const VOTE_FLOOR_FILE: &str = "vote-floor.bin";
 /// `[magic 8][state u8][floor u64 LE][crc32 u32 LE over the 17 bytes before]`.
 const VOTE_FLOOR_MAGIC: &[u8; 8] = b"N42VFLR1";
 const VOTE_FLOOR_LEN: usize = 8 + 1 + 8 + 4;
+/// Amendment O: a floor an operator asked for that the journal may not hold
+/// yet (`N42-VOTE-FLOOR-REQUEST <view>\n`).
+const VOTE_FLOOR_REQUEST_FILE: &str = "vote-floor-request";
+const VOTE_FLOOR_REQUEST_TAG: &str = "N42-VOTE-FLOOR-REQUEST";
 
 /// What a restarted node needs to rejoin near the head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +246,35 @@ pub enum StoreError {
         /// The file that failed.
         path: PathBuf,
     },
+    /// Amendment O: an earlier start asked for a floor the journal does not
+    /// hold, and this start gives no floor or a lower one.
+    #[error(
+        "vote floor request at {path} asks for vote floor {requested}, but this start gives {} and the journal's floor is {}: \
+         an earlier start with --consensus.vote-floor {requested} stopped before the floor was journalled; refusing to start. \
+         Restart with --consensus.vote-floor {requested} or higher (never below a floor given before). \
+         If {requested} was a mistake, nothing was signed under it: move {path} aside and start with the right floor",
+        describe_floor(.given),
+        describe_floor(.journal)
+    )]
+    VoteFloorRequestRefused {
+        /// The request file.
+        path: PathBuf,
+        /// The floor it records.
+        requested: u64,
+        /// The floor this start gives.
+        given: Option<u64>,
+        /// The journal's floor (`vote-floor.bin` Set), if any.
+        journal: Option<u64>,
+    },
+    /// Amendment O: the request file is not one. Every start is refused.
+    #[error(
+        "vote floor request at {path} is unreadable; refusing to start: it records a floor an earlier start asked for. \
+         Move it aside only when the floor this start gives is not below any floor given before"
+    )]
+    CorruptVoteFloorRequest {
+        /// The file that failed.
+        path: PathBuf,
+    },
     /// AM48 1.1 / 1.5b SAVE guard: a checkpoint whose lock is above its view
     /// is never written (see [`ConsensusStore::save`]).
     #[error("refusing to write a checkpoint with its lock at view {lock_view} above its view {view} (AM48 1.1)")]
@@ -233,6 +293,10 @@ pub enum StoreError {
         /// The parse error.
         source: serde_json::Error,
     },
+}
+
+fn describe_floor(floor: &Option<u64>) -> String {
+    floor.map_or_else(|| "none".to_owned(), |floor| floor.to_string())
 }
 
 fn io(path: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
@@ -335,7 +399,71 @@ impl ConsensusStore {
             FloorStart::Floor(floor) => raise_vote_floor(&path, floor)?,
             FloorStart::None => {}
         }
+        // Amendment O: the floor is durable now; a request it covers goes.
+        self.finish_vote_floor_request()?;
         Ok(decided)
+    }
+
+    /// Amendment O: the floor recorded in `vote-floor-request`, if any.
+    pub fn vote_floor_request(&self) -> Result<Option<u64>, StoreError> {
+        read_vote_floor_request(&self.vote_floor_request_path())
+    }
+
+    /// The request file (`vote-floor-request`), for log lines and operators.
+    pub fn vote_floor_request_path(&self) -> PathBuf {
+        self.dir.join(VOTE_FLOOR_REQUEST_FILE)
+    }
+
+    /// The journal's floor: `vote-floor.bin` Set. "No floor" (the abstaining
+    /// sentinel) and no file are no floor.
+    fn journal_floor(&self) -> Result<Option<u64>, StoreError> {
+        Ok(match self.vote_floor()? {
+            VoteFloorRecord::Set(floor) => Some(floor),
+            VoteFloorRecord::NoFloor | VoteFloorRecord::Absent => None,
+        })
+    }
+
+    /// Amendment O, the first step of a start, before the vote log is opened:
+    /// refuses a start that would leave an earlier floor request behind, and
+    /// records `operator` (`--consensus.vote-floor`) when it is above the
+    /// journal's floor, durably, before anything else is written.
+    ///
+    /// Refused: a request present, the journal's floor below it, and
+    /// `operator` none or lower. A damaged request file refuses every start.
+    pub fn begin_vote_floor_request(&self, operator: Option<u64>) -> Result<(), StoreError> {
+        let path = self.vote_floor_request_path();
+        let request = read_vote_floor_request(&path)?;
+        let journal = self.journal_floor()?;
+        if let Some(requested) = request
+            && journal.is_none_or(|held| held < requested)
+            && operator.is_none_or(|given| given < requested)
+        {
+            return Err(StoreError::VoteFloorRequestRefused { path, requested, given: operator, journal });
+        }
+        if let Some(floor) = operator
+            && journal.is_none_or(|held| floor > held)
+            && request.is_none_or(|requested| floor > requested)
+        {
+            write_vote_floor_request(&path, floor)?;
+        }
+        Ok(())
+    }
+
+    /// Amendment O: removes the request once the journal holds a floor at
+    /// least as high, and syncs the directory. Called by
+    /// [`Self::floor_start`] after it has written the floor; a request the
+    /// journal does not cover stays.
+    pub fn finish_vote_floor_request(&self) -> Result<(), StoreError> {
+        let path = self.vote_floor_request_path();
+        let Some(requested) = read_vote_floor_request(&path)? else {
+            return Ok(());
+        };
+        if self.journal_floor()?.is_some_and(|held| held >= requested) {
+            std::fs::remove_file(&path).map_err(io(&path))?;
+            File::open(&self.dir).and_then(|dir| dir.sync_all()).map_err(io(&self.dir))?;
+            debug!(target: "n42.h2.store", requested, "vote floor request journalled; removed");
+        }
+        Ok(())
     }
 
     /// v1.4 V14-1: the certificates of the entry record's valid slots (none
@@ -1052,6 +1180,42 @@ fn write_vote_floor(path: &Path, record: VoteFloorRecord) -> Result<(), StoreErr
     Ok(())
 }
 
+/// Reads the vote-floor request at `path`: `None` when there is none.
+fn read_vote_floor_request(path: &Path) -> Result<Option<u64>, StoreError> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io(path)(error)),
+    };
+    let corrupt = || StoreError::CorruptVoteFloorRequest { path: path.to_path_buf() };
+    let text = std::str::from_utf8(&raw).map_err(|_| corrupt())?;
+    let line = text.strip_suffix('\n').ok_or_else(corrupt)?;
+    let view = line
+        .strip_prefix(VOTE_FLOOR_REQUEST_TAG)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .ok_or_else(corrupt)?;
+    if view.is_empty() || !view.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(corrupt());
+    }
+    view.parse().map(Some).map_err(|_| corrupt())
+}
+
+/// Writes the vote-floor request: a temporary file, synced, renamed, and the
+/// directory synced, so a crash leaves the old request (or none) or the new.
+fn write_vote_floor_request(path: &Path, floor: u64) -> Result<(), StoreError> {
+    let temp = path.with_extension("tmp");
+    {
+        let mut file = File::create(&temp).map_err(io(&temp))?;
+        file.write_all(format!("{VOTE_FLOOR_REQUEST_TAG} {floor}\n").as_bytes()).map_err(io(&temp))?;
+        file.sync_all().map_err(io(&temp))?;
+    }
+    std::fs::rename(&temp, path).map_err(io(path))?;
+    if let Some(dir) = path.parent() {
+        File::open(dir).and_then(|dir| dir.sync_all()).map_err(io(dir))?;
+    }
+    Ok(())
+}
+
 /// Records `floor` unless a floor at least as high is already recorded.
 fn raise_vote_floor(path: &Path, floor: u64) -> Result<(), StoreError> {
     if let VoteFloorRecord::Set(held) = read_vote_floor(path)?
@@ -1403,5 +1567,156 @@ mod entry_domain_tests {
         assert_eq!(record.entry_certificates_with_domains().len(), 1);
         assert_eq!(record.entry_certificates_with_domains()[0].1, QcDomain::Unknown);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod vote_floor_request_tests {
+    use super::*;
+
+    /// A fresh store directory, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("n42-vfreq-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A start with `operator` killed after the request write, before
+    /// `floor_start`: what the request file holds then.
+    fn killed_after_request(dir: &Path, operator: u64) {
+        let store = ConsensusStore::open(dir).expect("open");
+        store.begin_vote_floor_request(Some(operator)).expect("request");
+        drop(store.vote_log().expect("the vote log"));
+        assert_eq!(store.vote_floor_request().expect("request"), Some(operator));
+        assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Absent);
+    }
+
+    fn refused(store: &ConsensusStore, operator: Option<u64>) -> StoreError {
+        store.begin_vote_floor_request(operator).expect_err("refused")
+    }
+
+    #[test]
+    fn no_floor_or_a_lower_one_is_refused_and_the_request_stays() {
+        let dir = Scratch::new("refuse");
+        killed_after_request(&dir.0, 100);
+        let store = ConsensusStore::open(&dir.0).expect("reopen");
+        for operator in [None, Some(0), Some(99)] {
+            let err = refused(&store, operator);
+            assert!(
+                matches!(err, StoreError::VoteFloorRequestRefused { requested: 100, given, journal: None, .. } if given == operator),
+                "{err}"
+            );
+            let text = err.to_string();
+            assert!(text.contains("vote-floor-request") && text.contains("--consensus.vote-floor 100") && text.contains("move"), "{text}");
+            assert_eq!(store.vote_floor_request().expect("request"), Some(100), "the request stays");
+            assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Absent, "nothing journalled");
+        }
+    }
+
+    #[test]
+    fn the_same_floor_or_a_higher_one_is_accepted_and_the_request_removed_after_the_journal_write() {
+        for (name, operator) in [("same", 100), ("higher", 150)] {
+            let dir = Scratch::new(name);
+            killed_after_request(&dir.0, 100);
+            let store = ConsensusStore::open(&dir.0).expect("reopen");
+            store.begin_vote_floor_request(Some(operator)).expect("accepted");
+            assert_eq!(store.vote_floor_request().expect("request"), Some(operator), "still there before the journal write");
+            let loaded = store.load().expect("load");
+            assert_eq!(store.floor_start(loaded.as_ref(), Some(operator)).expect("floor start"), FloorStart::Floor(operator));
+            assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(operator));
+            assert!(!store.vote_floor_request_path().exists(), "{name}: removed after the journal write");
+            // A later plain restart keeps the floor and is not refused.
+            let store = ConsensusStore::open(&dir.0).expect("reopen");
+            store.begin_vote_floor_request(None).expect("plain restart");
+            assert_eq!(store.floor_start(store.load().expect("load").as_ref(), None).expect("start"), FloorStart::Floor(operator));
+        }
+    }
+
+    #[test]
+    fn a_floor_the_journal_already_holds_writes_no_request() {
+        let dir = Scratch::new("held");
+        let store = ConsensusStore::open(&dir.0).expect("open");
+        store.begin_vote_floor_request(Some(50)).expect("request");
+        drop(store.vote_log().expect("the vote log"));
+        assert_eq!(store.floor_start(None, Some(50)).expect("start"), FloorStart::Floor(50));
+        assert!(!store.vote_floor_request_path().exists());
+        for operator in [Some(50), Some(40), None] {
+            store.begin_vote_floor_request(operator).expect("nothing to request");
+            assert!(!store.vote_floor_request_path().exists(), "{operator:?}: at or below the journal's floor");
+        }
+        store.begin_vote_floor_request(Some(60)).expect("a higher floor");
+        assert_eq!(store.vote_floor_request().expect("request"), Some(60));
+    }
+
+    #[test]
+    fn a_request_the_journal_already_covers_is_dropped() {
+        let dir = Scratch::new("covered");
+        let store = ConsensusStore::open(&dir.0).expect("open");
+        drop(store.vote_log().expect("the vote log"));
+        // Killed between the journal write and the removal.
+        write_vote_floor(&dir.0.join(VOTE_FLOOR_FILE), VoteFloorRecord::Set(100)).expect("floor");
+        write_vote_floor_request(&store.vote_floor_request_path(), 100).expect("request");
+        let store = ConsensusStore::open(&dir.0).expect("reopen");
+        store.begin_vote_floor_request(None).expect("the journal holds it");
+        assert_eq!(store.floor_start(None, None).expect("start"), FloorStart::Floor(100));
+        assert!(!store.vote_floor_request_path().exists());
+    }
+
+    #[test]
+    fn the_abstaining_sentinel_counts_as_no_floor() {
+        let dir = Scratch::new("sentinel");
+        let store = ConsensusStore::open(&dir.0).expect("open");
+        drop(store.vote_log().expect("the vote log"));
+        assert_eq!(store.floor_start(None, None).expect("abstain"), FloorStart::Abstain);
+        assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::NoFloor);
+        // A floored start on the abstaining journal is recorded, even at 0.
+        let store = ConsensusStore::open(&dir.0).expect("reopen");
+        store.begin_vote_floor_request(Some(0)).expect("request 0");
+        assert_eq!(store.vote_floor_request().expect("request"), Some(0));
+        // Killed here: the journal still says "no floor", which does not
+        // cover the request, so a plain restart is refused.
+        let store = ConsensusStore::open(&dir.0).expect("reopen");
+        let err = refused(&store, None);
+        assert!(matches!(err, StoreError::VoteFloorRequestRefused { requested: 0, given: None, journal: None, .. }), "{err}");
+        assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::NoFloor);
+    }
+
+    #[test]
+    fn a_damaged_request_refuses_every_start() {
+        let dir = Scratch::new("damaged");
+        let store = ConsensusStore::open(&dir.0).expect("open");
+        let path = store.vote_floor_request_path();
+        for bytes in [
+            &b""[..],
+            b"N42-VOTE-FLOOR-REQUEST 100",
+            b"N42-VOTE-FLOOR-REQUEST \n",
+            b"N42-VOTE-FLOOR-REQUEST -1\n",
+            b"N42-VOTE-FLOOR-REQUEST 1x\n",
+            b"N42-VOTE-FLOOR-REQUEST  100\n",
+            b"N42-VOTE-FLOOR-REQUEST 99999999999999999999\n",
+            b"N42-VOTE-FLOOR 100\n",
+            b"\xff\xfe\n",
+        ] {
+            std::fs::write(&path, bytes).expect("write");
+            for operator in [None, Some(0), Some(100), Some(u64::MAX - 1)] {
+                let err = refused(&store, operator);
+                assert!(matches!(err, StoreError::CorruptVoteFloorRequest { .. }), "{bytes:?} {operator:?}: {err}");
+                assert!(err.to_string().contains("vote-floor-request"), "{err}");
+            }
+            assert_eq!(std::fs::read(&path).expect("read"), bytes, "left as found");
+        }
+        std::fs::write(&path, b"N42-VOTE-FLOOR-REQUEST 100\n").expect("write");
+        assert_eq!(store.vote_floor_request().expect("well formed"), Some(100));
     }
 }

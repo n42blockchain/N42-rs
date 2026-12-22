@@ -2,6 +2,7 @@ mod bounded_fifo;
 mod decision;
 mod entry_cert;
 pub mod equivocation;
+mod own_verdict;
 mod pacemaker;
 mod proposal;
 pub mod qc_domain;

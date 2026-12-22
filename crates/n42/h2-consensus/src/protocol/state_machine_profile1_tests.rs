@@ -532,6 +532,8 @@ fn profile1_the_leaders_own_commit_vote_waits_for_the_durable_block() {
         if rules.profile1 {
             assert!(durability_wanted(&out, block), "the leader asks for its block's durable write");
             assert_eq!(e.last_commit_voted_view(), 0, "the leader's commit vote is held");
+            e.process_event(ConsensusEvent::OwnBlockVerdict { block_hash: block, valid: true }).expect("the own verdict");
+            assert_eq!(e.last_commit_voted_view(), 0, "executed but not durable: still held");
             e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
             assert_eq!(e.last_commit_voted_view(), 1, "durable: the leader's commit vote is cast");
         } else {

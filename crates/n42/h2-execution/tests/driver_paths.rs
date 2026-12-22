@@ -675,17 +675,24 @@ async fn an_own_import_without_a_verdict_is_tried_again() {
 #[tokio::test]
 async fn an_own_block_its_execution_layer_calls_invalid_is_counted() {
     let built = MockExecutionLayer::built_block(1);
-    for (behaviour, refused) in [
-        (MockBehaviour { new_payload_status: invalid("bad"), ..Default::default() }, 1),
-        (MockBehaviour { new_payload_status: PayloadStatusEnum::Syncing, ..Default::default() }, 0),
-        (MockBehaviour { new_payload_error: Some("down".into()), ..Default::default() }, 0),
-        (MockBehaviour::default(), 0),
+    for (behaviour, refused, valid) in [
+        (MockBehaviour { new_payload_status: invalid("bad"), ..Default::default() }, 1, false),
+        (MockBehaviour { new_payload_status: PayloadStatusEnum::Syncing, ..Default::default() }, 0, false),
+        // INVALID in form, "not known here yet" in its text: no verdict.
+        (MockBehaviour { new_payload_status: invalid(n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN), ..Default::default() }, 0, false),
+        (MockBehaviour { new_payload_error: Some("down".into()), ..Default::default() }, 0, false),
+        (MockBehaviour::default(), 0, true),
     ] {
         let mut driver = ExecutionDriver::new(MockExecutionLayer::with_behaviour(behaviour), GENESIS);
         driver.set_own_import_backoff(vec![Duration::from_millis(1); 2]);
+        let mut ends = driver.take_own_import_ends().expect("channel");
         driver.spawn_import_own_block(&built);
         eventually("the import to end", || !driver.is_importing_own_block(&built.hash)).await;
         assert_eq!(driver.own_blocks_refused(), refused);
+        // The end channel tells an INVALID from no verdict; VALID is not on it.
+        let end = (!valid).then_some(n42_h2_execution::OwnImportEnd { block_hash: built.hash, refused: refused == 1 });
+        eventually("the end report", || end.is_none() || !ends.is_empty()).await;
+        assert_eq!(ends.try_recv().ok(), end);
     }
 }
 
@@ -769,7 +776,7 @@ async fn a_commit_held_for_an_own_import_that_ends_without_a_verdict_is_sent() {
     assert_eq!(count(&el, |c| matches!(c, ElCall::ForkchoiceUpdated(_))), 0);
 
     let ended = tokio::time::timeout(Duration::from_secs(10), ends.recv()).await.expect("in time");
-    assert_eq!(ended, Some(built.hash));
+    assert_eq!(ended, Some(n42_h2_execution::OwnImportEnd { block_hash: built.hash, refused: false }), "no verdict is not an INVALID");
     assert!(!driver.is_importing_own_block(&built.hash), "off the set before it is reported");
     assert!(own.try_recv().is_err(), "not reported as imported");
     // The block reached the engine after all: the forkchoice lands.

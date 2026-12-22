@@ -233,6 +233,13 @@ impl ConsensusEngine {
                 "own block's header view is outside (justify view, view]; not proposing it (AM38 item 6)");
             return Err(ConsensusError::HeaderViewOutOfRange { view, header_view, justify_view: justify_qc.view });
         }
+        // The lock stays the only parent allowed, so a lock on an own
+        // block the execution layer refused leaves this leader silent.
+        if self.own_block_refused(&justify_qc.block_hash) || self.own_block_refused(&block_hash) {
+            tracing::error!(target: "n42::cl::proposal", view, %block_hash, parent = %justify_qc.block_hash,
+                "own execution layer called this block or its parent INVALID; not proposing it");
+            return Ok(());
+        }
 
         // Include any pending validator changes so all nodes apply the same
         // changes at CommitQC time (consensus-safe commit-then-activate).
@@ -772,6 +779,10 @@ impl ConsensusEngine {
                 "suppressed duplicate commit vote (already commit-voted in this view)");
             return Ok(());
         }
+        if self.own_block_refused(&pqc.block_hash) {
+            tracing::error!(target: "n42::interop::h2v4", view, block_hash = %pqc.block_hash, "no commit vote: this node built the block and its own execution layer calls it INVALID");
+            return Ok(());
+        }
         // gov5's two-phase gate: the commit vote is the execution
         // attestation, held until the block is imported here (audit 2026-10
         // R2-C9). `on_block_imported` re-enters with the held PrepareQC.
@@ -877,6 +888,10 @@ impl ConsensusEngine {
             );
             return Ok(());
         }
+        if self.own_block_refused(&block_hash) {
+            tracing::error!(target: "n42::interop::h2v4", view, %block_hash, "no Round-1 vote: this node built the block and its own execution layer calls it INVALID");
+            return Ok(());
+        }
         // Record BEFORE signing/sending so a crash between record and send is safe
         // (we err on the side of not voting rather than double-voting). The
         // vote_log fsync MUST succeed before we sign — otherwise a crash after
@@ -946,16 +961,7 @@ impl ConsensusEngine {
             tracing::info!(target: "n42::interop::h2v4", view = held.view, %block_hash, "durable commit vote: block durable, casting the held commit vote");
             return self.process_prepare_qc(held);
         }
-        if self.held_leader_commit.is_some_and(|(_, held)| held == block_hash)
-            && let Some((view, _)) = self.held_leader_commit.take()
-            && view == current
-        {
-            tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "durable commit vote: own block durable, casting the leader's commit vote");
-            if self.cast_leader_commit_vote(view, block_hash)? {
-                return self.try_form_commit_qc();
-            }
-        }
-        Ok(())
+        self.release_leader_commit(block_hash, "own block durable")
     }
 
     /// Whether a block's Round-1 vote may go: on profile 1
@@ -993,6 +999,7 @@ impl ConsensusEngine {
         }
         if executed {
             self.executed_blocks.insert(block_hash);
+            self.release_leader_commit(block_hash, "own block imported")?;
         }
 
         // The commit vote the two-phase gate held for this block. Under

@@ -320,6 +320,10 @@ pub struct Raised {
     past_view: bool,
 }
 
+/// One block of [`QmdbReadView::advance_batch`]: its number, hash, sorted
+/// changes and what [`QmdbReadView::raise_floor`] gave for them.
+pub type BatchStep = (u64, B256, Vec<(Hash, Option<u64>)>, Raised);
+
 /// The read view: see the module documentation.
 pub struct QmdbReadView {
     files: EntryViewFiles,
@@ -664,6 +668,169 @@ impl QmdbReadView {
             versions.journals.pop_front();
         }
         self.publish(&versions);
+    }
+
+    /// [`Self::advance`] through a persistence batch's consecutive blocks in
+    /// one pass (`N42_PERSIST_QMDB_BATCH_ADVANCE=1`): one hold of
+    /// `advancing`, one pending journal, one index write. Each block's journal
+    /// is what [`Self::advance`] files for it -- a key's value before the
+    /// block: from the index at the key's first block in the batch, from the
+    /// previous block's change after that -- and the index ends with each
+    /// key's last change, so the steps, floors, head and index are those of
+    /// the block-by-block advance. Readers see the batch at once instead of a
+    /// block at a time; the pending journal holds every changed key's value
+    /// before the batch, so a reader at the old head is answered throughout.
+    /// A batch any of whose blocks the block-by-block advance would refuse
+    /// (not the head's child, a cut since its floor, past the mapping) goes
+    /// block by block, so the refusal is the same.
+    pub fn advance_batch(&self, steps: &[BatchStep]) {
+        if steps.len() < 2 {
+            for (number, hash, changes, raised) in steps {
+                self.advance(*number, *hash, changes, *raised);
+            }
+            return;
+        }
+        let one = self.advancing.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let versions = self.versions.read().unwrap_or_else(PoisonError::into_inner);
+            if !versions.valid {
+                return;
+            }
+            let (head, cuts) = (versions.head.0, self.cuts.load(Ordering::SeqCst));
+            let clean = steps.iter().enumerate().all(|(i, (number, _, _, raised))| {
+                !raised.past_view && *number == head + 1 + i as u64 && raised.cuts == cuts
+            });
+            if !clean {
+                drop(versions);
+                drop(one);
+                for (number, hash, changes, raised) in steps {
+                    self.advance(*number, *hash, changes, *raised);
+                }
+                return;
+            }
+        }
+        // SAFETY: as in `advance`: the index holds locations of written
+        // records the tree has not cut (a cut waits on `advancing`, held here).
+        let key_at = |location: u64| unsafe { self.files.key(location) };
+        // Every change as (key, block, position), by key and then block.
+        let mut all: Vec<(Hash, u32, u32)> = steps
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(block, (_, _, changes, _))| {
+                changes.iter().enumerate().map(move |(at, (key, _))| (*key, block as u32, at as u32))
+            })
+            .collect();
+        all.par_sort_unstable();
+        let value = |i: usize| {
+            let (_, block, at) = all[i];
+            steps[block as usize].2[at as usize].1
+        };
+        let first = |i: usize| i == 0 || all[i - 1].0 != all[i].0;
+        let last = |i: usize| i + 1 == all.len() || all[i + 1].0 != all[i].0;
+        // Each change's value before its block.
+        let before: Vec<Option<u64>> = (0..all.len())
+            .into_par_iter()
+            .with_min_len(1024)
+            .map(|i| if first(i) { self.index.get(&all[i].0, key_at) } else { value(i - 1) })
+            .collect();
+        // Spread over the blocks' journals, each in its changes' (key) order.
+        let mut journals: Vec<Vec<(Hash, Option<u64>)>> = steps
+            .par_iter()
+            .map(|(_, _, changes, _)| changes.iter().map(|(key, _)| (*key, None)).collect())
+            .collect();
+        {
+            struct Dst(*mut (Hash, Option<u64>));
+            // SAFETY: each (block, position) is written by exactly one task.
+            unsafe impl Send for Dst {}
+            unsafe impl Sync for Dst {}
+            let dst: Vec<Dst> = journals.iter_mut().map(|journal| Dst(journal.as_mut_ptr())).collect();
+            (0..all.len()).into_par_iter().with_min_len(4096).for_each(|i| {
+                let (_, block, at) = all[i];
+                // SAFETY: `at` < that block's journal length (it was built from its changes).
+                unsafe { (*dst[block as usize].0.add(at as usize)).1 = before[i] };
+            });
+        }
+        // The batch's pending journal (each key's value before the batch) and
+        // its index write (each key's last change), both by key.
+        let pending: Vec<(Hash, Option<u64>)> =
+            (0..all.len()).into_par_iter().filter(|&i| first(i)).map(|i| (all[i].0, before[i])).collect();
+        let merged: Vec<(Hash, Option<u64>)> =
+            (0..all.len()).into_par_iter().filter(|&i| last(i)).map(|i| (all[i].0, value(i))).collect();
+        drop(before);
+        drop(all);
+        let filter = self.filter_journals.load(Ordering::Relaxed);
+        {
+            let mut versions = self.versions.write().unwrap_or_else(PoisonError::into_inner);
+            versions.pending = Some(Arc::new(JournalData::new(pending, filter)));
+            self.publish(&versions);
+        }
+        let applied = self.index.apply_sorted(&merged, key_at);
+        let mut versions = self.versions.write().unwrap_or_else(PoisonError::into_inner);
+        versions.pending = None;
+        if let Err(err) = applied {
+            let (first, last) = (steps[0].0, steps[steps.len() - 1].0);
+            warn!(target: "n42.qmdb", %err, first, last, "the QMDB read view's key index refused a batch's changes");
+            Self::invalidate_locked(&mut versions, "the key index refused a block's changes");
+            self.publish(&versions);
+            return;
+        }
+        for ((number, hash, _, raised), journal) in steps.iter().zip(journals) {
+            let floor_before = versions.head_floor;
+            let journal = Arc::new(JournalData::new(journal, filter));
+            versions.journals.push_back(Step { number: *number, hash: *hash, journal, floor_before });
+            versions.head = (*number, *hash);
+            versions.head_floor = floor_before.max(raised.floor);
+        }
+        while versions.journals.len() > JOURNAL_DEPTH
+            && versions.journals.front().is_some_and(|step| versions.held_from.is_none_or(|held| step.number <= held))
+        {
+            versions.journals.pop_front();
+        }
+        self.publish(&versions);
+        drop(versions);
+        drop(one);
+    }
+
+    /// A digest of the view's whole state, for comparing two views built
+    /// along different paths (`bin/n42/examples/persist_equiv.rs`): validity,
+    /// head, floors, whether a journal is pending, every step's number, hash,
+    /// floor and journal entries, the index's size and its answer for each of
+    /// `keys`. Two views with equal digests answer every read alike.
+    pub fn state_fingerprint(&self, keys: &[Hash]) -> B256 {
+        let _one = self.advancing.lock().unwrap_or_else(PoisonError::into_inner);
+        let versions = self.versions.read().unwrap_or_else(PoisonError::into_inner);
+        let mut bytes = Vec::with_capacity(64 + keys.len() * 9);
+        let put_offset = |bytes: &mut Vec<u8>, offset: Option<u64>| match offset {
+            Some(offset) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&offset.to_le_bytes());
+            }
+            None => bytes.push(0),
+        };
+        bytes.push(u8::from(versions.valid));
+        bytes.extend_from_slice(&versions.head.0.to_le_bytes());
+        bytes.extend_from_slice(versions.head.1.as_slice());
+        bytes.extend_from_slice(&versions.head_floor.to_le_bytes());
+        bytes.push(u8::from(versions.pending.is_some()));
+        bytes.extend_from_slice(&(versions.journals.len() as u64).to_le_bytes());
+        for step in &versions.journals {
+            bytes.extend_from_slice(&step.number.to_le_bytes());
+            bytes.extend_from_slice(step.hash.as_slice());
+            bytes.extend_from_slice(&step.floor_before.to_le_bytes());
+            bytes.extend_from_slice(&(step.journal.entries.len() as u64).to_le_bytes());
+            for (key, offset) in &step.journal.entries {
+                bytes.extend_from_slice(key);
+                put_offset(&mut bytes, *offset);
+            }
+        }
+        bytes.extend_from_slice(&(self.index.len() as u64).to_le_bytes());
+        // SAFETY: as in `read_at`: locations of records the tree has not cut
+        // (a cut waits on `advancing`, held here).
+        let key_at = |location: u64| unsafe { self.files.key(location) };
+        for key in keys {
+            put_offset(&mut bytes, self.index.get(key, key_at));
+        }
+        alloy_primitives::keccak256(&bytes)
     }
 
     /// A persistence batch starts: the database's readers stand at `number`
@@ -1352,6 +1519,144 @@ mod tests {
         let (reads, searches, skips) = take_journal_counters();
         assert!(reads >= 8192, "every read had journals to walk ({reads})");
         assert!(skips > searches, "the filters skipped most journals ({skips} skipped, {searches} searched)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The view's whole state, for comparing two views: validity, head, floors
+    /// and every step's journal entries, and the index's answer for `keys`.
+    fn view_state(view: &QmdbReadView, keys: &[Hash]) -> String {
+        let versions = view.versions.read().unwrap_or_else(PoisonError::into_inner);
+        let key_at = |location: u64| unsafe { view.files.key(location) };
+        let steps: Vec<_> = versions
+            .journals
+            .iter()
+            .map(|step| (step.number, step.hash, step.floor_before, step.journal.entries.clone()))
+            .collect();
+        let index: Vec<_> = keys.iter().map(|key| view.index.get(key, key_at)).collect();
+        format!(
+            "{:?}",
+            (versions.valid, versions.head, versions.head_floor, versions.pending.is_some(), steps, index, view.index.len())
+        )
+    }
+
+    /// `N42_PERSIST_QMDB_BATCH_ADVANCE` (lever L2): batches advanced with
+    /// `advance_batch` leave the view exactly as the block-by-block advance
+    /// does -- head, floors, every step's journal, the index -- and answer
+    /// every key at every height the same. Keys recur across the blocks of a
+    /// batch (the senders of a transfer flood do), some are deleted and
+    /// re-created inside one batch, batches come in several lengths, one is
+    /// longer than the journal depth under a hold, and a filtered view too.
+    #[test]
+    fn a_batch_advance_is_the_block_by_block_advance() {
+        use n42_twig_core::qmdb_compat::GOV5_EMPTY_CODE_HASH;
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("n42-view-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("entries.log");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).expect("the entry file"));
+        let mut offset = 0u64;
+        let address = |i: u64| Address::from_slice(&alloy_primitives::keccak256(i.to_be_bytes())[12..]);
+        let mut put = |file: &mut std::io::BufWriter<std::fs::File>, i: u64, nonce: u64| {
+            let key = gov5_account_key(&address(i).0 .0);
+            let value = encode_gov5_account_value(nonce, &U256::from(nonce).to_be_bytes::<32>(), &GOV5_EMPTY_CODE_HASH);
+            file.write_all(&key).expect("write");
+            file.write_all(&(value.len() as u32).to_le_bytes()).expect("write");
+            file.write_all(&value).expect("write");
+            let at = offset;
+            offset += 36 + value.len() as u64;
+            (key, at)
+        };
+        let keys = 3_000u64;
+        let live: Vec<(Hash, u64)> = (0..keys).map(|i| put(&mut file, i, 1)).collect();
+        let blocks_n = JOURNAL_DEPTH as u64 + 30;
+        let blocks: Vec<Vec<(Hash, Option<u64>)>> = (0..blocks_n)
+            .map(|b| {
+                let mut changes: Vec<(Hash, Option<u64>)> = (0..keys)
+                    .filter(|i| i % 50 == 0 || (i * 7 + b * 3) % 10 == 0)
+                    .chain((0..20).map(|n| keys + (b % 9) * 20 + n))
+                    .map(|i| {
+                        if (i + b) % 13 == 0 {
+                            (gov5_account_key(&address(i).0 .0), None)
+                        } else {
+                            let (key, at) = put(&mut file, i, b + 2);
+                            (key, Some(at))
+                        }
+                    })
+                    .collect();
+                changes.sort_unstable_by_key(|(key, _)| *key);
+                changes
+            })
+            .collect();
+        file.flush().expect("flush");
+        drop(file);
+        let all_keys: Vec<Hash> = (0..keys + 200).map(|i| gov5_account_key(&address(i).0 .0)).collect();
+        let hash = |b: usize| B256::with_last_byte((b % 250) as u8 + 2);
+        // Batch lengths: 1, 2, 3, 7, then one longer than the journals.
+        let cuts = [0usize, 1, 3, 6, 13, blocks.len()];
+        for filtered in [false, true] {
+            let serial = QmdbReadView::build(&path, (1, B256::ZERO), live.clone()).expect("the view");
+            let batched = QmdbReadView::build(&path, (1, B256::ZERO), live.clone()).expect("the view");
+            for view in [&serial, &batched] {
+                view.set_journal_filter(filtered);
+            }
+            for pair in cuts.windows(2) {
+                let (from, to) = (pair[0], pair[1]);
+                for view in [&serial, &batched] {
+                    view.hold_journals_from(from as u64 + 1);
+                }
+                let mut steps = Vec::new();
+                for (b, changes) in blocks.iter().enumerate().take(to).skip(from) {
+                    let raised = serial.raise_floor(changes);
+                    serial.advance(b as u64 + 2, hash(b), changes, raised);
+                    steps.push((b as u64 + 2, hash(b), changes.clone(), batched.raise_floor(changes)));
+                }
+                batched.advance_batch(&steps);
+                assert_eq!(view_state(&serial, &all_keys), view_state(&batched, &all_keys), "blocks {from}..{to}");
+                let head = to as u64 + 1;
+                for at in (from as u64 + 1)..=head {
+                    for (i, address) in (0..keys + 200).map(|i| (i, address(i))) {
+                        assert_eq!(serial.account(&address, at), batched.account(&address, at), "key {i} at {at}");
+                    }
+                }
+            }
+            assert!(serial.is_valid() && batched.is_valid());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A batch the block-by-block advance would refuse part way (a block that
+    /// is not the head's child) is refused the same way.
+    #[test]
+    fn a_refused_batch_is_refused_as_block_by_block() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("n42-view-batch-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("entries.log");
+        let keys: Vec<Hash> = (0..4u8).map(|i| [i + 1; 32]).collect();
+        {
+            let mut file = std::fs::File::create(&path).expect("the entry file");
+            for key in &keys {
+                file.write_all(key).expect("write");
+                file.write_all(&1u32.to_le_bytes()).expect("write");
+                file.write_all(&[9]).expect("write");
+            }
+        }
+        let live = vec![(keys[0], 0)];
+        let serial = QmdbReadView::build(&path, (1, B256::ZERO), live.clone()).expect("the view");
+        let batched = QmdbReadView::build(&path, (1, B256::ZERO), live).expect("the view");
+        let block = |k: usize| vec![(keys[k], Some(37 * k as u64))];
+        // Blocks 2, 3 and then 5: the third is not the head's child.
+        let numbers = [2u64, 3, 5];
+        let mut steps = Vec::new();
+        for (k, number) in numbers.iter().enumerate() {
+            let changes = block(k + 1);
+            let raised = serial.raise_floor(&changes);
+            serial.advance(*number, B256::with_last_byte(*number as u8), &changes, raised);
+            steps.push((*number, B256::with_last_byte(*number as u8), changes.clone(), batched.raise_floor(&changes)));
+        }
+        batched.advance_batch(&steps);
+        assert!(!serial.is_valid() && !batched.is_valid());
+        assert_eq!(view_state(&serial, &keys), view_state(&batched, &keys));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

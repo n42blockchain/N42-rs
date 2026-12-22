@@ -728,6 +728,77 @@ impl BlockChangesParts {
             .map(|(key, value)| (*key, if value.is_some() { appended.next().copied() } else { None }))
             .collect()
     }
+
+    /// [`Self::changes`] built on the current rayon pool: the operations in
+    /// chunks, each chunk's first appended offset from a prefix count of the
+    /// chunks before it. The same list, element for element.
+    pub fn changes_par(&self) -> Vec<([u8; 32], Option<u64>)> {
+        use rayon::prelude::*;
+        const CHUNK: usize = 16 * 1024;
+        let ops = &*self.ops;
+        let len = ops.len();
+        if len <= CHUNK {
+            return self.changes();
+        }
+        let chunks = len.div_ceil(CHUNK);
+        let range = |chunk: usize| chunk * CHUNK..(chunk * CHUNK + CHUNK).min(len);
+        let mut firsts: Vec<usize> = (0..chunks)
+            .into_par_iter()
+            .map(|chunk| range(chunk).filter(|&i| ops.get(i).is_some_and(|(_, value)| value.is_some())).count())
+            .collect();
+        let mut appended = 0;
+        for first in &mut firsts {
+            let count = *first;
+            *first = appended;
+            appended += count;
+        }
+        let offsets = &self.offsets;
+        let mut out = vec![([0u8; 32], None); len];
+        out.par_chunks_mut(CHUNK).zip(firsts).enumerate().for_each(|(chunk, (out, first))| {
+            let mut next = first;
+            for (slot, i) in out.iter_mut().zip(range(chunk)) {
+                let Some((key, value)) = ops.get(i) else { continue };
+                let offset = if value.is_some() {
+                    let offset = offsets.get(next).copied();
+                    next += 1;
+                    offset
+                } else {
+                    None
+                };
+                *slot = (*key, offset);
+            }
+        });
+        out
+    }
+}
+
+#[cfg(test)]
+mod changes_par_tests {
+    use super::{BlockChangesParts, QmdbOps};
+    use std::sync::Arc;
+
+    /// `changes_par` is `changes`, element for element, around the chunk size,
+    /// with deletions anywhere (including a whole chunk of them).
+    #[test]
+    fn changes_par_is_changes() {
+        for len in [0usize, 1, 16 * 1024, 16 * 1024 + 1, 50_000, 3 * 16 * 1024] {
+            let mut ops = QmdbOps::with_capacity(len, len * 8);
+            let mut offsets = Vec::new();
+            for i in 0..len {
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                let delete = i % 7 == 3 || (20_000..36_384).contains(&i);
+                if delete {
+                    ops.push(key, None);
+                } else {
+                    ops.push(key, Some(&(i as u64).to_le_bytes()));
+                    offsets.push(1_000 + 77 * offsets.len() as u64);
+                }
+            }
+            let parts = BlockChangesParts { ops: Arc::new(ops), offsets: offsets.into() };
+            assert_eq!(parts.changes_par(), parts.changes(), "len {len}");
+        }
+    }
 }
 
 /// Blocks of at most this many leaf operations are traced

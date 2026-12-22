@@ -218,6 +218,21 @@ fn compute_offlock_env() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_QMDB_COMPUTE_OFFLOCK", false))
 }
 
+/// `N42_PERSIST_QMDB_BATCH_ADVANCE=1` (default off): a persistence batch
+/// advances the read view once (`QmdbReadView::advance_batch`: one pending
+/// journal, one index write for the whole batch) instead of block by block,
+/// and its blocks' change lists are built in parallel
+/// (`BlockChangesParts::changes_par`, blocks side by side). The view ends in
+/// the state the block-by-block advance leaves. Read once.
+pub fn batch_advance_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = n42_env::flag("N42_PERSIST_QMDB_BATCH_ADVANCE", false);
+        info!(target: "n42.qmdb", on, "N42_PERSIST_QMDB_BATCH_ADVANCE");
+        on
+    })
+}
+
 /// `N42_QMDB_CANONICAL_DEFER=1` (default off): a canonical head that
 /// arrives while the tree is leased out (`N42_QMDB_COMPUTE_OFFLOCK`) does
 /// not wait for it. [`QmdbNodeState::on_canonical`] records the advance
@@ -1720,8 +1735,12 @@ impl QmdbNodeState {
     ) -> bool {
         let (listed, failure) = self.list_persisted(view, todo, split);
         let advancing = std::time::Instant::now();
-        for (number, hash, changes, raised) in listed {
-            view.advance(number, hash, &changes, raised);
+        if batch_advance_env() {
+            view.advance_batch(&listed);
+        } else {
+            for (number, hash, changes, raised) in listed {
+                view.advance(number, hash, &changes, raised);
+            }
         }
         split.advance_us += advancing.elapsed().as_micros() as u64;
         match failure {
@@ -1760,12 +1779,20 @@ impl QmdbNodeState {
             match parts {
                 Ok(Some((parts, raised))) => {
                     let listing = std::time::Instant::now();
-                    let listed = todo
-                        .iter()
-                        .zip(parts)
-                        .zip(raised)
-                        .map(|((&(number, hash), block), raised)| (number, hash, block.changes(), raised))
-                        .collect();
+                    let listed = if batch_advance_env() {
+                        use rayon::prelude::*;
+                        todo.par_iter()
+                            .zip(parts)
+                            .zip(raised)
+                            .map(|((&(number, hash), block), raised)| (number, hash, block.changes_par(), raised))
+                            .collect()
+                    } else {
+                        todo.iter()
+                            .zip(parts)
+                            .zip(raised)
+                            .map(|((&(number, hash), block), raised)| (number, hash, block.changes(), raised))
+                            .collect()
+                    };
                     split.advance_us += listing.elapsed().as_micros() as u64;
                     return (listed, None);
                 }

@@ -1184,14 +1184,14 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
 /// confirm it; anywhere else the block is refused as a hash mismatch, and this
 /// line says why.
 fn note_flattened_requests_hash(sidecar: &ExecutionPayloadSidecar) {
-    if let Some(RequestsOrHash::Hash(hash)) = sidecar.prague().map(|prague| &prague.requests) {
-        if *hash != alloy_eips::eip7685::EMPTY_REQUESTS_HASH {
-            warn!(
-                target: "n42.h2.el",
-                requests_hash = %hash,
-                "a requests hash without its list goes over JSON as []; the execution layer confirms it from the parent's execution (AM25)"
-            );
-        }
+    if let Some(RequestsOrHash::Hash(hash)) = sidecar.prague().map(|prague| &prague.requests)
+        && *hash != alloy_eips::eip7685::EMPTY_REQUESTS_HASH
+    {
+        warn!(
+            target: "n42.h2.el",
+            requests_hash = %hash,
+            "a requests hash without its list goes over JSON as []; the execution layer confirms it from the parent's execution (AM25)"
+        );
     }
 }
 

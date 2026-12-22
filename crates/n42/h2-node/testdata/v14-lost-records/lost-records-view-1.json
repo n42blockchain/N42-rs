@@ -1,0 +1,94 @@
+{
+ "schema": "n42-v14-lost-records-view-1",
+ "rule": "Every record that a client writes only when it signs, or later, is a trace of its view, whatever the view. A start is refused if its floor is not above the highest view of a trace. A record that every start writes before any signature is no trace by itself. The operator's way out is a floor above every view that the key may have signed in, so 2 or more.",
+ "setup": {
+  "members": 4,
+  "leader_tenure": 8,
+  "leader_of_view_1": 0,
+  "blocks": {
+   "A": "of view 1, on genesis",
+   "B": "of view 1, on genesis"
+  }
+ },
+ "vectors": [
+  {
+   "name": "a_vote_in_view_1_is_a_trace",
+   "what": "A new chain started with floor 0. Member 1 voted in view 1, and lost its vote record only. What it wrote on its disk at that time, or later, still says that it was in view 1.",
+   "steps": [
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 1,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "loses_vote_record": true,
+     "disk_shows_view": 1,
+     "starts": [
+      {
+       "floor": 0,
+       "accepted": false
+      },
+      {
+       "floor": 1,
+       "accepted": false
+      },
+      {
+       "floor": 2,
+       "accepted": true
+      },
+      {
+       "floor": 9,
+       "accepted": true
+      }
+     ],
+     "after_an_accepted_start": "member 1 casts no vote in view 1; Timeouts below the floor stay allowed (AM43)",
+     "without_the_rule": {
+      "floor": 0,
+      "then": "member 1 votes B in view 1, its second Round-1 vote there"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_timeout_in_view_1_is_a_trace",
+   "what": "A new chain started with floor 0. Member 1 signed Timeout(1), and lost its vote record only. What it wrote on its disk at that time, or later, still says that it was in view 1.",
+   "steps": [
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 1
+    },
+    {
+     "member": 1,
+     "loses_vote_record": true,
+     "disk_shows_view": 1,
+     "starts": [
+      {
+       "floor": 0,
+       "accepted": false
+      },
+      {
+       "floor": 1,
+       "accepted": false
+      },
+      {
+       "floor": 2,
+       "accepted": true
+      },
+      {
+       "floor": 9,
+       "accepted": true
+      }
+     ],
+     "after_an_accepted_start": "member 1 casts no vote in view 1; Timeouts below the floor stay allowed (AM43)",
+     "without_the_rule": {
+      "floor": 0,
+      "then": "member 1 votes B in view 1, after its Timeout there"
+     }
+    }
+   ]
+  }
+ ]
+}

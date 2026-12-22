@@ -1,0 +1,400 @@
+{
+ "schema": "n42-v14-lost-records-3",
+ "rule": "S = max(highest view of a vote, second vote, Timeout or released block of its own, vote floor), taken anew at every answer. E = the highest enter() of the certificates that it holds and that verify. A member with E < S sends no report. An abstaining member sends no report. (Replaces S = the vote record alone in V14-1.)",
+ "setup": {
+  "members": 4,
+  "f": 1,
+  "leader_tenure": 8,
+  "epoch_length": 200,
+  "liar": 2,
+  "leader_of_view_16": 2,
+  "blocks": {
+   "P": "of view 8, on genesis; the PrepareQC is for it",
+   "A": "of view 16, on P",
+   "B": "of view 16, on P"
+  },
+  "note": "Member 3 has received nothing, and holds the genesis QC only. Member 2 lies: it takes part in TC(9), and later answers as if it knew nothing. TC(9) is signed by 0, 1 and 2 and carries PrepareQC(8), and only member 1 received it at first; the liar gives it to member 0 later. TC(16) is signed by 0, 1 and 2. An operator floor is VAT(L) + 1 for the last signed view L."
+ },
+ "vectors": [
+  {
+   "name": "wiped_member_with_a_floor_is_silent",
+   "what": "Member 0 lost its record and has its floor from its operator. Its report can't count until it holds a certificate that enters its floor or a later view.",
+   "steps": [
+    {
+     "member": 0,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 9
+    },
+    {
+     "member": 1,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 9
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 0,
+     "loses_record": true
+    },
+    {
+     "member": 0,
+     "operator_floor": 17
+    },
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "asks": 1,
+     "answers": {
+      "0": null,
+      "2": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "3": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      }
+     },
+     "counted": 2,
+     "floor": null,
+     "without_the_rule": {
+      "answer_of_0": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "counted": 3,
+      "floor": 8,
+      "then": "member 1 votes B in view 16, its second Round-1 vote there"
+     }
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    },
+    {
+     "member": 0,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 0,
+     "receives": "TC",
+     "view": 16,
+     "enters": 24
+    },
+    {
+     "asks": 1,
+     "answers": {
+      "0": {
+       "v_m": 24,
+       "cert": "TC",
+       "view": 16,
+       "enter": 24
+      },
+      "2": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "3": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      }
+     },
+     "counted": 3,
+     "floor": 32
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    }
+   ]
+  },
+  {
+   "name": "abstaining_member_is_silent",
+   "what": "The same, but member 0 still abstains. It gives no report even after a TC. No round of member 1 completes, so it needs its operator.",
+   "steps": [
+    {
+     "member": 0,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 9
+    },
+    {
+     "member": 1,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 9
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 0,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "asks": 1,
+     "answers": {
+      "0": null,
+      "2": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "3": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      }
+     },
+     "counted": 2,
+     "floor": null,
+     "without_the_rule": {
+      "answer_of_0": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "counted": 3,
+      "floor": 8,
+      "then": "member 1 votes B in view 16, its second Round-1 vote there"
+     }
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    },
+    {
+     "member": 0,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 0,
+     "receives": "TC",
+     "view": 16,
+     "enters": 24
+    },
+    {
+     "asks": 1,
+     "answers": {
+      "0": null,
+      "2": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "3": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      }
+     },
+     "counted": 2,
+     "floor": null
+    },
+    {
+     "member": 1,
+     "operator_floor": 25
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    }
+   ]
+  },
+  {
+   "name": "timeout_after_the_start_silences",
+   "what": "Member 3 joined others that gave up, so its record has view 20 and no certificate that leads there. It may answer after the start, as it signed nothing above view 9. Then it signs Timeout(20), and is silent until it holds a certificate that enters view 20 or a later one.",
+   "steps": [
+    {
+     "member": 3,
+     "restarts_with": {
+      "view": 20,
+      "voted": 8,
+      "lock": 8
+     }
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": {
+      "v_m": 9,
+      "cert": "PrepareQC",
+      "view": 8,
+      "enter": 9
+     }
+    },
+    {
+     "member": 3,
+     "signs": "Timeout",
+     "view": 20
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": null,
+     "if_S_were_taken_at_the_start": {
+      "v_m": 9,
+      "cert": "PrepareQC",
+      "view": 8,
+      "enter": 9
+     }
+    },
+    {
+     "member": 3,
+     "receives": "TC",
+     "view": 20,
+     "enters": 24
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": {
+      "v_m": 24,
+      "cert": "TC",
+      "view": 20,
+      "enter": 24
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_start_refuses_a_floor_that_its_disk_contradicts",
+   "what": "Member 1 started a new chain with floor 0, voted in view 16 before any commit, and lost its vote record only. The certificate by which it entered view 16 is still on its disk. A floor is taken only if it is above every view that a header or a certificate on the disk shows.",
+   "steps": [
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "loses_vote_record": true,
+     "disk_shows_view": 16,
+     "starts": [
+      {
+       "floor": 0,
+       "accepted": false
+      },
+      {
+       "floor": 16,
+       "accepted": false
+      },
+      {
+       "floor": 17,
+       "accepted": true
+      },
+      {
+       "floor": 25,
+       "accepted": true
+      }
+     ],
+     "without_the_rule": {
+      "floor": 0,
+      "then": "member 1 votes B in view 16, its second Round-1 vote there"
+     }
+    },
+    {
+     "member": 1,
+     "operator_floor": 17
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    }
+   ]
+  }
+ ]
+}

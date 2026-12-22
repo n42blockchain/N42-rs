@@ -2746,7 +2746,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                     &qc,
                     Some(&key),
                 ),
-                None => n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, view, &qc, Some(&key)),
+                None => {
+                    envelope_seal_allowed(n42_h2_consensus::profile1_body_rules())?;
+                    n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, view, &qc, Some(&key))
+                }
             }
             .map(|(data, header)| (data, Some(header)))
             .map_err(|e| e.to_string())
@@ -10506,3 +10509,31 @@ mod tests {
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod service_tests;
+
+
+/// Whether a build that came back as a JSON `getPayload` envelope (no
+/// header: the execution layer does not answer `n42Engine_getPayloadRaw`)
+/// may be sealed. Not on a profile-1 chain (AM25): the header's requests hash
+/// is the parent's, and an envelope's `executionRequests` are the block's
+/// own, so the sealed header would carry the wrong one and every follower
+/// would refuse it. The node does not propose rather than propose that.
+fn envelope_seal_allowed(profile1: bool) -> Result<(), String> {
+    if profile1 {
+        tracing::error!(
+            target: "n42.h2.node",
+            "refusing to seal a profile-1 block from a JSON getPayload envelope: the execution layer does not answer \
+             n42Engine_getPayloadRaw, and an envelope's requests are the block's own, not the parent's its header must carry"
+        );
+        return Err("profile 1: a JSON getPayload envelope cannot carry the parent's requests hash; not proposing".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod envelope_seal_tests {
+    #[test]
+    fn a_profile1_block_is_never_sealed_from_a_json_envelope() {
+        assert!(super::envelope_seal_allowed(true).is_err());
+        assert!(super::envelope_seal_allowed(false).is_ok());
+    }
+}

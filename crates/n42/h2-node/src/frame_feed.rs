@@ -93,6 +93,9 @@ pub enum FrameError {
     /// them.
     #[error("frame {0} is not attested by the configured gateways")]
     NotAttested(B256),
+    /// The frame log is at its backlog cap (`N42_L_LOG_MAX_GB`): busy.
+    #[error("the frame log is at its backlog cap: busy")]
+    Busy,
     /// A fetched frame whose id is not the one asked for.
     #[error("fetched frame has id {got}, asked for {want}")]
     WrongId {
@@ -180,13 +183,23 @@ pub type Gateways = Option<Arc<(n42_tx_types::FrameGateways, u64)>>;
 /// Parses, checks and admits one frame's bytes. Returns its id and
 /// transaction count.
 pub fn admit_frame(log: &FrameLog, bytes: Vec<u8>, gateways: &Gateways) -> Result<(B256, usize, Admitted), FrameError> {
+    admit_frame_as(log, bytes, gateways, false)
+}
+
+/// [`admit_frame`]; `named` admits past the backlog cap (a frame fetched
+/// because a block names it).
+fn admit_frame_as(log: &FrameLog, bytes: Vec<u8>, gateways: &Gateways, named: bool) -> Result<(B256, usize, Admitted), FrameError> {
     let parsed = parse_frame(&bytes)?;
     if let Some(gw) = gateways
         && !gw.0.check(gw.1, parsed.id, &parsed.attestations).attested
     {
         return Err(FrameError::NotAttested(parsed.id));
     }
-    let admitted = log.admit(parsed.id, bytes).map_err(|err| FrameError::Log(err.to_string()))?;
+    let admitted = if named { log.admit_named(parsed.id, bytes) } else { log.admit(parsed.id, bytes) };
+    let admitted = admitted.map_err(|err| match err {
+        crate::frame_log::FrameLogError::Busy { .. } => FrameError::Busy,
+        err => FrameError::Log(err.to_string()),
+    })?;
     Ok((parsed.id, parsed.txs, admitted))
 }
 
@@ -348,6 +361,9 @@ fn serve_connection(stream: TcpStream, log: &FrameLog, gateways: &Gateways) -> s
         log.counters().feed_in_frames.fetch_add(1, Ordering::Relaxed);
         let accepted = match admit_frame(log, bytes, gateways) {
             Ok((_, txs, _)) => txs as u32,
+            // Busy (the backlog cap): 0 accepted, so the flood keeps the
+            // nonces and resends; counted and logged by the log itself.
+            Err(FrameError::Busy) => 0,
             Err(err) => {
                 log.counters().refused_frames.fetch_add(1, Ordering::Relaxed);
                 debug!(target: "n42.l", %err, "frame feed: a frame refused");
@@ -441,7 +457,7 @@ pub fn fetch_and_admit(
                     continue;
                 }
             }
-            match admit_frame(log, bytes, gateways) {
+            match admit_frame_as(log, bytes, gateways, true) {
                 Ok(_) => {
                     outcome.admitted += 1;
                     want.retain(|w| *w != id);

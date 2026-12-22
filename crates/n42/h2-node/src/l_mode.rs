@@ -288,6 +288,9 @@ impl LMode {
             }
             return LGate::Wait("the named frames do not give the header's transactions root");
         }
+        // Only a block whose frames passed the root check moves inclusion
+        // (the marker pruning of unnamed segments waits on).
+        self.log.note_included(&ids);
         LGate::Ready { frames: ids.len() }
     }
 

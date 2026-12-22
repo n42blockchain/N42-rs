@@ -158,6 +158,11 @@ pub struct FrameLogConfig {
     pub queue_frames: usize,
     /// The statistics window (5 s).
     pub window: Duration,
+    /// The backlog cap: the most bytes the log holds (segments plus queued
+    /// records). At the cap a pushed frame is refused as busy (the flood is
+    /// back-pressured); nothing unnamed is pruned to make room
+    /// (`N42_L_LOG_MAX_GB`, default 40).
+    pub max_log_bytes: u64,
 }
 
 impl Default for FrameLogConfig {
@@ -168,6 +173,7 @@ impl Default for FrameLogConfig {
             max_group_bytes: 64 << 20,
             queue_frames: 8192,
             window: Duration::from_secs(5),
+            max_log_bytes: 40 << 30,
         }
     }
 }
@@ -193,6 +199,9 @@ impl FrameLogConfig {
         }
         if let Some(queue) = num("N42_L_QUEUE")? {
             cfg.queue_frames = (queue as usize).max(1);
+        }
+        if let Some(gb) = num("N42_L_LOG_MAX_GB")? {
+            cfg.max_log_bytes = gb.max(1) << 30;
         }
         Ok(cfg)
     }
@@ -284,6 +293,14 @@ pub enum FrameLogError {
     /// A payload past [`MAX_RECORD_PAYLOAD`] or empty.
     #[error("frame log: a payload of {0} bytes is refused")]
     Size(usize),
+    /// The backlog cap is reached: the frame is refused as busy.
+    #[error("frame log: busy, the backlog holds {held} bytes against a cap of {cap} (N42_L_LOG_MAX_GB)")]
+    Busy {
+        /// Bytes held.
+        held: u64,
+        /// The cap.
+        cap: u64,
+    },
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> FrameLogError + '_ {
@@ -335,6 +352,10 @@ struct State {
     /// order the flood offers them, so a segment `keep_segments` behind
     /// this holds no frame a later block is still likely to name.
     latest_named: u32,
+    /// Bytes held: kept segments plus queued records (the backlog cap).
+    log_bytes: u64,
+    /// When the cap was last reported (once per window, loudly).
+    busy_said: Option<Instant>,
 }
 
 /// Counters every 5 s window reads the deltas of.
@@ -350,6 +371,8 @@ pub struct FeedCounters {
     pub fetch_in_bytes: AtomicU64,
     /// Frames refused at admission (attestation, size, a failed log).
     pub refused_frames: AtomicU64,
+    /// Frames refused as busy at the backlog cap.
+    pub busy_frames: AtomicU64,
 }
 
 struct Shared {
@@ -540,6 +563,7 @@ impl FrameLog {
             let segment = state.segments.entry(seg).or_default();
             segment.pin = RECOVERED_PIN;
             segment.bytes = good_end;
+            state.log_bytes += good_end;
             for (id, loc) in found {
                 if state.index.insert(id, loc).is_none() {
                     segment.ids.push(id);
@@ -605,6 +629,17 @@ impl FrameLog {
     /// Admits one frame: queued for the writer unless it is here already.
     /// Blocks while the writer's queue is full (the feed's backpressure).
     pub fn admit(&self, id: B256, payload: Vec<u8>) -> Result<Admitted, FrameLogError> {
+        self.admit_capped(id, payload, true)
+    }
+
+    /// [`Self::admit`] past the backlog cap: for a frame fetched because a
+    /// block names it (bounded by the blocks; refusing it could keep the
+    /// gate that would let the log shrink from ever passing).
+    pub fn admit_named(&self, id: B256, payload: Vec<u8>) -> Result<Admitted, FrameLogError> {
+        self.admit_capped(id, payload, false)
+    }
+
+    fn admit_capped(&self, id: B256, payload: Vec<u8>, capped: bool) -> Result<Admitted, FrameLogError> {
         if payload.is_empty() || payload.len() > MAX_RECORD_PAYLOAD {
             return Err(FrameLogError::Size(payload.len()));
         }
@@ -616,10 +651,36 @@ impl FrameLog {
             if state.index.contains_key(&id) || state.queued.contains(&id) {
                 return Ok(Admitted::Duplicate);
             }
+            let rec = (RECORD_HEADER + payload.len()) as u64;
+            let cap = self.shared.cfg.max_log_bytes;
+            if capped && state.log_bytes + rec > cap {
+                let held = state.log_bytes;
+                self.shared.counters.busy_frames.fetch_add(1, Ordering::Relaxed);
+                metrics::counter!("n42_l_backlog_busy_frames_total").increment(1);
+                if state.busy_said.is_none_or(|at| at.elapsed() >= self.shared.cfg.window) {
+                    state.busy_said = Some(Instant::now());
+                    error!(
+                        target: "n42.l",
+                        held_gb = format!("{:.1}", held as f64 / f64::from(1u32 << 30)),
+                        cap_gb = cap >> 30,
+                        busy_total = self.shared.counters.busy_frames.load(Ordering::Relaxed),
+                        latest_named_segment = state.latest_named,
+                        "frame log at its backlog cap (N42_L_LOG_MAX_GB): pushed frames refused as busy, flood back-pressured; no gate is naming frames"
+                    );
+                }
+                return Err(FrameLogError::Busy { held, cap });
+            }
+            state.log_bytes += rec;
             state.queued.insert(id);
         }
+        let rec = (RECORD_HEADER + payload.len()) as u64;
+        let unqueue = || {
+            let mut state = self.shared.state.lock();
+            state.queued.remove(&id);
+            state.log_bytes = state.log_bytes.saturating_sub(rec);
+        };
         let Some(sender) = self.shared.sender.lock().clone() else {
-            self.shared.state.lock().queued.remove(&id);
+            unqueue();
             return Err(FrameLogError::Failed);
         };
         let item = Item { id, payload, at: Instant::now() };
@@ -629,7 +690,7 @@ impl FrameLog {
             Err(TrySendError::Disconnected(_)) => Err(()),
         };
         if sent.is_err() {
-            self.shared.state.lock().queued.remove(&id);
+            unqueue();
             return Err(FrameLogError::Failed);
         }
         Ok(Admitted::Queued)
@@ -670,9 +731,6 @@ impl FrameLog {
             }
         }
         if check.ready() {
-            if let Some(newest) = segs.iter().max() {
-                state.latest_named = state.latest_named.max(*newest);
-            }
             for seg in segs {
                 // A recovered segment keeps its never-prune pin until
                 // `repin_recovered`; any other one takes the highest number.
@@ -713,6 +771,28 @@ impl FrameLog {
         let state = self.shared.state.lock();
         let mark = self.durable_mark();
         ids.iter().map(|id| state.index.get(id).filter(|loc| loc.end() <= mark).map(|loc| loc.txs)).collect()
+    }
+
+    /// Moves the inclusion marker to the newest segment holding one of
+    /// `ids`: called once a block naming them has passed its root check,
+    /// never before (a block that fails it does not move inclusion).
+    pub fn note_included(&self, ids: &[B256]) {
+        let mut state = self.shared.state.lock();
+        let newest = ids.iter().filter_map(|id| state.index.get(id).map(|loc| loc.seg)).max();
+        if let Some(newest) = newest {
+            state.latest_named = state.latest_named.max(newest);
+        }
+    }
+
+    /// The inclusion marker (tests).
+    #[cfg(test)]
+    pub(crate) fn latest_named_for_test(&self) -> u32 {
+        self.shared.state.lock().latest_named
+    }
+
+    /// Bytes the log holds against its backlog cap (segments + queued).
+    pub fn held_bytes(&self) -> u64 {
+        self.shared.state.lock().log_bytes
     }
 
     /// Gives every segment found at the restart (pinned at
@@ -761,6 +841,7 @@ impl FrameLog {
                 continue;
             }
             if let Some(segment) = state.segments.remove(&seg) {
+                state.log_bytes = state.log_bytes.saturating_sub(segment.bytes);
                 for id in segment.ids {
                     if state.index.get(&id).is_some_and(|loc| loc.seg == seg) {
                         state.index.remove(&id);
@@ -945,10 +1026,11 @@ fn log_window(shared: &Shared, window: &mut Window, elapsed: Duration) {
     let secs = elapsed.as_secs_f64().max(1e-3);
     let (sync_p50, sync_max) = p50_max(&mut window.sync_ms);
     let (lag_p50, lag_max) = p50_max(&mut window.lag_ms);
-    let (frames, segments, queued) = {
+    let (frames, segments, queued, held) = {
         let state = shared.state.lock();
-        (state.index.len(), state.segments.len(), state.queued.len())
+        (state.index.len(), state.segments.len(), state.queued.len(), state.log_bytes)
     };
+    metrics::gauge!("n42_l_log_held_bytes").set(held as f64);
     let mb = |bytes: u64| bytes as f64 / 1e6;
     metrics::counter!("n42_l_feed_in_bytes_total").increment(window.feed_in);
     metrics::counter!("n42_l_feed_out_bytes_total").increment(window.fetch_out);
@@ -973,6 +1055,8 @@ fn log_window(shared: &Shared, window: &mut Window, elapsed: Duration) {
         fetch_in_mb_s = format!("{:.1}", mb(window.fetch_in) / secs),
         indexed = frames,
         segments,
+        held_gb = format!("{:.2}", held as f64 / f64::from(1u32 << 30)),
+        busy_total = shared.counters.busy_frames.load(Ordering::Relaxed),
         "L frame log window"
     );
 }

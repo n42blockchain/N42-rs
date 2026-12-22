@@ -253,12 +253,18 @@ fn pruning_does_not_drop_a_named_frame_before_finality() {
     // Block 50 names the oldest frame; block 40 the second.
     assert!(log.check_and_pin(&[ids[0]], 50).ready());
     assert!(log.check_and_pin(&[ids[1]], 40).ready());
+    log.note_included(&[ids[0]]);
+    log.note_included(&[ids[1]]);
     // Inclusion is at segment 2: nothing ahead of it, nor within two
     // segments behind it, goes, whatever the safe height.
     assert!(log.prune(1000).is_empty(), "frames not yet named are never dropped");
     assert_eq!(held(&log, &ids), 6);
     // Block 45 names frame 5 (segment 5): segments up to 3 are passed.
     assert!(log.check_and_pin(&[ids[4]], 45).ready());
+    // A passed gate check alone does not move inclusion (N2: only a passed
+    // root check does).
+    assert_eq!(log.latest_named_for_test(), 2);
+    log.note_included(&[ids[4]]);
     // Safe height 45: block 40's segment and the passed unnamed one go;
     // block 50's stays; segment 4 is too close to inclusion.
     assert!(!log.prune(45).is_empty());
@@ -290,6 +296,7 @@ fn pruning_does_not_drop_a_named_frame_before_finality() {
         wait_durable(&log, &[*frame]);
     }
     assert!(log.check_and_pin(&[fresh[2]], 61).ready());
+    log.note_included(&[fresh[2]]);
     log.prune(u64::MAX - 1);
     assert_eq!(held(&log, &ids), before, "not before the repin");
     log.repin_recovered(60);
@@ -322,4 +329,37 @@ fn the_knob_is_off_by_default_and_refused_where_it_must_be() {
     // The leg's shape.
     assert!(refuse_perf_l(true, false, Some(true), false, Some("/d")).is_ok());
     assert!(refuse_perf_l(true, false, Some(true), true, None).is_ok(), "an observer does not vote");
+}
+
+/// The backlog cap: with no gate passing, the log refuses pushed frames as
+/// busy at `max_log_bytes` instead of growing or pruning unnamed frames;
+/// a frame fetched because a block names it still goes in; pruning named,
+/// passed segments makes room again.
+#[test]
+fn the_backlog_cap_refuses_pushed_frames_as_busy_and_prunes_nothing_unnamed() {
+    let dir = tmp("cap");
+    let cfg = FrameLogConfig { max_log_bytes: 4 * (RECORD_HEADER as u64 + 1000), ..small(2 * (RECORD_HEADER as u64 + 1000), 1) };
+    let (log, _) = FrameLog::open(&dir, cfg).expect("open");
+    let ids: Vec<B256> = (1..=4).map(id).collect();
+    for frame in &ids {
+        assert_eq!(log.admit(*frame, vec![7; 1000]).expect("under the cap"), Admitted::Queued);
+    }
+    wait_durable(&log, &ids);
+    assert!(matches!(log.admit(id(9), vec![7; 1000]), Err(FrameLogError::Busy { .. })), "at the cap");
+    assert_eq!(log.counters().busy_frames.load(Ordering::Relaxed), 1);
+    assert_eq!(log.status(&id(9)), FrameStatus::Missing);
+    // Nothing named, nothing passed: no prune makes room.
+    assert!(log.prune(u64::MAX - 1).is_empty());
+    assert_eq!(log.held_bytes(), 4 * (RECORD_HEADER as u64 + 1000));
+    // A named fetch goes in past the cap.
+    assert_eq!(log.admit_named(id(10), vec![7; 1000]).expect("named"), Admitted::Queued);
+    wait_durable(&log, &[id(10)]);
+    // Blocks name and pass frames 1, 2 and 10: the first segment goes and
+    // the log admits again.
+    assert!(log.check_and_pin(&[ids[0], ids[1], id(10)], 5).ready());
+    log.note_included(&[ids[0], ids[1], id(10)]);
+    assert!(!log.prune(5).is_empty());
+    assert!(log.held_bytes() < cfg.max_log_bytes);
+    assert_eq!(log.admit(id(9), vec![7; 1000]).expect("room again"), Admitted::Queued);
+    let _ = std::fs::remove_dir_all(&dir);
 }

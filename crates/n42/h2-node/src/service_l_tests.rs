@@ -225,6 +225,8 @@ async fn frames_that_do_not_give_the_header_root_get_no_commit_vote() {
     // The verdict is cached: later wakeups neither read nor hash the
     // frames again.
     assert!(rig.svc.l_mode().expect("L").root_refused(&b));
+    // A block refused for its root does not move inclusion.
+    assert_eq!(log.latest_named_for_test(), 0);
     rig.svc.make_durable(b).await;
     assert!(!rig.svc.block_journal().expect("journal").contains(&b));
     assert!(rig.svc.l_mode().expect("L").root_refused(&b));

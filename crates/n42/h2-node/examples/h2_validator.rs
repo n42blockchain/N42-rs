@@ -633,6 +633,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             }
             Some(store) => {
+                // Amendment O: the operator's floor is recorded (or a start
+                // that would leave an earlier request behind refused) before
+                // the vote log is opened or created; `floor_start` removes it
+                // once `vote-floor.bin` holds it. Observers sign nothing and
+                // record no request.
+                if !observer && let Err(err) = store.begin_vote_floor_request(operator_vote_floor) {
+                    tracing::error!(target: "n42.h2.node", %err, "vote floor request: refusing to start");
+                    eprintln!("FATAL vote floor request: {err}");
+                    return Err(err.into());
+                }
                 // The vote log goes in whether or not there is anything to
                 // recover: it has to be durable before the first signature, not
                 // after the first restart.

@@ -19,6 +19,10 @@
 //! | Genesis justify | passes the extends rule whatever the parent | the block's parent has to be the genesis block |
 //! | `mobileRegistryRoot` without a mobileverify service | the build carries none (and fails on a MobileAnchor chain) | the parent's root is repeated (AM21/AM23) |
 //!
+//! [`VoteRules::durable_commit_gate`] (the perf knob `N42_PERF_AM35`) turns
+//! the AM35 row (commit vote after the block is durable) on alone, off
+//! profile 1; every other row stays today's.
+//!
 //! The rules are local switches set once before a node runs; what maps a
 //! genesis's `n42Profile` onto them is the chain-configuration layer's.
 
@@ -27,14 +31,24 @@
 pub struct VoteRules {
     /// The chain runs the mixed production standard's profile 1.
     pub profile1: bool,
+    /// AM35 alone, off profile 1 (the perf knob `N42_PERF_AM35`): the
+    /// CommitVote waits until its block is durable here, and nothing else
+    /// of profile 1 changes. Profile 1 has AM35 whatever this says.
+    pub durable_commit_gate: bool,
 }
 
 impl VoteRules {
     /// Today's behaviour.
-    pub const TODAY: Self = Self { profile1: false };
+    pub const TODAY: Self = Self { profile1: false, durable_commit_gate: false };
 
     /// Profile 1's rules.
-    pub const PROFILE1: Self = Self { profile1: true };
+    pub const PROFILE1: Self = Self { profile1: true, durable_commit_gate: false };
+
+    /// These rules with AM35's durable commit gate set to `on` (see
+    /// [`Self::durable_commit_gate`]); every other rule unchanged.
+    pub const fn with_durable_commit_gate(self, on: bool) -> Self {
+        Self { durable_commit_gate: on, ..self }
+    }
 
     /// Round 1 waits for the execution layer's check or the import, whatever
     /// the signing profile or the bench flags say; no header-only vote.
@@ -63,7 +77,7 @@ impl VoteRules {
     /// crash at any instant after the vote leaves the block readable on
     /// restart. The lock the vote carries is made durable by the vote log.
     pub const fn commit_vote_needs_durable_block(self) -> bool {
-        self.profile1
+        self.profile1 || self.durable_commit_gate
     }
 
     /// Progress votes may be sent and are read into the voters ledger.
@@ -113,6 +127,27 @@ impl VoteRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_durable_commit_gate_changes_am35_alone() {
+        let gated = VoteRules::TODAY.with_durable_commit_gate(true);
+        assert!(gated.commit_vote_needs_durable_block());
+        assert!(!gated.profile1);
+        // Every other rule stays today's.
+        let today = VoteRules::TODAY;
+        assert_eq!(gated.round1_needs_check(), today.round1_needs_check());
+        assert_eq!(gated.round1_needs_own_execution(), today.round1_needs_own_execution());
+        assert_eq!(gated.commit_vote_needs_own_import(), today.commit_vote_needs_own_import());
+        assert_eq!(gated.progress_votes_allowed(), today.progress_votes_allowed());
+        assert_eq!(gated.direct_votes_allowed(), today.direct_votes_allowed());
+        assert_eq!(gated.vote_before_slot_allowed(), today.vote_before_slot_allowed());
+        assert_eq!(gated.legacy_settlement_allowed(), today.legacy_settlement_allowed());
+        assert_eq!(gated.finalized_needs_reported_persistence(), today.finalized_needs_reported_persistence());
+        assert_eq!(gated.genesis_justify_extends_genesis(), today.genesis_justify_extends_genesis());
+        assert_eq!(gated.repeat_parent_registry_root(), today.repeat_parent_registry_root());
+        assert!(!today.with_durable_commit_gate(false).commit_vote_needs_durable_block());
+        assert!(VoteRules::PROFILE1.with_durable_commit_gate(false).commit_vote_needs_durable_block());
+    }
 
     #[test]
     fn the_default_is_today_and_profile1_closes_every_road() {

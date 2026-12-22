@@ -544,6 +544,64 @@ fn profile1_the_leaders_own_commit_vote_waits_for_the_durable_block() {
     }
 }
 
+/// AM35 off profile 1 (`N42_PERF_AM35`, [`VoteRules::durable_commit_gate`]):
+/// the follower's and the leader's commit votes are held until the block is
+/// reported durable, and released by that report; with the gate off they go
+/// at once, as today.
+#[test]
+fn the_perf_durable_commit_gate_holds_the_commit_vote_until_durable() {
+    let block = B256::repeat_byte(0xC1);
+    let other = B256::repeat_byte(0xC2);
+    let me = follower_of(&[1]);
+    let gated = VoteRules::TODAY.with_durable_commit_gate(true);
+    for rules in [gated, VoteRules::TODAY, VoteRules::TODAY.with_durable_commit_gate(false)] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, rules);
+        e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
+        let qc = prepare_qc(&e, &sks, &vs, 1, block);
+        e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 1, block_hash: block, qc })))
+            .expect("the PrepareQC");
+        let out = outputs(&mut rx);
+        if rules.durable_commit_gate {
+            assert_eq!(commit_votes(&out), 0, "gated: held until durable");
+            assert!(durability_wanted(&out, block), "gated: the durable write is asked for");
+            assert_eq!(e.persistable_lock().view, 0, "gated: the lock is not written before its block is durable");
+            e.process_event(ConsensusEvent::BlockDurable(other)).expect("another block durable");
+            assert_eq!(commit_votes(&outputs(&mut rx)), 0, "another block releases nothing");
+            e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+            assert_eq!(commit_votes(&outputs(&mut rx)), 1, "gated: the durable report releases the vote");
+            assert_eq!(e.persistable_lock().view, 1);
+        } else {
+            assert_eq!(commit_votes(&out), 1, "off: the commit vote goes at once");
+            assert!(!durability_wanted(&out, block));
+        }
+        assert_eq!(e.last_commit_voted_view(), 1, "{rules:?}");
+    }
+
+    // The leader's own commit vote.
+    let block = B256::repeat_byte(0xC3);
+    let (probe, ..) = engine(0, true, VoteRules::TODAY);
+    let leader = probe.leader_index_for_view(1);
+    for rules in [gated, VoteRules::TODAY] {
+        let (mut e, sks, _, mut rx) = engine(leader, true, rules);
+        e.process_event(ConsensusEvent::BlockReady(block, None)).expect("the leader's block");
+        let message = e.signing_profile.vote_message(1, block);
+        for voter in (0..4u32).filter(|i| *i != leader) {
+            let vote = Vote { view: 1, block_hash: block, voter, signature: e.signing_profile.sign(&sks[voter as usize], &message) };
+            e.process_event(ConsensusEvent::Message(ConsensusMessage::Vote(vote))).expect("a vote");
+        }
+        let out = outputs(&mut rx);
+        if rules.durable_commit_gate {
+            assert!(durability_wanted(&out, block), "gated: the leader asks for its block's durable write");
+            assert_eq!(e.last_commit_voted_view(), 0, "gated: the leader's commit vote is held");
+            e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+            assert_eq!(e.last_commit_voted_view(), 1, "gated: durable releases the leader's commit vote");
+        } else {
+            assert!(!durability_wanted(&out, block));
+            assert_eq!(e.last_commit_voted_view(), 1, "off: cast with the PrepareQC");
+        }
+    }
+}
+
 /// AM35 pitfall (a): a lock this node holds on a block that is not durable
 /// here never reaches the vote log. A follower locked on view 1's PrepareQC
 /// (block not durable, commit vote held) that R1-votes in view 2 writes its

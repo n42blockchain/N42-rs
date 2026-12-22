@@ -1572,6 +1572,8 @@ mod tests {
             "N42_SF_TX_DIRECT",
             "N42_SF_TX_ENCODE_THREADS",
             "N42_SF_TX_PIPELINE",
+            // AM35 off profile 1 (perf/am35-knob); profile 1 has AM35 anyway.
+            "N42_PERF_AM35",
         ];
         let v1 = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/gov5/V1/genesis_8s.json");
         let allowed: Vec<(&str, &str)> = ALLOWED_ENV.to_vec();

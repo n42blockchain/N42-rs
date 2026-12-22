@@ -921,6 +921,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let vote_rules = hotstuff_config
             .as_ref()
             .map_or(n42_h2_consensus::VoteRules::TODAY, n42_qmdb_reth::HotStuffGenesisConfig::vote_rules);
+        // AM35 off profile 1 (perf knob `N42_PERF_AM35`, on unless `0`/`off`):
+        // a commit vote waits for its block's synced copy in the journal, and
+        // no other profile-1 rule changes. On profile 1 AM35 is on already and
+        // the knob is refused with every other `N42_*` variable above.
+        let perf_am35 = if vote_rules.profile1 {
+            None
+        } else {
+            let on = n42_h2_node::block_journal::perf_am35_from_env()?;
+            n42_h2_node::block_journal::require_datadir_perf_am35(on, observer, datadir.as_deref())?;
+            Some(on)
+        };
+        let vote_rules = vote_rules.with_durable_commit_gate(perf_am35 == Some(true) && !observer);
         // v1.4 V14-1 (Profile 1 only): every member serves signed view
         // reports to the fleet's members; one that starts with no journal and
         // no operator floor collects them and takes the floor VAT(N0). An
@@ -940,6 +952,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if vote_rules.profile1 {
             service = service.with_vote_rules(vote_rules);
             println!("vote rules   : profile 1 (Round 1 after the check, commit vote after the own import)");
+        } else if vote_rules.durable_commit_gate {
+            service = service.with_vote_rules(vote_rules);
+            println!("vote rules   : today's, plus AM35 (commit vote after its block is durable; perf knob N42_PERF_AM35=on)");
         }
         if let Some(store) = store {
             // Inside the service, not on the event it emits: the checkpoint has
@@ -1164,13 +1179,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // AM35: on profile 1 a commit vote waits for its block's synced copy
         // in the journal, and a restart re-imports every journalled block the
         // execution layer lost before this node serves, votes or builds.
-        if vote_rules.profile1 {
+        // Off profile 1 the perf knob `N42_PERF_AM35` asks for the same.
+        if vote_rules.commit_vote_needs_durable_block() {
             match &datadir {
                 Some(dir) => {
                     let path = std::path::Path::new(dir).join(n42_h2_node::block_journal::JOURNAL_DIR);
                     let journal = n42_h2_node::block_journal::BlockJournal::open(&path)?;
+                    let knob = if vote_rules.profile1 { String::new() } else { ", perf knob N42_PERF_AM35=on".to_owned() };
                     println!(
-                        "block journal: {} ({} block(s) held); a commit vote waits for its block's synced copy (AM35)",
+                        "block journal: {} ({} block(s) held); a commit vote waits for its block's synced copy (AM35{knob})",
                         path.display(),
                         journal.len()
                     );
@@ -1182,6 +1199,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 None => println!("block journal: none (no --datadir); commit votes are not held for a durable write"),
             }
+        } else if perf_am35.is_some() {
+            println!(
+                "block journal: none; commit votes are not held for a durable write (AM35 off, perf knob N42_PERF_AM35={})",
+                if perf_am35 == Some(true) { "on, observer" } else { "off" }
+            );
         }
 
         println!("running…\n");

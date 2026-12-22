@@ -646,9 +646,26 @@ pub fn reconstruct_gov5_h2_block_from<T>(
 /// guessed the frame tree for a block its sealer rooted by MPT (their frame
 /// indexes differ) confirms the other root by the hash.
 pub fn reconstruct_gov5_h2_block_from_or_tx_root<T>(
+    block: Block<T, N42Header>,
+    execution: &ExecutionData,
+    alternate: impl FnOnce() -> Option<B256>,
+) -> Result<Block<T, N42Header>, HeaderProfileError> {
+    reconstruct_gov5_h2_block_carrying_requests(block, execution, alternate, None)
+}
+
+/// [`reconstruct_gov5_h2_block_from_or_tx_root`] with one more candidate for
+/// the requests hash: `carried`, the hash a profile-1 header carries for its
+/// parent's execution (AM25, deferred). A payload rebuilds the requests hash
+/// from its request list, and no Engine API method carries a bare hash: a
+/// JSON `newPayload` of a block whose parent made requests arrives with an
+/// empty list, and an own build's payload lists the block's own requests.
+/// The node knows the parent's executed requests hash; the block hash picks,
+/// and the carried value is checked against the parent's execution after.
+pub fn reconstruct_gov5_h2_block_carrying_requests<T>(
     mut block: Block<T, N42Header>,
     execution: &ExecutionData,
     alternate: impl FnOnce() -> Option<B256>,
+    carried: Option<B256>,
 ) -> Result<Block<T, N42Header>, HeaderProfileError> {
     let expected = execution.block_hash();
     validate_gov5_h2_header(&block.header)?;
@@ -691,6 +708,14 @@ pub fn reconstruct_gov5_h2_block_from_or_tx_root<T>(
     // Amsterdam block with both access-list-hash candidates equal -- the one
     // dimension not tried was this one.
     let slot_numbers = if block.header.slot_number.is_some() { vec![block.header.slot_number, None] } else { vec![None] };
+    // The requests hash: the payload's, and the carried one when it differs
+    // (only on a header that has the field at all).
+    let mut requests_hashes = vec![block.header.requests_hash];
+    if let (Some(_), Some(carried)) = (block.header.requests_hash, carried) {
+        if block.header.requests_hash != Some(carried) {
+            requests_hashes.push(Some(carried));
+        }
+    }
     let mut alternate = Some(alternate);
     loop {
         for ommers_hash in [B256::ZERO, EMPTY_OMMER_ROOT_HASH] {
@@ -698,13 +723,16 @@ pub fn reconstruct_gov5_h2_block_from_or_tx_root<T>(
                 for withdrawals_root in &withdrawals_roots {
                     for bal_hash in &bal_hashes {
                         for slot_number in &slot_numbers {
-                            block.header.ommers_hash = ommers_hash;
-                            block.header.difficulty = difficulty;
-                            block.header.withdrawals_root = *withdrawals_root;
-                            block.header.block_access_list_hash = *bal_hash;
-                            block.header.slot_number = *slot_number;
-                            if block.header.hash_slow() == expected {
-                                return Ok(block);
+                            for requests_hash in &requests_hashes {
+                                block.header.ommers_hash = ommers_hash;
+                                block.header.difficulty = difficulty;
+                                block.header.withdrawals_root = *withdrawals_root;
+                                block.header.block_access_list_hash = *bal_hash;
+                                block.header.slot_number = *slot_number;
+                                block.header.requests_hash = *requests_hash;
+                                if block.header.hash_slow() == expected {
+                                    return Ok(block);
+                                }
                             }
                         }
                     }
@@ -721,7 +749,7 @@ pub fn reconstruct_gov5_h2_block_from_or_tx_root<T>(
     Err(HeaderProfileError::Reconstruction(format!(
         "no gov5 header variant hashes to the payload's block hash {expected}: number {} slot {:?} \
          bal hash candidates {:?} withdrawals roots {:?} requests hash {:?}",
-        block.header.number, block.header.slot_number, bal_hashes, withdrawals_roots, block.header.requests_hash
+        block.header.number, block.header.slot_number, bal_hashes, withdrawals_roots, requests_hashes
     )))
 }
 
@@ -1428,6 +1456,53 @@ mod tests {
         let mut payload = execution_data_for_block(block.header.hash_slow(), &block);
         payload.payload.as_v1_mut().block_hash = B256::repeat_byte(0xEE);
         assert!(reconstruct_gov5_h2_block::<TxEnvelope>(&payload).is_err());
+    }
+
+    /// The requests hash ra computed for block 7 of the b-requests-halt run
+    /// (one 0x02 consolidation request, 117 bytes): what block 8's header
+    /// carries under AM25.
+    const RA_BLOCK7_REQUESTS_HASH: B256 = b256!("741d3494622761bc51c82f22f656426c4e0027347e1acaf89bd400586fb66b3d");
+
+    /// A child of a block that made requests, as the three roads hand it to
+    /// an execution layer: the in-process conversion (the hash itself), a
+    /// JSON `newPayload` (no Engine API method carries a bare hash: an empty
+    /// list), and a leader's own build (the block's own requests). Only the
+    /// first reconstructed before; with the carried hash all three do, and a
+    /// wrong carried hash still does not.
+    #[test]
+    fn a_child_carrying_its_parents_requests_hash_reconstructs_on_every_road() {
+        let mut header = fixture_header();
+        header.requests_hash = Some(RA_BLOCK7_REQUESTS_HASH);
+        let block = block_for_header(header, vec![]);
+        let hash = block.header.hash_slow();
+        let in_process = execution_data_for_block(hash, &block);
+        assert_eq!(in_process.sidecar.requests_hash(), Some(RA_BLOCK7_REQUESTS_HASH));
+        assert_eq!(reconstruct_gov5_h2_block::<TxEnvelope>(&in_process).unwrap().header.hash_slow(), hash);
+
+        let with_list = |list: Vec<Bytes>| {
+            let mut data = in_process.clone();
+            let cancun = data.sidecar.cancun().cloned().unwrap();
+            data.sidecar = ExecutionPayloadSidecar::v4(
+                cancun,
+                PraguePayloadFields { requests: RequestsOrHash::Requests(Requests::new(list)) },
+            );
+            data
+        };
+        let json = with_list(Vec::new());
+        let own_build = with_list(vec![Bytes::from_static(&[0x02, 0xaa])]);
+        for data in [&json, &own_build] {
+            let decoded = block_with_payload_root(data.clone().try_into_block::<TxEnvelope>().unwrap(), &data.payload);
+            assert!(reconstruct_gov5_h2_block::<TxEnvelope>(data).is_err(), "the halt: the list cannot give the carried hash");
+            let rebuilt =
+                reconstruct_gov5_h2_block_carrying_requests(decoded.clone(), data, || None, Some(RA_BLOCK7_REQUESTS_HASH))
+                    .unwrap();
+            assert_eq!(rebuilt.header.hash_slow(), hash);
+            assert_eq!(rebuilt.header.requests_hash, Some(RA_BLOCK7_REQUESTS_HASH));
+            assert!(
+                reconstruct_gov5_h2_block_carrying_requests(decoded, data, || None, Some(B256::repeat_byte(0x74))).is_err(),
+                "a carried hash the header does not hold picks nothing"
+            );
+        }
     }
 
     include!("header_profile_fixture.rs");

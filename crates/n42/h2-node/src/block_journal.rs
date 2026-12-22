@@ -47,6 +47,8 @@ pub const JOURNAL_DIR: &str = "block-journal";
 const MAGIC: &[u8; 8] = b"N42BJ001";
 const SUFFIX: &str = ".blk";
 const TMP_SUFFIX: &str = ".tmp";
+/// A record taken out of the journal ([`BlockJournal::quarantine`]).
+const CORRUPT_SUFFIX: &str = ".corrupt";
 
 /// A journal error: an I/O failure on `path`, or a file that is not a
 /// journal record.
@@ -177,6 +179,31 @@ impl BlockJournal {
         File::open(&self.dir).and_then(|dir| dir.sync_all()).map_err(io(&self.dir))?;
         self.note(number, hash, parent);
         Ok(())
+    }
+
+    /// Takes a journalled block whose body turned out unusable (it does not
+    /// decode or hash to its name) out of the journal: the file is renamed
+    /// to `<name>.corrupt` (kept for the operator, never read again) and the
+    /// block is no longer [`Self::contains`]ed, so the next durability
+    /// request writes it afresh from a good copy instead of counting the
+    /// damaged one as durable (durability audit 2026-12-22 F7). Returns
+    /// whether the block was journalled.
+    pub fn quarantine(&mut self, hash: &B256) -> Result<bool, JournalError> {
+        let Some((number, _)) = self.index.get(hash).copied() else {
+            return Ok(false);
+        };
+        let path = self.path_of(number, hash);
+        let aside = path.with_extension(&CORRUPT_SUFFIX[1..]);
+        fs::rename(&path, &aside).map_err(io(&path))?;
+        File::open(&self.dir).and_then(|dir| dir.sync_all()).map_err(io(&self.dir))?;
+        self.index.remove(hash);
+        if let Some(at) = self.by_number.get_mut(&number) {
+            at.retain(|h| h != hash);
+            if at.is_empty() {
+                self.by_number.remove(&number);
+            }
+        }
+        Ok(true)
     }
 
     /// Every journalled block, lowest number first.
@@ -310,6 +337,31 @@ mod tests {
         assert_eq!(j.prune_at_or_below(4), 0);
         let j = BlockJournal::open(&dir).expect("reopen after prune");
         assert_eq!(j.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Audit F7: a record whose body is unusable is taken out of the
+    /// journal: no longer counted as durable, kept aside as `.corrupt`, not
+    /// indexed by a reopen, and written afresh by the next append.
+    #[test]
+    fn a_quarantined_record_is_not_durable_and_is_written_again() {
+        let dir = scratch("quarantine");
+        let (a, b) = (B256::repeat_byte(4), B256::repeat_byte(5));
+        let mut j = BlockJournal::open(&dir).expect("open");
+        j.append(7, a, B256::ZERO, b"seven").expect("append");
+        j.append(8, b, a, b"eight").expect("append");
+        let name = format!("{:020}-{b:x}", 8);
+        fs::write(dir.join(format!("{name}{SUFFIX}")), [MAGIC.as_slice(), a.as_slice(), b"damaged"].concat()).expect("damage");
+        assert!(j.quarantine(&b).expect("quarantine"));
+        assert!(!j.contains(&b), "no longer durable");
+        assert!(!j.quarantine(&b).expect("again"), "already out");
+        assert!(dir.join(format!("{name}{CORRUPT_SUFFIX}")).exists(), "kept aside for the operator");
+        assert!(!dir.join(format!("{name}{SUFFIX}")).exists());
+        let mut j = BlockJournal::open(&dir).expect("reopen");
+        assert!(j.contains(&a) && !j.contains(&b), "the reopen does not index it");
+        j.append(8, b, a, b"eight").expect("written afresh");
+        let entries = j.entries().expect("entries");
+        assert_eq!(entries.iter().find(|e| e.hash == b).map(|e| e.body.to_vec()), Some(b"eight".to_vec()));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -42,6 +42,12 @@ pub const METRIC_BLOCKS_REFUSED_TOTAL: &str = "n42_blocks_refused_total";
 /// committed head (unavailable, a pending commit, a failed marker write); 0
 /// when it does not wait.
 pub const METRIC_COMMITTED_HEAD_WAIT_SECONDS: &str = "n42_committed_head_wait_seconds";
+/// Liveness audit F3: Timeout records that failed (the Timeout was
+/// withheld, the process kept running and retries on the view timer).
+pub const METRIC_TIMEOUT_RECORD_FAILURES_TOTAL: &str = "n42_timeout_record_failures_total";
+/// Liveness audit F3: 1 while this node's Timeout for its view is withheld
+/// because its record could not be written; 0 once one lands.
+pub const METRIC_TIMEOUT_WITHHELD: &str = "n42_timeout_withheld";
 
 /// The seven J2 names, for a test or a scrape check.
 pub const J2_METRICS: [&str; 7] = [
@@ -107,6 +113,8 @@ pub fn install_prometheus() -> Option<PrometheusHandle> {
     metrics::describe_gauge!(METRIC_COMMITTED_VIEW, "View of the last committed block");
     metrics::describe_gauge!(METRIC_COMMITTED_NUMBER, "Number of the last committed block");
     metrics::describe_counter!(METRIC_VIEW_TIMEOUTS_TOTAL, "Views this node timed out");
+    metrics::describe_counter!(METRIC_TIMEOUT_RECORD_FAILURES_TOTAL, "Timeout records that failed; the Timeout was withheld");
+    metrics::describe_gauge!(METRIC_TIMEOUT_WITHHELD, "1 while this node's Timeout is withheld for a failed record");
     metrics::describe_counter!(METRIC_TC_FORMED_TOTAL, "Timeout certificates this node formed");
     metrics::describe_counter!(METRIC_EQUIVOCATIONS_TOTAL, "Equivocations recorded (E15)");
     metrics::describe_counter!(METRIC_BLOCKS_REFUSED_TOTAL, "Blocks refused, by reason");

@@ -732,6 +732,9 @@ pub struct ConsensusEngine {
     vote_log_failures_in_a_row: u32,
     /// Vote-log failures since start.
     vote_log_failures_total: u64,
+    /// Timeout-record failures since the last Timeout record that landed
+    /// (liveness audit 2026-12-22 F3): this view's Timeout is withheld.
+    timeout_log_failures_in_a_row: u32,
     /// Timeout certificates this node formed from a timeout quorum since start.
     pub(super) tcs_formed_total: u64,
     /// Why this node no longer votes, proposes or times out, if it does not
@@ -886,6 +889,7 @@ impl ConsensusEngine {
             vote_log_fatal_after: DEFAULT_VOTE_LOG_FATAL_AFTER,
             vote_log_failures_in_a_row: 0,
             vote_log_failures_total: 0,
+            timeout_log_failures_in_a_row: 0,
             tcs_formed_total: 0,
             voting_halted: None,
             reserved_proposal: None,
@@ -1039,6 +1043,7 @@ impl ConsensusEngine {
             vote_log_fatal_after: DEFAULT_VOTE_LOG_FATAL_AFTER,
             vote_log_failures_in_a_row: 0,
             vote_log_failures_total: 0,
+            timeout_log_failures_in_a_row: 0,
             tcs_formed_total: 0,
             voting_halted: None,
             reserved_proposal: None,
@@ -1664,6 +1669,37 @@ impl ConsensusEngine {
     /// Vote-log failures since the last write that succeeded.
     pub const fn vote_log_failures_in_a_row(&self) -> u32 {
         self.vote_log_failures_in_a_row
+    }
+
+    /// Timeout-record failures since the last Timeout record that landed:
+    /// while it is above zero this node's Timeout for the view is withheld
+    /// and retried on every firing of the view timer.
+    pub const fn timeout_log_failures_in_a_row(&self) -> u32 {
+        self.timeout_log_failures_in_a_row
+    }
+
+    /// Counts one Timeout record's outcome (liveness audit 2026-12-22 F3).
+    /// Unlike a vote's, a failed Timeout record never ends the run of the
+    /// node: the Timeout is not signed or sent, the watermarks stay where
+    /// the disk has them, and the view timer retries the write. What is on
+    /// disk stays trustworthy either way -- the in-place record is either
+    /// the old one or the new one (a torn one fails its CRC and refuses the
+    /// next start), and both are at or above what this node signed. The
+    /// failure is still returned (not fatal), counted in the totals, and
+    /// does not reset or lengthen the vote run that
+    /// [`Self::note_vote_log`] judges.
+    pub(super) fn note_timeout_log(&mut self, logged: ConsensusResult<()>) -> ConsensusResult<()> {
+        match logged {
+            Ok(()) => {
+                self.timeout_log_failures_in_a_row = 0;
+                Ok(())
+            }
+            Err(err) => {
+                self.vote_log_failures_total = self.vote_log_failures_total.saturating_add(1);
+                self.timeout_log_failures_in_a_row = self.timeout_log_failures_in_a_row.saturating_add(1);
+                Err(err)
+            }
+        }
     }
 
     /// Stops this node voting, proposing and broadcasting timeouts for the

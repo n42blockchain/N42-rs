@@ -775,6 +775,12 @@ pub struct H2Service<E> {
     /// Commits decided before this node held their block's header: checked
     /// against the committed chain once the header arrives (bounded).
     unchecked_commits: std::collections::HashMap<B256, QuorumCertificate>,
+    /// Where [`Self::unchecked_commits`] and the highest checked commit are
+    /// kept across a restart ([`crate::unchecked_commits`]; audit F6).
+    unchecked_commits_file: Option<std::path::PathBuf>,
+    /// When the last "could not record a Timeout" error was logged, and the
+    /// run's count then (rate limit; `None` while Timeouts are recorded).
+    timeout_record_error_at: Option<(std::time::Instant, u32)>,
     /// The committed-head marker (`<datadir>/committed-head.bin`), written
     /// at every commit before the checkpoint (Profile 1).
     committed_head_file: Option<std::path::PathBuf>,
@@ -1813,6 +1819,10 @@ const REMEMBERED_TIMESTAMPS: usize = 256;
 /// when it arrives ([`H2Service::commit_conflicts`]).
 const MAX_UNCHECKED_COMMITS: usize = 256;
 
+/// How often the "could not record a Timeout" error repeats while the
+/// record keeps failing (liveness audit F3).
+const TIMEOUT_RECORD_ERROR_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What a leader knows when deciding whether, and how, to propose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalContext {
@@ -2439,6 +2449,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             durability_pending: Vec::new(),
             durability_warned: false,
             unchecked_commits: std::collections::HashMap::new(),
+            unchecked_commits_file: None,
+            timeout_record_error_at: None,
             committed_head_file: None,
             committed_head_started: false,
             committed_head_link_miss: None,
@@ -2836,8 +2848,68 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.unchecked_commits.clear();
             }
             self.unchecked_commits.insert(block_hash, commit_qc.clone());
+            // Durable before the checkpoint takes this commit (audit F6): a
+            // restart before the header arrives still checks it. A failed
+            // write refuses the commit as a conflict would: nothing of it is
+            // written or sent.
+            if let Err(err) = self.persist_unchecked_commits() {
+                error!(target: "n42.h2.node", %err, view = commit_qc.view, ?block_hash,
+                    "could not persist a commit awaiting its conflict check; the commit is not being finalised");
+                return true;
+            }
         }
         false
+    }
+
+    /// Writes the unchecked commits and the highest checked commit to
+    /// [`Self::unchecked_commits_file`] (removes it when none is pending).
+    fn persist_unchecked_commits(&self) -> std::io::Result<()> {
+        let Some(path) = self.unchecked_commits_file.as_ref() else { return Ok(()) };
+        let record = crate::unchecked_commits::UncheckedCommits {
+            checked: self.sync_safety.committed_head_qc(),
+            unchecked: self.unchecked_commits.values().cloned().collect(),
+        };
+        crate::unchecked_commits::store(path, &record)
+    }
+
+    /// Keeps the commits awaiting their conflict check at `path` (audit F6)
+    /// and takes back what a previous run left there: the highest commit it
+    /// checked becomes a committed record again, and every unchecked commit
+    /// is checked when its header arrives. Each QC is verified in full
+    /// first; one that does not verify, or a file that does not parse, is
+    /// logged and skipped (it only ever adds detection).
+    #[must_use]
+    pub fn with_unchecked_commits_file(mut self, path: std::path::PathBuf) -> Self {
+        match crate::unchecked_commits::load(&path) {
+            Ok(Some(record)) => {
+                if let Some((number, qc)) = record.checked {
+                    match self.engine.verify_commit_qc_strict(&qc) {
+                        Ok(()) => {
+                            if let Err(halt) = self.sync_safety.note_committed(Some(number), &qc) {
+                                warn!(target: "n42.h2.node", ?halt, "the restored checked commit contradicts a record; not kept");
+                            }
+                        }
+                        Err(err) => warn!(target: "n42.h2.node", %err, view = qc.view,
+                            "a checked commit in the unchecked-commit file does not verify; skipped"),
+                    }
+                }
+                for qc in record.unchecked {
+                    match self.engine.verify_commit_qc_strict(&qc) {
+                        Ok(()) => {
+                            info!(target: "n42.h2.node", view = qc.view, block = ?qc.block_hash,
+                                "a commit decided before its header, restored: checked when the header arrives");
+                            self.unchecked_commits.insert(qc.block_hash, qc);
+                        }
+                        Err(err) => warn!(target: "n42.h2.node", %err, view = qc.view,
+                            "an unchecked commit in its file does not verify; skipped"),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!(target: "n42.h2.node", %err, "the unchecked-commit file cannot be read; ignored"),
+        }
+        self.unchecked_commits_file = Some(path);
+        self
     }
 
     /// Why this node no longer votes, if it does not.
@@ -3691,7 +3763,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.driver.discard_prepared();
                 }
                 metrics::counter!(crate::ops::METRIC_VIEW_TIMEOUTS_TOTAL).increment(1);
-                self.engine.on_timeout()?;
+                self.time_out_view()?;
             }
             () = tokio::time::sleep_until(propose_at), if self.proposal_deferred => {
                 // Nothing happened; the builder is asked again -- at once when
@@ -5664,8 +5736,46 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Ok(());
         }
         warn!(target: "n42.h2.node", view, reason, "AM42: the leader cannot build in its view; timing it out at once");
-        self.engine.on_timeout()?;
-        Ok(())
+        self.time_out_view()
+    }
+
+    /// The engine's view timeout, kept up through a failed Timeout record
+    /// (liveness audit 2026-12-22 F3). The engine withholds the Timeout when
+    /// its record cannot be written (nothing signed or sent, watermarks
+    /// unchanged) and its view timer fires again, retrying the write; one
+    /// failed write used to end the process here. Now it is a loud error
+    /// (at most every [`TIMEOUT_RECORD_ERROR_EVERY`], with the run's count),
+    /// [`crate::ops::METRIC_TIMEOUT_RECORD_FAILURES_TOTAL`] and
+    /// [`crate::ops::METRIC_TIMEOUT_WITHHELD`], and the node stays up.
+    /// Only [`n42_h2_consensus::ConsensusError::Fatal`] still ends it: the run of failed vote
+    /// records the engine judges (votes, commit votes, own proposals; a
+    /// failed Timeout record is not counted there), or a fatal fault of any
+    /// other kind.
+    fn time_out_view(&mut self) -> Result<(), ServiceError> {
+        match self.engine.on_timeout() {
+            Ok(()) => {
+                if self.engine.timeout_log_failures_in_a_row() == 0 && self.timeout_record_error_at.take().is_some() {
+                    metrics::gauge!(crate::ops::METRIC_TIMEOUT_WITHHELD).set(0.0);
+                    info!(target: "n42.h2.node", view = self.engine.current_view(), "the Timeout record landed again; Timeouts are sent");
+                }
+                Ok(())
+            }
+            Err(err @ n42_h2_consensus::ConsensusError::Fatal { .. }) => Err(err.into()),
+            Err(err) => {
+                metrics::counter!(crate::ops::METRIC_TIMEOUT_RECORD_FAILURES_TOTAL).increment(1);
+                metrics::gauge!(crate::ops::METRIC_TIMEOUT_WITHHELD).set(1.0);
+                let now = std::time::Instant::now();
+                let due = self.timeout_record_error_at.is_none_or(|(at, _)| now.duration_since(at) >= TIMEOUT_RECORD_ERROR_EVERY);
+                if due {
+                    let failures = self.engine.timeout_log_failures_in_a_row();
+                    error!(target: "n42.h2.node", %err, view = self.engine.current_view(), failures,
+                        "COULD NOT RECORD A TIMEOUT: the Timeout is withheld and retried on the view timer; \
+                         this node stays up. Operator: fix the disk under the consensus datadir");
+                    self.timeout_record_error_at = Some((now, failures));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Builds and announces a block when this node is the leader of a view it
@@ -8973,6 +9083,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// A journalled block whose body is unusable leaves the journal (kept
+    /// aside as `.corrupt`): counted as durable, it would release a commit
+    /// vote for a block this node cannot serve (durability audit F7). A
+    /// rename that fails stops the start.
+    fn quarantine_journalled(&mut self, hash: B256) -> Result<(), ServiceError> {
+        let Some(journal) = self.block_journal.as_mut() else { return Ok(()) };
+        journal
+            .quarantine(&hash)
+            .map(|_| ())
+            .map_err(|err| ServiceError::Fatal { reason: "block_journal", detail: err.to_string() })
+    }
+
     /// AM35 at start: every journalled block above the execution layer's
     /// head that it does not hold is imported into it again (lowest first,
     /// as a pulled block:
@@ -9011,11 +9133,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             let block = match self.decode_body(&entry.body) {
                 Ok(block) if block.block_hash == entry.hash => block,
                 Ok(block) => {
-                    warn!(target: "n42.h2.node", file_hash = ?entry.hash, body_hash = ?block.block_hash, "a journalled body does not hash to its file name; skipped");
+                    warn!(target: "n42.h2.node", file_hash = ?entry.hash, body_hash = ?block.block_hash, "a journalled body does not hash to its file name; skipped and taken out of the journal");
+                    self.quarantine_journalled(entry.hash)?;
                     continue;
                 }
                 Err(err) => {
-                    warn!(target: "n42.h2.node", hash = ?entry.hash, %err, "a journalled body does not decode; skipped");
+                    warn!(target: "n42.h2.node", hash = ?entry.hash, %err, "a journalled body does not decode; skipped and taken out of the journal");
+                    self.quarantine_journalled(entry.hash)?;
                     continue;
                 }
             };
@@ -9896,6 +10020,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                 });
                 if let Some((halt, height)) = found {
                     self.enter_safety_halt(&halt, "live-commit", Some(height));
+                } else if let Err(err) = self.persist_unchecked_commits() {
+                    // The file still names it: checked once more after a
+                    // restart, which is harmless.
+                    warn!(target: "n42.h2.node", %err, "could not update the unchecked-commit file");
                 }
             }
             // gov5's header vote under its two-phase gate (audit 2026-10

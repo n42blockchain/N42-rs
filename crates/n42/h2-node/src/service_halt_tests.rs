@@ -196,6 +196,57 @@ async fn a_halted_node_emits_no_late_vote_or_message_and_proposes_nothing() {
     assert_eq!(rig.el.calls().len(), calls, "no build asked for");
 }
 
+/// Durability audit F6: a commit decided before its header, then a
+/// restart before the header arrives. The restarted node still checks it
+/// against the commit it had checked before: the pending check and that
+/// record are kept in `unchecked-commits.json`, written before the
+/// checkpoint. Without the file (as before) the restarted node has no
+/// record to check against and follows the conflicting chain.
+#[tokio::test]
+async fn a_conflicting_commit_decided_before_its_header_still_halts_after_a_restart() {
+    let (keys, set) = super::keys(4);
+    let (theirs, header, _) = sibling_of_three();
+    let mut files = Vec::new();
+    for keep in [true, false] {
+        let dir = scratch(if keep { "unchecked-kept" } else { "unchecked-lost" });
+        let path = crate::unchecked_commits::path_in(&dir);
+        {
+            let mut rig = node_in(&keys, &set, 0, None).await;
+            if keep {
+                rig.svc = rig.svc.with_unchecked_commits_file(path.clone());
+            }
+            let blocks = chain(3);
+            for (hash, header, _) in &blocks {
+                rig.svc.remember_block(*hash, header);
+            }
+            let ours = commit_qc_for(&rig, &[0, 1, 2], 3, blocks[2].0);
+            let mut events = Vec::new();
+            rig.svc.sync_note_commit(Some(3), &ours, &mut events);
+            let qc = commit_qc(&rig, &[0, 1, 2], 5, theirs, theirs);
+            decide(&mut rig, qc).await;
+            assert_running(&rig, "height unknown");
+            assert_eq!(path.exists(), keep, "kept for a restart");
+        }
+        // The restart: nothing in memory but what the datadir holds.
+        let mut rig = node_in(&keys, &set, 0, None).await;
+        if keep {
+            rig.svc = rig.svc.with_unchecked_commits_file(path.clone());
+        }
+        rig.svc.remember_block(theirs, &header);
+        let halted = rig.svc.safety_halt().map(|h| h.reason());
+        if keep {
+            assert_eq!(halted, Some("conflict"), "checked on the header after the restart");
+            assert!(rig.svc.driver.is_halted());
+        } else {
+            assert_eq!(halted, None, "the defect: lost with the restart");
+        }
+        files.push(dir);
+    }
+    for dir in files {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[tokio::test]
 async fn the_halt_survives_a_restart_and_only_moving_the_evidence_away_resumes() {
     let dir = scratch("restart");

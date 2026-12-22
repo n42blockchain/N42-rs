@@ -242,7 +242,7 @@ fn parent_dir(path: &Path) -> &Path {
 
 /// `bytes` to `tmp`, synced, renamed over `path`, the directory (created
 /// if missing) synced.
-fn write_durably(
+pub(crate) fn write_durably(
     path: &Path,
     tmp: &Path,
     bytes: &[u8],
@@ -261,7 +261,7 @@ fn write_durably(
 }
 
 /// Syncs a directory, so a rename in it survives a power loss.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 

@@ -1923,6 +1923,37 @@ async fn a_restart_reimports_the_journalled_blocks_the_execution_layer_lost() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Durability audit F7: a journalled block whose body does not decode is
+/// skipped at restart AND taken out of the journal, so it is not counted as
+/// durable: a durability request for it writes it afresh from a good copy
+/// (before, `make_durable` found it journalled and released the commit vote
+/// for a block this node could not serve).
+#[tokio::test]
+async fn a_restart_takes_a_damaged_journalled_body_out_of_the_journal() {
+    let dir = journal_dir("restore-damaged");
+    let (a, header_a, body_a) = block(1, ID.genesis_hash);
+    {
+        let mut journal = crate::block_journal::BlockJournal::open(&dir).expect("journal");
+        journal.append(1, a, ID.genesis_hash, b"not a block body").expect("append");
+    }
+    let rig = node(4, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1)
+        .with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    assert_eq!(svc.restore_block_journal().await.expect("restore"), 0);
+    assert!(!svc.block_journal().expect("journal").contains(&a), "not durable");
+    assert!(!svc.engine.has_imported_block(&a));
+    // A good copy arrives; the durability request journals it.
+    svc.remember_block(a, &header_a);
+    svc.remember_body(a, body_a.clone());
+    svc.make_durable(a).await;
+    let journal = svc.block_journal().expect("journal");
+    assert!(journal.contains(&a));
+    assert_eq!(journal.entries().expect("entries").iter().find(|e| e.hash == a).map(|e| e.body.clone()), Some(body_a));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// AM35 pitfall (b): replay is keyed by hash, not height. The execution
 /// layer holds a different block at the journalled block's height (its
 /// canonical one): the journalled block is still executed back in (served
@@ -2202,4 +2233,49 @@ async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
         assert_eq!(record["view"], view);
         assert_eq!(record["validatorIndex"], voter);
     }
+}
+
+/// Fails every Timeout record while `fail` is set.
+#[derive(Debug, Default)]
+struct FullDisk {
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl n42_h2_consensus::VoteLogWriter for FullDisk {
+    fn record_vote(&self, _: u64, _: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_commit_vote(&self, _: u64, _: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_timeout(&self, _: u64, _: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(n42_h2_consensus::ConsensusError::VoteLogFsync("injected: no space left on device".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Liveness audit 2026-12-22 F3: a view timeout whose Timeout record fails
+/// used to end the process (`on_timeout()?` in the timer branch). The
+/// service now keeps running: the step returns no error, the error is
+/// logged (rate-limited) and the Timeout is withheld until a record lands.
+#[tokio::test]
+async fn a_failed_timeout_record_keeps_the_node_up_and_retries() {
+    let disk = Arc::new(FullDisk::default());
+    disk.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut rig = node_with_vote_log(4, 1, disk.clone()).await;
+    for _ in 0..5 {
+        rig.svc.time_out_view().expect("the node stays up");
+    }
+    assert_eq!(rig.svc.engine.timeout_log_failures_in_a_row(), 5);
+    assert!(rig.svc.timeout_record_error_at.is_some(), "the error was logged");
+    assert_eq!(rig.svc.voting_halted(), None);
+    assert!(rig.svc.fatal.is_none());
+    disk.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    rig.svc.time_out_view().expect("recovered");
+    assert_eq!(rig.svc.engine.timeout_log_failures_in_a_row(), 0);
+    assert!(rig.svc.timeout_record_error_at.is_none(), "back to normal");
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), rig.svc.engine.current_view(), "the Timeout is recorded");
 }

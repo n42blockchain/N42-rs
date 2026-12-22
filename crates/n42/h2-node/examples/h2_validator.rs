@@ -212,6 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut block_interval_ms: Option<u64> = None;
     let mut straggler_grace_ms: u64 = 0;
     let mut direct_push = false;
+    let mut require_anchor = false;
     let mut body_port_offset: u16 = 1000;
     let mut base_timeout_ms: Option<u64> = None;
     let mut max_timeout_ms: Option<u64> = None;
@@ -255,6 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--node-key" => node_key = Some(args.next().ok_or("--node-key needs a hex secret")?),
             "--direct-block-push" => direct_push = true,
+            "--cp1.require-anchor" => require_anchor = true,
             "--block-interval-ms" => {
                 block_interval_ms =
                     Some(args.next().ok_or("--block-interval-ms needs a value")?.parse()?)
@@ -603,6 +605,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let (output_tx, output_rx) = tokio::sync::mpsc::channel::<EngineOutput>(256);
+        // Durability audit F8: one process per consensus datadir, held until
+        // the process ends (a second one would keep its own vote record and
+        // both could sign in one view).
+        let _datadir_lock = match datadir.as_ref() {
+            Some(dir) => Some(n42_h2_node::DatadirLock::acquire(dir).map_err(|err| {
+                eprintln!("datadir      : REFUSING TO START: {err}");
+                err
+            })?),
+            None => None,
+        };
         let store = datadir
             .as_ref()
             .map(ConsensusStore::open)
@@ -800,10 +812,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // anchor CommitQC as its lock and enters its view + 1, journalled
         // before anything is signed -- once the anchor is re-verified and
         // bound to this node's snapshot (its QC or headers reach the
-        // execution layer's head). A journal present wins; any failure
-        // (unreadable or oversized file, another snapshot's anchor, a QC
-        // that does not verify) is logged and the node starts as without
-        // it. The vote floor rules above are unchanged by any of this.
+        // execution layer's head). A journal present wins. On a first start
+        // any failure (unreadable or oversized file, another snapshot's
+        // anchor, a QC that does not verify, a failed entry write) refuses
+        // the start, and so does a missing file with --cp1.require-anchor
+        // (durability audit F3). The vote floor rules above are unchanged
+        // by any of this.
         let start = n42_h2_node::settlement_start::decide_start(
             &el,
             &mut engine,
@@ -818,7 +832,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("execution    : at {latest} ({head:#x}), not at the checkpoint's {hash:#x}; starting from the execution layer (not reported committed)");
         }
         if let Some(err) = &start.anchor_read_error {
-            eprintln!("cp1 anchor   : NOT READ ({err}); starting without it");
+            eprintln!("cp1 anchor   : NOT READ ({err})");
         }
         {
             use n42_h2_node::cp1_anchor::AnchorSeed;
@@ -845,8 +859,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("cp1 anchor   : locked on the anchor CommitQC of view {qc_view}; entered view {view} (journalled)");
                 }
                 Some(AnchorSeed::Refused(reason)) => {
-                    eprintln!("cp1 anchor   : REFUSED ({reason}); starting without it");
-                    tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused; starting without it");
+                    eprintln!("cp1 anchor   : REFUSED ({reason})");
+                    tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused");
                 }
                 Some(AnchorSeed::EntryWriteFailed { qc_view, reason }) => {
                     eprintln!(
@@ -865,6 +879,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "CP1 anchor: lock raised in memory, view entry not journalled; not seeded");
                 }
             }
+        }
+        // Durability audit F3: a first start that is not locked on its
+        // anchor would vote with lock genesis; stop before anything signs.
+        if let Some(reason) = start
+            .anchor_refusal(journal_present, require_anchor)
+            .or_else(|| n42_h2_node::settlement_start::join_lock_refusal(&engine, journal_present, start.anchor_present))
+        {
+            eprintln!("cp1 anchor   : REFUSING TO START: {reason}");
+            return Err(format!("cp1 anchor: {reason}").into());
         }
         let mut driver = n42_h2_node::settlement_start::start_driver(el, start.start);
         // The execution layer's persistence readings, polled beside the loop
@@ -1003,6 +1026,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The committed-head marker (Profile 1's committed-head vote
             // rule): read at start, written at every commit.
             service = service.with_committed_head_file(n42_h2_consensus::committed_head_marker::marker_path(std::path::Path::new(dir)));
+            // Commits awaiting their conflict check, kept across a restart
+            // (durability audit F6).
+            service = service.with_unchecked_commits_file(n42_h2_node::unchecked_commits::path_in(std::path::Path::new(dir)));
             if service.safety_halt().is_some() {
                 println!("SAFETY HALT  : {} present; this node will not vote, propose or import (move it away to resume)", path.display());
             }
@@ -1502,6 +1528,10 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             floor the journal already holds
   --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key; on profile 1
                             only the path of a file of mode 0600 owned by the validator's user
+  --cp1.require-anchor      a member initialised from a snapshot bundle: refuse a start
+                            with no consensus journal unless it locks on the datadir's
+                            anchor CommitQC (an unreadable or refused anchor, or a failed
+                            entry write, refuses the first start anyway)
   --direct-block-push       hand each block body straight to every member as
                             well as publishing it; the topic stays the fallback (refused on profile 1)
   --block-interval-ms <n>   pace in milliseconds, overriding the chain's period.

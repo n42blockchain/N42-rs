@@ -621,7 +621,7 @@ impl ConsensusEngine {
             .vote_log
             .record_timeout(view, &lock)
             .inspect_err(|_| self.round_state.rollback_timeout(previous));
-        self.note_vote_log(logged)?;
+        self.note_timeout_log(logged)?;
         self.last_own_timeout_view = Some(self.last_own_timeout_view.map_or(view, |at| at.max(view)));
         Ok(self.own_timeout_message(view))
     }
@@ -721,7 +721,13 @@ impl ConsensusEngine {
         }
         if timed_out {
             tracing::info!(target: "n42::cl::timeout", view, "AM42: on entry, this view is already timed out; waiting for its TC");
-            let timeout = self.own_timeout_message(view);
+            // Through the vote log, never a bare signature: the phase is
+            // TimedOut also after a Timeout whose write failed (the
+            // watermarks were rolled back, nothing was sent), and a Timeout
+            // sent now without its record would leave this view's commit
+            // vote open (E7a; durability audit 2026-12-22 F2). Re-recording
+            // a Timeout that is on disk already writes the same watermarks.
+            let timeout = self.sign_own_timeout(view)?;
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(timeout)))?;
             return Ok(true);
         }

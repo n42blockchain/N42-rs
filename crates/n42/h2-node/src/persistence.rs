@@ -306,6 +306,59 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
     }
 }
 
+/// The lock file in a consensus datadir ([`DatadirLock`]).
+pub const DATADIR_LOCK_FILE: &str = "consensus.lock";
+
+/// An exclusive, advisory lock on a consensus datadir, held for the life of
+/// the validator process (durability audit 2026-12-22 F8). Two processes on
+/// one datadir each keep their own last vote record in memory and overwrite
+/// each other's: both can sign in one view. The lock is the kernel's
+/// (`flock`), released when the process exits or dies, so a crash leaves
+/// nothing to clean up; the file holds the holder's pid for the operator.
+#[derive(Debug)]
+pub struct DatadirLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl DatadirLock {
+    /// Takes the lock on `dir` (creating the directory and the file), or
+    /// says who holds it. Never waits.
+    pub fn acquire(dir: impl AsRef<Path>) -> Result<Self, String> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join(DATADIR_LOCK_FILE);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut holder = String::new();
+                let _ = file.read_to_string(&mut holder);
+                return Err(format!(
+                    "{} is locked by another process (pid {}): one consensus datadir, one validator",
+                    path.display(),
+                    holder.trim()
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", path.display())),
+        }
+        // The holder's pid, for the operator; the lock itself is the flock.
+        let _ = file.set_len(0).and_then(|()| file.write_all(std::process::id().to_string().as_bytes()));
+        Ok(Self { _file: file, path })
+    }
+
+    /// The lock file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// Consensus state on disk.
 #[derive(Debug)]
 pub struct ConsensusStore {
@@ -1417,6 +1470,25 @@ mod unsafe_knob_tests {
 
         assert!(!vote_log_nosync_from(env(&[("N42_VOTE_LOG_NOSYNC", "1")])), "no sync skipped unacknowledged");
         assert!(vote_log_nosync_from(env(&[("N42_VOTE_LOG_NOSYNC", "1"), ("N42_BENCH_UNSAFE", "1")])));
+    }
+}
+
+/// Audit F8: one consensus datadir, one validator process.
+#[cfg(test)]
+mod datadir_lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_holder_of_a_datadir_is_refused_until_the_first_lets_go() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let first = DatadirLock::acquire(dir.path()).expect("the first holder");
+        // A second open file description conflicts as a second process does.
+        let err = DatadirLock::acquire(dir.path()).expect_err("a second holder is refused");
+        assert!(err.contains("locked by another process") && err.contains(&std::process::id().to_string()), "{err}");
+        assert_eq!(first.path(), dir.path().join(DATADIR_LOCK_FILE));
+        drop(first);
+        let again = DatadirLock::acquire(dir.path()).expect("free once the holder is gone");
+        drop(again);
     }
 }
 

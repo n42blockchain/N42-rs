@@ -108,6 +108,22 @@ pub enum FrameError {
 
 /// Parses a whole frame (its header included) and computes its id.
 pub fn parse_frame(bytes: &[u8]) -> Result<ParsedFrame, FrameError> {
+    let (txs, attestations) = walk_frame(bytes)?;
+    let hashes: Vec<B256> = txs.iter().map(|range| keccak256(&bytes[range.clone()])).collect();
+    Ok(ParsedFrame { id: n42_tx_types::frame_root(&hashes), txs: txs.len(), attestations })
+}
+
+/// A frame's transactions' EIP-2718 bytes, in frame order.
+pub fn frame_transactions(bytes: &[u8]) -> Result<Vec<&[u8]>, FrameError> {
+    Ok(walk_frame(bytes)?.0.into_iter().map(|range| &bytes[range]).collect())
+}
+
+/// A frame's transactions (byte ranges) and attestations, checked for
+/// shape.
+#[allow(clippy::type_complexity)]
+fn walk_frame(
+    bytes: &[u8],
+) -> Result<(Vec<std::ops::Range<usize>>, Vec<n42_tx_types::FrameAttestation>), FrameError> {
     let take = |at: &mut usize, n: usize| -> Result<std::ops::Range<usize>, FrameError> {
         let end = at.checked_add(n).filter(|end| *end <= bytes.len()).ok_or(FrameError::Malformed("short"))?;
         let range = *at..end;
@@ -127,7 +143,7 @@ pub fn parse_frame(bytes: &[u8]) -> Result<ParsedFrame, FrameError> {
         return Err(FrameError::Malformed("count out of bounds"));
     }
     let claims = header & FRAME_CLAIMS != 0;
-    let mut hashes = Vec::with_capacity(count as usize);
+    let mut txs = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let len = u32::from_le_bytes(bytes[take(&mut at, 4)?].try_into().expect("4 bytes"));
         if len == 0 || len > MAX_TX_BYTES {
@@ -136,7 +152,7 @@ pub fn parse_frame(bytes: &[u8]) -> Result<ParsedFrame, FrameError> {
         if claims {
             take(&mut at, 20)?;
         }
-        hashes.push(keccak256(&bytes[take(&mut at, len as usize)?]));
+        txs.push(take(&mut at, len as usize)?);
     }
     let mut attestations = Vec::new();
     if header & FRAME_ATTESTED != 0 {
@@ -153,7 +169,7 @@ pub fn parse_frame(bytes: &[u8]) -> Result<ParsedFrame, FrameError> {
     if at != bytes.len() {
         return Err(FrameError::Malformed("trailing bytes"));
     }
-    Ok(ParsedFrame { id: n42_tx_types::frame_root(&hashes), txs: count as usize, attestations })
+    Ok((txs, attestations))
 }
 
 /// What admission checks a frame's attestations against: the gateways and

@@ -79,6 +79,12 @@ pub const RECORD_HEADER: usize = 4 + 4 + 32 + 32;
 /// 16 MiB; twice that is never a real frame).
 pub const MAX_RECORD_PAYLOAD: usize = 32 << 20;
 
+/// A frame payload's transaction count: its ingest wire header without
+/// the flag bits (claims, attestations, fetch).
+pub fn payload_tx_count(payload: &[u8]) -> u32 {
+    payload.get(..4).map_or(0, |h| u32::from_le_bytes(h.try_into().expect("4 bytes")) & 0x1FFF_FFFF)
+}
+
 /// The pin of a segment found at a restart, until
 /// [`FrameLog::repin_recovered`]: never pruned.
 pub const RECOVERED_PIN: u64 = u64::MAX;
@@ -283,6 +289,8 @@ pub struct Loc {
     pub off: u64,
     /// The payload's length.
     pub len: u32,
+    /// The frame's transaction count (its wire header's count).
+    pub txs: u32,
 }
 
 impl Loc {
@@ -450,7 +458,7 @@ fn scan_segment(path: &Path, seg: u32) -> Result<Scan, FrameLogError> {
         if checksum(len, &id, &payload) != header[40..72] {
             return Ok((found, off, Some(off)));
         }
-        found.push((id, Loc { seg, off, len }));
+        found.push((id, Loc { seg, off, len, txs: payload_tx_count(&payload) }));
         off += RECORD_HEADER as u64 + u64::from(len);
     }
 }
@@ -660,6 +668,13 @@ impl FrameLog {
         }
     }
 
+    /// Each durable frame's transaction count (`None`: not durable here).
+    pub fn tx_counts(&self, ids: &[B256]) -> Vec<Option<u32>> {
+        let state = self.shared.state.lock();
+        let mark = self.durable_mark();
+        ids.iter().map(|id| state.index.get(id).filter(|loc| loc.end() <= mark).map(|loc| loc.txs)).collect()
+    }
+
     /// Gives every segment found at the restart (pinned at
     /// [`RECOVERED_PIN`]) the pin `height`: the highest block number a vote
     /// before the restart may have named (the journal's highest).
@@ -834,7 +849,7 @@ fn run_writer(shared: &Shared, rx: Receiver<Item>, mut file: File, mut seg: u32)
                 off = 0;
                 rolled.push(seg);
             }
-            placed.push((item.id, Loc { seg, off, len: item.payload.len() as u32 }));
+            placed.push((item.id, Loc { seg, off, len: item.payload.len() as u32, txs: payload_tx_count(&item.payload) }));
             encode_record(&item.id, &item.payload, &mut buf);
             off += rec;
         }

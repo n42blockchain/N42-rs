@@ -59,6 +59,75 @@ pub struct LMode {
     fetch_tx: tokio::sync::mpsc::UnboundedSender<(B256, FetchOutcome)>,
     fetch_rx: tokio::sync::mpsc::UnboundedReceiver<(B256, FetchOutcome)>,
     failed_warned: bool,
+    root_refused: HashSet<B256>,
+}
+
+/// The transactions root the frames a description names give, in order,
+/// from this node's frame log: each whole frame's root is its id; only the
+/// last may be a prefix, rooted over its first `count` transactions' hashes
+/// (read back from the log). Mirrors the follower's assembly by
+/// description (`engine_validator::by_description`).
+pub fn description_root(log: &FrameLog, frames: &[(B256, u32)]) -> Result<B256, String> {
+    if frames.is_empty() {
+        return Ok(alloy_consensus::EMPTY_ROOT_HASH);
+    }
+    let ids: Vec<B256> = frames.iter().map(|(id, _)| *id).collect();
+    let held = log.tx_counts(&ids);
+    let last = frames.len() - 1;
+    let mut leaves = Vec::with_capacity(frames.len());
+    for (k, ((id, count), held)) in frames.iter().zip(held).enumerate() {
+        let held = held.ok_or_else(|| format!("frame {id} is not durable here"))?;
+        if *count == held {
+            leaves.push(*id);
+        } else if k == last && *count < held && *count > 0 {
+            let bytes = log.read(id).ok_or_else(|| format!("frame {id} cannot be read back"))?;
+            let txs = crate::frame_feed::frame_transactions(&bytes).map_err(|err| format!("frame {id}: {err}"))?;
+            let hashes: Vec<B256> = txs[..*count as usize].iter().map(alloy_primitives::keccak256).collect();
+            leaves.push(n42_tx_types::frame_root(&hashes));
+        } else {
+            return Err(format!("frame {id} holds {held} transactions, the description names {count} of it"));
+        }
+    }
+    Ok(n42_tx_types::frame_tree_root(&leaves))
+}
+
+/// Rebuilds a block's full gov5 body from its frame description (the
+/// journal's compact record) and this node's frame log: every named frame
+/// must be in the log (the last possibly cut to its prefix), and the
+/// rebuilt transactions must give the header's transactions root. Any
+/// failure is an error: a partial body is never returned.
+pub fn rebuild_body(
+    log: &FrameLog,
+    compact: &[u8],
+    profile: n42_h2_consensus::header_profile::N42HeaderProfile,
+    profile1: bool,
+) -> Result<Bytes, String> {
+    let decoded = n42_h2_consensus::decode_compact_body_with(compact, profile, profile1)
+        .map_err(|err| format!("the record does not decode: {err}"))?;
+    let frames = decoded.frames.clone().ok_or("the record is not a frame description")?;
+    let last = frames.len().saturating_sub(1);
+    let mut transactions: Vec<Bytes> = Vec::new();
+    let mut layout = Vec::with_capacity(frames.len());
+    for (k, (id, count)) in frames.iter().enumerate() {
+        let bytes = log.read(id).ok_or_else(|| format!("frame {id} is missing from the frame log"))?;
+        let txs = crate::frame_feed::frame_transactions(&bytes).map_err(|err| format!("frame {id}: {err}"))?;
+        let count = *count as usize;
+        if count == 0 || count > txs.len() || (k != last && count != txs.len()) {
+            return Err(format!("frame {id} holds {} transactions, the description names {count} of it", txs.len()));
+        }
+        transactions.extend(txs[..count].iter().map(|tx| Bytes::copy_from_slice(tx)));
+        layout.push(count);
+    }
+    let hashes: Vec<B256> = transactions.iter().map(alloy_primitives::keccak256).collect();
+    let root = if transactions.is_empty() {
+        alloy_consensus::EMPTY_ROOT_HASH
+    } else {
+        n42_tx_types::frame_tree_root_of(&hashes, &layout).ok_or("the layout does not cover the body")?
+    };
+    if root != decoded.header.transactions_root {
+        return Err(format!("rebuilt transactions root {root} is not the header's {}", decoded.header.transactions_root));
+    }
+    Ok(Bytes::from(n42_h2_consensus::rebuild_gov5_body(&decoded, &transactions)))
 }
 
 impl LMode {
@@ -80,6 +149,7 @@ impl LMode {
             fetch_tx,
             fetch_rx,
             failed_warned: false,
+            root_refused: HashSet::new(),
         }
     }
 
@@ -177,6 +247,27 @@ impl LMode {
         }
         if !check.pending.is_empty() {
             return LGate::Wait("named frames are admitted and not yet synced");
+        }
+        // The frames, in order, must give the header's transactions root:
+        // what is durable here is then the block the vote is for.
+        let root = description_root(&self.log, &frames);
+        if root.as_ref().ok() != Some(&decoded.header.transactions_root) {
+            if self.root_refused.len() >= TRACKED_BLOCKS {
+                self.root_refused.clear();
+            }
+            if self.root_refused.insert(block) {
+                metrics::counter!("n42_l_root_mismatch_total").increment(1);
+                tracing::error!(
+                    target: "n42.l",
+                    ?block,
+                    number,
+                    header_root = %decoded.header.transactions_root,
+                    frames = ids.len(),
+                    found = ?root,
+                    "the frames a block's description names do not give its transactions root: no commit vote"
+                );
+            }
+            return LGate::Wait("the named frames do not give the header's transactions root");
         }
         LGate::Ready { frames: ids.len() }
     }

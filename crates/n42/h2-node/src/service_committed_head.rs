@@ -287,6 +287,34 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// The height of the execution layer's head when it is an ancestor of the
+    /// committed head by the links held, so committed too: a bundle start has
+    /// the layer at the pivot and an anchor that certifies a block above it.
+    fn head_below(&self, hash: B256, height: u64, el_head: Option<(u64, B256)>) -> Option<u64> {
+        let (number, head) = el_head?;
+        let steps = height.checked_sub(number).filter(|steps| *steps <= crate::cp1_anchor::MAX_ANCHOR_AHEAD)?;
+        let below = (0..steps).try_fold(hash, |cursor, _| self.engine.linked_parent(&cursor))?;
+        (below == head).then_some(number)
+    }
+
+    /// The committed chain is held up to `number`, known without a live
+    /// commit: advertised and served from now on (sync standard 4.1). Only for
+    /// a block a verified commit QC covers and the execution layer holds.
+    pub(super) fn learn_held_commit(&mut self, number: u64) {
+        if number == 0
+            || self.safety_halt.is_some()
+            || self.sync_safety.halt().is_some()
+            || self.committed_height.is_some_and(|known| known >= number)
+        {
+            return;
+        }
+        if self.committed_height.is_none() {
+            info!(target: "n42.h2.node", number, "committed blocks held, known by a commit QC: this height is advertised and served");
+        }
+        self.transport.set_advertised_height(number);
+        self.committed_height = Some(number);
+    }
+
     /// Seeds C at start from every verified source (module docs). Reads
     /// only: nothing is written here.
     pub(super) async fn start_committed_head(&mut self) {
@@ -421,12 +449,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         match self.engine.committed_head() {
             CommittedHead::Known { hash, height } => {
                 info!(target: "n42.h2.node", %hash, height, pending = self.engine.committed_head_pending(), "committed head at start");
-                // The sync importer's record checks against it too.
-                if let Some((_, qc)) = sources.iter().find(|(_, qc)| qc.block_hash == hash)
-                    && let Err(halt) = self.sync_safety.note_committed(Some(height), qc)
-                {
+                // The sync importer's record checks against it too, and a pull
+                // takes it as an anchor: whichever peer serves the block, this
+                // node holds its certificate already.
+                if let Some((_, qc)) = sources.iter().find(|(_, qc)| qc.block_hash == hash) {
                     let mut events = Vec::new();
-                    self.halt_sync(halt, &mut events);
+                    self.sync_note_commit(Some(height), qc, &mut events);
+                }
+                let held = Self::el_header(self.driver.execution_layer_arc(), hash).await.is_some();
+                if let Some(number) = if held { Some(height) } else { self.head_below(hash, height, el_head) } {
+                    self.learn_held_commit(number);
                 }
             }
             head => info!(target: "n42.h2.node", ?head, pending = self.engine.committed_head_pending(), "committed head at start"),

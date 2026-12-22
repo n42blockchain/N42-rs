@@ -433,8 +433,10 @@ pub struct H2Service<E> {
     /// Set where imports are observed, which is a sync path, and acted on in
     /// the step, which is not.
     prepare_on: Option<B256>,
-    /// The highest block number consensus has committed here: a build ahead
-    /// on a parent below it is stale ([`stale_build_parent`]).
+    /// The highest block number known committed and held here, by a live
+    /// commit, the restored one, or a commit QC over blocks held at start or
+    /// pulled ([`Self::learn_held_commit`]): a build ahead on a parent below
+    /// it is stale ([`stale_build_parent`]).
     committed_height: Option<u64>,
     /// The block of the commit restored at start (the engine's persisted
     /// `last_committed_qc`) and its number as the execution layer gave it:
@@ -7789,6 +7791,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             if let Some(c) = self.catch_up.as_mut() {
                 c.executed = ready.number;
             }
+            self.learn_held_commit(ready.number);
         }
     }
 
@@ -8136,6 +8139,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             // on it waits for the next commit.
             if headed.is_ok() && pulled_head_proven(self.unproven_from, head_number) {
                 self.driver.note_committed(head);
+                // Under the enforced anchor rule every pulled block executed
+                // lies at or below a verified commit QC.
+                if self.sync_anchor_mode == SyncAnchorMode::Enforce {
+                    self.learn_held_commit(head_number);
+                }
             }
             if let Some(c) = self.catch_up.as_mut() {
                 c.times.forkchoice += at.elapsed();
@@ -8783,7 +8791,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// The highest block this node serves by range: what it knows committed
     /// (sync standard Q-S5: v1 serves committed blocks only; B4).
     ///
-    /// - The height of the last live commit ([`Self::committed_height`]).
+    /// - The committed height ([`Self::committed_height`]): the last live
+    ///   commit's, or that of blocks held below a verified commit QC.
     /// - Before the first live commit, the block of the commit restored at
     ///   start (the engine's persisted `last_committed_qc`, commit domain
     ///   only), by the number the execution layer gives it.
@@ -8973,10 +8982,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             SyncAnchorMode::Off => pulled,
         };
-        // The status height stays the committed head (sync standard §4.1):
-        // pulled blocks are unproven until a commit names them, and this
-        // node serves only what it committed, so advertising the pulled
-        // height would send peers for blocks it will not serve.
+        // The status height stays the committed head (sync standard §4.1).
+        // Blocks pulled under a verified commit QC raised it as they were
+        // executed ([`Self::learn_held_commit`]); any other pulled block is
+        // unproven until a commit names it, and is neither advertised nor
+        // served.
         self.catch_up_retry_after = Some(std::time::Instant::now() + CATCH_UP_RETRY);
         self.failed_peer = (!complete).then_some(catch_up.peer);
         // What the peer actually served replaces what it advertised, so a

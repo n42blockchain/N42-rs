@@ -605,6 +605,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let (output_tx, output_rx) = tokio::sync::mpsc::channel::<EngineOutput>(256);
+        // Durability audit F8: one process per consensus datadir, held until
+        // the process ends (a second one would keep its own vote record and
+        // both could sign in one view).
+        let _datadir_lock = match datadir.as_ref() {
+            Some(dir) => Some(n42_h2_node::DatadirLock::acquire(dir).map_err(|err| {
+                eprintln!("datadir      : REFUSING TO START: {err}");
+                err
+            })?),
+            None => None,
+        };
         let store = datadir
             .as_ref()
             .map(ConsensusStore::open)

@@ -772,6 +772,10 @@ pub struct H2Service<E> {
     durability_pending: Vec<B256>,
     /// Whether the "no journal" warning was written.
     durability_warned: bool,
+    /// The L mode (perf knob `N42_PERF_L=1`, [`crate::l_mode`]): a
+    /// frame-described block is durable once its frames are below the frame
+    /// log's durable mark and its compact record is journalled.
+    l_mode: Option<crate::l_mode::LMode>,
     /// Commits decided before this node held their block's header: checked
     /// against the committed chain once the header arrives (bounded).
     unchecked_commits: std::collections::HashMap<B256, QuorumCertificate>,
@@ -2438,6 +2442,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             block_journal: None,
             durability_pending: Vec::new(),
             durability_warned: false,
+            l_mode: None,
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
             committed_head_started: false,
@@ -2654,6 +2659,20 @@ impl<E: ExecutionLayer> H2Service<E> {
     pub fn with_block_journal(mut self, journal: crate::block_journal::BlockJournal) -> Self {
         self.block_journal = Some(journal);
         self
+    }
+
+    /// The L mode ([`crate::l_mode`]): the AM35 gate of a frame-described
+    /// block waits on the frame log, and its journal record is the compact
+    /// body. Set before [`Self::restore_block_journal`].
+    #[must_use]
+    pub fn with_l_mode(mut self, l: crate::l_mode::LMode) -> Self {
+        self.l_mode = Some(l);
+        self
+    }
+
+    /// The L mode, if on.
+    pub const fn l_mode(&self) -> Option<&crate::l_mode::LMode> {
+        self.l_mode.as_ref()
     }
 
     /// The block journal, if the node keeps one.
@@ -3515,8 +3534,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             .map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
         // An unpersisted halt's next write: retried at the top of the step.
         let halt_retry_at = self.halt_unpersisted.as_ref().map(|pending| tokio::time::Instant::from_std(pending.next_try));
+        // L mode: a commit vote waiting on frames is woken by the frame
+        // log's group sync (or a fetch's end), and retried in the drain.
+        let l_wake = self.l_mode.as_ref().filter(|_| !self.durability_pending.is_empty()).map(|l| l.log.notifier());
 
         tokio::select! {
+            () = async {
+                match &l_wake {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
             () = tokio::time::sleep_until(halt_retry_at.unwrap_or_else(tokio::time::Instant::now)), if halt_retry_at.is_some() => {
                 self.retry_halt_persist();
             }
@@ -4847,6 +4875,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         for action in self.driver.retry_failed_imports().await {
             self.apply_driver_action(action, events)?;
         }
+        if let Some(l) = self.l_mode.as_mut() {
+            l.drain_fetches();
+        }
         for block_hash in std::mem::take(&mut self.durability_pending) {
             self.make_durable(block_hash).await;
         }
@@ -5019,6 +5050,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         if let EngineOutput::BlockCommitted { block_hash, .. } = &output {
             self.prune_block_journal(*block_hash);
+            self.prune_frame_log(*block_hash);
         }
         // Durability first, and only for the output that announces finality.
         // See the module docs: the Engine API has no way to un-finalise a block.
@@ -8847,6 +8879,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.report_durable(block_hash);
             return;
         }
+        if let Some(l) = self.l_mode.as_mut() {
+            l.note_wanted(block_hash);
+        }
         let started = std::time::Instant::now();
         let persisted = match self.driver.persisted_height() {
             n42_h2_execution::PersistedHeight::Known(number) => Some(number),
@@ -8897,7 +8932,46 @@ impl<E: ExecutionLayer> H2Service<E> {
         let written = chain.len();
         let number = chain.first().map_or(0, |(number, ..)| *number);
         let mut write = std::time::Duration::ZERO;
+        // L mode: frames the target block names, and whether its record is
+        // the compact one.
+        let mut l_frames = 0usize;
+        let mut l_compact = false;
         for (number, hash, parent) in chain.into_iter().rev() {
+            // L mode: a frame-described block's record is its frame
+            // description, journalled once every frame it names is durable
+            // in the frame log (fetched first when missing). Never faked: a
+            // block whose frames cannot be made durable stays pending.
+            let described = self.l_mode.as_ref().and_then(|l| l.own_compact(&hash)).or_else(|| {
+                self.l_mode.as_ref().and_then(|_| self.compact_bodies.get(&hash).cloned())
+            });
+            if let Some(compact) = described.filter(|c| n42_h2_consensus::is_compact_frame_body(c)) {
+                let (profile, profile1) = (self.header_profile, self.profile1_body());
+                let l = self.l_mode.as_mut().expect("checked above");
+                match l.gate(hash, number, &compact, profile, profile1) {
+                    crate::l_mode::LGate::Ready { frames } => {
+                        if hash == block_hash {
+                            l_frames = frames;
+                            l_compact = true;
+                        }
+                        bytes += compact.len();
+                        let journal = self.block_journal.as_mut().expect("checked above");
+                        let append_at = std::time::Instant::now();
+                        let appended = journal.append(number, hash, parent, &compact);
+                        write += append_at.elapsed();
+                        if let Err(err) = appended {
+                            error!(target: "n42.h2.node", %err, ?hash, "could not journal a block's compact record; its commit vote stays held");
+                            self.durability_wait(block_hash, "the journal write failed");
+                            return;
+                        }
+                        continue;
+                    }
+                    crate::l_mode::LGate::Wait(reason) => {
+                        self.durability_wait(block_hash, reason);
+                        return;
+                    }
+                    crate::l_mode::LGate::NotFrames => {}
+                }
+            }
             // The body store (or, taken elided, the own block's body), else
             // the execution layer: a body that reached this node only in
             // compact form is not in the store. Never a compact body: one
@@ -8940,7 +9014,38 @@ impl<E: ExecutionLayer> H2Service<E> {
             journal_us = elapsed.as_micros() as u64,
             "durable commit vote: block journalled"
         );
+        if let Some(l) = self.l_mode.as_mut() {
+            let (waited, fetched) = l.finish(block_hash);
+            metrics::histogram!("n42_l_commit_vote_wait_seconds").record(waited.as_secs_f64());
+            metrics::histogram!("n42_l_slow_path_frames_per_block").record(fetched as f64);
+            info!(
+                target: "n42.l",
+                ?block_hash,
+                number,
+                frames = l_frames,
+                record = if l_compact { "compact" } else { "full" },
+                record_bytes = bytes,
+                fetched,
+                write_us = write.as_micros() as u64,
+                wait_ms = format!("{:.2}", waited.as_secs_f64() * 1e3),
+                "L durable: commit vote released"
+            );
+        }
         self.report_durable(block_hash);
+    }
+
+    /// L mode: drops the frame log's segments no unfinal block needs, below
+    /// the height that is both committed (final) and persisted by the
+    /// execution layer.
+    fn prune_frame_log(&mut self, committed: B256) {
+        let Some(l) = self.l_mode.as_ref() else { return };
+        let n42_h2_execution::PersistedHeight::Known(persisted) = self.driver.persisted_height() else { return };
+        let Some(committed_number) = self.block_headers.get(&committed).map(|h| h.number) else { return };
+        let safe = committed_number.min(persisted);
+        let removed = l.log.prune(safe);
+        if !removed.is_empty() {
+            info!(target: "n42.l", safe, removed = removed.len(), left = l.log.segments().len(), "frame log pruned");
+        }
     }
 
     fn durability_wait(&mut self, block_hash: B256, reason: &str) {
@@ -9022,7 +9127,38 @@ impl<E: ExecutionLayer> H2Service<E> {
         let committed_chain = journal_committed_chain(&entries, committed_block);
         let mut imported = 0;
         let mut restored = Vec::new();
+        // L mode: every block voted on before the restart is journalled, so
+        // the frame log's recovered segments are pinned at the highest
+        // journalled number.
+        if let Some(l) = self.l_mode.as_ref() {
+            l.log.repin_recovered(entries.iter().map(|e| e.number).max().unwrap_or(0));
+        }
         for entry in entries {
+            // L mode: a compact record (the frame description). Its frames
+            // are in the frame log; the block is admitted when the layer
+            // holds it. Reassembling a body the layer lost from the frame
+            // log is not implemented: such a record is skipped.
+            if n42_h2_consensus::is_compact_body(&entry.body) {
+                let header = match n42_h2_consensus::decode_compact_body_header_with(&entry.body, self.header_profile, self.profile1_body()) {
+                    Ok((hash, header)) if hash == entry.hash => header,
+                    _ => {
+                        warn!(target: "n42.h2.node", hash = ?entry.hash, "a journalled compact record does not decode to its block; skipped");
+                        continue;
+                    }
+                };
+                if !matches!(self.driver.execution_layer().block_by_hash(entry.hash).await, Ok(Some(_))) {
+                    warn!(target: "n42.h2.node", number = entry.number, hash = ?entry.hash, "a journalled compact record whose block the layer lacks: its frames are in the frame log, reassembly is not implemented; skipped");
+                    continue;
+                }
+                self.remember_imported(entry.hash);
+                if committed_chain.contains(&entry.hash) {
+                    self.note_imported(entry.number);
+                }
+                self.remember_block(entry.hash, &header);
+                self.engine.remember_parent(entry.hash, entry.parent);
+                restored.push(entry.hash);
+                continue;
+            }
             let block = match self.decode_body(&entry.body) {
                 Ok(block) if block.block_hash == entry.hash => block,
                 Ok(block) => {
@@ -10195,6 +10331,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         })
         .flatten();
         let compact_ms = compact_at.elapsed().as_millis() as u64;
+        if let (Some(l), Some(described)) = (self.l_mode.as_mut(), compact.as_ref())
+            && n42_h2_consensus::is_compact_frame_body(described)
+        {
+            l.remember_own(block_hash, described.clone());
+        }
         pushed_to_all = self.push_body(&rlp, compact.as_ref(), block_hash);
         let pushed = started.elapsed();
         // Compressed only for the topic: when the push reached every member

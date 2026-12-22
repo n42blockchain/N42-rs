@@ -730,7 +730,7 @@ impl FrameLog {
     }
 
     #[cfg(test)]
-    fn fail_for_test(&self) {
+    pub(crate) fn fail_for_test(&self) {
         self.shared.failed.store(true, Ordering::Release);
         self.close();
     }

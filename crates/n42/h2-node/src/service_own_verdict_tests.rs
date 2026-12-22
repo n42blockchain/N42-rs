@@ -8,7 +8,9 @@ use super::net_tests::header_qc;
 use super::*;
 use alloy_rpc_types_engine::PayloadStatusEnum;
 use n42_h2_consensus::VoteRules;
-use n42_h2_primitives::consensus::{ConsensusMessage as Msg, Decide, Vote, h2_v4_vote_signing_message};
+use n42_h2_primitives::consensus::{
+    ConsensusMessage as Msg, Decide, Vote, h2_v4_vote_signing_message,
+};
 
 fn attributes(context: &ProposalContext) -> PayloadAttributes {
     PayloadAttributes {
@@ -24,11 +26,19 @@ fn attributes(context: &ProposalContext) -> PayloadAttributes {
 }
 
 fn invalid() -> MockBehaviour {
-    MockBehaviour { new_payload_status: PayloadStatusEnum::Invalid { validation_error: "bad".into() }, ..Default::default() }
+    MockBehaviour {
+        new_payload_status: PayloadStatusEnum::Invalid {
+            validation_error: "bad".into(),
+        },
+        ..Default::default()
+    }
 }
 
 fn syncing() -> MockBehaviour {
-    MockBehaviour { new_payload_status: PayloadStatusEnum::Syncing, ..Default::default() }
+    MockBehaviour {
+        new_payload_status: PayloadStatusEnum::Syncing,
+        ..Default::default()
+    }
 }
 
 /// The leader of view 1 among four, its execution layer answering
@@ -41,11 +51,17 @@ async fn proposed(rules: VoteRules, behaviour: MockBehaviour, retries: usize) ->
     drop(probe);
     let mut rig = node_in(&keys, &set, leader, None).await;
     rig.el.set_behaviour(behaviour);
-    rig.svc = rig.svc.with_payload_attributes(|context| Some(attributes(&context)));
+    rig.svc = rig
+        .svc
+        .with_payload_attributes(|context| Some(attributes(&context)));
     rig.svc.engine.set_vote_rules(rules);
-    rig.svc.driver.set_own_import_backoff(vec![Duration::from_millis(20); retries]);
+    rig.svc
+        .driver
+        .set_own_import_backoff(vec![Duration::from_millis(20); retries]);
     let mut events = Vec::new();
-    within(rig.svc.propose_if_leader(&mut events)).await.expect("proposed");
+    within(rig.svc.propose_if_leader(&mut events))
+        .await
+        .expect("proposed");
     let block = rig
         .svc
         .outbox
@@ -55,7 +71,11 @@ async fn proposed(rules: VoteRules, behaviour: MockBehaviour, retries: usize) ->
             _ => None,
         })
         .expect("the proposal does not wait for the verdict");
-    assert_eq!(rig.svc.engine.last_voted_view(), 1, "nor does the Round-1 vote");
+    assert_eq!(
+        rig.svc.engine.last_voted_view(),
+        1,
+        "nor does the Round-1 vote"
+    );
     (rig, block)
 }
 
@@ -65,11 +85,25 @@ async fn quorum(rig: &mut Rig, block: B256) {
     let message = h2_v4_vote_signing_message(ID, 1, block);
     let me = rig.svc.engine.my_index();
     for voter in (0..4u32).filter(|i| *i != me) {
-        let vote = Vote { view: 1, block_hash: block, voter, signature: rig.keys[voter as usize].sign_h2_v4(&message) };
-        rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Vote(vote))).expect("a vote");
+        let vote = Vote {
+            view: 1,
+            block_hash: block,
+            voter,
+            signature: rig.keys[voter as usize].sign_h2_v4(&message),
+        };
+        rig.svc
+            .engine
+            .process_event(ConsensusEvent::Message(Msg::Vote(vote)))
+            .expect("a vote");
     }
-    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
-    assert_eq!(rig.svc.engine.locked_qc().block_hash, block, "the PrepareQC formed");
+    within(rig.svc.drain_outputs(&mut Vec::new()))
+        .await
+        .expect("drained");
+    assert_eq!(
+        rig.svc.engine.locked_qc().block_hash,
+        block,
+        "the PrepareQC formed"
+    );
 }
 
 /// The next own import's end, handled as the loop does.
@@ -95,30 +129,77 @@ async fn own_import_ends(rig: &mut Rig) {
 #[tokio::test]
 async fn an_invalid_own_import_withholds_the_commit_vote_and_the_next_proposal() {
     let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
-    assert!(rig.svc.imported.contains(&block), "counted as imported from the proposal on");
+    assert!(
+        rig.svc.imported.contains(&block),
+        "counted as imported from the proposal on"
+    );
     own_import_ends(&mut rig).await;
     assert!(rig.svc.engine.own_block_refused(&block));
-    assert!(!rig.svc.imported.contains(&block), "and no longer once it is refused");
+    assert!(
+        !rig.svc.imported.contains(&block),
+        "and no longer once it is refused"
+    );
     quorum(&mut rig, block).await;
-    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "no commit vote after INVALID");
+    assert_eq!(
+        rig.svc.engine.last_commit_voted_view(),
+        0,
+        "no commit vote after INVALID"
+    );
 
     let me = rig.svc.engine.my_index();
-    let view = (2..10).find(|v| rig.svc.engine.leader_of_view(*v) == me).expect("a view it leads");
+    let view = (2..10)
+        .find(|v| rig.svc.engine.leader_of_view(*v) == me)
+        .expect("a view it leads");
     // The others commit the block without this node: its view moves on.
     let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view - 1, block, block);
-    let commit_qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
-    let decide = Decide { view: view - 1, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
-    rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide))).expect("the Decide");
+    let commit_qc = wire_bridge::qc_to_engine(
+        &n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"),
+        4,
+        "test",
+    )
+    .expect("an engine QC");
+    let decide = Decide {
+        view: view - 1,
+        block_hash: block,
+        commit_qc,
+        validator_changes_hash: B256::ZERO,
+    };
+    rig.svc
+        .engine
+        .process_event(ConsensusEvent::Message(Msg::Decide(decide)))
+        .expect("the Decide");
     assert_eq!(rig.svc.engine.current_view(), view);
-    assert_eq!(rig.svc.engine.last_committed_qc().block_hash, block, "an INVALID here does not stop a commit");
+    assert_eq!(
+        rig.svc.engine.last_committed_qc().block_hash,
+        block,
+        "an INVALID here does not stop a commit"
+    );
     rig.svc.outbox.clear();
     let calls = rig.el.calls().len();
-    within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
+    within(rig.svc.propose_if_leader(&mut Vec::new()))
+        .await
+        .expect("ok");
     within(rig.svc.prepare_next_build(block, false)).await;
-    assert_eq!(rig.svc.proposed_view, Some(view), "not tried again in the view");
-    assert!(!rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))), "silent");
-    assert_eq!(rig.el.calls().len(), calls, "no build asked for: {:?}", rig.el.calls());
-    assert_eq!(rig.svc.proposal_parent(), block, "the lock is still the parent");
+    assert_eq!(
+        rig.svc.proposed_view,
+        Some(view),
+        "not tried again in the view"
+    );
+    assert!(
+        !rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))),
+        "silent"
+    );
+    assert_eq!(
+        rig.el.calls().len(),
+        calls,
+        "no build asked for: {:?}",
+        rig.el.calls()
+    );
+    assert_eq!(
+        rig.svc.proposal_parent(),
+        block,
+        "the lock is still the parent"
+    );
 }
 
 /// SYNCING is no verdict: the vote is held through the retries, and the
@@ -128,8 +209,14 @@ async fn a_late_valid_own_import_releases_the_commit_vote() {
     let (mut rig, block) = proposed(VoteRules::PROFILE1, syncing(), 200).await;
     quorum(&mut rig, block).await;
     tokio::time::sleep(Duration::from_millis(60)).await;
-    within(rig.svc.drain_own_import_reports(&mut Vec::new())).await.expect("ok");
-    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "durable, no verdict: held");
+    within(rig.svc.drain_own_import_reports(&mut Vec::new()))
+        .await
+        .expect("ok");
+    assert_eq!(
+        rig.svc.engine.last_commit_voted_view(),
+        0,
+        "durable, no verdict: held"
+    );
     rig.el.set_behaviour(MockBehaviour::default());
     own_import_ends(&mut rig).await;
     assert_eq!(rig.svc.engine.last_commit_voted_view(), 1, "VALID: cast");
@@ -138,12 +225,21 @@ async fn a_late_valid_own_import_releases_the_commit_vote() {
 /// The retries run out without a verdict: still held, and not refused.
 #[tokio::test]
 async fn an_own_import_that_never_gets_a_verdict_neither_votes_nor_refuses() {
-    for behaviour in [syncing(), MockBehaviour { new_payload_error: Some("down".into()), ..Default::default() }] {
+    for behaviour in [
+        syncing(),
+        MockBehaviour {
+            new_payload_error: Some("down".into()),
+            ..Default::default()
+        },
+    ] {
         let (mut rig, block) = proposed(VoteRules::PROFILE1, behaviour, 2).await;
         own_import_ends(&mut rig).await;
         quorum(&mut rig, block).await;
         assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "held");
-        assert!(!rig.svc.engine.own_block_refused(&block), "not taken for an INVALID");
+        assert!(
+            !rig.svc.engine.own_block_refused(&block),
+            "not taken for an INVALID"
+        );
         // Asked for again, the block is really executed, not taken as
         // imported because this node proposed it.
         assert!(!rig.svc.imported.contains(&block));
@@ -168,11 +264,21 @@ async fn an_unanswered_own_block_is_not_imported_for_another_leaders_proposal() 
     for (last, evidence) in [(MockBehaviour::default(), true), (invalid(), false)] {
         let (mut rig, block) = proposed(VoteRules::PROFILE1, syncing(), 200).await;
         let mut events = Vec::new();
-        within(rig.svc.handle_output(EngineOutput::ExecuteBlock(block), &mut events)).await.expect("asked");
-        assert!(!rig.svc.engine.has_imported_block(&block), "no evidence before the verdict");
+        within(
+            rig.svc
+                .handle_output(EngineOutput::ExecuteBlock(block), &mut events),
+        )
+        .await
+        .expect("asked");
+        assert!(
+            !rig.svc.engine.has_imported_block(&block),
+            "no evidence before the verdict"
+        );
         rig.el.set_behaviour(last);
         own_import_ends(&mut rig).await;
-        within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+        within(rig.svc.drain_outputs(&mut events))
+            .await
+            .expect("drained");
         assert_eq!(rig.svc.engine.has_imported_block(&block), evidence);
     }
 }
@@ -191,19 +297,35 @@ async fn an_ask_handled_before_the_own_import_starts_waits_for_its_verdict() {
         drop(probe);
         let mut rig = node_in(&keys, &set, leader, None).await;
         rig.el.set_behaviour(syncing());
-        rig.svc = rig.svc.with_payload_attributes(|context| Some(attributes(&context)));
+        rig.svc = rig
+            .svc
+            .with_payload_attributes(|context| Some(attributes(&context)));
         rig.svc.engine.set_vote_rules(VoteRules::PROFILE1);
         // The ask is the next output; the engine's own go to the old channel.
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let engine_outputs = std::mem::replace(&mut rig.svc.outputs, rx);
         if let (true, Some(block)) = (ask, own) {
-            tx.try_send(EngineOutput::ExecuteBlock(block)).expect("room");
+            tx.try_send(EngineOutput::ExecuteBlock(block))
+                .expect("room");
         }
-        within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("proposed");
-        let block = *rig.svc.own_unanswered.keys().next().expect("an own block, unanswered");
+        within(rig.svc.propose_if_leader(&mut Vec::new()))
+            .await
+            .expect("proposed");
+        let block = *rig
+            .svc
+            .own_unanswered
+            .keys()
+            .next()
+            .expect("an own block, unanswered");
         assert_eq!(*own.get_or_insert(block), block, "the same block");
-        assert_eq!(rig.svc.own_unanswered[&block], ask, "the ask is kept for the verdict");
-        assert!(!rig.svc.engine.has_imported_block(&block), "no evidence before the verdict");
+        assert_eq!(
+            rig.svc.own_unanswered[&block], ask,
+            "the ask is kept for the verdict"
+        );
+        assert!(
+            !rig.svc.engine.has_imported_block(&block),
+            "no evidence before the verdict"
+        );
         drop(engine_outputs);
     }
 }
@@ -214,12 +336,25 @@ async fn an_ask_handled_before_the_own_import_starts_waits_for_its_verdict() {
 /// (`VoteRules::TODAY`), as before, only an INVALID forkchoice halts.
 #[tokio::test]
 async fn a_refused_own_block_the_others_commit_halts_voting_in_both_orders() {
-    let refused = PayloadStatusEnum::Invalid { validation_error: "links to previously rejected block".into() };
+    let refused = PayloadStatusEnum::Invalid {
+        validation_error: "links to previously rejected block".into(),
+    };
     for rules in [VoteRules::TODAY, VoteRules::PROFILE1] {
         for verdict_first in [true, false] {
-            for (forkchoice, halt) in [(refused.clone(), Some("commit_invalid")), (PayloadStatusEnum::Syncing, rules.leader_commit_needs_own_verdict().then_some("commit_invalid"))] {
+            for (forkchoice, halt) in [
+                (refused.clone(), Some("commit_invalid")),
+                (
+                    PayloadStatusEnum::Syncing,
+                    rules
+                        .leader_commit_needs_own_verdict()
+                        .then_some("commit_invalid"),
+                ),
+            ] {
                 let again = forkchoice == PayloadStatusEnum::Syncing;
-                let behaviour = MockBehaviour { forkchoice_status: forkchoice, ..invalid() };
+                let behaviour = MockBehaviour {
+                    forkchoice_status: forkchoice,
+                    ..invalid()
+                };
                 let (mut rig, block) = proposed(rules, behaviour, 0).await;
                 rig.svc.remember_imported(ID.genesis_hash);
                 let mut events = Vec::new();
@@ -227,27 +362,58 @@ async fn a_refused_own_block_the_others_commit_halts_voting_in_both_orders() {
                     own_import_ends(&mut rig).await;
                 }
                 let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], 1, block, block);
-                let commit_qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
-                let decide = Decide { view: 1, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
-                rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide))).expect("the Decide");
-                within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+                let commit_qc = wire_bridge::qc_to_engine(
+                    &n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"),
+                    4,
+                    "test",
+                )
+                .expect("an engine QC");
+                let decide = Decide {
+                    view: 1,
+                    block_hash: block,
+                    commit_qc,
+                    validator_changes_hash: B256::ZERO,
+                };
+                rig.svc
+                    .engine
+                    .process_event(ConsensusEvent::Message(Msg::Decide(decide)))
+                    .expect("the Decide");
+                within(rig.svc.drain_outputs(&mut events))
+                    .await
+                    .expect("drained");
                 if !verdict_first {
                     own_import_ends(&mut rig).await;
                 }
-                within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+                within(rig.svc.drain_outputs(&mut events))
+                    .await
+                    .expect("drained");
                 rig.svc.check_local_faults().expect("a halt is not fatal");
                 let case = format!("{rules:?}, verdict first {verdict_first}");
                 assert_eq!(rig.svc.voting_halted(), halt, "{case}");
-                assert_eq!(rig.svc.engine.last_committed_qc().block_hash, block, "{case}: the commit stands");
+                assert_eq!(
+                    rig.svc.engine.last_committed_qc().block_hash,
+                    block,
+                    "{case}: the commit stands"
+                );
                 if again && verdict_first && rules.leader_commit_needs_own_verdict() {
-                    let sent = rig.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == block)).count();
+                    let sent = rig
+                        .el
+                        .calls()
+                        .iter()
+                        .filter(|c| matches!(c, ElCall::NewPayload(h) if *h == block))
+                        .count();
                     assert_eq!(sent, 2, "{case}: executed again");
                 }
                 if halt.is_some() {
                     rig.svc.outbox.clear();
                     rig.svc.engine.on_timeout().expect("ok");
-                    within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
-                    assert!(!rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))), "{case}: no Timeout signed");
+                    within(rig.svc.drain_outputs(&mut events))
+                        .await
+                        .expect("drained");
+                    assert!(
+                        !rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))),
+                        "{case}: no Timeout signed"
+                    );
                 }
             }
         }
@@ -279,14 +445,29 @@ async fn other_chains_keep_the_optimistic_commit_vote() {
 
 async fn decided(rig: &mut Rig, view: u64, block: B256) {
     let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, block, block);
-    let commit_qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
-    let decide = Decide { view, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
-    rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide))).expect("the Decide");
+    let commit_qc = wire_bridge::qc_to_engine(
+        &n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"),
+        4,
+        "test",
+    )
+    .expect("an engine QC");
+    let decide = Decide {
+        view,
+        block_hash: block,
+        commit_qc,
+        validator_changes_hash: B256::ZERO,
+    };
+    rig.svc
+        .engine
+        .process_event(ConsensusEvent::Message(Msg::Decide(decide)))
+        .expect("the Decide");
 }
 
 async fn drained(rig: &mut Rig) {
     for _ in 0..4 {
-        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+        within(rig.svc.drain_outputs(&mut Vec::new()))
+            .await
+            .expect("drained");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     rig.svc.check_local_faults().expect("a halt is not fatal");
@@ -299,7 +480,12 @@ async fn refused_then(again: MockBehaviour) -> (Rig, B256) {
     rig.svc.remember_imported(ID.genesis_hash);
     own_import_ends(&mut rig).await;
     rig.el.set_behaviour(again);
-    within(rig.svc.handle_output(EngineOutput::ExecuteBlock(block), &mut Vec::new())).await.expect("asked");
+    within(
+        rig.svc
+            .handle_output(EngineOutput::ExecuteBlock(block), &mut Vec::new()),
+    )
+    .await
+    .expect("asked");
     drained(&mut rig).await;
     assert!(rig.svc.imported.contains(&block), "VALID");
     (rig, block)
@@ -311,22 +497,45 @@ async fn refused_then(again: MockBehaviour) -> (Rig, B256) {
 #[tokio::test]
 async fn only_a_new_execution_lifts_an_invalid_and_never_for_a_vote() {
     for executed in [true, false] {
-        let (mut rig, block) = refused_then(MockBehaviour { valid_without_execution: !executed, ..Default::default() }).await;
-        assert_eq!(rig.svc.refused_own[0].reason, "bad", "the layer's own reason is kept");
+        let (mut rig, block) = refused_then(MockBehaviour {
+            valid_without_execution: !executed,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            rig.svc.refused_own[0].reason, "bad",
+            "the layer's own reason is kept"
+        );
         assert_eq!(rig.svc.engine.own_block_refused(&block), !executed);
         assert!(rig.svc.engine.own_block_barred(&block));
         quorum(&mut rig, block).await;
         drained(&mut rig).await;
-        assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "no commit vote, whatever VALID it was");
+        assert_eq!(
+            rig.svc.engine.last_commit_voted_view(),
+            0,
+            "no commit vote, whatever VALID it was"
+        );
 
         let me = rig.svc.engine.my_index();
-        let view = (2..10).find(|v| rig.svc.engine.leader_of_view(*v) == me).expect("a view it leads");
+        let view = (2..10)
+            .find(|v| rig.svc.engine.leader_of_view(*v) == me)
+            .expect("a view it leads");
         decided(&mut rig, view - 1, block).await;
         drained(&mut rig).await;
-        assert_eq!(rig.svc.voting_halted(), (!executed).then_some("commit_invalid"), "executed {executed}");
+        assert_eq!(
+            rig.svc.voting_halted(),
+            (!executed).then_some("commit_invalid"),
+            "executed {executed}"
+        );
         rig.svc.outbox.clear();
-        within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
-        assert_eq!(rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))), executed, "a proposal on the block");
+        within(rig.svc.propose_if_leader(&mut Vec::new()))
+            .await
+            .expect("ok");
+        assert_eq!(
+            rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))),
+            executed,
+            "a proposal on the block"
+        );
     }
 }
 
@@ -339,7 +548,10 @@ async fn a_valid_after_the_commit_does_not_lift_the_halt() {
         rig.svc.remember_imported(ID.genesis_hash);
         own_import_ends(&mut rig).await;
         // The layer lacks the block, so its commit is SYNCING.
-        rig.el.set_behaviour(MockBehaviour { forkchoice_status: PayloadStatusEnum::Syncing, ..Default::default() });
+        rig.el.set_behaviour(MockBehaviour {
+            forkchoice_status: PayloadStatusEnum::Syncing,
+            ..Default::default()
+        });
         decided(&mut rig, 1, block).await;
         if same_step {
             // Executed and accepted, all before the commit is handled.
@@ -348,9 +560,19 @@ async fn a_valid_after_the_commit_does_not_lift_the_halt() {
         }
         drained(&mut rig).await;
         assert!(rig.svc.imported.contains(&block), "followed");
-        assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "same step {same_step}");
+        assert_eq!(
+            rig.svc.voting_halted(),
+            Some("commit_invalid"),
+            "same step {same_step}"
+        );
         assert!(rig.svc.engine.own_block_refused(&block), "not lifted");
-        assert!(rig.svc.refused_own.iter().all(|refused| refused.now == OwnRefusal::Stands), "the VALID was judged");
+        assert!(
+            rig.svc
+                .refused_own
+                .iter()
+                .all(|refused| refused.now == OwnRefusal::Stands),
+            "the VALID was judged"
+        );
     }
 }
 
@@ -361,15 +583,27 @@ async fn an_invalid_after_a_lifted_one_halts_at_the_commit() {
     assert!(!rig.svc.engine.own_block_refused(&block));
     rig.svc.note_own_refusal(block, "again", false);
     assert!(rig.svc.engine.own_block_refused(&block));
-    assert_eq!(rig.svc.refused_own[0].reason, "bad", "the first reason stays");
+    assert_eq!(
+        rig.svc.refused_own[0].reason, "bad",
+        "the first reason stays"
+    );
     decided(&mut rig, 1, block).await;
     drained(&mut rig).await;
     assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
 }
 
-fn commit_qc_of(rig: &Rig, view: u64, block: B256) -> n42_h2_primitives::consensus::QuorumCertificate {
+fn commit_qc_of(
+    rig: &Rig,
+    view: u64,
+    block: B256,
+) -> n42_h2_primitives::consensus::QuorumCertificate {
     let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, block, block);
-    wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC")
+    wire_bridge::qc_to_engine(
+        &n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"),
+        4,
+        "test",
+    )
+    .expect("an engine QC")
 }
 
 /// The commit becomes known without an output of this engine, while a
@@ -382,21 +616,43 @@ async fn a_commit_without_an_output_halts_in_the_drain_that_judges_the_valid() {
         own_import_ends(&mut rig).await;
         drained(&mut rig).await;
         rig.svc.remember_imported(block);
-        assert_eq!(rig.svc.refused_own[0].now, OwnRefusal::ValidHeard { committed: false, failed: None });
+        assert_eq!(
+            rig.svc.refused_own[0].now,
+            OwnRefusal::ValidHeard {
+                committed: false,
+                failed: None
+            }
+        );
         if by_qc {
             let commit_qc = commit_qc_of(&rig, 1, block);
-            rig.svc.sync_note_commit(Some(1), &commit_qc, &mut Vec::new());
+            rig.svc
+                .sync_note_commit(Some(1), &commit_qc, &mut Vec::new());
         } else {
             rig.svc.refused_own[0].certified = true;
         }
         assert_eq!(rig.svc.voting_halted(), None);
-        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
-        assert_eq!(rig.svc.refused_own[0].now, OwnRefusal::Stands, "no new execution on record");
-        assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "by a QC {by_qc}");
+        within(rig.svc.drain_outputs(&mut Vec::new()))
+            .await
+            .expect("drained");
+        assert_eq!(
+            rig.svc.refused_own[0].now,
+            OwnRefusal::Stands,
+            "no new execution on record"
+        );
+        assert_eq!(
+            rig.svc.voting_halted(),
+            Some("commit_invalid"),
+            "by a QC {by_qc}"
+        );
         rig.svc.outbox.clear();
         rig.svc.engine.on_timeout().expect("ok");
-        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
-        assert!(!rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))), "no Timeout signed");
+        within(rig.svc.drain_outputs(&mut Vec::new()))
+            .await
+            .expect("drained");
+        assert!(
+            !rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))),
+            "no Timeout signed"
+        );
     }
 }
 
@@ -414,7 +670,9 @@ async fn the_commit_of_an_unimported_child_halts_at_once() {
         .find(|output| matches!(output, EngineOutput::BlockCommitted { .. }))
         .expect("the commit");
     assert_eq!(rig.svc.voting_halted(), None);
-    within(rig.svc.handle_output(commit, &mut Vec::new())).await.expect("handled");
+    within(rig.svc.handle_output(commit, &mut Vec::new()))
+        .await
+        .expect("handled");
     assert!(!rig.svc.imported.contains(&child));
     assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
 }
@@ -436,7 +694,11 @@ async fn an_execution_before_the_invalid_lifts_nothing() {
         }
         rig.svc.remember_imported(block);
         drained(&mut rig).await;
-        assert_eq!(rig.svc.engine.own_block_refused(&block), !later, "executed after the INVALID: {later}");
+        assert_eq!(
+            rig.svc.engine.own_block_refused(&block),
+            !later,
+            "executed after the INVALID: {later}"
+        );
     }
 }
 
@@ -446,13 +708,25 @@ async fn an_execution_before_the_invalid_lifts_nothing() {
 async fn a_failed_execution_question_is_repeated_and_bounded() {
     for (recovers, committed) in [(true, false), (true, true), (false, true)] {
         let case = format!("recovers {recovers}, committed {committed}");
-        let failing = MockBehaviour { executed_ago_error: Some("busy".into()), ..Default::default() };
+        let failing = MockBehaviour {
+            executed_ago_error: Some("busy".into()),
+            ..Default::default()
+        };
         let (mut rig, block) = refused_then(failing).await;
         match rig.svc.refused_own[0].now {
-            OwnRefusal::ValidHeard { failed: Some((failures, _)), .. } => assert_eq!(failures, 1, "{case}: a drain alone does not spend the tries"),
+            OwnRefusal::ValidHeard {
+                failed: Some((failures, _)),
+                ..
+            } => assert_eq!(
+                failures, 1,
+                "{case}: a drain alone does not spend the tries"
+            ),
             other => panic!("{case}: {other:?}"),
         }
-        assert!(rig.svc.engine.own_block_refused(&block), "{case}: it stands meanwhile");
+        assert!(
+            rig.svc.engine.own_block_refused(&block),
+            "{case}: it stands meanwhile"
+        );
         if recovers {
             rig.el.set_behaviour(MockBehaviour::default());
         }
@@ -462,8 +736,20 @@ async fn a_failed_execution_question_is_repeated_and_bounded() {
             tokio::time::sleep(EXECUTED_AGO_PAUSE).await;
         }
         drained(&mut rig).await;
-        assert_eq!(rig.svc.refused_own[0].now, if recovers { OwnRefusal::Lifted } else { OwnRefusal::Stands }, "{case}");
-        assert_eq!(rig.svc.voting_halted(), (!recovers).then_some("commit_invalid"), "{case}");
+        assert_eq!(
+            rig.svc.refused_own[0].now,
+            if recovers {
+                OwnRefusal::Lifted
+            } else {
+                OwnRefusal::Stands
+            },
+            "{case}"
+        );
+        assert_eq!(
+            rig.svc.voting_halted(),
+            (!recovers).then_some("commit_invalid"),
+            "{case}"
+        );
     }
 }
 
@@ -476,7 +762,9 @@ async fn a_leader_builds_nothing_on_a_child_of_a_standing_invalid() {
         let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
         own_import_ends(&mut rig).await;
         let me = rig.svc.engine.my_index();
-        let view = (2..10).find(|v| rig.svc.engine.leader_of_view(*v) == me).expect("a view it leads");
+        let view = (2..10)
+            .find(|v| rig.svc.engine.leader_of_view(*v) == me)
+            .expect("a view it leads");
         let (child, header, _) = super::block(2, block);
         rig.svc.remember_block(child, &header);
         rig.svc.engine.remember_parent(child, block);
@@ -485,12 +773,27 @@ async fn a_leader_builds_nothing_on_a_child_of_a_standing_invalid() {
         decided(&mut rig, view - 2, ID.genesis_hash).await;
         drained(&mut rig).await;
         let wire = super::net_tests::prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], view - 1, child);
-        let qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
-        let certificate = n42_h2_primitives::consensus::PrepareQC { view: view - 1, block_hash: child, qc };
-        rig.svc.engine.process_event(ConsensusEvent::Message(Msg::PrepareQC(certificate))).expect("the PrepareQC");
+        let qc = wire_bridge::qc_to_engine(
+            &n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"),
+            4,
+            "test",
+        )
+        .expect("an engine QC");
+        let certificate = n42_h2_primitives::consensus::PrepareQC {
+            view: view - 1,
+            block_hash: child,
+            qc,
+        };
+        rig.svc
+            .engine
+            .process_event(ConsensusEvent::Message(Msg::PrepareQC(certificate)))
+            .expect("the PrepareQC");
         assert_eq!(rig.svc.engine.locked_qc().block_hash, child);
         if lifted {
-            rig.svc.engine.own_block_revalidated(&block).expect("lifted");
+            rig.svc
+                .engine
+                .own_block_revalidated(&block)
+                .expect("lifted");
         }
         // The builder's attributes are asked for only by a build that may be.
         let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -500,7 +803,11 @@ async fn a_leader_builds_nothing_on_a_child_of_a_standing_invalid() {
             Some(attributes(&context))
         });
         within(rig.svc.prepare_next_build(child, false)).await;
-        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), lifted, "a build ahead");
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            lifted,
+            "a build ahead"
+        );
         // Its own view, by the others' Timeouts and the child still uncommitted.
         let message = rig.svc.engine.signing_profile().timeout_message(view - 1);
         for sender in (0..4u32).filter(|i| *i != me) {
@@ -510,15 +817,27 @@ async fn a_leader_builds_nothing_on_a_child_of_a_standing_invalid() {
                 sender,
                 signature: rig.keys[sender as usize].sign_h2_v4(&message),
             };
-            rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Timeout(timeout))).expect("a Timeout");
+            rig.svc
+                .engine
+                .process_event(ConsensusEvent::Message(Msg::Timeout(timeout)))
+                .expect("a Timeout");
         }
         assert_eq!(rig.svc.engine.current_view(), view);
         rig.svc.outbox.clear();
-        within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
-        assert_eq!(rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))), lifted, "a proposal on the child");
+        within(rig.svc.propose_if_leader(&mut Vec::new()))
+            .await
+            .expect("ok");
+        assert_eq!(
+            rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))),
+            lifted,
+            "a proposal on the child"
+        );
         assert_eq!(rig.svc.proposed_view, Some(view));
         let timed_out = rig.svc.engine.current_phase() == n42_h2_consensus::Phase::TimedOut;
-        assert_eq!(timed_out, !lifted, "a leader that proposes nothing gives its view up at once");
+        assert_eq!(
+            timed_out, !lifted,
+            "a leader that proposes nothing gives its view up at once"
+        );
     }
 }
 
@@ -555,17 +874,28 @@ async fn learnt(rig: &mut Rig, road: Road, view: u64, named: B256, header: &Head
             let next = super::net_tests::block_with_extra(number, named, view + 1, wire);
             rig.svc.sync_anchor_mode = SyncAnchorMode::Enforce;
             rig.svc.catch_up = Some(CatchUp::new(peer, number - 1, number));
-            let request = n42_h2_net::RangeRequest { start: number, count: 1, step: 1 };
-            rig.svc.pending_imports.push((peer, request, super::net_tests::chunks(&[next])));
+            let request = n42_h2_net::RangeRequest {
+                start: number,
+                count: 1,
+                step: 1,
+            };
+            rig.svc
+                .pending_imports
+                .push((peer, request, super::net_tests::chunks(&[next])));
         }
         Road::CommitQcAnswer => {
             let mut catch_up = CatchUp::new(peer, header.number, header.number);
-            catch_up.commit_qc = CommitQcAsk::Verified { hash: named, number: header.number, qc };
+            catch_up.commit_qc = CommitQcAsk::Verified {
+                hash: named,
+                number: header.number,
+                qc,
+            };
             rig.svc.catch_up = Some(catch_up);
         }
         Road::LiveHeader | Road::HeaderByHash => {
             let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, named, named);
-            let (hash, next, _) = super::net_tests::block_with_extra(header.number + 1, named, view + 1, wire);
+            let (hash, next, _) =
+                super::net_tests::block_with_extra(header.number + 1, named, view + 1, wire);
             if road == Road::HeaderByHash {
                 rig.svc.awaiting_bodies.insert(hash);
             }
@@ -613,15 +943,36 @@ async fn a_commit_learnt_by_any_road_halts_in_every_order() {
         Road::EntryJournal,
     ] {
         for by_child in [false, true] {
-            for order in [InvalidCommit, InvalidCommitValid, CommitInvalid, CommitInvalidValid, InvalidValidCommit] {
+            for order in [
+                InvalidCommit,
+                InvalidCommitValid,
+                CommitInvalid,
+                CommitInvalidValid,
+                InvalidValidCommit,
+            ] {
                 let case = format!("{road:?}, by child {by_child}, {order:?}");
                 let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
-                rig.svc = rig.svc.with_committed_head_rule_for_tests().with_header_profile(HeaderProfile::Gov5H2);
-                rig.svc.engine.set_committed_head_genesis().expect("genesis");
-                let own = rig.svc.block_headers.get(&block).cloned().expect("own header");
+                rig.svc = rig
+                    .svc
+                    .with_committed_head_rule_for_tests()
+                    .with_header_profile(HeaderProfile::Gov5H2);
+                rig.svc
+                    .engine
+                    .set_committed_head_genesis()
+                    .expect("genesis");
+                let own = rig
+                    .svc
+                    .block_headers
+                    .get(&block)
+                    .cloned()
+                    .expect("own header");
                 rig.svc.note_committed_head_link(block, &own);
                 let (child, child_header, _) = super::block(2, block);
-                let (view, named, header) = if by_child { (2, child, child_header) } else { (1, block, own) };
+                let (view, named, header) = if by_child {
+                    (2, child, child_header)
+                } else {
+                    (1, block, own)
+                };
                 if road != Road::Pull {
                     // A pulled header is held only once its block is imported.
                     rig.svc.remember_block(named, &header);
@@ -659,7 +1010,9 @@ async fn a_commit_learnt_by_any_road_halts_in_every_order() {
                 assert_eq!(rig.svc.voting_halted(), halt, "{case}");
                 rig.svc.outbox.clear();
                 rig.svc.engine.on_timeout().expect("ok");
-                within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+                within(rig.svc.drain_outputs(&mut Vec::new()))
+                    .await
+                    .expect("drained");
                 let signed = rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_)));
                 assert_eq!(signed, halt.is_none(), "{case}: a Timeout signed");
             }
@@ -678,7 +1031,11 @@ async fn a_pulled_commit_halts_at_once() {
     let (child, header, _) = super::block(2, block);
     let qc = commit_qc_of(&rig, 2, child);
     rig.svc.note_committed_head_sync(child, &header, qc);
-    assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "no drain needed");
+    assert_eq!(
+        rig.svc.voting_halted(),
+        Some("commit_invalid"),
+        "no drain needed"
+    );
 }
 
 /// A refused own block at height 1 and a chain of `top` blocks, on it or
@@ -686,18 +1043,38 @@ async fn a_pulled_commit_halts_at_once() {
 async fn refused_below(top: u64, on_it: bool) -> (Rig, B256, impl Fn(u64) -> B256) {
     let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
     rig.svc = rig.svc.with_committed_head_rule_for_tests();
-    rig.svc.engine.set_committed_head_genesis().expect("genesis");
+    rig.svc
+        .engine
+        .set_committed_head_genesis()
+        .expect("genesis");
     own_import_ends(&mut rig).await;
     drained(&mut rig).await;
-    let own = rig.svc.block_headers.get(&block).cloned().expect("own header");
+    let own = rig
+        .svc
+        .block_headers
+        .get(&block)
+        .cloned()
+        .expect("own header");
     assert_eq!(rig.svc.refused_own[0].number, Some(1));
     rig.svc.note_committed_head_link(block, &own);
-    let at = move |n: u64| if n == 1 && on_it { block } else { B256::from(alloy_primitives::U256::from(0x5_0000 + n)) };
+    let at = move |n: u64| {
+        if n == 1 && on_it {
+            block
+        } else {
+            B256::from(alloy_primitives::U256::from(0x5_0000 + n))
+        }
+    };
     if !on_it {
-        rig.svc.engine.note_header_link(at(1), 1, own.parent_hash).expect("link");
+        rig.svc
+            .engine
+            .note_header_link(at(1), 1, own.parent_hash)
+            .expect("link");
     }
     for n in 2..=top {
-        rig.svc.engine.note_header_link(at(n), n, at(n - 1)).expect("link");
+        rig.svc
+            .engine
+            .note_header_link(at(n), n, at(n - 1))
+            .expect("link");
     }
     (rig, block, at)
 }
@@ -712,13 +1089,22 @@ async fn a_known_commit_far_above_does_not_hide_the_refused_block() {
             let qc = commit_qc_of(&rig, *n, at(*n));
             if i == 0 {
                 // Read first: it is the committed head.
-                rig.svc.engine.note_verified_commit(at(*n), qc).expect("commit");
+                rig.svc
+                    .engine
+                    .note_verified_commit(at(*n), qc)
+                    .expect("commit");
             } else {
-                rig.svc.engine.note_verified_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
+                rig.svc
+                    .engine
+                    .note_verified_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
             }
         }
         drained(&mut rig).await;
-        assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "commits at {commits:?}");
+        assert_eq!(
+            rig.svc.voting_halted(),
+            Some("commit_invalid"),
+            "commits at {commits:?}"
+        );
     }
 }
 
@@ -731,16 +1117,33 @@ async fn a_refused_own_block_the_chain_left_behind_is_forgotten() {
         let top = if case == "a header missing" { 1 } else { 300 };
         let (mut rig, block, at) = refused_below(top, case == "on the chain").await;
         for n in top.max(200)..=300 {
-            rig.svc.engine.note_header_link(at(n), n, at(n - 1)).expect("link");
+            rig.svc
+                .engine
+                .note_header_link(at(n), n, at(n - 1))
+                .expect("link");
         }
         drained(&mut rig).await;
         assert_eq!(rig.svc.refused_own.len(), 1, "nothing is committed yet");
         let qc = commit_qc_of(&rig, 300, at(300));
-        rig.svc.engine.note_verified_commit(at(300), qc).expect("commit");
+        rig.svc
+            .engine
+            .note_verified_commit(at(300), qc)
+            .expect("commit");
         drained(&mut rig).await;
-        assert_eq!(rig.svc.refused_own.len(), usize::from(case != "beside"), "{case}");
-        assert_eq!(rig.svc.voting_halted(), (case == "on the chain").then_some("commit_invalid"), "{case}");
-        assert!(rig.svc.engine.own_block_barred(&block), "still no vote on it");
+        assert_eq!(
+            rig.svc.refused_own.len(),
+            usize::from(case != "beside"),
+            "{case}"
+        );
+        assert_eq!(
+            rig.svc.voting_halted(),
+            (case == "on the chain").then_some("commit_invalid"),
+            "{case}"
+        );
+        assert!(
+            rig.svc.engine.own_block_barred(&block),
+            "still no vote on it"
+        );
     }
 }
 
@@ -754,33 +1157,64 @@ async fn a_stale_decide_makes_its_commit_known_and_nothing_else() {
         own_import_ends(&mut rig).await;
         let me = rig.svc.engine.my_index();
         let wire = super::net_tests::prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], 1, block);
-        let high = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("QC");
+        let high = wire_bridge::qc_to_engine(
+            &n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"),
+            4,
+            "test",
+        )
+        .expect("QC");
         let message = rig.svc.engine.signing_profile().timeout_message(1);
         for sender in (0..4u32).filter(|i| *i != me) {
             let signature = rig.keys[sender as usize].sign_h2_v4(&message);
-            let t = n42_h2_primitives::consensus::TimeoutMessage { view: 1, high_qc: high.clone(), sender, signature };
-            let _ = rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Timeout(t)));
+            let t = n42_h2_primitives::consensus::TimeoutMessage {
+                view: 1,
+                high_qc: high.clone(),
+                sender,
+                signature,
+            };
+            let _ = rig
+                .svc
+                .engine
+                .process_event(ConsensusEvent::Message(Msg::Timeout(t)));
         }
         drained(&mut rig).await;
         assert_eq!(rig.svc.engine.current_view(), 2);
         assert_eq!(rig.svc.engine.locked_qc().block_hash, block);
-        let (last, head) = (rig.svc.engine.last_committed_qc().clone(), rig.svc.committed_head());
+        let (last, head) = (
+            rig.svc.engine.last_committed_qc().clone(),
+            rig.svc.committed_head(),
+        );
         // Forged: signed for another block, so it does not verify for this one.
-        let mut commit_qc = commit_qc_of(&rig, 1, if forged { B256::repeat_byte(9) } else { block });
+        let mut commit_qc =
+            commit_qc_of(&rig, 1, if forged { B256::repeat_byte(9) } else { block });
         commit_qc.block_hash = block;
-        let decide = Decide { view: 1, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
-        rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide))).expect("ignored, not refused");
+        let decide = Decide {
+            view: 1,
+            block_hash: block,
+            commit_qc,
+            validator_changes_hash: B256::ZERO,
+        };
+        rig.svc
+            .engine
+            .process_event(ConsensusEvent::Message(Msg::Decide(decide)))
+            .expect("ignored, not refused");
         assert_eq!(rig.svc.engine.known_commits().contains(&block), !forged);
         assert_eq!(rig.svc.engine.current_view(), 2);
         assert_eq!(*rig.svc.engine.last_committed_qc(), last, "not adopted");
         assert_eq!(rig.svc.committed_head(), head);
         assert_eq!(*rig.svc.engine.locked_qc(), high);
         drained(&mut rig).await;
-        assert_eq!(rig.svc.voting_halted(), (!forged).then_some("commit_invalid"));
+        assert_eq!(
+            rig.svc.voting_halted(),
+            (!forged).then_some("commit_invalid")
+        );
         rig.svc.outbox.clear();
         rig.svc.engine.on_timeout().expect("ok");
         drained(&mut rig).await;
-        assert_eq!(rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))), forged);
+        assert_eq!(
+            rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))),
+            forged
+        );
     }
 }
 
@@ -797,7 +1231,10 @@ async fn a_distrusted_restored_commit_is_not_a_known_commit() {
         // Only what the checkpoint restores: the memo starts empty.
         let set = keys(4).1;
         let mut fresh = node_in(&rig.keys, &set, 0, None).await;
-        assert!(fresh.svc.engine.known_commits().is_empty(), "the genesis sentinel names nothing");
+        assert!(
+            fresh.svc.engine.known_commits().is_empty(),
+            "the genesis sentinel names nothing"
+        );
         let own_keys = fresh.keys.clone();
         super::net_tests::restore_commit_qc(&mut fresh, &own_keys, &set, commit);
         fresh.svc.engine.set_vote_rules(VoteRules::PROFILE1);
@@ -805,8 +1242,14 @@ async fn a_distrusted_restored_commit_is_not_a_known_commit() {
             fresh.svc.engine.distrust_restored_commit();
         }
         fresh.svc.note_own_refusal(block, "bad", false);
-        assert_eq!(fresh.svc.engine.known_commits().contains(&block), !distrusted);
-        assert_eq!(fresh.svc.voting_halted(), (!distrusted).then_some("commit_invalid"));
+        assert_eq!(
+            fresh.svc.engine.known_commits().contains(&block),
+            !distrusted
+        );
+        assert_eq!(
+            fresh.svc.voting_halted(),
+            (!distrusted).then_some("commit_invalid")
+        );
     }
 }
 
@@ -818,22 +1261,37 @@ async fn a_commit_vote_waiting_for_its_journal_write_goes_without_another_event(
     let dir = std::env::temp_dir().join(format!("n42-durable-timer-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut rig, block) = proposed(VoteRules::PROFILE1, MockBehaviour::default(), 0).await;
-    rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    rig.svc = rig
+        .svc
+        .with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
     own_import_ends(&mut rig).await;
     rig.svc.body_store.remove(&block);
     rig.el.miss_block_reads(12);
     quorum(&mut rig, block).await;
-    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "not durable yet");
+    assert_eq!(
+        rig.svc.engine.last_commit_voted_view(),
+        0,
+        "not durable yet"
+    );
     assert_eq!(rig.svc.durability_pending, vec![block]);
     let started = std::time::Instant::now();
     while rig.svc.engine.last_commit_voted_view() == 0 {
         within(rig.svc.step()).await.expect("a step");
         assert!(started.elapsed() < Duration::from_secs(5), "no vote");
     }
-    assert_eq!(rig.svc.engine.last_commit_voted_view(), 1, "after {:?}", started.elapsed());
+    assert_eq!(
+        rig.svc.engine.last_commit_voted_view(),
+        1,
+        "after {:?}",
+        started.elapsed()
+    );
     assert_eq!(rig.el.missing_block_reads(), 0);
     assert!(rig.svc.durability_pending.is_empty());
-    assert_eq!(rig.svc.durability_wake(std::time::Instant::now()), None, "disarmed");
+    assert_eq!(
+        rig.svc.durability_wake(std::time::Instant::now()),
+        None,
+        "disarmed"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -850,7 +1308,11 @@ async fn the_journal_retry_timer_backs_off_and_starts_over_for_a_new_block() {
     let mut pauses = Vec::new();
     for _ in 0..7 {
         let at = rig.svc.durability_wake(now).expect("armed");
-        assert_eq!(rig.svc.durability_wake(now), Some(at), "another event does not move it");
+        assert_eq!(
+            rig.svc.durability_wake(now),
+            Some(at),
+            "another event does not move it"
+        );
         pauses.push((at - now).as_millis());
         // Tried again in vain.
         rig.svc.durability_wait(a, "test");
@@ -858,11 +1320,17 @@ async fn the_journal_retry_timer_backs_off_and_starts_over_for_a_new_block() {
     }
     assert_eq!(pauses, [20, 40, 80, 160, 320, 500, 500]);
     rig.svc.durability_wait(b, "test");
-    assert_eq!(rig.svc.durability_wake(now), Some(now + Duration::from_millis(20)));
+    assert_eq!(
+        rig.svc.durability_wake(now),
+        Some(now + Duration::from_millis(20))
+    );
     rig.svc.block_numbers.insert(a, 4);
     rig.svc.block_numbers.insert(b, 5);
     rig.svc.committed_height = Some(4);
-    assert!(rig.svc.durability_wake(now).is_some(), "block 5 is not committed");
+    assert!(
+        rig.svc.durability_wake(now).is_some(),
+        "block 5 is not committed"
+    );
     rig.svc.committed_height = Some(5);
     assert_eq!(rig.svc.durability_wake(now), None);
 }

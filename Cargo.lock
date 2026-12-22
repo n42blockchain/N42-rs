@@ -7513,6 +7513,7 @@ dependencies = [
  "alloy-rpc-types-engine",
  "alloy-signer",
  "alloy-signer-local",
+ "blake3",
  "bytes",
  "ed25519-dalek",
  "futures",

@@ -141,10 +141,11 @@ pub struct LatchingValidator<V> {
 }
 
 /// N42: an observer of every payload the engine's validator executed
-/// successfully, called on the engine thread with the `ExecutedBlock<N>` as
-/// `&dyn Any` (profile 1's includability check reads the block and its
+/// successfully and of every executed insert it took, called on the engine
+/// thread with the `ExecutedBlock<N>` as `&dyn Any` and whether the validator
+/// executed it itself (false: an insert, executed elsewhere) (profile 1's includability check reads the block and its
 /// bundle's original account states, `n42_engine_types::p1_includability`).
-pub type ExecutedObserver = Box<dyn Fn(&dyn std::any::Any) + Send + Sync>;
+pub type ExecutedObserver = Box<dyn Fn(&dyn std::any::Any, bool) + Send + Sync>;
 
 static EXECUTED_OBSERVER: std::sync::OnceLock<ExecutedObserver> = std::sync::OnceLock::new();
 
@@ -199,7 +200,7 @@ where
         if let Ok(output) = &outcome &&
             let Some(observer) = EXECUTED_OBSERVER.get()
         {
-            observer(&output.executed_block);
+            observer(&output.executed_block, true);
         }
         outcome
     }
@@ -220,7 +221,7 @@ where
     ) -> ProviderResult<ExecutedBlock<N>> {
         let executed = self.inner.on_inserted_executed_block(block)?;
         if let Some(observer) = EXECUTED_OBSERVER.get() {
-            observer(&executed);
+            observer(&executed, false);
         }
         Ok(executed)
     }

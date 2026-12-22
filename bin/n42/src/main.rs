@@ -1426,6 +1426,7 @@ fn main() {
                                         n42::follower_import::import_foreign_block(
                                             sealed, &provider, &evm_config, senders_cache.as_ref(), senders, &carry, qmdb.as_ref(), consensus.as_ref(), &chain_spec, checked, road,
                                         )
+                                        .inspect(|(executed, _)| n42_engine_types::executed_here::record(executed.recovered_block.hash()))
                                     }) as std::sync::Arc<n42::payload_serve::ForeignImport>
                                 }),
                                 exec_probe: n42_env::flag("N42_FOLLOWER_EXEC_PROBE", false).then(|| {

@@ -413,15 +413,19 @@ pub fn check_executed<T: alloy_consensus::Transaction>(
 }
 
 /// Installs the engine observer that checks every block the engine
-/// executes and records the verdict (`n42Engine_includability`). Profile 1
+/// executes and records the verdict (`n42Engine_includability`) and the
+/// execution itself ([`crate::executed_here`]). Profile 1
 /// only; called once at launch.
 pub fn install_observer(chain_id: u64) -> bool {
-    reth_node_builder::invalid_latch::set_executed_observer(Box::new(move |executed| {
+    reth_node_builder::invalid_latch::set_executed_observer(Box::new(move |executed, by_engine| {
         let Some(executed) = executed.downcast_ref::<reth_chain_state::ExecutedBlock<n42_tx_types::N42Primitives>>() else {
             tracing::error!(target: "n42::p1", "the includability observer saw an executed block of another type");
             return;
         };
         let block = executed.recovered_block();
+        if by_engine {
+            crate::executed_here::record(block.hash());
+        }
         let header = block.header();
         let ctx = BlockContext { chain_id, base_fee: header.base_fee_per_gas.unwrap_or_default(), gas_limit: header.gas_limit };
         let verdict = check_executed(ctx, &block.body().transactions, block.senders(), &executed.execution_outcome().state);

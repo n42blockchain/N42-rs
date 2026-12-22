@@ -101,6 +101,13 @@ pub trait N42EngineApi {
     #[method(name = "includability")]
     async fn includability(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<IncludabilityVerdict>>;
 
+    /// Milliseconds since this process last executed the block in full and
+    /// accepted it (rounded up), `null` when it has no such execution on
+    /// record: a block it only holds, or one inserted with its build's
+    /// result (`n42_engine_types::executed_here`).
+    #[method(name = "executedAgo")]
+    async fn executed_ago(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<u64>>;
+
     /// Canonical blocks `start..start+count` as their RLP
     /// (`[header, transactions, ommers, withdrawals]`, what
     /// [`RawBuiltPayload::block`] carries), in order, stopping at the first
@@ -272,6 +279,12 @@ where
                 reason: Some(refusal.to_string()),
             },
         }))
+    }
+
+    async fn executed_ago(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<u64>> {
+        // Up, so that the caller never dates an execution later than it was.
+        Ok(n42_engine_types::executed_here::ago(&block_hash)
+            .map(|ago| u64::try_from(ago.as_micros().div_ceil(1000)).unwrap_or(u64::MAX)))
     }
 
     async fn blocks_by_range(&self, start: u64, count: u64, max_bytes: u64) -> RpcResult<Option<Vec<Bytes>>> {

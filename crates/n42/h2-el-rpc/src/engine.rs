@@ -1590,6 +1590,14 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
         }
     }
 
+    async fn executed_ago(&self, block_hash: B256) -> Result<Option<std::time::Duration>, ElError> {
+        match self.transport.call("n42Engine_executedAgo", vec![json!(block_hash)]).await {
+            Ok(value) => Ok(value.as_u64().map(std::time::Duration::from_millis)),
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(None),
+            Err(err) => Err(ElError::new(err)),
+        }
+    }
+
     async fn import_range(&self, payloads: Vec<ExecutionData>) -> Result<Option<n42_h2_execution::RangeImport>, ElError> {
         if !self.range_imports.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(None);

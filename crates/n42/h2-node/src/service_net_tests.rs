@@ -1114,7 +1114,7 @@ fn restore_commit(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, bloc
 }
 
 /// [`restore_commit`] with the restored commit QC given as it is.
-fn restore_commit_qc(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, qc: n42_h2_primitives::consensus::QuorumCertificate) {
+pub(super) fn restore_commit_qc(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, qc: n42_h2_primitives::consensus::QuorumCertificate) {
     let view = qc.view;
     let (tx, rx) = mpsc::channel::<EngineOutput>(256);
     let mut engine = ConsensusEngine::with_recovered_state(

@@ -100,12 +100,13 @@ impl ConsensusEngine {
     }
 
     /// Every block a commit certificate held here names, whatever road the
-    /// certificate came by: this node's last commit, the committed head and
-    /// the commits it cannot place yet, and the verified commit QCs of the
-    /// memo (a sync answer's, a header's, an entry certificate's). The last
-    /// commit and the committed head come first.
+    /// certificate came by: this node's last commit (not a restored one found
+    /// not to verify), the committed head and the commits it cannot place yet,
+    /// and the verified commit QCs of the memo (a sync answer's, a header's, an
+    /// entry certificate's, a stale Decide's). The last commit and the
+    /// committed head come first.
     pub fn known_commits(&self) -> Vec<B256> {
-        let mut commits = vec![self.round_state.last_committed_qc().block_hash];
+        let mut commits: Vec<B256> = self.trusted_last_committed_qc().map(|qc| qc.block_hash).into_iter().collect();
         if let super::committed_head::CommittedHead::Known { hash, .. } = self.committed_head.head() {
             commits.push(hash);
         }
@@ -114,10 +115,15 @@ impl ConsensusEngine {
         commits
     }
 
-    /// The parent of `block` by the hash-checked header links of the
-    /// committed-head rule.
+    /// The height and the parent of `block` by the hash-checked header links
+    /// of the committed-head rule.
+    pub fn header_link(&self, block: &B256) -> Option<(u64, B256)> {
+        self.committed_head.link(block)
+    }
+
+    /// The parent in [`Self::header_link`].
     pub fn linked_parent(&self, block: &B256) -> Option<B256> {
-        self.committed_head.link(block).map(|(_, parent)| parent)
+        self.header_link(block).map(|(_, parent)| parent)
     }
 
     /// The recorded domain of `qc` ([`QcDomain::Unknown`] when none).

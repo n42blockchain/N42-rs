@@ -1087,9 +1087,6 @@ fn anchor_catch_up_by_commit(catch_up: &mut CatchUp, commit_qc: &QuorumCertifica
 /// Refused own blocks remembered; far more than are in flight.
 const MAX_REFUSED_OWN: usize = 64;
 
-/// How far below the last commit a refused own block is looked for.
-const COMMITTED_WALK: usize = 256;
-
 /// How long the execution layer is asked whether it executed an own block
 /// again, once it answers VALID for one it had called INVALID.
 const EXECUTED_AGO_DEADLINE: Duration = Duration::from_millis(500);
@@ -1103,6 +1100,8 @@ const EXECUTED_AGO_PAUSE: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 struct RefusedOwnBlock {
     block_hash: B256,
+    /// Its height, when the header is known here.
+    number: Option<u64>,
     /// The reason of the first INVALID.
     reason: String,
     /// A verified commit certificate covers it.
@@ -2951,8 +2950,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.engine.vote_rules().leader_commit_needs_own_verdict() {
             return;
         }
+        let number = self.block_numbers.get(&block_hash).copied();
         match self.refused_own.iter_mut().find(|refused| refused.block_hash == block_hash) {
             Some(refused) => {
+                refused.number = refused.number.or(number);
                 refused.certified |= certified;
                 refused.at = std::time::Instant::now();
                 refused.now = OwnRefusal::Stands;
@@ -2963,6 +2964,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 self.refused_own.push_back(RefusedOwnBlock {
                     block_hash,
+                    number,
                     reason: reason.to_owned(),
                     certified,
                     at: std::time::Instant::now(),
@@ -3065,6 +3067,32 @@ impl<E: ExecutionLayer> H2Service<E> {
     async fn judge_own_blocks(&mut self) {
         self.settle_own_valids().await;
         self.halt_on_commit_refusal();
+        self.forget_uncommitted_refusals();
+    }
+
+    /// Forgets the refused own blocks the chain left behind: the committed
+    /// head is at or above their height and the committed block there is
+    /// another one, so they are never committed. One the held headers do not
+    /// decide stays, and so does everything after a halt.
+    fn forget_uncommitted_refusals(&mut self) {
+        if self.refused_own.is_empty() || self.engine.voting_halted().is_some() {
+            return;
+        }
+        let n42_h2_consensus::CommittedHead::Known { hash: head, height } = self.engine.committed_head() else { return };
+        let below = |refused: &RefusedOwnBlock| !refused.certified && refused.number.is_some_and(|number| number <= height);
+        let Some(lowest) = self.refused_own.iter().filter(|refused| below(refused)).filter_map(|refused| refused.number).min() else {
+            return;
+        };
+        let mut committed = std::collections::HashMap::new();
+        self.walk_down(head, lowest, |block, number| number.is_some_and(|number| committed.insert(number, block).is_none()));
+        self.refused_own.retain(|refused| {
+            let other = refused.number.and_then(|number| committed.get(&number)).is_some_and(|block| *block != refused.block_hash);
+            let forget = below(refused) && other;
+            if forget {
+                info!(target: "n42.h2.node", block = ?refused.block_hash, number = ?refused.number, "an own block the execution layer called INVALID was not committed; forgotten");
+            }
+            !forget
+        });
     }
 
     /// The execution layer answered INVALID for a block that arrived as a
@@ -3097,18 +3125,28 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.committed_own(|_| true).any(|refused| refused.block_hash == *block_hash)
     }
 
-    /// Visits `from` and its ancestors by the headers held here, at most
-    /// [`COMMITTED_WALK`] of them, while `visit` says to go on.
-    fn walk_down(&self, from: B256, mut visit: impl FnMut(B256) -> bool) {
-        let mut cursor = from;
-        for _ in 0..COMMITTED_WALK {
-            if !visit(cursor) {
+    /// Visits `from` and its ancestors with their heights, by the headers and
+    /// header links held here (both bounded), down to height `floor` and while
+    /// `visit` says to go on. The parent of the last held header is visited
+    /// too; the height is `None` for a `from` without a header here.
+    fn walk_down(&self, from: B256, floor: u64, mut visit: impl FnMut(B256, Option<u64>) -> bool) {
+        let (mut cursor, mut height) = (from, None);
+        loop {
+            let held = self.block_headers.get(&cursor).map(|header| (header.number, header.parent_hash));
+            let link = held.or_else(|| self.engine.header_link(&cursor));
+            height = link.map(|(number, _)| number).or(height);
+            if height.is_some_and(|height| height < floor) || !visit(cursor, height) {
                 return;
             }
-            let held = self.block_headers.get(&cursor).map(|header| header.parent_hash);
-            let Some(parent) = held.or_else(|| self.engine.linked_parent(&cursor)) else { return };
-            cursor = parent;
+            let Some((number, parent)) = link.filter(|(number, _)| *number > floor) else { return };
+            (cursor, height) = (parent, Some(number - 1));
         }
+    }
+
+    /// The lowest height among the refused own blocks whose state is `which`:
+    /// no walk that looks for them has to go below it.
+    fn lowest_refused(&self, which: impl Fn(OwnRefusal) -> bool) -> u64 {
+        self.refused_own.iter().filter(|refused| which(refused.now)).map(|refused| refused.number.unwrap_or(0)).min().unwrap_or(0)
     }
 
     /// A pull authenticated `block_hash` as committed: marks the refused own
@@ -3119,7 +3157,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         let mut committed = vec![block_hash];
-        self.walk_down(parent, |block| {
+        self.walk_down(parent, self.lowest_refused(|_| true), |block, _| {
             committed.push(block);
             true
         });
@@ -3136,8 +3174,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn committed_own(&self, which: impl Fn(OwnRefusal) -> bool) -> impl Iterator<Item = &RefusedOwnBlock> {
         let mut committed = std::collections::HashSet::new();
         if self.refused_own.iter().any(|refused| which(refused.now)) {
+            let lowest = self.lowest_refused(&which);
             for commit in self.engine.known_commits() {
-                self.walk_down(commit, |block| committed.insert(block));
+                // One set for all walks: each goes down as far as any needs
+                // to, so what lies below a block already seen is seen too.
+                self.walk_down(commit, lowest, |block, _| committed.insert(block));
             }
         }
         self.refused_own.iter().filter(move |refused| which(refused.now)).filter(move |refused| {

@@ -680,3 +680,132 @@ async fn a_pulled_commit_halts_at_once() {
     rig.svc.note_committed_head_sync(child, &header, qc);
     assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "no drain needed");
 }
+
+/// A refused own block at height 1 and a chain of `top` blocks, on it or
+/// beside it; the hash of the block at a height.
+async fn refused_below(top: u64, on_it: bool) -> (Rig, B256, impl Fn(u64) -> B256) {
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+    rig.svc = rig.svc.with_committed_head_rule_for_tests();
+    rig.svc.engine.set_committed_head_genesis().expect("genesis");
+    own_import_ends(&mut rig).await;
+    drained(&mut rig).await;
+    let own = rig.svc.block_headers.get(&block).cloned().expect("own header");
+    assert_eq!(rig.svc.refused_own[0].number, Some(1));
+    rig.svc.note_committed_head_link(block, &own);
+    let at = move |n: u64| if n == 1 && on_it { block } else { B256::from(alloy_primitives::U256::from(0x5_0000 + n)) };
+    if !on_it {
+        rig.svc.engine.note_header_link(at(1), 1, own.parent_hash).expect("link");
+    }
+    for n in 2..=top {
+        rig.svc.engine.note_header_link(at(n), n, at(n - 1)).expect("link");
+    }
+    (rig, block, at)
+}
+
+/// The commits known here are at any distance above the refused block and in
+/// any order: a walk from a higher one does not hide what is below a lower.
+#[tokio::test]
+async fn a_known_commit_far_above_does_not_hide_the_refused_block() {
+    for commits in [&[401u64, 201][..], &[201, 401], &[201], &[401], &[901]] {
+        let (mut rig, _, at) = refused_below(901, true).await;
+        for (i, n) in commits.iter().enumerate() {
+            let qc = commit_qc_of(&rig, *n, at(*n));
+            if i == 0 {
+                // Read first: it is the committed head.
+                rig.svc.engine.note_verified_commit(at(*n), qc).expect("commit");
+            } else {
+                rig.svc.engine.note_verified_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
+            }
+        }
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "commits at {commits:?}");
+    }
+}
+
+/// The committed head passes a refused own block by another branch: the block
+/// is forgotten. Not before, not when the headers held do not say, and not
+/// when it is on the committed chain (that halts).
+#[tokio::test]
+async fn a_refused_own_block_the_chain_left_behind_is_forgotten() {
+    for case in ["beside", "a header missing", "on the chain"] {
+        let top = if case == "a header missing" { 1 } else { 300 };
+        let (mut rig, block, at) = refused_below(top, case == "on the chain").await;
+        for n in top.max(200)..=300 {
+            rig.svc.engine.note_header_link(at(n), n, at(n - 1)).expect("link");
+        }
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.refused_own.len(), 1, "nothing is committed yet");
+        let qc = commit_qc_of(&rig, 300, at(300));
+        rig.svc.engine.note_verified_commit(at(300), qc).expect("commit");
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.refused_own.len(), usize::from(case != "beside"), "{case}");
+        assert_eq!(rig.svc.voting_halted(), (case == "on the chain").then_some("commit_invalid"), "{case}");
+        assert!(rig.svc.engine.own_block_barred(&block), "still no vote on it");
+    }
+}
+
+/// The block's PrepareQC and a TC take this node to view 2, then the Decide
+/// of view 1 arrives: a commit certificate, known from then on. Nothing else
+/// of it is taken, and one whose certificate does not verify says nothing.
+#[tokio::test]
+async fn a_stale_decide_makes_its_commit_known_and_nothing_else() {
+    for forged in [true, false] {
+        let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+        own_import_ends(&mut rig).await;
+        let me = rig.svc.engine.my_index();
+        let wire = super::net_tests::prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], 1, block);
+        let high = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("QC");
+        let message = rig.svc.engine.signing_profile().timeout_message(1);
+        for sender in (0..4u32).filter(|i| *i != me) {
+            let signature = rig.keys[sender as usize].sign_h2_v4(&message);
+            let t = n42_h2_primitives::consensus::TimeoutMessage { view: 1, high_qc: high.clone(), sender, signature };
+            let _ = rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Timeout(t)));
+        }
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.engine.current_view(), 2);
+        assert_eq!(rig.svc.engine.locked_qc().block_hash, block);
+        let (last, head) = (rig.svc.engine.last_committed_qc().clone(), rig.svc.committed_head());
+        // Forged: signed for another block, so it does not verify for this one.
+        let mut commit_qc = commit_qc_of(&rig, 1, if forged { B256::repeat_byte(9) } else { block });
+        commit_qc.block_hash = block;
+        let decide = Decide { view: 1, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
+        rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide))).expect("ignored, not refused");
+        assert_eq!(rig.svc.engine.known_commits().contains(&block), !forged);
+        assert_eq!(rig.svc.engine.current_view(), 2);
+        assert_eq!(*rig.svc.engine.last_committed_qc(), last, "not adopted");
+        assert_eq!(rig.svc.committed_head(), head);
+        assert_eq!(*rig.svc.engine.locked_qc(), high);
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.voting_halted(), (!forged).then_some("commit_invalid"));
+        rig.svc.outbox.clear();
+        rig.svc.engine.on_timeout().expect("ok");
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.outbox.iter().any(|m| matches!(m, Msg::Timeout(_))), forged);
+    }
+}
+
+/// A last commit restored from disk that was found not to verify is no known
+/// commit: an INVALID on its block does not halt.
+#[tokio::test]
+async fn a_distrusted_restored_commit_is_not_a_known_commit() {
+    for distrusted in [true, false] {
+        let (mut rig, block) = proposed(VoteRules::PROFILE1, MockBehaviour::default(), 0).await;
+        own_import_ends(&mut rig).await;
+        decided(&mut rig, 1, block).await;
+        let commit = rig.svc.engine.last_committed_qc().clone();
+        assert_eq!(commit.block_hash, block);
+        // Only what the checkpoint restores: the memo starts empty.
+        let set = keys(4).1;
+        let mut fresh = node_in(&rig.keys, &set, 0, None).await;
+        assert!(fresh.svc.engine.known_commits().is_empty(), "the genesis sentinel names nothing");
+        let own_keys = fresh.keys.clone();
+        super::net_tests::restore_commit_qc(&mut fresh, &own_keys, &set, commit);
+        fresh.svc.engine.set_vote_rules(VoteRules::PROFILE1);
+        if distrusted {
+            fresh.svc.engine.distrust_restored_commit();
+        }
+        fresh.svc.note_own_refusal(block, "bad", false);
+        assert_eq!(fresh.svc.engine.known_commits().contains(&block), !distrusted);
+        assert_eq!(fresh.svc.voting_halted(), (!distrusted).then_some("commit_invalid"));
+    }
+}

@@ -4,6 +4,30 @@ use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
 
 impl ConsensusEngine {
+    /// Records that the CommitQC of a Decide below the view is a commit
+    /// certificate ([`Self::known_commits`]), after the checks a Decide of the
+    /// view gets; nothing else is taken from it. One that fails a check is
+    /// ignored. A QC whose domain is recorded is not verified again.
+    fn note_stale_commit(&mut self, decide: &Decide) {
+        let qc = &decide.commit_qc;
+        if qc.view != decide.view
+            || qc.block_hash != decide.block_hash
+            || self.qc_domain(qc).is_known()
+            || self.signing_profile.check_changes_hash(decide.validator_changes_hash).is_err()
+        {
+            return;
+        }
+        let verified = self.resolve_qc_validator_set(qc).and_then(|set| {
+            super::quorum::verify_commit_qc_with_profile(qc, set, &decide.validator_changes_hash, self.signing_profile)
+        });
+        match verified {
+            Ok(()) => self.note_qc_domain(qc, self.signing_profile.commit_domain(decide.validator_changes_hash)),
+            Err(err) => {
+                tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, %err, "a stale Decide's CommitQC does not verify");
+            }
+        }
+    }
+
     /// Processes a Decide message from the leader.
     ///
     /// Verifies the CommitQC and advances the follower to the next view.
@@ -15,7 +39,9 @@ impl ConsensusEngine {
         if decide.view < current_view {
             // AM38 item 1 (v1.3.1 R4a): its CommitQC still raises the lock
             // (AM48 1.2: below the view, so in place).
-            self.adopt_qc_by(&decide.commit_qc, super::adoption::QcCarrier::AboveView)?;
+            let adopted = self.adopt_qc_by(&decide.commit_qc, super::adoption::QcCarrier::AboveView);
+            self.note_stale_commit(&decide);
+            adopted?;
             tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
             return Ok(());
         }

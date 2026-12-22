@@ -220,3 +220,32 @@ fn ch_the_engines_own_commit_moves_the_committed_head() {
     e.note_header_link(sibling, 1, g()).expect("link");
     assert!(matches!(e.committed_head_verdict(sibling), ChVerdict::Refuse(_)));
 }
+
+/// A Round-1 vote held by the rule, or kept for a vote-log retry, does not go
+/// once the execution layer has refused the block or found it not includable.
+#[test]
+fn ch_a_kept_round1_vote_needs_the_execution_still_there() {
+    let b = B256::repeat_byte(0x12);
+    for retry in [false, true] {
+        for withdrawn in [None, Some(ConsensusEvent::BlockRejected(b)), Some(ConsensusEvent::BlockNotIncludable(b))] {
+            let case = format!("retry {retry}, {withdrawn:?}");
+            let votes = usize::from(withdrawn.is_none());
+            let (mut e, sks, _, mut rx) = ruled(follower_of(&[1]));
+            take_and_execute(&mut e, &sks, b);
+            if let Some(event) = withdrawn {
+                e.process_event(event).expect("the execution layer's answer");
+                e.remember_parent(b, g());
+            }
+            assert_eq!(votes_for(&outputs(&mut rx), b), 0, "{case}: waits for C");
+            if retry {
+                e.committed_head.hold = None;
+                e.set_committed_head_genesis().expect("genesis");
+                e.vote_log_retry = Some(VoteLogRetry::Round1Vote { view: 1, block_hash: b });
+                e.process_event(ConsensusEvent::BlockDurable(b)).expect("the next event");
+            } else {
+                e.set_committed_head_genesis().expect("genesis");
+            }
+            assert_eq!(votes_for(&outputs(&mut rx), b), votes, "{case}");
+        }
+    }
+}

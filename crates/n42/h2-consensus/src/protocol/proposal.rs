@@ -1128,6 +1128,13 @@ impl ConsensusEngine {
         }
     }
 
+    /// Whether a Round-1 vote that was released once and then held, or whose
+    /// record failed, may still go: on profile 1 the execution layer may have
+    /// refused the block, or found it not includable, since.
+    pub(super) fn round1_not_withdrawn(&self, block_hash: B256) -> bool {
+        !self.vote_rules.round1_needs_own_execution() || self.round1_ready(block_hash)
+    }
+
     /// Withdraws a block's import evidence (see `ConsensusEvent::BlockRejected`).
     pub(super) fn on_block_rejected(&mut self, block_hash: B256) {
         self.executed_blocks.remove(&block_hash);

@@ -1597,10 +1597,13 @@ impl ConsensusEngine {
         tracing::info!(target: "n42::cl::committed_head", view = current_view, %block, "committed-head rule: held signature released");
         match hold {
             // The same re-checks as the vote-log retry: E7a (no vote after
-            // this node's Timeout), the floor, the cast-time extends rule.
+            // this node's Timeout), the floor, the cast-time extends rule; and
+            // on profile 1 the own execution, withdrawn if the execution layer
+            // refused the block since.
             ChHold::Round1 { view, block_hash }
                 if self.round_state.phase() != Phase::TimedOut
                     && self.round_state.may_vote_in(view)
+                    && self.round1_not_withdrawn(block_hash)
                     && self.extends_justify(block_hash) =>
             {
                 self.send_vote(view, block_hash)
@@ -2121,6 +2124,7 @@ impl ConsensusEngine {
                 if view == current_view
                     && self.round_state.phase() != Phase::TimedOut
                     && self.round_state.may_vote_in(view)
+                    && self.round1_not_withdrawn(block_hash)
                     && self.extends_justify(block_hash) =>
             {
                 self.send_vote(view, block_hash)

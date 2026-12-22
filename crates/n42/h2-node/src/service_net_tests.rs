@@ -2068,6 +2068,88 @@ async fn a_proposal_taken_during_catch_up_is_voted_for_once_the_pull_ends() {
     assert_eq!(a.svc.engine.current_view(), 1);
 }
 
+/// A standing proposal whose block is here but whose parent the execution
+/// layer lacks (R18 run A, member 3: 5,000 imports a second): many passes
+/// start few imports, and the parent's landing starts one at once. Another
+/// block's landing does not.
+#[tokio::test]
+async fn a_standing_proposal_is_redriven_with_a_pause_and_at_once_when_its_parent_lands() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
+    let (keys, set) = keys(4);
+    let probe = node_in(&keys, &set, 0, None).await;
+    let leader = probe.svc.engine.current_leader_index() as usize;
+    drop(probe);
+    let mut a = node_in(&keys, &set, (0..4).find(|i| *i != leader).expect("a follower"), None).await;
+    a.el.set_behaviour(MockBehaviour {
+        new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Syncing,
+        ..Default::default()
+    });
+    // The driver's own retries stay out of the count.
+    a.svc.driver.set_import_retry_backoff(vec![Duration::from_secs(3_600); 64]);
+    let (one, _, _) = block(1, ID.genesis_hash);
+    let (two, header_two, body_two) = block(2, one);
+    let payload = n42_h2_net::decode_block_rlp_raw(&body_two, HeaderProfile::Ethereum).unwrap().execution_data();
+    a.svc.remember_block(two, &header_two);
+    a.svc.driver.cache_payload(two, payload);
+    // This node proposed the parent: it counts as imported and is not.
+    a.svc.remember_imported(one);
+    let signature = keys[leader].sign_h2_v4(&h2_v4_proposal_signing_message(ID, 1, two, B256::ZERO));
+    let proposal = Proposal {
+        view: 1,
+        block_hash: two,
+        justify_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+        proposer: leader as u32,
+        signature,
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    };
+    a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+    while a.svc.next_output().is_some() {}
+    assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
+
+    let sent = |a: &Rig| a.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == two)).count();
+    let mut events = Vec::new();
+    within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    assert_eq!(sent(&a), 1, "the first attempt is not delayed");
+    let started = std::time::Instant::now();
+    for _ in 0..500 {
+        within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    }
+    // One more per pause that passed on a slow machine, not one per pass.
+    let most = 2 + (started.elapsed().as_millis() / BODY_REQUEST_INTERVAL.as_millis()) as usize;
+    assert!(sent(&a) <= most, "500 passes sent {} imports", sent(&a));
+
+    let paused = |a: &mut Rig| a.svc.standing_redrive.as_mut().expect("re-driven").pause = Duration::from_secs(3_600);
+    paused(&mut a);
+    let before = sent(&a);
+    within(a.svc.on_own_import(B256::repeat_byte(0x77), &mut events)).await.expect("ok");
+    within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    assert_eq!(sent(&a), before, "another block's landing ends no pause");
+    within(a.svc.on_own_import(one, &mut events)).await.expect("ok");
+    within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    assert_eq!(sent(&a), before + 1, "this node's own parent landed: at once");
+    paused(&mut a);
+    a.svc.remember_imported(one);
+    within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    assert_eq!(sent(&a), before + 2, "imported by the follower's road or a pull: at once");
+}
+
+/// The pause doubles per block up to its bound, and a new block starts over.
+#[test]
+fn the_redrive_pause_backs_off_and_is_bounded() {
+    let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
+    let mut now = std::time::Instant::now();
+    let mut slot = None;
+    assert!(StandingRedrive::due(&mut slot, a, None, now));
+    for pause in [750, 1_500, 3_000, 6_000, 6_000] {
+        assert!(!StandingRedrive::due(&mut slot, a, None, now + Duration::from_millis(pause - 1)));
+        now += Duration::from_millis(pause);
+        assert!(StandingRedrive::due(&mut slot, a, None, now), "after {pause} ms");
+    }
+    assert!(StandingRedrive::due(&mut slot, b, None, now), "another block's first attempt");
+}
+
 /// AM42 item 4: a leader that reaches its view but cannot build there -- the
 /// block its highest QC certifies is not here -- times the view out at once
 /// (still asking for the block) instead of skipping it until its timer.

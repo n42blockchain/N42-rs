@@ -208,17 +208,17 @@ async fn an_ask_handled_before_the_own_import_starts_waits_for_its_verdict() {
     }
 }
 
-/// The others commit an own block this node's layer calls INVALID. When the
-/// layer refuses the commit's forkchoice too, voting halts whichever came
-/// first, as it did before the commit vote waited for the verdict
-/// (`VoteRules::TODAY`); when it answers SYNCING it does not, and the block is
-/// executed again.
+/// The others commit an own block this node's layer calls INVALID: voting
+/// halts whichever came first, whatever the layer answers to the commit's
+/// forkchoice, and after a SYNCING the block is executed again. Off profile 1
+/// (`VoteRules::TODAY`), as before, only an INVALID forkchoice halts.
 #[tokio::test]
 async fn a_refused_own_block_the_others_commit_halts_voting_in_both_orders() {
     let refused = PayloadStatusEnum::Invalid { validation_error: "links to previously rejected block".into() };
     for rules in [VoteRules::TODAY, VoteRules::PROFILE1] {
         for verdict_first in [true, false] {
-            for (forkchoice, halt) in [(refused.clone(), Some("commit_invalid")), (PayloadStatusEnum::Syncing, None)] {
+            for (forkchoice, halt) in [(refused.clone(), Some("commit_invalid")), (PayloadStatusEnum::Syncing, rules.leader_commit_needs_own_verdict().then_some("commit_invalid"))] {
+                let again = forkchoice == PayloadStatusEnum::Syncing;
                 let behaviour = MockBehaviour { forkchoice_status: forkchoice, ..invalid() };
                 let (mut rig, block) = proposed(rules, behaviour, 0).await;
                 rig.svc.remember_imported(ID.genesis_hash);
@@ -239,7 +239,7 @@ async fn a_refused_own_block_the_others_commit_halts_voting_in_both_orders() {
                 let case = format!("{rules:?}, verdict first {verdict_first}");
                 assert_eq!(rig.svc.voting_halted(), halt, "{case}");
                 assert_eq!(rig.svc.engine.last_committed_qc().block_hash, block, "{case}: the commit stands");
-                if halt.is_none() && verdict_first && rules.leader_commit_needs_own_verdict() {
+                if again && verdict_first && rules.leader_commit_needs_own_verdict() {
                     let sent = rig.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == block)).count();
                     assert_eq!(sent, 2, "{case}: executed again");
                 }

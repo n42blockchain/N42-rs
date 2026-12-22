@@ -44,6 +44,12 @@ default) the node:
 - keeps running: it still imports, processes certificates and commits, and
   sends the forkchoices, so its logs and RPC show where it diverged.
 
+On profile 1 the same halt follows when this node's execution layer called a
+block the node itself proposed INVALID and a quorum committed that block,
+whichever came first, whatever the forkchoice is answered. After a restart the
+committed block is executed again, and a second INVALID halts again. An INVALID
+on a block nobody committed does not halt.
+
 A `Syncing` answer is not a fault: the block's body has not arrived yet and the
 commit waits for its import. Transport errors are retried as before.
 

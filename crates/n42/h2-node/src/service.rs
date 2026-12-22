@@ -861,6 +861,9 @@ pub struct H2Service<E> {
     /// Whether a commit forkchoice answered `Invalid` stops this node's
     /// voting (`N42_HALT_ON_COMMIT_INVALID`).
     halt_on_commit_invalid: bool,
+    /// Blocks this node proposed that its execution layer called INVALID, in
+    /// this process (a restart executes a committed one again).
+    refused_own: std::collections::VecDeque<RefusedOwnBlock>,
     /// Vote-log failures already added to [`METRIC_VOTE_LOG_FAILURES_TOTAL`].
     vote_log_failures_exported: u64,
     /// Timeout certificates already added to `n42_tc_formed_total` (J2).
@@ -1077,6 +1080,21 @@ fn anchor_catch_up_by_commit(catch_up: &mut CatchUp, commit_qc: &QuorumCertifica
         }
     }
     catch_up.shadow.anchor(commit_qc.block_hash);
+}
+
+/// Refused own blocks remembered; far more than are in flight.
+const MAX_REFUSED_OWN: usize = 64;
+
+/// How far below the last commit a refused own block is looked for.
+const COMMITTED_WALK: usize = 256;
+
+/// A block this node proposed that its execution layer called INVALID.
+#[derive(Debug)]
+struct RefusedOwnBlock {
+    block_hash: B256,
+    reason: String,
+    /// A verified commit certificate covers it.
+    certified: bool,
 }
 
 /// A pulled block sent to the importer, kept on the loop for the
@@ -2472,6 +2490,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             timestamp_order: Vec::new(),
             fatal: None,
             halt_on_commit_invalid: halt_on_commit_invalid_from_env(),
+            refused_own: std::collections::VecDeque::new(),
             vote_log_failures_exported: 0,
             tcs_formed_exported: 0,
             equivocations: crate::equivocations::EquivocationLog::in_memory(),
@@ -2851,16 +2870,85 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.engine.voting_halted()
     }
 
-    /// Stops voting when the execution layer has refused a commit
-    /// forkchoice as `Invalid`: consensus certified a block this node's
-    /// execution layer will not follow, so its votes would no longer say
-    /// anything about execution. It keeps importing and following, so an
-    /// operator can see where it diverged. `Syncing` answers never get here.
+    /// Remembers that the execution layer called an own block INVALID, and
+    /// halts voting if a quorum committed it (`certified`: the caller knows
+    /// it did). Profile 1 only, as the rest of the own verdict.
+    fn note_own_refusal(&mut self, block_hash: B256, reason: &str, certified: bool) {
+        if !self.engine.vote_rules().leader_commit_needs_own_verdict() {
+            return;
+        }
+        match self.refused_own.iter_mut().find(|refused| refused.block_hash == block_hash) {
+            Some(refused) => refused.certified |= certified,
+            None => {
+                if self.refused_own.len() >= MAX_REFUSED_OWN {
+                    self.refused_own.pop_front();
+                }
+                self.refused_own.push_back(RefusedOwnBlock { block_hash, reason: reason.to_owned(), certified });
+            }
+        }
+        self.tell_own_verdict(block_hash, false);
+        self.halt_on_commit_refusal();
+    }
+
+    /// The execution layer answered INVALID for a block that arrived as a
+    /// body: a block of this node's own from before a restart counts as in
+    /// [`Self::note_own_refusal`]. Only on the header's own transactions: the
+    /// hash names the header alone, and a forged body under it must not halt
+    /// this node (the rewards were checked when the body was decoded).
+    fn note_refused_body(&mut self, block: &n42_h2_net::RawGossipBlock, reason: &str, certified: bool) {
+        let own = n42_h2_consensus::header_view(&block.header)
+            .is_ok_and(|view| self.engine.leader_of_view(view) == self.engine.my_index());
+        if own
+            && alloy_consensus::proofs::ordered_trie_root_encoded(&block.transactions) == block.header.transactions_root
+        {
+            self.remember_block(block.block_hash, &block.header);
+            self.note_own_refusal(block.block_hash, reason, certified);
+        }
+    }
+
+    /// An own block the execution layer called INVALID and a quorum
+    /// committed, itself or by a descendant's commit.
+    fn committed_own_refusal(&self) -> Option<&RefusedOwnBlock> {
+        if self.refused_own.is_empty() {
+            return None;
+        }
+        let mut committed = std::collections::HashSet::new();
+        let mut cursor = self.engine.last_committed_qc().block_hash;
+        for _ in 0..COMMITTED_WALK {
+            committed.insert(cursor);
+            let Some(header) = self.block_headers.get(&cursor) else { break };
+            cursor = header.parent_hash;
+        }
+        self.refused_own.iter().find(|refused| {
+            refused.certified
+                || committed.contains(&refused.block_hash)
+                || self.recent_commit_qcs.iter().any(|qc| qc.block_hash == refused.block_hash)
+        })
+    }
+
+    /// Stops voting when consensus certified a block this node's execution
+    /// layer will not follow, so its votes would no longer say anything about
+    /// execution: the layer refused a commit forkchoice as `Invalid`, or it
+    /// called an own block INVALID that a quorum committed, whichever of the
+    /// two came first. An INVALID alone does not halt, nor does `Syncing`. It
+    /// keeps importing and following, so an operator can see where it
+    /// diverged.
     fn halt_on_commit_refusal(&mut self) {
         if !self.halt_on_commit_invalid || self.engine.voting_halted().is_some() {
             return;
         }
         let Some(refusal) = self.driver.first_commit_refusal().cloned() else {
+            let Some(refused) = self.committed_own_refusal() else { return };
+            error!(
+                target: "n42.h2.node",
+                block = ?refused.block_hash,
+                number = ?self.block_numbers.get(&refused.block_hash),
+                validation_error = %refused.reason,
+                "a quorum committed a block of this node's own that its execution layer calls INVALID: execution \
+                 diverges from consensus. This node stops voting and proposing and keeps following. Operator: resync \
+                 it with a fresh execution layer (docs/OPERATOR_FAULTS.md); N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
+            );
+            self.halt_commit_invalid();
             return;
         };
         let number = refusal.number.or_else(|| self.block_numbers.get(&refusal.block_hash).copied());
@@ -2873,6 +2961,10 @@ impl<E: ExecutionLayer> H2Service<E> {
              consensus. This node stops voting and proposing and keeps following. Operator: resync it \
              with a fresh execution layer (docs/OPERATOR_FAULTS.md); N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
         );
+        self.halt_commit_invalid();
+    }
+
+    fn halt_commit_invalid(&mut self) {
         self.engine.halt_voting("commit_invalid");
         self.driver.discard_prepared();
         metrics::gauge!(METRIC_VOTING_HALTED, "reason" => "commit_invalid").set(1.0);
@@ -4985,6 +5077,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let hash = end.block_hash;
         if end.refused {
             self.tell_own_verdict(hash, false);
+            self.note_own_refusal(hash, "the import of this node's own block was refused", false);
         }
         if let Some(asked) = self.own_unanswered.remove(&hash) {
             if self.imported.remove(&hash) {
@@ -5095,8 +5188,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             && !self.imported.contains(block_hash)
             && !self.driver.is_importing(block_hash)
             // An own block refused here is not on its way: its commit's
-            // forkchoice goes out below, and an INVALID answer to it halts
-            // voting (`halt_on_commit_refusal`).
+            // forkchoice goes out below, and voting halts
+            // (`halt_on_commit_refusal`).
             && !self.engine.own_block_refused(block_hash)
         {
             // Still an anchor for the pull: a block committed before the
@@ -5183,15 +5276,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         let action = self.driver.handle_output(&output).await;
         self.apply_driver_action(action, events)?;
-        // A commit forkchoice refused as Invalid halts voting before the
+        // A commit forkchoice refused as Invalid, or the commit of an own
+        // block refused here, halts voting before the
         // outputs below (or the next proposal) can carry another vote.
         self.halt_on_commit_refusal();
-        // The others committed an own block this layer refused, and it did
-        // not refuse the commit: the block is executed again, as any
-        // committed block it lacks.
+        // To keep following, the node executes that own block again, as any
+        // committed block the layer lacks -- unless the layer refused the
+        // commit as well.
         if let EngineOutput::BlockCommitted { block_hash, .. } = &output
             && self.engine.own_block_refused(block_hash)
-            && self.engine.voting_halted().is_none()
+            && self.driver.first_commit_refusal().is_none_or(|refusal| refusal.block_hash != *block_hash)
         {
             self.import_unimported_ancestor(*block_hash);
         }
@@ -6122,6 +6216,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Before it counts as imported: the awaits below handle engine
                 // outputs, and an ExecuteBlock for it must not be answered
                 // from `imported` while its import has not even started.
+                // An error between here and the spawned import would leave the
+                // entry with nothing to end it; that is safe only because
+                // every error of `step` ends the service (`h2_validator`'s
+                // loop returns it).
                 if self.engine.vote_rules().leader_commit_needs_own_verdict() {
                     self.own_unanswered.insert(built.hash, false);
                 }
@@ -6441,6 +6539,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // withdraws the block's import evidence, so the hash is
                 // checked again if it is ever proposed again.
                 warn!(target: "n42.h2.node", ?block_hash, reason, "execution layer rejected a block");
+                if reason != n42_h2_execution::HELD_IMPORT_DROPPED
+                    && let Some(Ok(block)) = self.body_store.get(&block_hash).map(|body| self.decode_body(body))
+                {
+                    self.note_refused_body(&block, &reason, false);
+                }
                 // The hash names the header, not the transactions: the
                 // rejected bytes may be a forgery under an honest block's
                 // hash. Forgotten, so the next copy is taken and imported
@@ -7101,6 +7204,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     }
                     Err(err) => {
                         warn!(target: "n42.h2.node", %peer, number = block.header.number, %err, "could not import a pulled block; catch-up stopped");
+                        if n42_h2_execution::is_block_rejection(&err.0) {
+                            self.note_refused_body(&block, &err.0, false);
+                        }
                         self.finish_catch_up(events, false);
                         return;
                     }
@@ -7422,6 +7528,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             if !self.imported.contains(&ready.hash) {
                 if let Err(err) = self.import_pulled_timed(block.execution_data()).await {
                     warn!(target: "n42.h2.node", number = ready.number, %err, "could not import an anchored pulled block; catch-up stopped");
+                    if n42_h2_execution::is_block_rejection(&err.0) {
+                        self.note_refused_body(&block, &err.0, true);
+                    }
                     self.finish_catch_up(events, false);
                     return false;
                 }
@@ -7757,6 +7866,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             if let Some((number, hash, err)) = batch.failed {
                 warn!(target: "n42.h2.node", number, %hash, %err, "could not import a pulled block; catch-up stopped");
+                if n42_h2_execution::is_block_rejection(&err)
+                    && let Some(sent) = self.in_import.iter().find(|sent| sent.hash == hash)
+                    && let Ok(block) = self.decode_body(&sent.rlp)
+                {
+                    // Without a `proven`, a verified commit QC covers it.
+                    let certified = sent.proven.is_none();
+                    self.note_refused_body(&block, &err, certified);
+                }
                 self.abandon_pulled_imports();
                 self.finish_catch_up(events, false);
                 break;
@@ -9120,6 +9237,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 let el = self.driver.execution_layer_arc();
                 if let Err(err) = ExecutionDriver::pulled_new_payload(&*el, block.execution_data()).await {
                     warn!(target: "n42.h2.node", number = entry.number, hash = ?entry.hash, %err, "could not re-import a journalled side block; skipped");
+                    if n42_h2_execution::is_block_rejection(&err.0) {
+                        self.note_refused_body(&block, &err.0, committed);
+                    }
                     continue;
                 }
                 imported += 1;
@@ -9127,6 +9247,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             } else if !held {
                 if let Err(err) = self.import_pulled_timed(block.execution_data()).await {
                     warn!(target: "n42.h2.node", number = entry.number, hash = ?entry.hash, %err, "could not re-import a journalled block; the replay stops here");
+                    if n42_h2_execution::is_block_rejection(&err.0) {
+                        self.note_refused_body(&block, &err.0, committed);
+                    }
                     break;
                 }
                 imported += 1;

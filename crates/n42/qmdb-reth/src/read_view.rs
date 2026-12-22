@@ -1448,6 +1448,7 @@ mod tests {
 
     #[test]
     fn journal_filters_change_no_answer() {
+        let _counters = JOURNAL_COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
         use n42_twig_core::qmdb_compat::GOV5_EMPTY_CODE_HASH;
         use std::io::Write as _;
         let dir = std::env::temp_dir().join(format!("n42-view-filters-{}", std::process::id()));
@@ -1522,6 +1523,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Held by the tests whose reads walk journals while one asserts on the
+    /// process-wide journal counters (`journal_filters_change_no_answer`).
+    static JOURNAL_COUNTERS: Mutex<()> = Mutex::new(());
+
     /// The view's whole state, for comparing two views: validity, head, floors
     /// and every step's journal entries, and the index's answer for `keys`.
     fn view_state(view: &QmdbReadView, keys: &[Hash]) -> String {
@@ -1548,6 +1553,8 @@ mod tests {
     /// longer than the journal depth under a hold, and a filtered view too.
     #[test]
     fn a_batch_advance_is_the_block_by_block_advance() {
+        // Its reads walk journals: keep them out of the counters another test asserts on.
+        let _counters = JOURNAL_COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
         use n42_twig_core::qmdb_compat::GOV5_EMPTY_CODE_HASH;
         use std::io::Write as _;
         let dir = std::env::temp_dir().join(format!("n42-view-batch-{}", std::process::id()));

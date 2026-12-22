@@ -820,12 +820,16 @@ const BLOCKHASH_WINDOW: u64 = 256;
 
 /// CP1's shape of a bundle at pivot `pivot` whose `CommitQC` names block
 /// `named`, with `commit-qc.bin`'s headers running from `top` down to
-/// `bottom`: the QC names P+1..=P+256, the headers start at its block, and
-/// they end at exactly max(P-255, 1), the 256 headers `BLOCKHASH` reads (as
-/// the manifest says), no shorter and no further.
+/// `bottom`: the QC names exactly P+1 (the three clients' rule since
+/// 2026-12-22; an anchor further ahead is refused), the headers start at its
+/// block, and they end at exactly max(P-255, 1), the 256 headers `BLOCKHASH`
+/// reads (as the manifest says), no shorter and no further.
 fn check_bundle_window(pivot: u64, named: u64, top: Option<u64>, bottom: Option<u64>, manifest_lowest: u64) -> eyre::Result<()> {
-    if named <= pivot || named > pivot + BLOCKHASH_WINDOW {
-        bail!("the CommitQC names block {named}; a bundle at {pivot} needs one on {}..={}", pivot + 1, pivot + BLOCKHASH_WINDOW);
+    if named != pivot + 1 {
+        bail!(
+            "the CommitQC names block {named}; a bundle at pivot {pivot} needs its anchor on exactly P+1 = {}",
+            pivot + 1
+        );
     }
     if top != Some(named) {
         bail!("commit-qc.bin's headers start at block {top:?}, not at the CommitQC's block {named}");

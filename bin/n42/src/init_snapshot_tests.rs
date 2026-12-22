@@ -1767,3 +1767,19 @@ fn a_bundle_init_refuses_to_overwrite_a_marker_that_is_not_an_ancestor_of_its_an
     result.expect("an ancestor's marker is replaced");
     assert_eq!((written.hash, written.height, written.qc), (named, Some(top), qc));
 }
+
+/// `anchor` refuses a bundle whose snapshot is not the state the next header
+/// carries: the exporter's own state is wrong.
+#[test]
+fn an_exported_snapshot_must_have_the_root_in_the_next_header() {
+    let scratch = Scratch::new();
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let header = write_snapshot_files(&scratch, Address::repeat_byte(0xA1), Address::repeat_byte(0xB2), &code);
+    let chain = init_args(&scratch, Some("qmdb")).env.chain;
+    let portable = fs::read(scratch.path("snapshot.bin")).unwrap();
+    let verified = verify_portable_stream(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0).unwrap();
+    let next = |state_root| n42_header::N42Header::from(Header { number: 3, state_root, ..Default::default() });
+    check_exported_root(&verified, &next(header.state_root)).expect("the chain's root");
+    let err = check_exported_root(&verified, &next(B256::repeat_byte(0x7e))).expect_err("another root");
+    assert!(err.to_string().contains("next header"), "{err}");
+}

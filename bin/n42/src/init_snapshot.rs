@@ -1371,6 +1371,24 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Compares the exported snapshot, already checked in itself, with `next`, the
+/// header of the block after the pivot, which carries the state the snapshot
+/// holds. An exporter that executed the pivot wrongly has a snapshot that is
+/// consistent in itself and a root the chain does not know: every node
+/// started from such a bundle would be wrong from its first block.
+fn check_exported_root(verified: &n42_twig_core::qmdb_compat::QmdbPortableVerification, next: &n42_header::N42Header) -> eyre::Result<()> {
+    if B256::from(verified.root) != next.state_root {
+        bail!(
+            "the exported snapshot at block {} has root {}, the next header {} carries {}: this node's state is not the chain's; export from another node",
+            verified.block_number,
+            B256::from(verified.root),
+            next.number,
+            next.state_root
+        );
+    }
+    Ok(())
+}
+
 fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     let chain = <SnapshotChainSpecParser as reth_cli::chainspec::ChainSpecParser>::parse(&args.chain)?;
     refuse_profile1_overrides(&chain.genesis)?;
@@ -1439,6 +1457,8 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
         bail!("the dump has {empty_accounts} empty-account rows for {empty_leaves} empty-account leaves; anchor writes no bundle");
     }
     let next = above[0].clone();
+    // Before anything of the anchor is written: a refused bundle stays without one.
+    check_exported_root(&verified, &next)?;
     let mut rlp = Vec::new();
     alloy_rlp::Encodable::encode(&next, &mut rlp);
     fs::write(dir.join(bundle::NEXT_HEADER), rlp)?;

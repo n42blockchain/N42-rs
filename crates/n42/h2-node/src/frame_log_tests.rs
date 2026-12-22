@@ -82,12 +82,12 @@ fn admitted_frames_become_durable_and_a_restart_rebuilds_the_index_from_the_segm
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A torn tail (a short record, a half-written header, a bad checksum,
-/// garbage) is cut at the first bad record; every record before it
-/// survives and every later segment is dropped.
+/// A torn tail in the last segment (a short record, a half-written
+/// header, a bad checksum, garbage) is cut at the first bad record; every
+/// record before it survives, synced.
 #[test]
 fn a_torn_tail_is_cut_at_the_first_bad_record() {
-    for damage in ["short-payload", "short-header", "bad-checksum", "garbage-mid-log"] {
+    for damage in ["short-payload", "short-header", "bad-checksum", "garbage"] {
         let dir = tmp(&format!("torn-{damage}"));
         std::fs::create_dir_all(&dir).expect("dir");
         let mut seg1 = Vec::new();
@@ -110,22 +110,14 @@ fn a_torn_tail_is_cut_at_the_first_bad_record() {
             }
         }
         std::fs::write(segment_path(&dir, 1), &seg1).expect("seg 1");
-        // A later segment, readable on its own: after the cut it is not trusted.
-        let mut seg2 = Vec::new();
-        encode_record(&id(5), &[5u8; 300], &mut seg2);
-        std::fs::write(segment_path(&dir, 2), &seg2).expect("seg 2");
-
         let (log, recovery) = FrameLog::open(&dir, FrameLogConfig::default()).expect("open");
         assert_eq!(recovery.frames, 3, "{damage}");
-        assert_eq!(recovery.dropped_segments, 1, "{damage}");
         assert_eq!(recovery.cut_bytes, seg1.len() as u64 - good_len, "{damage}");
         assert_eq!(std::fs::metadata(segment_path(&dir, 1)).expect("seg 1").len(), good_len, "{damage}: truncated");
-        assert!(!segment_path(&dir, 2).exists(), "{damage}: the later segment is gone");
         for n in 1..=3 {
             assert_eq!(log.status(&id(n)), FrameStatus::Durable, "{damage}");
         }
         assert_eq!(log.status(&id(4)), FrameStatus::Missing, "{damage}");
-        assert_eq!(log.status(&id(5)), FrameStatus::Missing, "{damage}");
         // The run appends on a fresh segment after the cut, and a reopen
         // reads both.
         log.admit(id(6), vec![6; 50]).expect("admit");
@@ -137,6 +129,68 @@ fn a_torn_tail_is_cut_at_the_first_bad_record() {
         assert_eq!(log.read(&id(6)), Some(vec![6; 50]));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A bad record in a segment that is not the last is damage, not a torn
+/// tail: the start is refused and no segment is touched (a later segment
+/// may hold frames that were synced and voted on).
+#[test]
+fn a_bad_record_before_the_last_segment_refuses_the_start_and_deletes_nothing() {
+    let dir = tmp("midlog");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let mut seg1 = Vec::new();
+    encode_record(&id(1), &[1; 300], &mut seg1);
+    let mut bad = Vec::new();
+    encode_record(&id(2), &[2; 300], &mut bad);
+    bad[RECORD_HEADER + 3] ^= 0xff;
+    seg1.extend_from_slice(&bad);
+    let mut seg2 = Vec::new();
+    encode_record(&id(3), &[3; 300], &mut seg2);
+    std::fs::write(segment_path(&dir, 1), &seg1).expect("seg 1");
+    std::fs::write(segment_path(&dir, 2), &seg2).expect("seg 2");
+    let err = FrameLog::open(&dir, FrameLogConfig::default()).expect_err("refused");
+    assert!(matches!(err, FrameLogError::Corrupt { at, .. } if at == (RECORD_HEADER + 300) as u64), "{err}");
+    assert_eq!(std::fs::read(segment_path(&dir, 1)).expect("seg 1"), seg1, "untouched");
+    assert_eq!(std::fs::read(segment_path(&dir, 2)).expect("seg 2"), seg2, "not deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A power cut keeps of each file only what was synced. Records an earlier
+/// run wrote and never synced (killed before its group sync) read back
+/// whole from the page cache; `open` must sync them before they count as
+/// durable, so after a power cut every frame a run counted durable is
+/// still there.
+#[test]
+fn a_power_cut_after_a_restart_loses_no_frame_counted_durable() {
+    let dir = tmp("powerloss");
+    std::fs::create_dir_all(&dir).expect("dir");
+    // Run 1 wrote three records and was killed before syncing them.
+    let mut seg1 = Vec::new();
+    for n in 1..=3u8 {
+        encode_record(&id(n), &[n; 500], &mut seg1);
+    }
+    std::fs::write(segment_path(&dir, 1), &seg1).expect("unsynced write");
+    // Run 2 recovers them and appends more, then the power goes.
+    let (log, recovery) = FrameLog::open(&dir, FrameLogConfig::default()).expect("open");
+    assert_eq!(recovery.frames, 3);
+    log.admit(id(4), vec![4; 500]).expect("admit");
+    wait_durable(&log, &[id(4)]);
+    let durable: Vec<B256> = (1..=4).map(id).filter(|f| log.status(f) == FrameStatus::Durable).collect();
+    assert_eq!(durable.len(), 4);
+    log.close();
+    std::thread::sleep(Duration::from_millis(20));
+    let synced = SYNCED.lock().clone();
+    for entry in std::fs::read_dir(&dir).expect("dir") {
+        let path = entry.expect("entry").path();
+        let kept = synced.iter().filter(|(p, _)| *p == path).map(|(_, len)| *len).max().unwrap_or(0);
+        OpenOptions::new().write(true).open(&path).expect("file").set_len(kept).expect("cut to the synced length");
+    }
+    // Run 3: every frame run 2 counted durable survived the cut.
+    let (log, _) = FrameLog::open(&dir, FrameLogConfig::default()).expect("reopen after the power cut");
+    for frame in &durable {
+        assert_eq!(log.status(frame), FrameStatus::Durable, "{frame} was counted durable before the cut");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The gate: held while a frame is missing or not yet synced, ready once
@@ -178,55 +232,71 @@ fn a_failed_log_never_passes_the_gate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Pruning keeps the newest segments, and never drops a segment holding a
+/// Pruning keeps the newest segments, never drops a segment holding a
 /// frame a block named until that block is at or below the safe height
-/// (final and persisted); recovered segments are never dropped before
-/// `repin_recovered`.
+/// (final and persisted), never drops a segment inclusion has not passed
+/// (frames no block has named yet), and keeps recovered segments until they
+/// are repinned and passed, also after a restart with an empty journal.
 #[test]
 fn pruning_does_not_drop_a_named_frame_before_finality() {
     let dir = tmp("prune");
     let cfg = small(2048, 2);
     let (log, _) = FrameLog::open(&dir, cfg).expect("open");
-    // 1.5 KB frames into 2 KB segments: one frame a segment.
+    // 1.5 KB frames into 2 KB segments: one frame a segment (segments 1-6).
     let ids: Vec<B256> = (1..=6).map(id).collect();
     for frame in &ids {
         log.admit(*frame, vec![0x11; 1500]).expect("admit");
         wait_durable(&log, &[*frame]);
     }
     assert!(log.segments().len() >= 6, "{:?}", log.segments());
+    let held = |log: &FrameLog, ids: &[B256]| ids.iter().filter(|f| log.status(f) == FrameStatus::Durable).count();
     // Block 50 names the oldest frame; block 40 the second.
     assert!(log.check_and_pin(&[ids[0]], 50).ready());
     assert!(log.check_and_pin(&[ids[1]], 40).ready());
-    // Safe height 45: the segment named by block 40 and the unnamed ones
-    // go, the one named by block 50 stays, and so do the newest two.
+    // Inclusion is at segment 2: nothing ahead of it, nor within two
+    // segments behind it, goes, whatever the safe height.
+    assert!(log.prune(1000).is_empty(), "frames not yet named are never dropped");
+    assert_eq!(held(&log, &ids), 6);
+    // Block 45 names frame 5 (segment 5): segments up to 3 are passed.
+    assert!(log.check_and_pin(&[ids[4]], 45).ready());
+    // Safe height 45: block 40's segment and the passed unnamed one go;
+    // block 50's stays; segment 4 is too close to inclusion.
     assert!(!log.prune(45).is_empty());
     assert_eq!(log.status(&ids[0]), FrameStatus::Durable, "named by an unfinal block");
     assert_eq!(log.status(&ids[1]), FrameStatus::Missing, "named by a final block: pruned");
+    assert_eq!(log.status(&ids[2]), FrameStatus::Missing, "unnamed and passed: pruned");
+    assert_eq!(log.status(&ids[3]), FrameStatus::Durable, "unnamed, within two segments of inclusion");
     assert!(log.read(&ids[0]).is_some());
-    assert_eq!(log.status(&ids[5]), FrameStatus::Durable, "the newest segments stay");
-    // Final and persisted at 50: it goes too.
     log.prune(50);
-    assert_eq!(log.status(&ids[0]), FrameStatus::Missing);
-    assert!(log.segments().len() >= 2);
+    assert_eq!(log.status(&ids[0]), FrameStatus::Missing, "final and persisted at 50");
     log.close();
 
-    // A restart: every recovered segment is kept until repinned.
+    // A restart with an empty journal (repinned at 0): nothing is passed
+    // yet, so nothing recovered goes.
     let (log, recovery) = FrameLog::open(&dir, cfg).expect("reopen");
     assert!(recovery.frames > 0);
-    let held = log.len();
+    let before = held(&log, &ids);
+    log.repin_recovered(0);
+    assert!(log.prune(u64::MAX - 1).is_empty(), "recovered segments are not prunable at once");
+    assert_eq!(held(&log, &ids), before);
+    log.close();
+
+    // Another restart: recovered segments stay before their repin even
+    // once inclusion has passed them; repinned at 60 they go at 60.
+    let (log, _) = FrameLog::open(&dir, cfg).expect("reopen");
     let fresh: Vec<B256> = (100..103).map(id).collect();
     for frame in &fresh {
         log.admit(*frame, vec![0x22; 1500]).expect("admit");
+        wait_durable(&log, &[*frame]);
     }
-    wait_durable(&log, &fresh);
-    let recovered = |log: &FrameLog| (1..=6).map(id).filter(|f| log.status(f) == FrameStatus::Durable).count();
+    assert!(log.check_and_pin(&[fresh[2]], 61).ready());
     log.prune(u64::MAX - 1);
-    assert_eq!(recovered(&log), held, "recovered frames are not pruned before the repin");
+    assert_eq!(held(&log, &ids), before, "not before the repin");
     log.repin_recovered(60);
     log.prune(59);
-    assert_eq!(recovered(&log), held, "not at 59");
+    assert_eq!(held(&log, &ids), before, "not at 59");
     log.prune(60);
-    assert!(recovered(&log) < held, "at 60");
+    assert!(held(&log, &ids) < before, "at 60");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

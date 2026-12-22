@@ -33,18 +33,24 @@
 //! # Recovery
 //!
 //! Nothing but the segments is trusted after a restart: [`FrameLog::open`]
-//! scans them in order and rebuilds the index from the records it can read
-//! whole and whose checksum matches. The first bad or short record cuts the
-//! log there: its segment is truncated at that record and every later
-//! segment is deleted. A new segment is started for the run.
+//! scans them in order, rebuilds the index from the records it can read
+//! whole and whose checksum matches, and syncs every segment it keeps
+//! before any of its records counts as durable (a record read back whole
+//! may only be in the page cache). A bad or short record in the last
+//! segment is a torn tail and is cut there; one in any earlier segment
+//! (synced whole before the next opened) is damage and refuses the start.
+//! A new segment is started for the run.
 //!
 //! # Pruning
 //!
 //! A segment carries a pin: the highest block number that named one of its
 //! frames at a passed gate. [`FrameLog::prune`] drops a segment only when
-//! it is older than the newest [`FrameLogConfig::keep_segments`] and its pin
+//! it is older than the newest [`FrameLogConfig::keep_segments`], its pin
 //! is at or below the height that is both final and persisted by the
-//! execution layer. Segments found at a restart are pinned at
+//! execution layer, and a passed gate has named a frame at least
+//! `keep_segments` segments past it (inclusion has moved on: frames no
+//! block has named yet are never dropped while blocks could still name
+//! them; the log grows instead). Segments found at a restart are pinned at
 //! [`RECOVERED_PIN`] until [`FrameLog::repin_recovered`] gives them the
 //! highest journalled block number (every block voted on is journalled).
 
@@ -266,6 +272,15 @@ pub enum FrameLogError {
     /// more becomes durable.
     #[error("frame log: the writer has failed; nothing more becomes durable")]
     Failed,
+    /// A bad record in a segment that is not the log's last: damage, not a
+    /// torn tail; the start is refused.
+    #[error("frame log {path}: a bad record at offset {at} in a segment that is not the last; refusing to start (damage, not a torn tail)")]
+    Corrupt {
+        /// The segment.
+        path: PathBuf,
+        /// The bad record's offset.
+        at: u64,
+    },
     /// A payload past [`MAX_RECORD_PAYLOAD`] or empty.
     #[error("frame log: a payload of {0} bytes is refused")]
     Size(usize),
@@ -315,6 +330,11 @@ struct State {
     segments: BTreeMap<u32, Segment>,
     /// The segment the writer appends to.
     current: u32,
+    /// The newest segment holding a frame a passed gate named: how far
+    /// inclusion has got through the log. Frames are admitted in the
+    /// order the flood offers them, so a segment `keep_segments` behind
+    /// this holds no frame a later block is still likely to name.
+    latest_named: u32,
 }
 
 /// Counters every 5 s window reads the deltas of.
@@ -396,10 +416,8 @@ pub struct Recovery {
     pub segments: usize,
     /// Frames indexed.
     pub frames: usize,
-    /// Bytes cut off a torn or bad tail.
+    /// Bytes cut off the last segment's torn tail.
     pub cut_bytes: u64,
-    /// Segments deleted after the cut.
-    pub dropped_segments: usize,
 }
 
 /// The frame log: a cheap handle on the shared state and the writer.
@@ -417,6 +435,19 @@ impl std::fmt::Debug for FrameLog {
 fn segment_path(dir: &Path, seg: u32) -> PathBuf {
     dir.join(format!("seg-{seg:08}.flog"))
 }
+
+/// Every file sync's (path, length), for the power-loss test: what a
+/// power cut keeps of a file is what was synced. A no-op outside tests.
+#[cfg(test)]
+pub(crate) static SYNCED: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_synced(path: &Path, len: u64) {
+    SYNCED.lock().push((path.to_owned(), len));
+}
+
+#[cfg(not(test))]
+const fn note_synced(_path: &Path, _len: u64) {}
 
 fn sync_dir(dir: &Path) -> Result<(), FrameLogError> {
     File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
@@ -483,23 +514,29 @@ impl FrameLog {
         let mut state = State::default();
         let mut recovery = Recovery::default();
         let mut cut = false;
+        let last = numbers.last().copied();
         for &seg in &numbers {
             let path = segment_path(dir, seg);
-            if cut {
-                std::fs::remove_file(&path).map_err(io(&path))?;
-                recovery.dropped_segments += 1;
-                continue;
-            }
             let (found, good_end, bad_at) = scan_segment(&path, seg)?;
+            let file = OpenOptions::new().write(true).open(&path).map_err(io(&path))?;
             if let Some(at) = bad_at {
+                // Every segment but a run's last was synced whole before the
+                // next one opened: a bad record there is not a torn tail but
+                // damage, and nothing after it is dropped to hide it.
+                if Some(seg) != last {
+                    return Err(FrameLogError::Corrupt { path, at });
+                }
                 let size = std::fs::metadata(&path).map_err(io(&path))?.len();
-                let file = OpenOptions::new().write(true).open(&path).map_err(io(&path))?;
                 file.set_len(at).map_err(io(&path))?;
-                file.sync_all().map_err(io(&path))?;
                 recovery.cut_bytes += size - at;
                 cut = true;
-                warn!(target: "n42.l", segment = seg, at, cut_bytes = size - at, "frame log: a bad or short record; the log is cut there");
+                warn!(target: "n42.l", segment = seg, at, cut_bytes = size - at, "frame log: a torn tail in the last segment; cut there");
             }
+            // Records that read back whole may still be only in the page
+            // cache (a process killed before its group sync): synced here,
+            // before any of them counts as durable.
+            file.sync_all().map_err(io(&path))?;
+            note_synced(&path, good_end);
             let segment = state.segments.entry(seg).or_default();
             segment.pin = RECOVERED_PIN;
             segment.bytes = good_end;
@@ -509,7 +546,7 @@ impl FrameLog {
                 }
             }
         }
-        if cut {
+        if cut || !numbers.is_empty() {
             sync_dir(dir)?;
         }
         recovery.segments = state.segments.len();
@@ -633,6 +670,9 @@ impl FrameLog {
             }
         }
         if check.ready() {
+            if let Some(newest) = segs.iter().max() {
+                state.latest_named = state.latest_named.max(*newest);
+            }
             for seg in segs {
                 // A recovered segment keeps its never-prune pin until
                 // `repin_recovered`; any other one takes the highest number.
@@ -689,7 +729,9 @@ impl FrameLog {
 
     /// Drops the segments older than the newest `keep_segments` whose pin is
     /// at or below `safe_height` (final and persisted by the execution
-    /// layer). Returns the segments removed.
+    /// layer) and that inclusion has passed by at least `keep_segments`
+    /// segments (a passed gate named a frame that far beyond them).
+    /// Returns the segments removed.
     pub fn prune(&self, safe_height: u64) -> Vec<u32> {
         let mut removed = Vec::new();
         let mut state = self.shared.state.lock();
@@ -702,6 +744,13 @@ impl FrameLog {
             }
             let Some(segment) = state.segments.get(&seg) else { continue };
             if segment.pin == RECOVERED_PIN || segment.pin > safe_height {
+                continue;
+            }
+            // Never ahead of inclusion: a segment whose frames no block has
+            // named yet (or only some of them) waits until blocks name frames
+            // `keep` segments past it. Unnamed frames the flood is still
+            // ahead with are kept, and the log grows instead (no drop).
+            if u64::from(seg) + keep as u64 > u64::from(state.latest_named) {
                 continue;
             }
             let path = segment_path(&self.shared.dir, seg);
@@ -836,6 +885,7 @@ fn run_writer(shared: &Shared, rx: Receiver<Item>, mut file: File, mut seg: u32)
                 if let Err(err) = file.write_all(&buf).and_then(|()| file.sync_data()) {
                     return fail(shared, "write before a segment roll", &err);
                 }
+                note_synced(&segment_path(&shared.dir, seg), off);
                 buf.clear();
                 seg += 1;
                 let path = segment_path(&shared.dir, seg);
@@ -856,6 +906,7 @@ fn run_writer(shared: &Shared, rx: Receiver<Item>, mut file: File, mut seg: u32)
         if let Err(err) = file.write_all(&buf).and_then(|()| file.sync_data()) {
             return fail(shared, "group write and sync", &err);
         }
+        note_synced(&segment_path(&shared.dir, seg), off);
         let synced = Instant::now();
         {
             let mut state = shared.state.lock();

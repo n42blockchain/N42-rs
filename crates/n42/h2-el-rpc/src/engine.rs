@@ -1178,6 +1178,23 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
     }
 }
 
+/// A sidecar that holds a requests hash other than EIP-7685's empty one
+/// without its list (AM25: a profile-1 header carries its parent's) is sent
+/// with `[]`. Only an execution layer that knows the parent's execution can
+/// confirm it; anywhere else the block is refused as a hash mismatch, and this
+/// line says why.
+fn note_flattened_requests_hash(sidecar: &ExecutionPayloadSidecar) {
+    if let Some(RequestsOrHash::Hash(hash)) = sidecar.prague().map(|prague| &prague.requests) {
+        if *hash != alloy_eips::eip7685::EMPTY_REQUESTS_HASH {
+            warn!(
+                target: "n42.h2.el",
+                requests_hash = %hash,
+                "a requests hash without its list goes over JSON as []; the execution layer confirms it from the parent's execution (AM25)"
+            );
+        }
+    }
+}
+
 /// Builds the method name and parameters for a `newPayload` call.
 ///
 /// Split out from the call so the mapping in the module docs is testable
@@ -1217,6 +1234,7 @@ pub fn new_payload_call(data: &ExecutionData) -> Result<(&'static str, Vec<Value
             // block hash against the parent's execution
             // (`reconstruct_gov5_h2_block_carrying_requests`). Sending it to
             // V3 had reth refuse every such block.
+            note_flattened_requests_hash(sidecar);
             Ok(match sidecar.prague() {
                 Some(prague) => {
                     params.push(json!(prague.requests.requests().cloned().unwrap_or_default()));
@@ -1238,6 +1256,7 @@ pub fn new_payload_call(data: &ExecutionData) -> Result<(&'static str, Vec<Value
             })?;
             // A requests hash without its list (AM25's carried hash) goes as
             // an empty list; see the V3 arm.
+            note_flattened_requests_hash(sidecar);
             let requests = sidecar.requests().cloned().unwrap_or_default();
             Ok((
                 "engine_newPayloadV5",

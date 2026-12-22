@@ -735,7 +735,8 @@ impl QmdbReadView {
         unsafe impl Send for Dst {}
         unsafe impl Sync for Dst {}
         let dst: Vec<Dst> = journals.iter_mut().map(|journal| Dst(journal.as_mut_ptr())).collect();
-        let parts: Vec<(Vec<(Hash, Option<u64>)>, Vec<(Hash, Option<u64>)>)> = (0..SHARDS)
+        type Changes = Vec<(Hash, Option<u64>)>;
+        let parts: Vec<(Changes, Changes)> = (0..SHARDS)
             .into_par_iter()
             .map(|shard| {
                 let mut cursor: Vec<usize> = bounds.iter().map(|b| b[shard]).collect();

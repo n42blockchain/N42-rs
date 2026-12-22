@@ -61,7 +61,34 @@ pub type PrefetchLinks = dyn Fn(&[ParentKey]) + Send + Sync;
 /// `N42_CATCHUP_IMPORT=0` withdraws `n42Engine_importRange` (it answers
 /// `null`, and the validator imports block by block). On by default: the
 /// method is only ever called by a validator that pulls a committed range.
+/// It cannot turn the method on where [`offered`] refuses it.
 pub const CATCHUP_IMPORT_ENV: &str = "N42_CATCHUP_IMPORT";
+
+/// Whether this node answers `n42Engine_importRange` on the chain `genesis`
+/// describes; `asked` is [`CATCHUP_IMPORT_ENV`] (default on).
+///
+/// Never on a chain with deferred execution, whatever the environment says:
+/// there a block's own state root is carried by its child, so a run whose
+/// last block executed wrongly is handed to the engine with nothing to refuse
+/// it, and the run's `BLOCKHASH` did not see the run's own blocks. The method
+/// then answers `null` and the validator imports block by block.
+pub fn offered(genesis: &alloy_genesis::Genesis, asked: bool) -> bool {
+    asked && reth_chainspec::qmdb::deferred_execution_time(genesis).is_none()
+}
+
+/// [`offered`], and the one line at start that says why it is not.
+pub fn offered_at_start(genesis: &alloy_genesis::Genesis, asked: bool) -> bool {
+    let offered = offered(genesis, asked);
+    if !offered {
+        tracing::info!(
+            target: "n42.catchup_import",
+            asked,
+            deferred_execution = reth_chainspec::qmdb::deferred_execution_time(genesis).is_some(),
+            "the range import (n42Engine_importRange) is off; pulled blocks are imported one by one"
+        );
+    }
+    offered
+}
 
 /// What one `n42Engine_importRange` call did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,3 +621,6 @@ where
     })
 }
 
+#[cfg(test)]
+#[path = "catchup_import_tests.rs"]
+mod tests;

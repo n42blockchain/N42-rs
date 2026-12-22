@@ -2358,3 +2358,66 @@ async fn a_leader_that_cannot_build_times_its_view_out_at_once() {
     assert!(!rig.svc.proposal_deferred);
     assert!(rig.svc.awaiting_bodies.contains(&unknown), "the block is still asked for");
 }
+
+/// The three roads a pulled own block takes, its import INVALID on each: the
+/// refusal is noted. A block a verified certificate covers halts voting at
+/// once, one without waits for its commit, and another member's never halts.
+#[tokio::test]
+async fn an_own_block_refused_on_a_pull_road_halts_once_it_is_committed() {
+    use n42_h2_primitives::consensus::{ConsensusMessage as Msg, Decide};
+    for (road, anchored) in [("range", false), ("anchored range", true), ("pipeline", false), ("pipeline", true)] {
+        for own in [true, false] {
+            let case = format!("{road}, anchored {anchored}, own {own}");
+            let mut rig = node(4, 0, None).await;
+            rig.svc.engine.set_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+            rig.el.set_behaviour(MockBehaviour {
+                new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error: "state root mismatch".into() },
+                ..Default::default()
+            });
+            let me = rig.svc.engine.my_index();
+            let view = (1..9).find(|v| (rig.svc.engine.leader_of_view(*v) == me) == own).expect("such a view");
+            // Block 2 carries the certificate of block 1.
+            let blocks = anchored_chain_at(&rig, 2, view - 1);
+            let block = blocks[0].0;
+            if road == "pipeline" {
+                let decoded = rig.svc.decode_body(&blocks[0].2).expect("decodes");
+                rig.svc.in_import.push_back(InImport {
+                    number: 1,
+                    hash: block,
+                    header: decoded.header.clone(),
+                    rlp: blocks[0].2.clone(),
+                    proven: (!anchored).then_some(None),
+                });
+                let el = rig.svc.driver.execution_layer_arc();
+                let err = within(ExecutionDriver::pulled_new_payload(&*el, decoded.execution_data())).await.expect_err("refused").0;
+                let batch = crate::sync_pipeline::ImportBatch {
+                    generation: rig.svc.import_generation,
+                    done: Vec::new(),
+                    failed: Some((1, block, err)),
+                    new_payload: Duration::ZERO,
+                };
+                within(rig.svc.drain_pulled_imports(&mut Vec::new(), Some(batch))).await;
+            } else {
+                rig.svc.sync_anchor_mode = if anchored { SyncAnchorMode::Enforce } else { SyncAnchorMode::Off };
+                let peer = PeerId::random();
+                catching_up(&mut rig, peer, 1, 2);
+                rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 2, step: 1 }, chunks(&blocks)));
+                import(&mut rig).await;
+                assert!(rig.svc.catch_up.is_none(), "{case}: the pull stopped");
+            }
+            assert_eq!(executed(&rig), vec![block], "{case}");
+            assert_eq!(rig.svc.refused_own.len(), usize::from(own), "{case}");
+            let halted = own.then_some("commit_invalid");
+            assert_eq!(rig.svc.voting_halted(), halted.filter(|_| anchored), "{case}: before the commit");
+
+            let signers = [0, 1, 2];
+            let wire = header_qc(&rig.svc, &rig.keys, &signers, view, block, block);
+            let commit_qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+            let decide = Decide { view, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
+            let _ = rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide)));
+            within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+            rig.svc.check_local_faults().expect("a halt is not fatal");
+            assert_eq!(rig.svc.voting_halted(), halted, "{case}: committed");
+        }
+    }
+}

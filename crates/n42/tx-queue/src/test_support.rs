@@ -8,6 +8,10 @@ use super::*;
 use alloy_primitives::{Signature, TxKind, U256};
 use reth_transaction_pool::EthPooledTransaction;
 
+/// Held by a test that calls [`take_lock_stats`], which resets the
+/// process-wide counters, and by one that compares two readings of them.
+pub(crate) static LOCK_STATS_IN_USE: Mutex<()> = Mutex::new(());
+
 pub(crate) type Tx = Arc<ValidPoolTransaction<EthPooledTransaction>>;
 
 pub(crate) fn tx_hashed(sender: Address, nonce: u64) -> EthPooledTransaction {

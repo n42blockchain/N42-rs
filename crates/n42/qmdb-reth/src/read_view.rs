@@ -712,52 +712,79 @@ impl QmdbReadView {
         // SAFETY: as in `advance`: the index holds locations of written
         // records the tree has not cut (a cut waits on `advancing`, held here).
         let key_at = |location: u64| unsafe { self.files.key(location) };
-        // Every change as (key, block, position), by key and then block.
-        let mut all: Vec<(Hash, u32, u32)> = steps
+        // The blocks' changes are each sorted by key: merge them k ways, the
+        // key space cut into shards (first key byte) merged in parallel. For
+        // each key, in block order: its value before the block (from the
+        // index at its first block, else the previous block's change) goes
+        // to that block's journal at the change's position; the first value
+        // goes to the pending journal, the last change to the index write.
+        const SHARDS: usize = 256;
+        let n = steps.len();
+        let bounds: Vec<Vec<usize>> = steps
             .par_iter()
-            .enumerate()
-            .flat_map_iter(|(block, (_, _, changes, _))| {
-                changes.iter().enumerate().map(move |(at, (key, _))| (*key, block as u32, at as u32))
+            .map(|(_, _, changes, _)| {
+                (0..=SHARDS)
+                    .map(|s| if s == SHARDS { changes.len() } else { changes.partition_point(|(key, _)| (key[0] as usize) < s) })
+                    .collect()
             })
             .collect();
-        all.par_sort_unstable();
-        let value = |i: usize| {
-            let (_, block, at) = all[i];
-            steps[block as usize].2[at as usize].1
-        };
-        let first = |i: usize| i == 0 || all[i - 1].0 != all[i].0;
-        let last = |i: usize| i + 1 == all.len() || all[i + 1].0 != all[i].0;
-        // Each change's value before its block.
-        let before: Vec<Option<u64>> = (0..all.len())
+        let mut journals: Vec<Vec<(Hash, Option<u64>)>> =
+            steps.iter().map(|(_, _, changes, _)| Vec::with_capacity(changes.len())).collect();
+        struct Dst(*mut (Hash, Option<u64>));
+        // SAFETY: each (block, position) is written by exactly one shard.
+        unsafe impl Send for Dst {}
+        unsafe impl Sync for Dst {}
+        let dst: Vec<Dst> = journals.iter_mut().map(|journal| Dst(journal.as_mut_ptr())).collect();
+        let parts: Vec<(Vec<(Hash, Option<u64>)>, Vec<(Hash, Option<u64>)>)> = (0..SHARDS)
             .into_par_iter()
-            .with_min_len(1024)
-            .map(|i| if first(i) { self.index.get(&all[i].0, key_at) } else { value(i - 1) })
+            .map(|shard| {
+                let mut cursor: Vec<usize> = bounds.iter().map(|b| b[shard]).collect();
+                let ends: Vec<usize> = bounds.iter().map(|b| b[shard + 1]).collect();
+                let (mut pending, mut merged) = (Vec::new(), Vec::new());
+                loop {
+                    let mut least: Option<Hash> = None;
+                    for block in 0..n {
+                        if cursor[block] < ends[block] {
+                            let key = &steps[block].2[cursor[block]].0;
+                            if least.as_ref().is_none_or(|least| key < least) {
+                                least = Some(*key);
+                            }
+                        }
+                    }
+                    let Some(key) = least else { break };
+                    let mut previous: Option<Option<u64>> = None;
+                    for block in 0..n {
+                        let at = cursor[block];
+                        if at < ends[block] && steps[block].2[at].0 == key {
+                            let before = match previous {
+                                Some(value) => value,
+                                None => {
+                                    let value = self.index.get(&key, key_at);
+                                    pending.push((key, value));
+                                    value
+                                }
+                            };
+                            // SAFETY: `at` < the block's change count, the journal's capacity.
+                            unsafe { dst[block].0.add(at).write((key, before)) };
+                            previous = Some(steps[block].2[at].1);
+                            cursor[block] = at + 1;
+                        }
+                    }
+                    if let Some(last) = previous {
+                        merged.push((key, last));
+                    }
+                }
+                (pending, merged)
+            })
             .collect();
-        // Spread over the blocks' journals, each in its changes' (key) order.
-        let mut journals: Vec<Vec<(Hash, Option<u64>)>> = steps
-            .par_iter()
-            .map(|(_, _, changes, _)| changes.iter().map(|(key, _)| (*key, None)).collect())
-            .collect();
-        {
-            struct Dst(*mut (Hash, Option<u64>));
-            // SAFETY: each (block, position) is written by exactly one task.
-            unsafe impl Send for Dst {}
-            unsafe impl Sync for Dst {}
-            let dst: Vec<Dst> = journals.iter_mut().map(|journal| Dst(journal.as_mut_ptr())).collect();
-            (0..all.len()).into_par_iter().with_min_len(4096).for_each(|i| {
-                let (_, block, at) = all[i];
-                // SAFETY: `at` < that block's journal length (it was built from its changes).
-                unsafe { (*dst[block as usize].0.add(at as usize)).1 = before[i] };
-            });
+        drop(dst);
+        for (journal, (_, _, changes, _)) in journals.iter_mut().zip(steps) {
+            // SAFETY: the merge wrote every position below the change count.
+            unsafe { journal.set_len(changes.len()) };
         }
-        // The batch's pending journal (each key's value before the batch) and
-        // its index write (each key's last change), both by key.
-        let pending: Vec<(Hash, Option<u64>)> =
-            (0..all.len()).into_par_iter().filter(|&i| first(i)).map(|i| (all[i].0, before[i])).collect();
-        let merged: Vec<(Hash, Option<u64>)> =
-            (0..all.len()).into_par_iter().filter(|&i| last(i)).map(|i| (all[i].0, value(i))).collect();
-        drop(before);
-        drop(all);
+        let pending: Vec<(Hash, Option<u64>)> = parts.par_iter().flat_map_iter(|(pending, _)| pending.iter().copied()).collect();
+        let merged: Vec<(Hash, Option<u64>)> = parts.par_iter().flat_map_iter(|(_, merged)| merged.iter().copied()).collect();
+        drop(parts);
         let filter = self.filter_journals.load(Ordering::Relaxed);
         {
             let mut versions = self.versions.write().unwrap_or_else(PoisonError::into_inner);

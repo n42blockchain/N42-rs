@@ -46,14 +46,32 @@ default) the node:
 
 On profile 1 the same halt follows when this node's execution layer called a
 block the node itself proposed INVALID and a quorum committed that block,
-whichever came first, whatever the forkchoice is answered. After a restart the
-committed block is executed again, and a second INVALID halts again. An INVALID
-on a block nobody committed does not halt.
+whichever came first, whatever the forkchoice is answered. An INVALID on a block
+nobody committed does not halt. If the layer executes the whole block again and
+accepts it before the commit, the commit does not halt either: the node goes on,
+may propose the block and build on it, and casts no vote on that block until a
+restart. Every change of the answer from INVALID to VALID is one `error` line
+("the execution layer's answer for this node's own block changed ...") with the
+block, its number, both answers and the reason of the first INVALID;
+`lifted=false` in it means the VALID was no new execution, or came after the
+halt, and changed nothing.
+
+A halt on an own block stays until a restart, also when a later execution says
+VALID. Operator, for this case only:
+
+1. Copy the logs and restart the node **once**. The start executes the block
+   again.
+2. VALID this time: the node votes and proposes as before. Report the two
+   answers all the same; one of them was wrong.
+3. INVALID again: it halts again on the same block, before or right after the
+   block arrives. Do **not** keep restarting it: report the block, then resync
+   as below.
 
 A `Syncing` answer is not a fault: the block's body has not arrived yet and the
 commit waits for its import. Transport errors are retried as before.
 
-Operator: keep the logs (they name the first refused block) and resync the node
+Operator, for every other commit refusal and for step 3 above: keep the logs
+(they name the first refused block) and resync the node
 with a fresh execution layer — on the fleet `scripts/fleet7.sh roll <i> --fresh`
 (keeps the consensus state, re-initialises the execution layer from the genesis
 and pulls the chain by range); on the devnet the `LATE_VALIDATOR=<i>` path of

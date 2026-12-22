@@ -743,13 +743,14 @@ pub const OWN_IMPORT_BACKOFF: [std::time::Duration; 5] = [
 
 /// An own import that ended without a Valid report
 /// ([`ExecutionDriver::take_own_import_ends`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnImportEnd {
     /// The own block.
     pub block_hash: B256,
-    /// The execution layer called it INVALID. False is not a verdict: every
-    /// attempt ended in an error, SYNCING or ACCEPTED, or the task died.
-    pub refused: bool,
+    /// The execution layer called it INVALID, with its reason. `None` is not a
+    /// verdict: every attempt ended in an error, SYNCING or ACCEPTED, or the
+    /// task died.
+    pub refused: Option<String>,
 }
 
 /// The execution layer's verdict on an own block, or `None` when the answer
@@ -767,8 +768,8 @@ struct OwnImportDone {
     hash: B256,
     /// Set once the import was reported Valid on the own-imports channel.
     reported: bool,
-    /// Set once the execution layer called the block INVALID.
-    refused: bool,
+    /// The reason, once the execution layer called the block INVALID.
+    refused: Option<String>,
     /// Where an import that ends without that report says so, after the
     /// block is off the set ([`ExecutionDriver::take_own_import_ends`]).
     ended: tokio::sync::mpsc::UnboundedSender<OwnImportEnd>,
@@ -778,7 +779,7 @@ impl Drop for OwnImportDone {
     fn drop(&mut self) {
         self.importing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.hash);
         if !self.reported {
-            let _ = self.ended.send(OwnImportEnd { block_hash: self.hash, refused: self.refused });
+            let _ = self.ended.send(OwnImportEnd { block_hash: self.hash, refused: self.refused.take() });
         }
     }
 }
@@ -2227,7 +2228,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             importing: std::sync::Arc::clone(&self.own_importing),
             hash,
             reported: false,
-            refused: false,
+            refused: None,
             ended: self.own_import_ends.clone(),
         };
         tokio::spawn(async move {
@@ -2266,7 +2267,6 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                         // the block this node proposed is one it would not
                         // vote for. The loop hears it on the end channel and
                         // tells the engine, which withholds the commit vote.
-                        done.refused = true;
                         refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         metrics::counter!(METRIC_OWN_BLOCK_REFUSED_TOTAL).increment(1);
                         error!(
@@ -2274,6 +2274,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                             block = ?hash, %validation_error,
                             "our own execution layer calls the block we built invalid"
                         );
+                        done.refused = Some(validation_error);
                     }
                 }
                 Err(err) => error!(

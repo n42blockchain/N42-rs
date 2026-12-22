@@ -276,3 +276,93 @@ async fn other_chains_keep_the_optimistic_commit_vote() {
     assert!(rig.svc.imported.contains(&block));
     assert!(!rig.svc.engine.own_block_refused(&block));
 }
+
+async fn decided(rig: &mut Rig, view: u64, block: B256) {
+    let wire = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, block, block);
+    let commit_qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+    let decide = Decide { view, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
+    rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide))).expect("the Decide");
+}
+
+async fn drained(rig: &mut Rig) {
+    for _ in 0..4 {
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    rig.svc.check_local_faults().expect("a halt is not fatal");
+}
+
+/// The own import INVALID, then the block asked for again and answered as
+/// `again` says.
+async fn refused_then(again: MockBehaviour) -> (Rig, B256) {
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+    rig.svc.remember_imported(ID.genesis_hash);
+    own_import_ends(&mut rig).await;
+    rig.el.set_behaviour(again);
+    within(rig.svc.handle_output(EngineOutput::ExecuteBlock(block), &mut Vec::new())).await.expect("asked");
+    drained(&mut rig).await;
+    assert!(rig.svc.imported.contains(&block), "VALID");
+    (rig, block)
+}
+
+/// INVALID, VALID, commit. A new execution lifts the INVALID: the commit does
+/// not halt and the node builds on the block, but casts no vote on it. A
+/// VALID for a block the layer merely holds lifts nothing.
+#[tokio::test]
+async fn only_a_new_execution_lifts_an_invalid_and_never_for_a_vote() {
+    for executed in [true, false] {
+        let (mut rig, block) = refused_then(MockBehaviour { valid_without_execution: !executed, ..Default::default() }).await;
+        assert_eq!(rig.svc.refused_own[0].reason, "bad", "the layer's own reason is kept");
+        assert_eq!(rig.svc.engine.own_block_refused(&block), !executed);
+        assert!(rig.svc.engine.own_block_barred(&block));
+        quorum(&mut rig, block).await;
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "no commit vote, whatever VALID it was");
+
+        let me = rig.svc.engine.my_index();
+        let view = (2..10).find(|v| rig.svc.engine.leader_of_view(*v) == me).expect("a view it leads");
+        decided(&mut rig, view - 1, block).await;
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.voting_halted(), (!executed).then_some("commit_invalid"), "executed {executed}");
+        rig.svc.outbox.clear();
+        within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
+        assert_eq!(rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))), executed, "a proposal on the block");
+    }
+}
+
+/// INVALID, commit, VALID: the halt stays, also when the VALID is heard
+/// before the loop has judged the commit.
+#[tokio::test]
+async fn a_valid_after_the_commit_does_not_lift_the_halt() {
+    for same_step in [false, true] {
+        let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+        rig.svc.remember_imported(ID.genesis_hash);
+        own_import_ends(&mut rig).await;
+        // The layer lacks the block, so its commit is SYNCING.
+        rig.el.set_behaviour(MockBehaviour { forkchoice_status: PayloadStatusEnum::Syncing, ..Default::default() });
+        decided(&mut rig, 1, block).await;
+        if same_step {
+            // Executed and accepted, all before the commit is handled.
+            rig.el.note_executed(block);
+            rig.svc.remember_imported(block);
+        }
+        drained(&mut rig).await;
+        assert!(rig.svc.imported.contains(&block), "followed");
+        assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "same step {same_step}");
+        assert!(rig.svc.engine.own_block_refused(&block), "not lifted");
+        assert!(rig.svc.refused_own.iter().all(|refused| refused.now == OwnRefusal::Stands), "the VALID was judged");
+    }
+}
+
+/// A second INVALID after a lifted one stands again.
+#[tokio::test]
+async fn an_invalid_after_a_lifted_one_halts_at_the_commit() {
+    let (mut rig, block) = refused_then(MockBehaviour::default()).await;
+    assert!(!rig.svc.engine.own_block_refused(&block));
+    rig.svc.note_own_refusal(block, "again", false);
+    assert!(rig.svc.engine.own_block_refused(&block));
+    assert_eq!(rig.svc.refused_own[0].reason, "bad", "the first reason stays");
+    decided(&mut rig, 1, block).await;
+    drained(&mut rig).await;
+    assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
+}

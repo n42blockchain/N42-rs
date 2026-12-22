@@ -552,10 +552,12 @@ impl ConsensusEngine {
             // `timeout.go`; audit 2026-10 round 3, R3-C3).
             let leader = self.leader_index_for_view(view);
             // Re-sent only while the committed-head rule still allows its
-            // block (the Timeout above is never gated).
+            // block (the Timeout above is never gated), and not for an own
+            // block found INVALID since.
             if let Some(vote) = self.last_vote.as_ref().filter(|vote| {
                 vote.view == view
                     && leader != self.my_index
+                    && !self.own_block_barred(&vote.block_hash)
                     && self.committed_head_verdict(vote.block_hash) == super::committed_head::ChVerdict::Allow
             }) {
                 let vote = vote.clone();

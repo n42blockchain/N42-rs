@@ -505,9 +505,15 @@ impl ConsensusEngine {
         self.round_state.enter_voting();
 
         // Reuse the vote_msg computed above (same view + block_hash).
-        let leader_vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
-        if let Some(ref mut collector) = self.vote_collector {
-            collector.add_verified_vote(self.my_index, leader_vote_sig)?;
+        // Not for a block its execution layer once called INVALID: proposed
+        // again after a new execution accepted it, it needs the others' votes.
+        if self.own_block_barred(&block_hash) {
+            tracing::error!(target: "n42::interop::h2v4", view, %block_hash, "no Round-1 vote with this proposal: this node's execution layer once called its block INVALID");
+        } else {
+            let leader_vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
+            if let Some(ref mut collector) = self.vote_collector {
+                collector.add_verified_vote(self.my_index, leader_vote_sig)?;
+            }
         }
         // The leader's own vote counts towards "every validator has voted"
         // (loop90: without it the ledger topped out one short and the
@@ -916,8 +922,8 @@ impl ConsensusEngine {
                 "suppressed duplicate commit vote (already commit-voted in this view)");
             return Ok(());
         }
-        if self.own_block_refused(&pqc.block_hash) {
-            tracing::error!(target: "n42::interop::h2v4", view, block_hash = %pqc.block_hash, "no commit vote: this node built the block and its own execution layer calls it INVALID");
+        if self.own_block_barred(&pqc.block_hash) {
+            tracing::error!(target: "n42::interop::h2v4", view, block_hash = %pqc.block_hash, "no commit vote: this node built the block and its own execution layer called it INVALID");
             return Ok(());
         }
         // gov5's two-phase gate: the commit vote is the execution
@@ -1030,8 +1036,8 @@ impl ConsensusEngine {
             );
             return Ok(());
         }
-        if self.own_block_refused(&block_hash) {
-            tracing::error!(target: "n42::interop::h2v4", view, %block_hash, "no Round-1 vote: this node built the block and its own execution layer calls it INVALID");
+        if self.own_block_barred(&block_hash) {
+            tracing::error!(target: "n42::interop::h2v4", view, %block_hash, "no Round-1 vote: this node built the block and its own execution layer called it INVALID");
             return Ok(());
         }
         // The committed-head rule (Profile 1): before the record and the

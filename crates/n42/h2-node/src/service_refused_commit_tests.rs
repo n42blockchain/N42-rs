@@ -110,6 +110,41 @@ async fn a_restart_between_the_refusal_and_the_commit_still_halts() {
     }
 }
 
+/// The two orders of a wrong INVALID, and a restart after each: a VALID
+/// execution lets the restarted node run as any member, another INVALID halts
+/// it (again).
+#[tokio::test]
+async fn a_restart_executes_the_block_again_and_only_a_second_invalid_halts_it() {
+    for commit_first in [true, false] {
+        let (mut rig, view) = restarted(invalid("state root mismatch")).await;
+        let (block, rlp) = block_of_view(view, &[], &[]);
+        body_arrives(&mut rig, &rlp);
+        settle(&mut rig).await;
+        assert!(rig.svc.engine.own_block_refused(&block));
+        rig.el.set_behaviour(answering(PayloadStatusEnum::Valid));
+        if commit_first {
+            decided(&mut rig, view, block).await;
+        }
+        body_arrives(&mut rig, &rlp);
+        within(rig.svc.handle_output(EngineOutput::ExecuteBlock(block), &mut Vec::new())).await.expect("asked");
+        settle(&mut rig).await;
+        if !commit_first {
+            decided(&mut rig, view, block).await;
+        }
+        assert!(rig.svc.imported.contains(&block), "VALID the second time");
+        assert_eq!(rig.svc.voting_halted(), commit_first.then_some("commit_invalid"));
+
+        for (behaviour, halt) in [(MockBehaviour::default(), None), (invalid("state root mismatch"), Some("commit_invalid"))] {
+            let (mut rig, view) = restarted(behaviour).await;
+            decided(&mut rig, view, block).await;
+            body_arrives(&mut rig, &rlp);
+            settle(&mut rig).await;
+            assert_eq!(rig.svc.voting_halted(), halt, "commit first {commit_first}, after the restart");
+            assert_eq!(signs_a_timeout(&mut rig).await, halt.is_none());
+        }
+    }
+}
+
 /// The committed own block is in the journal and the layer lost it: the
 /// replay at start refuses it, and the node halts before it serves or votes.
 #[tokio::test]

@@ -113,6 +113,46 @@ fn an_invalid_verdict_ends_every_vote_on_the_block() {
     }
 }
 
+/// After a new execution accepted a block once called INVALID, the leader
+/// proposes it again, without a vote of its own in either round: the three
+/// others make the quorums.
+#[test]
+fn a_revalidated_block_is_proposed_without_the_leaders_votes() {
+    let (probe, ..) = engine(0, true, VoteRules::PROFILE1);
+    let (mut e, sks, _, mut rx) = engine(probe.leader_index_for_view(1), true, VoteRules::PROFILE1);
+    let proposals = |out: &[EngineOutput]| out.iter().filter(|o| matches!(o, EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_)))).count();
+    verdict(&mut e, false);
+    e.process_event(ConsensusEvent::BlockReady(BLOCK, None)).expect("refused quietly");
+    verdict(&mut e, true);
+    e.process_event(ConsensusEvent::BlockReady(BLOCK, None)).expect("refused quietly");
+    assert_eq!(proposals(&outputs(&mut rx)), 0, "a VALID answer alone brings no proposal back");
+    e.own_block_revalidated(&BLOCK);
+    e.process_event(ConsensusEvent::BlockReady(BLOCK, None)).expect("the block");
+    assert_eq!(proposals(&outputs(&mut rx)), 1);
+    assert_eq!(e.vote_collector.as_ref().map(|votes| votes.vote_count()), Some(0), "no own Round-1 vote");
+    durable(&mut e);
+    round1(&mut e, &sks);
+    assert!(e.prepare_qc.is_some(), "the others' three votes are a quorum");
+    verdict(&mut e, true);
+    commit_round(&mut e, &sks, 2);
+    assert_eq!((e.last_commit_voted_view(), commits(&mut rx)), (0, 0), "no own commit vote either");
+    commit_round(&mut e, &sks, 3);
+    assert_eq!(commits(&mut rx), 1);
+    assert!(e.own_block_barred(&BLOCK) && !e.own_block_refused(&BLOCK));
+}
+
+/// An INVALID outlives any number of later own blocks that were VALID.
+#[test]
+fn an_invalid_is_not_forgotten_for_later_valid_blocks() {
+    let (mut e, ..) = leader(VoteRules::PROFILE1);
+    verdict(&mut e, false);
+    for n in 0..200u64 {
+        let block_hash = B256::from(alloy_primitives::U256::from(n + 1));
+        e.process_event(ConsensusEvent::OwnBlockVerdict { block_hash, valid: true }).expect("the verdict");
+    }
+    assert!(e.own_block_barred(&BLOCK));
+}
+
 /// The vote-log retry is a road to the vote of its own: it obeys the verdict.
 #[test]
 fn the_vote_log_retry_obeys_the_verdict() {

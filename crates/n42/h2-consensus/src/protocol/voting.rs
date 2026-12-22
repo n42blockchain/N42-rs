@@ -479,9 +479,9 @@ impl ConsensusEngine {
         )))?;
 
         // AM35 (profile 1): the leader's own commit vote waits for its
-        // block's durable write too. A block its own execution layer refused
-        // gets no vote, so its durable write is not asked for.
-        if !self.own_block_refused(&block_hash) && !self.block_durable_for_commit(&block_hash) {
+        // block's durable write too. A block its own execution layer once
+        // refused gets no vote, so its durable write is not asked for.
+        if !self.own_block_barred(&block_hash) && !self.block_durable_for_commit(&block_hash) {
             tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "durable commit vote: holding the leader's commit vote until its block is durable");
             self.held_leader_commit = Some((view, block_hash));
             return self.emit(EngineOutput::DurabilityWanted(block_hash));

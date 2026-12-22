@@ -690,7 +690,7 @@ async fn an_own_block_its_execution_layer_calls_invalid_is_counted() {
         eventually("the import to end", || !driver.is_importing_own_block(&built.hash)).await;
         assert_eq!(driver.own_blocks_refused(), refused);
         // The end channel tells an INVALID from no verdict; VALID is not on it.
-        let end = (!valid).then_some(n42_h2_execution::OwnImportEnd { block_hash: built.hash, refused: refused == 1 });
+        let end = (!valid).then_some(n42_h2_execution::OwnImportEnd { block_hash: built.hash, refused: (refused == 1).then(|| "bad".to_owned()) });
         eventually("the end report", || end.is_none() || !ends.is_empty()).await;
         assert_eq!(ends.try_recv().ok(), end);
     }
@@ -776,7 +776,7 @@ async fn a_commit_held_for_an_own_import_that_ends_without_a_verdict_is_sent() {
     assert_eq!(count(&el, |c| matches!(c, ElCall::ForkchoiceUpdated(_))), 0);
 
     let ended = tokio::time::timeout(Duration::from_secs(10), ends.recv()).await.expect("in time");
-    assert_eq!(ended, Some(n42_h2_execution::OwnImportEnd { block_hash: built.hash, refused: false }), "no verdict is not an INVALID");
+    assert_eq!(ended, Some(n42_h2_execution::OwnImportEnd { block_hash: built.hash, refused: None }), "no verdict is not an INVALID");
     assert!(!driver.is_importing_own_block(&built.hash), "off the set before it is reported");
     assert!(own.try_recv().is_err(), "not reported as imported");
     // The block reached the engine after all: the forkchoice lands.

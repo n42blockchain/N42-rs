@@ -2234,6 +2234,29 @@ async fn standing_on_a_missing_parent() -> (Rig, B256, B256) {
     (a, one, two)
 }
 
+/// The driver's retry alone wakes a quiet loop: the re-drive's own pause is an
+/// hour away, no peer speaks and the view timer is far.
+#[tokio::test]
+async fn a_quiet_loop_wakes_for_the_drivers_import_retry_alone() {
+    let (mut a, one, two) = standing_on_a_missing_parent().await;
+    *a.svc.engine.pacemaker_mut() = n42_h2_consensus::Pacemaker::new(60_000, 60_000);
+    let mut pauses = vec![Duration::from_secs(3_600); 64];
+    pauses[0] = Duration::from_millis(300);
+    a.svc.driver.set_import_retry_backoff(pauses);
+    within(a.svc.handle_output(EngineOutput::ExecuteBlock(two), &mut Vec::new())).await.expect("executed");
+    let hour = Duration::from_secs(3_600);
+    a.svc.standing_redrive = Some(StandingRedrive { block: two, parent: Some(one), at: std::time::Instant::now(), pause: hour });
+    let sent = |a: &Rig| a.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == two)).count();
+    let before = sent(&a);
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while sent(&a) == before {
+            a.svc.step().await.expect("a step");
+        }
+    })
+    .await;
+    assert_eq!(sent(&a), before + 1, "retried once, by the driver's own pause");
+}
+
 /// A pause that ended before the select was built wakes the loop at once; one
 /// whose re-drive is not possible now arms nothing.
 #[tokio::test]

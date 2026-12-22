@@ -121,6 +121,8 @@ mod p1_vectors_import;
 #[cfg(test)]
 mod profile1_v5;
 #[cfg(test)]
+mod p1_json_road;
+#[cfg(test)]
 mod profile1_v10;
 #[cfg(test)]
 mod profile1_v11;

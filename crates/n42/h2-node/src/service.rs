@@ -772,6 +772,8 @@ pub struct H2Service<E> {
     durability_pending: Vec<B256>,
     /// Whether the "no journal" warning was written.
     durability_warned: bool,
+    /// Blocks whose "not durable yet" line was written (bounded).
+    durability_said: Vec<B256>,
     /// The L mode (perf knob `N42_PERF_L=1`, [`crate::l_mode`]): a
     /// frame-described block is durable once its frames are below the frame
     /// log's durable mark and its compact record is journalled.
@@ -2442,6 +2444,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             block_journal: None,
             durability_pending: Vec::new(),
             durability_warned: false,
+            durability_said: Vec::new(),
             l_mode: None,
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
@@ -9050,7 +9053,17 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     fn durability_wait(&mut self, block_hash: B256, reason: &str) {
         if !self.durability_pending.contains(&block_hash) {
-            info!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: not durable yet; tried again on every drain");
+            // Once per block at info: the drain takes the list and every
+            // retry comes back here (in L mode on every group sync).
+            if self.durability_said.contains(&block_hash) {
+                debug!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: still not durable");
+            } else {
+                if self.durability_said.len() >= 16 {
+                    self.durability_said.remove(0);
+                }
+                self.durability_said.push(block_hash);
+                info!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: not durable yet; tried again on every drain");
+            }
             // Bounded: only the current view's block matters to the engine.
             if self.durability_pending.len() >= 16 {
                 self.durability_pending.remove(0);

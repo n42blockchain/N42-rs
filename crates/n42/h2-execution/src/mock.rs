@@ -175,6 +175,8 @@ struct MockState {
     held: crate::settlement::HeldTags,
     /// How many of the next head reads (`latest_block_number`) fail.
     failing_head_reads: usize,
+    /// How many of the next reads by hash find no block.
+    missing_block_reads: usize,
 }
 
 impl MockState {
@@ -268,6 +270,17 @@ impl MockExecutionLayer {
     /// execution layer that is not answering yet does.
     pub fn fail_head_reads(&self, reads: usize) {
         self.state.lock().expect("mock state lock").failing_head_reads = reads;
+    }
+
+    /// Answers the next `reads` reads by hash with no block, as an execution
+    /// layer that has not imported it yet does.
+    pub fn miss_block_reads(&self, reads: usize) {
+        self.state.lock().expect("mock state lock").missing_block_reads = reads;
+    }
+
+    /// How many of those are left.
+    pub fn missing_block_reads(&self) -> usize {
+        self.state.lock().expect("mock state lock").missing_block_reads
     }
 
     /// The safe and finalized blocks this mock holds now.
@@ -582,13 +595,12 @@ impl ExecutionLayer for MockExecutionLayer {
     }
 
     async fn block_by_hash(&self, hash: B256) -> Result<Option<ChainBlock>, ElError> {
-        Ok(self
-            .state
-            .lock()
-            .expect("mock state lock")
-            .by_hash
-            .get(&hash)
-            .cloned())
+        let mut state = self.state.lock().expect("mock state lock");
+        if state.missing_block_reads > 0 {
+            state.missing_block_reads -= 1;
+            return Ok(None);
+        }
+        Ok(state.by_hash.get(&hash).cloned())
     }
 
     async fn block_by_number(&self, number: u64) -> Result<Option<ChainBlock>, ElError> {

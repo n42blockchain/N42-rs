@@ -680,3 +680,60 @@ async fn a_pulled_commit_halts_at_once() {
     rig.svc.note_committed_head_sync(child, &header, qc);
     assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "no drain needed");
 }
+
+/// AM35 on a silent network: the block's body comes from the execution layer,
+/// which has it only after a dozen questions, and nothing else happens. The
+/// commit vote leaves on the retry timer, well before the view timer.
+#[tokio::test]
+async fn a_commit_vote_waiting_for_its_journal_write_goes_without_another_event() {
+    let dir = std::env::temp_dir().join(format!("n42-durable-timer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, MockBehaviour::default(), 0).await;
+    rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    own_import_ends(&mut rig).await;
+    rig.svc.body_store.remove(&block);
+    rig.el.miss_block_reads(12);
+    quorum(&mut rig, block).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "not durable yet");
+    assert_eq!(rig.svc.durability_pending, vec![block]);
+    let started = std::time::Instant::now();
+    while rig.svc.engine.last_commit_voted_view() == 0 {
+        within(rig.svc.step()).await.expect("a step");
+        assert!(started.elapsed() < Duration::from_secs(5), "no vote");
+    }
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 1, "after {:?}", started.elapsed());
+    assert_eq!(rig.el.missing_block_reads(), 0);
+    assert!(rig.svc.durability_pending.is_empty());
+    assert_eq!(rig.svc.durability_wake(std::time::Instant::now()), None, "disarmed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The timer's pause doubles from 20 ms to 500 ms, starts over for a new
+/// block, and is not armed for a block no vote waits for.
+#[tokio::test]
+async fn the_journal_retry_timer_backs_off_and_starts_over_for_a_new_block() {
+    let mut rig = node(1, 0, None).await;
+    let start = std::time::Instant::now();
+    assert_eq!(rig.svc.durability_wake(start), None, "nothing waits");
+    let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
+    rig.svc.durability_wait(a, "test");
+    let mut now = start;
+    let mut pauses = Vec::new();
+    for _ in 0..7 {
+        let at = rig.svc.durability_wake(now).expect("armed");
+        assert_eq!(rig.svc.durability_wake(now), Some(at), "another event does not move it");
+        pauses.push((at - now).as_millis());
+        // Tried again in vain.
+        rig.svc.durability_wait(a, "test");
+        now = at;
+    }
+    assert_eq!(pauses, [20, 40, 80, 160, 320, 500, 500]);
+    rig.svc.durability_wait(b, "test");
+    assert_eq!(rig.svc.durability_wake(now), Some(now + Duration::from_millis(20)));
+    rig.svc.block_numbers.insert(a, 4);
+    rig.svc.block_numbers.insert(b, 5);
+    rig.svc.committed_height = Some(4);
+    assert!(rig.svc.durability_wake(now).is_some(), "block 5 is not committed");
+    rig.svc.committed_height = Some(5);
+    assert_eq!(rig.svc.durability_wake(now), None);
+}

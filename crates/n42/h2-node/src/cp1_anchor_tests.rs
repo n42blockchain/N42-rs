@@ -944,7 +944,7 @@ enum P1Stop {
 }
 
 /// This node's first R1 vote: V+1's proposal on the anchor's block A,
-/// justified by V's PrepareQC on A, executed here.
+/// justified by V's `PrepareQC` on A, executed here.
 fn p1_vote(e: &mut ConsensusEngine, rx: &mut mpsc::Receiver<EngineOutput>, keys: &[BlsSecretKey], set: &ValidatorSet, leader: u32) {
     let anchor_block = e.locked_qc().block_hash;
     let block = B256::repeat_byte(0xB1);
@@ -972,7 +972,7 @@ fn p1_vote(e: &mut ConsensusEngine, rx: &mut mpsc::Receiver<EngineOutput>, keys:
 }
 
 /// Audit F1 on the fix: under profile 1 (`VoteRules::PROFILE1`, set after
-/// the seed as h2_validator does) the vote record never carries the anchor
+/// the seed as `h2_validator` does) the vote record never carries the anchor
 /// lock before the first commit vote -- the anchor's block is not durable
 /// here, so `persistable_lock` writes genesis. The restart's lock must come
 /// from the anchor file or the journalled entry QC whatever the record

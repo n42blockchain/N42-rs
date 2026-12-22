@@ -21,16 +21,18 @@
 //! default) as `exec-<pid>-<seq>.raw`:
 //!
 //! ```text
-//! # n42-exec-sampler v1
+//! # n42-exec-sampler v2
 //! # pid 1234
 //! # hz 499
 //! # window_unix_ms 1766400000000 1766400005000
 //! # stats threads 16 samples 9000 dropped 0 unmatched 0 truncated 0 handler_ns 41000000
 //! # module 0 /path/to/n42
-//! 17 0:1a2b3c;0:1a2000;0:19ff00
+//! 17 34100000 0:1a2b3c;0:1a2000;0:19ff00
 //! ```
 //!
-//! A stack line is `<count> <frame>;<frame>...`, leaf first; a frame is
+//! A stack line is `<samples> <cpu ns> <frame>;<frame>...`, leaf first; the
+//! CPU ns are the thread's CPU time since its previous sample, summed (the
+//! kernel checks CPU timers on its tick and folds expiries in between); a frame is
 //! `<module>:<hex file offset>` (`?:<hex address>` outside any mapped file).
 //! Frames after the first are return addresses. The files carry no symbols:
 //! `scripts/exec-sampler-reduce.py` resolves them offline against the binary
@@ -94,6 +96,8 @@ impl Config {
 #[derive(Clone, Copy)]
 struct Slot {
     len: usize,
+    /// This thread's CPU time since its previous sample (the sample's weight).
+    cpu_ns: u64,
     ips: [usize; DEPTH],
 }
 
@@ -108,6 +112,10 @@ struct ThreadBuf {
     unmatched: AtomicU64,
     truncated: AtomicU64,
     handler_ns: AtomicU64,
+    /// The thread's CPU clock at its previous sample (handler only).
+    last_cpu_ns: AtomicU64,
+    /// The timer's period, the first sample's weight.
+    period_ns: u64,
 }
 
 // SAFETY: a slot is written only by the producer between its read of `tail`
@@ -116,8 +124,8 @@ struct ThreadBuf {
 unsafe impl Sync for ThreadBuf {}
 
 impl ThreadBuf {
-    fn new() -> Self {
-        let slots = (0..RING).map(|_| UnsafeCell::new(Slot { len: 0, ips: [0; DEPTH] })).collect();
+    fn new(period_ns: u64) -> Self {
+        let slots = (0..RING).map(|_| UnsafeCell::new(Slot { len: 0, cpu_ns: 0, ips: [0; DEPTH] })).collect();
         Self {
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
@@ -127,28 +135,37 @@ impl ThreadBuf {
             unmatched: AtomicU64::new(0),
             truncated: AtomicU64::new(0),
             handler_ns: AtomicU64::new(0),
+            last_cpu_ns: AtomicU64::new(0),
+            period_ns,
         }
     }
 
     /// Consumer side: every complete sample into `into`.
-    fn drain(&self, into: &mut HashMap<Box<[usize]>, u64>) {
+    fn drain(&self, into: &mut Stacks) {
         let head = self.head.load(Ordering::Acquire);
         let mut tail = self.tail.load(Ordering::Relaxed);
         while tail != head {
             // SAFETY: see `impl Sync`: this slot is published and not yet released.
             let slot = unsafe { &*self.slots[tail % RING].get() };
-            *into.entry(slot.ips[..slot.len].into()).or_default() += 1;
+            let e = into.entry(slot.ips[..slot.len].into()).or_default();
+            e.0 += 1;
+            e.1 += slot.cpu_ns;
             tail = tail.wrapping_add(1);
         }
         self.tail.store(tail, Ordering::Release);
     }
 }
 
+/// Stacks (leaf first) to (samples, CPU ns).
+type Stacks = HashMap<Box<[usize]>, (u64, u64)>;
+
 struct Sampler {
     config: Config,
     threads: Mutex<Vec<&'static ThreadBuf>>,
-    stacks: Mutex<HashMap<Box<[usize]>, u64>>,
+    stacks: Mutex<Stacks>,
     seq: AtomicU64,
+    /// Where the current window began (unix ms).
+    window_start_ms: AtomicU64,
 }
 
 static SAMPLER: OnceLock<Option<Sampler>> = OnceLock::new();
@@ -166,11 +183,10 @@ pub fn enabled() -> bool {
 /// does nothing otherwise. Meant for a pool's start handler. A thread that
 /// cannot get a timer is logged and left unsampled.
 pub fn register_current_thread() {
-    if let Some(sampler) = sampler() {
-        if let Err(err) = sampler.register() {
+    if let Some(sampler) = sampler()
+        && let Err(err) = sampler.register() {
             tracing::warn!(target: "n42::exec_sampler", %err, "this thread is not sampled");
         }
-    }
 }
 
 /// Starts the sampler with `config` instead of the environment (tests and
@@ -187,12 +203,18 @@ pub fn start_with(config: Config) -> bool {
 
 /// Drains the rings and writes a file now; the path written, if any.
 pub fn flush_now() -> Option<PathBuf> {
-    sampler().and_then(|s| s.flush(unix_ms(), unix_ms()).ok().flatten())
+    sampler().and_then(|s| s.flush().ok().flatten())
 }
 
 impl Sampler {
     fn new(config: Config) -> Self {
-        Self { config, threads: Mutex::new(Vec::new()), stacks: Mutex::new(HashMap::new()), seq: AtomicU64::new(0) }
+        Self {
+            config,
+            threads: Mutex::new(Vec::new()),
+            stacks: Mutex::new(HashMap::new()),
+            seq: AtomicU64::new(0),
+            window_start_ms: AtomicU64::new(unix_ms()),
+        }
     }
 
     fn register(&'static self) -> std::io::Result<()> {
@@ -203,7 +225,9 @@ impl Sampler {
         if let Some(err) = install_err {
             return Err(err);
         }
-        let buf: &'static ThreadBuf = Box::leak(Box::new(ThreadBuf::new()));
+        let period = 1_000_000_000 / i64::from(self.config.hz.max(1));
+        let buf: &'static ThreadBuf = Box::leak(Box::new(ThreadBuf::new(period as u64)));
+        buf.last_cpu_ns.store(thread_cpu_ns(), Ordering::Relaxed);
         // SAFETY: plain libc calls on zeroed, fully initialised structs; the
         // timer's value points to a leaked buffer that lives forever.
         unsafe {
@@ -213,13 +237,12 @@ impl Sampler {
             sev.sigev_value = libc::sigval { sival_ptr: buf as *const ThreadBuf as *mut libc::c_void };
             sev.sigev_notify_thread_id = libc::gettid();
             let mut timer: libc::timer_t = std::mem::zeroed();
-            if libc::timer_create(libc::CLOCK_THREAD_CPUTIME_ID, &mut sev, &mut timer) != 0 {
+            if libc::timer_create(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut sev, &raw mut timer) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            let period = 1_000_000_000 / i64::from(self.config.hz.max(1));
             let tick = libc::timespec { tv_sec: 0, tv_nsec: period };
             let spec = libc::itimerspec { it_interval: tick, it_value: tick };
-            if libc::timer_settime(timer, 0, &spec, std::ptr::null_mut()) != 0 {
+            if libc::timer_settime(timer, 0, &raw const spec, std::ptr::null_mut()) != 0 {
                 let err = std::io::Error::last_os_error();
                 libc::timer_delete(timer);
                 return Err(err);
@@ -251,24 +274,23 @@ impl Sampler {
     }
 
     fn drain_loop(&self) {
-        let mut window_start = unix_ms();
         let mut last_flush = std::time::Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(200));
             self.drain_all();
             if last_flush.elapsed() >= self.config.flush {
-                let now = unix_ms();
-                if let Err(err) = self.flush(window_start, now) {
+                if let Err(err) = self.flush() {
                     tracing::warn!(target: "n42::exec_sampler", %err, "could not write a sample file");
                 }
-                window_start = now;
                 last_flush = std::time::Instant::now();
             }
         }
     }
 
     /// Drains, then writes and clears the stacks gathered since the last file.
-    fn flush(&self, from_ms: u64, to_ms: u64) -> std::io::Result<Option<PathBuf>> {
+    fn flush(&self) -> std::io::Result<Option<PathBuf>> {
+        let to_ms = unix_ms();
+        let from_ms = self.window_start_ms.swap(to_ms, Ordering::Relaxed);
         self.drain_all();
         let stacks = std::mem::take(&mut *self.stacks.lock().unwrap_or_else(|e| e.into_inner()));
         let threads = self.threads.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -280,7 +302,7 @@ impl Sampler {
         let path = self.config.dir.join(format!("exec-{pid}-{seq:05}.raw"));
         let tmp = path.with_extension("raw.tmp");
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        writeln!(out, "# n42-exec-sampler v1")?;
+        writeln!(out, "# n42-exec-sampler v2")?;
         writeln!(out, "# pid {pid}")?;
         writeln!(out, "# hz {}", self.config.hz)?;
         writeln!(out, "# window_unix_ms {from_ms} {to_ms}")?;
@@ -299,7 +321,7 @@ impl Sampler {
             writeln!(out, "# module {i} {m}")?;
         }
         let mut line = String::new();
-        for (ips, count) in &stacks {
+        for (ips, (count, cpu_ns)) in &stacks {
             line.clear();
             for (i, ip) in ips.iter().enumerate() {
                 if i > 0 {
@@ -310,7 +332,7 @@ impl Sampler {
                     None => line.push_str(&format!("?:{ip:x}")),
                 }
             }
-            writeln!(out, "{count} {line}")?;
+            writeln!(out, "{count} {cpu_ns} {line}")?;
         }
         out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         std::fs::rename(&tmp, &path)?;
@@ -335,7 +357,8 @@ impl Modules {
             let (Some(range), Some(perms), Some(off), _, _, Some(path)) = (f.next(), f.next(), f.next(), f.next(), f.next(), f.next()) else {
                 continue;
             };
-            if !perms.contains('x') || !path.starts_with('/') {
+            // Files, and the kernel's `[vdso]`.
+            if !perms.contains('x') || !(path.starts_with('/') || path == "[vdso]") {
                 continue;
             }
             let Some((s, e)) = range.split_once('-') else { continue };
@@ -369,18 +392,25 @@ fn install_handler() -> std::io::Result<()> {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_sigprof as *const () as usize;
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-        libc::sigemptyset(&mut sa.sa_mask);
-        if libc::sigaction(libc::SIGPROF, &sa, std::ptr::null_mut()) != 0 {
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        if libc::sigaction(libc::SIGPROF, &raw const sa, std::ptr::null_mut()) != 0 {
             return Err(std::io::Error::last_os_error());
         }
     }
     Ok(())
 }
 
+fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: async-signal-safe and writes only `ts`.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) };
+    (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64)
+}
+
 fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: async-signal-safe (vDSO) and writes only `ts`.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
     (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64)
 }
 
@@ -405,6 +435,12 @@ extern "C" fn on_sigprof(_sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *m
         let pc = (*(uctx as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
         #[cfg(not(target_arch = "x86_64"))]
         let pc = 0usize;
+        // The weight: CPU this thread used since its previous sample, so
+        // timer expiries the kernel folded into one (tick granularity) are
+        // not lost from the totals.
+        let cpu = thread_cpu_ns();
+        let last = buf.last_cpu_ns.swap(cpu, Ordering::Relaxed);
+        let weight = if last == 0 || cpu < last { buf.period_ns } else { cpu - last };
         let head = buf.head.load(Ordering::Relaxed);
         if head.wrapping_sub(buf.tail.load(Ordering::Acquire)) >= RING {
             buf.dropped.fetch_add(1, Ordering::Relaxed);
@@ -413,6 +449,9 @@ extern "C" fn on_sigprof(_sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *m
             let (mut n, mut skipped, mut found, mut cut) = (0usize, 0usize, false, false);
             backtrace::trace_unsynchronized(|frame| {
                 let ip = frame.ip() as usize;
+                if ip == 0 {
+                    return false;
+                }
                 if !found {
                     // The handler's own frames and the signal trampoline come
                     // first; the interrupted frame is the one at `pc`.
@@ -441,6 +480,7 @@ extern "C" fn on_sigprof(_sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *m
                 buf.truncated.fetch_add(1, Ordering::Relaxed);
             }
             slot.len = n;
+            slot.cpu_ns = weight;
             buf.head.store(head.wrapping_add(1), Ordering::Release);
             buf.samples.fetch_add(1, Ordering::Relaxed);
         }
@@ -505,6 +545,9 @@ mod tests {
         assert!(samples >= 40, "{samples} samples\n{text}");
         assert_eq!(field("dropped"), 0);
         let counted: u64 = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(' ').next().unwrap().parse::<u64>().unwrap()).sum();
+        let cpu_ns: u64 = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(' ').nth(1).unwrap().parse::<u64>().unwrap()).sum();
+        // ~400 ms of CPU were spent under the timer.
+        assert!((200_000_000..2_000_000_000).contains(&cpu_ns), "{cpu_ns} ns\n{text}");
         assert_eq!(counted, samples);
         // The interrupted frame was found (stacks deeper than the leaf).
         assert!(field("unmatched") * 10 <= samples, "{text}");

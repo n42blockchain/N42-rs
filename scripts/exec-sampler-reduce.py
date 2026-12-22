@@ -18,7 +18,7 @@ Options:
   --pid PID          keep one process's files only
   --bin PATH         resolve module 0 (the executable) against PATH
   --under REGEX      keep samples with a frame matching REGEX (e.g. execute_batches)
-  --folded OUT       also write symbolised folded stacks (root first) for flamegraph.pl
+  --folded OUT       also write symbolised folded stacks (root first, weight = CPU us) for flamegraph.pl
   --addr2line PATH   addr2line to use (default: addr2line)
   --no-inline        one function per address (outermost), no inline expansion
 """
@@ -57,8 +57,8 @@ def files_of(inputs):
 
 
 def load(args):
-    """(stacks, meta): stacks maps a tuple of (module path, offset, is_leaf) to a count."""
-    stacks = collections.Counter()
+    """(stacks, meta): stacks maps a tuple of (module path, offset, is_leaf) to [samples, cpu ns]."""
+    stacks = collections.defaultdict(lambda: [0, 0])
     meta = {"files": 0, "windows": [], "stats": {}, "hz": set()}
     for path in files_of(args.inputs):
         modules, header, body = {}, {}, []
@@ -91,7 +91,7 @@ def load(args):
             if prev is None or st["samples"] >= prev["samples"]:
                 meta["stats"][pid] = st
         for line in body:
-            count, _, frames = line.rstrip("\n").partition(" ")
+            count, cpu_ns, frames = line.rstrip("\n").split(" ", 2)
             key = []
             for i, fr in enumerate(frames.split(";")):
                 m, _, off = fr.partition(":")
@@ -99,7 +99,9 @@ def load(args):
                 if mod != "?" and m == "0" and args.bin:
                     mod = args.bin
                 key.append((mod, int(off, 16), i == 0))
-            stacks[tuple(key)] += int(count)
+            e = stacks[tuple(key)]
+            e[0] += int(count)
+            e[1] += int(cpu_ns)
     return stacks, meta
 
 
@@ -122,7 +124,7 @@ def symbolize(stacks, args):
             by_mod[fr[0]].add(fr)
     names = {}
     for mod, frames in by_mod.items():
-        if mod == "?" or not os.path.exists(mod):
+        if mod == "?" or not mod.startswith("/") or not os.path.exists(mod):
             for fr in frames:
                 names[fr] = ["[%s+0x%x]" % (os.path.basename(mod), fr[1])]
             continue
@@ -156,7 +158,7 @@ def symbolize(stacks, args):
             sys.exit("addr2line returned %d groups for %d addresses (%s)" % (len(groups), len(frames), res.stderr[:400]))
         base = os.path.basename(mod)
         for fr, g in zip(frames, groups):
-            fns = [clean(g[i]) for i in range(0, len(g), 2)]
+            fns = [label(g[i], g[i + 1] if i + 1 < len(g) else "") for i in range(0, len(g), 2)]
             fns = [f if f != "??" else "[%s+0x%x]" % (base, fr[1]) for f in fns] or ["[%s+0x%x]" % (base, fr[1])]
             names[fr] = fns
     return names
@@ -169,6 +171,17 @@ def clean(fn):
     return HASH.sub("", fn.strip())
 
 
+def label(fn, loc):
+    """An inlined frame under line-tables-only debug info carries its short
+    name only (`get`, `call_once<..>`): the source file tells them apart."""
+    fn = clean(fn)
+    if fn != "??" and "::" not in fn.split("<")[0]:
+        f = loc.split(":")[0]
+        if f and f != "??":
+            fn += " @" + os.path.basename(f)
+    return fn
+
+
 def main():
     args = parse_args()
     stacks, meta = load(args)
@@ -178,13 +191,15 @@ def main():
     under = re.compile(args.under) if args.under else None
     self_c, incl_c = collections.Counter(), collections.Counter()
     total = 0
+    samples = 0
     folded = collections.Counter()
-    for key, count in stacks.items():
+    for key, (nsamp, count) in stacks.items():
         # Leaf first, each address expanded innermost first.
         chain = [fn for fr in key for fn in names[fr]]
         if under and not any(under.search(f) for f in chain):
             continue
         total += count
+        samples += nsamp
         self_c[chain[0]] += count
         for f in set(chain):
             incl_c[f] += count
@@ -200,19 +215,15 @@ def main():
         per = stats["handler_ns"] / max(stats["samples"], 1)
         print("process totals: threads %d samples %d dropped %d unmatched %d truncated %d, handler %.1f us/sample" % (
             stats["threads"], stats["samples"], stats["dropped"], stats["unmatched"], stats["truncated"], per / 1000))
-    try:
-        cpu_s = total / float(hz)
-        print("samples kept %d (%s) = %.2f CPU-s" % (total, "all" if not under else "under /%s/" % args.under, cpu_s))
-    except ValueError:
-        print("samples kept %d" % total)
+    print("kept %d samples = %.3f CPU-s (%s)" % (samples, total / 1e9, "all" if not under else "under /%s/" % args.under))
     for title, c in (("SELF", self_c), ("INCLUSIVE", incl_c)):
-        print("\n== top %d %s (%% of kept samples) ==" % (args.top, title))
+        print("\n== top %d %s (CPU ms, %% of kept CPU) ==" % (args.top, title))
         for f, n in c.most_common(args.top):
-            print("%7d %6.2f%%  %s" % (n, 100.0 * n / total, f[:200]))
+            print("%10.1f %6.2f%%  %s" % (n / 1e6, 100.0 * n / total, f[:200]))
     if args.folded:
         with open(args.folded, "w") as out:
             for s, n in folded.most_common():
-                out.write("%s %d\n" % (s, n))
+                out.write("%s %d\n" % (s, n // 1000))
         print("\nfolded stacks: %s" % args.folded)
 
 

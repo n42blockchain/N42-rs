@@ -2981,7 +2981,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// diverged.
     ///
     /// Nothing is signed after the halt -- no vote, commit vote, Timeout,
-    /// NewView, progress vote or proposal -- with one exception, kept on
+    /// `NewView`, progress vote or proposal -- with one exception, kept on
     /// purpose: the V14-1 view report. It states the certificates this node
     /// holds and says nothing about execution, and a member that lost its
     /// journal needs 2f + 1 of them from others, which at n = 4 is everyone.

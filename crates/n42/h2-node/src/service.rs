@@ -9147,22 +9147,48 @@ impl<E: ExecutionLayer> H2Service<E> {
             l.log.repin_recovered(entries.iter().map(|e| e.number).max().unwrap_or(0));
         }
         for entry in entries {
-            // L mode: a compact record (the frame description). Its frames
-            // are in the frame log; the block is admitted when the layer
-            // holds it. Reassembling a body the layer lost from the frame
-            // log is not implemented: such a record is skipped.
+            let mut body = entry.body.clone();
+            // L mode: a compact record (the frame description). A block the
+            // layer holds is admitted as it is; one the layer lost is
+            // rebuilt whole from this node's frame log (checked against the
+            // header's transactions root), then served and re-imported like
+            // any journalled body. A rebuild that fails is loud and skips the
+            // block: a partial body is never served.
             if n42_h2_consensus::is_compact_body(&entry.body) {
-                let header = match n42_h2_consensus::decode_compact_body_header_with(&entry.body, self.header_profile, self.profile1_body()) {
-                    Ok((hash, header)) if hash == entry.hash => header,
-                    _ => {
-                        warn!(target: "n42.h2.node", hash = ?entry.hash, "a journalled compact record does not decode to its block; skipped");
-                        continue;
-                    }
-                };
-                if !matches!(self.driver.execution_layer().block_by_hash(entry.hash).await, Ok(Some(_))) {
-                    warn!(target: "n42.h2.node", number = entry.number, hash = ?entry.hash, "a journalled compact record whose block the layer lacks: its frames are in the frame log, reassembly is not implemented; skipped");
+                if !matches!(
+                    n42_h2_consensus::decode_compact_body_header_with(&entry.body, self.header_profile, self.profile1_body()),
+                    Ok((hash, _)) if hash == entry.hash
+                ) {
+                    warn!(target: "n42.h2.node", hash = ?entry.hash, "a journalled compact record does not decode to its block; skipped");
                     continue;
                 }
+                let held = matches!(self.driver.execution_layer().block_by_hash(entry.hash).await, Ok(Some(_)));
+                if !held {
+                    let Some(l) = self.l_mode.as_ref() else {
+                        warn!(target: "n42.h2.node", number = entry.number, hash = ?entry.hash, "a journalled compact record whose block the layer lacks, and no frame log (L mode off); skipped");
+                        continue;
+                    };
+                    match crate::l_mode::rebuild_body(&l.log, &entry.body, self.header_profile, self.profile1_body()) {
+                        Ok(full) => {
+                            info!(target: "n42.l", number = entry.number, hash = ?entry.hash, bytes = full.len(), "journalled block rebuilt from the frame log");
+                            metrics::counter!("n42_l_rebuilt_blocks_total").increment(1);
+                            body = full;
+                        }
+                        Err(err) => {
+                            metrics::counter!("n42_l_rebuild_failed_total").increment(1);
+                            error!(target: "n42.l", number = entry.number, hash = ?entry.hash, %err, "a journalled block the layer lost cannot be rebuilt from the frame log: it is not served and not re-imported");
+                            continue;
+                        }
+                    }
+                }
+            }
+            // A compact record whose block the layer holds: admitted as is.
+            if n42_h2_consensus::is_compact_body(&body) {
+                let Ok((_, header)) =
+                    n42_h2_consensus::decode_compact_body_header_with(&body, self.header_profile, self.profile1_body())
+                else {
+                    continue;
+                };
                 self.remember_imported(entry.hash);
                 if committed_chain.contains(&entry.hash) {
                     self.note_imported(entry.number);
@@ -9172,7 +9198,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 restored.push(entry.hash);
                 continue;
             }
-            let block = match self.decode_body(&entry.body) {
+            let block = match self.decode_body(&body) {
                 Ok(block) if block.block_hash == entry.hash => block,
                 Ok(block) => {
                     warn!(target: "n42.h2.node", file_hash = ?entry.hash, body_hash = ?block.block_hash, "a journalled body does not hash to its file name; skipped");
@@ -9212,7 +9238,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.note_imported(entry.number);
             }
             self.remember_block(entry.hash, &block.header);
-            self.remember_body(entry.hash, entry.body.clone());
+            self.remember_body(entry.hash, body.clone());
             self.engine.remember_parent(entry.hash, entry.parent);
             // The engine's gates see it as imported and durable (it is in
             // the layer and in the journal): a vote waiting on it after the

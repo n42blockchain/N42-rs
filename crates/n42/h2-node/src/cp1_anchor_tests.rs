@@ -736,6 +736,20 @@ fn pin_start(
     payload: &[u8],
     head: (u64, B256),
 ) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>, AnchorSeed, crate::persistence::ConsensusStore) {
+    pin_start_as(0, dir, keys, set, floor, payload, head)
+}
+
+/// [`pin_start`] as validator `me`.
+fn pin_start_as(
+    me: u32,
+    dir: &std::path::Path,
+    keys: &[BlsSecretKey],
+    set: &ValidatorSet,
+    floor: Option<u64>,
+    payload: &[u8],
+    head: (u64, B256),
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>, AnchorSeed, crate::persistence::ConsensusStore) {
+    let key = keys[me as usize].clone();
     let store = crate::persistence::ConsensusStore::open(dir).expect("store");
     let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
     let loaded = store.load().expect("load");
@@ -743,9 +757,9 @@ fn pin_start(
     let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
     let (tx, rx) = mpsc::channel(1024);
     let mut e = match loaded {
-        None => ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log),
+        None => ConsensusEngine::with_epoch_manager_and_vote_log(me, key, EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log),
         Some(r) => ConsensusEngine::with_recovered_state_and_vote_log(
-            0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx,
+            me, key, EpochManager::new(set.clone()), 1_000, 4_000, tx,
             r.view, r.locked_qc, r.last_committed_qc, r.consecutive_timeouts, r.last_voted_view,
             r.last_commit_voted_view, vote_log,
         ),
@@ -835,4 +849,102 @@ fn hdr_rules_pin_break_and_recovery_of_the_anchor_lock() {
     let (e, _rx, outcome, _store) = pin_start(&fresh, &keys, &set, None, &payload, head);
     eprintln!("recovery: restart after the first signature {outcome:?}, lock {}, view {}", e.locked_qc().view, e.current_view());
     assert_eq!((outcome, e.locked_qc().view), (AnchorSeed::JournalPresent, V));
+}
+
+/// Audit F1 (AUDIT-durability-rs-pin-20261222): the pin's break under the
+/// chain's real vote rules. `h2_validator` sets `VoteRules::PROFILE1` on the
+/// engine after the seed (the service's `set_vote_rules`); under them the
+/// vote record takes `persistable_lock`, which writes a lock only when its
+/// block is durable here (AM35). The anchor's block A (P+1) is not: this
+/// node never journalled it. So the first signature -- a Timeout, or an R1
+/// vote for a block on A -- writes the GENESIS lock, and a restart after it
+/// is locked at 0, exactly as one before it. Without profile 1 (the earlier
+/// test) the record carries the anchor lock; that is not the chain's case.
+/// With `N42_ANCHOR_LOCK_DIR` the directories (`m-p1-timeout`, `m-p1-vote`)
+/// are kept there for lockview.py.
+#[test]
+fn hdr_rules_p1_the_first_signature_records_the_genesis_lock() {
+    let _ = tracing_subscriber::fmt().with_env_filter("info,n42=debug").with_test_writer().try_init();
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor(&probe, &keys, &set);
+    drop(probe);
+    let tmp = tempfile::tempdir().expect("a dir");
+    let root = std::env::var("N42_ANCHOR_LOCK_DIR").map_or_else(|_| tmp.path().to_path_buf(), std::path::PathBuf::from);
+    let dir = |name: &str| {
+        let d = root.join(name).join("consensus");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        std::fs::write(d.join(ANCHOR_QC_FILE), &payload).expect("anchor");
+        d
+    };
+    // A follower of view V+1 (leaders rotate; any member but the leader).
+    let (probe, _rx, _, _store) = pin_start_as(0, tmp.path().join("probe").as_path(), &keys, &set, None, &payload, head);
+    let leader = probe.current_leader_index();
+    assert_eq!(probe.current_view(), V + 1);
+    drop((probe, _store));
+    let me = (0..4u32).find(|i| *i != leader).expect("a follower");
+
+    for signature in ["timeout", "vote"] {
+        let d = dir(&format!("m-p1-{signature}"));
+        let (mut e, mut rx, outcome, _store) = pin_start_as(me, &d, &keys, &set, Some(V), &payload, head);
+        assert_eq!(outcome, AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+        // As h2_validator: the chain's vote rules after the seed.
+        e.set_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+        let anchor_block = e.locked_qc().block_hash;
+        assert_eq!(e.locked_qc().view, V, "locked on the anchor in memory");
+        match signature {
+            "timeout" => e.on_timeout().expect("a Timeout"),
+            _ => {
+                // V+1's proposal on A, justified by V's PrepareQC on A; this
+                // node executes it and votes (profile 1: on its own execution).
+                let block = B256::repeat_byte(0xB1);
+                let profile = e.signing_profile();
+                let justify = qc_over(&e, &keys, &set, &[0, 1, 2], V, anchor_block, &profile.vote_message(V, anchor_block));
+                let proposal = n42_h2_primitives::consensus::Proposal {
+                    view: V + 1,
+                    block_hash: block,
+                    justify_qc: justify,
+                    proposer: leader,
+                    signature: profile.sign(&keys[leader as usize], &profile.proposal_message(V + 1, block, &None)),
+                    prepare_qc: None,
+                    tx_root_hash: None,
+                    validator_changes: None,
+                };
+                e.process_event(n42_h2_consensus::ConsensusEvent::Message(
+                    n42_h2_primitives::consensus::ConsensusMessage::Proposal(proposal),
+                ))
+                .expect("the proposal");
+                e.remember_header_view(block, V + 1);
+                e.header_known(block, anchor_block).expect("the header");
+                e.process_event(n42_h2_consensus::ConsensusEvent::BlockImported(block)).expect("the import");
+                let votes = std::iter::from_fn(|| rx.try_recv().ok())
+                    .filter(|o| {
+                        matches!(o, EngineOutput::SendToValidator(_, n42_h2_primitives::consensus::ConsensusMessage::Vote(v)) if v.block_hash == block)
+                    })
+                    .count();
+                assert_eq!(votes, 1, "the R1 vote went out");
+                assert_eq!(e.last_voted_view(), V + 1);
+            }
+        }
+        assert_eq!(e.highest_signed_view(), V + 1, "{signature}: it signed in V+1");
+        assert_eq!(e.locked_qc().view, V, "{signature}: still locked on the anchor in memory");
+        drop((e, _store)); // killed after its first signature
+
+        // What the record holds: the vote log's lock, read as the start reads it.
+        let store = crate::persistence::ConsensusStore::open(&d).expect("store");
+        let loaded = store.load().expect("load").expect("a journal");
+        eprintln!(
+            "p1 {signature}: record lock view {}, last voted {}, commit/timeout {}, view {}",
+            loaded.locked_qc.view, loaded.last_voted_view, loaded.last_commit_voted_view, loaded.view
+        );
+        assert_eq!(loaded.locked_qc.view, 0, "{signature}: the record holds the GENESIS lock (F1)");
+        assert_eq!(loaded.last_voted_view, V + 1, "{signature}: the signature is on disk");
+        drop(store);
+
+        // The restart: the journal decides, the anchor is not read, lock 0.
+        let (e, _rx, outcome, _store) = pin_start_as(me, &d, &keys, &set, None, &payload, head);
+        eprintln!("p1 {signature}: restart {outcome:?}, lock {}, view {}", e.locked_qc().view, e.current_view());
+        assert_eq!((outcome, e.locked_qc().view), (AnchorSeed::JournalPresent, 0), "{signature}: the break persists past the first signature");
+    }
 }

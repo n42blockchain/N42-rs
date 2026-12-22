@@ -2234,3 +2234,48 @@ async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
         assert_eq!(record["validatorIndex"], voter);
     }
 }
+
+/// Fails every Timeout record while `fail` is set.
+#[derive(Debug, Default)]
+struct FullDisk {
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl n42_h2_consensus::VoteLogWriter for FullDisk {
+    fn record_vote(&self, _: u64, _: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_commit_vote(&self, _: u64, _: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_timeout(&self, _: u64, _: &QuorumCertificate) -> n42_h2_consensus::ConsensusResult<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(n42_h2_consensus::ConsensusError::VoteLogFsync("injected: no space left on device".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Liveness audit 2026-12-22 F3: a view timeout whose Timeout record fails
+/// used to end the process (`on_timeout()?` in the timer branch). The
+/// service now keeps running: the step returns no error, the error is
+/// logged (rate-limited) and the Timeout is withheld until a record lands.
+#[tokio::test]
+async fn a_failed_timeout_record_keeps_the_node_up_and_retries() {
+    let disk = Arc::new(FullDisk::default());
+    disk.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut rig = node_with_vote_log(4, 1, disk.clone()).await;
+    for _ in 0..5 {
+        rig.svc.time_out_view().expect("the node stays up");
+    }
+    assert_eq!(rig.svc.engine.timeout_log_failures_in_a_row(), 5);
+    assert!(rig.svc.timeout_record_error_at.is_some(), "the error was logged");
+    assert_eq!(rig.svc.voting_halted(), None);
+    assert!(rig.svc.fatal.is_none());
+    disk.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    rig.svc.time_out_view().expect("recovered");
+    assert_eq!(rig.svc.engine.timeout_log_failures_in_a_row(), 0);
+    assert!(rig.svc.timeout_record_error_at.is_none(), "back to normal");
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), rig.svc.engine.current_view(), "the Timeout is recorded");
+}

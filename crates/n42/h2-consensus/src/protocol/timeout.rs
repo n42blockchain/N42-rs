@@ -621,7 +621,7 @@ impl ConsensusEngine {
             .vote_log
             .record_timeout(view, &lock)
             .inspect_err(|_| self.round_state.rollback_timeout(previous));
-        self.note_vote_log(logged)?;
+        self.note_timeout_log(logged)?;
         self.last_own_timeout_view = Some(self.last_own_timeout_view.map_or(view, |at| at.max(view)));
         Ok(self.own_timeout_message(view))
     }

@@ -778,6 +778,9 @@ pub struct H2Service<E> {
     /// Where [`Self::unchecked_commits`] and the highest checked commit are
     /// kept across a restart ([`crate::unchecked_commits`]; audit F6).
     unchecked_commits_file: Option<std::path::PathBuf>,
+    /// When the last "could not record a Timeout" error was logged, and the
+    /// run's count then (rate limit; `None` while Timeouts are recorded).
+    timeout_record_error_at: Option<(std::time::Instant, u32)>,
     /// The committed-head marker (`<datadir>/committed-head.bin`), written
     /// at every commit before the checkpoint (Profile 1).
     committed_head_file: Option<std::path::PathBuf>,
@@ -1816,6 +1819,10 @@ const REMEMBERED_TIMESTAMPS: usize = 256;
 /// when it arrives ([`H2Service::commit_conflicts`]).
 const MAX_UNCHECKED_COMMITS: usize = 256;
 
+/// How often the "could not record a Timeout" error repeats while the
+/// record keeps failing (liveness audit F3).
+const TIMEOUT_RECORD_ERROR_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What a leader knows when deciding whether, and how, to propose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalContext {
@@ -2443,6 +2450,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             durability_warned: false,
             unchecked_commits: std::collections::HashMap::new(),
             unchecked_commits_file: None,
+            timeout_record_error_at: None,
             committed_head_file: None,
             committed_head_started: false,
             committed_head_link_miss: None,
@@ -3755,7 +3763,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.driver.discard_prepared();
                 }
                 metrics::counter!(crate::ops::METRIC_VIEW_TIMEOUTS_TOTAL).increment(1);
-                self.engine.on_timeout()?;
+                self.time_out_view()?;
             }
             () = tokio::time::sleep_until(propose_at), if self.proposal_deferred => {
                 // Nothing happened; the builder is asked again -- at once when
@@ -5728,8 +5736,46 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Ok(());
         }
         warn!(target: "n42.h2.node", view, reason, "AM42: the leader cannot build in its view; timing it out at once");
-        self.engine.on_timeout()?;
-        Ok(())
+        self.time_out_view()
+    }
+
+    /// The engine's view timeout, kept up through a failed Timeout record
+    /// (liveness audit 2026-12-22 F3). The engine withholds the Timeout when
+    /// its record cannot be written (nothing signed or sent, watermarks
+    /// unchanged) and its view timer fires again, retrying the write; one
+    /// failed write used to end the process here. Now it is a loud error
+    /// (at most every [`TIMEOUT_RECORD_ERROR_EVERY`], with the run's count),
+    /// [`crate::ops::METRIC_TIMEOUT_RECORD_FAILURES_TOTAL`] and
+    /// [`crate::ops::METRIC_TIMEOUT_WITHHELD`], and the node stays up.
+    /// Only [`n42_h2_consensus::ConsensusError::Fatal`] still ends it: the run of failed vote
+    /// records the engine judges (votes, commit votes, own proposals; a
+    /// failed Timeout record is not counted there), or a fatal fault of any
+    /// other kind.
+    fn time_out_view(&mut self) -> Result<(), ServiceError> {
+        match self.engine.on_timeout() {
+            Ok(()) => {
+                if self.engine.timeout_log_failures_in_a_row() == 0 && self.timeout_record_error_at.take().is_some() {
+                    metrics::gauge!(crate::ops::METRIC_TIMEOUT_WITHHELD).set(0.0);
+                    info!(target: "n42.h2.node", view = self.engine.current_view(), "the Timeout record landed again; Timeouts are sent");
+                }
+                Ok(())
+            }
+            Err(err @ n42_h2_consensus::ConsensusError::Fatal { .. }) => Err(err.into()),
+            Err(err) => {
+                metrics::counter!(crate::ops::METRIC_TIMEOUT_RECORD_FAILURES_TOTAL).increment(1);
+                metrics::gauge!(crate::ops::METRIC_TIMEOUT_WITHHELD).set(1.0);
+                let now = std::time::Instant::now();
+                let due = self.timeout_record_error_at.is_none_or(|(at, _)| now.duration_since(at) >= TIMEOUT_RECORD_ERROR_EVERY);
+                if due {
+                    let failures = self.engine.timeout_log_failures_in_a_row();
+                    error!(target: "n42.h2.node", %err, view = self.engine.current_view(), failures,
+                        "COULD NOT RECORD A TIMEOUT: the Timeout is withheld and retried on the view timer; \
+                         this node stays up. Operator: fix the disk under the consensus datadir");
+                    self.timeout_record_error_at = Some((now, failures));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Builds and announces a block when this node is the leader of a view it

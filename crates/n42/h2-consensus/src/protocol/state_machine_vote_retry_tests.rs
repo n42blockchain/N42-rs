@@ -467,3 +467,68 @@ fn a_timeout_whose_write_failed_is_not_sent_unrecorded_on_announce() {
     let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 1, block_hash: hash, qc })));
     assert_eq!(timeouts(&mut rx), (0, 0), "no commit vote in a view this node timed out in");
 }
+
+/// Fails every Timeout record while `fail` is set; votes always land.
+#[derive(Debug, Default)]
+struct TimeoutDisk {
+    fail: AtomicBool,
+}
+
+impl crate::vote_log::VoteLogWriter for TimeoutDisk {
+    fn record_vote(&self, _view: u64, _lock: &QuorumCertificate) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    fn record_commit_vote(&self, _view: u64, _lock: &QuorumCertificate) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    fn record_timeout(&self, _view: u64, _lock: &QuorumCertificate) -> ConsensusResult<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            Err(ConsensusError::VoteLogFsync("injected: disk full".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Liveness audit 2026-12-22 F3: a Timeout record that keeps failing
+/// withholds the Timeout and is retried on every firing of the view timer;
+/// it never becomes `Fatal` (the vote run's rule) and never halts voting.
+/// Once the disk recovers the next firing sends the Timeout.
+#[test]
+fn a_failing_timeout_record_is_retried_and_never_fatal() {
+    let log = Arc::new(TimeoutDisk::default());
+    log.fail.store(true, Ordering::SeqCst);
+    let sks: Vec<_> = (0..4u8)
+        .map(|i| n42_h2_primitives::BlsSecretKey::key_gen(&[0x60 + i; 32]).expect("key"))
+        .collect();
+    let infos: Vec<_> = sks
+        .iter()
+        .enumerate()
+        .map(|(i, sk)| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: sk.public_key(), p2p_peer_id: None })
+        .collect();
+    let (tx, mut rx) = mpsc::channel(1024);
+    let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
+        2, sks[2].clone(), EpochManager::new(ValidatorSet::new(&infos, 1)), 60_000, 120_000, tx, log.clone(),
+    );
+    let sent = |rx: &mut mpsc::Receiver<EngineOutput>| {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|o| matches!(o, EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(_))))
+            .count()
+    };
+    for firing in 1..=10u32 {
+        let err = engine.on_timeout().expect_err("the record fails");
+        assert!(!matches!(err, ConsensusError::Fatal { .. }), "firing {firing}: never fatal: {err}");
+        assert_eq!(engine.timeout_log_failures_in_a_row(), firing);
+        assert_eq!(sent(&mut rx), 0, "firing {firing}: withheld");
+    }
+    assert_eq!(engine.voting_halted(), None);
+    assert_eq!(engine.vote_log_failures_in_a_row(), 0, "the vote run is not lengthened");
+    assert_eq!((engine.last_voted_view(), engine.last_commit_voted_view()), (0, 0));
+    log.fail.store(false, Ordering::SeqCst);
+    engine.on_timeout().expect("the disk is back");
+    assert_eq!(sent(&mut rx), 1, "the Timeout goes out with its record");
+    assert_eq!(engine.timeout_log_failures_in_a_row(), 0);
+    assert_eq!((engine.last_voted_view(), engine.last_commit_voted_view()), (1, 1));
+}

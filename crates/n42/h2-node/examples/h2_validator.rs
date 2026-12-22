@@ -824,7 +824,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use n42_h2_node::cp1_anchor::AnchorSeed;
             match &start.seed {
                 Some(AnchorSeed::JournalPresent) if start.anchor_present => {
-                    println!("cp1 anchor   : present, not used (the consensus journal decides the start)");
+                    println!(
+                        "cp1 anchor   : present, not used (the consensus journal decides the start); lock view {}",
+                        engine.locked_qc().view
+                    );
+                }
+                Some(AnchorSeed::LockBelowAnchor { lock_view, anchor_view }) => {
+                    eprintln!(
+                        "cp1 anchor   : REFUSING TO START: the restored lock is at view {lock_view}, below this datadir's \
+                         anchor CommitQC of view {anchor_view} (the journal lost the anchor's lock); re-import the \
+                         bundle into a new directory"
+                    );
+                    return Err(format!(
+                        "the restored lock (view {lock_view}) is below the anchor CommitQC (view {anchor_view})"
+                    )
+                    .into());
                 }
                 None | Some(AnchorSeed::NoAnchor | AnchorSeed::JournalPresent) => {}
                 Some(AnchorSeed::Seeded { qc_view, view }) => {

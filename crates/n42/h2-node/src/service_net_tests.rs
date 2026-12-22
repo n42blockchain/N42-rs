@@ -1961,7 +1961,9 @@ fn source_of(peer: &PeerId) -> Option<n42_h2_execution::raw_engine::ClaimSource>
 /// A second peer's frame description of a block already taken compact,
 /// with another layout, reaches the execution layer as a claim under that
 /// peer's source; the block is not imported a second time. One body alone
-/// costs nothing: no claim, no bookkeeping.
+/// keeps no claim bookkeeping, but its own layout goes to the execution
+/// layer on arrival, under its sender's source (the frame-layout fix
+/// a5d93e97e: a node far behind roots the block by that claim).
 #[tokio::test]
 async fn distinct_frame_layouts_from_two_peers_both_reach_the_execution_layer_with_their_sources() {
     let mut rig = node(1, 0, None).await;
@@ -1970,12 +1972,12 @@ async fn distinct_frame_layouts_from_two_peers_both_reach_the_execution_layer_wi
     let (_, _, fresh) = rig.svc.accept_compact_body(body, Some(first)).expect("first");
     assert!(fresh);
     assert!(rig.svc.compact_claims.is_empty(), "one body: the fast path keeps no claims");
-    assert!(claims_seen(&rig, 0).await.is_empty());
+    assert_eq!(claims_seen(&rig, 1).await, vec![(hash, source_of(&first))], "the first body's own claim");
 
     let (_, other) = frame_description(&layout(1));
     let (_, _, fresh) = rig.svc.accept_compact_body(other, Some(second)).expect("second");
     assert!(!fresh, "not imported again");
-    assert_eq!(claims_seen(&rig, 1).await, vec![(hash, source_of(&second))]);
+    assert_eq!(claims_seen(&rig, 2).await, vec![(hash, source_of(&first)), (hash, source_of(&second))]);
     let sources: Vec<_> = rig.svc.compact_claims[&hash].iter().map(|(source, _)| *source).collect();
     assert_eq!(sources, vec![source_of(&first), source_of(&second)], "the frame of record's sender first");
 }
@@ -2000,9 +2002,11 @@ async fn layout_claims_per_block_are_one_per_peer_distinct_and_bounded() {
     send(3, peers[3]);
     send(4, peers[4]); // a fifth layout: over the bound, dropped
     send(5, peers[5]);
-    let mut seen = claims_seen(&rig, CLAIMS_PER_BLOCK - 1).await;
+    // The frame of record's own claim (forwarded on arrival) and one per
+    // later peer up to the bound.
+    let mut seen = claims_seen(&rig, CLAIMS_PER_BLOCK).await;
     seen.sort();
-    let mut want: Vec<_> = peers[1..4].iter().map(|peer| (hash, source_of(peer))).collect();
+    let mut want: Vec<_> = peers[0..4].iter().map(|peer| (hash, source_of(peer))).collect();
     want.sort();
     assert_eq!(seen, want);
     assert_eq!(rig.svc.compact_claims[&hash].len(), CLAIMS_PER_BLOCK);

@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 use alloy_primitives::{Address, BlockNumber, StorageKey, StorageValue, B256};
 use core::ops::Deref;
 use reth_primitives_traits::{Account, Bytecode};
-use reth_storage_errors::provider::ProviderResult;
+use reth_storage_errors::provider::{ProviderError, ProviderResult};
 
 /// Provides the state necessary for EVM execution.
 #[auto_impl::auto_impl(&, Arc, Box)]
@@ -57,8 +57,17 @@ impl<P: StateProvider> EvmStateProvider for EvmStateProviderAdapter<P> {
         self.0.n42_prefetch_account(address)
     }
 
+    /// N42: a hash that is not known here is an error, never `None`. The
+    /// `BLOCKHASH` opcode asks only for the 256 blocks below the executing
+    /// one, all of which exist, and the database above turns `None` into the
+    /// zero hash: the block would execute on a wrong value and file a wrong
+    /// root. An error is internal, so no block is judged by it. The zero hash
+    /// is what a placeholder header below a snapshot's window holds.
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
-        self.0.block_hash(number)
+        match self.0.block_hash(number)? {
+            Some(hash) if !hash.is_zero() => Ok(Some(hash)),
+            _ => Err(ProviderError::HeaderNotFound(number.into())),
+        }
     }
 
     fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {

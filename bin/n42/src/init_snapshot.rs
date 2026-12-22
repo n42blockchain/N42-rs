@@ -1143,6 +1143,31 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     Ok(())
 }
 
+/// The exported QMDB snapshot in `dir`, checked in itself and against `next`,
+/// the header of the block after the pivot, which carries the state the
+/// snapshot holds. An exporter that executed the pivot wrongly has a snapshot
+/// that is consistent in itself and a root the chain does not know: every node
+/// started from such a bundle would be wrong from its first block.
+fn exported_snapshot(
+    dir: &std::path::Path,
+    chain: &n42_header::N42ChainSpec,
+    next: &n42_header::N42Header,
+) -> eyre::Result<n42_twig_core::qmdb_compat::QmdbPortableVerification> {
+    let portable = fs::read(dir.join(bundle::QMDB))?;
+    let verified = verify_portable_stream(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0)
+        .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    if B256::from(verified.root) != next.state_root {
+        bail!(
+            "the exported snapshot at block {} has root {}, the next header {} carries {}: this node's state is not the chain's; export from another node",
+            verified.block_number,
+            B256::from(verified.root),
+            next.number,
+            next.state_root
+        );
+    }
+    Ok(verified)
+}
+
 fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     let chain = <SnapshotChainSpecParser as reth_cli::chainspec::ChainSpecParser>::parse(&args.chain)?;
     refuse_profile1_overrides(&chain.genesis)?;
@@ -1182,14 +1207,13 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
         bail!("--headers' block {} is not the bundle's header", head.0);
     }
     let next = above[0].clone();
+    // Before anything of the anchor is written: a refused bundle stays without one.
+    let verified = exported_snapshot(dir, &chain, &next)?;
     let mut rlp = Vec::new();
     alloy_rlp::Encodable::encode(&next, &mut rlp);
     fs::write(dir.join(bundle::NEXT_HEADER), rlp)?;
     fs::write(dir.join(bundle::COMMIT_QC), bundle::encode_commit_qc_payload(&qc, &descending)?)?;
 
-    let portable = fs::read(dir.join(bundle::QMDB))?;
-    let verified = verify_portable_stream(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0)
-        .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
     let (mut accounts, mut slots) = (0u64, 0u64);
     for line in BufReader::new(fs::File::open(dir.join(bundle::STATE))?).lines().skip(1) {
         let row: DumpLine = serde_json::from_str(&line?)?;

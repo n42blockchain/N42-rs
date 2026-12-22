@@ -1036,3 +1036,22 @@ fn a_bundle_pivot_is_restored_as_safe_and_finalized() {
     let finalized = state.get_finalized_header().map(|h| (h.number, h.hash()));
     assert_eq!((safe, finalized), (Some(pivot), Some(pivot)), "safe = finalized = the pivot at start");
 }
+
+/// `anchor` refuses a bundle whose snapshot is not the state the next header
+/// carries: the exporter's own state is wrong.
+#[test]
+fn an_exported_snapshot_must_have_the_root_in_the_next_header() {
+    let scratch = Scratch::new();
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let header = write_snapshot_files(&scratch, Address::repeat_byte(0xA1), Address::repeat_byte(0xB2), &code);
+    fs::rename(scratch.path("snapshot.bin"), scratch.path(bundle::QMDB)).unwrap();
+    let chain = init_args(&scratch, Some("qmdb")).env.chain;
+    // The snapshot's root is in `header.state_root` here (the helper's own).
+    let next = |state_root| n42_header::N42Header::from(Header { number: 3, state_root, ..Default::default() });
+    let verified = exported_snapshot(&scratch.0, &chain, &next(header.state_root)).expect("the chain's root");
+    assert_eq!(B256::from(verified.root), header.state_root);
+    let Err(err) = exported_snapshot(&scratch.0, &chain, &next(B256::repeat_byte(0x7e))) else {
+        panic!("a snapshot with another root than the next header was accepted")
+    };
+    assert!(err.to_string().contains("next header"), "{err}");
+}

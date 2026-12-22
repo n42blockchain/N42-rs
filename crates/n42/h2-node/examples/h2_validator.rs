@@ -861,7 +861,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Durability audit F3: a first start that is not locked on its
         // anchor would vote with lock genesis; stop before anything signs.
-        if let Some(reason) = start.anchor_refusal(journal_present, require_anchor) {
+        if let Some(reason) = start
+            .anchor_refusal(journal_present, require_anchor)
+            .or_else(|| n42_h2_node::settlement_start::join_lock_refusal(&engine, journal_present, start.anchor_present))
+        {
             eprintln!("cp1 anchor   : REFUSING TO START: {reason}");
             return Err(format!("cp1 anchor: {reason}").into());
         }

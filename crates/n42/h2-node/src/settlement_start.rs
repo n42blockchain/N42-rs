@@ -169,6 +169,29 @@ pub fn anchor_start_refusal(
     }
 }
 
+/// A restart whose lock would come back at genesis after a join: the
+/// journal is present, no anchor file is in the datadir, the journalled
+/// entry is a join certificate (it carries no QC, so it cannot restore a
+/// lock) and the restored lock is the genesis QC. A member started from a
+/// bundle that joined by a JC before its first commit is exactly this once
+/// its `cp1-anchor-qc.bin` is gone: it would vote as if it had never seen
+/// the anchor. Refused, as a lock below the anchor is
+/// (`AnchorSeed::LockBelowAnchor` on the anchor-lock fix); the operator
+/// puts the bundle's `commit-qc.bin` back as `cp1-anchor-qc.bin`, or starts
+/// a new consensus directory with a floor above every view the key signed.
+/// Called after [`decide_start`], so a lock the start raised counts.
+pub fn join_lock_refusal(engine: &ConsensusEngine, journal_present: bool, anchor_present: bool) -> Option<String> {
+    let joined = matches!(engine.journalled_entry(), Some(n42_h2_primitives::consensus::EntryCertificate::Jc(_)));
+    (journal_present && !anchor_present && joined && engine.locked_qc().view == 0).then(|| {
+        format!(
+            "the journal entered view {} by a join certificate and the restored lock is genesis, with no anchor file \
+             to restore it from: put the bundle's commit-qc.bin back as {} or start a new consensus directory with a vote floor",
+            engine.current_view(),
+            crate::cp1_anchor::ANCHOR_QC_FILE
+        )
+    })
+}
+
 /// The prefix of [`AnchorSeed::LockedNotEntered`]'s reason when the seed's
 /// view entry could not be journalled.
 pub(crate) const ENTRY_WRITE_FAILED: &str = "the entry write failed";

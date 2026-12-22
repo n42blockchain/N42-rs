@@ -236,6 +236,17 @@ pub enum ConsensusEvent {
     /// it, or could not say (docs/P1_INCLUDABILITY_DRAFT.md 3.1): no Round-1
     /// vote for it.
     BlockNotIncludable(B256),
+    /// This node's own execution layer answered for a block this node
+    /// proposed: VALID or INVALID, never the absence of an answer. Under
+    /// `leader_commit_needs_own_verdict` VALID releases the leader's commit
+    /// vote and INVALID ends every vote on the block and proposal on it;
+    /// nothing else changes on either.
+    OwnBlockVerdict {
+        /// The proposed block.
+        block_hash: B256,
+        /// Whether the execution layer called it VALID.
+        valid: bool,
+    },
 }
 
 /// A vote message whose single-validator BLS signature was verified by the
@@ -572,6 +583,8 @@ pub struct ConsensusEngine {
     /// AM35: the leader's own commit vote, held until its block is durable:
     /// (view, block hash).
     pub(super) held_leader_commit: Option<(ViewNumber, B256)>,
+    /// The own execution layer's verdicts on this node's own blocks.
+    pub(super) own_verdicts: super::own_verdict::OwnVerdicts,
     /// AM35: the highest lock seen whose block was durable here (or the
     /// lock this node restarted with): what the vote log and the checkpoint
     /// write while the current lock names a block not durable here.
@@ -837,6 +850,7 @@ impl ConsensusEngine {
             durable_blocks: HashSet::new(),
             durable_fifo: VecDeque::new(),
             held_leader_commit: None,
+            own_verdicts: Default::default(),
             durable_lock: QuorumCertificate::genesis(),
             output_overflow: std::sync::Mutex::new(VecDeque::new()),
             unverified_committed_qc: None,
@@ -983,6 +997,7 @@ impl ConsensusEngine {
             durable_blocks: HashSet::new(),
             durable_fifo: VecDeque::new(),
             held_leader_commit: None,
+            own_verdicts: Default::default(),
             durable_lock: locked_qc.clone(),
             output_overflow: std::sync::Mutex::new(VecDeque::new()),
             unverified_committed_qc: None,
@@ -2142,6 +2157,7 @@ impl ConsensusEngine {
             ConsensusEvent::BlockRejected(_) => "block_rejected",
             ConsensusEvent::BlockDurable(_) => "block_durable",
             ConsensusEvent::BlockNotIncludable(_) => "block_not_includable",
+            ConsensusEvent::OwnBlockVerdict { .. } => "own_block_verdict",
         };
         let _span = tracing::info_span!(
             target: "n42.cl.consensus.event",
@@ -2166,6 +2182,7 @@ impl ConsensusEngine {
                 self.not_includable_blocks.insert(block_hash);
                 self.on_block_imported(block_hash, true)
             }
+            ConsensusEvent::OwnBlockVerdict { block_hash, valid } => self.on_own_block_verdict(block_hash, valid),
         }
     }
 
@@ -8878,6 +8895,10 @@ mod scale_tests;
 #[cfg(test)]
 #[path = "state_machine_profile1_tests.rs"]
 mod profile1_tests;
+
+#[cfg(test)]
+#[path = "state_machine_own_verdict_tests.rs"]
+mod own_verdict_tests;
 
 #[cfg(test)]
 #[path = "state_machine_am38_tests.rs"]

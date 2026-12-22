@@ -294,6 +294,11 @@ pub struct H2Service<E> {
     /// Our own blocks whose import ended without a Valid answer: a commit
     /// the driver held for one is sent then (`ExecutionDriver::own_import_ended`).
     own_import_ends: Option<tokio::sync::mpsc::UnboundedReceiver<n42_h2_execution::OwnImportEnd>>,
+    /// Profile 1: the own blocks proposed whose execution layer has not
+    /// answered yet. They are in `imported` from the proposal on, which is
+    /// not evidence of an execution; `true` once the engine asked for the
+    /// block's execution meanwhile (another leader proposed it again).
+    own_unanswered: std::collections::HashMap<B256, bool>,
     /// Verdicts of follower imports the driver ran on a task (bench only,
     /// `N42_VOTE_BEFORE_IMPORT=1`).
     foreign_imports: Option<tokio::sync::mpsc::UnboundedReceiver<n42_h2_execution::ImportReport>>,
@@ -2292,6 +2297,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             engine,
             own_imports: driver.take_own_imports(),
             own_import_ends: driver.take_own_import_ends(),
+            own_unanswered: Default::default(),
             foreign_imports: driver.take_foreign_imports(),
             commit_reports: driver.take_commit_reports(),
             driver,
@@ -3665,7 +3671,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
             } => {
                 if let Some(end) = ended {
-                    self.on_own_import_end(end.block_hash, &mut events).await?;
+                    self.on_own_import_end(end, &mut events).await?;
                 }
             }
             () = &mut timeout => {
@@ -4951,6 +4957,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some(header) = self.block_headers.get(&hash) {
             self.note_imported(header.number);
         }
+        self.tell_own_verdict(hash, true);
+        // Asked for while the import ran: answered now, as an imported block
+        // is (Round 1 needs the includability verdict too).
+        if self.own_unanswered.remove(&hash) == Some(true) {
+            self.ready_bodies.push(hash);
+        }
         if let Some(action) = self.driver.own_block_imported(hash).await {
             self.apply_driver_action(action, events)?;
         }
@@ -4959,11 +4971,45 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Our own block's import ended without a Valid answer: a commit the
     /// driver held for it is sent now (`ExecutionDriver::own_import_ended`).
-    async fn on_own_import_end(&mut self, hash: B256, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
+    ///
+    /// On profile 1 the block also stops counting as imported, which it did
+    /// from the proposal on: the execution layer does not have it, so what
+    /// asks for it next (its commit, a child, another leader's proposal)
+    /// executes it like any block. An INVALID goes to the engine, which casts
+    /// no later vote on the block and proposes nothing on it.
+    async fn on_own_import_end(
+        &mut self,
+        end: n42_h2_execution::OwnImportEnd,
+        events: &mut Vec<ServiceEvent>,
+    ) -> Result<(), ServiceError> {
+        let hash = end.block_hash;
+        if end.refused {
+            self.tell_own_verdict(hash, false);
+        }
+        if let Some(asked) = self.own_unanswered.remove(&hash) {
+            if self.imported.remove(&hash) {
+                self.imported_order.retain(|known| *known != hash);
+            }
+            if end.refused {
+                // Nothing is built on it, a build ahead included.
+                self.driver.discard_prepared();
+                self.prepare_on.take_if(|parent| *parent == hash);
+            } else if asked {
+                self.ready_bodies.push(hash);
+            }
+        }
         if let Some(action) = self.driver.own_import_ended(hash).await {
             self.apply_driver_action(action, events)?;
         }
         Ok(())
+    }
+
+    /// Tells the engine the own execution layer's verdict on an own block; it
+    /// ignores it off profile 1.
+    fn tell_own_verdict(&mut self, block_hash: B256, valid: bool) {
+        if let Err(err) = self.engine.process_event(ConsensusEvent::OwnBlockVerdict { block_hash, valid }) {
+            report_engine_error(&err, "own block verdict", &mut self.fatal);
+        }
     }
 
     /// The own imports' reports already in their channels, without waiting.
@@ -4972,7 +5018,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.on_own_import(hash, events).await?;
         }
         while let Some(end) = self.own_import_ends.as_mut().and_then(|rx| rx.try_recv().ok()) {
-            self.on_own_import_end(end.block_hash, events).await?;
+            self.on_own_import_end(end, events).await?;
         }
         Ok(())
     }
@@ -5072,6 +5118,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             // unimported ancestor is.
             let block_hash = *block_hash;
             self.import_unimported_ancestor(block_hash);
+            return Ok(());
+        }
+        // An own block still without its execution layer's answer is not
+        // imported, whatever `imported` says: the answer replies to this ask.
+        if let EngineOutput::ExecuteBlock(block_hash) = &output
+            && let Some(asked) = self.own_unanswered.get_mut(block_hash)
+        {
+            *asked = true;
             return Ok(());
         }
         // A block the eager import already brought in: the engine asked because
@@ -5321,6 +5375,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// ms each); that parent takes the forkchoice path directly.
     async fn prepare_next_build(&mut self, parent: B256, on_seal: bool) {
         if self.safety_halt.is_some() {
+            return;
+        }
+        if self.engine.own_block_refused(&parent) {
             return;
         }
         // Cloned, not borrowed: installing the chain sealer below needs
@@ -5756,6 +5813,15 @@ impl<E: ExecutionLayer> H2Service<E> {
         // why it gets measured rather than reasoned about.
         let decided = std::time::Instant::now();
         let head = self.proposal_parent();
+        // The lock names an own block this node's execution layer called
+        // INVALID. A proposal has to extend the lock, so there is no other
+        // parent to take: this leader proposes nothing.
+        if self.engine.own_block_refused(&head) {
+            error!(target: "n42.h2.node", view, parent = ?head,
+                "the highest QC certifies an own block this node's execution layer calls INVALID; proposing nothing in this view");
+            self.leader_cannot_build(view, "own execution layer refused the parent")?;
+            return Ok(());
+        }
         let from_el = !self.block_headers.contains_key(&head);
         let head_header = match self.block_headers.get(&head) {
             Some(header) => Some(header.clone()),
@@ -6164,6 +6230,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // the ordinary way on a parent the engine then knows.
                 if self.build_on_seal {
                     self.prepare_next_build(built.hash, true).await;
+                }
+                if self.engine.vote_rules().leader_commit_needs_own_verdict() {
+                    self.own_unanswered.insert(built.hash, false);
                 }
                 self.driver.spawn_import_own_block(&built);
             }

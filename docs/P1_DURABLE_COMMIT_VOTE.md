@@ -51,7 +51,12 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
 - **Engine** (`n42-h2-consensus`). `VoteRules::commit_vote_needs_durable_block()` (profile 1). A
   follower's commit vote, already held until the own import (A13), is also held until
   `ConsensusEvent::BlockDurable(B)`; the leader's own commit vote, cast when it forms the PrepareQC, is
-  held the same way (`held_leader_commit`). When it holds a vote for this reason the engine emits
+  held the same way (`held_leader_commit`). The leader's vote also waits for its own execution layer's
+  VALID on the block (`ConsensusEvent::OwnBlockVerdict`, `protocol/own_verdict.rs`): the proposal and the
+  Round-1 vote go out before that answer, the commit vote does not. The two may come in either order. An
+  INVALID drops the vote, and this node casts no later vote on the block and proposes nothing on it until
+  it restarts; if the lock is on that block it stays there and the leader times its view out without a
+  proposal. An error, a timeout or SYNCING is no verdict. A commit by the others is applied as usual. When it holds a vote for this reason the engine emits
   `EngineOutput::DurabilityWanted(B)`.
 - **The lock on disk** (n42-26's pitfall (a)). The lock reaches disk in two places: the vote log record
   written before every signature (`record_vote` / `record_commit_vote(view, lock)`) and the checkpoint

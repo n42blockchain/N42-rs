@@ -725,3 +725,114 @@ fn hdr_rules_an_anchor_lock_survives_a_restart_before_the_first_commit() {
         assert_eq!(*lock, V, "floor {floor:?}: the restart is locked on the anchor ({outcome:?}); all: {after_restart:?}");
     }
 }
+
+/// `h2_validator`'s start at this commit on the store in `dir`, step for
+/// step (load, floor, engine, entry restore, `journal_present`, seed).
+fn pin_start(
+    dir: &std::path::Path,
+    keys: &[BlsSecretKey],
+    set: &ValidatorSet,
+    floor: Option<u64>,
+    payload: &[u8],
+    head: (u64, B256),
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>, AnchorSeed, crate::persistence::ConsensusStore) {
+    let store = crate::persistence::ConsensusStore::open(dir).expect("store");
+    let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
+    let loaded = store.load().expect("load");
+    let mut journal_present = loaded.is_some();
+    let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
+    let (tx, rx) = mpsc::channel(1024);
+    let mut e = match loaded {
+        None => ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log),
+        Some(r) => ConsensusEngine::with_recovered_state_and_vote_log(
+            0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx,
+            r.view, r.locked_qc, r.last_committed_qc, r.consecutive_timeouts, r.last_voted_view,
+            r.last_commit_voted_view, vote_log,
+        ),
+    };
+    match (floor_start, floor) {
+        (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
+        (crate::FloorStart::Abstain, _) => e.abstain_without_floor(),
+        (crate::FloorStart::None, None) => {}
+    }
+    e.enable_h2_v4_signing(ID);
+    e.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("entries"));
+    journal_present = journal_present || e.journalled_entry().is_some() || e.highest_signed_view() > 0;
+    let outcome = seed_from_anchor(&mut e, Some(payload), journal_present, Some(head));
+    (e, rx, outcome, store)
+}
+
+/// The pin's break and its recovery on a throwaway set (keys from fixed
+/// seeds, a synthetic anchor at V). Healthy: a member seeded from the bundle
+/// signs one Timeout and is killed; the vote record carries the lock, the
+/// restart is locked on the anchor. Break: a member seeded from the bundle
+/// is killed before it signs anything; the restart comes back at lock 0.
+/// Recovery: a NEW consensus directory holding only the anchor file (what
+/// `n42-init-snapshot init --consensus-datadir` writes), started with an
+/// operator floor above every view the old journal signed: seeded, locked
+/// on the anchor, and a restart keeps the lock. With `N42_ANCHOR_LOCK_DIR`
+/// the directories are kept there for lockview.py.
+#[test]
+fn hdr_rules_pin_break_and_recovery_of_the_anchor_lock() {
+    let _ = tracing_subscriber::fmt().with_env_filter("info,n42=debug").with_test_writer().try_init();
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor(&probe, &keys, &set);
+    drop(probe);
+    let tmp = tempfile::tempdir().expect("a dir");
+    let root = std::env::var("N42_ANCHOR_LOCK_DIR").map_or_else(|_| tmp.path().to_path_buf(), std::path::PathBuf::from);
+    let dir = |name: &str| {
+        let d = root.join(name).join("consensus");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        std::fs::write(d.join(ANCHOR_QC_FILE), &payload).expect("anchor");
+        d
+    };
+    let (healthy, broken, fresh) = (dir("m-healthy"), dir("m-broken"), dir("m-new"));
+
+    // Healthy: seeded, one Timeout signed (the record takes the lock), killed.
+    let (mut e, _rx, outcome, _store) = pin_start(&healthy, &keys, &set, Some(V + 8), &payload, head);
+    assert_eq!(outcome, AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+    e.on_timeout().expect("a Timeout");
+    drop(e);
+    eprintln!("--- healthy restart (floor none)");
+    let (e, _rx, outcome, _store) = pin_start(&healthy, &keys, &set, None, &payload, head);
+    eprintln!("healthy: restart {outcome:?}, lock {}, view {}, highest signed {}", e.locked_qc().view, e.current_view(), e.highest_signed_view());
+    assert_eq!((outcome, e.locked_qc().view), (AnchorSeed::JournalPresent, V));
+    drop(e);
+
+    // Break: seeded, killed before signing anything.
+    let (e, _rx, outcome, _store) = pin_start(&broken, &keys, &set, Some(V + 8), &payload, head);
+    assert_eq!(outcome, AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+    drop(e);
+    eprintln!("--- broken restart (floor none)");
+    let (e, _rx, outcome, _store) = pin_start(&broken, &keys, &set, None, &payload, head);
+    let signed = e.highest_signed_view();
+    eprintln!("break: restart {outcome:?}, lock {}, view {}, highest signed {signed}", e.locked_qc().view, e.current_view());
+    assert_eq!((outcome, e.locked_qc().view), (AnchorSeed::JournalPresent, 0), "the pin's break");
+    drop(e);
+
+    // Recovery: a new directory with only the anchor; a floor above what the
+    // old journal signed (here nothing: any floor >= 1 would do).
+    let floor = V + 8;
+    eprintln!("--- recovery: fresh import, floor {floor}");
+    let (e, _rx, outcome, _store) = pin_start(&fresh, &keys, &set, Some(floor), &payload, head);
+    eprintln!("recovery: fresh start {outcome:?}, lock {}, view {}", e.locked_qc().view, e.current_view());
+    assert_eq!(outcome, AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+    assert_eq!(e.locked_qc().view, V);
+    drop(e);
+    // Before the first signature a restart is the break again: the same
+    // window. It must run until it signs (a vote or its first Timeout).
+    let (e, _rx, _outcome, _store) = pin_start(&fresh, &keys, &set, None, &payload, head);
+    assert_eq!(e.locked_qc().view, 0, "the window reopens on a restart before the first signature");
+    drop(e);
+    // Redo: a new directory again, then a signature before any stop.
+    let fresh = dir("m-new");
+    let (mut e2, _rx, outcome, _store) = pin_start(&fresh, &keys, &set, Some(floor), &payload, head);
+    assert_eq!(outcome, AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+    e2.on_timeout().expect("a Timeout");
+    drop(e2);
+    let (e, _rx, outcome, _store) = pin_start(&fresh, &keys, &set, None, &payload, head);
+    eprintln!("recovery: restart after the first signature {outcome:?}, lock {}, view {}", e.locked_qc().view, e.current_view());
+    assert_eq!((outcome, e.locked_qc().view), (AnchorSeed::JournalPresent, V));
+}

@@ -438,6 +438,8 @@ pub struct H2Service<E> {
     /// pulled ([`Self::learn_held_commit`]): a build ahead on a parent below
     /// it is stale ([`stale_build_parent`]).
     committed_height: Option<u64>,
+    /// Whether consensus has committed a block here since the start.
+    live_commit: bool,
     /// The block of the commit restored at start (the engine's persisted
     /// `last_committed_qc`) and its number as the execution layer gave it:
     /// what is known committed before the first live commit. Read for range
@@ -2477,6 +2479,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             body_requested_order: std::collections::VecDeque::new(),
             imported_height: None,
             unproven_from: None,
+            live_commit: false,
             unproven_checked: false,
             announce_due: restored_view,
             announce_after_restart: restored_view,
@@ -5591,10 +5594,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // peer deciding whether this node is worth syncing from reads
                 // it, and gov5 waits for a peer at or above its own height.
                 metrics::gauge!(crate::ops::METRIC_COMMITTED_VIEW).set(view as f64);
+                self.live_commit = true;
                 if let Some(number) = self.block_numbers.get(&block_hash).copied() {
                     metrics::gauge!(crate::ops::METRIC_COMMITTED_NUMBER).set(number as f64);
-                    self.transport.set_advertised_height(number);
-                    self.committed_height = Some(self.committed_height.map_or(number, |height| height.max(number)));
+                    // A pull may have shown a higher one: never lowered.
+                    let height = self.committed_height.map_or(number, |height| height.max(number));
+                    self.transport.set_advertised_height(height);
+                    self.committed_height = Some(height);
                     self.note_range_mode_commit();
                     // A commit at or past the unproven run puts the head on
                     // the chain consensus decided.
@@ -7150,7 +7156,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         // How far to go: the (f+1)-th highest height peers advertise, never
         // one peer's alone (sync standard §3.4.1, §6.4) -- a peer claiming a
         // height no f others back neither starts a pull nor sizes one.
-        let Some(height) = self.quorum_height().map(|quorum| quorum.min(height)) else {
+        // Before the first live commit this node's own certificate counts too,
+        // up to what a peer claims to hold: of two members started from one
+        // bundle at the same time, neither reads the height the other learns
+        // after they connected (a status goes out once per connection). Later
+        // the blocks come by gossip and by hash, and a certificate that runs
+        // ahead of a body on its way here must not start a pull for it.
+        let certified = if self.live_commit { None } else { self.sync_safety.committed_head().map(|(number, _)| number) };
+        let Some(height) = self.quorum_height().map(|quorum| quorum.max(certified.unwrap_or(0)).min(height)) else {
             return;
         };
         // The execution layer is asked only when a peer may be past what was
@@ -7773,7 +7786,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 continue;
             }
-            if !self.imported.contains(&ready.hash) {
+            let canonical = if self.imported.contains(&ready.hash) {
+                // Executed before, which does not say that the layer's chain
+                // is on it.
+                self.make_pulled_canonical(ready.number, ready.hash).await
+            } else {
                 if let Err(err) = self.import_pulled_timed(block.execution_data()).await {
                     warn!(target: "n42.h2.node", number = ready.number, %err, "could not import an anchored pulled block; catch-up stopped");
                     if n42_h2_execution::is_block_rejection(&err.0) {
@@ -7786,13 +7803,35 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.note_imported(ready.number);
                 self.remember_block(ready.hash, &block.header);
                 self.remember_body(ready.hash, rlp);
-            }
+                true
+            };
             self.sync_head = Some((ready.number, ready.hash));
             if let Some(c) = self.catch_up.as_mut() {
                 c.executed = ready.number;
             }
-            self.learn_held_commit(ready.number);
+            if canonical {
+                self.learn_held_commit(ready.number);
+            }
         }
+    }
+
+    /// Whether the execution layer's chain has the committed block
+    /// `block_hash` at `number`, after moving the head to it if it was on
+    /// another block and is not past that height.
+    async fn make_pulled_canonical(&mut self, number: u64, block_hash: B256) -> bool {
+        let el = self.driver.execution_layer_arc();
+        if Self::el_canonical(&el, number, block_hash).await {
+            return true;
+        }
+        let current = self.block_numbers.get(&self.driver.head()).copied();
+        if current.is_some_and(|current| current > number) {
+            return false;
+        }
+        if let Err(err) = self.driver.head_to_pulled(block_hash).await {
+            warn!(target: "n42.h2.node", number, ?block_hash, %err, "forkchoice to a pulled block executed before failed; its height is not advertised");
+            return false;
+        }
+        Self::el_canonical(&el, number, block_hash).await
     }
 
     /// A live commit, for the sync importer: recorded against the anchors
@@ -8095,6 +8134,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.finish_catch_up(events, false);
                     return;
                 }
+                // Sent without a `proven`: a verified commit QC covers it.
+                let certified = sent.proven.is_none();
                 if let Some(proven) = sent.proven {
                     let from = match proven {
                         Some(certified) => self.unproven_from.filter(|from| *from > certified).unwrap_or(certified + 1),
@@ -8111,7 +8152,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     c.times.executed += 1;
                 }
                 self.pull_progress_at = Some(std::time::Instant::now());
-                head = Some((number, hash));
+                head = Some((number, hash, certified));
             }
             if let Some((number, hash, err)) = batch.failed {
                 warn!(target: "n42.h2.node", number, %hash, %err, "could not import a pulled block; catch-up stopped");
@@ -8131,7 +8172,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The head moves forward only: a live import or commit that got
         // past the batch meanwhile keeps its head.
         let current = self.block_numbers.get(&self.driver.head()).copied();
-        if let Some((head_number, head)) = head.filter(|(number, _)| current.is_none_or(|current| *number > current)) {
+        if let Some((head_number, head, certified)) = head.filter(|(number, ..)| current.is_none_or(|current| *number > current)) {
             let at = std::time::Instant::now();
             let headed = self.driver.head_to_pulled(head).await;
             // A head a certificate proves is committed: a build ahead may name
@@ -8139,11 +8180,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             // on it waits for the next commit.
             if headed.is_ok() && pulled_head_proven(self.unproven_from, head_number) {
                 self.driver.note_committed(head);
-                // Under the enforced anchor rule every pulled block executed
-                // lies at or below a verified commit QC.
-                if self.sync_anchor_mode == SyncAnchorMode::Enforce {
-                    self.learn_held_commit(head_number);
-                }
+            }
+            // Whatever is unproven above the commit restored at start: this
+            // block lies at or below a verified commit QC.
+            if headed.is_ok() && certified {
+                self.learn_held_commit(head_number);
             }
             if let Some(c) = self.catch_up.as_mut() {
                 c.times.forkchoice += at.elapsed();

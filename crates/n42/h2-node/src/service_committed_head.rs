@@ -231,6 +231,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         (block.header.hash_slow() == hash).then_some(block.header)
     }
 
+    /// Whether the execution layer's chain has `hash` at `number`: what it
+    /// serves by number, not only by hash.
+    pub(super) async fn el_canonical(el: &std::sync::Arc<E>, number: u64, hash: B256) -> bool {
+        matches!(el.block_by_number(number).await, Ok(Some(block)) if block.header.hash_slow() == hash)
+    }
+
     /// Notes the hash-checked links from `from` down to height `down_to` or
     /// the block `stop_at` (at most [`START_WALK`] steps), stopping at the
     /// first block the execution layer does not hold.
@@ -299,7 +305,7 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// The committed chain is held up to `number`, known without a live
     /// commit: advertised and served from now on (sync standard 4.1). Only for
-    /// a block a verified commit QC covers and the execution layer holds.
+    /// a block a verified commit QC covers and the layer's chain holds.
     pub(super) fn learn_held_commit(&mut self, number: u64) {
         if number == 0
             || self.safety_halt.is_some()
@@ -456,7 +462,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     let mut events = Vec::new();
                     self.sync_note_commit(Some(height), qc, &mut events);
                 }
-                let held = Self::el_header(self.driver.execution_layer_arc(), hash).await.is_some();
+                let held = Self::el_canonical(&self.driver.execution_layer_arc(), height, hash).await;
                 if let Some(number) = if held { Some(height) } else { self.head_below(hash, height, el_head) } {
                     self.learn_held_commit(number);
                 }

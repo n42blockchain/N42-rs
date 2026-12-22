@@ -659,6 +659,8 @@ pub struct H2Service<E> {
     /// Bodies that arrived for awaited blocks, to execute on the next drain.
     /// Kept separate because the transport handler cannot await.
     ready_bodies: Vec<B256>,
+    /// The standing proposal's last re-driven import, for its pause.
+    standing_redrive: Option<StandingRedrive>,
     /// Every body that arrived since the last drain, for reporting.
     received_bodies: Vec<B256>,
     /// When each held block was first held, for the lines `say_held` writes.
@@ -1495,6 +1497,42 @@ fn elided_compact_body_with(
 /// (`libp2p_request_response: Dropping inbound stream`). The fleet still made
 /// blocks throughout, which is what made it worth finding rather than obvious.
 const BODY_REQUEST_INTERVAL: Duration = Duration::from_millis(750);
+
+/// The longest pause between two re-drives of one standing proposal's import
+/// (see [`StandingRedrive`]); the first pause is [`BODY_REQUEST_INTERVAL`].
+const MAX_REDRIVE_PAUSE: Duration = Duration::from_secs(6);
+
+/// The import of the standing proposal's block that
+/// `H2Service::redrive_standing_proposal` last started, and when it may start
+/// it again. Without the pause a block the execution layer keeps answering
+/// SYNCING for (its parent is not there) was sent again on every pass, and
+/// each answer woke the loop for the next one: thousands a second.
+#[derive(Debug)]
+struct StandingRedrive {
+    block: B256,
+    parent: Option<B256>,
+    at: std::time::Instant,
+    pause: Duration,
+}
+
+impl StandingRedrive {
+    /// Whether `block`'s import may be started now, recording the start. The
+    /// first one for a block always may; each later one waits out a pause
+    /// that doubles up to [`MAX_REDRIVE_PAUSE`].
+    fn due(slot: &mut Option<Self>, block: B256, parent: Option<B256>, now: std::time::Instant) -> bool {
+        let pause = match slot {
+            Some(last) if last.block == block => {
+                if now.duration_since(last.at) < last.pause {
+                    return false;
+                }
+                (last.pause * 2).min(MAX_REDRIVE_PAUSE)
+            }
+            _ => BODY_REQUEST_INTERVAL,
+        };
+        *slot = Some(Self { block, parent, at: now, pause });
+        true
+    }
+}
 /// Hashes remembered for that interval. One per block in flight is enough; the
 /// bound is here so a long run cannot grow the map.
 const MAX_BODY_REQUEST_TIMES: usize = 1024;
@@ -2401,6 +2439,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             imported: HashSet::new(),
             imported_order: std::collections::VecDeque::new(),
             ready_bodies: Vec::new(),
+            standing_redrive: None,
             received_bodies: Vec::new(),
             body_outbox: Vec::new(),
             pending_status: Vec::new(),
@@ -4942,6 +4981,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// ahead wants (flushed by the next `flush_prepare`).
     async fn on_own_import(&mut self, hash: B256, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
         self.prepare_on = Some(hash);
+        self.end_redrive_pause(hash);
         // And it is a block the execution layer holds, which is the two
         // things a follower import would have moved: the height the next
         // block is judged against, and a commit for it that was held or
@@ -9083,7 +9123,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         Ok(imported)
     }
 
+    /// The execution layer has `block_hash` now: a standing proposal on it
+    /// need not wait out its pause.
+    fn end_redrive_pause(&mut self, block_hash: B256) {
+        self.standing_redrive.take_if(|last| last.parent == Some(block_hash));
+    }
+
     fn remember_imported(&mut self, block_hash: B256) {
+        self.end_redrive_pause(block_hash);
         if self.imported.insert(block_hash) {
             self.imported_order.push_back(block_hash);
             while self.imported_order.len() > MAX_IMPORTED {
@@ -9135,6 +9182,12 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         if self.body_store.contains_key(&block_hash) || self.driver.has_body(&block_hash) || self.driver.has_payload(&block_hash) {
+            // Paused per block, and so is the line below: an import that ends
+            // without a verdict wakes this loop, which comes straight back.
+            let parent = self.block_headers.get(&block_hash).map(|header| header.parent_hash);
+            if !StandingRedrive::due(&mut self.standing_redrive, block_hash, parent, std::time::Instant::now()) {
+                return;
+            }
             info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
                   "standing proposal: its block is here and not imported; importing it (AM42 item 3)");
             self.ready_bodies.push(block_hash);

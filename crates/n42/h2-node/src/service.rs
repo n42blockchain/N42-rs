@@ -775,6 +775,9 @@ pub struct H2Service<E> {
     /// Commits decided before this node held their block's header: checked
     /// against the committed chain once the header arrives (bounded).
     unchecked_commits: std::collections::HashMap<B256, QuorumCertificate>,
+    /// Where [`Self::unchecked_commits`] and the highest checked commit are
+    /// kept across a restart ([`crate::unchecked_commits`]; audit F6).
+    unchecked_commits_file: Option<std::path::PathBuf>,
     /// The committed-head marker (`<datadir>/committed-head.bin`), written
     /// at every commit before the checkpoint (Profile 1).
     committed_head_file: Option<std::path::PathBuf>,
@@ -2439,6 +2442,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             durability_pending: Vec::new(),
             durability_warned: false,
             unchecked_commits: std::collections::HashMap::new(),
+            unchecked_commits_file: None,
             committed_head_file: None,
             committed_head_started: false,
             committed_head_link_miss: None,
@@ -2836,8 +2840,68 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.unchecked_commits.clear();
             }
             self.unchecked_commits.insert(block_hash, commit_qc.clone());
+            // Durable before the checkpoint takes this commit (audit F6): a
+            // restart before the header arrives still checks it. A failed
+            // write refuses the commit as a conflict would: nothing of it is
+            // written or sent.
+            if let Err(err) = self.persist_unchecked_commits() {
+                error!(target: "n42.h2.node", %err, view = commit_qc.view, ?block_hash,
+                    "could not persist a commit awaiting its conflict check; the commit is not being finalised");
+                return true;
+            }
         }
         false
+    }
+
+    /// Writes the unchecked commits and the highest checked commit to
+    /// [`Self::unchecked_commits_file`] (removes it when none is pending).
+    fn persist_unchecked_commits(&self) -> std::io::Result<()> {
+        let Some(path) = self.unchecked_commits_file.as_ref() else { return Ok(()) };
+        let record = crate::unchecked_commits::UncheckedCommits {
+            checked: self.sync_safety.committed_head_qc(),
+            unchecked: self.unchecked_commits.values().cloned().collect(),
+        };
+        crate::unchecked_commits::store(path, &record)
+    }
+
+    /// Keeps the commits awaiting their conflict check at `path` (audit F6)
+    /// and takes back what a previous run left there: the highest commit it
+    /// checked becomes a committed record again, and every unchecked commit
+    /// is checked when its header arrives. Each QC is verified in full
+    /// first; one that does not verify, or a file that does not parse, is
+    /// logged and skipped (it only ever adds detection).
+    #[must_use]
+    pub fn with_unchecked_commits_file(mut self, path: std::path::PathBuf) -> Self {
+        match crate::unchecked_commits::load(&path) {
+            Ok(Some(record)) => {
+                if let Some((number, qc)) = record.checked {
+                    match self.engine.verify_commit_qc_strict(&qc) {
+                        Ok(()) => {
+                            if let Err(halt) = self.sync_safety.note_committed(Some(number), &qc) {
+                                warn!(target: "n42.h2.node", ?halt, "the restored checked commit contradicts a record; not kept");
+                            }
+                        }
+                        Err(err) => warn!(target: "n42.h2.node", %err, view = qc.view,
+                            "a checked commit in the unchecked-commit file does not verify; skipped"),
+                    }
+                }
+                for qc in record.unchecked {
+                    match self.engine.verify_commit_qc_strict(&qc) {
+                        Ok(()) => {
+                            info!(target: "n42.h2.node", view = qc.view, block = ?qc.block_hash,
+                                "a commit decided before its header, restored: checked when the header arrives");
+                            self.unchecked_commits.insert(qc.block_hash, qc);
+                        }
+                        Err(err) => warn!(target: "n42.h2.node", %err, view = qc.view,
+                            "an unchecked commit in its file does not verify; skipped"),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!(target: "n42.h2.node", %err, "the unchecked-commit file cannot be read; ignored"),
+        }
+        self.unchecked_commits_file = Some(path);
+        self
     }
 
     /// Why this node no longer votes, if it does not.
@@ -9896,6 +9960,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                 });
                 if let Some((halt, height)) = found {
                     self.enter_safety_halt(&halt, "live-commit", Some(height));
+                } else if let Err(err) = self.persist_unchecked_commits() {
+                    // The file still names it: checked once more after a
+                    // restart, which is harmless.
+                    warn!(target: "n42.h2.node", %err, "could not update the unchecked-commit file");
                 }
             }
             // gov5's header vote under its two-phase gate (audit 2026-10

@@ -992,6 +992,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The committed-head marker (Profile 1's committed-head vote
             // rule): read at start, written at every commit.
             service = service.with_committed_head_file(n42_h2_consensus::committed_head_marker::marker_path(std::path::Path::new(dir)));
+            // Commits awaiting their conflict check, kept across a restart
+            // (durability audit F6).
+            service = service.with_unchecked_commits_file(n42_h2_node::unchecked_commits::path_in(std::path::Path::new(dir)));
             if service.safety_halt().is_some() {
                 println!("SAFETY HALT  : {} present; this node will not vote, propose or import (move it away to resume)", path.display());
             }

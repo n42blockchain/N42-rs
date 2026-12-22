@@ -119,6 +119,12 @@ impl SyncSafety {
         self.by_height.iter().rev().find(|(_, c)| c.origin == Origin::Committed).map(|(n, c)| (*n, c.hash))
     }
 
+    /// The highest block this node committed with its height known, and
+    /// the QC that committed it.
+    pub(crate) fn committed_head_qc(&self) -> Option<(u64, QuorumCertificate)> {
+        self.by_height.iter().rev().find(|(_, c)| c.origin == Origin::Committed).map(|(n, c)| (*n, c.qc.clone()))
+    }
+
     /// The block this node committed at `number`, when recorded.
     #[cfg(test)]
     pub(crate) fn committed_at(&self, number: u64) -> Option<B256> {

@@ -1745,7 +1745,7 @@ fn uniform_counts(total: usize) -> Option<Vec<usize>> {
         return None;
     }
     let mut counts = vec![len; total / len];
-    if total % len != 0 {
+    if !total.is_multiple_of(len) {
         counts.push(total % len);
     }
     Some(counts)

@@ -824,7 +824,7 @@ async fn a_commit_vote_waiting_for_its_journal_write_goes_without_another_event(
     rig.el.miss_block_reads(12);
     quorum(&mut rig, block).await;
     assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "not durable yet");
-    assert_eq!(rig.svc.durability_pending, vec![block]);
+    assert_eq!(rig.svc.durability_pending, vec![(block, Some(1))]);
     let started = std::time::Instant::now();
     while rig.svc.engine.last_commit_voted_view() == 0 {
         within(rig.svc.step()).await.expect("a step");
@@ -865,4 +865,86 @@ async fn the_journal_retry_timer_backs_off_and_starts_over_for_a_new_block() {
     assert!(rig.svc.durability_wake(now).is_some(), "block 5 is not committed");
     rig.svc.committed_height = Some(5);
     assert_eq!(rig.svc.durability_wake(now), None);
+}
+
+/// Nothing waits any more once the height is committed, also when the block
+/// has left this node's memory since, nor once this node has stopped voting:
+/// the list is empty and the timer off. A height that comes later counts.
+#[tokio::test]
+async fn blocks_no_vote_waits_for_leave_the_retry_list() {
+    let mut rig = node(1, 0, None).await;
+    let now = std::time::Instant::now();
+    let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
+    rig.svc.block_numbers.insert(a, 4);
+    rig.svc.durability_wait(a, "test");
+    rig.svc.block_numbers.remove(&a);
+    rig.svc.durability_wait(b, "test");
+    rig.svc.committed_height = Some(4);
+    assert!(rig.svc.durability_wake(now).is_some());
+    assert_eq!(rig.svc.durability_pending, vec![(b, None)], "a height not known yet waits");
+    rig.svc.block_numbers.insert(b, 4);
+    assert_eq!(rig.svc.durability_wake(now), None);
+    assert!(rig.svc.durability_pending.is_empty());
+
+    rig.svc.durability_wait(a, "test");
+    assert!(rig.svc.durability_wake(now).is_some());
+    rig.svc.halt_commit_invalid();
+    assert!(rig.svc.voting_halted().is_some());
+    assert_eq!(rig.svc.durability_wake(now), None, "no vote follows a halt");
+    assert!(rig.svc.durability_pending.is_empty());
+}
+
+/// AM35's other half: the block itself is here, its parent is not durable.
+/// The commit vote waits while the parent's header is missing, waits while
+/// only its body is, and goes once both are journalled.
+#[tokio::test]
+async fn a_commit_vote_waits_for_a_parent_that_is_not_durable() {
+    let dir = std::env::temp_dir().join(format!("n42-durable-parent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut rig, block) = proposed(VoteRules::PROFILE1, MockBehaviour::default(), 0).await;
+    rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    own_import_ends(&mut rig).await;
+    let (parent, header, body) = super::net_tests::block_with_extra(1, ID.genesis_hash, 77, Vec::new());
+    let mut own = rig.svc.block_headers.get(&block).cloned().expect("own header");
+    own.number = 2;
+    own.parent_hash = parent;
+    rig.svc.block_headers.insert(block, own);
+    quorum(&mut rig, block).await;
+    for missing in ["header", "body"] {
+        if missing == "body" {
+            rig.svc.remember_block(parent, &header);
+        }
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.engine.last_commit_voted_view(), 0, "the parent's {missing} is missing");
+        assert!(!rig.svc.block_journal().expect("journal").contains(&block), "{missing}");
+    }
+    rig.svc.remember_body(parent, body);
+    drained(&mut rig).await;
+    assert_eq!(rig.svc.engine.last_commit_voted_view(), 1);
+    let journal = rig.svc.block_journal().expect("journal");
+    assert!(journal.contains(&parent) && journal.contains(&block));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A refused own block whose header is not held takes its height from the
+/// committed-head links, at the INVALID or when the link comes later, and can
+/// then be forgotten like any other.
+#[tokio::test]
+async fn a_refused_block_takes_its_height_from_the_header_links() {
+    for link_first in [true, false] {
+        let (mut rig, _, at) = refused_below(300, false).await;
+        rig.svc.refused_own.clear();
+        let own = B256::repeat_byte(0x33);
+        if link_first {
+            rig.svc.engine.note_header_link(own, 7, at(6)).expect("link");
+        }
+        rig.svc.note_own_refusal(own, "bad", false);
+        assert_eq!(rig.svc.refused_own[0].number, link_first.then_some(7));
+        rig.svc.engine.note_header_link(own, 7, at(6)).expect("link");
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.refused_own[0].number, Some(7));
+        rig.svc.engine.note_verified_commit(at(300), commit_qc_of(&rig, 300, at(300))).expect("commit");
+        drained(&mut rig).await;
+        assert!(rig.svc.refused_own.is_empty(), "link first {link_first}");
+    }
 }

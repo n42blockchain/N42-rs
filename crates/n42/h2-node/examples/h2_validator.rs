@@ -1201,20 +1201,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .join(n42_h2_node::frame_log::FRAME_LOG_DIR);
             let cfg = n42_h2_node::frame_log::FrameLogConfig::from_env()?;
             let (log, recovery) = n42_h2_node::frame_log::FrameLog::open(&dir, cfg)?;
-            let feed = std::env::var(n42_h2_node::frame_feed::FEED_ENV)
-                .map_err(|_| "N42_PERF_L=1 needs N42_L_FEED=<addr> (this validator's frame feed)")?;
-            let feed: std::net::SocketAddr = feed.parse().map_err(|err| format!("N42_L_FEED={feed}: {err}"))?;
+            let var = |name: &str| std::env::var(name).ok();
+            let (feed, peers) = n42_h2_node::frame_feed::feed_and_peers(
+                var(n42_h2_node::frame_feed::FEED_ENV).as_deref(),
+                var(n42_h2_node::frame_feed::FETCH_ENV).as_deref(),
+                var(n42_h2_node::frame_feed::FEED_BASE_ENV).as_deref(),
+                index,
+                validator_count,
+            )?;
             let allow_remote = std::env::var(n42_h2_node::frame_feed::ALLOW_REMOTE_ENV).as_deref() == Ok("1");
             if let Some(refusal) = n42_h2_node::frame_feed::bind_refusal(&feed, allow_remote) {
                 return Err(refusal.into());
             }
-            let peers: Vec<String> = std::env::var(n42_h2_node::frame_feed::FETCH_ENV)
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && *p != feed.to_string())
-                .map(str::to_owned)
-                .collect();
             let gateways = n42_tx_types::FrameGateways::from_env()?
                 .map(|gw| std::sync::Arc::new((gw, identity.chain_id)));
             let listener = std::net::TcpListener::bind(feed)?;

@@ -1578,6 +1578,7 @@ mod tests {
             "N42_PERF_L",
             "N42_L_FEED",
             "N42_L_FETCH",
+            "N42_L_FEED_BASE",
         ];
         let v1 = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/gov5/V1/genesis_8s.json");
         let allowed: Vec<(&str, &str)> = ALLOWED_ENV.to_vec();

@@ -65,6 +65,10 @@ pub const FEED_ENV: &str = "N42_L_FEED";
 /// The env naming the peers' feed addresses a missing frame is fetched
 /// from, comma separated, tried in order.
 pub const FETCH_ENV: &str = "N42_L_FETCH";
+/// One port base for the whole fleet: validator `i`'s feed is
+/// `127.0.0.1:<base + i>`, and, unless [`FETCH_ENV`] says otherwise, it
+/// fetches from every other validator's (so a leg needs no per-node value).
+pub const FEED_BASE_ENV: &str = "N42_L_FEED_BASE";
 /// Lets the feed bind a non-loopback address.
 pub const ALLOW_REMOTE_ENV: &str = "N42_L_FEED_ALLOW_REMOTE";
 
@@ -209,6 +213,42 @@ fn read_frame_body(reader: &mut impl Read, header: u32) -> std::io::Result<Vec<u
         reader.read_exact(&mut out[start..])?;
     }
     Ok(out)
+}
+
+/// This validator's feed address and its fetch peers, from
+/// [`FEED_ENV`] / [`FEED_BASE_ENV`] and [`FETCH_ENV`]: an explicit feed
+/// wins over the base; an explicit fetch list wins over the base's
+/// default (every other validator's feed). This node's own feed is never a
+/// fetch peer.
+pub fn feed_and_peers(
+    feed: Option<&str>,
+    fetch: Option<&str>,
+    base: Option<&str>,
+    index: u32,
+    validators: usize,
+) -> Result<(SocketAddr, Vec<String>), String> {
+    let base: Option<u16> = base
+        .map(|b| b.trim().parse::<u16>().map_err(|err| format!("{FEED_BASE_ENV}={b:?}: {err}")))
+        .transpose()?;
+    let port_of = |i: usize| -> Result<u16, String> {
+        base.and_then(|b| u16::try_from(i).ok().and_then(|i| b.checked_add(i)))
+            .ok_or_else(|| format!("{FEED_BASE_ENV}: port out of range for validator {i}"))
+    };
+    let own: SocketAddr = match (feed, base) {
+        (Some(feed), _) => feed.parse().map_err(|err| format!("{FEED_ENV}={feed}: {err}"))?,
+        (None, Some(_)) => SocketAddr::from(([127, 0, 0, 1], port_of(index as usize)?)),
+        (None, None) => return Err(format!("N42_PERF_L=1 needs {FEED_ENV}=<addr> or {FEED_BASE_ENV}=<port>")),
+    };
+    let peers: Vec<String> = match (fetch, base) {
+        (Some(list), _) => list.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect(),
+        (None, Some(_)) => (0..validators)
+            .filter(|i| *i != index as usize)
+            .map(|i| port_of(i).map(|port| format!("127.0.0.1:{port}")))
+            .collect::<Result<_, _>>()?,
+        (None, None) => Vec::new(),
+    };
+    let own_text = own.to_string();
+    Ok((own, peers.into_iter().filter(|p| *p != own_text).collect()))
 }
 
 /// Whether `addr` may be bound for the feed: loopback, unless
@@ -491,6 +531,22 @@ mod tests {
         assert_eq!(b.read(&id).as_deref(), Some(frame.as_slice()));
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn the_feed_and_its_peers_come_from_one_base_or_explicit_values() {
+        let (own, peers) = feed_and_peers(None, None, Some("19000"), 2, 4).expect("base");
+        assert_eq!(own.to_string(), "127.0.0.1:19002");
+        assert_eq!(peers, vec!["127.0.0.1:19000", "127.0.0.1:19001", "127.0.0.1:19003"]);
+        let (own, peers) =
+            feed_and_peers(Some("127.0.0.1:7000"), Some("127.0.0.1:7000,127.0.0.1:7001"), None, 0, 4).expect("explicit");
+        assert_eq!(own.to_string(), "127.0.0.1:7000");
+        assert_eq!(peers, vec!["127.0.0.1:7001"], "never itself");
+        let (_, peers) = feed_and_peers(None, Some("127.0.0.1:9"), Some("19000"), 0, 7).expect("fetch wins");
+        assert_eq!(peers, vec!["127.0.0.1:9"]);
+        assert!(feed_and_peers(None, None, None, 0, 7).is_err(), "no feed");
+        assert!(feed_and_peers(None, None, Some("65535"), 1, 7).is_err(), "port overflow");
+        assert!(feed_and_peers(None, None, Some("x"), 0, 7).is_err());
     }
 
     #[test]

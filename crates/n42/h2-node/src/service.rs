@@ -5094,6 +5094,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let EngineOutput::BlockCommitted { view, block_hash, commit_qc, .. } = &output
             && !self.imported.contains(block_hash)
             && !self.driver.is_importing(block_hash)
+            // An own block refused here is not on its way: its commit's
+            // forkchoice goes out below, and an INVALID answer to it halts
+            // voting (`halt_on_commit_refusal`).
+            && !self.engine.own_block_refused(block_hash)
         {
             // Still an anchor for the pull: a block committed before the
             // pull reached it is exactly the tail the pull holds unexecuted
@@ -5182,6 +5186,15 @@ impl<E: ExecutionLayer> H2Service<E> {
         // A commit forkchoice refused as Invalid halts voting before the
         // outputs below (or the next proposal) can carry another vote.
         self.halt_on_commit_refusal();
+        // The others committed an own block this layer refused, and it did
+        // not refuse the commit: the block is executed again, as any
+        // committed block it lacks.
+        if let EngineOutput::BlockCommitted { block_hash, .. } = &output
+            && self.engine.own_block_refused(block_hash)
+            && self.engine.voting_halted().is_none()
+        {
+            self.import_unimported_ancestor(*block_hash);
+        }
 
         match output {
             // v4 has no direct-to-validator transport: a vote to the leader goes
@@ -5815,7 +5828,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         let head = self.proposal_parent();
         // The lock names an own block this node's execution layer called
         // INVALID. A proposal has to extend the lock, so there is no other
-        // parent to take: this leader proposes nothing.
+        // parent to take: this leader proposes nothing. That holds even if
+        // the others committed the block and it was then executed VALID here:
+        // the first INVALID is final until a restart, and it ends for the
+        // proposals when another leader's child moves the lock. The price is
+        // this leader's views until then.
         if self.engine.own_block_refused(&head) {
             error!(target: "n42.h2.node", view, parent = ?head,
                 "the highest QC certifies an own block this node's execution layer calls INVALID; proposing nothing in this view");

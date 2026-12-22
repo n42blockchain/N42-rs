@@ -506,7 +506,9 @@ impl ConsensusEngine {
                 "leader already cast a commit vote in this view; suppressing R2 self-vote");
             return Ok(false);
         }
-        if !self.own_verdict_permits_commit(view, block_hash) {
+        // A vote held for the durable write or the verdict must not outlive a
+        // voting halt.
+        if self.voting_halted().is_some() || !self.own_verdict_permits_commit(view, block_hash) {
             return Ok(false);
         }
         // The committed-head rule (Profile 1), before the record and the

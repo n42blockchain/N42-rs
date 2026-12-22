@@ -779,8 +779,11 @@ pub struct H2Service<E> {
     /// ([`crate::block_journal`]); `None` for a node without a datadir.
     block_journal: Option<crate::block_journal::BlockJournal>,
     /// AM35: blocks the engine wants durable that could not be journalled
-    /// yet (a body or an ancestor not here); tried again on every drain.
+    /// yet (a body or an ancestor not here); tried again on every drain, and
+    /// on a timer when nothing else wakes the loop ([`Self::durability_wake`]).
     durability_pending: Vec<B256>,
+    /// The timer's next wake and its pause, while it is armed.
+    durability_retry: Option<(std::time::Instant, Duration)>,
     /// Whether the "no journal" warning was written.
     durability_warned: bool,
     /// Commits decided before this node held their block's header: checked
@@ -1099,6 +1102,11 @@ const EXECUTED_AGO_DEADLINE: Duration = Duration::from_millis(500);
 /// least time between two questions before a commit makes the answer urgent.
 const EXECUTED_AGO_TRIES: u8 = 3;
 const EXECUTED_AGO_PAUSE: Duration = Duration::from_millis(500);
+
+/// The first and the longest pause before a block that could not be journalled
+/// yet is tried again without any other event ([`H2Service::durability_wake`]).
+const DURABILITY_RETRY_MIN: Duration = Duration::from_millis(20);
+const DURABILITY_RETRY_MAX: Duration = Duration::from_millis(500);
 
 /// A block this node proposed that its execution layer called INVALID.
 #[derive(Debug)]
@@ -2539,6 +2547,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             safety_halt_logged: None,
             block_journal: None,
             durability_pending: Vec::new(),
+            durability_retry: None,
             durability_warned: false,
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
@@ -3875,6 +3884,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let propose_at = tick.map_or(retry_at, |tick| retry_at.min(tick));
         let on_tick = tick.is_some_and(|tick| tick <= retry_at);
         let retry_import_at = self.retry_wake().map(tokio::time::Instant::from_std);
+        let retry_durable_at = self.durability_wake(std::time::Instant::now()).map(tokio::time::Instant::from_std);
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -3923,6 +3933,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             () = tokio::time::sleep_until(retry_import_at.unwrap_or_else(tokio::time::Instant::now)), if retry_import_at.is_some() => {
                 // An import's pause has passed: the next drain starts it
                 // again.
+            }
+            () = tokio::time::sleep_until(retry_durable_at.unwrap_or_else(tokio::time::Instant::now)), if retry_durable_at.is_some() => {
+                // A commit vote waits for a block that could not be
+                // journalled yet: the next drain tries it again.
             }
             () = tokio::time::sleep(PULL_TICK), if pull_ticks => {
                 // A pipelined pull's deadlines and stall watchdog are looked
@@ -5231,7 +5245,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         for action in self.driver.retry_failed_imports().await {
             self.apply_driver_action(action, events)?;
         }
-        for block_hash in std::mem::take(&mut self.durability_pending) {
+        for block_hash in self.durability_pending.clone() {
             self.make_durable(block_hash).await;
         }
         self.drain_pulled_imports(events, None).await;
@@ -9477,16 +9491,46 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     fn durability_wait(&mut self, block_hash: B256, reason: &str) {
         if !self.durability_pending.contains(&block_hash) {
-            info!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: not durable yet; tried again on every drain");
+            info!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: not durable yet; tried again on every drain and on a timer");
             // Bounded: only the current view's block matters to the engine.
             if self.durability_pending.len() >= 16 {
                 self.durability_pending.remove(0);
             }
             self.durability_pending.push(block_hash);
+            // A new block starts with the short pause.
+            self.durability_retry = None;
         }
     }
 
+    /// When the loop has to wake to try the blocks waiting for their journal
+    /// write again: what they wait for may arrive without an event here (the
+    /// execution layer has the body a moment later), and the commit vote would
+    /// then wait for the view timer. The pause doubles from
+    /// [`DURABILITY_RETRY_MIN`] to [`DURABILITY_RETRY_MAX`]; the drains before
+    /// this call have just tried them. A block at or below the committed
+    /// height arms nothing: no vote waits for it any more.
+    fn durability_wake(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let waits = self.durability_pending.iter().any(|hash| {
+            self.block_numbers.get(hash).is_none_or(|number| self.committed_height.is_none_or(|committed| *number > committed))
+        });
+        if !waits {
+            self.durability_retry = None;
+            return None;
+        }
+        let (at, pause) = match self.durability_retry {
+            None => (now + DURABILITY_RETRY_MIN, DURABILITY_RETRY_MIN),
+            Some((at, pause)) if at <= now => {
+                let pause = (pause * 2).min(DURABILITY_RETRY_MAX);
+                (now + pause, pause)
+            }
+            Some(armed) => armed,
+        };
+        self.durability_retry = Some((at, pause));
+        Some(at)
+    }
+
     fn report_durable(&mut self, block_hash: B256) {
+        self.durability_pending.retain(|pending| *pending != block_hash);
         if let Err(err) = self.engine.process_event(ConsensusEvent::BlockDurable(block_hash)) {
             report_engine_error(&err, "durable block", &mut self.fatal);
         }

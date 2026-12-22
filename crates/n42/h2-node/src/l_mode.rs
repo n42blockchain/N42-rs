@@ -192,6 +192,12 @@ impl LMode {
 
     /// Applies the fetches that ended: a block with frames still missing
     /// is fetched again after [`FETCH_RETRY`].
+    /// Whether `block` is cached as refused for its root (tests).
+    #[cfg(test)]
+    pub(crate) fn root_refused(&self, block: &B256) -> bool {
+        self.root_refused.contains(block)
+    }
+
     pub(crate) fn drain_fetches(&mut self) {
         while let Ok((block, outcome)) = self.fetch_rx.try_recv() {
             self.fetch_inflight.remove(&block);
@@ -221,6 +227,13 @@ impl LMode {
     ) -> LGate {
         if !n42_h2_consensus::is_compact_frame_body(compact) {
             return LGate::NotFrames;
+        }
+        // A block whose frames were found not to give its root stays
+        // refused: its inputs (the description of record and frames named
+        // by content) cannot change, so nothing is read or hashed again on
+        // the next sync wakeup.
+        if self.root_refused.contains(&block) {
+            return LGate::Wait("the named frames do not give the header's transactions root");
         }
         let Ok(decoded) = n42_h2_consensus::decode_compact_body_with(compact, profile, profile1) else {
             return LGate::Wait("the frame description does not decode");
@@ -254,6 +267,12 @@ impl LMode {
         if root.as_ref().ok() != Some(&decoded.header.transactions_root) {
             if self.root_refused.len() >= TRACKED_BLOCKS {
                 self.root_refused.clear();
+            }
+            // Cached for the block's lifetime here (see the top of `gate`);
+            // a frame that could not be read back is not a verdict.
+            let transient = matches!(&root, Err(err) if err.contains("cannot be read back"));
+            if transient {
+                return LGate::Wait("a named frame could not be read back from the frame log");
             }
             if self.root_refused.insert(block) {
                 metrics::counter!("n42_l_root_mismatch_total").increment(1);

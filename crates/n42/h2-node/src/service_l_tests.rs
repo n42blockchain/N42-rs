@@ -222,6 +222,12 @@ async fn frames_that_do_not_give_the_header_root_get_no_commit_vote() {
     rig.svc.make_durable(b).await;
     assert!(!rig.svc.block_journal().expect("journal").contains(&b), "every frame durable, but the root is wrong");
     assert!(rig.svc.durability_pending.contains(&b));
+    // The verdict is cached: later wakeups neither read nor hash the
+    // frames again.
+    assert!(rig.svc.l_mode().expect("L").root_refused(&b));
+    rig.svc.make_durable(b).await;
+    assert!(!rig.svc.block_journal().expect("journal").contains(&b));
+    assert!(rig.svc.l_mode().expect("L").root_refused(&b));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

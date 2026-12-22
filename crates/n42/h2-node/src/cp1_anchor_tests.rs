@@ -375,16 +375,21 @@ fn a_257_header_bundle_anchor_at_p_plus_1_seeds_the_view() {
     assert!(wire.contains("257 headers > 256"), "{wire}");
 }
 
-/// The largest bundle anchor, A = P+256: 512 headers, accepted.
+/// Only A = P+1 anchors a bundle (2026-12-22, the three clients' rule): an
+/// anchor on P+2 or on P+256 (512 headers, inside the file bound) is refused
+/// and the engine is left as it started.
 #[test]
-fn a_512_header_bundle_anchor_at_p_plus_256_is_accepted() {
+fn a_bundle_anchor_past_p_plus_1_is_refused() {
     let (keys, set) = keys();
     let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
-    let (payload, head) = anchor_at(&probe, &keys, &set, PIVOT, PIVOT + 256, 1);
-    assert!(payload.len() as u64 <= MAX_ANCHOR_BYTES);
-    let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, &payload, MAX_BUNDLE_ANCHOR_HEADERS).expect("decodes");
-    assert_eq!(checked.headers.len(), 512);
-    assert_eq!(seed_fresh(&keys, &set, &payload, head), AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+    for top in [PIVOT + 2, PIVOT + 256] {
+        let (payload, head) = anchor_at(&probe, &keys, &set, PIVOT, top, 1);
+        assert!(payload.len() as u64 <= MAX_ANCHOR_BYTES);
+        let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, &payload, MAX_BUNDLE_ANCHOR_HEADERS).expect("decodes");
+        assert_eq!(checked.headers.len() as u64, top - anchor_low(PIVOT) + 1);
+        let outcome = seed_fresh(&keys, &set, &payload, head);
+        assert!(refused_with(&outcome, &format!("must name exactly P+1 = {}", PIVOT + 1)), "P+{}: {outcome:?}", top - PIVOT);
+    }
 }
 
 /// 513 headers are over the file's bound, whatever they hold: the QC on
@@ -404,7 +409,7 @@ fn a_513_header_anchor_is_refused() {
 }
 
 /// gov5's shape around the pivot: the lowest header is exactly
-/// max(P-255, 1), and the QC names a block in P+1..=P+256. A chain that
+/// max(P-255, 1), and the QC names exactly P+1. A chain that
 /// stops short or runs deeper, or a QC on the pivot itself, is refused.
 #[test]
 fn a_bundle_anchor_off_gov5_shape_is_refused() {
@@ -414,7 +419,7 @@ fn a_bundle_anchor_off_gov5_shape_is_refused() {
         ("low one too high", anchor_low(PIVOT) + 1, PIVOT + 1, "must run to exactly"),
         ("low one too deep", anchor_low(PIVOT) - 1, PIVOT + 1, "must run to exactly"),
         ("only P+1 and P", PIVOT, PIVOT + 1, "must run to exactly"),
-        ("QC on the pivot", anchor_low(PIVOT), PIVOT, "must name a block in"),
+        ("QC on the pivot", anchor_low(PIVOT), PIVOT, "must name exactly P+1"),
     ];
     for (name, low, top, needle) in cases {
         let headers = chain(low, top, 1);

@@ -6,8 +6,7 @@
 //!
 //! `n42-init-snapshot init --bundle <dir> --consensus-datadir <dir>` checks
 //! the bundle's `commit-qc.bin` (the SYNC §5.2 `commit_qc/1` payload: the
-//! anchor `CommitQC` on a block in P+1..=P+256 and the headers from its block
-//! down) and copies it into the validator's datadir as [`ANCHOR_QC_FILE`].
+//! anchor `CommitQC` on block P+1 and the headers from its block down) and copies it into the validator's datadir as [`ANCHOR_QC_FILE`].
 //! At start, a validator with no consensus journal re-verifies that QC and,
 //! when it verifies, takes it as its lock and enters `qc.view + 1` through the
 //! engine's journalled QC jump, so the V14-1 entry record is durable before
@@ -25,7 +24,8 @@
 //!   head as the execution layer reports it at start. A valid anchor of
 //!   another bundle, pivot or chain under the same keys is refused;
 //! - an anchor with headers has gov5's bundle shape around the pivot P (the
-//!   execution layer's head): its QC names A in P+1..=P+256, the headers run
+//!   execution layer's head): its QC names exactly A = P+1 (an anchor on
+//!   P+2 or later is refused, as gov5 and n42-26 do since 2026-12-22), the headers run
 //!   from A down to exactly max(P-255, 1), 257 to 512 of them, a contiguous
 //!   parent-hash chain (gov5 `internal/snapshotjoin/anchor.go`). The wire
 //!   `commit_qc/1` reply's 256-header bound does not apply to the file;
@@ -54,8 +54,9 @@ pub const ANCHOR_QC_FILE: &str = "cp1-anchor-qc.bin";
 /// `internal/snapshotjoin/anchor.go`, `AncestorHeaders`).
 pub const ANCESTOR_HEADERS: u64 = 256;
 
-/// How far above the pivot P a bundle anchor's QC may name its block:
-/// P+1..=P+256 (gov5 `internal/snapshotjoin/anchor.go`, `MaxAnchorAhead`).
+/// gov5's `MaxAnchorAhead` (`internal/snapshotjoin/anchor.go`): it sizes the
+/// file bound ([`MAX_BUNDLE_ANCHOR_HEADERS`]) only. The anchor itself must
+/// name exactly P+1 ([`check_bundle_shape`]).
 pub const MAX_ANCHOR_AHEAD: u64 = 256;
 
 /// The most headers a bundle anchor carries: from A <= P+[`MAX_ANCHOR_AHEAD`]
@@ -77,15 +78,15 @@ pub fn anchor_low(pivot: u64) -> u64 {
 
 /// gov5's bundle anchor shape (`checkAnchorShape`) over headers that
 /// already decoded as a descending parent-hash chain from the QC's block:
-/// the top (the QC's block A) is in P+1..=P+[`MAX_ANCHOR_AHEAD`] and the
-/// lowest is exactly [`anchor_low`]`(P)`.
+/// the top (the QC's block A) is exactly P+1 and the lowest is exactly
+/// [`anchor_low`]`(P)`.
 fn check_bundle_shape(headers: &[(B256, N42Header)], pivot: u64) -> Result<(), String> {
     let (Some((_, top)), Some((_, low))) = (headers.first(), headers.last()) else {
         return Err("no headers".to_owned());
     };
-    let (first, last) = (pivot.saturating_add(1), pivot.saturating_add(MAX_ANCHOR_AHEAD));
-    if top.number < first || top.number > last {
-        return Err(format!("the QC names block {}, it must name a block in {first}..={last}", top.number));
+    let next = pivot.saturating_add(1);
+    if top.number != next {
+        return Err(format!("the QC names block {}, it must name exactly P+1 = {next}", top.number));
     }
     let want = anchor_low(pivot);
     if low.number != want {

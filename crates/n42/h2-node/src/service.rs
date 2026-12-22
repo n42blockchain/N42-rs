@@ -2979,6 +2979,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// two came first. An INVALID alone does not halt, nor does `Syncing`. It
     /// keeps importing and following, so an operator can see where it
     /// diverged.
+    ///
+    /// Nothing is signed after the halt -- no vote, commit vote, Timeout,
+    /// NewView, progress vote or proposal -- with one exception, kept on
+    /// purpose: the V14-1 view report. It states the certificates this node
+    /// holds and says nothing about execution, and a member that lost its
+    /// journal needs 2f + 1 of them from others, which at n = 4 is everyone.
     fn halt_on_commit_refusal(&mut self) {
         if !self.halt_on_commit_invalid || self.engine.voting_halted().is_some() {
             return;
@@ -9350,8 +9356,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// When the loop has to wake to start an import again if nothing else
     /// wakes it: the driver's next retry, or the end of the standing
     /// proposal's pause. A time already past wakes it at once. That does not
-    /// spin: the drain that follows takes every due retry off the driver's
-    /// list and starts a new pause, and a re-drive that is not possible now
+    /// spin: every step begins with a drain, which takes each due retry off
+    /// the driver's list (a halted driver arms none) and, on the conditions
+    /// this asks for too, starts a new pause of the re-drive, before anything
+    /// else in the drain can return early. A re-drive that is not possible now
     /// (a pull runs, the block is importing, held or not here) arms nothing.
     fn retry_wake(&self) -> Option<std::time::Instant> {
         let redrive = self

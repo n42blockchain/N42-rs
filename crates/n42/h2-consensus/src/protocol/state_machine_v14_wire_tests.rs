@@ -199,6 +199,18 @@ fn kind_and_v_m(body: &[u8]) -> (u8, u64) {
     (report.cert_kind, report.v_m)
 }
 
+/// The one signature a halted member still gives: its view report.
+#[test]
+fn a_halted_member_still_reports_its_view() {
+    for reason in ["commit_invalid", "commit_conflict"] {
+        let (mut es, _sks, _vs, _rxs) = engines();
+        let nonce = B256::repeat_byte(0x12);
+        es[1].halt_voting(reason);
+        let body = es[1].view_report(nonce).expect("a report");
+        assert!(es[0].check_view_report(&body, nonce).is_ok(), "{reason}: it counts");
+    }
+}
+
 #[test]
 fn fresh_members_report_the_genesis_qc() {
     let (mut es, _sks, _vs, _rxs) = engines();

@@ -36,6 +36,14 @@
 //!   touched) must be equal. No persisted QMDB byte depends on L2: the view
 //!   is the in-memory reader index.
 //!
+//! `--tx-segment` instead splits the `sf_transactions` part by step: the
+//! kept blocks' bodies are written (no execution) into `<scratch>/tx` along
+//! the legs' path (`N42_SF_TX_PIPELINE`, `N42_SF_TX_DIRECT`, early writeback,
+//! an 8-thread encode pool) in `--batches` batches, each step timed
+//! (`n42_write_transactions_batch`, `reth_nippy_jar::direct_times`), and the
+//! file checked as a byte prefix of the kept node's own transactions file.
+//! Run it with `N42_SF_DROP_CACHE=1` for the legs' `sync_all`.
+//!
 //! Nothing is written outside `--scratch`; the kept datadir is opened
 //! read-only, and since a read-only open still creates `RocksDB` secondary
 //! directories in it, pass a copy (`cp -a --reflink=always`), never the kept
@@ -86,6 +94,7 @@ struct Args {
     max_block: Option<u64>,
     min_tx_blocks: u64,
     batches: Vec<usize>,
+    tx_segment: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -97,6 +106,7 @@ fn parse_args() -> Result<Args> {
         max_block: None,
         min_tx_blocks: 200,
         batches: vec![2, 3, 7, 6, 1, 10, 4],
+        tx_segment: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -108,6 +118,7 @@ fn parse_args() -> Result<Args> {
             "--scratch" => args.scratch = PathBuf::from(value()?),
             "--max-block" => args.max_block = Some(value()?.parse()?),
             "--min-tx-blocks" => args.min_tx_blocks = value()?.parse()?,
+            "--tx-segment" => args.tx_segment = true,
             "--batches" => {
                 args.batches = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?;
                 ensure!(!args.batches.is_empty() && !args.batches.contains(&0), "--batches: sizes of at least 1");
@@ -208,6 +219,9 @@ fn main() -> Result<()> {
         "the genesis datadir is not of the kept chain's genesis"
     );
     ensure!(fresh.database_provider_ro()?.block_hash(1)?.is_none(), "the genesis datadir must be a fresh `n42 init`");
+    if args.tx_segment {
+        return tx_segment(&args, &kept, last);
+    }
     let genesis_state = fresh.latest()?;
     let mut db = evm2::evm::CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(
         reth_provider::StateProvider::into_evm_state_provider(&genesis_state),
@@ -383,5 +397,104 @@ fn main() -> Result<()> {
         println!("persist-equiv FAILED: only {tx_blocks} blocks with transactions, {} asked", args.min_tx_blocks);
         std::process::exit(1);
     }
+    Ok(())
+}
+
+/// `--tx-segment`: the transactions write of the kept blocks, step by step.
+fn tx_segment<F>(args: &Args, kept: &F, last: u64) -> Result<()>
+where
+    F: DatabaseProviderFactory<Provider: BlockReader<Block = alloy_consensus::Block<n42_tx_types::N42TxEnvelope, n42_header::N42Header>>>,
+{
+    const TXS: &str = "static_file_transactions_0_499999";
+    let dir = args.scratch.join("tx");
+    std::fs::create_dir_all(&dir)?;
+    for ext in ["", ".off", ".conf"] {
+        let name = format!("{TXS}{ext}");
+        std::fs::copy(args.genesis_datadir.join("static_files").join(&name), dir.join(&name))?;
+    }
+    let sf = sf_provider(&dir)?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(8).thread_name(|i| format!("tx-enc-{i}")).build()?;
+    let _ = reth_provider::providers::n42_direct_times::take();
+    let mut sums = [0u64; 12];
+    let mut direct = ([0u64; 4], 0u64);
+    let (mut next_tx, mut batch_at, mut counted, mut all_rows) = (0u64, 0usize, 0u64, 0u64);
+    let mut pending: Vec<(u64, Vec<n42_tx_types::N42TxEnvelope>, u64)> = Vec::new();
+    let started = Instant::now();
+    for number in 1..=last {
+        let block = kept.database_provider_ro()?.block_by_number(number)?.ok_or_else(|| eyre!("no block {number}"))?;
+        let txs = block.body.transactions;
+        let first = next_tx;
+        next_tx += txs.len() as u64;
+        pending.push((number, txs, first));
+        let size = args.batches[batch_at % args.batches.len()];
+        if pending.len() < size && number < last {
+            continue;
+        }
+        batch_at += 1;
+        let batch = std::mem::take(&mut pending);
+        let list: Vec<(u64, &[n42_tx_types::N42TxEnvelope], u64)> =
+            batch.iter().map(|(n, txs, first)| (*n, txs.as_slice(), *first)).collect();
+        let t = reth_provider::providers::n42_write_transactions_batch(&sf, &list, Some(&pool))?;
+        let (steps, writes) = reth_provider::providers::n42_direct_times::take();
+        all_rows += t.rows;
+        if t.rows < 50_000 {
+            continue;
+        }
+        counted += 1;
+        for (sum, v) in sums.iter_mut().zip([
+            t.rows,
+            t.bytes,
+            t.open_us,
+            t.first_encode_us,
+            t.layout_us,
+            t.append_us,
+            t.encode_wait_us,
+            t.helper_join_us,
+            t.sync_us,
+            t.total_us,
+            t.direct_blocks,
+            t.fallback_blocks,
+        ]) {
+            *sum += v;
+        }
+        for (sum, v) in direct.0.iter_mut().zip(steps) {
+            *sum += v;
+        }
+        direct.1 += writes;
+    }
+    drop(sf);
+    let rows = sums[0].max(1) as f64;
+    let per = |us: u64| us as f64 / rows * 200_000.0 / 1000.0;
+    let per_ns = |ns: u64| ns as f64 / rows * 200_000.0 / 1e6;
+    let other = sums[9].saturating_sub(sums[2] + sums[3] + sums[5] + sums[6] + sums[7] + sums[8]);
+    println!(
+        "persist-equiv tx-segment blocks=1..={last} batches_counted={counted} rows={} bytes_per_row={:.1} \
+         ms_per_200k: total={:.2} open={:.2} first_encode={:.2} append={:.2} encode_wait={:.2} helper_join={:.2} \
+         sync_all={:.2} other={:.2} | layout(overlapped)={:.2} | append split: flush={:.2} lead_read={:.2} \
+         direct_write={:.2} tail={:.2} direct_writes={} direct_blocks={} fallback_blocks={} | direct_write_rate={:.2} GB/s secs={:.0}",
+        sums[0],
+        sums[1] as f64 / rows,
+        per(sums[9]),
+        per(sums[2]),
+        per(sums[3]),
+        per(sums[5]),
+        per(sums[6]),
+        per(sums[7]),
+        per(sums[8]),
+        per(other),
+        per(sums[4]),
+        per_ns(direct.0[0]),
+        per_ns(direct.0[1]),
+        per_ns(direct.0[2]),
+        per_ns(direct.0[3]),
+        direct.1,
+        sums[10],
+        sums[11],
+        sums[1] as f64 / (direct.0[2].max(1) as f64),
+        started.elapsed().as_secs_f64()
+    );
+    let name = args.scratch.join("tx").join(TXS);
+    let whole = args.datadir.join("static_files").join(TXS);
+    println!("tx-segment kept-prefix data={} rows_written={all_rows}", is_prefix_of(&name, &whole)?);
     Ok(())
 }

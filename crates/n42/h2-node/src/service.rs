@@ -3022,7 +3022,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                  casts no vote on it, and may propose it and on it only if the INVALID is lifted"
             );
             if lifted {
-                self.engine.own_block_revalidated(&block);
+                // Votes on its descendants resume: a held one goes now.
+                if let Err(err) = self.engine.own_block_revalidated(&block) {
+                    report_engine_error(&err, "lifted own block", &mut self.fatal);
+                }
             }
         }
     }
@@ -5646,7 +5649,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.safety_halt.is_some() {
             return;
         }
-        if self.engine.own_block_refused(&parent) {
+        if self.engine.refused_own_ancestor(parent).is_some() {
             return;
         }
         // Cloned, not borrowed: installing the chain sealer below needs
@@ -6083,14 +6086,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         let decided = std::time::Instant::now();
         let head = self.proposal_parent();
         // The lock names an own block this node's execution layer called
-        // INVALID. A proposal has to extend the lock, so there is no other
-        // parent to take: this leader proposes nothing, until the layer
-        // has executed the block again and accepted it
-        // (`settle_own_valids`) or another leader's child moves the lock. The
-        // price is this leader's views until then.
-        if self.engine.own_block_refused(&head) {
-            error!(target: "n42.h2.node", view, parent = ?head,
-                "the highest QC certifies an own block this node's execution layer calls INVALID; proposing nothing in this view");
+        // INVALID, or a descendant of one no quorum committed. A proposal has
+        // to extend the lock, so there is no other parent to take: this leader
+        // proposes nothing, until the layer has executed the block again and
+        // accepted it (`settle_own_valids`). The price is this leader's views
+        // until then.
+        if let Some(refused) = self.engine.refused_own_ancestor(head) {
+            error!(target: "n42.h2.node", view, parent = ?head, ?refused,
+                "the highest QC certifies an own block this node's execution layer calls INVALID, or a descendant of it; proposing nothing in this view");
             self.leader_cannot_build(view, "own execution layer refused the parent")?;
             return Ok(());
         }

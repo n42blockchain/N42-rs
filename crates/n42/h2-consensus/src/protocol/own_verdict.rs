@@ -16,6 +16,7 @@
 //! None of this touches commits: a block a quorum committed without this
 //! node's vote is committed here too, and the lock follows its QC.
 
+use super::committed_head::{CommittedHead, VOTE_WALK_BOUND};
 use super::state_machine::ConsensusEngine;
 use crate::error::ConsensusResult;
 use alloy_primitives::B256;
@@ -39,7 +40,34 @@ enum OwnVerdict {
 #[derive(Debug, Default)]
 pub(super) struct OwnVerdicts(VecDeque<(B256, OwnVerdict)>);
 
+/// See [`ConsensusEngine::own_chain_bar`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnChainBar {
+    /// This own block, itself or an ancestor, stands INVALID.
+    Refused(B256),
+    /// A parent is not known here (or the walk is too long), and a block that
+    /// stands INVALID may be below it.
+    Unknown,
+}
+
+impl OwnChainBar {
+    pub(super) const fn reason(self) -> &'static str {
+        match self {
+            Self::Refused(_) => "the chain holds an own block this node's execution layer calls INVALID",
+            Self::Unknown => "a parent is not known here and an own block that stands INVALID may be among the ancestors",
+        }
+    }
+}
+
 impl OwnVerdicts {
+    fn standing(&self) -> impl Iterator<Item = &B256> {
+        self.0.iter().filter(|(_, known)| *known == OwnVerdict::Invalid).map(|(hash, _)| hash)
+    }
+
+    fn any_stands(&self) -> bool {
+        self.standing().next().is_some()
+    }
+
     fn get(&self, block_hash: &B256) -> Option<OwnVerdict> {
         self.0.iter().rev().find(|(hash, _)| hash == block_hash).map(|(_, valid)| *valid)
     }
@@ -77,14 +105,74 @@ impl ConsensusEngine {
             && matches!(self.own_verdicts.get(block_hash), Some(OwnVerdict::Invalid | OwnVerdict::Revalidated))
     }
 
+    /// The own block standing INVALID that `block_hash` is or descends from,
+    /// above the last commit; `None` also when the parents known here do not
+    /// say ([`Self::own_chain_bar`]).
+    pub fn refused_own_ancestor(&self, block_hash: B256) -> Option<B256> {
+        match self.own_chain_bar(block_hash) {
+            Some(OwnChainBar::Refused(refused)) => Some(refused),
+            _ => None,
+        }
+    }
+
+    /// Why no signature here may endorse `block_hash` while an own block
+    /// stands INVALID: the block is or descends from such a block, or a parent
+    /// above the last commit is not known here and a standing block's height
+    /// is between that commit and the block (a height not known counts as
+    /// between). `None` while no own block stands INVALID. The caller applies
+    /// it to the block of a vote or a proposal, when it signs, and to the
+    /// parent of a block still to be built.
+    pub(super) fn own_chain_bar(&self, block_hash: B256) -> Option<OwnChainBar> {
+        if !self.vote_rules.leader_commit_needs_own_verdict() || !self.own_verdicts.any_stands() {
+            return None;
+        }
+        let head_height = match self.committed_head.head() {
+            CommittedHead::Known { height, .. } => Some(height),
+            CommittedHead::Genesis => Some(0),
+            CommittedHead::Unavailable => None,
+        };
+        let last_commit = self.round_state.last_committed_qc().block_hash;
+        let mut cursor = block_hash;
+        for _ in 0..=VOTE_WALK_BOUND {
+            // Before the end of the walk: the last commit may be the block.
+            if self.own_block_refused(&cursor) {
+                return Some(OwnChainBar::Refused(cursor));
+            }
+            if cursor == B256::ZERO {
+                break;
+            }
+            if cursor == last_commit || cursor == self.genesis_block {
+                return None;
+            }
+            let link = self.committed_head.link(&cursor);
+            if link.is_some_and(|(height, _)| head_height.is_some_and(|head| height <= head)) {
+                return None;
+            }
+            match link.map(|(_, parent)| parent).or_else(|| self.imported_parents.get(&cursor).copied()) {
+                Some(parent) => cursor = parent,
+                None => break,
+            }
+        }
+        let height_of = |block: &B256| self.committed_head.step(*block, Some(&self.imported_parents)).map(|(height, _)| height);
+        let top = height_of(&block_hash);
+        let between = |standing: &B256| {
+            height_of(standing).is_none_or(|height| {
+                head_height.is_none_or(|head| height > head) && top.is_none_or(|top| height < top)
+            })
+        };
+        self.own_verdicts.standing().any(between).then_some(OwnChainBar::Unknown)
+    }
+
     /// The own execution layer executed a block it had called INVALID again,
-    /// in full, and accepted it: the block may be proposed and built on. Votes
-    /// on it do not come back. The caller has checked that it was a new
-    /// execution, not an answer for a block the layer holds.
-    pub fn own_block_revalidated(&mut self, block_hash: &B256) {
+    /// in full, and accepted it: the block may be proposed and built on, and
+    /// its descendants voted for; a signature held for one goes now. Votes on
+    /// the block itself do not come back. The caller has checked that it was a
+    /// new execution, not an answer for a block the layer holds.
+    pub fn own_block_revalidated(&mut self, block_hash: &B256) -> ConsensusResult<()> {
         if let Some((_, known)) = self.own_verdicts.0.iter_mut().find(|(hash, known)| hash == block_hash && *known == OwnVerdict::Invalid) {
             *known = OwnVerdict::Revalidated;
         }
+        self.recheck_committed_head_hold()
     }
 
     /// The own execution layer's explicit answer for a block this node

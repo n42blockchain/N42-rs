@@ -50,7 +50,10 @@ whichever came first, whatever the forkchoice is answered. An INVALID on a block
 nobody committed does not halt. If the layer executes the whole block again and
 accepts it before the commit, the commit does not halt either: the node goes on,
 may propose the block and build on it, and casts no vote on that block until a
-restart. Every change of the answer from INVALID to VALID is one `error` line
+restart. While the INVALID stands the node neither votes for nor proposes any
+uncommitted descendant of the block either ("not signed: the block descends from
+an own block ..."); other branches are not affected, and a lifted INVALID lets
+those votes go again. Every change of the answer from INVALID to VALID is one `error` line
 ("the execution layer's answer for this node's own block changed ...") with the
 block, its number, both answers and the reason of the first INVALID;
 `lifted=false` in it means the VALID was no new execution, or came after the

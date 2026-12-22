@@ -366,3 +366,58 @@ async fn an_invalid_after_a_lifted_one_halts_at_the_commit() {
     drained(&mut rig).await;
     assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
 }
+
+/// The lock is on an uncommitted child of an own block that stands INVALID:
+/// this leader neither builds ahead on the child nor proposes on it, and does
+/// once the INVALID is lifted.
+#[tokio::test]
+async fn a_leader_builds_nothing_on_a_child_of_a_standing_invalid() {
+    for lifted in [false, true] {
+        let (mut rig, block) = proposed(VoteRules::PROFILE1, invalid(), 0).await;
+        own_import_ends(&mut rig).await;
+        let me = rig.svc.engine.my_index();
+        let view = (2..10).find(|v| rig.svc.engine.leader_of_view(*v) == me).expect("a view it leads");
+        let (child, header, _) = super::block(2, block);
+        rig.svc.remember_block(child, &header);
+        rig.svc.engine.remember_parent(child, block);
+        // The view before its own: the others certify the child, no quorum
+        // commits it or the block.
+        decided(&mut rig, view - 2, ID.genesis_hash).await;
+        drained(&mut rig).await;
+        let wire = super::net_tests::prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], view - 1, child);
+        let qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+        let certificate = n42_h2_primitives::consensus::PrepareQC { view: view - 1, block_hash: child, qc };
+        rig.svc.engine.process_event(ConsensusEvent::Message(Msg::PrepareQC(certificate))).expect("the PrepareQC");
+        assert_eq!(rig.svc.engine.locked_qc().block_hash, child);
+        if lifted {
+            rig.svc.engine.own_block_revalidated(&block).expect("lifted");
+        }
+        // The builder's attributes are asked for only by a build that may be.
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ask = Arc::clone(&asked);
+        rig.svc = rig.svc.with_payload_attributes(move |context| {
+            ask.store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(attributes(&context))
+        });
+        within(rig.svc.prepare_next_build(child, false)).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), lifted, "a build ahead");
+        // Its own view, by the others' Timeouts and the child still uncommitted.
+        let message = rig.svc.engine.signing_profile().timeout_message(view - 1);
+        for sender in (0..4u32).filter(|i| *i != me) {
+            let timeout = n42_h2_primitives::consensus::TimeoutMessage {
+                view: view - 1,
+                high_qc: rig.svc.engine.locked_qc().clone(),
+                sender,
+                signature: rig.keys[sender as usize].sign_h2_v4(&message),
+            };
+            rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Timeout(timeout))).expect("a Timeout");
+        }
+        assert_eq!(rig.svc.engine.current_view(), view);
+        rig.svc.outbox.clear();
+        within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
+        assert_eq!(rig.svc.outbox.iter().any(|m| matches!(m, Msg::Proposal(_))), lifted, "a proposal on the child");
+        assert_eq!(rig.svc.proposed_view, Some(view));
+        let timed_out = rig.svc.engine.current_phase() == n42_h2_consensus::Phase::TimedOut;
+        assert_eq!(timed_out, !lifted, "a leader that proposes nothing gives its view up at once");
+    }
+}

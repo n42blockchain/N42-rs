@@ -275,9 +275,14 @@ impl CommittedHeadRule {
         }
     }
 
+    /// The height and parent of `hash`, from its hash-checked link.
+    pub(super) fn link(&self, hash: &B256) -> Option<(u64, B256)> {
+        self.links.get(hash).copied()
+    }
+
     /// The parent and height of `hash`: its link; with `loose`, else the
     /// parent the import recorded under a linked parent.
-    fn step(&self, hash: B256, imported_parents: Option<&HashMap<B256, B256>>) -> Option<(u64, B256)> {
+    pub(super) fn step(&self, hash: B256, imported_parents: Option<&HashMap<B256, B256>>) -> Option<(u64, B256)> {
         if let Some(link) = self.links.get(&hash) {
             return Some(*link);
         }

@@ -1503,14 +1503,25 @@ impl ConsensusEngine {
         if blocked { Ok(()) } else { self.recheck_committed_head_hold() }
     }
 
-    /// The rule's verdict for endorsing `block_hash` now.
+    /// The rule's verdict for endorsing `block_hash` now. A chain on an own
+    /// block that stands INVALID waits too, for the INVALID to be lifted.
     pub fn committed_head_verdict(&self, block_hash: B256) -> super::committed_head::ChVerdict {
-        self.committed_head.verdict(block_hash, self.genesis_block, &self.imported_parents)
+        let verdict = self.committed_head.verdict(block_hash, self.genesis_block, &self.imported_parents);
+        self.unless_own_chain_barred(verdict, block_hash)
     }
 
     /// The rule's verdict for a block still to be built on `parent`.
     pub fn committed_head_child_verdict(&self, parent: B256) -> super::committed_head::ChVerdict {
-        self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents)
+        let verdict = self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents);
+        self.unless_own_chain_barred(verdict, if parent == B256::ZERO { self.genesis_block } else { parent })
+    }
+
+    fn unless_own_chain_barred(&self, verdict: super::committed_head::ChVerdict, block: B256) -> super::committed_head::ChVerdict {
+        use super::committed_head::ChVerdict;
+        match verdict {
+            ChVerdict::Allow => self.own_chain_bar(block).map_or(ChVerdict::Allow, |bar| ChVerdict::Wait(bar.reason())),
+            other => other,
+        }
     }
 
     /// A block whose hash-checked header link the committed-head rule lacks
@@ -1557,6 +1568,10 @@ impl ConsensusEngine {
                 false
             }
             ChVerdict::Wait(reason) => {
+                if let Some(refused) = self.refused_own_ancestor(block_hash) {
+                    tracing::error!(target: "n42::interop::h2v4", view = self.round_state.current_view(), %block_hash, %refused, what,
+                        "not signed: the block descends from an own block this node's execution layer calls INVALID");
+                }
                 tracing::info!(target: "n42::cl::committed_head", view = self.round_state.current_view(), %block_hash, what, reason,
                     head = ?self.committed_head.head(), "committed-head rule: waiting, not signed yet");
                 self.committed_head.hold = Some(hold);
@@ -1573,7 +1588,8 @@ impl ConsensusEngine {
         let Some(hold) = self.committed_head.hold.as_ref() else {
             return Ok(());
         };
-        if hold.view() != self.round_state.current_view() {
+        // Nothing held outlives its view or a voting halt.
+        if hold.view() != self.round_state.current_view() || self.voting_halted.is_some() {
             self.committed_head.hold = None;
             return Ok(());
         }

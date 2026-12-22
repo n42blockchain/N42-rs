@@ -8880,6 +8880,10 @@ mod scale_tests;
 mod profile1_tests;
 
 #[cfg(test)]
+#[path = "state_machine_hdr_rules_tests.rs"]
+mod hdr_rules_tests;
+
+#[cfg(test)]
 #[path = "state_machine_am38_tests.rs"]
 mod am38_tests;
 

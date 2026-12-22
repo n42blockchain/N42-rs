@@ -678,6 +678,8 @@ async fn an_own_block_its_execution_layer_calls_invalid_is_counted() {
     for (behaviour, refused, valid) in [
         (MockBehaviour { new_payload_status: invalid("bad"), ..Default::default() }, 1, false),
         (MockBehaviour { new_payload_status: PayloadStatusEnum::Syncing, ..Default::default() }, 0, false),
+        // INVALID in form, "not known here yet" in its text: no verdict.
+        (MockBehaviour { new_payload_status: invalid(n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN), ..Default::default() }, 0, false),
         (MockBehaviour { new_payload_error: Some("down".into()), ..Default::default() }, 0, false),
         (MockBehaviour::default(), 0, true),
     ] {

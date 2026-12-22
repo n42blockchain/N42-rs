@@ -932,7 +932,8 @@ where
                 // is filed.
                 NewPayloadError::Other(
                     format!(
-                        "parent {}'s executed requests hash is not known here yet; not a verdict on the block: {err}",
+                        "{} parent {}'s executed requests hash is not known here yet: {err}",
+                        n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN,
                         payload.payload.as_v1().parent_hash
                     )
                     .into(),
@@ -1208,7 +1209,7 @@ mod tests {
         let early_parent = B256::repeat_byte(0x7e);
         let early = with_list(child(early_parent), Vec::new());
         let err = convert(&p1, early.clone()).expect_err("the parent's result is not known yet");
-        assert!(err.to_string().contains("not known here yet"), "{err}");
+        assert!(n42_h2_consensus::is_no_verdict_parent_unknown(&err.to_string()), "{err}");
         crate::executed_fields::remember(
             early_parent,
             crate::executed_fields::ExecutedFields {

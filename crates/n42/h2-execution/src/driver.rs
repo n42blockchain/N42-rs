@@ -79,6 +79,15 @@ impl ImportVerdict {
             Ok(status) => match status.status {
                 PayloadStatusEnum::Valid => Self::Imported,
                 PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted => Self::NoVerdict,
+                // The execution layer could only say INVALID; the text says
+                // the carried ancestor's result is not known there yet (AM25):
+                // no verdict, executed again after a pause.
+                PayloadStatusEnum::Invalid { validation_error }
+                    if n42_h2_consensus::is_no_verdict_parent_unknown(&validation_error) =>
+                {
+                    warn!(target: "n42.h2.el", %validation_error, "the execution layer does not know the parent's result yet; executing again");
+                    Self::NoVerdict
+                }
                 PayloadStatusEnum::Invalid { validation_error } => Self::Invalid(validation_error.to_string()),
             },
             Err(error) if error.0 == HELD_IMPORT_DROPPED => Self::Invalid(error.to_string()),
@@ -93,6 +102,20 @@ impl ImportVerdict {
                 Self::NoVerdict
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod import_verdict_tests {
+    use super::*;
+    use alloy_rpc_types_engine::PayloadStatus;
+
+    #[test]
+    fn an_unknown_parent_result_is_no_verdict() {
+        let invalid = |text: String| Ok(PayloadStatus::from_status(PayloadStatusEnum::Invalid { validation_error: text }));
+        let unknown = format!("{} parent 0x7e's executed requests hash is not known here yet", n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN);
+        assert!(matches!(ImportVerdict::of(invalid(unknown)), ImportVerdict::NoVerdict));
+        assert!(matches!(ImportVerdict::of(invalid("block gas used mismatch".into())), ImportVerdict::Invalid(_)));
     }
 }
 
@@ -3388,6 +3411,14 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 // block yet, so voting now would be voting blind. Treat it the
                 // same as a missing payload — the caller retries.
                 PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted => self.schedule_import_retry(block_hash),
+                // Not a verdict either (see `ImportVerdict::of`): the carried
+                // ancestor's result is not known there yet.
+                PayloadStatusEnum::Invalid { validation_error }
+                    if n42_h2_consensus::is_no_verdict_parent_unknown(&validation_error) =>
+                {
+                    warn!(target: "n42.h2.el", block = ?block_hash, %validation_error, "the execution layer does not know the parent's result yet; executing again");
+                    self.schedule_import_retry(block_hash)
+                }
                 PayloadStatusEnum::Invalid { validation_error } => {
                     self.import_retries.remove(&block_hash);
                     DriverAction::Rejected { block_hash, reason: validation_error.to_string() }

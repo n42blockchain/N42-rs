@@ -2414,6 +2414,15 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         actions
     }
 
+    /// When [`Self::retry_failed_imports`] next has something to do; the loop
+    /// wakes for it. A time already past is cleared by that call.
+    pub fn next_import_retry(&self) -> Option<std::time::Instant> {
+        if self.halted {
+            return None;
+        }
+        self.import_retry_due.iter().map(|(at, _)| *at).min()
+    }
+
     /// Blocks with a retry count held, for diagnostics.
     pub fn import_retries_held(&self) -> usize {
         self.import_retries.len()

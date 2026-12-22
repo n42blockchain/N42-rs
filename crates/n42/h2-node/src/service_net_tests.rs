@@ -2135,11 +2135,74 @@ async fn a_standing_proposal_is_redriven_with_a_pause_and_at_once_when_its_paren
     assert_eq!(sent(&a), before + 2, "imported by the follower's road or a pull: at once");
 }
 
-/// The execution layer fails without a verdict, the parent is no reason, and
-/// no message arrives: the loop wakes itself at the pause's end, well before
-/// the view timer, and does not spin meanwhile.
+/// A quiet loop (no peer, no message; `step` alone): a standing proposal's
+/// import ends without a verdict off the loop, then the layer becomes able to
+/// execute the block with no event this node hears. The Round-1 vote follows
+/// well before the view timer, and the loop does not spin: once with the
+/// driver's own retries, once with the re-drive's pause alone (the driver's
+/// retry an hour away).
 #[tokio::test]
-async fn a_silent_loop_wakes_itself_when_the_redrive_pause_ends() {
+async fn a_quiet_loop_retries_a_standing_proposals_import_by_itself() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
+    for driver_retries in [None, Some(vec![Duration::from_secs(3_600); 64])] {
+        let (keys, set) = keys(4);
+        let probe = node_in(&keys, &set, 0, None).await;
+        let leader = probe.svc.engine.current_leader_index() as usize;
+        drop(probe);
+        let mut a = node_in(&keys, &set, (0..4).find(|i| *i != leader).expect("a follower"), None).await;
+        a.el.set_behaviour(MockBehaviour {
+            new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Syncing,
+            ..Default::default()
+        });
+        *a.svc.engine.pacemaker_mut() = n42_h2_consensus::Pacemaker::new(12_000, 12_000);
+        a.svc.driver.set_spawn_imports(true);
+        if let Some(pauses) = driver_retries {
+            a.svc.driver.set_import_retry_backoff(pauses);
+        }
+        let (one, _, _) = block(1, ID.genesis_hash);
+        let (two, header_two, body_two) = block(2, one);
+        let payload = n42_h2_net::decode_block_rlp_raw(&body_two, HeaderProfile::Ethereum).unwrap().execution_data();
+        a.svc.remember_block(two, &header_two);
+        a.svc.driver.cache_payload(two, payload);
+        a.svc.remember_imported(one);
+        let signature = keys[leader].sign_h2_v4(&h2_v4_proposal_signing_message(ID, 1, two, B256::ZERO));
+        let proposal = Proposal {
+            view: 1,
+            block_hash: two,
+            justify_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+            proposer: leader as u32,
+            signature,
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+        a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+        while a.svc.next_output().is_some() {}
+        assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
+
+        let el = a.el.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            el.set_behaviour(MockBehaviour::default());
+        });
+        let started = std::time::Instant::now();
+        let mut steps = 0;
+        while a.svc.engine.last_voted_view() == 0 {
+            let left = Duration::from_secs(5).checked_sub(started.elapsed()).expect("voted in time");
+            tokio::time::timeout(left, a.svc.step()).await.expect("the loop wakes by itself").expect("a step");
+            steps += 1;
+        }
+        assert_eq!(a.svc.engine.consecutive_timeouts(), 0, "the view timer did not do it");
+        let sent = a.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == two)).count();
+        assert!(sent <= 5 && steps < 50, "{sent} imports in {steps} steps");
+        assert!(a.svc.retry_wake().is_none_or(|at| at > started + Duration::from_secs(60)), "imported: nothing left to wake for now");
+    }
+}
+
+/// A pause that ended before the select was built wakes the loop at once; one
+/// whose re-drive is not possible now arms nothing.
+#[tokio::test]
+async fn a_passed_redrive_pause_is_not_dropped() {
     use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
     let (keys, set) = keys(4);
     let probe = node_in(&keys, &set, 0, None).await;
@@ -2172,24 +2235,14 @@ async fn a_silent_loop_wakes_itself_when_the_redrive_pause_ends() {
     while a.svc.next_output().is_some() {}
     assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
 
-    let sent = |a: &Rig| a.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == two)).count();
-    let started = std::time::Instant::now();
-    let mut steps = 0;
-    while sent(&a) < 2 {
-        let left = Duration::from_secs(3).checked_sub(started.elapsed()).expect("the second import starts in time");
-        tokio::time::timeout(left, a.svc.step()).await.expect("the loop wakes by itself").expect("a step");
-        steps += 1;
-    }
-    assert!(started.elapsed() >= BODY_REQUEST_INTERVAL, "not before the pause ends");
-    assert!(steps < 50, "{steps} steps for two imports");
-    assert_eq!(a.svc.engine.consecutive_timeouts(), 0, "the view timer did not do it");
-
-    // Its import running past the pause, or done: a tick, or nothing.
-    let now = std::time::Instant::now();
-    let later = now + Duration::from_secs(60);
-    assert_eq!(a.svc.redrive_wake(later), Some(later + PULL_TICK));
-    a.svc.imported.insert(two);
-    assert_eq!(a.svc.redrive_wake(now), None);
+    let past = std::time::Instant::now();
+    a.svc.standing_redrive = Some(StandingRedrive { block: two, parent: Some(one), at: past, pause: Duration::ZERO });
+    assert_eq!(a.svc.retry_wake(), Some(past));
+    a.svc.held_bodies.push(two);
+    assert_eq!(a.svc.retry_wake(), None, "held");
+    a.svc.held_bodies.clear();
+    a.svc.standing_redrive.as_mut().expect("set").block = one;
+    assert_eq!(a.svc.retry_wake(), None, "another block's pause");
 }
 
 /// The pause doubles per block up to its bound, and a new block starts over.

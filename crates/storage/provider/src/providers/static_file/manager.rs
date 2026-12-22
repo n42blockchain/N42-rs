@@ -847,6 +847,30 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         Ok(())
     }
 
+    /// N42 (`N42_PERSIST_BULK_CHANGESETS=1`): writes the batch's account changesets straight from
+    /// each block's bundle reverts (`n42_sf::append_block_account_changeset_from_reverts`), with
+    /// the segment's `sync_all`, as `write_account_changesets` does from the plain reverts. `bulk`
+    /// is the append mode of the encoded rows.
+    pub(crate) fn n42_write_blocks_account_changesets_from_reverts(
+        &self,
+        blocks: &[ExecutedBlock<N>],
+        bulk: bool,
+    ) -> ProviderResult<()> {
+        let Some(first) = blocks.first() else { return Ok(()) };
+        self.write_segment(StaticFileSegment::AccountChangeSets, first.recovered_block().number(), |w| {
+            for block in blocks {
+                let block_number = block.recovered_block().number();
+                crate::providers::n42_persist::n42_with_reverts(block.execution_outcome(), |reverts| {
+                    super::n42_sf::append_block_account_changeset_from_reverts(w, reverts, block_number, bulk)
+                })??;
+                if super::n42_sf::early_writeback() {
+                    w.n42_start_writeback();
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Gets the [`StaticFileJarProvider`] of the requested segment and start index that can be
     /// either block or transaction.
     pub fn get_segment_provider(

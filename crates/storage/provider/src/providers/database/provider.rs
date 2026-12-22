@@ -682,6 +682,17 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         let mut n42_late_reverts_result: Option<ProviderResult<()>> = None;
         let mut n42_changesets_result: Option<ProviderResult<std::time::Duration>> = None;
         let mut n42_late_rocksdb_result: Option<ProviderResult<std::time::Duration>> = None;
+        // N42: `N42_PERSIST_BULK_CHANGESETS=1` (with the reverts in the scope) -- the account
+        // changesets are written from the bundle reverts at the scope's start, not after the
+        // conversion; the conversion then keeps only the storage reverts unless `RocksDB` writes
+        // the account-history index from it.
+        let n42_direct_account_changesets = n42_reverts_in_scope &&
+            sf_ctx.is_some_and(|ctx| ctx.write_account_changesets) &&
+            crate::providers::static_file::n42_bulk_changesets();
+        let n42_storage_only_reverts = n42_direct_account_changesets &&
+            !(rocksdb_enabled && rocksdb_ctx.as_ref().is_some_and(|ctx| ctx.write_account_history));
+        let mut n42_direct_account_result: Option<ProviderResult<std::time::Duration>> = None;
+        let n42_direct_account_slot = &mut n42_direct_account_result;
 
         // Write to all backends in parallel.
         let runtime = &self.runtime;
@@ -723,6 +734,17 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                             .spawn(|| {
                                 use rayon::prelude::*;
                                 use crate::providers::n42_persist::N42PlainReverts as _;
+                                if n42_storage_only_reverts {
+                                    return blocks
+                                        .par_iter()
+                                        .map(|block| {
+                                            crate::providers::n42_persist::n42_with_reverts(
+                                                block.execution_outcome(),
+                                                crate::providers::n42_persist::plain_storage_reverts,
+                                            )
+                                        })
+                                        .collect::<ProviderResult<Vec<_>>>();
+                                }
                                 blocks
                                     .par_iter()
                                     .map(|block| block.execution_outcome().n42_plain_reverts())
@@ -745,7 +767,10 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                         }
                     };
                     *n42_late_reverts_slot = Some(Ok(()));
-                    if let Some(ctx) = sf_ctx {
+                    if let Some(mut ctx) = sf_ctx {
+                        if n42_direct_account_changesets {
+                            ctx.write_account_changesets = false;
+                        }
                         s.spawn(move |_| {
                             let _guard = n42_span.enter();
                             *n42_changesets_slot = Some(
@@ -768,6 +793,17 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                             crate::providers::n42_persist::timeline_mark("rocksdb", n42_start, std::time::Instant::now());
                         });
                     }
+                });
+            }
+
+            if n42_direct_account_changesets {
+                s.spawn(move |_| {
+                    let _guard = n42_span.enter();
+                    *n42_direct_account_slot = Some(
+                        sf_provider
+                            .n42_write_blocks_account_changesets_from_reverts(blocks, true)
+                            .map(|()| scope_start.elapsed()),
+                    );
                 });
             }
 
@@ -1011,6 +1047,13 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                     .ok_or(StaticFileWriterError::ThreadPanic("changesets"))??;
                 if let Some(Ok(others)) = sf_result.as_mut() {
                     *others = (*others).max(changesets);
+                }
+            }
+            if n42_direct_account_changesets {
+                let accounts = n42_direct_account_result
+                    .ok_or(StaticFileWriterError::ThreadPanic("account changesets"))??;
+                if let Some(Ok(others)) = sf_result.as_mut() {
+                    *others = (*others).max(accounts);
                 }
             }
             rocksdb_result = n42_late_rocksdb_result;

@@ -1703,6 +1703,18 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         rows: &[u8],
         lens: &[u32],
     ) -> ProviderResult<()> {
+        self.n42_append_account_changeset_rows(rows, lens, super::n42_sf::bulk_changesets())
+    }
+
+    /// N42: [`Self::append_account_changeset_entries_encoded`] with the append mode explicit:
+    /// `bulk` writes the chunk as one append (`N42_PERSIST_BULK_CHANGESETS=1`), otherwise one
+    /// `append_column` a row. Both leave the same bytes.
+    pub fn n42_append_account_changeset_rows(
+        &mut self,
+        rows: &[u8],
+        lens: &[u32],
+        bulk: bool,
+    ) -> ProviderResult<()> {
         debug_assert!(self.writer.user_header().segment() == StaticFileSegment::AccountChangeSets);
         let start = Instant::now();
         if self.current_changeset_offset.is_none() {
@@ -1717,14 +1729,29 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             )));
         }
 
-        let mut offset = 0;
-        for len in lens {
-            let end = offset + *len as usize;
+        // N42: `N42_PERSIST_BULK_CHANGESETS=1` appends the chunk as one write and bumps the
+        // block's change count once: the data file, offsets and sidecar entry are those of the
+        // per-row loop below (`NippyJarWriter::append_encoded_rows` keeps that contract).
+        if bulk && !lens.is_empty() {
+            self.writer.append_encoded_rows(rows, lens).map_err(ProviderError::other)?;
             if let Some(ref mut changeset_offset) = self.current_changeset_offset {
-                changeset_offset.increment_num_changes();
+                *changeset_offset = ChangesetOffset::new(
+                    changeset_offset.offset(),
+                    changeset_offset.num_changes() + lens.len() as u64,
+                );
             }
-            self.writer.append_column(Some(Ok(&rows[offset..end]))).map_err(ProviderError::other)?;
-            offset = end;
+        } else {
+            let mut offset = 0;
+            for len in lens {
+                let end = offset + *len as usize;
+                if let Some(ref mut changeset_offset) = self.current_changeset_offset {
+                    changeset_offset.increment_num_changes();
+                }
+                self.writer
+                    .append_column(Some(Ok(&rows[offset..end])))
+                    .map_err(ProviderError::other)?;
+                offset = end;
+            }
         }
 
         if let Some(metrics) = &self.metrics {

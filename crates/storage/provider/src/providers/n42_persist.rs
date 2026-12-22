@@ -662,6 +662,43 @@ impl<R> N42PlainReverts for reth_execution_types::BlockExecutionOutput<R> {
     }
 }
 
+/// N42: a block's complete revert set, read in place (`N42_PERSIST_BULK_CHANGESETS=1`): the same
+/// set [`N42PlainReverts::n42_plain_reverts`] converts, waiting for a late one the same way.
+pub(crate) fn n42_with_reverts<R, T>(
+    output: &reth_execution_types::BlockExecutionOutput<R>,
+    f: impl FnOnce(&reth_trie::bundle_state::Reverts) -> T,
+) -> ProviderResult<T> {
+    match n42_deferred_reverts::resolve(output).map_err(ProviderError::other)? {
+        Some((reverts, _)) => Ok(f(&reverts)),
+        None => Ok(f(&output.state.reverts)),
+    }
+}
+
+/// N42 (`N42_PERSIST_BULK_CHANGESETS=1`): a block's plain-state reverts with the storage reverts
+/// only -- one empty account list a transition -- for a batch whose account changesets were
+/// written from the bundle reverts and whose `RocksDB` write reads no account reverts (no
+/// `AccountsHistory` index). The storage lists are the conversion's, entry for entry.
+pub(crate) fn plain_storage_reverts(
+    reverts: &reth_trie::bundle_state::Reverts,
+) -> reth_trie::bundle_state::PlainStateReverts {
+    use reth_trie::bundle_state::{PlainStateReverts, PlainStorageRevert};
+    let mut plain = PlainStateReverts::with_capacity(reverts.len());
+    for transition in reverts.iter() {
+        let storage: Vec<PlainStorageRevert> = transition
+            .iter()
+            .filter(|(_, revert)| revert.wipe_storage || !revert.storage.is_empty())
+            .map(|(address, revert)| PlainStorageRevert {
+                address: *address,
+                wiped: revert.wipe_storage,
+                storage_revert: revert.storage.iter().map(|(k, v)| (*k, *v)).collect(),
+            })
+            .collect();
+        plain.accounts.push(Vec::new());
+        plain.storage.push(storage);
+    }
+    plain
+}
+
 /// N42: `output` with its complete revert set put in, when it was handed out
 /// without it (`N42_ANSWER_BEFORE_REVERTS`), and with its shards' accounts put
 /// in, when it was handed out with a thin bundle (`N42_MERGE_ELIDE`, which this

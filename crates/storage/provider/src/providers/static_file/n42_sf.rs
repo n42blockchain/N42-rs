@@ -53,6 +53,24 @@ fn flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
 }
 
+/// `N42_PERSIST_BULK_CHANGESETS=1`, read once (default off). Two parts, both leaving the
+/// `AccountChangeSets` files byte for byte as they were:
+///
+/// * the encoded account-changeset rows of a chunk are appended as one write with one change-count
+///   bump (`append_account_changeset_entries_encoded`), not one `append_column` a row;
+/// * under `N42_PERSIST_REVERTS_IN_SCOPE=1` the account changesets are written straight from each
+///   block's bundle reverts ([`append_block_account_changeset_from_reverts`]) at the scope's start,
+///   not after the plain-reverts conversion, which then converts the storage reverts only when
+///   nothing else reads its accounts.
+pub(crate) fn bulk_changesets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag("N42_PERSIST_BULK_CHANGESETS");
+        tracing::info!(target: "providers::static_file", bulk_changesets = on, "N42_PERSIST_BULK_CHANGESETS");
+        on
+    })
+}
+
 /// `N42_SF_PARALLEL_ENCODE=1`, read once.
 pub(crate) fn parallel_encode() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -866,6 +884,96 @@ pub(crate) fn append_block_account_changeset<N: NodePrimitives>(
     w.begin_account_changeset(block_number)?;
     for chunk in chunks {
         w.append_account_changeset_entries_encoded(&chunk.rows, &chunk.lens)?;
+    }
+    Ok(())
+}
+
+/// N42 (`N42_PERSIST_BULK_CHANGESETS=1`): appends one block's account changeset straight from its
+/// bundle reverts, without the plain-reverts conversion (`Reverts::to_plain_state_reverts`, one
+/// thread a block, an `AccountInfo` clone a row). The rows are the conversion's, in its order:
+/// every transition's accounts in turn, `RevertTo(info)` as `Some(info)`, `DeleteIt` as `None`,
+/// `DoNothing` skipped. A block of at least `PARALLEL_MIN` rows is encoded, sorted and gathered as
+/// in [`append_block_account_changeset`]'s parallel path and appended with `bulk`; a smaller one
+/// goes through `append_account_changeset`, as the serial path does. Either way the file gets the
+/// bytes [`append_block_account_changeset`] writes from the converted reverts. It calls
+/// `increment_block`.
+pub(crate) fn append_block_account_changeset_from_reverts<N: NodePrimitives>(
+    w: &mut StaticFileProviderRWRefMut<'_, N>,
+    reverts: &reth_trie::bundle_state::Reverts,
+    block_number: u64,
+    bulk: bool,
+) -> ProviderResult<()> {
+    use alloy_primitives::Address;
+    use evm2::evm::AccountInfo;
+    use rayon::prelude::*;
+    use reth_db_api::models::AccountBeforeTx;
+    use reth_trie::bundle_state::AccountInfoRevert;
+
+    let flat: Vec<(Address, Option<&AccountInfo>)> = reverts
+        .iter()
+        .flatten()
+        .filter_map(|(address, revert)| match &revert.account {
+            AccountInfoRevert::RevertTo(info) => Some((*address, Some(info))),
+            AccountInfoRevert::DeleteIt => Some((*address, None)),
+            AccountInfoRevert::DoNothing => None,
+        })
+        .collect();
+    let entry = |(address, info): &(Address, Option<&AccountInfo>)| AccountBeforeTx {
+        address: *address,
+        info: info.map(reth_primitives_traits::Account::from),
+    };
+    let count = flat.len();
+    if count < PARALLEL_MIN || count > u32::MAX as usize {
+        let changeset: Vec<_> = flat.iter().map(entry).collect();
+        return w.append_account_changeset(changeset, block_number);
+    }
+    // The three steps of `append_block_account_changeset`'s parallel path.
+    let encoded: Vec<EncodedRows> = flat
+        .par_chunks(ENCODE_CHUNK)
+        .map(|chunk| {
+            let mut out = EncodedRows {
+                rows: Vec::with_capacity(chunk.len() * 40),
+                lens: Vec::with_capacity(chunk.len()),
+            };
+            for revert in chunk {
+                let before = out.rows.len();
+                entry(revert).to_compact(&mut out.rows);
+                out.lens.push((out.rows.len() - before) as u32);
+            }
+            out
+        })
+        .collect();
+    let mut places: Vec<(u32, u32)> = Vec::with_capacity(count);
+    for chunk in &encoded {
+        let mut offset = 0u32;
+        for len in &chunk.lens {
+            places.push((offset, *len));
+            offset += len;
+        }
+    }
+    let mut keys: Vec<(Address, u32)> =
+        flat.iter().enumerate().map(|(i, revert)| (revert.0, i as u32)).collect();
+    keys.par_sort_unstable();
+    let chunks: Vec<EncodedRows> = keys
+        .par_chunks(ENCODE_CHUNK)
+        .map(|chunk| {
+            let mut out = EncodedRows {
+                rows: Vec::with_capacity(chunk.len() * 32),
+                lens: Vec::with_capacity(chunk.len()),
+            };
+            for (_, position) in chunk {
+                let position = *position as usize;
+                let (offset, len) = places[position];
+                let rows = &encoded[position / ENCODE_CHUNK].rows;
+                out.rows.extend_from_slice(&rows[offset as usize..(offset + len) as usize]);
+                out.lens.push(len);
+            }
+            out
+        })
+        .collect();
+    w.begin_account_changeset(block_number)?;
+    for chunk in chunks {
+        w.n42_append_account_changeset_rows(&chunk.rows, &chunk.lens, bulk)?;
     }
     Ok(())
 }

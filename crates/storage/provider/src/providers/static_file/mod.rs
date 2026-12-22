@@ -14,6 +14,7 @@ mod metrics;
 
 // N42: the transactions segment's write switches (`N42_SF_*`).
 mod n42_sf;
+pub(crate) use n42_sf::bulk_changesets as n42_bulk_changesets;
 
 #[cfg(test)]
 mod writer_tests;
@@ -23,6 +24,9 @@ mod n42_sf_tests;
 
 // N42: the receipts and account changeset segments' write paths, compared and benched.
 mod n42_sf_seg_tests;
+
+// N42: `N42_PERSIST_BULK_CHANGESETS` (L1) against the serial path, byte for byte.
+mod n42_persist_l1_tests;
 
 use reth_nippy_jar::NippyJar;
 use reth_static_file_types::{ChangesetOffsetReader, SegmentHeader, StaticFileSegment};

@@ -1530,6 +1530,12 @@ const MAX_REDRIVE_PAUSE: Duration = Duration::from_secs(6);
 /// it again. Without the pause a block the execution layer keeps answering
 /// SYNCING for (its parent is not there) was sent again on every pass, and
 /// each answer woke the loop for the next one: thousands a second.
+///
+/// What ends a pause: the parent's import (`end_redrive_pause`), or its time
+/// passing. For the latter the loop needs a wake of its own, armed in `step`
+/// from `H2Service::redrive_wake`: [`PULL_TICK`] runs only during a pull, the
+/// driver's own retries have no timer, and without a message the next wake
+/// would be the view timer, after which this node may not vote in the view.
 #[derive(Debug)]
 struct StandingRedrive {
     block: B256,
@@ -3635,6 +3641,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let tick = self.deferred_pacing_tick();
         let propose_at = tick.map_or(retry_at, |tick| retry_at.min(tick));
         let on_tick = tick.is_some_and(|tick| tick <= retry_at);
+        let redrive_at = self.redrive_wake(std::time::Instant::now()).map(tokio::time::Instant::from_std);
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -3679,6 +3686,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             () = tokio::time::sleep_until(view_cert_at.unwrap_or_else(tokio::time::Instant::now)), if view_cert_at.is_some() => {
                 self.view_cert_round();
+            }
+            () = tokio::time::sleep_until(redrive_at.unwrap_or_else(tokio::time::Instant::now)), if redrive_at.is_some() => {
+                // The standing proposal's pause has passed: the drain below
+                // starts its import again.
             }
             () = tokio::time::sleep(PULL_TICK), if pull_ticks => {
                 // A pipelined pull's deadlines and stall watchdog are looked
@@ -9333,6 +9344,20 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.engine.process_event(ConsensusEvent::BlockDurable(hash))?;
         }
         Ok(imported)
+    }
+
+    /// When the loop has to wake to re-drive the standing proposal's import
+    /// if nothing else wakes it: at the pause's end while the proposal still
+    /// stands and is not imported. A pause already over (its import is still
+    /// running, or it ended between the last drain and this call) is looked
+    /// at again every [`PULL_TICK`], never at once: that would spin.
+    fn redrive_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let last = self.standing_redrive.as_ref()?;
+        if self.engine.standing_proposal_block() != Some(last.block) || self.imported.contains(&last.block) {
+            return None;
+        }
+        let at = last.at + last.pause;
+        Some(if at > now { at } else { now + PULL_TICK })
     }
 
     /// The execution layer has `block_hash` now: a standing proposal on it

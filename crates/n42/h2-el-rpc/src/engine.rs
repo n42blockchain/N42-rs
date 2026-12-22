@@ -3457,4 +3457,30 @@ mod range_import_tests {
         assert_eq!(read, n42_h2_execution::RangeImport { imported: 3, refused: Some("block 4: bad".into()), unavailable: None });
         assert!(range_import_from(&json!({"head": null})).is_err(), "no count is not an answer");
     }
+
+    /// Answers `n42Engine_importRange` with `null`, counting the calls.
+    #[derive(Debug, Default)]
+    struct Withdrawn(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl JsonRpcTransport for &'static Withdrawn {
+        async fn call(&self, method: &str, _params: Vec<Value>) -> Result<Value, TransportError> {
+            assert_eq!(method, "n42Engine_importRange");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Value::Null)
+        }
+    }
+
+    /// An execution layer that withdrew the range import (a chain with
+    /// deferred execution) is asked once; from then on every run goes block
+    /// by block without a call.
+    #[tokio::test]
+    async fn a_withdrawn_range_import_is_asked_for_once() {
+        let transport: &'static Withdrawn = Box::leak(Box::default());
+        let client = EngineApiClient::new(transport);
+        for _ in 0..3 {
+            assert_eq!(client.import_range(Vec::new()).await.expect("an answer"), None);
+        }
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 }

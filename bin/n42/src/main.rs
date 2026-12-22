@@ -829,12 +829,17 @@ fn main() {
                             out
                         });
                     // A committed range in one call (`catchup_import`): on a
-                    // HotStuff chain with QMDB, unless `N42_CATCHUP_IMPORT=0`.
+                    // HotStuff chain with QMDB, unless `N42_CATCHUP_IMPORT=0`,
+                    // and never under deferred execution (`offered`).
                     let import_range = {
+                        use reth_chainspec::EthChainSpec as _;
                         use reth_provider::ChainSpecProvider;
                         let chain_spec = ctx.provider().chain_spec();
                         let lean = ctx.node().consensus().without_header_signatures();
-                        let offered = n42_env::flag(n42::catchup_import::CATCHUP_IMPORT_ENV, true);
+                        let offered = n42::catchup_import::offered_at_start(
+                            chain_spec.genesis(),
+                            n42_env::flag(n42::catchup_import::CATCHUP_IMPORT_ENV, true),
+                        );
                         qmdb_for_rpc.clone().filter(|_| offered).zip(lean).map(|(qmdb, lean)| {
                             let provider = ctx.provider().clone();
                             let evm_config = ctx.node().evm_config().clone();

@@ -664,3 +664,59 @@ async fn a_bundle_start_with_a_transient_head_error_still_seeds() {
         },
     );
 }
+
+/// Durability audit F3: a first start from a bundle whose anchor is
+/// missing, truncated, corrupted or unreadable does not "start without it"
+/// (lock genesis from its first vote): it is refused. A missing file is
+/// refused only with `--cp1.require-anchor` (a node started from genesis
+/// has none); a good anchor and a start with a journal are not refused.
+#[tokio::test]
+async fn a_first_start_without_a_usable_anchor_is_refused() {
+    const P: u64 = 162;
+    let start = |damage: &'static str| async move {
+        let dir = tempfile::tempdir().expect("datadir");
+        let (mut e, keys, set, _rx) = fresh_engine(dir.path());
+        let (payload, _) = anchor_of(&e, &keys, &set, P, 1);
+        let file = dir.path().join(ANCHOR_QC_FILE);
+        match damage {
+            "good" => std::fs::write(&file, &payload).expect("anchor"),
+            "deleted" => {}
+            "truncated" => std::fs::write(&file, &payload[..payload.len() / 2]).expect("anchor"),
+            "corrupted" => {
+                let mut bad = payload.clone();
+                // A byte inside the QC's aggregate signature.
+                bad[40] ^= 0x01;
+                std::fs::write(&file, &bad).expect("anchor");
+            }
+            // Present but not a readable file.
+            _ => std::fs::create_dir(&file).expect("a directory in its place"),
+        }
+        let el = el_holding(anchor_low(P), P, 1);
+        crate::settlement_start::decide_start(&el, &mut e, None, false, Some(dir.path()), fast_retry())
+            .await
+            .expect("a decision")
+    };
+    let good = start("good").await;
+    assert_eq!(good.anchor_refusal(false, true), None, "{:?}", good.seed);
+    assert_eq!(good.anchor_refusal(false, false), None);
+    let deleted = start("deleted").await;
+    assert_eq!(deleted.anchor_refusal(false, false), None, "no anchor, not required: a genesis start");
+    assert!(deleted.anchor_refusal(false, true).is_some_and(|r| r.contains("--cp1.require-anchor")));
+    assert_eq!(deleted.anchor_refusal(true, true), None, "a journal decides its own start");
+    for damage in ["truncated", "corrupted", "unreadable"] {
+        let decision = start(damage).await;
+        for require in [false, true] {
+            let refusal = decision.anchor_refusal(false, require);
+            assert!(refusal.is_some(), "{damage} (require {require}): {:?} {:?}", decision.seed, decision.anchor_read_error);
+        }
+    }
+    // A verified anchor whose view entry could not be journalled.
+    let (keys, set) = keys();
+    let (tx, _rx) = mpsc::channel(1024);
+    let mut e = ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, Arc::new(EntryDown));
+    e.enable_h2_v4_signing(ID);
+    let (payload, head) = anchor(&e, &keys, &set);
+    let outcome = seed_from_anchor(&mut e, Some(&payload), false, Some(head));
+    let refusal = crate::settlement_start::anchor_start_refusal(Some(&outcome), None, false, false);
+    assert!(refusal.is_some_and(|r| r.contains("not journalled")), "{outcome:?}");
+}

@@ -231,7 +231,10 @@ pub fn seed_from_anchor(
             qc_view: qc.view,
             reason: format!("view {} is already past it", engine.current_view()),
         },
-        Err(err) => AnchorSeed::LockedNotEntered { qc_view: qc.view, reason: format!("the entry write failed: {err}") },
+        Err(err) => AnchorSeed::LockedNotEntered {
+            qc_view: qc.view,
+            reason: format!("{}: {err}", crate::settlement_start::ENTRY_WRITE_FAILED),
+        },
     }
 }
 

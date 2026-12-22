@@ -122,6 +122,57 @@ pub struct StartDecision {
     pub anchor_commit: Option<(n42_h2_primitives::consensus::QuorumCertificate, Vec<(B256, n42_h2_consensus::N42Header)>)>,
 }
 
+impl StartDecision {
+    /// Why this start must not go on after the anchor step; see
+    /// [`anchor_start_refusal`].
+    pub fn anchor_refusal(&self, journal_present: bool, require_anchor: bool) -> Option<String> {
+        anchor_start_refusal(self.seed.as_ref(), self.anchor_read_error.as_deref(), journal_present, require_anchor)
+    }
+}
+
+/// Durability audit 2026-12-22 F3: a first start (no journal) whose anchor
+/// step did not lock it on the anchor runs with lock genesis from its first
+/// vote, so it is refused instead of "starting without it":
+/// - an anchor file that is present but cannot be read;
+/// - an anchor that is refused (does not decode or verify, another
+///   snapshot's, not bound to the execution layer's head);
+/// - an anchor that verified but whose view entry could not be journalled;
+/// - with `require_anchor` (`--cp1.require-anchor`, for a member initialised
+///   from a bundle), no anchor at all: an `init` killed before it wrote the
+///   file leaves a usable execution layer and no anchor.
+///
+/// A start with a journal is not judged here: the journal decides it.
+pub fn anchor_start_refusal(
+    seed: Option<&AnchorSeed>,
+    anchor_read_error: Option<&str>,
+    journal_present: bool,
+    require_anchor: bool,
+) -> Option<String> {
+    if journal_present {
+        return None;
+    }
+    if let Some(err) = anchor_read_error {
+        return Some(format!("the anchor file is present but could not be read ({err})"));
+    }
+    match seed {
+        Some(AnchorSeed::Seeded { .. }) => None,
+        Some(AnchorSeed::Refused(reason)) => Some(format!("the anchor was refused ({reason})")),
+        Some(AnchorSeed::LockedNotEntered { reason, .. }) if reason.starts_with(ENTRY_WRITE_FAILED) => {
+            Some(format!("the anchor's view entry was not journalled ({reason})"))
+        }
+        Some(AnchorSeed::LockedNotEntered { .. }) => None,
+        None | Some(AnchorSeed::NoAnchor | AnchorSeed::JournalPresent) if require_anchor => Some(
+            "--cp1.require-anchor: no consensus journal and no anchor file (was `n42-init-snapshot init` completed?)"
+                .to_owned(),
+        ),
+        None | Some(AnchorSeed::NoAnchor | AnchorSeed::JournalPresent) => None,
+    }
+}
+
+/// The prefix of [`AnchorSeed::LockedNotEntered`]'s reason when the seed's
+/// view entry could not be journalled.
+pub(crate) const ENTRY_WRITE_FAILED: &str = "the entry write failed";
+
 /// How often [`decide_start`] asks the execution layer before giving up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartRetry {

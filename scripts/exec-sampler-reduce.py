@@ -18,6 +18,7 @@ Options:
   --pid PID          keep one process's files only
   --bin PATH         resolve module 0 (the executable) against PATH
   --under REGEX      keep samples with a frame matching REGEX (e.g. execute_batches)
+  --not-under REGEX  drop samples with a frame matching REGEX (e.g. import_block: the leader's side only)
   --folded OUT       also write symbolised folded stacks (root first, weight = CPU us) for flamegraph.pl
   --addr2line PATH   addr2line to use (default: addr2line)
   --no-inline        one function per address (outermost), no inline expansion
@@ -40,6 +41,7 @@ def parse_args():
     p.add_argument("--pid", type=int)
     p.add_argument("--bin")
     p.add_argument("--under")
+    p.add_argument("--not-under")
     p.add_argument("--folded")
     p.add_argument("--addr2line", default="addr2line")
     p.add_argument("--no-inline", action="store_true")
@@ -189,6 +191,7 @@ def main():
         sys.exit("no samples in %s" % " ".join(args.inputs))
     names = symbolize(stacks, args)
     under = re.compile(args.under) if args.under else None
+    not_under = re.compile(args.not_under) if args.not_under else None
     self_c, incl_c = collections.Counter(), collections.Counter()
     total = 0
     samples = 0
@@ -197,6 +200,8 @@ def main():
         # Leaf first, each address expanded innermost first.
         chain = [fn for fr in key for fn in names[fr]]
         if under and not any(under.search(f) for f in chain):
+            continue
+        if not_under and any(not_under.search(f) for f in chain):
             continue
         total += count
         samples += nsamp
@@ -215,7 +220,7 @@ def main():
         per = stats["handler_ns"] / max(stats["samples"], 1)
         print("process totals: threads %d samples %d dropped %d unmatched %d truncated %d, handler %.1f us/sample" % (
             stats["threads"], stats["samples"], stats["dropped"], stats["unmatched"], stats["truncated"], per / 1000))
-    print("kept %d samples = %.3f CPU-s (%s)" % (samples, total / 1e9, "all" if not under else "under /%s/" % args.under))
+    print("kept %d samples = %.3f CPU-s (%s)" % (samples, total / 1e9, " ".join(x for x in ("under /%s/" % args.under if under else "", "not under /%s/" % args.not_under if not_under else "") if x) or "all"))
     for title, c in (("SELF", self_c), ("INCLUSIVE", incl_c)):
         print("\n== top %d %s (CPU ms, %% of kept CPU) ==" % (args.top, title))
         for f, n in c.most_common(args.top):

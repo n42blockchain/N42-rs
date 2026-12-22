@@ -177,6 +177,37 @@ async fn an_unanswered_own_block_is_not_imported_for_another_leaders_proposal() 
     }
 }
 
+/// An ExecuteBlock for the own block that the loop handles between the
+/// engine taking it and its import starting (`send_own_proposal`) is not
+/// answered from `imported` either.
+#[tokio::test]
+async fn an_ask_handled_before_the_own_import_starts_waits_for_its_verdict() {
+    let (keys, set) = keys(4);
+    let mut own = None;
+    // The mock builds the same block twice: the first run names it.
+    for ask in [false, true] {
+        let probe = node_in(&keys, &set, 0, None).await;
+        let leader = probe.svc.engine.current_leader_index() as usize;
+        drop(probe);
+        let mut rig = node_in(&keys, &set, leader, None).await;
+        rig.el.set_behaviour(syncing());
+        rig.svc = rig.svc.with_payload_attributes(|context| Some(attributes(&context)));
+        rig.svc.engine.set_vote_rules(VoteRules::PROFILE1);
+        // The ask is the next output; the engine's own go to the old channel.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let engine_outputs = std::mem::replace(&mut rig.svc.outputs, rx);
+        if let (true, Some(block)) = (ask, own) {
+            tx.try_send(EngineOutput::ExecuteBlock(block)).expect("room");
+        }
+        within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("proposed");
+        let block = *rig.svc.own_unanswered.keys().next().expect("an own block, unanswered");
+        assert_eq!(*own.get_or_insert(block), block, "the same block");
+        assert_eq!(rig.svc.own_unanswered[&block], ask, "the ask is kept for the verdict");
+        assert!(!rig.svc.engine.has_imported_block(&block), "no evidence before the verdict");
+        drop(engine_outputs);
+    }
+}
+
 /// Off profile 1 nothing changes: the vote goes with the PrepareQC and the
 /// refused block still counts as imported.
 #[tokio::test]

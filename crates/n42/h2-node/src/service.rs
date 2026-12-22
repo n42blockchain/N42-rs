@@ -6102,6 +6102,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                     return Ok(());
                 }
                 let ready_us = publish_at.elapsed().as_micros() as u64;
+                // Before it counts as imported: the awaits below handle engine
+                // outputs, and an ExecuteBlock for it must not be answered
+                // from `imported` while its import has not even started.
+                if self.engine.vote_rules().leader_commit_needs_own_verdict() {
+                    self.own_unanswered.insert(built.hash, false);
+                }
                 self.remember_imported(built.hash);
                 // The proposal names the hash; the body has to get there by
                 // itself, and before the proposal if the followers are to vote
@@ -6230,9 +6236,6 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // the ordinary way on a parent the engine then knows.
                 if self.build_on_seal {
                     self.prepare_next_build(built.hash, true).await;
-                }
-                if self.engine.vote_rules().leader_commit_needs_own_verdict() {
-                    self.own_unanswered.insert(built.hash, false);
                 }
                 self.driver.spawn_import_own_block(&built);
             }

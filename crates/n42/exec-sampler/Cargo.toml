@@ -13,5 +13,6 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
+n42-core-layout.workspace = true
 tracing.workspace = true
 backtrace = "0.3"

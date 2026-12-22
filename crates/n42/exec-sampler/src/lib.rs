@@ -274,6 +274,9 @@ impl Sampler {
     }
 
     fn drain_loop(&self) {
+        // Spawned from a build pool thread: leave the build set (a no-op
+        // without `N42_CORE_LAYOUT=isolate`).
+        n42_core_layout::background_thread();
         let mut last_flush = std::time::Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(200));

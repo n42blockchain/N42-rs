@@ -7398,6 +7398,7 @@ version = "2.1.5"
 dependencies = [
  "backtrace",
  "libc",
+ "n42-core-layout",
  "tracing",
 ]
 

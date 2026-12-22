@@ -2199,10 +2199,9 @@ async fn a_quiet_loop_retries_a_standing_proposals_import_by_itself() {
     }
 }
 
-/// A pause that ended before the select was built wakes the loop at once; one
-/// whose re-drive is not possible now arms nothing.
-#[tokio::test]
-async fn a_passed_redrive_pause_is_not_dropped() {
+/// A follower with a standing proposal on `two`, whose body it holds and whose
+/// parent `one` is nowhere: the layer answers SYNCING.
+async fn standing_on_a_missing_parent() -> (Rig, B256, B256) {
     use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
     let (keys, set) = keys(4);
     let probe = node_in(&keys, &set, 0, None).await;
@@ -2213,8 +2212,6 @@ async fn a_passed_redrive_pause_is_not_dropped() {
         new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Syncing,
         ..Default::default()
     });
-    // The driver's own retries stay out of the count.
-    a.svc.driver.set_import_retry_backoff(vec![Duration::from_secs(3_600); 64]);
     let (one, _, _) = block(1, ID.genesis_hash);
     let (two, header_two, body_two) = block(2, one);
     let payload = n42_h2_net::decode_block_rlp_raw(&body_two, HeaderProfile::Ethereum).unwrap().execution_data();
@@ -2234,7 +2231,14 @@ async fn a_passed_redrive_pause_is_not_dropped() {
     a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
     while a.svc.next_output().is_some() {}
     assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
+    (a, one, two)
+}
 
+/// A pause that ended before the select was built wakes the loop at once; one
+/// whose re-drive is not possible now arms nothing.
+#[tokio::test]
+async fn a_passed_redrive_pause_is_not_dropped() {
+    let (mut a, one, two) = standing_on_a_missing_parent().await;
     let past = std::time::Instant::now();
     a.svc.standing_redrive = Some(StandingRedrive { block: two, parent: Some(one), at: past, pause: Duration::ZERO });
     assert_eq!(a.svc.retry_wake(), Some(past));
@@ -2243,6 +2247,77 @@ async fn a_passed_redrive_pause_is_not_dropped() {
     a.svc.held_bodies.clear();
     a.svc.standing_redrive.as_mut().expect("set").block = one;
     assert_eq!(a.svc.retry_wake(), None, "another block's pause");
+}
+
+/// A pause and a driver retry that are over never keep the loop awake: one
+/// drain clears both, whatever state the node is in, and the loop then sleeps.
+#[tokio::test]
+async fn every_drain_clears_the_retries_that_are_over() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum State {
+        Live,
+        VotingHalted,
+        SafetyHalted,
+        PullStartsInTheDrain,
+        PullRuns,
+        TimedOut,
+    }
+    use State::*;
+    for state in [Live, VotingHalted, SafetyHalted, PullStartsInTheDrain, PullRuns, TimedOut] {
+        let (mut a, one, two) = standing_on_a_missing_parent().await;
+        // The first retry is due at once, the later ones not in this test.
+        let mut pauses = vec![Duration::from_secs(3_600); 64];
+        pauses[0] = Duration::ZERO;
+        a.svc.driver.set_import_retry_backoff(pauses);
+        let mut events = Vec::new();
+        within(a.svc.handle_output(EngineOutput::ExecuteBlock(two), &mut events)).await.expect("executed");
+        // A real pause, begun its own length ago (a zero one would double to zero).
+        let over = || StandingRedrive {
+            block: two,
+            parent: Some(one),
+            at: std::time::Instant::now() - BODY_REQUEST_INTERVAL,
+            pause: BODY_REQUEST_INTERVAL,
+        };
+        a.svc.standing_redrive = Some(over());
+        let peers_ahead = |a: &mut Rig| {
+            for _ in 0..2 {
+                a.svc.pending_status.push((PeerId::random(), 5));
+            }
+        };
+        match state {
+            Live => {}
+            VotingHalted => a.svc.engine.halt_voting("commit_invalid"),
+            SafetyHalted => a.svc.apply_safety_halt(crate::safety_halt::SafetyHalt::Unreadable {
+                path: "none".into(),
+                error: "test".into(),
+            }),
+            PullStartsInTheDrain => peers_ahead(&mut a),
+            PullRuns => {
+                peers_ahead(&mut a);
+                within(a.svc.consider_catch_up(&mut events)).await;
+                assert!(a.svc.catch_up.is_some());
+                a.svc.standing_redrive = Some(over());
+            }
+            TimedOut => a.svc.engine.on_timeout().expect("ok"),
+        }
+        assert!(a.svc.driver.next_import_retry().is_none_or(|at| at <= std::time::Instant::now()));
+        within(a.svc.drain_outputs(&mut events)).await.expect("drained");
+        assert_eq!(a.svc.catch_up.is_some(), matches!(state, PullStartsInTheDrain | PullRuns), "{state:?}");
+        let now = std::time::Instant::now();
+        assert!(a.svc.retry_wake().is_none_or(|at| at > now + Duration::from_millis(500)), "{state:?}: cleared");
+
+        // And through `step` itself, the pause over once more.
+        a.svc.standing_redrive = Some(over());
+        let mut steps = 0;
+        let _ = tokio::time::timeout(Duration::from_millis(600), async {
+            loop {
+                a.svc.step().await.expect("a step");
+                steps += 1;
+            }
+        })
+        .await;
+        assert!(steps < 20, "{state:?}: {steps} steps in 600 ms");
+    }
 }
 
 /// The pause doubles per block up to its bound, and a new block starts over.

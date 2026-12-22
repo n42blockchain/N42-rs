@@ -1923,6 +1923,37 @@ async fn a_restart_reimports_the_journalled_blocks_the_execution_layer_lost() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Durability audit F7: a journalled block whose body does not decode is
+/// skipped at restart AND taken out of the journal, so it is not counted as
+/// durable: a durability request for it writes it afresh from a good copy
+/// (before, `make_durable` found it journalled and released the commit vote
+/// for a block this node could not serve).
+#[tokio::test]
+async fn a_restart_takes_a_damaged_journalled_body_out_of_the_journal() {
+    let dir = journal_dir("restore-damaged");
+    let (a, header_a, body_a) = block(1, ID.genesis_hash);
+    {
+        let mut journal = crate::block_journal::BlockJournal::open(&dir).expect("journal");
+        journal.append(1, a, ID.genesis_hash, b"not a block body").expect("append");
+    }
+    let rig = node(4, 0, None).await;
+    let mut svc = rig
+        .svc
+        .with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1)
+        .with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+    assert_eq!(svc.restore_block_journal().await.expect("restore"), 0);
+    assert!(!svc.block_journal().expect("journal").contains(&a), "not durable");
+    assert!(!svc.engine.has_imported_block(&a));
+    // A good copy arrives; the durability request journals it.
+    svc.remember_block(a, &header_a);
+    svc.remember_body(a, body_a.clone());
+    svc.make_durable(a).await;
+    let journal = svc.block_journal().expect("journal");
+    assert!(journal.contains(&a));
+    assert_eq!(journal.entries().expect("entries").iter().find(|e| e.hash == a).map(|e| e.body.clone()), Some(body_a));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// AM35 pitfall (b): replay is keyed by hash, not height. The execution
 /// layer holds a different block at the journalled block's height (its
 /// canonical one): the journalled block is still executed back in (served

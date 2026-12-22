@@ -9037,6 +9037,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// A journalled block whose body is unusable leaves the journal (kept
+    /// aside as `.corrupt`): counted as durable, it would release a commit
+    /// vote for a block this node cannot serve (durability audit F7). A
+    /// rename that fails stops the start.
+    fn quarantine_journalled(&mut self, hash: B256) -> Result<(), ServiceError> {
+        let Some(journal) = self.block_journal.as_mut() else { return Ok(()) };
+        journal
+            .quarantine(&hash)
+            .map(|_| ())
+            .map_err(|err| ServiceError::Fatal { reason: "block_journal", detail: err.to_string() })
+    }
+
     /// AM35 at start: every journalled block above the execution layer's
     /// head that it does not hold is imported into it again (lowest first,
     /// as a pulled block:
@@ -9075,11 +9087,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             let block = match self.decode_body(&entry.body) {
                 Ok(block) if block.block_hash == entry.hash => block,
                 Ok(block) => {
-                    warn!(target: "n42.h2.node", file_hash = ?entry.hash, body_hash = ?block.block_hash, "a journalled body does not hash to its file name; skipped");
+                    warn!(target: "n42.h2.node", file_hash = ?entry.hash, body_hash = ?block.block_hash, "a journalled body does not hash to its file name; skipped and taken out of the journal");
+                    self.quarantine_journalled(entry.hash)?;
                     continue;
                 }
                 Err(err) => {
-                    warn!(target: "n42.h2.node", hash = ?entry.hash, %err, "a journalled body does not decode; skipped");
+                    warn!(target: "n42.h2.node", hash = ?entry.hash, %err, "a journalled body does not decode; skipped and taken out of the journal");
+                    self.quarantine_journalled(entry.hash)?;
                     continue;
                 }
             };

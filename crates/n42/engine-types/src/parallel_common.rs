@@ -408,7 +408,12 @@ pub fn build_pool() -> &'static rayon::ThreadPool {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("n42-build-{i}"))
-                .start_handler(|_| n42_core_layout::enter(n42_core_layout::Set::Build))
+                .start_handler(|_| {
+                    n42_core_layout::enter(n42_core_layout::Set::Build);
+                    // `N42_EXEC_SAMPLER=<hz>`: CPU-time stack samples of the
+                    // build's and the follower import's execution (off: a no-op).
+                    n42_exec_sampler::register_current_thread();
+                })
                 .build()
         };
         let mut threads = wanted;

@@ -30,6 +30,7 @@ n42-tx-queue.workspace = true
 n42-tx-types.workspace = true
 n42-header = { workspace = true, features = ["chainspec", "engine"] }
 n42-core-layout.workspace = true
+n42-exec-sampler.workspace = true
 reth-rpc-convert.workspace = true
 reth-storage-errors.workspace = true
 rayon.workspace = true

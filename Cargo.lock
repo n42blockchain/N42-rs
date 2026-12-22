@@ -7319,6 +7319,7 @@ dependencies = [
  "n42-deferred-reverts",
  "n42-engine-primitives",
  "n42-env",
+ "n42-exec-sampler",
  "n42-h2-consensus",
  "n42-h2-primitives",
  "n42-header",
@@ -7388,6 +7389,15 @@ dependencies = [
 name = "n42-env"
 version = "2.1.5"
 dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "n42-exec-sampler"
+version = "2.1.5"
+dependencies = [
+ "backtrace",
+ "libc",
  "tracing",
 ]
 

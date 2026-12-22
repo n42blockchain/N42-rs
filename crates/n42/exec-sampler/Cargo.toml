@@ -1,0 +1,17 @@
+[package]
+name = "n42-exec-sampler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "An in-process CPU-time stack sampler for registered worker threads (N42_EXEC_SAMPLER, off by default)"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+tracing.workspace = true
+backtrace = "0.3"

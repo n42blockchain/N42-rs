@@ -412,3 +412,47 @@ fn head_reexecution_returns_the_blocks_gas_not_the_receipts() {
 fn chain_spec_for_tests() -> Arc<reth_chainspec::ChainSpec> {
     chain(&v5()["allocAdditions"])
 }
+
+/// Every V5 block, each followed by its child, through the JSON road of
+/// members 2-4 (`engine_newPayloadV5`, the request list `[]` for a carried
+/// hash): the execution layer converts it to gov5's sealed block, and the
+/// converted header passes the deferred check against its parent's result
+/// (the requests block `withdrawal-and-consolidation-requests` and its child
+/// `carries-requests` included). Before the requests-hash fix the child was
+/// refused here, the fault of the ra-export halt.
+#[test]
+fn v5_blocks_import_through_json_new_payload_v5() {
+    let imported = run_chain();
+    let spec = chain(&v5()["allocAdditions"]);
+    let mut parent = imported.genesis.clone();
+    let mut carried_non_empty = 0;
+    for (ran, block) in imported.blocks.iter().zip(v5()["blocks"].as_array().expect("blocks")) {
+        let transactions = block["transactions"]
+            .as_array()
+            .expect("transactions")
+            .iter()
+            .map(|raw| {
+                <alloy_consensus::TxEnvelope as alloy_eips::eip2718::Decodable2718>::decode_2718(&mut hex(raw).as_slice())
+                    .expect("a standard transaction")
+            })
+            .collect();
+        let withdrawals = ran.recovered.sealed_block().body().withdrawals.clone();
+        let data = crate::p1_json_road::consensus_layer_payload(ran.header.header().clone(), transactions, withdrawals);
+        let (method, json) = crate::p1_json_road::through_json(&data);
+        assert_eq!(method, "engine_newPayloadV5", "{}: the road of members 2-4", ran.name);
+        let converted = crate::p1_json_road::convert_on(spec.clone(), json)
+            .unwrap_or_else(|e| panic!("{}: refused on the JSON road: {e}", ran.name));
+        assert_eq!(converted.hash(), ran.header.hash(), "{}: gov5's block", ran.name);
+        assert_eq!(converted.header().requests_hash, ran.header.requests_hash, "{}: the carried requests hash", ran.name);
+        if ran.header.requests_hash != Some(crate::executed_fields::NO_REQUESTS_HASH) {
+            carried_non_empty += 1;
+        }
+        let sealed = SealedHeader::new(converted.header().clone(), converted.hash());
+        imported
+            .consensus
+            .validate_header_against_parent(&sealed, &parent)
+            .unwrap_or_else(|e| panic!("{}: the deferred check after the JSON road: {e}", ran.name));
+        parent = ran.header.clone();
+    }
+    assert_eq!(carried_non_empty, 1, "carries-requests is the one child of a requests block");
+}

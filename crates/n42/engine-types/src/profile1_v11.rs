@@ -527,3 +527,63 @@ fn v11_deposit_log_layouts() {
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
+
+/// Every V11 block, each followed by its child, through the JSON road of
+/// members 2-4 (`engine_newPayloadV5`). V11's blocks are execution vectors,
+/// not sealed gov5 blocks, so each is sealed here as a profile-1 header
+/// carrying the block before's requests hash (`deposit-request`'s EIP-6110
+/// requests in its child `tx-gas-above-7825-cap`), with that result filed as
+/// the parent's: the execution layer must convert every one, from the empty
+/// request list the JSON road sends, to the header the consensus layer holds.
+#[test]
+fn v11_blocks_convert_through_json_new_payload_v5() {
+    let vector = v11();
+    let spec = chain(&alloc_additions());
+    let blocks = vector["blocks"].as_array().expect("blocks");
+    let mut parent = b256(&blocks[0]["header"]["parentHash"]);
+    let mut carried = alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
+    let mut carried_non_empty = 0;
+    for block in blocks {
+        let name = block["case"].as_str().expect("case");
+        let raws: Vec<Vec<u8>> = block["transactions"].as_array().expect("transactions").iter().map(|tx| hex(&tx["raw"])).collect();
+        let txs = raws.iter().map(|raw| decode(raw).expect("a V11 transaction decodes")).collect();
+        let recovered = block_of(&spec, &block["header"], txs).expect("a V11 block");
+        let transactions: Vec<TxEnvelope> = raws
+            .iter()
+            .map(|raw| <TxEnvelope as alloy_eips::eip2718::Decodable2718>::decode_2718(&mut raw.as_slice()).expect("standard"))
+            .collect();
+        let withdrawals = recovered.sealed_block().body().withdrawals.clone();
+        let mut header = recovered.header().clone();
+        header.parent_hash = parent;
+        header.extra_data = n42_h2_consensus::HeaderExtra::for_view(header.number).encode();
+        header.ommers_hash = B256::ZERO;
+        header.transactions_root = alloy_consensus::proofs::calculate_transaction_root(&transactions);
+        header.withdrawals_root =
+            Some(alloy_consensus::proofs::calculate_withdrawals_root(withdrawals.as_ref().map_or(&[][..], |w| w.as_slice())));
+        header.requests_hash = Some(carried);
+        crate::executed_fields::remember(
+            parent,
+            crate::executed_fields::ExecutedFields {
+                state_root: B256::repeat_byte(1),
+                receipts_root: B256::repeat_byte(2),
+                logs_bloom: Default::default(),
+                gas_used: 0,
+                requests_hash: carried,
+            },
+        );
+        if carried != alloy_eips::eip7685::EMPTY_REQUESTS_HASH {
+            carried_non_empty += 1;
+        }
+        let data = crate::p1_json_road::consensus_layer_payload(header.clone(), transactions, withdrawals);
+        let expected = data.block_hash();
+        let (method, json) = crate::p1_json_road::through_json(&data);
+        assert_eq!(method, "engine_newPayloadV5", "{name}: the road of members 2-4");
+        let converted = crate::p1_json_road::convert_on(spec.clone(), json)
+            .unwrap_or_else(|e| panic!("{name}: refused on the JSON road: {e}"));
+        assert_eq!(converted.hash(), expected, "{name}: the sealed block");
+        assert_eq!(converted.header().requests_hash, Some(carried), "{name}: the carried requests hash");
+        parent = expected;
+        carried = b256(&block["requestsHash"]);
+    }
+    assert_eq!(carried_non_empty, 1, "the child of deposit-request carries its requests");
+}

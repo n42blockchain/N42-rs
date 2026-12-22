@@ -1210,10 +1210,16 @@ pub fn new_payload_call(data: &ExecutionData) -> Result<(&'static str, Vec<Value
                 json!(versioned_hashes),
                 json!(parent_beacon_block_root),
             ];
-            // Prague is a V3 payload with requests, sent to V4.
-            Ok(match sidecar.requests() {
-                Some(requests) => {
-                    params.push(json!(requests));
+            // Prague is a V3 payload with requests, sent to V4. A sidecar
+            // holding only a requests *hash* (a profile-1 header carries its
+            // parent's, AM25) is still Prague: it goes to V4 with an empty
+            // list, and the execution layer confirms the carried hash by the
+            // block hash against the parent's execution
+            // (`reconstruct_gov5_h2_block_carrying_requests`). Sending it to
+            // V3 had reth refuse every such block.
+            Ok(match sidecar.prague() {
+                Some(prague) => {
+                    params.push(json!(prague.requests.requests().cloned().unwrap_or_default()));
                     ("engine_newPayloadV4", params)
                 }
                 None => ("engine_newPayloadV3", params),
@@ -1230,6 +1236,8 @@ pub fn new_payload_call(data: &ExecutionData) -> Result<(&'static str, Vec<Value
             let parent_beacon_block_root = sidecar.parent_beacon_block_root().ok_or_else(|| {
                 ElError::new("a V4 payload needs a parent beacon block root; sidecar has none")
             })?;
+            // A requests hash without its list (AM25's carried hash) goes as
+            // an empty list; see the V3 arm.
             let requests = sidecar.requests().cloned().unwrap_or_default();
             Ok((
                 "engine_newPayloadV5",

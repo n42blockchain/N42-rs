@@ -149,6 +149,48 @@ async fn a_held_child_at_tip_plus_one_on_another_branch_imports_its_parent() {
     assert!(new_payloads(&rig, s) >= 1, "the parent was imported: {:?}", rig.el.calls());
 }
 
+/// The same with a parent the execution layer gives no verdict on (it cannot
+/// name a hash the block asks for): however often the loop comes round, the
+/// parent is executed once and then once per pause of the driver's backoff,
+/// also when a commit names it. Once the layer can execute it, the next
+/// pause's end imports it.
+#[tokio::test]
+async fn a_held_childs_parent_without_a_verdict_keeps_to_the_backoff() {
+    let mut rig = node(4, 0, None).await;
+    let (a, _, body_a) = block(1, ID.genesis_hash);
+    rig.svc.handle_direct_body(body_a.into());
+    drain(&mut rig).await;
+    decide(&mut rig, 1, a).await;
+    let (s, _, body_s) = block_with_extra(2, a, 0x34);
+    let (c, header_c, _) = block_with_extra(3, s, 0x34);
+    rig.el.set_behaviour(MockBehaviour { new_payload_error: Some("no header found".to_owned()), ..Default::default() });
+    let pause = std::time::Duration::from_millis(250);
+    rig.svc.driver.set_import_retry_backoff(vec![pause; 64]);
+    rig.svc.remember_block(c, &header_c);
+    rig.svc.held_bodies.push(c);
+    let started = std::time::Instant::now();
+    gossip(&mut rig, &body_s);
+    let mut passes = 0;
+    while started.elapsed() < pause * 3 {
+        drain(&mut rig).await;
+        if passes == 20 {
+            decide(&mut rig, 2, s).await;
+        }
+        passes += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let sent = new_payloads(&rig, s);
+    // One, and one per pause that has passed (more on a slow machine).
+    let most = 1 + (started.elapsed().as_millis() / pause.as_millis()) as usize;
+    assert!(passes > 2 * most, "the loop came round often enough: {passes}");
+    assert!(rig.svc.held_bodies.contains(&c), "the child is held all along");
+    assert!((2..=most).contains(&sent), "{passes} passes sent {sent} imports, at most {most}");
+    rig.el.set_behaviour(MockBehaviour::default());
+    tokio::time::sleep(pause).await;
+    drain(&mut rig).await;
+    assert!(rig.svc.imported.contains(&s), "the driver's own retry imported it");
+}
+
 /// A profile-1 block on a 2 s slot grid, sealed by its view's proposer under
 /// `schedule` (the rig's keys in order, tenure 1). `time` is on the grid.
 fn profile1_block(

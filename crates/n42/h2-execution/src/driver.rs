@@ -2424,6 +2424,13 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         self.import_retry_due.iter().map(|(at, _)| *at).min()
     }
 
+    /// Whether `block_hash` ended without a verdict and waits out its pause:
+    /// [`Self::retry_failed_imports`] executes it again, and nothing else
+    /// needs to.
+    pub fn import_retry_pending(&self, block_hash: &B256) -> bool {
+        self.import_retry_due.iter().any(|(_, due)| due == block_hash)
+    }
+
     /// Blocks with a retry count held, for diagnostics.
     pub fn import_retries_held(&self) -> usize {
         self.import_retries.len()

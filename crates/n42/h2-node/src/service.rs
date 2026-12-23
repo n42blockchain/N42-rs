@@ -9868,6 +9868,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// an import was queued. For a block consensus has named (held, or
     /// committed): its unimported ancestors are on the certified branch, so
     /// this is not the unsolicited-body path (audit 2026-10 B-3, R2-I1).
+    ///
+    /// Called on every pass of the loop while the block is missing, so one
+    /// whose import ended without a verdict is left to the driver's own pause
+    /// (`ExecutionDriver::import_retry_pending`): started here it was sent
+    /// 167 times in a second.
     fn import_unimported_ancestor(&mut self, start: B256) -> bool {
         const ANCESTOR_WALK: usize = 16;
         let mut cursor = start;
@@ -9875,6 +9880,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             if self.imported.contains(&cursor)
                 || self.driver.importing().any(|hash| *hash == cursor)
                 || self.ready_bodies.contains(&cursor)
+                || self.driver.import_retry_pending(&cursor)
                 || !(self.body_store.contains_key(&cursor)
                     || self.driver.has_body(&cursor)
                     || self.driver.has_payload(&cursor))

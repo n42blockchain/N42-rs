@@ -156,6 +156,19 @@ impl EntryCertificate {
         }
     }
 
+    /// Whether a member in `view` leaves it on this certificate, received as a
+    /// `view_cert/1` reply. Not the same as `enter() > view`: a TC whose own
+    /// step ends at or below `view` moves nobody there, and its HighQC of
+    /// exactly `view` only raises the lock in place (AM48 1.3), although
+    /// `enter()` is `view + 1`. A JC is not sent so and moves nobody.
+    pub fn leads_out_of(&self, view: ViewNumber, vat: impl Fn(ViewNumber) -> ViewNumber) -> bool {
+        match self {
+            Self::Qc(qc) => qc.view > 0 && qc.view >= view,
+            Self::Tc(tc) => (tc.view > 0 && vat(tc.view) > view) || tc.high_qc.view > view,
+            Self::Jc(_) => false,
+        }
+    }
+
     /// Whether `self` ranks above `other` in the responder's and the
     /// journal's order: the higher `enter()`, then the higher view, then QC
     /// over TC over JC. Equal ranks are not above each other.

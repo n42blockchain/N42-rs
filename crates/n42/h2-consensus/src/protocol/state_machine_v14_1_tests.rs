@@ -611,7 +611,7 @@ fn a_restart_enters_what_the_journalled_certificate_enters() {
 
 /// Member `me` of the vector set of ruling 57, abstaining from nothing, in
 /// `view`.
-fn vector_member(doc: &Value, me: u32, view: u64) -> ConsensusEngine {
+fn vector_member(doc: &Value, me: u32, view: u64) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
     let sks: Keys = (0..4u8)
         .map(|i| {
             let seed = alloy_primitives::keccak256([b"n42-v14-vector-key".as_slice(), &[i]].concat());
@@ -623,7 +623,7 @@ fn vector_member(doc: &Value, me: u32, view: u64) -> ConsensusEngine {
         .enumerate()
         .map(|(i, sk)| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: sk.public_key(), p2p_peer_id: None })
         .collect();
-    let (tx, _rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
     let genesis = QuorumCertificate::genesis;
     let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
         me, sks[me as usize].clone(), EpochManager::new(ValidatorSet::new(&infos, 1)), 60_000, 120_000, tx,
@@ -633,7 +633,7 @@ fn vector_member(doc: &Value, me: u32, view: u64) -> ConsensusEngine {
     e.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: doc["chain_id"].as_u64().expect("chain"), genesis_hash });
     e.set_leader_tenure(doc["leader_tenure"].as_u64().expect("tenure"));
     e.set_rotate_on_timeout(doc["rotate_on_timeout_view"].as_u64(), doc["epoch_length"].as_u64().expect("epoch"));
-    e
+    (e, rx)
 }
 
 fn vector_hex(v: &Value) -> Vec<u8> {
@@ -648,7 +648,7 @@ fn vector_hex(v: &Value) -> Vec<u8> {
 fn the_vectors_of_ruling_57_on_the_engine() {
     let doc: Value = serde_json::from_str(include_str!("../../../h2-wire/testdata/v14_ruling57_vectors.json")).expect("vectors");
     let nonce = B256::from_slice(&vector_hex(&doc["nonce"]));
-    let mut asker = vector_member(&doc, 0, 1);
+    let (mut asker, _outputs) = vector_member(&doc, 0, 1);
     for case in doc["responder"].as_array().expect("cases") {
         let name = case["case"].as_str().expect("name");
         let held: Vec<TimeoutCertificate> = case["held"]
@@ -672,7 +672,7 @@ fn the_vectors_of_ruling_57_on_the_engine() {
             })
             .collect();
         for journalled in 0..held.len() {
-            let mut e = vector_member(&doc, 1, case["current_view"].as_u64().expect("view"));
+            let (mut e, _outputs) = vector_member(&doc, 1, case["current_view"].as_u64().expect("view"));
             e.restore_entry_certificates([EntryCertificate::Tc(held[journalled].clone())]);
             for tc in &held {
                 if tc.view != held[journalled].view {
@@ -707,4 +707,62 @@ fn the_vectors_of_ruling_57_on_the_engine() {
     }
     let outcome = outcome.expect("three reports");
     assert_eq!((Some(outcome.n0), Some(outcome.floor)), (round["n0"].as_u64(), round["floor"].as_u64()));
+}
+
+/// A member that holds a certificate says that it leads out of a view exactly
+/// when a member there, given this node's reply, leaves the view. The trap is a
+/// TC with VAT at or below the view and a HighQC of exactly the view: there is
+/// a reply, `enter()` is above the view, and the lock is all that moves.
+#[test]
+fn a_certificate_leads_out_of_a_view_only_if_it_moves_a_member_there() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let qc = |view| super::profile1_tests::prepare_qc(&probe, &sks, &vs, view, B256::repeat_byte(9));
+    let tc = |view, high| {
+        let mut tc = tc_by(&probe, &sks, &vs, view, &[1, 2, 3]);
+        tc.high_qc = qc(high);
+        EntryCertificate::Tc(tc)
+    };
+    let (mut answered, mut trapped) = (0, 0);
+    for cert in [tc(9, 8), tc(9, 9), tc(9, 20), tc(17, 40), EntryCertificate::Qc(qc(20))] {
+        let (mut server, ..) = recovered(1, 60, 0);
+        for tenure in [1, 8] {
+            server.set_leader_tenure(tenure);
+            server.set_rotate_on_timeout(Some(0), 200);
+            server.forget_journalled_entry();
+            server.restore_entry_certificates([cert.clone()]);
+            for view in 7..=42 {
+                let (mut asker, _, _, _outputs, _) = recovered(2, view, 0);
+                asker.set_leader_tenure(tenure);
+                asker.set_rotate_on_timeout(Some(0), 200);
+                let reply = server.view_cert_reply(view);
+                if let Some(reply) = &reply {
+                    asker.process_view_cert(&reply.encode()).expect("nothing to write");
+                    answered += 1;
+                }
+                let left = asker.current_view() > view;
+                assert_eq!(server.can_lead_out_of(view), left, "{} {} in view {view}, tenure {tenure}", cert.kind_name(), cert.view());
+                if reply.is_some() && !left {
+                    assert_eq!(asker.locked_qc().view, view, "the lock is raised in place");
+                    trapped += 1;
+                }
+            }
+        }
+    }
+    // TC(9) with HighQC 20 and TC(17) with HighQC 40, at either tenure.
+    assert!(answered > trapped);
+    assert_eq!(trapped, 4);
+}
+
+/// The second case of the vectors of ruling 57, and an asker in the view of the
+/// HighQC: it stays there with the lock raised; one view lower it enters 41.
+#[test]
+fn the_vector_with_a_high_qc_of_the_askers_view_does_not_move_it() {
+    let doc: Value = serde_json::from_str(include_str!("../../../h2-wire/testdata/v14_ruling57_vectors.json")).expect("vectors");
+    let ask = &doc["responder"][1]["view_cert"];
+    assert_eq!((ask["request_view"].as_u64(), ask["enter"].as_u64()), (Some(40), Some(41)));
+    for (view, ends) in [(40, 40), (39, 41)] {
+        let (mut asker, _outputs) = vector_member(&doc, 0, view);
+        asker.process_view_cert(&vector_hex(&ask["response_body"])).expect("taken");
+        assert_eq!((asker.current_view(), asker.locked_qc().view), (ends, 40), "an asker in {view}");
+    }
 }

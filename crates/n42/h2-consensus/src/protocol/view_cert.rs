@@ -90,8 +90,22 @@ impl ConsensusEngine {
     /// it enters above `view`; `None` is RESOURCE_UNAVAILABLE. A
     /// certificate whose QC (a TC's HighQC) verifies in no domain cannot be
     /// sent as a kind and is passed over for the next best. Not silenced by
-    /// E < S, and records nothing.
+    /// E < S, and records nothing. A reply need not move the asker: see
+    /// [`Self::can_lead_out_of`].
     pub fn view_cert_reply(&self, view: ViewNumber) -> Option<ViewCertReply> {
+        self.best_view_cert(view).map(|(_, reply)| reply)
+    }
+
+    /// Whether the reply this node gives a member in `view` takes it out of
+    /// `view`. This is the question for whoever stays silent because a
+    /// certificate is the answer (ruling 52 (e)): with a TC whose HighQC is of
+    /// exactly `view` there is a reply, and the member stays where it is.
+    pub fn can_lead_out_of(&self, view: ViewNumber) -> bool {
+        self.best_view_cert(view).is_some_and(|(cert, _)| cert.leads_out_of(view, self.vat()))
+    }
+
+    /// The certificate of [`Self::view_cert_reply`] and its reply.
+    fn best_view_cert(&self, view: ViewNumber) -> Option<(EntryCertificate, ViewCertReply)> {
         let vat = self.vat();
         let mut held: Vec<EntryCertificate> =
             self.held_certificates().into_iter().filter(|cert| !matches!(cert, EntryCertificate::Jc(_))).collect();
@@ -104,7 +118,7 @@ impl ConsensusEngine {
             if let Some((wire, changes_hash)) = self.report_wire_cert(&best)
                 && let Ok(reply) = ViewCertReply::new(&wire, changes_hash)
             {
-                return Some(reply);
+                return Some((best, reply));
             }
             tracing::warn!(target: "n42::cl::view_cert", kind = best.kind_name(), view = best.view(),
                 "a held certificate cannot be sent; answering with the next best");

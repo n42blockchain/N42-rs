@@ -514,6 +514,45 @@ pub(crate) mod tests {
         assert_eq!(built_of(&h(0x32)), None, "the oldest aliases are evicted");
     }
 
+    fn numbered(tag: u8, n: usize) -> B256 {
+        alloy_primitives::keccak256([&[tag][..], &n.to_le_bytes()].concat())
+    }
+
+    fn some_fields(b: u8) -> ExecutedFields {
+        ExecutedFields { state_root: B256::repeat_byte(b), receipts_root: B256::repeat_byte(b), logs_bloom: Bloom::default(), gas_used: 1, requests_hash: NO_REQUESTS_HASH }
+    }
+
+    /// A parent every sibling's check reads stays, however many siblings are
+    /// filed, each under the builder's hash and the sealed one.
+    #[test]
+    fn a_result_that_is_read_outlives_its_own_children() {
+        let _serial = serialized();
+        let (parent, fields) = (numbered(0x70, 0), some_fields(0x70));
+        remember(parent, fields);
+        for n in 0..=KEEP {
+            assert_eq!(get(&parent), Some(fields), "build {n}");
+            remember(numbered(0x71, n), some_fields(0x71));
+            remember(numbered(0x72, n), some_fields(0x71));
+        }
+        assert_eq!(wait_for(&parent, std::time::Duration::ZERO), Some(fields));
+        assert_eq!(get(&numbered(0x71, 0)), None, "an unread sibling falls out");
+    }
+
+    /// The same for a parent known by its sealed hash and filed under the
+    /// builder's: the read refreshes the entry the alias leads to.
+    #[test]
+    fn a_result_read_through_its_alias_outlives_its_children() {
+        let _serial = serialized();
+        let (sealed, built, fields) = (numbered(0x73, 0), numbered(0x73, 1), some_fields(0x73));
+        remember(built, fields);
+        note_built(sealed, built);
+        for n in 0..=KEEP {
+            assert_eq!(get(&sealed), Some(fields), "build {n}");
+            remember(numbered(0x74, n), some_fields(0x74));
+        }
+        assert_eq!(get(&sealed), Some(fields));
+    }
+
     /// What only an unfinished run recorded completes nobody else's result.
     #[test]
     fn a_runs_halves_are_read_by_the_run_alone() {

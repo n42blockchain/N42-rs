@@ -2234,6 +2234,29 @@ where
     <<Node as FullNodeTypes>::Types as NodeTypes>::Primitives: NodePrimitives<Block = n42_tx_types::Block>,
     <<Node as FullNodeTypes>::Types as NodeTypes>::Payload: EngineTypes,
 {
+    let block = build_on(node, eth_signer_key, consensus, parent_hash, timestamp).await?;
+    let client = node.engine_http_client();
+    let execution_payload = ExecutionPayloadV3::from_block_slow(&block.clone().into_block());
+    let status = EngineApiClient::new_payload_v3(&client, execution_payload, vec![], B256::ZERO).await?;
+    eyre::ensure!(status.is_valid(), "block {} on {parent_hash}: {status:?}", block.number());
+    Ok(block)
+}
+
+/// The build half of [`build_and_submit_on`].
+#[cfg(test)]
+async fn build_on<Node: FullNodeComponents, AddOns: RethRpcAddOns<Node>>(
+    node: &FullNode<Node, AddOns>,
+    eth_signer_key: &str,
+    consensus: &CapturingConsensusBuilder,
+    parent_hash: B256,
+    timestamp: u64,
+) -> eyre::Result<reth_primitives_traits::SealedBlock<n42_tx_types::Block>>
+where
+    <<<Node as FullNodeTypes>::Types as NodeTypes>::Payload as PayloadTypes>::PayloadAttributes:
+        From<reth::rpc::types::engine::PayloadAttributes>,
+    <<Node as FullNodeTypes>::Types as NodeTypes>::Primitives: NodePrimitives<Block = n42_tx_types::Block>,
+    <<Node as FullNodeTypes>::Types as NodeTypes>::Payload: EngineTypes,
+{
     let signer = PrivateKeySigner::from_bytes(&FixedBytes::from_str(eth_signer_key)?)?;
     let attributes = n42_payload_attributes(timestamp, parent_hash, signer.address());
     consensus.arm(eth_signer_key, None)?;
@@ -2251,12 +2274,7 @@ where
         .resolve_kind(payload_id, PayloadKind::default())
         .await
         .ok_or_else(|| eyre::eyre!("missing payload"))??;
-    let block = payload.block().clone();
-    let client = node.engine_http_client();
-    let execution_payload = ExecutionPayloadV3::from_block_slow(&block.clone().into_block());
-    let status = EngineApiClient::new_payload_v3(&client, execution_payload, vec![], B256::ZERO).await?;
-    eyre::ensure!(status.is_valid(), "block {} on {parent_hash}: {status:?}", block.number());
-    Ok(block)
+    Ok(payload.block().clone())
 }
 
 /// What one run of [`deferred_chain`] builds.
@@ -2276,6 +2294,10 @@ struct DeferredChainRun {
     fork: bool,
     /// Scratch directory tag.
     tag: &'static str,
+    /// This many own builds on the head after the canonical chain, nothing
+    /// committed: each filed under a second, sealed hash too, as the
+    /// own-block hand-off does (`payload_serve::file_root_and_fields`).
+    own_children: Option<u64>,
 }
 
 /// The deferred-execution dev chain at a given depth: APoS-sealed, QMDB,
@@ -2460,6 +2482,20 @@ async fn deferred_chain(run: DeferredChainRun) -> eyre::Result<serde_json::Value
         qmdb.on_canonical(header.hash())?;
     }
 
+    if let Some(count) = run.own_children {
+        use n42_engine_types::executed_fields;
+        let parent = canonical[run.last as usize].hash();
+        for n in 1..=count {
+            let block = build_on(&node, &key, &capturing_consensus, parent, T0 + 1_000 + n).await?;
+            let fields = executed_fields::get(&block.hash()).ok_or_else(|| eyre::eyre!("build {n}: its result is not recorded"))?;
+            let mut sealed = block.hash();
+            sealed.0[0] ^= 0xff;
+            executed_fields::remember(sealed, fields);
+            // Not `get`, which would itself keep the entry.
+            eyre::ensure!(executed_fields::missing_half(&parent) == "none", "the head's result is gone after {n} builds on it");
+        }
+    }
+
     // The mixed-fleet refusal on real blocks: at the other depth a header
     // whose two candidate ancestors' results differ is refused.
     if depth == 2 && run.fork_block == 0 {
@@ -2584,6 +2620,7 @@ async fn test_deferred_execution__an_explicit_depth_one_builds_the_same_blocks()
         carries: &[2, 3, 5],
         fork: false,
         tag: "explicit-d1",
+        own_children: None,
     })
     .await?;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/deferred_execution_vectors.json");
@@ -2611,6 +2648,7 @@ async fn test_deferred_execution_depth_2__headers_carry_the_grandparents_executi
         carries: &[1, 2, 3, 4, 5],
         fork: true,
         tag: "d2",
+        own_children: None,
     })
     .await?;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/deferred_execution_vectors_d2.json");
@@ -2764,4 +2802,16 @@ async fn test_altsig_transfer__is_mined_and_typed_0x50() -> eyre::Result<()> {
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// Views that end without a commit: this node builds child after child of the
+/// same head, and the head's result, which each of them carries, must stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_deferred_execution__a_heads_result_outlives_257_own_builds() -> eyre::Result<()> {
+    deferred_chain(DeferredChainRun {
+        depth: Some(1), fork_block: 0, last: 3, carries: &[2], fork: false, tag: "own-children",
+        own_children: Some(257),
+    })
+    .await
+    .map(drop)
 }

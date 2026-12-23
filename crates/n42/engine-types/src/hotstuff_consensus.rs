@@ -1284,6 +1284,26 @@ mod tests {
         assert_eq!(ancestor_executed_fields(&genesis, &block2, 3), None);
     }
 
+    /// At depth 2 a child carries its grandparent's result, so checking many
+    /// children of one parent reads that one; the parent's own result, which
+    /// the grandchildren will carry, must stay as well.
+    #[test]
+    fn at_depth_two_a_parents_result_outlives_its_children_too() {
+        let genesis = depth_two_genesis();
+        let name = |n: u64| alloy_primitives::keccak256([&b"depth-two-many-children"[..], &n.to_be_bytes()].concat());
+        let block = |number: u64, parent: u64| {
+            n42_sealed(Header { number, timestamp: number, parent_hash: name(parent), ..Default::default() }, name(number))
+        };
+        let (parent, child) = (block(11, 10), block(12, 11));
+        crate::executed_fields::remember(name(10), fields(0x10));
+        crate::executed_fields::remember(name(11), fields(0x11));
+        for n in 0..300 {
+            assert_eq!(ancestor_executed_fields(&genesis, &parent, 2), Some(fields(0x10)), "child {n}");
+            crate::executed_fields::remember(name(1_000 + n), fields(0x12));
+        }
+        assert_eq!(ancestor_executed_fields(&genesis, &child, 2), Some(fields(0x11)), "the grandchild");
+    }
+
     /// T3: the header check at depth 2 accepts result(N-2) and refuses
     /// result(N-1) (the depth-1 value) and result(N-3); a depth-1 chain judges
     /// the same headers the other way -- the mixed-fleet refusal, at unit level.
@@ -1750,6 +1770,33 @@ mod tests {
     fn deferred_consensus() -> HotStuffConsensus<n42_header::N42ChainSpec> {
         HotStuffConsensus::new(Arc::new(n42_header::N42ChainSpec::from(Arc::new(ChainSpecBuilder::mainnet().genesis(deferred_genesis()).build()))))
             .expect("the genesis committee pool builds")
+    }
+
+    /// 256 other results filed after the parent's: its valid child, accepted
+    /// before, has no verdict any more.
+    #[test]
+    fn a_child_is_accepted_after_256_siblings_were_filed() {
+        let c = deferred_consensus();
+        let mut parent_header = good_header(700, TS_SHANGHAI);
+        parent_header.state_root = B256::repeat_byte(0xD7);
+        let parent = sealed(parent_header);
+        let expected = fields(0x47);
+        let mut child = good_header(701, TS_SHANGHAI + 3);
+        child.parent_hash = parent.hash();
+        child.base_fee_per_gas = Some(875);
+        child.state_root = expected.state_root;
+        child.receipts_root = expected.receipts_root;
+        child.gas_used = expected.gas_used;
+        crate::executed_fields::remember(parent.hash(), expected);
+        for n in 0..=300u64 {
+            let mut sibling = child.clone();
+            sibling.extra_data = alloy_primitives::keccak256(n.to_be_bytes()).to_vec().into();
+            let sibling = sealed(sibling);
+            if let Err(err) = c.validate_header_against_parent(&sibling, &parent) {
+                panic!("sibling {n}: transient {}: {err}", c.is_transient_error(&err));
+            }
+            crate::executed_fields::remember(sibling.hash(), fields((n % 200) as u8));
+        }
     }
 
     #[test]

@@ -781,7 +781,9 @@ pub struct H2Service<E> {
     /// AM35: blocks the engine wants durable that could not be journalled
     /// yet (a body or an ancestor not here); tried again on every drain, and
     /// on a timer when nothing else wakes the loop ([`Self::durability_wake`]).
-    durability_pending: Vec<B256>,
+    /// With the height, kept here once known: the block may be forgotten
+    /// elsewhere before its height is committed.
+    durability_pending: Vec<(B256, Option<u64>)>,
     /// The timer's next wake and its pause, while it is armed.
     durability_retry: Option<(std::time::Instant, Duration)>,
     /// Whether the "no journal" warning was written.
@@ -2964,7 +2966,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.engine.vote_rules().leader_commit_needs_own_verdict() {
             return;
         }
-        let number = self.block_numbers.get(&block_hash).copied();
+        let number = self.known_height(&block_hash);
         match self.refused_own.iter_mut().find(|refused| refused.block_hash == block_hash) {
             Some(refused) => {
                 refused.number = refused.number.or(number);
@@ -3080,8 +3082,22 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// nothing is signed between an INVALID that stands after all and its halt.
     async fn judge_own_blocks(&mut self) {
         self.settle_own_valids().await;
+        self.find_refused_heights();
         self.halt_on_commit_refusal();
         self.forget_uncommitted_refusals();
+    }
+
+    /// Looks again for the heights of the refused own blocks without one: the
+    /// header may have come after the INVALID.
+    fn find_refused_heights(&mut self) {
+        if self.refused_own.iter().all(|refused| refused.number.is_some()) {
+            return;
+        }
+        let mut refused_own = std::mem::take(&mut self.refused_own);
+        for refused in refused_own.iter_mut().filter(|refused| refused.number.is_none()) {
+            refused.number = self.known_height(&refused.block_hash);
+        }
+        self.refused_own = refused_own;
     }
 
     /// Forgets the refused own blocks the chain left behind: the committed
@@ -5245,7 +5261,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         for action in self.driver.retry_failed_imports().await {
             self.apply_driver_action(action, events)?;
         }
-        for block_hash in self.durability_pending.clone() {
+        self.drop_idle_durability();
+        for (block_hash, _) in self.durability_pending.clone() {
             self.make_durable(block_hash).await;
         }
         self.drain_pulled_imports(events, None).await;
@@ -9490,13 +9507,13 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn durability_wait(&mut self, block_hash: B256, reason: &str) {
-        if !self.durability_pending.contains(&block_hash) {
+        if !self.durability_pending.iter().any(|(pending, _)| *pending == block_hash) {
             info!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: not durable yet; tried again on every drain and on a timer");
             // Bounded: only the current view's block matters to the engine.
             if self.durability_pending.len() >= 16 {
                 self.durability_pending.remove(0);
             }
-            self.durability_pending.push(block_hash);
+            self.durability_pending.push((block_hash, self.known_height(&block_hash)));
             // A new block starts with the short pause.
             self.durability_retry = None;
         }
@@ -9507,13 +9524,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// execution layer has the body a moment later), and the commit vote would
     /// then wait for the view timer. The pause doubles from
     /// [`DURABILITY_RETRY_MIN`] to [`DURABILITY_RETRY_MAX`]; the drains before
-    /// this call have just tried them. A block at or below the committed
-    /// height arms nothing: no vote waits for it any more.
+    /// this call have just tried them.
     fn durability_wake(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
-        let waits = self.durability_pending.iter().any(|hash| {
-            self.block_numbers.get(hash).is_none_or(|number| self.committed_height.is_none_or(|committed| *number > committed))
-        });
-        if !waits {
+        self.drop_idle_durability();
+        if self.durability_pending.is_empty() {
             self.durability_retry = None;
             return None;
         }
@@ -9529,8 +9543,35 @@ impl<E: ExecutionLayer> H2Service<E> {
         Some(at)
     }
 
+    /// Drops the blocks no vote waits for any more: those at or below the
+    /// committed height, and all of them once this node has stopped voting.
+    /// A committed block can be certified again in a later view, for members
+    /// that missed its Decide; it stays while a commit vote is held for it.
+    fn drop_idle_durability(&mut self) {
+        if self.durability_pending.is_empty() {
+            return;
+        }
+        if self.safety_halt.is_some() || self.engine.voting_halted().is_some() {
+            self.durability_pending.clear();
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.durability_pending);
+        pending.retain_mut(|(block, height)| {
+            *height = height.or_else(|| self.known_height(block));
+            self.engine.holds_vote_for_durable(block)
+                || height.is_none_or(|height| self.committed_height.is_none_or(|committed| height > committed))
+        });
+        self.durability_pending = pending;
+    }
+
+    /// The height of a block whose header, or its link in the committed-head
+    /// rule, is held here.
+    fn known_height(&self, block_hash: &B256) -> Option<u64> {
+        self.block_numbers.get(block_hash).copied().or_else(|| self.engine.header_link(block_hash).map(|(height, _)| height))
+    }
+
     fn report_durable(&mut self, block_hash: B256) {
-        self.durability_pending.retain(|pending| *pending != block_hash);
+        self.durability_pending.retain(|(pending, _)| *pending != block_hash);
         if let Err(err) = self.engine.process_event(ConsensusEvent::BlockDurable(block_hash)) {
             report_engine_error(&err, "durable block", &mut self.fatal);
         }

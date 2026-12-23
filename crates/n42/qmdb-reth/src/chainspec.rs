@@ -117,10 +117,26 @@ fn check_raw_config_digest(raw: &str, genesis: &alloy_genesis::Genesis) -> eyre:
 
 /// The refusals [`N42ChainSpecParser`] applies to every genesis it loads.
 pub fn check_genesis(genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    check_genesis_base_fee(genesis)?;
     n42_qmdb_state::validate_alloc(&genesis.alloc)?;
     crate::refuse_unimplemented_rules(genesis)?;
     crate::profile1::profile1(genesis)?;
     Ok(())
+}
+
+/// A genesis `baseFeePerGas` must fit the header's `u64` field.
+///
+/// The JSON value is read as a `u128`, and reth's genesis header builder
+/// narrows it with `as u64`: 2^64 would become a base fee of 0 and a genesis
+/// hash no other client computes (gov5 and n42-26 refuse the value).
+pub fn check_genesis_base_fee(genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    match genesis.base_fee_per_gas {
+        Some(fee) if fee > u128::from(u64::MAX) => Err(eyre::eyre!(
+            "genesis baseFeePerGas {fee} is above u64::MAX ({}): the header's base fee is a 64-bit value",
+            u64::MAX
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -224,6 +240,39 @@ mod tests {
         assert!(message.contains("nonce 0, zero balance and empty code"), "{message}");
         // The same entry with a nonce is an ordinary account.
         parse_path(&fixture("genesis_alloc_storage_with_nonce.json")).expect("a nonce keeps the account");
+    }
+
+    fn genesis_text_with_base_fee(fee: &str) -> String {
+        format!(
+            r#"{{
+                "config": {{ "chainId": 1143, "londonBlock": 0, "shanghaiTime": 0, "cancunTime": 0 }},
+                "alloc": {{
+                    "0x0000000000000000000000000000000000000001": {{ "balance": "0x64" }}
+                }},
+                "difficulty": "0x0", "gasLimit": "0x1c9c380", "timestamp": "0x0",
+                "extraData": "0x", "nonce": "0x0", "baseFeePerGas": "{fee}",
+                "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                "coinbase": "0x0000000000000000000000000000000000000000",
+                "number": "0x0", "gasUsed": "0x0",
+                "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+            }}"#
+        )
+    }
+
+    /// A `baseFeePerGas` above `u64::MAX` is refused at load, with the value
+    /// named; `u64::MAX` itself loads and is the genesis header's base fee.
+    #[test]
+    fn a_genesis_base_fee_above_u64_is_refused() {
+        for fee in ["0x10000000000000000", "0xffffffffffffffffffffffffffffffff"] {
+            let err = N42ChainSpecParser::parse(&genesis_text_with_base_fee(fee)).expect_err(fee);
+            let message = format!("{err:#}");
+            assert!(message.contains("baseFeePerGas"), "{message}");
+            assert!(message.contains("u64::MAX"), "{message}");
+        }
+        let spec = N42ChainSpecParser::parse(&genesis_text_with_base_fee("0xffffffffffffffff")).expect("u64::MAX loads");
+        assert_eq!(spec.genesis_header.base_fee_per_gas, Some(u64::MAX));
+        let spec = N42ChainSpecParser::parse(&genesis_text_with_base_fee("0x3b9aca00")).expect("1 gwei loads");
+        assert_eq!(spec.genesis_header.base_fee_per_gas, Some(1_000_000_000));
     }
 
     /// A genesis with `rotateOnTimeoutView` loads, and the parsed `hotstuff`

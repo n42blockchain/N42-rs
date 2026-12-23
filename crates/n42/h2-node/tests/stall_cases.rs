@@ -496,6 +496,7 @@ fn checkpoint(committed: &QuorumCertificate) -> ConsensusCheckpoint {
 }
 
 struct Lost {
+    header: n42_h2_consensus::N42Header,
     hash: B256,
     parent: B256,
     body: Vec<u8>,
@@ -512,6 +513,7 @@ async fn power_cut(by: By, holders: usize) -> (Fleet, Lost) {
     lost_header.gas_limit += 1;
     let hash = lost_header.hash_slow();
     let lost = Lost {
+        header: lost_header.clone(),
         hash,
         parent,
         body: n42_h2_net::encode_block_rlp_raw(&lost_header, &[], &[], None),
@@ -570,6 +572,9 @@ async fn held_by_the_quorum(by: By) {
 enum Change {
     /// An absent member comes back in this state.
     Back(Entered),
+    /// The absent holder comes back with its journal, and its execution
+    /// layer still has the block too.
+    BackLayerHolds,
     /// The member ahead is restarted with its data.
     RestartAhead,
     /// All five are restarted with their data.
@@ -590,6 +595,12 @@ async fn lost_everywhere(by: By, change: Change) {
     let limit = match change {
         Change::Back(entered) => {
             disk(&fleet, &lost, 5, entered, false);
+            fleet.start(5).await;
+            GOES_ON_WITHIN
+        }
+        Change::BackLayerHolds => {
+            disk(&fleet, &lost, 5, Entered::Intact, false);
+            fleet.layers[5].hold_block(ChainBlock { header: lost.header.clone(), transactions: Vec::new(), withdrawals: None });
             fleet.start(5).await;
             GOES_ON_WITHIN
         }
@@ -702,4 +713,14 @@ async fn q2c_restart_all_by_tc() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn q2d_nothing_by_tc() {
     lost_everywhere(By::Tc, Change::Nothing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q3_holder_back_with_the_block_in_its_layer_by_qc() {
+    lost_everywhere(By::Qc, Change::BackLayerHolds).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q3_holder_back_with_the_block_in_its_layer_by_tc() {
+    lost_everywhere(By::Tc, Change::BackLayerHolds).await;
 }

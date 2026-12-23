@@ -408,7 +408,7 @@ pub const fn fields_from_child_header_deferring_requests(child: &alloy_consensus
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The registry is process-global: the eviction test floods it past
@@ -416,7 +416,7 @@ mod tests {
     /// Tests that touch it hold this lock.
     static REGISTRY_TESTS: Mutex<()> = Mutex::new(());
 
-    fn serialized() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn serialized() -> std::sync::MutexGuard<'static, ()> {
         REGISTRY_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -517,6 +517,7 @@ mod tests {
     /// What only an unfinished run recorded completes nobody else's result.
     #[test]
     fn a_runs_halves_are_read_by_the_run_alone() {
+        let _serial = serialized();
         let block = B256::repeat_byte(0xe7);
         let (run, wrong, right) = (u64::MAX - 7, B256::repeat_byte(0xbd), B256::repeat_byte(0xbe));
         in_run(run, || remember_state_root(block, wrong));

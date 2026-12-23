@@ -566,6 +566,8 @@ cmd_snapshot_import() {
   rm -rf "$d/el" "$d/consensus"
   taskset -c "$P1_CPUS" "$init_bin" init --datadir "$d/el" --chain "$G" --bundle "$bundle" \
     > "$P1_DIR/import-$si_i/init.log" 2>&1 || { echo "init failed: $P1_DIR/import-$si_i/init.log" >&2; tail -5 "$P1_DIR/import-$si_i/init.log" >&2; exit 1; }
+  # The execution layer starts above genesis: a floor of 0 is refused beside it.
+  rm -f "$d/.fresh-floor0"
   echo "init: $(strip "$P1_DIR/import-$si_i/init.log" | /usr/bin/grep -aE '^(bundle|head|anchor|state|QMDB)' | tr '\n' ';')"
   P1_MEMBERS=$si_i cmd_up
 }

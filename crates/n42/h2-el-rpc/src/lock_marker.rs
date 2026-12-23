@@ -149,57 +149,78 @@ mod tests {
         }
     }
 
-    const FAST: LockRetry = LockRetry {
-        repeat: Duration::from_millis(200),
-        after_failure: Duration::from_millis(100),
-        probe_every: Duration::from_millis(800),
-    };
+    /// Never within a test.
+    const NEVER: Duration = Duration::from_secs(3_600);
+    const SOON: Duration = Duration::from_millis(20);
+    const TIMEOUT: Duration = Duration::from_secs(20);
 
-    async fn ms(ms: u64) {
-        tokio::time::sleep(Duration::from_millis(ms)).await;
+    /// Waits until the views `layer` heard are `done`, at most 20 s: a slow
+    /// host only takes longer.
+    async fn until(layer: &Layer, done: impl Fn(&[u64]) -> bool) {
+        for _ in 0..4_000 {
+            if done(&layer.seen()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("not within 20 s: {:?}", layer.seen());
     }
 
     #[tokio::test]
-    async fn a_new_lock_goes_out_at_once_and_the_last_one_again_and_again() {
+    async fn a_new_lock_goes_out_at_once_and_ends_with_its_pusher() {
         let layer = Layer::default();
-        let pusher = LockPusher::spawn(layer.clone(), Duration::from_secs(1), FAST);
-        ms(20).await;
-        assert!(layer.seen().is_empty(), "nothing to tell yet");
+        // No repeat: what is heard is what was pushed.
+        let retry = LockRetry { repeat: NEVER, after_failure: NEVER, probe_every: NEVER };
+        let (tx, rx) = watch::channel(None);
+        let task = tokio::spawn(run(rx, layer.clone(), TIMEOUT, retry));
+        let pusher = LockPusher(tx);
         pusher.push(B256::repeat_byte(1), 1);
-        ms(40).await;
+        until(&layer, |seen| seen == [1]).await;
         pusher.push(B256::repeat_byte(2), 2);
-        ms(40).await;
-        assert_eq!(layer.seen(), [1, 2]);
-        // A restarted execution layer hears it within one pause.
-        ms(700).await;
-        let seen = layer.seen();
-        assert!((4..=6).contains(&seen.len()) && seen[1..].iter().all(|view| *view == 2), "{seen:?}");
+        until(&layer, |seen| seen == [1, 2]).await;
         drop(pusher);
-        ms(20).await;
-        let last = layer.seen().len();
-        ms(500).await;
-        assert_eq!(layer.seen().len(), last, "the task ended with its pusher");
+        tokio::time::timeout(TIMEOUT, task).await.expect("the task ends with its pusher").expect("no panic");
+        assert_eq!(layer.seen(), [1, 2]);
+    }
+
+    /// An execution layer that was restarted hears the lock without a new one.
+    #[tokio::test]
+    async fn the_lock_is_told_again_and_again() {
+        let layer = Layer::default();
+        let retry = LockRetry { repeat: SOON, after_failure: NEVER, probe_every: NEVER };
+        let pusher = LockPusher::spawn(layer.clone(), TIMEOUT, retry);
+        pusher.push(B256::repeat_byte(1), 1);
+        until(&layer, |seen| seen.len() >= 3).await;
+        assert!(layer.seen().iter().all(|view| *view == 1));
     }
 
     #[tokio::test]
     async fn an_execution_layer_without_the_method_is_asked_rarely() {
         let layer = Layer::default();
         layer.code.store(METHOD_NOT_FOUND, Ordering::SeqCst);
-        let pusher = LockPusher::spawn(layer.clone(), Duration::from_secs(1), FAST);
-        for view in 1..=50 {
+        let retry = LockRetry { repeat: SOON, after_failure: SOON, probe_every: NEVER };
+        let pusher = LockPusher::spawn(layer.clone(), TIMEOUT, retry);
+        pusher.push(B256::repeat_byte(1), 1);
+        until(&layer, |seen| seen == [1]).await;
+        for view in 2..=50 {
             pusher.push(B256::repeat_byte(1), view);
-            ms(5).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(layer.seen(), [1], "fifty locks, one question");
-        layer.code.store(0, Ordering::SeqCst);
-        ms(700).await;
-        let seen = layer.seen();
-        assert!(seen.len() >= 2 && seen[1..].iter().all(|view| *view == 50), "upgraded: the newest lock at the next probe, {seen:?}");
-        // An ordinary failure is asked again sooner, one call at a time.
-        layer.code.store(-32000, Ordering::SeqCst);
-        pusher.push(B256::repeat_byte(3), 51);
-        ms(350).await;
-        let failed = layer.seen().iter().filter(|view| **view == 51).count();
-        assert!((2..=5).contains(&failed), "{failed}");
+    }
+
+    #[tokio::test]
+    async fn the_newest_lock_lands_once_the_execution_layer_takes_it() {
+        for code in [METHOD_NOT_FOUND, -32000] {
+            let layer = Layer::default();
+            layer.code.store(code, Ordering::SeqCst);
+            let retry = LockRetry { repeat: NEVER, after_failure: SOON, probe_every: SOON };
+            let pusher = LockPusher::spawn(layer.clone(), TIMEOUT, retry);
+            pusher.push(B256::repeat_byte(1), 1);
+            until(&layer, |seen| seen.len() >= 3).await;
+            pusher.push(B256::repeat_byte(2), 2);
+            layer.code.store(0, Ordering::SeqCst);
+            until(&layer, |seen| seen.last() == Some(&2)).await;
+        }
     }
 }

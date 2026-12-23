@@ -12,14 +12,13 @@
 //! life already signed something else is a `DOUBLE SIGNATURE` note. The test
 //! fails with all notes together, so one run shows the whole picture.
 //!
-//! The rules S and E are in the code; the start rules (5a-5d) are not, and
-//! the tests that need them are ignored: run with `--ignored`, they fail and
-//! their notes show the double vote. A deleted vote log is refused once only:
+//! The rules S and E are in the code. The start rules (5a-5d) and ruling
+//! 52 (h) are not: the steps that need them are named in [`KNOWN_OPEN`], and
+//! some of them are double votes. A deleted vote log is refused once only:
 //! the refused start leaves an empty log behind, and the next start takes
-//! that for a member that never voted. Only names that exist on the 2026-12-22 pin
-//! (`68e646c94`) and on main are used, so the same file runs on both; the
-//! pin's `Cargo.toml` needs `sha2.workspace = true` under this crate's
-//! dev-dependencies.
+//! that for a member that never voted. While (h) is missing, a step that says
+//! `"abstains": false` holds for the wrong reason: the collected floor had
+//! already ended the abstention.
 //!
 //! What "loses its record" is in this client: the watermarks, the lock, the
 //! view and the entry certificates are one file, `vote-log.bin`. A vector's
@@ -39,16 +38,16 @@ use n42_h2_consensus::{
 };
 use n42_h2_node::{ConsensusStore, FloorStart, StoreError};
 use n42_h2_primitives::consensus::{
-    ConsensusMessage, EntryCertificate, H2V4ChainIdentity, Proposal, QcDomain, QuorumCertificate, TimeoutCertificate,
+    ConsensusMessage, Decide, EntryCertificate, H2V4ChainIdentity, Proposal, QcDomain, QuorumCertificate, TimeoutCertificate,
 };
 use n42_h2_primitives::BlsSecretKey;
-use n42_h2_wire::view_report::{CERT_KIND_TC, CERT_KIND_VOTE_QC};
+use n42_h2_wire::view_report::{ViewReport, ViewReportCert, CERT_KIND_TC, CERT_KIND_VOTE_QC};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-const LOST_RECORDS: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-3.json");
-const LOST_RECORDS_SHA: &str = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b643b8b9328760c97";
+const LOST_RECORDS: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-5.json");
+const LOST_RECORDS_SHA: &str = "595a260742cc88e5f8779da53333d128dc026bd6cc3798b84c68d23996622bc2";
 const VIEW_1: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-view-1.json");
 const VIEW_1_SHA: &str = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1";
 
@@ -65,6 +64,50 @@ const REFUSED_BY_5D: [(&str, u64); 6] = [
     ("a_timeout_in_view_1_is_a_trace", 9),
 ];
 
+/// The steps that end otherwise than the vectors say, by vector, kind of loss,
+/// step (from 0) and note: the start rules 5a-5d and ruling 52 (h) (an
+/// abstaining member signs nothing, and a collected floor alone does not end
+/// the abstention) are not built. A replay fails when a step not listed here
+/// differs, and when a listed one holds: the list shrinks with the code.
+const KNOWN_OPEN: &[(&str, Loss, usize, &str)] = &[
+    ("wiped_member_with_a_floor_is_silent", Loss::Deleted, 13, "member 1 signs Timeout in view 16 with HighQC 8, the vector says nothing"),
+    ("abstaining_member_is_silent", Loss::Deleted, 11, "member 0 signs Timeout in view 16 with HighQC 8, the vector says nothing"),
+    ("abstaining_member_is_silent", Loss::Deleted, 12, "member 1 signs Timeout in view 16 with HighQC 8, the vector says nothing"),
+    ("a_start_refuses_a_floor_that_its_disk_contradicts", Loss::Deleted, 4, "DOUBLE SIGNATURE: member 1 signs vote B in view 16 after {\"vote A\"}"),
+    ("a_start_refuses_a_floor_that_its_disk_contradicts", Loss::Deleted, 4, "member 1 votes B in view 16: true, the vector says false (proposal refused: None)"),
+    ("a_start_refuses_a_floor_that_its_disk_contradicts", Loss::Emptied, 2, "a start with floor 0 is accepted, the vector refuses it"),
+    ("a_start_refuses_a_floor_that_its_disk_contradicts", Loss::Emptied, 2, "DOUBLE SIGNATURE: member 1 signs vote B in view 16 after {\"vote A\"}"),
+    ("a_start_refuses_a_floor_that_its_disk_contradicts", Loss::Emptied, 2, "a start with floor 16 is accepted, the vector refuses it"),
+    ("a_commit_above_the_floor_ends_the_abstention", Loss::Deleted, 1, "member 1 abstains: false, the vector says true"),
+    ("a_commit_above_the_floor_ends_the_abstention", Loss::Deleted, 4, "member 1 abstains: false, the vector says true"),
+    ("a_commit_above_the_floor_ends_the_abstention", Loss::Deleted, 5, "member 1 signs Timeout in view 34 with HighQC 33, the vector says nothing"),
+    ("a_commit_at_the_floor_does_not", Loss::Deleted, 1, "member 1 abstains: false, the vector says true"),
+    ("a_commit_at_the_floor_does_not", Loss::Deleted, 4, "member 1 abstains: false, the vector says true"),
+    ("a_commit_at_the_floor_does_not", Loss::Deleted, 5, "member 1 signs Timeout in view 33 with HighQC 32, the vector says nothing"),
+    ("a_floor_of_the_operator_ends_it_without_a_commit", Loss::Deleted, 3, "member 1 signs Timeout in view 9 with HighQC 8, the vector says nothing"),
+    ("a_later_round_gives_a_higher_floor", Loss::Deleted, 1, "member 1 abstains: false, the vector says true"),
+    ("a_later_round_gives_a_higher_floor", Loss::Deleted, 4, "member 1 abstains: false, the vector says true"),
+    ("a_later_round_gives_a_higher_floor", Loss::Deleted, 5, "member 1 abstains: false, the vector says true"),
+    ("a_later_round_gives_a_higher_floor", Loss::Deleted, 6, "member 1 abstains: false, the vector says true"),
+    ("a_later_round_gives_a_higher_floor", Loss::Deleted, 7, "member 1 signs Timeout in view 34 with HighQC 33, the vector says nothing"),
+    ("a_later_round_gives_a_higher_floor", Loss::Deleted, 8, "member 1 abstains: false, the vector says true"),
+    ("a_restart_before_the_end_begins_anew", Loss::Deleted, 1, "member 1 abstains: false, the vector says true"),
+    ("a_restart_before_the_end_begins_anew", Loss::Deleted, 4, "member 1 abstains: false, the vector says true"),
+    ("a_restart_before_the_end_begins_anew", Loss::Deleted, 8, "member 1 abstains: false, the vector says true"),
+    ("a_restart_before_the_end_begins_anew", Loss::Deleted, 9, "member 1 signs Timeout in view 34 with HighQC 0, the vector says nothing"),
+    ("a_restart_before_the_end_begins_anew", Loss::Deleted, 10, "member 1 abstains: false, the vector says true"),
+    ("a_restart_before_the_end_begins_anew", Loss::Deleted, 11, "member 1 abstains: false, the vector says true"),
+    ("the_parent_of_the_block_is_missing", Loss::Deleted, 1, "member 1 abstains: false, the vector says true"),
+    ("the_parent_of_the_block_is_missing", Loss::Deleted, 4, "member 1 abstains: false, the vector says true"),
+    ("the_parent_of_the_block_is_missing", Loss::Deleted, 5, "member 1 signs Timeout in view 34 with HighQC 33, the vector says nothing"),
+    ("a_timeout_in_view_1_is_a_trace", Loss::Emptied, 1, "a start with floor 0 is accepted, the vector refuses it"),
+    ("a_timeout_in_view_1_is_a_trace", Loss::Emptied, 1, "DOUBLE SIGNATURE: member 1 signs vote B in view 1 after {\"Timeout\"}"),
+    ("a_timeout_in_view_1_is_a_trace", Loss::Emptied, 1, "a start with floor 1 is accepted, the vector refuses it"),
+    ("a_vote_in_view_1_is_a_trace", Loss::Emptied, 1, "a start with floor 0 is accepted, the vector refuses it"),
+    ("a_vote_in_view_1_is_a_trace", Loss::Emptied, 1, "DOUBLE SIGNATURE: member 1 signs vote B in view 1 after {\"vote A\"}"),
+    ("a_vote_in_view_1_is_a_trace", Loss::Emptied, 1, "a start with floor 1 is accepted, the vector refuses it"),
+];
+
 const IDENTITY: H2V4ChainIdentity = H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) };
 const TENURE: u64 = 8;
 const EPOCH_LENGTH: u64 = 200;
@@ -77,7 +120,21 @@ fn block(name: &str) -> B256 {
     match name {
         "A" => B256::repeat_byte(0xAA),
         "B" => B256::repeat_byte(0xBB),
+        "C" => B256::repeat_byte(0xCC),
+        "D" => B256::repeat_byte(0xDD),
+        "E" => B256::repeat_byte(0xEE),
+        "P" => P,
         other => panic!("no block {other} in the vectors"),
+    }
+}
+
+/// The parent of each block that a member can hold in the vectors.
+fn parent_of(name: &str) -> B256 {
+    match name {
+        "P" => B256::ZERO,
+        "D" => block("C"),
+        "E" => block("D"),
+        _ => P,
     }
 }
 
@@ -107,7 +164,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// How the one vote-log file is lost.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Loss {
     Deleted,
     Emptied,
@@ -257,13 +314,25 @@ impl Fleet {
         votes.build_qc_with_profile_message(&self.set, &message, profile).expect("a QC")
     }
 
-    /// `TC(view)`, signed by 0, 1 and 2, carrying `PrepareQC(8)`.
+    /// `CommitQC(view)` for `block`, signed by the members other than 1.
+    fn commit_qc(&self, view: u64, block: B256) -> QuorumCertificate {
+        let profile = self.blank(0).engine.signing_profile();
+        let message = profile.commit_message(view, block, B256::ZERO);
+        let mut votes = VoteCollector::new(view, block, self.set.len());
+        for i in [0u32, 2, 3] {
+            votes.add_vote(i, profile.sign(&self.keys[i as usize], &message)).expect("a commit vote");
+        }
+        votes.build_qc_with_profile_message(&self.set, &message, profile).expect("a CommitQC")
+    }
+
+    /// `TC(view)`, carrying `PrepareQC(8)`: `TC(9)` is signed by 0, 1 and 2,
+    /// a later one by 0, 2 and 3.
     fn tc(&self, view: u64) -> TimeoutCertificate {
         let high_qc = self.prepare_qc(8, P);
         let profile = self.blank(0).engine.signing_profile();
         let message = profile.timeout_message(view);
         let mut timeouts = TimeoutCollector::new(view, self.set.len());
-        for i in 0..3u32 {
+        for i in if view == 9 { [0u32, 1, 2] } else { [0, 2, 3] } {
             timeouts
                 .add_timeout(i, profile.sign(&self.keys[i as usize], &message), high_qc.clone())
                 .expect("a timeout");
@@ -440,7 +509,68 @@ impl Fleet {
         self.nodes.insert(member, node);
     }
 
+    /// The view timer of `member` runs out in `view`; what the vector says it
+    /// signs then: a Timeout, or nothing at all.
+    fn time_out(&mut self, number: usize, member: u32, view: u64, step: &Value) {
+        let Some(node) = self.node(member) else { return };
+        let current = node.engine.current_view();
+        if current != view {
+            return self.note(number, format!("member {member} is in view {current}, the vector has it in {view}"));
+        }
+        node.engine.on_timeout().expect("the view timer");
+        let high_qc = node.sent().iter().find_map(|out| match out {
+            EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) if t.view == view => Some(t.high_qc.view),
+            _ => None,
+        });
+        if high_qc.is_some() {
+            assert!(node.engine.last_voted_view() >= view, "a Timeout raises the watermarks");
+            self.sign(number, member, view, "Timeout");
+        }
+        match (high_qc, step["signs"].is_null()) {
+            (Some(high), true) => self.note(
+                number,
+                format!("member {member} signs Timeout in view {view} with HighQC {high}, the vector says nothing"),
+            ),
+            (None, false) => self.note(number, format!("member {member} signs no Timeout in view {view}")),
+            (Some(high), false) => {
+                if let Some(wanted) = step["high_qc_view"].as_u64()
+                    && high != wanted
+                {
+                    self.note(number, format!("member {member}'s HighQC is of view {high}, the vector says {wanted}"));
+                }
+            }
+            (None, true) => {}
+        }
+    }
+
+    /// What holds after a step that says so: abstention, lock and floor.
+    fn check_state(&mut self, number: usize, member: u32, step: &Value) {
+        if ["abstains", "lock_at_least", "floor_at_least"].iter().all(|name| step[name].is_null()) {
+            return;
+        }
+        let Some(node) = self.node(member) else { return };
+        let abstains = node.engine.vote_floor().is_abstaining();
+        let lock = node.engine.locked_qc().view;
+        let floor = node.engine.vote_floor().floor().unwrap_or_default();
+        if step["abstains"].as_bool().is_some_and(|wanted| wanted != abstains) {
+            self.note(number, format!("member {member} abstains: {abstains}, the vector says {}", step["abstains"]));
+        }
+        if step["lock_at_least"].as_u64().is_some_and(|wanted| lock < wanted) {
+            self.note(number, format!("member {member}'s lock is {lock}, the vector says {}", step["lock_at_least"]));
+        }
+        if step["floor_at_least"].as_u64().is_some_and(|wanted| floor < wanted) {
+            self.note(number, format!("member {member}'s floor is {floor}, the vector says {}", step["floor_at_least"]));
+        }
+    }
+
     fn step(&mut self, number: usize, step: &Value) {
+        self.act(number, step);
+        if let Some(member) = step["member"].as_u64() {
+            self.check_state(number, member as u32, step);
+        }
+    }
+
+    fn act(&mut self, number: usize, step: &Value) {
         if let Some(asker) = step["asks"].as_u64() {
             return self.ask_all(number, asker as u32, step);
         }
@@ -451,6 +581,11 @@ impl Fleet {
             let qc = self.prepare_qc(8, P);
             // Built only when asked for: TC(8) could not carry PrepareQC(8).
             let tc = (certificate == "TC").then(|| self.tc(view));
+            let commit = (certificate == "CommitQC").then(|| {
+                let block_hash = block(step["block"].as_str().expect("a block"));
+                let commit_qc = self.commit_qc(view, block_hash);
+                Decide { view, block_hash, commit_qc, validator_changes_hash: B256::ZERO }
+            });
             let Some(node) = self.node(member) else { return };
             match certificate {
                 "PrepareQC" => {
@@ -460,17 +595,25 @@ impl Fleet {
                 "TC" => {
                     node.engine.adopt_embedded_tc(&tc.expect("built above")).expect("the TC");
                 }
+                "CommitQC" => {
+                    let decide = ConsensusMessage::Decide(commit.expect("built above"));
+                    node.engine.process_event(ConsensusEvent::Message(decide)).expect("the Decide");
+                }
                 other => panic!("no certificate {other}"),
             }
             assert_eq!(Some(node.engine.current_view()), step["enters"].as_u64(), "{} step {number}", self.name);
-        } else if step["signs"] == "Timeout" {
-            let view = view.expect("a view");
+        } else if step.get("signs").is_some_and(|signs| signs.is_null() || signs == "Timeout") {
+            self.time_out(number, member, view.expect("a view"), step);
+        } else if let Some(name) = step["has_block"].as_str() {
             let Some(node) = self.node(member) else { return };
-            assert_eq!(node.engine.current_view(), view, "the member is in the view it gives up");
-            node.engine.on_timeout().expect("the view timer");
-            let _ = node.sent();
-            assert!(node.engine.last_voted_view() >= view, "a Timeout raises the watermarks");
-            self.sign(number, member, view, "Timeout");
+            node.engine.remember_parent(block(name), parent_of(name));
+            for event in [ConsensusEvent::BlockImported(block(name)), ConsensusEvent::BlockDurable(block(name))] {
+                node.engine.process_event(event).expect("the block");
+            }
+        } else if let Some(floor) = step["collected_floor"].as_u64() {
+            // As the node does when a round of reports completes.
+            let Some(node) = self.node(member) else { return };
+            node.engine.set_vote_floor(floor).expect("the floor");
         } else if let Some(name) = step["offered"].as_str() {
             let view = view.expect("a view");
             if self.node(member).is_none() {
@@ -485,7 +628,14 @@ impl Fleet {
             if Some(votes) != step["votes"].as_bool() {
                 self.note(number, format!("member {member} votes {name} in view {view}: {votes}, the vector says {} (proposal refused: {refused:?})", step["votes"]));
             }
+        } else if step["restarts"] == true {
+            self.nodes.remove(&member);
+            let _ = self.node(member);
         } else if step["loses_record"] == true {
+            // A vector that begins with the loss: it ran before.
+            if self.node(member).is_none() {
+                return;
+            }
             self.nodes.remove(&member);
             std::fs::remove_dir_all(self.dir(member)).expect("it ran before");
         } else if step["loses_vote_record"] == true {
@@ -546,7 +696,17 @@ fn replay(file: &[u8], sha: &str, name: &str, loss: Loss) {
     for (number, step) in vector["steps"].as_array().expect("steps").iter().enumerate() {
         fleet.step(number, step);
     }
-    assert!(fleet.notes.is_empty(), "{} notes ({loss:?}):\n{}", fleet.notes.len(), fleet.notes.join("\n"));
+    let known: Vec<String> = KNOWN_OPEN
+        .iter()
+        .filter(|(vector, on, ..)| *vector == name && *on == loss)
+        .map(|(vector, _, step, text)| format!("{vector} step {step}: {text}"))
+        .collect();
+    let new: Vec<&String> = fleet.notes.iter().filter(|note| !known.contains(note)).collect();
+    let closed: Vec<&String> = known.iter().filter(|note| !fleet.notes.contains(note)).collect();
+    assert!(
+        new.is_empty() && closed.is_empty(),
+        "{name} ({loss:?})\nnot known-open: {new:#?}\nknown-open, but it holds now (take it off the list): {closed:#?}"
+    );
 }
 
 /// The chain's shape in the vectors is this engine's: who leads, and where a
@@ -575,7 +735,6 @@ fn timeout_after_the_start_silences() {
 }
 
 #[test]
-#[ignore = "the start rules 5a-5d are not built: this client casts the double vote here"]
 fn a_start_refuses_a_floor_that_its_disk_contradicts() {
     replay(LOST_RECORDS, LOST_RECORDS_SHA, "a_start_refuses_a_floor_that_its_disk_contradicts", Loss::Deleted);
 }
@@ -590,9 +749,76 @@ fn a_timeout_in_view_1_is_a_trace() {
     replay(VIEW_1, VIEW_1_SHA, "a_timeout_in_view_1_is_a_trace", Loss::Deleted);
 }
 
+#[test]
+fn a_commit_above_the_floor_ends_the_abstention() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "a_commit_above_the_floor_ends_the_abstention", Loss::Deleted);
+}
+
+#[test]
+fn a_commit_at_the_floor_does_not() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "a_commit_at_the_floor_does_not", Loss::Deleted);
+}
+
+#[test]
+fn a_floor_of_the_operator_ends_it_without_a_commit() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "a_floor_of_the_operator_ends_it_without_a_commit", Loss::Deleted);
+}
+
+#[test]
+fn a_later_round_gives_a_higher_floor() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "a_later_round_gives_a_higher_floor", Loss::Deleted);
+}
+
+#[test]
+fn a_restart_before_the_end_begins_anew() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "a_restart_before_the_end_begins_anew", Loss::Deleted);
+}
+
+#[test]
+fn the_parent_of_the_block_is_missing() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "the_parent_of_the_block_is_missing", Loss::Deleted);
+}
+
+/// The floor comes from the certificates alone: a reply whose `v_m` is far
+/// below what its certificate enters counts, and gives the same floor.
+#[test]
+fn a_v_m_far_too_low_gives_the_same_floor() {
+    let fleet = Fleet::new("low-v-m", Loss::Deleted);
+    let genesis = || QuorumCertificate::genesis();
+    let floor_with = |entry: EntryCertificate, v_m: u64, nonce: B256| {
+        let mut asker = fleet.blank(1).engine;
+        let mut collector = asker.w0_collector();
+        collector.start_round(nonce);
+        let mut outcome = None;
+        for (member, entry, v_m) in [
+            (0, entry, v_m),
+            (2, EntryCertificate::Qc(genesis()), 1),
+            (3, EntryCertificate::Qc(genesis()), 1),
+        ] {
+            let cert = match &entry {
+                EntryCertificate::Qc(qc) => ViewReportCert::VoteQc(n42_h2_consensus::wire_bridge::qc_to_wire(qc).expect("wire")),
+                EntryCertificate::Tc(tc) => ViewReportCert::Tc(n42_h2_consensus::wire_bridge::tc_to_wire(tc).expect("wire")),
+                other => panic!("not built here: {}", other.kind_name()),
+            };
+            let mut report = ViewReport::unsigned(member, v_m, &cert, B256::ZERO).expect("a report");
+            let message = report.signing_message(IDENTITY, nonce);
+            report.signature = asker.signing_profile().sign(&fleet.keys[member as usize], &message).to_bytes();
+            let counted = asker.check_view_report(&report.encode(), nonce).expect("it counts");
+            assert_eq!(counted.v_m, v_m, "as sent");
+            outcome = asker.count_view_report(&mut collector, nonce, &counted);
+        }
+        outcome.expect("three replies complete the round").floor
+    };
+    let qc = || EntryCertificate::Qc(fleet.prepare_qc(8, P));
+    let tc = || EntryCertificate::Tc(fleet.tc(9));
+    // PrepareQC(8) enters 9 and TC(9) enters 16; the floor is one timeout on.
+    let nonce = B256::repeat_byte(0x71);
+    assert_eq!([floor_with(qc(), 9, nonce), floor_with(qc(), 1, nonce)], [16, 16]);
+    assert_eq!([floor_with(tc(), 16, nonce), floor_with(tc(), 1, nonce)], [24, 24]);
+}
+
 /// The same loss as a file cut to zero bytes.
 #[test]
-#[ignore = "the start rules 5a-5d are not built: this client casts the double vote here"]
 fn an_emptied_vote_log_is_a_lost_record_too() {
     let vectors = [
         (LOST_RECORDS, LOST_RECORDS_SHA, "a_start_refuses_a_floor_that_its_disk_contradicts"),

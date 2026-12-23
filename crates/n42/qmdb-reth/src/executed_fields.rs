@@ -152,6 +152,29 @@ pub fn remember(block_hash: B256, fields: ExecutedFields) {
     });
 }
 
+/// What was recorded for a block at one moment ([`recorded`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Recorded(Option<Partial>);
+
+/// What is recorded under exactly `block_hash` now, to be put back with
+/// [`restore`] when an execution about to record its own is refused.
+pub fn recorded(block_hash: &B256) -> Recorded {
+    Recorded(with_registry(|registry| registry.by_hash.get(block_hash).copied()))
+}
+
+/// Puts back what [`recorded`] read, removing the entry if there was none: a
+/// refused execution's results are not read by the block's child.
+pub fn restore(block_hash: B256, before: Recorded) {
+    with_registry(|registry| match before.0 {
+        Some(partial) => *entry_mut(registry, block_hash) = partial,
+        None => {
+            if registry.by_hash.remove(&block_hash).is_some() {
+                registry.order.retain(|known| *known != block_hash);
+            }
+        }
+    });
+}
+
 /// A block's execution result, once both halves are in: under `block_hash`,
 /// or under the builder hash `block_hash` was noted as an alias of
 /// ([`note_built`]).

@@ -419,6 +419,17 @@ struct BlockRecord {
     offsets: Option<Arc<[u64]>>,
 }
 
+/// Two executions of one block gave two roots: one of them is wrong, and
+/// nothing here tells which. Said as an error, never passed over.
+fn other_root(block: B256, number: u64, held: B256, offered: B256) -> StateError {
+    tracing::error!(
+        target: "n42.qmdb",
+        %block, number, %held, %offered,
+        "the same block was executed to two state roots; the one filed first is kept and this execution is refused",
+    );
+    StateError::OtherRoot { block, held, offered }
+}
+
 /// What [`QmdbForest::set_canonical_releasing`] took out of the forest: the
 /// records of the blocks that fell out of the window and the leaf trees of
 /// the twigs it evicted. Dropping it frees them; the point is to drop it
@@ -1428,6 +1439,57 @@ impl QmdbForest {
         Some((record.number, record.parent, parent.root))
     }
 
+    /// What is filed under `block_hash`: its root, its parent and its
+    /// operations (shared, so the caller compares them without the forest's
+    /// lock). `None` for a block not held.
+    pub fn filed(&self, block_hash: &B256) -> Option<(B256, B256, Arc<QmdbOps>)> {
+        self.records.get(block_hash).map(|record| (record.root, record.parent, Arc::clone(&record.ops)))
+    }
+
+    /// Removes `blocks` and every block filed on one of them, and takes the
+    /// tree off them: for a run of blocks that was refused, whose roots are
+    /// not to be taken over by a later execution of the same blocks. Hashes
+    /// not held are passed over. Nothing is removed when the canonical head
+    /// is among them or the tree cannot be moved off. Returns how many
+    /// records went.
+    pub fn discard(&mut self, blocks: &[B256]) -> Result<usize, StateError> {
+        self.refuse_poisoned()?;
+        self.refuse_leased()?;
+        let mut gone: std::collections::HashSet<B256> =
+            blocks.iter().copied().filter(|hash| self.records.contains_key(hash)).collect();
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        // The descendants, to a fixed point: the window holds a few blocks.
+        loop {
+            let more: Vec<B256> = self
+                .records
+                .iter()
+                .filter(|(hash, record)| !gone.contains(*hash) && gone.contains(&record.parent))
+                .map(|(hash, _)| *hash)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            gone.extend(more);
+        }
+        if gone.contains(&self.head.1) {
+            return Err(StateError::DiscardsHead(self.head.1));
+        }
+        let mut stand = self.tip;
+        while gone.contains(&stand) {
+            stand = self.records.get(&stand).ok_or(StateError::UnknownBlock(stand))?.parent;
+        }
+        // Also reverts a pending application, whose parent may be among them.
+        if stand != self.tip || self.pending.as_ref().is_some_and(|(parent, _)| gone.contains(parent)) {
+            self.move_to(stand)?;
+        }
+        for hash in &gone {
+            self.records.remove(hash);
+        }
+        Ok(gone.len())
+    }
+
     /// Files a computed block under a different hash.
     ///
     /// A builder computes a block's root before consensus seals its header,
@@ -1676,7 +1738,11 @@ impl QmdbForest {
                     tip = %self.tip, "forest insert: already held, kept (early return)",
                 );
             }
-            return Ok(());
+            return if held.root == prepared.root {
+                Ok(())
+            } else {
+                Err(other_root(block_hash, number, held.root, prepared.root))
+            };
         }
         let pending_before = self.pending.as_ref().map(|(parent, _)| (*parent, self.pending_root));
         // The pending work is this very block, on the same parent: adopt it as
@@ -3037,6 +3103,52 @@ mod tests {
 
         let mut clean = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
         assert_eq!(clean.compute(GENESIS, &changes(1)).unwrap().root, kept.root);
+    }
+
+    /// The same block filed again with another root is an error, and the
+    /// first record stays; with the same root it is a no-op.
+    #[test]
+    fn a_block_filed_again_with_another_root_is_refused() {
+        let mut forest = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        let first = forest.compute(GENESIS, &changes(1)).unwrap();
+        forest.insert(h(1), 1, first.clone()).unwrap();
+        forest.insert(h(1), 1, first.clone()).unwrap();
+        let second = forest.compute(GENESIS, &changes(2)).unwrap();
+        let offered = second.root;
+        assert!(matches!(
+            forest.insert(h(1), 1, second),
+            Err(StateError::OtherRoot { held, offered: got, .. }) if held == first.root && got == offered
+        ));
+        assert_eq!(forest.root_of(&h(1)), Some(first.root));
+        // The refused work is reverted by the next move, as any abandoned one.
+        let child = forest.compute(h(1), &changes(3)).unwrap();
+        let mut clean = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        clean.apply(GENESIS, h(1), 1, &changes(1)).unwrap();
+        assert_eq!(clean.compute(h(1), &changes(3)).unwrap().root, child.root);
+    }
+
+    /// Discarded blocks leave neither a record nor their leaves on the tree,
+    /// whether filed, pending on one of them, or built on one of them; the
+    /// same hashes can be filed again with their right roots.
+    #[test]
+    fn discarded_blocks_leave_nothing_behind() {
+        let mut clean = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        clean.apply(GENESIS, h(1), 1, &changes(1)).unwrap();
+        let right = clean.apply(h(1), h(2), 2, &changes(5)).unwrap();
+
+        let mut forest = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        forest.apply(GENESIS, h(1), 1, &changes(1)).unwrap();
+        forest.set_canonical(h(1)).unwrap();
+        forest.apply(h(1), h(2), 2, &changes(2)).unwrap();
+        forest.apply(h(2), h(3), 3, &changes(3)).unwrap();
+        forest.compute(h(3), &changes(4)).unwrap();
+        assert!(matches!(forest.discard(&[h(2), h(1)]), Err(StateError::DiscardsHead(head)) if head == h(1)));
+        assert!(forest.contains(&h(2)), "a refused discard removes nothing");
+        assert_eq!(forest.discard(&[h(9)]).unwrap(), 0, "not held");
+        assert_eq!(forest.discard(&[h(2)]).unwrap(), 2, "with the block on it");
+        assert!(!forest.contains(&h(2)) && !forest.contains(&h(3)));
+        assert_eq!(forest.tip(), h(1));
+        assert_eq!(forest.apply(h(1), h(2), 2, &changes(5)).unwrap(), right);
     }
 
     #[test]

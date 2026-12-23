@@ -285,6 +285,7 @@ const TREE_FREE_LABELS: &[&str] = &[
     "on_persisted_parts",
     "lease_return",
     "on_canonical_defer",
+    "filed",
 ];
 
 /// How often (in persistence calls) the QMDB persist split's running sums
@@ -3516,7 +3517,8 @@ impl QmdbNodeState {
     /// Computes a block's root and files its tree whatever its header says:
     /// under deferred execution the header carries the *parent's* root, and
     /// this block's own root is checked by its child. Returns the root (the
-    /// held one for a block already filed).
+    /// held one for a block already filed, when this execution agrees with it;
+    /// another root is [`StateError::OtherRoot`]).
     pub fn insert_block_operations(
         &self,
         parent: B256,
@@ -3524,7 +3526,39 @@ impl QmdbNodeState {
         number: u64,
         ops: impl Into<QmdbOps>,
     ) -> Result<B256, NodeStateError> {
-        let ops = ops.into();
+        let mut ops = ops.into();
+        let filed = self.with_forest("filed", |forest| Ok(forest.filed(&block_hash)))?;
+        if let Some((root, held_parent, held_ops)) = filed {
+            // Compared with no lock held. Equal operations on the same parent
+            // give the same root; others may too, so only then is it computed.
+            if !ops.is_sorted() {
+                ops.sort();
+            }
+            if held_parent == parent && *held_ops == ops {
+                return Ok(root);
+            }
+            return self.with_forest("refile", |forest| {
+                // A block at or below the canonical head is not computed
+                // again (the tree would leave the head), nor one whose parent
+                // is not held: the restored head keeps no operations.
+                let prepared = match forest.check_build_parent(&parent).and_then(|()| forest.compute_operations(parent, ops)) {
+                    Ok(prepared) => prepared,
+                    Err(StateError::UnknownParent(_)) => return Ok(root),
+                    Err(StateError::StaleBuildParent { .. }) => {
+                        warn!(
+                            target: "n42.qmdb",
+                            %block_hash, number, held = %root,
+                            "a canonical block was executed again to other leaf operations; its filed root is kept",
+                        );
+                        return Ok(root);
+                    }
+                    Err(err) => return Err(err),
+                };
+                let offered = prepared.root;
+                forest.insert(block_hash, number, prepared)?;
+                Ok(offered)
+            });
+        }
         if self.compute_offlock() {
             return self.with_leased_root(
                 "insert_block_operations",
@@ -3591,6 +3625,12 @@ impl QmdbNodeState {
     /// `QmdbForest::rename`.
     pub fn rename(&self, from: B256, to: B256) -> Result<(), NodeStateError> {
         self.with_forest("rename", |forest| forest.rename(from, to))
+    }
+
+    /// Removes blocks filed by a run that was refused, with everything filed on
+    /// them. See `QmdbForest::discard`.
+    pub fn discard(&self, blocks: &[B256]) -> Result<usize, NodeStateError> {
+        self.with_forest("discard", |forest| forest.discard(blocks))
     }
 
     /// The root of a block the forest holds, if it does. A miss tries the

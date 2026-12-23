@@ -344,12 +344,16 @@ fn the_operations_api_computes_the_same_roots_as_the_changes_api_and_files_only_
     assert_eq!(again, expected, "the filed block answers without recomputing");
     assert!(state.take_root_split(&block).is_some(), "the split is keyed by the block");
 
-    // insert_block_operations files unconditionally and is idempotent.
+    // insert_block_operations files whatever the header says and is idempotent.
     let second = hash_of(2);
     let second_root = state.insert_block_operations(parent, second, 1, changes_for(2).operations()).expect("insert");
     assert_ne!(second_root, expected);
     assert_eq!(state.root_of(&second), Some(second_root));
-    assert_eq!(state.insert_block_operations(parent, second, 1, changes_for(9).operations()).expect("again"), second_root);
+    assert_eq!(state.insert_block_operations(parent, second, 1, changes_for(2).operations()).expect("again"), second_root);
+    // Another execution's root for the same block is an error, not a silent keep.
+    let other = state.insert_block_operations(parent, second, 1, changes_for(9).operations()).expect_err("another root");
+    assert!(matches!(other, NodeStateError::State(StateError::OtherRoot { held, .. }) if held == second_root), "{other}");
+    assert_eq!(state.root_of(&second), Some(second_root));
 
     // The changes-API validation has the same two outcomes.
     let third = hash_of(3);

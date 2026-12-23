@@ -71,6 +71,10 @@ pub mod noop;
 #[cfg(feature = "std")]
 pub mod n42_state;
 
+/// N42: the frame layout stored beside a block.
+#[cfg(feature = "std")]
+pub mod n42_frame_layout;
+
 #[cfg(feature = "db-api")]
 mod history;
 #[cfg(feature = "db-api")]

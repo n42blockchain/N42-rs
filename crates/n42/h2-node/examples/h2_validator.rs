@@ -911,6 +911,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut service = H2Service::new(transport, engine, driver, output_rx, validator_count);
+        // The lock's block, for its execution result to stay in the execution
+        // layer while other proposals are executed. Best effort, on a
+        // connection and a task of its own, as the committed marker.
+        {
+            let push = HttpTransport::new(el_url.clone(), jwt, n42_h2_el_rpc::committed_marker::PUSH_TIMEOUT)?;
+            let pusher = n42_h2_el_rpc::lock_marker::LockPusher::spawn(
+                push,
+                n42_h2_el_rpc::committed_marker::PUSH_TIMEOUT,
+                n42_h2_el_rpc::lock_marker::LockRetry::default(),
+            );
+            service = service.with_lock_observer(Box::new(move |hash, view| pusher.push(hash, view)));
+        }
         if let Some((qc, headers)) = start.anchor_commit.clone() {
             service = service.with_start_anchor(qc, headers);
         }

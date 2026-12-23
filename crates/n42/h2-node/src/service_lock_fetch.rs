@@ -58,6 +58,25 @@ impl LockBlockWish {
     }
 }
 
+impl<E> H2Service<E> {
+    /// Tells `observer` the lock's block, the restored one first.
+    #[must_use]
+    pub fn with_lock_observer(mut self, observer: super::LockObserver) -> Self {
+        self.lock_observer = Some(observer);
+        self
+    }
+
+    /// Tells the observer the lock's block if it is another one than before.
+    pub(super) fn tell_lock(&mut self) {
+        let Some(observer) = &self.lock_observer else { return };
+        let lock = self.engine.locked_qc();
+        if lock.block_hash != B256::ZERO && self.lock_told != Some(lock.block_hash) {
+            observer(lock.block_hash, lock.view);
+            self.lock_told = Some(lock.block_hash);
+        }
+    }
+}
+
 impl<E: ExecutionLayer> H2Service<E> {
     /// Remembers the restored lock's block as wanted when neither this
     /// service nor the execution layer has it.

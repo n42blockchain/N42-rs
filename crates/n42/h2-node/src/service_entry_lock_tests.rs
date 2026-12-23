@@ -429,3 +429,23 @@ async fn an_invalid_lock_block_is_fetched_once() {
 fn new_payloads(rig: &Rig) -> usize {
     rig.el.calls().iter().filter(|call| format!("{call:?}").starts_with("NewPayload")).count()
 }
+
+/// The lock's block is told once at the start, again only when the lock is on
+/// another block, and by the loop itself.
+#[tokio::test]
+async fn the_lock_observer_hears_the_restored_lock_and_each_new_one() {
+    let (mut rig, _peer, b) = Box::pin(wanting()).await;
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hears = told.clone();
+    rig.svc.lock_observer = Some(Box::new(move |hash, view| hears.lock().expect("told").push((hash, view))));
+    let mut events = Vec::new();
+    rig.svc.drain_outputs(&mut events).await.expect("drains");
+    rig.svc.drain_outputs(&mut events).await.expect("drains");
+    let lock = rig.svc.engine.locked_qc().view;
+    assert_eq!(*told.lock().expect("told"), [(b, lock)]);
+    let next = B256::repeat_byte(0x33);
+    let qc = commit_qc_for(&rig, &[1, 2, 3], ENTRY + 1, next);
+    rig.svc.engine.adopt_verified_qc_by(&qc, n42_h2_consensus::QcCarrier::AboveView).expect("adopted");
+    rig.svc.drain_outputs(&mut events).await.expect("drains");
+    assert_eq!(*told.lock().expect("told"), [(b, lock), (next, ENTRY + 1)]);
+}

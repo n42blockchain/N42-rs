@@ -279,6 +279,12 @@ pub enum ServiceEvent {
     },
 }
 
+/// Told the block the engine is locked on and the view of its certificate,
+/// each time the block changes. Called on the consensus loop: it must return
+/// at once and never wait (the validator's only records the value for a task
+/// of its own, `n42_h2_el_rpc::lock_marker`).
+pub type LockObserver = Box<dyn Fn(B256, u64) + Send + Sync>;
+
 /// Ties the gossip transport, the consensus engine, and the execution layer
 /// together.
 pub struct H2Service<E> {
@@ -796,6 +802,10 @@ pub struct H2Service<E> {
     committed_head_file: Option<std::path::PathBuf>,
     /// Whether the committed head was seeded at start (first step).
     committed_head_started: bool,
+    /// Told the lock's block when it changes ([`Self::with_lock_observer`]),
+    /// and the block it was told last.
+    lock_observer: Option<LockObserver>,
+    lock_told: Option<B256>,
     /// The last link the committed-head rule lacked that the execution
     /// layer did not serve, and when it was asked (asked again after a
     /// second).
@@ -2557,6 +2567,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
             committed_head_started: false,
+            lock_observer: None,
+            lock_told: None,
             committed_head_link_miss: None,
             committed_head_marker_written: None,
             committed_head_wait: None,
@@ -5256,6 +5268,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Not a `while let Some(..) = recv().await` loop: that would block waiting
     /// for the *next* output rather than stopping when the channel runs dry.
     async fn drain_outputs(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
+        self.tell_lock();
         let drain_at = std::time::Instant::now();
         // A commit whose forkchoice failed is sent again once its backoff
         // has passed (`ExecutionDriver::retry_failed_commit`).

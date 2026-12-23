@@ -26,6 +26,7 @@
 //! ```
 
 pub mod committed_marker;
+pub mod lock_marker;
 pub mod engine;
 pub mod in_memory;
 pub mod transport;

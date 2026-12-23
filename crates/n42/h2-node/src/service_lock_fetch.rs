@@ -17,9 +17,11 @@
 //! this node halts. While a pull runs, or while the body is here and held,
 //! nothing is asked for.
 //!
-//! After a refusal the leader does not ask for the block either: it asks only
-//! while the header is unknown, and by then it is known. A held child of the
-//! block and the pull still bring it if the refusal was wrong.
+//! After a refusal the leader does not ask for a block that came by gossip or
+//! by hash either: it asks only while the header is unknown, and by then it
+//! is known. The header of a block refused in a pull is not remembered, so
+//! there the leader may still ask. A held child of the block and the pull
+//! still bring it if the refusal was wrong.
 //!
 //! A pause that ends does not wake the loop: the ask goes out with the loop's
 //! next pass, on a quiet node as late as the view timer.

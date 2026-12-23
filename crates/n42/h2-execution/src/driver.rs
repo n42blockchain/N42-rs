@@ -953,6 +953,8 @@ pub struct ExecutionDriver<E> {
     max_cached_payloads: usize,
     /// Insertion order, for evicting the oldest cached payload.
     payload_order: Vec<B256>,
+    /// Blocks cached though nobody has named them ([`Self::set_spare`]).
+    spare: std::collections::HashSet<B256>,
     /// `N42_COMMIT_FCU_ASYNC`: send the commit's forkchoice from a task and
     /// apply its outcome when the report arrives, instead of awaiting it
     /// inside the consensus loop. Measured (loop189 X0a) as 37 ms of the
@@ -1223,6 +1225,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             commits_ahead_order: std::collections::VecDeque::new(),
             max_cached_payloads: Self::DEFAULT_MAX_CACHED_PAYLOADS,
             payload_order: Vec::new(),
+            spare: Default::default(),
             commit_async: commit_fcu_async(),
             commit_in_flight: None,
             commit_retry: None,
@@ -1490,12 +1493,34 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         }
         if self.payloads.insert(block_hash, payload).is_none() {
             self.payload_order.push(block_hash);
-            while self.payload_order.len() > self.max_cached_payloads {
-                let oldest = self.payload_order.remove(0);
-                self.payloads.remove(&oldest);
-                self.bodies.remove(&oldest);
-            }
+            self.evict_payloads();
         }
+    }
+
+    /// Drops the payloads and bodies past the bound, oldest first; the spare
+    /// ones ([`Self::set_spare`]) have a bound of their own.
+    fn evict_payloads(&mut self) {
+        for oldest in crate::spare::evict(&mut self.payload_order, &self.spare, self.max_cached_payloads) {
+            self.payloads.remove(&oldest);
+            self.bodies.remove(&oldest);
+            self.spare.remove(&oldest);
+        }
+    }
+
+    /// Says whether `block_hash` is a block no consensus message has named:
+    /// its payload is then kept in a room of its own, where it takes nothing
+    /// from the named ones. Set before the payload is cached.
+    pub fn set_spare(&mut self, block_hash: B256, spare: bool) {
+        if spare {
+            self.spare.insert(block_hash);
+        } else {
+            self.spare.remove(&block_hash);
+        }
+    }
+
+    /// How many imports of blocks of `timestamp` run at once.
+    pub fn import_slots(&self, timestamp: u64) -> usize {
+        if self.is_deferred_at(timestamp) { self.in_flight_cap } else { 1 }
     }
 
     /// Whether a payload is cached for `block_hash`.
@@ -1516,11 +1541,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 self.note_lineage_of(block_hash);
             }
             self.payload_order.push(block_hash);
-            while self.payload_order.len() > self.max_cached_payloads {
-                let oldest = self.payload_order.remove(0);
-                self.payloads.remove(&oldest);
-                self.bodies.remove(&oldest);
-            }
+            self.evict_payloads();
         }
     }
 

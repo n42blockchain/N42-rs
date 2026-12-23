@@ -792,7 +792,7 @@ fn start_on(
 /// Every crash point of a first start from a bundle, both launcher forms
 /// (no floor, an operator floor above the anchor): the restart is locked on
 /// the anchor. Killed before the entry certificate, the restart seeds
-/// afresh; after it, the journalled entry's QC is the lock; after a
+/// afresh; after it, the anchor file's re-verified QC is the lock; after a
 /// checkpoint, the checkpoint's lock is.
 #[test]
 fn hdr_rules_every_crash_point_of_a_bundle_start_restarts_locked_on_the_anchor() {
@@ -822,7 +822,8 @@ fn hdr_rules_every_crash_point_of_a_bundle_start_restarts_locked_on_the_anchor()
     }
 }
 
-/// On a restart the lock is max(restored, entry QC, anchor `CommitQC`), each
+/// On a restart the lock is raised to the anchor's `CommitQC`, and to the
+/// entry's QC only for the block the caller proved held (ruling 49), each
 /// re-verified: a forged entry is not adopted but the verified anchor still
 /// lifts the lock; an anchor that does not verify changes nothing and does
 /// not refuse; one that verifies but cannot be adopted (its entry write
@@ -842,10 +843,15 @@ fn hdr_rules_a_restart_takes_the_highest_verified_lock_or_refuses() {
     let (foreign, _) = anchor(&their_probe, &strangers, &their_set);
     drop((probe, their_probe));
 
-    // The good entry: the lock is its QC.
+    let held = qc.block_hash;
+
+    // The good entry: the lock is its QC, for the block proven held only.
     let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     e.restore_entry_certificates_with_domains([(EntryCertificate::Qc(qc.clone()), QcDomain::Commit(B256::ZERO))]);
-    assert_eq!(lock_from_entry(&mut e), Some(V));
+    assert_eq!(lock_from_entry(&mut e, B256::repeat_byte(0xee)), None, "another block was proven held");
+    assert_eq!(seed_from_anchor(&mut e, None, true, Some(head)), AnchorSeed::JournalPresent);
+    assert_eq!(e.locked_qc().view, 0, "the seed alone does not lock on the entry");
+    assert_eq!(lock_from_entry(&mut e, held), Some(V));
     assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::JournalPresent);
     assert_eq!(e.locked_qc().view, V);
 
@@ -854,7 +860,7 @@ fn hdr_rules_a_restart_takes_the_highest_verified_lock_or_refuses() {
     let forged = QuorumCertificate { aggregate_signature: keys[0].sign(b"not the commit message"), ..qc };
     let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     e.restore_entry_certificates_with_domains([(EntryCertificate::Qc(forged), QcDomain::Commit(B256::ZERO))]);
-    assert_eq!(lock_from_entry(&mut e), None, "a forged entry is not adopted");
+    assert_eq!(lock_from_entry(&mut e, held), None, "a forged entry is not adopted");
     assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::JournalPresent);
     assert_eq!(e.locked_qc().view, V);
 
@@ -910,7 +916,7 @@ fn hdr_rules_a_restart_after_a_join_is_locked_on_the_anchor() {
     );
     e.restore_entry_certificates_with_domains([(EntryCertificate::Jc(jc), QcDomain::Unknown)]);
     assert!(matches!(e.journalled_entry(), Some(EntryCertificate::Jc(_))));
-    assert_eq!(lock_from_entry(&mut e), None, "a JC carries no QC");
+    assert_eq!(lock_from_entry(&mut e, B256::ZERO), None, "a JC carries no QC");
     assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::JournalPresent);
     assert_eq!((e.current_view(), e.locked_qc().view), (joined, V), "locked on the anchor, in the joined view");
     assert!(log.entries.lock().expect("entries").is_empty(), "raised in place: nothing journalled");

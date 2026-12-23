@@ -1206,9 +1206,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         journal.len()
                     );
                     service = service.with_block_journal(journal);
+                    let lock_before = service.engine().locked_qc().view;
                     let restored = service.restore_block_journal().await?;
                     if restored > 0 {
                         println!("block journal: {restored} block(s) the execution layer lost were imported again");
+                    }
+                    // Ruling 49: only to a block durable and verified here.
+                    let lock = service.engine().locked_qc().view;
+                    if lock > lock_before {
+                        println!("lock         : view {lock_before} -> {lock}, the entry certificate's QC (its block is durable and verified here)");
                     }
                 }
                 None => println!("block journal: none (no --datadir); commit votes are not held for a durable write"),

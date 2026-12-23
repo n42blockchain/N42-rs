@@ -8979,7 +8979,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// head only, neither safe nor finalized) and kept to serve, before
     /// the node serves, votes or builds. Returns how many were imported.
     /// A block that does not import stops the replay: those above it
-    /// descend from it.
+    /// descend from it. Last, the lock is raised to the journalled entry
+    /// certificate's QC when its block proves held here
+    /// (`Self::lock_from_held_entry`).
     pub async fn restore_block_journal(&mut self) -> Result<usize, ServiceError> {
         self.check_restored_commit();
         if let Some((reason, detail)) = self.fatal.clone().filter(|(reason, _)| *reason == RESTORED_COMMIT_CORRUPT) {
@@ -9053,29 +9055,35 @@ impl<E: ExecutionLayer> H2Service<E> {
             // The engine's gates see it as imported and durable (it is in
             // the layer and in the journal): a vote waiting on it after the
             // restart is not held forever.
-            restored.push(entry.hash);
+            restored.push((entry.hash, block.header.parent_hash));
         }
+        // On profile 1 a restored block releases Round 1 only with a passed
+        // includability verdict from the execution layer (it answers for a
+        // block it executed, the re-imports above included); none is
+        // `BlockNotIncludable`, fail-closed (`vote_gate_executed`).
+        let mut verified = std::collections::HashMap::new();
+        for (hash, parent) in &restored {
+            let event = self.driver.imported_event(*hash).await;
+            if matches!(event, ConsensusEvent::BlockImported(_)) {
+                verified.insert(*hash, *parent);
+            }
+            self.engine.process_event(event)?;
+            self.engine.process_event(ConsensusEvent::BlockDurable(*hash))?;
+        }
+        // Before the lock's block is reported below: this may raise the lock.
+        self.lock_from_held_entry(&verified).await;
         // The restored lock's and commit's blocks, matched against the layer
         // by hash: one the layer holds is imported for the engine's gates
         // (its durability is settled on demand by `make_durable`).
         for hash in [self.engine.locked_qc().block_hash, committed_block] {
             if hash != B256::ZERO
-                && !restored.contains(&hash)
+                && !restored.iter().any(|(held, _)| *held == hash)
                 && matches!(self.driver.execution_layer().block_by_hash(hash).await, Ok(Some(_)))
             {
                 self.remember_imported(hash);
                 let event = self.driver.imported_event(hash).await;
                 self.engine.process_event(event)?;
             }
-        }
-        // On profile 1 a restored block releases Round 1 only with a passed
-        // includability verdict from the execution layer (it answers for a
-        // block it executed, the re-imports above included); none is
-        // `BlockNotIncludable`, fail-closed (`vote_gate_executed`).
-        for hash in restored {
-            let event = self.driver.imported_event(hash).await;
-            self.engine.process_event(event)?;
-            self.engine.process_event(ConsensusEvent::BlockDurable(hash))?;
         }
         Ok(imported)
     }
@@ -11142,3 +11150,6 @@ mod service_tests;
 
 #[path = "service_committed_head.rs"]
 mod committed_head;
+
+#[path = "service_entry_lock.rs"]
+mod entry_lock;

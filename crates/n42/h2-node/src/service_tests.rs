@@ -1306,6 +1306,9 @@ mod committed_head_tests;
 #[path = "service_restore_tests.rs"]
 mod restore_tests;
 
+#[path = "service_entry_lock_tests.rs"]
+mod entry_lock_tests;
+
 #[path = "service_view_report_tests.rs"]
 mod view_report_tests;
 

@@ -32,16 +32,20 @@
 //! - (rs) the file is bounded ([`MAX_ANCHOR_BYTES`]) before it is read, and
 //!   any read error other than its absence is logged, never fatal;
 //! - a journal present means no seeding: the journal decides the view. Its
-//!   lock is raised to max(the restored lock, the journalled entry
-//!   certificate's QC, the anchor's `CommitQC`), each re-verified
-//!   ([`lock_from_entry`], [`lock_from_anchor`]): the seed's lock is durable
-//!   only through that entry until the node's first signature (the vote
-//!   record) or commit (the checkpoint), and the entry may since have been
-//!   replaced by a join certificate, so a restart would otherwise come back
-//!   at lock 0. This runs on every start with a journal. An anchor that
-//!   verifies but could not be adopted (the entry write failed) refuses the
-//!   start ([`AnchorSeed::LockBelowAnchor`]); one that does not verify is
-//!   logged and ignored, as at a first start;
+//!   lock is raised to the anchor's `CommitQC`, re-verified
+//!   ([`lock_from_anchor`]), when that is above the restored lock: until the
+//!   node's first durable lock the seed's lock is on disk only through the
+//!   entry certificate, so a restart would otherwise come back at lock 0.
+//!   An anchor that verifies but could not be adopted (the entry write
+//!   failed) refuses the start ([`AnchorSeed::LockBelowAnchor`]); one that
+//!   does not verify is logged and ignored, as at a first start;
+//! - the QC of the journalled entry certificate is a different case (ruling
+//!   49): its block may be durable nowhere (a power cut after a `PrepareQC`
+//!   and before the body reached any disk), and a set with too many members
+//!   locked on such a block never commits again. The seed only logs one that
+//!   is above the lock; [`lock_from_entry`] raises the lock to it later in
+//!   the start, and only when the block and its ancestors are held here
+//!   durably and verified (`H2Service::restore_block_journal`);
 //! - a seed whose entry write fails refuses the start
 //!   ([`AnchorSeed::EntryWriteFailed`]): the lock would stay below the anchor;
 //! - an anchor that does not decode or verify is refused (logged) and the
@@ -55,7 +59,7 @@ use n42_h2_consensus::{ConsensusEngine, QcCarrier, SyncQcVerdict};
 use n42_h2_consensus::N42Header;
 use n42_h2_net::sync_v11::bodies::MAX_HEADER_BYTES;
 use n42_h2_net::sync_v11::commit_qc::{check_commit_qc_capped, CommitQcRequest, MAX_QC_BYTES};
-use n42_h2_primitives::consensus::{EntryCertificate, QcDomain};
+use n42_h2_primitives::consensus::QcDomain;
 
 /// The anchor's file name in the validator's datadir: the bundle's
 /// `commit-qc.bin`, byte for byte.
@@ -212,7 +216,10 @@ pub fn seed_from_anchor(
     snapshot_head: Option<(u64, B256)>,
 ) -> AnchorSeed {
     if journal_present {
-        lock_from_entry(engine);
+        if let Some(qc) = engine.entry_qc_above_lock() {
+            tracing::info!(target: "n42.h2.node", lock_view = engine.locked_qc().view, qc_view = qc.view, block = %qc.block_hash,
+                "the journalled entry certificate's QC is above the restored lock; the lock stands unless its block proves durable and verified here");
+        }
         return payload.map_or(AnchorSeed::JournalPresent, |payload| lock_from_anchor(engine, payload));
     }
     let Some(payload) = payload else {
@@ -320,22 +327,20 @@ pub fn anchor_commit(
     }
 }
 
-/// On a start with a journal: raises the lock to the QC of the journalled
-/// entry certificate (a QC entry's QC, a TC entry's high QC), re-verified
-/// against its view's set, when it is above the restored lock. The lock
-/// becomes max(checkpoint lock, entry QC). Returns the view the lock was
-/// raised to; `None` when nothing was raised (no entry, a JC entry, a QC not
-/// above the lock, or one that does not verify, which is logged).
-pub fn lock_from_entry(engine: &mut ConsensusEngine) -> Option<u64> {
-    let qc = match engine.journalled_entry()? {
-        EntryCertificate::Qc(qc) => qc.clone(),
-        EntryCertificate::Tc(tc) => tc.high_qc.clone(),
-        EntryCertificate::Jc(_) => return None,
-    };
-    let before = engine.locked_qc().view;
-    if qc.view <= before {
+/// On a start with a journal: raises the lock to the journalled entry
+/// certificate's QC ([`ConsensusEngine::entry_qc_above_lock`]), re-verified
+/// against its view's set, when that QC certifies `held`: a block the caller
+/// established to be durable and verified on this node, its ancestors
+/// included (ruling 49). A QC on any other block leaves the
+/// lock as restored. Never lowers the lock. Returns the view the lock was
+/// raised to; `None` when nothing was raised (a QC that does not verify is
+/// logged).
+pub fn lock_from_entry(engine: &mut ConsensusEngine, held: B256) -> Option<u64> {
+    let qc = engine.entry_qc_above_lock()?.clone();
+    if qc.block_hash != held {
         return None;
     }
+    let before = engine.locked_qc().view;
     match engine.adopt_qc_by(&qc, QcCarrier::AboveView) {
         Ok(adoption) if adoption.lock_moved() => {
             tracing::info!(target: "n42.h2.node", from = before, to = qc.view, ?adoption,

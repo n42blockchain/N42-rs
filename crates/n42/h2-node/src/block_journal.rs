@@ -115,6 +115,10 @@ impl BlockJournal {
             let parent = read_parent(&path)?;
             journal.note(number, hash, parent);
         }
+        // A process killed between an append's rename and its directory sync
+        // leaves a file that is visible but could still be lost to a power
+        // cut: what is indexed here counts as durable, so sync it now.
+        File::open(&journal.dir).and_then(|dir| dir.sync_all()).map_err(io(&journal.dir))?;
         Ok(journal)
     }
 

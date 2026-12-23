@@ -788,6 +788,13 @@ pub struct H2Service<E> {
     durability_retry: Option<(std::time::Instant, Duration)>,
     /// Whether the "no journal" warning was written.
     durability_warned: bool,
+    /// When the block of a held-back entry certificate was last re-checked
+    /// (`Self::recheck_withheld_entry`).
+    withheld_entry_checked: Option<std::time::Instant>,
+    /// Whether the operator was told that an entry certificate is held back.
+    withheld_entry_said: bool,
+    /// The pause between two imports of that block started from the body store.
+    withheld_entry_redrive: Option<StandingRedrive>,
     /// Commits decided before this node held their block's header: checked
     /// against the committed chain once the header arrives (bounded).
     unchecked_commits: std::collections::HashMap<B256, QuorumCertificate>,
@@ -2551,6 +2558,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             durability_pending: Vec::new(),
             durability_retry: None,
             durability_warned: false,
+            withheld_entry_checked: None,
+            withheld_entry_said: false,
+            withheld_entry_redrive: None,
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
             committed_head_started: false,
@@ -5261,6 +5271,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         for action in self.driver.retry_failed_imports().await {
             self.apply_driver_action(action, events)?;
         }
+        self.recheck_withheld_entry().await;
         self.drop_idle_durability();
         for (block_hash, _) in self.durability_pending.clone() {
             self.make_durable(block_hash).await;
@@ -9749,13 +9760,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.catch_up.is_some() {
             return None;
         }
-        self.engine.standing_proposal_block().filter(|block_hash| {
-            !(self.imported.contains(block_hash)
-                || self.engine.has_imported_block(block_hash)
-                || self.driver.importing().any(|hash| hash == block_hash)
-                || self.held_bodies.contains(block_hash)
-                || self.ready_bodies.contains(block_hash))
-        })
+        self.engine.standing_proposal_block().filter(|block_hash| !self.imported_or_importing(block_hash))
     }
 
     fn body_is_here(&self, block_hash: &B256) -> bool {
@@ -9822,17 +9827,34 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.ready_bodies.push(block_hash);
             return;
         }
+        if self.ask_all_peers_by_hash(block_hash) {
+            info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
+                  "standing proposal: its body is gone; asking peers by hash (AM42 item 3)");
+            events.push(ServiceEvent::PayloadMissing { block_hash });
+        }
+    }
+
+    /// Asks every connected peer for a body by hash, once per
+    /// [`BODY_REQUEST_INTERVAL`]. Returns whether they were asked now.
+    fn ask_all_peers_by_hash(&mut self, block_hash: B256) -> bool {
         let peers = self.transport.connected_peer_ids();
         if peers.is_empty() || !self.body_request_due(block_hash) {
-            return;
+            return false;
         }
         self.await_body(block_hash);
         for peer in peers {
             self.transport.request_block(peer, block_hash);
         }
-        info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
-              "standing proposal: its body is gone; asking peers by hash (AM42 item 3)");
-        events.push(ServiceEvent::PayloadMissing { block_hash });
+        true
+    }
+
+    /// Whether a block is imported or on its way to it.
+    fn imported_or_importing(&self, block_hash: &B256) -> bool {
+        self.imported.contains(block_hash)
+            || self.engine.has_imported_block(block_hash)
+            || self.driver.importing().any(|hash| hash == block_hash)
+            || self.held_bodies.contains(block_hash)
+            || self.ready_bodies.contains(block_hash)
     }
 
     /// AM42 item 1: once meshed and out of catch-up, a node that left a pull

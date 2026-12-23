@@ -7,6 +7,7 @@
 //! entry QC of view 20 certifies block B (2) on block A (1).
 
 use super::halt_tests::commit_qc_for;
+use super::net_tests::prepare_qc;
 use super::*;
 use crate::cp1_anchor::{seed_from_anchor, AnchorSeed};
 use n42_h2_execution::{MockBehaviour, PersistedHeight};
@@ -73,7 +74,10 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     }
 
     let low = commit_qc_for(&rig, &[1, 2, 3], LOCK, B256::repeat_byte(0x10));
-    let entry = commit_qc_for(&rig, &[1, 2, 3], found.entry_view, b);
+    // A `PrepareQC`: a commit QC is never withheld.
+    let wire = prepare_qc(&rig.svc, &rig.keys, &[1, 2, 3], found.entry_view, b);
+    let wire = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
+    let entry = wire_bridge::qc_to_engine(&wire, 4, "test").expect("an engine QC");
     let (tx, rx) = mpsc::channel(256);
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         0,
@@ -101,7 +105,7 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     } else {
         EntryCertificate::Qc(entry)
     };
-    engine.restore_entry_certificates_with_domains([(cert, QcDomain::Commit(B256::ZERO))]);
+    engine.restore_entry_certificates_with_domains([(cert, QcDomain::Vote)]);
     assert_eq!(seed_from_anchor(&mut engine, None, true, None), AnchorSeed::JournalPresent);
     assert_eq!(engine.locked_qc().view, LOCK, "the seed proves nothing about the block: the restored lock stands");
 
@@ -114,6 +118,8 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     let asked = std::sync::atomic::AtomicU64::new(0);
     let persisted = found.persisted;
     rig.svc.driver.set_persisted_height(Arc::new(move || {
+        // The journal's directory lives as long as the node.
+        let _ = &dir;
         if persisted != PersistedHeight::NotReported && asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
             PersistedHeight::Unknown
         } else {
@@ -204,6 +210,59 @@ async fn an_entry_block_the_layer_persisted_is_the_lock_unless_a_snapshot_brough
         assert_eq!(lock, want, "lowest available {lowest_available}");
         assert_eq!(rig.svc.engine.has_imported_block(&b), want == ENTRY, "the new lock's block is reported imported");
     }
+}
+
+/// Ruling 52 (d): the body arrives after the start. Imported alone it ends
+/// nothing while the verdict fails; with the verdict it is journalled, the
+/// lock follows, and the certificate is sent as it was restored.
+#[tokio::test]
+async fn a_body_that_arrives_later_ends_the_hold_back() {
+    for by_tc in [false, true] {
+        let (mut rig, b, lock) = restart(Found { journalled: &[1], by_tc, ..Found::default() }).await;
+        assert_eq!(lock, LOCK, "by_tc {by_tc}");
+        assert!(rig.svc.engine.withheld_entry(), "by_tc {by_tc}");
+        assert!(rig.svc.engine.view_cert_reply(LOCK + 1).is_none(), "by_tc {by_tc}: held back");
+
+        assert!(rig.svc.engine.view_report(B256::repeat_byte(1)).is_none(), "by_tc {by_tc}: no view report");
+
+        // Not here: a re-check does nothing.
+        within(rig.svc.recheck_withheld_entry()).await;
+        assert!(rig.svc.engine.withheld_entry(), "by_tc {by_tc}");
+        assert!(rig.svc.withheld_entry_said, "by_tc {by_tc}: the operator is told");
+
+        // Here and executed, refused by the includability check.
+        let (a, _, _) = block(1, ID.genesis_hash);
+        let (_, header, body) = block(2, a);
+        rig.svc.remember_block(b, &header);
+        rig.svc.remember_body(b, body);
+        rig.svc.engine.remember_parent(b, a);
+        rig.svc.remember_imported(b);
+        rig.el.set_behaviour(MockBehaviour { includability: Some(Err("balance".to_owned())), ..Default::default() });
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert!(rig.svc.engine.withheld_entry(), "by_tc {by_tc}: possession is not verification");
+        assert_eq!(rig.svc.engine.locked_qc().view, LOCK, "by_tc {by_tc}");
+
+        // The same block with a passed verdict: a drain after the pause.
+        rig.el.set_behaviour(MockBehaviour::default());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert!(rig.svc.block_journal().expect("journal").contains(&b), "by_tc {by_tc}: durable");
+        assert_eq!(rig.svc.engine.locked_qc().view, ENTRY, "by_tc {by_tc}");
+        assert!(!rig.svc.engine.withheld_entry(), "by_tc {by_tc}");
+        assert!(rig.svc.engine.view_cert_reply(LOCK + 1).is_some(), "by_tc {by_tc}: sent again");
+        assert!(rig.svc.engine.view_report(B256::repeat_byte(1)).is_some(), "by_tc {by_tc}: view reports again");
+        assert!(!rig.svc.withheld_entry_said, "by_tc {by_tc}: and told of the release");
+    }
+}
+
+/// The body arrived, but it cannot be made durable (no body to journal).
+#[tokio::test]
+async fn an_imported_block_that_cannot_be_journalled_stays_held_back() {
+    let (mut rig, b, _) = restart(Found { journalled: &[1], ..Found::default() }).await;
+    rig.svc.remember_imported(b);
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert!(rig.svc.engine.withheld_entry());
+    assert_eq!(rig.svc.engine.locked_qc().view, LOCK);
 }
 
 /// An entry QC below the restored lock never lowers it.

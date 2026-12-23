@@ -1,6 +1,6 @@
 //! Chain-bound signing domains for the cross-client H2-v4 protocol.
 
-use crate::h2_wire::{H2Message, H2WireError, decode_message, encode_message};
+use crate::h2_wire::{H2Message, H2Timeout, H2Vote, H2WireError, decode_message, encode_message};
 use alloy_primitives::B256;
 pub use n42_h2_primitives::consensus::{
     H2V4ChainIdentity, h2_v4_commit_signing_message as commit_signing_message,
@@ -99,8 +99,7 @@ pub fn decode_envelope(
     // well-formed but is not what our own encoder would produce. Cheap enough
     // (one re-encode plus a compare) to keep as a standing invariant rather
     // than a claim to re-derive whenever either side's codec changes.
-    let canonical = encode_message(&message)?;
-    if canonical != wire {
+    if !is_canonical(&message, wire)? {
         return Err(H2V4Error::NonCanonicalPayload);
     }
     Ok(H2V4Envelope {
@@ -108,6 +107,25 @@ pub fn decode_envelope(
         changes_hash,
         message,
     })
+}
+
+/// Whether `wire`, which decoded to `message`, is what our encoder writes for
+/// it. The TC beside a vote or a timeout is left out of that: nobody signs
+/// it, and a malformed one must not refuse the message it was put beside.
+fn is_canonical(message: &H2Message, wire: &[u8]) -> Result<bool, H2V4Error> {
+    // `kind || payload length || payload`; the TC and its length end it.
+    const PAYLOAD: usize = 1 + 4;
+    let bare = match message {
+        H2Message::Vote(m) if m.high_tc.is_some() => H2Message::Vote(H2Vote { high_tc: None, ..m.clone() }),
+        H2Message::CommitVote(m) if m.high_tc.is_some() => H2Message::CommitVote(H2Vote { high_tc: None, ..m.clone() }),
+        H2Message::Timeout(m) if m.high_tc.is_some() => H2Message::Timeout(H2Timeout { high_tc: None, ..m.clone() }),
+        whole => return Ok(encode_message(whole)? == wire),
+    };
+    let bare = encode_message(&bare)?;
+    let fields = &bare[PAYLOAD..bare.len() - 4];
+    // The kind, and everything before the TC; the decoder saw to it that
+    // nothing follows the TC and that the lengths agree.
+    Ok(wire.first() == bare.first() && wire.get(PAYLOAD..).is_some_and(|payload| payload.starts_with(fields)))
 }
 
 pub fn encode_gossip(envelope: &H2V4Envelope) -> Result<Vec<u8>, H2V4Error> {
@@ -394,5 +412,38 @@ mod tests {
             ),
             "a payload our encoder would not produce must not decode: {result:?}"
         );
+    }
+
+    /// A malformed TC beside a vote or a timeout refuses neither; anything
+    /// else that is not canonical still does.
+    #[test]
+    fn a_malformed_high_tc_does_not_refuse_the_envelope() {
+        let identity = H2V4ChainIdentity { chain_id: 7, genesis_hash: B256::repeat_byte(7) };
+        let signature = n42_h2_primitives::BlsSecretKey::from_bytes(&[7; 32]).expect("key").sign_h2_v4(b"any");
+        let vote = H2Vote { view: 3, block_hash: B256::repeat_byte(1), voter: 2, signature: signature.clone(), high_tc: None };
+        let high_qc = crate::h2_wire::H2QuorumCertificate {
+            view: 1,
+            block_hash: B256::repeat_byte(2),
+            aggregate_signature: vec![1; 96],
+            signers_bitmap: vec![4, 0, 0b0111],
+        };
+        let timeout = H2Timeout { view: 3, high_qc, sender: 2, signature, high_tc: None };
+        for message in [H2Message::Vote(vote.clone()), H2Message::CommitVote(vote), H2Message::Timeout(timeout)] {
+            let good = encode_envelope(&H2V4Envelope { identity, changes_hash: B256::ZERO, message: message.clone() }).expect("encode");
+            let mut bad = good[..good.len() - 4].to_vec();
+            bad.extend_from_slice(&3u32.to_le_bytes());
+            bad.extend_from_slice(&[0xab; 3]);
+            let wire = (bad.len() - HEADER_SIZE) as u32;
+            bad[79..83].copy_from_slice(&wire.to_le_bytes());
+            bad[84..88].copy_from_slice(&(wire - 5).to_le_bytes());
+            let mut decoded = decode_envelope(&bad, identity).expect("the message stands").message;
+            let high_tc = match &mut decoded {
+                H2Message::Vote(m) | H2Message::CommitVote(m) => m.high_tc.take(),
+                H2Message::Timeout(m) => m.high_tc.take(),
+                _ => None,
+            };
+            assert_eq!(high_tc, Some(crate::h2_wire::H2TimeoutCertificate::undecodable()));
+            assert_eq!(decoded, message);
+        }
     }
 }

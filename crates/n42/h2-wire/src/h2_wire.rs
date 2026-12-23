@@ -21,13 +21,14 @@ pub const MAX_CONSENSUS_MSG: usize = 64 * 1024;
 const MAX_ENVELOPE_PAYLOAD: usize = 8 * 1024;
 const MAX_SIGNATURE: usize = 256;
 const MAX_BITMAP: usize = 1024;
-const MAX_QC: usize = 2 * 1024;
+/// The bound on an encoded quorum certificate.
+pub const MAX_QC: usize = 2 * 1024;
 const MAX_HIGH_TC: usize = 4 * 1024;
 const MAX_VALIDATORS: usize = 4096;
 
 const _: () = assert!(MAX_ENVELOPE_PAYLOAD + 5 <= MAX_CONSENSUS_MSG, "the native decoder's bound is within G5");
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum H2MessageKind {
     Proposal = 1,
@@ -91,6 +92,24 @@ pub struct H2TimeoutCertificate {
     pub aggregate_signature: Vec<u8>,
     pub signers_bitmap: Vec<u8>,
     pub high_qc: H2QuorumCertificate,
+}
+
+impl H2TimeoutCertificate {
+    /// Stands for bytes that are no certificate: of the view 2^64-1, which no
+    /// certificate has, and without a signature.
+    pub const fn undecodable() -> Self {
+        Self {
+            view: u64::MAX,
+            aggregate_signature: Vec::new(),
+            signers_bitmap: Vec::new(),
+            high_qc: H2QuorumCertificate {
+                view: u64::MAX,
+                block_hash: B256::ZERO,
+                aggregate_signature: Vec::new(),
+                signers_bitmap: Vec::new(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -351,7 +370,7 @@ fn decode_vote_payload(data: &[u8]) -> Result<H2Vote, H2WireError> {
     let high_tc = if offset == data.len() {
         None
     } else {
-        decode_optional_tc(read_bytes_at(data, &mut offset, MAX_HIGH_TC)?)?
+        decode_high_tc(read_bytes_at(data, &mut offset, MAX_ENVELOPE_PAYLOAD)?)
     };
     finish(data, offset)?;
     Ok(H2Vote {
@@ -407,7 +426,7 @@ fn decode_timeout(data: &[u8]) -> Result<H2Timeout, H2WireError> {
     let high_tc = if offset == data.len() {
         None
     } else {
-        decode_optional_tc(read_bytes_at(data, &mut offset, MAX_HIGH_TC)?)?
+        decode_high_tc(read_bytes_at(data, &mut offset, MAX_ENVELOPE_PAYLOAD)?)
     };
     finish(data, offset)?;
     Ok(H2Timeout {
@@ -534,12 +553,14 @@ pub fn encode_h2_tc(value: &H2TimeoutCertificate) -> Result<Vec<u8>, H2WireError
     encode_tc(value)
 }
 
-fn decode_optional_tc(data: &[u8]) -> Result<Option<H2TimeoutCertificate>, H2WireError> {
-    if data.is_empty() {
-        Ok(None)
-    } else {
-        decode_tc(data).map(Some)
-    }
+/// The TC beside a vote or a timeout. Nobody signs it and the message stands
+/// without it, so one that does not decode does not refuse the message: it
+/// is given back as [`H2TimeoutCertificate::undecodable`].
+fn decode_high_tc(data: &[u8]) -> Option<H2TimeoutCertificate> {
+    (!data.is_empty()).then(|| {
+        let tc = if data.len() > MAX_HIGH_TC { None } else { decode_tc(data).ok() };
+        tc.unwrap_or_else(H2TimeoutCertificate::undecodable)
+    })
 }
 
 fn decode_tc(data: &[u8]) -> Result<H2TimeoutCertificate, H2WireError> {
@@ -844,6 +865,31 @@ mod tests {
         assert_eq!(vote.view, 0x2122_2324_2526_2728);
         assert_eq!(vote.block_hash, B256::repeat_byte(0xbb));
         assert!(vote.high_tc.is_some());
+    }
+
+    /// Nobody signs the TC beside a vote: bytes that are none do not refuse
+    /// the vote, and are told apart from a vote without one.
+    #[test]
+    fn a_vote_beside_an_undecodable_high_tc_still_decodes() {
+        let signature = n42_h2_primitives::BlsSecretKey::from_bytes(&[7; 32]).expect("key").sign_h2_v4(b"any");
+        let vote = H2Vote { view: 3, block_hash: B256::repeat_byte(1), voter: 2, signature, high_tc: None };
+        let plain = encode_vote_payload(&vote).expect("encode");
+        // The payload ends in the length of the TC, zero here.
+        let mut bad = plain[..plain.len() - 4].to_vec();
+        bad.extend_from_slice(&5u32.to_le_bytes());
+        bad.extend_from_slice(&[0xab; 5]);
+        let decoded = decode_vote_payload(&bad).expect("the vote stands by itself");
+        assert_eq!(decoded.high_tc, Some(H2TimeoutCertificate::undecodable()));
+        assert_eq!(H2Vote { high_tc: None, ..decoded }, vote);
+        assert_eq!(decode_vote_payload(&plain).expect("decodes"), vote);
+        // One above the bound is none either.
+        let mut long = plain[..plain.len() - 4].to_vec();
+        long.extend_from_slice(&(MAX_HIGH_TC as u32 + 1).to_le_bytes());
+        long.resize(long.len() + MAX_HIGH_TC + 1, 0);
+        assert_eq!(decode_vote_payload(&long).expect("stands").high_tc, Some(H2TimeoutCertificate::undecodable()));
+        // Bytes after it are no part of any field.
+        bad.push(0);
+        assert!(decode_vote_payload(&bad).is_err());
     }
 
     #[test]

@@ -175,6 +175,17 @@ fn neither_a_new_view_nor_a_proposal_carries_it() {
         r.e.remember_parent(block, r.e.proposal_parent());
         r.e.process_event(ConsensusEvent::BlockReady(block, None)).expect("the block");
         assert_eq!(proposed_justify(&outputs(&mut r.rx)), Some((LOCK, B256::repeat_byte(0x10))), "by_tc {by_tc}");
+        // The TC of this process is not held back, wherever the lock goes.
+        let higher = prepare_qc(&r.e, &r.sks, &r.vs, HIGH + 1, B256::repeat_byte(0x22));
+        assert!(r.e.adopt_qc(&higher));
+        assert!(!r.e.withheld_entry(), "by_tc {by_tc}");
+
+        // The leader of the view it restarted in, the certificate still held.
+        let mut r = restarted(leader_of(NOW), by_tc);
+        r.e.remember_parent(block, r.e.proposal_parent());
+        r.e.process_event(ConsensusEvent::BlockReady(block, None)).expect("the block");
+        assert!(r.e.withheld_entry(), "by_tc {by_tc}");
+        assert_eq!(proposed_justify(&outputs(&mut r.rx)), Some((LOCK, B256::repeat_byte(0x10))), "by_tc {by_tc}");
     }
 }
 

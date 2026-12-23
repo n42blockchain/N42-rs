@@ -174,14 +174,15 @@ pub type CommittedAdvance = std::sync::Arc<dyn Fn(u64, alloy_primitives::B256) -
 /// name a block reth does not have canonical; otherwise the marker moves
 /// forward only ([`crate::deferred_logs::CommittedMarker::advance`]).
 ///
-/// In every case the block takes the last committed block's place in the
-/// registry of execution results.
+/// A block above the last one told takes the last committed block's place in
+/// the registry of execution results, canonical here or not.
 pub fn marker_writer(
     marker: std::sync::Arc<crate::deferred_logs::CommittedMarker>,
     canonical_hash: impl Fn(u64) -> Option<alloy_primitives::B256> + Send + Sync + 'static,
 ) -> CommittedAdvance {
     std::sync::Arc::new(move |number, hash| {
-        // Canonical here or not: its execution result is kept once it is filed.
+        // The validator tells a commit after its forkchoice was VALID, so the
+        // block is executed here; one that is not is taken all the same.
         n42_engine_types::executed_fields::set_last_committed(number, hash);
         match canonical_hash(number) {
             Some(canonical) if canonical == hash => {

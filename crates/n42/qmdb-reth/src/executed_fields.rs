@@ -37,10 +37,14 @@
 //! role takes: the applied head ([`set_applied_head`]), the last committed
 //! block ([`set_last_committed`]) and the block consensus is locked on
 //! ([`set_locked`]), which nothing reads while proposals on a lower parent
-//! are executed. Places and not a shared window: while execution stalls and
-//! commits go on, the commits must not push out the head that execution has
-//! to go on from. No role is about an entry: a place given to a block not
-//! executed yet holds its result once it is filed.
+//! are executed. Places and not a shared window: blocks that move up in one
+//! role must not push out the one execution has to go on from. No role is about an entry: a place given to a block not
+//! executed yet holds its result once it is filed. Until then the last block
+//! in that role with a result keeps its own ([`Role`]).
+//!
+//! At depth 2 a child carries its grandparent's result, and a place holds the
+//! block's own only: what a child of a placed block needs is kept by the reads
+//! of that block's siblings and by [`touch`], not by a place.
 
 use alloy_primitives::{Bloom, B256};
 use std::collections::{HashMap, VecDeque};
@@ -112,6 +116,11 @@ impl Partial {
         self
     }
 
+    /// Whether both halves are in and neither is an unfinished run's.
+    const fn finished(&self) -> bool {
+        self.state_root.is_some() && self.receipts.is_some() && self.root_run.is_none() && self.receipts_run.is_none()
+    }
+
     fn complete(&self) -> Option<ExecutedFields> {
         let entry = self.readable();
         let (receipts_root, logs_bloom, gas_used, requests_hash) = entry.receipts?;
@@ -127,18 +136,29 @@ const KEEP: usize = 256;
 /// grandparent's, noted one block earlier; a few views of re-seals besides.
 const ALIASES_KEPT: usize = 16;
 
+/// A block with a place of its own ([`Registry`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct Role {
+    /// The block in the role, executed here or not.
+    block: Option<B256>,
+    /// The last block in the role before it that had a result. The new one is
+    /// executed on it or on its descendants, so it keeps its place while the
+    /// new one has no result.
+    before: Option<B256>,
+}
+
 struct Registry {
     by_hash: HashMap<B256, Partial>,
     /// The hashes of `by_hash`, the least recently recorded or read first.
     order: VecDeque<B256>,
-    /// The block execution has made canonical; its result is never dropped.
-    applied: Option<B256>,
-    /// The last block consensus committed, executed here or not; its result
-    /// is never dropped either.
-    committed: Option<(u64, B256)>,
-    /// The block consensus is locked on, committed or not, executed here or
-    /// not; its result is never dropped either.
-    locked: Option<B256>,
+    /// The block execution has made canonical.
+    applied: Role,
+    /// The last block consensus committed, as far as this node was told.
+    committed: Role,
+    /// Its number.
+    committed_number: Option<u64>,
+    /// The block consensus is locked on, committed or not.
+    locked: Role,
     /// `(sealed, built)`, oldest first: a leader's own block is filed under
     /// the hash its builder gave it and is known to its descendants by the
     /// hash consensus sealed.
@@ -147,7 +167,7 @@ struct Registry {
 
 impl Registry {
     fn new() -> Self {
-        Self { by_hash: HashMap::new(), order: VecDeque::new(), applied: None, committed: None, locked: None, aliases: VecDeque::new() }
+        Self { by_hash: HashMap::new(), order: VecDeque::new(), applied: Role::default(), committed: Role::default(), committed_number: None, locked: Role::default(), aliases: VecDeque::new() }
     }
 
     /// The builder hash `hash` is an alias of, if it is one.
@@ -175,10 +195,28 @@ impl Registry {
         }
     }
 
-    /// Whether `hash` is the applied head, the last committed block or the
-    /// locked one.
+    /// Whether `hash`'s result is here, complete and readable by everybody.
+    fn has_result(&self, hash: &B256) -> bool {
+        let finished = |hash: &B256| self.by_hash.get(hash).is_some_and(Partial::finished);
+        finished(hash) || self.built_of(hash).is_some_and(|built| finished(&built))
+    }
+
+    /// `role` with `block` in it.
+    fn moved(&self, role: Role, block: B256) -> Role {
+        match role.block {
+            Some(old) if old == block => role,
+            Some(old) if self.has_result(&old) => Role { block: Some(block), before: Some(old) },
+            _ => Role { block: Some(block), before: role.before },
+        }
+    }
+
+    /// Whether `hash` has a place: it is in one of the three roles, or was
+    /// and the block that took over has no result yet.
     fn has_place(&self, hash: &B256) -> bool {
-        [self.applied, self.locked].contains(&Some(*hash)) || self.committed.is_some_and(|(_, committed)| committed == *hash)
+        [self.applied, self.committed, self.locked].iter().any(|role| {
+            role.block.as_ref() == Some(hash)
+                || (role.before.as_ref() == Some(hash) && !role.block.is_some_and(|block| self.has_result(&block)))
+        })
     }
 
     /// Whether the entry filed under `hash` is the result of a block with a
@@ -380,41 +418,45 @@ pub fn built_of(sealed: &B256) -> Option<B256> {
 }
 
 /// `block_hash` is the applied (canonical) head: its result stays, whatever
-/// else is recorded or read, until another block is the head.
+/// else is recorded or read, until another block is the head and has a result.
 pub fn set_applied_head(block_hash: B256) {
     with_registry(|registry| {
-        registry.applied = Some(block_hash);
+        registry.applied = registry.moved(registry.applied, block_hash);
         registry.evict();
     });
 }
 
-/// `block_hash` is the last block consensus committed: its result stays until
-/// a higher one is committed, and does so from the moment it is filed when
-/// the block is not executed here yet. A number not above the last one is
-/// ignored. Never touches the applied head's place.
+/// `block_hash` is the last committed block this node was told of: its result
+/// stays until a higher one is committed and has a result. A number not above
+/// the last one is ignored. Never touches the other places.
+///
+/// The validator tells a commit once its forkchoice was answered VALID, so
+/// commits ahead of execution do not come here from it; a block without a
+/// result is taken all the same.
 pub fn set_last_committed(number: u64, block_hash: B256) {
     with_registry(|registry| {
-        if registry.committed.is_none_or(|(last, _)| number > last) {
-            registry.committed = Some((number, block_hash));
+        if registry.committed_number.is_none_or(|last| number > last) {
+            registry.committed = registry.moved(registry.committed, block_hash);
+            registry.committed_number = Some(number);
             registry.evict();
         }
     });
 }
 
 /// Consensus is locked on `block_hash`: its result stays until the lock is on
-/// another block, and does so from the moment it is filed when the block is
-/// not executed, or not even held, here. The validator is the one writer and
-/// its last word counts. Never touches the other places.
+/// another block that has a result, and does so from the moment it is filed
+/// when the block is not executed, or not even held, here. The validator is
+/// the one writer and its last word counts. Never touches the other places.
 pub fn set_locked(block_hash: B256) {
     with_registry(|registry| {
-        registry.locked = Some(block_hash);
+        registry.locked = registry.moved(registry.locked, block_hash);
         registry.evict();
     });
 }
 
 /// The block that has the last committed block's place.
 pub fn last_committed() -> Option<(u64, B256)> {
-    with_registry(|registry| registry.committed)
+    with_registry(|registry| registry.committed_number.zip(registry.committed.block))
 }
 
 /// Makes `block_hash`'s result as recent as one just recorded, without
@@ -670,7 +712,10 @@ pub(crate) mod tests {
 
     /// Empties the places: the committed one only moves forward.
     fn no_places() {
-        with_registry(|registry| (registry.applied, registry.committed, registry.locked) = (None, None, None));
+        with_registry(|registry| {
+            (registry.applied, registry.committed, registry.locked) = (Role::default(), Role::default(), Role::default());
+            registry.committed_number = None;
+        });
     }
 
     /// 257 children of a parent nobody reads: others' proposals (one entry
@@ -723,9 +768,10 @@ pub(crate) mod tests {
         no_places();
     }
 
-    /// Execution stalls while more blocks than the registry holds are
-    /// committed ahead of it: the commits do not cost the applied head its
-    /// result, and the last one's is kept from the moment it is filed.
+    /// More blocks than the registry holds are named as committed ahead of the
+    /// head (this node's validator names only applied ones): they do not cost
+    /// the applied head its result, and the last one's is kept from the moment
+    /// it is filed.
     #[test]
     fn commits_ahead_of_execution_do_not_push_out_the_applied_head() {
         let _serial = serialized();

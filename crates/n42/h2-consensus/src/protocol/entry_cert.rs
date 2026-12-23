@@ -17,16 +17,24 @@
 //! the journalled value never goes down.
 //!
 //! **Start rule.** E is the maximal `enter()` over the journalled
-//! certificates (at least 1: the genesis QC is held by every member), S the
-//! highest view the vote record says this node signed in (votes, commit
-//! votes, Timeouts, which raise both watermarks). E >= S is consistent. With
-//! E < S (a first upgrade from v1.3, a v1.3 interlude, a damaged or missing
-//! entry record) the node keeps signing by its vote record but answers no
-//! V14-1 view request ([`ConsensusEngine::view_report_silenced`]) until a
-//! journalled entry brings E to S again. With no journal it abstains
-//! (AM43, unchanged). The rule is evaluated on every request, not only at
-//! start: in normal running E >= S holds because every signature follows
-//! the entry write, so the two readings agree.
+//! certificates that verified again at start (at least 1: the genesis QC is
+//! held by every member), S the
+//! highest view this key may have signed in
+//! ([`ConsensusEngine::view_report_signed`]): the vote record's (votes,
+//! commit votes, Timeouts, which raise both watermarks, and a view reserved
+//! for an own block) and the vote floor in force, which stands for a record
+//! that was lost. E >= S is consistent. With E < S (a first upgrade from
+//! v1.3, a v1.3 interlude, a damaged or missing entry record, a floor above
+//! every certificate) the node keeps signing by its vote record but answers
+//! no V14-1 view request ([`ConsensusEngine::view_report_silenced`]) until a
+//! journalled entry brings E to S again. With no journal it abstains (AM43)
+//! and answers none either: nothing bounds what its key signed. The rule is
+//! evaluated on every request, not only at start.
+//!
+//! Why: a requester's floor is safe only when a report covers every view the
+//! reporter's key may have signed in. Otherwise two keys that lose their
+//! records one after the other, plus one liar, give a second Round-1 vote in
+//! one view (`h2-node/testdata/v14-lost-records`).
 //!
 //! **Responder.** [`ConsensusEngine::view_report_certificate`] answers with
 //! the maximal-`enter()` certificate this node holds (journalled, formed or
@@ -36,6 +44,7 @@
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate, ViewNumber};
 
 use super::state_machine::ConsensusEngine;
+use crate::{ConsensusError, ConsensusResult};
 
 /// The engine's entry-certificate state.
 #[derive(Debug, Default)]
@@ -86,7 +95,7 @@ impl ConsensusEngine {
         &mut self,
         new_view: ViewNumber,
         cert: EntryCertificate,
-    ) -> crate::ConsensusResult<()> {
+    ) -> ConsensusResult<()> {
         debug_assert!(
             cert.enter(self.vat()) >= new_view,
             "{} of view {} cannot enter {new_view}",
@@ -111,7 +120,7 @@ impl ConsensusEngine {
         &mut self,
         new_view: ViewNumber,
         entry: Option<EntryCertificate>,
-    ) -> crate::ConsensusResult<()> {
+    ) -> ConsensusResult<()> {
         let vat = self.vat();
         let raises = |cert: &EntryCertificate| {
             self.entry.journalled.as_ref().is_none_or(|held| cert.ranks_above(held, vat))
@@ -143,53 +152,122 @@ impl ConsensusEngine {
         }
     }
 
-    /// [`Self::restore_entry_certificates`] with the journalled domain of
-    /// each certificate's QC (a TC's HighQC), recorded before the
-    /// certificates are seeded. A missing domain reads
-    /// [`QcDomain::Unknown`] and is found by verification when needed.
+    /// [`Self::restore_entry_certificates_with_domains`] for certificates
+    /// whose journalled domain is not known.
+    pub fn restore_entry_certificates(&mut self, certs: impl IntoIterator<Item = EntryCertificate>) {
+        self.restore_entry_certificates_with_domains(certs.into_iter().map(|cert| (cert, QcDomain::Unknown)));
+    }
+
+    /// Seeds the journalled certificate from the journal at start: the valid
+    /// slots of the entry record (none for a v1.3 journal, a damaged record
+    /// or a fresh datadir), each with the journalled domain of its QC (a
+    /// TC's HighQC). Keeps the maximal one, never lowering what is already
+    /// held. Call it once the signing profile and the rotation rules are set.
+    ///
+    /// Each one is verified again: the slot's checksum says that the bytes
+    /// are the ones written, not that they are a certificate. One that does
+    /// not verify is dropped with a warning; it counts for nothing in E and
+    /// is never sent. The start goes on with what is left, at worst silent
+    /// (E < S). The domain recorded is the one that verified, not the tag.
     pub fn restore_entry_certificates_with_domains(
         &mut self,
         certs: impl IntoIterator<Item = (EntryCertificate, QcDomain)>,
     ) {
-        let mut plain = Vec::new();
-        for (cert, domain) in certs {
-            match &cert {
-                EntryCertificate::Qc(qc) => self.note_qc_domain(qc, domain),
-                EntryCertificate::Tc(tc) => self.note_qc_domain(&tc.high_qc, domain),
-                EntryCertificate::Jc(_) => {}
-            }
-            plain.push(cert);
-        }
-        self.restore_entry_certificates(plain);
-    }
-
-    /// Seeds the journalled certificate from the journal at start (the valid
-    /// slots of the entry record; none for a v1.3 journal, a damaged record
-    /// or a fresh datadir). Keeps the maximal one, never lowering what is
-    /// already held.
-    pub fn restore_entry_certificates(&mut self, certs: impl IntoIterator<Item = EntryCertificate>) {
         let mut best = self.entry.journalled.take();
-        let vat = self.vat();
-        for cert in certs {
-            if best.as_ref().is_none_or(|held| cert.ranks_above(held, vat)) {
+        for (cert, tag) in certs {
+            match self.verify_restored_entry(&cert, tag) {
+                Ok(domain) => match &cert {
+                    EntryCertificate::Qc(qc) => self.note_qc_domain(qc, domain),
+                    EntryCertificate::Tc(tc) => self.note_qc_domain(&tc.high_qc, domain),
+                    EntryCertificate::Jc(_) => {}
+                },
+                Err(error) => {
+                    tracing::warn!(target: "n42::cl::entry", kind = cert.kind_name(), view = cert.view(), %error,
+                        "a journalled entry certificate does not verify; dropped: it is not counted and not sent");
+                    continue;
+                }
+            }
+            if best.as_ref().is_none_or(|held| cert.ranks_above(held, self.vat())) {
                 best = Some(cert);
             }
         }
         self.entry.journalled = best;
-        let (enter, signed) = (self.journalled_enter(), self.highest_signed_view());
+        let (enter, signed) = (self.journalled_enter(), self.view_report_signed());
         if enter < signed {
             tracing::warn!(target: "n42::cl::entry", enter, signed,
-                "journalled entry certificate enters {enter} < highest signed view {signed}: \
+                "journalled entry certificate enters {enter} < highest signed view {signed} (vote record or floor): \
                  signing by the vote record, no view-report replies until an entry reaches {signed}");
         } else {
             tracing::info!(target: "n42::cl::entry", enter, signed, "entry certificate journal consistent");
         }
     }
 
+    /// Verifies a journalled entry certificate as a requester of a view
+    /// report would (`super::view_report`, check 4): its aggregate against
+    /// the set of its exact view, and a TC's HighQC, which must be below the
+    /// TC. Returns the domain its QC verified in ([`QcDomain::Unknown`] for a
+    /// JC). What the engine already holds is not taken as verified.
+    fn verify_restored_entry(&self, cert: &EntryCertificate, tag: QcDomain) -> ConsensusResult<QcDomain> {
+        let unknown_set = |view| ConsensusError::InvalidTC {
+            view,
+            reason: "validator set unavailable for certificate view".to_owned(),
+        };
+        match cert {
+            EntryCertificate::Qc(qc) => self.verify_restored_qc(qc, tag),
+            EntryCertificate::Tc(tc) => {
+                let set = self
+                    .epoch_manager
+                    .known_validator_set_for_view(tc.view)
+                    .ok_or_else(|| unknown_set(tc.view))?;
+                super::quorum::verify_tc_with_profile(tc, set, self.signing_profile)?;
+                if tc.high_qc.view >= tc.view {
+                    return Err(ConsensusError::InvalidTC {
+                        view: tc.view,
+                        reason: format!("HighQC of view {} is not below it", tc.high_qc.view),
+                    });
+                }
+                self.verify_restored_qc(&tc.high_qc, tag)
+            }
+            EntryCertificate::Jc(jc) => {
+                let set = self
+                    .epoch_manager
+                    .known_validator_set_for_view(jc.min_view())
+                    .ok_or_else(|| unknown_set(jc.min_view()))?;
+                super::quorum::verify_jc_with_profile(jc, set, self.signing_profile)?;
+                Ok(QcDomain::Unknown)
+            }
+        }
+    }
+
+    /// A journalled QC in the domain it verifies in; the Commit domain is
+    /// tried over the changes hash of `tag`, else the cached one (zero on
+    /// Profile 1). A view-0 QC must be the genesis QC.
+    fn verify_restored_qc(&self, qc: &QuorumCertificate, tag: QcDomain) -> ConsensusResult<QcDomain> {
+        if qc.view == 0 {
+            return if crate::wire_bridge::is_engine_genesis_qc(qc) {
+                Ok(QcDomain::Vote)
+            } else {
+                Err(ConsensusError::InvalidQC { view: 0, reason: "a view-0 QC that is not the genesis QC".to_owned() })
+            };
+        }
+        let set = self.resolve_qc_validator_set(qc)?;
+        let changes_hash = match tag {
+            QcDomain::Commit(changes_hash) => changes_hash,
+            QcDomain::Vote | QcDomain::Unknown => self.cached_changes_hash(&qc.block_hash),
+        };
+        super::quorum::verify_qc_domain_with_profile(qc, set, &changes_hash, self.signing_profile)
+    }
+
     /// Test hook: drops the journalled certificate from memory.
     #[cfg(test)]
     pub(super) fn forget_journalled_entry(&mut self) {
         self.entry.journalled = None;
+    }
+
+    /// Test hook: seeds the journalled certificate without any check.
+    #[cfg(test)]
+    pub(super) fn entry_journal_for_tests(&mut self, cert: EntryCertificate) {
+        self.entry.journalled = Some(cert);
     }
 
     /// The maximal journalled certificate.
@@ -204,23 +282,35 @@ impl ConsensusEngine {
     }
 
     /// S: the highest view this node signed in by its vote record (a Timeout
-    /// raises both watermarks).
+    /// raises both watermarks). Without the vote floor: a start decides by it
+    /// whether a journal is present. View reports use
+    /// [`Self::view_report_signed`].
     pub fn highest_signed_view(&self) -> ViewNumber {
         self.round_state.last_voted_view().max(self.round_state.last_commit_voted_view())
     }
 
-    /// The E < S silence: no reply at all to a V14-1 view request while the
-    /// journal holds no certificate entering the highest signed view.
+    /// S of a view report: the highest view this key may have signed in, as
+    /// of now. The vote record's, or the vote floor in force when that is
+    /// higher. A view reserved for an own block is in the vote record before
+    /// the block is sealed ([`Self::reserve_proposal`]).
+    pub fn view_report_signed(&self) -> ViewNumber {
+        self.highest_signed_view().max(self.vote_floor().floor().unwrap_or(0))
+    }
+
+    /// No reply at all to a V14-1 view request: while this node abstains
+    /// (its record is lost and nothing bounds what its key signed), and while
+    /// the journal holds no certificate entering S (E < S).
     pub fn view_report_silenced(&self) -> bool {
-        self.journalled_enter() < self.highest_signed_view()
+        self.vote_floor().is_abstaining() || self.journalled_enter() < self.view_report_signed()
     }
 
     /// The V14-1 responder's report: the maximal-`enter()` certificate this
     /// node holds (journalled, formed, verified or reported before) that can
     /// be reported, and `v_m = min(current view, enter(cert))`. `None` under
-    /// the E < S silence. A certificate that cannot be reported (a QC, or a
+    /// the silence of [`Self::view_report_silenced`]. A certificate that cannot be reported (a QC, or a
     /// TC's HighQC, verifying in no domain) is passed over for the next
-    /// best; the genesis QC always can. Choosing records nothing: only a
+    /// best, and `None` again when that one enters below S
+    /// ([`Self::view_report_signed`]). Choosing records nothing: only a
     /// reply actually built is noted (`note_view_reported`), and the
     /// reported certificate never goes down.
     pub fn view_report_certificate(&self) -> Option<(EntryCertificate, ViewNumber)> {
@@ -238,6 +328,15 @@ impl ConsensusEngine {
                 })?;
             let best = held.swap_remove(index);
             if self.report_wire_cert(&best).is_some() {
+                // The rule on what goes out: the certificate that brings the
+                // journal to S may be one that cannot be sent. The rest enter
+                // lower still.
+                let (enter, signed) = (best.enter(self.vat()), self.view_report_signed());
+                if enter < signed {
+                    tracing::warn!(target: "n42::cl::view_report", enter, signed, kind = best.kind_name(), view = best.view(),
+                        "no certificate that can be sent enters the highest signed view; no view report");
+                    return None;
+                }
                 let v_m = self.current_view().min(best.enter(self.vat()));
                 return Some((best, v_m));
             }

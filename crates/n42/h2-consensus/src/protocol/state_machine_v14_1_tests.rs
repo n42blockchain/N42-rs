@@ -402,3 +402,163 @@ fn the_join_survives_a_pruned_signature_without_a_jc() {
     assert_eq!(e.journalled_enter(), 1);
     assert!(e.view_report_silenced(), "E = 1 < S = 3");
 }
+
+// ---------------------------------------------------------------------------
+// S: every view the key may have signed in (h2-node/testdata/v14-lost-records)
+// ---------------------------------------------------------------------------
+
+const NONCE: B256 = B256::repeat_byte(0x71);
+
+/// The vectors' shape: tenure 8, epochs of 200 views.
+fn tenure8(e: &mut ConsensusEngine) {
+    e.set_leader_tenure(8);
+    e.set_rotate_on_timeout(Some(0), 200);
+}
+
+/// An operator's floor stands for a lost record: floor 17 with nothing but
+/// the genesis QC is silent, TC(9) (enter 16) does not reach it, and TC(16)
+/// (enter 24) ends the silence.
+#[test]
+fn a_floor_above_every_certificate_silences_until_an_entry_reaches_it() {
+    let (mut e, sks, vs, _rx, _log) = engine_with_log(0);
+    tenure8(&mut e);
+    e.set_vote_floor(17).expect("the floor");
+    assert_eq!((e.highest_signed_view(), e.view_report_signed()), (0, 17), "the record alone does not carry the floor");
+    assert!(e.view_report_silenced());
+    assert!(e.view_report(NONCE).is_none(), "no reply at all");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 9, &[1, 2, 3])).expect("TC(9)"));
+    assert_eq!(e.journalled_enter(), 16);
+    assert!(e.view_report(NONCE).is_none(), "enter 16 < 17");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 16, &[1, 2, 3])).expect("TC(16)"));
+    assert_eq!(e.journalled_enter(), 24);
+    let (cert, v_m) = e.view_report_certificate().expect("answers now");
+    assert_eq!((cert.view(), v_m), (16, 24));
+    assert!(e.view_report(NONCE).is_some());
+}
+
+/// S is read at every answer: a floor set after one silences the next. Floor
+/// 0 (a key that never signed) silences nothing.
+#[test]
+fn a_floor_set_after_an_answer_silences_the_next() {
+    let (mut e, ..) = engine_with_log(0);
+    e.set_vote_floor(0).expect("a new chain");
+    assert!(e.view_report(NONCE).is_some(), "enter 1 covers floor 0");
+    e.set_vote_floor(17).expect("a later floor");
+    assert!(e.view_report(NONCE).is_none());
+}
+
+/// An abstaining member answers nothing, whatever certificate it holds; the
+/// floor it takes ends the abstention, and the silence once an entry covers
+/// that floor.
+#[test]
+fn an_abstaining_member_sends_no_report() {
+    let (mut e, sks, vs, _rx, _log) = engine_with_log(0);
+    tenure8(&mut e);
+    e.abstain_without_floor();
+    assert!(e.view_report_silenced());
+    assert!(e.view_report(NONCE).is_none(), "with the genesis QC");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 9, &[1, 2, 3])).expect("TC(9)"));
+    assert!(e.view_report(NONCE).is_none(), "nothing bounds what the key signed");
+    e.set_vote_floor(24).expect("the collected floor");
+    assert!(e.view_report(NONCE).is_none(), "enter 16 < 24");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 16, &[1, 2, 3])).expect("TC(16)"));
+    assert!(e.view_report(NONCE).is_some());
+}
+
+/// A view reserved for an own block counts in S before the self-vote: the
+/// block's seal is this key's signature there. The reservation is the vote
+/// record itself, so S has it before the proposal and after a restart.
+#[test]
+fn a_view_reserved_for_an_own_block_silences_before_the_proposal() {
+    let (probe, ..) = engine(0, true, VoteRules::TODAY);
+    let me = probe.leader_index_for_view(6);
+    // Resumed in 6 without the certificate it entered by.
+    let (mut e, _sks, _vs, mut rx, log) = recovered(me, 6, 0);
+    assert!(e.view_report(NONCE).is_some(), "nothing signed yet");
+    assert!(e.reserve_proposal().expect("reserved"));
+    assert_eq!(log.ops().last(), Some(&Op::Vote(6)), "on disk before the seal");
+    let proposed = outputs(&mut rx)
+        .iter()
+        .any(|out| matches!(out, EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_))));
+    assert!(!proposed, "reserved, not proposed");
+    assert_eq!(e.view_report_signed(), 6);
+    assert!(e.view_report(NONCE).is_none(), "E = 1 < S = 6");
+}
+
+/// An ordinary stall silences nobody: four members entered 16 by TC(9) and
+/// time out there three times; one is wiped and abstains. The other three
+/// still answer (enter 16), and the wiped one gets the floor 24.
+#[test]
+fn an_ordinary_stall_does_not_silence_the_members() {
+    let mut members: Vec<_> = (0..4).map(engine_with_log).collect();
+    for (e, sks, vs, ..) in &mut members {
+        tenure8(e);
+        e.set_vote_floor(0).expect("a new chain");
+        assert!(e.adopt_embedded_tc(&tc_by(e, sks, vs, 9, &[0, 1, 2])).expect("TC(9)"));
+        for _ in 0..3 {
+            e.on_timeout().expect("the view timer");
+        }
+        assert_eq!((e.current_view(), e.view_report_signed()), (16, 16));
+    }
+    let (mut wiped, ..) = engine_with_log(3);
+    tenure8(&mut wiped);
+    wiped.abstain_without_floor();
+    let mut collector = wiped.w0_collector();
+    collector.start_round(NONCE);
+    let mut floor = None;
+    for (e, ..) in members.iter_mut().take(3) {
+        let body = e.view_report(NONCE).expect("a stalled member still answers");
+        let report = wiped.check_view_report(&body, NONCE).expect("counts");
+        assert_eq!((report.enter, report.v_m), (16, 16));
+        floor = wiped.count_view_report(&mut collector, NONCE, &report).map(|outcome| outcome.floor).or(floor);
+    }
+    assert_eq!(floor, Some(24));
+}
+
+// ---------------------------------------------------------------------------
+// E: only certificates that verify again at start
+// ---------------------------------------------------------------------------
+
+/// A journalled certificate of each kind with a bad signature (its slot's
+/// checksum is right): it does not count in E, it is not sent, and a lower
+/// one that verifies is used in its place.
+#[test]
+fn a_restored_certificate_that_does_not_verify_is_dropped() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let good = EntryCertificate::Tc(tc_by(&probe, &sks, &vs, 5, &[1, 2, 3]));
+    let mut bad_tc = tc_by(&probe, &sks, &vs, 9, &[1, 2, 3]);
+    bad_tc.view = 10;
+    let mut bad_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, 9, B256::repeat_byte(9));
+    bad_qc.block_hash = B256::repeat_byte(10);
+    // The TC's own aggregate is right, its HighQC's is not.
+    let mut bad_high = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
+    bad_high.high_qc = bad_qc.clone();
+    // Its own aggregate and its HighQC are right, but the HighQC is not below it.
+    let mut high_above = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
+    high_above.high_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, 10, B256::repeat_byte(9));
+    let mut not_genesis = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
+    not_genesis.high_qc.block_hash = B256::repeat_byte(1);
+    let bad_jc = JoinCertificate::new(vec![(1, 11), (2, 12)], bad_tc.aggregate_signature.clone());
+    for (what, bad) in [
+        ("TC", EntryCertificate::Tc(bad_tc)),
+        ("QC", EntryCertificate::Qc(bad_qc)),
+        ("HighQC", EntryCertificate::Tc(bad_high)),
+        ("HighQC not below", EntryCertificate::Tc(high_above)),
+        ("view-0 HighQC", EntryCertificate::Tc(not_genesis)),
+        ("JC", EntryCertificate::Jc(bad_jc)),
+    ] {
+        let (mut e, ..) = recovered(0, 6, 6);
+        e.restore_entry_certificates(vec![bad.clone()]);
+        assert!(e.journalled_entry().is_none(), "{what}: held");
+        assert_eq!(e.journalled_enter(), 1, "{what}");
+        assert!(e.view_report(NONCE).is_none(), "{what}: E = 1 < S = 6");
+        // Beside a valid lower one, in either slot order.
+        for slots in [vec![bad.clone(), good.clone()], vec![good.clone(), bad]] {
+            let (mut e, ..) = recovered(0, 6, 6);
+            e.restore_entry_certificates(slots);
+            assert_eq!(e.journalled_entry().map(EntryCertificate::view), Some(5), "{what}");
+            let (cert, v_m) = e.view_report_certificate().expect("answers by the valid one");
+            assert_eq!((cert.view(), v_m), (5, 6), "{what}");
+        }
+    }
+}

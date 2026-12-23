@@ -179,3 +179,74 @@ async fn a_jc_report_crosses_the_wire_and_counts() {
     let counted = asker.svc.engine.check_view_report(&body, nonce).expect("counts");
     assert_eq!((counted.cert_view, counted.enter), (10, 11));
 }
+
+/// `asker` asks `server` for its best certificate (`view_cert/1`) entering
+/// above view 0: whether one came.
+async fn ask_cert(asker: &mut Rig, server: &mut Rig) -> bool {
+    let server_peer = *server.svc.transport.local_peer_id();
+    asker.svc.transport.request_view_cert(server_peer, 0);
+    within(async {
+        loop {
+            tokio::select! {
+                event = server.svc.transport.next_event() => {
+                    server.svc.handle_transport_event(event.expect("server transport open")).expect("handled");
+                }
+                event = asker.svc.transport.next_event() => match event.expect("asker transport open") {
+                    TransportEvent::ViewCertFetched { reply, .. } => {
+                        return matches!(reply, Ok(n42_h2_net::view_cert::ViewCertResponse::Cert(_)));
+                    }
+                    other => asker.svc.handle_transport_event(other).expect("handled"),
+                },
+            }
+        }
+    })
+    .await
+}
+
+/// The safety halt silences view reports: after a proven conflict, after a
+/// conflict that follows a `commit_invalid` halt (whose reason the engine
+/// keeps), and after a restart into the halt. A `commit_invalid` halt alone
+/// does not. `view_cert/1` answers in all of them.
+#[tokio::test]
+async fn the_safety_halt_silences_view_reports_and_an_invalid_commit_does_not() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        Invalid,
+        Conflict,
+        InvalidThenConflict,
+        Restart,
+    }
+    let dir = tempfile::tempdir().expect("datadir");
+    let path = crate::safety_halt::evidence_path(dir.path());
+    for case in [Case::Invalid, Case::Conflict, Case::InvalidThenConflict, Case::Restart] {
+        let mut server = if case == Case::Restart {
+            // The evidence of the case before is in the datadir.
+            node(4, 0, None).await
+        } else {
+            let _ = std::fs::remove_file(&path);
+            super::halt_tests::committed_rig().await.0
+        };
+        server.svc = server.svc.with_safety_halt_file(path.clone()).with_view_reports(true, false).with_view_certs(true);
+        if matches!(case, Case::Invalid | Case::InvalidThenConflict) {
+            server.svc.halt_commit_invalid();
+        }
+        if matches!(case, Case::Conflict | Case::InvalidThenConflict) {
+            super::halt_tests::conflicted(&mut server).await;
+        }
+        let reason = if matches!(case, Case::Conflict | Case::Restart) { "commit_conflict" } else { "commit_invalid" };
+        assert_eq!(server.svc.voting_halted(), Some(reason), "{case:?}");
+        assert!(!server.svc.engine.view_report_silenced(), "{case:?}: only the halt can silence it");
+
+        let set = server.svc.engine.epoch_manager().current_validator_set().clone();
+        let mut asker = node_in(&server.keys, &set, 1, None).await;
+        connect(&mut asker, &mut server).await;
+        let nonce = B256::repeat_byte(0x61);
+        let reply = ask(&mut asker, &mut server, nonce).await;
+        if case == Case::Invalid {
+            asker.svc.engine.check_view_report(&reply.expect("answered"), nonce).expect("counts");
+        } else {
+            assert!(reply.is_err(), "{case:?}: no reply ({reply:?})");
+        }
+        assert!(ask_cert(&mut asker, &mut server).await, "{case:?}: view_cert answers");
+    }
+}

@@ -17,11 +17,16 @@
 //!   profile 1, and every profile-1 rule (the environment and flag checks,
 //!   the header rules, the datadir requirement, the vote rules) is keyed on
 //!   that genesis. Such a start is refused on every chain rather than run
-//!   unchecked on a profile-1 one.
+//!   unchecked on a profile-1 one;
+//! - [`check_consensus_key`] and [`view_report_role`]: what an `--observer`
+//!   may hold (no member's key) and what it does with view reports (nothing).
 //!
 //! Refusals name the flag and never its value.
 
 use std::path::Path;
+
+use n42_h2_consensus::ValidatorInfo;
+use n42_h2_primitives::BlsPublicKey;
 
 /// Flags refused on profile 1 whatever their value, and why.
 pub const REFUSED_FLAGS: &[(&str, &str)] = &[
@@ -107,6 +112,50 @@ pub fn require_chain(args: &[String]) -> Result<(), String> {
         .to_owned())
 }
 
+/// Refuses a consensus key that does not fit the role: a validator's is the
+/// one of `--index` in the set, an observer's is nowhere in it. An observer
+/// holding any member's key would run a second instance of that member.
+pub fn check_consensus_key(
+    observer: bool,
+    index: u32,
+    key: &BlsPublicKey,
+    validators: &[ValidatorInfo],
+) -> Result<(), String> {
+    let held_by = |i: usize| validators.get(i).is_some_and(|info| info.bls_public_key == *key);
+    if observer {
+        return match (0..validators.len()).find(|&i| held_by(i)) {
+            Some(member) => Err(format!(
+                "--observer needs a BLS key (--bls-key-file) that is NOT in the validator set; this one is validator {member}'s"
+            )),
+            None => Ok(()),
+        };
+    }
+    if held_by(index as usize) {
+        return Ok(());
+    }
+    Err(format!(
+        "the BLS key does not match validator {index} in the set; this node would run as a \
+         silent observer: connected, counted against quorum, never voting"
+    ))
+}
+
+/// What this node does with V14-1 view reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewReportRole {
+    /// Answers requests: a member on profile 1.
+    pub serve: bool,
+    /// Asks the members for its vote floor: one that abstains.
+    pub collect: bool,
+}
+
+/// The [`ViewReportRole`] of a start. An observer has no part in it: its key
+/// is not a member's, so every requester refuses its report, and it needs no
+/// floor because it signs nothing.
+pub const fn view_report_role(profile1: bool, observer: bool, abstaining: bool) -> ViewReportRole {
+    let member = profile1 && !observer;
+    ViewReportRole { serve: member, collect: member && abstaining }
+}
+
 /// What `--p2p.allowlist` refuses when an operator turns it on (flood fix
 /// phase 1), for the usage text and the runbook step that records it.
 pub const ALLOWLIST_REFUSES: &str = "\
@@ -155,6 +204,51 @@ pub fn connection_allowlist(
     let mut config = n42_h2_net::AllowlistConfig::new(extra);
     config.other_members = Some(validators.saturating_sub(1));
     Ok(Some(config))
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use n42_h2_primitives::BlsSecretKey;
+
+    /// An observer's key is compared with the whole set, not only with the
+    /// member that `--index` names.
+    #[test]
+    fn an_observer_holds_no_member_s_key() {
+        let keys: Vec<BlsPublicKey> =
+            (1..=5u8).map(|i| BlsSecretKey::key_gen(&[i; 32]).expect("key").public_key()).collect();
+        let set: Vec<ValidatorInfo> = keys[..4]
+            .iter()
+            .enumerate()
+            .map(|(i, key)| ValidatorInfo {
+                address: alloy_primitives::Address::with_last_byte(i as u8),
+                bls_public_key: key.clone(),
+                p2p_peer_id: None,
+            })
+            .collect();
+        for member in 0..4u32 {
+            for index in 0..4u32 {
+                let key = &keys[member as usize];
+                let refusal = check_consensus_key(true, index, key, &set).expect_err("a member's key");
+                assert!(refusal.contains(&format!("validator {member}'s")), "{refusal}");
+                assert_eq!(check_consensus_key(false, index, key, &set).is_ok(), index == member);
+            }
+        }
+        assert!(check_consensus_key(true, 0, &keys[4], &set).is_ok());
+        assert!(check_consensus_key(false, 0, &keys[4], &set).is_err());
+        assert!(check_consensus_key(false, 4, &keys[4], &set).is_err(), "an index past the set");
+    }
+
+    #[test]
+    fn only_a_profile_1_member_serves_and_only_an_abstaining_one_collects() {
+        let role = |serve, collect| ViewReportRole { serve, collect };
+        assert_eq!(view_report_role(true, false, false), role(true, false));
+        assert_eq!(view_report_role(true, false, true), role(true, true));
+        for abstaining in [false, true] {
+            assert_eq!(view_report_role(true, true, abstaining), role(false, false), "an observer");
+            assert_eq!(view_report_role(false, false, abstaining), role(false, false), "off profile 1");
+        }
+    }
 }
 
 #[cfg(test)]

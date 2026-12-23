@@ -474,18 +474,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seal_key = secret_key.clone();
     // `--observer`: follow, import and verify every block without a key in the
     // set, so the engine never votes, proposes or broadcasts a timeout.
+    n42_h2_node::p1_args::check_consensus_key(observer, index, &secret_key.public_key(), &validators)?;
     if observer {
-        if secret_key.public_key() == entry.bls_public_key {
-            return Err("--observer needs a BLS key (--bls-key-file) that is NOT in the validator set".into());
-        }
         propose = false;
-        println!("observer     : yes (key not in the set: no votes, no proposals, no timeouts)");
-    } else if secret_key.public_key() != entry.bls_public_key {
-        return Err(format!(
-            "the BLS key does not match validator {index} in the set; this node would run as a \
-             silent observer: connected, counted against quorum, never voting"
-        )
-        .into());
+        println!("observer     : yes (key not in the set: no votes, no proposals, no timeouts, no view reports)");
     }
 
     let f = fault_tolerance.unwrap_or_else(|| (validators.len() as u32).saturating_sub(1) / 3);
@@ -720,6 +712,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 engine.set_vote_floor(floor)?;
                 println!("vote floor   : {floor} (no vote at or below it)");
             }
+            (n42_h2_node::FloorStart::Abstain, _) if observer => {
+                engine.abstain_without_floor();
+                println!("vote floor   : none; an observer signs nothing");
+            }
             (n42_h2_node::FloorStart::Abstain, _) => {
                 engine.abstain_without_floor();
                 if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
@@ -751,16 +747,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
         );
         // v1.4 V14-1: seed the entry certificate from the journal (after the
-        // rotation rules, which enter() reads). With E < S the node keeps
-        // signing by its vote record and answers no view request until an
-        // entry reaches S; a fresh store restores nothing.
+        // rotation rules, which enter() reads). With E < S (S: the vote
+        // record or the vote floor) the node keeps signing by its vote record
+        // and answers no view request until an entry reaches S; a fresh store restores nothing.
         if let Some(store) = &store {
             engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains()?);
             println!(
                 "entry cert   : journal enters {}, highest signed {}{}",
                 engine.journalled_enter(),
                 engine.highest_signed_view(),
-                if engine.view_report_silenced() { " (E < S: no view-report replies until an entry reaches S)" } else { "" },
+                if engine.vote_floor().is_abstaining() {
+                    " (abstaining: no view-report replies)".to_owned()
+                } else if engine.view_report_silenced() {
+                    let signed = engine.view_report_signed();
+                    format!(" (E < S = {signed}, the vote floor included: no view-report replies until an entry reaches it)")
+                } else {
+                    String::new()
+                },
             );
             // AM48 1.5b: a lock or last committed QC above the restored view
             // (an older binary's checkpoint, or a Decide whose entry write
@@ -937,10 +940,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // operator floor (`--consensus.vote-floor`) or a persisted one means
         // no collection.
         let profile1 = hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some());
-        let collect_w0 = profile1 && floor_start == n42_h2_node::FloorStart::Abstain;
-        service = service.with_view_reports(profile1, collect_w0);
-        if profile1 {
-            println!("view reports : served to any peer once a second (V14-1){}", if collect_w0 { "; collecting N0 for the vote floor" } else { "" });
+        // An observer takes no part in either.
+        let abstaining = floor_start == n42_h2_node::FloorStart::Abstain;
+        let reports = n42_h2_node::p1_args::view_report_role(profile1, observer, abstaining);
+        service = service.with_view_reports(reports.serve, reports.collect);
+        if reports.serve {
+            println!("view reports : served to any peer once a second (V14-1){}", if reports.collect { "; collecting N0 for the vote floor" } else { "" });
         }
         // The TC-gap rule (docs/spec/VIEW_CERT_V1.md): Profile 1, like V14-1.
         service = service.with_view_certs(profile1);

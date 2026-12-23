@@ -14,7 +14,8 @@
 //! - **adopted**: a QC verified in one domain (a Decide's Commit QC, a
 //!   PrepareQC message, a piggybacked PrepareQC) or in either (a justify, a
 //!   HighQC, a jump QC: the domain that verified);
-//! - **restored**: an entry certificate's domain from the journal trailer.
+//! - **restored**: an entry certificate read from the journal, verified again
+//!   (the journal's tag only names the changes hash to try).
 //!
 //! A QC with no record reads [`QcDomain::Unknown`], the safe reading: before
 //! it is reported, [`ConsensusEngine::resolve_qc_domain`] verifies it (Vote,

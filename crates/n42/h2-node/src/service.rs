@@ -4954,7 +4954,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             TransportEvent::ViewReportRequest { peer, nonce, channel } => {
                 // No report: the channel drops and the peer sees a no-reply.
-                match self.view_reports.answer(&mut self.engine, &peer, nonce, std::time::Instant::now()) {
+                match self.answer_view_report(&peer, nonce) {
                     Ok(body) => self.transport.respond_view_report(channel, body),
                     Err(why) => debug!(target: "n42.h2.node", %peer, ?why, "view report request: no reply"),
                 }
@@ -5005,6 +5005,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// This node's signed view report for `peer`, or why it sends none. None
+    /// in the safety halt. Read from the halt itself, not from the engine's
+    /// reason: `halt_voting` keeps the first one, so a conflict proven after a
+    /// `commit_invalid` would not show there.
+    fn answer_view_report(&mut self, peer: &PeerId, nonce: B256) -> Result<Vec<u8>, crate::view_reports::NoReply> {
+        if self.safety_halt.is_some() {
+            return Err(crate::view_reports::NoReply::SafetyHalt);
+        }
+        self.view_reports.answer(&mut self.engine, peer, nonce, std::time::Instant::now())
     }
 
     /// Hands a mobile-verification message to the relay task, if there is one.

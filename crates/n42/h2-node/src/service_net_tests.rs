@@ -24,7 +24,7 @@ pub(super) fn chain(count: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> 
     blocks
 }
 
-fn chunks(blocks: &[(B256, Header, alloy_primitives::Bytes)]) -> Vec<BlockChunk> {
+pub(super) fn chunks(blocks: &[(B256, Header, alloy_primitives::Bytes)]) -> Vec<BlockChunk> {
     blocks.iter().map(|(_, _, rlp)| chunk(rlp)).collect()
 }
 
@@ -453,7 +453,7 @@ pub(super) fn qc_signed_over(
 
 /// A mock block whose header carries gov5's extra layout for `view` with
 /// `qc` embedded.
-fn block_with_extra(number: u64, parent: B256, view: u64, qc: Vec<u8>) -> (B256, Header, alloy_primitives::Bytes) {
+pub(super) fn block_with_extra(number: u64, parent: B256, view: u64, qc: Vec<u8>) -> (B256, Header, alloy_primitives::Bytes) {
     let built = MockExecutionLayer::built_block_on(number, parent);
     let mut header = n42_h2_consensus::N42Header::from(built.execution_data.into_block_raw().expect("raw block").header);
     let extra = n42_h2_consensus::HeaderExtra { view, qc, seal: Some([0; n42_h2_consensus::EXTRA_SEAL_LEN]) };
@@ -1114,7 +1114,7 @@ fn restore_commit(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, bloc
 }
 
 /// [`restore_commit`] with the restored commit QC given as it is.
-fn restore_commit_qc(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, qc: n42_h2_primitives::consensus::QuorumCertificate) {
+pub(super) fn restore_commit_qc(rig: &mut Rig, keys: &[BlsSecretKey], set: &ValidatorSet, qc: n42_h2_primitives::consensus::QuorumCertificate) {
     let view = qc.view;
     let (tx, rx) = mpsc::channel::<EngineOutput>(256);
     let mut engine = ConsensusEngine::with_recovered_state(
@@ -1253,6 +1253,93 @@ async fn a_restarted_server_serves_and_advertises_up_to_its_restored_commit() {
     })
     .await;
     assert!(c.svc.pending_status.contains(&(target, 2)), "{:?}", c.svc.pending_status);
+}
+
+/// Seven validators, f = 2.
+fn seven() -> (Vec<BlsSecretKey>, ValidatorSet) {
+    let (keys, _) = keys(7);
+    let infos: Vec<ValidatorInfo> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| ValidatorInfo {
+            address: Address::with_last_byte(i as u8 + 1),
+            bls_public_key: key.public_key(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    (keys, ValidatorSet::new(&infos, 2))
+}
+
+/// A member started from a bundle: its layer holds blocks 1 and 2, the pivot,
+/// and the anchor certifies block 3. The start has run, no commit was heard.
+async fn bundle_start(keys: &[BlsSecretKey], set: &ValidatorSet, index: usize, dial: Option<libp2p::Multiaddr>, certified: bool) -> Rig {
+    let blocks = chain(3);
+    let mut rig = node_in(keys, set, index, dial).await;
+    rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1).with_sync_anchor_mode(SyncAnchorMode::Enforce);
+    hold_chain(&rig, 2).await;
+    if certified {
+        let signers = [0, 1, 2, 3, 4];
+        let wire = header_qc(&rig.svc, keys, &signers, 9, blocks[2].0, blocks[2].0);
+        let decoded = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
+        let qc = wire_bridge::qc_to_engine(&decoded, keys.len(), "test").expect("an engine QC");
+        let headers = blocks.iter().rev().map(|(hash, header, _)| (*hash, header.clone())).collect();
+        rig.svc = rig.svc.with_start_anchor(qc, headers);
+    }
+    within(rig.svc.start_committed_head()).await;
+    rig
+}
+
+/// The first start of a fleet from one bundle (chain 1210, f = 2). A fresh
+/// member advertises the certified blocks it holds: the pivot, then the
+/// anchor block once pulled, never the anchor block before it has it, and
+/// nothing on the layer's word alone. A second fresh member, whose three
+/// peers are two at the anchor block and the first one, pulls that block from
+/// a member no proposal or commit has reached.
+#[tokio::test]
+async fn a_second_bundle_start_pulls_the_anchor_block_without_a_proposal() {
+    let (keys, set) = seven();
+    let blocks = chain(3);
+    let plain = bundle_start(&keys, &set, 0, None, false).await;
+    assert_eq!((plain.svc.committed_height, plain.svc.serve_ceiling()), (None, ServeCeiling::Height(0)), "no certificate");
+
+    let mut b = bundle_start(&keys, &set, 1, None, true).await;
+    assert_eq!((b.svc.committed_height, b.svc.serve_ceiling()), (Some(2), ServeCeiling::Height(2)), "the pivot, not block 3");
+
+    // It pulls the anchor block from another peer.
+    let other = PeerId::random();
+    b.svc.pending_status.push((other, 3));
+    let mut events = Vec::new();
+    within(b.svc.consider_catch_up(&mut events)).await;
+    b.svc.pending_imports.push((other, RangeRequest { start: 3, count: 1, step: 1 }, chunks(&blocks[2..])));
+    for _ in 0..200 {
+        within(b.svc.drain_outputs(&mut events)).await.expect("drained");
+        if b.svc.imported.contains(&blocks[2].0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(b.svc.imported.contains(&blocks[2].0));
+    assert_eq!(b.svc.serve_ceiling(), ServeCeiling::Height(3), "certified by the anchor and held");
+    assert_eq!(b.svc.engine.last_committed_qc().view, 0, "no commit was heard");
+
+    let target = peer_of(&b);
+    let mut c = bundle_start(&keys, &set, 2, Some(b.addr.clone()), true).await;
+    let mut c_events = Vec::new();
+    pump(&mut c, &mut b, (false, false), &mut c_events, |c, _, _| {
+        c.svc.pending_status.iter().any(|(peer, _)| *peer == target)
+    })
+    .await;
+    assert!(c.svc.pending_status.contains(&(target, 3)), "{:?}", c.svc.pending_status);
+    // The two others are there with their heights and serve nothing here.
+    for _ in 0..2 {
+        c.svc.note_peer_height(PeerId::random(), 3);
+    }
+    assert_eq!(c.svc.quorum_height(), Some(3), "with b at 0 this was 0");
+    let others: Vec<_> = c.svc.peer_heights.keys().copied().filter(|peer| *peer != target).collect();
+    c.svc.refused_range_peers.extend(others.into_iter().map(|peer| (peer, 3)));
+    pump(&mut c, &mut b, (true, true), &mut c_events, |c, _, _| c.svc.imported.contains(&blocks[2].0)).await;
+    assert_eq!(c.svc.serve_ceiling(), ServeCeiling::Height(3));
+    assert!(c.svc.safety_halt().is_none() && c.svc.sync_halt().is_none());
 }
 
 /// A restart with no live commit yet: the commit restored from the store
@@ -2068,6 +2155,296 @@ async fn a_proposal_taken_during_catch_up_is_voted_for_once_the_pull_ends() {
     assert_eq!(a.svc.engine.current_view(), 1);
 }
 
+/// A standing proposal whose block is here but whose parent the execution
+/// layer lacks (R18 run A, member 3: 5,000 imports a second): many passes
+/// start few imports, and the parent's landing starts one at once. Another
+/// block's landing does not.
+#[tokio::test]
+async fn a_standing_proposal_is_redriven_with_a_pause_and_at_once_when_its_parent_lands() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
+    let (keys, set) = keys(4);
+    let probe = node_in(&keys, &set, 0, None).await;
+    let leader = probe.svc.engine.current_leader_index() as usize;
+    drop(probe);
+    let mut a = node_in(&keys, &set, (0..4).find(|i| *i != leader).expect("a follower"), None).await;
+    a.el.set_behaviour(MockBehaviour {
+        new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Syncing,
+        ..Default::default()
+    });
+    // The driver's own retries stay out of the count.
+    a.svc.driver.set_import_retry_backoff(vec![Duration::from_secs(3_600); 64]);
+    let (one, _, _) = block(1, ID.genesis_hash);
+    let (two, header_two, body_two) = block(2, one);
+    let payload = n42_h2_net::decode_block_rlp_raw(&body_two, HeaderProfile::Ethereum).unwrap().execution_data();
+    a.svc.remember_block(two, &header_two);
+    a.svc.driver.cache_payload(two, payload);
+    // This node proposed the parent: it counts as imported and is not.
+    a.svc.remember_imported(one);
+    let signature = keys[leader].sign_h2_v4(&h2_v4_proposal_signing_message(ID, 1, two, B256::ZERO));
+    let proposal = Proposal {
+        view: 1,
+        block_hash: two,
+        justify_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+        proposer: leader as u32,
+        signature,
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    };
+    a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+    while a.svc.next_output().is_some() {}
+    assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
+
+    let sent = |a: &Rig| a.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == two)).count();
+    let mut events = Vec::new();
+    within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    assert_eq!(sent(&a), 1, "the first attempt is not delayed");
+    let started = std::time::Instant::now();
+    for _ in 0..500 {
+        within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    }
+    // One more per pause that passed on a slow machine, not one per pass.
+    let most = 2 + (started.elapsed().as_millis() / BODY_REQUEST_INTERVAL.as_millis()) as usize;
+    assert!(sent(&a) <= most, "500 passes sent {} imports", sent(&a));
+
+    let paused = |a: &mut Rig| a.svc.standing_redrive.as_mut().expect("re-driven").pause = Duration::from_secs(3_600);
+    paused(&mut a);
+    let before = sent(&a);
+    within(a.svc.on_own_import(B256::repeat_byte(0x77), &mut events)).await.expect("ok");
+    within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    assert_eq!(sent(&a), before, "another block's landing ends no pause");
+    within(a.svc.on_own_import(one, &mut events)).await.expect("ok");
+    within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    assert_eq!(sent(&a), before + 1, "this node's own parent landed: at once");
+    paused(&mut a);
+    a.svc.remember_imported(one);
+    within(a.svc.drain_outputs(&mut events)).await.expect("ok");
+    assert_eq!(sent(&a), before + 2, "imported by the follower's road or a pull: at once");
+}
+
+/// A quiet loop (no peer, no message; `step` alone): a standing proposal's
+/// import ends without a verdict off the loop, then the layer becomes able to
+/// execute the block with no event this node hears. The Round-1 vote follows
+/// well before the view timer, and the loop does not spin: once with the
+/// driver's own retries, once with the re-drive's pause alone (the driver's
+/// retry an hour away).
+#[tokio::test]
+async fn a_quiet_loop_retries_a_standing_proposals_import_by_itself() {
+    use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
+    for driver_retries in [None, Some(vec![Duration::from_secs(3_600); 64])] {
+        let (keys, set) = keys(4);
+        let probe = node_in(&keys, &set, 0, None).await;
+        let leader = probe.svc.engine.current_leader_index() as usize;
+        drop(probe);
+        let mut a = node_in(&keys, &set, (0..4).find(|i| *i != leader).expect("a follower"), None).await;
+        a.el.set_behaviour(MockBehaviour {
+            new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Syncing,
+            ..Default::default()
+        });
+        *a.svc.engine.pacemaker_mut() = n42_h2_consensus::Pacemaker::new(12_000, 12_000);
+        a.svc.driver.set_spawn_imports(true);
+        if let Some(pauses) = driver_retries {
+            a.svc.driver.set_import_retry_backoff(pauses);
+        }
+        let (one, _, _) = block(1, ID.genesis_hash);
+        let (two, header_two, body_two) = block(2, one);
+        let payload = n42_h2_net::decode_block_rlp_raw(&body_two, HeaderProfile::Ethereum).unwrap().execution_data();
+        a.svc.remember_block(two, &header_two);
+        a.svc.driver.cache_payload(two, payload);
+        a.svc.remember_imported(one);
+        let signature = keys[leader].sign_h2_v4(&h2_v4_proposal_signing_message(ID, 1, two, B256::ZERO));
+        let proposal = Proposal {
+            view: 1,
+            block_hash: two,
+            justify_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+            proposer: leader as u32,
+            signature,
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+        a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+        while a.svc.next_output().is_some() {}
+        assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
+
+        let el = a.el.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            el.set_behaviour(MockBehaviour::default());
+        });
+        let started = std::time::Instant::now();
+        let mut steps = 0;
+        while a.svc.engine.last_voted_view() == 0 {
+            let left = Duration::from_secs(5).checked_sub(started.elapsed()).expect("voted in time");
+            tokio::time::timeout(left, a.svc.step()).await.expect("the loop wakes by itself").expect("a step");
+            steps += 1;
+        }
+        assert_eq!(a.svc.engine.consecutive_timeouts(), 0, "the view timer did not do it");
+        let sent = a.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == two)).count();
+        assert!(sent <= 5 && steps < 50, "{sent} imports in {steps} steps");
+        assert!(a.svc.retry_wake().is_none_or(|at| at > started + Duration::from_secs(60)), "imported: nothing left to wake for now");
+    }
+}
+
+/// A follower with a standing proposal on `two`, whose body it holds and whose
+/// parent `one` is nowhere: the layer answers SYNCING.
+async fn standing_on_a_missing_parent() -> (Rig, B256, B256) {
+    use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
+    let (keys, set) = keys(4);
+    let probe = node_in(&keys, &set, 0, None).await;
+    let leader = probe.svc.engine.current_leader_index() as usize;
+    drop(probe);
+    let mut a = node_in(&keys, &set, (0..4).find(|i| *i != leader).expect("a follower"), None).await;
+    a.el.set_behaviour(MockBehaviour {
+        new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Syncing,
+        ..Default::default()
+    });
+    let (one, _, _) = block(1, ID.genesis_hash);
+    let (two, header_two, body_two) = block(2, one);
+    let payload = n42_h2_net::decode_block_rlp_raw(&body_two, HeaderProfile::Ethereum).unwrap().execution_data();
+    a.svc.remember_block(two, &header_two);
+    a.svc.driver.cache_payload(two, payload);
+    let signature = keys[leader].sign_h2_v4(&h2_v4_proposal_signing_message(ID, 1, two, B256::ZERO));
+    let proposal = Proposal {
+        view: 1,
+        block_hash: two,
+        justify_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+        proposer: leader as u32,
+        signature,
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    };
+    a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+    while a.svc.next_output().is_some() {}
+    assert_eq!(a.svc.engine.standing_proposal_block(), Some(two));
+    (a, one, two)
+}
+
+/// The driver's retry alone wakes a quiet loop: the re-drive's own pause is an
+/// hour away, no peer speaks and the view timer is far.
+#[tokio::test]
+async fn a_quiet_loop_wakes_for_the_drivers_import_retry_alone() {
+    let (mut a, one, two) = standing_on_a_missing_parent().await;
+    *a.svc.engine.pacemaker_mut() = n42_h2_consensus::Pacemaker::new(60_000, 60_000);
+    let mut pauses = vec![Duration::from_secs(3_600); 64];
+    pauses[0] = Duration::from_millis(300);
+    a.svc.driver.set_import_retry_backoff(pauses);
+    within(a.svc.handle_output(EngineOutput::ExecuteBlock(two), &mut Vec::new())).await.expect("executed");
+    let hour = Duration::from_secs(3_600);
+    a.svc.standing_redrive = Some(StandingRedrive { block: two, parent: Some(one), at: std::time::Instant::now(), pause: hour });
+    let sent = |a: &Rig| a.el.calls().iter().filter(|c| matches!(c, ElCall::NewPayload(h) if *h == two)).count();
+    let before = sent(&a);
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while sent(&a) == before {
+            a.svc.step().await.expect("a step");
+        }
+    })
+    .await;
+    assert_eq!(sent(&a), before + 1, "retried once, by the driver's own pause");
+}
+
+/// A pause that ended before the select was built wakes the loop at once; one
+/// whose re-drive is not possible now arms nothing.
+#[tokio::test]
+async fn a_passed_redrive_pause_is_not_dropped() {
+    let (mut a, one, two) = standing_on_a_missing_parent().await;
+    let past = std::time::Instant::now();
+    a.svc.standing_redrive = Some(StandingRedrive { block: two, parent: Some(one), at: past, pause: Duration::ZERO });
+    assert_eq!(a.svc.retry_wake(), Some(past));
+    a.svc.held_bodies.push(two);
+    assert_eq!(a.svc.retry_wake(), None, "held");
+    a.svc.held_bodies.clear();
+    a.svc.standing_redrive.as_mut().expect("set").block = one;
+    assert_eq!(a.svc.retry_wake(), None, "another block's pause");
+}
+
+/// A pause and a driver retry that are over never keep the loop awake: one
+/// drain clears both, whatever state the node is in, and the loop then sleeps.
+#[tokio::test]
+async fn every_drain_clears_the_retries_that_are_over() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum State {
+        Live,
+        VotingHalted,
+        SafetyHalted,
+        PullStartsInTheDrain,
+        PullRuns,
+        TimedOut,
+    }
+    use State::*;
+    for state in [Live, VotingHalted, SafetyHalted, PullStartsInTheDrain, PullRuns, TimedOut] {
+        let (mut a, one, two) = standing_on_a_missing_parent().await;
+        // The first retry is due at once, the later ones not in this test.
+        let mut pauses = vec![Duration::from_secs(3_600); 64];
+        pauses[0] = Duration::ZERO;
+        a.svc.driver.set_import_retry_backoff(pauses);
+        let mut events = Vec::new();
+        within(a.svc.handle_output(EngineOutput::ExecuteBlock(two), &mut events)).await.expect("executed");
+        // A real pause, begun its own length ago (a zero one would double to zero).
+        let over = || StandingRedrive {
+            block: two,
+            parent: Some(one),
+            at: std::time::Instant::now() - BODY_REQUEST_INTERVAL,
+            pause: BODY_REQUEST_INTERVAL,
+        };
+        a.svc.standing_redrive = Some(over());
+        let peers_ahead = |a: &mut Rig| {
+            for _ in 0..2 {
+                a.svc.pending_status.push((PeerId::random(), 5));
+            }
+        };
+        match state {
+            Live => {}
+            VotingHalted => a.svc.engine.halt_voting("commit_invalid"),
+            SafetyHalted => a.svc.apply_safety_halt(crate::safety_halt::SafetyHalt::Unreadable {
+                path: "none".into(),
+                error: "test".into(),
+            }),
+            PullStartsInTheDrain => peers_ahead(&mut a),
+            PullRuns => {
+                peers_ahead(&mut a);
+                within(a.svc.consider_catch_up(&mut events)).await;
+                assert!(a.svc.catch_up.is_some());
+                a.svc.standing_redrive = Some(over());
+            }
+            TimedOut => a.svc.engine.on_timeout().expect("ok"),
+        }
+        assert!(a.svc.driver.next_import_retry().is_none_or(|at| at <= std::time::Instant::now()));
+        within(a.svc.drain_outputs(&mut events)).await.expect("drained");
+        assert_eq!(a.svc.catch_up.is_some(), matches!(state, PullStartsInTheDrain | PullRuns), "{state:?}");
+        let now = std::time::Instant::now();
+        assert!(a.svc.retry_wake().is_none_or(|at| at > now + Duration::from_millis(500)), "{state:?}: cleared");
+
+        // And through `step` itself, the pause over once more.
+        a.svc.standing_redrive = Some(over());
+        let mut steps = 0;
+        let _ = tokio::time::timeout(Duration::from_millis(600), async {
+            loop {
+                a.svc.step().await.expect("a step");
+                steps += 1;
+            }
+        })
+        .await;
+        assert!(steps < 20, "{state:?}: {steps} steps in 600 ms");
+    }
+}
+
+/// The pause doubles per block up to its bound, and a new block starts over.
+#[test]
+fn the_redrive_pause_backs_off_and_is_bounded() {
+    let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
+    let mut now = std::time::Instant::now();
+    let mut slot = None;
+    assert!(StandingRedrive::due(&mut slot, a, None, now));
+    for pause in [750, 1_500, 3_000, 6_000, 6_000] {
+        assert!(!StandingRedrive::due(&mut slot, a, None, now + Duration::from_millis(pause - 1)));
+        now += Duration::from_millis(pause);
+        assert!(StandingRedrive::due(&mut slot, a, None, now), "after {pause} ms");
+    }
+    assert!(StandingRedrive::due(&mut slot, b, None, now), "another block's first attempt");
+}
+
 /// AM42 item 4: a leader that reaches its view but cannot build there -- the
 /// block its highest QC certifies is not here -- times the view out at once
 /// (still asking for the block) instead of skipping it until its timer.
@@ -2090,4 +2467,275 @@ async fn a_leader_that_cannot_build_times_its_view_out_at_once() {
     assert_eq!(rig.svc.proposed_view, Some(1), "not tried again in the view");
     assert!(!rig.svc.proposal_deferred);
     assert!(rig.svc.awaiting_bodies.contains(&unknown), "the block is still asked for");
+}
+
+/// The three roads a pulled own block takes, its import INVALID on each: the
+/// refusal is noted. A block a verified certificate covers halts voting at
+/// once, one without waits for its commit, and another member's never halts.
+#[tokio::test]
+async fn an_own_block_refused_on_a_pull_road_halts_once_it_is_committed() {
+    use n42_h2_primitives::consensus::{ConsensusMessage as Msg, Decide};
+    for (road, anchored) in [("range", false), ("anchored range", true), ("pipeline", false), ("pipeline", true)] {
+        for own in [true, false] {
+            let case = format!("{road}, anchored {anchored}, own {own}");
+            let mut rig = node(4, 0, None).await;
+            rig.svc.engine.set_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+            rig.el.set_behaviour(MockBehaviour {
+                new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error: "state root mismatch".into() },
+                ..Default::default()
+            });
+            let me = rig.svc.engine.my_index();
+            let view = (1..9).find(|v| (rig.svc.engine.leader_of_view(*v) == me) == own).expect("such a view");
+            // Block 2 carries the certificate of block 1.
+            let blocks = anchored_chain_at(&rig, 2, view - 1);
+            let block = blocks[0].0;
+            if road == "pipeline" {
+                let decoded = rig.svc.decode_body(&blocks[0].2).expect("decodes");
+                rig.svc.in_import.push_back(InImport {
+                    number: 1,
+                    hash: block,
+                    header: decoded.header.clone(),
+                    rlp: blocks[0].2.clone(),
+                    proven: (!anchored).then_some(None),
+                });
+                let el = rig.svc.driver.execution_layer_arc();
+                let err = within(ExecutionDriver::pulled_new_payload(&*el, decoded.execution_data())).await.expect_err("refused").0;
+                let batch = crate::sync_pipeline::ImportBatch {
+                    generation: rig.svc.import_generation,
+                    done: Vec::new(),
+                    failed: Some((1, block, err)),
+                    new_payload: Duration::ZERO,
+                };
+                within(rig.svc.drain_pulled_imports(&mut Vec::new(), Some(batch))).await;
+            } else {
+                rig.svc.sync_anchor_mode = if anchored { SyncAnchorMode::Enforce } else { SyncAnchorMode::Off };
+                let peer = PeerId::random();
+                catching_up(&mut rig, peer, 1, 2);
+                rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: 2, step: 1 }, chunks(&blocks)));
+                import(&mut rig).await;
+                assert!(rig.svc.catch_up.is_none(), "{case}: the pull stopped");
+            }
+            assert_eq!(executed(&rig), vec![block], "{case}");
+            assert_eq!(rig.svc.refused_own.len(), usize::from(own), "{case}");
+            let halted = own.then_some("commit_invalid");
+            assert_eq!(rig.svc.voting_halted(), halted.filter(|_| anchored), "{case}: before the commit");
+
+            let signers = [0, 1, 2];
+            let wire = header_qc(&rig.svc, &rig.keys, &signers, view, block, block);
+            let commit_qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+            let decide = Decide { view, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
+            let _ = rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Decide(decide)));
+            within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+            rig.svc.check_local_faults().expect("a halt is not fatal");
+            assert_eq!(rig.svc.voting_halted(), halted, "{case}: committed");
+        }
+    }
+}
+
+fn held(block: &(B256, Header, alloy_primitives::Bytes)) -> n42_h2_execution::ChainBlock {
+    n42_h2_execution::ChainBlock { header: block.1.clone(), transactions: Vec::new(), withdrawals: Some(Vec::new()) }
+}
+
+/// The commit QC of `block` in `view`, by the five of seven (or the one).
+fn commit_of(rig: &Rig, keys: &[BlsSecretKey], view: u64, block: B256) -> QuorumCertificate {
+    let signers: Vec<usize> = if keys.len() == 1 { vec![0] } else { (0..5).collect() };
+    let wire = header_qc(&rig.svc, keys, &signers, view, block, block);
+    wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), keys.len(), "test").expect("an engine QC")
+}
+
+/// The pull a peer at `height` makes this member start, answered with
+/// `blocks` from height 3 on.
+async fn pull_from_third(rig: &mut Rig, height: u64, blocks: &[(B256, Header, alloy_primitives::Bytes)]) {
+    let peer = PeerId::random();
+    rig.svc.pending_status.push((peer, height));
+    let mut events = Vec::new();
+    within(rig.svc.consider_catch_up(&mut events)).await;
+    assert!(rig.svc.catch_up.is_some(), "a pull");
+    let request = RangeRequest { start: 3, count: blocks.len() as u64 - 2, step: 1 };
+    rig.svc.pending_imports.push((peer, request, chunks(&blocks[2..])));
+    for _ in 0..60 {
+        within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Two members start from the bundle at the same time: one read the other's
+/// status before the other had pulled the anchor block. Its own certificate
+/// names the block, a peer claims it: pulled. Not past what a peer claims,
+/// and not for a live commit whose body is still on its way.
+#[tokio::test]
+async fn bundle_starts_at_the_same_time_pull_the_anchor_block() {
+    let (keys, set) = seven();
+    for (heights, live, pulls) in [([3, 3, 2], false, true), ([2, 2, 2], false, false), ([3, 3, 2], true, false)] {
+        let mut c = bundle_start(&keys, &set, 2, None, true).await;
+        c.svc.live_commit = live;
+        for height in heights {
+            c.svc.pending_status.push((PeerId::random(), height));
+        }
+        within(c.svc.consider_catch_up(&mut Vec::new())).await;
+        assert_eq!(c.svc.quorum_height(), Some(2), "the statuses alone start nothing");
+        assert_eq!(c.svc.catch_up.is_some(), pulls, "{heights:?}, live commit {live}");
+    }
+}
+
+/// Both roads of a pull raise the height, and a lower commit after it, live
+/// or learnt, does not lower what a new peer reads. A halted member's height
+/// does not move.
+#[tokio::test]
+async fn a_pulled_height_is_kept_over_a_lower_commit() {
+    let (keys, set) = seven();
+    let blocks = chain(3);
+    for pipeline in [false, true] {
+        let mut b = bundle_start(&keys, &set, 1, None, true).await;
+        b.svc = b.svc.with_sync_pipeline(pipeline);
+        assert_eq!(b.svc.committed_height, Some(2));
+        pull_from_third(&mut b, 3, &blocks).await;
+        assert_eq!(b.svc.committed_height, Some(3), "pipeline {pipeline}");
+        assert_eq!(b.svc.driver.head(), blocks[2].0);
+        b.svc.learn_held_commit(2);
+        assert_eq!(b.svc.committed_height, Some(3));
+
+        b.svc.remember_block(blocks[1].0, &blocks[1].1);
+        b.svc.remember_imported(blocks[1].0);
+        let commit_qc = commit_of(&b, &keys, 8, blocks[1].0);
+        let mut events = Vec::new();
+        let output = EngineOutput::BlockCommitted { view: 8, block_hash: blocks[1].0, commit_qc, validator_changes: None };
+        b.svc.handle_output(output, &mut events).await.expect("handled");
+        assert!(b.svc.live_commit);
+        let target = peer_of(&b);
+        let mut c = node_in(&keys, &set, 3, Some(b.addr.clone())).await;
+        pump(&mut c, &mut b, (false, false), &mut events, |c, _, _| c.svc.pending_status.iter().any(|(peer, _)| *peer == target)).await;
+        assert!(c.svc.pending_status.contains(&(target, 3)), "pipeline {pipeline}: {:?}", c.svc.pending_status);
+
+        let certified = |hash, view| crate::sync_safety::Certified {
+            hash,
+            number: Some(1),
+            qc: QuorumCertificate { view, ..commit_of(&b, &keys, 8, blocks[1].0) },
+            origin: crate::sync_safety::Origin::Committed,
+        };
+        let halt = crate::sync_safety::SyncHalt {
+            kind: crate::sync_safety::HaltKind::Conflict,
+            first: certified(B256::repeat_byte(1), 1),
+            second: certified(B256::repeat_byte(2), 2),
+        };
+        b.svc.enter_safety_halt(&halt, "test", Some(1));
+        b.svc.learn_held_commit(9);
+        assert_eq!(b.svc.committed_height, Some(3), "halted");
+    }
+}
+
+/// What a start takes as held: the layer's chain at the certified block, or
+/// below it by the links held. Not a layer on another branch, with the
+/// certified block known by hash or not, and not one the links do not reach.
+#[tokio::test]
+async fn a_start_advertises_only_what_the_layers_chain_holds() {
+    let (keys, set) = seven();
+    let blocks = chain(5);
+    for (shape, want) in [("above", Some(3)), ("below", Some(2)), ("beside", None), ("known by hash", None), ("no links", None)] {
+        let mut rig = node_in(&keys, &set, 1, None).await;
+        rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1).with_sync_anchor_mode(SyncAnchorMode::Enforce);
+        let height = match shape {
+            "above" => 5,
+            "known by hash" => 3,
+            "below" => 2,
+            _ => 1,
+        };
+        hold_chain(&rig, height).await;
+        match shape {
+            "beside" => rig.el.hold_block(held(&block_with_extra(2, blocks[0].0, 77, Vec::new()))),
+            "known by hash" => rig.el.hold_block(held(&block_with_extra(3, blocks[1].0, 77, Vec::new()))),
+            _ => {}
+        }
+        let qc = commit_of(&rig, &keys, 9, blocks[2].0);
+        let links = if shape == "no links" { 1 } else { 3 };
+        let headers = blocks[..3].iter().rev().take(links).map(|(hash, header, _)| (*hash, header.clone())).collect();
+        rig.svc = rig.svc.with_start_anchor(qc, headers);
+        within(rig.svc.start_committed_head()).await;
+        assert_eq!(rig.svc.committed_height, want, "{shape}");
+    }
+}
+
+/// A member of one, its layer holding blocks 1 to 3, block 2 committed.
+async fn third_uncommitted(mode: SyncAnchorMode, pipeline: bool) -> (Rig, Vec<(B256, Header, alloy_primitives::Bytes)>) {
+    use n42_h2_execution::ExecutionLayer;
+    let mut b = node(1, 0, None).await;
+    b.svc = b.svc.with_sync_anchor_mode(mode).with_sync_pipeline(pipeline);
+    let blocks = anchored_chain(&b, 6);
+    for block in &blocks[..3] {
+        let payload = n42_h2_net::decode_block_rlp_raw(&block.2, HeaderProfile::Ethereum).expect("a body").execution_data();
+        within(b.el.new_payload(payload)).await.expect("held");
+    }
+    let qc = commit_of(&b, &b.keys, 2, blocks[1].0);
+    b.svc.sync_note_commit(Some(2), &qc, &mut Vec::new());
+    b.svc.learn_held_commit(2);
+    (b, blocks)
+}
+
+/// Block 3 was executed here in a view that failed, and the layer's chain is
+/// on its sibling; a pull then shows it committed. It is skipped, not
+/// executed again, but only the block on the layer's chain is advertised and
+/// served: the head moves to it first.
+#[tokio::test]
+async fn a_skipped_pulled_block_is_served_only_from_the_layers_chain() {
+    for (pipeline, forkchoice) in [(false, true), (false, false), (true, true)] {
+        let (mut b, blocks) = third_uncommitted(SyncAnchorMode::Enforce, pipeline).await;
+        b.svc.remember_imported(blocks[2].0);
+        let sibling = block_with_extra(3, blocks[1].0, 77, Vec::new());
+        b.el.hold_block(held(&sibling));
+        if !forkchoice {
+            let forkchoice_status = alloy_rpc_types_engine::PayloadStatusEnum::Syncing;
+            b.el.set_behaviour(MockBehaviour { forkchoice_status, ..Default::default() });
+        }
+        // Block 4 names 3 as committed and is itself unproven.
+        pull_from_third(&mut b, 4, &blocks[..4]).await;
+        let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+        let request = RangeRequest { start: 3, count: 1, step: 1 };
+        let range = serve_range_metered(&b.el, request, &budget, b.svc.serve_ceiling(), None).await;
+        let served = range.rlps.first().map(|rlp| {
+            n42_h2_net::decode_block_rlp_raw(rlp, HeaderProfile::Ethereum).expect("a body").header.hash_slow()
+        });
+        assert_ne!(served, Some(sibling.0), "pipeline {pipeline}, forkchoice {forkchoice}");
+        if !pipeline {
+            assert_eq!(b.svc.committed_height, Some(if forkchoice { 3 } else { 2 }));
+            assert_eq!(served, forkchoice.then_some(blocks[2].0));
+        }
+    }
+}
+
+/// A restarted member whose layer is ahead of its restored commit: what it
+/// executes under an anchor is advertised on both roads, the unproven start
+/// above that commit or not. Without the anchor rule nothing pulled is.
+#[tokio::test]
+async fn a_restarted_member_advertises_what_it_pulls_under_an_anchor() {
+    for (mode, pipeline, want) in [
+        (SyncAnchorMode::Enforce, false, 5),
+        (SyncAnchorMode::Enforce, true, 5),
+        (SyncAnchorMode::Observe, true, 2),
+        (SyncAnchorMode::Off, true, 2),
+    ] {
+        let (mut b, blocks) = third_uncommitted(mode, pipeline).await;
+        // What `unproven_after_restart` answers for this member.
+        b.svc.unproven_from = Some(3);
+        pull_from_third(&mut b, 6, &blocks).await;
+        assert!(b.svc.imported.contains(&blocks[4].0), "{mode:?}");
+        assert_eq!(b.svc.committed_height, Some(want), "{mode:?}, pipeline {pipeline}");
+    }
+}
+
+/// The layer's head is past a committed block that is not on its chain: the
+/// head is not moved back to it, and the height is not taken as held.
+#[tokio::test]
+async fn the_head_is_not_moved_back_to_a_skipped_pulled_block() {
+    for (head_at, moves) in [(4usize, false), (3, true)] {
+        let (mut b, blocks) = third_uncommitted(SyncAnchorMode::Enforce, false).await;
+        let head = block_with_extra(head_at as u64, blocks[1].0, 78, Vec::new());
+        b.el.hold_block(held(&block_with_extra(3, blocks[1].0, 77, Vec::new())));
+        b.el.hold_block(held(&head));
+        b.svc.remember_block(head.0, &head.1);
+        within(b.svc.driver.head_to_pulled(head.0)).await.expect("the head");
+        let calls = b.el.calls().len();
+        assert_eq!(within(b.svc.make_pulled_canonical(3, blocks[2].0)).await, moves, "head at {head_at}");
+        assert_eq!(b.el.calls().len() > calls, moves, "a forkchoice");
+        assert_eq!(b.svc.driver.head(), if moves { blocks[2].0 } else { head.0 });
+    }
 }

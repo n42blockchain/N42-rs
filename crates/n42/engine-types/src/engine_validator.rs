@@ -628,6 +628,28 @@ where
     }
 }
 
+/// Whether a payload's header carries its parent's requests hash: a
+/// profile-1 chain (AM25) with deferred execution at depth 1.
+fn carried_requests_applies(genesis: &alloy_genesis::Genesis, payload: &ExecutionData) -> bool {
+    let timestamp = payload.payload.as_v1().timestamp;
+    crate::hotstuff_consensus::requests_hash_deferred(genesis)
+        && reth_chainspec::qmdb::deferred_execution_active_at(genesis, timestamp)
+        && reth_chainspec::qmdb::deferred_execution_depth_at(genesis, timestamp) == 1
+}
+
+/// The requests hash a profile-1 payload's header carries for its parent
+/// (AM25, deferred at depth 1): the parent's executed requests hash, as this
+/// node filed it, waited for briefly (a parent sealed before its finish files
+/// it a moment late). Asked only after the payload's own requests hash failed. `None` off profile 1, at another depth, or when the
+/// parent's execution is not known here.
+pub fn carried_requests_hash(genesis: &alloy_genesis::Genesis, payload: &ExecutionData) -> Option<B256> {
+    let v1 = payload.payload.as_v1();
+    if !carried_requests_applies(genesis, payload) {
+        return None;
+    }
+    crate::executed_fields::wait_for(&v1.parent_hash, std::time::Duration::from_secs(2)).map(|fields| fields.requests_hash)
+}
+
 /// A whole body's transactions root on a frame chain
 /// (`crate::frame_blocks::root_for_body`): the frame tree when a layout this
 /// node can check covers the body, the MPT root (`mpt`) otherwise; and
@@ -882,12 +904,44 @@ where
         // difficulty restored, hash confirmed -- header arithmetic on the
         // block already decoded.
         let checked = started.elapsed();
-        let block = n42_h2_consensus::reconstruct_gov5_h2_block_from_or_tx_root(
+        // AM25: on a profile-1 chain the header's requests hash is the
+        // parent's execution's, which no Engine API request list reproduces
+        // when the parent made requests. The payload's own hash first; only
+        // when no variant matches, the parent's filed hash as one more
+        // candidate (`reconstruct_gov5_h2_block_carrying_requests`).
+        let carried_unknown = std::cell::Cell::new(false);
+        let block = n42_h2_consensus::reconstruct_gov5_h2_block_carrying_requests(
             n42_header::engine::block_with_payload_root(ethereum_shaped.into_block(), &payload.payload),
             &payload,
             mpt_alternate,
+            || {
+                if !carried_requests_applies(self.chain_spec.genesis(), &payload) {
+                    return None;
+                }
+                let carried = carried_requests_hash(self.chain_spec.genesis(), &payload);
+                carried_unknown.set(carried.is_none());
+                carried
+            },
         )
-        .map_err(|err| NewPayloadError::Other(err.into()))?;
+        .map_err(|err| {
+            if carried_unknown.get() {
+                // Not a verdict on the block: the parent's execution is not
+                // known here (yet), and with it the one value the header may
+                // carry. reth does not remember a conversion error as an
+                // invalid header; the block converts once the parent's result
+                // is filed.
+                NewPayloadError::Other(
+                    format!(
+                        "{} parent {}'s executed requests hash is not known here yet: {err}",
+                        n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN,
+                        payload.payload.as_v1().parent_hash
+                    )
+                    .into(),
+                )
+            } else {
+                NewPayloadError::Other(err.into())
+            }
+        })?;
 
         let sealed = SealedBlock::seal_slow(block);
         n42_qmdb_reth::engine_steps::note_convert_road(
@@ -1079,6 +1133,97 @@ mod tests {
 
     fn validator(profile: N42HeaderProfile) -> N42EngineValidator<ChainSpec> {
         N42EngineValidator::new(MAINNET.clone(), profile)
+    }
+
+    /// ra's independent execution of block 7 of the b-requests-halt run: one
+    /// 0x02 (EIP-7251) request, and the fields block 8's header carries.
+    const RA_BLOCK7_REQUESTS_HASH: B256 =
+        alloy_primitives::b256!("741d3494622761bc51c82f22f656426c4e0027347e1acaf89bd400586fb66b3d");
+
+    /// A profile-1 chain with deferred execution from genesis (AM25: the
+    /// requests hash is deferred), on mainnet's forks.
+    fn profile1_deferred_spec() -> Arc<ChainSpec> {
+        let mut genesis = MAINNET.genesis().clone();
+        genesis.config.extra_fields.insert(reth_chainspec::qmdb::N42_PROFILE_KEY.to_string(), 1.into());
+        genesis.config.extra_fields.insert(reth_chainspec::qmdb::DEFERRED_EXECUTION_TIME_KEY.to_string(), 0.into());
+        // Mainnet's fork schedule, with the genesis keys the rules read.
+        let mut spec = (*MAINNET).as_ref().clone();
+        spec.genesis = genesis;
+        Arc::new(spec)
+    }
+
+    /// The halt of block 8: a child of a block that made requests, sent the
+    /// way the pin's validator sends every import (JSON newPayload, an empty
+    /// request list) or as a leader's own build (its own requests), was
+    /// refused by every execution layer. With the parent's filed requests
+    /// hash it converts to the block the header names; without the parent's
+    /// execution here it still does not.
+    #[test]
+    fn a_child_of_a_block_with_requests_converts_from_a_json_payload() {
+        let spec = profile1_deferred_spec();
+        let p1 = N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2);
+        let parent = B256::repeat_byte(0x7d);
+        crate::executed_fields::remember(
+            parent,
+            crate::executed_fields::ExecutedFields {
+                state_root: alloy_primitives::b256!("c6c1f4753f272ff7ec3319b86400734d17c545933134bb11ea49912170084731"),
+                receipts_root: alloy_primitives::b256!("ce4ae59cad965ee2862bdea7584f3e29911601c7f9a9b04037ec832e409ebe49"),
+                logs_bloom: Default::default(),
+                gas_used: 881_280,
+                requests_hash: RA_BLOCK7_REQUESTS_HASH,
+            },
+        );
+        let child = |parent_hash: B256| {
+            let mut header = gov5_header(B256::ZERO, U256::ZERO);
+            header.parent_hash = parent_hash;
+            header.requests_hash = Some(RA_BLOCK7_REQUESTS_HASH);
+            let data = payload_for(header);
+            assert_eq!(data.sidecar.requests_hash(), Some(RA_BLOCK7_REQUESTS_HASH));
+            data
+        };
+        let with_list = |mut data: ExecutionData, list: Vec<Bytes>| {
+            let cancun = data.sidecar.cancun().cloned().expect("cancun fields");
+            data.sidecar = alloy_rpc_types_engine::ExecutionPayloadSidecar::v4(
+                cancun,
+                alloy_rpc_types_engine::PraguePayloadFields {
+                    requests: alloy_eips::eip7685::RequestsOrHash::Requests(alloy_eips::eip7685::Requests::new(list)),
+                },
+            );
+            data
+        };
+        let in_process = child(parent);
+        assert_eq!(carried_requests_hash(spec.genesis(), &in_process), Some(RA_BLOCK7_REQUESTS_HASH));
+        let expected = in_process.block_hash();
+        for data in [
+            in_process.clone(),
+            with_list(in_process.clone(), Vec::new()),
+            with_list(in_process.clone(), vec![Bytes::from_static(&[0x02, 0xaa])]),
+        ] {
+            let block = convert(&p1, data).expect("converts");
+            assert_eq!(block.hash(), expected);
+            assert_eq!(block.header().requests_hash, Some(RA_BLOCK7_REQUESTS_HASH));
+        }
+        // A child whose parent's result is not known here: refused as "not
+        // known yet", not as a verdict, and converted once the parent's result
+        // is filed (conversion errors are not remembered).
+        let early_parent = B256::repeat_byte(0x7e);
+        let early = with_list(child(early_parent), Vec::new());
+        let err = convert(&p1, early.clone()).expect_err("the parent's result is not known yet");
+        assert!(n42_h2_consensus::is_no_verdict_parent_unknown(&err.to_string()), "{err}");
+        crate::executed_fields::remember(
+            early_parent,
+            crate::executed_fields::ExecutedFields {
+                state_root: B256::repeat_byte(1),
+                receipts_root: B256::repeat_byte(2),
+                logs_bloom: Default::default(),
+                gas_used: 1,
+                requests_hash: RA_BLOCK7_REQUESTS_HASH,
+            },
+        );
+        assert_eq!(convert(&p1, early).expect("converts once the parent is known").header().requests_hash, Some(RA_BLOCK7_REQUESTS_HASH));
+        // Off profile 1 nothing is carried, and the JSON form stays refused.
+        assert_eq!(carried_requests_hash(MAINNET.genesis(), &in_process), None);
+        assert!(convert(&validator(N42HeaderProfile::Gov5H2), with_list(in_process, Vec::new())).is_err());
     }
 
     fn convert(

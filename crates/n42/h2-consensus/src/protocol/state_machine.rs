@@ -236,6 +236,17 @@ pub enum ConsensusEvent {
     /// it, or could not say (docs/P1_INCLUDABILITY_DRAFT.md 3.1): no Round-1
     /// vote for it.
     BlockNotIncludable(B256),
+    /// This node's own execution layer answered for a block this node
+    /// proposed: VALID or INVALID, never the absence of an answer. Under
+    /// `leader_commit_needs_own_verdict` VALID releases the leader's commit
+    /// vote and INVALID ends every vote on the block and proposal on it;
+    /// nothing else changes on either.
+    OwnBlockVerdict {
+        /// The proposed block.
+        block_hash: B256,
+        /// Whether the execution layer called it VALID.
+        valid: bool,
+    },
 }
 
 /// A vote message whose single-validator BLS signature was verified by the
@@ -572,6 +583,8 @@ pub struct ConsensusEngine {
     /// AM35: the leader's own commit vote, held until its block is durable:
     /// (view, block hash).
     pub(super) held_leader_commit: Option<(ViewNumber, B256)>,
+    /// The own execution layer's verdicts on this node's own blocks.
+    pub(super) own_verdicts: super::own_verdict::OwnVerdicts,
     /// AM35: the highest lock seen whose block was durable here (or the
     /// lock this node restarted with): what the vote log and the checkpoint
     /// write while the current lock names a block not durable here.
@@ -837,6 +850,7 @@ impl ConsensusEngine {
             durable_blocks: HashSet::new(),
             durable_fifo: VecDeque::new(),
             held_leader_commit: None,
+            own_verdicts: Default::default(),
             durable_lock: QuorumCertificate::genesis(),
             output_overflow: std::sync::Mutex::new(VecDeque::new()),
             unverified_committed_qc: None,
@@ -983,6 +997,7 @@ impl ConsensusEngine {
             durable_blocks: HashSet::new(),
             durable_fifo: VecDeque::new(),
             held_leader_commit: None,
+            own_verdicts: Default::default(),
             durable_lock: locked_qc.clone(),
             output_overflow: std::sync::Mutex::new(VecDeque::new()),
             unverified_committed_qc: None,
@@ -1488,14 +1503,25 @@ impl ConsensusEngine {
         if blocked { Ok(()) } else { self.recheck_committed_head_hold() }
     }
 
-    /// The rule's verdict for endorsing `block_hash` now.
+    /// The rule's verdict for endorsing `block_hash` now. A chain on an own
+    /// block that stands INVALID waits too, for the INVALID to be lifted.
     pub fn committed_head_verdict(&self, block_hash: B256) -> super::committed_head::ChVerdict {
-        self.committed_head.verdict(block_hash, self.genesis_block, &self.imported_parents)
+        let verdict = self.committed_head.verdict(block_hash, self.genesis_block, &self.imported_parents);
+        self.unless_own_chain_barred(verdict, block_hash)
     }
 
     /// The rule's verdict for a block still to be built on `parent`.
     pub fn committed_head_child_verdict(&self, parent: B256) -> super::committed_head::ChVerdict {
-        self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents)
+        let verdict = self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents);
+        self.unless_own_chain_barred(verdict, if parent == B256::ZERO { self.genesis_block } else { parent })
+    }
+
+    fn unless_own_chain_barred(&self, verdict: super::committed_head::ChVerdict, block: B256) -> super::committed_head::ChVerdict {
+        use super::committed_head::ChVerdict;
+        match verdict {
+            ChVerdict::Allow => self.own_chain_bar(block).map_or(ChVerdict::Allow, |bar| ChVerdict::Wait(bar.reason())),
+            other => other,
+        }
     }
 
     /// A block whose hash-checked header link the committed-head rule lacks
@@ -1542,6 +1568,10 @@ impl ConsensusEngine {
                 false
             }
             ChVerdict::Wait(reason) => {
+                if let Some(refused) = self.refused_own_ancestor(block_hash) {
+                    tracing::error!(target: "n42::interop::h2v4", view = self.round_state.current_view(), %block_hash, %refused, what,
+                        "not signed: the block descends from an own block this node's execution layer calls INVALID");
+                }
                 tracing::info!(target: "n42::cl::committed_head", view = self.round_state.current_view(), %block_hash, what, reason,
                     head = ?self.committed_head.head(), "committed-head rule: waiting, not signed yet");
                 self.committed_head.hold = Some(hold);
@@ -1558,7 +1588,8 @@ impl ConsensusEngine {
         let Some(hold) = self.committed_head.hold.as_ref() else {
             return Ok(());
         };
-        if hold.view() != self.round_state.current_view() {
+        // Nothing held outlives its view or a voting halt.
+        if hold.view() != self.round_state.current_view() || self.voting_halted.is_some() {
             self.committed_head.hold = None;
             return Ok(());
         }
@@ -1582,10 +1613,13 @@ impl ConsensusEngine {
         tracing::info!(target: "n42::cl::committed_head", view = current_view, %block, "committed-head rule: held signature released");
         match hold {
             // The same re-checks as the vote-log retry: E7a (no vote after
-            // this node's Timeout), the floor, the cast-time extends rule.
+            // this node's Timeout), the floor, the cast-time extends rule; and
+            // on profile 1 the own execution, withdrawn if the execution layer
+            // refused the block since.
             ChHold::Round1 { view, block_hash }
                 if self.round_state.phase() != Phase::TimedOut
                     && self.round_state.may_vote_in(view)
+                    && self.round1_not_withdrawn(block_hash)
                     && self.extends_justify(block_hash) =>
             {
                 self.send_vote(view, block_hash)
@@ -1986,6 +2020,12 @@ impl ConsensusEngine {
         }
     }
 
+    /// Whether a commit vote held in this view waits for `block_hash`.
+    pub fn holds_vote_for_durable(&self, block_hash: &B256) -> bool {
+        self.held_prepare_qc.as_ref().is_some_and(|held| held.block_hash == *block_hash)
+            || self.held_leader_commit.as_ref().is_some_and(|(_, held)| held == block_hash)
+    }
+
     fn lock_is_durable(&self, lock: &QuorumCertificate) -> bool {
         !self.vote_rules.commit_vote_needs_durable_block()
             || lock.view == 0
@@ -2106,6 +2146,7 @@ impl ConsensusEngine {
                 if view == current_view
                     && self.round_state.phase() != Phase::TimedOut
                     && self.round_state.may_vote_in(view)
+                    && self.round1_not_withdrawn(block_hash)
                     && self.extends_justify(block_hash) =>
             {
                 self.send_vote(view, block_hash)
@@ -2142,6 +2183,7 @@ impl ConsensusEngine {
             ConsensusEvent::BlockRejected(_) => "block_rejected",
             ConsensusEvent::BlockDurable(_) => "block_durable",
             ConsensusEvent::BlockNotIncludable(_) => "block_not_includable",
+            ConsensusEvent::OwnBlockVerdict { .. } => "own_block_verdict",
         };
         let _span = tracing::info_span!(
             target: "n42.cl.consensus.event",
@@ -2166,6 +2208,7 @@ impl ConsensusEngine {
                 self.not_includable_blocks.insert(block_hash);
                 self.on_block_imported(block_hash, true)
             }
+            ConsensusEvent::OwnBlockVerdict { block_hash, valid } => self.on_own_block_verdict(block_hash, valid),
         }
     }
 
@@ -8878,6 +8921,10 @@ mod scale_tests;
 #[cfg(test)]
 #[path = "state_machine_profile1_tests.rs"]
 mod profile1_tests;
+
+#[cfg(test)]
+#[path = "state_machine_own_verdict_tests.rs"]
+mod own_verdict_tests;
 
 #[cfg(test)]
 #[path = "state_machine_am38_tests.rs"]

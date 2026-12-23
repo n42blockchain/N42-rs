@@ -97,6 +97,14 @@ fn same(hash: B256) -> ForkchoiceState {
     ForkchoiceState { head_block_hash: hash, safe_block_hash: hash, finalized_block_hash: hash }
 }
 
+/// Every block an engine of this process executed and accepted, as the
+/// executed-block observer saw them (`n42Engine_executedAgo` reads it).
+static EXECUTED: std::sync::Mutex<Vec<B256>> = std::sync::Mutex::new(Vec::new());
+
+fn executions(hash: B256) -> usize {
+    EXECUTED.lock().expect("lock").iter().filter(|seen| **seen == hash).count()
+}
+
 /// One own block through (a) executed insert, `newPayload`, forkchoice and
 /// (b) executed insert, forkchoice: the same statuses, head and state as a
 /// node that imported it the ordinary way. Then the fallbacks: a block whose
@@ -107,9 +115,17 @@ fn same(hash: B256) -> ForkchoiceState {
 /// through the ordinary blocks and is set by the parent's rejection before
 /// the child is held, so the skip's rule (skip only with the latch clear)
 /// sends the child's `newPayload`.
+///
+/// Throughout, the executed-block observer tells a VALID that came from an
+/// execution from one for a block the tree already held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inserted_block_is_the_same_with_or_without_its_new_payload() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
+    assert!(invalid_latch::set_executed_observer(Box::new(|executed, by_engine| {
+        if by_engine && let Some(block) = executed.downcast_ref::<reth_chain_state::ExecutedBlock<EthPrimitives>>() {
+            EXECUTED.lock().expect("lock").push(block.recovered_block().hash());
+        }
+    })));
     // The node under test first: it takes the executed-insert receiver.
     let (skip, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
     // Blocks stay in the reference's memory (its executed blocks are read
@@ -148,9 +164,12 @@ async fn an_inserted_block_is_the_same_with_or_without_its_new_payload() -> eyre
         assert!(reference_fcu.payload_status.is_valid());
 
         // The node under test is handed the reference's execution.
+        let seen = executions(hash);
         assert!(insert(executed_from(&reference.inner.provider, hash)).await, "forwarded");
         if with_new_payload {
+            assert!(seen >= 1, "the reference's newPayload executed it");
             let status = skip.submit_payload_with_status(payload.clone()).await?;
+            assert_eq!(executions(hash), seen, "VALID for a held block, and nothing executed");
             assert_eq!(status.status, PayloadStatusEnum::Valid, "already held: VALID");
             assert_eq!(status.latest_valid_hash, Some(hash));
         }
@@ -185,7 +204,11 @@ async fn an_inserted_block_is_the_same_with_or_without_its_new_payload() -> eyre
     note(&mut accounts, payload.block());
     let alone = skip.inner.add_ons_handle.beacon_engine_handle.fork_choice_updated(same(hash), None).await?;
     assert!(!alone.payload_status.is_valid(), "not held: {:?}", alone.payload_status.status);
+    let seen = executions(hash);
     assert_eq!(skip.submit_payload_with_status(payload.clone()).await?.status, PayloadStatusEnum::Valid);
+    assert_eq!(executions(hash), seen + 1, "VALID from an execution");
+    assert_eq!(skip.submit_payload_with_status(payload.clone()).await?.status, PayloadStatusEnum::Valid);
+    assert_eq!(executions(hash), seen + 1, "the same VALID again, without one");
     assert!(skip.update_forkchoice(hash, hash).await?.payload_status.is_valid());
     reference.submit_payload(payload).await?;
     assert!(reference.update_forkchoice(hash, hash).await?.payload_status.is_valid());
@@ -207,6 +230,7 @@ async fn an_inserted_block_is_the_same_with_or_without_its_new_payload() -> eyre
         .new_payload(<EthEngineTypes as PayloadTypes>::block_to_payload(bad.clone(), None))
         .await?;
     assert!(matches!(bad_status.status, PayloadStatusEnum::Invalid { .. }), "{:?}", bad_status.status);
+    assert_eq!(executions(bad.hash()), 0, "a rejected block is no accepted execution");
     // Set by the validator's rejection, before the tree recorded the block.
     assert!(invalid_latch::is_latched(), "the rejection sets the latch");
     assert!(

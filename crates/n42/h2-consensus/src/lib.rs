@@ -48,6 +48,20 @@ pub use compact_body::{
     is_compact_body, is_compact_frame_body,
     merge_fill, rebuild_gov5_body, with_fill, write_compact, CompactBlockBody,
 };
+/// Marks an execution layer's refusal that is no verdict on the block: the
+/// carried ancestor's execution result is not known there yet (AM25's
+/// carried requests hash, the deferred check's parent result). The execution
+/// layer can only answer INVALID to a payload it cannot convert; a consensus
+/// layer that finds this text in the validation error retries the import
+/// instead of rejecting the block.
+pub const NO_VERDICT_PARENT_UNKNOWN: &str = "[no verdict: parent result unknown here]";
+
+/// Whether an execution layer's validation error is
+/// [`NO_VERDICT_PARENT_UNKNOWN`]'s, not a verdict on the block.
+pub fn is_no_verdict_parent_unknown(validation_error: &str) -> bool {
+    validation_error.contains(NO_VERDICT_PARENT_UNKNOWN)
+}
+
 /// The engine-API carriers of the header's registry root.
 pub use n42_header::engine as header_engine;
 pub use committee_pool::{CommitteePoolConfig, CommitteePoolError, ConsensusEvidence, SimulatedCommitteePool};
@@ -59,7 +73,7 @@ pub use header_profile::{
     normalize_to_gov5_h2_with_header, normalize_to_gov5_h2_with_header_with_qc,
     normalize_to_gov5_h2_from_header, normalize_to_gov5_h2_from_header_with_qc,
     execution_data_for_block_with_bal, execution_data_from_raw_parts,
-    reconstruct_gov5_h2_block, reconstruct_gov5_h2_block_from, reconstruct_gov5_h2_block_from_or_tx_root, rewards_to_withdrawals, seal_hash, seal_header,
+    reconstruct_gov5_h2_block, reconstruct_gov5_h2_block_from, reconstruct_gov5_h2_block_from_or_tx_root, reconstruct_gov5_h2_block_carrying_requests, rewards_to_withdrawals, seal_hash, seal_header,
     withdrawals_to_rewards,
     validate_gov5_h2_header, validate_gov5_header_tail, verify_seal, HeaderTailRules, HeaderExtra, HeaderProfileError, N42HeaderProfile,
     ReceiptView, N42Header,

@@ -51,6 +51,7 @@ pub mod direct_transfer;
 pub mod frame_blocks;
 pub mod frame_scan;
 pub mod includability;
+pub mod executed_here;
 pub mod p1_includability;
 pub mod p1_admission;
 pub mod batch_state;
@@ -120,6 +121,8 @@ mod profile1_requests;
 mod p1_vectors_import;
 #[cfg(test)]
 mod profile1_v5;
+#[cfg(test)]
+mod p1_json_road;
 #[cfg(test)]
 mod profile1_v10;
 #[cfg(test)]

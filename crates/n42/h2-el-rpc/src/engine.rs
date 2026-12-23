@@ -1178,6 +1178,23 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
     }
 }
 
+/// A sidecar that holds a requests hash other than EIP-7685's empty one
+/// without its list (AM25: a profile-1 header carries its parent's) is sent
+/// with `[]`. Only an execution layer that knows the parent's execution can
+/// confirm it; anywhere else the block is refused as a hash mismatch, and this
+/// line says why.
+fn note_flattened_requests_hash(sidecar: &ExecutionPayloadSidecar) {
+    if let Some(RequestsOrHash::Hash(hash)) = sidecar.prague().map(|prague| &prague.requests)
+        && *hash != alloy_eips::eip7685::EMPTY_REQUESTS_HASH
+    {
+        warn!(
+            target: "n42.h2.el",
+            requests_hash = %hash,
+            "a requests hash without its list goes over JSON as []; the execution layer confirms it from the parent's execution (AM25)"
+        );
+    }
+}
+
 /// Builds the method name and parameters for a `newPayload` call.
 ///
 /// Split out from the call so the mapping in the module docs is testable
@@ -1210,10 +1227,17 @@ pub fn new_payload_call(data: &ExecutionData) -> Result<(&'static str, Vec<Value
                 json!(versioned_hashes),
                 json!(parent_beacon_block_root),
             ];
-            // Prague is a V3 payload with requests, sent to V4.
-            Ok(match sidecar.requests() {
-                Some(requests) => {
-                    params.push(json!(requests));
+            // Prague is a V3 payload with requests, sent to V4. A sidecar
+            // holding only a requests *hash* (a profile-1 header carries its
+            // parent's, AM25) is still Prague: it goes to V4 with an empty
+            // list, and the execution layer confirms the carried hash by the
+            // block hash against the parent's execution
+            // (`reconstruct_gov5_h2_block_carrying_requests`). Sending it to
+            // V3 had reth refuse every such block.
+            note_flattened_requests_hash(sidecar);
+            Ok(match sidecar.prague() {
+                Some(prague) => {
+                    params.push(json!(prague.requests.requests().cloned().unwrap_or_default()));
                     ("engine_newPayloadV4", params)
                 }
                 None => ("engine_newPayloadV3", params),
@@ -1230,6 +1254,9 @@ pub fn new_payload_call(data: &ExecutionData) -> Result<(&'static str, Vec<Value
             let parent_beacon_block_root = sidecar.parent_beacon_block_root().ok_or_else(|| {
                 ElError::new("a V4 payload needs a parent beacon block root; sidecar has none")
             })?;
+            // A requests hash without its list (AM25's carried hash) goes as
+            // an empty list; see the V3 arm.
+            note_flattened_requests_hash(sidecar);
             let requests = sidecar.requests().cloned().unwrap_or_default();
             Ok((
                 "engine_newPayloadV5",
@@ -1558,6 +1585,14 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
                     Ok(Some(Err(value.get("reason").and_then(Value::as_str).unwrap_or("refused").to_owned())))
                 }
             }
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(None),
+            Err(err) => Err(ElError::new(err)),
+        }
+    }
+
+    async fn executed_ago(&self, block_hash: B256) -> Result<Option<std::time::Duration>, ElError> {
+        match self.transport.call("n42Engine_executedAgo", vec![json!(block_hash)]).await {
+            Ok(value) => Ok(value.as_u64().map(std::time::Duration::from_millis)),
             Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(None),
             Err(err) => Err(ElError::new(err)),
         }

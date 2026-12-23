@@ -50,6 +50,11 @@ pub struct MockBehaviour {
     /// The includability verdict every executed block gets
     /// (`ExecutionLayer::includability`); passed by default.
     pub includability: Option<Result<(), String>>,
+    /// A VALID `newPayload` is answered for a block the layer holds, without
+    /// an execution (`ExecutionLayer::executed_ago` has none to tell).
+    pub valid_without_execution: bool,
+    /// When set, `ExecutionLayer::executed_ago` fails with this error.
+    pub executed_ago_error: Option<String>,
     /// Status returned by `new_payload`.
     pub new_payload_status: PayloadStatusEnum,
     /// Whether a build request yields a payload id.
@@ -121,6 +126,8 @@ impl Default for MockBehaviour {
     fn default() -> Self {
         Self {
             includability: Some(Ok(())),
+            valid_without_execution: false,
+            executed_ago_error: None,
             new_payload_status: PayloadStatusEnum::Valid,
             start_builds: true,
             new_payload_error: None,
@@ -160,12 +167,16 @@ struct MockState {
     next_parent: B256,
     /// The runs `import_range` took, by length.
     range_imports: Vec<usize>,
+    /// When each block was last answered VALID by an execution.
+    executed: std::collections::HashMap<B256, std::time::Instant>,
     /// The safe and finalized blocks this mock holds: set by a test
     /// ([`MockExecutionLayer::hold_tags`]) and, as an engine does, by every
     /// forkchoice that names a block it has (zero leaves a tag as it is).
     held: crate::settlement::HeldTags,
     /// How many of the next head reads (`latest_block_number`) fail.
     failing_head_reads: usize,
+    /// How many of the next reads by hash find no block.
+    missing_block_reads: usize,
 }
 
 impl MockState {
@@ -191,6 +202,12 @@ impl Default for MockExecutionLayer {
 }
 
 impl MockExecutionLayer {
+    /// Records that `block` was executed and accepted just now
+    /// ([`ExecutionLayer::executed_ago`]).
+    pub fn note_executed(&self, block: B256) {
+        self.state.lock().expect("mock state lock").executed.insert(block, std::time::Instant::now());
+    }
+
     /// A mock that accepts everything.
     pub fn new() -> Self {
         Self {
@@ -253,6 +270,17 @@ impl MockExecutionLayer {
     /// execution layer that is not answering yet does.
     pub fn fail_head_reads(&self, reads: usize) {
         self.state.lock().expect("mock state lock").failing_head_reads = reads;
+    }
+
+    /// Answers the next `reads` reads by hash with no block, as an execution
+    /// layer that has not imported it yet does.
+    pub fn miss_block_reads(&self, reads: usize) {
+        self.state.lock().expect("mock state lock").missing_block_reads = reads;
+    }
+
+    /// How many of those are left.
+    pub fn missing_block_reads(&self) -> usize {
+        self.state.lock().expect("mock state lock").missing_block_reads
     }
 
     /// The safe and finalized blocks this mock holds now.
@@ -448,6 +476,13 @@ impl ExecutionLayer for MockExecutionLayer {
         Ok(self.behaviour.lock().expect("mock behaviour").includability.clone())
     }
 
+    async fn executed_ago(&self, block_hash: B256) -> Result<Option<std::time::Duration>, ElError> {
+        if let Some(error) = self.behaviour.lock().expect("mock behaviour").executed_ago_error.clone() {
+            return Err(ElError::new(std::io::Error::other(error)));
+        }
+        Ok(self.state.lock().expect("mock state lock").executed.get(&block_hash).map(std::time::Instant::elapsed))
+    }
+
     async fn new_payload(&self, payload: ExecutionData) -> Result<PayloadStatus, ElError> {
         let hash = payload.payload.block_hash();
         let (gate, delay) = {
@@ -466,6 +501,9 @@ impl ExecutionLayer for MockExecutionLayer {
         let behaviour = self.behaviour.lock().expect("mock behaviour lock").clone();
         if let Some(error) = behaviour.new_payload_error {
             return Err(ElError(error));
+        }
+        if matches!(behaviour.new_payload_status, PayloadStatusEnum::Valid) && !behaviour.valid_without_execution {
+            self.note_executed(hash);
         }
         // An accepted block is one this mock can serve and count, as a real
         // execution layer would.
@@ -521,6 +559,13 @@ impl ExecutionLayer for MockExecutionLayer {
             return Err(ElError::new(message));
         }
         let status = self.behaviour.lock().unwrap_or_else(|p| p.into_inner()).forkchoice_status.clone();
+        // The new head is the block served at its number.
+        if matches!(status, PayloadStatusEnum::Valid) {
+            let mut held = self.state.lock().expect("mock state lock");
+            if let Some(block) = held.by_hash.get(&state.head_block_hash).cloned() {
+                held.blocks.insert(block.header.number, block);
+            }
+        }
         Ok(ForkchoiceUpdated {
             payload_status: PayloadStatus {
                 status,
@@ -557,13 +602,12 @@ impl ExecutionLayer for MockExecutionLayer {
     }
 
     async fn block_by_hash(&self, hash: B256) -> Result<Option<ChainBlock>, ElError> {
-        Ok(self
-            .state
-            .lock()
-            .expect("mock state lock")
-            .by_hash
-            .get(&hash)
-            .cloned())
+        let mut state = self.state.lock().expect("mock state lock");
+        if state.missing_block_reads > 0 {
+            state.missing_block_reads -= 1;
+            return Ok(None);
+        }
+        Ok(state.by_hash.get(&hash).cloned())
     }
 
     async fn block_by_number(&self, number: u64) -> Result<Option<ChainBlock>, ElError> {

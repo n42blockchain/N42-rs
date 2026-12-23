@@ -538,6 +538,7 @@ where
                 // The inserts are queued in order; wait until the engine has
                 // taken every one.
                 let at = std::time::Instant::now();
+                let executed: Vec<_> = handed.iter().map(|(hash, _)| *hash).collect();
                 let landed_all = handed.into_iter().all(|(_, landed)| matches!(landed.blocking_recv(), Ok(true)));
                 times[T_HANDOFF] += us(at);
                 out.times_us = times;
@@ -556,6 +557,9 @@ where
                 // A run cut short leaves its executed blocks in the tree,
                 // not canonical, and the caller imports it block by block
                 // (`newPayload` answers a block the tree holds at once).
+                if out.refused.is_none() && out.unavailable.is_none() {
+                    executed.into_iter().for_each(n42_engine_types::executed_here::record);
+                }
                 if out.refused.is_some() || out.unavailable.is_some() {
                     out.imported = 0;
                     out.head = None;

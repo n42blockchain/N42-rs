@@ -436,6 +436,15 @@ pub trait ExecutionLayer: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// How long ago this execution layer last executed `block_hash` in full
+    /// and accepted it (`n42Engine_executedAgo`). `Ok(None)`: no such
+    /// execution on record, whatever `newPayload` answers -- a held block is
+    /// VALID without one -- or the question is not offered (the default).
+    async fn executed_ago(&self, block_hash: B256) -> Result<Option<std::time::Duration>, ElError> {
+        let _ = block_hash;
+        Ok(None)
+    }
+
     /// Hands a transaction to the execution layer's pool
     /// (`eth_sendRawTransaction`), returning its hash. The default declines:
     /// an execution layer that does not offer the method.

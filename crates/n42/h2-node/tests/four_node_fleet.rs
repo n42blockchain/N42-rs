@@ -1263,14 +1263,17 @@ async fn a_cp1_cold_start_below_its_floor_asks_its_connected_peers_at_start() {
 
 /// The AM42 path unchanged: a CP1 cold start with no floor announces a
 /// Timeout on entry, and R3(a) asks each connected peer once off that
-/// Timeout (the start ask does not run a second time); the reply moves it
-/// on well before the first R3(b) step could.
+/// Timeout (the start ask does not run a second time), and it moves on well
+/// before the first R3(b) step could. Which message moves it is a race: the
+/// peers answer the stale Timeout with their own as well
+/// (`answer_stale_timeout`), and when both of those land before the first
+/// reply the replies find it in view 11 already (`not_ahead`; 1 run in 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_am42_announced_start_asks_each_peer_exactly_once_at_start() {
     let seen = cold_start(None, Duration::from_secs(8)).await;
     println!("cold start with an AM42 Timeout: {seen:?}");
     assert!(seen.stats.asked > 0 && seen.stats.asked <= 2, "each peer at most once: {:?}", seen.stats);
-    assert!(seen.stats.entered > 0, "a reply moved it on: {:?}", seen.stats);
+    assert!(seen.stats.entered + seen.stats.not_ahead > 0, "a certificate came back: {:?}", seen.stats);
     assert_eq!(seen.entered_view, Some(11));
     // The first R3(b) step is 1 s after the Timeout: leaving sooner is R3(a).
     assert!(seen.left.is_some_and(|at| at < Duration::from_secs(1)), "left on the start ask: {seen:?}");

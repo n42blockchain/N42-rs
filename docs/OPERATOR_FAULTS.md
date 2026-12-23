@@ -44,10 +44,44 @@ default) the node:
 - keeps running: it still imports, processes certificates and commits, and
   sends the forkchoices, so its logs and RPC show where it diverged.
 
+On profile 1 the same halt follows when this node's execution layer called a
+block the node itself proposed INVALID and a quorum committed that block,
+whichever came first, whatever the forkchoice is answered. An INVALID on a block
+nobody committed does not halt. If the layer executes the whole block again and
+accepts it before the commit, the commit does not halt either: the node goes on,
+may propose the block and build on it, and casts no vote on that block until a
+restart. While the INVALID stands the node neither votes for nor proposes any
+uncommitted descendant of the block either ("not signed: the block descends from
+an own block ..."); other branches are not affected, and a lifted INVALID lets
+those votes go again. Every change of the answer from INVALID to VALID is one `error` line
+("the execution layer's answer for this node's own block changed ...") with the
+block, its number, both answers and the reason of the first INVALID;
+`lifted=false` in it means the VALID was no new execution, or came after the
+halt, and changed nothing.
+
+The commit counts however the node learns of it: a Decide, a pull or a
+certificate in a sync answer, a certificate in a block header, or what it reads
+at start. With `N42_HALT_ON_COMMIT_INVALID=0` there is no halt, but the node can
+stay silent on descendants of the committed, refused block until it learns of
+the next commit: its votes and proposals on them wait for an INVALID that no
+longer matters.
+
+A halt on an own block stays until a restart, also when a later execution says
+VALID. Operator, for this case only:
+
+1. Copy the logs and restart the node **once**. The start executes the block
+   again.
+2. VALID this time: the node votes and proposes as before. Report the two
+   answers all the same; one of them was wrong.
+3. INVALID again: it halts again on the same block, before or right after the
+   block arrives. Do **not** keep restarting it: report the block, then resync
+   as below.
+
 A `Syncing` answer is not a fault: the block's body has not arrived yet and the
 commit waits for its import. Transport errors are retried as before.
 
-Operator: keep the logs (they name the first refused block) and resync the node
+Operator, for every other commit refusal and for step 3 above: keep the logs
+(they name the first refused block) and resync the node
 with a fresh execution layer — on the fleet `scripts/fleet7.sh roll <i> --fresh`
 (keeps the consensus state, re-initialises the execution layer from the genesis
 and pulls the chain by range); on the devnet the `LATE_VALIDATOR=<i>` path of
@@ -198,6 +232,6 @@ exit code are the signal there.
 | Knob | Default | Effect |
 |---|---|---|
 | `N42_VOTE_LOG_FATAL_AFTER` | 3 | Consecutive vote-log failures that stop the validator; `0` never stops (each failure only aborts its vote). |
-| `N42_HALT_ON_COMMIT_INVALID` | on | `0` keeps voting after a commit forkchoice is refused (benches only). |
+| `N42_HALT_ON_COMMIT_INVALID` | on | `0` keeps voting after a commit forkchoice is refused, or an own block called INVALID is committed (benches only); it can still stay silent on descendants of that own block until the next commit. |
 
 Both are read once at service construction.

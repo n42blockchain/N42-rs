@@ -293,7 +293,12 @@ pub struct H2Service<E> {
     own_imports: Option<tokio::sync::mpsc::UnboundedReceiver<B256>>,
     /// Our own blocks whose import ended without a Valid answer: a commit
     /// the driver held for one is sent then (`ExecutionDriver::own_import_ended`).
-    own_import_ends: Option<tokio::sync::mpsc::UnboundedReceiver<B256>>,
+    own_import_ends: Option<tokio::sync::mpsc::UnboundedReceiver<n42_h2_execution::OwnImportEnd>>,
+    /// Profile 1: the own blocks proposed whose execution layer has not
+    /// answered yet. They are in `imported` from the proposal on, which is
+    /// not evidence of an execution; `true` once the engine asked for the
+    /// block's execution meanwhile (another leader proposed it again).
+    own_unanswered: std::collections::HashMap<B256, bool>,
     /// Verdicts of follower imports the driver ran on a task (bench only,
     /// `N42_VOTE_BEFORE_IMPORT=1`).
     foreign_imports: Option<tokio::sync::mpsc::UnboundedReceiver<n42_h2_execution::ImportReport>>,
@@ -428,9 +433,13 @@ pub struct H2Service<E> {
     /// Set where imports are observed, which is a sync path, and acted on in
     /// the step, which is not.
     prepare_on: Option<B256>,
-    /// The highest block number consensus has committed here: a build ahead
-    /// on a parent below it is stale ([`stale_build_parent`]).
+    /// The highest block number known committed and held here, by a live
+    /// commit, the restored one, or a commit QC over blocks held at start or
+    /// pulled ([`Self::learn_held_commit`]): a build ahead on a parent below
+    /// it is stale ([`stale_build_parent`]).
     committed_height: Option<u64>,
+    /// Whether consensus has committed a block here since the start.
+    live_commit: bool,
     /// The block of the commit restored at start (the engine's persisted
     /// `last_committed_qc`) and its number as the execution layer gave it:
     /// what is known committed before the first live commit. Read for range
@@ -659,6 +668,8 @@ pub struct H2Service<E> {
     /// Bodies that arrived for awaited blocks, to execute on the next drain.
     /// Kept separate because the transport handler cannot await.
     ready_bodies: Vec<B256>,
+    /// The standing proposal's last re-driven import, for its pause.
+    standing_redrive: Option<StandingRedrive>,
     /// Every body that arrived since the last drain, for reporting.
     received_bodies: Vec<B256>,
     /// When each held block was first held, for the lines `say_held` writes.
@@ -768,8 +779,13 @@ pub struct H2Service<E> {
     /// ([`crate::block_journal`]); `None` for a node without a datadir.
     block_journal: Option<crate::block_journal::BlockJournal>,
     /// AM35: blocks the engine wants durable that could not be journalled
-    /// yet (a body or an ancestor not here); tried again on every drain.
-    durability_pending: Vec<B256>,
+    /// yet (a body or an ancestor not here); tried again on every drain, and
+    /// on a timer when nothing else wakes the loop ([`Self::durability_wake`]).
+    /// With the height, kept here once known: the block may be forgotten
+    /// elsewhere before its height is committed.
+    durability_pending: Vec<(B256, Option<u64>)>,
+    /// The timer's next wake and its pause, while it is armed.
+    durability_retry: Option<(std::time::Instant, Duration)>,
     /// Whether the "no journal" warning was written.
     durability_warned: bool,
     /// Commits decided before this node held their block's header: checked
@@ -856,6 +872,9 @@ pub struct H2Service<E> {
     /// Whether a commit forkchoice answered `Invalid` stops this node's
     /// voting (`N42_HALT_ON_COMMIT_INVALID`).
     halt_on_commit_invalid: bool,
+    /// Blocks this node proposed that its execution layer called INVALID, in
+    /// this process, and what became of that (a restart executes a committed one again).
+    refused_own: std::collections::VecDeque<RefusedOwnBlock>,
     /// Vote-log failures already added to [`METRIC_VOTE_LOG_FAILURES_TOTAL`].
     vote_log_failures_exported: u64,
     /// Timeout certificates already added to `n42_tc_formed_total` (J2).
@@ -1072,6 +1091,53 @@ fn anchor_catch_up_by_commit(catch_up: &mut CatchUp, commit_qc: &QuorumCertifica
         }
     }
     catch_up.shadow.anchor(commit_qc.block_hash);
+}
+
+/// Refused own blocks remembered; far more than are in flight.
+const MAX_REFUSED_OWN: usize = 64;
+
+/// How long the execution layer is asked whether it executed an own block
+/// again, once it answers VALID for one it had called INVALID.
+const EXECUTED_AGO_DEADLINE: Duration = Duration::from_millis(500);
+
+/// How often that is asked while it fails or gets no answer in time, and the
+/// least time between two questions before a commit makes the answer urgent.
+const EXECUTED_AGO_TRIES: u8 = 3;
+const EXECUTED_AGO_PAUSE: Duration = Duration::from_millis(500);
+
+/// The first and the longest pause before a block that could not be journalled
+/// yet is tried again without any other event ([`H2Service::durability_wake`]).
+const DURABILITY_RETRY_MIN: Duration = Duration::from_millis(20);
+const DURABILITY_RETRY_MAX: Duration = Duration::from_millis(500);
+
+/// A block this node proposed that its execution layer called INVALID.
+#[derive(Debug)]
+struct RefusedOwnBlock {
+    block_hash: B256,
+    /// Its height, when the header is known here.
+    number: Option<u64>,
+    /// The reason of the first INVALID.
+    reason: String,
+    /// A verified commit certificate covers it.
+    certified: bool,
+    /// When the last INVALID was heard.
+    at: std::time::Instant,
+    now: OwnRefusal,
+}
+
+/// Where an own block's INVALID stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnRefusal {
+    /// It stands: a commit of the block halts voting.
+    Stands,
+    /// The layer has answered VALID since; whether it executed the block for
+    /// that is asked before the next commit is judged
+    /// ([`H2Service::settle_own_valids`]). `committed`: the block's commit came
+    /// before that VALID, which then lifts nothing. `failed`: the questions
+    /// that got no answer, and when the last one ended.
+    ValidHeard { committed: bool, failed: Option<(u8, std::time::Instant)> },
+    /// Lifted by a new execution that accepted the block.
+    Lifted,
 }
 
 /// A pulled block sent to the importer, kept on the loop for the
@@ -1495,6 +1561,49 @@ fn elided_compact_body_with(
 /// (`libp2p_request_response: Dropping inbound stream`). The fleet still made
 /// blocks throughout, which is what made it worth finding rather than obvious.
 const BODY_REQUEST_INTERVAL: Duration = Duration::from_millis(750);
+
+/// The longest pause between two re-drives of one standing proposal's import
+/// (see [`StandingRedrive`]); the first pause is [`BODY_REQUEST_INTERVAL`].
+const MAX_REDRIVE_PAUSE: Duration = Duration::from_secs(6);
+
+/// The import of the standing proposal's block that
+/// `H2Service::redrive_standing_proposal` last started, and when it may start
+/// it again. Without the pause a block the execution layer keeps answering
+/// SYNCING for (its parent is not there) was sent again on every pass, and
+/// each answer woke the loop for the next one: thousands a second.
+///
+/// What ends a pause: the parent's import (`end_redrive_pause`), or its time
+/// passing. For the latter the loop needs a wake of its own, armed in `step`
+/// from `H2Service::retry_wake`: [`PULL_TICK`] runs only during a pull, and
+/// without a message the next wake would be the view timer, after which this
+/// node may not vote in the view. The driver's own retries
+/// (`ExecutionDriver::next_import_retry`) need it as much and share it.
+#[derive(Debug)]
+struct StandingRedrive {
+    block: B256,
+    parent: Option<B256>,
+    at: std::time::Instant,
+    pause: Duration,
+}
+
+impl StandingRedrive {
+    /// Whether `block`'s import may be started now, recording the start. The
+    /// first one for a block always may; each later one waits out a pause
+    /// that doubles up to [`MAX_REDRIVE_PAUSE`].
+    fn due(slot: &mut Option<Self>, block: B256, parent: Option<B256>, now: std::time::Instant) -> bool {
+        let pause = match slot {
+            Some(last) if last.block == block => {
+                if now.duration_since(last.at) < last.pause {
+                    return false;
+                }
+                (last.pause * 2).min(MAX_REDRIVE_PAUSE)
+            }
+            _ => BODY_REQUEST_INTERVAL,
+        };
+        *slot = Some(Self { block, parent, at: now, pause });
+        true
+    }
+}
 /// Hashes remembered for that interval. One per block in flight is enough; the
 /// bound is here so a long run cannot grow the map.
 const MAX_BODY_REQUEST_TIMES: usize = 1024;
@@ -2292,6 +2401,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             engine,
             own_imports: driver.take_own_imports(),
             own_import_ends: driver.take_own_import_ends(),
+            own_unanswered: Default::default(),
             foreign_imports: driver.take_foreign_imports(),
             commit_reports: driver.take_commit_reports(),
             driver,
@@ -2378,6 +2488,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             body_requested_order: std::collections::VecDeque::new(),
             imported_height: None,
             unproven_from: None,
+            live_commit: false,
             unproven_checked: false,
             announce_due: restored_view,
             announce_after_restart: restored_view,
@@ -2401,6 +2512,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             imported: HashSet::new(),
             imported_order: std::collections::VecDeque::new(),
             ready_bodies: Vec::new(),
+            standing_redrive: None,
             received_bodies: Vec::new(),
             body_outbox: Vec::new(),
             pending_status: Vec::new(),
@@ -2437,6 +2549,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             safety_halt_logged: None,
             block_journal: None,
             durability_pending: Vec::new(),
+            durability_retry: None,
             durability_warned: false,
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
@@ -2466,6 +2579,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             timestamp_order: Vec::new(),
             fatal: None,
             halt_on_commit_invalid: halt_on_commit_invalid_from_env(),
+            refused_own: std::collections::VecDeque::new(),
             vote_log_failures_exported: 0,
             tcs_formed_exported: 0,
             equivocations: crate::equivocations::EquivocationLog::in_memory(),
@@ -2845,18 +2959,301 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.engine.voting_halted()
     }
 
-    /// Stops voting when the execution layer has refused a commit
-    /// forkchoice as `Invalid`: consensus certified a block this node's
-    /// execution layer will not follow, so its votes would no longer say
-    /// anything about execution. It keeps importing and following, so an
-    /// operator can see where it diverged. `Syncing` answers never get here.
+    /// Remembers that the execution layer called an own block INVALID, and
+    /// halts voting if a quorum committed it (`certified`: the caller knows
+    /// it did). Profile 1 only, as the rest of the own verdict.
+    fn note_own_refusal(&mut self, block_hash: B256, reason: &str, certified: bool) {
+        if !self.engine.vote_rules().leader_commit_needs_own_verdict() {
+            return;
+        }
+        let number = self.known_height(&block_hash);
+        match self.refused_own.iter_mut().find(|refused| refused.block_hash == block_hash) {
+            Some(refused) => {
+                refused.number = refused.number.or(number);
+                refused.certified |= certified;
+                refused.at = std::time::Instant::now();
+                refused.now = OwnRefusal::Stands;
+            }
+            None => {
+                if self.refused_own.len() >= MAX_REFUSED_OWN {
+                    self.refused_own.pop_front();
+                }
+                self.refused_own.push_back(RefusedOwnBlock {
+                    block_hash,
+                    number,
+                    reason: reason.to_owned(),
+                    certified,
+                    at: std::time::Instant::now(),
+                    now: OwnRefusal::Stands,
+                });
+            }
+        }
+        self.tell_own_verdict(block_hash, false);
+        self.halt_on_commit_refusal();
+    }
+
+    /// The execution layer answered VALID for `block_hash`, or holds it: of
+    /// interest for an own block it had called INVALID.
+    fn note_own_valid(&mut self, block_hash: B256) {
+        let Some(at) = self.refused_own.iter().position(|r| r.block_hash == block_hash && r.now == OwnRefusal::Stands) else {
+            return;
+        };
+        let committed = self.committed_own_refusals().any(|refused| refused.block_hash == block_hash);
+        self.refused_own[at].now = OwnRefusal::ValidHeard { committed, failed: None };
+    }
+
+    /// Lifts the INVALID of an own block the execution layer has executed
+    /// again and accepted: its commit then does not halt, and this node may
+    /// propose it and build on it. It still casts no vote on the block, and a
+    /// halt that came first stays. An answer for a block the layer holds, or
+    /// one it cannot date, lifts nothing: the layer is asked for its last full
+    /// execution of the block, which has to have ended after the INVALID was
+    /// heard here. Each change of the answer is logged once, as an error.
+    ///
+    /// The question is awaited on the loop, because a commit of the block has
+    /// to be judged before the next signature: at most
+    /// [`EXECUTED_AGO_DEADLINE`] a question, [`EXECUTED_AGO_TRIES`] of them,
+    /// and only after an INVALID on an own block. One that fails is repeated
+    /// after a pause, or at once when the block is committed; the INVALID
+    /// stands meanwhile, and for good after the last.
+    async fn settle_own_valids(&mut self) {
+        let mut at = 0;
+        while let Some(refused) = self.refused_own.get(at) {
+            let OwnRefusal::ValidHeard { committed, failed } = refused.now else {
+                at += 1;
+                continue;
+            };
+            let (block, refused_at) = (refused.block_hash, refused.at);
+            if failed.is_some_and(|(_, ended)| ended.elapsed() < EXECUTED_AGO_PAUSE) && !self.own_block_committed(&block) {
+                at += 1;
+                continue;
+            }
+            let el = self.driver.execution_layer_arc();
+            // The age is counted from before the question, so the execution is
+            // never dated later than it was.
+            let asked = std::time::Instant::now();
+            let answer = match tokio::time::timeout(EXECUTED_AGO_DEADLINE, el.executed_ago(block)).await {
+                Ok(answer) => answer.map_err(|err| err.to_string()),
+                Err(_) => Err("no answer in time".to_owned()),
+            };
+            let ago = match answer {
+                Ok(ago) => ago,
+                Err(err) => {
+                    let failures = failed.map_or(0, |(failures, _)| failures) + 1;
+                    warn!(target: "n42.h2.node", ?block, %err, failures, "the execution layer did not say when it executed the block");
+                    if failures < EXECUTED_AGO_TRIES {
+                        // Judged again above: at once if it is committed.
+                        self.refused_own[at].now =
+                            OwnRefusal::ValidHeard { committed, failed: Some((failures, std::time::Instant::now())) };
+                        continue;
+                    }
+                    None
+                }
+            };
+            let executed = ago.and_then(|ago| asked.checked_sub(ago)).is_some_and(|ended| ended > refused_at);
+            let halted = self.engine.voting_halted();
+            let lifted = executed && !committed && halted.is_none();
+            let refused = &mut self.refused_own[at];
+            refused.now = if lifted { OwnRefusal::Lifted } else { OwnRefusal::Stands };
+            error!(
+                target: "n42.h2.node",
+                ?block,
+                number = ?self.block_numbers.get(&block),
+                first_answer = "INVALID",
+                second_answer = if executed { "VALID, executed again" } else { "VALID, no new execution on record" },
+                validation_error = %refused.reason,
+                lifted,
+                committed_first = committed,
+                halted = ?halted,
+                "the execution layer's answer for this node's own block changed from INVALID to VALID; this node still \
+                 casts no vote on it, and may propose it and on it only if the INVALID is lifted"
+            );
+            if lifted {
+                // Votes on its descendants resume: a held one goes now.
+                if let Err(err) = self.engine.own_block_revalidated(&block) {
+                    report_engine_error(&err, "lifted own block", &mut self.fatal);
+                }
+            }
+        }
+    }
+
+    /// Judges what the execution layer answered for own blocks, then halts
+    /// voting if a commit calls for it: the two always go together, so that
+    /// nothing is signed between an INVALID that stands after all and its halt.
+    async fn judge_own_blocks(&mut self) {
+        self.settle_own_valids().await;
+        self.find_refused_heights();
+        self.halt_on_commit_refusal();
+        self.forget_uncommitted_refusals();
+    }
+
+    /// Looks again for the heights of the refused own blocks without one: the
+    /// header may have come after the INVALID.
+    fn find_refused_heights(&mut self) {
+        if self.refused_own.iter().all(|refused| refused.number.is_some()) {
+            return;
+        }
+        let mut refused_own = std::mem::take(&mut self.refused_own);
+        for refused in refused_own.iter_mut().filter(|refused| refused.number.is_none()) {
+            refused.number = self.known_height(&refused.block_hash);
+        }
+        self.refused_own = refused_own;
+    }
+
+    /// Forgets the refused own blocks the chain left behind: the committed
+    /// head is at or above their height and the committed block there is
+    /// another one, so they are never committed. One the held headers do not
+    /// decide stays, and so does everything after a halt.
+    fn forget_uncommitted_refusals(&mut self) {
+        if self.refused_own.is_empty() || self.engine.voting_halted().is_some() {
+            return;
+        }
+        let n42_h2_consensus::CommittedHead::Known { hash: head, height } = self.engine.committed_head() else { return };
+        let below = |refused: &RefusedOwnBlock| !refused.certified && refused.number.is_some_and(|number| number <= height);
+        let Some(lowest) = self.refused_own.iter().filter(|refused| below(refused)).filter_map(|refused| refused.number).min() else {
+            return;
+        };
+        let mut committed = std::collections::HashMap::new();
+        self.walk_down(head, lowest, |block, number| number.is_some_and(|number| committed.insert(number, block).is_none()));
+        self.refused_own.retain(|refused| {
+            let other = refused.number.and_then(|number| committed.get(&number)).is_some_and(|block| *block != refused.block_hash);
+            let forget = below(refused) && other;
+            if forget {
+                info!(target: "n42.h2.node", block = ?refused.block_hash, number = ?refused.number, "an own block the execution layer called INVALID was not committed; forgotten");
+            }
+            !forget
+        });
+    }
+
+    /// The execution layer answered INVALID for a block that arrived as a
+    /// body: a block of this node's own from before a restart counts as in
+    /// [`Self::note_own_refusal`]. Only on the header's own transactions: the
+    /// hash names the header alone, and a forged body under it must not halt
+    /// this node (the rewards were checked when the body was decoded).
+    fn note_refused_body(&mut self, block: &n42_h2_net::RawGossipBlock, reason: &str, certified: bool) {
+        let own = n42_h2_consensus::header_view(&block.header)
+            .is_ok_and(|view| self.engine.leader_of_view(view) == self.engine.my_index());
+        if own
+            && alloy_consensus::proofs::ordered_trie_root_encoded(&block.transactions) == block.header.transactions_root
+        {
+            self.remember_block(block.block_hash, &block.header);
+            self.note_own_refusal(block.block_hash, reason, certified);
+        }
+    }
+
+    /// The own blocks the execution layer called INVALID that a quorum
+    /// committed, itself or by a descendant's commit. Not one whose INVALID
+    /// was lifted, or whose VALID came before its commit and is about to be
+    /// judged ([`Self::settle_own_valids`]).
+    fn committed_own_refusals(&self) -> impl Iterator<Item = &RefusedOwnBlock> {
+        self.committed_own(|now| matches!(now, OwnRefusal::Stands | OwnRefusal::ValidHeard { committed: true, .. }))
+    }
+
+    /// Whether a quorum is known here to have committed `block_hash`, an own
+    /// block the execution layer called INVALID.
+    fn own_block_committed(&self, block_hash: &B256) -> bool {
+        self.committed_own(|_| true).any(|refused| refused.block_hash == *block_hash)
+    }
+
+    /// Visits `from` and its ancestors with their heights, by the headers and
+    /// header links held here (both bounded), down to height `floor` and while
+    /// `visit` says to go on. The parent of the last held header is visited
+    /// too; the height is `None` for a `from` without a header here.
+    fn walk_down(&self, from: B256, floor: u64, mut visit: impl FnMut(B256, Option<u64>) -> bool) {
+        let (mut cursor, mut height) = (from, None);
+        loop {
+            let held = self.block_headers.get(&cursor).map(|header| (header.number, header.parent_hash));
+            let link = held.or_else(|| self.engine.header_link(&cursor));
+            height = link.map(|(number, _)| number).or(height);
+            if height.is_some_and(|height| height < floor) || !visit(cursor, height) {
+                return;
+            }
+            let Some((number, parent)) = link.filter(|(number, _)| *number > floor) else { return };
+            (cursor, height) = (parent, Some(number - 1));
+        }
+    }
+
+    /// The lowest height among the refused own blocks whose state is `which`:
+    /// no walk that looks for them has to go below it.
+    fn lowest_refused(&self, which: impl Fn(OwnRefusal) -> bool) -> u64 {
+        self.refused_own.iter().filter(|refused| which(refused.now)).map(|refused| refused.number.unwrap_or(0)).min().unwrap_or(0)
+    }
+
+    /// A pull authenticated `block_hash` as committed: marks the refused own
+    /// blocks among it and its ancestors, and halts on one that stands. Called
+    /// before the engine hears of the commit, which may release a held vote.
+    fn note_pulled_commit(&mut self, block_hash: B256, parent: B256) {
+        if self.refused_own.is_empty() {
+            return;
+        }
+        let mut committed = vec![block_hash];
+        self.walk_down(parent, self.lowest_refused(|_| true), |block, _| {
+            committed.push(block);
+            true
+        });
+        for refused in self.refused_own.iter_mut().filter(|refused| committed.contains(&refused.block_hash)) {
+            refused.certified = true;
+        }
+        self.halt_on_commit_refusal();
+    }
+
+    /// The committed ones among the refused own blocks whose state is `which`:
+    /// named by a commit certificate held here, or an ancestor of a block that
+    /// is. Every road a commit is learnt by counts (a Decide, a pull, a sync
+    /// answer's or a header's certificate, the start's sources).
+    fn committed_own(&self, which: impl Fn(OwnRefusal) -> bool) -> impl Iterator<Item = &RefusedOwnBlock> {
+        let mut committed = std::collections::HashSet::new();
+        if self.refused_own.iter().any(|refused| which(refused.now)) {
+            let lowest = self.lowest_refused(&which);
+            for commit in self.engine.known_commits() {
+                // One set for all walks: each goes down as far as any needs
+                // to, so what lies below a block already seen is seen too.
+                self.walk_down(commit, lowest, |block, _| committed.insert(block));
+            }
+        }
+        self.refused_own.iter().filter(move |refused| which(refused.now)).filter(move |refused| {
+            refused.certified
+                || committed.contains(&refused.block_hash)
+                || self.recent_commit_qcs.iter().any(|qc| qc.block_hash == refused.block_hash)
+        })
+    }
+
+    /// Stops voting when consensus certified a block this node's execution
+    /// layer will not follow, so its votes would no longer say anything about
+    /// execution: the layer refused a commit forkchoice as `Invalid`, or it
+    /// called an own block INVALID that a quorum committed, whichever of the
+    /// two came first, unless a new execution accepted the block before the
+    /// commit ([`Self::settle_own_valids`]). An INVALID alone does not halt,
+    /// nor does `Syncing`. The halt lasts until a restart, a later VALID
+    /// included. The node keeps importing and following, so an operator can
+    /// see where it diverged.
+    ///
+    /// Nothing is signed after the halt -- no vote, commit vote, Timeout,
+    /// `NewView`, progress vote or proposal -- with one exception, kept on
+    /// purpose: the V14-1 view report. It states the certificates this node
+    /// holds and says nothing about execution, and a member that lost its
+    /// journal needs 2f + 1 of them from others, which at n = 4 is everyone.
     fn halt_on_commit_refusal(&mut self) {
         if !self.halt_on_commit_invalid || self.engine.voting_halted().is_some() {
             return;
         }
-        let Some(refusal) = self.driver.first_commit_refusal().cloned() else {
+        let refused = self.committed_own_refusals().next().map(|refused| (refused.block_hash, refused.reason.clone()));
+        if let Some((block, reason)) = refused {
+            error!(
+                target: "n42.h2.node",
+                ?block,
+                number = ?self.block_numbers.get(&block),
+                validation_error = %reason,
+                "a quorum committed a block of this node's own that its execution layer calls INVALID: execution \
+                 diverges from consensus. This node stops voting and proposing and keeps following; the halt stays, \
+                 also if a later execution says VALID. Operator: restart this node once, the start executes the block \
+                 again. If it halts on this block again, do not keep restarting it: report the block and resync the \
+                 node with a fresh execution layer (docs/OPERATOR_FAULTS.md); N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
+            );
+            self.halt_commit_invalid();
             return;
-        };
+        }
+        let Some(refusal) = self.driver.first_commit_refusal().cloned() else { return };
         let number = refusal.number.or_else(|| self.block_numbers.get(&refusal.block_hash).copied());
         error!(
             target: "n42.h2.node",
@@ -2867,6 +3264,10 @@ impl<E: ExecutionLayer> H2Service<E> {
              consensus. This node stops voting and proposing and keeps following. Operator: resync it \
              with a fresh execution layer (docs/OPERATOR_FAULTS.md); N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
         );
+        self.halt_commit_invalid();
+    }
+
+    fn halt_commit_invalid(&mut self) {
         self.engine.halt_voting("commit_invalid");
         self.driver.discard_prepared();
         metrics::gauge!(METRIC_VOTING_HALTED, "reason" => "commit_invalid").set(1.0);
@@ -2964,7 +3365,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                     &qc,
                     Some(&key),
                 ),
-                None => n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, view, &qc, Some(&key)),
+                None => {
+                    envelope_seal_allowed(n42_h2_consensus::profile1_body_rules())?;
+                    n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, view, &qc, Some(&key))
+                }
             }
             .map(|(data, header)| (data, Some(header)))
             .map_err(|e| e.to_string())
@@ -3495,6 +3899,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let tick = self.deferred_pacing_tick();
         let propose_at = tick.map_or(retry_at, |tick| retry_at.min(tick));
         let on_tick = tick.is_some_and(|tick| tick <= retry_at);
+        let retry_import_at = self.retry_wake().map(tokio::time::Instant::from_std);
+        let retry_durable_at = self.durability_wake(std::time::Instant::now()).map(tokio::time::Instant::from_std);
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -3539,6 +3945,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             () = tokio::time::sleep_until(view_cert_at.unwrap_or_else(tokio::time::Instant::now)), if view_cert_at.is_some() => {
                 self.view_cert_round();
+            }
+            () = tokio::time::sleep_until(retry_import_at.unwrap_or_else(tokio::time::Instant::now)), if retry_import_at.is_some() => {
+                // An import's pause has passed: the next drain starts it
+                // again.
+            }
+            () = tokio::time::sleep_until(retry_durable_at.unwrap_or_else(tokio::time::Instant::now)), if retry_durable_at.is_some() => {
+                // A commit vote waits for a block that could not be
+                // journalled yet: the next drain tries it again.
             }
             () = tokio::time::sleep(PULL_TICK), if pull_ticks => {
                 // A pipelined pull's deadlines and stall watchdog are looked
@@ -3661,8 +4075,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(hash) = ended {
-                    self.on_own_import_end(hash, &mut events).await?;
+                if let Some(end) = ended {
+                    self.on_own_import_end(end, &mut events).await?;
                 }
             }
             () = &mut timeout => {
@@ -4847,7 +5261,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         for action in self.driver.retry_failed_imports().await {
             self.apply_driver_action(action, events)?;
         }
-        for block_hash in std::mem::take(&mut self.durability_pending) {
+        self.drop_idle_durability();
+        for (block_hash, _) in self.durability_pending.clone() {
             self.make_durable(block_hash).await;
         }
         self.drain_pulled_imports(events, None).await;
@@ -4909,6 +5324,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         while let Some(output) = self.next_output() {
             self.handle_output(output, events).await?;
         }
+        // A commit may have come by a pull while a VALID was still unjudged:
+        // an INVALID that stands after all halts here, not at the next output.
+        self.judge_own_blocks().await;
         self.loop_spend.note("driver_outputs", drain_at);
         Ok(())
     }
@@ -4931,7 +5349,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             for action in self.driver.finish_commit(report).await {
                 self.apply_driver_action(action, events)?;
             }
-            self.halt_on_commit_refusal();
+            self.judge_own_blocks().await;
         }
     }
 
@@ -4939,6 +5357,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// ahead wants (flushed by the next `flush_prepare`).
     async fn on_own_import(&mut self, hash: B256, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
         self.prepare_on = Some(hash);
+        self.end_redrive_pause(hash);
+        self.note_own_valid(hash);
         // And it is a block the execution layer holds, which is the two
         // things a follower import would have moved: the height the next
         // block is judged against, and a commit for it that was held or
@@ -4948,6 +5368,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some(header) = self.block_headers.get(&hash) {
             self.note_imported(header.number);
         }
+        self.tell_own_verdict(hash, true);
+        // Asked for while the import ran: answered now, as an imported block
+        // is (Round 1 needs the includability verdict too).
+        if self.own_unanswered.remove(&hash) == Some(true) {
+            self.ready_bodies.push(hash);
+        }
         if let Some(action) = self.driver.own_block_imported(hash).await {
             self.apply_driver_action(action, events)?;
         }
@@ -4956,11 +5382,46 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Our own block's import ended without a Valid answer: a commit the
     /// driver held for it is sent now (`ExecutionDriver::own_import_ended`).
-    async fn on_own_import_end(&mut self, hash: B256, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
+    ///
+    /// On profile 1 the block also stops counting as imported, which it did
+    /// from the proposal on: the execution layer does not have it, so what
+    /// asks for it next (its commit, a child, another leader's proposal)
+    /// executes it like any block. An INVALID goes to the engine, which casts
+    /// no later vote on the block and proposes nothing on it.
+    async fn on_own_import_end(
+        &mut self,
+        end: n42_h2_execution::OwnImportEnd,
+        events: &mut Vec<ServiceEvent>,
+    ) -> Result<(), ServiceError> {
+        let hash = end.block_hash;
+        if let Some(reason) = &end.refused {
+            self.tell_own_verdict(hash, false);
+            self.note_own_refusal(hash, reason, false);
+        }
+        if let Some(asked) = self.own_unanswered.remove(&hash) {
+            if self.imported.remove(&hash) {
+                self.imported_order.retain(|known| *known != hash);
+            }
+            if end.refused.is_some() {
+                // Nothing is built on it, a build ahead included.
+                self.driver.discard_prepared();
+                self.prepare_on.take_if(|parent| *parent == hash);
+            } else if asked {
+                self.ready_bodies.push(hash);
+            }
+        }
         if let Some(action) = self.driver.own_import_ended(hash).await {
             self.apply_driver_action(action, events)?;
         }
         Ok(())
+    }
+
+    /// Tells the engine the own execution layer's verdict on an own block; it
+    /// ignores it off profile 1.
+    fn tell_own_verdict(&mut self, block_hash: B256, valid: bool) {
+        if let Err(err) = self.engine.process_event(ConsensusEvent::OwnBlockVerdict { block_hash, valid }) {
+            report_engine_error(&err, "own block verdict", &mut self.fatal);
+        }
     }
 
     /// The own imports' reports already in their channels, without waiting.
@@ -4968,8 +5429,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         while let Some(hash) = self.own_imports.as_mut().and_then(|rx| rx.try_recv().ok()) {
             self.on_own_import(hash, events).await?;
         }
-        while let Some(hash) = self.own_import_ends.as_mut().and_then(|rx| rx.try_recv().ok()) {
-            self.on_own_import_end(hash, events).await?;
+        while let Some(end) = self.own_import_ends.as_mut().and_then(|rx| rx.try_recv().ok()) {
+            self.on_own_import_end(end, events).await?;
         }
         Ok(())
     }
@@ -4998,6 +5459,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             // Refused before the checkpoint, the header QC and the
             // forkchoice: nothing of the conflicting commit is written.
             return Ok(());
+        }
+        // Before any of the returns below: a commit of a block not imported
+        // here, or not written down, may still be one of a refused own block.
+        if matches!(output, EngineOutput::BlockCommitted { .. }) {
+            self.judge_own_blocks().await;
         }
         // The committed-head marker: after the conflict checks, before the
         // checkpoint and the forkchoice. A failed write stops every
@@ -5045,6 +5511,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let EngineOutput::BlockCommitted { view, block_hash, commit_qc, .. } = &output
             && !self.imported.contains(block_hash)
             && !self.driver.is_importing(block_hash)
+            // An own block refused here is not on its way: its commit's
+            // forkchoice goes out below, and voting halts
+            // (`halt_on_commit_refusal`).
+            && !self.engine.own_block_refused(block_hash)
         {
             // Still an anchor for the pull: a block committed before the
             // pull reached it is exactly the tail the pull holds unexecuted
@@ -5069,6 +5539,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             // unimported ancestor is.
             let block_hash = *block_hash;
             self.import_unimported_ancestor(block_hash);
+            return Ok(());
+        }
+        // An own block still without its execution layer's answer is not
+        // imported, whatever `imported` says: the answer replies to this ask.
+        if let EngineOutput::ExecuteBlock(block_hash) = &output
+            && let Some(asked) = self.own_unanswered.get_mut(block_hash)
+        {
+            *asked = true;
             return Ok(());
         }
         // A block the eager import already brought in: the engine asked because
@@ -5122,9 +5600,19 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         let action = self.driver.handle_output(&output).await;
         self.apply_driver_action(action, events)?;
-        // A commit forkchoice refused as Invalid halts voting before the
+        // A commit forkchoice refused as Invalid, or the commit of an own
+        // block refused here, halts voting before the
         // outputs below (or the next proposal) can carry another vote.
-        self.halt_on_commit_refusal();
+        self.judge_own_blocks().await;
+        // To keep following, the node executes that own block again, as any
+        // committed block the layer lacks -- unless the layer refused the
+        // commit as well.
+        if let EngineOutput::BlockCommitted { block_hash, .. } = &output
+            && self.engine.own_block_refused(block_hash)
+            && self.driver.first_commit_refusal().is_none_or(|refusal| refusal.block_hash != *block_hash)
+        {
+            self.import_unimported_ancestor(*block_hash);
+        }
 
         match output {
             // v4 has no direct-to-validator transport: a vote to the leader goes
@@ -5178,10 +5666,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // peer deciding whether this node is worth syncing from reads
                 // it, and gov5 waits for a peer at or above its own height.
                 metrics::gauge!(crate::ops::METRIC_COMMITTED_VIEW).set(view as f64);
+                self.live_commit = true;
                 if let Some(number) = self.block_numbers.get(&block_hash).copied() {
                     metrics::gauge!(crate::ops::METRIC_COMMITTED_NUMBER).set(number as f64);
-                    self.transport.set_advertised_height(number);
-                    self.committed_height = Some(self.committed_height.map_or(number, |height| height.max(number)));
+                    // A pull may have shown a higher one: never lowered.
+                    let height = self.committed_height.map_or(number, |height| height.max(number));
+                    self.transport.set_advertised_height(height);
+                    self.committed_height = Some(height);
                     self.note_range_mode_commit();
                     // A commit at or past the unproven run puts the head on
                     // the chain consensus decided.
@@ -5318,6 +5809,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// ms each); that parent takes the forkchoice path directly.
     async fn prepare_next_build(&mut self, parent: B256, on_seal: bool) {
         if self.safety_halt.is_some() {
+            return;
+        }
+        if self.engine.refused_own_ancestor(parent).is_some() {
             return;
         }
         // Cloned, not borrowed: installing the chain sealer below needs
@@ -5753,6 +6247,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         // why it gets measured rather than reasoned about.
         let decided = std::time::Instant::now();
         let head = self.proposal_parent();
+        // The lock names an own block this node's execution layer called
+        // INVALID, or a descendant of one no quorum committed. A proposal has
+        // to extend the lock, so there is no other parent to take: this leader
+        // proposes nothing, until the layer has executed the block again and
+        // accepted it (`settle_own_valids`). The price is this leader's views
+        // until then.
+        if let Some(refused) = self.engine.refused_own_ancestor(head) {
+            error!(target: "n42.h2.node", view, parent = ?head, ?refused,
+                "the highest QC certifies an own block this node's execution layer calls INVALID, or a descendant of it; proposing nothing in this view");
+            self.leader_cannot_build(view, "own execution layer refused the parent")?;
+            return Ok(());
+        }
         let from_el = !self.block_headers.contains_key(&head);
         let head_header = match self.block_headers.get(&head) {
             Some(header) => Some(header.clone()),
@@ -6033,6 +6539,16 @@ impl<E: ExecutionLayer> H2Service<E> {
                     return Ok(());
                 }
                 let ready_us = publish_at.elapsed().as_micros() as u64;
+                // Before it counts as imported: the awaits below handle engine
+                // outputs, and an ExecuteBlock for it must not be answered
+                // from `imported` while its import has not even started.
+                // An error between here and the spawned import would leave the
+                // entry with nothing to end it; that is safe only because
+                // every error of `step` ends the service (`h2_validator`'s
+                // loop returns it).
+                if self.engine.vote_rules().leader_commit_needs_own_verdict() {
+                    self.own_unanswered.insert(built.hash, false);
+                }
                 self.remember_imported(built.hash);
                 // The proposal names the hash; the body has to get there by
                 // itself, and before the proposal if the followers are to vote
@@ -6349,6 +6865,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // withdraws the block's import evidence, so the hash is
                 // checked again if it is ever proposed again.
                 warn!(target: "n42.h2.node", ?block_hash, reason, "execution layer rejected a block");
+                if reason != n42_h2_execution::HELD_IMPORT_DROPPED
+                    && let Some(Ok(block)) = self.body_store.get(&block_hash).map(|body| self.decode_body(body))
+                {
+                    self.note_refused_body(&block, &reason, false);
+                }
                 // The hash names the header, not the transactions: the
                 // rejected bytes may be a forgery under an honest block's
                 // hash. Forgotten, so the next copy is taken and imported
@@ -6707,7 +7228,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         // How far to go: the (f+1)-th highest height peers advertise, never
         // one peer's alone (sync standard §3.4.1, §6.4) -- a peer claiming a
         // height no f others back neither starts a pull nor sizes one.
-        let Some(height) = self.quorum_height().map(|quorum| quorum.min(height)) else {
+        // Before the first live commit this node's own certificate counts too,
+        // up to what a peer claims to hold: of two members started from one
+        // bundle at the same time, neither reads the height the other learns
+        // after they connected (a status goes out once per connection). Later
+        // the blocks come by gossip and by hash, and a certificate that runs
+        // ahead of a body on its way here must not start a pull for it.
+        let certified = if self.live_commit { None } else { self.sync_safety.committed_head().map(|(number, _)| number) };
+        let Some(height) = self.quorum_height().map(|quorum| quorum.max(certified.unwrap_or(0)).min(height)) else {
             return;
         };
         // The execution layer is asked only when a peer may be past what was
@@ -7009,6 +7537,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     }
                     Err(err) => {
                         warn!(target: "n42.h2.node", %peer, number = block.header.number, %err, "could not import a pulled block; catch-up stopped");
+                        if n42_h2_execution::is_block_rejection(&err.0) {
+                            self.note_refused_body(&block, &err.0, false);
+                        }
                         self.finish_catch_up(events, false);
                         return;
                     }
@@ -7327,9 +7858,16 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 continue;
             }
-            if !self.imported.contains(&ready.hash) {
+            let canonical = if self.imported.contains(&ready.hash) {
+                // Executed before, which does not say that the layer's chain
+                // is on it.
+                self.make_pulled_canonical(ready.number, ready.hash).await
+            } else {
                 if let Err(err) = self.import_pulled_timed(block.execution_data()).await {
                     warn!(target: "n42.h2.node", number = ready.number, %err, "could not import an anchored pulled block; catch-up stopped");
+                    if n42_h2_execution::is_block_rejection(&err.0) {
+                        self.note_refused_body(&block, &err.0, true);
+                    }
                     self.finish_catch_up(events, false);
                     return false;
                 }
@@ -7337,12 +7875,35 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.note_imported(ready.number);
                 self.remember_block(ready.hash, &block.header);
                 self.remember_body(ready.hash, rlp);
-            }
+                true
+            };
             self.sync_head = Some((ready.number, ready.hash));
             if let Some(c) = self.catch_up.as_mut() {
                 c.executed = ready.number;
             }
+            if canonical {
+                self.learn_held_commit(ready.number);
+            }
         }
+    }
+
+    /// Whether the execution layer's chain has the committed block
+    /// `block_hash` at `number`, after moving the head to it if it was on
+    /// another block and is not past that height.
+    async fn make_pulled_canonical(&mut self, number: u64, block_hash: B256) -> bool {
+        let el = self.driver.execution_layer_arc();
+        if Self::el_canonical(&el, number, block_hash).await {
+            return true;
+        }
+        let current = self.block_numbers.get(&self.driver.head()).copied();
+        if current.is_some_and(|current| current > number) {
+            return false;
+        }
+        if let Err(err) = self.driver.head_to_pulled(block_hash).await {
+            warn!(target: "n42.h2.node", number, ?block_hash, %err, "forkchoice to a pulled block executed before failed; its height is not advertised");
+            return false;
+        }
+        Self::el_canonical(&el, number, block_hash).await
     }
 
     /// A live commit, for the sync importer: recorded against the anchors
@@ -7645,6 +8206,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.finish_catch_up(events, false);
                     return;
                 }
+                // Sent without a `proven`: a verified commit QC covers it.
+                let certified = sent.proven.is_none();
                 if let Some(proven) = sent.proven {
                     let from = match proven {
                         Some(certified) => self.unproven_from.filter(|from| *from > certified).unwrap_or(certified + 1),
@@ -7661,10 +8224,18 @@ impl<E: ExecutionLayer> H2Service<E> {
                     c.times.executed += 1;
                 }
                 self.pull_progress_at = Some(std::time::Instant::now());
-                head = Some((number, hash));
+                head = Some((number, hash, certified));
             }
             if let Some((number, hash, err)) = batch.failed {
                 warn!(target: "n42.h2.node", number, %hash, %err, "could not import a pulled block; catch-up stopped");
+                if n42_h2_execution::is_block_rejection(&err)
+                    && let Some(sent) = self.in_import.iter().find(|sent| sent.hash == hash)
+                    && let Ok(block) = self.decode_body(&sent.rlp)
+                {
+                    // Without a `proven`, a verified commit QC covers it.
+                    let certified = sent.proven.is_none();
+                    self.note_refused_body(&block, &err, certified);
+                }
                 self.abandon_pulled_imports();
                 self.finish_catch_up(events, false);
                 break;
@@ -7673,7 +8244,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The head moves forward only: a live import or commit that got
         // past the batch meanwhile keeps its head.
         let current = self.block_numbers.get(&self.driver.head()).copied();
-        if let Some((head_number, head)) = head.filter(|(number, _)| current.is_none_or(|current| *number > current)) {
+        if let Some((head_number, head, certified)) = head.filter(|(number, ..)| current.is_none_or(|current| *number > current)) {
             let at = std::time::Instant::now();
             let headed = self.driver.head_to_pulled(head).await;
             // A head a certificate proves is committed: a build ahead may name
@@ -7681,6 +8252,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             // on it waits for the next commit.
             if headed.is_ok() && pulled_head_proven(self.unproven_from, head_number) {
                 self.driver.note_committed(head);
+            }
+            // Whatever is unproven above the commit restored at start: this
+            // block lies at or below a verified commit QC.
+            if headed.is_ok() && certified {
+                self.learn_held_commit(head_number);
             }
             if let Some(c) = self.catch_up.as_mut() {
                 c.times.forkchoice += at.elapsed();
@@ -8328,7 +8904,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// The highest block this node serves by range: what it knows committed
     /// (sync standard Q-S5: v1 serves committed blocks only; B4).
     ///
-    /// - The height of the last live commit ([`Self::committed_height`]).
+    /// - The committed height ([`Self::committed_height`]): the last live
+    ///   commit's, or that of blocks held below a verified commit QC.
     /// - Before the first live commit, the block of the commit restored at
     ///   start (the engine's persisted `last_committed_qc`, commit domain
     ///   only), by the number the execution layer gives it.
@@ -8518,10 +9095,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             SyncAnchorMode::Off => pulled,
         };
-        // The status height stays the committed head (sync standard §4.1):
-        // pulled blocks are unproven until a commit names them, and this
-        // node serves only what it committed, so advertising the pulled
-        // height would send peers for blocks it will not serve.
+        // The status height stays the committed head (sync standard §4.1).
+        // Blocks pulled under a verified commit QC raised it as they were
+        // executed ([`Self::learn_held_commit`]); any other pulled block is
+        // unproven until a commit names it, and is neither advertised nor
+        // served.
         self.catch_up_retry_after = Some(std::time::Instant::now() + CATCH_UP_RETRY);
         self.failed_peer = (!complete).then_some(catch_up.peer);
         // What the peer actually served replaces what it advertised, so a
@@ -8929,17 +9507,71 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn durability_wait(&mut self, block_hash: B256, reason: &str) {
-        if !self.durability_pending.contains(&block_hash) {
-            info!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: not durable yet; tried again on every drain");
+        if !self.durability_pending.iter().any(|(pending, _)| *pending == block_hash) {
+            info!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: not durable yet; tried again on every drain and on a timer");
             // Bounded: only the current view's block matters to the engine.
             if self.durability_pending.len() >= 16 {
                 self.durability_pending.remove(0);
             }
-            self.durability_pending.push(block_hash);
+            self.durability_pending.push((block_hash, self.known_height(&block_hash)));
+            // A new block starts with the short pause.
+            self.durability_retry = None;
         }
     }
 
+    /// When the loop has to wake to try the blocks waiting for their journal
+    /// write again: what they wait for may arrive without an event here (the
+    /// execution layer has the body a moment later), and the commit vote would
+    /// then wait for the view timer. The pause doubles from
+    /// [`DURABILITY_RETRY_MIN`] to [`DURABILITY_RETRY_MAX`]; the drains before
+    /// this call have just tried them.
+    fn durability_wake(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.drop_idle_durability();
+        if self.durability_pending.is_empty() {
+            self.durability_retry = None;
+            return None;
+        }
+        let (at, pause) = match self.durability_retry {
+            None => (now + DURABILITY_RETRY_MIN, DURABILITY_RETRY_MIN),
+            Some((at, pause)) if at <= now => {
+                let pause = (pause * 2).min(DURABILITY_RETRY_MAX);
+                (now + pause, pause)
+            }
+            Some(armed) => armed,
+        };
+        self.durability_retry = Some((at, pause));
+        Some(at)
+    }
+
+    /// Drops the blocks no vote waits for any more: those at or below the
+    /// committed height, and all of them once this node has stopped voting.
+    /// A committed block can be certified again in a later view, for members
+    /// that missed its Decide; it stays while a commit vote is held for it.
+    fn drop_idle_durability(&mut self) {
+        if self.durability_pending.is_empty() {
+            return;
+        }
+        if self.safety_halt.is_some() || self.engine.voting_halted().is_some() {
+            self.durability_pending.clear();
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.durability_pending);
+        pending.retain_mut(|(block, height)| {
+            *height = height.or_else(|| self.known_height(block));
+            self.engine.holds_vote_for_durable(block)
+                || height.is_none_or(|height| self.committed_height.is_none_or(|committed| height > committed))
+        });
+        self.durability_pending = pending;
+    }
+
+    /// The height of a block whose header, or its link in the committed-head
+    /// rule, is held here.
+    fn known_height(&self, block_hash: &B256) -> Option<u64> {
+        self.block_numbers.get(block_hash).copied().or_else(|| self.engine.header_link(block_hash).map(|(height, _)| height))
+    }
+
     fn report_durable(&mut self, block_hash: B256) {
+        self.durability_pending.retain(|(pending, _)| *pending != block_hash);
         if let Err(err) = self.engine.process_event(ConsensusEvent::BlockDurable(block_hash)) {
             report_engine_error(&err, "durable block", &mut self.fatal);
         }
@@ -9030,6 +9662,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 let el = self.driver.execution_layer_arc();
                 if let Err(err) = ExecutionDriver::pulled_new_payload(&*el, block.execution_data()).await {
                     warn!(target: "n42.h2.node", number = entry.number, hash = ?entry.hash, %err, "could not re-import a journalled side block; skipped");
+                    if n42_h2_execution::is_block_rejection(&err.0) {
+                        self.note_refused_body(&block, &err.0, committed);
+                    }
                     continue;
                 }
                 imported += 1;
@@ -9037,6 +9672,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             } else if !held {
                 if let Err(err) = self.import_pulled_timed(block.execution_data()).await {
                     warn!(target: "n42.h2.node", number = entry.number, hash = ?entry.hash, %err, "could not re-import a journalled block; the replay stops here");
+                    if n42_h2_execution::is_block_rejection(&err.0) {
+                        self.note_refused_body(&block, &err.0, committed);
+                    }
                     break;
                 }
                 imported += 1;
@@ -9088,7 +9726,51 @@ impl<E: ExecutionLayer> H2Service<E> {
         Ok(imported)
     }
 
+    /// When the loop has to wake to start an import again if nothing else
+    /// wakes it: the driver's next retry, or the end of the standing
+    /// proposal's pause. A time already past wakes it at once. That does not
+    /// spin: every step begins with a drain, which takes each due retry off
+    /// the driver's list (a halted driver arms none) and, on the conditions
+    /// this asks for too, starts a new pause of the re-drive, before anything
+    /// else in the drain can return early. A re-drive that is not possible now
+    /// (a pull runs, the block is importing, held or not here) arms nothing.
+    fn retry_wake(&self) -> Option<std::time::Instant> {
+        let redrive = self
+            .standing_redrive
+            .as_ref()
+            .filter(|last| self.standing_block_to_import() == Some(last.block) && self.body_is_here(&last.block))
+            .map(|last| last.at + last.pause);
+        redrive.into_iter().chain(self.driver.next_import_retry()).min()
+    }
+
+    /// The standing proposal's block, unless it is imported or on its way, or
+    /// a pull runs.
+    fn standing_block_to_import(&self) -> Option<B256> {
+        if self.catch_up.is_some() {
+            return None;
+        }
+        self.engine.standing_proposal_block().filter(|block_hash| {
+            !(self.imported.contains(block_hash)
+                || self.engine.has_imported_block(block_hash)
+                || self.driver.importing().any(|hash| hash == block_hash)
+                || self.held_bodies.contains(block_hash)
+                || self.ready_bodies.contains(block_hash))
+        })
+    }
+
+    fn body_is_here(&self, block_hash: &B256) -> bool {
+        self.body_store.contains_key(block_hash) || self.driver.has_body(block_hash) || self.driver.has_payload(block_hash)
+    }
+
+    /// The execution layer has `block_hash` now: a standing proposal on it
+    /// need not wait out its pause.
+    fn end_redrive_pause(&mut self, block_hash: B256) {
+        self.standing_redrive.take_if(|last| last.parent == Some(block_hash));
+    }
+
     fn remember_imported(&mut self, block_hash: B256) {
+        self.end_redrive_pause(block_hash);
+        self.note_own_valid(block_hash);
         if self.imported.insert(block_hash) {
             self.imported_order.push_back(block_hash);
             while self.imported_order.len() > MAX_IMPORTED {
@@ -9127,19 +9809,14 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// vote through the ordinary checks (execution validation, AM35, the
     /// AM38 header-view range, the lock).
     fn redrive_standing_proposal(&mut self, events: &mut Vec<ServiceEvent>) {
-        if self.catch_up.is_some() {
-            return;
-        }
-        let Some(block_hash) = self.engine.standing_proposal_block() else { return };
-        if self.imported.contains(&block_hash)
-            || self.engine.has_imported_block(&block_hash)
-            || self.driver.importing().any(|hash| *hash == block_hash)
-            || self.held_bodies.contains(&block_hash)
-            || self.ready_bodies.contains(&block_hash)
-        {
-            return;
-        }
-        if self.body_store.contains_key(&block_hash) || self.driver.has_body(&block_hash) || self.driver.has_payload(&block_hash) {
+        let Some(block_hash) = self.standing_block_to_import() else { return };
+        if self.body_is_here(&block_hash) {
+            // Paused per block, and so is the line below: an import that ends
+            // without a verdict wakes this loop, which comes straight back.
+            let parent = self.block_headers.get(&block_hash).map(|header| header.parent_hash);
+            if !StandingRedrive::due(&mut self.standing_redrive, block_hash, parent, std::time::Instant::now()) {
+                return;
+            }
             info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
                   "standing proposal: its block is here and not imported; importing it (AM42 item 3)");
             self.ready_bodies.push(block_hash);
@@ -11153,3 +11830,30 @@ mod committed_head;
 
 #[path = "service_entry_lock.rs"]
 mod entry_lock;
+
+/// Whether a build that came back as a JSON `getPayload` envelope (no
+/// header: the execution layer does not answer `n42Engine_getPayloadRaw`)
+/// may be sealed. Not on a profile-1 chain (AM25): the header's requests hash
+/// is the parent's, and an envelope's `executionRequests` are the block's
+/// own, so the sealed header would carry the wrong one and every follower
+/// would refuse it. The node does not propose rather than propose that.
+fn envelope_seal_allowed(profile1: bool) -> Result<(), String> {
+    if profile1 {
+        tracing::error!(
+            target: "n42.h2.node",
+            "refusing to seal a profile-1 block from a JSON getPayload envelope: the execution layer does not answer \
+             n42Engine_getPayloadRaw, and an envelope's requests are the block's own, not the parent's its header must carry"
+        );
+        return Err("profile 1: a JSON getPayload envelope cannot carry the parent's requests hash; not proposing".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod envelope_seal_tests {
+    #[test]
+    fn a_profile1_block_is_never_sealed_from_a_json_envelope() {
+        assert!(super::envelope_seal_allowed(true).is_err());
+        assert!(super::envelope_seal_allowed(false).is_ok());
+    }
+}

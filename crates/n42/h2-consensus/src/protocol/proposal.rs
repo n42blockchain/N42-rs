@@ -340,6 +340,13 @@ impl ConsensusEngine {
                 "own block does not extend the justify QC's block; not proposing it");
             return Ok(());
         }
+        // The lock stays the only parent allowed (above), so a lock on an own
+        // block the execution layer refused leaves this leader silent.
+        if self.own_block_refused(&justify_qc.block_hash) || self.own_block_refused(&block_hash) {
+            tracing::error!(target: "n42::cl::proposal", view, %block_hash, parent = %justify_qc.block_hash,
+                "own execution layer called this block or its parent INVALID; not proposing it");
+            return Ok(());
+        }
         // The committed-head rule (Profile 1) on the leader's own block,
         // before its self-vote record and the proposal's signature.
         if !self.committed_head_gate(
@@ -498,9 +505,15 @@ impl ConsensusEngine {
         self.round_state.enter_voting();
 
         // Reuse the vote_msg computed above (same view + block_hash).
-        let leader_vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
-        if let Some(ref mut collector) = self.vote_collector {
-            collector.add_verified_vote(self.my_index, leader_vote_sig)?;
+        // Not for a block its execution layer once called INVALID: proposed
+        // again after a new execution accepted it, it needs the others' votes.
+        if self.own_block_barred(&block_hash) {
+            tracing::error!(target: "n42::interop::h2v4", view, %block_hash, "no Round-1 vote with this proposal: this node's execution layer once called its block INVALID");
+        } else {
+            let leader_vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
+            if let Some(ref mut collector) = self.vote_collector {
+                collector.add_verified_vote(self.my_index, leader_vote_sig)?;
+            }
         }
         // The leader's own vote counts towards "every validator has voted"
         // (loop90: without it the ledger topped out one short and the
@@ -909,6 +922,10 @@ impl ConsensusEngine {
                 "suppressed duplicate commit vote (already commit-voted in this view)");
             return Ok(());
         }
+        if self.own_block_barred(&pqc.block_hash) {
+            tracing::error!(target: "n42::interop::h2v4", view, block_hash = %pqc.block_hash, "no commit vote: this node built the block and its own execution layer called it INVALID");
+            return Ok(());
+        }
         // gov5's two-phase gate: the commit vote is the execution
         // attestation, held until the block is imported here (audit 2026-10
         // R2-C9). `on_block_imported` re-enters with the held PrepareQC.
@@ -1019,6 +1036,10 @@ impl ConsensusEngine {
             );
             return Ok(());
         }
+        if self.own_block_barred(&block_hash) {
+            tracing::error!(target: "n42::interop::h2v4", view, %block_hash, "no Round-1 vote: this node built the block and its own execution layer called it INVALID");
+            return Ok(());
+        }
         // The committed-head rule (Profile 1): before the record and the
         // signature, so a refused or waiting vote leaves no trace.
         if !self.committed_head_gate(block_hash, "round1_vote", super::committed_head::ChHold::Round1 { view, block_hash }) {
@@ -1093,16 +1114,7 @@ impl ConsensusEngine {
             tracing::info!(target: "n42::interop::h2v4", view = held.view, %block_hash, "durable commit vote: block durable, casting the held commit vote");
             return self.process_prepare_qc(held);
         }
-        if self.held_leader_commit.is_some_and(|(_, held)| held == block_hash)
-            && let Some((view, _)) = self.held_leader_commit.take()
-            && view == current
-        {
-            tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "durable commit vote: own block durable, casting the leader's commit vote");
-            if self.cast_leader_commit_vote(view, block_hash)? {
-                return self.try_form_commit_qc();
-            }
-        }
-        Ok(())
+        self.release_leader_commit(block_hash, "own block durable")
     }
 
     /// Whether a block's Round-1 vote may go: on profile 1
@@ -1114,6 +1126,13 @@ impl ConsensusEngine {
         } else {
             self.imported_blocks.contains(&block_hash)
         }
+    }
+
+    /// Whether a Round-1 vote that was released once and then held, or whose
+    /// record failed, may still go: on profile 1 the execution layer may have
+    /// refused the block, or found it not includable, since.
+    pub(super) fn round1_not_withdrawn(&self, block_hash: B256) -> bool {
+        !self.vote_rules.round1_needs_own_execution() || self.round1_ready(block_hash)
     }
 
     /// Withdraws a block's import evidence (see `ConsensusEvent::BlockRejected`).
@@ -1140,6 +1159,7 @@ impl ConsensusEngine {
         }
         if executed {
             self.executed_blocks.insert(block_hash);
+            self.release_leader_commit(block_hash, "own block imported")?;
         }
 
         // The commit vote the two-phase gate held for this block. Under

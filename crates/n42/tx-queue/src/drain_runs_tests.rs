@@ -196,6 +196,7 @@ fn a_held_gate_keeps_other_drains_off_the_inbox() {
 fn a_grouped_drain_counts_its_runs() {
     let queue: TxQueue<EthPooledTransaction> = TxQueue::new().with_drain_chunk(1_000).with_drain_runs(true);
     fill(&queue, 50, 4, 10, 0);
+    let _in_use = LOCK_STATS_IN_USE.lock();
     let before = LOCK_COUNTERS.drain_run_txs.load(std::sync::atomic::Ordering::Relaxed);
     let holds = queue.drain_chunked(1_000, usize::MAX);
     assert!(holds.iter().all(|moved| *moved <= 1_000), "{holds:?}");

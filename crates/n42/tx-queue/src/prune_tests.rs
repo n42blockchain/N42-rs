@@ -249,6 +249,7 @@ fn a_drain_is_counted_in_the_lock_stats() {
     queue.push((0..300u64).map(|s| tx_hashed(sender(s), 0)).collect::<Vec<_>>());
     queue.drain_now();
     // Process-wide counters other tests also move: at least this drain.
+    let _in_use = test_support::LOCK_STATS_IN_USE.lock();
     let stats = take_lock_stats();
     assert!(stats.drains >= 1, "{stats:?}");
     assert!(stats.drain_txs >= 300, "{stats:?}");

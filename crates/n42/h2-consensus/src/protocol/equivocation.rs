@@ -131,12 +131,15 @@ pub(super) const LATE_WINDOW: u64 = 8;
 /// What [`LateTracker::check`] found for a message of a closed view.
 #[derive(Debug)]
 pub(super) enum LateCheck {
-    /// The voter's message of that view already seen, again.
+    /// The voter's message of that view already seen, again: the same bytes
+    /// as the one kept, or one whose kept twin's signature holds.
     Repeat,
     /// The voter's first message of that view: kept.
     Kept,
     /// A different message from the same voter in that view: the first, and
-    /// whether its signature was checked when it was kept.
+    /// whether its signature was checked. Also the same message under another
+    /// signature while the first is unchecked: one of the two is false, and a
+    /// false first must not make the real one look like a repeat.
     Conflict { first: SignedValue, verified: bool },
 }
 
@@ -146,8 +149,8 @@ pub(super) enum LateCheck {
 /// view, where it used to be dropped unseen. Kept here for [`LATE_WINDOW`]
 /// views: the verified tracker of each closed view, and the late messages
 /// as they came, verified or not (a signature not yet checked is checked
-/// only when two of one validator conflict, so an honest late message costs
-/// a map insert).
+/// only when two of one validator differ, so an honest late message costs
+/// a map insert, and a check that held is remembered).
 #[derive(Debug, Default)]
 pub(super) struct LateTracker {
     closed: std::collections::VecDeque<(u64, EquivocationTracker)>,
@@ -185,8 +188,19 @@ impl LateTracker {
                 LateCheck::Conflict { first: signed.clone(), verified: true }
             };
         }
-        match self.late.get(&(view, voter)) {
-            Some((first, _, _)) if *first == commitment => LateCheck::Repeat,
+        match self.late.get_mut(&(view, voter)) {
+            Some((first, _, true)) if *first == commitment => LateCheck::Repeat,
+            Some((first, kept, checked)) if *first == commitment => {
+                let signed = make();
+                if verified {
+                    (*kept, *checked) = (signed, true);
+                    LateCheck::Repeat
+                } else if kept.signature == signed.signature {
+                    LateCheck::Repeat
+                } else {
+                    LateCheck::Conflict { first: kept.clone(), verified: false }
+                }
+            }
             Some((_, signed, verified)) => LateCheck::Conflict { first: signed.clone(), verified: *verified },
             None => {
                 self.late.insert((view, voter), (commitment, make(), verified));
@@ -195,7 +209,8 @@ impl LateTracker {
         }
     }
 
-    /// Replaces a kept first message whose signature did not verify.
+    /// Sets the kept first message: another one when its signature did not
+    /// verify, the same one as `verified` when it did.
     pub(super) fn replace(&mut self, view: u64, voter: u32, commitment: B256, signed: SignedValue, verified: bool) {
         self.late.insert((view, voter), (commitment, signed, verified));
     }

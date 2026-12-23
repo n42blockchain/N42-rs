@@ -284,15 +284,24 @@ impl ConsensusEngine {
             EquivocationKind::Proposal => B256::from(*blake3::hash(&signed.message).as_bytes()),
             EquivocationKind::Vote | EquivocationKind::CommitVote => signed.block_hash,
         };
-        if !first_verified && !first.verify(profile, &pk) {
-            // A forged (or, before batching, a progress-vote) first: the
-            // slot goes to the second, as unverified as it is.
+        if !first_verified {
+            let holds = first.verify(profile, &pk);
             let tracker = match kind {
                 EquivocationKind::Vote => &mut self.late_votes,
                 EquivocationKind::CommitVote => &mut self.late_commit_votes,
                 EquivocationKind::Proposal => &mut self.late_proposals,
             };
-            tracker.replace(view, validator, commitment(&second), second, second_verified);
+            if !holds {
+                // A forged (or, before batching, a progress-vote) first: the
+                // slot goes to the second, as unverified as it is.
+                tracker.replace(view, validator, commitment(&second), second, second_verified);
+                return Ok(false);
+            }
+            // Remembered, so the next one costs no second check of it.
+            tracker.replace(view, validator, commitment(&first), first.clone(), true);
+        }
+        if commitment(&first) == commitment(&second) {
+            // One message under two signatures, and the first one holds.
             return Ok(false);
         }
         if !second_verified && !second.verify(profile, &pk) {

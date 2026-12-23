@@ -282,6 +282,66 @@ mod tests {
         assert_eq!(detected(&drain(&mut rx), EquivocationKind::CommitVote, profile), (hash, twin_block_hash(hash)));
     }
 
+    /// A forged first may name the very block the voter really voted for. The
+    /// real vote then is no repeat of it: were it taken for one, the forgery
+    /// would keep the slot, give it to the twin, and the pair would be lost.
+    #[test]
+    fn a_forged_late_first_for_the_real_block_does_not_hide_the_pair() {
+        let keys = keys();
+        let hash = B256::repeat_byte(0xF7);
+        // The forgery before the real one, and after it.
+        for forged_first in [true, false] {
+            for kind in [EquivocationKind::Vote, EquivocationKind::CommitVote, EquivocationKind::Proposal] {
+                let label = format!("{kind:?}, forged first: {forged_first}");
+                let (proposer, _) = engine(1, &keys);
+                let (voter, _) = engine(2, &keys);
+                let mine = if kind == EquivocationKind::Proposal { 2 } else { 1 };
+                let (mut node, mut rx) = engine(mine, &keys);
+                let profile = node.signing_profile();
+                let signed_by = |key: usize| match kind {
+                    EquivocationKind::Vote => ConsensusMessage::Vote(Vote {
+                        view: 1,
+                        block_hash: hash,
+                        voter: 2,
+                        signature: profile.sign(&keys[key], &profile.vote_message(1, hash)),
+                    }),
+                    EquivocationKind::CommitVote => ConsensusMessage::CommitVote(CommitVote {
+                        view: 1,
+                        block_hash: hash,
+                        voter: 2,
+                        signature: profile.sign(&keys[key], &profile.commit_message(1, hash, B256::ZERO)),
+                    }),
+                    EquivocationKind::Proposal => ConsensusMessage::Proposal(Proposal {
+                        view: 1,
+                        block_hash: hash,
+                        justify_qc: QuorumCertificate::genesis(),
+                        proposer: 1,
+                        signature: profile.sign(&keys[key], &profile.proposal_message(1, hash, &None)),
+                        prepare_qc: None,
+                        tx_root_hash: None,
+                        validator_changes: None,
+                    }),
+                };
+                let (signer, by) =
+                    if kind == EquivocationKind::Proposal { (&proposer, 1) } else { (&voter, 2) };
+                let (real, forged) = (signed_by(by), signed_by(3));
+                let twin = signer.sign_equivocating_twin(&real).expect("own message");
+                node.advance_to_view(2).expect("advance");
+                drain(&mut rx);
+                let order = if forged_first { [forged.clone(), real, forged] } else { [real, forged.clone(), forged] };
+                for message in order {
+                    let _ = node.process_event(ConsensusEvent::Message(message));
+                }
+                assert!(
+                    !drain(&mut rx).iter().any(|o| matches!(o, EngineOutput::EquivocationDetected { .. })),
+                    "a forgery is no evidence: {label}"
+                );
+                let _ = node.process_event(ConsensusEvent::Message(twin));
+                assert_eq!(detected(&drain(&mut rx), kind, profile), (hash, twin_block_hash(hash)), "{label}");
+            }
+        }
+    }
+
     #[test]
     fn a_double_proposal_is_proven_by_a_follower() {
         let keys = keys();

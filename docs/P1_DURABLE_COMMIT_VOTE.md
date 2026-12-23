@@ -112,8 +112,9 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   it has left with its own Timeout for `w` when it can show no QC or TC that leads past `w`: it withholds one, or
   it joined f + 1 Timeouts (a join certificate is not sent as a `view_cert/1`). `w` is above its lock (and so
   above its last commit vote) and its vote floor, at most 50 views back, and covered by both vote watermarks. The
-  HighQC is the durable lock; the same message goes out again when asked again, at most once per base timeout. A
-  receiver counts it beside a Timeout for a higher view from the same sender. A member with a certificate to show
+  HighQC is the durable lock; the same message goes out again when asked again, at most once per base timeout. It
+  goes to every connected peer over `consensus_msg` as well as over gossip, so one asking member is enough for all
+  of `w`, and a client that drops far lower views from gossip still gets it. A receiver counts it beside a Timeout for a higher view from the same sender. A member with a certificate to show
   answers as before and signs nothing for it.
 - **Pruning** (on every `BlockCommitted(C)`), also by hash: the walk from C by parent hash names the
   committed chain; its journalled blocks at or below the layer's persisted height go (the layer holds

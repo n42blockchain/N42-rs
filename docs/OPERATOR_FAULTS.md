@@ -283,6 +283,129 @@ copy the logs. Then stop the member and start it by the normal road. Watch that
 `persisted block advanced` keeps coming. If a save stands in the same step again,
 don't keep restarting: report it.
 
+## 10. The vote floor is refused, or the vote record is lost (exit 1)
+
+**A member whose vote record is lost** signs nothing: no vote, commit vote, proposal,
+view report, Timeout or NewView. It follows the chain. A floor collected from the other
+members does not end this: the member signs again after the line `a commit above the
+collected vote floor is durable: the abstention ends`. Until then it is in its window,
+running or restarted; a restart collects a floor anew. Stop a member at once when its
+record is found lost, and do not restart one in its window. The window ends
+when the member has a commit above the floor AND a lock above it, its block with every
+block before it is durable here (persisted by the execution layer, or journalled), all
+messages that had arrived by then are handled, and a checkpoint of all that is on the
+disk.
+
+With an execution layer that reports no persisted height, "every block before it"
+means a block journal down to genesis: a member that came from a snapshot does not
+leave the window there, and each restart opens it again. The checkpoint counts only
+when its directory could be synced: on a file system that cannot sync a directory no
+checkpoint is written, no commit is finalised, and the window does not end. The last
+commit alone is looked at, once its block is imported: a member whose imports always
+end after the next commit stays in the window.
+
+**Known price: more than f members in the window stop the chain, also while
+they run; the way out is an operator's floor.** A member in the window does not vote, signs
+no Timeout and answers no other member's collection. A commit needs n - f votes; a collection needs
+2f+1 answers from OTHER members.
+
+| Set | In the window | Also down | The chain | Their collection |
+|---|---|---|---|---|
+| n = 4 | 1 | 0 | goes on | completes when all three others answer |
+| n = 4 | 2 | 0 | **stops until someone acts** | never completes |
+| n = 4 | 1 | 1 | stops | completes once the member that is down is back and answers |
+| n = 7 | 1 | 0 or 1 | goes on | completes with five of the others |
+| n = 7 | 2 | 0 | goes on with all five others | completes when all five others answer |
+| n = 7 | 3 | 0 | **stops until someone acts** | never completes |
+| n = 7 | 2 | 1 | stops | completes once the member that is down is back and answers |
+| n = 7 | 1 | 2 | stops | completes once one of the two that are down is back and answers |
+
+At n = 4 two members in the window are enough to stop the chain, at n = 7 three.
+A timeout certificate needs 2f+1 members too. No waiting ends the two rows in bold: those members
+abstain until an operator acts, and a directory with a lost record takes no operator's
+floor. So never restart a second member (n = 7: a third) before the first one's window
+has ended. What the operator does:
+
+- Do not start the old directory again, and put back no copy of its vote records.
+- One member at a time, and only on the coordinator's written word: a
+  new data directory WITH `--consensus.vote-floor` above everything its key has
+  ever signed, Timeouts included. A new directory alone does not help: it has no record
+  either, and abstains.
+- The floor alone is not enough. The new directory also needs a bundle whose anchor
+  `CommitQC` is at or above the last block this key may have commit-voted, and the
+  member is not restarted before its first own commit vote in it.
+
+A start reads `vote-log.bin`, `vote-floor.bin`, `vote-abstain.bin`, the
+checkpoint, `committed-head.bin`, the block journal and the execution layer's
+head before it writes anything. A start that is refused leaves the consensus
+directory as it was, so the next one is refused for the same reason. The table is
+in `crates/n42/h2-node/src/start_rules.rs`.
+
+| Line (after `FATAL vote floor: `) | Meaning | Operator |
+|---|---|---|
+| `vote floor <F> refused: this directory has lost its vote record …` | The vote log is missing, cut to 0 bytes or empty while another file shows an earlier life. No floor is taken here. | (1) Start without the flag: on profile 1 the member abstains until the view reports of 2f+1 other members give its floor. (2) If too few answer: a new data directory with a floor AND a bundle, on the coordinator's written word, as under "Known price" above. The floor: highest view in this member's own logs and the current view of every running member, plus 24, rounded up to a tenure start. One member at a time. |
+| `vote floor <F> refused: <file or head> names view <V> at least …` | There is no whole record here, or the member abstained, and the disk or the execution layer's head shows a view from F on. V is a least view: the key may have signed later ones. | A floor above every view the key may have signed in, Timeouts included. |
+| `vote floor <F> refused: this member's vote record is whole and …` | Nothing is lost; the flag gives a floor below what the record names, mostly one left in a script. | Take the flag out. |
+| `… The vote log is an older one: <why>` (in the first line above, or as `vote record  : …` at a start without the flag) | The vote log lacks what is written to it before the checkpoint or the block journal: an older copy was put back. It counts as lost. | As in the first line. |
+| `vote floor <F> refused: there is no whole vote record here, and …` | The head names no view, or a journalled block cannot be read. | Start without the flag, or repair what is named. |
+
+`vote record  : LOST: abstaining …` is the start of way (1). Off profile 1 no view
+reports are collected and no floor is taken in such a directory: only way (2) is
+left there.
+
+`a message was lost unchecked: the vote floor is collected anew` (while the member
+abstains): the abstention goes on until a commit above the new floor. Nothing is to
+be done; report it with the line before it if it comes again and again.
+
+What a start cannot tell:
+
+- Every older `vote-log.bin`. Never put back a copy of it, not even one of a moment
+  ago: rebuild under R5.
+- A crash in view 1 before the member's first vote, with the block of view 1 already
+  journalled, reads as a loss: view 1 is entered without a write. The member
+  abstains and collects a floor; nothing is lost.
+- A new member stopped during its first catch-up, before its first Timeout or the end
+  of the pull. The pulled blocks are the execution layer's head, from its floor on,
+  and the vote log is still empty, which reads as a loss although the key signed
+  nothing. On profile 1 start it again without the flag: it collects a floor (at n = 4
+  all three others must answer). Off profile 1 it abstains for good. If the key has
+  never signed on this chain, and only then, it may start over as a new member with new
+  data directories for both layers and the same floor, on the coordinator's word. Better:
+  do not stop a new member before its first `Timeout` or vote.
+
+`WARNING      : this consensus directory is older than the execution layer's head …`:
+the start goes on. If an older copy of the consensus directory was put back, stop
+the validator at once and rebuild under R5: its key may have signed in views that
+this copy does not know. A pull cut off by a crash can print the same line.
+
+`not journalled: a header's view is not below its child's, or is above the
+certified one` (profile 1): a proposer sealed a block with a wrong view. The member
+gives no commit vote for that block; nothing is to be done here.
+
+`no vote or proposal: every endorsement waits on the committed head …` (once a
+minute): the member does not know its last committed block, or cannot place it. One
+cause does not end by itself: `committed-head.bin` is more than 1,281 blocks below the
+checkpoint's last commit, or both are 1,281 or more below the execution layer's head. The
+member then gives no vote and no proposal, also after a restart. Operator: keep the
+directory as it is and report it.
+
+Upgrade and downgrade:
+
+- The upgrade text of a release says from which versions, and in which state, a
+  consensus directory may be taken over. Do not start another version on a directory
+  that this one has used, not even for a moment, unless that text allows it. A floor
+  file in a state that a version does not know is refused (`CorruptVoteFloor`): do not
+  delete it.
+- Take `--consensus.vote-floor` out of every script and unit file before the upgrade:
+  a floor below the member's own record stops the start.
+- Way (1) is for a set in which every member runs the same release. Otherwise: way (2).
+- `vote-abstain.bin` stays after an abstention has ended and holds the floor a second
+  time. A member that never abstained gets it too, at its first start with a floor: the
+  file is no sign of a loss. Do not remove it.
+- Do not upgrade a new chain between its first start and its first signature.
+- A new vote log has 20 bytes, not 0: `[ -s vote-log.bin ]` is true from the first
+  start on.
+
 ## Exit codes
 
 | Code | Meaning | Restart |

@@ -237,7 +237,7 @@ floor `W0 + 2` (since the tenure amendment `VAT(N0)`, "Floor" below), where W0 i
 reported by at least 2f+1 other members, but only from
 replies signed over a fresh nonce: a gossiped or pushed message cannot tell "m says this now" from "m forwarded its
 own old message" (AM43, "Why a nonce"). The extension was deferred (STATUS 853), so v1.3 runs the interim: the
-operator passes `--consensus.vote-floor` (rule 7), otherwise the node only sends Timeouts and logs
+operator passes `--consensus.vote-floor` (rule 7), otherwise the node signs nothing and logs
 `journal missing, no floor source, abstaining`. V14-1 gives the node its floor from its peers instead of an
 operator.
 
@@ -388,10 +388,12 @@ every 2 s). W0 is the highest `cert.view` and **N0 the highest `enter(cert)`** a
 completed round (N0 = W0 + 1 at tenure 1).
 
 **Floor.** As AM43 rules 2-7: floor **`VAT(N0)`** (tenure amendment; at tenure 1 it is `N0 + 1 = W0 + 2`),
-Timeouts allowed, the floor persisted with the first journal write
-(rule 4), damaged journals refused, the operator floor wins when given and never lowers a journal floor. The floor is
+persisted before it holds for anything (rule 4), damaged journals refused, the operator floor wins when given and never lowers a journal floor. The floor is
 **final** once persisted: no later round raises or lowers it (the node has a journal from then on, and AM38 item 9
-applies). While no round has completed the node keeps the v1.3 behaviour (Timeouts only, the abstaining log line).
+applies). **A collected floor does not end the abstention.** The node signs nothing, Timeouts included, until it holds a
+commit above the floor whose block and ancestors are durable here; what had arrived by then is handled first, and the
+floor covers every view it shows. More than f such members stop the chain, also while they run; the way out is an
+operator's floor.
 Abstain-without-journal, and V14-1 with it, applies to Profile 1 only (c3, restated by n42-58's correction to round
 3); legacy (non-Profile-1) geneses keep their current behaviour and are out of scope. The knob is `--consensus.vote-floor` in all three clients (n42-26 adds it as an alias of
 `N42_CONSENSUS_VOTE_FLOOR`).
@@ -440,7 +442,7 @@ fewer than 2f+1 v1.4 members reachable the operator floor stays necessary.
 **Runbook fact (n42-90, 2026-12-03; same in rs and gov5).** The requester never counts its own report (gov5
 `VerifyViewReport` refuses `r.Member == self`, `internal/consensus/hotstuff/view_report.go:348`, quorum at :442-444,
 gov5 main 84fb5baf; rs counts only other members). It needs 2f+1 distinct **other** members. At n = 4 (f = 1) that
-is 3 of the 3 others: a single silent or unreachable peer leaves the wiped node abstaining (Timeouts only) until an
+is 3 of the 3 others: a single silent or unreachable peer leaves the wiped node abstaining until an
 operator sets `--consensus.vote-floor`. At n = 7 (f = 2) it is 5 of the 6 others, so one silent peer is tolerated.
 A member that abstains is itself a silent peer, and casts no vote. More than f abstaining or stopped members (two at
 n = 4, three at n = 7) therefore neither commit nor complete a collection; if all of them abstain, only an operator ends it.

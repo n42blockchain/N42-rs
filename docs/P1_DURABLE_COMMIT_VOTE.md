@@ -124,20 +124,23 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   While the QC of a restored certificate, or the HighQC of a restored TC, is not proven, neither it nor the QC
   inside it leaves the node, from process start on (so the replay is covered): the `view_cert/1` reply offers the
   next best certificate, no signed view report is sent, and a Timeout, a `NewView` and a proposal carry the lock.
-  A TC is held back whole and never altered. The member still enters the view with it. Exempt is a QC that
+  A TC is held back whole and never altered. The member still enters the view with it.
+  A restored TC whose HighQC is not above the restored lock is still sent on: it brings nobody a lock that this
+  node's own Timeouts do not already carry or exceed. Exempt is a QC that
   verifies in the commit domain: it is the lock (above). The withholding ends when a peer's message makes that very
   QC the lock, when the next view entry replaces the certificate, or when the block is found here after all; a
   higher lock on another block does not end it. Once ended it stays ended for this certificate. For the last one
   the service (`recheck_withheld_entry`, on its drains) looks for the block in its own execution layer (not one that
   came with a snapshot) and then asks its peers for it by hash, after pauses that double from 750 ms to 30 s and
   start again with a newly connected peer. It journals the block once it is imported, repeats the proof above at
-  most twice a second and raises the lock. The certificate's QC has to verify for that. The work stops for good when
-  the QC does not verify and while the node is halted. Nobody is asked any more once the block's import was refused
+  most twice a second and raises the lock. The certificate's QC has to verify for that: a restored certificate that does
+  not verify is dropped at the start, neither withheld nor sent. The work stops while the node is halted. Nobody is asked any more once the block's import was refused
   (until it is imported after all) or a commit at or above its height is known.
 - **Members behind one that has no certificate to show** (ruling 52 (e), `protocol/views_behind.rs`). With f
   members away the rest need every Timeout. A member that does not abstain answers a valid Timeout for a view `w`
   it has left with its own Timeout for `w` when it can show no QC or TC that leads past `w`: it withholds one, or
-  it joined f + 1 Timeouts (a join certificate is not sent as a `view_cert/1`). `w` is above its lock (and so
+  it joined f + 1 Timeouts (a join certificate is not sent as a `view_cert/1`), or it holds a TC whose own step ends
+  at or below `w` with a HighQC of exactly `w`, which only raises a lock in place (`VIEW_CERT_V1.md` R2). `w` is above its lock (and so
   above its last commit vote) and its vote floor, at most 50 views back, and covered by both vote watermarks. The
   HighQC is the durable lock; the same message goes out again when asked again, at most once per base timeout. At
   most four views an interval (one base timeout), so the own view always has room in a receiver's budget: the own

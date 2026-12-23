@@ -9168,16 +9168,19 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         // Never asked for: as a rule the body is a moment behind its proposal
-        // (the leader's push), not lost. `request_overdue_bodies` asks once
-        // the grace has passed; from then on this re-asks at its interval.
-        if self.standing_ask_grace && !self.body_grace.is_zero() && !self.body_requested_at.contains_key(&block_hash) {
-            self.body_wait.entry(block_hash).or_insert_with(std::time::Instant::now);
-            return;
+        // (the leader's push), not lost, so the first ask waits out the grace
+        // any missing body gets (`body_wait`, which also wakes the loop).
+        if self.standing_ask_grace && !self.body_requested_at.contains_key(&block_hash) {
+            let since = *self.body_wait.entry(block_hash).or_insert_with(std::time::Instant::now);
+            if since.elapsed() < self.body_grace {
+                return;
+            }
         }
         let peers = self.transport.connected_peer_ids();
         if peers.is_empty() || !self.body_request_due(block_hash) {
             return;
         }
+        self.body_wait.remove(&block_hash);
         self.await_body(block_hash);
         for peer in peers {
             self.transport.request_block(peer, block_hash);

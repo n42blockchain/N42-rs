@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Flood fix phase 1 (cross-client ruling 2026-12-16): a validator holds
-//! connections only with configured peer ids. It is an operator opt-in
-//! (`h2_validator --p2p.allowlist`) that works on any chain when set, not
-//! only on profile 1.
+//! connections only with configured peer ids (`h2_validator
+//! --p2p.allowlist`). A profile-1 validator does not start without it (on a
+//! test network: `--p2p.open`); on any other chain it is an operator opt-in.
 //!
 //! The list is the peer ids of the configured fleet (`--peer
 //! .../p2p/<id>`) plus the operator's own relay and follower nodes
@@ -19,8 +19,8 @@
 //! gossipsub blacklist (rust-libp2p sends IDONTWANT before that check) nor a
 //! validation verdict.
 //!
-//! An empty list does not lock the node out: it starts unenforced (the frozen
-//! launchers pass no list), logs an ERROR line every [`AllowlistConfig::empty_log_every`]
+//! An empty list does not lock the node out: it starts unenforced (which
+//! `h2_validator` refuses on profile 1), logs an ERROR line every [`AllowlistConfig::empty_log_every`]
 //! and sets [`METRIC_ALLOWLIST_EMPTY`]. A configured fleet member not connected
 //! for longer than [`AllowlistConfig::stale_after`] logs an ERROR line, since a
 //! stale peer id is the expected operator mistake.

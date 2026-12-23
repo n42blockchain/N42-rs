@@ -120,30 +120,59 @@ pub const ALLOWLIST_REFUSES: &str = "\
   --body-port-offset) and --mobileverify.http, both off on n7.
   Non-members (followers, relays, observers) go under --allow-peer only: the missing-
   member count is the set size - 1 - the distinct --peer ids, so a non-member listed
-  under --peer hides a missing member from it. The flag works on any chain when set
-  (an opt-in, not tied to profile 1).";
+  under --peer hides a missing member from it. On profile 1 a validator does not start
+  without the flag, nor with it and no /p2p/<id> at all, unless --p2p.open says that this
+  is a test network; on any other chain it is an opt-in.";
 
-/// The connection allowlist `h2_validator` runs with (flood fix phase 1,
-/// cross-client ruling 2026-12-16), an explicit operator opt-in:
-/// `--p2p.allowlist` (`enabled`) turns it on, and the allowed ids are then
-/// the `--peer` members' plus `--allow-peer` ones. Without the flag nothing
-/// changes, on profile 1 too: no refusal, no ERROR line. Refused on an
-/// observer (a follower is where outsiders attach), and `--allow-peer`
-/// without the flag is refused rather than silently ignored.
+/// What the command line says about who may connect.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AllowlistArgs<'a> {
+    /// The chain is profile 1.
+    pub profile1: bool,
+    /// `--observer`.
+    pub observer: bool,
+    /// `--p2p.allowlist`.
+    pub enabled: bool,
+    /// `--p2p.open`: a test network, any peer may connect.
+    pub open: bool,
+    /// `--allow-peer`, each.
+    pub allow_peers: &'a [String],
+    /// `--peer`, each.
+    pub peers: &'a [String],
+    /// The size of the consensus validator set, so every other member missing
+    /// from `--peer` is reported.
+    pub validators: usize,
+}
+
+/// The connection allowlist `h2_validator` runs with (`--p2p.allowlist`): the
+/// `--peer` members' ids plus the `--allow-peer` ones.
 ///
-/// `validators`: the size of the consensus validator set, so every other
-/// member missing from `--peer` is reported.
-pub fn connection_allowlist(
-    observer: bool,
-    enabled: bool,
-    allow_peers: &[String],
-    validators: usize,
-) -> Result<Option<n42_h2_net::AllowlistConfig>, String> {
+/// A profile-1 validator does not start without one, nor with one that names
+/// nobody (it would not be enforced): every stranger's message costs it
+/// signature checks. `--p2p.open` lifts that for a test network. Elsewhere
+/// the flag is an opt-in. Refused on an observer (a follower is where
+/// outsiders attach); `--allow-peer` without the flag is refused rather than
+/// silently ignored.
+///
+/// With the list enforced every connection place belongs to a configured
+/// peer: a stranger is refused before it holds one.
+pub fn connection_allowlist(args: AllowlistArgs<'_>) -> Result<Option<n42_h2_net::AllowlistConfig>, String> {
+    let AllowlistArgs { profile1, observer, enabled, open, allow_peers, peers, validators } = args;
+    if enabled && open {
+        return Err("--p2p.allowlist and --p2p.open exclude each other".to_owned());
+    }
     if !enabled {
-        if allow_peers.is_empty() {
-            return Ok(None);
+        if !allow_peers.is_empty() {
+            return Err("--allow-peer needs --p2p.allowlist".to_owned());
         }
-        return Err("--allow-peer needs --p2p.allowlist".to_owned());
+        if profile1 && !observer && !open {
+            return Err("a profile-1 validator needs --p2p.allowlist, /p2p/<id> in every --peer and its own relays \
+                        and followers under --allow-peer; on a test network that anyone may join: --p2p.open\n\
+                        example: --p2p.allowlist --peer /ip4/<address>/tcp/<port>/p2p/<peer id of a member> (one for \
+                        each other member) --allow-peer <peer id of an own relay or follower> (one for each)"
+                .to_owned());
+        }
+        return Ok(None);
     }
     if observer {
         return Err("--p2p.allowlist is for a validator; an observer is where outsiders attach".to_owned());
@@ -152,26 +181,58 @@ pub fn connection_allowlist(
         .iter()
         .map(|id| id.parse::<n42_h2_net::PeerId>().map_err(|e| format!("--allow-peer {id}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
+    if profile1 && extra.is_empty() && !peers.iter().any(|peer| names_an_id(peer)) {
+        return Err("--p2p.allowlist names nobody and would not be enforced: no --peer has a /p2p/<id>".to_owned());
+    }
     let mut config = n42_h2_net::AllowlistConfig::new(extra);
     config.other_members = Some(validators.saturating_sub(1));
     Ok(Some(config))
 }
 
+/// Whether the `--peer` address ends in a peer id.
+fn names_an_id(peer: &str) -> bool {
+    peer.rsplit_once("/p2p/").is_some_and(|(_, id)| id.parse::<n42_h2_net::PeerId>().is_ok())
+}
+
 #[cfg(test)]
 mod allowlist_tests {
-    use super::connection_allowlist;
+    use super::{connection_allowlist, AllowlistArgs};
 
     #[test]
-    fn the_allowlist_is_off_unless_the_operator_turns_it_on() {
-        // A frozen launcher: --peer entries, no flag. Nothing changes.
-        assert!(connection_allowlist(false, false, &[], 7).expect("ok").is_none());
-        assert!(connection_allowlist(false, false, &["x".to_owned()], 7).is_err(), "--allow-peer alone is refused");
-        let relay = n42_h2_net::PeerId::random().to_string();
-        let on = connection_allowlist(false, true, std::slice::from_ref(&relay), 7).expect("ok").expect("on");
-        assert_eq!(on.extra.len(), 1);
-        assert_eq!(on.other_members, Some(6), "every other member of the set is checked");
-        assert!(connection_allowlist(false, true, &["not-a-peer-id".to_owned()], 7).is_err());
-        assert!(connection_allowlist(true, true, &[], 7).is_err(), "not on an observer");
+    fn off_profile_1_the_allowlist_is_off_unless_the_operator_turns_it_on() {
+        let base = AllowlistArgs { validators: 7, ..Default::default() };
+        assert!(connection_allowlist(base).expect("ok").is_none());
+        let x = ["x".to_owned()];
+        assert!(connection_allowlist(AllowlistArgs { allow_peers: &x, ..base }).is_err(), "--allow-peer alone is refused");
+        let relay = [n42_h2_net::PeerId::random().to_string()];
+        let on = AllowlistArgs { enabled: true, ..base };
+        let list = connection_allowlist(AllowlistArgs { allow_peers: &relay, ..on }).expect("ok").expect("on");
+        assert_eq!(list.extra.len(), 1);
+        assert_eq!(list.other_members, Some(6), "every other member of the set is checked");
+        assert!(connection_allowlist(on).expect("as before: an ERROR line, no refusal").is_some());
+        assert!(connection_allowlist(AllowlistArgs { allow_peers: &x, ..on }).is_err());
+        assert!(connection_allowlist(AllowlistArgs { observer: true, ..on }).is_err(), "not on an observer");
+    }
+
+    #[test]
+    fn a_profile_1_validator_does_not_start_open_to_everyone() {
+        let base = AllowlistArgs { profile1: true, validators: 7, ..Default::default() };
+        let err = connection_allowlist(base).expect_err("refused");
+        assert!(err.contains("--p2p.allowlist") && err.contains("--p2p.open"), "{err}");
+        let example = err.lines().nth(1).expect("an example line");
+        assert!(example.contains("--p2p.allowlist --peer /ip4/<address>/tcp/<port>/p2p/<peer id"), "{example}");
+        assert!(example.contains("--allow-peer <peer id") && !example.contains("  "), "{example}");
+        assert!(connection_allowlist(AllowlistArgs { observer: true, ..base }).expect("a follower").is_none());
+        assert!(connection_allowlist(AllowlistArgs { open: true, ..base }).expect("a test network").is_none());
+
+        let on = AllowlistArgs { enabled: true, ..base };
+        assert!(connection_allowlist(AllowlistArgs { open: true, ..on }).is_err(), "one or the other");
+        let bare = ["/ip4/10.0.0.1/tcp/30740".to_owned()];
+        assert!(connection_allowlist(AllowlistArgs { peers: &bare, ..on }).is_err(), "a list that names nobody");
+        let id = n42_h2_net::PeerId::random().to_string();
+        let named = [bare[0].clone(), format!("/ip4/10.0.0.2/tcp/30740/p2p/{id}")];
+        assert!(connection_allowlist(AllowlistArgs { peers: &named, ..on }).expect("ok").is_some());
+        assert!(connection_allowlist(AllowlistArgs { allow_peers: &[id], ..on }).expect("ok").is_some());
     }
 }
 

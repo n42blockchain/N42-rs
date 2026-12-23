@@ -35,6 +35,8 @@ start)
   for k in $(seq 1 120); do ss -ltn | /usr/bin/grep -q ":$((20340 + OFF + i)) " && break; sleep 0.5; done
   peers=(); for j in $MXE_RS_ALL; do [ $j = $i ] || peers+=(--peer /ip4/127.0.0.1/tcp/$((30700 + OFF + j))/p2p/$(cat $L/m$j/peer-id)); done
   for a in $(cat $L/peers-m$i.txt 2>/dev/null); do peers+=(--peer $a); done
+  # A binary that requires the allowlist on profile 1 gets it: every peer is listed with its id.
+  $B/examples/h2_validator --help 2>&1 | /usr/bin/grep -q -- --p2p.open && peers+=(--p2p.allowlist)
   floor=(); [ "$first" = 1 ] && floor=(--consensus.vote-floor 0)
   env -i PATH=/usr/bin:/bin HOME=$HOME RUST_LOG=${MXE_RUST_LOG:-info,n42=debug} $extra setsid taskset -c $CPUS \
   $B/examples/h2_validator --datadir $m/consensus --chain $G --index $i \

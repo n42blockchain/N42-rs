@@ -126,8 +126,10 @@ start_v() {
     [ "${DB_STALE:-}" = "$i:$j" ] && id=$(stale_id)
     peers+=(--peer /ip4/127.0.0.1/tcp/$(proxy $i $j)/p2p/$id)
   done
-  # Flood fix phase 1: the allowlist is an operator opt-in; DB_ALLOWLIST=0 runs without it.
-  [ "${DB_ALLOWLIST:-1}" = 1 ] && peers+=(--p2p.allowlist)
+  # DB_ALLOWLIST=0 runs without the allowlist; a binary that requires one on
+  # profile 1 is told that this is a test network.
+  if [ "${DB_ALLOWLIST:-1}" = 1 ]; then peers+=(--p2p.allowlist)
+  elif $B/h2_validator --help 2>&1 | grep -q -- --p2p.open; then peers+=(--p2p.open); fi
   [ "${DB_ALLOWLIST:-1}" = 1 ] && [ -s $R/r4/peer-id ] && peers+=(--allow-peer $(cat $R/r4/peer-id))
   local fl=(); [ -s $m/consensus/vote-log.bin ] || fl=(--consensus.vote-floor 0)
   env -i PATH=/usr/bin:/bin HOME=$HOME RUST_LOG=info,n42=debug N42_H2_IDENTIFY_PRIVATE=1 "${VENV[@]}" setsid taskset -c $CPUS \

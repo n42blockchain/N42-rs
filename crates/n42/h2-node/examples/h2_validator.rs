@@ -194,6 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut peers: Vec<String> = Vec::new();
     let mut allow_peers: Vec<String> = Vec::new();
     let mut p2p_allowlist = false;
+    let mut p2p_open = false;
     let mut listen: Vec<String> = Vec::new();
     let mut fault_tolerance: Option<u32> = None;
     let mut propose = false;
@@ -240,6 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--peer" => peers.push(args.next().ok_or("--peer needs a multiaddr")?),
             "--allow-peer" => allow_peers.push(args.next().ok_or("--allow-peer needs a peer id")?),
             "--p2p.allowlist" => p2p_allowlist = true,
+            "--p2p.open" => p2p_open = true,
             "--body-port-offset" => body_port_offset = args.next().ok_or("--body-port-offset needs a number")?.parse()?,
             "--listen" => listen.push(args.next().ok_or("--listen needs a multiaddr")?),
             "--fault-tolerance" => {
@@ -504,9 +506,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config = config.with_profile1(gossip);
         println!("gossip       : validated before forwarding (profile 1, AM36)");
     }
-    // Flood fix phase 1: the connection allowlist is an explicit operator
-    // opt-in (--p2p.allowlist); without it nothing changes, on profile 1 too.
-    if let Some(allowlist) = n42_h2_node::p1_args::connection_allowlist(observer, p2p_allowlist, &allow_peers, validator_count)? {
+    // The connection allowlist: required of a profile-1 validator, elsewhere
+    // an opt-in.
+    let allowlist = n42_h2_node::p1_args::connection_allowlist(n42_h2_node::p1_args::AllowlistArgs {
+        profile1: header_rules.is_profile1(),
+        observer,
+        enabled: p2p_allowlist,
+        open: p2p_open,
+        allow_peers: &allow_peers,
+        peers: &peers,
+        validators: validator_count,
+    })?;
+    if p2p_open {
+        println!("allowlist    : none, any peer may connect (--p2p.open: test networks only)");
+    }
+    if let Some(allowlist) = allowlist {
         println!(
             "allowlist    : --peer ids + {} --allow-peer id(s), enforced at the connection",
             allowlist.extra.len()
@@ -1451,10 +1465,11 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --listen <multiaddr>      address to listen on (repeatable)
   --propose                 build blocks when leader (default: vote only)
   --observer                follow and verify only; --bls-key must not be in the set
-  --p2p.allowlist           connection allowlist (flood fix phase 1), off by default: hold
-                            connections only with the --peer members' ids and --allow-peer
-                            ids. An opt-in that works on any chain when set, not only on
-                            profile 1. Not on an observer; what it refuses is listed below
+  --p2p.allowlist           connection allowlist: hold connections only with the --peer
+                            members' ids and --allow-peer ids. Required of a profile-1
+                            validator, an opt-in on any other chain. Not on an observer;
+                            what it refuses is listed below
+  --p2p.open                a profile-1 validator without the allowlist: test networks only
   --allow-peer <peer id>    with --p2p.allowlist: also accept this peer id; the place for
                             every non-member (own relay, follower, observer); repeatable
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)

@@ -7,6 +7,10 @@
 //! by it (alone, or as the HighQC of a TC); every lock on disk is the block
 //! below. The set restarts together and has to commit again. If the QC became
 //! the lock again, the next leaders would have to extend a block nobody has.
+//! Without a holder of the body this is shown for all seven members in one
+//! view, entered by the QC, only: it covers a member's own restart. A restored
+//! certificate can still reach other members through view_cert replies and
+//! view reports; that sending side is ruling 52 and is not tested here.
 //!
 //! The opposite form: one member holds the body durably. Then its QC is
 //! sent, everybody locks on it, and the block becomes part of the chain.

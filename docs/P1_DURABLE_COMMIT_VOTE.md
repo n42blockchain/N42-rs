@@ -76,7 +76,7 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   the parent links it holds: a block already journalled, the genesis block, or one at or below the
   execution layer's persisted height ends the walk; every other block on the way is journalled, ancestors
   first, from the body store (or, for an own block taken elided, from the layer). Then it reports
-  `BlockDurable(B)`. A body or header not here yet leaves B pending, tried again on the next drain; a
+  `BlockDurable(B)`. The journal's directory, when created, is synced into the datadir. A body or header not here yet leaves B pending, tried again on the next drain; a
   failed write keeps the vote held (and says so at error level). A node without a datadir keeps no vote
   log either and answers at once.
 - **Restart** (`H2Service::restore_block_journal`, run by `h2_validator` before its loop). Replay is
@@ -94,9 +94,19 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   (`imported_event`), down to a block of the execution layer's canonical chain at or below its persisted
   block, by hash, or genesis. Otherwise the restored lock stands and the QC is logged
   (`crates/n42/h2-node/src/service_entry_lock.rs`). Without the condition a power cut after a `PrepareQC` and
-  before the body reached any disk could leave more than f members locked on a block nobody has. The verified CP1
-  anchor `CommitQC` is a separate case and always raises the lock (`cp1_anchor::lock_from_anchor`).
-  Test on a whole set: `tests/lost_body_restart.rs`.
+  before the body reached any disk could leave more than f members locked on a block nobody has. This is for a
+  `PrepareQC`. A `CommitQC` raises the lock at every restart whether or not its block is held here: the verified
+  CP1 anchor (`cp1_anchor::lock_from_anchor`), and an entry QC that verifies in the commit domain, whatever domain
+  the record names (`cp1_anchor::lock_from_entry_commit`; it holds the anchor's lock when the anchor file is gone
+  or damaged). A quorum made that block durable before it signed, so its body exists; it is asked for by hash as
+  soon as a peer is connected (`service_lock_fetch.rs`), and the lock goes out as the HighQC like any other. It
+  reaches the lock on disk only once its block is durable here, so until then every restart takes it again from
+  the anchor or the entry; an entry replaced meanwhile by a TC with a lower HighQC, with no anchor file, loses it.
+  Test on a whole set: `tests/lost_body_restart.rs`. It covers a member's own restart only: a restored
+  certificate can still go out in view_cert replies and view reports, which is ruling 52.
+  With `N42_SETTLEMENT_TAGS=legacy` `h2_validator` does not report the layer's persisted block to this check, so a
+  `PrepareQC` raises the lock only when the journal reaches down to genesis: safe (the restored lock stands), but
+  the lock is then practically never raised from a `PrepareQC` entry.
 - **Pruning** (on every `BlockCommitted(C)`), also by hash: the walk from C by parent hash names the
   committed chain; its journalled blocks at or below the layer's persisted height go (the layer holds
   them), and so do journalled blocks at or below C's height that are not on it (siblings no certificate

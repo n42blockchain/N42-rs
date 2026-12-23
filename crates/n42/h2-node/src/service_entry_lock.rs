@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Whether a restart may lock on the journalled entry certificate's QC
-//! (ruling 49, AM35 items 2 and 6).
+//! (ruling 49, AM35 items 2 and 6). A QC that verifies as a `CommitQC` is the
+//! lock already (`cp1_anchor::lock_from_entry_commit`); this is about a
+//! `PrepareQC`.
 //!
 //! The QC a view was entered by can be above the lock on disk because its
 //! block was never durable here. If it was durable nowhere (a power cut after
@@ -19,7 +21,10 @@
 //!   possessed;
 //! - a block of the execution layer's canonical chain, by hash, at or below
 //!   its persisted block: the layer executes a block before it makes it
-//!   canonical and reports only what it wrote to disk. This ends the walk.
+//!   canonical and reports only what it wrote to disk (with the durable
+//!   database sync mode, the only one profile 1 starts with). This ends the
+//!   walk. Under `N42_SETTLEMENT_TAGS=legacy` the persisted block is not
+//!   reported, so only a journal that reaches down to genesis proves a block.
 //!   The certified block itself must also be at or above the layer's lowest
 //!   available block: a snapshot's pivot was installed, not executed;
 //! - the genesis block.

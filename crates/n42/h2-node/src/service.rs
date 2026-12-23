@@ -3135,7 +3135,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// hash names the header alone, and a forged body under it must not halt
     /// this node (the rewards were checked when the body was decoded).
     fn note_refused_body(&mut self, block: &n42_h2_net::RawGossipBlock, reason: &str, certified: bool) {
-        self.lock_wish_refused(block);
+        self.lock_wish_refused(block, reason);
         let own = n42_h2_consensus::header_view(&block.header)
             .is_ok_and(|view| self.engine.leader_of_view(view) == self.engine.my_index());
         if own

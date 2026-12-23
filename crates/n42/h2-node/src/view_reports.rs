@@ -7,14 +7,14 @@
 //! vote floor `VAT(N0)` (`W0 + 2` at tenure 1).
 //!
 //! **Serving.** A request gets no reply at all (the channel is dropped, as
-//! a v1.3 member's would be) unless: this node serves (Profile 1), it is not
-//! under the E < S silence, and the asking peer was not answered within the
+//! a v1.3 member's would be) unless: this node serves (Profile 1), it does
+//! not abstain, it is not under the E < S silence, and the asking peer was not answered within the
 //! last second (`PerPeerReplyLimit`). Any peer is answered; members (the
 //! configured fleet's peers, the validator set's `p2p_peer_id`s and peers a
 //! verified vote hello maps to a validator) are always tracked, strangers in
 //! a bounded map that evicts its oldest entry, so a flood can neither evict
 //! nor starve a member. No global limit ("Serve load"). The silence is
-//! looked at before the limiter, so a silenced node spends no peer's turn.
+//! looked at before the limiter, so a silent node spends no peer's turn.
 //!
 //! **Collecting.** Until a round completes the node keeps the v1.3
 //! behaviour (Timeouts only). The floor goes through
@@ -40,8 +40,10 @@ use tracing::{debug, info, warn};
 pub enum NoReply {
     /// Not serving (not Profile 1).
     NotServing,
-    /// The E < S silence: no journalled certificate enters the highest
-    /// signed view.
+    /// No vote record and no floor: nothing bounds what this key signed.
+    Abstaining,
+    /// The E < S silence: no journalled certificate enters the highest view
+    /// this key may have signed in (the vote record's, or the vote floor).
     Silenced,
     /// Answered within the last second.
     Limited,
@@ -164,6 +166,9 @@ impl ViewReports {
     ) -> Result<Vec<u8>, NoReply> {
         if !self.serve {
             return Err(NoReply::NotServing);
+        }
+        if engine.vote_floor().is_abstaining() {
+            return Err(NoReply::Abstaining);
         }
         if engine.view_report_silenced() {
             return Err(NoReply::Silenced);

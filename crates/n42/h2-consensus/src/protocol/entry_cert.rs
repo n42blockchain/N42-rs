@@ -18,15 +18,22 @@
 //!
 //! **Start rule.** E is the maximal `enter()` over the journalled
 //! certificates (at least 1: the genesis QC is held by every member), S the
-//! highest view the vote record says this node signed in (votes, commit
-//! votes, Timeouts, which raise both watermarks). E >= S is consistent. With
-//! E < S (a first upgrade from v1.3, a v1.3 interlude, a damaged or missing
-//! entry record) the node keeps signing by its vote record but answers no
-//! V14-1 view request ([`ConsensusEngine::view_report_silenced`]) until a
-//! journalled entry brings E to S again. With no journal it abstains
-//! (AM43, unchanged). The rule is evaluated on every request, not only at
-//! start: in normal running E >= S holds because every signature follows
-//! the entry write, so the two readings agree.
+//! highest view this key may have signed in
+//! ([`ConsensusEngine::view_report_signed`]): the vote record's (votes,
+//! commit votes, Timeouts, which raise both watermarks, and a view reserved
+//! for an own block) and the vote floor in force, which stands for a record
+//! that was lost. E >= S is consistent. With E < S (a first upgrade from
+//! v1.3, a v1.3 interlude, a damaged or missing entry record, a floor above
+//! every certificate) the node keeps signing by its vote record but answers
+//! no V14-1 view request ([`ConsensusEngine::view_report_silenced`]) until a
+//! journalled entry brings E to S again. With no journal it abstains (AM43)
+//! and answers none either: nothing bounds what its key signed. The rule is
+//! evaluated on every request, not only at start.
+//!
+//! Why: a requester's floor is safe only when a report covers every view the
+//! reporter's key may have signed in. Otherwise two keys that lose their
+//! records one after the other, plus one liar, give a second Round-1 vote in
+//! one view (`h2-node/testdata/v14-lost-records`).
 //!
 //! **Responder.** [`ConsensusEngine::view_report_certificate`] answers with
 //! the maximal-`enter()` certificate this node holds (journalled, formed or
@@ -204,15 +211,26 @@ impl ConsensusEngine {
     }
 
     /// S: the highest view this node signed in by its vote record (a Timeout
-    /// raises both watermarks).
+    /// raises both watermarks). Without the vote floor: a start decides by it
+    /// whether a journal is present. View reports use
+    /// [`Self::view_report_signed`].
     pub fn highest_signed_view(&self) -> ViewNumber {
         self.round_state.last_voted_view().max(self.round_state.last_commit_voted_view())
     }
 
-    /// The E < S silence: no reply at all to a V14-1 view request while the
-    /// journal holds no certificate entering the highest signed view.
+    /// S of a view report: the highest view this key may have signed in, as
+    /// of now. The vote record's, or the vote floor in force when that is
+    /// higher. A view reserved for an own block is in the vote record before
+    /// the block is sealed ([`Self::reserve_proposal`]).
+    pub fn view_report_signed(&self) -> ViewNumber {
+        self.highest_signed_view().max(self.vote_floor().floor().unwrap_or(0))
+    }
+
+    /// No reply at all to a V14-1 view request: while this node abstains
+    /// (its record is lost and nothing bounds what its key signed), and while
+    /// the journal holds no certificate entering S (E < S).
     pub fn view_report_silenced(&self) -> bool {
-        self.journalled_enter() < self.highest_signed_view()
+        self.vote_floor().is_abstaining() || self.journalled_enter() < self.view_report_signed()
     }
 
     /// The V14-1 responder's report: the maximal-`enter()` certificate this

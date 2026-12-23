@@ -832,3 +832,28 @@ fn an_old_format_record_reads_as_no_timeouts() {
     assert_eq!(loaded.consecutive_timeouts, 5);
     assert_eq!(v13_pin::decode(&stale).expect("the pin reads it"), (12, 11, Some(0), 13));
 }
+
+// ------------------------------------------------------------ rule S --
+
+/// A view reserved for an own block, and the process dies before the
+/// proposal: the reservation is in the vote record, so the restarted node
+/// counts it in S. The entry record is lost too, so nothing enters that view
+/// and no report goes out.
+#[test]
+fn a_reserved_view_still_silences_after_a_restart() {
+    let dir = TempDir::new("reserved");
+    // Resumed in view 6, nothing signed yet, no entry certificate (the
+    // record of a v1.3 build); ME leads view 6.
+    std::fs::write(vote_log_path(&dir.0), v13_pin::write_in_place(&[], 0, 0, &QuorumCertificate::genesis(), 6))
+        .expect("a v1.3 record");
+    let mut r = restart(&dir.0).expect("starts");
+    assert_eq!(r.e_s(), (1, 0));
+    assert!(!r.engine.view_report_silenced());
+    assert_eq!((r.engine.current_view(), r.engine.current_leader_index()), (6, ME));
+    assert!(r.engine.reserve_proposal().expect("reserved"));
+    assert!(r.engine.view_report_silenced(), "before the proposal");
+    drop(r);
+    let r = restart(&dir.0).expect("starts again");
+    assert_eq!(r.engine.view_report_signed(), 6);
+    assert!(r.engine.view_report_silenced(), "after the restart too");
+}

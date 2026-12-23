@@ -751,16 +751,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
         );
         // v1.4 V14-1: seed the entry certificate from the journal (after the
-        // rotation rules, which enter() reads). With E < S the node keeps
-        // signing by its vote record and answers no view request until an
-        // entry reaches S; a fresh store restores nothing.
+        // rotation rules, which enter() reads). With E < S (S: the vote
+        // record or the vote floor) the node keeps signing by its vote record
+        // and answers no view request until an entry reaches S; a fresh store restores nothing.
         if let Some(store) = &store {
             engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains()?);
             println!(
                 "entry cert   : journal enters {}, highest signed {}{}",
                 engine.journalled_enter(),
                 engine.highest_signed_view(),
-                if engine.view_report_silenced() { " (E < S: no view-report replies until an entry reaches S)" } else { "" },
+                if engine.vote_floor().is_abstaining() {
+                    " (abstaining: no view-report replies)".to_owned()
+                } else if engine.view_report_silenced() {
+                    let signed = engine.view_report_signed();
+                    format!(" (E < S = {signed}, the vote floor included: no view-report replies until an entry reaches it)")
+                } else {
+                    String::new()
+                },
             );
             // AM48 1.5b: a lock or last committed QC above the restored view
             // (an older binary's checkpoint, or a Decide whose entry write

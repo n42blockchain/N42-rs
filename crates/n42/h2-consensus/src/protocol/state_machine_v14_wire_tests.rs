@@ -537,8 +537,8 @@ fn an_adopted_catch_up_qc_enters_the_next_view_journalled() {
     let entry_at = writes.iter().position(|w| *w == ("entry", V + 1)).expect("an entry write");
     let timeout_at = writes.iter().position(|w| *w == ("timeout", V + 1)).expect("a timeout write");
     assert!(entry_at < timeout_at, "the entry is durable before the signature: {writes:?}");
-    assert!(e.journalled_enter() >= e.highest_signed_view(), "E >= S");
-    assert!(!e.view_report_silenced());
+    assert!(e.journalled_enter() >= e.highest_signed_view(), "the entry covers the record");
+    assert!(e.view_report_silenced(), "but not the operator's floor above it");
 
     // A QC at or below the view (the same one, an older one) moves nothing.
     assert_eq!(e.adopt_verified_qc_and_enter(&anchor, Some(anchor_domain)).expect("no-op"), (false, false));

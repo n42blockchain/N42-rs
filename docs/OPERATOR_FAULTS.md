@@ -208,6 +208,42 @@ same command line, `--consensus.vote-floor` included. No new import is needed:
 the anchor file is still there and the next start takes it, as a first start or
 as section 6's restart.
 
+## 8. The vote floor is refused, or the vote record is lost (exit 1)
+
+A start reads `vote-log.bin`, `vote-floor.bin`, `vote-abstain.bin`, the
+checkpoint, `committed-head.bin`, the block journal and the execution layer's
+head before it writes anything. A start that is refused leaves the consensus
+directory as it was, so the next one is refused for the same reason. The table is
+in `crates/n42/h2-node/src/start_rules.rs`.
+
+| Line (after `FATAL vote floor: `) | Meaning | Operator |
+|---|---|---|
+| `vote floor <F> refused: this directory has lost its vote record …` | The vote log is missing, cut to 0 bytes or empty while another file shows an earlier life. No floor is taken here. | (1) Start without the flag: on profile 1 the member abstains until the view reports of 2f+1 other members give its floor. (2) If too few answer: a new data directory with a floor. Highest view in this member's own logs and the current view of every running member, plus 24, rounded up to a tenure start. One member at a time. |
+| `vote floor <F> refused: <file or head> names view <V> at least …` | There is no whole record here, or the member abstained, and the disk or the execution layer's head shows a view from F on. V is a least view: the key may have signed later ones. | A floor above every view the key may have signed in, Timeouts included. |
+| `vote floor <F> refused: there is no whole vote record here, and …` | The head names no view, or a journalled block cannot be read. | Start without the flag, or repair what is named. |
+
+`vote record  : LOST: abstaining …` is the start of way (1).
+
+`WARNING      : this consensus directory is older than the execution layer's head …`:
+the start goes on. If an older copy of the consensus directory was put back, stop
+the validator at once and rebuild under R5: its key may have signed in views that
+this copy does not know. A pull cut off by a crash can print the same line.
+
+`not journalled: a header's view is not below its child's, or is above the
+certified one` (profile 1): a proposer sealed a block with a wrong view. The member
+gives no commit vote for that block; nothing is to be done here.
+
+Upgrade and downgrade:
+
+- `vote-abstain.bin` and the state "lost" in `vote-floor.bin` are new. An older
+  binary refuses a "lost" floor file as unreadable (`CorruptVoteFloor`) and does not
+  know `vote-abstain.bin`: do not go back to it while a member abstains.
+- Do not upgrade a new chain between its first start and its first signature. The
+  older binary leaves a vote log of 0 bytes beside `vote-floor.bin`, which now reads
+  as lost, and a whole fleet in that state would abstain.
+- A new vote log has 20 bytes, not 0: `[ -s vote-log.bin ]` is true from the first
+  start on.
+
 ## Exit codes
 
 | Code | Meaning | Restart |

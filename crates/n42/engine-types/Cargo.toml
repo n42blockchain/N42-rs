@@ -106,6 +106,9 @@ metrics.workspace = true
 default = []
 
 [dev-dependencies]
+# `frame_layout_store`'s test opens a datadir twice.
+reth-db = { workspace = true, features = ["mdbx", "test-utils"] }
+reth-provider = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 # `claimed_build`'s tests sign the transactions they check the claim of.

@@ -1151,9 +1151,20 @@ fn main() {
             // frames in the builder, frame-tree roots, frame descriptions on
             // the road. Refused outright on a chain whose genesis does not set
             // `frameBlocks`: the node would build blocks no other node accepts.
-            if n42_engine_types::frame_blocks::init(reth_chainspec::qmdb::frame_blocks_enabled(node.chain_spec().genesis()))
-                .map_err(|err| eyre::eyre!(err))?
+            // `frameLayoutCommitted` beside it (research): the roots commit the
+            // layout, which is stored beside every block.
+            let layout_committed = reth_chainspec::qmdb::frame_layout_committed(node.chain_spec().genesis())
+                .map_err(|err| eyre::eyre!(err))?;
+            if n42_engine_types::frame_blocks::init(
+                reth_chainspec::qmdb::frame_blocks_enabled(node.chain_spec().genesis()),
+                layout_committed,
+            )
+            .map_err(|err| eyre::eyre!(err))?
             {
+                if layout_committed {
+                    info!(target: "reth::cli", "frame layouts committed: every transactions root covers the block's frame layout, stored beside the block");
+                    n42_engine_types::frame_layout_store::install(node.provider.clone());
+                }
                 info!(target: "reth::cli", "frame blocks on: the builder pulls whole frames and roots are frame trees");
                 // Layouts are kept until their block is persisted here (and in
                 // a sidecar across restarts): a node far behind, or restarted

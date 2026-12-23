@@ -784,7 +784,16 @@ where
             None if crate::frame_blocks::active() => {
                 use alloy_consensus::transaction::TxHashRef as _;
                 let hashes: Vec<B256> = body.transactions.iter().map(|tx| *tx.tx_hash()).collect();
-                crate::frame_blocks::root_for_body(Some(header.transactions_root), &hashes, || body.calculate_tx_root()).0
+                let claimed = crate::frame_blocks::recall_stored(&header.hash(), Some(header.transactions_root));
+                let root = crate::frame_blocks::root_for_body(claimed, &hashes, || body.calculate_tx_root()).0;
+                if root != header.transactions_root && crate::frame_blocks::layout_committed() {
+                    // No layout held here gives the header's root: the body
+                    // cannot be checked yet, which is no verdict on it.
+                    return Err(ConsensusError::msg(crate::frame_blocks::note_layout_miss(
+                        header.hash(), header.number, "no layout held reproduces the header's transactions root",
+                    )));
+                }
+                root
             }
             None => body.calculate_tx_root(),
         };

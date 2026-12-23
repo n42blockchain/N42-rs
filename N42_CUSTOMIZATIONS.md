@@ -746,3 +746,14 @@ reth 2.7 把 `num_state_masking_blocks` 默认值改为 30，持久化会让哈�
   `qmdb-reth` `QmdbReadView::prefetch_account`；`engine-types` `ShardLayer` / `CountingStateProvider` 实现、
   `AccountHint` 链（`ReadSetDb`、`WarmDb`、`CountedDb`、`StateProviderDatabase`）与 `BatchState::hint_account`；
   阶段行字段 `par_mlp_hints`。
+
+## 块的帧布局由交易根承诺（创世字段 `frameLayoutCommitted`，研究用，默认无）
+- 创世 `config` 的 `frameLayoutCommitted: true` 只在 `frameBlocks: true` 旁有效，否则拒绝启动；节点还须 `N42_FRAME_BLOCKS=1`。
+  交易根 = `keccak256("N42FRAMES1" || 帧树根 || keccak256(RLP(布局)))`，空块仍为以太坊空根；格式、严格解码、单笔证明在
+  `crates/n42/tx-types/src/frame_layout.rs`，跨客户端向量在 `testdata/frame_layout_vectors.json`（同目录 Python 独立生成）。
+- `crates/n42/engine-types/src/frame_blocks.rs` `layout_committed`：封块、校验、转换只认这一种根；非帧块按上限 10,000 笔切帧；
+  没有布局时答 `LAYOUT_MISSING`（未决，不是无效）。
+- fork 的 reth crate：`storage-api` 新增 `n42_frame_layout`；`provider` 的 `insert_block_mdbx_only` 在块自己的事务里把布局写入已有的
+  `Metadata` 表（键 `n42_frame_layout/<块哈希>`），`remove_blocks_above` 删除之。不新增表，不改块体表；没有该创世字段时不写任何东西。
+  读回与核对：`engine-types` `frame_layout_store::{stored_layout, check_stored_body}`。
+- builder 阶段行新增 `seal_layout_root_us`、`seal_layout_commit_us`、`seal_layout_stored_bytes`。

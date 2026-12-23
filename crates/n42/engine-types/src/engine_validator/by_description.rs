@@ -378,10 +378,15 @@ where
                 transactions.len()
             )));
         }
-        let transactions_root = crate::assembler::parallel_ordered_trie_root(&slices);
+        let transactions_root = super::hash_described_root(&body.header, &body.hashes, || {
+            crate::assembler::parallel_ordered_trie_root(&slices)
+        });
         drop(slices);
         let root_us = root_at.elapsed().as_micros() as u64;
         if transactions_root != body.header.transactions_root {
+            if crate::frame_blocks::layout_committed() {
+                return Err(CompactBodyError::Invalid(super::layout_not_held(body.block_hash, body.header.number)));
+            }
             return Err(CompactBodyError::Invalid(
                 PayloadError::BlockHash { execution: transactions_root, consensus: body.header.transactions_root }
                     .into(),
@@ -695,8 +700,10 @@ where
         // root of the body without it: such a body is not this header's.
         // Checked over the leaves and the hashed frames only, never the whole
         // body ([`crate::frame_blocks::frame_body_ambiguous`]); kept out of
-        // `root_us`.
-        if crate::frame_blocks::frame_body_ambiguous(&counts, &known, &leaves, hash_at) {
+        // `root_us`. A root that commits the layout has no such ambiguity.
+        if !crate::frame_blocks::layout_committed()
+            && crate::frame_blocks::frame_body_ambiguous(&counts, &known, &leaves, hash_at)
+        {
             return Err(other("the described body repeats a frame or a transaction".to_owned()));
         }
         crate::frame_blocks::note_distinct_body(transactions_root, transactions.len());

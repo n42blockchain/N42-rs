@@ -7337,6 +7337,7 @@ dependencies = [
  "reth-codecs",
  "reth-consensus",
  "reth-consensus-common",
+ "reth-db",
  "reth-engine-primitives",
  "reth-errors",
  "reth-eth-wire-types",

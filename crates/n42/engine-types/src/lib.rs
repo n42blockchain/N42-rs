@@ -49,6 +49,7 @@ pub mod native_tx_rules;
 pub mod byte_budget;
 pub mod direct_transfer;
 pub mod frame_blocks;
+pub mod frame_layout_store;
 pub mod frame_scan;
 pub mod includability;
 pub mod p1_includability;

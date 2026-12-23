@@ -66,6 +66,10 @@ So TC(v) ranks above QC(v') for every v' in [v, VAT(v) − 1]. This is n42-26's
 On a request for view `v`, the server answers with its highest-ranked certificate, a QC or a TC, if
 `enter(cert) > v`. Otherwise it answers RESOURCE_UNAVAILABLE.
 
+A TC(v) with VAT(v) ≤ V and a HighQC of exactly view V moves an asker in V nowhere and only raises its
+lock in place (R4), although `enter` is V + 1: in the second `responder` case of the vectors `enter` is
+41, and an asker in view 40 stays in 40.
+
 - On a tie in `enter`, the server returns the QC, because it carries the block.
 - A kind-2 Commit QC is returned with the changes_hash the server holds for it.
 - It answers any connected peer. It MUST NOT refuse a peer only because it has not yet seen a

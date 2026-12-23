@@ -6,7 +6,8 @@ ruling (i) on the mxv1 findings: R2 serves any connected peer within a per-peer 
 R3 asks unmapped connected peers too; approved by n42-b2) and draft 6's (R2: the global limit
 applies only to replies to peers not mapped to a member; approved; draft text sha256 e6e5cf88…205a)
 and draft 7's (R3(a) also arms when the start view is set on a start without an AM42 announce;
-approved in direction by n42-b2, acked by gov5 and n42-26; draft text sha256 74635034…bc38).
+approved in direction by n42-b2, acked by gov5 and n42-26; draft text sha256 74635034…bc38)
+and ruling 57 (R2: the HighQC counts for the view a TC enters; it may be of the TC's view or above).
 Byte-exact vectors: `crates/n42/h2-wire/testdata/view_cert_vectors.json`
 (generator `crates/n42/h2-wire/examples/view_cert_vectors.rs`).
 
@@ -54,8 +55,10 @@ response : 0x00 ‖ cert_kind u8 ‖ changes_hash (32) ‖ cert_len u32 LE ‖ c
 Certificates are ranked by the view they let the asker enter, `enter(cert)`:
 
 - QC(v) enters v + 1;
-- TC(v) enters VAT(v), the first view of the next tenure. VAT is view_after_timeout with tenure 8,
-  and it respects epoch boundaries.
+- TC(v) enters max(VAT(v), HighQC.view + 1) (ruling 57). VAT(v) is the first view of the next
+  tenure: view_after_timeout with tenure 8, which respects epoch boundaries. The HighQC's view has no
+  relation to v: a server offers a TC whose HighQC is of view v or above. Vectors:
+  `crates/n42/h2-wire/testdata/v14_ruling57_vectors.json` (`view_cert` in each `responder` case).
 
 So TC(v) ranks above QC(v') for every v' in [v, VAT(v) − 1]. This is n42-26's
 `ViewTiming::enter(kind, view)`.
@@ -128,7 +131,9 @@ It only spends messages in views that are already lost.
 
 A certificate received by view_cert is verified exactly like the same certificate received by gossip:
 same domain, the set of its own epoch, quorum, and canonical encoding. It is then processed through
-the same path: highQC and lock update, view advance, and AM38 rules.
+the same path: highQC and lock update, view advance, and AM38 rules. Ruling 57 does not change that
+path: a TC whose VAT is not above the asker's view moves no view, and its HighQC is taken as AM48 1.2
+says.
 
 - A reply that cannot be verified yet (for example, its validator set is unknown) is dropped, not
   buffered, and the next ask retries. It is never a penalty. (Amendment, draft 4: it replaces "the

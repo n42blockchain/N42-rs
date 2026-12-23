@@ -147,6 +147,17 @@ cargo run -p n42-h2-wire --example v14_vectors > crates/n42/h2-wire/testdata/v14
 Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-wire/testdata/v14_draft_vectors.json`
 (deterministic: BLS signing is deterministic and the keys come from a fixed seed).
 
+**Ruling 57** has a file of its own; the file above keeps its bytes (no entry of it has a HighQC at or above its TC):
+
+```bash
+cargo run -p n42-h2-wire --example v14_vectors -- ruling57 > crates/n42/h2-wire/testdata/v14_ruling57_vectors.json
+```
+
+sha256 `19218dbfcb95ffceacefbc01e82f080c132ce7781e7a5f6b0c0e1fb06203abc7`. Its `responder` cases give the certificates
+a member holds, the one it sends (`chosen`) and the one that `ViewAfterTimeout` alone would have picked, with the bytes
+of its `/rpc/view_report/1` and `/rpc/view_cert/1` answers; `requester` has the accepts and refusals; `round` has three
+reports whose floor is 48 under the ruling and 32 without it.
+
 **What must match (n42-90, 2026-12-01; ruled).** The `reason` text is informative only, but a refusal must be for the
 right cause. Per entry:
 - the outcome (accept or refuse) must match;

@@ -298,3 +298,41 @@ fn every_check_id_is_in_the_spec_table() {
     }
     assert_eq!(refusals, 32, "refuse entries in the file");
 }
+
+/// The vectors of ruling 57 (`v14_vectors -- ruling57`): the outcome, the
+/// check id and `enter` of every report, and what the two TCs differ in.
+#[test]
+fn the_vectors_of_ruling_57() {
+    let doc: Value = serde_json::from_str(include_str!("../testdata/v14_ruling57_vectors.json")).expect("vectors parse");
+    assert_eq!(doc["schema"], "n42-v14-ruling57-vectors-1");
+    let hex = |v: &Value| hex::decode(v.as_str().expect("hex").trim_start_matches("0x")).expect("hex");
+    let rules = Rules {
+        tenure: doc["leader_tenure"].as_u64().expect("tenure"),
+        epoch_length: doc["epoch_length"].as_u64().expect("epoch"),
+    };
+    let (keys, nonce) = (keys(), B256::from_slice(&hex(&doc["nonce"])));
+    let mut entries: Vec<(String, &Value)> =
+        doc["requester"].as_object().expect("requester").iter().map(|(name, entry)| (name.clone(), entry)).collect();
+    let responder = doc["responder"].as_array().expect("responder");
+    entries.extend(responder.iter().map(|case| (case["case"].to_string(), &case["report"])));
+    let (mut accepts, mut refusals) = (0, 0);
+    for (name, entry) in entries {
+        let (body, result) = (hex(&entry["response_body"]), &entry["result"]);
+        match check_report(&keys, &body, nonce, 16_636, rules) {
+            Ok((view, entered)) => {
+                assert_eq!(result["accept"], true, "{name}");
+                assert_eq!((result["cert_view"].as_u64(), result["enter"].as_u64()), (Some(view), Some(entered)), "{name}");
+                accepts += 1;
+            }
+            Err(refusal) => {
+                assert_eq!(result["accept"], false, "{name}: {refusal}");
+                assert_eq!(result["check"], check_id(&refusal), "{name}");
+                refusals += 1;
+            }
+        }
+    }
+    assert_eq!((accepts, refusals), (4, 3));
+    let chosen = |case: &Value| (case["chosen"].as_u64(), case["chosen_by_view_after_timeout_alone"].as_u64());
+    assert_eq!(chosen(&responder[0]), (Some(0), Some(0)));
+    assert_eq!(chosen(&responder[1]), (Some(1), Some(0)), "the two orders differ");
+}

@@ -18,7 +18,9 @@
 //! cargo run -p n42-h2-wire --example v14_vectors
 //! ```
 //!
-//! Output is one JSON object on stdout.
+//! Output is one JSON object on stdout. With the argument `ruling57` it is the
+//! file of ruling 57 (`testdata/v14_ruling57_vectors.json`) instead: a TC whose
+//! HighQC is of the TC's view or above.
 
 #![recursion_limit = "512"]
 
@@ -133,7 +135,122 @@ fn cache_key(set_id: B256, msg: &[u8], aggregate: &[u8], bitmap: &[u8]) -> B256 
     keccak256(input)
 }
 
+/// A TC to hold: its view and its HighQC's.
+#[derive(Clone, Copy)]
+struct Held(u64, u64);
+
+impl Held {
+    fn enter(self) -> u64 {
+        enter_tc(self.0, self.1, TENURE_8)
+    }
+
+    fn cert(self, keys: &[BlsSecretKey]) -> H2TimeoutCertificate {
+        let block = keccak256(format!("n42-v14-vector-block-{}", self.1));
+        tc(keys, self.0, &[0, 2, 3], qc(keys, self.1, block, block, &[0, 1, 2]))
+    }
+}
+
+/// The vectors of ruling 57, all at tenure 8 and epoch length 200.
+fn ruling_57() -> Value {
+    use n42_h2_wire::view_cert::ViewCertReply;
+    use n42_h2_wire::view_report::ViewReportCert;
+
+    let (keys, id, rules) = (keys(), identity(), TENURE_8);
+    let nonce = keccak256(b"n42-v14-vector-nonce-ruling-57");
+    let cap = 16_636;
+    let signed = |member: usize, v_m: u64, cert: &H2TimeoutCertificate| {
+        Report::signed(&keys, member, nonce, member as u32, v_m, KIND_TC, B256::ZERO, tc_ssz(&keys, cert))
+    };
+    let checked = |report: &Report| report_json_under(&keys, report, nonce, cap, rules);
+    let held_json = |held: Held| {
+        json!({
+            "cert_kind": KIND_TC,
+            "view": held.0,
+            "high_qc_view": held.1,
+            "view_after_timeout": vat(held.0, rules, true),
+            "enter": held.enter(),
+            "cert": hx(tc_ssz(&keys, &held.cert(&keys))),
+        })
+    };
+    // The responder is member 1 throughout. `current` is its view.
+    let responder = |name: &str, note: &str, current: u64, held: &[Held]| {
+        let chosen = *held.iter().max_by_key(|h| (h.enter(), h.0)).expect("one");
+        let by_vat = *held.iter().max_by_key(|h| (vat(h.0, rules, true), h.0)).expect("one");
+        let v_m = current.min(chosen.enter());
+        let cert = chosen.cert(&keys);
+        let reply = ViewCertReply::new(&ViewReportCert::Tc(cert.clone()), B256::ZERO).expect("reply");
+        json!({
+            "case": name,
+            "note": note,
+            "member": 1,
+            "current_view": current,
+            "held": held.iter().map(|h| held_json(*h)).collect::<Vec<_>>(),
+            "chosen": held.iter().position(|h| h.0 == chosen.0).expect("held"),
+            "chosen_by_view_after_timeout_alone": held.iter().position(|h| h.0 == by_vat.0).expect("held"),
+            "report": checked(&signed(1, v_m, &cert)),
+            "view_cert": {
+                "request_view": chosen.enter() - 1,
+                "response_body": hx(reply.encode()),
+                "enter": chosen.enter(),
+            },
+        })
+    };
+    let equal = Held(9, 9);
+    let above = Held(9, 40);
+    let later = Held(17, 8);
+    let round = [(1usize, above), (2, later), (3, equal)];
+    let reports: Vec<Report> = round.iter().map(|(member, held)| signed(*member, held.enter(), &held.cert(&keys))).collect();
+    let n0 = round.iter().map(|(_, held)| held.enter()).max().expect("three");
+    let n0_by_vat = round.iter().map(|(_, held)| vat(held.0, rules, true)).max().expect("three");
+
+    // The HighQC's aggregate is over another block than the one it names.
+    let mut forged = above.cert(&keys);
+    forged.high_qc.block_hash = keccak256(b"n42-v14-vector-block-other");
+    let view_0 = Held(0, 5).cert(&keys);
+
+    let pubkeys: Vec<String> = keys.iter().map(|k| hx(k.public_key().to_bytes())).collect();
+    json!({
+        "schema": "n42-v14-ruling57-vectors-1",
+        "generator": "cargo run -p n42-h2-wire --example v14_vectors -- ruling57",
+        "rule": "ruling 57: a TC's HighQC has no relation to the TC's view; enter(TC) = max(ViewAfterTimeout(tc.view), high_qc.view + 1); a responder offers such a TC, and both sides choose the best certificate by enter()",
+        "chain_id": id.chain_id,
+        "genesis_hash": hx(id.genesis_hash),
+        "key_derivation": "BLS KeyGen(ikm = keccak256(\"n42-v14-vector-key\" || u8 i)), i = 0..3; POP ciphersuite",
+        "pubkeys": pubkeys,
+        "leader_tenure": rules.tenure,
+        "epoch_length": rules.epoch_length,
+        "rotate_on_timeout_view": 0,
+        "nonce": hx(nonce),
+        "responder": [
+            responder("offers_a_tc_with_its_high_qc_at_its_own_view",
+                "the members of view 9 held its PrepareQC and timed out: TC(9) with a HighQC of view 9, the only certificate held besides the genesis QC",
+                equal.enter(), &[equal]),
+            responder("two_tcs_ranked_by_the_high_qc_too",
+                "TC(17) enters 24; TC(9) enters 16 by its view alone and 41 by its HighQC of view 40: the TC of the lower view is the best",
+                above.enter(), &[later, above]),
+        ],
+        "requester": {
+            "accept_high_qc_equal": checked(&signed(1, equal.enter(), &equal.cert(&keys))),
+            "accept_high_qc_above": checked(&signed(1, above.enter(), &above.cert(&keys))),
+            "refuse_bound_above_the_high_qc": checked(&signed(1, above.enter() + 1, &above.cert(&keys))),
+            "refuse_high_qc_above_not_verifying": checked(&signed(1, above.enter(), &forged)),
+            "refuse_tc_view_0_with_a_valid_high_qc": checked(&signed(1, 1, &view_0)),
+        },
+        "round": {
+            "note": "one round of three counted reports: N0 is the highest enter(), the floor is ViewAfterTimeout(N0)",
+            "response_bodies": reports.iter().map(|report| hx(report.encode())).collect::<Vec<_>>(),
+            "n0": n0,
+            "floor": vat(n0, rules, true),
+            "floor_by_view_after_timeout_alone": vat(n0_by_vat, rules, true),
+        },
+    })
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("ruling57") {
+        println!("{}", serde_json::to_string_pretty(&ruling_57()).expect("json"));
+        return;
+    }
     let keys = keys();
     let id = identity();
     let pubkeys: Vec<String> = keys.iter().map(|k| hx(k.public_key().to_bytes())).collect();

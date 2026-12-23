@@ -608,3 +608,103 @@ fn a_restart_enters_what_the_journalled_certificate_enters() {
     assert!(e.vote_floor().is_abstaining(), "it goes on abstaining");
     assert!(e.repair_restart_view().expect("nothing to write").is_none());
 }
+
+/// Member `me` of the vector set of ruling 57, abstaining from nothing, in
+/// `view`.
+fn vector_member(doc: &Value, me: u32, view: u64) -> ConsensusEngine {
+    let sks: Keys = (0..4u8)
+        .map(|i| {
+            let seed = alloy_primitives::keccak256([b"n42-v14-vector-key".as_slice(), &[i]].concat());
+            BlsSecretKey::key_gen(&seed.0).expect("key")
+        })
+        .collect();
+    let infos: Vec<_> = sks
+        .iter()
+        .enumerate()
+        .map(|(i, sk)| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: sk.public_key(), p2p_peer_id: None })
+        .collect();
+    let (tx, _rx) = mpsc::channel(16);
+    let genesis = QuorumCertificate::genesis;
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        me, sks[me as usize].clone(), EpochManager::new(ValidatorSet::new(&infos, 1)), 60_000, 120_000, tx,
+        view, genesis(), genesis(), 0, 0, 0, Arc::new(EntryLog::default()),
+    );
+    let genesis_hash = B256::from_slice(&vector_hex(&doc["genesis_hash"]));
+    e.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: doc["chain_id"].as_u64().expect("chain"), genesis_hash });
+    e.set_leader_tenure(doc["leader_tenure"].as_u64().expect("tenure"));
+    e.set_rotate_on_timeout(doc["rotate_on_timeout_view"].as_u64(), doc["epoch_length"].as_u64().expect("epoch"));
+    e
+}
+
+fn vector_hex(v: &Value) -> Vec<u8> {
+    hex::decode(v.as_str().expect("hex").trim_start_matches("0x")).expect("hex")
+}
+
+/// The vectors of ruling 57 on the engine. The responder offers the TC byte
+/// for byte, by `/rpc/view_report/1` and by `/rpc/view_cert/1`, whichever of
+/// the held ones was journalled; the requester gives the same outcome, check
+/// id and `enter`, and the same floor for the round.
+#[test]
+fn the_vectors_of_ruling_57_on_the_engine() {
+    let doc: Value = serde_json::from_str(include_str!("../../../h2-wire/testdata/v14_ruling57_vectors.json")).expect("vectors");
+    let nonce = B256::from_slice(&vector_hex(&doc["nonce"]));
+    let mut asker = vector_member(&doc, 0, 1);
+    for case in doc["responder"].as_array().expect("cases") {
+        let name = case["case"].as_str().expect("name");
+        let held: Vec<TimeoutCertificate> = case["held"]
+            .as_array()
+            .expect("held")
+            .iter()
+            .map(|h| {
+                let n42_h2_wire::view_report::ViewReportCert::Tc(wire) = n42_h2_wire::view_report::ViewReport {
+                    member: 1,
+                    v_m: 1,
+                    cert_kind: 3,
+                    changes_hash: B256::ZERO,
+                    cert: vector_hex(&h["cert"]),
+                    signature: [0; 96],
+                }
+                .decode_cert(4)
+                .expect("a TC") else { panic!("{name}: not a TC") };
+                let tc = crate::wire_bridge::tc_to_engine(&wire, 4).expect("a TC");
+                assert_eq!(Some(EntryCertificate::Tc(tc.clone()).enter(|t| asker.view_after_tc(t))), h["enter"].as_u64(), "{name}");
+                tc
+            })
+            .collect();
+        for journalled in 0..held.len() {
+            let mut e = vector_member(&doc, 1, case["current_view"].as_u64().expect("view"));
+            e.restore_entry_certificates([EntryCertificate::Tc(held[journalled].clone())]);
+            for tc in &held {
+                if tc.view != held[journalled].view {
+                    e.high_tc = Some(tc.clone());
+                }
+            }
+            let ask = &case["view_cert"];
+            let reply = e.view_cert_reply(ask["request_view"].as_u64().expect("view")).expect("a certificate above it");
+            assert_eq!(reply.encode(), vector_hex(&ask["response_body"]), "{name}: view_cert");
+            assert!(e.view_cert_reply(ask["enter"].as_u64().expect("enter")).is_none(), "{name}: nothing further");
+            // Its own: `view_report` asks for E >= S, which holds here.
+            assert_eq!(e.view_report(nonce).expect("offered"), vector_hex(&case["report"]["response_body"]), "{name}: view_report");
+        }
+    }
+    let requester = doc["requester"].as_object().expect("requester");
+    assert_eq!(requester.len(), 5);
+    for (name, entry) in requester {
+        let result = &entry["result"];
+        match asker.check_view_report(&vector_hex(&entry["response_body"]), nonce) {
+            Ok(report) => assert_eq!((result["accept"].as_bool(), result["enter"].as_u64()), (Some(true), Some(report.enter)), "{name}"),
+            Err(refusal) => assert_eq!(result["check"], refusal.check(), "{name}: {refusal}"),
+        }
+    }
+    let round = &doc["round"];
+    asker.abstain_without_floor();
+    let mut collector = asker.w0_collector();
+    collector.start_round(nonce);
+    let mut outcome = None;
+    for body in round["response_bodies"].as_array().expect("bodies") {
+        let report = asker.check_view_report(&vector_hex(body), nonce).expect("counts");
+        outcome = asker.count_view_report(&mut collector, nonce, &report).or(outcome);
+    }
+    let outcome = outcome.expect("three reports");
+    assert_eq!((Some(outcome.n0), Some(outcome.floor)), (round["n0"].as_u64(), round["floor"].as_u64()));
+}

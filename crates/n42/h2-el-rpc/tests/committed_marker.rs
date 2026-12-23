@@ -58,6 +58,7 @@ async fn commit_three(endpoint: Endpoint, timeout: Duration, async_fcu: bool) ->
         backoff_start: Duration::from_millis(50),
         backoff_max: Duration::from_millis(50),
         probe_every: Duration::from_millis(50),
+        repeat_every: Duration::from_secs(5),
     };
     let pusher = CommittedPusher::spawn_with(endpoint, timeout, retry);
     let observer = pusher.clone();

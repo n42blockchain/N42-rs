@@ -16,7 +16,9 @@
 //! At most one call is in flight; values that arrive meanwhile coalesce, the
 //! newest winning. A failed or timed-out push is logged, counted and kept:
 //! it is sent again after a bounded backoff ([`RetryPolicy`]) unless a newer
-//! commit replaced it, so a stalled chain still delivers its last commit. An
+//! commit replaced it, so a stalled chain still delivers its last commit. The
+//! last commit that landed is sent again every [`RetryPolicy::repeat_every`],
+//! so an execution layer that was restarted learns it before the next one. An
 //! execution layer without the method (a stock one, or one not yet upgraded)
 //! is said once and probed again every [`RetryPolicy::probe_every`].
 
@@ -45,6 +47,8 @@ pub struct RetryPolicy {
     pub backoff_max: Duration,
     /// How long after a "method not found" the method is asked again.
     pub probe_every: Duration,
+    /// How long after a call that landed its value is sent again.
+    pub repeat_every: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -53,6 +57,7 @@ impl Default for RetryPolicy {
             backoff_start: Duration::from_secs(1),
             backoff_max: Duration::from_secs(10),
             probe_every: Duration::from_secs(60),
+            repeat_every: Duration::from_secs(5),
         }
     }
 }
@@ -62,7 +67,7 @@ impl Default for RetryPolicy {
 pub struct PushCounters {
     /// Values handed to [`CommittedPusher::push`].
     pub offered: AtomicU64,
-    /// Calls the execution layer answered.
+    /// Calls the execution layer answered, repeated ones included.
     pub sent: AtomicU64,
     /// Calls that failed or timed out.
     pub failed: AtomicU64,
@@ -135,23 +140,30 @@ impl CommittedPusher {
     }
 
     async fn run<T: JsonRpcTransport>(self, transport: T, timeout: Duration, retry: RetryPolicy) {
-        // When the kept value is due again; `None` waits for a push.
+        // When the kept value is due again; `None` waits for a push, or for
+        // the time to repeat the value that landed last.
         let mut due: Option<tokio::time::Instant> = None;
+        let mut landed: Option<(u64, B256)> = None;
         let mut backoff = retry.backoff_start;
         let mut said_not_found = false;
         loop {
             match due.take() {
                 // A push arriving meanwhile only replaces the kept value.
                 Some(at) => tokio::time::sleep_until(at).await,
+                None if landed.is_some() => {
+                    // Either way the value is chosen below: a push, else the repeat.
+                    let _ = tokio::time::timeout(retry.repeat_every, self.wake.notified()).await;
+                }
                 None => self.wake.notified().await,
             }
-            let next = self.slot.lock().ok().and_then(|mut slot| slot.next.take());
+            let next = self.slot.lock().ok().and_then(|mut slot| slot.next.take()).or(landed);
             let Some((number, hash)) = next else { continue };
             let call = transport.call(COMMITTED_METHOD, vec![json!(hash), json!(number)]);
             match tokio::time::timeout(timeout, call).await {
                 Ok(Ok(_)) => {
                     self.counters.sent.fetch_add(1, Ordering::Relaxed);
                     backoff = retry.backoff_start;
+                    landed = Some((number, hash));
                     if said_not_found {
                         info!(target: "n42.h2.el", number, "the execution layer now has {COMMITTED_METHOD}");
                         said_not_found = false;
@@ -242,7 +254,39 @@ mod tests {
         backoff_start: Duration::from_millis(20),
         backoff_max: Duration::from_millis(40),
         probe_every: Duration::from_millis(60),
+        // Out of the way of the tests that count calls.
+        repeat_every: Duration::from_secs(3_600),
     };
+
+    /// Waits until `done`, at most 20 s: a slow host only takes longer.
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..4_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("not within 20 s");
+    }
+
+    /// An execution layer that was restarted has no marker: it hears the last
+    /// commit again without a new one, and a newer commit at once.
+    #[tokio::test]
+    async fn the_commit_that_landed_is_repeated() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let transport = Recovering { calls: Arc::clone(&calls), ok, code: -32603 };
+        let retry = RetryPolicy { repeat_every: Duration::from_millis(20), ..FAST };
+        let pusher = CommittedPusher::spawn_with(transport, PUSH_TIMEOUT, retry);
+        pusher.push(9, B256::repeat_byte(9));
+        until(|| calls.lock().unwrap().len() >= 3).await;
+        assert!(calls.lock().unwrap().iter().all(|number| *number == 9));
+        pusher.push(10, B256::repeat_byte(10));
+        until(|| calls.lock().unwrap().iter().filter(|number| **number == 10).count() >= 2).await;
+        let seen = calls.lock().unwrap().clone();
+        assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "never back to the older one: {seen:?}");
+        assert_eq!(pusher.counters().failed.load(Ordering::Relaxed), 0);
+    }
 
     #[tokio::test]
     async fn a_failed_push_is_retried_until_it_lands_without_a_new_commit() {

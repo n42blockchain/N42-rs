@@ -102,6 +102,101 @@ async fn a_restored_uncommitted_lock_is_a_side_block_and_its_committed_sibling_i
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Ruling 54, the restart: the layer comes back at X, which it persisted; the
+/// lock is on L, X's sibling, whose result went with the process; then a child
+/// of L is proposed. `with_journal`: L is in the block journal, as a block
+/// this node voted to commit is. Without it L's body comes later.
+async fn a_child_of_the_side_lock_is_proposed(with_journal: bool) {
+    let dir = std::env::temp_dir().join(format!("n42-r54-side-lock-{with_journal}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (a, _, body_a) = block_with_extra(1, ID.genesis_hash, 0x51);
+    let (_, _, body_x) = block_with_extra(2, a, 0x52);
+    let (l, _, body_l) = block_with_extra(2, a, 0x53);
+    let (c, _, body_c) = block_with_extra(3, l, 0x54);
+    let mut journal = crate::block_journal::BlockJournal::open(&dir).expect("journal");
+    journal.append(1, a, ID.genesis_hash, &body_a).expect("append a");
+    if with_journal {
+        journal.append(2, l, a, &body_l).expect("append l");
+    }
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    rig.el.set_behaviour(n42_h2_execution::MockBehaviour { needs_parent_result: true, ..Default::default() });
+    for body in [&body_a, &body_x] {
+        let block = n42_h2_net::decode_block_rlp_raw(body, HeaderProfile::Ethereum).expect("decodes");
+        n42_h2_execution::ExecutionDriver::pulled_new_payload(&rig.el, block.execution_data()).await.expect("persisted");
+    }
+    rig.svc = rig.svc.with_block_journal(journal);
+    // The first view this node does not lead, after the restored commit of A.
+    decide(&mut rig, 1, a).await;
+    while rig.svc.engine.current_leader_index() == 0 {
+        let view = rig.svc.engine.current_view();
+        decide(&mut rig, view, a).await;
+    }
+    let replayed = within(rig.svc.restore_block_journal()).await.expect("restore");
+    assert_eq!(replayed, usize::from(with_journal));
+    // The layer's height is known: X, at the lock's height.
+    rig.svc.note_imported(2);
+
+    let view = rig.svc.engine.current_view();
+    let leader = rig.svc.engine.current_leader_index();
+    // L is certified (the lock) in the view before; C is built on it.
+    let wire = super::net_tests::prepare_qc(&rig.svc, &keys, &[1, 2, 3], view - 1, l);
+    let decoded = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
+    let justify = n42_h2_consensus::wire_bridge::qc_to_engine(&decoded, 4, "test").expect("an engine QC");
+    let message = n42_h2_primitives::consensus::h2_v4_proposal_signing_message(ID, view, c, B256::ZERO);
+    let proposal = n42_h2_primitives::consensus::Proposal {
+        view,
+        block_hash: c,
+        justify_qc: justify,
+        proposer: leader,
+        signature: keys[leader as usize].sign_h2_v4(&message),
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    };
+    rig.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+    gossip(&mut rig, &body_c);
+    drain(&mut rig).await;
+    if !with_journal {
+        // No vote on a block that could not be checked; the log says why, and
+        // the import is tried again on a timer of its own.
+        for _ in 0..20 {
+            drain(&mut rig).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rig.svc.engine.last_voted_view() < view, "no vote without the lock's result");
+        assert!(
+            rig.svc.driver.no_verdict_said().any(|(block, why)| *block == c && why.contains(&l.to_string())),
+            "the reason names the lock: {:?}", rig.svc.driver.no_verdict_said().collect::<Vec<_>>()
+        );
+        assert_eq!(new_payloads(&rig, l), 0);
+        // The body comes, as an answer to a request by hash.
+        rig.svc.await_body(l);
+        rig.svc.handle_direct_body(body_l.clone().into());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rig.svc.engine.last_voted_view() < view {
+        assert!(std::time::Instant::now() < deadline, "the child is voted for: {:?}", rig.el.calls());
+        drain(&mut rig).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let calls = rig.el.calls();
+    let first = |hash: B256| calls.iter().position(|c| matches!(c, ElCall::NewPayload(h) if *h == hash));
+    let last = calls.iter().rposition(|call| matches!(call, ElCall::NewPayload(h) if *h == c));
+    assert!(first(l).expect("L executed again") < last.expect("C executed"), "the lock first: {calls:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_child_of_a_journalled_side_lock_is_voted_for_after_a_restart() {
+    a_child_of_the_side_lock_is_proposed(true).await;
+}
+
+#[tokio::test]
+async fn a_child_of_a_side_lock_without_its_body_waits_with_a_reason_until_the_body_comes() {
+    a_child_of_the_side_lock_is_proposed(false).await;
+}
+
 /// The committed sibling whose body is here but which nothing named
 /// (its proposal refused by the lock, the body outside the tip's window)
 /// is imported when its commit lands.

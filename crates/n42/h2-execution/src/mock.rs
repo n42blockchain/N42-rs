@@ -53,6 +53,10 @@ pub struct MockBehaviour {
     /// A VALID `newPayload` is answered for a block the layer holds, without
     /// an execution (`ExecutionLayer::executed_ago` has none to tell).
     pub valid_without_execution: bool,
+    /// Under deferred execution a header carries its parent's result: with
+    /// this, a `newPayload` above height 1 whose parent this mock did not
+    /// execute has no verdict, as on an execution layer that lost the result.
+    pub needs_parent_result: bool,
     /// When set, `ExecutionLayer::executed_ago` fails with this error.
     pub executed_ago_error: Option<String>,
     /// Status returned by `new_payload`.
@@ -127,6 +131,7 @@ impl Default for MockBehaviour {
         Self {
             includability: Some(Ok(())),
             valid_without_execution: false,
+            needs_parent_result: false,
             executed_ago_error: None,
             new_payload_status: PayloadStatusEnum::Valid,
             start_builds: true,
@@ -501,6 +506,13 @@ impl ExecutionLayer for MockExecutionLayer {
         let behaviour = self.behaviour.lock().expect("mock behaviour lock").clone();
         if let Some(error) = behaviour.new_payload_error {
             return Err(ElError(error));
+        }
+        if behaviour.needs_parent_result && payload.payload.block_number() > 1 {
+            let parent = payload.payload.parent_hash();
+            if !self.state.lock().expect("mock state lock").executed.contains_key(&parent) {
+                let validation_error = format!("{} parent {parent}'s result", n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN);
+                return Ok(PayloadStatus::from_status(PayloadStatusEnum::Invalid { validation_error }));
+            }
         }
         if matches!(behaviour.new_payload_status, PayloadStatusEnum::Valid) && !behaviour.valid_without_execution {
             self.note_executed(hash);

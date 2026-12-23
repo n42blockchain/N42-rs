@@ -28,6 +28,9 @@
 //! The state root and the receipt side arrive separately (the QMDB root from
 //! the forest, the receipts from the post-execution check), so an entry is
 //! complete only once both are in.
+//!
+//! Results are dropped by a mark, not by a count: what was filed well before
+//! the last applied heads ([`note_applied_head`], `Registry::drop_settled`).
 
 use alloy_primitives::{Bloom, B256};
 use std::collections::{HashMap, VecDeque};
@@ -63,6 +66,8 @@ struct Partial {
     root_run: Option<u64>,
     /// The run that alone recorded the receipt side, if one did.
     receipts_run: Option<u64>,
+    /// The entry's place in the order of filing.
+    filed: u64,
 }
 
 /// The receipt side: receipts root, logs bloom, gas used, requests hash.
@@ -106,9 +111,19 @@ impl Partial {
     }
 }
 
-/// Blocks kept; a validator needs the parent, a builder the parent, a
-/// restart the persisted head -- a few views' worth, generously.
-const KEEP: usize = 256;
+/// Entries kept while no applied head was ever named ([`note_applied_head`]):
+/// a process that does not follow a chain has no mark to drop by.
+const KEEP_UNFOLLOWED: usize = 256;
+
+/// Applied heads remembered. Nothing is dropped before this many are known.
+/// The head can move back to a block below the last one applied; this is far
+/// more than a reorganisation goes back.
+const HEADS: usize = 128;
+
+/// Entries kept below the oldest remembered head: its ancestors, and entries
+/// filed a little out of order (a leader's own block is filed under its
+/// builder's hash first and under its sealed one later).
+const KEEP_BELOW: u64 = 1024;
 
 /// Sealed-to-built aliases kept ([`note_built`]): a depth-2 build needs its
 /// grandparent's, noted one block earlier; a few views of re-seals besides.
@@ -116,7 +131,14 @@ const ALIASES_KEPT: usize = 16;
 
 struct Registry {
     by_hash: HashMap<B256, Partial>,
-    order: VecDeque<B256>,
+    /// `(place, block)` in the order of filing, oldest first.
+    order: VecDeque<(u64, B256)>,
+    /// The next entry's place.
+    next: u64,
+    /// The last [`HEADS`] applied heads with their entries' places.
+    heads: VecDeque<(B256, u64)>,
+    /// Whether an applied head was ever named here.
+    follows: bool,
     /// `(sealed, built)`, oldest first: a leader's own block is filed under
     /// the hash its builder gave it and is known to its descendants by the
     /// hash consensus sealed.
@@ -132,6 +154,62 @@ impl Registry {
             self.by_hash.get(&built).and_then(Partial::complete)
         })
     }
+
+    /// The place of `hash`'s entry, whole or not, or of the builder hash it is
+    /// an alias of.
+    fn place(&self, hash: &B256) -> Option<u64> {
+        self.by_hash.get(hash).map(|entry| entry.filed).or_else(|| {
+            let built = self.aliases.iter().rev().find(|(sealed, _)| sealed == hash)?.1;
+            self.by_hash.get(&built).map(|entry| entry.filed)
+        })
+    }
+
+    /// See [`note_applied_head`].
+    fn note_head(&mut self, block_hash: B256) {
+        self.follows = true;
+        // Without an entry the place is the next one: what is filed for this
+        // head later comes no earlier. A chain whose heads are never filed
+        // under their own hash (no deferred execution, a build taken over the
+        // JSON engine) would otherwise never move the mark.
+        let place = self.place(&block_hash).unwrap_or(self.next);
+        self.heads.retain(|(known, _)| *known != block_hash);
+        self.heads.push_back((block_hash, place));
+        while self.heads.len() > HEADS {
+            self.heads.pop_front();
+        }
+        self.drop_settled();
+    }
+
+    /// Drops the entries nothing can need any more.
+    ///
+    /// A block is executed on its parent's state, so its result is filed after
+    /// its parent's. All that is still needed -- the applied head, the locked
+    /// block, committed blocks not applied yet, their ancestors above the head
+    /// -- was therefore filed no earlier than the head. Only what lies more
+    /// than [`KEEP_BELOW`] places before the oldest of the last [`HEADS`]
+    /// heads goes. Never by count: a head has as many executed children as
+    /// there are views without a commit, and its own result outlasts them all.
+    fn drop_settled(&mut self) {
+        if !self.follows {
+            while self.order.len() > KEEP_UNFOLLOWED {
+                if let Some((_, old)) = self.order.pop_front() {
+                    self.by_hash.remove(&old);
+                }
+            }
+            return;
+        }
+        if self.heads.len() < HEADS {
+            return;
+        }
+        let Some(mark) = self.heads.iter().map(|(_, place)| *place).min() else { return };
+        while let Some(&(place, old)) = self.order.front() {
+            if place.saturating_add(KEEP_BELOW) >= mark {
+                break;
+            }
+            self.order.pop_front();
+            self.by_hash.remove(&old);
+        }
+    }
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -142,7 +220,14 @@ static WRITTEN: std::sync::Condvar = std::sync::Condvar::new();
 
 fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
     let mut guard = REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let registry = guard.get_or_insert_with(|| Registry { by_hash: HashMap::new(), order: VecDeque::new(), aliases: VecDeque::new() });
+    let registry = guard.get_or_insert_with(|| Registry {
+        by_hash: HashMap::new(),
+        order: VecDeque::new(),
+        next: 0,
+        heads: VecDeque::new(),
+        follows: false,
+        aliases: VecDeque::new(),
+    });
     let out = f(registry);
     drop(guard);
     WRITTEN.notify_all();
@@ -151,14 +236,21 @@ fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
 
 fn entry_mut(registry: &mut Registry, hash: B256) -> &mut Partial {
     if !registry.by_hash.contains_key(&hash) {
-        registry.order.push_back(hash);
-        while registry.order.len() > KEEP {
-            if let Some(old) = registry.order.pop_front() {
-                registry.by_hash.remove(&old);
-            }
-        }
+        let filed = registry.next;
+        registry.next += 1;
+        registry.order.push_back((filed, hash));
+        registry.by_hash.insert(hash, Partial { filed, ..Default::default() });
+        registry.drop_settled();
     }
     registry.by_hash.entry(hash).or_default()
+}
+
+/// Names a block the execution layer made its head: at the start, and at every
+/// new head. It moves the mark below which results are dropped
+/// ([`Registry::drop_settled`]). A call that is missed costs memory, not a
+/// result.
+pub fn note_applied_head(block_hash: B256) {
+    with_registry(|registry| registry.note_head(block_hash));
 }
 
 /// Records the state root a block's execution produced.
@@ -240,7 +332,7 @@ pub fn forget_run(run: u64) {
         }
         let Registry { by_hash, order, .. } = registry;
         by_hash.retain(|_, entry| entry.state_root.is_some() || entry.receipts.is_some());
-        order.retain(|hash| by_hash.contains_key(hash));
+        order.retain(|(_, hash)| by_hash.contains_key(hash));
     });
 }
 
@@ -412,12 +504,157 @@ pub(crate) mod tests {
     use super::*;
 
     /// The registry is process-global: the eviction test floods it past
-    /// `KEEP` entries, which would evict the alias test's entries mid-run.
+    /// its bound, which would evict the alias test's entries mid-run.
     /// Tests that touch it hold this lock.
     static REGISTRY_TESTS: Mutex<()> = Mutex::new(());
 
     pub(crate) fn serialized() -> std::sync::MutexGuard<'static, ()> {
         REGISTRY_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The registry's rules on a registry of the test's own.
+    fn registry(follows: bool) -> Registry {
+        Registry { by_hash: HashMap::new(), order: VecDeque::new(), next: 0, heads: VecDeque::new(), follows, aliases: VecDeque::new() }
+    }
+
+    fn block(line: &str, n: usize) -> B256 {
+        alloy_primitives::keccak256(format!("{line} {n}"))
+    }
+
+    fn file(registry: &mut Registry, hash: B256) {
+        let entry = entry_mut(registry, hash);
+        entry.set_root(hash);
+        entry.set_receipts((hash, Bloom::ZERO, 1, NO_REQUESTS_HASH));
+    }
+
+    fn apply(registry: &mut Registry, hash: B256) {
+        assert!(registry.complete(&hash).is_some(), "an applied head has a result");
+        registry.note_head(hash);
+    }
+
+    /// A chain of `n` applied blocks: enough of them and the mark moves.
+    fn chain(registry: &mut Registry, n: usize) {
+        for i in 0..n {
+            file(registry, block("chain", i));
+            apply(registry, block("chain", i));
+        }
+    }
+
+    /// Ruling 54: no commit for thousands of views, a child of the head
+    /// executed in every one. By count the head's own result went after 256
+    /// of them, and no child could be checked any more.
+    #[test]
+    fn a_stall_costs_no_result_from_the_head_on() {
+        let mut registry = registry(true);
+        chain(&mut registry, HEADS + 10);
+        let head = block("chain", HEADS + 9);
+        for i in 0..8192 {
+            file(&mut registry, block("child", i));
+        }
+        assert!(registry.complete(&head).is_some(), "the head");
+        // The lock is on the first child; then its children, and the head's again.
+        let locked = block("child", 0);
+        for i in 0..8192 {
+            file(&mut registry, block("grandchild", i));
+            file(&mut registry, block("late child", i));
+        }
+        assert!(registry.complete(&locked).is_some(), "the locked block");
+        assert!(registry.complete(&head).is_some(), "the head");
+        // At depth 2 a child of the head carries the head's parent's result.
+        assert!(registry.complete(&block("chain", HEADS + 8)).is_some(), "the head's parent");
+    }
+
+    /// A node just started: what was filed long before its first head stays
+    /// until enough heads are known.
+    #[test]
+    fn nothing_is_dropped_before_enough_heads_are_known() {
+        let mut registry = registry(true);
+        let early = block("early", 0);
+        file(&mut registry, early);
+        for i in 0..4096 {
+            file(&mut registry, block("child", i));
+        }
+        chain(&mut registry, HEADS - 1);
+        assert!(registry.complete(&early).is_some(), "one head short");
+        assert_eq!(registry.order.len(), 4096 + HEADS);
+        file(&mut registry, block("chain", HEADS - 1));
+        apply(&mut registry, block("chain", HEADS - 1));
+        assert!(registry.complete(&early).is_none());
+    }
+
+    /// Heads never filed under their own hash, one build filed for each: the
+    /// number kept is bounded all the same.
+    #[test]
+    fn heads_without_a_result_move_the_mark_too() {
+        let mut registry = registry(true);
+        for i in 0..10_000 {
+            file(&mut registry, block("built", i));
+            registry.note_head(block("sealed", i));
+        }
+        assert!(registry.order.len() <= HEADS + KEEP_BELOW as usize + 1, "{}", registry.order.len());
+        assert!(registry.complete(&block("built", 9_999 - KEEP_BELOW as usize)).is_some());
+    }
+
+    #[test]
+    fn a_running_chain_keeps_a_bounded_number() {
+        let mut registry = registry(true);
+        let n = 10 * (HEADS + KEEP_BELOW as usize);
+        chain(&mut registry, n);
+        let kept = HEADS + KEEP_BELOW as usize;
+        assert_eq!((registry.order.len(), registry.by_hash.len()), (kept, kept));
+        assert!(registry.complete(&block("chain", n - kept)).is_some());
+        assert!(registry.complete(&block("chain", n - kept - 1)).is_none());
+    }
+
+    /// A head that moves back to an old block holds the mark there.
+    #[test]
+    fn the_mark_is_the_oldest_of_the_last_heads() {
+        let mut registry = registry(true);
+        chain(&mut registry, HEADS + 100);
+        let back = block("chain", 100);
+        apply(&mut registry, back);
+        assert_eq!(registry.heads.iter().filter(|(hash, _)| *hash == back).count(), 1);
+        for i in 0..HEADS - 1 {
+            for j in 0..100 {
+                file(&mut registry, block("fork", 100 * i + j));
+            }
+            apply(&mut registry, block("fork", 100 * i));
+            assert!(registry.complete(&back).is_some(), "still among the last heads, {i}");
+        }
+        assert!(registry.order.len() > 10 * KEEP_BELOW as usize);
+        // Out of the last heads: it goes once the oldest of them is far above it.
+        for i in 0..2 * KEEP_BELOW as usize / 100 {
+            file(&mut registry, block("later", i));
+            apply(&mut registry, block("later", i));
+        }
+        assert!(registry.complete(&back).is_none(), "no longer one of them, and far below");
+    }
+
+    /// Through the public calls: a leader's own block is a head under its
+    /// sealed hash while its result lies under the builder's; a head not whole
+    /// yet has its entry's place, an unknown one the next; a refused run leaves
+    /// no trace in the order.
+    #[test]
+    fn heads_take_the_place_of_their_entry() {
+        let _serial = serialized();
+        let saved = REGISTRY.lock().unwrap().take();
+        let fields = |hash| ExecutedFields { state_root: hash, receipts_root: hash, logs_bloom: Bloom::ZERO, gas_used: 1, requests_hash: NO_REQUESTS_HASH };
+        let (sealed, built, half) = (block("sealed", 0), block("built", 0), block("half", 0));
+        remember(built, fields(built));
+        note_built(sealed, built);
+        note_applied_head(sealed);
+        remember_state_root(half, half);
+        note_applied_head(half);
+        note_applied_head(block("unknown", 0));
+        with_registry(|registry| assert_eq!(registry.heads, [(sealed, 0), (half, 1), (block("unknown", 0), 2)]));
+        for i in 0..2 * KEEP_UNFOLLOWED {
+            remember(block("child", i), fields(built));
+        }
+        assert_eq!(get(&sealed), Some(fields(built)));
+        in_run(77, || remember(block("refused", 0), fields(built)));
+        forget_run(77);
+        with_registry(|registry| assert_eq!(registry.order.len(), registry.by_hash.len()));
+        *REGISTRY.lock().unwrap() = saved;
     }
 
     #[test]
@@ -452,7 +689,7 @@ pub(crate) mod tests {
         });
         assert_eq!(get(&hot), Some(live));
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-        for n in 1..=(KEEP + 4) {
+        for n in 1..=(KEEP_UNFOLLOWED + 4) {
             let hash = alloy_primitives::keccak256(n.to_le_bytes());
             assert_eq!(get(&hash).unwrap().state_root, hash);
         }
@@ -474,7 +711,7 @@ pub(crate) mod tests {
             get(&h(1)),
             Some(ExecutedFields { state_root: h(0xA1), receipts_root: h(0xB1), logs_bloom: Bloom::default(), gas_used: 21_000, requests_hash: NO_REQUESTS_HASH })
         );
-        for i in 0..(KEEP as u32 + 8) {
+        for i in 0..(KEEP_UNFOLLOWED as u32 + 8) {
             let mut bytes = [0u8; 32];
             bytes[..4].copy_from_slice(&(i + 100).to_le_bytes());
             remember(B256::from(bytes), ExecutedFields { state_root: h(2), receipts_root: h(3), logs_bloom: Bloom::default(), gas_used: 1, requests_hash: NO_REQUESTS_HASH });

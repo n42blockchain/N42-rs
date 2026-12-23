@@ -742,6 +742,9 @@ fn main() {
                         // tokio worker; one receiver, so the order is kept.
                         let mut canonical = node.provider.subscribe_to_canonical_state();
                         let follower = qmdb.clone();
+                        // Every applied head moves the mark below which
+                        // execution results are dropped; this is the first.
+                        n42_engine_types::executed_fields::note_applied_head(head.hash());
                         let follow = move || loop {
                             match canonical.blocking_recv() {
                                 Ok(notification) => {
@@ -750,6 +753,7 @@ fn main() {
                                         warn!(target: "reth::cli", behind, "canonical subscriber lag: qmdb head follower");
                                     }
                                     let tip = notification.tip().hash();
+                                    n42_engine_types::executed_fields::note_applied_head(tip);
                                     if let Err(error) = follower.on_canonical(tip) {
                                         // A notification the log cannot follow leaves it unable to
                                         // track the chain: stop rather than run on a log that a

@@ -458,6 +458,30 @@ fn the_responder_falls_back_and_records_only_what_it_sent() {
     assert_eq!(ViewReport::decode(&body).expect("decode").v_m, 6, "QC(5): the unsent QC(8) was not recorded");
 }
 
+/// The journalled certificate enters S but cannot be sent, and the next best
+/// enters below S: no reply, rather than a report below a signed view. The
+/// next entry by a certificate that can be sent ends it.
+#[test]
+fn a_fallback_certificate_below_the_signed_view_is_not_sent() {
+    let (mut es, sks, vs, _rxs) = engines();
+    let qc = prepare_qc(&es[2], &sks, &vs, 5, B256::repeat_byte(0x55));
+    es[2].verify_qc_any_domain_or_known(&qc).expect("verifies");
+    let high = no_domain_qc(&es[2], &sks, &vs, 6, B256::repeat_byte(0x56));
+    let unsendable = tc(&es[2], &sks, 8, high);
+    es[2].advance_to_view_by(9, EntryCertificate::Tc(unsendable)).expect("entered 9");
+    assert!(es[2].adopt_verified_qc(&qc), "below the view: in place (AM48 1.2)");
+    let nonce = B256::repeat_byte(0x64);
+    es[2].round_state.record_vote(6);
+    let body = es[2].view_report(nonce).expect("QC(5) enters 6, the highest signed view");
+    assert_eq!(kind_and_v_m(&body), (CERT_KIND_VOTE_QC, 6));
+    es[2].round_state.record_vote(9);
+    assert!(!es[2].view_report_silenced(), "the journal enters 9");
+    assert!(es[2].view_report(nonce).is_none(), "QC(5) enters 6 < 9");
+    let tc9 = tc(&es[2], &sks, 9, QuorumCertificate::genesis());
+    es[2].advance_to_view_by(10, EntryCertificate::Tc(tc9)).expect("entered 10");
+    assert_eq!(kind_and_v_m(&es[2].view_report(nonce).expect("answers")), (CERT_KIND_TC, 10));
+}
+
 // ---------------------------------------------------------------------------
 // A QC adopted by catch-up enters the view after it, journalled first
 // ---------------------------------------------------------------------------

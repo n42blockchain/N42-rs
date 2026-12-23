@@ -236,9 +236,10 @@ impl ConsensusEngine {
     /// The V14-1 responder's report: the maximal-`enter()` certificate this
     /// node holds (journalled, formed, verified or reported before) that can
     /// be reported, and `v_m = min(current view, enter(cert))`. `None` under
-    /// the E < S silence. A certificate that cannot be reported (a QC, or a
+    /// the silence of [`Self::view_report_silenced`]. A certificate that cannot be reported (a QC, or a
     /// TC's HighQC, verifying in no domain) is passed over for the next
-    /// best; the genesis QC always can. Choosing records nothing: only a
+    /// best, and `None` again when that one enters below S
+    /// ([`Self::view_report_signed`]). Choosing records nothing: only a
     /// reply actually built is noted (`note_view_reported`), and the
     /// reported certificate never goes down.
     pub fn view_report_certificate(&self) -> Option<(EntryCertificate, ViewNumber)> {
@@ -256,6 +257,15 @@ impl ConsensusEngine {
                 })?;
             let best = held.swap_remove(index);
             if self.report_wire_cert(&best).is_some() {
+                // The rule on what goes out: the certificate that brings the
+                // journal to S may be one that cannot be sent. The rest enter
+                // lower still.
+                let (enter, signed) = (best.enter(self.vat()), self.view_report_signed());
+                if enter < signed {
+                    tracing::warn!(target: "n42::cl::view_report", enter, signed, kind = best.kind_name(), view = best.view(),
+                        "no certificate that can be sent enters the highest signed view; no view report");
+                    return None;
+                }
                 let v_m = self.current_view().min(best.enter(self.vat()));
                 return Some((best, v_m));
             }

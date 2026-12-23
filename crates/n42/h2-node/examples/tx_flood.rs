@@ -171,6 +171,9 @@ struct Args {
     /// `--replay <dir>`: send a pre-generated set's frames instead of
     /// signing (see [`replay_over_ingest`]).
     replay: Option<std::path::PathBuf>,
+    /// `--corpus <dir>`: send the common corpus of the three clients instead
+    /// of signing (see [`flood_corpus`]).
+    corpus: Option<std::path::PathBuf>,
     /// `--gateway-key` / `--gateway-key-file`: the Ed25519 key this flood
     /// attests its ingest frames with, as the gateway of design step 2
     /// (`docs/BREAKTHROUGH_DESIGN.md`). It signed every transaction itself,
@@ -226,6 +229,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build()?,
     );
 
+    if let Some(dir) = &args.corpus {
+        return flood_corpus(&client, &args, dir);
+    }
+
     let ed25519 = match args.alg.as_str() {
         "secp256k1" => false,
         "ed25519" => true,
@@ -279,46 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The three clocks say where a worker's time went: signing (CPU, this
     // process), sending (socket writes), waiting (the node's answer).
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let (sent, rejected, stop) = (Arc::clone(&sent), Arc::clone(&rejected), Arc::clone(&stop));
-        std::thread::spawn(move || {
-            let mut last = (Instant::now(), 0u64);
-            let mut last_reply = ([0u64; 8], [0u64; 8]);
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(5));
-                let now = Instant::now();
-                let total = sent.load(Ordering::Relaxed);
-                let rate = (total - last.1) as f64 / now.duration_since(last.0).as_secs_f64();
-                // Each node's answer latency (send to answer read) over the
-                // interval, in ms: the number that says which node the
-                // generator is waiting on, and whether the wait is the wire
-                // or the node.
-                let mut per_node = String::new();
-                for node in 0..REPLY_NS.len() {
-                    let (ns, n) = (REPLY_NS[node].load(Ordering::Relaxed), REPLY_N[node].load(Ordering::Relaxed));
-                    let (dns, dn) = (ns - last_reply.0[node], n - last_reply.1[node]);
-                    last_reply.0[node] = ns;
-                    last_reply.1[node] = n;
-                    if dn > 0 {
-                        per_node.push_str(&format!("{:.1} ", dns as f64 / dn as f64 / 1e6));
-                    }
-                }
-                eprintln!(
-                    "flood +{:>4}s: sent {} ({:.0}/s), rejected {}, sign {}s, send {}s, wait {}s, deepest pool {}, reply ms/node [{}]",
-                    started.elapsed().as_secs(),
-                    total,
-                    rate,
-                    rejected.load(Ordering::Relaxed),
-                    SIGN_NS.load(Ordering::Relaxed) / 1_000_000_000,
-                    SEND_NS.load(Ordering::Relaxed) / 1_000_000_000,
-                    WAIT_NS.load(Ordering::Relaxed) / 1_000_000_000,
-                    DEEPEST.load(Ordering::Relaxed),
-                    per_node.trim_end(),
-                );
-                last = (now, total);
-            }
-        });
-    }
+    spawn_status_line(started, &sent, &rejected, &stop);
     // One thread owns a disjoint set of senders, so a sender's nonces are
     // produced in order by one place. Sharing a sender across threads is how a
     // flood generates its own nonce holes.
@@ -469,6 +437,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+/// The flood's line every five seconds: what was sent and refused, and where
+/// the workers' time went.
+fn spawn_status_line(
+    started: Instant,
+    sent: &Arc<AtomicU64>,
+    rejected: &Arc<AtomicU64>,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (sent, rejected, stop) = (Arc::clone(sent), Arc::clone(rejected), Arc::clone(stop));
+    std::thread::spawn(move || {
+        let mut last = (Instant::now(), 0u64);
+        let mut last_reply = ([0u64; 8], [0u64; 8]);
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(5));
+            let now = Instant::now();
+            let total = sent.load(Ordering::Relaxed);
+            let rate = (total - last.1) as f64 / now.duration_since(last.0).as_secs_f64();
+            // Each node's answer latency (send to answer read) over the
+            // interval, in ms: the number that says which node the
+            // generator is waiting on, and whether the wait is the wire
+            // or the node.
+            let mut per_node = String::new();
+            for node in 0..REPLY_NS.len() {
+                let (ns, n) = (REPLY_NS[node].load(Ordering::Relaxed), REPLY_N[node].load(Ordering::Relaxed));
+                let (dns, dn) = (ns - last_reply.0[node], n - last_reply.1[node]);
+                last_reply.0[node] = ns;
+                last_reply.1[node] = n;
+                if dn > 0 {
+                    per_node.push_str(&format!("{:.1} ", dns as f64 / dn as f64 / 1e6));
+                }
+            }
+            eprintln!(
+                "flood +{:>4}s: sent {} ({:.0}/s), rejected {}, sign {}s, send {}s, wait {}s, deepest pool {}, reply ms/node [{}]",
+                started.elapsed().as_secs(),
+                total,
+                rate,
+                rejected.load(Ordering::Relaxed),
+                SIGN_NS.load(Ordering::Relaxed) / 1_000_000_000,
+                SEND_NS.load(Ordering::Relaxed) / 1_000_000_000,
+                WAIT_NS.load(Ordering::Relaxed) / 1_000_000_000,
+                DEEPEST.load(Ordering::Relaxed),
+                per_node.trim_end(),
+            );
+            last = (now, total);
+        }
+    });
 }
 
 /// A process-wide token bucket that caps how many transactions the whole
@@ -1269,6 +1285,7 @@ fn default_args() -> Args {
         pregen_out: None,
         pregen_txs: 0,
         replay: None,
+        corpus: None,
         gateway: None,
         print_gateway_pubkey: false,
     }
@@ -1304,6 +1321,7 @@ fn parse() -> Result<Args, Box<dyn std::error::Error>> {
             "--pregen-out" => args.pregen_out = Some(next()?.into()),
             "--pregen-txs" => args.pregen_txs = next()?.parse()?,
             "--replay" => args.replay = Some(next()?.into()),
+            "--corpus" => args.corpus = Some(next()?.into()),
             "--gateway-key" => args.gateway = Some(parse_gateway_key(&next()?)?),
             "--gateway-key-file" => {
                 let path = next()?;
@@ -1319,6 +1337,18 @@ fn parse() -> Result<Args, Box<dyn std::error::Error>> {
         }
     }
     if args.print_gateway_pubkey {
+        return Ok(args);
+    }
+    if args.corpus.is_some() {
+        if args.pregen_out.is_some() || args.replay.is_some() {
+            return Err("--corpus, --replay and --pregen-out are different runs".into());
+        }
+        if args.gateway.is_some() || args.claim_sender {
+            return Err("--corpus sends the transactions alone: no --gateway-key, no --claim-sender".into());
+        }
+        if args.ingest.is_empty() || args.rpcs.is_empty() {
+            return Err("--corpus sends ingest frames; it needs --ingest, and --rpc for its check".into());
+        }
         return Ok(args);
     }
     if args.senders == 0 {
@@ -1372,6 +1402,10 @@ tx_flood — fund a derived sender set and flood the fleet with transfers
                       and is valid only on a chain where those senders start at nonce 0
   --replay <dir>      send a pre-generated set (same arguments, --ingest required) instead of
                       signing; funding works as without it
+  --corpus <dir>      send the clients' common corpus (corpus-<i>.bin, TXFC0002; one connection a
+                      file, each file's order kept) instead of signing. The genesis funds its
+                      senders. Needs --ingest and --chain-id; --senders, --pertx, --offset,
+                      --gas, --gasprice, --recipients, --rpcbatch and --conc are ignored
   --gateway-key <k>   attest every ingest frame as a gateway (design step 2): k is a 32-byte
                       Ed25519 secret in hex, or seed:<text> for keccak256(<text>) (the bench:
                       seed:n42-bench-gateway, public, bench only). Nodes admit the frames
@@ -2189,6 +2223,303 @@ fn replay_over_ingest<S: FrameSink, R: std::io::Read>(
     }
 }
 
+// ---------------------------------------------------------------------------
+// The clients' common corpus (`--corpus`).
+//
+// One set of signed transactions for gov5, n42-26 and this client, written by
+// gov5's generator: files `corpus-<i>.bin`, integers little endian.
+//
+//   file    := "TXFC0002" | peers u32 | broadcast u8 | transactions u64 | frames u64
+//              | fingerprint [32] | record*
+//   record  := length u32 | transaction count u32 | frame
+//   frame   := head [36] | payload | gateway signature [65]
+//   head    := version u8 (1) | type u8 | gateway address [20] | sequence u64
+//              | count u16 | payload length u32
+//   payload := (length u16 | transaction)*
+//
+// Only the transactions are used. The senders of a file take turns, so its
+// order is every sender's nonce order: one connection a file, frames written
+// in the file's order. The node admits a connection's frames in the order
+// they arrive, so many may be unanswered at once.
+
+const CORPUS_MAGIC: [u8; 8] = *b"TXFC0002";
+const CORPUS_HEADER_LEN: usize = 8 + 4 + 1 + 8 + 8 + 32;
+const CORPUS_HEAD_LEN: usize = 36;
+const CORPUS_SIGNATURE_LEN: usize = 65;
+/// No frame of the format is near this; a longer one is a damaged length.
+const CORPUS_FRAME_MAX: usize = 16 << 20;
+
+fn corrupt(what: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("corpus: {what}"))
+}
+
+/// Reads a corpus file as ingest frames.
+struct CorpusReader<R> {
+    inner: R,
+    txs: u64,
+    frames: u64,
+    frames_left: u64,
+    txs_left: u64,
+}
+
+impl<R: std::io::Read> CorpusReader<R> {
+    fn open(mut inner: R) -> std::io::Result<Self> {
+        let mut raw = [0u8; CORPUS_HEADER_LEN];
+        inner.read_exact(&mut raw)?;
+        if raw[..8] != CORPUS_MAGIC {
+            return Err(corrupt("not a TXFC0002 file"));
+        }
+        let word = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
+        let (txs, frames) = (word(13), word(21));
+        Ok(Self { inner, txs, frames, frames_left: frames, txs_left: txs })
+    }
+
+    /// The next frame, re-encoded as [`frame_bytes`] writes it, and how many
+    /// transactions it carries. `None` at the end, which has to be the end
+    /// the header promised.
+    fn next(&mut self) -> std::io::Result<Option<(Vec<u8>, usize)>> {
+        if self.frames_left == 0 {
+            if self.txs_left != 0 {
+                return Err(corrupt(format!("{} transactions fewer than the header says", self.txs_left)));
+            }
+            return Ok(None);
+        }
+        let mut record = [0u8; 8];
+        self.inner.read_exact(&mut record)?;
+        let len = u32::from_le_bytes([record[0], record[1], record[2], record[3]]) as usize;
+        let count = u32::from_le_bytes([record[4], record[5], record[6], record[7]]) as usize;
+        if !(CORPUS_HEAD_LEN + CORPUS_SIGNATURE_LEN..=CORPUS_FRAME_MAX).contains(&len) || count == 0 {
+            return Err(corrupt(format!("a record of {len} bytes and {count} transactions")));
+        }
+        let mut raw = vec![0u8; len];
+        self.inner.read_exact(&mut raw)?;
+        let head_count = u16::from_le_bytes([raw[30], raw[31]]) as usize;
+        let payload_len = u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]) as usize;
+        if raw[0] != 1 || head_count != count || CORPUS_HEAD_LEN + payload_len + CORPUS_SIGNATURE_LEN != len {
+            return Err(corrupt("a frame's head disagrees with its record"));
+        }
+        let mut payload = &raw[CORPUS_HEAD_LEN..CORPUS_HEAD_LEN + payload_len];
+        let mut frame = Vec::with_capacity(4 + payload_len + 2 * count);
+        frame.extend_from_slice(&(count as u32).to_le_bytes());
+        for _ in 0..count {
+            let (size, rest) = payload.split_first_chunk::<2>().ok_or_else(|| corrupt("a payload cut short"))?;
+            let size = u16::from_le_bytes(*size) as usize;
+            if size == 0 || rest.len() < size {
+                return Err(corrupt("a transaction cut short"));
+            }
+            let (tx, rest) = rest.split_at(size);
+            frame.extend_from_slice(&(size as u32).to_le_bytes());
+            frame.extend_from_slice(tx);
+            payload = rest;
+        }
+        if !payload.is_empty() {
+            return Err(corrupt("bytes behind a frame's last transaction"));
+        }
+        self.frames_left -= 1;
+        self.txs_left =
+            self.txs_left.checked_sub(count as u64).ok_or_else(|| corrupt("more transactions than the header says"))?;
+        Ok(Some((frame, count)))
+    }
+}
+
+/// The corpus files of `dir`: `corpus-0.bin` on, without a gap.
+fn corpus_files(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let named = std::fs::read_dir(dir)
+        .map_err(|err| format!("REFUSING --corpus: {}: {err}", dir.display()))?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_str().is_some_and(|n| n.starts_with("corpus-") && n.ends_with(".bin")))
+        .count();
+    let files: Vec<_> =
+        (0..named).map(|i| dir.join(format!("corpus-{i}.bin"))).take_while(|path| path.is_file()).collect();
+    if files.is_empty() || files.len() != named {
+        return Err(format!(
+            "REFUSING --corpus: {} holds {named} corpus files, {} of them numbered from 0 without a gap",
+            dir.display(),
+            files.len()
+        ));
+    }
+    Ok(files)
+}
+
+/// The first transaction of a corpus file has to be for this chain, and its
+/// sender funded and fresh here: a wrong genesis or a used data directory
+/// would otherwise read as a slow leg.
+fn check_corpus_file(
+    client: &reqwest::blocking::Client,
+    args: &Args,
+    path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use alloy_consensus::{transaction::SignerRecoverable, Transaction};
+    use alloy_eips::eip2718::Decodable2718;
+    let refuse = |what: String| format!("REFUSING --corpus: {}: {what}", path.display());
+    let mut reader = CorpusReader::open(std::io::BufReader::new(std::fs::File::open(path)?))
+        .map_err(|err| refuse(err.to_string()))?;
+    let (frame, _) = reader.next().map_err(|err| refuse(err.to_string()))?.ok_or_else(|| refuse("empty".into()))?;
+    let len = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
+    let tx = TxEnvelope::decode_2718(&mut &frame[8..8 + len]).map_err(|err| refuse(err.to_string()))?;
+    if tx.chain_id() != Some(args.chain_id) || tx.nonce() != 0 {
+        return Err(refuse(format!(
+            "its first transaction has chain id {:?} and nonce {}, wanted {} and 0",
+            tx.chain_id(),
+            tx.nonce(),
+            args.chain_id
+        ))
+        .into());
+    }
+    let sender = tx.recover_signer().map_err(|err| refuse(err.to_string()))?;
+    let read = |method: &str| -> Result<alloy_primitives::U256, Box<dyn std::error::Error>> {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": [sender, "latest"]});
+        let answer: Value = client.post(&args.rpcs[0]).json(&body).send()?.json()?;
+        let hex = answer.get("result").and_then(Value::as_str).ok_or_else(|| format!("{method}: {answer}"))?;
+        Ok(hex.parse()?)
+    };
+    let (balance, nonce) = (read("eth_getBalance")?, read("eth_getTransactionCount")?);
+    if balance.is_zero() || !nonce.is_zero() {
+        return Err(refuse(format!("its first sender {sender} has balance {balance} and nonce {nonce} here")).into());
+    }
+    Ok(())
+}
+
+/// Sends the common corpus: one connection a file, `--window` frames
+/// unanswered on each.
+fn flood_corpus(
+    client: &reqwest::blocking::Client,
+    args: &Args,
+    dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let files = corpus_files(dir)?;
+    let dontneed = n42_env::flag("F7_FLOOD_REPLAY_DONTNEED", true);
+    let mut readers = Vec::with_capacity(files.len());
+    for path in &files {
+        check_corpus_file(client, args, path)?;
+        let file = AdviseFile::new(std::fs::File::open(path)?, path.clone(), dontneed);
+        readers.push(CorpusReader::open(std::io::BufReader::with_capacity(8 << 20, file))?);
+    }
+    let (txs, frames) = readers.iter().fold((0, 0), |(t, f), r| (t + r.txs, f + r.frames));
+    println!("corpus       : {} files from {}, {txs} transactions in {frames} frames", files.len(), dir.display());
+    println!("corpus       : chain id, balance and nonce of every file's first sender hold");
+    // The bench waits for this phrase before it starts its windows.
+    println!("funding      : by the genesis; mined through nonce 0");
+
+    let limiter = RateLimiter::new(args.rate);
+    let started = Instant::now();
+    let (sent, rejected) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_status_line(started, &sent, &rejected, &stop);
+    let read_timeout = match args.ingest_timeout {
+        0 => Duration::from_secs(u64::from(u32::MAX)),
+        secs => Duration::from_secs(secs),
+    };
+    let failed = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for (worker, mut reader) in readers.into_iter().enumerate() {
+            let (sent, rejected, limiter, failed) = (&sent, &rejected, &limiter, &failed);
+            let addrs: Vec<&str> = if args.ingest_all {
+                args.ingest.iter().map(String::as_str).collect()
+            } else {
+                vec![args.ingest[worker % args.ingest.len()].as_str()]
+            };
+            scope.spawn(move || {
+                let end = Ingest::connect(&addrs, read_timeout)
+                    .map_err(|err| format!("ingest {}: {err}", addrs.join(",")))
+                    .and_then(|mut conn| corpus_over_ingest(&mut conn, &mut reader, args.window, sent, rejected, limiter));
+                match end {
+                    Ok(frames) => eprintln!("corpus       : worker {worker} sent all {frames} frames; the file ran out"),
+                    Err(err) => {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("corpus       : worker {worker} STOPPED: {err}");
+                    }
+                }
+            });
+        }
+    });
+    stop.store(true, Ordering::Relaxed);
+    let elapsed = started.elapsed().as_secs_f64();
+    let (sent, failed) = (sent.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
+    println!("flood        : {sent} of {txs} accepted, {elapsed:.1}s, {:.0}/s submitted", sent as f64 / elapsed);
+    if failed > 0 {
+        return Err(format!("{failed} of {} corpus workers stopped before the end of their file", files.len()).into());
+    }
+    Ok(())
+}
+
+/// Sends one corpus file in its order and returns the frames sent.
+///
+/// Every sender of the file has transactions in nearly every frame, so a
+/// frame the node took only part of leaves holes in the lanes behind it that
+/// nothing later in the file can fill: that ends the worker with an error
+/// instead of a leg that quietly runs dry. A node that does not answer in
+/// time gets every unanswered frame again, in order, on a new connection; it
+/// drops by (sender, nonce) what it had admitted.
+fn corpus_over_ingest<S: FrameSink, R: std::io::Read>(
+    conn: &mut S,
+    reader: &mut CorpusReader<R>,
+    window: usize,
+    sent: &AtomicU64,
+    rejected: &AtomicU64,
+    limiter: &RateLimiter,
+) -> Result<u64, String> {
+    let window = window.max(1);
+    let mut unanswered: std::collections::VecDeque<(Vec<u8>, usize)> = std::collections::VecDeque::new();
+    let mut resend = 0usize;
+    let mut resent_left = 0usize;
+    let mut frames = 0u64;
+    let mut exhausted = false;
+    let mut timeouts = 0u32;
+    loop {
+        // After a reconnect the old frames go first, oldest first.
+        while resend < unanswered.len() {
+            let (frame, count) = &unanswered[resend];
+            conn.send_frame(0, frame, *count).map_err(|err| err.to_string())?;
+            resend += 1;
+        }
+        while !exhausted && unanswered.len() < window {
+            let Some((frame, count)) = reader.next().map_err(|err| err.to_string())? else {
+                exhausted = true;
+                break;
+            };
+            limiter.take(count);
+            let at = Instant::now();
+            conn.send_frame(0, &frame, count).map_err(|err| err.to_string())?;
+            SEND_NS.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            unanswered.push_back((frame, count));
+            resend = unanswered.len();
+            frames += 1;
+        }
+        if unanswered.is_empty() {
+            return Ok(frames);
+        }
+        let at = Instant::now();
+        let answer = conn.recv();
+        WAIT_NS.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        match answer {
+            Ok(Some((_, offered, accepted, pending))) => {
+                DEEPEST.fetch_max(pending as u64, Ordering::Relaxed);
+                unanswered.pop_front();
+                resend = resend.saturating_sub(1);
+                // A frame sent again may be in the queue already, and the
+                // node then takes fewer of it than it carries.
+                let again = resent_left > 0;
+                resent_left = resent_left.saturating_sub(1);
+                sent.fetch_add(if again { offered } else { accepted } as u64, Ordering::Relaxed);
+                if accepted < offered && !again {
+                    rejected.fetch_add((offered - accepted) as u64, Ordering::Relaxed);
+                    return Err(format!("the node took {accepted} of a frame's {offered}; its lanes have holes now"));
+                }
+            }
+            Ok(None) => return Err("no answer is due, but frames are unanswered".into()),
+            Err(err) if is_read_timeout(&err) => {
+                timeouts += 1;
+                eprintln!("ingest       : no answer from {err}; reconnecting (timeout {timeouts})");
+                conn.reconnect().map_err(|err| err.to_string())?;
+                resend = 0;
+                resent_left = unanswered.len();
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2568,5 +2899,85 @@ mod tests {
         let hex = json!({"code": -32602, "data": "invalid value: string \"0x02\", expected a valid hex string", "message": "Invalid params"});
         assert_eq!(funding_refusal(&hex), FundingRefusal::Retry);
         assert_eq!(funding_refusal(&json!({})), FundingRefusal::Retry);
+    }
+
+    /// A corpus file of `frames` frames, as `perf/line-g/FORM.md` lays it out.
+    fn corpus_bytes(frames: &[Vec<Vec<u8>>], txs: u64) -> Vec<u8> {
+        let mut out = CORPUS_MAGIC.to_vec();
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.push(0);
+        out.extend_from_slice(&txs.to_le_bytes());
+        out.extend_from_slice(&(frames.len() as u64).to_le_bytes());
+        out.extend_from_slice(&[0u8; 32]);
+        for (sequence, batch) in frames.iter().enumerate() {
+            let payload: Vec<u8> =
+                batch.iter().flat_map(|tx| [&(tx.len() as u16).to_le_bytes()[..], tx].concat()).collect();
+            let len = CORPUS_HEAD_LEN + payload.len() + CORPUS_SIGNATURE_LEN;
+            out.extend_from_slice(&(len as u32).to_le_bytes());
+            out.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+            out.extend_from_slice(&[1, 0]);
+            out.extend_from_slice(&[0u8; 20]);
+            out.extend_from_slice(&(sequence as u64).to_le_bytes());
+            out.extend_from_slice(&(batch.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(&[0u8; CORPUS_SIGNATURE_LEN]);
+        }
+        out
+    }
+
+    fn corpus_batches() -> Vec<Vec<Vec<u8>>> {
+        (0..5u8).map(|f| (0..3u8).map(|t| vec![f, t, 9][..=(t as usize % 3)].to_vec()).collect()).collect()
+    }
+
+    fn send_corpus(bytes: &[u8], sink: &mut MemorySink) -> (Result<u64, String>, u64) {
+        let (sent, rejected) = (AtomicU64::new(0), AtomicU64::new(0));
+        let mut reader = CorpusReader::open(bytes).expect("the header");
+        let end = corpus_over_ingest(sink, &mut reader, 2, &sent, &rejected, &RateLimiter::new(0.0));
+        (end, sent.load(Ordering::Relaxed))
+    }
+
+    /// A corpus file goes out in its own order, each frame as the ingest
+    /// reads a frame.
+    #[test]
+    fn a_corpus_file_is_sent_in_its_order() {
+        let batches = corpus_batches();
+        let mut sink = MemorySink { sent: Vec::new(), queue: Default::default(), short: None };
+        let (end, sent) = send_corpus(&corpus_bytes(&batches, 15), &mut sink);
+        assert_eq!((end, sent), (Ok(5), 15));
+        let frames: Vec<Vec<u8>> = sink.sent.into_iter().map(|(_, frame)| frame).collect();
+        assert_eq!(frames, batches.iter().map(|b| frame_bytes(b, None, None)).collect::<Vec<_>>());
+    }
+
+    /// A frame taken only in part leaves holes in the lanes: the worker stops
+    /// and says so.
+    #[test]
+    fn a_corpus_frame_taken_in_part_stops_the_worker() {
+        let mut sink = MemorySink { sent: Vec::new(), queue: Default::default(), short: Some((1, 2)) };
+        let (end, sent) = send_corpus(&corpus_bytes(&corpus_batches(), 15), &mut sink);
+        assert!(end.expect_err("a hole").contains("took 2 of a frame's 3"));
+        assert_eq!(sent, 5);
+    }
+
+    /// Damage anywhere in a corpus file is an error, never a short run.
+    #[test]
+    fn a_damaged_corpus_is_refused() {
+        let good = corpus_bytes(&corpus_batches(), 15);
+        assert!(CorpusReader::open(&b"TXFC0001"[..]).is_err());
+        let read = |bytes: &[u8]| -> std::io::Result<usize> {
+            let mut reader = CorpusReader::open(bytes)?;
+            let mut n = 0;
+            while let Some((_, count)) = reader.next()? {
+                n += count;
+            }
+            Ok(n)
+        };
+        assert_eq!(read(&good).expect("whole"), 15);
+        assert!(read(&good[..good.len() - 1]).is_err(), "cut short");
+        assert!(read(&corpus_bytes(&corpus_batches(), 16)).is_err(), "fewer than promised");
+        assert!(read(&corpus_bytes(&corpus_batches(), 14)).is_err(), "more than promised");
+        let mut head = good;
+        head[CORPUS_HEADER_LEN + 8 + 30] ^= 1;
+        assert!(read(&head).is_err(), "the head's count");
     }
 }

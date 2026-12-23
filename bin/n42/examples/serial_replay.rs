@@ -49,9 +49,14 @@
 //!   commitment, or off profile 1 also the withdrawals trie root), and off
 //!   profile 1 the block's own requests hash (Prague on).
 //!
-//! A frame layout is not stored in the block or the datadir; a frame-tree
-//! root that no uniform layout reproduces counts as a transactions-root
-//! mismatch (`tx_unresolved`), so the body is never executed unbound.
+//! A frame layout is not stored in the block or the datadir. When no uniform
+//! layout reproduces the root, a layout of full frames with one short frame
+//! at any place is tried (the last frame of a transaction source that ran
+//! dry, followed by full frames of other sources). It is found by the root
+//! itself, so a match binds the body as a uniform one does. A root neither
+//! reproduces counts as a transactions-root mismatch (`tx_unresolved`), so
+//! the body is never taken as bound. `--tx-root-only <block,…>` checks the
+//! transactions roots of the named blocks alone and executes nothing.
 //!
 //! A block counts as matched when every field agrees. The run fails with
 //! exit 1 on the first execution error, on any mismatch, when fewer blocks than
@@ -86,7 +91,8 @@
 
 use std::{collections::BTreeMap, io::Write as _, path::PathBuf, sync::Arc, time::Instant};
 
-use alloy_consensus::{transaction::TxHashRef as _, BlockHeader as _};
+use alloy_consensus::{transaction::TxHashRef as _, BlockHeader as _, Transaction as _};
+use alloy_eips::eip2718::{Decodable2718 as _, Encodable2718 as _};
 use alloy_genesis::Genesis;
 use alloy_primitives::{Bloom, B256};
 use eyre::{ensure, eyre, Result};
@@ -136,6 +142,9 @@ enum TxRoot {
     Mpt,
     /// The frame tree over the body, uniform frames of this many transactions.
     Frame(usize),
+    /// The frame tree over the body: frames of `size`, but the frame at
+    /// index `at` holds `short` transactions.
+    ShortFrame { size: usize, short: usize, at: usize },
     /// Neither: a mismatch.
     Unresolved,
 }
@@ -145,6 +154,7 @@ impl std::fmt::Display for TxRoot {
         match self {
             Self::Mpt => write!(f, "mpt"),
             Self::Frame(size) => write!(f, "frame{size}"),
+            Self::ShortFrame { size, short, at } => write!(f, "frame{size}-short{short}@{at}"),
             Self::Unresolved => write!(f, "MISMATCH"),
         }
     }
@@ -186,6 +196,7 @@ struct Args {
     tsv: Option<PathBuf>,
     max_mismatches: u64,
     frame_sizes: Vec<usize>,
+    tx_root_only: Vec<u64>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -202,6 +213,7 @@ fn parse_args() -> Result<Args> {
         tsv: None,
         max_mismatches: 16,
         frame_sizes: vec![500],
+        tx_root_only: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -221,6 +233,9 @@ fn parse_args() -> Result<Args> {
                 args.frame_sizes = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?;
                 ensure!(!args.frame_sizes.contains(&0), "--frame-sizes: a frame holds at least one transaction");
             }
+            "--tx-root-only" => {
+                args.tx_root_only = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?;
+            }
             "--root-path" => {
                 args.pooled_root = match value()?.as_str() {
                     "small" => false,
@@ -235,6 +250,81 @@ fn parse_args() -> Result<Args> {
     ensure!(!args.genesis.as_os_str().is_empty(), "--genesis is required");
     ensure!(!args.genesis_datadir.as_os_str().is_empty(), "--genesis-datadir is required");
     Ok(args)
+}
+
+/// `--tx-root-only`: the transactions roots of the named blocks and, as
+/// controls, that none is found once one byte of one transaction is changed,
+/// two transactions are exchanged, or one frame boundary is moved by one.
+/// A short frame's transactions go to `short-frame-<block>.bin` as raw bytes,
+/// so that they can be found in their source.
+fn check_tx_roots(
+    args: &Args,
+    block: impl Fn(u64) -> Result<Option<n42_tx_types::Block>>,
+    frames: bool,
+) -> Result<()> {
+    let mut bad = 0u64;
+    for &number in &args.tx_root_only {
+        let block = block(number)?.ok_or_else(|| eyre!("kept datadir lacks block {number}"))?;
+        let root = block.header.transactions_root();
+        let total = block.body.transactions.len();
+        ensure!(total >= 2, "block {number}: the controls need two transactions");
+        let own = transactions_root(root, &block.body, frames, &args.frame_sizes);
+        let refused = |body: &n42_tx_types::BlockBody| {
+            transactions_root(root, body, frames, &args.frame_sizes) == TxRoot::Unresolved
+        };
+        // One bit of the recipient of the middle transaction, in its bytes.
+        let mut changed = block.body.clone();
+        let mut raw = changed.transactions[total / 2].encoded_2718();
+        let to = changed.transactions[total / 2].to().ok_or_else(|| eyre!("the changed transaction has no recipient"))?;
+        let at = raw.windows(20).position(|w| w == to.as_slice()).ok_or_else(|| eyre!("recipient not in the bytes"))?;
+        raw[at + 19] ^= 1;
+        changed.transactions[total / 2] = n42_tx_types::N42TxEnvelope::decode_2718_exact(&raw)?;
+        let byte = refused(&changed);
+        let mut swapped = block.body.clone();
+        swapped.transactions.swap(0, 1);
+        let swap = refused(&swapped);
+        let hashes: Vec<B256> = block.body.transactions.iter().map(|tx| *tx.tx_hash()).collect();
+        let (layout, boundary) = match own {
+            TxRoot::Frame(size) => (uniform_layout(total, size), true),
+            TxRoot::ShortFrame { size, short, at } => {
+                let mut layout = vec![size; total / size];
+                layout.insert(at, short);
+                (layout, true)
+            }
+            _ => (Vec::new(), false),
+        };
+        // The same function must give the root for the layout found, and must
+        // not for a boundary moved by one either way (at the short frame, or
+        // the first one).
+        let moved = boundary && {
+            let at = match own {
+                TxRoot::ShortFrame { at, .. } => at.min(layout.len() - 2),
+                _ => 0,
+            };
+            let mut up = layout.clone();
+            up[at] += 1;
+            up[at + 1] -= 1;
+            let mut down = layout.clone();
+            down[at] -= 1;
+            down[at + 1] += 1;
+            n42_tx_types::frame_tree_root_of(&hashes, &layout) == Some(root)
+                && n42_tx_types::frame_tree_root_of(&hashes, &up) != Some(root)
+                && n42_tx_types::frame_tree_root_of(&hashes, &down) != Some(root)
+        };
+        bad += u64::from(own == TxRoot::Unresolved || !byte || !swap || !moved);
+        println!("block {number} txs {total} header_root {root} tx_root {own} refused: changed_byte {byte} swapped {swap} moved_boundary {moved}");
+        if let TxRoot::ShortFrame { size, short, at } = own {
+            let raws: Vec<Vec<u8>> =
+                block.body.transactions[at * size..at * size + short].iter().map(|tx| tx.encoded_2718()).collect();
+            let file = format!("short-frame-{number}.bin");
+            std::fs::write(&file, raws.concat())?;
+            println!("block {number} short_frame from {} txs {short} raw bytes in {file}", at * size);
+        }
+    }
+    if bad > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// The refused variables set in this process's environment, sorted.
@@ -278,6 +368,25 @@ fn uniform_layout(total: usize, size: usize) -> Vec<usize> {
     layout
 }
 
+/// The index at which one short frame of `hashes.len() % size` transactions
+/// among full frames of `size` gives `root`, if any. The frames before the
+/// place are cut from the front and those after it from the back, so both
+/// sets of frame roots are computed once.
+fn short_frame_place(root: B256, hashes: &[B256], size: usize) -> Option<usize> {
+    let (full, short) = (hashes.len() / size, hashes.len() % size);
+    if short == 0 {
+        return None;
+    }
+    let before: Vec<B256> = hashes.chunks_exact(size).map(n42_tx_types::frame_root).collect();
+    let after: Vec<B256> = hashes[short..].chunks_exact(size).map(n42_tx_types::frame_root).collect();
+    (0..=full).find(|&at| {
+        let mut roots = before[..at].to_vec();
+        roots.push(n42_tx_types::frame_root(&hashes[at * size..at * size + short]));
+        roots.extend_from_slice(&after[at..]);
+        n42_tx_types::frame_tree_root(&roots) == root
+    })
+}
+
 /// The block's own transactions root, reproduced from its body: on a
 /// `frameBlocks` chain first the frame tree under each uniform layout (a
 /// body with a duplicate hash never matches one, as in
@@ -289,6 +398,11 @@ fn transactions_root(header_root: B256, body: &n42_tx_types::BlockBody, frames: 
             for &size in sizes {
                 if n42_tx_types::frame_tree_root_of(&hashes, &uniform_layout(hashes.len(), size)) == Some(header_root) {
                     return TxRoot::Frame(size);
+                }
+            }
+            for &size in sizes {
+                if let Some(at) = short_frame_place(header_root, &hashes, size) {
+                    return TxRoot::ShortFrame { size, short: hashes.len() % size, at };
                 }
             }
         }
@@ -392,6 +506,10 @@ fn main() -> Result<()> {
         header0.header.state_root()
     );
 
+    if !args.tx_root_only.is_empty() {
+        return check_tx_roots(&args, |number| Ok(kept.database_provider_ro()?.block_by_number(number)?), frames);
+    }
+
     // The execution state: the genesis state of a separate, freshly
     // initialised datadir, then the replay's own post-states in one cache.
     let fresh = N42Node::provider_factory_builder().open_read_only(
@@ -433,7 +551,7 @@ fn main() -> Result<()> {
     let mut parent_hash = header0.header.hash_slow();
     let (mut executed, mut compared, mut matched, mut full_compared, mut genesis_checks) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut mismatches, mut state_mismatches) = (0u64, 0u64);
-    let (mut tx_mpt, mut tx_frame, mut tx_unresolved) = (0u64, 0u64, 0u64);
+    let (mut tx_mpt, mut tx_frame, mut tx_short_frame, mut tx_unresolved) = (0u64, 0u64, 0u64, 0u64);
     let (mut withdrawals_mismatches, mut requests_mismatches, mut upper_full_mismatches) = (0u64, 0u64, 0u64);
     let mut first_mismatch: Option<u64> = None;
     let started = Instant::now();
@@ -510,6 +628,10 @@ fn main() -> Result<()> {
             match own.tx_root {
                 TxRoot::Mpt => tx_mpt += 1,
                 TxRoot::Frame(_) => tx_frame += 1,
+                TxRoot::ShortFrame { .. } => {
+                    tx_frame += 1;
+                    tx_short_frame += 1;
+                }
                 TxRoot::Unresolved => tx_unresolved += 1,
             }
             if let Some(out) = tsv.as_mut() {
@@ -647,7 +769,7 @@ fn main() -> Result<()> {
         failure = Some(format!("a shortcut path ran in the replay: {}", ran.join(" ")));
     }
     println!(
-        "serial-replay executed={executed} compared={compared} matched={matched} full_compared={full_compared} mismatches={mismatches} state_mismatches={state_mismatches} tx_mpt={tx_mpt} tx_frame={tx_frame} tx_unresolved={tx_unresolved} withdrawals_mismatches={withdrawals_mismatches} requests_mismatches={requests_mismatches} upper_full_mismatches={upper_full_mismatches} genesis_checks={genesis_checks} {} first_mismatch={} secs={:.0} -- {BOUNDARY}",
+        "serial-replay executed={executed} compared={compared} matched={matched} full_compared={full_compared} mismatches={mismatches} state_mismatches={state_mismatches} tx_mpt={tx_mpt} tx_frame={tx_frame} tx_short_frame={tx_short_frame} tx_unresolved={tx_unresolved} withdrawals_mismatches={withdrawals_mismatches} requests_mismatches={requests_mismatches} upper_full_mismatches={upper_full_mismatches} genesis_checks={genesis_checks} {} first_mismatch={} secs={:.0} -- {BOUNDARY}",
         counters.iter().map(|(name, count)| format!("{name}={count}")).collect::<Vec<_>>().join(" "),
         first_mismatch.map_or_else(|| "none".to_string(), |n| n.to_string()),
         started.elapsed().as_secs_f64()

@@ -455,6 +455,17 @@ pub fn decode_raw_block_body_ref_with(
     })
 }
 
+/// Whether `encoded` is the one body of the block its header names: it decodes
+/// ([`decode_raw_block_body_ref_with`], which checks the rewards) and its
+/// transactions hash to the header's root. The block hash covers the header
+/// alone and says nothing of the body. For the ordered trie root, the only one
+/// profile 1 has.
+pub fn body_fits_header(encoded: &[u8], profile: N42HeaderProfile, profile1: bool) -> bool {
+    decode_raw_block_body_ref_with(encoded, profile, profile1).is_ok_and(|body| {
+        alloy_consensus::proofs::ordered_trie_root_encoded(&body.transactions) == body.header.transactions_root
+    })
+}
+
 /// A slice of `whole` for `part`, which must lie inside it.
 pub fn shared_slice(whole: &Bytes, part: &[u8]) -> Bytes {
     let start = part.as_ptr() as usize - whole.as_ptr() as usize;
@@ -516,6 +527,36 @@ pub fn take_rlp_bytes<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (item, rest) = cursor.split_at(total);
     *cursor = rest;
     Some(&item[header_len..])
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn header_for(txs: &[Bytes]) -> Header {
+        alloy_consensus::Header {
+            gas_limit: 480_000_000,
+            transactions_root: alloy_consensus::proofs::ordered_trie_root_encoded(txs),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    #[test]
+    fn only_the_headers_own_transactions_fit() {
+        let txs: Vec<Bytes> = (0..300u32).map(|n| Bytes::from(vec![n as u8; 40 + n as usize])).collect();
+        let header = header_for(&txs);
+        let fits = |txs: &[Bytes]| {
+            let body = encode_block_rlp_raw(&header, txs, &[], None);
+            body_fits_header(&body, N42HeaderProfile::Ethereum, false)
+        };
+        assert!(fits(&txs));
+        assert!(!fits(&txs[..299]));
+        let mut swapped = txs.clone();
+        swapped.swap(3, 4);
+        assert!(!fits(&swapped));
+        assert!(!fits(&[]));
+    }
 }
 
 #[cfg(test)]

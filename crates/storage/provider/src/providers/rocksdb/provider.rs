@@ -68,7 +68,20 @@ fn rocksdb_direct_io() -> bool {
 }
 
 /// Pending `RocksDB` batches type alias.
-pub(crate) type PendingRocksDBBatches = Arc<Mutex<Vec<WriteBatchWithTransaction<true>>>>;
+pub(crate) type PendingRocksDBBatches = Arc<Mutex<Vec<PendingRocksDBBatch>>>;
+
+/// N42: a pending batch and what it writes, as a report on a long save names it.
+pub(crate) struct PendingRocksDBBatch {
+    step: &'static str,
+    batch: WriteBatchWithTransaction<true>,
+}
+
+impl PendingRocksDBBatch {
+    /// A batch whose table isn't known here.
+    pub(crate) const fn unnamed(batch: WriteBatchWithTransaction<true>) -> Self {
+        Self { step: "commit of a RocksDB batch", batch }
+    }
+}
 
 /// Raw key-value result from a `RocksDB` iterator.
 type RawKVResult = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
@@ -1622,8 +1635,21 @@ impl RocksDBProvider {
     /// each synced was one fsync per batch -- three per persisted batch of
     /// blocks. `N42_ROCKSDB_NOSYNC=1` syncs none.
     pub fn commit_batches(&self, batches: Vec<WriteBatchWithTransaction<true>>) -> ProviderResult<()> {
+        self.commit_pending_batches(
+            batches.into_iter().map(PendingRocksDBBatch::unnamed).collect(),
+            |_| {},
+        )
+    }
+
+    /// N42: [`Self::commit_batches`], telling `on_step` before each batch what it writes.
+    pub(crate) fn commit_pending_batches(
+        &self,
+        batches: Vec<PendingRocksDBBatch>,
+        on_step: impl Fn(&'static str),
+    ) -> ProviderResult<()> {
         let count = batches.len();
-        for (index, batch) in batches.into_iter().enumerate() {
+        for (index, PendingRocksDBBatch { step, batch }) in batches.into_iter().enumerate() {
+            on_step(step);
             let mut options = WriteOptions::default();
             options.set_sync(index + 1 == count && !rocksdb_nosync());
             self.0.db_rw().write_opt(batch, &options).map_err(|e| {
@@ -1731,7 +1757,10 @@ impl RocksDBProvider {
                 batch.put::<tables::TransactionHashNumbers>(*transaction.tx_hash(), &tx_num)?;
             }
         }
-        ctx.pending_batches.lock().push(batch.into_inner());
+        ctx.pending_batches.lock().push(PendingRocksDBBatch {
+            step: "commit of the RocksDB table TransactionHashNumbers",
+            batch: batch.into_inner(),
+        });
         Ok(())
     }
 
@@ -1780,7 +1809,10 @@ impl RocksDBProvider {
                 batch.put::<tables::AccountsHistory>(key, &shard)?;
             }
         }
-        ctx.pending_batches.lock().push(batch.into_inner());
+        ctx.pending_batches.lock().push(PendingRocksDBBatch {
+            step: "commit of the RocksDB table AccountsHistory",
+            batch: batch.into_inner(),
+        });
         timers.save_blocks_account_history_batch.record(phase.elapsed());
         Ok(())
     }
@@ -1872,7 +1904,10 @@ impl RocksDBProvider {
                 batch.put::<tables::StoragesHistory>(key, &shard)?;
             }
         }
-        ctx.pending_batches.lock().push(batch.into_inner());
+        ctx.pending_batches.lock().push(PendingRocksDBBatch {
+            step: "commit of the RocksDB table StoragesHistory",
+            batch: batch.into_inner(),
+        });
         Ok(())
     }
 

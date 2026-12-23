@@ -13,6 +13,8 @@ mod static_file;
 pub(crate) mod op_metrics;
 // N42: persistence-cycle timers and switches (`docs/PERSISTENCE_COST_STUDY.md`).
 pub(crate) mod n42_persist;
+// N42: names a save to disk that takes long.
+pub(crate) mod n42_save_watch;
 pub use static_file::{
     StaticFileAccess, StaticFileJarProvider, StaticFileProvider, StaticFileProviderBuilder,
     StaticFileProviderRW, StaticFileProviderRWRefMut, StaticFileWriteCtx, StaticFileWriter,

@@ -449,3 +449,94 @@ fn without_a_qmdb_reader_an_unwind_computes_and_writes_trie_reverts() {
     assert!(reth_storage_api::n42_state::trie_revert_computes() > computes, "trie reverts computed");
     assert!(provider.tx_ref().entries::<tables::StoragesTrie>().unwrap() > 0, "and written");
 }
+
+/// A save whose writer stands in a call is reported with its blocks and its step, through
+/// `save_blocks` and through the commit, and its end is told once. A static-file writer held
+/// elsewhere is the call that doesn't return.
+#[test]
+fn a_blocked_save_is_reported_with_its_blocks_and_its_step() {
+    use crate::providers::{n42_save_watch::*, StaticFileWriter as _};
+    use std::{sync::mpsc::channel, time::Duration};
+
+    let wait = Duration::from_secs(60);
+    let factory = factory_with_genesis();
+    let blocks = chain(3);
+    let static_files = factory.static_file_provider();
+    let (events_tx, events) = channel();
+    let (go_on_tx, go_on) = channel::<()>();
+    let (saved_tx, saved) = channel::<()>();
+
+    let held = static_files.latest_writer(StaticFileSegment::Headers).expect("writer");
+    let saving = {
+        let factory = factory.clone();
+        std::thread::spawn(move || {
+            set_save_watch_override(Some(SaveWatch::new(
+                Duration::from_millis(300),
+                move |event| {
+                    let _ = events_tx.send(event);
+                },
+            )));
+            let provider_rw = factory.provider_rw().expect("provider_rw");
+            provider_rw.save_blocks(&SaveBlocksInput::new(blocks, 0, 0, 3, 3)).expect("save_blocks");
+            saved_tx.send(()).expect("test runs");
+            go_on.recv().expect("test runs");
+            provider_rw.commit().expect("commit");
+        })
+    };
+    // Waits for a report in `step`; the ones before it may still name the step before.
+    let reported_in = |step: &str| {
+        for _ in 0..100 {
+            match events.recv_timeout(wait).expect("a report") {
+                SaveEvent::Running { first, last, step: seen, .. } => {
+                    assert_eq!((first, last), (1, 3));
+                    if seen == step {
+                        return
+                    }
+                }
+                SaveEvent::Ended { .. } => panic!("the save has not ended"),
+            }
+        }
+        panic!("no report in {step}");
+    };
+    reported_in("blocks and state");
+    reported_in("blocks and state");
+    drop(held);
+    saved.recv_timeout(wait).expect("save_blocks returns");
+
+    let held = static_files.latest_writer(StaticFileSegment::Headers).expect("writer");
+    go_on_tx.send(()).expect("saving thread runs");
+    reported_in("commit of the static files");
+    drop(held);
+    saving.join().expect("saved");
+    let ends: Vec<_> =
+        events.iter().filter(|event| matches!(event, SaveEvent::Ended { .. })).collect();
+    assert!(
+        matches!(ends[..], [SaveEvent::Ended { first: 1, last: 3, committed: true, .. }]),
+        "{ends:?}"
+    );
+    assert_eq!(latest_account(&factory, 0), expected_after(0, 3), "the save is complete");
+}
+
+/// Each `RocksDB` batch of a save carries the table it writes.
+#[test]
+fn the_batches_of_a_save_name_their_tables() {
+    let factory = factory_with_genesis();
+    let provider_rw = factory.provider_rw().expect("provider_rw");
+    provider_rw.save_blocks(&SaveBlocksInput::new(chain(3), 0, 0, 3, 3)).expect("save_blocks");
+    let batches = std::mem::take(&mut *provider_rw.pending_rocksdb_batches.lock());
+    let steps = std::cell::RefCell::new(Vec::new());
+    factory
+        .rocksdb_provider()
+        .commit_pending_batches(batches, |step| steps.borrow_mut().push(step))
+        .expect("commit");
+    let mut steps = steps.into_inner();
+    steps.sort_unstable();
+    assert_eq!(
+        steps,
+        [
+            "commit of the RocksDB table AccountsHistory",
+            "commit of the RocksDB table StoragesHistory",
+            "commit of the RocksDB table TransactionHashNumbers",
+        ]
+    );
+}

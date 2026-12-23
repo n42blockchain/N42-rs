@@ -4,9 +4,10 @@ use crate::{
     providers::{
         database::{chain::ChainStorage, metrics, DatabaseProviderMetrics},
         rocksdb::{
-            OwnedRocksReadSnapshot, PendingRocksDBBatches, RocksDBProvider, RocksDBWriteCtx,
-            RocksReadSnapshot,
+            OwnedRocksReadSnapshot, PendingRocksDBBatch, PendingRocksDBBatches, RocksDBProvider,
+            RocksDBWriteCtx, RocksReadSnapshot,
         },
+        n42_save_watch::{save_watch, SaveGuard},
         static_file::{StaticFileWriteCtx, StaticFileWriter},
         NodeTypesForProvider, StaticFileProvider,
     },
@@ -229,6 +230,10 @@ pub struct DatabaseProvider<TX, N: NodeTypes> {
     reader_txn_tracker: Option<Arc<dyn ReaderTxnTracker>>,
     /// N42: the QMDB read view's step back, run once this transaction commits.
     n42_qmdb_unwound: crate::providers::n42_persist::N42PendingUnwind,
+    /// N42: the save this provider carries, from `save_blocks` until the commit has returned or
+    /// the provider is dropped (`n42_save_watch`). The last field, so that it outlasts the
+    /// transaction.
+    n42_save: OnceLock<SaveGuard>,
 }
 
 impl<TX: Debug, N: NodeTypes> Debug for DatabaseProvider<TX, N> {
@@ -253,6 +258,13 @@ impl<TX: Debug, N: NodeTypes> Debug for DatabaseProvider<TX, N> {
 }
 
 impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
+    /// N42: names the step the save is in, if this provider carries one.
+    fn n42_save_step(&self, step: &'static str) {
+        if let Some(save) = self.n42_save.get() {
+            save.step(step);
+        }
+    }
+
     /// Returns reference to prune modes.
     pub const fn prune_modes_ref(&self) -> &PruneModes {
         &self.prune_modes
@@ -289,6 +301,7 @@ impl<TX: DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
         let storage_v2 = self.cached_storage_settings().storage_v2;
         let reader_txn_tracker = self.reader_txn_tracker.clone();
         let n42_unwound = self.n42_qmdb_unwound.take();
+        self.n42_save_step("commit in unwind order");
         self.tx.commit()?;
 
         if let Some(reader_txn_tracker) = reader_txn_tracker.as_ref() {
@@ -300,10 +313,13 @@ impl<TX: DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
 
         if storage_v2 {
             let batches = std::mem::take(&mut *self.pending_rocksdb_batches.lock());
-            self.rocksdb_provider.commit_batches(batches)?;
+            self.rocksdb_provider.commit_pending_batches(batches, |_| {})?;
         }
 
         self.static_file_provider.commit()?;
+        if let Some(save) = self.n42_save.into_inner() {
+            save.committed();
+        }
         Ok(())
     }
 
@@ -346,12 +362,12 @@ impl<TX, N: NodeTypes> RocksDBProviderFactory for DatabaseProvider<TX, N> {
     }
 
     fn set_pending_rocksdb_batch(&self, batch: rocksdb::WriteBatchWithTransaction<true>) {
-        self.pending_rocksdb_batches.lock().push(batch);
+        self.pending_rocksdb_batches.lock().push(PendingRocksDBBatch::unnamed(batch));
     }
 
     fn commit_pending_rocksdb_batches(&self) -> ProviderResult<()> {
         let batches = std::mem::take(&mut *self.pending_rocksdb_batches.lock());
-        self.rocksdb_provider.commit_batches(batches)?;
+        self.rocksdb_provider.commit_pending_batches(batches, |_| {})?;
         Ok(())
     }
 }
@@ -401,6 +417,7 @@ impl<TX: DbTxMut, N: NodeTypes> DatabaseProvider<TX, N> {
             metrics,
             reader_txn_tracker: None,
             n42_qmdb_unwound: Default::default(),
+            n42_save: OnceLock::new(),
         }
     }
 
@@ -541,6 +558,15 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
     /// ranges derived by the input.
     #[instrument(level = "debug", target = "providers::db", skip_all, fields(block_count = input.persist_rest_blocks().len()))]
     pub fn save_blocks(&self, input: &SaveBlocksInput<N::Primitives>) -> ProviderResult<()> {
+        // N42: a save that takes long is named while it runs.
+        let last_block = input.last_block().number;
+        let first_block = input
+            .first_persist_rest_block()
+            .or_else(|| input.state_trie_blocks().first())
+            .map_or(last_block, |block| block.recovered_block().number());
+        self.n42_save
+            .get_or_init(|| save_watch().begin(first_block, last_block, "blocks and state"));
+
         let (db_tip, partial_state_trie) = self
             .get_stage_checkpoint(StageId::Finish)?
             .map(|checkpoint| {
@@ -875,6 +901,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         // registered QMDB reader moves with it.
         if !n42_qmdb_in_scope && save_mode.with_state() && !state_trie_blocks.is_empty() {
             if let Some(reader) = reth_storage_api::n42_state::registered() {
+                self.n42_save_step("QMDB state");
                 let qmdb_start = Instant::now();
                 let persisted: Vec<_> =
                     state_trie_blocks.iter().map(|block| block.recovered_block().num_hash()).collect();
@@ -899,6 +926,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             })??;
         }
 
+        self.n42_save_step("written, before the commit");
         timings.total = total_start.elapsed();
         n42_timers.save_blocks_post_scope.record(post_scope_start.elapsed());
 
@@ -1163,6 +1191,7 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             metrics,
             reader_txn_tracker: None,
             n42_qmdb_unwound: Default::default(),
+            n42_save: OnceLock::new(),
         }
     }
 
@@ -3605,7 +3634,7 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HistoryWriter for DatabaseProvi
 
         if self.cached_storage_settings().storage_v2 {
             let batch = self.rocksdb_provider.unwind_account_history_indices(&last_indices)?;
-            self.pending_rocksdb_batches.lock().push(batch);
+            self.pending_rocksdb_batches.lock().push(PendingRocksDBBatch::unnamed(batch));
         } else {
             // Unwind the account history index in MDBX.
             let mut cursor = self.tx.cursor_write::<tables::AccountsHistory>()?;
@@ -3663,7 +3692,7 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HistoryWriter for DatabaseProvi
         if self.cached_storage_settings().storage_v2 {
             let batch =
                 self.rocksdb_provider.unwind_storage_history_indices(&storage_changesets)?;
-            self.pending_rocksdb_batches.lock().push(batch);
+            self.pending_rocksdb_batches.lock().push(PendingRocksDBBatch::unnamed(batch));
         } else {
             // Unwind the storage history index in MDBX.
             let mut cursor = self.tx.cursor_write::<tables::StoragesHistory>()?;
@@ -4242,6 +4271,8 @@ impl<TX: DbTx + 'static, N: NodeTypes> DBProvider for DatabaseProvider<TX, N> {
         skip_all
     )]
     fn commit(self) -> ProviderResult<()> {
+        // The check below already waits for each static-file writer.
+        self.n42_save_step("commit of the static files");
         if self.static_file_provider.has_unwind_queued() || self.commit_order.is_unwind() {
             self.commit_unwind()?;
         } else {
@@ -4254,10 +4285,12 @@ impl<TX: DbTx + 'static, N: NodeTypes> DBProvider for DatabaseProvider<TX, N> {
 
             let start = Instant::now();
             let batches = std::mem::take(&mut *self.pending_rocksdb_batches.lock());
-            self.rocksdb_provider.commit_batches(batches)?;
+            self.rocksdb_provider
+                .commit_pending_batches(batches, |table| self.n42_save_step(table))?;
             timings.rocksdb = start.elapsed();
 
             let start = Instant::now();
+            self.n42_save_step("commit of MDBX");
             let n42_unwound = self.n42_qmdb_unwound.take();
             self.tx.commit()?;
             timings.mdbx = start.elapsed();
@@ -4265,6 +4298,9 @@ impl<TX: DbTx + 'static, N: NodeTypes> DBProvider for DatabaseProvider<TX, N> {
             crate::providers::n42_persist::notify_state_unwound(n42_unwound);
 
             self.metrics.record_commit(&timings);
+            if let Some(save) = self.n42_save.into_inner() {
+                save.committed();
+            }
         }
 
         Ok(())

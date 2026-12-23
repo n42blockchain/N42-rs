@@ -4,6 +4,8 @@
 //! Blocks nobody has named on a Profile-1 node ([`super::unnamed`]): how many
 //! of them one leader gets executed, and that every named one is.
 
+use std::time::Instant;
+
 use super::net_tests::pump;
 use super::*;
 use n42_h2_consensus::ProposerSchedule;
@@ -691,4 +693,905 @@ async fn unnamed_blocks_take_no_room_from_the_named() {
         assert!(stage.rig.svc.driver.has_payload(&block.0) || n42_h2_execution::body_once());
     }
     assert!(stage.rig.svc.body_store.len() <= remembered_bodies() + n42_h2_execution::spare::SPARE_BODIES);
+}
+
+/// Whether the service holds anything of `hash`.
+fn holds(stage: &Stage, hash: &B256) -> bool {
+    let svc = &stage.rig.svc;
+    svc.unnamed.is_waiting(hash)
+        || svc.body_is_here(hash)
+        || svc.block_headers.contains_key(hash)
+        || svc.compact_bodies.contains_key(hash)
+        || svc.imported.contains(hash)
+}
+
+/// `block` with transactions its header does not have: the same hash.
+fn other_body(block: &Block) -> Block {
+    let txs = [alloy_primitives::Bytes::from(vec![0x02, 0xc0])];
+    (block.0, block.1.clone(), n42_h2_net::encode_block_rlp_raw(&block.1, &txs, &[], None).into())
+}
+
+/// A wrong copy takes neither the view's place nor a waiting one from the
+/// true body that comes after it, on any road; a second wrong one after the
+/// true body does not replace it.
+#[tokio::test]
+async fn a_wrong_copy_keeps_nothing_from_the_true_body() {
+    for road in ROADS {
+        let mut stage = Stage::at_view_2(8).await;
+        let blocks = stage.siblings(2, 2);
+        for block in &blocks {
+            for copy in [other_body(block), block.clone(), other_body(block)] {
+                stage.arrive(road, &copy);
+                stage.drain().await;
+            }
+        }
+        assert_eq!(stage.executed(), [blocks[0].0], "{road:?}");
+        assert_eq!(stage.rig.svc.body_store[&blocks[0].0][..], blocks[0].2[..], "{road:?}");
+        let waiting = stage.rig.svc.unnamed.waiting().next().expect("the second waits");
+        assert_eq!((waiting.hash, &waiting.rlp), (blocks[1].0, &blocks[1].2), "{road:?}");
+    }
+}
+
+/// A certified block of which a wrong copy came first, and the true one after
+/// it, with and without a sibling executed at its height: it is executed once
+/// it is named, and its child after it.
+#[tokio::test]
+async fn a_certified_block_is_not_lost_to_a_wrong_copy() {
+    for sibling in [false, true] {
+        let mut stage = Stage::at_view_2(8).await;
+        let first = stage.block_on(&stage.base.1, 2, 0);
+        let block = stage.block_on(&stage.base.1, if sibling { 2 } else { 1 }, 1);
+        let child = stage.block_on(&block.1, 3, 0);
+        if sibling {
+            stage.deliver(&first).await;
+        }
+        stage.deliver(&other_body(&block)).await;
+        assert!(!holds(&stage, &block.0), "sibling {sibling}");
+        stage.deliver(&block).await;
+        assert!(stage.waits(&block), "sibling {sibling}");
+        stage.certify(2, block.0).await;
+        stage.deliver(&child).await;
+        stage.propose(3, child.0, (2, block.0)).await;
+        assert!(stage.rig.svc.imported.contains(&block.0), "sibling {sibling}");
+        assert_eq!(stage.rig.svc.engine.last_voted_view(), 3, "sibling {sibling}");
+    }
+}
+
+/// Runs `stage` and `peers` until `done` or for `time`; how often each peer
+/// was asked for a block by hash.
+async fn drive(
+    stage: &mut Stage,
+    peers: &mut [&mut Rig],
+    time: Duration,
+    mut done: impl FnMut(&Stage, &[usize]) -> bool,
+) -> Vec<usize> {
+    let mut asked = vec![0; peers.len()];
+    let end = std::time::Instant::now() + time;
+    while std::time::Instant::now() < end && !done(stage, &asked) {
+        for (at, peer) in peers.iter_mut().enumerate() {
+            let next = tokio::time::timeout(Duration::from_millis(3), peer.svc.transport.next_event()).await;
+            if let Ok(Some(event)) = next {
+                asked[at] += usize::from(matches!(event, TransportEvent::BlockRequest { .. }));
+                peer.svc.handle_transport_event(event).expect("handled");
+            }
+            within(peer.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+        }
+        let next = tokio::time::timeout(Duration::from_millis(3), stage.rig.svc.transport.next_event()).await;
+        if let Ok(Some(event)) = next {
+            stage.rig.svc.handle_transport_event(event).expect("handled");
+        }
+        stage.drain().await;
+    }
+    asked
+}
+
+/// A peer answers every ask for a certified block with a wrong copy: the
+/// asking goes on, and the next peer's true copy is executed.
+#[tokio::test]
+async fn the_asking_goes_on_past_a_peer_that_sends_wrong_copies() {
+    let mut stage = Stage::at_view_2(8).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let mut wrong = server(&mut stage, &[other_body(&block)]).await;
+    stage.certify(2, block.0).await;
+    let asked = Box::pin(drive(&mut stage, &mut [&mut wrong], Duration::from_secs(20), |_, asked| asked[0] >= 2)).await;
+    assert_eq!(asked, [2], "also while the pull its wrong height started runs");
+    assert!(stage.executed().is_empty() && !holds(&stage, &block.0));
+    let mut right = server(&mut stage, std::slice::from_ref(&block)).await;
+    Box::pin(drive(&mut stage, &mut [&mut wrong, &mut right], Duration::from_secs(20), |stage, _| {
+        stage.rig.svc.imported.contains(&block.0)
+    }))
+    .await;
+    assert_eq!(stage.executed(), [block.0]);
+}
+
+/// The sender of a wrong copy is left out of the next ask when there is
+/// another peer.
+#[tokio::test]
+async fn another_peer_than_the_sender_of_a_wrong_copy_is_asked() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let mut wrong = server(&mut stage, &[]).await;
+    let mut other = server(&mut stage, &[]).await;
+    let from = *wrong.svc.transport.local_peer_id();
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+    let event = TransportEvent::BlockPushed { peer: from, chunk: chunk(&other_body(&block).2) };
+    stage.rig.svc.handle_transport_event(event).expect("handled");
+    let asked =
+        Box::pin(drive(&mut stage, &mut [&mut wrong, &mut other], Duration::from_millis(500), |_, _| false)).await;
+    assert_eq!(asked, [0, 1], "the other one");
+    let asked =
+        Box::pin(drive(&mut stage, &mut [&mut wrong, &mut other], Duration::from_secs(10), |_, asked| asked[0] > 0)).await;
+    assert_eq!(asked[0], 1, "one that passed it on may have the true one later");
+}
+
+#[tokio::test]
+async fn the_only_peer_is_asked_whatever_it_sent() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let mut wrong = server(&mut stage, &[]).await;
+    let from = *wrong.svc.transport.local_peer_id();
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+    let event = TransportEvent::BlockPushed { peer: from, chunk: chunk(&other_body(&block).2) };
+    stage.rig.svc.handle_transport_event(event).expect("handled");
+    let asked = Box::pin(drive(&mut stage, &mut [&mut wrong], Duration::from_millis(500), |_, asked| asked[0] > 0)).await;
+    assert_eq!(asked, [1], "there is no other");
+}
+
+/// A running pull puts an ask off, not for good.
+#[tokio::test]
+async fn a_running_pull_puts_the_asking_off_and_does_not_end_it() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let mut peer = server(&mut stage, &[]).await;
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+    stage.rig.svc.engine.take_newly_certified();
+    let now = std::time::Instant::now();
+    for (due, asks) in [(Duration::ZERO, 0), (crate::unnamed_gate::WANTED_PAUSE_MAX, 1)] {
+        stage.rig.svc.unnamed.end_want(&block.0);
+        stage.rig.svc.unnamed.want(block.0, now - due, BODY_REQUEST_INTERVAL, true);
+        super::net_tests::catching_up(&mut stage.rig, PeerId::random(), 2, 9);
+        let asked = Box::pin(drive(&mut stage, &mut [&mut peer], Duration::from_millis(400), |stage, _| {
+            assert!(stage.rig.svc.catch_up.is_some(), "the pull runs");
+            false
+        }))
+        .await;
+        assert_eq!(asked, [asks], "due for {due:?}");
+        assert!(stage.rig.svc.next_unnamed_wake().is_some_and(|at| at > now), "the loop wakes for it");
+    }
+}
+
+fn qc_for(stage: &Stage, view: u64, block: B256) -> n42_h2_primitives::consensus::QuorumCertificate {
+    wire_bridge::qc_to_engine(&stage.qc(view, block), 4, "test").expect("a QC")
+}
+
+/// A named block's copy the execution layer refused: another is asked for
+/// when the copy was a wrong one, or is gone, and not when it was the block's
+/// own, which every other copy would be too.
+#[tokio::test]
+async fn a_refused_wrong_copy_of_a_named_block_is_asked_for_again() {
+    for (copy, again) in [(Some(true), true), (None, true), (Some(false), false)] {
+        let mut stage = Box::pin(Stage::at_view_2(8)).await;
+        let block = stage.block_on(&stage.base.1, 2, 0);
+        stage.deliver(&block).await;
+        stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+        stage.drain().await;
+        let wrong_one = other_body(&block);
+        stage.rig.svc.imported.clear();
+        stage.rig.svc.body_store.remove(&block.0);
+        if let Some(is_wrong) = copy {
+            stage.rig.svc.remember_body(block.0, if is_wrong { wrong_one.2 } else { block.2.clone() });
+        }
+        let action = DriverAction::Rejected { block_hash: block.0, reason: "transactions root mismatch".into() };
+        stage.rig.svc.apply_driver_action(action, &mut Vec::new()).expect("applied");
+        assert!(!holds(&stage, &block.0) || stage.rig.svc.block_headers.contains_key(&block.0));
+        assert_eq!(stage.rig.svc.unnamed.wanted().contains(&block.0), again, "{copy:?}");
+    }
+}
+
+/// The asking for a certified block ends with a commit at its height, and for
+/// a proposed one it goes on like for a certified one.
+#[tokio::test]
+async fn the_asking_ends_with_a_commit_at_the_height() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let _peer = server(&mut stage, &[]).await;
+    stage.propose(2, block.0, (1, stage.base.0)).await;
+    assert!(stage.rig.svc.unnamed.wanted().contains(&block.0), "named by its proposal");
+    stage.rig.svc.remember_block(block.0, &block.1);
+    stage.rig.svc.committed_height = Some(1);
+    stage.drain().await;
+    assert!(stage.rig.svc.unnamed.wanted().contains(&block.0));
+    stage.rig.svc.committed_height = Some(2);
+    stage.drain().await;
+    assert!(!stage.rig.svc.unnamed.wanted().contains(&block.0));
+}
+
+/// `count` blocks on the base, one a view from view 2 on; each embeds the
+/// commit certificate of its parent when `committed`.
+fn chain_of(stage: &Stage, count: u64, committed: bool) -> Vec<Block> {
+    let mut chain: Vec<Block> = Vec::new();
+    for view in 2..2 + count {
+        let parent = chain.last().unwrap_or(&stage.base).clone();
+        let mut header = unsealed(&stage.schedule, parent.0, Some(&parent.1), view, 0);
+        if committed {
+            let qc = super::net_tests::header_qc(&stage.rig.svc, &stage.rig.keys, &[0, 1, 2], view - 1, parent.0, parent.0);
+            header.extra_data = n42_h2_consensus::HeaderExtra::with_committed_qc(view, qc).encode();
+        }
+        let key = &stage.rig.keys[schedule_index(&stage.schedule, view)];
+        n42_h2_consensus::seal_header(&mut header, key).expect("seal");
+        let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+        chain.push((header.hash_slow(), header, rlp.into()));
+    }
+    chain
+}
+
+/// Forty blocks behind, one certificate for the last, no proposal after it:
+/// the member gets there. Of the forty the peer has committed all but the
+/// last (they come by range), twenty (the rest by hash) or none.
+async fn forty_behind(committed: u64) {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let chain = chain_of(&stage, 40, true);
+    let mut peer = Box::pin(node(4, 0, None)).await;
+    for block in std::iter::once(&stage.base).chain(&chain) {
+        peer.el.hold_block(n42_h2_execution::ChainBlock {
+            header: block.1.clone(),
+            transactions: Vec::new(),
+            withdrawals: None,
+        });
+    }
+    peer.svc.committed_height = Some(1 + committed);
+    peer.svc.transport.set_advertised_height(1 + committed);
+    stage.rig.svc.transport.dial(peer.addr.clone()).expect("dial");
+    let tip = chain[39].0;
+    stage.certify(41, tip).await;
+    let asked = Box::pin(drive(&mut stage, &mut [&mut peer], Duration::from_secs(60), |stage, _| {
+        stage.rig.svc.imported.contains(&tip)
+    }))
+    .await;
+    let executed = stage.executed();
+    println!("committed {committed}: {} executed, {} asked for by hash", executed.len(), asked[0]);
+    assert!(stage.rig.svc.imported.contains(&tip), "committed {committed}: {} executed", executed.len());
+    assert!(chain.iter().all(|block| executed.contains(&block.0)));
+}
+
+#[tokio::test]
+async fn a_gap_over_sixteen_closes_by_the_range_road() {
+    forty_behind(39).await;
+}
+
+#[tokio::test]
+async fn a_gap_half_committed_closes_by_both_roads() {
+    forty_behind(20).await;
+}
+
+#[tokio::test]
+async fn a_gap_nothing_of_which_is_committed_closes_by_hash() {
+    forty_behind(0).await;
+}
+
+/// The certified parent of a proposed block is asked for again after its
+/// asking was given up, also when other blocks stand at its height.
+#[tokio::test]
+async fn a_certified_parent_given_up_is_asked_for_with_its_child() {
+    for side_chain in [false, true] {
+        let mut stage = Box::pin(Stage::at_view_2(8)).await;
+        let mut side = stage.base.clone();
+        for view in 2..=if side_chain { 5 } else { 1 } {
+            side = stage.block_on(&side.1, view, 77);
+            stage.deliver(&side).await;
+        }
+        let parent = stage.block_on(&stage.base.1, 2, 0);
+        let child = stage.block_on(&parent.1, 3, 0);
+        let mut peer = server(&mut stage, std::slice::from_ref(&parent)).await;
+        stage.certify(2, parent.0).await;
+        // As when the list of wishes was full.
+        stage.rig.svc.unnamed.end_want(&parent.0);
+        stage.rig.svc.awaiting_bodies.clear();
+        stage.rig.svc.body_requested_at.clear();
+        stage.deliver(&child).await;
+        stage.propose(3, child.0, (2, parent.0)).await;
+        Box::pin(until_imported(&mut stage, &mut peer, parent.0)).await;
+    }
+}
+
+/// The last gate before the driver: a body that got into the queue of the
+/// ready ones without a name, whatever road put it there, is not executed.
+#[tokio::test]
+async fn a_queued_block_without_a_name_is_not_executed() {
+    let mut stage = Stage::at_view_2(8).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let svc = &mut stage.rig.svc;
+    svc.remember_block(block.0, &block.1);
+    svc.remember_body(block.0, block.2.clone());
+    let decoded = svc.decode_body(&block.2).expect("decodes");
+    svc.driver.cache_payload(block.0, decoded.execution_data());
+    svc.import_eagerly(block.0);
+    stage.drain().await;
+    assert!(stage.executed().is_empty());
+    stage.propose(2, block.0, (1, stage.base.0)).await;
+    assert_eq!(stage.executed(), [block.0]);
+}
+
+/// Ahead of its name a block runs only on a parent whose header is held, to
+/// check it against, and which is imported or on its way.
+#[tokio::test]
+async fn an_unnamed_block_waits_for_its_parents_header_and_its_import() {
+    // The parent is imported, its header is not here (a restart).
+    let mut stage = Stage::at_view_2(8).await;
+    let base = stage.base.clone();
+    stage.rig.svc.block_headers.remove(&base.0);
+    let child = stage.block_on(&base.1, 2, 0);
+    stage.deliver(&child).await;
+    assert!(stage.waits(&child) && stage.executed().is_empty());
+    stage.propose(2, child.0, (1, base.0)).await;
+    assert_eq!(stage.executed(), [child.0], "its proposal runs it");
+
+    // The header is here, the parent is not.
+    let mut stage = Stage::at_view_2(8).await;
+    let parent = stage.block_on(&stage.base.1, 2, 0);
+    let child = stage.block_on(&parent.1, 3, 0);
+    stage.rig.svc.remember_block(parent.0, &parent.1);
+    stage.deliver(&child).await;
+    assert!(stage.waits(&child) && stage.executed().is_empty());
+    stage.deliver(&parent).await;
+    // One import a drain.
+    stage.drain().await;
+    assert_eq!(stage.executed(), [parent.0, child.0]);
+}
+
+/// A proposal of a view beyond the near ones names its block when the view
+/// comes near, not before.
+#[tokio::test]
+async fn a_proposal_beyond_the_near_views_names_nothing_yet() {
+    let mut stage = Stage::at_view_2(1).await;
+    assert_eq!(stage.rig.svc.engine.near_views(), 2..=3);
+    let block = stage.block_on(&stage.base.1, 5, 0);
+    stage.deliver(&block).await;
+    stage.propose(5, block.0, (1, stage.base.0)).await;
+    assert!(stage.executed().is_empty() && stage.waits(&block));
+    assert_eq!(stage.rig.svc.engine.block_name(&block.0), None);
+    stage.time_out(3, (1, stage.base.0)).await;
+    assert_eq!(stage.executed(), [block.0], "view 5 is near");
+}
+
+/// A proposal that comes up to eight views late names its block, one later
+/// than that does not, nor does one whose signature nobody checked.
+#[tokio::test]
+async fn a_late_proposal_names_within_eight_views_and_only_with_a_checked_signature() {
+    for (over, checked, named) in [(8, true, true), (9, true, false), (1, false, false)] {
+        let mut stage = Stage::at_view_2(8).await;
+        stage.certify(1 + over, B256::repeat_byte(0x55)).await;
+        assert_eq!(stage.rig.svc.engine.current_view(), 2 + over);
+        let block = stage.block_on(&stage.base.1, 2, 0);
+        let base = (1, stage.base.0);
+        if checked {
+            let proposal = stage.proposal(2, block.0, base, 0);
+            stage.checked_message(proposal).await;
+        } else {
+            let H2Message::Proposal(mut proposal) = stage.proposal(2, block.0, base, 1) else { unreachable!() };
+            proposal.proposer = 0;
+            stage.message(H2Message::Proposal(proposal)).await;
+        }
+        assert_eq!(stage.rig.svc.engine.block_name(&block.0).is_some(), named, "{over} views late, checked {checked}");
+    }
+}
+
+/// Only its leader's proposal names a block for a later view: another
+/// member's, truly signed, names nothing while it is held or after.
+#[tokio::test]
+async fn a_held_proposal_of_another_member_names_nothing() {
+    let mut stage = Stage::at_view_2(8).await;
+    let blocks = stage.siblings(4, 2);
+    for block in &blocks {
+        stage.deliver(block).await;
+    }
+    let base = (1, stage.base.0);
+    let foreign = stage.proposal(4, blocks[1].0, base, 1);
+    stage.message(foreign).await;
+    assert_eq!(stage.rig.svc.engine.block_name(&blocks[1].0), None);
+    assert_eq!(stage.executed(), [blocks[0].0]);
+}
+
+/// A Profile-1 node enforces the anchors of a pull whatever it was told
+/// before its rules: pulled blocks are executed without a name.
+#[tokio::test]
+async fn profile_1_forces_the_anchor_mode() {
+    for (profile1, mode) in [(true, SyncAnchorMode::Enforce), (false, SyncAnchorMode::Observe)] {
+        let rig = node(4, ME, None).await;
+        let rules = if profile1 {
+            n42_h2_consensus::HeaderRules::profile1(GAS_LIMIT, n42_h2_consensus::PROFILE1_MAX_BLOCK_BYTES, None)
+        } else {
+            n42_h2_consensus::HeaderRules::default()
+        };
+        let svc = rig.svc.with_sync_anchor_mode(SyncAnchorMode::Observe).with_header_rules(rules);
+        assert_eq!(svc.sync_anchor_mode, mode);
+    }
+}
+
+/// The driver misses the body of a block nobody named: nobody is asked for it.
+#[tokio::test]
+async fn an_unnamed_blocks_missing_body_is_not_asked_for() {
+    for named in [false, true] {
+        let mut stage = Stage::at_view_2(8).await;
+        let block = stage.block_on(&stage.base.1, 2, 0);
+        let _peer = server(&mut stage, &[]).await;
+        if named {
+            stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+        }
+        let missing = DriverAction::PayloadMissing { block_hash: block.0 };
+        stage.rig.svc.apply_driver_action(missing, &mut Vec::new()).expect("applied");
+        assert_eq!(stage.asks_for(&block.0), named);
+    }
+}
+
+/// A block waited because its parent's header was not here to check it
+/// against: named, it is checked before it is stored.
+#[tokio::test]
+async fn a_waiting_block_is_checked_against_its_parent_when_it_is_named() {
+    let mut stage = Stage::at_view_2(8).await;
+    let parent = stage.block_on(&stage.base.1, 2, 0);
+    let mut header = unsealed(&stage.schedule, parent.0, Some(&parent.1), 3, 0);
+    header.base_fee_per_gas = Some(1);
+    n42_h2_consensus::seal_header(&mut header, &stage.rig.keys[0]).expect("seal");
+    let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+    let child: Block = (header.hash_slow(), header, rlp.into());
+    stage.deliver(&child).await;
+    assert!(stage.waits(&child));
+    stage.rig.svc.remember_block(parent.0, &parent.1);
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 3, child.0));
+    stage.drain().await;
+    assert!(!holds(&stage, &child.0) && !stage.executed().contains(&child.0));
+}
+
+/// A proposed block held far above the tip asks for no parent: a proposal
+/// does not name it. With a certificate for the parent it does.
+#[tokio::test]
+async fn a_held_block_only_a_proposal_names_asks_for_no_parent() {
+    let mut stage = Stage::at_view_2(8).await;
+    let one = stage.block_on(&stage.base.1, 2, 0);
+    let two = stage.block_on(&one.1, 2, 0);
+    let three = stage.block_on(&two.1, 2, 0);
+    let _peer = server(&mut stage, &[]).await;
+    stage.propose(2, three.0, (1, stage.base.0)).await;
+    stage.deliver(&three).await;
+    assert!(stage.rig.svc.held_bodies.contains(&three.0));
+    stage.drain().await;
+    assert!(!stage.asks_for(&two.0));
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, two.0));
+    stage.drain().await;
+    assert!(stage.asks_for(&two.0));
+}
+
+/// How often `hash` was handed to the execution layer.
+fn executions(stage: &Stage, hash: B256) -> usize {
+    let is_it = |call: &ElCall| matches!(call, ElCall::NewPayload(h) | ElCall::NewPayloadBody(h) if *h == hash);
+    stage.rig.el.calls().iter().filter(|call| is_it(call)).count()
+}
+
+/// A certified block this node's layer finds invalid, its own transactions:
+/// it is fetched once more when the certificate names it, and never again,
+/// whatever wrong copy, child or certificate comes. Seconds long: the list of
+/// open blocks is looked through at every drain, not at the refusal.
+#[tokio::test]
+async fn a_certified_block_refused_with_its_own_body_is_not_fetched_again() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let mut peer = server(&mut stage, std::slice::from_ref(&block)).await;
+    let invalid = alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error: "bad state root".into() };
+    stage.rig.el.set_behaviour(MockBehaviour { new_payload_status: invalid, ..Default::default() });
+    stage.deliver(&block).await;
+    assert_eq!(executions(&stage, block.0), 1, "the unnamed one of its view");
+    stage.certify(2, block.0).await;
+    let asked = Box::pin(drive(&mut stage, &mut [&mut peer], Duration::from_secs(5), |_, _| false)).await;
+    assert!(asked[0] <= 1 && executions(&stage, block.0) <= 2, "{asked:?}, {}", executions(&stage, block.0));
+
+    let before = executions(&stage, block.0);
+    stage.deliver(&other_body(&block)).await;
+    stage.certify(3, block.0).await;
+    let child = stage.block_on(&block.1, 3, 0);
+    stage.rig.svc.remember_block(child.0, &child.1);
+    stage.rig.svc.name_ancestors(child.0);
+    let asked = Box::pin(drive(&mut stage, &mut [&mut peer], Duration::from_secs(3), |_, _| false)).await;
+    assert_eq!((asked[0], executions(&stage, block.0)), (0, before));
+    assert!(!stage.rig.svc.unnamed.wanted().contains(&block.0));
+}
+
+/// An import dropped before its execution is no verdict: the block is brought.
+#[tokio::test]
+async fn a_certified_block_whose_import_was_dropped_is_still_brought() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let mut peer = server(&mut stage, std::slice::from_ref(&block)).await;
+    stage.rig.svc.remember_block(block.0, &block.1);
+    stage.rig.svc.remember_body(block.0, block.2.clone());
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+    let reason = n42_h2_execution::HELD_IMPORT_DROPPED.to_owned();
+    let action = DriverAction::Rejected { block_hash: block.0, reason };
+    stage.rig.svc.apply_driver_action(action, &mut Vec::new()).expect("applied");
+    let time = Duration::from_secs(10);
+    Box::pin(drive(&mut stage, &mut [&mut peer], time, |stage, _| stage.rig.svc.imported.contains(&block.0))).await;
+    assert!(stage.rig.svc.imported.contains(&block.0));
+}
+
+/// `block`'s header over `count` one-byte transactions.
+fn many_transactions(block: &Block, count: usize) -> Block {
+    let txs = vec![alloy_primitives::Bytes::from_static(&[2]); count];
+    (block.0, block.1.clone(), n42_h2_net::encode_block_rlp_raw(&block.1, &txs, &[], None).into())
+}
+
+/// The transactions are hashed only for a block that could be stored: not for
+/// one imported and gone from the store, of a view long over or far ahead, or
+/// of a view whose waiting places are taken. Counted, not timed.
+#[tokio::test]
+async fn a_body_nothing_can_come_of_is_dropped_before_its_transactions_are_hashed() {
+    let mut stage = Stage::at_view_2(8).await;
+    let imported = stage.block_on(&stage.base.1, 2, 0);
+    stage.deliver(&imported).await;
+    stage.rig.svc.body_store.remove(&imported.0);
+    let waiting = stage.siblings(3, 4);
+    for block in &waiting[..3] {
+        stage.deliver(block).await;
+    }
+    let last_near = *stage.rig.svc.engine.near_views().end();
+    let far = stage.block_on(&stage.base.1, last_near + crate::unnamed_gate::WAITING_AHEAD + 1, 0);
+    let hashed = stage.rig.svc.bodies_hashed.get();
+    for block in [&imported, &waiting[3], &far] {
+        for road in ROADS {
+            stage.arrive(road, &many_transactions(block, 100));
+            stage.arrive(road, block);
+        }
+        stage.drain().await;
+        assert!(!stage.rig.svc.body_store.contains_key(&block.0) && !stage.waits(block));
+    }
+    assert_eq!(stage.rig.svc.bodies_hashed.get(), hashed);
+    // One that could wait is still looked at.
+    let reach = stage.block_on(&stage.base.1, last_near + crate::unnamed_gate::WAITING_AHEAD, 0);
+    stage.deliver(&many_transactions(&reach, 100)).await;
+    assert_eq!(stage.rig.svc.bodies_hashed.get(), hashed + 1);
+    assert!(!stage.waits(&reach));
+    stage.deliver(&reach).await;
+    assert!(stage.waits(&reach));
+
+    // Dropped unhashed, and brought all the same once it is named.
+    let mut peer = server(&mut stage, &waiting[3..]).await;
+    stage.certify(3, waiting[3].0).await;
+    until_imported(&mut stage, &mut peer, waiting[3].0).await;
+}
+
+/// A block of a view long over, certified: its body is taken however late.
+#[tokio::test]
+async fn a_named_block_of_a_view_long_over_is_still_taken() {
+    let mut stage = Stage::at_view_2(8).await;
+    let old = stage.block_on(&stage.base.1, 2, 0);
+    stage.certify(60, B256::repeat_byte(0x55)).await;
+    stage.deliver(&old).await;
+    assert!(stage.executed().is_empty() && !stage.waits(&old));
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, old.0));
+    stage.deliver(&old).await;
+    assert_eq!(stage.executed(), [old.0]);
+}
+
+/// Settling says whether something moved, a block that only left the wait
+/// too, and says so once.
+#[tokio::test]
+async fn settling_tells_once_that_a_block_left_the_wait() {
+    let mut stage = Stage::at_view_2(8).await;
+    let parent = stage.block_on(&stage.base.1, 2, 0);
+    let mut header = unsealed(&stage.schedule, parent.0, Some(&parent.1), 3, 0);
+    header.base_fee_per_gas = Some(1);
+    n42_h2_consensus::seal_header(&mut header, &stage.rig.keys[0]).expect("seal");
+    let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+    let child: Block = (header.hash_slow(), header, rlp.into());
+    stage.deliver(&child).await;
+    assert!(stage.waits(&child));
+    let mut events = Vec::new();
+    assert!(!stage.rig.svc.settle_unnamed(&mut events).await, "nothing to do");
+    stage.rig.svc.remember_block(parent.0, &parent.1);
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 3, child.0));
+    assert!(stage.rig.svc.settle_unnamed(&mut events).await, "refused by its parent, it left");
+    assert!(!stage.waits(&child) && stage.rig.svc.ready_bodies.is_empty());
+    assert!(!stage.rig.svc.settle_unnamed(&mut events).await, "and that was all");
+}
+
+/// What a certificate names starts in the drain that finds it, its child in
+/// the next one: the loop does not wait in between, with nothing else to wake it.
+#[tokio::test]
+async fn blocks_named_while_they_wait_run_one_after_another() {
+    let mut stage = Stage::at_view_2(8).await;
+    let [first, parent] = &stage.siblings(2, 2)[..] else { unreachable!("two") };
+    let child = stage.block_on(&parent.1, 3, 0);
+    stage.deliver(first).await;
+    stage.deliver(&child).await;
+    stage.deliver(parent).await;
+    assert!(stage.waits(parent) && stage.waits(&child));
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 3, child.0));
+    stage.drain().await;
+    assert_eq!(stage.executed(), [first.0, parent.0]);
+    assert!(steps_for(&mut stage.rig, Duration::from_millis(600), |rig| rig.svc.imported.contains(&child.0)).await < 10);
+    assert_eq!(stage.executed(), [first.0, parent.0, child.0]);
+}
+
+/// Steps with no event from outside, until `done` or for `time`; how many.
+async fn steps_for(rig: &mut Rig, time: Duration, done: impl Fn(&Rig) -> bool) -> usize {
+    let end = tokio::time::Instant::now() + time;
+    let mut steps = 0;
+    while !done(rig)
+        && let Ok(step) = tokio::time::timeout_at(end, rig.svc.step()).await
+    {
+        step.expect("a step");
+        steps += 1;
+    }
+    steps
+}
+
+/// A block that is asked to run and that no message has named is not run: the
+/// ask is no run of this drain and leaves nothing that keeps the loop awake.
+/// The naming starts the block, in the same drain too.
+#[tokio::test]
+async fn a_block_held_back_for_its_name_lets_the_loop_sleep_and_runs_when_named() {
+    for same_drain in [true, false] {
+        let mut stage = Stage::at_view_2(8).await;
+        let [first, block] = &stage.siblings(2, 2)[..] else { unreachable!("two") };
+        stage.deliver(first).await;
+        stage.deliver(block).await;
+        assert!(stage.waits(block));
+        let (mut ran, mut events) = (DrainRan::new(stage.rig.svc.driver.imports_awaited()), Vec::new());
+        stage.rig.svc.ready_bodies.push(block.0);
+        assert!(!within(stage.rig.svc.drain_unwoken(&mut ran, &mut events)).await.expect("a round"), "nothing moved");
+        assert!(ran.blocks.is_empty() && stage.rig.svc.ready_bodies.is_empty() && stage.waits(block));
+        if !same_drain {
+            stage.rig.svc.ready_bodies.push(block.0);
+            let steps = steps_for(&mut stage.rig, Duration::from_millis(600), |_| false).await;
+            assert!(steps < 10, "{steps} steps in 600 ms");
+            assert!(stage.executed() == [first.0] && stage.waits(block));
+        }
+        stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+        if same_drain {
+            while within(stage.rig.svc.drain_unwoken(&mut ran, &mut events)).await.expect("a round") {}
+        } else {
+            steps_for(&mut stage.rig, Duration::from_millis(600), |rig| rig.svc.imported.contains(&block.0)).await;
+        }
+        assert_eq!(stage.executed(), [first.0, block.0]);
+    }
+}
+
+/// Runs a test that turns red by holding its thread, so that no timer of its
+/// own runtime could end it: on another thread, given up after `time`.
+fn ends_within<F: Future<Output = ()>>(time: Duration, test: impl FnOnce() -> F + Send + 'static) {
+    let (done, ended) = std::sync::mpsc::channel();
+    let run = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        runtime.block_on(Box::pin(test()));
+        let _ = done.send(());
+    };
+    std::thread::Builder::new().stack_size(8 << 20).spawn(run).expect("a thread");
+    match ended.recv_timeout(time) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the loop was held for {time:?}"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the test failed on its thread"),
+    }
+}
+
+/// A certified block executed and still not counted as imported (its time is
+/// past what this node's clock lets it vote for): the drain ends, and the
+/// block is tried again at a pause, not at every event.
+#[test]
+fn a_certified_block_that_makes_no_progress_does_not_hold_the_loop() {
+    ends_within(Duration::from_secs(30), that_makes_no_progress);
+}
+
+async fn that_makes_no_progress() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let mut header = unsealed(&stage.schedule, stage.base.0, Some(&stage.base.1), 2, 0);
+    header.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_secs() + 3_600;
+    n42_h2_consensus::seal_header(&mut header, &stage.rig.keys[0]).expect("seal");
+    let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+    let block: Block = (header.hash_slow(), header, rlp.into());
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+    stage.deliver(&block).await;
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        stage.drain().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!stage.rig.svc.imported.contains(&block.0));
+    let ran = executions(&stage, block.0);
+    assert!((2..=5).contains(&ran), "{ran}");
+}
+
+/// A certified block whose body only the store has (the journal's are not
+/// handed to the driver, and the driver lets old ones go): it is executed from
+/// there. No peer would help: a copy of a stored body is not looked at.
+#[test]
+fn a_certified_block_only_the_store_has_does_not_hold_the_loop() {
+    ends_within(Duration::from_secs(30), only_the_store_has);
+}
+
+async fn only_the_store_has() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+    stage.rig.svc.remember_block(block.0, &block.1);
+    stage.rig.svc.remember_body(block.0, block.2.clone());
+    stage.drain().await;
+    assert!(stage.rig.svc.imported.contains(&block.0));
+}
+
+/// A proposal names a block nobody has. It is asked for through the eight
+/// views in which a late proposal still names, and no longer; proposed again,
+/// or certified, it is asked for again.
+#[tokio::test]
+async fn a_proposed_block_nobody_has_is_given_up_eight_views_later() {
+    let wanted = |stage: &Stage, hash: B256| stage.rig.svc.unnamed.wanted().contains(&hash);
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let _peer = server(&mut stage, &[]).await;
+    let ghost = B256::repeat_byte(0x77);
+    let base = (1, stage.base.0);
+    stage.propose(2, ghost, base).await;
+    assert!(wanted(&stage, ghost));
+    for view in 2..=9 {
+        stage.time_out(view, base).await;
+    }
+    assert_eq!(stage.rig.svc.engine.current_view(), 10);
+    assert!(wanted(&stage, ghost), "a proposal eight views late still names");
+    stage.time_out(10, base).await;
+    assert!(!wanted(&stage, ghost));
+
+    stage.propose(11, ghost, base).await;
+    assert!(wanted(&stage, ghost), "proposed again");
+    for view in 11..=18 {
+        stage.time_out(view, base).await;
+    }
+    assert!(wanted(&stage, ghost), "counted from the last of its views");
+    stage.time_out(19, base).await;
+    assert!(!wanted(&stage, ghost));
+    stage.certify(2, ghost).await;
+    stage.certify(40, B256::repeat_byte(0x55)).await;
+    assert!(wanted(&stage, ghost), "a certificate's word does not age");
+}
+
+/// A quiet loop wakes by itself for the next ask of a wanted block.
+#[tokio::test]
+async fn the_loop_wakes_for_the_next_ask() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let ghost = B256::repeat_byte(0x77);
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, ghost));
+    stage.drain().await;
+    assert_eq!(stage.rig.svc.retry_wake(), None, "nobody to ask");
+    let _peer = server(&mut stage, &[]).await;
+    stage.drain().await;
+    let next = stage.rig.svc.retry_wake().expect("a wake");
+    assert!(next > Instant::now() && next <= Instant::now() + crate::unnamed_gate::WANTED_PAUSE_MAX);
+    let end = Instant::now() + Duration::from_secs(8);
+    while stage.rig.svc.retry_wake() == Some(next) {
+        let left = end.checked_duration_since(Instant::now()).expect("asked in time");
+        tokio::time::timeout(left, Box::pin(stage.rig.svc.step())).await.expect("the loop wakes").expect("a step");
+    }
+    assert!(Instant::now() >= next, "asked at its time");
+    assert!(stage.rig.svc.unnamed.wanted().contains(&ghost));
+}
+
+/// What this node wrote to its journal is named after a restart: both blocks
+/// of one view run again when they come again, where of unnamed ones one does.
+#[tokio::test]
+async fn journalled_blocks_are_named() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut stage = Stage::at_view_2(8).await;
+    let blocks = stage.siblings(2, 2);
+    let mut journal = crate::block_journal::BlockJournal::open(dir.path()).expect("journal");
+    for block in &blocks {
+        journal.append(2, block.0, block.1.parent_hash, &block.2).expect("append");
+    }
+    stage.rig.svc.block_journal = Some(journal);
+    assert_eq!(within(stage.rig.svc.restore_block_journal()).await.expect("restore"), 2);
+    let before: Vec<_> = blocks.iter().map(|block| executions(&stage, block.0)).collect();
+    stage.rig.svc.imported.clear();
+    stage.rig.svc.remember_imported(stage.base.0);
+    for block in &blocks {
+        stage.rig.svc.body_store.remove(&block.0);
+        stage.deliver(block).await;
+    }
+    for (block, before) in blocks.iter().zip(before) {
+        assert!(!stage.waits(block));
+        assert_eq!(executions(&stage, block.0), before + 1);
+    }
+}
+
+/// The steps `stage`'s loop makes by itself in `time`.
+async fn steps_in(stage: &mut Stage, time: Duration) -> usize {
+    let end = Instant::now() + time;
+    let mut steps = 0;
+    while Instant::now() < end {
+        let _ = tokio::time::timeout(Duration::from_millis(500), Box::pin(stage.rig.svc.step())).await;
+        steps += 1;
+    }
+    steps
+}
+
+/// A halted node settles no wish, so what arrives after the halt makes none,
+/// and the loop does not wake for one: neither for a wrong copy nor for an
+/// honest child whose parent is not here.
+#[tokio::test]
+async fn a_halted_node_makes_no_wish_and_rests() {
+    for honest in [false, true] {
+        let mut stage = Box::pin(Stage::at_view_2(8)).await;
+        let parent = stage.block_on(&stage.base.1, 2, 0);
+        let child = stage.block_on(&parent.1, 3, 0);
+        let _peer = server(&mut stage, &[]).await;
+        stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, parent.0));
+        stage.rig.svc.engine.name_certified(&qc_for(&stage, 3, child.0));
+        let path = "x".into();
+        stage.rig.svc.apply_safety_halt(crate::safety_halt::SafetyHalt::Unreadable { path, error: "x".into() });
+        stage.deliver(&if honest { child } else { other_body(&parent) }).await;
+        assert!(stage.rig.svc.unnamed.wanted().is_empty(), "honest {honest}");
+        assert_eq!(stage.rig.svc.next_unnamed_wake(), None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let steps = steps_in(&mut stage, Duration::from_secs(1)).await;
+        assert!(steps < 100, "honest {honest}: {steps} steps in a second");
+    }
+}
+
+/// The fleet goes on over a certified block this node's layer refused: the
+/// held child brings the block back at a growing pause. Not never: the
+/// refusal may have been the layer's fault, and then the next copy counts.
+#[tokio::test]
+async fn a_refused_block_under_a_held_child_comes_back_at_growing_pauses() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let child = stage.block_on(&block.1, 3, 0);
+    let mut peer = server(&mut stage, &[block.clone(), child.clone()]).await;
+    let invalid = alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error: "bad state root".into() };
+    stage.rig.el.set_behaviour(MockBehaviour { new_payload_status: invalid, ..Default::default() });
+    stage.deliver(&block).await;
+    stage.certify(2, block.0).await;
+    stage.deliver(&child).await;
+    stage.propose(3, child.0, (2, block.0)).await;
+    let asked = Box::pin(drive(&mut stage, &mut [&mut peer], Duration::from_secs(10), |_, _| false)).await;
+    assert!(stage.rig.svc.held_bodies.contains(&child.0), "its child is held");
+    let ran = executions(&stage, block.0);
+    assert!((3..=6).contains(&ran) && asked[0] <= 6, "{ran} executions, {asked:?} asks");
+
+    stage.rig.el.set_behaviour(MockBehaviour::default());
+    let time = Duration::from_secs(15);
+    Box::pin(drive(&mut stage, &mut [&mut peer], time, |stage, _| stage.rig.svc.imported.contains(&child.0))).await;
+    assert!(stage.rig.svc.imported.contains(&block.0) && stage.rig.svc.imported.contains(&child.0));
+}
+
+/// The same road where the parent's body is here and its import brings it no
+/// nearer: started at the pause of the open blocks, not once a step.
+#[tokio::test]
+async fn a_parent_whose_body_is_here_is_started_at_a_pause_under_a_held_child() {
+    let mut stage = Stage::at_view_2(8).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let child = stage.block_on(&block.1, 3, 0);
+    stage.rig.svc.engine.name_certified(&qc_for(&stage, 2, block.0));
+    for (hash, header, rlp) in [&block, &child] {
+        stage.rig.svc.remember_block(*hash, header);
+        stage.rig.svc.remember_body(*hash, rlp.clone());
+    }
+    stage.rig.svc.held_bodies.push(child.0);
+    let mut starts = 0;
+    for _ in 0..100 {
+        stage.rig.svc.request_missing_held_parent(&mut Vec::new());
+        starts += std::mem::take(&mut stage.rig.svc.ready_bodies).len();
+    }
+    assert_eq!(starts, 1);
+    assert!(stage.rig.svc.driver.has_payload(&block.0), "read from the store");
+}
+
+/// The body of an imported block that somebody still waits for is taken.
+#[tokio::test]
+async fn an_imported_block_somebody_waits_for_is_stored() {
+    let mut stage = Stage::at_view_2(8).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    stage.deliver(&block).await;
+    assert!(stage.rig.svc.imported.contains(&block.0));
+    stage.rig.svc.body_store.remove(&block.0);
+    stage.deliver(&block).await;
+    assert!(!stage.rig.svc.body_store.contains_key(&block.0), "nobody asked");
+    stage.rig.svc.await_body(block.0);
+    stage.deliver(&other_body(&block)).await;
+    assert!(!stage.rig.svc.body_store.contains_key(&block.0));
+    stage.deliver(&block).await;
+    assert!(stage.rig.svc.body_store.contains_key(&block.0));
 }

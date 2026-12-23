@@ -57,7 +57,7 @@ fn executed(rig: &Rig) -> Vec<B256> {
     rig.el.calls().iter().filter_map(|c| if let ElCall::NewPayload(h) = c { Some(*h) } else { None }).collect()
 }
 
-fn catching_up(rig: &mut Rig, peer: PeerId, next: u64, target: u64) {
+pub(super) fn catching_up(rig: &mut Rig, peer: PeerId, next: u64, target: u64) {
     rig.svc.catch_up =
         Some(CatchUp::new(peer, next - 1, target));
 }

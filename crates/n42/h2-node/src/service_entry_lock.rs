@@ -145,7 +145,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         } else if self.withheld_entry.given_up == Some(block) {
             return;
         }
-        if !self.imported.contains(&block) && !self.take_withheld_block_from_layer(block).await {
+        if !self.imported.contains(&block)
+            && !(recheck_due(&mut self.withheld_entry.layer_asked) && self.take_from_layer(block).await)
+        {
             // Nobody may have it; asked for again until the hold-back ends.
             // A running catch-up fetches bodies itself.
             if self.catch_up.is_none() {
@@ -158,10 +160,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.make_durable(block).await;
         // The journalled run below the block, each with this node's verdict.
+        // An ancestor may be known to the execution layer alone as well.
         let mut verified = HashMap::new();
         let mut current = block;
         while let Some((_, parent)) = self.block_journal.as_ref().and_then(|journal| journal.get(&current)) {
-            if !self.imported.contains(&current)
+            if !(self.imported.contains(&current) || self.take_from_layer(current).await)
                 || !matches!(self.driver.imported_event(current).await, ConsensusEvent::BlockImported(_))
             {
                 break;
@@ -182,14 +185,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.say_withheld_entry();
     }
 
-    /// The block may be in the execution layer without this service knowing:
-    /// a restart that lost the journal's copy, or a block above the persisted
-    /// one. It is then imported as far as this service is concerned, as a
+    /// A withheld certificate's block, or an ancestor, may be in the execution
+    /// layer without this service knowing: a restart that lost the journal's
+    /// copy, or a block above the persisted one. It is then imported as far as this service is concerned, as a
     /// restored lock's block is. Not a block that came with a snapshot: it
     /// was not executed here. Returns whether it was taken.
-    async fn take_withheld_block_from_layer(&mut self, block: B256) -> bool {
+    async fn take_from_layer(&mut self, block: B256) -> bool {
         // An import under way reports itself.
-        if self.driver.importing().any(|importing| *importing == block) || !recheck_due(&mut self.withheld_entry.layer_asked) {
+        if self.driver.importing().any(|importing| *importing == block) {
             return false;
         }
         let el = self.driver.execution_layer_arc();

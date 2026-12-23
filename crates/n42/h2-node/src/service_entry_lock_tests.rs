@@ -306,6 +306,29 @@ async fn a_block_the_own_layer_holds_ends_the_hold_back() {
     }
 }
 
+/// Only this process restarted: the execution layer holds the block and its
+/// parent, neither persisted nor journalled. The parent is taken from it too,
+/// unless it came with a snapshot.
+#[tokio::test]
+async fn an_ancestor_only_the_own_layer_holds_is_proven_with_the_block() {
+    for (lowest_available, released) in [(0, true), (2, false)] {
+        let behaviour = MockBehaviour { lowest_available, ..Default::default() };
+        let found = Found { in_layer: &[1, 2], persisted: PersistedHeight::Known(0), behaviour, ..Found::default() };
+        let (mut rig, b, lock) = restart(found).await;
+        let (a, _, _) = block(1, ID.genesis_hash);
+        assert_eq!(lock, LOCK);
+        assert!(rig.svc.engine.withheld_entry());
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert_eq!(rig.svc.engine.withheld_entry(), !released, "lowest available {lowest_available}");
+        assert_eq!(rig.svc.engine.locked_qc().view, if released { ENTRY } else { LOCK });
+        assert_eq!(rig.svc.imported.contains(&a), released);
+        if released {
+            let journal = rig.svc.block_journal().expect("journal");
+            assert!(journal.contains(&a) && journal.contains(&b), "both durable");
+        }
+    }
+}
+
 /// Every block is here, but the QC does not verify: it is neither the lock
 /// nor sent on, and it is not looked at again.
 #[tokio::test]

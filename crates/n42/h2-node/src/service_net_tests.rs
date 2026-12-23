@@ -2721,3 +2721,21 @@ async fn a_restarted_member_advertises_what_it_pulls_under_an_anchor() {
         assert_eq!(b.svc.committed_height, Some(want), "{mode:?}, pipeline {pipeline}");
     }
 }
+
+/// The layer's head is past a committed block that is not on its chain: the
+/// head is not moved back to it, and the height is not taken as held.
+#[tokio::test]
+async fn the_head_is_not_moved_back_to_a_skipped_pulled_block() {
+    for (head_at, moves) in [(4usize, false), (3, true)] {
+        let (mut b, blocks) = third_uncommitted(SyncAnchorMode::Enforce, false).await;
+        let head = block_with_extra(head_at as u64, blocks[1].0, 78, Vec::new());
+        b.el.hold_block(held(&block_with_extra(3, blocks[1].0, 77, Vec::new())));
+        b.el.hold_block(held(&head));
+        b.svc.remember_block(head.0, &head.1);
+        within(b.svc.driver.head_to_pulled(head.0)).await.expect("the head");
+        let calls = b.el.calls().len();
+        assert_eq!(within(b.svc.make_pulled_canonical(3, blocks[2].0)).await, moves, "head at {head_at}");
+        assert_eq!(b.el.calls().len() > calls, moves, "a forkchoice");
+        assert_eq!(b.svc.driver.head(), if moves { blocks[2].0 } else { head.0 });
+    }
+}

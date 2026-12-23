@@ -589,7 +589,11 @@ where
                 Ok(cursor.seek_exact(ShardedKey::last(address))?.map(|(_, v)| v))
             }
             Self::StaticFile(_) => Err(ProviderError::UnsupportedProvider),
-            Self::RocksDB(batch) => batch.get::<tables::AccountsHistory>(ShardedKey::last(address)),
+            Self::RocksDB(batch) => {
+                // N42: read to be rewritten: not beside the index job.
+                batch.provider().n42_wait_history_job();
+                batch.get::<tables::AccountsHistory>(ShardedKey::last(address))
+            }
         }
     }
 

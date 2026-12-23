@@ -116,6 +116,9 @@ pub(crate) struct RocksDBWriteCtx {
     pub pending_batches: PendingRocksDBBatches,
     /// N42: whether the `AccountsHistory` index is written (`N42_ACCOUNT_HISTORY`, default on).
     pub write_account_history: bool,
+    /// N42: with `N42_ACCOUNT_HISTORY_LAG` the changed addresses are held for the index job, up to
+    /// this many blocks, instead of written (`n42_history_lag.rs`).
+    pub n42_hold_account_history: Option<usize>,
 }
 
 impl fmt::Debug for RocksDBWriteCtx {
@@ -126,6 +129,7 @@ impl fmt::Debug for RocksDBWriteCtx {
             .field("storage_settings", &self.storage_settings)
             .field("pending_batches", &"<pending batches>")
             .field("write_account_history", &self.write_account_history)
+            .field("n42_hold_account_history", &self.n42_hold_account_history)
             .finish()
     }
 }
@@ -628,6 +632,7 @@ impl RocksDBBuilder {
                 db,
                 metrics,
                 secondary_path,
+                n42_lag: Default::default(),
             })))
         } else {
             // Use OptimisticTransactionDB for MDBX-like transaction semantics (read-your-writes,
@@ -642,7 +647,11 @@ impl RocksDBBuilder {
                             code: -1,
                         }))
                     })?;
-            Ok(RocksDBProvider(Arc::new(RocksDBProviderInner::ReadWrite { db, metrics })))
+            Ok(RocksDBProvider(Arc::new(RocksDBProviderInner::ReadWrite {
+                db,
+                metrics,
+                n42_lag: Default::default(),
+            })))
         }
     }
 }
@@ -661,6 +670,10 @@ macro_rules! compress_to_buf_or_ref {
     };
 }
 
+// N42: the account-history index written beside the persistence loop.
+#[path = "n42_history_lag.rs"]
+mod n42_history_lag;
+
 /// `RocksDB` provider for auxiliary storage layer beside main database MDBX.
 #[derive(Debug)]
 pub struct RocksDBProvider(Arc<RocksDBProviderInner>);
@@ -673,6 +686,8 @@ enum RocksDBProviderInner {
         db: OptimisticTransactionDB,
         /// Metrics latency & operations.
         metrics: Option<RocksDBMetrics>,
+        /// N42: the account-history index job.
+        n42_lag: n42_history_lag::HistoryLag,
     },
     /// Secondary mode using `DB` opened with `open_cf_descriptors_as_secondary`.
     /// Supports catching up with the primary via `try_catch_up_with_primary`.
@@ -684,6 +699,8 @@ enum RocksDBProviderInner {
         metrics: Option<RocksDBMetrics>,
         /// Temporary directory for secondary LOG files, removed on drop.
         secondary_path: PathBuf,
+        /// N42: never holds anything; no job runs on a secondary.
+        n42_lag: n42_history_lag::HistoryLag,
     },
 }
 
@@ -1518,6 +1535,8 @@ impl RocksDBProvider {
         &self,
         last_indices: &[(Address, BlockNumber)],
     ) -> ProviderResult<WriteBatchWithTransaction<true>> {
+        // N42: a running index job ends first, and what it did above the marker is forgotten.
+        self.n42_reset_history_lag();
         let mut address_min_block: AddressMap<BlockNumber> =
             AddressMap::with_capacity_and_hasher(last_indices.len(), Default::default());
         for &(address, block_number) in last_indices {
@@ -1647,6 +1666,7 @@ impl RocksDBProvider {
         // source (and the rollback source) are written by the static-file task as before.
         let write_account_history = ctx.storage_settings.storage_v2 && ctx.write_account_history;
         let write_storage_history = ctx.storage_settings.storage_v2;
+        let first_block = ctx.first_block_number;
 
         // Propagate tracing context into rayon-spawned threads so that RocksDB
         // write spans appear as children of write_blocks_data in traces.
@@ -1663,6 +1683,19 @@ impl RocksDBProvider {
                 s.spawn(|_| {
                     let _guard = span.enter();
                     r_account_history = Some(self.write_account_history(plain_reverts, &ctx));
+                });
+            }
+
+            // N42: `N42_ACCOUNT_HISTORY_LAG`: only the addresses are kept; the job indexes them.
+            if let Some(max) = ctx.n42_hold_account_history {
+                s.spawn(move |_| {
+                    let changed = plain_reverts
+                        .par_iter()
+                        .map(|reverts| {
+                            reverts.accounts.iter().flatten().map(|(address, _)| *address).collect()
+                        })
+                        .collect();
+                    self.n42_hold_history(first_block, changed, max);
                 });
             }
 
@@ -1729,6 +1762,7 @@ impl RocksDBProvider {
     ) -> ProviderResult<()> {
         // N42: the three phases timed (map build, shard reads, batch build).
         let timers = crate::providers::n42_persist::metrics();
+        self.n42_wait_history_job();
         let phase = Instant::now();
         let mut account_history: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
 
@@ -2396,6 +2430,8 @@ impl<'a> RocksDBBatch<'a> {
             indices
         );
 
+        // N42: not beside the index job (`n42_history_lag.rs`).
+        self.provider.n42_wait_history_job();
         let last_key = ShardedKey::new(address, u64::MAX);
         let last_shard_opt = self.provider.get::<tables::AccountsHistory>(last_key.clone())?;
         let mut last_shard = last_shard_opt.unwrap_or_else(BlockNumberList::empty);
@@ -2468,6 +2504,8 @@ impl<'a> RocksDBBatch<'a> {
         address: Address,
         keep_to: BlockNumber,
     ) -> ProviderResult<()> {
+        // N42: not beside the index job (`n42_history_lag.rs`).
+        self.provider.n42_wait_history_job();
         let shards = self.provider.account_history_shards(address)?;
         if shards.is_empty() {
             return Ok(());
@@ -2609,6 +2647,8 @@ impl<'a> RocksDBBatch<'a> {
         address: Address,
         to_block: BlockNumber,
     ) -> ProviderResult<PruneShardOutcome> {
+        // N42: not beside the index job (`n42_history_lag.rs`).
+        self.provider.n42_wait_history_job();
         let shards = self.provider.account_history_shards(address)?;
         self.prune_history_shards_inner(
             shards,
@@ -2637,6 +2677,9 @@ impl<'a> RocksDBBatch<'a> {
         if targets.is_empty() {
             return Ok(PrunedIndices::default());
         }
+
+        // N42: not beside the index job (`n42_history_lag.rs`).
+        self.provider.n42_wait_history_job();
 
         debug_assert!(
             targets.windows(2).all(|w| w[0].0 < w[1].0),
@@ -2991,6 +3034,8 @@ impl<'a> RocksDBBatch<'a> {
     ///
     /// Used when unwinding from block 0 (i.e., removing all history).
     pub fn clear_account_history(&mut self, address: Address) -> ProviderResult<()> {
+        // N42: not beside the index job (`n42_history_lag.rs`).
+        self.provider.n42_wait_history_job();
         let shards = self.provider.account_history_shards(address)?;
         for (key, _) in shards {
             self.delete::<tables::AccountsHistory>(key)?;

@@ -411,8 +411,14 @@ impl RocksDBProvider {
         // N42: above the `N42_ACCOUNT_HISTORY=off` gap the index is deliberately missing and its
         // entries are not trusted by reads, so the range to heal is left alone: nothing in it is
         // unwound (`providers/database/n42_account_history.rs`).
-        if let Some(gap) = provider
-            .get_all_checkpoints()?
+        // Under `N42_ACCOUNT_HISTORY_LAG` entries inside the gap may exist and will be trusted once
+        // the marker passes them, so there the range is healed like any other.
+        let checkpoints = provider.get_all_checkpoints()?;
+        let n42_lagging = checkpoints
+            .iter()
+            .any(|(key, _)| key == crate::providers::n42_persist::ACCOUNT_HISTORY_LAG_KEY);
+        if !n42_lagging &&
+            let Some(gap) = checkpoints
             .into_iter()
             .find(|(key, _)| key == crate::providers::n42_persist::ACCOUNT_HISTORY_GAP_KEY)
             .map(|(_, gap)| gap.block_number) &&

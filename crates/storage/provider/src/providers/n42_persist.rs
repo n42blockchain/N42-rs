@@ -12,6 +12,10 @@
 //!   `AccountsHistory` index write. Account changesets are written as before. The first skipped
 //!   block is recorded durably as the account-history gap (see [`ACCOUNT_HISTORY_GAP_KEY`]);
 //!   historical account reads at or above it answer from the changesets instead of the index.
+//! * `N42_ACCOUNT_HISTORY_LAG=<blocks>` (default unset): the index is written beside the
+//!   persistence loop, for that many blocks at a time (`rocksdb/n42_history_lag.rs`). The gap
+//!   marker says where it is complete up to. `N42_ACCOUNT_HISTORY_LAG_THREADS` (default 8) sets
+//!   the job's threads.
 
 use metrics::Histogram;
 use reth_metrics::Metrics;
@@ -108,6 +112,11 @@ thread_local! {
     static QMDB_IN_SCOPE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     /// Test-only override of `N42_ACCOUNT_HISTORY=off`, per thread.
     static ACCOUNT_HISTORY_OFF_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test-only: see [`light_block_txs`].
+    #[cfg(test)]
+    static NO_LIGHT_BATCHES: Cell<bool> = const { Cell::new(false) };
+    /// Test-only override of `N42_ACCOUNT_HISTORY_LAG` (`0`: unset), per thread.
+    static ACCOUNT_HISTORY_LAG_OVERRIDE: Cell<Option<u64>> = const { Cell::new(None) };
     /// Test-only override of `N42_ACCOUNT_HISTORY_SCAN_MAX`, per thread.
     static ACCOUNT_HISTORY_SCAN_MAX_OVERRIDE: Cell<Option<u64>> = const { Cell::new(None) };
     /// Test-only override of `N42_PERSIST_REVERTS_IN_SCOPE`, per thread.
@@ -230,6 +239,72 @@ pub(crate) fn account_history_off() -> bool {
         off
     })
 }
+
+/// `N42_ACCOUNT_HISTORY_LAG=<blocks>`, read once: the `AccountsHistory` index is written by a job
+/// beside the persistence loop once this many persisted blocks wait for it (at once when blocks
+/// are small). Unset, `0` or not a number: the index is written with its batch, as upstream does;
+/// a database left with a lag by this mode is first caught up.
+pub(crate) fn account_history_lag() -> Option<u64> {
+    if let Some(value) = ACCOUNT_HISTORY_LAG_OVERRIDE.with(Cell::get) {
+        return (value > 0).then_some(value);
+    }
+    static LAG: OnceLock<Option<u64>> = OnceLock::new();
+    *LAG.get_or_init(|| {
+        let lag = std::env::var("N42_ACCOUNT_HISTORY_LAG")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|blocks| *blocks > 0);
+        if let Some(blocks) = lag {
+            tracing::info!(
+                target: "providers::db",
+                blocks,
+                threads = account_history_lag_threads(),
+                "N42_ACCOUNT_HISTORY_LAG: the AccountsHistory index is written beside the \
+                 persistence loop; reads above its reach scan the changesets"
+            );
+        }
+        lag
+    })
+}
+
+/// Test helper: overrides `N42_ACCOUNT_HISTORY_LAG` on this thread (`None` restores the env).
+#[cfg(test)]
+pub(crate) fn set_account_history_lag_override(value: Option<u64>) {
+    ACCOUNT_HISTORY_LAG_OVERRIDE.with(|cell| cell.set(value));
+}
+
+/// A batch with fewer transactions a block than this has the index follow at once: there is no
+/// load to keep out of the way of.
+const LIGHT_BLOCK_TXS: usize = 10_000;
+
+/// [`LIGHT_BLOCK_TXS`], or `0` (no batch is light) in a test that asks for it.
+pub(crate) fn light_block_txs() -> usize {
+    #[cfg(test)]
+    if NO_LIGHT_BATCHES.with(Cell::get) {
+        return 0;
+    }
+    LIGHT_BLOCK_TXS
+}
+
+/// Test helper: treats every batch on this thread as one under load.
+#[cfg(test)]
+pub(crate) fn set_no_light_batches(value: bool) {
+    NO_LIGHT_BATCHES.with(|cell| cell.set(value));
+}
+
+/// The index job's threads: `N42_ACCOUNT_HISTORY_LAG_THREADS`, default 8.
+pub(crate) fn account_history_lag_threads() -> usize {
+    std::env::var("N42_ACCOUNT_HISTORY_LAG_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|threads| *threads > 0)
+        .unwrap_or(8)
+}
+
+/// `StageCheckpoints` key present while the index may lag because of `N42_ACCOUNT_HISTORY_LAG`:
+/// entries at or above the gap marker may then exist, so the restart healer removes those above
+/// the checkpoint although the range lies in the gap.
+pub(crate) const ACCOUNT_HISTORY_LAG_KEY: &str = "N42AccountHistoryLag";
 
 /// Whether account-history shards are stored run-length encoded (`N42_HISTORY_RUNS=1`). Read once.
 ///

@@ -532,6 +532,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             pending_batches: self.pending_rocksdb_batches.clone(),
             // N42: `N42_ACCOUNT_HISTORY=off` skips the `AccountsHistory` write.
             write_account_history: !crate::providers::n42_persist::account_history_off(),
+            n42_hold_account_history: None,
         }
     }
 
@@ -636,9 +637,23 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 self.static_file_write_ctx(save_mode, first_number, last_block_number)
             })
             .transpose()?;
-        let rocksdb_ctx = first_number.map(|first_number| self.rocksdb_write_ctx(first_number));
+        let mut rocksdb_ctx = first_number.map(|first_number| self.rocksdb_write_ctx(first_number));
         let rocksdb_enabled =
             rocksdb_ctx.as_ref().is_some_and(|ctx| ctx.storage_settings.storage_v2);
+        // N42: `N42_ACCOUNT_HISTORY_LAG`: the index is written beside this batch, not in it.
+        let n42_history_lag = match rocksdb_ctx.as_mut() {
+            Some(ctx) if rocksdb_enabled && ctx.write_account_history && save_mode.with_state() => {
+                let txs: usize =
+                    blocks.iter().map(|b| b.recovered_block().body().transaction_count()).sum();
+                let lag = self.n42_begin_lagging_history(ctx.first_block_number, block_count, txs)?;
+                if let Some(lag) = &lag {
+                    ctx.write_account_history = lag.write_with_batch;
+                    ctx.n42_hold_account_history = lag.hold;
+                }
+                lag
+            }
+            _ => None,
+        };
 
         // N42: each block's plain-state reverts, converted once for the static-file changesets and
         // the RocksDB history indices, which converted the same reverts four times a block
@@ -945,7 +960,9 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             }
             // N42: a batch that skipped the account-history index opens the gap marker (in this
             // transaction, so it commits with the batch); see `n42_account_history.rs`.
-            if let (true, Some(first_number), Some(ctx)) =
+            if let Some(lag) = &n42_history_lag {
+                self.n42_note_lagging_history(lag, last_block_number)?;
+            } else if let (true, Some(first_number), Some(ctx)) =
                 (rocksdb_enabled, first_number, rocksdb_ctx.as_ref()) &&
                 !ctx.write_account_history
             {

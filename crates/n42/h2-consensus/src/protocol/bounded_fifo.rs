@@ -1,7 +1,7 @@
 //! Small bounded map with insertion-order eviction.
 //!
 //! Used by the consensus engine to cap the proposal-side caches
-//! (`pending_tx_roots`, `pending_changes_hashes`) at a fixed size while
+//! (`pending_changes_hashes`, `header_views`) at a fixed size while
 //! evicting in true FIFO order. The previous implementation used a bare
 //! `HashMap` and called `keys().next()` to "find the oldest" entry, but
 //! `HashMap`'s key iteration order is unspecified, so the eviction was
@@ -59,16 +59,6 @@ where
         self.map.get(key)
     }
 
-    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
-        let removed = self.map.remove(key);
-        // edition-2021: N42-26 writes this as a let-chain.
-        if removed.is_some()
-            && let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
-        removed
-    }
-
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
@@ -108,30 +98,5 @@ mod tests {
         assert!(m.get(&1).is_none());
         assert_eq!(m.get(&2), Some(&20));
         assert_eq!(m.get(&3), Some(&30));
-    }
-
-    #[test]
-    fn explicit_remove_clears_both_structures() {
-        let mut m = BoundedFifoMap::<u32, u32>::new(3);
-        m.insert(1, 10);
-        m.insert(2, 20);
-        m.insert(3, 30);
-        assert_eq!(m.remove(&2), Some(20));
-        assert_eq!(m.len(), 2);
-        // After removing 2, inserting 4 must evict 1 (still the oldest), not 3.
-        m.insert(4, 40);
-        m.insert(5, 50);
-        assert!(m.get(&1).is_none());
-        assert_eq!(m.get(&3), Some(&30));
-        assert_eq!(m.get(&4), Some(&40));
-        assert_eq!(m.get(&5), Some(&50));
-    }
-
-    #[test]
-    fn remove_missing_is_noop() {
-        let mut m = BoundedFifoMap::<u32, u32>::new(2);
-        m.insert(1, 10);
-        assert_eq!(m.remove(&999), None);
-        assert_eq!(m.len(), 1);
     }
 }

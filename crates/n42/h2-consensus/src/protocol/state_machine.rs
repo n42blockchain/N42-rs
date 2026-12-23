@@ -715,10 +715,6 @@ pub struct ConsensusEngine {
     pub(super) last_vote: Option<n42_h2_primitives::consensus::Vote>,
     /// Timing from the last committed view (preserved across advance_to_view).
     last_committed_timing: Option<ViewTiming>,
-    /// Pending tx_root_hash values for Baby Raptr DA verification.
-    /// Maps block_hash -> tx_root_hash for proposals awaiting verification.
-    /// Bounded to 64 entries; oldest evicted when full.
-    pub(super) pending_tx_roots: BoundedFifoMap<B256, B256>,
     /// `validator_changes_hash` per pending proposal, captured at process_proposal
     /// (or on_block_ready for the leader). Looked up at R2 commit-vote signing
     /// time so the same `changes_hash` enters the BLS message that
@@ -892,7 +888,6 @@ impl ConsensusEngine {
             view_timing: ViewTiming::new(),
             last_vote: None,
             last_committed_timing: None,
-            pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
             header_views: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
             block_times: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
@@ -1046,7 +1041,6 @@ impl ConsensusEngine {
             view_timing: ViewTiming::new(),
             last_vote: None,
             last_committed_timing: None,
-            pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
             header_views: BoundedFifoMap::new(HEADER_VIEWS_KEPT),
             block_times: BoundedFifoMap::new(HEADER_VIEWS_KEPT),

@@ -751,11 +751,6 @@ impl ConsensusEngine {
         self.pending_changes_hashes
             .insert(proposal.block_hash, changes_hash);
 
-        // Store pending tx_root_hash for future DA verification if present.
-        if let Some(tx_root) = proposal.tx_root_hash {
-            self.pending_tx_roots.insert(proposal.block_hash, tx_root);
-        }
-
         self.processed_proposal = Some(proposal_commitment);
         self.round_state.enter_voting();
         self.view_timing.proposal_received = Some(std::time::Instant::now());

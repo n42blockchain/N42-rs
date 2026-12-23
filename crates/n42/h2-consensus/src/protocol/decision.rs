@@ -177,9 +177,6 @@ impl ConsensusEngine {
         // higher Decide that one can be above the view entered here).
         let this_commit = decide.commit_qc.clone();
 
-        // Clean up pending tx_root_hash for the committed block.
-        self.pending_tx_roots.remove(&decide.block_hash);
-
         self.emit(EngineOutput::BlockCommitted {
             view: decide.view,
             block_hash: decide.block_hash,

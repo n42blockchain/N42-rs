@@ -91,6 +91,22 @@ pub fn select<T: reth_transaction_pool::PoolTransaction>(
     parent: B256,
     gas_limit: u64,
 ) -> n42_tx_queue::QueueBest<T> {
+    select_within(queue, parent, gas_limit, crate::payload::build_gas_cap())
+}
+
+/// [`select`] for a build that fills at most `cap` gas (0: no cap) of a block
+/// whose header allows `header_gas_limit`: the plan is made for what the
+/// build fills. One made for the header's limit takes frames the build then
+/// refuses one transaction at a time, and a road frame that comes back so is
+/// not recognised as a frame: its transactions stay at the lanes' heads
+/// without one, and no later frame of their senders can be planned.
+fn select_within<T: reth_transaction_pool::PoolTransaction>(
+    queue: &n42_tx_queue::TxQueue<T>,
+    parent: B256,
+    header_gas_limit: u64,
+    cap: u64,
+) -> n42_tx_queue::QueueBest<T> {
+    let gas_limit = crate::payload::fill_gas_limit(header_gas_limit, cap);
     let mut times = SelectTimes::default();
     let select_at = std::time::Instant::now();
     LATE_BODY.with(|slot| *slot.borrow_mut() = None);
@@ -2378,3 +2394,7 @@ mod retention_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "corpus_frames_tests.rs"]
+mod corpus_frames_tests;

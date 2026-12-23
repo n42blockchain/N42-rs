@@ -5702,13 +5702,13 @@ const MIN_TRANSACTION_GAS: u64 = 21_000;
 /// this node fills, under the header's own limit. A leader's choice only --
 /// validity knows nothing of it. It lets a measurement fix the block size
 /// while the gas limit stays at twice the filled gas, so the base fee holds.
-fn build_gas_cap() -> u64 {
+pub(crate) fn build_gas_cap() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| n42_env::parse("N42_BUILD_GAS_CAP", 0))
 }
 
 /// The gas a build may fill under a header limit of `block_gas_limit`.
-const fn fill_gas_limit(block_gas_limit: u64, cap: u64) -> u64 {
+pub(crate) const fn fill_gas_limit(block_gas_limit: u64, cap: u64) -> u64 {
     if cap == 0 || cap > block_gas_limit { block_gas_limit } else { cap }
 }
 

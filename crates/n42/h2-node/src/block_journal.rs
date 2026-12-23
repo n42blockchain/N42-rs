@@ -104,7 +104,7 @@ impl BlockJournal {
         let dir = dir.into();
         if !dir.is_dir() {
             fs::create_dir_all(&dir).map_err(io(&dir))?;
-            let parent = dir.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let parent = dir.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
             File::open(parent).and_then(|parent| parent.sync_all()).map_err(io(parent))?;
         }
         let mut journal = Self { dir, index: HashMap::new(), by_number: BTreeMap::new() };

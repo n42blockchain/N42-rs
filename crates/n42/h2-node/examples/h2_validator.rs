@@ -800,7 +800,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // anchor CommitQC as its lock and enters its view + 1, journalled
         // before anything is signed -- once the anchor is re-verified and
         // bound to this node's snapshot (its QC or headers reach the
-        // execution layer's head). A journal present wins; any failure
+        // execution layer's head). A journal present decides the view, and its
+        // lock is raised to the anchor's or its entry certificate's CommitQC
+        // when that is higher; any other failure
         // (unreadable or oversized file, another snapshot's anchor, a QC
         // that does not verify) is logged and the node starts as without
         // it. The vote floor rules above are unchanged by any of this.
@@ -817,54 +819,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (latest, head) = start.el_head;
             println!("execution    : at {latest} ({head:#x}), not at the checkpoint's {hash:#x}; starting from the execution layer (not reported committed)");
         }
-        if let Some(err) = &start.anchor_read_error {
-            eprintln!("cp1 anchor   : NOT READ ({err}); starting without it");
-        }
-        {
-            use n42_h2_node::cp1_anchor::AnchorSeed;
-            match &start.seed {
-                Some(AnchorSeed::JournalPresent) if start.anchor_present => {
-                    println!(
-                        "cp1 anchor   : present, not used (the consensus journal decides the start); lock view {}",
-                        engine.locked_qc().view
-                    );
-                }
-                Some(AnchorSeed::LockBelowAnchor { lock_view, anchor_view }) => {
-                    eprintln!(
-                        "cp1 anchor   : REFUSING TO START: the restored lock is at view {lock_view}, below this datadir's \
-                         verified anchor CommitQC of view {anchor_view}, and adopting it failed (see the log); fix the \
-                         consensus datadir's storage or re-import the bundle into a new directory"
-                    );
-                    return Err(format!(
-                        "the restored lock (view {lock_view}) is below the anchor CommitQC (view {anchor_view})"
-                    )
-                    .into());
-                }
-                None | Some(AnchorSeed::NoAnchor | AnchorSeed::JournalPresent) => {}
-                Some(AnchorSeed::Seeded { qc_view, view }) => {
-                    println!("cp1 anchor   : locked on the anchor CommitQC of view {qc_view}; entered view {view} (journalled)");
-                }
-                Some(AnchorSeed::Refused(reason)) => {
-                    eprintln!("cp1 anchor   : REFUSED ({reason}); starting without it");
-                    tracing::warn!(target: "n42.h2.node", %reason, "the CP1 anchor QC was refused; starting without it");
-                }
-                Some(AnchorSeed::EntryWriteFailed { qc_view, reason }) => {
-                    eprintln!(
-                        "cp1 anchor   : REFUSING TO START: the anchor CommitQC of view {qc_view} verified, but its view \
-                         entry could not be journalled ({reason}); the lock stays below it"
-                    );
-                    return Err(format!("the CP1 anchor's entry write failed: {reason}").into());
-                }
-                Some(AnchorSeed::LockedNotEntered { qc_view, reason }) => {
-                    eprintln!(
-                        "cp1 anchor   : NOT SEEDED: the lock was raised to the anchor CommitQC of view {qc_view} in memory, \
-                         but the view was not entered ({reason}); starting at view {} with that lock",
-                        engine.current_view()
-                    );
-                    tracing::warn!(target: "n42.h2.node", qc_view, %reason, view = engine.current_view(),
-                        "CP1 anchor: lock raised in memory, view entry not journalled; not seeded");
-                }
+        let report =
+            n42_h2_node::start_report::start_report(&start, engine.locked_qc().view, engine.current_view());
+        for line in &report.lines {
+            if line.error {
+                eprintln!("{}", line.text);
+                tracing::warn!(target: "n42.h2.node", "{}", line.text);
+            } else {
+                println!("{}", line.text);
             }
+        }
+        // Nothing was signed; exit code 1 (docs/OPERATOR_FAULTS.md 6 and 7).
+        if let Some(refusal) = report.refusal {
+            return Err(refusal.into());
         }
         let mut driver = n42_h2_node::settlement_start::start_driver(el, start.start);
         // The execution layer's persistence readings, polled beside the loop

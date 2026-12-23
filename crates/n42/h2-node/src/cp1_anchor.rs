@@ -38,14 +38,19 @@
 //!   entry certificate, so a restart would otherwise come back at lock 0.
 //!   An anchor that verifies but could not be adopted (the entry write
 //!   failed) refuses the start ([`AnchorSeed::LockBelowAnchor`]); one that
-//!   does not verify is logged and ignored, as at a first start;
-//! - the QC of the journalled entry certificate is a different case (ruling
-//!   49): its block may be durable nowhere (a power cut after a `PrepareQC`
-//!   and before the body reached any disk), and a set with too many members
-//!   locked on such a block never commits again. The seed only logs one that
-//!   is above the lock; [`lock_from_entry`] raises the lock to it later in
-//!   the start, and only when the block and its ancestors are held here
-//!   durably and verified (`H2Service::restore_block_journal`);
+//!   does not decode or verify leaves the journal's lock
+//!   ([`AnchorSeed::Unusable`]);
+//! - the QC of the journalled entry certificate, by the domain it *verifies*
+//!   in (ruling 49), whatever the record says. A `CommitQC` raises the lock
+//!   at every start with a journal, its block held here or not
+//!   ([`lock_from_entry_commit`]): a quorum made that block durable before it
+//!   signed (AM35), so its body exists. This is also what holds the anchor's
+//!   lock when the anchor file is gone or damaged. A `PrepareQC`'s block may
+//!   be durable nowhere (a power cut before the body reached any disk), and a
+//!   set with too many members locked on such a block never commits again:
+//!   [`lock_from_entry`] raises the lock to it later in the start, and only
+//!   when the block and its ancestors are held here durably and verified
+//!   (`H2Service::restore_block_journal`);
 //! - a seed whose entry write fails refuses the start
 //!   ([`AnchorSeed::EntryWriteFailed`]): the lock would stay below the anchor;
 //! - an anchor that does not decode or verify is refused (logged) and the
@@ -116,8 +121,24 @@ fn check_bundle_shape(headers: &[(B256, N42Header)], pivot: u64) -> Result<(), S
 pub enum AnchorSeed {
     /// No anchor file: a node not started from a bundle.
     NoAnchor,
-    /// A journal was found: it decides the start, the anchor is not read.
+    /// A journal was found and no anchor was given: the journal decides the
+    /// start.
     JournalPresent,
+    /// A journal was found, and the lock was raised to the anchor `CommitQC`
+    /// of `qc_view`, verified again.
+    LockRaised {
+        /// The anchor QC's view.
+        qc_view: u64,
+    },
+    /// A journal was found, and its lock is at or above the verified anchor
+    /// `CommitQC` of `qc_view`: nothing changed.
+    NotNeeded {
+        /// The anchor QC's view.
+        qc_view: u64,
+    },
+    /// A journal was found, and the anchor does not decode or does not verify
+    /// as a `CommitQC` here: the journal's lock stands.
+    Unusable(String),
     /// The anchor does not decode, verify or belong to this node's
     /// snapshot; nothing changed.
     Refused(String),
@@ -216,10 +237,6 @@ pub fn seed_from_anchor(
     snapshot_head: Option<(u64, B256)>,
 ) -> AnchorSeed {
     if journal_present {
-        if let Some(qc) = engine.entry_qc_above_lock() {
-            tracing::info!(target: "n42.h2.node", lock_view = engine.locked_qc().view, qc_view = qc.view, block = %qc.block_hash,
-                "the journalled entry certificate's QC is above the restored lock; the lock stands unless its block proves durable and verified here");
-        }
         return payload.map_or(AnchorSeed::JournalPresent, |payload| lock_from_anchor(engine, payload));
     }
     let Some(payload) = payload else {
@@ -277,13 +294,13 @@ pub fn seed_from_anchor(
 /// seed adopts it: below the view in place, otherwise by a journalled entry
 /// of its view + 1. [`AnchorSeed::LockBelowAnchor`] when it
 /// verifies but the lock stays below it; an anchor that does not decode or
-/// verify is logged and changes nothing ([`AnchorSeed::JournalPresent`]).
+/// verify is logged and changes nothing ([`AnchorSeed::Unusable`]).
 pub fn lock_from_anchor(engine: &mut ConsensusEngine, payload: &[u8]) -> AnchorSeed {
     let checked = match check_commit_qc_capped(&CommitQcRequest::HIGHEST, payload, MAX_BUNDLE_ANCHOR_HEADERS) {
         Ok(checked) => checked,
         Err(err) => {
             tracing::warn!(target: "n42.h2.node", %err, "the CP1 anchor does not decode; the journal's lock stands");
-            return AnchorSeed::JournalPresent;
+            return AnchorSeed::Unusable(format!("does not decode: {err}"));
         }
     };
     let qc = match engine.verify_sync_anchor_qc(&checked.qc) {
@@ -291,25 +308,26 @@ pub fn lock_from_anchor(engine: &mut ConsensusEngine, payload: &[u8]) -> AnchorS
         verdict => {
             tracing::warn!(target: "n42.h2.node", qc_view = checked.qc.view, ?verdict,
                 "the CP1 anchor does not verify as a CommitQC here; the journal's lock stands");
-            return AnchorSeed::JournalPresent;
+            return AnchorSeed::Unusable(format!("the QC of view {} does not verify as a CommitQC: {verdict:?}", checked.qc.view));
         }
     };
     let before = engine.locked_qc().view;
-    if qc.view > before {
-        // The seed's adoption: the entry, when there is one, journalled with
-        // the anchor's Commit domain.
-        match engine.adopt_verified_qc_and_enter(&qc, Some(QcDomain::Commit(B256::ZERO))) {
-            Ok((_, entered)) => tracing::info!(target: "n42.h2.node", from = before, to = engine.locked_qc().view,
-                view = engine.current_view(), entered, "lock raised to the CP1 anchor CommitQC"),
-            Err(err) => tracing::warn!(target: "n42.h2.node", qc_view = qc.view, %err,
-                "the CP1 anchor CommitQC could not be adopted as the lock"),
-        }
+    if qc.view <= before {
+        return AnchorSeed::NotNeeded { qc_view: qc.view };
+    }
+    // The seed's adoption: the entry, when there is one, journalled with
+    // the anchor's Commit domain.
+    match engine.adopt_verified_qc_and_enter(&qc, Some(QcDomain::Commit(B256::ZERO))) {
+        Ok((_, entered)) => tracing::info!(target: "n42.h2.node", from = before, to = engine.locked_qc().view,
+            view = engine.current_view(), entered, "lock raised to the CP1 anchor CommitQC"),
+        Err(err) => tracing::warn!(target: "n42.h2.node", qc_view = qc.view, %err,
+            "the CP1 anchor CommitQC could not be adopted as the lock"),
     }
     let lock_view = engine.locked_qc().view;
     if lock_view < qc.view {
         return AnchorSeed::LockBelowAnchor { lock_view, anchor_view: qc.view };
     }
-    AnchorSeed::JournalPresent
+    AnchorSeed::LockRaised { qc_view: qc.view }
 }
 
 /// The anchor's `CommitQC` and its hash-chained headers, for the
@@ -324,6 +342,38 @@ pub fn anchor_commit(
     match engine.verify_sync_anchor_qc(&checked.qc) {
         SyncQcVerdict::Anchor(qc) => Some((*qc, checked.headers)),
         _ => None,
+    }
+}
+
+/// On a start with a journal: raises the lock to the journalled entry
+/// certificate's QC ([`ConsensusEngine::entry_qc_above_lock`]) when that
+/// verifies as a `CommitQC` of its view's set, checked here in full whatever
+/// domain the record names, and whether or not its block is held here
+/// (ruling 49 (b)). Never lowers the lock. Returns the view the lock was
+/// raised to; `None` when it stands (a QC that is no verified `CommitQC` is
+/// left to [`lock_from_entry`]).
+pub fn lock_from_entry_commit(engine: &mut ConsensusEngine) -> Option<u64> {
+    let qc = engine.entry_qc_above_lock()?.clone();
+    let before = engine.locked_qc().view;
+    if let Err(reason) = engine.verify_commit_qc_strict(&qc) {
+        tracing::info!(target: "n42.h2.node", lock_view = before, qc_view = qc.view, block = %qc.block_hash, reason,
+            "the journalled entry certificate's QC is above the restored lock and is not a verified CommitQC; the lock stands unless its block proves durable and verified here");
+        return None;
+    }
+    engine.note_verified_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
+    match engine.adopt_verified_qc_by(&qc, QcCarrier::AboveView) {
+        Ok(adoption) if adoption.lock_moved() => {
+            tracing::info!(target: "n42.h2.node", from = before, to = qc.view, block = %qc.block_hash, ?adoption,
+                "lock raised to the journalled entry certificate's CommitQC");
+            Some(qc.view)
+        }
+        // Not reached by a restored engine, whose view is above its entry
+        // QC's: the lock is raised in place, with nothing to write.
+        outcome => {
+            tracing::error!(target: "n42.h2.node", qc_view = qc.view, ?outcome,
+                "the journalled entry certificate's CommitQC could not be adopted as the lock");
+            None
+        }
     }
 }
 

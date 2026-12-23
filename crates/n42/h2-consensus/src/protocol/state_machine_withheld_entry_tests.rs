@@ -226,7 +226,10 @@ fn a_higher_lock_does_not_release_it() {
     assert_eq!(replied(&r.e, 0), Some(bytes(&r.cert)));
 }
 
-/// A QC that does not verify is not sent on, though its block is held.
+/// A certificate whose QC does not verify is not sent on, though its block is
+/// held. It is dropped at the restore (V14-1: a restored certificate is verified
+/// again and counts for nothing if it fails), so nothing is left to withhold,
+/// and no block brings it back.
 #[test]
 fn a_certificate_whose_qc_does_not_verify_is_not_released() {
     for by_tc in [false, true] {
@@ -236,9 +239,9 @@ fn a_certificate_whose_qc_does_not_verify_is_not_released() {
         let cert = if by_tc { EntryCertificate::Tc(tc_with(&r.e, &r.sks, &r.vs, &damaged)) } else { EntryCertificate::Qc(damaged.clone()) };
         r.e.forget_journalled_entry();
         r.e.restore_entry_certificates_with_domains([(cert, QcDomain::Vote)]);
-        assert!(r.e.withheld_entry(), "by_tc {by_tc}");
+        assert!(r.e.journalled_entry().is_none() && !r.e.withheld_entry(), "by_tc {by_tc}: dropped");
         r.e.release_withheld_entry(damaged.block_hash);
-        assert!(r.e.withheld_entry(), "by_tc {by_tc}");
+        assert!(r.e.journalled_entry().is_none(), "by_tc {by_tc}");
         assert!(r.e.view_report_certificate().is_none(), "by_tc {by_tc}");
         assert_eq!(replied(&r.e, 0), Some(bytes(&EntryCertificate::Qc(r.e.locked_qc().clone()))), "by_tc {by_tc}");
     }
@@ -657,4 +660,51 @@ fn a_lower_timeout_after_a_higher_one_does_not_lower_the_join() {
     assert_eq!(e.current_view(), 6, "7 and 6, not 5 and 6");
     let Some(EntryCertificate::Jc(jc)) = e.journalled_entry() else { panic!("a join certificate") };
     assert_eq!(jc.entries, vec![(1, 7), (2, 6)]);
+}
+
+/// A held TC whose own step ends at or below `w` and whose HighQC is of exactly
+/// `w` moves no member out of `w` (`view_cert/1` R2, R4), so it does not take
+/// the place of this member's Timeout for `w`. The HighQC is above the lock and
+/// the TC is not withheld: its QC is a commit QC, or its block is proven.
+#[test]
+fn a_tc_that_only_raises_the_lock_does_not_replace_the_timeout() {
+    for (committed, asked_first) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut r = restarted(0, true);
+        let block = B256::repeat_byte(0x20);
+        let qc = if committed {
+            let message = r.e.signing_profile.commit_message(ENTRY, block, B256::ZERO);
+            let mut votes = VoteCollector::new(ENTRY, block, r.vs.len());
+            for i in 0..3u32 {
+                votes.add_vote(i, r.e.signing_profile.sign(&r.sks[i as usize], &message)).expect("a vote");
+            }
+            votes.build_qc_with_profile_message(&r.vs, &message, r.e.signing_profile).expect("a commit QC")
+        } else {
+            prepare_qc(&r.e, &r.sks, &r.vs, ENTRY, block)
+        };
+        let message = r.e.signing_profile.timeout_message(15);
+        let mut collector = TimeoutCollector::new(15, r.vs.len());
+        for i in 0..3u32 {
+            collector.add_timeout(i, r.e.signing_profile.sign(&r.sks[i as usize], &message), qc.clone()).expect("a timeout");
+        }
+        let tc = collector.build_tc_with_profile(&r.vs, r.e.signing_profile).expect("a TC");
+        r.e.forget_journalled_entry();
+        r.e.restore_entry_certificates_with_domains([(EntryCertificate::Tc(tc), QcDomain::Unknown)]);
+        r.e.release_withheld_entry(block);
+        assert!(!r.e.withheld_entry(), "committed {committed}");
+        assert_eq!(r.e.locked_qc().view, LOCK);
+        assert!(r.e.view_cert_reply(ENTRY).is_some(), "there is a reply");
+        // Asked before its own Timeout, the wish stands until that one; it is
+        // looked at again then and must not be dropped.
+        if asked_first {
+            behind(&mut r, ENTRY, 1);
+        }
+        r.e.on_timeout().expect("the timer");
+        if !asked_first {
+            behind(&mut r, ENTRY, 1);
+        }
+        assert_eq!(views(&timeouts(&mut r)), vec![(NOW, LOCK), (ENTRY, LOCK)], "committed {committed}, asked first {asked_first}");
+        // One view lower the HighQC does lead out: the certificate is the answer.
+        behind(&mut r, ENTRY - 1, 2);
+        assert!(timeouts(&mut r).is_empty(), "committed {committed}");
+    }
 }

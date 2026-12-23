@@ -248,3 +248,13 @@ fn an_abstaining_node_s_timeout_completes_a_tc() {
     a.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(w_timeout))).expect("W's timeout");
     assert_eq!(a.current_view(), view + 1, "the TC formed with W's Timeout");
 }
+
+/// A vote log that does not know collected floors keeps its member abstaining.
+#[test]
+fn a_vote_log_that_cannot_record_a_collected_floor_ends_no_abstention() {
+    let (mut engine, _, _, _rx, log) = engine_with_log(1);
+    engine.abstain_without_floor();
+    assert!(engine.take_collected_floor(30, 0).is_err());
+    assert!(engine.vote_floor().is_abstaining());
+    assert!(log.floors.lock().expect("floors").is_empty(), "nothing recorded");
+}

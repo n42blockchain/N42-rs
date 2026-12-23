@@ -40,6 +40,18 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// As [`Self::record_vote_floor`], for a floor collected from view
+    /// reports: the floor is recorded, and a record that the member abstains
+    /// MUST stay beside it, so that a restart abstains and collects anew.
+    /// [`Self::record_vote_floor`] with the same floor ends that record, once a
+    /// commit above the floor is durable
+    /// (`ConsensusEngine::settle_collected_floor`). The default refuses, so a
+    /// writer that does not know this call (a wrapper that does not pass it on)
+    /// leaves its member abstaining rather than ending the abstention early.
+    fn record_collected_floor(&self, floor: u64) -> ConsensusResult<()> {
+        Err(ConsensusError::VoteLogFsync(format!("this vote log cannot record the collected floor {floor}")))
+    }
+
     /// AM38 item 9: record `view` as the view this node is in, on entering
     /// it and before acting in it (arming, voting, proposing or sending a
     /// Timeout), so a restart resumes at it or above. MUST `fsync` before
@@ -129,6 +141,10 @@ impl VoteLogWriter for NoopVoteLog {
         _view: u64,
         _locked_qc: &QuorumCertificate,
     ) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    fn record_collected_floor(&self, _floor: u64) -> ConsensusResult<()> {
         Ok(())
     }
 }

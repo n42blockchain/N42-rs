@@ -112,12 +112,16 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     );
     engine.enable_h2_v4_signing(ID);
     let cert = if found.by_tc {
-        EntryCertificate::Tc(TimeoutCertificate {
-            view: ENTRY,
-            aggregate_signature: entry.aggregate_signature.clone(),
-            signers: entry.signers.clone(),
-            high_qc: entry,
-        })
+        // A restart verifies the certificate, so this one is signed.
+        let (view, profile) = (found.entry_view + 1, rig.svc.engine.signing_profile());
+        let mut timeouts = n42_h2_consensus::TimeoutCollector::new(view, 4);
+        for i in [1u32, 2, 3] {
+            let signature = profile.sign(&rig.keys[i as usize], &profile.timeout_message(view));
+            timeouts.add_timeout(i, signature, QuorumCertificate::genesis()).expect("a timeout");
+        }
+        let set = rig.svc.engine.epoch_manager().current_validator_set();
+        let tc = timeouts.build_tc_with_profile(set, profile).expect("a TC");
+        EntryCertificate::Tc(TimeoutCertificate { high_qc: entry, ..tc })
     } else {
         EntryCertificate::Qc(entry)
     };
@@ -330,17 +334,19 @@ async fn an_ancestor_only_the_own_layer_holds_is_proven_with_the_block() {
 }
 
 /// Every block is here, but the QC does not verify: it is neither the lock
-/// nor sent on, and it is not looked at again.
+/// nor sent on. The restore drops it (V14-1), so nothing is held back and
+/// nothing is looked for.
 #[tokio::test]
-async fn a_certificate_whose_qc_does_not_verify_stays_held_back() {
+async fn a_certificate_whose_qc_does_not_verify_is_dropped() {
     for journalled in [&[1u64, 2] as &[u64], &[1]] {
-        let (mut rig, b, lock) = restart(Found { journalled, in_layer: &[2], forged: true, ..Found::default() }).await;
+        let (mut rig, _, lock) = restart(Found { journalled, in_layer: &[2], forged: true, ..Found::default() }).await;
         assert_eq!(lock, LOCK, "journalled {journalled:?}");
         within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
         assert_eq!(rig.svc.engine.locked_qc().view, LOCK, "journalled {journalled:?}");
-        assert!(rig.svc.engine.withheld_entry(), "journalled {journalled:?}");
+        assert!(rig.svc.engine.journalled_entry().is_none(), "journalled {journalled:?}");
+        assert!(!rig.svc.engine.withheld_entry(), "journalled {journalled:?}");
         assert!(rig.svc.engine.view_cert_reply(LOCK + 1).is_none(), "journalled {journalled:?}");
-        assert_eq!(rig.svc.withheld_entry.bad_qc, Some(b), "journalled {journalled:?}");
+        assert!(rig.svc.withheld_entry.wish.is_none(), "journalled {journalled:?}");
     }
 }
 

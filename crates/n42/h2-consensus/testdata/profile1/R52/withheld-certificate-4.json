@@ -2,14 +2,14 @@
  "schema": "n42-withheld-certificate-4",
  "replaces": "n42-withheld-certificate-3",
  "changes": [
-  "The incoming Timeouts state their HighQC, PrepareQC(25). A member may take it as its lock before it answers.",
-  "The answer's HighQC is the lock in force, so 0 or 25. Any QC for a withheld block fails.",
-  "'times' is said to hold within one timeout interval.",
+  "The incoming Timeouts state their HighQC, PrepareQC(25).",
+  "The answer's HighQC is the lock in force, so 0 or 25.",
+  "'times' holds within one timeout interval.",
   "The rule names all of its conditions, and four vectors have no answer.",
-  "Since -2: the case of the last CommitVote has a record that can exist, with its lock and the block of it. It also asks for the view after, which gets an answer. Found by rs.",
-  "Since -3: it isn't only a member that withholds which helps those behind, but every member with no certificate to show that leads past w. The vector 'who_joined_helps_too' has one that joined the withholding ones. Found by ra's reviewer."
+  "Since -2: the case of the last CommitVote has its lock and the block of it, and asks for the view after too.",
+  "Since -3: the vector 'who_joined_helps_too'."
  ],
- "rule": "Ruling 52. A certificate or timeout certificate that comes back from the view-entry record, and whose block isn't held durably, is withheld: it is no lock, and it isn't sent in any message or report. Any member that gets a valid Timeout for a view w signs Timeout(w) too if all of this holds: it can show no certificate that leads past w, which is a QC or TC of w or a later view that it may send (the views of others that made it join are no certificate, and neither is what it withholds); it doesn't abstain; w is below its own view, and at most 50 views below it; w is above its lock's view, which is never below its last CommitVote, and above its vote floor; its durable record says already that it gave up a view >= w. The HighQC is the lock in force at that moment, at least the durable lock, and never the withheld certificate. It signs the same again when it is asked again, but at most once per timeout interval and w. A member counts a Timeout for the view that it is in also if it has had one for a higher view from the same sender, in either order.",
+ "rule": "A certificate or timeout certificate from the view-entry record whose block isn't held durably is withheld: it is no lock and isn't sent in any message or report. A member that gets a valid Timeout for a view w signs Timeout(w) too if all of this holds: it has no certificate of w or a later view that it may send; it doesn't abstain; w is below its own view, and at most 50 views below it; w is above its lock's view, which is never below its last CommitVote, and above its vote floor; its durable record says already that it gave up a view >= w. The HighQC is the lock in force at that moment, at least the durable lock, and never the withheld certificate. It signs the same again when asked again, at most once per timeout interval and w. A member counts a Timeout for the view that it is in also if it has had one for a higher view from the same sender, in either order.",
  "setup": {
   "members": 4,
   "quorum": 3,
@@ -24,7 +24,7 @@
    "V": "of view 26, on P; member 0 has it, and P, in the case of the last CommitVote",
    "W": "of view 28; nobody has it"
   },
-  "note": "Member 0 is ahead. Its lock is the genesis block. Members 1 and 2 are in view 26 by PrepareQC(25), and member 3 never answers. TC(26) leads to view 32. In the vectors without an answer the incoming Timeouts carry the genesis QC, so that nothing but the named condition stands in the way."
+  "note": "Member 0 has the genesis block as its lock. Members 1 and 2 are in view 26 by PrepareQC(25), and member 3 doesn't answer. TC(26) leads to view 32. In the vectors without an answer the incoming Timeouts carry the genesis QC."
  },
  "vectors": [
   {
@@ -189,7 +189,7 @@
  "without_an_answer": [
   {
    "name": "abstains",
-   "why": "It lost its record and doesn't know all that it signed.",
+   "why": "The member abstains.",
    "member_0_record": {
     "view": 27,
     "gave_up": 27,
@@ -216,7 +216,7 @@
   },
   {
    "name": "w_at_the_floor",
-   "why": "It may have voted in w.",
+   "why": "w is not above the vote floor.",
    "member_0_record": {
     "view": 27,
     "gave_up": 27,
@@ -243,7 +243,7 @@
   },
   {
    "name": "w_of_the_last_commit_vote",
-   "why": "It sent its CommitVote in w, and has the lock and the block of it. The highest view of a Timeout, which some clients keep in the same field as the one of the CommitVote, is 29 and must not count here.",
+   "why": "w is the view of its last CommitVote, and it has the lock and the block of it. The highest view of a Timeout is 29 and does not count here.",
    "member_0_record": {
     "view": 29,
     "gave_up": 29,
@@ -298,7 +298,7 @@
   },
   {
    "name": "w_51_views_back",
-   "why": "Too far below its own view.",
+   "why": "w is more than 50 views below its own view.",
    "member_0_record": {
     "view": 77,
     "gave_up": 77,
@@ -326,7 +326,7 @@
  "with_seven_members": [
   {
    "name": "who_joined_helps_too",
-   "what": "Members 0, 5 and 6 withhold PrepareQC(26) and gave up view 27. Member 1 was in view 26 by PrepareQC(25), and joined 27 when the three Timeouts reached it. Then 5 and 6 go away for good, and 2, 3 and 4 come back in view 26. Two members are away, so TC(26) needs the Timeouts of all five others.",
+   "what": "Members 0, 5 and 6 withhold PrepareQC(26) and gave up view 27. Member 1 was in view 26 by PrepareQC(25) and joined 27 on their three Timeouts. Then 5 and 6 are away, and 2, 3 and 4 are in view 26. TC(26) needs the Timeouts of the five others.",
    "members": 7,
    "quorum": 5,
    "member_1_record": {

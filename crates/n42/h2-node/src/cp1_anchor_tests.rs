@@ -917,9 +917,14 @@ fn hdr_rules_a_restart_after_a_join_is_locked_on_the_anchor() {
         log.clone(),
     );
     e.enable_h2_v4_signing(ID);
+    // A restart verifies the certificate, so this one is signed.
+    let profile = e.signing_profile();
+    let timeout = |i: usize, view: u64| profile.sign(&keys[i], &profile.timeout_message(view));
+    // f + 1 members, as the join builds it.
     let jc = n42_h2_primitives::consensus::JoinCertificate::new(
-        vec![(1, joined), (2, joined), (3, joined + 1)],
-        keys[1].sign(b"a join aggregate"),
+        vec![(1, joined), (2, joined + 1)],
+        n42_h2_primitives::bls::AggregateSignature::aggregate(&[&timeout(1, joined), &timeout(2, joined + 1)])
+            .expect("an aggregate"),
     );
     e.restore_entry_certificates_with_domains([(EntryCertificate::Jc(jc), QcDomain::Unknown)]);
     assert!(matches!(e.journalled_entry(), Some(EntryCertificate::Jc(_))));
@@ -1041,12 +1046,14 @@ async fn hdr_rules_only_an_entry_qc_that_verifies_as_a_commit_raises_the_lock() 
     let prepare = qc_over(&probe, &keys, &set, &[0, 1, 2], V, block, &profile.vote_message(V, block));
     let forged = QuorumCertificate { aggregate_signature: keys[0].sign(b"not the commit message"), ..commit.clone() };
     let tc = |high_qc: &QuorumCertificate| {
-        EntryCertificate::Tc(n42_h2_primitives::consensus::TimeoutCertificate {
-            view: V + 1,
-            aggregate_signature: high_qc.aggregate_signature.clone(),
-            signers: high_qc.signers.clone(),
-            high_qc: high_qc.clone(),
-        })
+        // A restart verifies the certificate, so this one is signed.
+        let mut timeouts = n42_h2_consensus::TimeoutCollector::new(V + 1, set.len());
+        for i in [0u32, 1, 2] {
+            let signature = profile.sign(&keys[i as usize], &profile.timeout_message(V + 1));
+            timeouts.add_timeout(i, signature, QuorumCertificate::genesis()).expect("a timeout");
+        }
+        let tc = timeouts.build_tc_with_profile(&set, profile).expect("a TC");
+        EntryCertificate::Tc(n42_h2_primitives::consensus::TimeoutCertificate { high_qc: high_qc.clone(), ..tc })
     };
     let as_commit = QcDomain::Commit(B256::ZERO);
     let low = || qc_over(&probe, &keys, &set, &[0, 1, 2], 7, block, &profile.commit_message(7, block, B256::ZERO));

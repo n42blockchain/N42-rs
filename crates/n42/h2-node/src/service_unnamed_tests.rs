@@ -1731,13 +1731,13 @@ async fn holding_back(domain: QcDomain, damaged: bool, dir: &std::path::Path) ->
     let Stage { mut rig, schedule, base } = stage;
     rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(dir).expect("journal"));
     rig.svc.engine.restore_entry_certificates_with_domains([(EntryCertificate::Qc(qc), domain)]);
-    assert!(rig.svc.engine.withheld_entry());
+    assert_eq!(rig.svc.engine.withheld_entry(), !damaged, "the restore drops one that does not verify");
     (Stage { rig, schedule, base }, block)
 }
 
 /// The block of an entry certificate that is held back is named by it,
 /// whether or not the journal kept the certificate's domain: fetched and
-/// executed. One that does not verify names nothing.
+/// executed. One that does not verify is dropped and names nothing.
 #[tokio::test]
 async fn the_block_of_a_withheld_entry_certificate_is_fetched_and_executed() {
     for (domain, damaged) in [(QcDomain::Vote, false), (QcDomain::Unknown, false), (QcDomain::Unknown, true)] {

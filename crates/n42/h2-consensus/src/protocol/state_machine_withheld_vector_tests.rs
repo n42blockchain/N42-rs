@@ -14,7 +14,7 @@ use alloy_primitives::Address;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, TimeoutCertificate, TimeoutMessage};
 use serde_json::Value;
 
-const SHA256: &str = "3d2fc7c17b4738a0697fbe709a5912355e10386b0b6b76bab74e044305635ed1";
+const SHA256: &str = "e3546f30fe591b50cb0064b3543e5c9705f0f4bec8de10133c3d6e39d0d30ac1";
 
 fn vector() -> Value {
     use alloy_primitives::hex;

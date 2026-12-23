@@ -111,7 +111,7 @@ fn an_unknown_domain_is_resolved_by_verification_never_assumed() {
 }
 
 /// The journal gets the domain of the entry's QC (a TC's HighQC's); a
-/// restore seeds it back without verifying, a missing one reads Unknown.
+/// restore records the domain that verifies, whatever the tag.
 #[test]
 fn entries_are_journalled_and_restored_with_their_qc_domain() {
     let (mut e, sks, vs, _rx) = engine(0, true, VoteRules::PROFILE1);
@@ -133,16 +133,20 @@ fn entries_are_journalled_and_restored_with_their_qc_domain() {
         ]
     );
 
-    // A restart: the journalled domain is recorded as is (no verification:
-    // a forged one could only make the requester refuse this node's report).
+    // A restart: verified, and recorded in the domain that verified,
+    // whatever the journal's tag says (none in an old journal).
+    for tag in [QcDomain::Vote, QcDomain::Unknown, QcDomain::Commit(B256::ZERO)] {
+        let (mut restarted, ..) = engine(0, true, VoteRules::PROFILE1);
+        restarted.restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(unseen.clone()), tag)]);
+        assert_eq!(restarted.qc_domain(&unseen), QcDomain::Vote, "tagged {tag:?}");
+    }
+    // One that does not verify leaves no record at all.
     let (mut restarted, ..) = engine(0, true, VoteRules::PROFILE1);
-    let mut stored = unseen;
-    stored.view = 30;
-    restarted.restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(stored.clone()), QcDomain::Vote)]);
-    assert_eq!(restarted.qc_domain(&stored), QcDomain::Vote);
-    let (mut old_journal, ..) = engine(0, true, VoteRules::PROFILE1);
-    old_journal.restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(stored.clone()), QcDomain::Unknown)]);
-    assert_eq!(old_journal.qc_domain(&stored), QcDomain::Unknown, "a journal without the tag");
+    let mut forged = unseen;
+    forged.view = 30;
+    restarted.restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(forged.clone()), QcDomain::Vote)]);
+    assert_eq!(restarted.qc_domain(&forged), QcDomain::Unknown);
+    assert!(restarted.journalled_entry().is_none());
 }
 
 /// Under H2-v4 every Commit QC signs the zero changes_hash
@@ -199,16 +203,17 @@ fn kind_and_v_m(body: &[u8]) -> (u8, u64) {
     (report.cert_kind, report.v_m)
 }
 
-/// The one signature a halted member still gives: its view report.
+/// The one signature a member still gives after its execution layer refused
+/// a committed block: its view report. After the safety halt the service
+/// answers none (`h2-node`, `service_view_report_tests`); the engine keeps
+/// only the first halt's reason, so it does not decide that.
 #[test]
-fn a_halted_member_still_reports_its_view() {
-    for reason in ["commit_invalid", "commit_conflict"] {
-        let (mut es, _sks, _vs, _rxs) = engines();
-        let nonce = B256::repeat_byte(0x12);
-        es[1].halt_voting(reason);
-        let body = es[1].view_report(nonce).expect("a report");
-        assert!(es[0].check_view_report(&body, nonce).is_ok(), "{reason}: it counts");
-    }
+fn a_member_halted_on_an_invalid_commit_still_reports_its_view() {
+    let (mut es, _sks, _vs, _rxs) = engines();
+    let nonce = B256::repeat_byte(0x12);
+    es[1].halt_voting("commit_invalid");
+    let body = es[1].view_report(nonce).expect("a report");
+    assert!(es[0].check_view_report(&body, nonce).is_ok(), "it counts");
 }
 
 #[test]
@@ -284,8 +289,9 @@ fn a_member_that_joined_by_a_jc_reports_kind_four() {
 fn a_wrong_kind_is_refused_as_forged() {
     let (mut es, sks, vs, _rxs) = engines();
     let commit = commit_qc(&es[2], &sks, &vs, 7, B256::repeat_byte(0x67), B256::ZERO);
-    // A journal that (wrongly) says Vote: restored without verification.
-    es[2].restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(commit), QcDomain::Vote)]);
+    // A memo that (wrongly) says Vote.
+    es[2].note_qc_domain(&commit, QcDomain::Vote);
+    es[2].entry_journal_for_tests(EntryCertificate::Qc(commit));
     es[2].advance_to_view(8).expect("view 8");
     let nonce = B256::repeat_byte(0x24);
     let body = es[2].view_report(nonce).expect("a report");
@@ -293,6 +299,20 @@ fn a_wrong_kind_is_refused_as_forged() {
     let refusal = es[0].check_view_report(&body, nonce).expect_err("refused");
     assert_eq!(refusal.check(), "qc_aggregate");
     assert!(refusal.is_forged());
+}
+
+/// A journal whose tag is wrong is put right by the check at start: the
+/// report carries the kind that verifies, and it counts.
+#[test]
+fn a_wrong_tag_in_the_journal_is_corrected_at_start() {
+    let (mut es, sks, vs, _rxs) = engines();
+    let commit = commit_qc(&es[2], &sks, &vs, 7, B256::repeat_byte(0x67), B256::ZERO);
+    es[2].restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(commit), QcDomain::Vote)]);
+    es[2].advance_to_view(8).expect("view 8");
+    let nonce = B256::repeat_byte(0x26);
+    let body = es[2].view_report(nonce).expect("a report");
+    assert_eq!(kind_and_v_m(&body), (CERT_KIND_COMMIT_QC, 8));
+    es[0].check_view_report(&body, nonce).expect("counts");
 }
 
 /// The E < S silence on the responder: no body at all, then a body once an
@@ -458,6 +478,30 @@ fn the_responder_falls_back_and_records_only_what_it_sent() {
     assert_eq!(ViewReport::decode(&body).expect("decode").v_m, 6, "QC(5): the unsent QC(8) was not recorded");
 }
 
+/// The journalled certificate enters S but cannot be sent, and the next best
+/// enters below S: no reply, rather than a report below a signed view. The
+/// next entry by a certificate that can be sent ends it.
+#[test]
+fn a_fallback_certificate_below_the_signed_view_is_not_sent() {
+    let (mut es, sks, vs, _rxs) = engines();
+    let qc = prepare_qc(&es[2], &sks, &vs, 5, B256::repeat_byte(0x55));
+    es[2].verify_qc_any_domain_or_known(&qc).expect("verifies");
+    let high = no_domain_qc(&es[2], &sks, &vs, 6, B256::repeat_byte(0x56));
+    let unsendable = tc(&es[2], &sks, 8, high);
+    es[2].advance_to_view_by(9, EntryCertificate::Tc(unsendable)).expect("entered 9");
+    assert!(es[2].adopt_verified_qc(&qc), "below the view: in place (AM48 1.2)");
+    let nonce = B256::repeat_byte(0x64);
+    es[2].round_state.record_vote(6);
+    let body = es[2].view_report(nonce).expect("QC(5) enters 6, the highest signed view");
+    assert_eq!(kind_and_v_m(&body), (CERT_KIND_VOTE_QC, 6));
+    es[2].round_state.record_vote(9);
+    assert!(!es[2].view_report_silenced(), "the journal enters 9");
+    assert!(es[2].view_report(nonce).is_none(), "QC(5) enters 6 < 9");
+    let tc9 = tc(&es[2], &sks, 9, QuorumCertificate::genesis());
+    es[2].advance_to_view_by(10, EntryCertificate::Tc(tc9)).expect("entered 10");
+    assert_eq!(kind_and_v_m(&es[2].view_report(nonce).expect("answers")), (CERT_KIND_TC, 10));
+}
+
 // ---------------------------------------------------------------------------
 // A QC adopted by catch-up enters the view after it, journalled first
 // ---------------------------------------------------------------------------
@@ -537,8 +581,8 @@ fn an_adopted_catch_up_qc_enters_the_next_view_journalled() {
     let entry_at = writes.iter().position(|w| *w == ("entry", V + 1)).expect("an entry write");
     let timeout_at = writes.iter().position(|w| *w == ("timeout", V + 1)).expect("a timeout write");
     assert!(entry_at < timeout_at, "the entry is durable before the signature: {writes:?}");
-    assert!(e.journalled_enter() >= e.highest_signed_view(), "E >= S");
-    assert!(!e.view_report_silenced());
+    assert!(e.journalled_enter() >= e.highest_signed_view(), "the entry covers the record");
+    assert!(e.view_report_silenced(), "but not the operator's floor above it");
 
     // A QC at or below the view (the same one, an older one) moves nothing.
     assert_eq!(e.adopt_verified_qc_and_enter(&anchor, Some(anchor_domain)).expect("no-op"), (false, false));

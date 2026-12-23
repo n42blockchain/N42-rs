@@ -97,13 +97,23 @@ fn new_views(out: &[EngineOutput]) -> usize {
 /// A recovered engine that signed up to `signed` (vote record), resuming
 /// at `view`, with an [`EntryLog`].
 fn recovered(me: u32, view: u64, signed: u64) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>, Arc<EntryLog>) {
-    let sks: Keys = (0..4).map(|i| key(0x90 + i as u8)).collect();
+    recovered_of(4, me, view, signed)
+}
+
+/// [`recovered`] in a set of `n`.
+fn recovered_of(
+    n: usize,
+    me: u32,
+    view: u64,
+    signed: u64,
+) -> (ConsensusEngine, Keys, ValidatorSet, mpsc::Receiver<EngineOutput>, Arc<EntryLog>) {
+    let sks: Keys = (0..n).map(|i| key(0x90 + i as u8)).collect();
     let infos: Vec<_> = sks
         .iter()
         .enumerate()
         .map(|(i, sk)| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: sk.public_key(), p2p_peer_id: None })
         .collect();
-    let vs = ValidatorSet::new(&infos, 1);
+    let vs = ValidatorSet::new(&infos, ValidatorSet::max_fault_tolerance_for_len(n));
     let (tx, rx) = mpsc::channel(1024);
     let log = Arc::new(EntryLog::default());
     let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
@@ -401,4 +411,426 @@ fn the_join_survives_a_pruned_signature_without_a_jc() {
     assert!(ops.contains(&Op::Timeout(3)), "it still times the joined view out");
     assert_eq!(e.journalled_enter(), 1);
     assert!(e.view_report_silenced(), "E = 1 < S = 3");
+}
+
+// ---------------------------------------------------------------------------
+// S: every view the key may have signed in (h2-node/testdata/v14-lost-records)
+// ---------------------------------------------------------------------------
+
+const NONCE: B256 = B256::repeat_byte(0x71);
+
+/// The vectors' shape: tenure 8, epochs of 200 views.
+fn tenure8(e: &mut ConsensusEngine) {
+    e.set_leader_tenure(8);
+    e.set_rotate_on_timeout(Some(0), 200);
+}
+
+/// An operator's floor stands for a lost record: floor 17 with nothing but
+/// the genesis QC is silent, TC(9) (enter 16) does not reach it, and TC(16)
+/// (enter 24) ends the silence.
+#[test]
+fn a_floor_above_every_certificate_silences_until_an_entry_reaches_it() {
+    let (mut e, sks, vs, _rx, _log) = engine_with_log(0);
+    tenure8(&mut e);
+    e.set_vote_floor(17).expect("the floor");
+    assert_eq!((e.highest_signed_view(), e.view_report_signed()), (0, 17), "the record alone does not carry the floor");
+    assert!(e.view_report_silenced());
+    assert!(e.view_report(NONCE).is_none(), "no reply at all");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 9, &[1, 2, 3])).expect("TC(9)"));
+    assert_eq!(e.journalled_enter(), 16);
+    assert!(e.view_report(NONCE).is_none(), "enter 16 < 17");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 16, &[1, 2, 3])).expect("TC(16)"));
+    assert_eq!(e.journalled_enter(), 24);
+    let (cert, v_m) = e.view_report_certificate().expect("answers now");
+    assert_eq!((cert.view(), v_m), (16, 24));
+    assert!(e.view_report(NONCE).is_some());
+}
+
+/// S is read at every answer: a floor set after one silences the next. Floor
+/// 0 (a key that never signed) silences nothing.
+#[test]
+fn a_floor_set_after_an_answer_silences_the_next() {
+    let (mut e, ..) = engine_with_log(0);
+    e.set_vote_floor(0).expect("a new chain");
+    assert!(e.view_report(NONCE).is_some(), "enter 1 covers floor 0");
+    e.set_vote_floor(17).expect("a later floor");
+    assert!(e.view_report(NONCE).is_none());
+}
+
+/// An abstaining member answers nothing, whatever certificate it holds; the
+/// floor it takes ends the abstention, and the silence once an entry covers
+/// that floor.
+#[test]
+fn an_abstaining_member_sends_no_report() {
+    let (mut e, sks, vs, _rx, _log) = engine_with_log(0);
+    tenure8(&mut e);
+    e.abstain_without_floor();
+    assert!(e.view_report_silenced());
+    assert!(e.view_report(NONCE).is_none(), "with the genesis QC");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 9, &[1, 2, 3])).expect("TC(9)"));
+    assert!(e.view_report(NONCE).is_none(), "nothing bounds what the key signed");
+    e.set_vote_floor(24).expect("the collected floor");
+    assert!(e.view_report(NONCE).is_none(), "enter 16 < 24");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 16, &[1, 2, 3])).expect("TC(16)"));
+    assert!(e.view_report(NONCE).is_some());
+}
+
+/// Members restarted between their collected floor and its commit abstain, and
+/// an abstaining member neither votes nor answers another's collection. Up to f
+/// of them and of stopped members together, the rest commits; a collection needs
+/// 2f + 1 OTHER members that answer. Above f neither happens.
+#[test]
+fn more_than_f_abstaining_or_stopped_members_neither_commit_nor_collect() {
+    // (n, abstaining, stopped, the chain goes on, a collection completes)
+    let cases = [
+        (4, 1, 0, true, true),
+        (4, 2, 0, false, false),
+        (4, 1, 1, false, false),
+        (7, 1, 0, true, true),
+        (7, 1, 1, true, true),
+        (7, 2, 0, true, true),
+        (7, 3, 0, false, false),
+        (7, 2, 1, false, false),
+    ];
+    for (n, abstaining, stopped, commits, collects) in cases {
+        let what = format!("n = {n}: {abstaining} abstain, {stopped} stopped");
+        let mut members: Vec<_> = (0..n - stopped).map(|me| recovered_of(n, me as u32, 11, 10)).collect();
+        let (first, sks, vs, ..) = &members[0];
+        let signers: Vec<u32> = (0..vs.quorum_size() as u32).collect();
+        let tc = tc_by(first, sks, vs, 10, &signers);
+        for (me, (engine, ..)) in members.iter_mut().enumerate() {
+            engine.restore_entry_certificates(vec![EntryCertificate::Tc(tc.clone())]);
+            if me < abstaining {
+                engine.abstain_without_floor();
+            }
+        }
+        let voters = members.iter().filter(|(engine, ..)| engine.may_propose_in(11)).count();
+        assert_eq!(voters, n - stopped - abstaining, "{what}");
+        assert_eq!(voters >= members[0].2.quorum_size(), commits, "{what}: {voters} vote");
+
+        let reports: Vec<_> = members[1..].iter_mut().filter_map(|(engine, ..)| engine.view_report(NONCE)).collect();
+        let asker = &members[0].0;
+        let mut w0 = asker.w0_collector();
+        w0.start_round(NONCE);
+        let mut outcome = None;
+        for report in &reports {
+            let counted = asker.check_view_report(report, NONCE).expect("a good report");
+            outcome = outcome.or(asker.count_view_report(&mut w0, NONCE, &counted));
+        }
+        assert_eq!(outcome.is_some(), collects, "{what}: {} of {} answers", reports.len(), w0.needed());
+    }
+}
+
+/// A view reserved for an own block counts in S before the self-vote: the
+/// block's seal is this key's signature there. The reservation is the vote
+/// record itself, so S has it before the proposal and after a restart.
+#[test]
+fn a_view_reserved_for_an_own_block_silences_before_the_proposal() {
+    let (probe, ..) = engine(0, true, VoteRules::TODAY);
+    let me = probe.leader_index_for_view(6);
+    // Resumed in 6 without the certificate it entered by.
+    let (mut e, _sks, _vs, mut rx, log) = recovered(me, 6, 0);
+    assert!(e.view_report(NONCE).is_some(), "nothing signed yet");
+    assert!(e.reserve_proposal().expect("reserved"));
+    assert_eq!(log.ops().last(), Some(&Op::Vote(6)), "on disk before the seal");
+    let proposed = outputs(&mut rx)
+        .iter()
+        .any(|out| matches!(out, EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_))));
+    assert!(!proposed, "reserved, not proposed");
+    assert_eq!(e.view_report_signed(), 6);
+    assert!(e.view_report(NONCE).is_none(), "E = 1 < S = 6");
+}
+
+/// An ordinary stall silences nobody: four members entered 16 by TC(9) and
+/// time out there three times; one is wiped and abstains. The other three
+/// still answer (enter 16), and the wiped one gets the floor 24.
+#[test]
+fn an_ordinary_stall_does_not_silence_the_members() {
+    let mut members: Vec<_> = (0..4).map(engine_with_log).collect();
+    for (e, sks, vs, ..) in &mut members {
+        tenure8(e);
+        e.set_vote_floor(0).expect("a new chain");
+        assert!(e.adopt_embedded_tc(&tc_by(e, sks, vs, 9, &[0, 1, 2])).expect("TC(9)"));
+        for _ in 0..3 {
+            e.on_timeout().expect("the view timer");
+        }
+        assert_eq!((e.current_view(), e.view_report_signed()), (16, 16));
+    }
+    let (mut wiped, ..) = engine_with_log(3);
+    tenure8(&mut wiped);
+    wiped.abstain_without_floor();
+    let mut collector = wiped.w0_collector();
+    collector.start_round(NONCE);
+    let mut floor = None;
+    for (e, ..) in members.iter_mut().take(3) {
+        let body = e.view_report(NONCE).expect("a stalled member still answers");
+        let report = wiped.check_view_report(&body, NONCE).expect("counts");
+        assert_eq!((report.enter, report.v_m), (16, 16));
+        floor = wiped.count_view_report(&mut collector, NONCE, &report).map(|outcome| outcome.floor).or(floor);
+    }
+    assert_eq!(floor, Some(24));
+}
+
+// ---------------------------------------------------------------------------
+// E: only certificates that verify again at start
+// ---------------------------------------------------------------------------
+
+/// A journalled certificate of each kind with a bad signature (its slot's
+/// checksum is right): it does not count in E, it is not sent, and a lower
+/// one that verifies is used in its place.
+#[test]
+fn a_restored_certificate_that_does_not_verify_is_dropped() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let good = EntryCertificate::Tc(tc_by(&probe, &sks, &vs, 5, &[1, 2, 3]));
+    let mut bad_tc = tc_by(&probe, &sks, &vs, 9, &[1, 2, 3]);
+    bad_tc.view = 10;
+    let mut bad_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, 9, B256::repeat_byte(9));
+    bad_qc.block_hash = B256::repeat_byte(10);
+    // The TC's own aggregate is right, its HighQC's is not.
+    let mut bad_high = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
+    bad_high.high_qc = bad_qc.clone();
+    // Right in itself, of view 0: refused by a check of its own.
+    let view_0 = tc_by(&probe, &sks, &vs, 0, &[1, 2, 3]);
+    let mut not_genesis = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
+    not_genesis.high_qc.block_hash = B256::repeat_byte(1);
+    let bad_jc = JoinCertificate::new(vec![(1, 11), (2, 12)], bad_tc.aggregate_signature.clone());
+    for (what, bad) in [
+        ("TC", EntryCertificate::Tc(bad_tc)),
+        ("QC", EntryCertificate::Qc(bad_qc)),
+        ("HighQC", EntryCertificate::Tc(bad_high)),
+        ("view 0", EntryCertificate::Tc(view_0)),
+        ("view-0 HighQC", EntryCertificate::Tc(not_genesis)),
+        ("JC", EntryCertificate::Jc(bad_jc)),
+    ] {
+        let (mut e, ..) = recovered(0, 6, 6);
+        e.restore_entry_certificates(vec![bad.clone()]);
+        assert!(e.journalled_entry().is_none(), "{what}: held");
+        assert_eq!(e.journalled_enter(), 1, "{what}");
+        assert!(e.view_report(NONCE).is_none(), "{what}: E = 1 < S = 6");
+        // Beside a valid lower one, in either slot order.
+        for slots in [vec![bad.clone(), good.clone()], vec![good.clone(), bad]] {
+            let (mut e, ..) = recovered(0, 6, 6);
+            e.restore_entry_certificates(slots);
+            assert_eq!(e.journalled_entry().map(EntryCertificate::view), Some(5), "{what}");
+            let (cert, v_m) = e.view_report_certificate().expect("answers by the valid one");
+            assert_eq!((cert.view(), v_m), (5, 6), "{what}");
+        }
+    }
+}
+
+/// A TC whose HighQC is of the TC's view or above is restored,
+/// offered by the responder and counted by the requester, both by
+/// `max(VAT(tc.view), high_qc.view + 1)`. With two TCs, the one that enters
+/// further by its HighQC is chosen over the one of the higher view.
+#[test]
+fn a_tc_with_a_high_qc_at_or_above_it_is_offered_and_counted() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let tc_with = |view, high| {
+        let mut tc = tc_by(&probe, &sks, &vs, view, &[1, 2, 3]);
+        tc.high_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, high, B256::repeat_byte(9));
+        tc
+    };
+    let vat = |view| probe.view_after_tc(view);
+    let above = vat(9) + 5;
+    for (certs, view, enters) in [
+        (vec![tc_with(9, 9)], 9, vat(9)),
+        (vec![tc_with(9, above)], 9, above + 1),
+        (vec![tc_with(vat(9), 8), tc_with(9, vat(vat(9)) + 1)], 9, vat(vat(9)) + 2),
+    ] {
+        let (mut e, ..) = recovered(1, enters, 0);
+        e.restore_entry_certificates(certs.into_iter().map(EntryCertificate::Tc));
+        assert_eq!((e.journalled_entry().map(EntryCertificate::view), e.journalled_enter()), (Some(view), enters));
+        // Its HighQC is above the restored lock, so it goes out only
+        // once the block is proven here.
+        assert!(e.withheld_entry() && e.view_report(NONCE).is_none());
+        assert!(e.release_withheld_entry(B256::repeat_byte(9)));
+        let body = e.view_report(NONCE).expect("offered");
+        let report = probe.check_view_report(&body, NONCE).expect("counted");
+        assert_eq!((report.enter, report.v_m), (enters, enters));
+    }
+}
+
+/// At a restart the node enters what the certificate enters, once,
+/// and leaves the lock alone.
+#[test]
+fn a_restart_enters_what_the_journalled_certificate_enters() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let mut tc = tc_by(&probe, &sks, &vs, 9, &[1, 2, 3]);
+    let vat = probe.view_after_tc(9);
+    tc.high_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, vat + 5, B256::repeat_byte(9));
+    let (mut e, _, _, _outputs, _) = recovered(0, vat, 0);
+    e.restore_entry_certificates([EntryCertificate::Tc(tc)]);
+    e.abstain_without_floor();
+    let lock = e.locked_qc().view;
+    // It is withheld, and a floor is above what it enters all the same.
+    assert!(e.withheld_entry());
+    assert_eq!(e.least_vote_floor(), vat + 6);
+    let repair = e.repair_restart_view().expect("written").expect("moved");
+    assert_eq!((repair.from, repair.to, e.current_view()), (vat, vat + 6, vat + 6));
+    assert_eq!(e.locked_qc().view, lock);
+    assert!(e.vote_floor().is_abstaining(), "it goes on abstaining");
+    assert!(e.withheld_entry(), "entering by it proves no block");
+    assert!(e.repair_restart_view().expect("nothing to write").is_none());
+}
+
+/// Member `me` of the vector set of a TC's HighQC, abstaining from nothing, in
+/// `view`.
+fn vector_member(doc: &Value, me: u32, view: u64) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+    let sks: Keys = (0..4u8)
+        .map(|i| {
+            let seed = alloy_primitives::keccak256([b"n42-v14-vector-key".as_slice(), &[i]].concat());
+            BlsSecretKey::key_gen(&seed.0).expect("key")
+        })
+        .collect();
+    let infos: Vec<_> = sks
+        .iter()
+        .enumerate()
+        .map(|(i, sk)| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: sk.public_key(), p2p_peer_id: None })
+        .collect();
+    let (tx, rx) = mpsc::channel(16);
+    let genesis = QuorumCertificate::genesis;
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        me, sks[me as usize].clone(), EpochManager::new(ValidatorSet::new(&infos, 1)), 60_000, 120_000, tx,
+        view, genesis(), genesis(), 0, 0, 0, Arc::new(EntryLog::default()),
+    );
+    let genesis_hash = B256::from_slice(&vector_hex(&doc["genesis_hash"]));
+    e.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: doc["chain_id"].as_u64().expect("chain"), genesis_hash });
+    e.set_leader_tenure(doc["leader_tenure"].as_u64().expect("tenure"));
+    e.set_rotate_on_timeout(doc["rotate_on_timeout_view"].as_u64(), doc["epoch_length"].as_u64().expect("epoch"));
+    (e, rx)
+}
+
+fn vector_hex(v: &Value) -> Vec<u8> {
+    hex::decode(v.as_str().expect("hex").trim_start_matches("0x")).expect("hex")
+}
+
+/// The vectors of a TC's HighQC on the engine. The responder offers the TC byte
+/// for byte, by `/rpc/view_report/1` and by `/rpc/view_cert/1`, whichever of
+/// the held ones was journalled; the requester gives the same outcome, check
+/// id and `enter`, and the same floor for the round.
+#[test]
+fn the_vectors_of_a_tcs_high_qc_on_the_engine() {
+    let doc: Value = serde_json::from_str(include_str!("../../../h2-wire/testdata/v14_ruling57_vectors.json")).expect("vectors");
+    let nonce = B256::from_slice(&vector_hex(&doc["nonce"]));
+    let (mut asker, _outputs) = vector_member(&doc, 0, 1);
+    for case in doc["responder"].as_array().expect("cases") {
+        let name = case["case"].as_str().expect("name");
+        let held: Vec<TimeoutCertificate> = case["held"]
+            .as_array()
+            .expect("held")
+            .iter()
+            .map(|h| {
+                let n42_h2_wire::view_report::ViewReportCert::Tc(wire) = n42_h2_wire::view_report::ViewReport {
+                    member: 1,
+                    v_m: 1,
+                    cert_kind: 3,
+                    changes_hash: B256::ZERO,
+                    cert: vector_hex(&h["cert"]),
+                    signature: [0; 96],
+                }
+                .decode_cert(4)
+                .expect("a TC") else { panic!("{name}: not a TC") };
+                let tc = crate::wire_bridge::tc_to_engine(&wire, 4).expect("a TC");
+                assert_eq!(Some(EntryCertificate::Tc(tc.clone()).enter(|t| asker.view_after_tc(t))), h["enter"].as_u64(), "{name}");
+                tc
+            })
+            .collect();
+        for journalled in 0..held.len() {
+            let (mut e, _outputs) = vector_member(&doc, 1, case["current_view"].as_u64().expect("view"));
+            e.restore_entry_certificates([EntryCertificate::Tc(held[journalled].clone())]);
+            // The vectors are of a member that may send it: its block is proven.
+            assert!(e.withheld_entry(), "{name}");
+            assert!(e.release_withheld_entry(held[journalled].high_qc.block_hash), "{name}");
+            for tc in &held {
+                if tc.view != held[journalled].view {
+                    e.high_tc = Some(tc.clone());
+                }
+            }
+            let ask = &case["view_cert"];
+            let reply = e.view_cert_reply(ask["request_view"].as_u64().expect("view")).expect("a certificate above it");
+            assert_eq!(reply.encode(), vector_hex(&ask["response_body"]), "{name}: view_cert");
+            assert!(e.view_cert_reply(ask["enter"].as_u64().expect("enter")).is_none(), "{name}: nothing further");
+            // Its own: `view_report` asks for E >= S, which holds here.
+            assert_eq!(e.view_report(nonce).expect("offered"), vector_hex(&case["report"]["response_body"]), "{name}: view_report");
+        }
+    }
+    let requester = doc["requester"].as_object().expect("requester");
+    assert_eq!(requester.len(), 5);
+    for (name, entry) in requester {
+        let result = &entry["result"];
+        match asker.check_view_report(&vector_hex(&entry["response_body"]), nonce) {
+            Ok(report) => assert_eq!((result["accept"].as_bool(), result["enter"].as_u64()), (Some(true), Some(report.enter)), "{name}"),
+            Err(refusal) => assert_eq!(result["check"], refusal.check(), "{name}: {refusal}"),
+        }
+    }
+    let round = &doc["round"];
+    asker.abstain_without_floor();
+    let mut collector = asker.w0_collector();
+    collector.start_round(nonce);
+    let mut outcome = None;
+    for body in round["response_bodies"].as_array().expect("bodies") {
+        let report = asker.check_view_report(&vector_hex(body), nonce).expect("counts");
+        outcome = asker.count_view_report(&mut collector, nonce, &report).or(outcome);
+    }
+    let outcome = outcome.expect("three reports");
+    assert_eq!((Some(outcome.n0), Some(outcome.floor)), (round["n0"].as_u64(), round["floor"].as_u64()));
+}
+
+/// A member that holds a certificate says that it leads out of a view exactly
+/// when a member there, given this node's reply, leaves the view. The trap is a
+/// TC with VAT at or below the view and a HighQC of exactly the view: there is
+/// a reply, `enter()` is above the view, and the lock is all that moves.
+#[test]
+fn a_certificate_leads_out_of_a_view_only_if_it_moves_a_member_there() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let qc = |view| super::profile1_tests::prepare_qc(&probe, &sks, &vs, view, B256::repeat_byte(9));
+    let tc = |view, high| {
+        let mut tc = tc_by(&probe, &sks, &vs, view, &[1, 2, 3]);
+        tc.high_qc = qc(high);
+        EntryCertificate::Tc(tc)
+    };
+    let (mut answered, mut trapped) = (0, 0);
+    for cert in [tc(9, 8), tc(9, 9), tc(9, 20), tc(17, 40), EntryCertificate::Qc(qc(20))] {
+        let (mut server, ..) = recovered(1, 60, 0);
+        for tenure in [1, 8] {
+            server.set_leader_tenure(tenure);
+            server.set_rotate_on_timeout(Some(0), 200);
+            server.forget_journalled_entry();
+            server.restore_entry_certificates([cert.clone()]);
+            assert!(server.release_withheld_entry(B256::repeat_byte(9)));
+            for view in 7..=42 {
+                let (mut asker, _, _, _outputs, _) = recovered(2, view, 0);
+                asker.set_leader_tenure(tenure);
+                asker.set_rotate_on_timeout(Some(0), 200);
+                let reply = server.view_cert_reply(view);
+                if let Some(reply) = &reply {
+                    asker.process_view_cert(&reply.encode()).expect("nothing to write");
+                    answered += 1;
+                }
+                let left = asker.current_view() > view;
+                assert_eq!(server.can_lead_out_of(view), left, "{} {} in view {view}, tenure {tenure}", cert.kind_name(), cert.view());
+                if reply.is_some() && !left {
+                    assert_eq!(asker.locked_qc().view, view, "the lock is raised in place");
+                    trapped += 1;
+                }
+            }
+        }
+    }
+    // TC(9) with HighQC 20 and TC(17) with HighQC 40, at either tenure.
+    assert!(answered > trapped);
+    assert_eq!(trapped, 4);
+}
+
+/// The second case of the vectors of a TC's HighQC, and an asker in the view of the
+/// HighQC: it stays there with the lock raised; one view lower it enters 41.
+#[test]
+fn the_vector_with_a_high_qc_of_the_askers_view_does_not_move_it() {
+    let doc: Value = serde_json::from_str(include_str!("../../../h2-wire/testdata/v14_ruling57_vectors.json")).expect("vectors");
+    let ask = &doc["responder"][1]["view_cert"];
+    assert_eq!((ask["request_view"].as_u64(), ask["enter"].as_u64()), (Some(40), Some(41)));
+    for (view, ends) in [(40, 40), (39, 41)] {
+        let (mut asker, _outputs) = vector_member(&doc, 0, view);
+        asker.process_view_cert(&vector_hex(&ask["response_body"])).expect("taken");
+        assert_eq!((asker.current_view(), asker.locked_qc().view), (ends, 40), "an asker in {view}");
+    }
 }

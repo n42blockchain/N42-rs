@@ -13,5 +13,8 @@
   "duplicate_key.json": "config.hotstuff: duplicate key \"epochLength\" refused",
   "case_variant_key.json": "config.hotstuff: key \"EpochLength\" differs only in case from \"epochLength\"",
   "case_variant_key_alongside.json": "config: key \"ChainId\" differs only in case from \"chainId\"",
-  "duplicate_alloc_key.json": "alloc: duplicate key"
+  "duplicate_alloc_key.json": "alloc: duplicate key",
+  "alloc_address_case_variant.json": "alloc: duplicate key \"0x42e9819036f61bF665D5f727E8C03121f12f586e\" refused: names the same address as \"0x42E9819036F61BF665D5F727E8C03121F12F586E\"",
+  "alloc_address_without_0x.json": "alloc: duplicate key \"0x42e9819036f61bF665D5f727E8C03121f12f586e\" refused: names the same address as \"42e9819036f61bf665d5f727e8c03121f12f586e\"",
+  "storage_slot_short_long.json": "alloc.*.storage: duplicate key \"0x0000000000000000000000000000000000000000000000000000000000000001\" refused: names the same storage slot as \"0x1\""
 }

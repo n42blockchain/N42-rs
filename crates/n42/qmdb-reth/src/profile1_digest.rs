@@ -919,6 +919,9 @@ mod tests {
             ("number_literal_2_53.json", "JSON number 9007199254740992 exceeds 2^53-1"),
             ("duplicate_key.json", "config.hotstuff: duplicate key \"epochLength\" refused"),
             ("duplicate_alloc_key.json", "alloc: duplicate key"),
+            ("alloc_address_case_variant.json", "name the same address"),
+            ("alloc_address_without_0x.json", "name the same address"),
+            ("storage_slot_short_long.json", "name the same slot"),
             ("case_variant_key.json", "config.hotstuff: key \"EpochLength\" differs only in case from \"epochLength\""),
             ("case_variant_key_alongside.json", "config: key \"ChainId\" differs only in case from \"chainId\""),
         ];

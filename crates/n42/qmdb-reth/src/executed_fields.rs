@@ -28,6 +28,13 @@
 //! The state root and the receipt side arrive separately (the QMDB root from
 //! the forest, the receipts from the post-execution check), so an entry is
 //! complete only once both are in.
+//!
+//! The registry holds the last [`KEEP`] results, and a block's children are
+//! results too: a parent that gets more than that many of them (views that
+//! end without a commit each build another) must not lose its own. Two rules
+//! keep it: a result that is read is as recent as one just recorded, and the
+//! canonical blocks from the safe one to the head ([`keep_canonical`]) are
+//! never dropped at all.
 
 use alloy_primitives::{Bloom, B256};
 use std::collections::{HashMap, VecDeque};
@@ -114,9 +121,17 @@ const KEEP: usize = 256;
 /// grandparent's, noted one block earlier; a few views of re-seals besides.
 const ALIASES_KEPT: usize = 16;
 
+/// Canonical blocks whose results are never dropped ([`keep_canonical`]).
+/// Far below [`KEEP`] and below [`ALIASES_KEPT`], so both always have room
+/// for something else.
+const PINNED: usize = 8;
+
 struct Registry {
     by_hash: HashMap<B256, Partial>,
+    /// The hashes of `by_hash`, the least recently recorded or read first.
     order: VecDeque<B256>,
+    /// The canonical blocks kept whatever their age; at most [`PINNED`].
+    pinned: Vec<B256>,
     /// `(sealed, built)`, oldest first: a leader's own block is filed under
     /// the hash its builder gave it and is known to its descendants by the
     /// hash consensus sealed.
@@ -124,13 +139,49 @@ struct Registry {
 }
 
 impl Registry {
+    fn new() -> Self {
+        Self { by_hash: HashMap::new(), order: VecDeque::new(), pinned: Vec::new(), aliases: VecDeque::new() }
+    }
+
+    /// The builder hash `hash` is an alias of, if it is one.
+    fn built_of(&self, hash: &B256) -> Option<B256> {
+        self.aliases.iter().rev().find(|(sealed, _)| sealed == hash).map(|(_, built)| *built)
+    }
+
     /// The complete entry under `hash`, or under the builder hash `hash` is
-    /// an alias of.
-    fn complete(&self, hash: &B256) -> Option<ExecutedFields> {
-        self.by_hash.get(hash).and_then(Partial::complete).or_else(|| {
-            let built = self.aliases.iter().rev().find(|(sealed, _)| sealed == hash)?.1;
-            self.by_hash.get(&built).and_then(Partial::complete)
-        })
+    /// an alias of; found, it is the most recent one again.
+    fn complete(&mut self, hash: &B256) -> Option<ExecutedFields> {
+        let complete = |hash: B256| Some((hash, self.by_hash.get(&hash)?.complete()?));
+        let (filed, fields) = complete(*hash).or_else(|| complete(self.built_of(hash)?))?;
+        self.refresh(&filed);
+        Some(fields)
+    }
+
+    /// Makes the entry filed under `hash` the most recent one.
+    fn refresh(&mut self, hash: &B256) {
+        // From the back: what is read is nearly always recent.
+        if let Some(at) = self.order.iter().rposition(|known| known == hash)
+            && at + 1 < self.order.len()
+            && let Some(hash) = self.order.remove(at)
+        {
+            self.order.push_back(hash);
+        }
+    }
+
+    /// Whether the entry filed under `hash` is a pinned block's, under its
+    /// own hash or its builder's.
+    fn is_pinned(&self, hash: &B256) -> bool {
+        self.pinned.contains(hash) || self.aliases.iter().any(|(sealed, built)| built == hash && self.pinned.contains(sealed))
+    }
+
+    /// Drops the oldest entries over [`KEEP`], passing over the pinned ones.
+    fn evict(&mut self) {
+        while self.order.len() > KEEP {
+            let Some(at) = self.order.iter().position(|hash| !self.is_pinned(hash)) else { return };
+            if let Some(old) = self.order.remove(at) {
+                self.by_hash.remove(&old);
+            }
+        }
     }
 }
 
@@ -142,7 +193,7 @@ static WRITTEN: std::sync::Condvar = std::sync::Condvar::new();
 
 fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
     let mut guard = REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let registry = guard.get_or_insert_with(|| Registry { by_hash: HashMap::new(), order: VecDeque::new(), aliases: VecDeque::new() });
+    let registry = guard.get_or_insert_with(Registry::new);
     let out = f(registry);
     drop(guard);
     WRITTEN.notify_all();
@@ -152,11 +203,7 @@ fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
 fn entry_mut(registry: &mut Registry, hash: B256) -> &mut Partial {
     if !registry.by_hash.contains_key(&hash) {
         registry.order.push_back(hash);
-        while registry.order.len() > KEEP {
-            if let Some(old) = registry.order.pop_front() {
-                registry.by_hash.remove(&old);
-            }
-        }
+        registry.evict();
     }
     registry.by_hash.entry(hash).or_default()
 }
@@ -307,14 +354,49 @@ pub fn note_built(sealed: B256, built: B256) {
         registry.aliases.retain(|(known, _)| *known != sealed);
         registry.aliases.push_back((sealed, built));
         while registry.aliases.len() > ALIASES_KEPT {
-            registry.aliases.pop_front();
+            // A pinned block's result may be filed under its builder's hash alone.
+            let at = registry.aliases.iter().position(|(known, _)| !registry.pinned.contains(known)).unwrap_or(0);
+            registry.aliases.remove(at);
         }
     });
 }
 
 /// The builder hash `sealed` was noted as, if any.
 pub fn built_of(sealed: &B256) -> Option<B256> {
-    with_registry(|registry| registry.aliases.iter().rev().find(|(known, _)| known == sealed).map(|(_, built)| *built))
+    with_registry(|registry| registry.built_of(sealed))
+}
+
+/// Keeps the results of the canonical blocks from `safe` to the head, and
+/// lets go of those kept before: the parents the next blocks are built on and
+/// checked against, whatever number of their children is recorded and in
+/// whatever order results are read.
+///
+/// The committed block is at most the deferred depth above `safe`. When the
+/// head is further away than [`PINNED`] blocks, the ones next to `safe` and
+/// the head itself are kept; without a safe block, the head and those below.
+/// `canonical` gives the canonical hash of a number.
+pub fn keep_canonical(head: (u64, B256), safe: Option<u64>, canonical: impl Fn(u64) -> Option<B256>) {
+    let (number, hash) = head;
+    let others = PINNED as u64 - 1;
+    let from = safe.map_or_else(|| number.saturating_sub(others), |safe| safe.min(number));
+    // Outside the lock: the lookup may read the database.
+    let mut pinned: Vec<B256> = (from..number).take(PINNED - 1).filter_map(canonical).collect();
+    pinned.push(hash);
+    with_registry(|registry| {
+        registry.pinned = pinned;
+        registry.evict();
+    });
+}
+
+/// Makes `block_hash`'s result as recent as one just recorded, without
+/// reading it: for a block whose children's children will ask for it.
+pub fn touch(block_hash: &B256) {
+    with_registry(|registry| {
+        let built = registry.built_of(block_hash);
+        for hash in std::iter::once(*block_hash).chain(built) {
+            registry.refresh(&hash);
+        }
+    });
 }
 
 /// Which half of `block_hash`'s entry (or of the builder hash it was noted
@@ -348,7 +430,7 @@ pub fn wait_for(block_hash: &B256, timeout: std::time::Duration) -> Option<Execu
     let deadline = std::time::Instant::now() + timeout;
     let mut guard = REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
-        if let Some(found) = guard.as_ref().and_then(|registry| registry.complete(block_hash)) {
+        if let Some(found) = guard.as_mut().and_then(|registry| registry.complete(block_hash)) {
             return Some(found);
         }
         let now = std::time::Instant::now();
@@ -551,6 +633,89 @@ pub(crate) mod tests {
             remember(numbered(0x74, n), some_fields(0x74));
         }
         assert_eq!(get(&sealed), Some(fields));
+    }
+
+    fn flood(tag: u8) {
+        for n in 0..(2 * KEEP) {
+            remember(numbered(tag, n), some_fields(tag));
+        }
+    }
+
+    fn sizes() -> (usize, usize, usize) {
+        with_registry(|registry| (registry.by_hash.len(), registry.order.len(), registry.aliases.len()))
+    }
+
+    /// The canonical blocks from the safe one to the head stay without a
+    /// single read, one of them filed under its builder's hash alone; what is
+    /// no longer canonical goes with the next ones, and nothing grows.
+    #[test]
+    fn the_canonical_blocks_results_are_never_dropped() {
+        let _serial = serialized();
+        let chain = |n: u64| numbered(0x75, n as usize);
+        let built = numbered(0x76, 12);
+        for n in 9..=11 {
+            remember(chain(n), some_fields(n as u8));
+        }
+        remember(built, some_fields(12));
+        note_built(chain(12), built);
+        keep_canonical((12, chain(12)), Some(10), |n| Some(chain(n)));
+        flood(0x77);
+        for n in 0..(2 * ALIASES_KEPT) {
+            note_built(numbered(0x78, n), numbered(0x79, n));
+        }
+        assert_eq!(sizes(), (KEEP, KEEP, ALIASES_KEPT));
+        assert_eq!(get(&chain(9)), None, "below the safe block");
+        for n in 10..=12 {
+            assert_eq!(get(&chain(n)), Some(some_fields(n as u8)), "block {n}");
+        }
+        // The chain moves on: the old ones are entries like any other.
+        remember(chain(13), some_fields(13));
+        keep_canonical((13, chain(13)), Some(13), |n| Some(chain(n)));
+        flood(0x7a);
+        assert_eq!(get(&chain(10)), None);
+        assert_eq!(get(&chain(13)), Some(some_fields(13)));
+        assert_eq!(sizes().0, KEEP);
+        keep_canonical((0, B256::ZERO), None, |_| None);
+    }
+
+    /// The number kept is bounded wherever the safe block is.
+    #[test]
+    fn at_most_a_handful_of_canonical_blocks_are_kept() {
+        let _serial = serialized();
+        let chain = |n: u64| numbered(0x7b, n as usize);
+        let kept = |head: u64, safe| {
+            keep_canonical((head, chain(head)), safe, |n| Some(chain(n)));
+            with_registry(|registry| registry.pinned.clone())
+        };
+        let hashes = |numbers: &[u64]| numbers.iter().copied().map(chain).collect::<Vec<_>>();
+        assert_eq!(kept(100, Some(98)), hashes(&[98, 99, 100]));
+        assert_eq!(kept(100, Some(100)), hashes(&[100]));
+        assert_eq!(kept(100, Some(200)), hashes(&[100]), "a safe block above the head");
+        assert_eq!(kept(100, Some(3)), hashes(&[3, 4, 5, 6, 7, 8, 9, 100]));
+        assert_eq!(kept(100, None), hashes(&[93, 94, 95, 96, 97, 98, 99, 100]));
+        assert_eq!(kept(2, None), hashes(&[0, 1, 2]));
+        keep_canonical((0, B256::ZERO), None, |_| None);
+    }
+
+    /// A pinned block's half entry stays a half, and an unfinished run's
+    /// result is still the run's alone and still removed with it.
+    #[test]
+    fn a_kept_entry_keeps_the_meaning_of_runs_and_halves() {
+        let _serial = serialized();
+        let (half, block, run) = (numbered(0x7c, 0), numbered(0x7c, 1), u64::MAX - 9);
+        remember_state_root(half, B256::repeat_byte(1));
+        in_run(run, || remember(block, some_fields(2)));
+        keep_canonical((1, block), Some(0), |_| Some(half));
+        flood(0x7d);
+        assert_eq!((missing_half(&half), get(&half)), ("receipts", None));
+        assert_eq!(get(&block), None, "not the run's reader");
+        assert_eq!(in_run(run, || get(&block)), Some(some_fields(2)));
+        forget_run(run);
+        assert_eq!(missing_half(&block), "both");
+        assert_eq!(get(&block), None);
+        remember(block, some_fields(3));
+        assert_eq!(get(&block), Some(some_fields(3)));
+        keep_canonical((0, B256::ZERO), None, |_| None);
     }
 
     /// What only an unfinished run recorded completes nobody else's result.

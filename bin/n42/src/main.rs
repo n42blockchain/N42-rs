@@ -729,6 +729,19 @@ fn main() {
                         // tokio worker; one receiver, so the order is kept.
                         let mut canonical = node.provider.subscribe_to_canonical_state();
                         let follower = qmdb.clone();
+                        // The results of the head and of the canonical blocks down to
+                        // the safe one stay in the registry, however many children of
+                        // them are built or checked before one is committed. `safe` is
+                        // read as the notification finds it, at worst one commit old,
+                        // which only keeps one block more.
+                        let provider = node.provider.clone();
+                        let keep_results = move |head: (u64, alloy_primitives::B256)| {
+                            let safe = reth_provider::BlockIdReader::safe_block_num_hash(&provider).ok().flatten();
+                            n42_engine_types::executed_fields::keep_canonical(head, safe.map(|safe| safe.number), |number| {
+                                reth_provider::BlockHashReader::block_hash(&provider, number).ok().flatten()
+                            });
+                        };
+                        keep_results((head.number, head.hash()));
                         let follow = move || loop {
                             match canonical.blocking_recv() {
                                 Ok(notification) => {
@@ -737,6 +750,7 @@ fn main() {
                                         warn!(target: "reth::cli", behind, "canonical subscriber lag: qmdb head follower");
                                     }
                                     let tip = notification.tip().hash();
+                                    keep_results((notification.tip().number, tip));
                                     if let Err(error) = follower.on_canonical(tip) {
                                         // A notification the log cannot follow leaves it unable to
                                         // track the chain: stop rather than run on a log that a

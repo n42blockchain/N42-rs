@@ -459,6 +459,8 @@ pub fn ancestor_executed_fields(
         // gate is at genesis (`deferredExecutionDepth` is refused otherwise),
         // so every block carries a deferred result; blocks 1..=D carry the
         // genesis result, which the parent's own header carries too.
+        // The parent's own result is what the child's children will carry.
+        crate::executed_fields::touch(&parent.hash());
         return n42_h2_consensus::deferred_depth::expected_fields(
             &parent_link(parent),
             depth,

@@ -9431,23 +9431,25 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Puts the floor of a completed round of view reports in force, after the
     /// events that have already arrived: a certificate among them may enter a
-    /// view this member was in before it lost its record (rule 5e). Bounded,
-    /// so a peer that keeps sending cannot hold the floor back.
+    /// view this member was in before it lost its record (rule 5e). Until
+    /// nothing came for `SETTLE_QUIET`, so that what is still in a
+    /// connection's task counts; bounded, so a peer that keeps sending cannot
+    /// hold the floor back. An abstaining member has nothing to sign meanwhile.
     async fn settle_collected_floor(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
-        const MAX_EVENTS: usize = 1024;
+        /// No event for this long: everything that had arrived is handled.
+        const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
+        /// The floor is set after this long whatever still comes.
+        const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
         if !self.view_reports.floor_due() {
             return Ok(());
         }
-        for _ in 0..MAX_EVENTS {
-            // Polled once: what is ready now, without waiting for more.
-            let polled = {
-                let mut next = std::pin::pin!(self.transport.next_event());
-                std::future::poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx))).await
-            };
-            match polled {
-                std::task::Poll::Ready(Some(event)) => self.handle_transport_event(event)?,
-                std::task::Poll::Ready(None) => return Err(ServiceError::TransportEnded),
-                std::task::Poll::Pending => break,
+        let end = tokio::time::Instant::now() + SETTLE_AT_MOST;
+        while tokio::time::Instant::now() < end {
+            let quiet = (tokio::time::Instant::now() + SETTLE_QUIET).min(end);
+            match tokio::time::timeout_at(quiet, self.transport.next_event()).await {
+                Ok(Some(event)) => self.handle_transport_event(event)?,
+                Ok(None) => return Err(ServiceError::TransportEnded),
+                Err(_) => break,
             }
             self.drain_outputs(events).await?;
         }

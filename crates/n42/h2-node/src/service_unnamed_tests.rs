@@ -1595,3 +1595,91 @@ async fn an_imported_block_somebody_waits_for_is_stored() {
     stage.deliver(&block).await;
     assert!(stage.rig.svc.body_store.contains_key(&block.0));
 }
+
+/// A block of number 0 of `view` on the base: without a seal, or with its
+/// leader's own.
+fn numberless(stage: &Stage, view: u64, salt: u64, sealed: bool) -> Block {
+    let mut header = unsealed(&stage.schedule, stage.base.0, Some(&stage.base.1), view, salt);
+    header.number = 0;
+    header.slot_number = Some(0);
+    if sealed {
+        let key = &stage.rig.keys[schedule_index(&stage.schedule, view)];
+        n42_h2_consensus::seal_header(&mut header, key).expect("seal");
+    }
+    let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+    (header.hash_slow(), header, rlp.into())
+}
+
+/// Genesis comes from this node's own genesis file: a block of number 0 is
+/// refused on every road before anything of it is used, and the leader's
+/// true block of the view has the place.
+#[tokio::test]
+async fn a_block_of_number_zero_is_refused_on_every_road() {
+    for road in ROADS {
+        for with_seal in [false, true] {
+            let mut stage = Stage::at_view_2(8).await;
+            let fake = numberless(&stage, 2, 1, with_seal);
+            stage.arrive(road, &fake);
+            stage.drain().await;
+            assert!(!holds(&stage, &fake.0), "{road:?} {with_seal}");
+            let real = stage.block_on(&stage.base.1, 2, 0);
+            stage.deliver(&real).await;
+            assert_eq!(stage.executed(), [real.0], "{road:?} {with_seal}");
+            assert!(stage.rig.svc.seal_pairs().is_empty(), "{road:?} {with_seal}: no evidence against the leader");
+        }
+    }
+}
+
+/// Sixty of them fill no waiting place and get nothing executed.
+#[tokio::test]
+async fn blocks_of_number_zero_fill_no_waiting_room() {
+    let mut stage = Stage::at_view_2(8).await;
+    for n in 0..60 {
+        let fake = numberless(&stage, 2 + n % 14, n, false);
+        stage.deliver(&fake).await;
+    }
+    assert_eq!((stage.rig.svc.unnamed.waiting().count(), stage.executed().len()), (0, 0));
+}
+
+/// The compact road and its fill: closed on Profile 1 by the decoder, a block
+/// of number 0 included.
+#[tokio::test]
+async fn a_compact_block_of_number_zero_and_its_fill_leave_nothing() {
+    let mut stage = Stage::at_view_2(8).await;
+    let fake = numberless(&stage, 2, 1, false);
+    let compact = n42_h2_consensus::encode_compact_body(&fake.2, &[], HeaderProfile::Gov5H2).expect("compact");
+    assert!(stage.rig.svc.accept_compact_body(compact.into(), Some(PeerId::random())).is_err());
+    let request = n42_h2_net::BlockTxnsRequest { hash: fake.0, indices: Vec::new() };
+    let fill = TransportEvent::BlockTxnsFetched { peer: PeerId::random(), request, reply: Ok(Vec::new()) };
+    stage.rig.svc.handle_transport_event(fill).expect("handled");
+    stage.drain().await;
+    assert!(!holds(&stage, &fake.0) && stage.executed().is_empty());
+}
+
+/// The range pull, with the seal checked and in its lazy screening.
+#[tokio::test]
+async fn a_pulled_block_of_number_zero_is_refused() {
+    let stage = Stage::at_view_2(8).await;
+    let fake = numberless(&stage, 2, 1, false);
+    assert!(stage.rig.svc.check_pulled_block(&fake.1, fake.2.len()).is_err());
+    for check_seal in [true, false] {
+        assert!(stage.rig.svc.profile1_pulled_refusal(&fake.1, Some(fake.2.len()), check_seal).is_some(), "{check_seal}");
+    }
+}
+
+/// The journal: this node never wrote one, so a file that has one is not
+/// followed; the blocks beside it are.
+#[tokio::test]
+async fn a_journalled_block_of_number_zero_is_skipped() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut stage = Stage::at_view_2(8).await;
+    let fake = numberless(&stage, 2, 1, false);
+    let real = stage.block_on(&stage.base.1, 2, 0);
+    let mut journal = crate::block_journal::BlockJournal::open(dir.path()).expect("journal");
+    journal.append(0, fake.0, fake.1.parent_hash, &fake.2).expect("append");
+    journal.append(2, real.0, real.1.parent_hash, &real.2).expect("append");
+    stage.rig.svc.block_journal = Some(journal);
+    assert_eq!(within(stage.rig.svc.restore_block_journal()).await.expect("restore"), 1);
+    assert_eq!(stage.executed(), [real.0]);
+    assert!(!holds(&stage, &fake.0));
+}

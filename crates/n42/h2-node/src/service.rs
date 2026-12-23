@@ -9015,8 +9015,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             return Some(err.to_string());
         }
+        // Genesis carries no seal and every node has it from its own genesis
+        // file: a block of number 0 from anywhere else is nobody's block.
         if header.number == 0 {
-            return None;
+            return Some("a block of number 0: genesis is never sent".to_owned());
         }
         let extra = match n42_h2_consensus::validate_profile1_header(header, rules) {
             Ok(extra) => extra,
@@ -9835,6 +9837,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                     continue;
                 }
             };
+            if self.header_rules.is_profile1() && block.header.number == 0 {
+                warn!(target: "n42.h2.node", hash = ?entry.hash, "a journalled body of number 0 is no block of this chain; skipped");
+                continue;
+            }
             let held = matches!(self.driver.execution_layer().block_by_hash(entry.hash).await, Ok(Some(_)));
             let committed = committed_chain.contains(&entry.hash);
             if !held && (!committed || el_head.is_some_and(|head| entry.number <= head)) {
@@ -11203,6 +11209,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             && let Some(peer) = from
             && self.transport.connected_peer_ids().contains(&peer)
             && let Ok((_, header)) = n42_h2_consensus::decode_block_body_header(&rlp, self.header_profile)
+            && header.number > 0
         {
             self.note_peer_height(peer, header.number);
         }

@@ -1671,6 +1671,26 @@ fn write_vote_floor_request(path: &Path, floor: u64) -> Result<(), StoreError> {
     replace_durably(path, format!("{VOTE_FLOOR_REQUEST_TAG} {floor}\n").as_bytes())
 }
 
+/// TEST ONLY: while a file of this name is in the store's directory, the vote
+/// log refuses every view entry. Only a `test-hooks` build with debug
+/// assertions knows it: with the profiles of this repository no release build
+/// does, with that feature or without.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub const TEST_REFUSE_ENTRIES: &str = "test-refuse-view-entries";
+
+impl FileVoteLog {
+    /// TEST ONLY: the write of a view entry fails ([`TEST_REFUSE_ENTRIES`]).
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    fn test_refuse_entry(&self) -> ConsensusResult<()> {
+        let switch = self.path.with_file_name(TEST_REFUSE_ENTRIES);
+        if switch.exists() {
+            warn!(target: "n42.h2.store", switch = %switch.display(), "test switch: a view entry is not written");
+            return Err(ConsensusError::VoteLogFsync("test switch".to_owned()));
+        }
+        Ok(())
+    }
+}
+
 impl VoteLogWriter for FileVoteLog {
     fn record_vote_floor(&self, floor: u64) -> ConsensusResult<()> {
         // Beside the log, in the same directory. Rare (once per journal-less
@@ -1721,6 +1741,8 @@ impl VoteLogWriter for FileVoteLog {
         // AM38 item 9: one record (and one sync) per view entered; the lock
         // and the watermarks are kept as they are. AM33: with the count the
         // view's timer arms with.
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.test_refuse_entry()?;
         self.advance(0, 0, view, consecutive_timeouts, None, None)
             .inspect(|()| debug!(target: "n42.h2.store", view, consecutive_timeouts, "view entry persisted view={view}"))
             .inspect_err(|error| {
@@ -1752,6 +1774,8 @@ impl VoteLogWriter for FileVoteLog {
         // its QC's signing domain), in one record and one sync, before
         // anything signed in the view is sent. AM33: with the count the
         // view's timer arms with.
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.test_refuse_entry()?;
         self.advance(0, 0, view, consecutive_timeouts, None, Some((entry, domain)))
             .inspect(|()| {
                 debug!(target: "n42.h2.store", view, kind = entry.kind_name(), cert_view = entry.view(),

@@ -97,10 +97,16 @@ pub struct BlockJournal {
 
 impl BlockJournal {
     /// Opens (creating) the journal in `dir`, indexing what is there and
-    /// removing temporary files a crash left behind.
+    /// removing temporary files a crash left behind. A directory created here
+    /// is synced into its parent: without that a power cut could take the
+    /// whole journal, after a commit vote relied on it.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, JournalError> {
         let dir = dir.into();
-        fs::create_dir_all(&dir).map_err(io(&dir))?;
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir).map_err(io(&dir))?;
+            let parent = dir.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            File::open(parent).and_then(|parent| parent.sync_all()).map_err(io(parent))?;
+        }
         let mut journal = Self { dir, index: HashMap::new(), by_number: BTreeMap::new() };
         for entry in fs::read_dir(&journal.dir).map_err(io(&journal.dir))? {
             let entry = entry.map_err(io(&journal.dir))?;
@@ -271,6 +277,27 @@ mod tests {
 
     /// v1.3.1 R4b: a profile-1 validator without a datadir is refused; an
     /// observer, or any node off profile 1, is not.
+    /// A new journal directory is synced into its parent: with a parent that
+    /// lets it be created and not be opened, the open fails rather than going
+    /// on without that sync. One that exists needs none.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_directory_is_synced_into_its_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().expect("a dir");
+        let mode = |mode| fs::set_permissions(parent.path(), fs::Permissions::from_mode(mode)).expect("mode");
+        mode(0o300);
+        if File::open(parent.path()).is_ok() {
+            mode(0o700);
+            return; // root: no permission is refused
+        }
+        let first = BlockJournal::open(parent.path().join("new"));
+        let again = BlockJournal::open(parent.path().join("new"));
+        mode(0o700);
+        assert!(matches!(&first, Err(JournalError::Io { path, .. }) if path == parent.path()), "{first:?}");
+        again.expect("it exists now: opened without the parent");
+    }
+
     #[test]
     fn a_profile1_validator_without_a_datadir_is_refused() {
         let err = require_datadir(true, false, None).expect_err("refused");

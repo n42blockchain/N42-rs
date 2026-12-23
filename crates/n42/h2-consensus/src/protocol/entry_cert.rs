@@ -63,6 +63,8 @@ pub struct EntryState {
     /// AM48 1.2 for a range pull: the highest pulled QC at or above the view,
     /// held (not the lock) until the pull ends and enters by it.
     pub(super) pulled_qc: Option<QuorumCertificate>,
+    /// The highest view the disk named at the start (rule 5e).
+    pub(super) disk_view: ViewNumber,
     /// The signing domains of the QCs this engine formed, verified or
     /// restored ([`super::qc_domain`]). Behind a lock so the `&self`
     /// verification paths can record what they found.

@@ -290,9 +290,12 @@ impl ConsensusEngine {
     }
 
     /// Whether this leader's self-vote in `view` was recorded ahead of its
-    /// block's seal ([`Self::reserve_proposal`]) and not yet proposed.
-    pub const fn proposal_reserved(&self, view: ViewNumber) -> bool {
+    /// block's seal ([`Self::reserve_proposal`]) and not yet proposed. A
+    /// floor set since then ends the reservation: nothing is sealed in the
+    /// view any more.
+    pub fn proposal_reserved(&self, view: ViewNumber) -> bool {
         matches!(self.reserved_proposal, Some((reserved, _)) if reserved == view)
+            && self.round_state.vote_floor().permits(view)
     }
 
     /// Called when this node (as leader) has a block ready to propose.

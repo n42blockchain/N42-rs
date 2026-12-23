@@ -2020,6 +2020,13 @@ impl ConsensusEngine {
         }
     }
 
+    /// The view a block about to be journalled is certified in: the held
+    /// `PrepareQC`'s, else the current one (the leader's own).
+    pub fn certified_view(&self, block_hash: &B256) -> ViewNumber {
+        let held = self.held_prepare_qc.as_ref().filter(|held| held.block_hash == *block_hash);
+        held.map_or_else(|| self.current_view(), |held| held.qc.view)
+    }
+
     /// Whether a commit vote held in this view waits for `block_hash`.
     pub fn holds_vote_for_durable(&self, block_hash: &B256) -> bool {
         self.held_prepare_qc.as_ref().is_some_and(|held| held.block_hash == *block_hash)

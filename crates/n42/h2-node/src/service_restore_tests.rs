@@ -584,7 +584,7 @@ async fn profile1_intake_refuses_verifiers_and_a_fifth_item() {
         ("an explicit empty fifth item", reshaped_body(&body, &[], Some(&[0x80]))),
         ("a non-empty fifth item", reshaped_body(&body, &[], Some(&[0x84, 1, 2, 3, 4]))),
     ] {
-        let err = rig.svc.accept_body_once(bad.clone()).expect_err(what);
+        let err = rig.svc.accept_body_once(bad.clone(), None).expect_err(what);
         assert!(
             matches!(err, n42_h2_consensus::BlockBodyError::Profile1Verifiers(_) | n42_h2_consensus::BlockBodyError::Profile1SlotFive),
             "{what}: {err}"
@@ -592,7 +592,7 @@ async fn profile1_intake_refuses_verifiers_and_a_fifth_item() {
         assert!(rig.svc.decode_body(&bad).is_err(), "{what}: every road's decode refuses it");
         assert!(!rig.svc.body_store.contains_key(&hash), "{what}: not kept");
     }
-    let (got, _, fresh) = rig.svc.accept_body_once(body.clone()).expect("the four-item body");
+    let (got, _, fresh) = rig.svc.accept_body_once(body.clone(), None).expect("the four-item body");
     assert_eq!((got, fresh), (hash, true));
     rig.svc.decode_body(&body).expect("the four-item body decodes");
 }

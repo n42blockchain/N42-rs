@@ -4497,7 +4497,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     match decompress_block_gossip(&data)
                         .map_err(|err| err.to_string())
                         .and_then(|rlp| {
-                            self.accept_body_once(alloy_primitives::Bytes::from(rlp))
+                            self.accept_body_once(alloy_primitives::Bytes::from(rlp), from)
                                 .map_err(|err| err.to_string())
                         }) {
                         Ok((block_hash, header, fresh)) => {
@@ -4768,7 +4768,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 Ok(chunk) if n42_h2_execution::body_once() => {
                     // The same path a gossiped body takes; the hash the peer
                     // sent it under is checked by the decode, not trusted.
-                    match self.accept_body_once(chunk.rlp) {
+                    match self.accept_body_once(chunk.rlp, Some(peer)) {
                         Ok((block_hash, header, _)) if block_hash == hash => {
                             self.note_peer_height(peer, header.number);
                             self.import_eagerly(hash);
@@ -4815,7 +4815,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             },
             TransportEvent::BlockPushed { peer, chunk } if n42_h2_execution::body_once() => {
                 // As below, with only the header read here.
-                match self.accept_body_once(chunk.rlp) {
+                match self.accept_body_once(chunk.rlp, Some(peer)) {
                     Ok((hash, header, true)) => {
                         self.note_peer_height(peer, header.number);
                         self.import_unsolicited(hash, header.number);
@@ -10325,6 +10325,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn accept_body_once(
         &mut self,
         rlp: alloy_primitives::Bytes,
+        from: Option<PeerId>,
     ) -> Result<(B256, Header, bool), n42_h2_consensus::BlockBodyError> {
         let (block_hash, header) =
             n42_h2_consensus::decode_block_body_header(&rlp, self.header_profile)?;
@@ -10356,7 +10357,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.remember_body(block_hash, rlp);
             return Ok((block_hash, header, false));
         }
-        if !self.takes_body(block_hash, &header, &rlp, None) {
+        if !self.takes_body(block_hash, &header, &rlp, from) {
             return Ok((block_hash, header, false));
         }
         self.remember_block(block_hash, &header);
@@ -11243,7 +11244,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             // the driver and the frame the execution layer is sent.
             let shared = alloy_primitives::Bytes::copy_from_slice(&rlp[..]);
             drop(rlp);
-            match self.accept_body_once(shared) {
+            match self.accept_body_once(shared, from) {
                 Ok((hash, _, true)) => {
                     self.import_eagerly(hash);
                     self.body_arrived.insert(hash, std::time::Instant::now());

@@ -261,7 +261,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if n42_h2_execution::body_once() {
             // The seal was checked when the block came.
             self.prescreened_seals.borrow_mut().insert(hash);
-            if let Err(err) = self.accept_body_once(block.rlp) {
+            if let Err(err) = self.accept_body_once(block.rlp, None) {
                 debug!(target: "n42.h2.node", block_hash = ?hash, %err, "dropped a waiting block that does not read");
                 return false;
             }

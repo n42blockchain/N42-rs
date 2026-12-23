@@ -41,7 +41,7 @@ fn give_chain(rig: &mut Rig, count: u64) -> Vec<Block> {
     let blocks = anchored_chain(rig, count);
     for (hash, header, body) in &blocks {
         rig.svc.remember_block(*hash, header);
-        rig.svc.accept_body_once(body.clone()).expect("a body");
+        rig.svc.accept_body_once(body.clone(), None).expect("a body");
         rig.svc.engine.remember_parent(*hash, header.parent_hash);
     }
     rig.svc.remember_imported(blocks[0].0);
@@ -80,7 +80,7 @@ async fn votes_that_waited_for_the_leaders_own_are_counted_with_it() {
     let mut rig = p1_node(1).await;
     let (block, header, body) = block_with_extra(1, ID.genesis_hash, 1, Vec::new());
     rig.svc.remember_block(block, &header);
-    rig.svc.accept_body_once(body).expect("a body");
+    rig.svc.accept_body_once(body, None).expect("a body");
     rig.svc.remember_imported(block);
     let journal = crate::block_journal::BlockJournal::open(dir.path()).expect("journal");
     rig.svc = rig.svc.with_block_journal(journal).with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);

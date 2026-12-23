@@ -830,17 +830,17 @@ async fn the_held_list_is_bounded_and_drops_the_oldest() {
 async fn a_body_taken_once_is_idempotent_and_handed_to_the_driver_as_bytes() {
     let mut rig = node(1, 0, None).await;
     let (hash, header, rlp) = block(4, B256::repeat_byte(2));
-    let (got, got_header, fresh) = rig.svc.accept_body_once(rlp.clone()).expect("a readable body");
+    let (got, got_header, fresh) = rig.svc.accept_body_once(rlp.clone(), None).expect("a readable body");
     assert_eq!((got, fresh), (hash, true));
     assert_eq!(got_header, header);
     assert!(rig.svc.driver.has_body(&hash), "the execution layer will be sent the bytes");
     assert!(rig.svc.body_store.contains_key(&hash), "and peers can be served them");
     assert_eq!(rig.svc.block_numbers.get(&hash), Some(&4));
 
-    let (_, _, fresh) = rig.svc.accept_body_once(rlp).expect("the same body again");
+    let (_, _, fresh) = rig.svc.accept_body_once(rlp, None).expect("the same body again");
     assert!(!fresh, "a second copy is not imported again");
 
-    let err = rig.svc.accept_body_once(alloy_primitives::Bytes::from_static(&[1, 2, 3])).expect_err("garbage");
+    let err = rig.svc.accept_body_once(alloy_primitives::Bytes::from_static(&[1, 2, 3]), None).expect_err("garbage");
     assert!(matches!(err, n42_h2_consensus::BlockBodyError::InvalidRlp), "got {err:?}");
 }
 
@@ -862,7 +862,7 @@ async fn a_whole_body_after_its_compact_twin_is_stored_but_not_imported_twice() 
     assert!(!fresh);
 
     // The whole body arrives later: kept for peers, not imported again.
-    let (_, _, fresh) = rig.svc.accept_body_once(rlp).expect("whole");
+    let (_, _, fresh) = rig.svc.accept_body_once(rlp, None).expect("whole");
     assert!(!fresh, "the compact copy's import is under way");
     assert!(rig.svc.body_store.contains_key(&hash), "but the bytes are now servable");
 }
@@ -1277,14 +1277,14 @@ async fn a_proposed_block_the_pull_imported_has_its_parent_recorded() {
 async fn a_rejected_body_is_forgotten_so_the_next_copy_is_taken() {
     let mut rig = node(1, 0, None).await;
     let (hash, _, rlp) = block(4, B256::repeat_byte(2));
-    let (_, _, fresh) = rig.svc.accept_body_once(rlp.clone()).expect("a readable body");
+    let (_, _, fresh) = rig.svc.accept_body_once(rlp.clone(), None).expect("a readable body");
     assert!(fresh);
     let mut events = Vec::new();
     rig.svc
         .apply_driver_action(DriverAction::Rejected { block_hash: hash, reason: "transactions root mismatch".into() }, &mut events)
         .expect("applied");
     assert!(!rig.svc.body_store.contains_key(&hash), "the rejected bytes are not served or kept");
-    let (_, _, fresh) = rig.svc.accept_body_once(rlp).expect("the next copy");
+    let (_, _, fresh) = rig.svc.accept_body_once(rlp, None).expect("the next copy");
     assert!(fresh, "the next copy is imported");
 }
 

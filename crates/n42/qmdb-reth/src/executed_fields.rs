@@ -59,7 +59,7 @@ pub const NO_REQUESTS_HASH: B256 = alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 struct Partial {
     state_root: Option<B256>,
     receipts: Option<Receipts>,
-    /// The run ([`in_run`]) that alone recorded the state root, if one did.
+    /// The unfinished run ([`in_run`]) that alone recorded the state root, if one did.
     root_run: Option<u64>,
     /// The run that alone recorded the receipt side, if one did.
     receipts_run: Option<u64>,
@@ -86,9 +86,23 @@ impl Partial {
         }
     }
 
+    /// The entry as the current reader may use it: without the halves only
+    /// another, unfinished run recorded.
+    fn readable(mut self) -> Self {
+        let run = current_run();
+        if self.root_run.is_some() && self.root_run != run {
+            self.state_root = None;
+        }
+        if self.receipts_run.is_some() && self.receipts_run != run {
+            self.receipts = None;
+        }
+        self
+    }
+
     fn complete(&self) -> Option<ExecutedFields> {
-        let (receipts_root, logs_bloom, gas_used, requests_hash) = self.receipts?;
-        Some(ExecutedFields { state_root: self.state_root?, receipts_root, logs_bloom, gas_used, requests_hash })
+        let entry = self.readable();
+        let (receipts_root, logs_bloom, gas_used, requests_hash) = entry.receipts?;
+        Some(ExecutedFields { state_root: entry.state_root?, receipts_root, logs_bloom, gas_used, requests_hash })
     }
 }
 
@@ -185,9 +199,9 @@ fn current_run() -> Option<u64> {
     RUN.with(std::cell::Cell::get)
 }
 
-/// Runs `f`; what it records on this thread is the run `run`'s until another
-/// writer records the same half, and [`forget_run`] removes it. For a run of
-/// blocks that may be refused as a whole.
+/// Runs `f`; what it records on this thread is the run `run`'s, read by that
+/// run alone, until another writer records the same half or [`keep_run`];
+/// [`forget_run`] removes it. For a run of blocks that may be refused as a whole.
 pub fn in_run<T>(run: u64, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<u64>);
     impl Drop for Restore {
@@ -197,6 +211,19 @@ pub fn in_run<T>(run: u64, f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(RUN.with(|slot| slot.replace(Some(run))));
     f()
+}
+
+/// The run `run` was found good: what it recorded is read as any other result.
+pub fn keep_run(run: u64) {
+    with_registry(|registry| {
+        for entry in registry.by_hash.values_mut() {
+            for owner in [&mut entry.root_run, &mut entry.receipts_run] {
+                if *owner == Some(run) {
+                    *owner = None;
+                }
+            }
+        }
+    });
 }
 
 /// Removes what only the run `run` recorded: a refused execution's results are
@@ -303,7 +330,7 @@ pub fn missing_half(block_hash: &B256) -> &'static str {
             let built = registry.aliases.iter().rev().find(|(sealed, _)| sealed == block_hash)?.1;
             registry.by_hash.get(&built).copied()
         });
-        match entry {
+        match entry.map(Partial::readable) {
             None => "both",
             Some(Partial { state_root: None, receipts: None, .. }) => "both",
             Some(Partial { state_root: None, .. }) => "state_root",
@@ -485,5 +512,33 @@ mod tests {
             note_built(h(0x40 + i), h(0x31));
         }
         assert_eq!(built_of(&h(0x32)), None, "the oldest aliases are evicted");
+    }
+
+    /// What only an unfinished run recorded completes nobody else's result.
+    #[test]
+    fn a_runs_halves_are_read_by_the_run_alone() {
+        let block = B256::repeat_byte(0xe7);
+        let (run, wrong, right) = (u64::MAX - 7, B256::repeat_byte(0xbd), B256::repeat_byte(0xbe));
+        in_run(run, || remember_state_root(block, wrong));
+        remember_receipts(block, B256::ZERO, Bloom::ZERO, 0);
+        assert_eq!((missing_half(&block), get(&block)), ("state_root", None));
+        assert_eq!(wait_for(&block, std::time::Duration::from_millis(1)), None);
+        in_run(run + 1, || assert_eq!(get(&block), None, "another run"));
+        in_run(run, || assert_eq!(get(&block).map(|fields| fields.state_root), Some(wrong)));
+        // The live execution's own half replaces it, and is the one that stays.
+        remember_state_root(block, right);
+        in_run(run, || remember_state_root(block, wrong));
+        forget_run(run);
+        assert_eq!(get(&block).map(|fields| fields.state_root), Some(right));
+        // A run found good: its halves are everybody's.
+        let kept = B256::repeat_byte(0xe8);
+        in_run(run, || {
+            remember_state_root(kept, right);
+            remember_receipts(kept, B256::ZERO, Bloom::ZERO, 0);
+        });
+        assert_eq!(missing_half(&kept), "both");
+        keep_run(run);
+        forget_run(run);
+        assert_eq!(missing_half(&kept), "none");
     }
 }

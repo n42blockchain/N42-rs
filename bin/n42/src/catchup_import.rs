@@ -218,27 +218,23 @@ where
     ChainSpec: reth_chainspec::EthereumHardforks + reth_chainspec::EthChainSpec,
 {
     let filing = qmdb.filing_run();
-    let mut handing_off = false;
     let mut out = n42_engine_types::executed_fields::in_run(filing.id(), || {
         run_blocks(
-            blocks, head, provider, evm_config, &filing, lean, full, chain_spec, times_us, prefetch, &mut handing_off, hand_off,
+            blocks, head, provider, evm_config, &filing, lean, full, chain_spec, times_us, prefetch, hand_off,
         )
     });
-    if !handing_off {
+    if !filing.is_kept() {
         out.imported = 0;
         out.head = None;
-        // The root worker has ended with the run: nothing files after this.
-        // The engine may have imported a block of the run meanwhile; what it
-        // filed, or was answered from the run's record, stays.
-        if let Err(err) = filing.discard() {
-            tracing::error!(target: "n42.catchup", %err, "the roots of a refused run could not be removed");
-        }
-        n42_engine_types::executed_fields::forget_run(filing.id());
     }
+    // The root worker has ended with the run: nothing files after this.
+    // Dropped before the hand-off (also by a panic), the filing removes the
+    // run's roots and fields; what the engine imported itself meanwhile stays.
+    drop(filing);
     out
 }
 
-/// [`import_range`]'s run; `handing_off` is set before the first block goes to
+/// [`import_range`]'s run; `filing` is kept before the first block goes to
 /// `hand_off`.
 #[allow(clippy::too_many_arguments)]
 fn run_blocks<Provider, Evm, ChainSpec>(
@@ -252,7 +248,6 @@ fn run_blocks<Provider, Evm, ChainSpec>(
     chain_spec: &ChainSpec,
     times_us: &mut [u64; 7],
     prefetch: &(dyn Fn(&[ParentKey]) + Sync),
-    handing_off: &mut bool,
     hand_off: &mut dyn FnMut(Executed) -> Result<(), String>,
 ) -> RangeImport
 where
@@ -499,7 +494,11 @@ where
         // Every block passed, the last with the profile-1 signatures: only now
         // does anything reach the engine. A run refused above leaves nothing in
         // the tree, and `import_range` removes the roots and fields it filed.
-        *handing_off = true;
+        // The engine's next blocks stand on these, so the marks go first.
+        if let Err(err) = filing.keep() {
+            out.unavailable = Some(format!("the run's roots: {err}"));
+            return out;
+        }
         let at = std::time::Instant::now();
         for executed in ready {
             if let Err(why) = hand_off(executed) {

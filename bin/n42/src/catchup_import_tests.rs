@@ -170,6 +170,7 @@ impl Rig {
     fn assert_no_trace_of(&self, blocks: &[SealedBlock<Block>]) {
         for block in blocks {
             assert_eq!(self.qmdb.root_of(&block.hash()), None, "a forest record of block {}", block.number);
+            assert!(!self.qmdb.is_filed_by_run_only(&block.hash()), "a marked record of block {}", block.number);
             assert_eq!(executed_fields::missing_half(&block.hash()), "both", "filed fields of block {}", block.number);
         }
     }
@@ -442,11 +443,11 @@ fn a_refused_run_keeps_a_block_the_engine_imported_meanwhile() {
             during: || {
                 // The run files on a thread of its own, beside its next block.
                 let started = std::time::Instant::now();
-                while at > 1 && rig.qmdb.root_of(&blocks[0].hash()).is_none() {
+                while at > 1 && !rig.qmdb.is_filed_by_run_only(&blocks[0].hash()) {
                     assert!(started.elapsed() < std::time::Duration::from_secs(20), "{what}: the run files block 1");
                     std::thread::yield_now();
                 }
-                assert_eq!(rig.qmdb.root_of(&blocks[0].hash()).is_some(), at > 1, "{what}: the run's own filing");
+                assert_eq!(rig.qmdb.is_filed_by_run_only(&blocks[0].hash()), at > 1, "{what}: the run's own filing");
                 root.set(rig.import_as_the_engine(&blocks[0])).expect("once");
             },
         };

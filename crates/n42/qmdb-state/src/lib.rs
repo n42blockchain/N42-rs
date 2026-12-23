@@ -230,6 +230,11 @@ pub enum StateError {
     /// history and not only on its state.
     #[error("no QMDB tree for parent block {0}")]
     UnknownParent(B256),
+    /// The parent's tree was filed only by a run of blocks still being checked
+    /// ([`QmdbForest::insert_for`]), which may be refused: nobody but that run
+    /// builds on it.
+    #[error("the QMDB tree of parent block {0} was filed by a range import that is not finished")]
+    UncheckedParent(B256),
     /// A block was to be built on an ancestor of the canonical head: a stale
     /// build. Computing it would move the tree below the head, taking the
     /// undos of every canonical block above the parent (the persisted ones'

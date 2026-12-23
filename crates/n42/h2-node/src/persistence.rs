@@ -483,7 +483,7 @@ impl ConsensusStore {
     /// for the member's own seal on a journalled block, and takes a TC to enter
     /// the view after its own.
     #[must_use]
-    pub fn for_member(mut self, member: StoreMember) -> Self {
+    pub const fn for_member(mut self, member: StoreMember) -> Self {
         self.member = Some(member);
         self
     }

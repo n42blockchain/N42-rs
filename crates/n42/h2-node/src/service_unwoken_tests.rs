@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::checks_tests::{envelope, genesis_qc, member, p1_node, qc, tc, timeout, vote};
+use super::checks_tests::{envelope, genesis_qc, member, p1_node, pump_all, qc, tc, timeout, timeout_of, vote};
 use super::net_tests::{anchored_chain, block_with_extra};
 use super::*;
 use crate::service::checks::Road;
@@ -33,7 +33,12 @@ async fn checked(rig: &Rig, count: usize) {
 /// Member `index` with a chain of `count` blocks at hand, the first imported.
 async fn with_chain(index: usize, count: u64) -> (Rig, Vec<Block>) {
     let mut rig = p1_node(index).await;
-    let blocks = anchored_chain(&rig, count);
+    let blocks = give_chain(&mut rig, count);
+    (rig, blocks)
+}
+
+fn give_chain(rig: &mut Rig, count: u64) -> Vec<Block> {
+    let blocks = anchored_chain(rig, count);
     for (hash, header, body) in &blocks {
         rig.svc.remember_block(*hash, header);
         rig.svc.accept_body_once(body.clone()).expect("a body");
@@ -42,7 +47,7 @@ async fn with_chain(index: usize, count: u64) -> (Rig, Vec<Block>) {
     rig.svc.remember_imported(blocks[0].0);
     rig.svc.note_imported(1);
     rig.svc.ready_bodies.clear();
-    (rig, blocks)
+    blocks
 }
 
 fn executed(rig: &Rig, block: &Block) -> bool {
@@ -140,7 +145,9 @@ async fn a_held_block_that_has_room_starts_in_that_drain() {
         rig.svc.ready_bodies.push(blocks[1].0);
         drain(&mut rig).await;
         assert!(executed(&rig, &blocks[1]) && !rig.svc.holds_far_ahead(last.0), "there is room now");
-        assert!(rig.svc.held_bodies.is_empty() && rig.svc.ready_bodies.is_empty(), "left for the next event ({before})");
+        // One import a drain: the other is next, and nothing is waited for.
+        assert_eq!((rig.svc.held_bodies.len(), &rig.svc.ready_bodies[..]), (0, &[last.0][..]), "{before}");
+        steps_until(&mut rig, |rig| rig.svc.ready_bodies.is_empty()).await;
     }
 }
 
@@ -168,12 +175,127 @@ async fn a_far_message_that_is_near_now_goes_at_once() {
 async fn a_block_runs_once_in_a_drain() {
     let (mut rig, blocks) = with_chain(0, 2).await;
     let block = blocks[1].0;
-    let (mut tried, mut events) = (HashSet::new(), Vec::new());
+    // On a task, which does not use up the drain's one awaited import.
+    rig.svc.driver.set_spawn_imports(true);
+    let (mut ran, mut events) = (DrainRan::new(0), Vec::new());
     rig.svc.ready_bodies.push(block);
-    while within(rig.svc.drain_unwoken(&mut tried, &mut events)).await.expect("a round") {}
+    while within(rig.svc.drain_unwoken(&mut ran, &mut events)).await.expect("a round") {}
+    assert!(ran.blocks.contains(&block));
     rig.svc.ready_bodies.push(block);
-    assert!(!within(rig.svc.drain_unwoken(&mut tried, &mut events)).await.expect("a round"), "nothing moved");
+    assert!(!within(rig.svc.drain_unwoken(&mut ran, &mut events)).await.expect("a round"), "nothing moved");
     assert_eq!(rig.svc.ready_bodies, [block]);
+}
+
+/// An ask that ran nothing (an own block still without its layer's answer) does
+/// not count as a run: asked again in that drain, the block runs.
+#[tokio::test]
+async fn a_block_that_was_only_noted_runs_when_it_is_asked_for_again() {
+    let (mut rig, blocks) = with_chain(0, 2).await;
+    let block = blocks[1].0;
+    let (mut ran, mut events) = (DrainRan::new(0), Vec::new());
+    rig.svc.own_unanswered.insert(block, false);
+    rig.svc.ready_bodies.push(block);
+    assert!(!within(rig.svc.drain_unwoken(&mut ran, &mut events)).await.expect("a round"), "nothing moved");
+    assert!(ran.blocks.is_empty() && !executed(&rig, &blocks[1]));
+    let end = n42_h2_execution::OwnImportEnd { block_hash: block, refused: None };
+    rig.svc.on_own_import_end(end, &mut events).await.expect("ended");
+    while within(rig.svc.drain_unwoken(&mut ran, &mut events)).await.expect("a round") {}
+    assert!(executed(&rig, &blocks[1]) && rig.svc.ready_bodies.is_empty());
+}
+
+/// Steps with no event from outside until `done`. A lone rig's transport wakes
+/// it about once in 1.2 s, too seldom to get far in this time.
+async fn steps_until(rig: &mut Rig, mut done: impl FnMut(&Rig) -> bool) {
+    let end = Instant::now() + Duration::from_secs(3);
+    while !done(rig) {
+        let left = end.saturating_duration_since(Instant::now());
+        tokio::time::timeout(left, rig.svc.step()).await.expect("the loop sleeps with work left").expect("a step");
+    }
+}
+
+/// Twelve blocks held back, each making room for the next: one import a drain,
+/// every one without an event from outside, and a view timer that falls due and
+/// a message that arrives meanwhile get their turn between two imports.
+#[tokio::test]
+async fn a_chain_of_held_blocks_does_not_hold_the_loop() {
+    set_profile1(true);
+    let (keys, set) = keys(4);
+    let mut a = node_in(&keys, &set, 0, None).await;
+    let mut b = node_in(&keys, &set, 1, Some(a.addr.clone())).await;
+    set_profile1(false);
+    pump_all(&mut [&mut a, &mut b], |rigs| rigs.iter().all(|rig| rig.svc.transport.mesh_size() > 0)).await;
+    let blocks = give_chain(&mut b, 14);
+    let slow = MockBehaviour { new_payload_delay: Some(Duration::from_millis(50)), ..Default::default() };
+    b.el.set_behaviour(slow);
+    let imports = |rig: &Rig| blocks.iter().filter(|block| executed(rig, block)).count();
+    b.svc.ready_bodies.extend(blocks[1..].iter().map(|block| block.0));
+    let mut counts = Vec::new();
+    for _ in 0..2 {
+        drain(&mut b).await;
+        counts.push(imports(&b));
+    }
+    assert_eq!(counts, [1, 2], "one import a drain");
+
+    b.svc.meshed = true;
+    *b.svc.engine.pacemaker_mut() = n42_h2_consensus::Pacemaker::new(60, 60_000);
+    let sent = timeout(&a, 0, 0, 1, genesis_qc());
+    a.svc.transport.publish(&sent).expect("sent");
+    let heard = |rig: &Rig| rig.svc.checks.ledger.holds_block(&timeout_of(0, 1), &B256::ZERO);
+    let (mut timer_at, mut heard_at) = (None, None);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(b.svc.engine.pacemaker().is_timed_out());
+    while imports(&b) < 13 {
+        // The sender's own swarm moves on a little.
+        let _ = tokio::time::timeout(Duration::from_millis(2), a.svc.transport.next_event()).await;
+        let before = imports(&b);
+        within(b.svc.step()).await.expect("a step");
+        let now = imports(&b);
+        assert!(now > before && now <= before + 3, "one an drain: {before} -> {now}");
+        if !b.svc.engine.pacemaker().is_timed_out() {
+            timer_at.get_or_insert(now);
+        }
+        if heard(&b) {
+            heard_at.get_or_insert(now);
+        }
+    }
+    println!("timer handled at import {timer_at:?}, message at {heard_at:?}");
+    assert!(timer_at.is_some_and(|at| at < 13), "the timer waited for the chain: {timer_at:?}");
+    assert!(heard_at.is_some_and(|at| at < 13), "the message waited for the chain: {heard_at:?}");
+}
+
+/// The same chain with nothing else to wake the loop.
+#[tokio::test]
+async fn a_chain_of_held_blocks_goes_through_by_itself() {
+    let (mut rig, blocks) = with_chain(0, 13).await;
+    rig.svc.ready_bodies.extend(blocks[1..].iter().map(|block| block.0));
+    steps_until(&mut rig, |rig| blocks[1..].iter().all(|block| executed(rig, block))).await;
+    assert!(rig.svc.held_bodies.is_empty() && rig.svc.ready_bodies.is_empty());
+}
+
+/// Blocks that cannot go now do not keep the loop awake.
+#[tokio::test]
+async fn blocks_that_cannot_go_let_the_loop_sleep() {
+    let far = (2..).find(|number| runs_far_ahead(*number, 1)).expect("some height");
+    let (mut rig, blocks) = with_chain(0, far + 1).await;
+    let (noted, far) = (blocks[far as usize - 1].0, blocks[far as usize].0);
+    // One too far ahead, one noted for its layer's answer, one that ends
+    // without a verdict and has its pause.
+    rig.svc.own_unanswered.insert(noted, false);
+    rig.svc.driver.set_import_retry_backoff(vec![Duration::from_secs(60)]);
+    rig.el.set_behaviour(MockBehaviour { new_payload_error: Some("no answer".into()), ..Default::default() });
+    rig.svc.ready_bodies.extend([far, noted, blocks[1].0]);
+    let end = Instant::now() + Duration::from_millis(600);
+    let mut steps = 0;
+    while Instant::now() < end {
+        let left = end.saturating_duration_since(Instant::now());
+        let Ok(step) = tokio::time::timeout(left, rig.svc.step()).await else { break };
+        step.expect("a step");
+        steps += 1;
+    }
+    assert!(executed(&rig, &blocks[1]), "it was tried");
+    assert!(rig.svc.own_unanswered[&noted], "noted");
+    assert_eq!(rig.svc.held_bodies, [far]);
+    assert!(steps < 10, "{steps} steps in 600 ms");
 }
 
 /// A vote log whose disk is gone.

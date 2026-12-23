@@ -929,6 +929,8 @@ pub struct ExecutionDriver<E> {
     /// The blocks `execute` is importing right now: one on the awaited and
     /// the queued paths, any number under deferred execution.
     executing: std::collections::HashSet<B256>,
+    /// Imports [`Self::execute`] awaited, see [`Self::imports_awaited`].
+    imports_awaited: u64,
     /// Commits that arrived while their import was in flight (a follower
     /// that voted before importing): the forkchoice waits for the import,
     /// since the engine would answer SYNCING for a block it has not seen.
@@ -1214,6 +1216,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             deferred_ahead: None,
             committed_heard: std::collections::VecDeque::new(),
             executing: std::collections::HashSet::new(),
+            imports_awaited: 0,
             pending_commits: std::collections::HashSet::new(),
             imported: std::collections::VecDeque::new(),
             commits_ahead: std::collections::HashSet::new(),
@@ -2881,6 +2884,12 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         self.executing.contains(block_hash) || self.import_queue.contains(block_hash)
     }
 
+    /// How many imports the caller was held for since start. One that runs on
+    /// a task ([`Self::is_importing`]) is not among them.
+    pub const fn imports_awaited(&self) -> u64 {
+        self.imports_awaited
+    }
+
     /// A commit heard before this block's import started (the Decide came
     /// ahead of the execute request): nothing is sent now, since the engine
     /// does not have the block, and the import that brings it in runs the
@@ -3459,6 +3468,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         let txs = payload.payload.as_v1().transactions.len();
         let started = std::time::Instant::now();
         self.executing.insert(block_hash);
+        self.imports_awaited += 1;
         let outcome = self
             .el
             .new_payload_for(ExecutionPath::LIVE_SEQUENTIAL, payload)

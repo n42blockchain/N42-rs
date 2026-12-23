@@ -663,6 +663,8 @@ pub struct H2Service<E> {
     /// Bodies that arrived for awaited blocks, to execute on the next drain.
     /// Kept separate because the transport handler cannot await.
     ready_bodies: Vec<B256>,
+    /// Set where an `ExecuteBlock` is answered from an earlier import.
+    answered_imported: bool,
     /// The standing proposal's last re-driven import, for its pause.
     standing_redrive: Option<StandingRedrive>,
     /// Every body that arrived since the last drain, for reporting.
@@ -1566,6 +1568,20 @@ const BODY_REQUEST_INTERVAL: Duration = Duration::from_millis(750);
 /// The longest pause between two re-drives of one standing proposal's import
 /// (see [`StandingRedrive`]); the first pause is [`BODY_REQUEST_INTERVAL`].
 const MAX_REDRIVE_PAUSE: Duration = Duration::from_secs(6);
+
+/// What one drain has done about blocks to execute.
+struct DrainRan {
+    /// Those that ran, or were answered from an earlier import.
+    blocks: HashSet<B256>,
+    /// [`ExecutionDriver::imports_awaited`] when the drain began.
+    awaited_before: u64,
+}
+
+impl DrainRan {
+    fn new(awaited_before: u64) -> Self {
+        Self { blocks: HashSet::new(), awaited_before }
+    }
+}
 
 /// The import of the standing proposal's block that
 /// `H2Service::redrive_standing_proposal` last started, and when it may start
@@ -2493,6 +2509,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             imported: HashSet::new(),
             imported_order: std::collections::VecDeque::new(),
             ready_bodies: Vec::new(),
+            answered_imported: false,
             standing_redrive: None,
             received_bodies: Vec::new(),
             body_outbox: Vec::new(),
@@ -3891,6 +3908,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let on_tick = tick.is_some_and(|tick| tick <= retry_at);
         let retry_import_at = self.retry_wake().map(tokio::time::Instant::from_std);
         let retry_durable_at = self.durability_wake(std::time::Instant::now()).map(tokio::time::Instant::from_std);
+        // What the last drain left can go, one import a drain.
+        let blocks_left = !self.ready_bodies.is_empty();
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -4110,6 +4129,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if on_tick {
                     self.propose_if_leader(&mut events).await?;
                 }
+            }
+            // Not ready at the first look: whatever else is ready goes first,
+            // a due view timer among it.
+            () = tokio::task::yield_now(), if blocks_left => {
+                // The drain below imports the next one.
             }
             () = tokio::time::sleep(self.body_grace), if !self.body_wait.is_empty() => {
                 // A body's grace may have run out; checked below.
@@ -5244,6 +5268,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// for the *next* output rather than stopping when the channel runs dry.
     async fn drain_outputs(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
         let drain_at = std::time::Instant::now();
+        let mut ran = DrainRan::new(self.driver.imports_awaited());
         // A commit whose forkchoice failed is sent again once its backoff
         // has passed (`ExecutionDriver::retry_failed_commit`).
         for action in self.driver.retry_failed_commit().await {
@@ -5304,8 +5329,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.say_held(block_hash);
             }
         }
-        let mut tried = HashSet::new();
-        while self.drain_unwoken(&mut tried, events).await? {}
+        while self.drain_unwoken(&mut ran, events).await? {}
         self.loop_spend.note("driver_outputs", drain_at);
         // After this node's own messages.
         self.pass_on_repeats();
@@ -5317,11 +5341,15 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// A queue like that has its place here and nowhere else. Whether something
     /// moved, which may be what another was waiting for.
     ///
-    /// A block runs once in a drain (`tried`): what is asked again for one that
-    /// just ran waits for the next, or a refused one would hold the loop.
+    /// Blocks are the exception, for the loop is held while one is imported: one
+    /// such import a drain, or a chain of blocks held back would run as a whole
+    /// with the view timer and the transport waiting. A block also runs once in a
+    /// drain, or a refused one that is asked for again would hold the loop. What
+    /// is left in `ready_bodies` by this can go, and [`Self::step`] does not wait
+    /// while there is any.
     async fn drain_unwoken(
         &mut self,
-        tried: &mut HashSet<B256>,
+        ran: &mut DrainRan,
         events: &mut Vec<ServiceEvent>,
     ) -> Result<bool, ServiceError> {
         // A commit may have come by a pull while a VALID was still unjudged:
@@ -5344,12 +5372,25 @@ impl<E: ExecutionLayer> H2Service<E> {
         // Blocks to execute.
         for block_hash in std::mem::take(&mut self.ready_bodies) {
             // One too far ahead does not run: it goes to those held back.
-            let runs = !self.holds_far_ahead(block_hash);
-            if !runs || tried.insert(block_hash) {
-                moved |= runs;
-                self.handle_output(EngineOutput::ExecuteBlock(block_hash), events).await?;
-            } else if !self.ready_bodies.contains(&block_hash) {
-                self.ready_bodies.push(block_hash);
+            if !self.holds_far_ahead(block_hash)
+                && (ran.blocks.contains(&block_hash) || self.driver.imports_awaited() > ran.awaited_before)
+            {
+                if !self.ready_bodies.contains(&block_hash) {
+                    self.ready_bodies.push(block_hash);
+                }
+                continue;
+            }
+            let awaited = self.driver.imports_awaited();
+            self.answered_imported = false;
+            self.handle_output(EngineOutput::ExecuteBlock(block_hash), events).await?;
+            // Not one that was only noted, held back or found without a body.
+            if self.answered_imported
+                || self.driver.imports_awaited() > awaited
+                || self.driver.importing().any(|hash| *hash == block_hash)
+                || self.driver.is_importing(&block_hash)
+            {
+                ran.blocks.insert(block_hash);
+                moved = true;
             }
         }
         while let Some(output) = self.next_output() {
@@ -5596,6 +5637,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let EngineOutput::ExecuteBlock(block_hash) = &output
             && self.imported.contains(block_hash)
         {
+            self.answered_imported = true;
             // The parent first, as for every import: a block the pull brought
             // in never told the engine, and an unknown parent withholds the
             // vote (audit 2026-10 round 2, R2-R1).

@@ -495,7 +495,7 @@ async fn a_made_up_envelope_around_a_true_certificate_does_not_stand_for_it() {
 }
 
 /// Pumps every rig until `done`.
-async fn pump_all(rigs: &mut [&mut Rig], mut done: impl FnMut(&[&mut Rig]) -> bool) {
+pub(super) async fn pump_all(rigs: &mut [&mut Rig], mut done: impl FnMut(&[&mut Rig]) -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(30);
     while !done(rigs) {
         assert!(std::time::Instant::now() < end, "the pump did not reach its condition in time");
@@ -509,7 +509,7 @@ async fn pump_all(rigs: &mut [&mut Rig], mut done: impl FnMut(&[&mut Rig]) -> bo
     }
 }
 
-const fn timeout_of(sender: u32, view: u64) -> Subject {
+pub(super) const fn timeout_of(sender: u32, view: u64) -> Subject {
     Subject { kind: H2MessageKind::Timeout, view, sender }
 }
 

@@ -1016,9 +1016,21 @@ async fn tc_gap(view_certs: bool, wait: Duration) -> Option<Duration> {
 /// Drives `node` until `stop` turns true, then hands it back.
 fn spawn_stoppable(
     index: usize,
+    node: Node,
+    tx: mpsc::UnboundedSender<(usize, ServiceEvent)>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Node> {
+    spawn_counted(index, node, tx, stop, tokio::sync::watch::channel(Default::default()).0)
+}
+
+/// [`spawn_stoppable`], with the node's `view_cert` counters told after each
+/// step.
+fn spawn_counted(
+    index: usize,
     mut node: Node,
     tx: mpsc::UnboundedSender<(usize, ServiceEvent)>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    counters: tokio::sync::watch::Sender<n42_h2_node::view_certs::ViewCertStats>,
 ) -> tokio::task::JoinHandle<Node> {
     tokio::spawn(async move {
         loop {
@@ -1029,6 +1041,7 @@ fn spawn_stoppable(
                         for event in events {
                             let _ = tx.send((index, event));
                         }
+                        counters.send_replace(node.service.view_certs().stats());
                     }
                     Err(_) => return node,
                 },
@@ -1222,7 +1235,8 @@ async fn cold_start(floor: Option<u64>, budget: Duration) -> ColdStart {
     .await;
     assert_eq!(n3.service.engine().current_view(), LOW + 1, "member 3 starts at its anchor's view + 1");
     let started = tokio::time::Instant::now();
-    handles.push(spawn_stoppable(3, n3, tx.clone(), stop_rx));
+    let (counters, mut counted) = tokio::sync::watch::channel(Default::default());
+    handles.push(spawn_counted(3, n3, tx.clone(), stop_rx, counters));
     drop(tx);
     let left = tokio::time::timeout(budget, async {
         while let Some((index, event)) = rx.recv().await {
@@ -1238,6 +1252,9 @@ async fn cold_start(floor: Option<u64>, budget: Duration) -> ColdStart {
     .await
     .ok()
     .flatten();
+    // The peers' Timeouts may take it on before a reply is read; the reply
+    // still comes, and the test is about it.
+    let _ = tokio::time::timeout(budget, counted.wait_for(|stats| stats.entered + stats.not_ahead > 0)).await;
     let _ = stop_tx.send(true);
     let mut stats = Vec::new();
     for handle in handles {

@@ -143,6 +143,11 @@ async fn the_committed_marker_moves_forward_only_and_only_to_a_canonical_block()
     head.store(12, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(ext.committed(hash(12), 12).await.unwrap(), Some(12));
     assert_eq!(marker.get(), Some((12, hash(12))));
+    // Not canonical, so not the marker's; but the place of its execution
+    // result is taken (a number above every other test's: it only rises).
+    let ahead = 1 << 40;
+    assert_eq!(ext.committed(hash(ahead), ahead).await.unwrap(), Some(12));
+    assert_eq!(n42_engine_types::executed_fields::last_committed(), Some((ahead, hash(ahead))));
 }
 
 #[tokio::test]

@@ -166,11 +166,16 @@ pub type CommittedAdvance = std::sync::Arc<dyn Fn(u64, alloy_primitives::B256) -
 /// all yet, is ignored -- the marker waits for the next commit rather than
 /// name a block reth does not have canonical; otherwise the marker moves
 /// forward only ([`crate::deferred_logs::CommittedMarker::advance`]).
+///
+/// In every case the block takes the last committed block's place in the
+/// registry of execution results.
 pub fn marker_writer(
     marker: std::sync::Arc<crate::deferred_logs::CommittedMarker>,
     canonical_hash: impl Fn(u64) -> Option<alloy_primitives::B256> + Send + Sync + 'static,
 ) -> CommittedAdvance {
     std::sync::Arc::new(move |number, hash| {
+        // Canonical here or not: its execution result is kept once it is filed.
+        n42_engine_types::executed_fields::set_last_committed(number, hash);
         match canonical_hash(number) {
             Some(canonical) if canonical == hash => {
                 marker.advance(number, hash);

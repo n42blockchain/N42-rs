@@ -31,10 +31,14 @@
 //!
 //! The registry holds the last [`KEEP`] results, and a block's children are
 //! results too: a parent that gets more than that many of them (views that
-//! end without a commit each build another) must not lose its own. Two rules
-//! keep it: a result that is read is as recent as one just recorded, and the
-//! canonical blocks from the safe one to the head ([`keep_canonical`]) are
-//! never dropped at all.
+//! end without a commit each build another) must not lose its own. A result
+//! that is read is therefore as recent as one just recorded. Beside that two
+//! blocks have a place of their own, which only their successor in the same
+//! role takes: the applied head ([`set_applied_head`]) and the last committed
+//! block ([`set_last_committed`]). Two places and not a shared window: while
+//! execution stalls and commits go on, the commits must not push out the
+//! head that execution has to go on from. Neither role is about an entry: a
+//! place given to a block not executed yet holds its result once it is filed.
 
 use alloy_primitives::{Bloom, B256};
 use std::collections::{HashMap, VecDeque};
@@ -121,17 +125,15 @@ const KEEP: usize = 256;
 /// grandparent's, noted one block earlier; a few views of re-seals besides.
 const ALIASES_KEPT: usize = 16;
 
-/// Canonical blocks whose results are never dropped ([`keep_canonical`]).
-/// Far below [`KEEP`] and below [`ALIASES_KEPT`], so both always have room
-/// for something else.
-const PINNED: usize = 8;
-
 struct Registry {
     by_hash: HashMap<B256, Partial>,
     /// The hashes of `by_hash`, the least recently recorded or read first.
     order: VecDeque<B256>,
-    /// The canonical blocks kept whatever their age; at most [`PINNED`].
-    pinned: Vec<B256>,
+    /// The block execution has made canonical; its result is never dropped.
+    applied: Option<B256>,
+    /// The last block consensus committed, executed here or not; its result
+    /// is never dropped either.
+    committed: Option<(u64, B256)>,
     /// `(sealed, built)`, oldest first: a leader's own block is filed under
     /// the hash its builder gave it and is known to its descendants by the
     /// hash consensus sealed.
@@ -140,7 +142,7 @@ struct Registry {
 
 impl Registry {
     fn new() -> Self {
-        Self { by_hash: HashMap::new(), order: VecDeque::new(), pinned: Vec::new(), aliases: VecDeque::new() }
+        Self { by_hash: HashMap::new(), order: VecDeque::new(), applied: None, committed: None, aliases: VecDeque::new() }
     }
 
     /// The builder hash `hash` is an alias of, if it is one.
@@ -168,16 +170,21 @@ impl Registry {
         }
     }
 
-    /// Whether the entry filed under `hash` is a pinned block's, under its
-    /// own hash or its builder's.
-    fn is_pinned(&self, hash: &B256) -> bool {
-        self.pinned.contains(hash) || self.aliases.iter().any(|(sealed, built)| built == hash && self.pinned.contains(sealed))
+    /// Whether `hash` is the applied head or the last committed block.
+    fn has_place(&self, hash: &B256) -> bool {
+        self.applied.as_ref() == Some(hash) || self.committed.is_some_and(|(_, committed)| committed == *hash)
     }
 
-    /// Drops the oldest entries over [`KEEP`], passing over the pinned ones.
+    /// Whether the entry filed under `hash` is the result of a block with a
+    /// place, under its own hash or its builder's.
+    fn is_kept(&self, hash: &B256) -> bool {
+        self.has_place(hash) || self.aliases.iter().any(|(sealed, built)| built == hash && self.has_place(sealed))
+    }
+
+    /// Drops the oldest entries over [`KEEP`], passing over the two with a place.
     fn evict(&mut self) {
         while self.order.len() > KEEP {
-            let Some(at) = self.order.iter().position(|hash| !self.is_pinned(hash)) else { return };
+            let Some(at) = self.order.iter().position(|hash| !self.is_kept(hash)) else { return };
             if let Some(old) = self.order.remove(at) {
                 self.by_hash.remove(&old);
             }
@@ -354,8 +361,8 @@ pub fn note_built(sealed: B256, built: B256) {
         registry.aliases.retain(|(known, _)| *known != sealed);
         registry.aliases.push_back((sealed, built));
         while registry.aliases.len() > ALIASES_KEPT {
-            // A pinned block's result may be filed under its builder's hash alone.
-            let at = registry.aliases.iter().position(|(known, _)| !registry.pinned.contains(known)).unwrap_or(0);
+            // The result of a block with a place may be filed under its builder's hash alone.
+            let at = registry.aliases.iter().position(|(known, _)| !registry.has_place(known)).unwrap_or(0);
             registry.aliases.remove(at);
         }
     });
@@ -366,26 +373,31 @@ pub fn built_of(sealed: &B256) -> Option<B256> {
     with_registry(|registry| registry.built_of(sealed))
 }
 
-/// Keeps the results of the canonical blocks from `safe` to the head, and
-/// lets go of those kept before: the parents the next blocks are built on and
-/// checked against, whatever number of their children is recorded and in
-/// whatever order results are read.
-///
-/// The committed block is at most the deferred depth above `safe`. When the
-/// head is further away than [`PINNED`] blocks, the ones next to `safe` and
-/// the head itself are kept; without a safe block, the head and those below.
-/// `canonical` gives the canonical hash of a number.
-pub fn keep_canonical(head: (u64, B256), safe: Option<u64>, canonical: impl Fn(u64) -> Option<B256>) {
-    let (number, hash) = head;
-    let others = PINNED as u64 - 1;
-    let from = safe.map_or_else(|| number.saturating_sub(others), |safe| safe.min(number));
-    // Outside the lock: the lookup may read the database.
-    let mut pinned: Vec<B256> = (from..number).take(PINNED - 1).filter_map(canonical).collect();
-    pinned.push(hash);
+/// `block_hash` is the applied (canonical) head: its result stays, whatever
+/// else is recorded or read, until another block is the head.
+pub fn set_applied_head(block_hash: B256) {
     with_registry(|registry| {
-        registry.pinned = pinned;
+        registry.applied = Some(block_hash);
         registry.evict();
     });
+}
+
+/// `block_hash` is the last block consensus committed: its result stays until
+/// a higher one is committed, and does so from the moment it is filed when
+/// the block is not executed here yet. A number not above the last one is
+/// ignored. Never touches the applied head's place.
+pub fn set_last_committed(number: u64, block_hash: B256) {
+    with_registry(|registry| {
+        if registry.committed.is_none_or(|(last, _)| number > last) {
+            registry.committed = Some((number, block_hash));
+            registry.evict();
+        }
+    });
+}
+
+/// The block that has the last committed block's place.
+pub fn last_committed() -> Option<(u64, B256)> {
+    with_registry(|registry| registry.committed)
 }
 
 /// Makes `block_hash`'s result as recent as one just recorded, without
@@ -635,87 +647,163 @@ pub(crate) mod tests {
         assert_eq!(get(&sealed), Some(fields));
     }
 
-    fn flood(tag: u8) {
-        for n in 0..(2 * KEEP) {
-            remember(numbered(tag, n), some_fields(tag));
-        }
-    }
-
     fn sizes() -> (usize, usize, usize) {
         with_registry(|registry| (registry.by_hash.len(), registry.order.len(), registry.aliases.len()))
     }
 
-    /// The canonical blocks from the safe one to the head stay without a
-    /// single read, one of them filed under its builder's hash alone; what is
-    /// no longer canonical goes with the next ones, and nothing grows.
-    #[test]
-    fn the_canonical_blocks_results_are_never_dropped() {
-        let _serial = serialized();
-        let chain = |n: u64| numbered(0x75, n as usize);
-        let built = numbered(0x76, 12);
-        for n in 9..=11 {
-            remember(chain(n), some_fields(n as u8));
-        }
-        remember(built, some_fields(12));
-        note_built(chain(12), built);
-        keep_canonical((12, chain(12)), Some(10), |n| Some(chain(n)));
-        flood(0x77);
-        for n in 0..(2 * ALIASES_KEPT) {
-            note_built(numbered(0x78, n), numbered(0x79, n));
-        }
-        assert_eq!(sizes(), (KEEP, KEEP, ALIASES_KEPT));
-        assert_eq!(get(&chain(9)), None, "below the safe block");
-        for n in 10..=12 {
-            assert_eq!(get(&chain(n)), Some(some_fields(n as u8)), "block {n}");
-        }
-        // The chain moves on: the old ones are entries like any other.
-        remember(chain(13), some_fields(13));
-        keep_canonical((13, chain(13)), Some(13), |n| Some(chain(n)));
-        flood(0x7a);
-        assert_eq!(get(&chain(10)), None);
-        assert_eq!(get(&chain(13)), Some(some_fields(13)));
-        assert_eq!(sizes().0, KEEP);
-        keep_canonical((0, B256::ZERO), None, |_| None);
+    /// Empties the two places: the committed one only moves forward.
+    fn no_places() {
+        with_registry(|registry| (registry.applied, registry.committed) = (None, None));
     }
 
-    /// The number kept is bounded wherever the safe block is.
-    #[test]
-    fn at_most_a_handful_of_canonical_blocks_are_kept() {
-        let _serial = serialized();
-        let chain = |n: u64| numbered(0x7b, n as usize);
-        let kept = |head: u64, safe| {
-            keep_canonical((head, chain(head)), safe, |n| Some(chain(n)));
-            with_registry(|registry| registry.pinned.clone())
-        };
-        let hashes = |numbers: &[u64]| numbers.iter().copied().map(chain).collect::<Vec<_>>();
-        assert_eq!(kept(100, Some(98)), hashes(&[98, 99, 100]));
-        assert_eq!(kept(100, Some(100)), hashes(&[100]));
-        assert_eq!(kept(100, Some(200)), hashes(&[100]), "a safe block above the head");
-        assert_eq!(kept(100, Some(3)), hashes(&[3, 4, 5, 6, 7, 8, 9, 100]));
-        assert_eq!(kept(100, None), hashes(&[93, 94, 95, 96, 97, 98, 99, 100]));
-        assert_eq!(kept(2, None), hashes(&[0, 1, 2]));
-        keep_canonical((0, B256::ZERO), None, |_| None);
+    /// 257 children of a parent nobody reads: others' proposals (one entry
+    /// each) and own builds (one under the builder's hash, one under the
+    /// sealed), and as many noted aliases.
+    fn many_children(tag: u8) {
+        for n in 0..257 {
+            remember(numbered(tag, n), some_fields(tag));
+        }
+        for n in 1_000..1_257 {
+            remember(numbered(tag, n), some_fields(tag));
+            remember(numbered(tag, n + 1_000), some_fields(tag));
+            note_built(numbered(tag, n + 1_000), numbered(tag, n));
+        }
+        assert_eq!(sizes(), (KEEP, KEEP, ALIASES_KEPT), "bounded");
     }
 
-    /// A pinned block's half entry stays a half, and an unfinished run's
-    /// result is still the run's alone and still removed with it.
+    /// The applied head and the last committed block keep their results, read
+    /// or not, filed under their own hash or their builder's; a successor in
+    /// the role takes the place.
     #[test]
-    fn a_kept_entry_keeps_the_meaning_of_runs_and_halves() {
+    fn the_head_and_the_last_commit_outlive_any_number_of_children() {
         let _serial = serialized();
-        let (half, block, run) = (numbered(0x7c, 0), numbered(0x7c, 1), u64::MAX - 9);
+        let chain = |n: usize| numbered(0x75, n);
+        for under_alias in [false, true] {
+            no_places();
+            for n in [10, 12] {
+                let at = if under_alias { numbered(0x76, n) } else { chain(n) };
+                remember(at, some_fields(n as u8));
+                note_built(chain(n), at);
+            }
+            // The same block in both roles, then a head ahead of the commit.
+            set_applied_head(chain(10));
+            set_last_committed(10, chain(10));
+            many_children(0x77);
+            assert_eq!(get(&chain(10)), Some(some_fields(10)), "alias {under_alias}");
+            remember(numbered(0x76, 12), some_fields(12));
+            note_built(chain(12), numbered(0x76, 12));
+            set_applied_head(chain(12));
+            many_children(0x78);
+            assert_eq!(get(&chain(10)), Some(some_fields(10)), "the commit, alias {under_alias}");
+            assert_eq!(get(&chain(12)), Some(some_fields(12)), "the head, alias {under_alias}");
+            // The commit follows: block 10 has no place any more.
+            set_last_committed(12, chain(12));
+            set_last_committed(11, chain(10));
+            many_children(0x79);
+            assert_eq!(get(&chain(10)), None, "alias {under_alias}");
+            assert_eq!(get(&chain(12)), Some(some_fields(12)));
+        }
+        no_places();
+    }
+
+    /// Execution stalls while more blocks than the registry holds are
+    /// committed ahead of it: the commits do not cost the applied head its
+    /// result, and the last one's is kept from the moment it is filed.
+    #[test]
+    fn commits_ahead_of_execution_do_not_push_out_the_applied_head() {
+        let _serial = serialized();
+        no_places();
+        let chain = |n: usize| numbered(0x7a, n);
+        let last = 2 * KEEP;
+        remember(chain(0), some_fields(1));
+        set_applied_head(chain(0));
+        for n in 1..=last {
+            set_last_committed(n as u64, chain(n));
+        }
+        many_children(0x7b);
+        // Execution finds its parent and catches up, the committed blocks'
+        // children crowding in at every step.
+        for n in 1..=last {
+            assert_eq!(get(&chain(n - 1)), Some(some_fields(1)), "the parent of block {n}");
+            remember(chain(n), some_fields(1));
+            set_applied_head(chain(n));
+            if n % 100 == 0 {
+                many_children(0x7c);
+            }
+            assert!(sizes().0 <= KEEP);
+        }
+        // The other order: the last commit is filed first, ahead of the head.
+        set_last_committed(last as u64 + 9, chain(last + 9));
+        many_children(0x7d);
+        remember(chain(last + 9), some_fields(9));
+        many_children(0x7e);
+        assert_eq!(get(&chain(last + 9)), Some(some_fields(9)));
+        assert_eq!(get(&chain(last)), Some(some_fields(1)), "the applied head, more than 256 entries later");
+        no_places();
+    }
+
+    /// The head runs further ahead of the last commit than the registry is
+    /// long: both ends stay, what lies between them goes with age.
+    #[test]
+    fn a_head_far_above_the_last_commit_costs_neither_its_result() {
+        let _serial = serialized();
+        no_places();
+        let chain = |n: usize| numbered(0x84, n);
+        set_last_committed(1, chain(1));
+        for n in 1..=(2 * KEEP) {
+            remember(chain(n), some_fields(1));
+            set_applied_head(chain(n));
+        }
+        many_children(0x85);
+        assert_eq!(get(&chain(1)), Some(some_fields(1)), "the last commit");
+        assert_eq!(get(&chain(2 * KEEP)), Some(some_fields(1)), "the head");
+        assert_eq!(get(&chain(2 * KEEP - 1)), None);
+        no_places();
+    }
+
+    /// A reorg of the head to a sibling: the place goes with the role.
+    #[test]
+    fn a_reorg_moves_the_applied_heads_place_to_the_sibling() {
+        let _serial = serialized();
+        no_places();
+        let (commit, old, new) = (numbered(0x7f, 0), numbered(0x7f, 1), numbered(0x7f, 2));
+        for (n, hash) in [commit, old, new].into_iter().enumerate() {
+            remember(hash, some_fields(n as u8));
+        }
+        set_last_committed(1, commit);
+        set_applied_head(old);
+        set_applied_head(new);
+        many_children(0x80);
+        assert_eq!(get(&old), None, "the abandoned head is an entry like any other");
+        assert_eq!(get(&new), Some(some_fields(2)));
+        assert_eq!(get(&commit), Some(some_fields(0)));
+        no_places();
+    }
+
+    /// A place changes nothing about what an entry means: a half stays a
+    /// half, and an unfinished run's result is the run's alone and goes with
+    /// it, the place taking the next one filed.
+    #[test]
+    fn a_place_keeps_the_meaning_of_runs_and_halves() {
+        let _serial = serialized();
+        no_places();
+        let (half, block, run) = (numbered(0x81, 0), numbered(0x81, 1), u64::MAX - 9);
+        set_applied_head(half);
+        set_last_committed(1, block);
         remember_state_root(half, B256::repeat_byte(1));
         in_run(run, || remember(block, some_fields(2)));
-        keep_canonical((1, block), Some(0), |_| Some(half));
-        flood(0x7d);
+        many_children(0x82);
         assert_eq!((missing_half(&half), get(&half)), ("receipts", None));
         assert_eq!(get(&block), None, "not the run's reader");
         assert_eq!(in_run(run, || get(&block)), Some(some_fields(2)));
         forget_run(run);
         assert_eq!(missing_half(&block), "both");
-        assert_eq!(get(&block), None);
         remember(block, some_fields(3));
+        remember_receipts(half, B256::ZERO, Bloom::ZERO, 0);
+        many_children(0x83);
         assert_eq!(get(&block), Some(some_fields(3)));
-        keep_canonical((0, B256::ZERO), None, |_| None);
+        assert_eq!(missing_half(&half), "none");
+        no_places();
     }
 
     /// What only an unfinished run recorded completes nobody else's result.

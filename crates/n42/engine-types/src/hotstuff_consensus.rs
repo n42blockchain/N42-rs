@@ -1774,6 +1774,33 @@ mod tests {
             .expect("the genesis committee pool builds")
     }
 
+    /// Execution stands at `parent` while 300 blocks are committed ahead of it
+    /// and 300 results nobody reads are filed: the child is still checked.
+    #[test]
+    fn a_child_of_the_applied_head_is_checked_after_300_commits_ahead_of_it() {
+        let c = deferred_consensus();
+        let mut parent_header = good_header(710, TS_SHANGHAI);
+        parent_header.state_root = B256::repeat_byte(0xD8);
+        let parent = sealed(parent_header);
+        let expected = fields(0x48);
+        let mut child = good_header(711, TS_SHANGHAI + 3);
+        child.parent_hash = parent.hash();
+        child.base_fee_per_gas = Some(875);
+        child.state_root = expected.state_root;
+        child.receipts_root = expected.receipts_root;
+        child.gas_used = expected.gas_used;
+        crate::executed_fields::remember(parent.hash(), expected);
+        crate::executed_fields::set_applied_head(parent.hash());
+        for n in 0..300u64 {
+            crate::executed_fields::set_last_committed(711 + n, alloy_primitives::keccak256(n.to_be_bytes()));
+            crate::executed_fields::remember(alloy_primitives::keccak256((1_000 + n).to_be_bytes()), fields(1));
+        }
+        c.validate_header_against_parent(&sealed(child.clone()), &parent).expect("the applied head's child has a verdict");
+        child.state_root = B256::repeat_byte(0xD9);
+        let err = c.validate_header_against_parent(&sealed(child), &parent).unwrap_err();
+        assert!(!c.is_transient_error(&err), "a wrong child is refused for good: {err}");
+    }
+
     /// 256 other results filed after the parent's: its valid child, accepted
     /// before, has no verdict any more.
     #[test]

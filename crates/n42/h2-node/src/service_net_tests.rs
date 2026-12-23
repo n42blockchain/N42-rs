@@ -1671,6 +1671,57 @@ async fn a_block_asked_for_by_hash_is_served_from_the_store_or_the_execution_lay
     assert_eq!(a.svc.block_numbers[&from_el], 1);
 }
 
+/// `N42_ELIDED_BODY_OFF_LOOP`: a request for a block taken elided leaves the
+/// loop at once -- nothing is fetched on it -- and one fetch answers every
+/// request that waited; one the layer lost is refused, not left waiting.
+#[tokio::test]
+async fn a_block_taken_elided_is_fetched_off_the_loop_and_answers_every_waiting_request() {
+    let (mut a, mut b) = pair(0).await;
+    b.svc.elided_off_loop = true;
+    let built = b
+        .el
+        .resolve_payload(alloy_rpc_types_engine::PayloadId::new([1; 8]), n42_h2_execution::ResolveKind::WaitForPending)
+        .await
+        .expect("a job")
+        .expect("built");
+    let header = n42_h2_consensus::N42Header::from(built.execution_data.clone().into_block_raw().expect("raw block").header);
+    let hash = header.hash_slow();
+    b.svc.remember_elided(hash, header, None);
+    let (lost, lost_header, _) = block(4, B256::repeat_byte(2));
+    b.svc.remember_elided(lost, lost_header, None);
+
+    let target = peer_of(&b);
+    a.svc.transport.request_block(target, hash);
+    a.svc.transport.request_block(target, hash);
+    a.svc.transport.request_block(target, lost);
+    let mut a_events = Vec::new();
+    pump(&mut a, &mut b, (false, true), &mut a_events, |a, b, _| {
+        a.svc.received_bodies.contains(&hash) && b.svc.elided_waiters.is_empty() && b.svc.body_store.contains_key(&hash)
+    })
+    .await;
+    assert!(a.svc.driver.has_payload(&hash));
+    assert!(!b.svc.elided_own.contains_key(&hash), "kept in the store for the next peer");
+    assert!(b.svc.elided_own.contains_key(&lost), "a block the layer lost is not stored");
+    assert!(!a.svc.received_bodies.contains(&lost));
+}
+
+/// The drain hands the fetch away without waiting for it: when it returns,
+/// the body is not here yet and the request is still open.
+#[tokio::test(flavor = "current_thread")]
+async fn the_drain_does_not_wait_for_an_elided_body() {
+    let (mut a, mut b) = pair(0).await;
+    b.svc.elided_off_loop = true;
+    let (hash, header, _) = block(4, B256::repeat_byte(2));
+    b.svc.remember_elided(hash, header, None);
+    a.svc.transport.request_block(peer_of(&b), hash);
+    let mut a_events = Vec::new();
+    pump(&mut a, &mut b, (false, false), &mut a_events, |_, b, _| !b.svc.pending_block_requests.is_empty()).await;
+    let mut events = Vec::new();
+    b.svc.drain_outputs(&mut events).await.expect("drained");
+    assert!(b.svc.pending_block_requests.is_empty());
+    assert_eq!(b.svc.elided_waiters.get(&hash).map(Vec::len), Some(1), "waiting, off the loop");
+}
+
 #[tokio::test]
 async fn a_range_is_served_off_the_loop_and_its_slots_are_held_until_the_answer_is_sent() {
     let (mut a, mut b) = pair(0).await;
@@ -2066,6 +2117,12 @@ async fn a_proposal_taken_during_catch_up_is_voted_for_once_the_pull_ends() {
     assert!(!a.svc.awaiting_bodies.contains(&two), "left alone while the pull runs");
 
     a.svc.catch_up = None;
+    // `N42_STANDING_ASK_GRACE`: the first ask waits out the grace (the body
+    // is normally a moment behind its proposal) and is then still made.
+    a.svc.standing_ask_grace = true;
+    a.svc.redrive_standing_proposal(&mut events);
+    assert!(!a.svc.awaiting_bodies.contains(&two), "not asked for at once");
+    assert!(a.svc.body_wait.contains_key(&two), "asked for once the grace has passed");
     pump(&mut a, &mut b, (true, true), &mut events, |a, _, _| a.svc.engine.last_voted_view() == 1).await;
     assert!(a.svc.imported.contains(&two), "voted on the import");
     assert_eq!(a.svc.engine.consecutive_timeouts(), 0, "no view timeout");

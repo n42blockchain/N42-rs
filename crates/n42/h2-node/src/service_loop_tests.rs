@@ -1631,7 +1631,7 @@ async fn a_refused_view_is_logged_once_per_view() {
 /// event. An event `deliver` refuses is recorded in the rig's `seen` but not
 /// handed to the service: a node that dropped it (catching up, not yet in
 /// the view).
-async fn pump_rigs(
+pub(super) async fn pump_rigs(
     stage: &str,
     rigs: &mut [Rig],
     secs: u64,

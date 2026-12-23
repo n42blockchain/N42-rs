@@ -79,6 +79,7 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     let wire = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
     let entry = wire_bridge::qc_to_engine(&wire, 4, "test").expect("an engine QC");
     let (tx, rx) = mpsc::channel(256);
+    rig.svc.outputs = rx;
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         0,
         rig.keys[0].clone(),
@@ -127,7 +128,6 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
         }
     }));
     within(rig.svc.restore_block_journal()).await.expect("restore");
-    drop(rx);
     let lock = rig.svc.engine.locked_qc().view;
     (rig, b, lock)
 }
@@ -266,8 +266,9 @@ async fn an_imported_block_that_cannot_be_journalled_stays_held_back() {
 }
 
 /// The publish path: an own Timeout for a view behind goes to every peer
-/// directly as well as over gossip, and between two sends of the current
-/// view's it does not hide that the second is a re-send.
+/// directly as well as over gossip, also before this process has sent a
+/// Timeout for its own view, and between two sends of that one it does not
+/// hide that the second is a re-send.
 #[tokio::test]
 async fn a_timeout_for_a_view_behind_leaves_directly_and_keeps_the_re_send_record() {
     let (mut rig, _, _) = restart(Found { journalled: &[1], ..Found::default() }).await;
@@ -282,9 +283,73 @@ async fn a_timeout_for_a_view_behind_leaves_directly_and_keeps_the_re_send_recor
     let (now, behind) = (own(&rig, ENTRY + 1), own(&rig, ENTRY));
     // As on profile 1 (the rig's transport does not speak it).
     rig.svc.consensus_msg_on = true;
+    assert_eq!(rig.svc.consensus_msg_targets(&behind, DuplicateTimeout::AllPeers), Some(DuplicateTimeout::AllPeers));
     assert_eq!(rig.svc.consensus_msg_targets(&now, DuplicateTimeout::AllPeers), None, "the first send is gossip's");
     assert_eq!(rig.svc.consensus_msg_targets(&behind, DuplicateTimeout::AllPeers), Some(DuplicateTimeout::AllPeers));
     assert_eq!(rig.svc.consensus_msg_targets(&now, DuplicateTimeout::AllPeers), Some(DuplicateTimeout::AllPeers));
+}
+
+/// Ruling 52 (e) over real transports: three members are in view w, one of
+/// them asks, and the member ahead answers all three directly, for the view
+/// below its own and for one more than eight views below. No gossip reaches
+/// the three, so nothing else can bring them the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_member_asks_and_every_member_of_that_view_gets_the_timeout() {
+    for w in [ENTRY, LOCK + 1] {
+        set_profile1(true);
+        let (ahead, _, _) = restart(Found { journalled: &[1], ..Found::default() }).await;
+        assert!(ahead.svc.engine.withheld_entry());
+        let set = ahead.svc.engine.epoch_manager().current_validator_set().clone();
+        let low = ahead.svc.engine.locked_qc().clone();
+        let (keys, addr) = (ahead.keys.clone(), ahead.addr.clone());
+        let mut rigs = vec![ahead];
+        for index in 1..4 {
+            let mut rig = node_in(&keys, &set, index, Some(addr.clone())).await;
+            let (tx, rx) = mpsc::channel(256);
+            rig.svc.outputs = rx;
+            rig.svc.engine = ConsensusEngine::with_recovered_state_and_vote_log(
+                index as u32,
+                keys[index].clone(),
+                n42_h2_consensus::EpochManager::new(set.clone()),
+                1_000,
+                4_000,
+                tx,
+                w,
+                low.clone(),
+                low.clone(),
+                0,
+                LOCK,
+                LOCK,
+                Arc::new(n42_h2_consensus::NoopVoteLog),
+            );
+            rig.svc.engine.enable_h2_v4_signing(ID);
+            rigs.push(rig);
+        }
+        set_profile1(false);
+        let gossip = |event: &TransportEvent| matches!(event, TransportEvent::Envelope { .. } | TransportEvent::Native { .. });
+        // Who got a Timeout of member 0 for w directly.
+        let got = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let deliver = |i: usize, event: &TransportEvent| {
+            if let TransportEvent::ConsensusMsgRequest { bytes, .. } = event
+                && let Ok(envelope) = n42_h2_wire::h2_v4::decode_envelope(bytes, ID)
+                && let H2Message::Timeout(timeout) = &envelope.message
+                && (timeout.view, timeout.sender) == (w, 0)
+            {
+                got.borrow_mut().insert(i);
+            }
+            i == 0 || !gossip(event)
+        };
+        loop_tests::pump_rigs("mesh", &mut rigs, 30, deliver, |rigs| {
+            rigs[0].svc.transport.connected_peer_ids().len() == 3 && rigs.iter().all(|r| r.svc.transport.mesh_size() > 0)
+        })
+        .await;
+        // The member ahead has given up its own view, and nobody asked yet.
+        rigs[0].svc.engine.on_timeout().expect("the timer");
+        rigs[1].svc.engine.on_timeout().expect("the timer");
+        loop_tests::pump_rigs("the answer", &mut rigs, 30, deliver, |_| got.borrow().len() == 3).await;
+        assert_eq!(rigs[0].svc.engine.current_view(), ENTRY + 1, "w {w}");
+        assert!(rigs[2..].iter().all(|r| r.svc.engine.current_view() == w), "w {w}");
+    }
 }
 
 /// An entry QC below the restored lock never lowers it.

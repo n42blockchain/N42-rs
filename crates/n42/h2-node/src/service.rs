@@ -3156,6 +3156,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         &self.engine
     }
 
+    /// TEST ONLY (branch test/stall-cases-pin): hands the engine one
+    /// certificate as a peer's `view_cert/1` reply would.
+    #[doc(hidden)]
+    pub fn deliver_view_cert_for_tests(&mut self, body: &[u8]) -> String {
+        format!("{:?}", self.engine.process_view_cert(body))
+    }
+
     /// Hands the driver a block body it asked for via
     /// [`ServiceEvent::PayloadMissing`].
     pub fn cache_payload(

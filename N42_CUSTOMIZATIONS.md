@@ -100,6 +100,10 @@
   截断推迟到提交（`prune_rows_deferred`），不先截断的话整段追加会写在被裁掉的字节之后；
   测试 `append_encoded_rows_after_a_deferred_prune_matches_per_row_append`。
   `static_file/writer.rs` 在上游的延迟截断之后再做 `N42_SF_DROP_CACHE` 的页缓存释放
+- `crates/storage/provider/src/providers/n42_save_watch.rs`（N42 新增文件）：一次落盘（`save_blocks` 到同一
+  provider 的 `commit` 返回）运行超过 30 s 时，由独立线程写一行 `error`（区块范围、当前步骤，RocksDB 步骤带表名），
+  此后每 30 s 重复，结束时一行 `info`；只报告，不结束进程。`DatabaseProvider` 为此多了 `n42_save` 字段，
+  待提交的 RocksDB 批次（`PendingRocksDBBatch`）带上所写的表名（`docs/OPERATOR_FAULTS.md` 第 9 节）。
 - `crates/storage/provider/src/providers/n42_persist.rs`（N42 新增文件）：持久化批次的计时器与开关
   （`docs/PERSISTENCE_COST_STUDY.md`）。计时器与上游 `save_blocks_*` 同在 `storage.providers.database`
   作用域：`save_blocks_pre_scope` / `_plain_reverts` / `_scope` / `_post_scope` / `_qmdb_persisted`、

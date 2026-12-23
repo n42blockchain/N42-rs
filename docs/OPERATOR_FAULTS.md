@@ -106,9 +106,8 @@ the engine. Before this, the first checkpoint was written at block 1 and such a
 restart failed with `QMDB snapshot is at block 1 ... but the database head is
 block 0`; a datadir left in that state by an older binary has to be
 re-initialised (`roll <i> --fresh`). The validator's log says how far its
-execution layer has persisted: `persisted block advanced` at most every 10 s,
-and `persistence lagging: head=.. persisted=.. unpersisted=..` while more than
-16 blocks have stood unpersisted for over 10 s.
+execution layer has persisted: `persisted block advanced` at most every 10 s.
+Section 9 has the lines written when a save fails or takes long.
 
 The same lead applies to every later checkpoint: a fold (the background
 compaction that rotates `forest.log` into `forest.log.sealed` and folds it into
@@ -224,6 +223,65 @@ Operator: nothing to do while the chain moves; the next view entry ends it. When
 several validators log it and no view is entered, check that they are connected
 to each other and bring the absent members back. Do not delete the vote log or
 the block journal to get rid of it.
+
+## 9. A save to disk fails or doesn't end
+
+The execution layer (`n42`) saves canonical blocks on one thread, in batches: on
+a profile-1 chain every block at once, after a pull up to about 256 blocks in one
+save. What a fault of that thread does:
+
+| The save | The execution layer | Lines in its log |
+|---|---|---|
+| returns an error | stops: the engine ends and the process exits with an error | `Persistence service failed` with the cause, `Channel disconnected` or `Polling persistence failed`, `Fatal error in consensus engine` |
+| panics | the same | the panic's text in place of the first line |
+| doesn't end | keeps running, without a limit | `a save to disk has not ended: ...` (below) |
+
+While a save doesn't end, the node goes on importing, voting and leading: its votes
+rest on the validator's own journal, not on this save. At 100 unsaved blocks on a
+profile-1 chain with default flags (some 13 minutes at 8 s a block) the engine takes
+no more messages (`newPayload`, `forkchoiceUpdated`) and the validator's calls give
+up after 8 s each, so the member no longer votes or leads. The limit is
+`--engine.persistence-backpressure-threshold`; without that flag it is twice
+`--engine.persistence-threshold` as given or defaulted (50), at least 16, and the
+in-memory buffer target (0 on profile 1, 6 on other QMDB chains) comes on top. The
+process stays up and its RPC answers with an old head; `finalized` stops earlier, at
+the last saved block.
+
+What the logs say, in the order it appears:
+
+- `n42`, `error`, from 30 s on and every 30 s: `a save to disk has not ended:
+  blocks <first>..=<last>, running for <n> s, in: <step>`. The step is `blocks and
+  state`, `QMDB state`, `written, before the commit`, `commit of the static files`,
+  `commit of the RocksDB table <table>` (`commit of a RocksDB batch` where the table
+  isn't known), `commit of MDBX` or `commit in unwind order`. If the save ends after all, one `info` line:
+  `a long save to disk has ended: blocks <first>..=<last>, committed after <n> s`
+  (`NOT committed` for one that failed).
+- the validator, `info`: `persisted block advanced`, otherwise at most every 10 s
+  while blocks are saved, no longer comes.
+- the validator, `warn`, every 10 s: `persistence lagging: head=.. persisted=..
+  unpersisted=..`, once at least 16 blocks are unsaved and the persisted block
+  hasn't moved for 10 s. At 8 s a block that is some 2 minutes after the save began.
+  A catch-up that makes progress doesn't cause it.
+
+The `error` line covers a save from the start of its writes to the end of its
+commit. It doesn't cover the wait for the database's write transaction before
+them, the flush of the block access list store after it, nor an unwind or the pruner
+on the same thread; for those the validator's two
+lines are the sign.
+
+Neither line stops the process. A large save on a slow disk can take over 30 s:
+as long as the step changes or `persisted block advanced` comes again, wait.
+
+Operator, for an error or a panic: read the cause, fix it (space, permissions, a
+failing disk) and start the node again. Blocks that weren't saved arrive again
+through the engine. If the same error comes back at the same block, don't keep
+restarting: copy the logs and report.
+
+Operator, for a save that doesn't end: note the step and the block range, check the
+disk (space, errors in the kernel log), take a stack dump of `n42` if possible, and
+copy the logs. Then stop the member and start it by the normal road. Watch that
+`persisted block advanced` keeps coming. If a save stands in the same step again,
+don't keep restarting: report it.
 
 ## Exit codes
 

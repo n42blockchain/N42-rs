@@ -255,7 +255,8 @@ fn a_release_is_kept_when_the_lock_moves_on() {
         let next = prepare_qc(&r.e, &r.sks, &r.vs, r.qc.view + 1, B256::repeat_byte(0x23));
         let adoption = r.e.adopt_qc_by(&next, crate::QcCarrier::AtOrBelowView).expect("nothing to write");
         assert_eq!(adoption, crate::QcAdoption::RaisedInPlace, "by_tc {by_tc}");
-        assert_eq!((r.e.current_view(), r.e.journalled_entry()), (NOW, Some(&r.cert)), "by_tc {by_tc}");
+        assert_eq!(r.e.current_view(), NOW, "by_tc {by_tc}");
+        assert_eq!(r.e.journalled_entry().map(bytes), Some(bytes(&r.cert)), "by_tc {by_tc}");
         assert!(!r.e.withheld_entry(), "by_tc {by_tc}");
         assert!(r.e.view_report_certificate().is_some(), "by_tc {by_tc}: reports go on");
     }

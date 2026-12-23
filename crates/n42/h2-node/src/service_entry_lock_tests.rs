@@ -289,8 +289,8 @@ async fn an_imported_block_that_cannot_be_journalled_stays_held_back() {
 async fn a_block_the_own_layer_holds_ends_the_hold_back() {
     let unverified = MockBehaviour { includability: None, ..Default::default() };
     let snapshot = MockBehaviour { lowest_available: 3, ..Default::default() };
-    for (behaviour, released) in [(MockBehaviour::default(), true), (unverified, false), (snapshot, false)] {
-        let found = Found { journalled: &[1], in_layer: &[2], persisted: PersistedHeight::Known(1), behaviour, ..Found::default() };
+    for (behaviour, taken, released) in [(MockBehaviour::default(), true, true), (unverified, true, false), (snapshot, false, false)] {
+        let found = Found { journalled: &[1], in_layer: &[1, 2], persisted: PersistedHeight::Known(1), behaviour, ..Found::default() };
         let (mut rig, b, lock) = restart(found).await;
         assert_eq!(lock, LOCK);
         assert!(rig.svc.engine.withheld_entry());
@@ -298,7 +298,7 @@ async fn a_block_the_own_layer_holds_ends_the_hold_back() {
         within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
         assert_eq!(rig.svc.engine.withheld_entry(), !released);
         assert_eq!(rig.svc.engine.locked_qc().view, if released { ENTRY } else { LOCK });
-        assert_eq!(rig.svc.engine.has_imported_block(&b), released);
+        assert_eq!(rig.svc.engine.has_imported_block(&b), taken);
         if released {
             assert!(rig.svc.block_journal().expect("journal").contains(&b), "durable");
             assert!(rig.svc.withheld_entry.wish.is_none(), "no peer was asked");
@@ -490,6 +490,10 @@ async fn connected(commit: bool) -> (Rig, Rig, B256) {
     let mut peer = node(4, 1, None).await;
     let (mut rig, b, _) =
         restart(Found { journalled: &[1], commit, dial: Some(peer.addr.clone()), ..Found::default() }).await;
+    // Nothing is asked for while connecting: an answer still under way would
+    // be a second body for the test.
+    rig.svc.restored_lock_block = None;
+    rig.svc.withheld_entry.given_up = Some(b);
     within(async {
         let connect = async {
             while rig.svc.transport.connected_peer_ids().is_empty() {
@@ -503,7 +507,7 @@ async fn connected(commit: bool) -> (Rig, Rig, B256) {
         }
     })
     .await;
-    rig.svc.body_requested_at.clear();
+    rig.svc.withheld_entry.given_up = None;
     (rig, peer, b)
 }
 

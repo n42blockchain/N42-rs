@@ -616,3 +616,38 @@ async fn a_header_refused_block_gives_no_import_evidence_when_not_includable() {
         .expect("ok");
     assert!(!rig.svc.engine.has_imported_block(&unknown), "no import evidence for a refused header");
 }
+
+/// A committed child waits out its pause because the layer lacks its parent,
+/// whose body is here with its own parent imported: the parent is started by
+/// the commit, not when the child's pause is over.
+#[tokio::test]
+async fn a_paused_childs_importable_parent_is_started_at_once() {
+    let mut rig = node(4, 0, None).await;
+    let (a, _, body_a) = block(1, ID.genesis_hash);
+    rig.svc.handle_direct_body(body_a.into());
+    drain(&mut rig).await;
+    decide(&mut rig, 1, a).await;
+    // The tip is a restored lock at 2 on another branch (AM37).
+    rig.svc.note_imported(2);
+    let (s, _, body_s) = block_with_extra(2, a, 0x61);
+    let (c, _, body_c) = block_with_extra(3, s, 0x61);
+    gossip(&mut rig, &body_s);
+    drain(&mut rig).await;
+    assert_eq!(new_payloads(&rig, s), 0, "S waits, unsolicited at the tip's height");
+    let pause = std::time::Duration::from_secs(600);
+    rig.svc.driver.set_import_retry_backoff(vec![pause; 5]);
+    rig.el.set_behaviour(MockBehaviour { new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Syncing, ..Default::default() });
+    gossip(&mut rig, &body_c);
+    drain(&mut rig).await;
+    assert_eq!(new_payloads(&rig, c), 1);
+    assert!(rig.svc.driver.import_retry_pending(&c), "C is paused");
+    decide(&mut rig, 3, c).await;
+    // Far within the pause, however slow the machine.
+    let started = std::time::Instant::now();
+    while new_payloads(&rig, s) == 0 && started.elapsed() < std::time::Duration::from_secs(5) {
+        drain(&mut rig).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(new_payloads(&rig, s) > 0, "the commit of C starts S");
+    assert_eq!(new_payloads(&rig, c), 1, "C keeps to its pause");
+}

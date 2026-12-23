@@ -9872,7 +9872,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Called on every pass of the loop while the block is missing, so one
     /// whose import ended without a verdict is left to the driver's own pause
     /// (`ExecutionDriver::import_retry_pending`): started here it was sent
-    /// 167 times in a second.
+    /// 167 times in a second. Only the block to start is: one above it may be
+    /// waiting for exactly this import.
     fn import_unimported_ancestor(&mut self, start: B256) -> bool {
         const ANCESTOR_WALK: usize = 16;
         let mut cursor = start;
@@ -9880,7 +9881,6 @@ impl<E: ExecutionLayer> H2Service<E> {
             if self.imported.contains(&cursor)
                 || self.driver.importing().any(|hash| *hash == cursor)
                 || self.ready_bodies.contains(&cursor)
-                || self.driver.import_retry_pending(&cursor)
                 || !(self.body_store.contains_key(&cursor)
                     || self.driver.has_body(&cursor)
                     || self.driver.has_payload(&cursor))
@@ -9891,6 +9891,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return false;
             };
             if self.imported.contains(&parent) {
+                if self.driver.import_retry_pending(&cursor) {
+                    return false;
+                }
                 info!(target: "n42.h2.node", block_hash = ?cursor, ?parent, from = ?start,
                       "a named block's unimported ancestor has its parent imported; importing it");
                 self.release_held(cursor);

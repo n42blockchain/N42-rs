@@ -116,8 +116,8 @@ impl Partial {
 const KEEP_UNFOLLOWED: usize = 256;
 
 /// Applied heads remembered. Nothing is dropped before this many are known.
-/// A crash can bring the execution layer back at a head some blocks below the
-/// last one applied; this is far more than it keeps unpersisted.
+/// The head can move back to a block below the last one applied; this is far
+/// more than a reorganisation goes back.
 const HEADS: usize = 128;
 
 /// Entries kept below the oldest remembered head: its ancestors, and entries
@@ -155,18 +155,23 @@ impl Registry {
         })
     }
 
-    /// The place of the entry [`Self::complete`] reads for `hash`.
+    /// The place of `hash`'s entry, whole or not, or of the builder hash it is
+    /// an alias of.
     fn place(&self, hash: &B256) -> Option<u64> {
-        self.by_hash.get(hash).filter(|entry| entry.complete().is_some()).map(|entry| entry.filed).or_else(|| {
+        self.by_hash.get(hash).map(|entry| entry.filed).or_else(|| {
             let built = self.aliases.iter().rev().find(|(sealed, _)| sealed == hash)?.1;
-            self.by_hash.get(&built).filter(|entry| entry.complete().is_some()).map(|entry| entry.filed)
+            self.by_hash.get(&built).map(|entry| entry.filed)
         })
     }
 
     /// See [`note_applied_head`].
     fn note_head(&mut self, block_hash: B256) {
         self.follows = true;
-        let Some(place) = self.place(&block_hash) else { return };
+        // Without an entry the place is the next one: what is filed for this
+        // head later comes no earlier. A chain whose heads are never filed
+        // under their own hash (no deferred execution, a build taken over the
+        // JSON engine) would otherwise never move the mark.
+        let place = self.place(&block_hash).unwrap_or(self.next);
         self.heads.retain(|(known, _)| *known != block_hash);
         self.heads.push_back((block_hash, place));
         while self.heads.len() > HEADS {
@@ -242,8 +247,8 @@ fn entry_mut(registry: &mut Registry, hash: B256) -> &mut Partial {
 
 /// Names a block the execution layer made its head: at the start, and at every
 /// new head. It moves the mark below which results are dropped
-/// ([`Registry::drop_settled`]). A head whose result is not here moves
-/// nothing; a call that is missed costs memory, not a result.
+/// ([`Registry::drop_settled`]). A call that is missed costs memory, not a
+/// result.
 pub fn note_applied_head(block_hash: B256) {
     with_registry(|registry| registry.note_head(block_hash));
 }
@@ -559,21 +564,35 @@ pub(crate) mod tests {
         assert!(registry.complete(&block("chain", HEADS + 8)).is_some(), "the head's parent");
     }
 
-    /// The same for a node just started, which knows one head.
+    /// A node just started: what was filed long before its first head stays
+    /// until enough heads are known.
     #[test]
     fn nothing_is_dropped_before_enough_heads_are_known() {
         let mut registry = registry(true);
-        chain(&mut registry, 1);
+        let early = block("early", 0);
+        file(&mut registry, early);
         for i in 0..4096 {
             file(&mut registry, block("child", i));
         }
-        assert!(registry.complete(&block("chain", 0)).is_some());
-        assert_eq!(registry.order.len(), 4097);
-        for i in 1..HEADS - 1 {
-            file(&mut registry, block("chain", i));
-            apply(&mut registry, block("chain", i));
+        chain(&mut registry, HEADS - 1);
+        assert!(registry.complete(&early).is_some(), "one head short");
+        assert_eq!(registry.order.len(), 4096 + HEADS);
+        file(&mut registry, block("chain", HEADS - 1));
+        apply(&mut registry, block("chain", HEADS - 1));
+        assert!(registry.complete(&early).is_none());
+    }
+
+    /// Heads never filed under their own hash, one build filed for each: the
+    /// number kept is bounded all the same.
+    #[test]
+    fn heads_without_a_result_move_the_mark_too() {
+        let mut registry = registry(true);
+        for i in 0..10_000 {
+            file(&mut registry, block("built", i));
+            registry.note_head(block("sealed", i));
         }
-        assert!(registry.complete(&block("chain", 0)).is_some(), "one head short");
+        assert!(registry.order.len() <= HEADS + KEEP_BELOW as usize + 1, "{}", registry.order.len());
+        assert!(registry.complete(&block("built", 9_999 - KEEP_BELOW as usize)).is_some());
     }
 
     #[test]
@@ -612,10 +631,11 @@ pub(crate) mod tests {
     }
 
     /// Through the public calls: a leader's own block is a head under its
-    /// sealed hash while its result lies under the builder's; a head without a
-    /// whole result moves nothing; a refused run leaves no trace in the order.
+    /// sealed hash while its result lies under the builder's; a head not whole
+    /// yet has its entry's place, an unknown one the next; a refused run leaves
+    /// no trace in the order.
     #[test]
-    fn heads_are_named_by_their_sealed_hash_and_need_a_result() {
+    fn heads_take_the_place_of_their_entry() {
         let _serial = serialized();
         let saved = REGISTRY.lock().unwrap().take();
         let fields = |hash| ExecutedFields { state_root: hash, receipts_root: hash, logs_bloom: Bloom::ZERO, gas_used: 1, requests_hash: NO_REQUESTS_HASH };
@@ -626,7 +646,7 @@ pub(crate) mod tests {
         remember_state_root(half, half);
         note_applied_head(half);
         note_applied_head(block("unknown", 0));
-        with_registry(|registry| assert_eq!(registry.heads, [(sealed, 0)]));
+        with_registry(|registry| assert_eq!(registry.heads, [(sealed, 0), (half, 1), (block("unknown", 0), 2)]));
         for i in 0..2 * KEEP_UNFOLLOWED {
             remember(block("child", i), fields(built));
         }

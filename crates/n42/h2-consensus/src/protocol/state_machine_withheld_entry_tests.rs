@@ -610,3 +610,19 @@ fn a_timeout_for_this_view_counts_beside_a_higher_one_of_its_sender() {
         assert_eq!(jc.entries, vec![(1, 7), (2, 6)], "higher first {higher_first}");
     }
 }
+
+/// A sender counts for a join with the highest view it reported, though a
+/// lower one of it arrives after that: such a sender has not gone back.
+#[test]
+fn a_lower_timeout_after_a_higher_one_does_not_lower_the_join() {
+    let (mut e, sks, _vs, _rx) = super::profile1_tests::engine(0, true, VoteRules::PROFILE1);
+    e.advance_to_view(4).expect("view 4");
+    for view in [7, 5] {
+        e.process_event(timeout(&e, &sks, view, 1, QuorumCertificate::genesis())).expect("a timeout");
+        assert_eq!(e.current_view(), 4, "one sender is no join");
+    }
+    e.process_event(timeout(&e, &sks, 6, 2, QuorumCertificate::genesis())).expect("a timeout");
+    assert_eq!(e.current_view(), 6, "7 and 6, not 5 and 6");
+    let Some(EntryCertificate::Jc(jc)) = e.journalled_entry() else { panic!("a join certificate") };
+    assert_eq!(jc.entries, vec![(1, 7), (2, 6)]);
+}

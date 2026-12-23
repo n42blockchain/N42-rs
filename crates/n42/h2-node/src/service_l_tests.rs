@@ -373,3 +373,79 @@ async fn a_restart_after_sigkill_rebuilds_the_lost_block_from_the_frame_log() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&broken);
 }
+
+/// The block of [`frame_block`]'s shape without transactions, or with `root`
+/// as its transactions root: hash, header, full body, and the compact body
+/// that lists no hashes.
+fn empty_block(root: B256) -> (B256, Header, alloy_primitives::Bytes, alloy_primitives::Bytes) {
+    let built = MockExecutionLayer::built_block_on(1, ID.genesis_hash);
+    let mut raw = built.execution_data.into_block_raw().expect("raw block").header;
+    raw.transactions_root = root;
+    raw.gas_limit = 30_000_000;
+    let header = n42_h2_consensus::N42Header::from(raw);
+    let rlp = alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None));
+    let compact = alloy_primitives::Bytes::from(
+        n42_h2_consensus::encode_compact_body(&rlp, &[], n42_h2_consensus::header_profile::N42HeaderProfile::Ethereum)
+            .expect("compact"),
+    );
+    (header.hash_slow(), header, rlp, compact)
+}
+
+/// An empty block that came in compact form is journalled at once as its full
+/// body, L mode or not, though the execution layer does not have it yet. A
+/// compact body that names nothing for a block that has transactions is not:
+/// it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_compact_body_is_journalled_at_once_as_the_full_body() {
+    for l_mode in [false, true] {
+        let (mut rig, _log, dir) = l_rig(if l_mode { "empty-l" } else { "empty" }, Vec::new()).await;
+        if !l_mode {
+            rig.svc.l_mode = None;
+        }
+        let (b, _, full, compact) = empty_block(alloy_consensus::EMPTY_ROOT_HASH);
+        let (_, _, new) = rig.svc.accept_compact_body(compact, None).expect("accepted");
+        assert!(new && !rig.svc.body_store.contains_key(&b), "held in compact form only");
+        rig.svc.make_durable(b).await;
+        assert!(rig.svc.durability_pending.is_empty(), "nothing to wait for (L mode {l_mode})");
+        let journal = rig.svc.block_journal().expect("journal");
+        let entry = journal.entries().expect("entries").into_iter().find(|e| e.hash == b).expect("journalled");
+        assert_eq!(entry.body, full, "the full body, byte for byte");
+        assert_eq!(rig.svc.decode_body(&entry.body).expect("a full body").block_hash, b);
+
+        let (c, _, _, hollow) = empty_block(B256::repeat_byte(0xAB));
+        rig.svc.accept_compact_body(hollow, None).expect("accepted");
+        rig.svc.make_durable(c).await;
+        assert!(!rig.svc.block_journal().expect("journal").contains(&c), "its transactions are not here");
+        assert_eq!(rig.svc.durability_pending, vec![c]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The guard stays for a block with transactions named by hash: held in
+/// compact form only, it waits for the execution layer's full body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compact_body_with_transactions_still_waits_for_the_full_body() {
+    let (mut rig, _log, dir) = l_rig("hashes", Vec::new()).await;
+    let (b, header, rlp, _) = frame_block(&frames(1), None, None);
+    let hashes: Vec<B256> =
+        rig.svc.decode_body(&rlp).expect("full").transactions.iter().map(keccak256).collect();
+    let compact = n42_h2_consensus::encode_compact_body(
+        &rlp,
+        &hashes,
+        n42_h2_consensus::header_profile::N42HeaderProfile::Ethereum,
+    )
+    .expect("compact");
+    rig.svc.remember_block(b, &header);
+    rig.svc.compact_bodies.insert(b, compact.clone().into());
+    rig.svc.make_durable(b).await;
+    assert!(!rig.svc.block_journal().expect("journal").contains(&b));
+    // Even were it in the store, it is not taken as a body.
+    rig.svc.remember_body(b, alloy_primitives::Bytes::from(compact));
+    rig.svc.make_durable(b).await;
+    assert!(!rig.svc.block_journal().expect("journal").contains(&b));
+    rig.svc.remember_body(b, rlp.clone());
+    rig.svc.make_durable(b).await;
+    let entry = rig.svc.block_journal().expect("journal").entries().expect("entries").pop().expect("journalled");
+    assert_eq!((entry.hash, entry.body), (b, rlp));
+    let _ = std::fs::remove_dir_all(&dir);
+}

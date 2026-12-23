@@ -683,6 +683,14 @@ pub struct H2Service<E> {
     /// Block requests the store could not answer, for the execution layer
     /// on the next drain.
     pending_block_requests: Vec<(PeerId, B256, n42_h2_net::BlockRequestChannel)>,
+    /// `N42_ELIDED_BODY_OFF_LOOP`: fetch and encode a block taken elided on a
+    /// task instead of on this loop (see [`Self::fetch_elided_off_loop`]).
+    elided_off_loop: bool,
+    /// Requests waiting for the one fetch in flight of a block taken elided.
+    elided_waiters: std::collections::HashMap<B256, Vec<ElidedWaiter>>,
+    /// `N42_STANDING_ASK_GRACE`: a standing proposal whose body was never
+    /// asked for waits out `body_grace` first, as any missing body does.
+    standing_ask_grace: bool,
     /// Range requests being served off the loop; see [`ServeSlots`].
     serve_slots: SharedServeSlots,
     /// The bytes range replies may hold at once, in KiB, for every peer
@@ -1607,9 +1615,20 @@ impl LoopSpend {
     }
 }
 
+/// A request that waits for the body of a block taken elided.
+enum ElidedWaiter {
+    /// The whole block.
+    Block { peer: PeerId, channel: n42_h2_net::BlockRequestChannel },
+    /// Named transactions of it.
+    Txns { peer: PeerId, request: n42_h2_net::BlockTxnsRequest, channel: n42_h2_net::BlockTxnsChannel },
+}
+
 /// A reply to a peer prepared off the loop, with the channel it goes back
 /// on. Only the swarm can answer, and only this loop drives the swarm.
 enum Served {
+    /// The body of a block this node took elided, for every request in
+    /// `elided_waiters` under its hash.
+    Elided { hash: B256, body: Option<alloy_primitives::Bytes> },
     /// Named transactions of a block.
     Txns(ServedTxns),
     /// A block by hash, from the execution layer.
@@ -2414,6 +2433,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             last_catch_up_times: None,
             pending_imports: Vec::new(),
             pending_block_requests: Vec::new(),
+            elided_off_loop: n42_env::flag("N42_ELIDED_BODY_OFF_LOOP", false),
+            elided_waiters: std::collections::HashMap::new(),
+            standing_ask_grace: n42_env::flag("N42_STANDING_ASK_GRACE", false),
             serve_slots: ServeSlots::shared(MAX_SERVES_PER_PEER, MAX_SERVES_IN_FLIGHT),
             serve_bytes: Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_BYTES >> 10)),
             fill_slots: ServeSlots::shared(MAX_FILL_SERVES_PER_PEER, MAX_FILL_SERVES_IN_FLIGHT),
@@ -4892,6 +4914,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         // from there; one the execution layer no longer holds is answered
         // "not here" without a second, whole-block lookup on this loop.
         for (peer, hash, channel) in std::mem::take(&mut self.pending_block_requests) {
+            if self.elided_off_loop && self.elided_body_is_away(&hash) {
+                self.fetch_elided_off_loop(hash, ElidedWaiter::Block { peer, channel });
+                continue;
+            }
             let body = self.queued_body(hash).await;
             debug!(target: "n42.h2.node", %peer, ?hash, found = body.is_some(), "peer asked for a block taken elided");
             self.respond_block_within_budget(peer, channel, body);
@@ -4905,6 +4931,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The same for named transactions; the walk through the body runs
         // off the loop within the peer's share, as for a stored body.
         for (peer, request, channel) in std::mem::take(&mut self.pending_txns_requests) {
+            if self.elided_off_loop && self.elided_body_is_away(&request.hash) {
+                self.fetch_elided_off_loop(request.hash, ElidedWaiter::Txns { peer, request, channel });
+                continue;
+            }
             let Some(body) = self.queued_body(request.hash).await else {
                 debug!(target: "n42.h2.node", %peer, hash = ?request.hash, "peer asked for named transactions of a block no longer held");
                 self.transport.respond_block_txns(channel, Err(format!("block {} is not here", request.hash)));
@@ -8940,6 +8970,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut l_frames = 0usize;
         let mut l_compact = false;
         for (number, hash, parent) in chain.into_iter().rev() {
+            // A compact body that names nothing is the whole block: journalled
+            // at once as the full empty body, on either road below.
+            let empty = self.empty_body_of_compact(hash);
             // L mode: a frame-described block's record is its frame
             // description, journalled once every frame it names is durable
             // in the frame log (fetched first when missing). Never faked: a
@@ -8947,7 +8980,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             let described = self.l_mode.as_ref().and_then(|l| l.own_compact(&hash)).or_else(|| {
                 self.l_mode.as_ref().and_then(|_| self.compact_bodies.get(&hash).cloned())
             });
-            if let Some(compact) = described.filter(|c| n42_h2_consensus::is_compact_frame_body(c)) {
+            if let Some(compact) = described.filter(|c| empty.is_none() && n42_h2_consensus::is_compact_frame_body(c)) {
                 let (profile, profile1) = (self.header_profile, self.profile1_body());
                 let l = self.l_mode.as_mut().expect("checked above");
                 match l.gate(hash, number, &compact, profile, profile1) {
@@ -8981,9 +9014,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             // names its transactions (or frames) rather than carrying them,
             // and what it names may live only in memory or in a store this
             // node does not own -- the journal carries every transaction.
-            let body = match self.queued_body(hash).await {
-                Some(body) if !n42_h2_consensus::is_compact_body(&body) => Some(body),
-                _ => block_from_execution_layer(self.driver.execution_layer(), hash).await,
+            // `empty` alone comes from a compact body: it has none to miss.
+            let body = match empty {
+                Some(body) => Some(body),
+                None => match self.queued_body(hash).await {
+                    Some(body) if !n42_h2_consensus::is_compact_body(&body) => Some(body),
+                    _ => block_from_execution_layer(self.driver.execution_layer(), hash).await,
+                },
             };
             let Some(body) = body else {
                 self.durability_wait(block_hash, "a body to journal is not here");
@@ -9035,6 +9072,22 @@ impl<E: ExecutionLayer> H2Service<E> {
             );
         }
         self.report_durable(block_hash);
+    }
+
+    /// The full body of a block held only in compact form, when it has no
+    /// transactions: the compact body names none and the header's
+    /// transactions root is that of an empty list. The root is what decides;
+    /// a description that leaves a block's transactions out is not complete.
+    /// The result is decoded as any full body is before it is used.
+    fn empty_body_of_compact(&self, block_hash: B256) -> Option<alloy_primitives::Bytes> {
+        let compact = self.compact_bodies.get(&block_hash)?;
+        let decoded =
+            n42_h2_consensus::decode_compact_body_with(compact, self.header_profile, self.profile1_body()).ok()?;
+        if !decoded.is_empty() || decoded.header.transactions_root != alloy_consensus::EMPTY_ROOT_HASH {
+            return None;
+        }
+        let full = alloy_primitives::Bytes::from(n42_h2_consensus::rebuild_gov5_body(&decoded, &[]));
+        matches!(self.decode_body(&full), Ok(block) if block.block_hash == block_hash).then_some(full)
     }
 
     /// L mode: drops the frame log's segments no unfinal block needs, below
@@ -9327,10 +9380,20 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.ready_bodies.push(block_hash);
             return;
         }
+        // Never asked for: as a rule the body is a moment behind its proposal
+        // (the leader's push), not lost, so the first ask waits out the grace
+        // any missing body gets (`body_wait`, which also wakes the loop).
+        if self.standing_ask_grace && !self.body_requested_at.contains_key(&block_hash) {
+            let since = *self.body_wait.entry(block_hash).or_insert_with(std::time::Instant::now);
+            if since.elapsed() < self.body_grace {
+                return;
+            }
+        }
         let peers = self.transport.connected_peer_ids();
         if peers.is_empty() || !self.body_request_due(block_hash) {
             return;
         }
+        self.body_wait.remove(&block_hash);
         self.await_body(block_hash);
         for peer in peers {
             self.transport.request_block(peer, block_hash);
@@ -9654,6 +9717,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn respond_served(&mut self, served: Served) {
         match served {
             Served::Txns(served) => self.respond_served_txns(served),
+            Served::Elided { hash, body } => self.respond_elided(hash, body),
             Served::Block { peer, hash, channel, body } => {
                 debug!(target: "n42.h2.node", %peer, ?hash, found = body.is_some(), "peer asked for a block; execution layer consulted");
                 self.respond_block_within_budget(peer, channel, body);
@@ -10270,27 +10334,93 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// when the execution layer no longer has it.
     async fn elided_body(&mut self, block_hash: B256) -> Option<alloy_primitives::Bytes> {
         let (header, bal) = self.elided_own.get(&block_hash).cloned()?;
-        let block = match self.driver.execution_layer().own_block_body(&header).await {
-            Ok(Some(block)) => block,
-            Ok(None) => {
-                debug!(target: "n42.h2.node", ?block_hash, "the execution layer no longer holds a block taken elided");
-                return None;
-            }
-            Err(err) => {
-                debug!(target: "n42.h2.node", ?block_hash, %err, "could not fetch a block taken elided");
-                return None;
-            }
-        };
-        let body = alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(
-            &header,
-            &block.transactions,
-            &withdrawals_to_rewards(block.withdrawals.as_deref().unwrap_or(&[])),
-            bal.as_ref(),
-        ));
+        let block = own_block_from_execution_layer(self.driver.execution_layer(), block_hash, &header).await?;
+        let body = encode_elided_block(&header, &block, bal.as_ref());
+        self.keep_elided_body(block_hash, &body);
+        Some(body)
+    }
+
+    /// Moves a block taken elided into the body store, now that its body is
+    /// here.
+    fn keep_elided_body(&mut self, block_hash: B256, body: &alloy_primitives::Bytes) {
         self.elided_own.remove(&block_hash);
         self.elided_order.retain(|hash| *hash != block_hash);
         self.remember_body(block_hash, body.clone());
-        Some(body)
+    }
+
+    /// Whether `block_hash` was taken elided and its body is still in the
+    /// execution layer only.
+    fn elided_body_is_away(&self, block_hash: &B256) -> bool {
+        !self.body_store.contains_key(block_hash) && self.elided_own.contains_key(block_hash)
+    }
+
+    /// Fetches the body of a block taken elided on a task, and answers
+    /// `waiter` -- and every request for the block that comes meanwhile --
+    /// when it is back ([`Served::Elided`]).
+    ///
+    /// On the loop, the fetch and the encoding of 200,000 transactions took
+    /// 60-70 ms, with the votes on the leader's own proposal unread behind
+    /// them: 13-19% of a throughput round, 32% at 400,000 a block.
+    fn fetch_elided_off_loop(&mut self, block_hash: B256, waiter: ElidedWaiter) {
+        if let Some(waiters) = self.elided_waiters.get_mut(&block_hash) {
+            if waiters.len() < MAX_PENDING_SERVES {
+                waiters.push(waiter);
+            } else {
+                self.refuse_elided(block_hash, waiter);
+            }
+            return;
+        }
+        let Some((header, bal)) = self.elided_own.get(&block_hash).cloned() else {
+            self.refuse_elided(block_hash, waiter);
+            return;
+        };
+        self.elided_waiters.insert(block_hash, vec![waiter]);
+        let el = self.driver.execution_layer_arc();
+        let back = self.served_txns.0.clone();
+        tokio::spawn(async move {
+            let body = match own_block_from_execution_layer(&*el, block_hash, &header).await {
+                Some(block) => {
+                    // A panic in the encoding answers "not here"; the waiters
+                    // are never left without a reply.
+                    tokio::task::spawn_blocking(move || encode_elided_block(&header, &block, bal.as_ref())).await.ok()
+                }
+                None => None,
+            };
+            let _ = back.send(Served::Elided { hash: block_hash, body }).await;
+        });
+    }
+
+    /// Answers every request that waited for a block taken elided.
+    fn respond_elided(&mut self, block_hash: B256, body: Option<alloy_primitives::Bytes>) {
+        if let Some(body) = &body {
+            self.keep_elided_body(block_hash, body);
+        }
+        for waiter in self.elided_waiters.remove(&block_hash).unwrap_or_default() {
+            let Some(body) = body.clone() else {
+                self.refuse_elided(block_hash, waiter);
+                continue;
+            };
+            match waiter {
+                ElidedWaiter::Block { peer, channel } => {
+                    debug!(target: "n42.h2.node", %peer, hash = ?block_hash, found = true, "peer asked for a block taken elided");
+                    self.respond_block_within_budget(peer, channel, Some(body));
+                }
+                ElidedWaiter::Txns { peer, request, channel } => match ServeSlot::take(&self.fill_slots, peer) {
+                    Some(slot) => self.spawn_fill_from_body(peer, request, channel, body, Some(slot)),
+                    None => self.transport.respond_block_txns(channel, Err("server busy".to_owned())),
+                },
+            }
+        }
+    }
+
+    /// Answers a request for a block taken elided that cannot be served.
+    fn refuse_elided(&mut self, block_hash: B256, waiter: ElidedWaiter) {
+        match waiter {
+            ElidedWaiter::Block { channel, .. } => self.transport.respond_block(channel, None),
+            ElidedWaiter::Txns { channel, .. } => {
+                self.transport.respond_block_txns(channel, Err(format!("block {block_hash} is not here")));
+            }
+        }
     }
 
     /// Publishes a block body, queueing it if the mesh is not ready.
@@ -11024,6 +11154,41 @@ const BULK_RANGE_READ_BYTES: usize = 32 << 20;
 /// [`n42_h2_net::MAX_RANGE_REPLY_BYTES`].
 const fn range_reply_takes(blocks: usize, bytes: usize, next: usize) -> bool {
     blocks == 0 || bytes.saturating_add(next) <= n42_h2_net::MAX_RANGE_REPLY_BYTES
+}
+
+/// The transactions of a block this node took elided, by its sealed header,
+/// from the execution layer that built it.
+async fn own_block_from_execution_layer<E: ExecutionLayer>(
+    el: &E,
+    block_hash: B256,
+    header: &Header,
+) -> Option<n42_h2_execution::ChainBlock> {
+    match el.own_block_body(header).await {
+        Ok(Some(block)) => Some(block),
+        Ok(None) => {
+            debug!(target: "n42.h2.node", ?block_hash, "the execution layer no longer holds a block taken elided");
+            None
+        }
+        Err(err) => {
+            debug!(target: "n42.h2.node", ?block_hash, %err, "could not fetch a block taken elided");
+            None
+        }
+    }
+}
+
+/// The gov5 body of a block taken elided, from its sealed header and the
+/// transactions its execution layer kept.
+fn encode_elided_block(
+    header: &Header,
+    block: &n42_h2_execution::ChainBlock,
+    bal: Option<&alloy_primitives::Bytes>,
+) -> alloy_primitives::Bytes {
+    alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(
+        header,
+        &block.transactions,
+        &withdrawals_to_rewards(block.withdrawals.as_deref().unwrap_or(&[])),
+        bal,
+    ))
 }
 
 /// A block by hash as gov5 block RLP, from the execution layer.

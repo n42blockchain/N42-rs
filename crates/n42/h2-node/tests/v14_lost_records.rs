@@ -41,7 +41,7 @@ use n42_h2_primitives::consensus::{
     ConsensusMessage, Decide, EntryCertificate, H2V4ChainIdentity, Proposal, QcDomain, QuorumCertificate, TimeoutCertificate,
 };
 use n42_h2_primitives::BlsSecretKey;
-use n42_h2_wire::view_report::{CERT_KIND_TC, CERT_KIND_VOTE_QC};
+use n42_h2_wire::view_report::{ViewReport, ViewReportCert, CERT_KIND_TC, CERT_KIND_VOTE_QC};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -777,6 +777,44 @@ fn a_restart_before_the_end_begins_anew() {
 #[test]
 fn the_parent_of_the_block_is_missing() {
     replay(LOST_RECORDS, LOST_RECORDS_SHA, "the_parent_of_the_block_is_missing", Loss::Deleted);
+}
+
+/// The floor comes from the certificates alone: a reply whose `v_m` is far
+/// below what its certificate enters counts, and gives the same floor.
+#[test]
+fn a_v_m_far_too_low_gives_the_same_floor() {
+    let fleet = Fleet::new("low-v-m", Loss::Deleted);
+    let genesis = || QuorumCertificate::genesis();
+    let floor_with = |entry: EntryCertificate, v_m: u64, nonce: B256| {
+        let mut asker = fleet.blank(1).engine;
+        let mut collector = asker.w0_collector();
+        collector.start_round(nonce);
+        let mut outcome = None;
+        for (member, entry, v_m) in [
+            (0, entry, v_m),
+            (2, EntryCertificate::Qc(genesis()), 1),
+            (3, EntryCertificate::Qc(genesis()), 1),
+        ] {
+            let cert = match &entry {
+                EntryCertificate::Qc(qc) => ViewReportCert::VoteQc(n42_h2_consensus::wire_bridge::qc_to_wire(qc).expect("wire")),
+                EntryCertificate::Tc(tc) => ViewReportCert::Tc(n42_h2_consensus::wire_bridge::tc_to_wire(tc).expect("wire")),
+                other => panic!("not built here: {}", other.kind_name()),
+            };
+            let mut report = ViewReport::unsigned(member, v_m, &cert, B256::ZERO).expect("a report");
+            let message = report.signing_message(IDENTITY, nonce);
+            report.signature = asker.signing_profile().sign(&fleet.keys[member as usize], &message).to_bytes();
+            let counted = asker.check_view_report(&report.encode(), nonce).expect("it counts");
+            assert_eq!(counted.v_m, v_m, "as sent");
+            outcome = asker.count_view_report(&mut collector, nonce, &counted);
+        }
+        outcome.expect("three replies complete the round").floor
+    };
+    let qc = || EntryCertificate::Qc(fleet.prepare_qc(8, P));
+    let tc = || EntryCertificate::Tc(fleet.tc(9));
+    // PrepareQC(8) enters 9 and TC(9) enters 16; the floor is one timeout on.
+    let nonce = B256::repeat_byte(0x71);
+    assert_eq!([floor_with(qc(), 9, nonce), floor_with(qc(), 1, nonce)], [16, 16]);
+    assert_eq!([floor_with(tc(), 16, nonce), floor_with(tc(), 1, nonce)], [24, 24]);
 }
 
 /// The same loss as a file cut to zero bytes.

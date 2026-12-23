@@ -1344,6 +1344,9 @@ impl Drop for FilingRun<'_> {
         }
         // Records that cannot be removed stay marked as the run's: they are
         // nobody's answer, and a caller that computes the block compares.
+        // Of a wrong root (deferred execution only) that caller then gets
+        // `OtherRoot` until a restart. Not replaced here: what is left is a
+        // poisoned forest or an entry file that cannot be read.
         if let Err(err) = self.discard() {
             error!(target: "n42.qmdb", %err, "the roots of a refused run could not be removed; nobody is answered from them");
         }
@@ -3747,7 +3750,7 @@ impl QmdbNodeState {
             let prepared = forest.compute(parent, changes)?;
             let root = prepared.root;
             if root == header_root {
-                forest.insert(block_hash, number, prepared)?;
+                forest.insert_for(block_hash, number, prepared, None)?;
             } else {
                 warn!(
                     target: "n42.qmdb",

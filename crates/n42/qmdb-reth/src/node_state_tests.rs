@@ -2494,3 +2494,60 @@ fn a_run_that_panics_leaves_nothing() {
         state.insert_block_operations(genesis, block, 1, changes_for(1).ops()).expect("filed anew");
     }
 }
+
+/// Block 2 is filed by a run, then passed by the engine's own import, which
+/// goes through `validate_block` where a header carries its block's own root.
+/// The block is the engine's from then on: its child is imported while the run
+/// lasts, and the run's refusal leaves both, whether or not block 2 is the head.
+#[test]
+fn a_block_the_engine_passed_outlives_the_refused_run() {
+    for offlock in [false, true] {
+        for head in [false, true] {
+            let what = format!("off-lock {offlock}, head {head}");
+            let (reference, _, genesis) = switched(&format!("run-passed-ref-{offlock}-{head}"), offlock, offlock);
+            let roots: Vec<B256> = (1..=4).map(|number| {
+                let parent = if number == 1 { genesis } else { hash_of(number - 1) };
+                file_from_operations(&reference, number, parent)
+            }).collect();
+            let root = |number: u64| roots[number as usize - 1];
+            let (state, _view, _) = switched(&format!("run-passed-{offlock}-{head}"), offlock, offlock);
+            file_from_operations(&state, 1, genesis);
+            let run = state.filing_run();
+            let passed = run.validate_block_operations(hash_of(1), hash_of(2), 2, changes_for(2).ops(), root(2)).expect("run");
+            assert_eq!(passed, root(2));
+            assert!(state.is_filed_by_run_only(&hash_of(2)));
+            let engine = |number: u64| {
+                state.validate_block(hash_of(number - 1), hash_of(number), number, &changes_for(number), root(number))
+            };
+            assert_eq!(engine(2).expect("the engine's import"), root(2), "{what}");
+            assert!(!state.is_filed_by_run_only(&hash_of(2)), "{what}: the engine's now");
+            if head {
+                state.on_canonical(hash_of(2)).expect("canonical");
+            }
+            assert_eq!(engine(3).expect("the child, beside the run"), root(3), "{what}");
+            drop(run);
+            assert_eq!([2, 3].map(|number| state.root_of(&hash_of(number))), [Some(root(2)), Some(root(3))], "{what}");
+            state.on_canonical(hash_of(3)).unwrap_or_else(|err| panic!("{what}: canonical: {err}"));
+            assert_eq!(engine(4).expect("the chain goes on"), root(4), "{what}");
+        }
+    }
+}
+
+/// A head only a run has filed is kept by the refusal, and is an ordinary
+/// block after it: a member whose head stayed marked could import nothing.
+#[test]
+fn a_head_only_a_refused_run_filed_can_be_built_on() {
+    for offlock in [false, true] {
+        let (state, _view, genesis) = switched(&format!("run-head-{offlock}"), offlock, offlock);
+        file_from_operations(&state, 1, genesis);
+        let run = state.filing_run();
+        for number in 2..=3 {
+            run.insert_block_operations(hash_of(number - 1), hash_of(number), number, changes_for(number).ops()).expect("run");
+        }
+        state.on_canonical(hash_of(2)).expect("canonical");
+        drop(run);
+        assert!(state.root_of(&hash_of(2)).is_some(), "off-lock {offlock}: the head answers");
+        assert_eq!(state.root_of(&hash_of(3)), None);
+        file_from_operations_of(&state, 3, 3).unwrap_or_else(|err| panic!("off-lock {offlock}: the head's child: {err}"));
+    }
+}

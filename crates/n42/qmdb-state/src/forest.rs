@@ -1503,7 +1503,7 @@ impl QmdbForest {
         run: Option<u64>,
     ) -> Result<(), StateError> {
         let first = !self.contains(&block_hash);
-        self.insert(block_hash, number, prepared)?;
+        self.insert_record(block_hash, number, prepared)?;
         match run {
             Some(run) if first => {
                 self.claims.insert(block_hash, run);
@@ -1520,7 +1520,8 @@ impl QmdbForest {
     /// and takes the tree off them: the run was refused, and its roots are not
     /// to be taken over by a later execution of the same blocks. A record
     /// another caller's block stands on is kept, as is the canonical head and
-    /// what is below it. Returns how many records went; on an error none did,
+    /// what is below it: these are ordinary records afterwards, so the chain
+    /// goes on from them. Returns how many records went; on an error none did,
     /// and they stay the run's.
     pub fn discard_run(&mut self, run: u64) -> Result<usize, StateError> {
         self.refuse_poisoned()?;
@@ -1532,6 +1533,7 @@ impl QmdbForest {
             .map(|(hash, _)| *hash)
             .collect();
         if gone.is_empty() {
+            self.end_run(run);
             return Ok(0);
         }
         // Whatever stands on a kept record's parent chain is kept.
@@ -1555,12 +1557,12 @@ impl QmdbForest {
         }
         for hash in &gone {
             self.records.remove(hash);
-            self.claims.remove(hash);
         }
+        self.end_run(run);
         Ok(gone.len())
     }
 
-    /// The run `run` was found good: what it filed is held as any other record.
+    /// The run `run` is over: what is left of it is held as any other record.
     pub fn end_run(&mut self, run: u64) {
         self.claims.retain(|_, owner| *owner != run);
     }
@@ -1821,8 +1823,14 @@ impl QmdbForest {
     ///
     /// Idempotent: a block already held is left as it is. The same block reaches
     /// a producer twice — once when it builds it, once when its own execution
-    /// layer validates it — and both arrive at the same root.
+    /// layer validates it — and both arrive at the same root. A record only a
+    /// run had filed ([`Self::insert_for`]) is an ordinary one afterwards.
     pub fn insert(&mut self, block_hash: B256, number: u64, prepared: PreparedBlock) -> Result<(), StateError> {
+        self.insert_for(block_hash, number, prepared, None)
+    }
+
+    /// [`Self::insert_for`] without its marks.
+    fn insert_record(&mut self, block_hash: B256, number: u64, prepared: PreparedBlock) -> Result<(), StateError> {
         self.refuse_poisoned()?;
         let traced = forest_trace(prepared.ops.len());
         if let Some(held) = self.records.get(&block_hash) {
@@ -1917,7 +1925,7 @@ impl QmdbForest {
         number: u64,
         changes: &BlockChanges,
     ) -> Result<B256, StateError> {
-        if let Some(root) = self.root_of(&block_hash) {
+        if let Some(root) = self.root_for(&block_hash, None) {
             return Ok(root);
         }
         let prepared = self.compute(parent, changes)?;

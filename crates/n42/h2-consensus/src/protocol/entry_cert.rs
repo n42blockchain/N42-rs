@@ -89,6 +89,12 @@ pub struct EntryState {
     pub(super) pulled_qc: Option<QuorumCertificate>,
     /// The highest view the disk named at the start (rule 5e).
     pub(super) disk_view: ViewNumber,
+    /// The highest view a message shows that came while this member abstains
+    /// ([`ConsensusEngine::note_shown`]).
+    pub(super) shown: ViewNumber,
+    /// The highest view that a vote, a commit vote or a proposal of this key
+    /// among them shows it may have voted in.
+    pub(super) own_voted_view: ViewNumber,
     /// The signing domains of the QCs this engine formed, verified or
     /// restored ([`super::qc_domain`]). Behind a lock so the `&self`
     /// verification paths can record what they found.

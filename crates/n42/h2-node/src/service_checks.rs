@@ -573,6 +573,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         let now = Instant::now();
         let window = crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0));
         self.consensus_msgs.set_delivered_ttl(window);
+        // Whatever the engine makes of it: a floor covers what it shows.
+        if whole {
+            self.engine.note_shown(&message, high_tc.as_ref());
+        }
         // The Timeout of another member, of a view that is not over.
         let repeats = subject.kind == H2MessageKind::Timeout
             && whole

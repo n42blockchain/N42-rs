@@ -27,7 +27,8 @@
 //! so under the collected floor until a commit above it is durable here
 //! (`n42_h2_consensus::protocol::vote_floor`). The floor goes through
 //! `ConsensusEngine::take_collected_floor`, which persists it and never lowers
-//! one; no later round runs. A reply that fails a forged check (1, 3,
+//! one; no later round runs. What the last round still brings is looked at as
+//! long as the node abstains. A reply that fails a forged check (1, 3,
 //! 4) counts against the peer with the weight of one gossip Reject; this
 //! build keeps that as a per-peer penalty count (logged,
 //! [`ViewReports::penalty`]), since its `GossipSub` runs without peer scoring.
@@ -94,8 +95,6 @@ struct Collecting {
     next_round: Instant,
     /// The current round's counted members and the peers they answered on.
     responders: BTreeMap<u32, PeerId>,
-    /// The highest view a counted report's certificate enters, over all rounds.
-    reported_enter: u64,
 }
 
 impl ViewReports {
@@ -121,7 +120,7 @@ impl ViewReports {
     /// Collects W0 from the peers: the node abstains until a round completes.
     pub fn collect(&mut self, engine: &ConsensusEngine) {
         self.collecting =
-            Some(Collecting { w0: engine.w0_collector(), next_round: Instant::now(), responders: BTreeMap::new(), reported_enter: 0 });
+            Some(Collecting { w0: engine.w0_collector(), next_round: Instant::now(), responders: BTreeMap::new() });
     }
 
     /// Whether W0 is still being collected.
@@ -191,7 +190,8 @@ impl ViewReports {
     }
 
     /// A reply arrived. Checks it and counts it. Returns the outcome when this
-    /// reply completed a round and its floor `VAT(N0)` is recorded.
+    /// reply completed a round and its floor `VAT(N0)` is recorded. One that
+    /// comes after that counts for no round; its certificate is used.
     pub fn on_reply(
         &mut self,
         engine: &mut ConsensusEngine,
@@ -199,9 +199,9 @@ impl ViewReports {
         nonce: B256,
         reply: Result<Vec<u8>, String>,
     ) -> Option<W0Outcome> {
-        let c = self.collecting.as_mut()?;
-        if c.w0.nonce() != Some(nonce) {
-            debug!(target: "n42.h2.node", %peer, "a view report for an earlier round; not counted");
+        let expected = self.collecting.as_ref().and_then(|c| c.w0.nonce());
+        if !engine.vote_floor().is_abstaining() {
+            debug!(target: "n42.h2.node", %peer, "a view report nobody waits for");
             return None;
         }
         let body = match reply {
@@ -232,13 +232,18 @@ impl ViewReports {
             Ok(false) => {}
             Err(err) => warn!(target: "n42.h2.node", %err, "a view report's QC jump failed"),
         }
+        // Its certificate holds, which counts at once and in no round alone.
+        engine.note_shown_view(counted.enter);
+        let Some(c) = self.collecting.as_mut().filter(|_| expected == Some(nonce)) else {
+            debug!(target: "n42.h2.node", %peer, "a view report for an earlier round; not counted");
+            return None;
+        };
         c.responders.insert(counted.member, peer);
-        c.reported_enter = c.reported_enter.max(counted.enter);
         debug!(target: "n42.h2.node", %peer, member = counted.member, cert_view = counted.cert_view,
             enter = counted.enter, counted = c.w0.counted() + 1, "view report counted");
         let outcome = engine.count_view_report(&mut c.w0, nonce, &counted)?;
         let responders: Vec<String> = c.responders.iter().map(|(member, peer)| format!("{member}@{peer}")).collect();
-        match engine.take_collected_floor(outcome.floor, c.reported_enter) {
+        match engine.take_collected_floor(outcome.floor) {
             Ok(floor) => {
                 info!(target: "n42.h2.node", w0 = outcome.w0, n0 = outcome.n0, floor, collected = outcome.floor,
                     members = outcome.members.len(), responders = %responders.join(","), round = c.w0.rounds(),

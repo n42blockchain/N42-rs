@@ -306,7 +306,7 @@ fn an_abstaining_member_signs_on_no_road() {
 fn a_vote_log_that_cannot_record_a_collected_floor_ends_no_abstention() {
     let (mut engine, _, _, _rx, log) = engine_with_log(1);
     engine.abstain_without_floor();
-    assert!(engine.take_collected_floor(30, 0).is_err());
+    assert!(engine.take_collected_floor(30).is_err());
     assert!(engine.vote_floor().is_abstaining());
     assert!(log.floors.lock().expect("floors").is_empty(), "nothing recorded");
 }

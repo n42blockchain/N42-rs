@@ -33,6 +33,8 @@ const MARK_AT_MOST: Duration = Duration::from_secs(30);
 /// As many events as the transport can hold: it hands them out in order, so
 /// after this many every one that had arrived is taken.
 const TRANSPORT_HOLDS: usize = 16_384;
+/// How many certificates of waiting blocks one try verifies.
+const WAITING_CERTIFICATES: usize = 64;
 
 impl<E: ExecutionLayer> H2Service<E> {
     /// Ends the abstention if it can end now. Only for a commit whose own
@@ -92,6 +94,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return Ok(moved);
             }
         }
+        if !self.waiting_blocks_are_covered() {
+            warn!(target: "n42.h2.node", view, "too many certificates of waiting blocks do not verify; this member goes on abstaining");
+            return Ok(moved);
+        }
         // A commit that came meanwhile goes the way of every commit first.
         if self.engine.last_committed_qc().block_hash != block || self.engine.collected_floor_secured().is_none() {
             return Ok(moved);
@@ -145,6 +151,34 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         Ok((true, took))
+    }
+
+    /// Lets the floor cover the certificates in the headers of blocks that
+    /// wait: the highest that verifies covers the lower ones. `false` when
+    /// too many above it do not.
+    fn waiting_blocks_are_covered(&mut self) -> bool {
+        let covered = self.engine.least_vote_floor();
+        let mut above = Vec::new();
+        {
+            let pulled = self.catch_up.iter().flat_map(|pull| pull.anchored.waiting().map(|(block, _)| &block.header));
+            let unnamed = self.unnamed.waiting().map(|block| &block.header);
+            for header in self.block_headers.values().chain(unnamed).chain(pulled) {
+                if let Ok(Some((key, qc))) = self.header_qc_wire(header)
+                    && qc.view >= covered
+                {
+                    above.push((qc.view, key, header.clone()));
+                }
+            }
+        }
+        above.sort_unstable_by_key(|(view, key, _)| std::cmp::Reverse((*view, *key)));
+        above.dedup_by_key(|(_, key, _)| *key);
+        for (view, _, header) in above.iter().take(WAITING_CERTIFICATES) {
+            if matches!(self.check_header_qc(header), Ok(Some(_))) {
+                self.engine.note_shown_view(view.saturating_add(1));
+                return true;
+            }
+        }
+        above.len() <= WAITING_CERTIFICATES
     }
 
     /// The last commit, when [`Self::secure_collected_floor`] has work with

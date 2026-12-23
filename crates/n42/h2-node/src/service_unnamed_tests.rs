@@ -1792,7 +1792,7 @@ async fn a_block_on_an_ancestor_the_floors_proof_found_starts_in_that_drain() {
     let journal = crate::block_journal::BlockJournal::open(dir.path()).expect("journal");
     stage.rig.svc = stage.rig.svc.with_block_journal(journal).with_checkpoint(|_| Ok(()));
     stage.rig.svc.engine.abstain_without_floor();
-    let floor = stage.rig.svc.engine.take_collected_floor(4, 0).expect("a floor");
+    let floor = stage.rig.svc.engine.take_collected_floor(4).expect("a floor");
     let a = stage.block_on(&stage.base.1, 2, 0);
     let b = stage.block_on(&a.1, 3, 0);
     stage.rig.svc.remember_body(stage.base.0, stage.base.2.clone());
@@ -1835,7 +1835,7 @@ async fn the_collected_floor_is_secured_on_a_chain_that_stands_still() {
     let journal = crate::block_journal::BlockJournal::open(dir.path()).expect("journal");
     stage.rig.svc = stage.rig.svc.with_block_journal(journal).with_checkpoint(|_| Ok(()));
     stage.rig.svc.engine.abstain_without_floor();
-    let floor = stage.rig.svc.engine.take_collected_floor(4, 0).expect("a floor");
+    let floor = stage.rig.svc.engine.take_collected_floor(4).expect("a floor");
     let (hash, header, body) = stage.block_on(&stage.base.1, 2, 0);
     stage.rig.svc.remember_body(stage.base.0, stage.base.2.clone());
     stage.rig.svc.remember_block(hash, &header);

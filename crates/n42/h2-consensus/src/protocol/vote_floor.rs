@@ -25,12 +25,19 @@
 //! before that collects anew, with the first floor as the least one.
 //!
 //! Before the end every message that had arrived is handled, and the floor
-//! covers the view the node is in by then.
+//! covers each view they show ([`ConsensusEngine::note_shown`]):
+//! - a verified certificate shows the view it enters;
+//! - a message signed by this very key shows its view. The commit has to be
+//!   above the view of a vote, a commit vote or a proposal among them too: a
+//!   leader counts its own votes without sending them, so its proposal may be
+//!   all that shows them.
+//!
+//! What another member alone claims shows nothing.
 //!
 //! More than f abstaining or stopped nodes neither commit nor collect: the
 //! chain stands still until operators give a floor.
 
-use n42_h2_primitives::consensus::ViewNumber;
+use n42_h2_primitives::consensus::{ConsensusMessage, EntryCertificate, QuorumCertificate, TimeoutCertificate, ViewNumber};
 
 use super::state_machine::ConsensusEngine;
 
@@ -95,17 +102,13 @@ impl ConsensusEngine {
     }
 
     /// The floor of a completed round of view reports. It is raised to
-    /// [`Self::least_vote_floor`] and to `reported_enter`, the highest view a
-    /// verified certificate in a report enters: that view, too, may be one
+    /// [`Self::least_vote_floor`], and so over every view a verified certificate
+    /// in a report enters ([`Self::note_shown_view`]): that view, too, may be one
     /// this key signed in (rule 5e). An abstaining member abstains on, with
     /// this floor; one whose floor is in force has it raised. Persisted first.
     /// Returns the floor.
-    pub fn take_collected_floor(
-        &mut self,
-        floor: ViewNumber,
-        reported_enter: ViewNumber,
-    ) -> crate::ConsensusResult<ViewNumber> {
-        let floor = floor.max(reported_enter).max(self.least_vote_floor());
+    pub fn take_collected_floor(&mut self, floor: ViewNumber) -> crate::ConsensusResult<ViewNumber> {
+        let floor = floor.max(self.least_vote_floor());
         if matches!(self.vote_floor(), VoteFloor::At(_)) {
             return self.end_abstention(floor);
         }
@@ -120,9 +123,46 @@ impl ConsensusEngine {
     /// collected floor waits for it.
     pub fn collected_floor(&self) -> Option<ViewNumber> {
         match self.vote_floor() {
-            VoteFloor::Collected(floor) => Some(*floor),
+            VoteFloor::Collected(floor) => Some((*floor).max(self.entry.own_voted_view)),
             _ => None,
         }
+    }
+
+    /// Notes the views a message shows whose signature and certificates hold,
+    /// `high_tc` being a TC that came beside it (see the module docs).
+    pub fn note_shown(&mut self, message: &ConsensusMessage, high_tc: Option<&TimeoutCertificate>) {
+        if !self.vote_floor().is_abstaining() {
+            return;
+        }
+        let vat = self.vat();
+        let by_tc = |tc: &TimeoutCertificate| EntryCertificate::Tc(tc.clone()).enter(vat);
+        let after = |qc: &QuorumCertificate| if qc.view == 0 { 0 } else { qc.view.saturating_add(1) };
+        let (signer, votes, enters) = match message {
+            ConsensusMessage::Vote(m) => (Some((m.voter, m.view)), true, 0),
+            ConsensusMessage::CommitVote(m) => (Some((m.voter, m.view)), true, 0),
+            ConsensusMessage::Proposal(m) => {
+                let prepared = m.prepare_qc.as_ref().map_or(0, after);
+                (Some((m.proposer, m.view)), true, after(&m.justify_qc).max(prepared))
+            }
+            ConsensusMessage::Timeout(m) => (Some((m.sender, m.view)), false, after(&m.high_qc)),
+            ConsensusMessage::NewView(m) => (Some((m.leader, m.view)), false, by_tc(&m.timeout_cert)),
+            ConsensusMessage::PrepareQC(m) => (None, false, after(&m.qc)),
+            ConsensusMessage::Decide(m) => (None, false, after(&m.commit_qc)),
+        };
+        self.note_shown_view(enters.max(high_tc.map_or(0, by_tc)));
+        if let Some((_, view)) = signer.filter(|(signer, _)| *signer == self.my_index) {
+            self.note_shown_view(view);
+            if votes && view > self.entry.own_voted_view {
+                tracing::info!(target: "n42::cl::vote_floor", view, "a vote or a proposal of this key from before the loss: the abstention ends with a commit above it");
+                self.entry.own_voted_view = view;
+            }
+        }
+    }
+
+    /// A view a verified certificate enters that came by another road than a
+    /// consensus message.
+    pub fn note_shown_view(&mut self, view: ViewNumber) {
+        self.entry.shown = self.entry.shown.max(view);
     }
 
     /// [`Self::collected_floor`] once the last commit is above it and the
@@ -157,8 +197,8 @@ impl ConsensusEngine {
     }
 
     /// The highest view this member may have been in as far as it can tell:
-    /// its view, every view that a certificate it holds enters, and what its
-    /// disk named at the start. A future message in the buffer adds nothing:
+    /// its view, every view that a certificate it holds enters, what its disk
+    /// named at the start, and what the messages since have shown. A future message in the buffer adds nothing:
     /// a certificate it carries moved the view when the message came.
     pub fn least_vote_floor(&self) -> ViewNumber {
         let vat = self.vat();
@@ -167,7 +207,7 @@ impl ConsensusEngine {
         let waiting = waiting.into_iter().flatten().max().map_or(0, |view| view.saturating_add(1));
         // Also by a certificate that is withheld: it is not sent on,
         // but this member entered the view by it.
-        self.current_view().max(held).max(self.journalled_enter()).max(waiting).max(self.entry.disk_view)
+        self.current_view().max(held).max(self.journalled_enter()).max(waiting).max(self.entry.disk_view).max(self.entry.shown)
     }
 
     /// The highest view the disk names at the start (the block journal, the

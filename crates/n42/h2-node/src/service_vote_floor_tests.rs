@@ -106,6 +106,32 @@ async fn the_floor_covers_messages_that_wait_for_a_budget() {
 
 /// And for the certificate in the header of a block that waits, be it for its
 /// name: it may move the view and the lock when the block is taken up. One that
+/// does not verify raises nothing, whatever view it claims.
+#[tokio::test]
+async fn the_floor_covers_the_certificate_in_a_waiting_blocks_header() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    for (true_one, unnamed, view) in [(true, false, 42), (false, false, 60), (true, true, 44), (false, true, 47)] {
+        let mut held = qc(&rig, view, B256::repeat_byte(0x71));
+        if !true_one {
+            held.aggregate_signature = qc(&rig, view + 1, B256::ZERO).aggregate_signature;
+        }
+        let mut extra = n42_h2_consensus::HeaderExtra::for_view(view + 1);
+        extra.qc = n42_h2_wire::h2_wire::encode_h2_qc(&held).expect("wire");
+        let mut header = Header::default();
+        header.number = 9;
+        header.extra_data = extra.encode();
+        let hash = header.hash_slow();
+        if unnamed {
+            rig.svc.unnamed.park(hash, view + 1, &header, &[0; 8], 34);
+            assert!(rig.svc.unnamed.is_waiting(&hash));
+        } else {
+            rig.svc.remember_block(hash, &header);
+        }
+    }
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(45));
+}
+
 /// One member never stops sending, each message under a budget long used up.
 /// What comes after the mark does not hold the end up.
 #[tokio::test]
@@ -181,10 +207,68 @@ async fn a_members_claim_of_a_far_view_changes_nothing() {
 }
 
 /// This member's own Timeouts come back from the network, one after another
+/// and above the commit: the floor covers them, the commit is enough.
+#[tokio::test]
+async fn own_timeouts_that_come_back_raise_the_floor_and_need_no_other_commit() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let peer = member(&mut rig);
+    for view in [36, 50, 40] {
+        let own = timeout(&rig, 0, 0, view, genesis_qc());
+        rig.svc.message_arrived(peer, Road::Direct, own);
+    }
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(50));
+}
+
 /// A commit vote of this key comes back from a view above the commit: the end
+/// waits for a commit above that view, and comes with it.
+#[tokio::test]
+async fn an_own_old_commit_vote_above_the_commit_waits_for_a_commit_above_it() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let peer = member(&mut rig);
+    let old = B256::repeat_byte(0x72);
+    let signature = rig.keys[0].sign_h2_v4(&commit_signing_message(ID, 40, old, B256::ZERO));
+    let vote = H2Vote { view: 40, block_hash: old, voter: 0, signature, high_tc: None };
+    let vote = n42_h2_wire::h2_v4::H2V4Envelope { message: H2Message::CommitVote(vote), ..timeout(&rig, 0, 0, 40, genesis_qc()) };
+    rig.svc.message_arrived(peer, Road::Direct, vote);
+    a_commit_above_40_is_needed(rig).await;
+}
+
 /// An own old Proposal counts like an own old vote: a leader counts its votes
 /// without sending them. One that only names this member and is signed by
+/// another key shows nothing.
+#[tokio::test]
+async fn an_own_old_proposal_above_the_commit_waits_for_a_commit_above_it() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let peer = member(&mut rig);
+    let mut forged = proposal(&rig, 44, genesis_qc(), None);
+    let H2Message::Proposal(message) = &mut forged.message else { unreachable!("a Proposal") };
+    let signed = n42_h2_wire::h2_v4::proposal_signing_message(ID, 44, message.block_hash, B256::ZERO);
+    message.signature = rig.keys[1].sign_h2_v4(&signed);
+    rig.svc.message_arrived(peer, Road::Direct, forged);
+    let own = proposal(&rig, 40, genesis_qc(), None);
+    assert!(matches!(&own.message, H2Message::Proposal(message) if message.proposer == rig.svc.engine.my_index()));
+    rig.svc.message_arrived(peer, Road::Direct, own);
+    a_commit_above_40_is_needed(rig).await;
+}
+
 /// A vote of this key in view 40 has shown: no end with the commit of view
+/// 33, and the end with one of view 41.
+async fn a_commit_above_40_is_needed(mut rig: Rig) {
+    steps_for(&mut rig, Duration::from_millis(1_500), ended).await;
+    assert!(!ended(&rig), "a commit above view 40 is missing");
+    assert_eq!(rig.svc.engine.collected_floor(), Some(40));
+    let (a, _, _) = block(1, ID.genesis_hash);
+    let (b, header, body) = block(2, a);
+    rig.svc.remember_block(b, &header);
+    rig.svc.remember_body(b, body);
+    rig.svc.remember_imported(b);
+    commit_in(&mut rig, 41, b);
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(42));
+}
+
 /// A check that does not come back in time ends the try, and the member goes
 /// on abstaining. The next try sets a mark of its own: it covers what came
 /// after the first.
@@ -212,4 +296,23 @@ fn a_check_held_up_ends_the_try_and_the_next_one_has_its_own_mark() {
         free.send(()).expect("freed");
         assert_eq!(end_of(&mut rig).await, VoteFloor::At(47));
     }));
+}
+
+/// Tenure 8: a TC of view 40 enters view 48. In view 45 it still leads on, and
+/// the floor covers the view it enters, not the one after its own.
+#[tokio::test]
+async fn the_floor_covers_the_view_a_tc_enters_at_tenure_8() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    rig.svc.engine.set_leader_tenure(8);
+    rig.svc.engine.set_rotate_on_timeout(Some(0), 200);
+    let peer = member(&mut rig);
+    let jump = timeout(&rig, 1, 1, 45, qc(&rig, 44, B256::repeat_byte(0x71)));
+    super::checks_tests::arrives(&mut rig, peer, jump).await;
+    assert_eq!((rig.svc.engine.current_view(), rig.svc.engine.view_after_tc(40)), (45, 48));
+    let mut late = timeout(&rig, 2, 2, 45, genesis_qc());
+    let H2Message::Timeout(message) = &mut late.message else { unreachable!("a Timeout") };
+    message.high_tc = Some(tc(&rig, 40));
+    rig.svc.message_arrived(peer, Road::Direct, late);
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(48));
 }

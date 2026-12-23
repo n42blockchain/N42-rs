@@ -212,6 +212,11 @@ impl<T> AnchorBuffer<T> {
         self.authenticated_to
     }
 
+    /// The blocks that wait.
+    pub(crate) fn waiting(&self) -> impl Iterator<Item = &T> {
+        self.blocks.iter().map(|buffered| &buffered.item)
+    }
+
     /// Blocks buffered.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {

@@ -819,6 +819,7 @@ n42-node node --chain G --datadir DIR/node/reth --disable-discovery --addr IP --
 - `execution    : http://127.0.0.1:<20380+i>/`
 - `settlement   : bundle start, safe = finalized = the pivot <P> …`，然后 `settlement   : split (latest = committed, safe = certified, finalized = certified and persisted)`
 - 带投票记录重启时，`cp1 anchor` 那行是 `cp1 anchor   : present, not used (the consensus journal decides the start)`，下限沿用。
+- （只适用于 4f9115079 之后的 rs 版本，4f9115079 本身没有这几行）带投票记录重启时，这一行后面还带 `; lock view <L>, not below the anchor CommitQC of view <q>`；如果还没有更高的锁落盘，改为 `cp1 anchor   : lock raised at this restart to the anchor CommitQC of view <q>; lock view <L>`，也是正常的。`cp1 anchor   : NOT VERIFIED (…)` 或 `cp1 anchor   : NOT READ (…)` 表示锚点文件损坏或读不出：保留文件并上报；随后若有 `entry lock   : raised at this restart to the journalled entry's CommitQC of view <n>`，说明锁已由投票记录补上。启动脚本不把 `entry lock   :` 抄进 `records/launcher.log`，到 `m<i>/v.log` 里看。
 - `HotStuff Profile-1 view timer`，基础 / 最大有效值 12000 / 60000。
 - 然后稳定：`sending vote to leader` / `received Decide, committing block`；越过 F 的第一个视图之后没有 `view timed out`。
 - 运行中核对没有在 F 或更低的 VIEW 上签名：

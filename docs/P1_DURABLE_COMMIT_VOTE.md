@@ -76,8 +76,8 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   the parent links it holds: a block already journalled, the genesis block, or one at or below the
   execution layer's persisted height ends the walk; every other block on the way is journalled, ancestors
   first, from the body store (or, for an own block taken elided, from the layer). Then it reports
-  `BlockDurable(B)`. The journal's directory, when created, is synced into the datadir. A body or header not here yet leaves B pending, tried again on the next drain; a
-  failed write keeps the vote held (and says so at error level). A node without a datadir keeps no vote
+  `BlockDurable(B)`. The journal's directory is synced into the datadir at every open. A
+  body or header not here yet leaves B pending, tried again on the next drain; a failed write keeps the vote held (and says so at error level). A node without a datadir keeps no vote
   log either and answers at once.
 - **Restart** (`H2Service::restore_block_journal`, run by `h2_validator` before its loop). Replay is
   keyed by hash (n42-26's pitfall (b)): every journalled block the execution layer does not hold *by hash*
@@ -98,10 +98,24 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   `PrepareQC`. A `CommitQC` raises the lock at every restart whether or not its block is held here: the verified
   CP1 anchor (`cp1_anchor::lock_from_anchor`), and an entry QC that verifies in the commit domain, whatever domain
   the record names (`cp1_anchor::lock_from_entry_commit`; it holds the anchor's lock when the anchor file is gone
-  or damaged). A quorum made that block durable before it signed, so its body exists; it is asked for by hash as
-  soon as a peer is connected (`service_lock_fetch.rs`), and the lock goes out as the HighQC like any other. It
-  reaches the lock on disk only once its block is durable here, so until then every restart takes it again from
-  the anchor or the entry; an entry replaced meanwhile by a TC with a lower HighQC, with no anchor file, loses it.
+  or damaged). A quorum made that block durable before it signed, so its body exists, and the lock goes out as the
+  HighQC like any other. The block of a restored lock that is not here is asked for by hash as soon as a peer is
+  connected, then after pauses from 750 ms doubling to 30 s, until it is imported, the lock is on another block, a
+  commit at or above its height is known, the execution layer calls it INVALID, or the node halts
+  (`service_lock_fetch.rs`). Before, only a leader asked for it, and not again for five minutes
+  (`BODY_BOOKKEEPING_TTL`), also when no peer had been connected.
+- **When that raised lock is lost again.** It reaches the lock on disk only once its block is durable here; until
+  then every restart takes it from the anchor file or the entry record. The record keeps one certificate, the one
+  that enters the highest view, so without a usable anchor file any later entry takes the `CommitQC` away: a
+  `PrepareQC` of a later view (the ordinary case, no fault needed), a TC with a lower HighQC, or a JC, which has no
+  QC. This is harmless for safety. A member writes its lock before it signs a commit vote and signs only for a
+  durable block, so a lock that can be lost is one this member never commit-voted for, and the at least f+1 honest
+  members behind the `CommitQC` have theirs on disk and refuse a lower justify. After a bundle start the
+  voters may be earlier lives of the same keys, without that lock on disk; there the second guard is
+  `committed-head.bin`, which `n42-init-snapshot` writes from the bundle's `CommitQC` and profile 1 reads at every
+  start: nothing that conflicts with it is endorsed. So neither the anchor file nor `committed-head.bin` is
+  redundant because of the entry record; do not remove them.
+- **What the entry rule does not cover.**
   Test on a whole set: `tests/lost_body_restart.rs`. It covers a member's own restart only: a restored
   certificate can still go out in view_cert replies and view reports, which is ruling 52.
   With `N42_SETTLEMENT_TAGS=legacy` `h2_validator` does not report the layer's persisted block to this check, so a

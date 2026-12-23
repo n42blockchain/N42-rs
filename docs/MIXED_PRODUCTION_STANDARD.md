@@ -402,6 +402,26 @@ slashing in Profile 1 (O5). — gov5 CHANGE (proposals; RPC) · n42-rs CHANGE (p
 `/n42/<digest>/hotstuff_consensus/ssz_snappy`; a sender MAY also deliver it over `/rpc/hotstuff_direct/1` (same
 bytes); `/n42/vote/1` is not standard. — gov5 OK · n42-rs REMOVE (`direct`-only mode on Profile 1) · n42-26 OK.
 
+**E16, forms on the wire** (2026-12-23; a clarification, no rule changes; read from the sources of n42-rs `58b5847f1`, gov5 `3fc75ccb`, n42-26 `675a9448`).
+A consensus message has two forms. **Bare** is `kind u8 ‖ payload length u32 LE ‖ payload`. **Envelope** is
+`"N42H2V4" ‖ chainId u64 LE ‖ genesisHash (32) ‖ changesHash (32, zero on Profile 1) ‖ length u32 LE ‖ bare message`.
+On `hotstuff_consensus` the messages are **bare**; the envelope belongs only on `/n42/h2/4` and in `/rpc/consensus_msg/1`.
+A receiver of `hotstuff_consensus` rejects an envelope as undecodable, and the other way round.
+
+| Topic or protocol | Carries | Form | Compression and framing |
+|---|---|---|---|
+| gossip `/n42/<digest>/hotstuff_consensus/ssz_snappy` | every consensus message, the Decide included | bare | raw snappy block, no length prefix |
+| gossip `/n42/h2/4/ssz_snappy` (no digest) | the Decide, a second time (E17); see below for other kinds | envelope | raw snappy block, no length prefix |
+| stream `/rpc/hotstuff_direct/1` (optional) | the messages of `hotstuff_consensus`, same bytes | bare | raw snappy block |
+| request `/rpc/consensus_msg/1/ssz_snappy` (AM42, optional per peer) | Timeouts sent again | envelope | `varint(uncompressed length) ‖ snappy framed stream` |
+
+`<digest>` is the first 4 bytes of the genesis hash in lower-case hex. The form does not change what is signed: a bare message carries
+the same chain-bound signature (E10) as the one in an envelope. Where AM42 says "one v4 envelope, byte for byte as it would be
+published on the consensus gossip topic", read `/n42/h2/4` and the bytes before compression; vector V13 holds the bytes.
+n42-26 also publishes its other consensus messages on `/n42/h2/4`, as envelopes, beside the bare ones; gov5 acts on the Decide only
+there. That does not replace the first row: every message has to be on `hotstuff_consensus`, bare.
+`/rpc/view_report/1`, `/rpc/view_cert/1` and `/rpc/commit_qc/1` carry neither form; each has a body of its own.
+
 **E17. Decide on `/n42/h2/4/ssz_snappy`.** (draft: AP) — all OK.
 
 ### (f) Production behaviour
@@ -427,7 +447,7 @@ NOT propose block N+k before it has executed N. — all OK (n42-26 with A10).
 
 ### (g) Networking
 
-**G1.** (draft: AP) libp2p, secp256k1 identities, Noise, yamux, identify. — all OK.
+**G1.** libp2p, secp256k1 or ed25519 identities (a member MUST accept peers of both), Noise, yamux, identify. — rs, gov5 secp256k1; 26 ed25519; rs, gov5 and 26 accept both (rehearsal C); ra accepts secp256k1 only so far.
 **G2. Topics.** (draft: AP) consensus, block, `transaction_v2`, `/n42/h2/4`, `mobileverify_{packet,registration}`.
 — n42-26 CHANGE (mobileverify topics) + REMOVE (`/n42/consensus/1`, `/n42/blocks/1`, … on Profile 1).
 **G3. Message id.** (draft: AP) `keccak(genesisHash ‖ topic ‖ data)[:20]`. — all OK.

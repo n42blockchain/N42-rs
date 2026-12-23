@@ -3139,7 +3139,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// hash names the header alone, and a forged body under it must not halt
     /// this node (the rewards were checked when the body was decoded).
     fn note_refused_body(&mut self, block: &n42_h2_net::RawGossipBlock, reason: &str, certified: bool) {
-        self.lock_wish_refused(block);
+        self.lock_wish_refused(block, reason);
         let own = n42_h2_consensus::header_view(&block.header)
             .is_ok_and(|view| self.engine.leader_of_view(view) == self.engine.my_index());
         if own
@@ -9822,7 +9822,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// bounded store by the pull's own traffic before the pull reached it.
     /// Nothing asked for it again, so the vote waited for the view timer
     /// (rsM1: 47 s). Once no pull runs, the block is imported if its body is
-    /// here and asked of the peers by hash if not; the import releases the
+    /// here and asked of the peers by hash if not, the first time once
+    /// `body_grace` has passed without it; the import releases the
     /// vote through the ordinary checks (execution validation, AM35, the
     /// AM38 header-view range, the lock).
     fn redrive_standing_proposal(&mut self, events: &mut Vec<ServiceEvent>) {
@@ -9839,11 +9840,32 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.ready_bodies.push(block_hash);
             return;
         }
-        if self.ask_all_peers_by_hash(block_hash, std::time::Instant::now()) {
-            info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
-                  "standing proposal: its body is gone; asking peers by hash (AM42 item 3)");
-            events.push(ServiceEvent::PayloadMissing { block_hash });
+        // Nobody to ask: no wait is begun either, for its end would record an
+        // ask that reached no one and hold the next one back.
+        let peers = self.transport.connected_peer_ids();
+        if peers.is_empty() {
+            return;
         }
+        // Never asked for: as a rule the body is a moment behind its proposal
+        // (the leader's push), not lost, so the first ask waits out the grace
+        // any missing body gets (`body_wait`, which also wakes the loop).
+        if !self.body_requested_at.contains_key(&block_hash) {
+            let since = *self.body_wait.entry(block_hash).or_insert_with(std::time::Instant::now);
+            if since.elapsed() < self.body_grace {
+                return;
+            }
+        }
+        if !self.body_request_due(block_hash) {
+            return;
+        }
+        self.body_wait.remove(&block_hash);
+        self.await_body(block_hash);
+        for peer in peers {
+            self.transport.request_block(peer, block_hash);
+        }
+        info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
+              "standing proposal: its body is gone; asking peers by hash (AM42 item 3)");
+        events.push(ServiceEvent::PayloadMissing { block_hash });
     }
 
     /// Asks every connected peer for a body by hash, once per

@@ -627,6 +627,51 @@ async fn an_invalid_lock_block_is_fetched_once() {
     assert_eq!(new_payloads(&rig) - before, 1);
 }
 
+/// What was logged on this thread while it is installed.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The end of the wish names the refusal it was given. A block whose parent
+/// lost its height never reached the execution layer, and the log must not
+/// say that the layer called it INVALID.
+#[tokio::test]
+async fn the_end_of_the_wish_names_the_refusal() {
+    let (mut rig, _peer, b) = Box::pin(wanting()).await;
+    rig.svc.request_restored_lock_block(std::time::Instant::now());
+    assert_eq!(asks(&rig), Some(1));
+    let (_, _, body) = block(2, block(1, ID.genesis_hash).0);
+    rig.svc.remember_body(b, body);
+
+    // With a single subscriber alive, a callsite first reached on another
+    // test's thread asks that thread's default (none) and is off for good;
+    // with a second one alive every subscriber is asked.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let reason = "its parent lost its height to a committed block";
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let refused = DriverAction::Rejected { block_hash: b, reason: reason.to_owned() };
+        rig.svc.apply_driver_action(refused, &mut Vec::new()).expect("applied");
+    }
+    assert_eq!(asks(&rig), None);
+    let log = String::from_utf8(log.0.lock().expect("the log").clone()).expect("utf-8");
+    let end = log.lines().find(|line| line.contains("no longer asking for the restored lock's block")).expect("the end is logged");
+    assert!(end.contains(reason) && !end.contains("INVALID"), "{end}");
+}
+
 fn new_payloads(rig: &Rig) -> usize {
     rig.el.calls().iter().filter(|call| format!("{call:?}").starts_with("NewPayload")).count()
 }

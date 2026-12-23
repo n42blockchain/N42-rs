@@ -476,7 +476,7 @@ async fn an_operator_floor_on_a_bundle_start_does_not_hide_the_anchor() {
     let store = crate::ConsensusStore::open(dir.path()).expect("store");
     let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
     let loaded = store.load().expect("load");
-    let floor = store.floor_start(loaded.as_ref(), Some(FLOOR)).expect("the operator's floor");
+    let floor = store.floor_start(Some(FLOOR), crate::start_rules::ElHead::GENESIS).expect("the operator's floor");
     assert_eq!(floor, crate::FloorStart::Floor(FLOOR));
     let (keys, set) = keys();
     let (tx, _rx) = mpsc::channel(1024);
@@ -735,7 +735,7 @@ fn hdr_rules_an_anchor_lock_survives_a_restart_before_the_first_commit() {
             let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
             let loaded = store.load().expect("load");
             let mut journal_present = loaded.is_some();
-            let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
+            let floor_start = store.floor_start(floor, crate::start_rules::ElHead::GENESIS).expect("floor");
             let (tx, rx) = mpsc::channel(1024);
             let mut e = match loaded {
                 None => ConsensusEngine::with_epoch_manager_and_vote_log(
@@ -749,7 +749,7 @@ fn hdr_rules_an_anchor_lock_survives_a_restart_before_the_first_commit() {
             };
             match (floor_start, floor) {
                 (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
-                (crate::FloorStart::Abstain, _) => e.abstain_without_floor(),
+                (crate::FloorStart::Abstain | crate::FloorStart::AbstainAfterLoss(_), _) => e.abstain_without_floor(),
                 (crate::FloorStart::None, None) => {}
             }
             e.enable_h2_v4_signing(ID);
@@ -805,7 +805,7 @@ fn start_on(
     let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
     let loaded = store.load().expect("load");
     let mut journal_present = loaded.is_some();
-    let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
+    let floor_start = store.floor_start(floor, crate::start_rules::ElHead::GENESIS).expect("floor");
     let (tx, rx) = mpsc::channel(1024);
     let mut e = match loaded {
         None => ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log),
@@ -817,7 +817,7 @@ fn start_on(
     };
     match (floor_start, floor) {
         (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
-        (crate::FloorStart::Abstain, _) => e.abstain_without_floor(),
+        (crate::FloorStart::Abstain | crate::FloorStart::AbstainAfterLoss(_), _) => e.abstain_without_floor(),
         (crate::FloorStart::None, None) => {}
     }
     e.enable_h2_v4_signing(ID);
@@ -955,9 +955,14 @@ fn hdr_rules_a_restart_after_a_join_is_locked_on_the_anchor() {
         log.clone(),
     );
     e.enable_h2_v4_signing(ID);
+    // A restart verifies the certificate, so this one is signed.
+    let profile = e.signing_profile();
+    let timeout = |i: usize, view: u64| profile.sign(&keys[i], &profile.timeout_message(view));
+    // f + 1 members, as the join builds it.
     let jc = n42_h2_primitives::consensus::JoinCertificate::new(
-        vec![(1, joined), (2, joined), (3, joined + 1)],
-        keys[1].sign(b"a join aggregate"),
+        vec![(1, joined), (2, joined + 1)],
+        n42_h2_primitives::bls::AggregateSignature::aggregate(&[&timeout(1, joined), &timeout(2, joined + 1)])
+            .expect("an aggregate"),
     );
     e.restore_entry_certificates_with_domains([(EntryCertificate::Jc(jc), QcDomain::Unknown)]);
     assert!(matches!(e.journalled_entry(), Some(EntryCertificate::Jc(_))));
@@ -1079,12 +1084,14 @@ async fn hdr_rules_only_an_entry_qc_that_verifies_as_a_commit_raises_the_lock() 
     let prepare = qc_over(&probe, &keys, &set, &[0, 1, 2], V, block, &profile.vote_message(V, block));
     let forged = QuorumCertificate { aggregate_signature: keys[0].sign(b"not the commit message"), ..commit.clone() };
     let tc = |high_qc: &QuorumCertificate| {
-        EntryCertificate::Tc(n42_h2_primitives::consensus::TimeoutCertificate {
-            view: V + 1,
-            aggregate_signature: high_qc.aggregate_signature.clone(),
-            signers: high_qc.signers.clone(),
-            high_qc: high_qc.clone(),
-        })
+        // A restart verifies the certificate, so this one is signed.
+        let mut timeouts = n42_h2_consensus::TimeoutCollector::new(V + 1, set.len());
+        for i in [0u32, 1, 2] {
+            let signature = profile.sign(&keys[i as usize], &profile.timeout_message(V + 1));
+            timeouts.add_timeout(i, signature, QuorumCertificate::genesis()).expect("a timeout");
+        }
+        let tc = timeouts.build_tc_with_profile(&set, profile).expect("a TC");
+        EntryCertificate::Tc(n42_h2_primitives::consensus::TimeoutCertificate { high_qc: high_qc.clone(), ..tc })
     };
     let as_commit = QcDomain::Commit(B256::ZERO);
     let low = || qc_over(&probe, &keys, &set, &[0, 1, 2], 7, block, &profile.commit_message(7, block, B256::ZERO));

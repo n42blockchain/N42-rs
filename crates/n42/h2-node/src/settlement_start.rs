@@ -39,6 +39,7 @@ use n42_h2_consensus::ConsensusEngine;
 use n42_h2_execution::{ElError, ExecutionDriver, ExecutionLayer, HeldTags};
 use tracing::warn;
 
+use crate::start_rules::ElHead;
 use crate::cp1_anchor::{lock_from_entry_commit, read_anchor, seed_from_anchor, AnchorSeed};
 
 /// The floor of the settlement tags at the start.
@@ -177,6 +178,25 @@ pub async fn read_el_head<E: ExecutionLayer>(el: &E) -> Result<(u64, B256), ElEr
         .await?
         .ok_or_else(|| ElError::new(format!("the execution layer does not serve its head block {number}")))?;
     Ok((number, block.header.hash_slow()))
+}
+
+/// The execution layer's head for the vote-floor checks
+/// ([`crate::start_rules`]), asked as `retry` says. No answer is an error:
+/// the start ends there, before anything is written.
+pub async fn read_start_head<E: ExecutionLayer>(el: &E, retry: StartRetry) -> Result<ElHead, ElError> {
+    retry
+        .run("the execution layer's head could not be read", || async {
+            let number =
+                el.latest_block_number().await?.ok_or_else(|| ElError::new("the execution layer reports no head"))?;
+            if number == 0 {
+                return Ok(ElHead::GENESIS);
+            }
+            let block = el.block_by_number(number).await?.ok_or_else(|| {
+                ElError::new(format!("the execution layer does not serve its head block {number}"))
+            })?;
+            Ok(ElHead { number, view: n42_h2_consensus::header_view(&block.header).ok().filter(|view| *view > 0) })
+        })
+        .await
 }
 
 /// The start of a validator whose consensus journal is restored into

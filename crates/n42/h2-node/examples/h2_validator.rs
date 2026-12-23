@@ -49,12 +49,14 @@
 //! AM43: a `--datadir` with no consensus journal (or a key reused on a fresh
 //! one) does not know which views the key signed. Such a node votes and
 //! proposes only above `--consensus.vote-floor <view>` ("this key signed
-//! nothing above this view"; 0 for a key that never signed, e.g. a fresh
-//! fleet). Without the flag it abstains: Timeouts only, no vote, no proposal
-//! (W0 collection from the fleet waits for the status extension). The floor
-//! is persisted before anything is signed and never lowers one a journal
-//! already holds. A journal that is only partly there is refused, not
-//! treated as missing.
+//! nothing above this view"; 0 only for a key that never signed anything on
+//! this genesis, Timeouts included). Without the flag it abstains: Timeouts
+//! only, no vote, no proposal, on profile 1 until the view reports of 2f+1
+//! other members give a floor (V14-1). The floor is persisted before anything
+//! is signed and never lowers one a journal already holds. It has to be above
+//! every view that the disk and the execution layer's head name, and a
+//! directory that lost its vote record takes none
+//! (`n42_h2_node::start_rules`). A start that is refused writes nothing.
 //!
 //! `--mobileverify.http <addr>` serves gov5's `/mobileverify` phone surface
 //! (`docs/MOBILEVERIFY_V3_PARITY.md`): registration, packets relayed from the
@@ -612,6 +614,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // CP1: whether a consensus journal decides this start (then the
         // snapshot anchor is not read).
         let mut journal_present = false;
+        // The highest view the disk names, for a floor that is collected.
+        let mut disk_view = 0;
+        let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
         let mut engine = match &store {
             None => {
                 println!("state        : in memory only (do not restart into a live fleet)");
@@ -625,21 +630,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             }
             Some(store) => {
-                // Amendment O: the operator's floor is recorded (or a start
-                // that would leave an earlier request behind refused) before
-                // the vote log is opened or created; `floor_start` removes it
-                // once `vote-floor.bin` holds it. Observers sign nothing and
-                // record no request.
-                if !observer && let Err(err) = store.begin_vote_floor_request(operator_vote_floor) {
-                    tracing::error!(target: "n42.h2.node", %err, "vote floor request: refusing to start");
-                    eprintln!("FATAL vote floor request: {err}");
-                    return Err(err.into());
+                // Everything is read before anything is written: a start that
+                // is refused leaves the directory as it was (ruling 50). The
+                // execution layer's head counts, so it has to answer first.
+                let plan = if observer {
+                    store.observer_start()?
+                } else {
+                    let head = n42_h2_node::settlement_start::read_start_head(
+                        &el,
+                        n42_h2_node::settlement_start::StartRetry::default(),
+                    )
+                    .await?;
+                    store.check_start(operator_vote_floor, head).inspect_err(|err| {
+                        tracing::error!(target: "n42.h2.node", %err, "vote floor: refusing to start; nothing was written");
+                        eprintln!("FATAL vote floor: {err}");
+                    })?
+                };
+                if let Some(warning) = plan.evidence.behind(plan.el) {
+                    tracing::warn!(target: "n42.h2.node", "{warning}");
+                    eprintln!("WARNING      : {warning}");
                 }
-                // The vote log goes in whether or not there is anything to
-                // recover: it has to be durable before the first signature, not
-                // after the first restart.
-                let vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter> =
-                    Arc::new(store.vote_log()?);
                 let epochs = n42_h2_consensus::EpochManager::new(validator_set.clone());
                 let loaded = store.load()?;
                 // The checkpoint's last committed QC is checked before anything
@@ -662,7 +672,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 journal_present = loaded.is_some();
-                floor_start = store.floor_start(loaded.as_ref(), operator_vote_floor)?;
+                store.begin_start(&plan)?;
+                floor_start = plan.floor;
+                disk_view = plan.least_floor();
+                // The vote log goes in whether or not there is anything to
+                // recover: it has to be durable before the first signature, not
+                // after the first restart.
+                let vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter> = Arc::new(store.vote_log()?);
                 match loaded {
                     None => {
                         println!("state        : {}, fresh", datadir.as_deref().unwrap_or("."));
@@ -707,16 +723,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         };
+        engine.note_disk_view(disk_view);
+        if let n42_h2_node::FloorStart::AbstainAfterLoss(_) = floor_start
+            && !observer
+        {
+            println!("vote record  : LOST: abstaining, no vote, commit vote or proposal, no view report, until 2f+1 other members' reports give a floor; no --consensus.vote-floor is accepted here");
+        }
         match (floor_start, operator_vote_floor) {
-            (n42_h2_node::FloorStart::Floor(floor), _) | (n42_h2_node::FloorStart::None, Some(floor)) => {
+            (n42_h2_node::FloorStart::Floor(floor), _) => {
                 engine.set_vote_floor(floor)?;
                 println!("vote floor   : {floor} (no vote at or below it)");
             }
-            (n42_h2_node::FloorStart::Abstain, _) if observer => {
+            (floor, _) if observer && floor.abstains() => {
                 engine.abstain_without_floor();
                 println!("vote floor   : none; an observer signs nothing");
             }
-            (n42_h2_node::FloorStart::Abstain, _) => {
+            (n42_h2_node::FloorStart::Abstain | n42_h2_node::FloorStart::AbstainAfterLoss(_), _) => {
                 engine.abstain_without_floor();
                 if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
                     println!("vote floor   : journal missing, no floor source, abstaining until 2f+1 signed view reports give N0 (V14-1; or pass --consensus.vote-floor)");
@@ -724,7 +746,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
                 }
             }
-            (n42_h2_node::FloorStart::None, None) => {}
+            (n42_h2_node::FloorStart::None, _) => {}
         }
         // Without this the node signs under the native profile and every fleet
         // member rejects its votes.
@@ -791,7 +813,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("UNSAFE        : voting before import (N42_VOTE_BEFORE_IMPORT=1) -- a measurement, not a node");
         }
 
-        let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
         // The start head, the CP1 anchor seed and the settlement floor
         // (n42_h2_node::settlement_start): the driver starts where the
         // execution layer actually is (the journal's committed block when
@@ -929,7 +950,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // no collection.
         let profile1 = hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some());
         // An observer takes no part in either.
-        let abstaining = floor_start == n42_h2_node::FloorStart::Abstain;
+        let abstaining = floor_start.abstains();
         let reports = n42_h2_node::p1_args::view_report_role(profile1, observer, abstaining);
         service = service.with_view_reports(reports.serve, reports.collect);
         if reports.serve {
@@ -1473,11 +1494,15 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --mobileverify.cert-blocks <n>         blocks of certificates kept (default 512)
   --datadir <path>          persist consensus state here (required to restart safely)
   --consensus.vote-floor <view>
-                            AM43: this key signed nothing above <view> (0: never
-                            signed); vote and propose only above it. Required for
-                            a validator without its consensus journal, which
-                            otherwise abstains (Timeouts only). Never lowers a
-                            floor the journal already holds
+                            AM43: this key signed nothing above <view>; vote and
+                            propose only above it. 0 only for a key that never
+                            signed anything on this genesis, Timeouts included;
+                            remove it after the first start. A validator without
+                            its consensus journal otherwise abstains (Timeouts
+                            only). Refused when the disk or the execution layer's
+                            head names a view from <view> on, and always when the
+                            vote record of <datadir> is lost. Never lowers a floor
+                            the journal already holds
   --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key; on profile 1
                             only the path of a file of mode 0600 owned by the validator's user
   --direct-block-push       hand each block body straight to every member as

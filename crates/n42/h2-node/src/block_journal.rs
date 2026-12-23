@@ -251,6 +251,55 @@ impl BlockJournal {
     }
 }
 
+/// What the blocks of a journal say, read without opening it for writing.
+#[derive(Debug, Default)]
+pub(crate) struct HeaderViews {
+    /// How many blocks there are.
+    pub(crate) blocks: usize,
+    /// The highest view a header names.
+    pub(crate) highest: u64,
+    /// A file whose header view could not be read.
+    pub(crate) unreadable: Option<String>,
+}
+
+/// The header views of the blocks journalled in `dir`; none when there is no
+/// such directory.
+pub(crate) fn header_views(dir: &Path) -> HeaderViews {
+    let mut views = HeaderViews::default();
+    let files = match fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return views,
+        Err(err) => {
+            views.unreadable = Some(format!("{}: {err}", dir.display()));
+            return views;
+        }
+    };
+    for entry in files {
+        let Ok(path) = entry.map(|entry| entry.path()) else {
+            views.unreadable = Some(dir.display().to_string());
+            continue;
+        };
+        if !path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(SUFFIX)) {
+            continue;
+        }
+        views.blocks += 1;
+        match fs::read(&path).ok().as_deref().and_then(body_view) {
+            Some(view) => views.highest = views.highest.max(view),
+            None => views.unreadable = Some(path.display().to_string()),
+        }
+    }
+    views
+}
+
+/// The view in the header of a journal record's body (`[header, ...]`).
+fn body_view(record: &[u8]) -> Option<u64> {
+    use alloy_rlp::Decodable as _;
+    let mut body = record.strip_prefix(MAGIC)?.get(32..)?;
+    alloy_rlp::Header::decode(&mut body).ok().filter(|head| head.list)?;
+    let header = n42_h2_consensus::N42Header::decode(&mut body).ok()?;
+    n42_h2_consensus::header_view(&header).ok().filter(|view| *view > 0)
+}
+
 fn parse_name(name: &str) -> Option<(u64, B256)> {
     let stem = name.strip_suffix(SUFFIX)?;
     let (number, hash) = stem.split_once('-')?;

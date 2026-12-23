@@ -25,7 +25,7 @@
 //! - the genesis block.
 //!
 //! Whatever cannot be established leaves the restored lock as it is, and the
-//! engine keeps the whole certificate, a QC or a TC with that HighQC, to
+//! engine keeps the whole certificate, a QC or a TC with that `HighQC`, to
 //! itself (ruling 52, [`ConsensusEngine::withheld_entry`]) until a peer's
 //! message makes that very QC the lock (AM38 item 1), a later view entry
 //! replaces the certificate, or this node comes to hold the block after all. For the last the service, while a certificate is held

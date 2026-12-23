@@ -547,6 +547,8 @@ impl ConsensusEngine {
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(
                 timeout_msg,
             )))?;
+            // The first Timeout may not have come this far (a failed write).
+            self.time_out_views_behind()?;
             // This view's vote again: a vote is sent once, and a leader that
             // missed it forms no QC. Not to ourselves as the leader (gov5
             // `timeout.go`; audit 2026-10 round 3, R3-C3).

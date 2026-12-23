@@ -64,13 +64,14 @@ impl ConsensusEngine {
     pub(super) fn note_view_behind(&mut self, timeout: &TimeoutMessage) -> ConsensusResult<()> {
         let view = timeout.view;
         let interval = self.pacemaker.timeout_duration(0);
+        // Checked before, and waiting for the vote record: looked at again.
+        if matches!(self.entry.views_behind.get(&view), Some(None)) {
+            return self.time_out_views_behind();
+        }
         if timeout.sender == self.my_index
             || !self.is_view_behind(view)
-            // Waiting for the vote record, or sent within the interval:
-            // nothing to do, and no signature check to pay for.
-            || self.entry.views_behind.get(&view).is_some_and(|wish| {
-                wish.as_ref().is_none_or(|(_, sent)| sent.elapsed() < interval)
-            })
+            // Sent within the interval: no signature check to pay for.
+            || self.entry.views_behind.get(&view).and_then(Option::as_ref).is_some_and(|(_, sent)| sent.elapsed() < interval)
             // Before any signature check: what a member that can show a
             // certificate pays for a late Timeout ends here.
             || self.view_cert_reply(view).is_some()

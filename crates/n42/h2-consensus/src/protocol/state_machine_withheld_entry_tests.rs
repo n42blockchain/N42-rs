@@ -373,6 +373,54 @@ fn a_view_behind_waits_for_the_vote_record() {
     assert_eq!(views(&timeouts(&mut r)), vec![(NOW, LOCK), (ENTRY - 1, LOCK), (ENTRY, LOCK)]);
 }
 
+/// A vote log whose next `failures` Timeout writes fail.
+#[derive(Debug)]
+struct FailingTimeouts(std::sync::atomic::AtomicU32);
+
+impl FailingTimeouts {
+    fn write(&self) -> crate::ConsensusResult<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.0.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1)) {
+            Ok(_) => Err(ConsensusError::VoteLogFsync("injected".into())),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+impl crate::VoteLogWriter for FailingTimeouts {
+    fn record_vote(&self, _view: u64, _lock: &QuorumCertificate) -> crate::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_commit_vote(&self, _view: u64, _lock: &QuorumCertificate) -> crate::ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_timeout(&self, _view: u64, _lock: &QuorumCertificate) -> crate::ConsensusResult<()> {
+        self.write()
+    }
+}
+
+/// The own Timeout's first write fails, so nothing is sent. The wish that
+/// waited for it goes out with the repeat; when the repeat is the arriving
+/// Timeout and the record has come by another road, with that one.
+#[test]
+fn a_waiting_wish_is_looked_at_again() {
+    let mut r = restarted(0, false);
+    behind(&mut r, ENTRY, 1);
+    r.e.vote_log = Arc::new(FailingTimeouts(1.into()));
+    assert!(r.e.on_timeout().is_err());
+    assert_eq!(r.e.highest_signed_view(), LOCK, "rolled back");
+    assert!(timeouts(&mut r).is_empty());
+    r.e.on_timeout().expect("the timer's repeat");
+    assert_eq!(views(&timeouts(&mut r)), vec![(NOW, LOCK), (ENTRY, LOCK)]);
+
+    let mut r = restarted(0, false);
+    behind(&mut r, ENTRY, 1);
+    assert!(timeouts(&mut r).is_empty());
+    r.e.round_state.record_timeout(NOW);
+    behind(&mut r, ENTRY, 1);
+    assert_eq!(views(&timeouts(&mut r)), vec![(ENTRY, LOCK)]);
+}
+
 /// Above the lock's view only, and at most fifty views back.
 #[test]
 fn a_view_behind_is_bounded_both_ways() {

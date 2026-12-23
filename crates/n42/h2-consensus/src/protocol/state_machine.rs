@@ -8964,6 +8964,10 @@ mod rebroadcast_tests;
 mod am46_tests;
 
 #[cfg(test)]
+#[path = "state_machine_withheld_entry_tests.rs"]
+mod withheld_entry_tests;
+
+#[cfg(test)]
 #[path = "state_machine_view_cert_tests.rs"]
 mod view_cert_tests;
 

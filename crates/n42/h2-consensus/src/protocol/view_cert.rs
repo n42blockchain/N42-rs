@@ -90,7 +90,8 @@ impl ConsensusEngine {
     /// it enters above `view`; `None` is RESOURCE_UNAVAILABLE. A
     /// certificate whose QC (a TC's HighQC) verifies in no domain cannot be
     /// sent as a kind and is passed over for the next best. Not silenced by
-    /// E < S, and records nothing.
+    /// E < S, and records nothing. A restored entry certificate that is held
+    /// back ([`Self::withheld_entry`]) is not among those held.
     pub fn view_cert_reply(&self, view: ViewNumber) -> Option<ViewCertReply> {
         let vat = self.vat();
         let mut held: Vec<EntryCertificate> =

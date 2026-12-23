@@ -32,7 +32,25 @@
 //! the maximal-`enter()` certificate this node holds (journalled, formed or
 //! verified), `v_m = min(current view, enter(cert))`, and never reports a
 //! lower one later.
+//!
+//! **A restored QC is held back** (ruling 52). The QC in a restored
+//! certificate (a TC's HighQC) can be above the restored lock because its
+//! block was never durable here; if it was durable nowhere, a member that
+//! took it as its lock from this node would wait for a body nobody has. So
+//! from the restore on ([`ConsensusEngine::withheld_entry`]) no server hands
+//! the certificate out. The roads that carry the lock (a Timeout's or NewView's high QC, a
+//! proposal's justify) never see it, because it is not the lock. It
+//! ends when the node proves the block durable and verified here (ruling
+//! 49), when a peer's message makes that very QC the lock, or when the
+//! next view entry replaces the certificate; a higher QC on another block
+//! does not end it. Until then the V14-1 responder is silent, as
+//! under E < S: a report below the journalled entry would understate the
+//! views this member has been in, and a requester's vote floor is built on
+//! them (ruling 52 (f)). A QC that verifies in the Commit domain
+//! is not held back: f + 1 sound members at least hold its block durably
+//! (ruling 49 (b)). The domain is verified here, not read from the record.
 
+use alloy_primitives::B256;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate, ViewNumber};
 
 use super::state_machine::ConsensusEngine;
@@ -43,6 +61,10 @@ pub struct EntryState {
     /// The maximal certificate in the journal (written by this process, or
     /// restored at start).
     journalled: Option<EntryCertificate>,
+    /// `journalled` was restored at start with a QC above the lock that is no
+    /// commit QC, and neither its block's proof nor an entry of this process
+    /// has ended that yet ([`ConsensusEngine::withheld_entry`]).
+    withheld: bool,
     /// The certificate the view entry in progress was reached by, taken by
     /// `advance_to_view`.
     pending: Option<EntryCertificate>,
@@ -126,6 +148,7 @@ impl ConsensusEngine {
                 let domain = self.entry_qc_domain(&cert);
                 self.vote_log.record_view_entry_with_timeouts(new_view, &cert, domain, timeouts)?;
                 self.entry.journalled = Some(cert);
+                self.entry.withheld = false;
                 Ok(())
             }
             None => self.vote_log.record_view_with_timeouts(new_view, timeouts),
@@ -176,6 +199,7 @@ impl ConsensusEngine {
             }
         }
         self.entry.journalled = best;
+        self.entry.withheld = self.entry_qc_above_lock().is_some_and(|qc| !self.is_commit_qc(qc));
         let (enter, signed) = (self.journalled_enter(), self.highest_signed_view());
         if enter < signed {
             tracing::warn!(target: "n42::cl::entry", enter, signed,
@@ -197,16 +221,53 @@ impl ConsensusEngine {
         self.entry.journalled.as_ref()
     }
 
-    /// The QC the journalled certificate carries (a QC entry's QC, a TC
-    /// entry's HighQC) when its view is above the lock's; `None` for no
+    /// The QC the journalled certificate carries: a QC entry's QC, a TC
+    /// entry's HighQC, nothing for a JC.
+    fn entry_qc(&self) -> Option<&QuorumCertificate> {
+        match self.entry.journalled.as_ref()? {
+            EntryCertificate::Qc(qc) => Some(qc),
+            EntryCertificate::Tc(tc) => Some(&tc.high_qc),
+            EntryCertificate::Jc(_) => None,
+        }
+    }
+
+    /// [`Self::entry_qc`] when its view is above the lock's; `None` for no
     /// entry, a JC, or a QC the lock has reached.
     pub fn entry_qc_above_lock(&self) -> Option<&QuorumCertificate> {
-        let qc = match self.entry.journalled.as_ref()? {
-            EntryCertificate::Qc(qc) => qc,
-            EntryCertificate::Tc(tc) => &tc.high_qc,
-            EntryCertificate::Jc(_) => return None,
+        self.entry_qc().filter(|qc| qc.view > self.round_state.locked_qc().view)
+    }
+
+    /// Whether `qc` verifies as a commit QC. The domain in the record is a
+    /// hint for the changes_hash only; what cannot be verified is none.
+    fn is_commit_qc(&self, qc: &QuorumCertificate) -> bool {
+        let changes_hash = match self.qc_domain(qc) {
+            QcDomain::Commit(changes_hash) => changes_hash,
+            _ => self.cached_changes_hash(&qc.block_hash),
         };
-        (qc.view > self.round_state.locked_qc().view).then_some(qc)
+        self.resolve_qc_validator_set(qc)
+            .is_ok_and(|set| super::quorum::verify_commit_qc_with_profile(qc, set, &changes_hash, self.signing_profile).is_ok())
+    }
+
+    /// The QC a withheld certificate carries (ruling 52): restored at start
+    /// above the lock, no commit QC, and not the lock by now. A higher lock on
+    /// another block does not end it: this QC still names a block that may
+    /// be nowhere.
+    pub fn withheld_entry_qc(&self) -> Option<&QuorumCertificate> {
+        let lock = self.round_state.locked_qc();
+        self.entry_qc().filter(|qc| self.entry.withheld && (qc.view, qc.block_hash) != (lock.view, lock.block_hash))
+    }
+
+    /// Whether the journalled certificate is withheld: it is not sent on.
+    pub fn withheld_entry(&self) -> bool {
+        self.withheld_entry_qc().is_some()
+    }
+
+    /// Ends the withholding for good: the caller established that `held`, the
+    /// block of the certificate's QC, is durable and verified on this node.
+    pub fn release_withheld_entry(&mut self, held: B256) {
+        if self.entry_qc().is_some_and(|qc| qc.block_hash == held) {
+            self.entry.withheld = false;
+        }
     }
 
     /// E: the maximal `enter()` over the journalled certificates, at least 1
@@ -230,13 +291,14 @@ impl ConsensusEngine {
     /// The V14-1 responder's report: the maximal-`enter()` certificate this
     /// node holds (journalled, formed, verified or reported before) that can
     /// be reported, and `v_m = min(current view, enter(cert))`. `None` under
-    /// the E < S silence. A certificate that cannot be reported (a QC, or a
+    /// the E < S silence, and while the journalled certificate is held back
+    /// ([`Self::withheld_entry`]). A certificate that cannot be reported (a QC, or a
     /// TC's HighQC, verifying in no domain) is passed over for the next
     /// best; the genesis QC always can. Choosing records nothing: only a
     /// reply actually built is noted (`note_view_reported`), and the
     /// reported certificate never goes down.
     pub fn view_report_certificate(&self) -> Option<(EntryCertificate, ViewNumber)> {
-        if self.view_report_silenced() {
+        if self.view_report_silenced() || self.withheld_entry() {
             return None;
         }
         let mut held = self.held_certificates();
@@ -262,11 +324,12 @@ impl ConsensusEngine {
     /// Every certificate this node holds as valid: journalled, reported
     /// before, its highest TC, its lock, its last commit QC, its prepare
     /// QCs, and the genesis QC. What the view-report and view-cert servers
-    /// choose from.
+    /// choose from, so a journalled certificate that is held back
+    /// ([`Self::withheld_entry`]) is not among them.
     pub(super) fn held_certificates(&self) -> Vec<EntryCertificate> {
         let genesis = EntryCertificate::Qc(n42_h2_primitives::consensus::QuorumCertificate::genesis());
         [
-            self.entry.journalled.clone(),
+            self.entry.journalled.clone().filter(|_| !self.withheld_entry()),
             self.entry.reported.clone(),
             self.high_tc.clone().map(EntryCertificate::Tc),
             Some(EntryCertificate::Qc(self.round_state.locked_qc().clone())),

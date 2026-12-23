@@ -45,7 +45,9 @@
 //!   locked on such a block never commits again. The seed only logs one that
 //!   is above the lock; [`lock_from_entry`] raises the lock to it later in
 //!   the start, and only when the block and its ancestors are held here
-//!   durably and verified (`H2Service::restore_block_journal`);
+//!   durably and verified (`H2Service::restore_block_journal`). Until the
+//!   lock reaches it the certificate is not sent on either (ruling 52,
+//!   [`ConsensusEngine::withheld_entry`]);
 //! - a seed whose entry write fails refuses the start
 //!   ([`AnchorSeed::EntryWriteFailed`]): the lock would stay below the anchor;
 //! - an anchor that does not decode or verify is refused (logged) and the
@@ -218,7 +220,7 @@ pub fn seed_from_anchor(
     if journal_present {
         if let Some(qc) = engine.entry_qc_above_lock() {
             tracing::info!(target: "n42.h2.node", lock_view = engine.locked_qc().view, qc_view = qc.view, block = %qc.block_hash,
-                "the journalled entry certificate's QC is above the restored lock; the lock stands unless its block proves durable and verified here");
+                "the journalled entry certificate's QC is above the restored lock; the lock stands and the certificate is not sent on unless its block proves durable and verified here");
         }
         return payload.map_or(AnchorSeed::JournalPresent, |payload| lock_from_anchor(engine, payload));
     }

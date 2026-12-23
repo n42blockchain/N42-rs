@@ -1072,6 +1072,43 @@ async fn an_old_tc_with_a_high_qc_ahead_leads_on() {
     assert_eq!(rig.svc.checks.totals.charged, 1);
 }
 
+/// A TC beside a known message whose view and high QC both lead nowhere is not
+/// checked at all; one whose high QC is ahead is.
+#[tokio::test]
+async fn a_tc_that_leads_nowhere_costs_no_check() {
+    let mut rig = p1_node(0).await;
+    let peer = member(&mut rig);
+    let ahead = tc(&rig, 9);
+    let mut message = timeout(&rig, 1, 1, 10, genesis_qc());
+    let beside = |message: &mut H2V4Envelope, high_tc| {
+        if let H2Message::Timeout(timeout) = &mut message.message {
+            timeout.high_tc = high_tc;
+        }
+        message.clone()
+    };
+    let first = beside(&mut message, Some(ahead));
+    arrives(&mut rig, peer, first).await;
+    let checked = rig.svc.checks.totals.checked;
+    assert_eq!((rig.svc.engine.current_view(), checked), (10, 1));
+
+    // The highest high QC that is not ahead: 9 leads to view 10, where it is.
+    let mut old = tc(&rig, 5);
+    old.high_qc = qc(&rig, 9, BLOCK);
+    old.high_qc.block_hash = B256::repeat_byte(0xee);
+    let engines = wire_bridge::tc_to_engine(&old, 4).expect("well formed");
+    assert!(rig.svc.engine.high_tc_check(&engines).is_none());
+    let copy = beside(&mut message, Some(old.clone()));
+    arrives(&mut rig, peer, copy).await;
+    assert_eq!((rig.svc.checks.totals.checked, rig.svc.checks.totals.charged), (checked, 0));
+
+    old.high_qc = qc(&rig, 10, BLOCK);
+    old.high_qc.block_hash = B256::repeat_byte(0xee);
+    let copy = beside(&mut message, Some(old));
+    arrives(&mut rig, peer, copy).await;
+    assert_eq!((rig.svc.checks.totals.checked, rig.svc.checks.totals.charged), (checked + 1, 1));
+    assert_eq!((rig.svc.engine.current_view(), rig.svc.engine.locked_qc().view), (10, 0));
+}
+
 /// True messages of views long over cost the connection that brings them; a
 /// member that is a few views behind costs nobody anything.
 #[tokio::test]

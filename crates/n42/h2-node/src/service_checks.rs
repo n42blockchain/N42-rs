@@ -120,7 +120,7 @@ const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// What the checks came to since the start.
 #[derive(Debug, Default)]
 pub(super) struct Totals {
-    checked: u64,
+    pub(super) checked: u64,
     pub(super) charged: u64,
     paused: u64,
     disconnected: u64,

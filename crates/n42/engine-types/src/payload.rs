@@ -1885,7 +1885,10 @@ where
     let block_gas_limit: u64 = reth_evm::EvmEnv::block_env(reth_evm::BlockBuilder::evm_env(&builder)).gas_limit.saturating_to();
     let base_fee: u64 = reth_evm::EvmEnv::block_base_fee(reth_evm::BlockBuilder::evm_env(&builder));
 
-    debug!(target: "payload_builder", ?block_gas_limit, ?base_fee, "payload builder block config");
+    // What this build may fill; the header keeps `block_gas_limit`.
+    let fill_gas_limit = fill_gas_limit(block_gas_limit, build_gas_cap());
+
+    debug!(target: "payload_builder", ?block_gas_limit, ?fill_gas_limit, ?base_fee, "payload builder block config");
 
     // A height the chain has already committed: nothing will ask for this
     // payload, and building it costs a block's worth of the queue and a
@@ -2500,7 +2503,7 @@ where
     if parallel_build && !is_amsterdam {
         let par_at = std::time::Instant::now();
         par_start_ms = build_started.elapsed().as_millis() as u64;
-        let budget = (block_gas_limit.saturating_sub(cumulative_gas_used) / MIN_TRANSACTION_GAS) as usize;
+        let budget = (fill_gas_limit.saturating_sub(cumulative_gas_used) / MIN_TRANSACTION_GAS) as usize;
         par_budget = budget;
         let mut cands: Vec<Arc<reth_transaction_pool::ValidPoolTransaction<Pool::Transaction>>> =
             bulk.take().unwrap_or_else(|| Vec::with_capacity(budget.min(262_144)));
@@ -2813,11 +2816,11 @@ where
                     // (`failed_after_seal`), never a different block. The
                     // test is the early-seal gate's below (`no_seal_why`),
                     // on the same inputs.
-                    let gas_left_after = block_gas_limit.saturating_sub(cumulative_gas_used + gas);
+                    let gas_left_after = fill_gas_limit.saturating_sub(cumulative_gas_used + gas);
                     let full_after = gas_left_after < MIN_TRANSACTION_GAS
                         || drained_for_seal(par_drained, par_tail)
                         || bytes_full
-                        || (executed_len != 0 && par_tail == 0 && gas_left_after <= seal_shortfall(block_gas_limit));
+                        || (executed_len != 0 && par_tail == 0 && gas_left_after <= seal_shortfall(fill_gas_limit));
                     let seal_here = seal_at_exec()
                         && seal_early_possible
                         && block_blob_count == 0
@@ -3176,11 +3179,11 @@ where
     // ([`seal_shortfall`]): requiring the last 21,000 gas cost loop207 Pb
     // node3 the early seal on all 63 builds of a tenure, over 256-512
     // candidates of one stuck sender.
-    let gas_left = block_gas_limit.saturating_sub(cumulative_gas_used);
+    let gas_left = fill_gas_limit.saturating_sub(cumulative_gas_used);
     let block_full = gas_left < MIN_TRANSACTION_GAS
         || drained_for_seal(par_drained, par_tail)
         || (par_txs > 0 && bytes_full)
-        || (par_txs > 0 && par_tail == 0 && gas_left <= seal_shortfall(block_gas_limit));
+        || (par_txs > 0 && par_tail == 0 && gas_left <= seal_shortfall(fill_gas_limit));
     // Why this build will not seal early, decided from the same inputs as
     // the gate below and said once a second. Until loop207 nothing named
     // it: `build on own block refused` and `early seal that did not happen`
@@ -3222,7 +3225,7 @@ where
                 par_txs,
                 par_skipped,
                 gas_left,
-                shortfall = seal_shortfall(block_gas_limit),
+                shortfall = seal_shortfall(fill_gas_limit),
                 "a build did not seal early"
             );
         }
@@ -4747,7 +4750,7 @@ where
     // here).
     // Profile 1's rule budgets by declared gas and parent balance whatever
     // the deferral schedule says.
-    let mut gas_budget = crate::includability::GasBudget::new(block_gas_limit, deferred_now || p1_rules);
+    let mut gas_budget = crate::includability::GasBudget::new(fill_gas_limit, deferred_now || p1_rules);
     gas_budget.admit(cumulative_gas_used);
     let mut sender_ledger = (deferred_now || p1_rules).then(crate::includability::SenderLedger::new);
     // Whether the parallel step put transactions in the block: a sender of
@@ -5695,6 +5698,20 @@ fn stale_check() -> bool {
 /// than this left cannot take anything more.
 const MIN_TRANSACTION_GAS: u64 = 21_000;
 
+/// `N42_BUILD_GAS_CAP=<gas>` (0, the default: none): the most gas a build of
+/// this node fills, under the header's own limit. A leader's choice only --
+/// validity knows nothing of it. It lets a measurement fix the block size
+/// while the gas limit stays at twice the filled gas, so the base fee holds.
+fn build_gas_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| n42_env::parse("N42_BUILD_GAS_CAP", 0))
+}
+
+/// The gas a build may fill under a header limit of `block_gas_limit`.
+const fn fill_gas_limit(block_gas_limit: u64, cap: u64) -> u64 {
+    if cap == 0 || cap > block_gas_limit { block_gas_limit } else { cap }
+}
+
 /// `N42_BUILDER_PREFETCH=<n>`: how many transactions the builder takes ahead
 /// of execution to read their accounts in parallel first; 0 (the default)
 /// executes straight from the pool.
@@ -6083,6 +6100,14 @@ mod freeze_at_exec_end_tests {
 mod depth_two_tests {
     use super::*;
     use reth_primitives_traits::SealedHeader;
+
+    /// `N42_BUILD_GAS_CAP` only ever lowers what a build fills.
+    #[test]
+    fn the_build_gas_cap_only_lowers_the_fill() {
+        assert_eq!(fill_gas_limit(13_692_000_000, 0), 13_692_000_000);
+        assert_eq!(fill_gas_limit(13_692_000_000, 6_846_000_000) / MIN_TRANSACTION_GAS, 326_000);
+        assert_eq!(fill_gas_limit(30_000_000, 6_846_000_000), 30_000_000);
+    }
 
     /// T9 of docs/DEFERRED_DEPTH_2_DESIGN.md: the limit step never goes below
     /// the carried `gasUsed`, and never further than the parent allows.

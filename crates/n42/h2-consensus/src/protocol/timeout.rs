@@ -87,6 +87,7 @@ impl ConsensusEngine {
             .get(&timeout.view)
             .is_some_and(|collector| collector.has_timeout_from(timeout.sender));
         if counted && self.future_timeout_buffered(timeout.view, timeout.sender) {
+            self.take_higher_timeout_qc(&timeout, QcCarrier::AboveView)?;
             return Ok(true);
         }
 
@@ -171,7 +172,10 @@ impl ConsensusEngine {
             Ok(()) => {}
             // Counted already but missing from the buffer (see above): the
             // caller buffers this verified copy.
-            Err(ConsensusError::DuplicateVote { .. }) => return Ok(false),
+            Err(ConsensusError::DuplicateVote { .. }) => {
+                collector.raise_high_qc(recovery_timeout.sender, &carried_qc);
+                return Ok(false);
+            }
             Err(error) => return Err(error),
         }
 
@@ -369,6 +373,42 @@ impl ConsensusEngine {
                 timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view,
                 "a late timeout's QC does not verify; ignored"),
         }
+        Ok(())
+    }
+
+    /// A further copy of a Timeout already counted, for this view or a later
+    /// one. Its sender signs the view alone, so the copy counted first may
+    /// stand beside an older high QC than this one. A higher QC that verifies
+    /// takes the place: in the collector, so that a TC names it, in the
+    /// buffered copy the replay reads, and in the lock (AM38 item 1, AM48
+    /// 1.2). The sender stays counted once and the copy is not relayed. A
+    /// copy whose QC is not higher costs no BLS check and changes nothing.
+    fn take_higher_timeout_qc(&mut self, timeout: &TimeoutMessage, carrier: QcCarrier) -> ConsensusResult<()> {
+        let current = timeout.view == self.round_state.current_view();
+        let collector =
+            if current { self.timeout_collector.as_ref() } else { self.future_timeout_collectors.get(&timeout.view) };
+        if !collector.is_some_and(|c| c.has_lower_qc_than(timeout.sender, &timeout.signature, timeout.high_qc.view)) {
+            return Ok(());
+        }
+        self.verify_embedded_qc(&timeout.high_qc)?;
+        let collector = if current {
+            self.timeout_collector.as_mut()
+        } else {
+            self.future_timeout_collectors.get_mut(&timeout.view)
+        };
+        if let Some(collector) = collector {
+            collector.raise_high_qc(timeout.sender, &timeout.high_qc);
+        }
+        for (view, message) in &mut self.future_msg_buffer {
+            if let ConsensusMessage::Timeout(buffered) = message
+                && *view == timeout.view
+                && buffered.sender == timeout.sender
+                && buffered.high_qc.view < timeout.high_qc.view
+            {
+                buffered.high_qc = timeout.high_qc.clone();
+            }
+        }
+        self.adopt_verified_qc_by(&timeout.high_qc, carrier)?;
         Ok(())
     }
 
@@ -792,15 +832,15 @@ impl ConsensusEngine {
         }
 
         // A sender already counted for this view: every further copy (two
-        // gossip topics, direct streams, relays) is dropped before its BLS
+        // gossip topics, direct streams, relays) is dropped before any BLS
         // verification, as the future path above does (audit 2026-10 round 3,
-        // R3-N5). The collector keeps the first verified copy either way.
+        // R3-N5), unless it brings a higher high QC.
         if self
             .timeout_collector
             .as_ref()
             .is_some_and(|collector| collector.view() == view && collector.has_timeout_from(timeout.sender))
         {
-            return Ok(());
+            return self.take_higher_timeout_qc(&timeout, QcCarrier::AtOrBelowView);
         }
 
         // Current-view timeout processing.

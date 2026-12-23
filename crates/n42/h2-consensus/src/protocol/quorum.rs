@@ -463,6 +463,26 @@ impl TimeoutCollector {
         self.timeouts.contains_key(&validator_index)
     }
 
+    /// Whether a further copy of a collected timeout brings a higher high QC.
+    /// The timeout's signature is on the view alone, so copies of one timeout
+    /// may differ in the QC beside it. A BLS signature is unique for a key and
+    /// a message: a copy whose signature is not the collected one is false.
+    pub(super) fn has_lower_qc_than(&self, validator_index: u32, signature: &BlsSignature, qc_view: ViewNumber) -> bool {
+        self.timeouts
+            .get(&validator_index)
+            .is_some_and(|(collected, high_qc)| qc_view > high_qc.view && signature == collected)
+    }
+
+    /// Puts a higher QC, verified by the caller, in the place of the one a
+    /// timeout was collected with. The validator is still counted once.
+    pub(super) fn raise_high_qc(&mut self, validator_index: u32, high_qc: &QuorumCertificate) {
+        if let Some((_, held)) = self.timeouts.get_mut(&validator_index)
+            && high_qc.view > held.view
+        {
+            *held = high_qc.clone();
+        }
+    }
+
     pub fn timeout_count(&self) -> usize {
         self.timeouts.len()
     }

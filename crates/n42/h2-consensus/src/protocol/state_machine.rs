@@ -9018,3 +9018,7 @@ mod justify_view_bound_tests;
 #[cfg(test)]
 #[path = "state_machine_committed_head_tests.rs"]
 mod committed_head_tests;
+
+#[cfg(test)]
+#[path = "state_machine_timeout_copy_tests.rs"]
+mod timeout_copy_tests;

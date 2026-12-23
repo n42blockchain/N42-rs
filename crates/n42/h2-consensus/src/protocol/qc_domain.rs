@@ -69,6 +69,14 @@ impl QcDomains {
         self.order.push_back(key);
     }
 
+    /// Replaces the recorded domain of `qc` by the one just proven.
+    pub fn correct(&mut self, qc: &QuorumCertificate, proven: QcDomain) {
+        match self.known.get_mut(&key(qc)) {
+            Some(recorded) if proven.is_known() => *recorded = proven,
+            _ => self.note(qc, proven),
+        }
+    }
+
     /// The recorded domain, [`QcDomain::Unknown`] when there is none. The
     /// genesis QC (view 0) is kind 1, the Vote domain, by definition.
     pub fn get(&self, qc: &QuorumCertificate) -> QcDomain {
@@ -98,6 +106,12 @@ impl ConsensusEngine {
     /// Records the domain `qc` was formed or verified in.
     pub(super) fn note_qc_domain(&self, qc: &QuorumCertificate, domain: QcDomain) {
         self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(qc, domain);
+    }
+
+    /// Records the domain a full verification of `qc` has just proven, over
+    /// one that a record on disk named otherwise.
+    pub fn correct_qc_domain(&self, qc: &QuorumCertificate, proven: QcDomain) {
+        self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).correct(qc, proven);
     }
 
     /// Every block a commit certificate held here names, whatever road the

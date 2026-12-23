@@ -17,14 +17,14 @@
 
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::{eip7840::BlobParams, Decodable2718};
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types_engine::ExecutionData;
 use evm2::{env::BlockEnvExt, SpecId};
 use n42_header::N42Header as Header;
 use n42_tx_types::{AltSigSenderCache, N42Primitives, N42TxEnvelope, N42TxType, Receipt};
 use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks, Hardforks};
 use reth_evm::{
-    ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator, ExecutionCtxFor, NextBlockEnvAttributes,
+    execute::BlockBuilder, BlockExecutorFor, ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, EvmFor, ExecutableTxIterator, ExecutionCtxFor, NextBlockEnvAttributes,
     ReceiptBuilder, ReceiptBuilderCtx, SenderRecoveryCache,
 };
 use reth_evm_ethereum::{
@@ -32,7 +32,7 @@ use reth_evm_ethereum::{
     RethEvmFactory,
 };
 use crate::assembler::N42HeaderAssembler;
-use reth_primitives_traits::{SealedBlock, SealedHeader, SignedTransaction, TxTy};
+use reth_primitives_traits::{HeaderTy, SealedBlock, SealedHeader, SignedTransaction, TxTy};
 use reth_storage_errors::any::AnyError;
 use std::{borrow::Cow, convert::Infallible, fmt::Debug, sync::Arc};
 
@@ -63,12 +63,30 @@ impl ReceiptBuilder for N42ReceiptBuilder {
 pub struct N42BlockExecutor<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send + Sync>> {
     inner: EthBlockExecutor<'a, T, &'a N42ReceiptBuilder>,
     pending_fold: Option<crate::graft_fold::MergedBatches>,
+    /// The executing block's parent, for what is said about a failure.
+    parent_hash: B256,
+    /// Whether an unknown block hash is logged ([`Self::set_quiet`]).
+    quiet: bool,
 }
 
 impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send + Sync>> N42BlockExecutor<'a, T> {
-    /// Wraps `inner` with no pending fold.
-    pub const fn new(inner: EthBlockExecutor<'a, T, &'a N42ReceiptBuilder>) -> Self {
-        Self { inner, pending_fold: None }
+    /// Wraps `inner`, which executes a block on `parent_hash`, with no pending
+    /// fold.
+    pub const fn new(inner: EthBlockExecutor<'a, T, &'a N42ReceiptBuilder>, parent_hash: B256) -> Self {
+        Self { inner, pending_fold: None, parent_hash, quiet: false }
+    }
+
+    /// This execution decides nothing about a block of the chain (a
+    /// simulation): what it cannot execute is not logged.
+    pub const fn set_quiet(&mut self) {
+        self.quiet = true;
+    }
+
+    /// `err` with the executing block's number and parent when a transaction
+    /// asked for a block hash this node does not know ([`crate::unknown_hash`]);
+    /// any other error as it is.
+    fn naming_the_block(&self, err: reth_evm::BlockExecutionError) -> reth_evm::BlockExecutionError {
+        crate::unknown_hash::name(err, self.inner.inner.evm.block().number.saturating_to(), self.parent_hash, self.quiet)
     }
 
     /// Hands over the batches' merge for `finish` to fold into the block's
@@ -170,13 +188,13 @@ impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send
         f: impl FnOnce(&evm2::TxResult<T>, evm2::TxStateChanges<'_>) -> reth_evm::CommitChanges,
     ) -> Result<Option<reth_evm::GasOutput>, reth_evm::BlockExecutionError> {
         // The inner executor's own path (it commits without detaching).
-        self.inner.execute_transaction_with_commit_condition(transaction, f)
+        self.inner.execute_transaction_with_commit_condition(transaction, f).map_err(|err| self.naming_the_block(err))
     }
     fn execute_transaction_without_commit(
         &mut self,
         transaction: impl reth_evm::execute::ExecutorTx<Self>,
     ) -> Result<Self::TransactionResultWithState, reth_evm::BlockExecutionError> {
-        self.inner.execute_transaction_without_commit(transaction)
+        self.inner.execute_transaction_without_commit(transaction).map_err(|err| self.naming_the_block(err))
     }
     fn commit_transaction(
         &mut self,
@@ -274,6 +292,7 @@ where
     where
         Self: 'a,
     {
+        let parent_hash = ctx.parent_hash;
         let mut inner = EthBlockExecutor::new(evm, ctx, self.chain_spec.as_ref(), &self.receipt_builder);
         // No EIP-8282 builder-request calls on an N42-native chain (standard
         // B8 / D2, gov5 `UsesEIP8282BuilderRequests`); evm2 alone makes them
@@ -285,7 +304,7 @@ where
         let native = *self.native.get_or_init(|| reth_chainspec::qmdb::is_n42_native(self.chain_spec.genesis()));
         // `eip8282_builder_requests_active`, from the factory's cached nativeness.
         inner.inner.set_eip8282_builder_requests(!native);
-        N42BlockExecutor::new(inner)
+        N42BlockExecutor::new(inner, parent_hash)
     }
 
     fn evm_factory(&self) -> &Self::EvmFactory {
@@ -545,6 +564,26 @@ where
 
     fn block_assembler(&self) -> &Self::BlockAssembler {
         &self.block_assembler
+    }
+
+    /// The default's builder on a quiet executor. `eth_simulateV1` builds its
+    /// blocks here and lets the caller choose their numbers, so a public
+    /// request could otherwise write an error line per call; this node's own
+    /// builds and every import create their executor from the factory.
+    fn create_block_builder<'a>(
+        &'a self,
+        evm: EvmFor<'a, Self>,
+        evm_env: EvmEnvFor<Self>,
+        parent: &'a SealedHeader<HeaderTy<Self::Primitives>>,
+        ctx: ExecutionCtxFor<'a, Self>,
+    ) -> impl BlockBuilder<Primitives = Self::Primitives, Executor = BlockExecutorFor<'a, Self>>
+    where
+        Self: 'a,
+    {
+        self.create_block_builder_with(evm, evm_env, parent, ctx, |mut executor| {
+            executor.set_quiet();
+            executor
+        })
     }
 
     fn evm_env(&self, header: &Header) -> Result<EvmEnvFor<Self>, Self::Error> {
@@ -819,6 +858,22 @@ mod glamsterdam_execution_tests {
         // reth's own Amsterdam is not scheduled: the header and payload rules
         // that hang off it stay off.
         assert!(!c.chain_spec().is_amsterdam_active_at_timestamp(u64::MAX));
+    }
+
+    /// A block built through the default builder (`eth_simulateV1`) executes
+    /// quietly; one that is imported or built from the factory does not.
+    #[test]
+    fn a_simulated_block_is_executed_quietly() {
+        let c = config_with("");
+        let parent = SealedHeader::seal_slow(header_at(99));
+        let db = CacheDB::new(EmptyDB::default());
+        let builder = c.builder_for_next_block(db.clone(), &parent, next_at(100)).expect("builder");
+        assert!(builder.executor().quiet);
+        let env = c.next_evm_env(&parent, &next_at(100)).expect("env");
+        let ctx = c.context_for_next_block(&parent, next_at(100)).expect("context");
+        let factory = c.block_executor_factory();
+        let imported = reth_evm::execute::BlockExecutorFactory::create_executor(factory, c.evm_with_env(db, env), ctx);
+        assert!(!imported.quiet);
     }
 
     #[test]

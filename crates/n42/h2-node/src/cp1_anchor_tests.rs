@@ -169,7 +169,10 @@ fn a_fresh_validator_is_seeded_journalled_before_it_signs() {
     assert!(e.journalled_enter() >= e.highest_signed_view(), "E >= S");
 }
 
-/// A journal present decides the start: the anchor is not read.
+/// A journal present decides the start: the anchor does not seed (no
+/// head binding, no bundle pivot). A journal whose lock is below the
+/// datadir's verified anchor is raised to it: below the anchor's view by
+/// an entry of view V+1, journalled as a seed's is.
 #[test]
 fn a_journal_present_means_no_seeding() {
     let (keys, set) = keys();
@@ -193,10 +196,13 @@ fn a_journal_present_means_no_seeding() {
         log.clone(),
     );
     recovered.enable_h2_v4_signing(ID);
-    assert_eq!(seed_from_anchor(&mut recovered, Some(&payload), true, Some(head)), AnchorSeed::JournalPresent);
-    assert_eq!(recovered.current_view(), 50, "the journal's view");
-    assert_eq!(recovered.locked_qc().view, 0);
+    // Without the anchor in the datadir the journal starts as it is.
+    assert_eq!(seed_from_anchor(&mut recovered, None, true, None), AnchorSeed::JournalPresent);
+    assert_eq!((recovered.current_view(), recovered.locked_qc().view), (50, 0), "the journal's view and lock");
     assert!(log.entries.lock().expect("entries").is_empty(), "nothing written");
+    assert_eq!(seed_from_anchor(&mut recovered, Some(&payload), true, Some(head)), AnchorSeed::LockRaised { qc_view: V });
+    assert_eq!((recovered.current_view(), recovered.locked_qc().view), (V + 1, V), "raised to the anchor");
+    assert_eq!(*log.entries.lock().expect("entries"), vec![(V + 1, "QC", QcDomain::Commit(B256::ZERO))]);
 }
 
 /// Fail closed: an anchor that does not decode, is short of a quorum, is
@@ -320,11 +326,12 @@ impl VoteLogWriter for EntryDown {
     }
 }
 
-/// An entry write that fails is reported as what it is: the view not
-/// entered, not seeded. AM48 F8: the lock is not raised either (it follows
-/// the entry's journal write, never precedes it).
+/// An entry write that fails is reported as what it is, and the start is
+/// refused: the view not entered, not seeded. AM48 F8: the lock is not
+/// raised either (it follows the entry's journal write, never precedes it),
+/// so the node would run below the anchor.
 #[test]
-fn a_failed_entry_write_is_reported_as_locked_not_entered() {
+fn a_failed_entry_write_refuses_the_start() {
     let (keys, set) = keys();
     let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     let (payload, head) = anchor(&probe, &keys, &set);
@@ -332,7 +339,7 @@ fn a_failed_entry_write_is_reported_as_locked_not_entered() {
     let mut e = ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set), 1_000, 4_000, tx, Arc::new(EntryDown));
     e.enable_h2_v4_signing(ID);
     let outcome = seed_from_anchor(&mut e, Some(&payload), false, Some(head));
-    assert!(matches!(outcome, AnchorSeed::LockedNotEntered { qc_view: V, ref reason } if reason.contains("entry write failed")), "{outcome:?}");
+    assert!(matches!(outcome, AnchorSeed::EntryWriteFailed { qc_view: V, ref reason } if reason.contains("disk gone")), "{outcome:?}");
     assert_eq!((e.current_view(), e.locked_qc().view), (1, 0), "view not entered, lock not raised (AM48 F8)");
 }
 
@@ -375,16 +382,21 @@ fn a_257_header_bundle_anchor_at_p_plus_1_seeds_the_view() {
     assert!(wire.contains("257 headers > 256"), "{wire}");
 }
 
-/// The largest bundle anchor, A = P+256: 512 headers, accepted.
+/// Only A = P+1 anchors a bundle (2026-12-22, the three clients' rule): an
+/// anchor on P+2 or on P+256 (512 headers, inside the file bound) is refused
+/// and the engine is left as it started.
 #[test]
-fn a_512_header_bundle_anchor_at_p_plus_256_is_accepted() {
+fn a_bundle_anchor_past_p_plus_1_is_refused() {
     let (keys, set) = keys();
     let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
-    let (payload, head) = anchor_at(&probe, &keys, &set, PIVOT, PIVOT + 256, 1);
-    assert!(payload.len() as u64 <= MAX_ANCHOR_BYTES);
-    let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, &payload, MAX_BUNDLE_ANCHOR_HEADERS).expect("decodes");
-    assert_eq!(checked.headers.len(), 512);
-    assert_eq!(seed_fresh(&keys, &set, &payload, head), AnchorSeed::Seeded { qc_view: V, view: V + 1 });
+    for top in [PIVOT + 2, PIVOT + 256] {
+        let (payload, head) = anchor_at(&probe, &keys, &set, PIVOT, top, 1);
+        assert!(payload.len() as u64 <= MAX_ANCHOR_BYTES);
+        let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, &payload, MAX_BUNDLE_ANCHOR_HEADERS).expect("decodes");
+        assert_eq!(checked.headers.len() as u64, top - anchor_low(PIVOT) + 1);
+        let outcome = seed_fresh(&keys, &set, &payload, head);
+        assert!(refused_with(&outcome, &format!("must name exactly P+1 = {}", PIVOT + 1)), "P+{}: {outcome:?}", top - PIVOT);
+    }
 }
 
 /// 513 headers are over the file's bound, whatever they hold: the QC on
@@ -404,7 +416,7 @@ fn a_513_header_anchor_is_refused() {
 }
 
 /// gov5's shape around the pivot: the lowest header is exactly
-/// max(P-255, 1), and the QC names a block in P+1..=P+256. A chain that
+/// max(P-255, 1), and the QC names exactly P+1. A chain that
 /// stops short or runs deeper, or a QC on the pivot itself, is refused.
 #[test]
 fn a_bundle_anchor_off_gov5_shape_is_refused() {
@@ -414,7 +426,7 @@ fn a_bundle_anchor_off_gov5_shape_is_refused() {
         ("low one too high", anchor_low(PIVOT) + 1, PIVOT + 1, "must run to exactly"),
         ("low one too deep", anchor_low(PIVOT) - 1, PIVOT + 1, "must run to exactly"),
         ("only P+1 and P", PIVOT, PIVOT + 1, "must run to exactly"),
-        ("QC on the pivot", anchor_low(PIVOT), PIVOT, "must name a block in"),
+        ("QC on the pivot", anchor_low(PIVOT), PIVOT, "must name exactly P+1"),
     ];
     for (name, low, top, needle) in cases {
         let headers = chain(low, top, 1);
@@ -701,4 +713,398 @@ async fn a_bundle_start_with_a_transient_head_error_still_seeds() {
             floor: crate::settlement_start::SettlementFloor::Pivot { number: P, hash: pivot },
         },
     );
+}
+
+/// The CP1 anchor lock across a restart before the first commit (n42-26's
+/// finding, checked on rs). The start is `h2_validator`'s, step for step:
+/// store load, floor, engine, entry restore, `journal_present`, seed. The
+/// first start seeds the lock from the anchor; the process dies before any
+/// vote or commit; the restart reopens the same store. Both launcher forms:
+/// no floor and an operator vote floor above the anchor.
+#[test]
+fn hdr_rules_an_anchor_lock_survives_a_restart_before_the_first_commit() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor(&probe, &keys, &set);
+    drop(probe);
+    let mut after_restart = Vec::new();
+    for floor in [None, Some(V + 8)] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let start = |dir: &std::path::Path| {
+            let store = crate::persistence::ConsensusStore::open(dir).expect("store");
+            let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
+            let loaded = store.load().expect("load");
+            let mut journal_present = loaded.is_some();
+            let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
+            let (tx, rx) = mpsc::channel(1024);
+            let mut e = match loaded {
+                None => ConsensusEngine::with_epoch_manager_and_vote_log(
+                    0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log,
+                ),
+                Some(r) => ConsensusEngine::with_recovered_state_and_vote_log(
+                    0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx,
+                    r.view, r.locked_qc, r.last_committed_qc, r.consecutive_timeouts, r.last_voted_view,
+                    r.last_commit_voted_view, vote_log,
+                ),
+            };
+            match (floor_start, floor) {
+                (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
+                (crate::FloorStart::Abstain, _) => e.abstain_without_floor(),
+                (crate::FloorStart::None, None) => {}
+            }
+            e.enable_h2_v4_signing(ID);
+            e.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("entries"));
+            journal_present = journal_present || e.journalled_entry().is_some() || e.highest_signed_view() > 0;
+            let outcome = seed_from_anchor(&mut e, Some(&payload), journal_present, Some(head));
+            (e, rx, outcome, journal_present)
+        };
+        let (first, _rx, outcome, _) = start(dir.path());
+        assert_eq!(outcome, AnchorSeed::Seeded { qc_view: V, view: V + 1 }, "floor {floor:?}");
+        assert_eq!(first.locked_qc().view, V);
+        drop(first); // killed before any vote or commit
+
+        let (again, _rx, outcome, journal_present) = start(dir.path());
+        eprintln!(
+            "floor {floor:?}: restart outcome {outcome:?}, journal_present {journal_present}, view {}, lock view {}, journalled entry {:?}",
+            again.current_view(),
+            again.locked_qc().view,
+            again.journalled_entry().map(|c| c.kind_name()),
+        );
+        after_restart.push((floor, again.locked_qc().view, outcome));
+    }
+    for (floor, lock, outcome) in &after_restart {
+        assert_eq!(*lock, V, "floor {floor:?}: the restart is locked on the anchor ({outcome:?}); all: {after_restart:?}");
+    }
+}
+
+/// How far a first start got before it was killed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KilledAt {
+    /// After the floor and the store were set up, before the seed (no entry
+    /// certificate written).
+    BeforeEntry,
+    /// After the seed's entry certificate, before any checkpoint.
+    AfterEntry,
+    /// After a checkpoint was written over the seeded lock.
+    AfterCheckpoint,
+}
+
+/// `h2_validator`'s start on the store in `dir`, step for step (load, floor,
+/// engine, entry restore, `journal_present`, seed when `seed`); returns the
+/// engine, the seed's outcome (`None` when not seeded) and the store.
+fn start_on(
+    dir: &std::path::Path,
+    keys: &[BlsSecretKey],
+    set: &ValidatorSet,
+    floor: Option<u64>,
+    payload: &[u8],
+    head: (u64, B256),
+    seed: bool,
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>, Option<AnchorSeed>, crate::persistence::ConsensusStore) {
+    let store = crate::persistence::ConsensusStore::open(dir).expect("store");
+    let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
+    let loaded = store.load().expect("load");
+    let mut journal_present = loaded.is_some();
+    let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
+    let (tx, rx) = mpsc::channel(1024);
+    let mut e = match loaded {
+        None => ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log),
+        Some(r) => ConsensusEngine::with_recovered_state_and_vote_log(
+            0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx,
+            r.view, r.locked_qc, r.last_committed_qc, r.consecutive_timeouts, r.last_voted_view,
+            r.last_commit_voted_view, vote_log,
+        ),
+    };
+    match (floor_start, floor) {
+        (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
+        (crate::FloorStart::Abstain, _) => e.abstain_without_floor(),
+        (crate::FloorStart::None, None) => {}
+    }
+    e.enable_h2_v4_signing(ID);
+    e.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("entries"));
+    journal_present = journal_present || e.journalled_entry().is_some() || e.highest_signed_view() > 0;
+    let outcome = seed.then(|| seed_from_anchor(&mut e, Some(payload), journal_present, Some(head)));
+    (e, rx, outcome, store)
+}
+
+/// Every crash point of a first start from a bundle, both launcher forms
+/// (no floor, an operator floor above the anchor): the restart is locked on
+/// the anchor. Killed before the entry certificate, the restart seeds
+/// afresh; after it, the anchor file's re-verified QC is the lock; after a
+/// checkpoint, the checkpoint's lock is.
+#[test]
+fn hdr_rules_every_crash_point_of_a_bundle_start_restarts_locked_on_the_anchor() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor(&probe, &keys, &set);
+    drop(probe);
+    for killed in [KilledAt::BeforeEntry, KilledAt::AfterEntry, KilledAt::AfterCheckpoint] {
+        for floor in [None, Some(V + 8)] {
+            let dir = tempfile::tempdir().expect("a dir");
+            let seeds = killed != KilledAt::BeforeEntry;
+            let (first, _rx, outcome, store) = start_on(dir.path(), &keys, &set, floor, &payload, head, seeds);
+            if seeds {
+                assert_eq!(outcome, Some(AnchorSeed::Seeded { qc_view: V, view: V + 1 }), "{killed:?} {floor:?}");
+            }
+            if killed == KilledAt::AfterCheckpoint {
+                store.save(&crate::persistence::checkpoint_from(&first)).expect("checkpoint");
+            }
+            drop((first, store));
+
+            let (again, _rx, outcome, _store) = start_on(dir.path(), &keys, &set, floor, &payload, head, true);
+            let want = if killed == KilledAt::AfterCheckpoint {
+                AnchorSeed::NotNeeded { qc_view: V }
+            } else if seeds {
+                AnchorSeed::LockRaised { qc_view: V }
+            } else { AnchorSeed::Seeded { qc_view: V, view: V + 1 }
+            };
+            assert_eq!(outcome, Some(want), "{killed:?} {floor:?}");
+            assert_eq!(again.locked_qc().view, V, "{killed:?} {floor:?}: locked on the anchor");
+            assert_eq!(again.current_view(), V + 1, "{killed:?} {floor:?}");
+        }
+    }
+}
+
+/// On a restart the lock is raised to the anchor's `CommitQC`, and to the
+/// entry's QC only for the block the caller proved held (ruling 49), each
+/// re-verified: a forged entry is not adopted but the verified anchor still
+/// lifts the lock; an anchor that does not verify changes nothing and does
+/// not refuse; one that verifies but cannot be adopted (its entry write
+/// fails) refuses the start.
+#[test]
+fn hdr_rules_a_restart_takes_the_highest_verified_lock_or_refuses() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor(&probe, &keys, &set);
+    let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, &payload, MAX_BUNDLE_ANCHOR_HEADERS).expect("decodes");
+    let qc = match probe.verify_sync_anchor_qc(&checked.qc) {
+        SyncQcVerdict::Anchor(qc) => *qc,
+        other => panic!("the anchor verifies: {other:?}"),
+    };
+    let (strangers, their_set) = keys_from(0x70);
+    let (their_probe, _rx) = engine(&strangers, &their_set, Arc::new(OrderLog::default()));
+    let (foreign, _) = anchor(&their_probe, &strangers, &their_set);
+    drop((probe, their_probe));
+
+    let held = qc.block_hash;
+
+    // The good entry: the lock is its QC, for the block proven held only.
+    let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    e.restore_entry_certificates_with_domains([(EntryCertificate::Qc(qc.clone()), QcDomain::Commit(B256::ZERO))]);
+    assert_eq!(lock_from_entry(&mut e, B256::repeat_byte(0xee)), None, "another block was proven held");
+    assert_eq!(seed_from_anchor(&mut e, None, true, Some(head)), AnchorSeed::JournalPresent);
+    assert_eq!(e.locked_qc().view, 0, "the seed alone does not lock on the entry");
+    assert_eq!(lock_from_entry(&mut e, held), Some(V));
+    assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::NotNeeded { qc_view: V });
+    assert_eq!(e.locked_qc().view, V);
+
+    // A forged entry (a signature over something else) is not adopted; the
+    // anchor lifts the lock.
+    let forged = QuorumCertificate { aggregate_signature: keys[0].sign(b"not the commit message"), ..qc };
+    let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    e.restore_entry_certificates_with_domains([(EntryCertificate::Qc(forged), QcDomain::Commit(B256::ZERO))]);
+    assert_eq!(lock_from_entry(&mut e, held), None, "a forged entry is not adopted");
+    assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::LockRaised { qc_view: V });
+    assert_eq!(e.locked_qc().view, V);
+
+    // An anchor file that decodes but does not verify here (or does not
+    // decode) neither raises the lock nor refuses the start.
+    let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    for (damaged, why) in [(foreign.as_slice(), "does not verify as a CommitQC"), (b"not a payload", "does not decode")] {
+        let outcome = seed_from_anchor(&mut e, Some(damaged), true, None);
+        assert!(matches!(&outcome, AnchorSeed::Unusable(reason) if reason.contains(why)), "{outcome:?}");
+    }
+    assert_eq!((e.current_view(), e.locked_qc().view), (1, 0));
+
+    // A verified anchor whose entry cannot be journalled: refused.
+    let (tx, _rx2) = mpsc::channel(1024);
+    let mut e = ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set), 1_000, 4_000, tx, Arc::new(EntryDown));
+    e.enable_h2_v4_signing(ID);
+    assert_eq!(
+        seed_from_anchor(&mut e, Some(&payload), true, None),
+        AnchorSeed::LockBelowAnchor { lock_view: 0, anchor_view: V }
+    );
+}
+
+/// A bundle node that joined the fleet several views ahead by the
+/// weak-sync join before its first commit journals a JC, which carries no
+/// QC; its restart is locked on the anchor, re-verified from the file, in
+/// the joined view.
+#[test]
+fn hdr_rules_a_restart_after_a_join_is_locked_on_the_anchor() {
+    let (keys, set) = keys();
+    let log = Arc::new(OrderLog::default());
+    let (probe, _rx) = engine(&keys, &set, log.clone());
+    let (payload, head) = anchor(&probe, &keys, &set);
+    drop(probe);
+    let joined = V + 40;
+    let (tx, _rx2) = mpsc::channel(1024);
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        keys[0].clone(),
+        EpochManager::new(set),
+        1_000,
+        4_000,
+        tx,
+        joined,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        0,
+        0,
+        log.clone(),
+    );
+    e.enable_h2_v4_signing(ID);
+    let jc = n42_h2_primitives::consensus::JoinCertificate::new(
+        vec![(1, joined), (2, joined), (3, joined + 1)],
+        keys[1].sign(b"a join aggregate"),
+    );
+    e.restore_entry_certificates_with_domains([(EntryCertificate::Jc(jc), QcDomain::Unknown)]);
+    assert!(matches!(e.journalled_entry(), Some(EntryCertificate::Jc(_))));
+    assert_eq!(lock_from_entry(&mut e, B256::ZERO), None, "a JC carries no QC");
+    assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::LockRaised { qc_view: V });
+    assert_eq!((e.current_view(), e.locked_qc().view), (joined, V), "locked on the anchor, in the joined view");
+    assert!(log.entries.lock().expect("entries").is_empty(), "raised in place: nothing journalled");
+}
+
+/// What stands in the datadir as the anchor file at a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorFile {
+    Whole,
+    Deleted,
+    /// Cut short: it does not decode.
+    Truncated,
+    /// Decodes, but its signature is over something else.
+    WrongSignature,
+    /// Not a file: it cannot be read at all.
+    Unreadable,
+}
+
+/// A restart through [`crate::settlement_start::decide_start`] of an engine
+/// whose journal holds `entry` (as `recorded`) and the lock and view given.
+async fn decide_restart(
+    e: &mut ConsensusEngine,
+    datadir: &std::path::Path,
+) -> crate::settlement_start::StartDecision {
+    let el = el_holding(PIVOT - 5, PIVOT, 1);
+    crate::settlement_start::decide_start(&el, e, None, true, Some(datadir), fast_retry()).await.expect("a start")
+}
+
+/// An engine at `view`, locked at `lock`, with one journalled entry.
+fn restarted_with(
+    keys: &[BlsSecretKey],
+    set: &ValidatorSet,
+    view: u64,
+    lock: QuorumCertificate,
+    entry: EntryCertificate,
+    recorded: QcDomain,
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+    let (tx, rx) = mpsc::channel(1024);
+    let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+        0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx,
+        view, lock, QuorumCertificate::genesis(), 0, 0, 0, Arc::new(OrderLog::default()),
+    );
+    e.enable_h2_v4_signing(ID);
+    e.restore_entry_certificates_with_domains([(entry, recorded)]);
+    (e, rx)
+}
+
+/// Ruling 49 (b), widened: a bundle member seeded at the anchor and stopped
+/// before its first durable lock restarts locked on the anchor although the
+/// anchor file is gone or damaged, by the `CommitQC` in its entry record,
+/// and its Timeout carries that lock.
+#[tokio::test]
+async fn hdr_rules_a_restart_without_a_usable_anchor_file_is_locked_on_the_anchor() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, head) = anchor(&probe, &keys, &set);
+    let headers = chain(anchor_low(PIVOT), PIVOT + 1, 1);
+    let bad = QuorumCertificate {
+        aggregate_signature: keys[0].sign(b"not the commit message"),
+        ..qc_over(&probe, &keys, &set, &[0, 1, 2], V, headers[0].0, &probe.signing_profile().commit_message(V, headers[0].0, B256::ZERO))
+    };
+    let bad = encode_anchor_payload(&bad, headers.iter().map(|(_, rlp)| rlp.clone()).collect()).expect("payload");
+    for file in [AnchorFile::Whole, AnchorFile::Deleted, AnchorFile::Truncated, AnchorFile::WrongSignature, AnchorFile::Unreadable] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let path = dir.path().join(ANCHOR_QC_FILE);
+        std::fs::write(&path, &payload).expect("the bundle's anchor");
+        let (first, _rx, outcome, store) = start_on(dir.path(), &keys, &set, None, &payload, head, true);
+        assert_eq!(outcome, Some(AnchorSeed::Seeded { qc_view: V, view: V + 1 }));
+        drop((first, store));
+        match file {
+            AnchorFile::Whole => {}
+            AnchorFile::Deleted => std::fs::remove_file(&path).expect("deleted"),
+            AnchorFile::Truncated => std::fs::write(&path, &payload[..payload.len() / 2]).expect("cut"),
+            AnchorFile::WrongSignature => std::fs::write(&path, &bad).expect("damaged"),
+            AnchorFile::Unreadable => {
+                std::fs::remove_file(&path).expect("deleted");
+                std::fs::create_dir(&path).expect("a directory");
+            }
+        }
+        let (mut again, mut rx, _, _store) = start_on(dir.path(), &keys, &set, None, &payload, head, false);
+        assert_eq!(again.locked_qc().view, 0, "{file:?}: no lock on disk yet");
+        let start = decide_restart(&mut again, dir.path()).await;
+        assert_eq!((again.locked_qc().view, again.current_view()), (V, V + 1), "{file:?}: {:?}", start.seed);
+        let report = crate::start_report::start_report(&start, again.locked_qc().view, again.current_view());
+        let lines: Vec<&str> = report.lines.iter().map(|line| line.text.as_str()).collect();
+        let begins: &[&str] = match file {
+            AnchorFile::Whole => &["cp1 anchor   : lock raised at this restart to the anchor CommitQC of view 14701376;"],
+            AnchorFile::Deleted => &["entry lock   : raised at this restart to the journalled entry's CommitQC of view 14701376"],
+            AnchorFile::Truncated => &["cp1 anchor   : NOT VERIFIED (does not decode: ", "entry lock   : raised"],
+            AnchorFile::WrongSignature => &["cp1 anchor   : NOT VERIFIED (the QC of view 14701376 does not verify as a CommitQC: ", "entry lock   : raised"],
+            AnchorFile::Unreadable => &["cp1 anchor   : NOT READ (", "entry lock   : raised"],
+        };
+        assert_eq!(lines.len(), begins.len(), "{file:?}: {lines:?}");
+        assert!(lines.iter().zip(begins).all(|(line, begin)| line.starts_with(begin)), "{file:?}: {lines:?}");
+        assert_eq!(report.refusal, None);
+        again.on_timeout().expect("the view timer");
+        let high_qc = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|out| match out {
+            EngineOutput::BroadcastMessage(n42_h2_primitives::consensus::ConsensusMessage::Timeout(t)) => Some(t.high_qc.view),
+            _ => None,
+        });
+        assert_eq!(high_qc, Some(V), "{file:?}: the lock goes out as the HighQC");
+    }
+}
+
+/// The domain is verified, not read from the record: a `PrepareQC` recorded
+/// as Commit and a forged certificate leave the lock; a `CommitQC` raises it
+/// whatever the record says, as a TC's HighQC too.
+#[tokio::test]
+async fn hdr_rules_only_an_entry_qc_that_verifies_as_a_commit_raises_the_lock() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let block = B256::repeat_byte(0x5a);
+    let profile = probe.signing_profile();
+    let commit = qc_over(&probe, &keys, &set, &[0, 1, 2], V, block, &profile.commit_message(V, block, B256::ZERO));
+    let prepare = qc_over(&probe, &keys, &set, &[0, 1, 2], V, block, &profile.vote_message(V, block));
+    let forged = QuorumCertificate { aggregate_signature: keys[0].sign(b"not the commit message"), ..commit.clone() };
+    let tc = |high_qc: &QuorumCertificate| {
+        EntryCertificate::Tc(n42_h2_primitives::consensus::TimeoutCertificate {
+            view: V + 1,
+            aggregate_signature: high_qc.aggregate_signature.clone(),
+            signers: high_qc.signers.clone(),
+            high_qc: high_qc.clone(),
+        })
+    };
+    let as_commit = QcDomain::Commit(B256::ZERO);
+    let low = || qc_over(&probe, &keys, &set, &[0, 1, 2], 7, block, &profile.commit_message(7, block, B256::ZERO));
+    for (what, entry, recorded, want) in [
+        ("a PrepareQC recorded as Commit", EntryCertificate::Qc(prepare.clone()), as_commit, 7),
+        ("a PrepareQC", EntryCertificate::Qc(prepare.clone()), QcDomain::Vote, 7),
+        ("a TC's PrepareQC recorded as Commit", tc(&prepare), as_commit, 7),
+        ("a forged QC", EntryCertificate::Qc(forged.clone()), as_commit, 7),
+        ("a TC's forged QC", tc(&forged), as_commit, 7),
+        ("a CommitQC", EntryCertificate::Qc(commit.clone()), as_commit, V),
+        ("a CommitQC recorded as Vote", EntryCertificate::Qc(commit.clone()), QcDomain::Vote, V),
+        ("a CommitQC of no recorded domain", EntryCertificate::Qc(commit.clone()), QcDomain::Unknown, V),
+        ("a TC's CommitQC", tc(&commit), as_commit, V),
+    ] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut e, _rx) = restarted_with(&keys, &set, V + 2, low(), entry, recorded);
+        decide_restart(&mut e, dir.path()).await;
+        assert_eq!((e.locked_qc().view, e.current_view()), (want, V + 2), "{what}");
+        if want == V {
+            assert_eq!(e.qc_domain(&commit), as_commit, "{what}: a view report names its proven kind");
+        }
+    }
 }

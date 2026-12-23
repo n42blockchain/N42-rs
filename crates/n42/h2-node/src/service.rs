@@ -781,7 +781,9 @@ pub struct H2Service<E> {
     /// AM35: blocks the engine wants durable that could not be journalled
     /// yet (a body or an ancestor not here); tried again on every drain, and
     /// on a timer when nothing else wakes the loop ([`Self::durability_wake`]).
-    durability_pending: Vec<B256>,
+    /// With the height, kept here once known: the block may be forgotten
+    /// elsewhere before its height is committed.
+    durability_pending: Vec<(B256, Option<u64>)>,
     /// The timer's next wake and its pause, while it is armed.
     durability_retry: Option<(std::time::Instant, Duration)>,
     /// Whether the "no journal" warning was written.
@@ -806,6 +808,9 @@ pub struct H2Service<E> {
     /// The CP1 anchor this node was seeded from at start: verified and bound
     /// to the snapshot; its QC and headers, a committed-head source.
     start_anchor: Option<(QuorumCertificate, Vec<(B256, Header)>)>,
+    /// The restored lock's block while it is not held here (see
+    /// `service_lock_fetch.rs`).
+    restored_lock_block: Option<lock_fetch::LockBlockWish>,
     /// The highest pulled block the anchored import released for execution:
     /// with the committed head, where the next pull starts.
     sync_head: Option<(u64, B256)>,
@@ -2556,6 +2561,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_marker_written: None,
             committed_head_wait: None,
             start_anchor: None,
+            restored_lock_block: None,
             sync_head: None,
             range_buckets: std::collections::HashMap::new(),
             range_rate: (RANGE_RATE_BYTES, RANGE_BURST_BYTES),
@@ -2964,7 +2970,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.engine.vote_rules().leader_commit_needs_own_verdict() {
             return;
         }
-        let number = self.block_numbers.get(&block_hash).copied();
+        let number = self.known_height(&block_hash);
         match self.refused_own.iter_mut().find(|refused| refused.block_hash == block_hash) {
             Some(refused) => {
                 refused.number = refused.number.or(number);
@@ -3080,8 +3086,22 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// nothing is signed between an INVALID that stands after all and its halt.
     async fn judge_own_blocks(&mut self) {
         self.settle_own_valids().await;
+        self.find_refused_heights();
         self.halt_on_commit_refusal();
         self.forget_uncommitted_refusals();
+    }
+
+    /// Looks again for the heights of the refused own blocks without one: the
+    /// header may have come after the INVALID.
+    fn find_refused_heights(&mut self) {
+        if self.refused_own.iter().all(|refused| refused.number.is_some()) {
+            return;
+        }
+        let mut refused_own = std::mem::take(&mut self.refused_own);
+        for refused in refused_own.iter_mut().filter(|refused| refused.number.is_none()) {
+            refused.number = self.known_height(&refused.block_hash);
+        }
+        self.refused_own = refused_own;
     }
 
     /// Forgets the refused own blocks the chain left behind: the committed
@@ -3115,6 +3135,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// hash names the header alone, and a forged body under it must not halt
     /// this node (the rewards were checked when the body was decoded).
     fn note_refused_body(&mut self, block: &n42_h2_net::RawGossipBlock, reason: &str, certified: bool) {
+        self.lock_wish_refused(block);
         let own = n42_h2_consensus::header_view(&block.header)
             .is_ok_and(|view| self.engine.leader_of_view(view) == self.engine.my_index());
         if own
@@ -4905,6 +4926,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 debug!(target: "n42.h2.node", %peer, "peer connected");
                 self.send_vote_hello(peer);
                 self.view_cert_peer_up(peer);
+                self.lock_wish_peer_up();
             }
             TransportEvent::PeerDisconnected(peer) => {
                 self.direct_votes.forget_peer(&peer);
@@ -5256,7 +5278,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         for action in self.driver.retry_failed_imports().await {
             self.apply_driver_action(action, events)?;
         }
-        for block_hash in self.durability_pending.clone() {
+        self.drop_idle_durability();
+        for (block_hash, _) in self.durability_pending.clone() {
             self.make_durable(block_hash).await;
         }
         self.drain_pulled_imports(events, None).await;
@@ -6883,7 +6906,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Whether this block's body may be asked of the fleet again, recording
     /// the ask if so.
     fn body_request_due(&mut self, block_hash: B256) -> bool {
-        let now = std::time::Instant::now();
+        self.body_request_due_at(block_hash, std::time::Instant::now())
+    }
+
+    fn body_request_due_at(&mut self, block_hash: B256, now: std::time::Instant) -> bool {
         if let Some(last) = self.body_requested_at.get(&block_hash)
             && now.duration_since(*last) < BODY_REQUEST_INTERVAL
         {
@@ -7184,6 +7210,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         self.request_missing_held_parent(events);
+        self.request_restored_lock_block(std::time::Instant::now());
         self.redrive_standing_proposal(events);
         self.announce_view_if_due();
         // A pull's last imports are reported before another starts: the
@@ -9501,13 +9528,13 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn durability_wait(&mut self, block_hash: B256, reason: &str) {
-        if !self.durability_pending.contains(&block_hash) {
+        if !self.durability_pending.iter().any(|(pending, _)| *pending == block_hash) {
             info!(target: "n42.h2.node", ?block_hash, reason, "durable commit vote: not durable yet; tried again on every drain and on a timer");
             // Bounded: only the current view's block matters to the engine.
             if self.durability_pending.len() >= 16 {
                 self.durability_pending.remove(0);
             }
-            self.durability_pending.push(block_hash);
+            self.durability_pending.push((block_hash, self.known_height(&block_hash)));
             // A new block starts with the short pause.
             self.durability_retry = None;
         }
@@ -9518,13 +9545,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// execution layer has the body a moment later), and the commit vote would
     /// then wait for the view timer. The pause doubles from
     /// [`DURABILITY_RETRY_MIN`] to [`DURABILITY_RETRY_MAX`]; the drains before
-    /// this call have just tried them. A block at or below the committed
-    /// height arms nothing: no vote waits for it any more.
+    /// this call have just tried them.
     fn durability_wake(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
-        let waits = self.durability_pending.iter().any(|hash| {
-            self.block_numbers.get(hash).is_none_or(|number| self.committed_height.is_none_or(|committed| *number > committed))
-        });
-        if !waits {
+        self.drop_idle_durability();
+        if self.durability_pending.is_empty() {
             self.durability_retry = None;
             return None;
         }
@@ -9540,8 +9564,35 @@ impl<E: ExecutionLayer> H2Service<E> {
         Some(at)
     }
 
+    /// Drops the blocks no vote waits for any more: those at or below the
+    /// committed height, and all of them once this node has stopped voting.
+    /// A committed block can be certified again in a later view, for members
+    /// that missed its Decide; it stays while a commit vote is held for it.
+    fn drop_idle_durability(&mut self) {
+        if self.durability_pending.is_empty() {
+            return;
+        }
+        if self.safety_halt.is_some() || self.engine.voting_halted().is_some() {
+            self.durability_pending.clear();
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.durability_pending);
+        pending.retain_mut(|(block, height)| {
+            *height = height.or_else(|| self.known_height(block));
+            self.engine.holds_vote_for_durable(block)
+                || height.is_none_or(|height| self.committed_height.is_none_or(|committed| height > committed))
+        });
+        self.durability_pending = pending;
+    }
+
+    /// The height of a block whose header, or its link in the committed-head
+    /// rule, is held here.
+    fn known_height(&self, block_hash: &B256) -> Option<u64> {
+        self.block_numbers.get(block_hash).copied().or_else(|| self.engine.header_link(block_hash).map(|(height, _)| height))
+    }
+
     fn report_durable(&mut self, block_hash: B256) {
-        self.durability_pending.retain(|pending| *pending != block_hash);
+        self.durability_pending.retain(|(pending, _)| *pending != block_hash);
         if let Err(err) = self.engine.process_event(ConsensusEvent::BlockDurable(block_hash)) {
             report_engine_error(&err, "durable block", &mut self.fatal);
         }
@@ -9581,7 +9632,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// head only, neither safe nor finalized) and kept to serve, before
     /// the node serves, votes or builds. Returns how many were imported.
     /// A block that does not import stops the replay: those above it
-    /// descend from it.
+    /// descend from it. Last, the lock is raised to the journalled entry
+    /// certificate's QC when its block proves held here
+    /// (`Self::lock_from_held_entry`).
     pub async fn restore_block_journal(&mut self) -> Result<usize, ServiceError> {
         self.check_restored_commit();
         if let Some((reason, detail)) = self.fatal.clone().filter(|(reason, _)| *reason == RESTORED_COMMIT_CORRUPT) {
@@ -9661,14 +9714,29 @@ impl<E: ExecutionLayer> H2Service<E> {
             // The engine's gates see it as imported and durable (it is in
             // the layer and in the journal): a vote waiting on it after the
             // restart is not held forever.
-            restored.push(entry.hash);
+            restored.push((entry.hash, block.header.parent_hash));
         }
+        // On profile 1 a restored block releases Round 1 only with a passed
+        // includability verdict from the execution layer (it answers for a
+        // block it executed, the re-imports above included); none is
+        // `BlockNotIncludable`, fail-closed (`vote_gate_executed`).
+        let mut verified = std::collections::HashMap::new();
+        for (hash, parent) in &restored {
+            let event = self.driver.imported_event(*hash).await;
+            if matches!(event, ConsensusEvent::BlockImported(_)) {
+                verified.insert(*hash, *parent);
+            }
+            self.engine.process_event(event)?;
+            self.engine.process_event(ConsensusEvent::BlockDurable(*hash))?;
+        }
+        // Before the lock's block is reported below: this may raise the lock.
+        self.lock_from_held_entry(&verified).await;
         // The restored lock's and commit's blocks, matched against the layer
         // by hash: one the layer holds is imported for the engine's gates
         // (its durability is settled on demand by `make_durable`).
         for hash in [self.engine.locked_qc().block_hash, committed_block] {
             if hash != B256::ZERO
-                && !restored.contains(&hash)
+                && !restored.iter().any(|(held, _)| *held == hash)
                 && matches!(self.driver.execution_layer().block_by_hash(hash).await, Ok(Some(_)))
             {
                 self.remember_imported(hash);
@@ -9676,15 +9744,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.engine.process_event(event)?;
             }
         }
-        // On profile 1 a restored block releases Round 1 only with a passed
-        // includability verdict from the execution layer (it answers for a
-        // block it executed, the re-imports above included); none is
-        // `BlockNotIncludable`, fail-closed (`vote_gate_executed`).
-        for hash in restored {
-            let event = self.driver.imported_event(hash).await;
-            self.engine.process_event(event)?;
-            self.engine.process_event(ConsensusEvent::BlockDurable(hash))?;
-        }
+        self.want_restored_lock_block().await;
         Ok(imported)
     }
 
@@ -9879,6 +9939,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// an import was queued. For a block consensus has named (held, or
     /// committed): its unimported ancestors are on the certified branch, so
     /// this is not the unsolicited-body path (audit 2026-10 B-3, R2-I1).
+    ///
+    /// Called on every pass of the loop while the block is missing, so one
+    /// whose import ended without a verdict is left to the driver's own pause
+    /// (`ExecutionDriver::import_retry_pending`): started here it was sent
+    /// 167 times in a second. Only the block to start is: one above it may be
+    /// waiting for exactly this import.
     fn import_unimported_ancestor(&mut self, start: B256) -> bool {
         const ANCESTOR_WALK: usize = 16;
         let mut cursor = start;
@@ -9896,6 +9962,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return false;
             };
             if self.imported.contains(&parent) {
+                if self.driver.import_retry_pending(&cursor) {
+                    return false;
+                }
                 info!(target: "n42.h2.node", block_hash = ?cursor, ?parent, from = ?start,
                       "a named block's unimported ancestor has its parent imported; importing it");
                 self.release_held(cursor);
@@ -11789,6 +11858,12 @@ mod service_tests;
 
 #[path = "service_committed_head.rs"]
 mod committed_head;
+
+#[path = "service_entry_lock.rs"]
+mod entry_lock;
+
+#[path = "service_lock_fetch.rs"]
+mod lock_fetch;
 
 /// Whether a build that came back as a JSON `getPayload` envelope (no
 /// header: the execution layer does not answer `n42Engine_getPayloadRaw`)

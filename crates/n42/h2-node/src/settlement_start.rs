@@ -14,7 +14,7 @@
 //! - a journal with a commit QC whose block the execution layer holds starts
 //!   there; any other start starts at the execution layer's head;
 //! - the first start from a CP1 bundle (the anchor seeded the engine, or
-//!   raised its lock) starts at the bundle's pivot and floors both tags
+//!   raised its lock without entering its view) starts at the bundle's pivot and floors both tags
 //!   there, whatever the init stored as the execution layer's tags (an older
 //!   init stored none);
 //! - genesis is the floor only when the execution layer is at block 0; any
@@ -39,7 +39,7 @@ use n42_h2_consensus::ConsensusEngine;
 use n42_h2_execution::{ElError, ExecutionDriver, ExecutionLayer, HeldTags};
 use tracing::warn;
 
-use crate::cp1_anchor::{read_anchor, seed_from_anchor, AnchorSeed};
+use crate::cp1_anchor::{lock_from_entry_commit, read_anchor, seed_from_anchor, AnchorSeed};
 
 /// The floor of the settlement tags at the start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +117,9 @@ pub struct StartDecision {
     pub anchor_read_error: Option<String>,
     /// The anchor seed's outcome; `None` without a datadir.
     pub seed: Option<AnchorSeed>,
+    /// The view the lock was raised to from the `CommitQC` in the journalled
+    /// entry certificate, on a start with a journal.
+    pub entry_commit_lock: Option<u64>,
     /// The anchor's `CommitQC` and headers when it was taken (seeded or
     /// locked): a committed-head source (`H2Service::with_start_anchor`).
     pub anchor_commit: Option<(n42_h2_primitives::consensus::QuorumCertificate, Vec<(B256, n42_h2_consensus::N42Header)>)>,
@@ -179,8 +182,9 @@ pub async fn read_el_head<E: ExecutionLayer>(el: &E) -> Result<(u64, B256), ElEr
 /// The start of a validator whose consensus journal is restored into
 /// `engine`: reads the execution layer's head, checks the journal's
 /// committed block `checkpoint` against it, seeds the engine from the CP1
-/// anchor in `datadir` when there is no journal, and applies
-/// [`settlement_start`]. The execution layer is asked as `retry` says; an
+/// anchor in `datadir` when there is no journal, raises a journal's lock to
+/// that anchor's or the entry certificate's `CommitQC` when one is above it
+/// ([`crate::cp1_anchor`]), and applies [`settlement_start`]. The execution layer is asked as `retry` says; an
 /// answer that does not come aborts the start (an error), since a guess
 /// (genesis) on an execution layer far ahead would refuse the anchor and
 /// start the driver and its tags from block 0. Anchor failures are logged
@@ -232,6 +236,13 @@ pub async fn decide_start<E: ExecutionLayer>(
         }
         seed = Some(outcome);
     }
+    // After the anchor; an anchor that could not be adopted refuses the start
+    // and is not papered over.
+    let entry_commit_lock = if journal_present && !matches!(seed, Some(AnchorSeed::LockBelowAnchor { .. })) {
+        lock_from_entry_commit(engine)
+    } else {
+        None
+    };
     let start = settlement_start(recovered_head, journal_present, el_head, bundle_pivot);
     Ok(StartDecision {
         start,
@@ -240,6 +251,7 @@ pub async fn decide_start<E: ExecutionLayer>(
         anchor_present,
         anchor_read_error,
         seed,
+        entry_commit_lock,
         anchor_commit,
     })
 }

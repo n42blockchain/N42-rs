@@ -57,7 +57,7 @@ pub use reth_chainspec::qmdb::{
 pub use n42_qmdb_state::forest::PreparedBlock;
 pub use n42_qmdb_state::test_mislabel;
 pub use node_state::{
-    canonical_fatal, committed_floor, committed_floor_for, settle_wait, sort_and_hash_leaves, NodeStateError, OfflockCounters, PersistSplit, QmdbNodeState, RenameOutcome, RootSplit,
+    canonical_fatal, committed_floor, committed_floor_for, settle_wait, sort_and_hash_leaves, FilingRun, NodeStateError, OfflockCounters, PersistSplit, QmdbNodeState, RenameOutcome, RootSplit,
 };
 pub use profile1::{Profile1Config, Profile1Error};
 pub use read_view::{QmdbReadView, ViewLockWaits};

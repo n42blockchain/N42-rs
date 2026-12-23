@@ -275,9 +275,17 @@ impl JsonRpcTransport for HttpTransport {
 /// Free-standing so it can be tested without a socket; malformed responses are
 /// where a wrong port or a proxy in the way shows up.
 pub fn parse_response(body: Value) -> Result<Value, TransportError> {
-    if let Some(error) = body.get("error") {
-        let error: RpcError = serde_json::from_value(error.clone())
+    if let Some(raw) = body.get("error") {
+        let mut error: RpcError = serde_json::from_value(raw.clone())
             .map_err(|e| TransportError::Transport(format!("unparsable JSON-RPC error: {e}")))?;
+        // The Engine API puts the cause of an internal error in `data.err`,
+        // under a message that says "Server error" whatever happened.
+        if let Some(cause) = raw.get("data").and_then(|data| data.get("err").unwrap_or(data).as_str())
+            && !cause.is_empty()
+            && !error.message.contains(cause)
+        {
+            error.message = format!("{}: {cause}", error.message);
+        }
         return Err(TransportError::Rpc(error));
     }
     body.get("result").cloned().ok_or_else(|| {
@@ -305,6 +313,24 @@ mod tests {
         match parse_response(body) {
             Err(TransportError::Rpc(err)) => assert_eq!(err.code, UNKNOWN_PAYLOAD),
             other => panic!("expected an RPC error, got {other:?}"),
+        }
+    }
+
+    /// The cause an execution layer gives beside its message is part of the
+    /// error's text; one that is the message already is not said twice.
+    #[test]
+    fn the_cause_in_an_errors_data_is_part_of_its_text() {
+        let text = |error: Value| match parse_response(json!({"jsonrpc": "2.0", "id": 1, "error": error})) {
+            Err(TransportError::Rpc(err)) => err.to_string(),
+            other => panic!("expected an RPC error, got {other:?}"),
+        };
+        let cause = "block 303 asks for the hash of block 299";
+        let said = format!("Server error: {cause} (code -32603)");
+        assert_eq!(text(json!({"code": -32603, "message": "Server error", "data": {"err": cause}})), said);
+        assert_eq!(text(json!({"code": -32603, "message": "Server error", "data": cause})), said);
+        assert_eq!(text(json!({"code": -32603, "message": cause, "data": {"err": cause}})), format!("{cause} (code -32603)"));
+        for data in [Value::Null, json!({"err": null}), json!({"at": 7}), json!(7), json!("")] {
+            assert_eq!(text(json!({"code": 1, "message": "no", "data": data})), "no (code 1)");
         }
     }
 

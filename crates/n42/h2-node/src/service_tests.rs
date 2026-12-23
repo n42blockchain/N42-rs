@@ -1312,6 +1312,9 @@ mod committed_head_tests;
 #[path = "service_restore_tests.rs"]
 mod restore_tests;
 
+#[path = "service_entry_lock_tests.rs"]
+mod entry_lock_tests;
+
 #[path = "service_view_report_tests.rs"]
 mod view_report_tests;
 
@@ -1851,7 +1854,7 @@ async fn a_durability_request_journals_the_block_and_its_unjournalled_ancestors(
     // A's body is not here: B is not durable, and is kept to try again.
     svc.make_durable(b).await;
     assert!(!svc.block_journal().expect("journal").contains(&b));
-    assert_eq!(svc.durability_pending, vec![b]);
+    assert_eq!(svc.durability_pending.iter().map(|(hash, _)| *hash).collect::<Vec<_>>(), vec![b]);
 
     // With A's body the retry journals both.
     svc.remember_body(a, body_a.clone());

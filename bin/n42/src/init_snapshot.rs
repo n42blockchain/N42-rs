@@ -34,10 +34,7 @@ use n42_twig_core::qmdb_compat::{
     PortableFormat, QmdbCompatTree, QmdbPortableTree, verify_portable_stream, verify_portable_stream_with,
 };
 use reth_chainspec::EthChainSpec;
-use reth_cli_commands::{
-    common::{AccessRights, Environment, EnvironmentArgs},
-    init_state::without_evm::setup_without_evm,
-};
+use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use alloy_primitives::{keccak256, map::B256Set, U256};
 use reth_db_api::{
     cursor::DbCursorRW,
@@ -138,9 +135,10 @@ struct InitArgs {
     /// descendant: one embedded in a later header of this file, or `--commit-qc`.
     #[arg(long, value_name = "HEADERS_RLP")]
     anchor: Option<PathBuf>,
-    /// Headers below the head, up to max(N-255, 1)..N-1 (hex lines or raw
+    /// Headers below the head, max(N-255, 1)..N-1 at least (hex lines or raw
     /// RLP): written as the real headers of those numbers, so BLOCKHASH reads
-    /// the right hashes; a bundle supplies them from `commit-qc.bin`.
+    /// the right hashes; init refuses fewer. A bundle supplies them from
+    /// `commit-qc.bin`.
     #[arg(long, value_name = "HEADERS_RLP", conflicts_with = "bundle")]
     ancestors: Option<PathBuf>,
     /// A `CommitQC` (gov5's wire encoding, raw or hex) naming N+1 or a later
@@ -338,13 +336,7 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         if number > 0 {
             // The head is stored as read, registry root included; the dummy
             // headers below it are Ethereum's and carry none.
-            if ancestors.is_empty() {
-                setup_without_evm(&provider_rw, SealedHeader::new(header, hash), |n| {
-                    n42_header::N42Header::from(Header { number: n, ..Default::default() })
-                })?;
-            } else {
-                setup_with_ancestors(&provider_rw, SealedHeader::new(header, hash), &ancestors)?;
-            }
+            setup_with_ancestors(&provider_rw, SealedHeader::new(header, hash), &ancestors)?;
             provider_factory.static_file_provider().commit()?;
             // CP1: a bundle's pivot is committed and its execution certified
             // by the anchor CommitQC on a successor; it is this datadir's
@@ -820,12 +812,16 @@ const BLOCKHASH_WINDOW: u64 = 256;
 
 /// CP1's shape of a bundle at pivot `pivot` whose `CommitQC` names block
 /// `named`, with `commit-qc.bin`'s headers running from `top` down to
-/// `bottom`: the QC names P+1..=P+256, the headers start at its block, and
-/// they end at exactly max(P-255, 1), the 256 headers `BLOCKHASH` reads (as
-/// the manifest says), no shorter and no further.
+/// `bottom`: the QC names exactly P+1 (the three clients' rule since
+/// 2026-12-22; an anchor further ahead is refused), the headers start at its
+/// block, and they end at exactly max(P-255, 1), the 256 headers `BLOCKHASH`
+/// reads (as the manifest says), no shorter and no further.
 fn check_bundle_window(pivot: u64, named: u64, top: Option<u64>, bottom: Option<u64>, manifest_lowest: u64) -> eyre::Result<()> {
-    if named <= pivot || named > pivot + BLOCKHASH_WINDOW {
-        bail!("the CommitQC names block {named}; a bundle at {pivot} needs one on {}..={}", pivot + 1, pivot + BLOCKHASH_WINDOW);
+    if Some(named) != pivot.checked_add(1) {
+        bail!(
+            "the CommitQC names block {named}; a bundle at pivot {pivot} needs its anchor on exactly P+1 = {}",
+            pivot.saturating_add(1)
+        );
     }
     if top != Some(named) {
         bail!("commit-qc.bin's headers start at block {top:?}, not at the CommitQC's block {named}");
@@ -861,7 +857,9 @@ fn read_raw_header(path: &std::path::Path) -> eyre::Result<n42_header::N42Header
 
 /// Checks that `ancestors` (ascending) are the headers right below `header`:
 /// contiguous, ending at its parent, linked, and extending the genesis when
-/// they reach block 1. Empty is allowed (dummy headers, zero hashes).
+/// they reach block 1. They reach down to max(P-255, 1) at least: `BLOCKHASH`
+/// reads every one of them in the blocks after the head, and one that is not
+/// there stops the node at the first block that asks for it.
 fn check_ancestors(header: &n42_header::N42Header, ancestors: &[n42_header::N42Header], genesis_hash: B256) -> eyre::Result<()> {
     let mut child = (header.number, header.parent_hash);
     for ancestor in ancestors.iter().rev() {
@@ -872,6 +870,15 @@ fn check_ancestors(header: &n42_header::N42Header, ancestors: &[n42_header::N42H
     }
     if !ancestors.is_empty() && child.0 == 1 && child.1 != genesis_hash {
         bail!("ancestor header 1 does not extend the genesis {genesis_hash}");
+    }
+    let needed = header.number.saturating_sub(BLOCKHASH_WINDOW - 1).max(1);
+    if header.number > needed && ancestors.first().is_none_or(|h| h.number > needed) {
+        bail!(
+            "a snapshot at block {} needs every header from block {needed} to its parent ({} headers), {} given (--ancestors, or a bundle's commit-qc.bin)",
+            header.number,
+            header.number - needed,
+            ancestors.len()
+        );
     }
     Ok(())
 }
@@ -1371,6 +1378,24 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Compares the exported snapshot, already checked in itself, with `next`, the
+/// header of the block after the pivot, which carries the state the snapshot
+/// holds. An exporter that executed the pivot wrongly has a snapshot that is
+/// consistent in itself and a root the chain does not know: every node
+/// started from such a bundle would be wrong from its first block.
+fn check_exported_root(verified: &n42_twig_core::qmdb_compat::QmdbPortableVerification, next: &n42_header::N42Header) -> eyre::Result<()> {
+    if B256::from(verified.root) != next.state_root {
+        bail!(
+            "the exported snapshot at block {} has root {}, the next header {} carries {}: this node's state is not the chain's; export from another node",
+            verified.block_number,
+            B256::from(verified.root),
+            next.number,
+            next.state_root
+        );
+    }
+    Ok(())
+}
+
 fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     let chain = <SnapshotChainSpecParser as reth_cli::chainspec::ChainSpecParser>::parse(&args.chain)?;
     refuse_profile1_overrides(&chain.genesis)?;
@@ -1439,6 +1464,8 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
         bail!("the dump has {empty_accounts} empty-account rows for {empty_leaves} empty-account leaves; anchor writes no bundle");
     }
     let next = above[0].clone();
+    // Before anything of the anchor is written: a refused bundle stays without one.
+    check_exported_root(&verified, &next)?;
     let mut rlp = Vec::new();
     alloy_rlp::Encodable::encode(&next, &mut rlp);
     fs::write(dir.join(bundle::NEXT_HEADER), rlp)?;

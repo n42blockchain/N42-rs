@@ -166,18 +166,63 @@ supervisor restart it unhalted.
 
 Operator: do not restart. Fix the datadir's disk, copy the log, report (R10).
 
+## 6. The restored lock stays below the bundle anchor (exit 1)
+
+A validator whose consensus datadir holds a bundle's `cp1-anchor-qc.bin` raises
+its lock to that `CommitQC` at every start with a journal, once the QC verifies
+again. If the QC verifies but the lock is still below it afterwards (the view
+entry that carries it could not be journalled), `h2_validator` prints
+`cp1 anchor   : REFUSING TO START: the restored lock is at view <L>, below this
+datadir's verified anchor CommitQC of view <A>, and adopting it failed` and
+exits with code **1**. Started anyway, it could vote for a proposal the anchor
+forbids. An anchor file that does not decode or verify never causes this: the
+start prints `cp1 anchor   : NOT VERIFIED (<reason>)` (`NOT READ (<error>)` for a
+file that cannot be read) and goes on. The lock is then raised from the
+`CommitQC` in the consensus store's entry record when that is higher, printed as
+`entry lock   : raised at this restart to the journalled entry's CommitQC of view <n>`.
+Either `NOT` line is a fault of the datadir: keep the file, report it.
+
+The other lines of a restart with an anchor file:
+`cp1 anchor   : lock raised at this restart to the anchor CommitQC of view <A>;`
+(no higher lock was durable yet) and `cp1 anchor   : present, not used (the
+consensus journal decides the start);` (the lock is at or above the anchor's).
+
+Operator: do not let a supervisor loop on it, and do not delete or move the
+anchor file to get past it. Read the warning before the line (`the CP1 anchor
+CommitQC could not be adopted as the lock`), which has the write's error. Fix the
+consensus datadir's storage (space, permissions, a read-only or failing disk) and
+start again: nothing was signed and the next start repeats the step. If the disk
+is lost, import the bundle into a new consensus directory; that key has signed
+before, so give the vote floor the rebuild procedure (R5) asks for.
+
+## 7. The bundle anchor's view entry cannot be journalled at a first start (exit 1)
+
+At the first start from a bundle the anchor `CommitQC` verified, but writing the
+entry of its view + 1 to the vote log failed. `h2_validator` prints
+`cp1 anchor   : REFUSING TO START: the anchor CommitQC of view <A> verified, but
+its view entry could not be journalled (<error>); the lock stays below it` and
+exits with code **1**, for the same reason as section 6. Nothing was signed.
+
+Operator: fix the datadir's storage as in section 6 and start again with the
+same command line, `--consensus.vote-floor` included. No new import is needed:
+the anchor file is still there and the next start takes it, as a first start or
+as section 6's restart.
+
 ## Exit codes
 
 | Code | Meaning | Restart |
 |---|---|---|
-| 1 | Any other error (configuration, start-up I/O) | after the cause is fixed |
+| 1 | Any other error (configuration, start-up I/O), the two anchor refusals of sections 6 and 7 included | after the cause is fixed |
 | 2 | Usage error | after the command line is fixed |
 | 3 | Fatal local fault (`ServiceError::Fatal`, e.g. the vote log) | no: copy the log, report (R10) |
 | 4 | The checkpoint's last committed QC does not verify | no: rebuild under R5 |
 | 5 | A safety halt cannot be persisted in the datadir at start | no: fix the disk, report (R10) |
 
 A systemd unit for `h2_validator` sets `Restart=on-failure` together with
-`RestartPreventExitStatus=3 4 5`, so none of these is restarted on its own.
+`RestartPreventExitStatus=3 4 5`, so none of these is restarted on its own. Code
+1 is not in that list, so the refusals of sections 6 and 7 would be retried for
+ever while the disk stays broken: bound the retries (`StartLimitIntervalSec=` and
+`StartLimitBurst=`) and alert on the unit entering `failed`.
 
 ## Metrics
 

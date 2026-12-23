@@ -224,9 +224,6 @@ pub enum StateError {
         /// The later execution's root.
         offered: B256,
     },
-    /// Records to be discarded include the canonical head.
-    #[error("block {0} is the canonical head and is not discarded")]
-    DiscardsHead(B256),
     /// A block was built on a parent whose tree is not held — either never
     /// validated here, or already outside the retention window. Its root
     /// cannot be computed, because the root depends on the parent's append

@@ -187,8 +187,8 @@ fn left_to_the_caller(genesis: &alloy_genesis::Genesis, last_timestamp: u64) -> 
 /// Executes `blocks` (consecutive, the first on `blocks[0].parent_hash`) on
 /// the parent's state and, once every block has passed, hands the executed
 /// blocks to `hand_off` in order; a refused run hands over nothing, and
-/// nothing it filed (roots in the forest, fields for the next header) stays:
-/// the import that follows computes its own. Once the hand-off has begun they
+/// nothing it alone filed (roots in the forest, fields for the next header)
+/// stays: the import that follows computes its own. Once the hand-off has begun they
 /// stay, as the engine then holds blocks they belong to.
 ///
 /// Under deferred execution the last blocks are checked only
@@ -217,29 +217,23 @@ where
     Evm: ConfigureEvm<Primitives = N42Primitives>,
     ChainSpec: reth_chainspec::EthereumHardforks + reth_chainspec::EthChainSpec,
 {
-    // What this run would file, as it stands before the run.
-    let before: Vec<_> = blocks
-        .iter()
-        .map(|block| {
-            let hash = block.hash();
-            (hash, qmdb.root_of(&hash).is_some(), n42_engine_types::executed_fields::recorded(&hash))
-        })
-        .collect();
+    let filing = qmdb.filing_run();
     let mut handing_off = false;
-    let mut out = run_blocks(
-        blocks, head, provider, evm_config, qmdb, lean, full, chain_spec, times_us, prefetch, &mut handing_off, hand_off,
-    );
+    let mut out = n42_engine_types::executed_fields::in_run(filing.id(), || {
+        run_blocks(
+            blocks, head, provider, evm_config, &filing, lean, full, chain_spec, times_us, prefetch, &mut handing_off, hand_off,
+        )
+    });
     if !handing_off {
         out.imported = 0;
         out.head = None;
         // The root worker has ended with the run: nothing files after this.
-        let own: Vec<B256> = before.iter().filter(|(_, held, _)| !held).map(|(hash, ..)| *hash).collect();
-        if let Err(err) = qmdb.discard(&own) {
+        // The engine may have imported a block of the run meanwhile; what it
+        // filed, or was answered from the run's record, stays.
+        if let Err(err) = filing.discard() {
             tracing::error!(target: "n42.catchup", %err, "the roots of a refused run could not be removed");
         }
-        for (hash, _, fields) in before {
-            n42_engine_types::executed_fields::restore(hash, fields);
-        }
+        n42_engine_types::executed_fields::forget_run(filing.id());
     }
     out
 }
@@ -252,7 +246,7 @@ fn run_blocks<Provider, Evm, ChainSpec>(
     head: B256,
     provider: &Provider,
     evm_config: &Evm,
-    qmdb: &n42_qmdb_reth::QmdbNodeState,
+    filing: &n42_qmdb_reth::FilingRun<'_>,
     lean: &(dyn FullConsensus<N42Primitives> + Send + Sync),
     full: &(dyn FullConsensus<N42Primitives> + Send + Sync),
     chain_spec: &ChainSpec,
@@ -344,7 +338,7 @@ where
             for job in root_rx {
                 let (number, hash) = (job.number, job.hash);
                 let at = std::time::Instant::now();
-                let result = job.run(qmdb);
+                let result = job.run(filing);
                 ROOT_WORK_US.fetch_add(us(at), std::sync::atomic::Ordering::Relaxed);
                 if done_tx.send((number, hash, result)).is_err() {
                     break;
@@ -562,18 +556,20 @@ impl RootJob {
     /// Computes and files the root: under deferred execution it is
     /// remembered for the child's header check; otherwise it must be the
     /// header's (and only then is it filed).
-    fn run(self, qmdb: &n42_qmdb_reth::QmdbNodeState) -> Result<(), String> {
+    fn run(self, filing: &n42_qmdb_reth::FilingRun<'_>) -> Result<(), String> {
         let ops = self.ops;
         match self.check {
             None => {
-                let root = qmdb
+                let root = filing
                     .insert_block_operations(self.parent, self.hash, self.number, ops)
                     .map_err(|err| format!("state root: {err}"))?;
-                n42_engine_types::executed_fields::remember_state_root(self.hash, root);
+                n42_engine_types::executed_fields::in_run(filing.id(), || {
+                    n42_engine_types::executed_fields::remember_state_root(self.hash, root);
+                });
                 Ok(())
             }
             Some(header_root) => {
-                match qmdb.validate_block_operations(self.parent, self.hash, self.number, ops, header_root) {
+                match filing.validate_block_operations(self.parent, self.hash, self.number, ops, header_root) {
                     Ok(root) if root == header_root => Ok(()),
                     Ok(root) => Err(format!("state root {root} is not the header's {header_root}")),
                     Err(err) => Err(format!("state root: {err}")),

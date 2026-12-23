@@ -58,10 +58,34 @@ pub const NO_REQUESTS_HASH: B256 = alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 #[derive(Debug, Default, Clone, Copy)]
 struct Partial {
     state_root: Option<B256>,
-    receipts: Option<(B256, Bloom, u64, B256)>,
+    receipts: Option<Receipts>,
+    /// The run ([`in_run`]) that alone recorded the state root, if one did.
+    root_run: Option<u64>,
+    /// The run that alone recorded the receipt side, if one did.
+    receipts_run: Option<u64>,
 }
 
+/// The receipt side: receipts root, logs bloom, gas used, requests hash.
+type Receipts = (B256, Bloom, u64, B256);
+
 impl Partial {
+    /// Records the state root for the current writer. A run leaves alone what
+    /// another writer recorded; any other writer makes the half its own.
+    fn set_root(&mut self, state_root: B256) {
+        let run = current_run();
+        if run.is_none() || self.state_root.is_none() || self.root_run == run {
+            (self.state_root, self.root_run) = (Some(state_root), run);
+        }
+    }
+
+    /// [`Self::set_root`] for the receipt side.
+    fn set_receipts(&mut self, receipts: Receipts) {
+        let run = current_run();
+        if run.is_none() || self.receipts.is_none() || self.receipts_run == run {
+            (self.receipts, self.receipts_run) = (Some(receipts), run);
+        }
+    }
+
     fn complete(&self) -> Option<ExecutedFields> {
         let (receipts_root, logs_bloom, gas_used, requests_hash) = self.receipts?;
         Some(ExecutedFields { state_root: self.state_root?, receipts_root, logs_bloom, gas_used, requests_hash })
@@ -125,7 +149,7 @@ fn entry_mut(registry: &mut Registry, hash: B256) -> &mut Partial {
 
 /// Records the state root a block's execution produced.
 pub fn remember_state_root(block_hash: B256, state_root: B256) {
-    with_registry(|registry| entry_mut(registry, block_hash).state_root = Some(state_root));
+    with_registry(|registry| entry_mut(registry, block_hash).set_root(state_root));
 }
 
 /// Records the receipt side of a block's execution, with the neutral
@@ -139,7 +163,7 @@ pub fn remember_receipts(block_hash: B256, receipts_root: B256, logs_bloom: Bloo
 /// produced (AM25), [`NO_REQUESTS_HASH`] elsewhere.
 pub fn remember_receipts_with_requests(block_hash: B256, receipts_root: B256, logs_bloom: Bloom, gas_used: u64, requests_hash: B256) {
     with_registry(|registry| {
-        entry_mut(registry, block_hash).receipts = Some((receipts_root, logs_bloom, gas_used, requests_hash));
+        entry_mut(registry, block_hash).set_receipts((receipts_root, logs_bloom, gas_used, requests_hash));
     });
 }
 
@@ -147,31 +171,49 @@ pub fn remember_receipts_with_requests(block_hash: B256, receipts_root: B256, lo
 pub fn remember(block_hash: B256, fields: ExecutedFields) {
     with_registry(|registry| {
         let entry = entry_mut(registry, block_hash);
-        entry.state_root = Some(fields.state_root);
-        entry.receipts = Some((fields.receipts_root, fields.logs_bloom, fields.gas_used, fields.requests_hash));
+        entry.set_root(fields.state_root);
+        entry.set_receipts((fields.receipts_root, fields.logs_bloom, fields.gas_used, fields.requests_hash));
     });
 }
 
-/// What was recorded for a block at one moment ([`recorded`]).
-#[derive(Debug, Clone, Copy)]
-pub struct Recorded(Option<Partial>);
-
-/// What is recorded under exactly `block_hash` now, to be put back with
-/// [`restore`] when an execution about to record its own is refused.
-pub fn recorded(block_hash: &B256) -> Recorded {
-    Recorded(with_registry(|registry| registry.by_hash.get(block_hash).copied()))
+std::thread_local! {
+    /// The run this thread records for ([`in_run`]).
+    static RUN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Puts back what [`recorded`] read, removing the entry if there was none: a
-/// refused execution's results are not read by the block's child.
-pub fn restore(block_hash: B256, before: Recorded) {
-    with_registry(|registry| match before.0 {
-        Some(partial) => *entry_mut(registry, block_hash) = partial,
-        None => {
-            if registry.by_hash.remove(&block_hash).is_some() {
-                registry.order.retain(|known| *known != block_hash);
+fn current_run() -> Option<u64> {
+    RUN.with(std::cell::Cell::get)
+}
+
+/// Runs `f`; what it records on this thread is the run `run`'s until another
+/// writer records the same half, and [`forget_run`] removes it. For a run of
+/// blocks that may be refused as a whole.
+pub fn in_run<T>(run: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RUN.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(RUN.with(|slot| slot.replace(Some(run))));
+    f()
+}
+
+/// Removes what only the run `run` recorded: a refused execution's results are
+/// not read by the block's child.
+pub fn forget_run(run: u64) {
+    with_registry(|registry| {
+        for entry in registry.by_hash.values_mut() {
+            if entry.root_run == Some(run) {
+                (entry.state_root, entry.root_run) = (None, None);
+            }
+            if entry.receipts_run == Some(run) {
+                (entry.receipts, entry.receipts_run) = (None, None);
             }
         }
+        let Registry { by_hash, order, .. } = registry;
+        by_hash.retain(|_, entry| entry.state_root.is_some() || entry.receipts.is_some());
+        order.retain(|hash| by_hash.contains_key(hash));
     });
 }
 
@@ -263,7 +305,7 @@ pub fn missing_half(block_hash: &B256) -> &'static str {
         });
         match entry {
             None => "both",
-            Some(Partial { state_root: None, receipts: None }) => "both",
+            Some(Partial { state_root: None, receipts: None, .. }) => "both",
             Some(Partial { state_root: None, .. }) => "state_root",
             Some(Partial { receipts: None, .. }) => "receipts",
             Some(_) => "none",

@@ -512,6 +512,11 @@ pub struct QmdbForest {
     /// (leg `GA1b`, 2026-11-06); the parent alone does not tell them apart.
     pending_root: B256,
     records: HashMap<B256, BlockRecord>,
+    /// The records only a run of blocks still being checked has filed, and
+    /// which run: what [`Self::discard_run`] may take back. A record leaves
+    /// the map as soon as any other caller files the block, or is answered
+    /// its root. Empty but for a range import.
+    claims: HashMap<B256, u64>,
     head: (u64, B256),
     retain_depth: u64,
     /// The lowest block a reader still needs the record of; see
@@ -1190,6 +1195,7 @@ impl QmdbForest {
             pending: None,
             pending_root: B256::ZERO,
             records,
+            claims: HashMap::new(),
             head: (number, hash),
             retain_depth: DEFAULT_RETAIN_DEPTH,
             keep_from: None,
@@ -1446,35 +1452,73 @@ impl QmdbForest {
         self.records.get(block_hash).map(|record| (record.root, record.parent, Arc::clone(&record.ops)))
     }
 
-    /// Removes `blocks` and every block filed on one of them, and takes the
-    /// tree off them: for a run of blocks that was refused, whose roots are
-    /// not to be taken over by a later execution of the same blocks. Hashes
-    /// not held are passed over. Nothing is removed when the canonical head
-    /// is among them or the tree cannot be moved off. Returns how many
-    /// records went.
-    pub fn discard(&mut self, blocks: &[B256]) -> Result<usize, StateError> {
+    /// Whether only a run still being checked has filed `block_hash`.
+    pub fn is_claimed(&self, block_hash: &B256) -> bool {
+        self.claims.contains_key(block_hash)
+    }
+
+    /// [`Self::root_of`] for a caller about to file `block_hash` itself: the
+    /// record it is answered with is its own from then on, so a run that
+    /// filed it first no longer takes it back. `run` names the caller when it
+    /// is such a run.
+    pub fn root_for(&mut self, block_hash: &B256, run: Option<u64>) -> Option<B256> {
+        let root = self.root_of(block_hash)?;
+        if !self.claims.is_empty() && self.claims.get(block_hash).copied() != run {
+            self.claims.remove(block_hash);
+        }
+        Some(root)
+    }
+
+    /// [`Self::insert`] for the run `run`: a record this call creates is the
+    /// run's until another caller files the block too.
+    pub fn insert_for(
+        &mut self,
+        block_hash: B256,
+        number: u64,
+        prepared: PreparedBlock,
+        run: Option<u64>,
+    ) -> Result<(), StateError> {
+        let first = !self.contains(&block_hash);
+        self.insert(block_hash, number, prepared)?;
+        match run {
+            Some(run) if first => {
+                self.claims.insert(block_hash, run);
+            }
+            _ => {
+                self.root_for(&block_hash, run);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the records that are still `run`'s alone ([`Self::insert_for`])
+    /// and takes the tree off them: the run was refused, and its roots are not
+    /// to be taken over by a later execution of the same blocks. A record
+    /// another caller's block stands on is kept, as is the canonical head and
+    /// what is below it. Returns how many records went; on an error none did,
+    /// and they stay the run's.
+    pub fn discard_run(&mut self, run: u64) -> Result<usize, StateError> {
         self.refuse_poisoned()?;
         self.refuse_leased()?;
-        let mut gone: std::collections::HashSet<B256> =
-            blocks.iter().copied().filter(|hash| self.records.contains_key(hash)).collect();
+        let mut gone: std::collections::HashSet<B256> = self
+            .claims
+            .iter()
+            .filter(|(hash, owner)| **owner == run && **hash != self.head.1 && self.records.contains_key(*hash))
+            .map(|(hash, _)| *hash)
+            .collect();
         if gone.is_empty() {
             return Ok(0);
         }
-        // The descendants, to a fixed point: the window holds a few blocks.
-        loop {
-            let more: Vec<B256> = self
-                .records
-                .iter()
-                .filter(|(hash, record)| !gone.contains(*hash) && gone.contains(&record.parent))
-                .map(|(hash, _)| *hash)
-                .collect();
-            if more.is_empty() {
-                break;
+        // Whatever stands on a kept record's parent chain is kept.
+        for (hash, record) in &self.records {
+            if gone.contains(hash) {
+                continue;
             }
-            gone.extend(more);
-        }
-        if gone.contains(&self.head.1) {
-            return Err(StateError::DiscardsHead(self.head.1));
+            let mut below = record.parent;
+            while gone.remove(&below) {
+                let Some(record) = self.records.get(&below) else { break };
+                below = record.parent;
+            }
         }
         let mut stand = self.tip;
         while gone.contains(&stand) {
@@ -1488,6 +1532,12 @@ impl QmdbForest {
             self.records.remove(hash);
         }
         Ok(gone.len())
+    }
+
+    /// The run `run` has ended: what it filed and did not take back is held as
+    /// any other record.
+    pub fn end_run(&mut self, run: u64) {
+        self.claims.retain(|_, owner| *owner != run);
     }
 
     /// Files a computed block under a different hash.
@@ -1544,6 +1594,7 @@ impl QmdbForest {
             delta.head_hash = to;
         }
         self.records.insert(to, record);
+        self.claims.remove(&from);
         // Every reference to the old hash follows it: the tip the tree stands
         // at, the canonical head, the parent of pending work, and the parent
         // of any block already computed on it.
@@ -3127,11 +3178,11 @@ mod tests {
         assert_eq!(clean.compute(h(1), &changes(3)).unwrap().root, child.root);
     }
 
-    /// Discarded blocks leave neither a record nor their leaves on the tree,
-    /// whether filed, pending on one of them, or built on one of them; the
-    /// same hashes can be filed again with their right roots.
+    /// The records of a refused run leave neither a record nor their leaves on
+    /// the tree, with or without work pending on them; the same hashes can be
+    /// filed again with their right roots.
     #[test]
-    fn discarded_blocks_leave_nothing_behind() {
+    fn a_refused_run_leaves_nothing_behind() {
         let mut clean = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
         clean.apply(GENESIS, h(1), 1, &changes(1)).unwrap();
         let right = clean.apply(h(1), h(2), 2, &changes(5)).unwrap();
@@ -3139,16 +3190,57 @@ mod tests {
         let mut forest = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
         forest.apply(GENESIS, h(1), 1, &changes(1)).unwrap();
         forest.set_canonical(h(1)).unwrap();
-        forest.apply(h(1), h(2), 2, &changes(2)).unwrap();
-        forest.apply(h(2), h(3), 3, &changes(3)).unwrap();
+        file_for(&mut forest, 2, 2, Some(7));
+        file_for(&mut forest, 3, 3, Some(7));
         forest.compute(h(3), &changes(4)).unwrap();
-        assert!(matches!(forest.discard(&[h(2), h(1)]), Err(StateError::DiscardsHead(head)) if head == h(1)));
-        assert!(forest.contains(&h(2)), "a refused discard removes nothing");
-        assert_eq!(forest.discard(&[h(9)]).unwrap(), 0, "not held");
-        assert_eq!(forest.discard(&[h(2)]).unwrap(), 2, "with the block on it");
+        assert_eq!(forest.discard_run(8).unwrap(), 0, "another run's");
+        assert_eq!(forest.discard_run(7).unwrap(), 2);
+        forest.end_run(7);
         assert!(!forest.contains(&h(2)) && !forest.contains(&h(3)));
         assert_eq!(forest.tip(), h(1));
         assert_eq!(forest.apply(h(1), h(2), 2, &changes(5)).unwrap(), right);
+        assert!(forest.claims.is_empty());
+    }
+
+    /// Computes and files block `n` on block `n - 1` with `changes(seed)`.
+    fn file_for(forest: &mut QmdbForest, n: u8, seed: u8, run: Option<u64>) {
+        let parent = if n == 1 { GENESIS } else { h(n - 1) };
+        let prepared = forest.compute(parent, &changes(seed)).unwrap();
+        forest.insert_for(h(n), u64::from(n), prepared, run).unwrap();
+    }
+
+    /// A refused run takes back only what it alone filed: not a record held
+    /// before it, nor one another caller filed too, was answered, built on or
+    /// made canonical.
+    #[test]
+    fn a_refused_run_keeps_what_another_caller_holds() {
+        type Other = fn(&mut QmdbForest);
+        let others: [(&str, Other, &[u8]); 6] = [
+            ("nobody", |_| {}, &[1]),
+            ("filed again", |forest| file_for(forest, 2, 2, None), &[1, 2]),
+            ("answered", |forest| assert!(forest.root_for(&h(3), None).is_some()), &[1, 2, 3]),
+            ("built on", |forest| {
+                forest.apply(h(2), h(0x33), 3, &changes(9)).unwrap();
+            }, &[1, 2, 0x33]),
+            ("canonical", |forest| forest.set_canonical(h(2)).unwrap(), &[1, 2]),
+            ("asked by the run", |forest| assert!(forest.root_for(&h(3), Some(7)).is_some()), &[1]),
+        ];
+        for (what, other, kept) in others {
+            let mut forest = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+            file_for(&mut forest, 1, 1, None);
+            for n in 1..=4 {
+                file_for(&mut forest, n, n, Some(7));
+            }
+            other(&mut forest);
+            forest.discard_run(7).unwrap();
+            forest.end_run(7);
+            for n in [1, 2, 3, 4, 0x33] {
+                assert_eq!(forest.contains(&h(n)), kept.contains(&n), "{what}: block {n}");
+            }
+            // What is left still computes.
+            let top = h(*kept.last().unwrap());
+            forest.compute(top, &changes(6)).unwrap();
+        }
     }
 
     #[test]

@@ -275,6 +275,7 @@ fn persist_batch_env() -> bool {
 /// renames, the head, the reader's keep) and the lease's own return. Every
 /// other label waits until the tree is back.
 const TREE_FREE_LABELS: &[&str] = &[
+    "end_run",
     "root_of",
     "rename",
     "head",
@@ -1266,6 +1267,60 @@ fn set_between_persist_holds(hook: Box<dyn FnOnce()>) {
 #[derive(Clone)]
 pub struct QmdbNodeState {
     inner: Arc<Inner>,
+}
+
+/// A run of blocks whose roots are filed before the run is known to be good.
+/// What it alone filed can be taken back ([`Self::discard`]); a block any other
+/// caller files, or is answered for, while the run lasts is that caller's and
+/// stays. Dropped, what is left of it is held as any other record.
+#[derive(Debug)]
+pub struct FilingRun<'a> {
+    state: &'a QmdbNodeState,
+    id: u64,
+}
+
+impl FilingRun<'_> {
+    /// The run's name, unique in this process.
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// [`QmdbNodeState::insert_block_operations`] for this run.
+    pub fn insert_block_operations(
+        &self,
+        parent: B256,
+        block_hash: B256,
+        number: u64,
+        ops: QmdbOps,
+    ) -> Result<B256, NodeStateError> {
+        self.state.insert_block_operations_for(parent, block_hash, number, ops, Some(self.id))
+    }
+
+    /// [`QmdbNodeState::validate_block_operations`] for this run.
+    pub fn validate_block_operations(
+        &self,
+        parent: B256,
+        block_hash: B256,
+        number: u64,
+        ops: QmdbOps,
+        header_root: B256,
+    ) -> Result<B256, NodeStateError> {
+        self.state.validate_block_operations_for(parent, block_hash, number, ops, header_root, Some(self.id))
+    }
+
+    /// Removes what is still this run's alone. See `QmdbForest::discard_run`.
+    pub fn discard(&self) -> Result<usize, NodeStateError> {
+        self.state.with_forest("discard", |forest| forest.discard_run(self.id))
+    }
+}
+
+impl Drop for FilingRun<'_> {
+    fn drop(&mut self) {
+        let _ = self.state.with_forest("end_run", |forest| {
+            forest.end_run(self.id);
+            Ok(())
+        });
+    }
 }
 
 /// Two handles are equal when they share the forest — the only comparison that
@@ -2365,7 +2420,7 @@ impl QmdbNodeState {
         ops: QmdbOps,
         pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
         apply_pool: Option<&rayon::ThreadPool>,
-        held: impl Fn(&QmdbForest) -> Option<T>,
+        held: impl Fn(&mut QmdbForest) -> Option<T>,
         file: impl FnOnce(&mut QmdbForest, PreparedBlock) -> Result<T, StateError>,
     ) -> Result<T, NodeStateError> {
         let before = RootCounters::now();
@@ -2395,7 +2450,7 @@ impl QmdbNodeState {
             leaves = Some(n42_twig_core::qmdb_compat::LeafHashes::of(&ops));
             guard = self.lock_as(label);
             split.lock_wait_ms += guard.waited_ms;
-            let held_again = held(guard.as_ref().ok_or(NodeStateError::Uninitialised)?);
+            let held_again = held(guard.as_mut().ok_or(NodeStateError::Uninitialised)?);
             if let Some(value) = held_again {
                 drop(guard);
                 before.finish(&mut split);
@@ -3464,7 +3519,19 @@ impl QmdbNodeState {
         ops: impl Into<QmdbOps>,
         header_root: B256,
     ) -> Result<B256, NodeStateError> {
-        let ops = ops.into();
+        self.validate_block_operations_for(parent, block_hash, number, ops.into(), header_root, None)
+    }
+
+    /// [`Self::validate_block_operations`], for the run `run` when there is one.
+    fn validate_block_operations_for(
+        &self,
+        parent: B256,
+        block_hash: B256,
+        number: u64,
+        ops: QmdbOps,
+        header_root: B256,
+        run: Option<u64>,
+    ) -> Result<B256, NodeStateError> {
         if self.compute_offlock() {
             return self.with_leased_root(
                 "validate_block_operations",
@@ -3473,11 +3540,11 @@ impl QmdbNodeState {
                 ops,
                 None,
                 None,
-                |forest| forest.root_of(&block_hash),
+                |forest| forest.root_for(&block_hash, run),
                 |forest, prepared| {
                     let root = prepared.root;
                     if root == header_root {
-                        forest.insert(block_hash, number, prepared)?;
+                        forest.insert_for(block_hash, number, prepared, run)?;
                     } else {
                         warn!(
                             target: "n42.qmdb",
@@ -3490,14 +3557,14 @@ impl QmdbNodeState {
             );
         }
         self.with_forest_root("validate_block_operations", block_hash, |forest| {
-            if let Some(root) = forest.root_of(&block_hash) {
+            if let Some(root) = forest.root_for(&block_hash, run) {
                 return Ok((root, None));
             }
             let prepared = forest.compute_operations(parent, ops)?;
             let root = prepared.root;
             let filed = std::time::Instant::now();
             if root == header_root {
-                forest.insert(block_hash, number, prepared)?;
+                forest.insert_for(block_hash, number, prepared, run)?;
             } else {
                 warn!(
                     target: "n42.qmdb",
@@ -3511,7 +3578,7 @@ impl QmdbNodeState {
 
     /// Files a producer's computed tree under the block it turned out to be.
     pub fn insert(&self, block_hash: B256, number: u64, prepared: PreparedBlock) -> Result<(), NodeStateError> {
-        self.with_forest("insert", |forest| forest.insert(block_hash, number, prepared))
+        self.with_forest("insert", |forest| forest.insert_for(block_hash, number, prepared, None))
     }
 
     /// Computes a block's root and files its tree whatever its header says:
@@ -3526,15 +3593,29 @@ impl QmdbNodeState {
         number: u64,
         ops: impl Into<QmdbOps>,
     ) -> Result<B256, NodeStateError> {
-        let mut ops = ops.into();
-        let filed = self.with_forest("filed", |forest| Ok(forest.filed(&block_hash)))?;
-        if let Some((root, held_parent, held_ops)) = filed {
+        self.insert_block_operations_for(parent, block_hash, number, ops.into(), None)
+    }
+
+    /// [`Self::insert_block_operations`], for the run `run` when there is one.
+    fn insert_block_operations_for(
+        &self,
+        parent: B256,
+        block_hash: B256,
+        number: u64,
+        mut ops: QmdbOps,
+        run: Option<u64>,
+    ) -> Result<B256, NodeStateError> {
+        let filed = self.with_forest("filed", |forest| Ok(forest.filed(&block_hash).map(|filed| (filed, forest.is_claimed(&block_hash)))))?;
+        if let Some(((root, held_parent, held_ops), claimed)) = filed {
             // Compared with no lock held. Equal operations on the same parent
             // give the same root; others may too, so only then is it computed.
             if !ops.is_sorted() {
                 ops.sort();
             }
-            if held_parent == parent && *held_ops == ops {
+            // A record only a run has filed may have been taken back while it
+            // was compared: the block then goes the way of one not held.
+            let same = held_parent == parent && *held_ops == ops;
+            if same && (!claimed || self.with_forest("filed", |forest| Ok(forest.root_for(&block_hash, run)))?.is_some()) {
                 return Ok(root);
             }
             return self.with_forest("refile", |forest| {
@@ -3555,7 +3636,7 @@ impl QmdbNodeState {
                     Err(err) => return Err(err),
                 };
                 let offered = prepared.root;
-                forest.insert(block_hash, number, prepared)?;
+                forest.insert_for(block_hash, number, prepared, run)?;
                 Ok(offered)
             });
         }
@@ -3567,22 +3648,22 @@ impl QmdbNodeState {
                 ops,
                 None,
                 None,
-                |forest| forest.root_of(&block_hash),
+                |forest| forest.root_for(&block_hash, run),
                 |forest, prepared| {
                     let root = prepared.root;
-                    forest.insert(block_hash, number, prepared)?;
+                    forest.insert_for(block_hash, number, prepared, run)?;
                     Ok(root)
                 },
             );
         }
         self.with_forest_root("insert_block_operations", block_hash, |forest| {
-            if let Some(root) = forest.root_of(&block_hash) {
+            if let Some(root) = forest.root_for(&block_hash, run) {
                 return Ok((root, None));
             }
             let prepared = forest.compute_operations(parent, ops)?;
             let root = prepared.root;
             let filed = std::time::Instant::now();
-            forest.insert(block_hash, number, prepared)?;
+            forest.insert_for(block_hash, number, prepared, run)?;
             Ok((root, Some(filed.elapsed().as_micros() as u64)))
         })
     }
@@ -3602,7 +3683,7 @@ impl QmdbNodeState {
         header_root: B256,
     ) -> Result<B256, NodeStateError> {
         self.with_forest("validate_block", |forest| {
-            if let Some(root) = forest.root_of(&block_hash) {
+            if let Some(root) = forest.root_for(&block_hash, None) {
                 return Ok(root);
             }
             let prepared = forest.compute(parent, changes)?;
@@ -3627,10 +3708,11 @@ impl QmdbNodeState {
         self.with_forest("rename", |forest| forest.rename(from, to))
     }
 
-    /// Removes blocks filed by a run that was refused, with everything filed on
-    /// them. See `QmdbForest::discard`.
-    pub fn discard(&self, blocks: &[B256]) -> Result<usize, NodeStateError> {
-        self.with_forest("discard", |forest| forest.discard(blocks))
+    /// Starts filing for a run of blocks that is taken back as a whole when it
+    /// is refused ([`FilingRun`]).
+    pub fn filing_run(&self) -> FilingRun<'_> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        FilingRun { state: self, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
     }
 
     /// The root of a block the forest holds, if it does. A miss tries the

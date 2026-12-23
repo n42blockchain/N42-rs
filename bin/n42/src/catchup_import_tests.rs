@@ -59,7 +59,13 @@ impl Rig {
     /// A node at genesis under deferred execution: a root is filed for the
     /// child's header and compared with nothing in the run itself.
     fn new(name: &str) -> Self {
-        let genesis: alloy_genesis::Genesis = serde_json::from_value(serde_json::json!({
+        Self::at_depth(name, 1)
+    }
+
+    /// [`Self::new`] with results carried `depth` blocks on; 0 is a chain
+    /// without deferred execution, where a header carries its block's own.
+    fn at_depth(name: &str, depth: u64) -> Self {
+        let mut genesis: alloy_genesis::Genesis = serde_json::from_value(serde_json::json!({
             "config": {
                 "chainId": 1143, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0, "eip158Block": 0,
                 "byzantiumBlock": 0, "constantinopleBlock": 0, "petersburgBlock": 0, "istanbulBlock": 0,
@@ -70,6 +76,11 @@ impl Rig {
             "difficulty": "0x0", "gasLimit": "0x1c9c380", "timestamp": "0x0"
         }))
         .expect("genesis");
+        if depth == 0 {
+            genesis.config.extra_fields.remove("deferredExecutionTime");
+        } else {
+            genesis.config.extra_fields.insert("deferredExecutionDepth".to_string(), serde_json::json!(depth));
+        }
         let spec = Arc::new(n42_qmdb_reth::chainspec::with_declared_state_scheme(genesis.into()).expect("qmdb chain"));
         let chain = Arc::new(n42_header::N42ChainSpec::from((*spec).clone()));
         let genesis = SealedHeader::seal_slow(n42_header::N42Header::from(alloy_consensus::Header::default()));
@@ -90,6 +101,16 @@ impl Rig {
     /// Imports `blocks` as one run on `head`: the answer, and what was handed
     /// to the engine.
     fn import(&self, head: B256, blocks: &[SealedBlock<Block>]) -> (RangeImport, Vec<Executed>) {
+        self.import_checked(head, blocks, &NoopConsensus::default())
+    }
+
+    /// [`Self::import`] under the rules `rules`.
+    fn import_checked(
+        &self,
+        head: B256,
+        blocks: &[SealedBlock<Block>],
+        rules: &(dyn FullConsensus<N42Primitives> + Send + Sync),
+    ) -> (RangeImport, Vec<Executed>) {
         let mut handed = Vec::new();
         let out = import_range(
             blocks.to_vec(),
@@ -97,8 +118,8 @@ impl Rig {
             &self.provider,
             &n42_engine_types::N42EvmConfig::new(Arc::clone(&self.chain)),
             &self.qmdb,
-            &NoopConsensus::default(),
-            &NoopConsensus::default(),
+            rules,
+            rules,
             &*self.chain,
             &mut [0; 7],
             &|_| {},
@@ -117,12 +138,93 @@ impl Rig {
         self.provider.add_account(signer().address(), ExtendedAccount::new(nonce, U256::from(1_000_000)));
     }
 
+    /// The engine's own import of block 1: executed, its root and its fields
+    /// filed.
+    fn import_as_the_engine(&self, block: &SealedBlock<Block>) -> B256 {
+        let state = self.provider.latest().expect("the state of genesis");
+        let output = n42_engine_types::N42EvmConfig::new(Arc::clone(&self.chain))
+            .executor(StateProviderDatabase::new(reth_provider::StateProvider::into_evm_state_provider(state)))
+            .execute(&block.clone().try_recover().expect("senders"))
+            .expect("executes");
+        let prague = n42_qmdb_reth::system_caller_leaf_at(&*self.chain, block.timestamp);
+        let ops = n42_qmdb_reth::sorted_operations_from_execution(&output.state, prague);
+        let genesis = self.genesis.hash();
+        let deferred = !offered(reth_chainspec::EthChainSpec::genesis(&*self.chain), true);
+        let root = if deferred {
+            self.qmdb.insert_block_operations(genesis, block.hash(), 1, ops)
+        } else {
+            self.qmdb.validate_block_operations(genesis, block.hash(), 1, ops, block.state_root)
+        }
+        .expect("filed");
+        executed_fields::remember_receipts(block.hash(), B256::ZERO, Default::default(), output.result.gas_used);
+        executed_fields::remember_state_root(block.hash(), root);
+        root
+    }
+
     /// Asserts that nothing of `blocks` is left for a later execution.
     fn assert_no_trace_of(&self, blocks: &[SealedBlock<Block>]) {
         for block in blocks {
             assert_eq!(self.qmdb.root_of(&block.hash()), None, "a forest record of block {}", block.number);
             assert_eq!(executed_fields::missing_half(&block.hash()), "both", "filed fields of block {}", block.number);
         }
+    }
+}
+
+/// Rules that pass every block, record its receipts as the chain's own rules
+/// do, and call `during` as the header of block `at` is checked: on a thread
+/// of its own, as the engine beside the run.
+struct During<F> {
+    at: u64,
+    during: F,
+}
+
+impl<F> std::fmt::Debug for During<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("During").field("at", &self.at).finish_non_exhaustive()
+    }
+}
+
+impl<F: Fn() + Send + Sync> reth_consensus::HeaderValidator<n42_header::N42Header> for During<F> {
+    fn validate_header(&self, header: &SealedHeader<n42_header::N42Header>) -> Result<(), reth_consensus::ConsensusError> {
+        if header.number == self.at {
+            std::thread::scope(|scope| scope.spawn(&self.during).join()).expect("the engine's import");
+        }
+        Ok(())
+    }
+
+    fn validate_header_against_parent(
+        &self,
+        _: &SealedHeader<n42_header::N42Header>,
+        _: &SealedHeader<n42_header::N42Header>,
+    ) -> Result<(), reth_consensus::ConsensusError> {
+        Ok(())
+    }
+}
+
+impl<F: Fn() + Send + Sync> reth_consensus::Consensus<Block> for During<F> {
+    fn validate_body_against_header(
+        &self,
+        _: &<Block as reth_primitives_traits::Block>::Body,
+        _: &SealedHeader<n42_header::N42Header>,
+    ) -> Result<(), reth_consensus::ConsensusError> {
+        Ok(())
+    }
+
+    fn validate_block_pre_execution(&self, _: &SealedBlock<Block>) -> Result<(), reth_consensus::ConsensusError> {
+        Ok(())
+    }
+}
+
+impl<F: Fn() + Send + Sync> FullConsensus<N42Primitives> for During<F> {
+    fn validate_block_post_execution(
+        &self,
+        block: &reth_primitives_traits::RecoveredBlock<Block>,
+        result: &reth_execution_types::BlockExecutionResult<n42_tx_types::Receipt>,
+        _: Option<reth_consensus::ReceiptRootBloom>,
+        _: Option<B256>,
+    ) -> Result<(), reth_consensus::ConsensusError> {
+        executed_fields::remember_receipts(block.hash(), B256::ZERO, Default::default(), result.gas_used);
+        Ok(())
     }
 }
 
@@ -301,4 +403,72 @@ fn a_block_executed_again_to_another_root_is_an_error() {
     let err = rig.qmdb.insert_block_operations(genesis, hash, 1, ops(2)).expect_err("another root");
     assert!(err.to_string().contains("another execution of it gave"), "{err}");
     assert_eq!(rig.qmdb.root_of(&hash), Some(root));
+}
+
+/// The engine imports a run's first block by `newPayload` while the run
+/// executes, before the run has filed that block or after it, and the run is
+/// then refused at its third block. What the engine holds stays: the root, the
+/// fields its child's header is checked with, and the block can become the
+/// head. The rest of the run goes.
+#[test]
+fn a_refused_run_keeps_a_block_the_engine_imported_meanwhile() {
+    for (depth, at, salt) in [(1, 1, 21), (1, 3, 22), (2, 1, 23), (2, 3, 24), (0, 1, 25), (0, 2, 26)] {
+        let what = format!("depth {depth}, imported as block {at} is checked");
+        let rig = Rig::at_depth(&format!("meanwhile{salt}"), depth);
+        let genesis = rig.genesis.hash();
+        // Block 3's transaction has a nonce from the future.
+        let mut blocks = chain(genesis, salt, 6, |number| (number == 3).then_some((1, 7)));
+        if depth == 0 {
+            // Its own root in the first header (as a deferred chain files it);
+            // the second's is wrong, and the run ends there.
+            let mut first = blocks[0].clone().into_block();
+            first.header.state_root = Rig::new(&format!("meanwhile{salt}root")).import_as_the_engine(&blocks[0]);
+            blocks[0] = first.seal_slow();
+            let mut second = blocks[1].clone().into_block();
+            second.header.parent_hash = blocks[0].hash();
+            second.header.state_root = B256::repeat_byte(0xbb);
+            blocks[1] = second.seal_slow();
+            blocks.truncate(2);
+        }
+        let root = std::sync::OnceLock::new();
+        let rules = During {
+            at,
+            during: || {
+                // The run files on a thread of its own, beside its next block.
+                let started = std::time::Instant::now();
+                while at > 1 && rig.qmdb.root_of(&blocks[0].hash()).is_none() {
+                    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{what}: the run files block 1");
+                    std::thread::yield_now();
+                }
+                assert_eq!(rig.qmdb.root_of(&blocks[0].hash()).is_some(), at > 1, "{what}: the run's own filing");
+                root.set(rig.import_as_the_engine(&blocks[0])).expect("once");
+            },
+        };
+        let (out, handed) = rig.import_checked(genesis, &blocks, &rules);
+        assert!(out.refused.is_some(), "{what}: {out:?}");
+        assert_eq!((out.imported, handed.len()), (0, 0), "{what}");
+        let root = *root.get().expect("the engine imported it");
+        assert_eq!(rig.qmdb.root_of(&blocks[0].hash()), Some(root), "{what}: the engine's root");
+        assert_eq!(executed_fields::missing_half(&blocks[0].hash()), "none", "{what}: the engine's fields");
+        rig.assert_no_trace_of(&blocks[1..]);
+        rig.qmdb.on_canonical(blocks[0].hash()).unwrap_or_else(|err| panic!("{what}: canonical: {err}"));
+        rig.qmdb
+            .insert_block_operations(blocks[0].hash(), B256::repeat_byte(salt), 2, n42_twig_core::qmdb_compat::QmdbOps::default())
+            .unwrap_or_else(|err| panic!("{what}: the child's root: {err}"));
+    }
+}
+
+/// The engine has recorded one half of a block's fields when the run is
+/// refused: that half stays, the run's own half goes.
+#[test]
+fn a_refused_run_keeps_the_half_the_engine_recorded() {
+    let rig = Rig::new("half");
+    let blocks = chain(rig.genesis.hash(), 27, 5, |number| (number == 3).then_some((1, 7)));
+    let hash = blocks[0].hash();
+    let rules = During { at: 3, during: || executed_fields::remember_receipts(hash, B256::ZERO, Default::default(), 0) };
+    let (out, _) = rig.import_checked(rig.genesis.hash(), &blocks, &rules);
+    assert!(out.refused.is_some(), "{out:?}");
+    assert_eq!(rig.qmdb.root_of(&hash), None);
+    assert_eq!(executed_fields::missing_half(&hash), "state_root");
+    rig.assert_no_trace_of(&blocks[1..]);
 }
